@@ -15,8 +15,8 @@ extension W1BootSet {
       UInt64(f.count) == r.upperBound - r.lowerBound,
       binding.slotRVA & 7 == 0, r.contains(binding.slotRVA), r.upperBound - binding.slotRVA >= 8,
       library.layout.code.contains(binding.entryRVA), plan.libraryCode.contains(plan.targetAddress),
-      plan.processReservation.lowerBound + binding.slotRVA == plan.slotAddress,
-      plan.libraryReservation.lowerBound + binding.entryRVA == plan.targetAddress,
+      plan.processReservation.range.lowerBound + binding.slotRVA == plan.slotAddress,
+      plan.libraryReservation.range.lowerBound + binding.entryRVA == plan.targetAddress,
       plan.slotFormat == W1SlotFormat.select(machine: machine, slot: plan.slotAddress, tag: binding.typeTag),
       plan.sealReadOnly.contains(pageVA), plan.sealReadOnly.upperBound - pageVA >= page
     else { return false }

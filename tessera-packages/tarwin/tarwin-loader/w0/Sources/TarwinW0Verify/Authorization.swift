@@ -84,7 +84,7 @@ func authenticated(
     validatePinnedCertificateChain(
       view(envelope, e.chain), enrollment: enrolled, chainWork: chainWork, polynomials: work, at: at)
   else { return false }
-  return hybridSignatureVerification(
+  return TarwinW0Verify.hybridSignatureVerification(
     message: msg, envelope: envelope, ed25519Key: view(enrolled, 52..<84),
     mldsa65Key: view(enrolled, 84..<2036), work: work) == .valid
 }

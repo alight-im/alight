@@ -100,6 +100,7 @@ func validatePinnedCertificateChain(
   guard validateCertificateChainSignatures(
     chainBytes, ed25519LeafSubject: edSubject, mldsa65LeafSubject: mlSubject,
     workA: workA, workB: workB, at: at,
+    limitLeafValidityTo182Days: true,
     verify: { obligation in verifyCertificateSignature(obligation, work: polynomials) })
   else { return false }
   return leafKeyMatches(

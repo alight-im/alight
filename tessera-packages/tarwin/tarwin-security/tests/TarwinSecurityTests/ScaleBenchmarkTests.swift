@@ -1,6 +1,7 @@
 import XCTest
 
 @testable import TarwinSecurity
+@testable import TarwinSecurityService
 
 // Scale benchmarks for the security package's lookup operations (Tarwin.md
 // section 25, repository performance rule): revocation, attestation
@@ -31,7 +32,7 @@ final class ScaleBenchmarkTests: XCTestCase {
     var entries: [RevokedBuildIdentifier] = []
     entries.reserveCapacity(count)
     for i in 0..<count { entries.append(id(UInt64(i) &* 2)) }
-    guard let list = RevocationList(train: 26, buildIdentifiers: entries, serials: []) else {
+    guard let list = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: entries, serials: []) else {
       XCTFail("sorted million-entry list rejected")
       return
     }
@@ -63,6 +64,62 @@ final class ScaleBenchmarkTests: XCTestCase {
     return bytes
   }
 
+  func testRevocationWireIdentifierLookupAtMillionEntryScale() {
+    // The kernel's train member remains immutable wire bytes. Lookup cost must
+    // be the binary search in those bytes, independent of train history and
+    // without parsing or copying per image load.
+    let count = 1_000_000
+    var wire = [UInt8](repeating: 0, count: 20 + count * 32)
+    wire[0] = 0x54
+    wire[1] = 0x52
+    wire[2] = 0x56
+    wire[3] = 0x31
+    wire[4] = 26
+    wire[5] = 11
+    wire[6] = 1
+    for shift in stride(from: 0, through: 24, by: 8) {
+      wire[8 + shift / 8] = UInt8(truncatingIfNeeded: count >> shift)
+    }
+    for index in 0..<count {
+      let value = UInt64(index) &* 2
+      let at = 20 + index * 32
+      for byte in 0..<8 {
+        wire[at + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
+      }
+    }
+    wire.withUnsafeBytes { raw in
+      guard let list = RevocationWireList(raw) else {
+        XCTFail("canonical million-entry wire member rejected")
+        return
+      }
+      var needle = [UInt8](repeating: 0, count: 32)
+      func setNeedle(_ value: UInt64) {
+        for byte in 0..<8 {
+          needle[byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
+        }
+      }
+      func lookup(_ value: UInt64) -> Bool {
+        setNeedle(value)
+        return needle.withUnsafeBytes { list.buildIdentifierRevoked($0) }
+      }
+      XCTAssertTrue(lookup(0))
+      XCTAssertTrue(lookup(UInt64(count / 2) &* 2))
+      XCTAssertTrue(lookup(UInt64(count - 1) &* 2))
+      XCTAssertFalse(lookup(1))
+      XCTAssertFalse(lookup(UInt64(count) &* 2))
+
+      let needles: [UInt64] = (0..<20_000).map {
+        UInt64(($0 &* 977) % count) &* 2 &+ UInt64($0 & 1)
+      }
+      let best = bestOf(3) {
+        var hits = 0
+        for value in needles where lookup(value) { hits += 1 }
+        XCTAssertGreaterThan(hits, 0)
+      }
+      XCTAssertLessThan(best, 1_000_000_000, "wire revocation lookup cost at 1M entries")
+    }
+  }
+
   func testRevocationSerialLookupAtScale() {
     let count = 500_000
     var serials: [RevokedSerial] = []
@@ -70,7 +127,7 @@ final class ScaleBenchmarkTests: XCTestCase {
     for i in 0..<count {
       serials.append(RevokedSerial(role: .release, bytes: serialBytes(i))!)
     }
-    guard let list = RevocationList(train: 26, buildIdentifiers: [], serials: serials) else {
+    guard let list = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: [], serials: serials) else {
       XCTFail("sorted serial list rejected")
       return
     }
@@ -98,10 +155,10 @@ final class ScaleBenchmarkTests: XCTestCase {
     var entries: [RevokedBuildIdentifier] = []
     entries.reserveCapacity(count + 1)
     for i in 0..<count { entries.append(id(UInt64(i))) }
-    let base = RevocationList(train: 26, buildIdentifiers: entries, serials: [])!
+    let base = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: entries, serials: [])!
     var grownEntries = entries
     grownEntries.append(id(UInt64(count)))
-    let grown = RevocationList(train: 27, buildIdentifiers: grownEntries, serials: [])!
+    let grown = RevocationList(train: revocationTrain(26, 11, 2), buildIdentifiers: grownEntries, serials: [])!
     let best = bestOf(3) {
       XCTAssertTrue(base.entriesAllPresent(in: grown))
     }
@@ -182,6 +239,33 @@ final class ScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(best, 1_000_000_000, "fixed-cost security admissions at 1M operations")
   }
 
+  func testUserCopyGateAtSyscallScale() {
+    // The copy gate is on user-memory copy routines throughout the kernel.
+    // Its validation, token handoff and busy-state transition are fixed-cost;
+    // a million copy calls must not scan mappings or allocate.
+    let busy = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+    defer { busy.deallocate() }
+    let gate = UserCopyGate(busyState: busy)
+    let user = UInt64(0x1000)..<UInt64(0x1_0000)
+    let kernel = UInt64(0x1_0000_0000)..<UInt64(0x1_0001_0000)
+    let best = bestOf(3) {
+      var copied = 0
+      for i in 0..<1_000_000 {
+        let bytes = UInt64((i & 0xff) + 1)
+        let outcome = gate.copy(
+          userRange: user, userAddress: 0x2000,
+          kernelRange: kernel, kernelAddress: 0x1_0000_1000,
+          byteCount: bytes,
+          openAccess: { false },
+          copyBytes: { true },
+          closeAccess: { _ in })
+        if outcome == .copied { copied += 1 }
+      }
+      XCTAssertEqual(copied, 1_000_000)
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "fixed-cost user copy gate at 1M operations")
+  }
+
   func testCanonicalEntitlementQueryAtScale() {
     // One canonical array with 100,000 sorted distinct names.
     let count = 100_000
@@ -220,4 +304,59 @@ final class ScaleBenchmarkTests: XCTestCase {
     }
     XCTAssertLessThan(best, 1_000_000_000, "entitlement query at 100k names")
   }
+
+  func testFilesystemVolumeKeyDerivationBoundaryAtScale() {
+    // Volume-key derivation is fixed-cost kernel boundary work: one canonical
+    // context write, one trusted backend invocation and one object mint. It
+    // must not scan volumes or allocate proportionally to mounted history.
+    guard let identity = FilesystemVolumeIdentity(
+      partitionLow: 1, partitionHigh: 2, firstSector: 0, sectorCount: 4096, keyEpoch: 0)
+    else {
+      XCTFail("valid volume rejected")
+      return
+    }
+    let parent = KernelKey(id: 1, kind: .hardwareRoot, reference: 7)!
+    var storage = [UInt8](repeating: 0, count: filesystemVolumeKeyContextByteCount())
+    let best = storage.withUnsafeMutableBytes { contextStorage in
+      bestOf(3) {
+        var minted = 0
+        for index in 0..<20_000 {
+          if deriveFilesystemVolumeKey(
+            parent: parent, identity: identity, objectID: UInt64(index + 1),
+            contextStorage: contextStorage,
+            derive: { reference, _ in reference == 7 ? 77 : nil }) != nil
+          {
+            minted += 1
+          }
+        }
+        XCTAssertEqual(minted, 20_000)
+      }
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "fixed-cost volume key derivation at 20k operations")
+  }
+
+  func testTpmQuoteValidationAtAttestationScale() {
+    // Quote verification is fixed-cost per challenge: one small canonical
+    // transcript digest, one fixed PCR digest and one bounded TPMS_ATTEST
+    // parse. It must not grow with boot or attestation history.
+    let measurements = BootMeasurements(
+      bootSet: Measurement256(w0: 1, w1: 2, w2: 3, w3: 4),
+      bootConfiguration: Measurement256(w0: 5, w1: 6, w2: 7, w3: 8),
+      earlyProcesses: Measurement256(w0: 9, w1: 10, w2: 11, w3: 12),
+      systemSnapshot: Measurement256(w0: 13, w1: 14, w2: 15, w3: 16),
+      softRebootBootSet: Measurement256(w0: 17, w1: 18, w2: 19, w3: 20))
+    let transcript = [UInt8](repeating: 0x61, count: 96)
+    let fixture = makeTpmQuoteFixture(transcript: transcript, measurements: measurements)
+    let best = bestOf(3) {
+      var accepted = 0
+      for _ in 0..<10_000 {
+        if tpmQuoteAccepted(fixture.quote, transcript: transcript, measurements: measurements, signatureValid: { _, _ in true }) {
+          accepted += 1
+        }
+      }
+      XCTAssertEqual(accepted, 10_000)
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "fixed-cost TPM quote validation at 10k attestations")
+  }
+
 }

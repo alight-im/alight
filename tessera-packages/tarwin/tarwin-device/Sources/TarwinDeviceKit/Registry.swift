@@ -41,7 +41,7 @@ public struct RegistryQuery: Equatable, Sendable {
     return true
   }
 
-  public func matches(_ node: NodeInfo) -> Bool {
+  public borrowing func matches(_ node: NodeInfo) -> Bool {
     for family in families where !node.families.contains(family) { return false }
     for (key, value) in properties where node.properties[key] != value { return false }
     if !states.isEmpty && !states.contains(node.state) { return false }
@@ -92,18 +92,86 @@ public struct DeviceKitRegistry {
   var nodes: [UInt64: NodeRecord] = [:]
   private var stableIndex: [StableNodeID: UInt64] = [:]
   private var watches: [UInt64: Watch] = [:]
+  // Query indexes. They are redundant representations of `nodes`, updated in
+  // the same mutation that commits the node record. A lookup starts from the
+  // narrowest conjunct supplied by the query instead of scanning the whole
+  // device registry; result filtering still uses the complete node snapshot.
+  private var familyIndex: [String: Set<UInt64>] = [:]
+  private var stateIndex: [NodeState: Set<UInt64>] = [:]
+  private var propertyIndex: [String: Set<UInt64>] = [:]
+  // Provider-plane adjacency, committed with the node record. Providers are
+  // immutable once inserted, so removal ordering can follow only the subtree
+  // it answers rather than rebuilding adjacency by scanning every device.
+  private var providerChildrenIndex: [UInt64: Set<UInt64>] = [:]
   private var nextWatch: UInt64 = 1
   private let nodeLimit: Int
   private let watchLimit: Int
   private let queueLimit: Int
+  private let reportLog: (DeviceKitLogEvent) -> Void
 
-  public init?(nodeLimit: Int = 4096, watchLimit: Int = 256, queueLimit: Int = 64) {
+  public init?(
+    nodeLimit: Int = 4096, watchLimit: Int = 256, queueLimit: Int = 64,
+    reportLog: @escaping (DeviceKitLogEvent) -> Void = { _ in }
+  ) {
     guard (1...65536).contains(nodeLimit), (1...1024).contains(watchLimit),
       (1...256).contains(queueLimit)
     else { return nil }
     self.nodeLimit = nodeLimit
     self.watchLimit = watchLimit
     self.queueLimit = queueLimit
+    self.reportLog = reportLog
+  }
+
+  private static func insert(_ id: UInt64, into index: inout [String: Set<UInt64>], key: String) {
+    index[key, default: []].insert(id)
+  }
+
+  private static func remove(_ id: UInt64, from index: inout [String: Set<UInt64>], key: String) {
+    guard var members = index[key] else { return }
+    members.remove(id)
+    index[key] = members.isEmpty ? nil : members
+  }
+
+  private mutating func indexNewNode(_ info: NodeInfo) {
+    for family in info.families { Self.insert(info.id, into: &familyIndex, key: family) }
+    stateIndex[info.state, default: []].insert(info.id)
+    for key in info.properties.keys { Self.insert(info.id, into: &propertyIndex, key: key) }
+  }
+
+  private mutating func deindexNode(_ info: NodeInfo) {
+    for family in info.families { Self.remove(info.id, from: &familyIndex, key: family) }
+    if var members = stateIndex[info.state] {
+      members.remove(info.id)
+      stateIndex[info.state] = members.isEmpty ? nil : members
+    }
+    for key in info.properties.keys { Self.remove(info.id, from: &propertyIndex, key: key) }
+  }
+
+  /// Emit the mandatory section 21.2 lifecycle record for a committed state
+  /// change. The transport may drop under its own policy, but the decision
+  /// path never treats logging as optional or uses it as a control flow.
+  private borrowing func reportStateChange(_ info: NodeInfo, from: NodeState?, to: NodeState) {
+    reportLog(
+      DeviceKitLogEvent(
+        category: .lifecycle, level: .info, node: info.id, stableID: info.stableID,
+        payload: .stateChange(from: from, to: to)))
+  }
+
+  /// Whether `start` reaches `goal` through power-plane edges. The plane is
+  /// small and cold-path; exact reachability is preferable to caching a
+  /// transitive closure that every dynamic dependency declaration would have
+  /// to maintain.
+  private func powerDependencyReachable(from start: UInt64, to goal: UInt64) -> Bool {
+    var seen: Set<UInt64> = []
+    var frontier = [start]
+    while let current = frontier.popLast() {
+      if current == goal { return true }
+      guard seen.insert(current).inserted else { continue }
+      for next in nodes[current]?.powerDependencies ?? [] where !seen.contains(next) {
+        frontier.append(next)
+      }
+    }
+    return false
   }
 
   /// Insert a discovered node. The stable ID must be nonzero and unique for
@@ -125,22 +193,21 @@ public struct DeviceKitRegistry {
     for dependency in powerDependencies {
       guard dependency != id, nodes[dependency] != nil else { return .danglingPowerDependency }
       // A dependency that already depends on this node would close a cycle.
-      var seen: Set<UInt64> = [id]
-      var frontier = [dependency]
-      while let current = frontier.popLast() {
-        if seen.contains(current) { return .danglingPowerDependency }
-        seen.insert(current)
-        for next in nodes[current]?.powerDependencies ?? [] where !seen.contains(next) {
-          frontier.append(next)
-        }
-      }
+      // Because insertion requires dependencies to pre-exist, no edge to `id`
+      // ordinarily exists yet; power updates use the same reachability rule.
+      if powerDependencyReachable(from: dependency, to: id) { return .danglingPowerDependency }
     }
     let info = NodeInfo(
       id: id, stableID: stableID, name: name, provider: provider, families: [],
       properties: properties, state: .discovered, powerState: .on, driver: nil)
     nodes[id] = NodeRecord(info: info, powerDependencies: powerDependencies)
     stableIndex[stableID] = id
+    if provider != 0 {
+      providerChildrenIndex[provider, default: []].insert(id)
+    }
+    indexNewNode(info)
     publish(.added(info), for: id)
+    reportStateChange(info, from: nil, to: .discovered)
     return nil
   }
 
@@ -179,28 +246,64 @@ public struct DeviceKitRegistry {
   public mutating func transition(_ id: UInt64, to state: NodeState) -> RegistryRejection? {
     guard var record = nodes[id] else { return .unknownNode }
     guard Self.permits(record.info.state, state) else { return .illegalTransition }
+    let before = record.info
+    let oldState = before.state
     record.info.state = state
     nodes[id] = record
-    publish(.changed(record.info), for: id)
+    if var oldMembers = stateIndex[oldState] {
+      oldMembers.remove(id)
+      stateIndex[oldState] = oldMembers.isEmpty ? nil : oldMembers
+    }
+    stateIndex[state, default: []].insert(id)
+    publishMutation(.changed(record.info), before: before, after: record.info)
+    reportStateChange(record.info, from: oldState, to: state)
     return nil
   }
 
   /// Bind the driver record once `start` succeeds (sections 5.1, 18.3).
   public mutating func bindDriver(_ id: UInt64, driver: DriverBinding) -> RegistryRejection? {
     guard var record = nodes[id] else { return .unknownNode }
+    let before = record.info
     record.info.driver = driver
     nodes[id] = record
-    publish(.changed(record.info), for: id)
+    publishMutation(.changed(record.info), before: before, after: record.info)
     return nil
   }
 
-  /// Register a family endpoint the driver published for the node.
-  public mutating func addFamily(_ id: UInt64, family: String) -> RegistryRejection? {
+  /// Validate and register one driver family endpoint. The manager shell
+  /// supplies the requesting driver's exact authority, the Driver API family
+  /// catalog and the matched entry's `offers`; the registry supplies node
+  /// existence/removal and duplicate facts. A rejection mutates nothing.
+  public mutating func registerFamily(
+    _ id: UInt64, family: String, authority: PublicationAuthority,
+    apiFamilies: Set<String>, offeredFamilies: Set<String>
+  ) -> FamilyRegistrationRejection? {
+    let info = nodes[id]?.info
+    if let rejection = evaluateRegisterFamily(
+      family: family, node: id, authority: authority,
+      nodeStateRemoved: info == nil || info?.state == .removed,
+      apiFamilies: apiFamilies, offeredFamilies: offeredFamilies,
+      existingFamilies: Set(info?.families ?? []))
+    {
+      return rejection
+    }
+    // Validation has established that the node exists and lacks the family;
+    // the low-level insertion therefore cannot fail or no-op.
+    _ = addFamily(id, family: family)
+    return nil
+  }
+
+  /// Insert an already validated family endpoint. Registration authority is
+  /// not optional policy, so this primitive is private: public mutation goes
+  /// through `registerFamily` alone.
+  private mutating func addFamily(_ id: UInt64, family: String) -> RegistryRejection? {
     guard var record = nodes[id] else { return .unknownNode }
     guard !record.info.families.contains(family) else { return nil }
+    let before = record.info
     record.info.families.append(family)
     nodes[id] = record
-    publish(.changed(record.info), for: id)
+    Self.insert(id, into: &familyIndex, key: family)
+    publishMutation(.changed(record.info), before: before, after: record.info)
     return nil
   }
 
@@ -210,29 +313,90 @@ public struct DeviceKitRegistry {
     -> RegistryRejection?
   {
     guard var record = nodes[id] else { return .unknownNode }
+    let before = record.info
     record.info.properties[key] = value
     nodes[id] = record
-    publish(.changed(record.info), for: id)
+    Self.insert(id, into: &propertyIndex, key: key)
+    publishMutation(.changed(record.info), before: before, after: record.info)
     return nil
   }
 
   public mutating func setPowerState(_ id: UInt64, state: NodePowerState) -> RegistryRejection? {
     guard var record = nodes[id] else { return .unknownNode }
+    let before = record.info
     record.info.powerState = state
     nodes[id] = record
-    publish(.changed(record.info), for: id)
+    publishMutation(.changed(record.info), before: before, after: record.info)
     return nil
   }
 
-  public func node(_ id: UInt64) -> NodeInfo? { nodes[id]?.info }
+  /// Declare one dynamic power-plane edge for a driver-owned dependent. The
+  /// edge kind is part of the driver API contract; every kind has the same
+  /// ordering semantics in the registry plane, so the registry stores the
+  /// edge once rather than duplicating it per kind. A rejection mutates
+  /// nothing.
+  public mutating func declareDependency(
+    dependent: UInt64, target: UInt64, kind: DependencyKind,
+    authority: PublicationAuthority
+  ) -> PublicationRejection? {
+    _ = kind
+    let targetExists = nodes[target] != nil
+    let wouldCycle = targetExists && powerDependencyReachable(from: target, to: dependent)
+    if let rejection = evaluateDeclareDependency(
+      dependent: dependent, target: target, authority: authority,
+      targetExists: targetExists, wouldCycle: wouldCycle)
+    {
+      return rejection
+    }
+    guard var record = nodes[dependent] else { return .notDependentDriver }
+    record.powerDependencies.insert(target)
+    nodes[dependent] = record
+    return nil
+  }
 
-  public func find(_ query: RegistryQuery) -> [NodeInfo] {
-    nodes.values.map(\.info).filter { query.matches($0) }.sorted { $0.id < $1.id }
+  public borrowing func node(_ id: UInt64) -> NodeInfo? { nodes[id]?.info }
+
+  public borrowing func find(_ query: RegistryQuery) -> [NodeInfo] {
+    // Start from the narrowest indexed conjunct. Every index is exact at key
+    // granularity; the final `query.matches` still checks all values and all
+    // remaining conjuncts, so a broad property key can never change results.
+    var seed: Set<UInt64>?
+    func consider(_ members: Set<UInt64>) {
+      if seed == nil || members.count < seed!.count { seed = members }
+    }
+    for family in query.families {
+      guard let members = familyIndex[family], !members.isEmpty else { return [] }
+      consider(members)
+    }
+    for (key, _) in query.properties {
+      guard let members = propertyIndex[key], !members.isEmpty else { return [] }
+      consider(members)
+    }
+    if !query.states.isEmpty {
+      // State is the query's only ORed dimension. Its exact candidate seed is
+      // the union of the per-state buckets, but materializing that union can
+      // itself scan most of the registry. A node has exactly one state, so
+      // after duplicate query entries are removed the bucket counts sum to the
+      // union's exact cardinality. When an already selected family/property
+      // conjunct is narrower, keep it and let the final exact `matches` filter
+      // enforce the state condition.
+      let requestedStates = Set(query.states)
+      var stateCardinality = 0
+      for state in requestedStates { stateCardinality += stateIndex[state]?.count ?? 0 }
+      guard stateCardinality != 0 else { return [] }
+      if seed == nil || stateCardinality < seed!.count {
+        var states: Set<UInt64> = []
+        for state in requestedStates { states.formUnion(stateIndex[state] ?? []) }
+        consider(states)
+      }
+    }
+    let candidates = seed?.sorted() ?? nodes.keys.sorted()
+    return candidates.compactMap { nodes[$0]?.info }.filter { query.matches($0) }
   }
 
   /// The power-plane dependencies of a node, for power operations that must
   /// order suppliers before consumers (section 5.3).
-  public func powerDependencies(of id: UInt64) -> Set<UInt64> {
+  public borrowing func powerDependencies(of id: UInt64) -> Set<UInt64> {
     nodes[id]?.powerDependencies ?? []
   }
 
@@ -254,9 +418,9 @@ public struct DeviceKitRegistry {
   private func powerPlaneOrder(dependenciesAfterDependents: Bool) -> [UInt64]? {
     // Edges run from a node to each power dependency it needs. Kahn's order
     // therefore places dependents before dependencies. Reversing that order
-    // places dependencies before dependents. Registry insertion rejects power
-    // cycles; the count check below remains a fail-closed invariant rather
-    // than a recovery path.
+    // places dependencies before dependents. Registry insertion and dynamic
+    // dependency declaration reject power cycles; the count check below
+    // remains a fail-closed invariant rather than a recovery path.
     let ids = nodes.keys.sorted()
     var indegree: [UInt64: Int] = [:]
     var outgoing: [UInt64: [UInt64]] = [:]
@@ -319,15 +483,12 @@ public struct DeviceKitRegistry {
   /// The removal order of a subtree in the provider plane: leaves first,
   /// the node itself last. Every descendant is included; the caller runs
   /// `prepareForRemoval` in this order for orderly removal (section 8.7).
-  public func removalOrder(root id: UInt64) -> [UInt64] {
+  public borrowing func removalOrder(root id: UInt64) -> [UInt64] {
     guard nodes[id] != nil else { return [] }
     var order: [UInt64] = []
-    var children: [UInt64: [UInt64]] = [:]
-    for nodeID in nodes.keys.sorted() {
-      guard let record = nodes[nodeID] else { continue }
-      children[record.info.provider, default: []].append(nodeID)
-    }
-    // Iterative post-order over the provider tree.
+    // Iterative post-order over the provider tree. The adjacency index is
+    // part of the committed registry state, so a small hot-unplug subtree
+    // does not pay for unrelated devices elsewhere in the registry.
     var stack: [(UInt64, Bool)] = [(id, false)]
     while let (current, expanded) = stack.popLast() {
       if expanded {
@@ -337,7 +498,7 @@ public struct DeviceKitRegistry {
       stack.append((current, true))
       // The stack is LIFO; pushing children in reverse identifier order makes
       // removal itself deterministic in ascending sibling order.
-      for child in (children[current] ?? []).sorted(by: >) {
+      for child in (providerChildrenIndex[current] ?? []).sorted(by: >) {
         stack.append((child, false))
       }
     }
@@ -352,7 +513,17 @@ public struct DeviceKitRegistry {
       let final = record.info
       nodes[node] = nil
       stableIndex[record.info.stableID] = nil
+      if final.provider != 0, var siblings = providerChildrenIndex[final.provider] {
+        siblings.remove(node)
+        providerChildrenIndex[final.provider] = siblings.isEmpty ? nil : siblings
+      }
+      // The order is leaves-first, so every child edge of this node has
+      // already been deindexed. Drop the node's own adjacency entry as part
+      // of the same mutation rather than leaving authority for a gone node.
+      providerChildrenIndex[node] = nil
+      deindexNode(final)
       publish(.removed(node, record.info.stableID), matching: final)
+      reportStateChange(final, from: final.state, to: .removed)
     }
   }
 
@@ -403,5 +574,25 @@ public struct DeviceKitRegistry {
   private mutating func publish(_ change: RegistryChange, for node: UInt64) {
     guard let snapshot = nodes[node]?.info else { return }
     publish(change, matching: snapshot)
+  }
+
+  /// Publish a mutation to every consumer that either already matched the
+  /// pre-mutation node or now matches the post-mutation node. The first half
+  /// is required by DV-003: when a mutation takes a node out of a query, the
+  /// consumer must still receive one final change so it can remove the node
+  /// from its baseline rather than keep stale registry state forever.
+  private mutating func publishMutation(
+    _ change: RegistryChange, before: NodeInfo, after: NodeInfo
+  ) {
+    for id in watches.keys.sorted() {
+      guard var watch = watches[id] else { continue }
+      guard watch.query.matches(before) || watch.query.matches(after) else { continue }
+      if watch.queue.count >= queueLimit {
+        watch.lapped = true
+      } else {
+        watch.queue.append(change)
+      }
+      watches[id] = watch
+    }
   }
 }

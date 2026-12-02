@@ -1,0 +1,22 @@
+#!/bin/sh
+# Compile the kernel key-object and encrypted-volume key boundary as Embedded
+# Swift for every kernel target. This covers opaque nonexportable key state,
+# boot measurement binding, volume derivation contexts and XTS tweaks; it is
+# the targeted proof that this kernel-resident boundary has no implicit
+# allocation or host-runtime dependency, not a linked-kernel proof.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+compiler=${SWIFTC:-swiftc}
+for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
+    "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
+        -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+        -module-name TarwinKeysEmbedded \
+        -c \
+        "$root/Sources/TarwinSecurity/Measurements.swift" \
+        "$root/Sources/TarwinSecurity/Keys.swift" \
+        "$root/Sources/TarwinSecurity/VolumeKeys.swift" \
+        -o "$out/keys-$target.o"
+    echo "Compiled security keys: $target"
+done

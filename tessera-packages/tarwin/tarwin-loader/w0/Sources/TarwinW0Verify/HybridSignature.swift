@@ -39,7 +39,7 @@ public func verifyHybridSignature(
   ed25519Key: UnsafeRawBufferPointer, mldsa65Key: UnsafeRawBufferPointer,
   work: UnsafeMutableBufferPointer<Int32>
 ) -> Bool {
-  hybridSignatureVerification(
+  TarwinW0Verify.hybridSignatureVerification(
     message: message, envelope: envelope, ed25519Key: ed25519Key,
     mldsa65Key: mldsa65Key, work: work) == .valid
 }

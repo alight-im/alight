@@ -312,31 +312,53 @@ public struct CanonicalEntitlementIndex {
   }
 }
 
-private let kernelEntitlementWireNames: [(KernelEntitlement, [UInt8])] = [
-  (.dynamicTIR, Array("tessera.tir.dynamic".utf8)),
-  (.networkClient, Array("tessera.network.client".utf8)),
-  (.networkServer, Array("tessera.network.server".utf8)),
-  (.networkLocal, Array("tessera.network.local".utf8)),
-  (.networkVPN, Array("tessera.network.vpn".utf8)),
-  (.hypervisor, Array("tessera.hypervisor".utf8)),
-  (.realtimeScheduling, Array("tessera.scheduling.realtime".utf8)),
-  (.extendedMemoryLimit, Array("tessera.memory.extended-limit".utf8)),
-]
+private func canonicalIndexContains(
+  _ signed: CanonicalEntitlementIndex, wireName: StaticString
+) -> Bool {
+  // StaticString bytes have process lifetime, so this buffer borrow is both
+  // exact and allocation-free. The signed index remains the only input whose
+  // lifetime the caller must pin.
+  let name = UnsafeBufferPointer(
+    start: wireName.utf8Start, count: wireName.utf8CodeUnitCount)
+  return signed.contains(utf8Name: name)
+}
 
 /// Translate the signed canonical entitlement array into the kernel's fixed
 /// entitlement mask. Unknown and Ember names remain string-granted authority;
 /// they are not silently dropped, but they do not set unrelated mask bits.
+/// The eight section 25.4 names are unrolled rather than stored in a Swift
+/// array: this mask translation is kernel admission code and must not make a
+/// heap allocation to describe its own constant table.
 public func kernelEntitlementMask(_ signed: CanonicalEntitlementIndex) -> UInt64 {
   var mask: UInt64 = 0
-  for (entitlement, wireName) in kernelEntitlementWireNames {
-    wireName.withUnsafeBufferPointer { name in
-      if signed.contains(utf8Name: name) { mask |= UInt64(1) << entitlement.rawValue }
-    }
+  if canonicalIndexContains(signed, wireName: "tessera.tir.dynamic") {
+    mask |= UInt64(1) << KernelEntitlement.dynamicTIR.rawValue
+  }
+  if canonicalIndexContains(signed, wireName: "tessera.network.client") {
+    mask |= UInt64(1) << KernelEntitlement.networkClient.rawValue
+  }
+  if canonicalIndexContains(signed, wireName: "tessera.network.server") {
+    mask |= UInt64(1) << KernelEntitlement.networkServer.rawValue
+  }
+  if canonicalIndexContains(signed, wireName: "tessera.network.local") {
+    mask |= UInt64(1) << KernelEntitlement.networkLocal.rawValue
+  }
+  if canonicalIndexContains(signed, wireName: "tessera.network.vpn") {
+    mask |= UInt64(1) << KernelEntitlement.networkVPN.rawValue
+  }
+  if canonicalIndexContains(signed, wireName: "tessera.hypervisor") {
+    mask |= UInt64(1) << KernelEntitlement.hypervisor.rawValue
+  }
+  if canonicalIndexContains(signed, wireName: "tessera.scheduling.realtime") {
+    mask |= UInt64(1) << KernelEntitlement.realtimeScheduling.rawValue
+  }
+  if canonicalIndexContains(signed, wireName: "tessera.memory.extended-limit") {
+    mask |= UInt64(1) << KernelEntitlement.extendedMemoryLimit.rawValue
   }
   return mask
 }
 
-private let emberEntitlementPrefix = Array("tessera.ember.".utf8)
+private let emberEntitlementPrefix: StaticString = "tessera.ember."
 
 /// The kernel entitlement query used by GPU drivers for Ember policy. The
 /// queried bytes are one complete, exact entitlement name in the
@@ -348,8 +370,9 @@ public func emberEntitlementGranted(
   signed: CanonicalEntitlementIndex,
   jobCeiling: CanonicalEntitlementIndex
 ) -> Bool {
-  guard name.count > emberEntitlementPrefix.count else { return false }
-  for index in emberEntitlementPrefix.indices where name[index] != emberEntitlementPrefix[index] {
+  guard name.count > emberEntitlementPrefix.utf8CodeUnitCount else { return false }
+  for index in 0..<emberEntitlementPrefix.utf8CodeUnitCount
+  where name[index] != emberEntitlementPrefix.utf8Start[index] {
     return false
   }
   return signed.contains(utf8Name: name) && jobCeiling.contains(utf8Name: name)

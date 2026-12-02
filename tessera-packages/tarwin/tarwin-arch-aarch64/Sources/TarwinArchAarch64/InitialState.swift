@@ -8,13 +8,18 @@ public struct ArmInitialState {
   public let vectorHalves = InlineArray<64, UInt64>(repeating: 0)
   public let fpcr: UInt64 = 0, fpsr: UInt64 = 0, spsr: UInt64 = 0
   public let elr: UInt64, sp: UInt64, tpidr: UInt64
+  public let userGCSPointer: UInt64
 
   /// Supply the verified process entry/RX, the installed bootstrap channel
   /// name (not its address), initialized TCB and committed stack from the
   /// same process, under exclusive map ownership. This checks descriptors,
   /// not image signatures, handle rights, TCB contents, or PAC/GCS setup.
+  /// When `controlStack` is present it must belong to this same unpublished
+  /// root; its pointer becomes the first user GCSPR_EL0 value. A nil control
+  /// stack is meaningful only for a machine on which FEAT_GCS is absent.
   public init?(tables: borrowing ArmUserTranslation, entry: UInt64, imageRX: Range<UInt64>,
-    bootstrapChannel: UInt64, stack: Range<UInt64>, tcb: UInt64) {
+    bootstrapChannel: UInt64, stack: Range<UInt64>, tcb: UInt64,
+    controlStack: ArmInitialControlStack? = nil) {
     let page: UInt64 = 16384, guardBytes: UInt64 = 65536
     let ordinary: UInt64 = 1 << 43, limit: UInt64 = 1 << 46
     guard bootstrapChannel != 0, entry & 15 == 0, imageRX.lowerBound >= 1 << 32,
@@ -25,7 +30,8 @@ public struct ArmInitialState {
       stack.lowerBound >= ordinary + guardBytes, stack.upperBound < limit,
       tcb >= ordinary, tcb <= limit - 64, tcb & 63 == 0,
       tcb + 64 <= stack.lowerBound - guardBytes || tcb >= stack.upperBound,
-      tables.entryPage(tcb, is: .data)
+      tables.entryPage(tcb, is: .data),
+      controlStack == nil || controlStack?.root == tables.physicalRoot
     else { return nil }
     var va = stack.lowerBound - guardBytes
     while va < stack.upperBound {
@@ -36,6 +42,7 @@ public struct ArmInitialState {
     self.elr = entry
     self.sp = stack.upperBound
     self.tpidr = tcb
+    self.userGCSPointer = controlStack?.pointer ?? 0
     self.gpr[0] = bootstrapChannel
   }
 
@@ -57,6 +64,7 @@ public struct ArmInitialState {
     base.storeBytes(of: tpidr, toByteOffset: ArmTrapLayout.tpidr, as: UInt64.self)
     base.storeBytes(of: fpcr, toByteOffset: ArmTrapLayout.fpcr, as: UInt64.self)
     base.storeBytes(of: fpsr, toByteOffset: ArmTrapLayout.fpsr, as: UInt64.self)
+    base.storeBytes(of: userGCSPointer, toByteOffset: ArmTrapLayout.userGCSPointer, as: UInt64.self)
     for index in 0..<64 {
       base.storeBytes(
         of: vectorHalves[index], toByteOffset: ArmTrapLayout.vectors + index * 8,

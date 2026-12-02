@@ -34,26 +34,37 @@ public func protectedWriteAllowed(
 }
 
 /// One non-reentrant writer. The architecture supplies the interrupt mask,
-/// per-CPU writable alias and its close. Validation and the write happen only
-/// after masking and opening the alias. Failure to close the alias is never
-/// reported as a successful write; the platform must treat that as fatal and
-/// keep the page quarantined.
+/// per-CPU writable alias and its close. Interrupts are masked before the
+/// reentrancy state is inspected: testing `busy` first would leave a same-CPU
+/// interrupt window in which a nested writer could observe it clear. One
+/// writer value belongs to one CPU (or is serialized by the caller across
+/// CPUs); validation and the write happen only after masking and opening the
+/// alias. Failure to close the alias is never reported as a successful write;
+/// the platform must treat that as fatal and keep the page quarantined.
 public struct GatedWriter {
   private var busy = false
 
   public init() {}
 
-  public mutating func write(
+  /// `maskInterrupts` returns the architecture's prior-interrupt-state token
+  /// and `unmaskInterrupts` restores exactly that token. This pairing matters
+  /// even for a rejected nested write: the nested restore returns the CPU to
+  /// the outer writer's still-masked state rather than re-enabling interrupts
+  /// underneath it.
+  public mutating func write<InterruptState>(
     validate: () -> Bool,
-    maskInterrupts: () -> Void,
+    maskInterrupts: () -> InterruptState,
     openAlias: () -> Bool,
     writeBytes: () -> Bool,
     closeAlias: () -> Bool,
-    unmaskInterrupts: () -> Void
+    unmaskInterrupts: (InterruptState) -> Void
   ) -> GatedWriteOutcome {
-    if busy { return .busy }
+    let interruptState = maskInterrupts()
+    if busy {
+      unmaskInterrupts(interruptState)
+      return .busy
+    }
     busy = true
-    maskInterrupts()
     var outcome: GatedWriteOutcome
     if !openAlias() {
       outcome = .aliasOpenFailed
@@ -77,8 +88,8 @@ public struct GatedWriter {
         return outcome
       }
     }
-    unmaskInterrupts()
     busy = false
+    unmaskInterrupts(interruptState)
     return outcome
   }
 }

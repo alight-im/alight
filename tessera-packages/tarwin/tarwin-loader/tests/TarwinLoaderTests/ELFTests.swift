@@ -203,6 +203,15 @@ final class ELFTests: XCTestCase {
     wrongRevision.bytes[3007] = 1
     try setID(&wrongRevision)
     XCTAssertNil(inspect(wrongRevision))
+    var nonzeroGPU = gpu
+    nonzeroGPU.put(2, at: section + 144, width: 4)
+    nonzeroGPU.put(2, at: 3008, width: 4)
+    try setID(&nonzeroGPU)
+    XCTAssertNotNil(inspect(nonzeroGPU))
+    var mismatchedGPUCount = nonzeroGPU
+    mismatchedGPUCount.put(3, at: 3008, width: 4)
+    try setID(&mismatchedGPUCount)
+    XCTAssertNil(inspect(mismatchedGPUCount))
     gpu.put(1, at: 3008, width: 4)
     try setID(&gpu)
     XCTAssertNil(inspect(gpu))
@@ -530,6 +539,7 @@ final class ELFTests: XCTestCase {
       (Int(noteStart + 60), 1, 4), (Int(noteStart + 12), 0, 4),
       (Int(noteStart + 4), 0xffff_ffff, 4), (128, .max - 3, 8),
       (32, .max - 7, 8), (Int(noteStart + 8), 0, 4), (96, .max, 8),
+      (136, 1, 8),
     ] {
       var image = good
       image.put(value, at: at, width: width)

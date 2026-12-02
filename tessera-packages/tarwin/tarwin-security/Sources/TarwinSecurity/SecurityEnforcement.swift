@@ -43,6 +43,27 @@ public struct KernelHardening: OptionSet, Equatable, Sendable {
   /// regions and per-CPU areas were placed through the section 7.6 random
   /// layout discipline before user code ran.
   public static let addressRandomization = Self(rawValue: 1 << 12)
+  /// x64 UMIP is active, so user mode cannot read the CPU's control and
+  /// table registers whose values weaken kernel address randomization.
+  public static let userModeInstructionPrevention = Self(rawValue: 1 << 13)
+  /// AArch64 FEAT_FPAC faulting pointer authentication is active when the
+  /// hardware offers it, so a forged kernel code pointer faults at use rather
+  /// than merely failing a later type or control-flow check.
+  public static let faultingPointerAuthentication = Self(rawValue: 1 << 14)
+  /// Hardware shadow-stack enforcement is active where it is an optional
+  /// supplement to return-pointer authentication. On AArch64 this is GCS;
+  /// x64 CET and rv64 Zicfiss are mandatory mechanisms already represented
+  /// by `backwardEdgeIntegrity` rather than a second optional outcome.
+  public static let hardwareShadowStack = Self(rawValue: 1 << 15)
+  /// The gated writer uses the hardware permission-overlay mechanism when
+  /// present: FEAT_S1POE on AArch64 or PKS on x64. A software-only writable
+  /// alias is not a substitute on hardware with the stronger primitive.
+  public static let protectedDataPermissionOverlay = Self(rawValue: 1 << 16)
+  /// The architecture's enhanced supervisor/user linear-address separation is
+  /// active when the hardware offers it: FEAT_EPAN on AArch64 or LASS on x64.
+  /// This supplements, never replaces, the baseline user-access-prevention
+  /// outcome established by PAN, SMAP or the rv64 SUM discipline.
+  public static let enhancedUserAccessSeparation = Self(rawValue: 1 << 17)
 }
 
 /// The independently randomized surfaces of section 7.6. Kernel image and
@@ -60,10 +81,9 @@ public struct KernelRandomizationSurfaces: OptionSet, Equatable, Sendable {
   public static let allocatorRegions = Self(rawValue: 1 << 3)
   public static let perCpuAreas = Self(rawValue: 1 << 4)
 
-  public static let complete: Self = [
-    .kernelVirtualBase, .kernelPhysicalPlacement, .directMap,
-    .allocatorRegions, .perCpuAreas,
-  ]
+  public static let complete = Self(
+    rawValue: Self.kernelVirtualBase.rawValue | Self.kernelPhysicalPlacement.rawValue
+      | Self.directMap.rawValue | Self.allocatorRegions.rawValue | Self.perCpuAreas.rawValue)
 }
 
 public func kernelAddressRandomizationComplete(
@@ -73,27 +93,44 @@ public func kernelAddressRandomizationComplete(
 }
 
 private func architectureCpuSupported(_ architecture: CpuArchitecture, _ features: CpuFeatures) -> Bool {
-  cpuSetSupported(architecture, cpus: [features])
+  cpuSupported(architecture, features: features)
 }
 
 /// The hardening section 25.2 requires on one CPU. Optional hardware is
 /// mandatory once present: on AArch64 an MTE-capable kernel heap must use
 /// allocation tagging, because section 25.1 permits no security feature to be
-/// offered in a weakened form. Missing mandatory CPU support returns nil.
+/// offered in a weakened form. In an SMP system presence is the intersection
+/// of all cores' features (section 5.1); `bootHardeningComplete` performs
+/// that reduction. Missing mandatory CPU support returns nil.
 public func requiredKernelHardening(
   _ architecture: CpuArchitecture, features: CpuFeatures
 ) -> KernelHardening? {
   guard architectureCpuSupported(architecture, features) else { return nil }
-  var required: KernelHardening = [
-    .userExecutionPrevention, .userAccessPrevention, .forwardEdgeIntegrity,
-    .backwardEdgeIntegrity, .readOnlyAfterInitialization, .protectedDataGating,
-    .heapTypeIsolation, .heapZeroInitialization, .stackProtector, .addressRandomization,
-  ]
+  var required = KernelHardening(
+    rawValue: KernelHardening.userExecutionPrevention.rawValue
+      | KernelHardening.userAccessPrevention.rawValue
+      | KernelHardening.forwardEdgeIntegrity.rawValue
+      | KernelHardening.backwardEdgeIntegrity.rawValue
+      | KernelHardening.readOnlyAfterInitialization.rawValue
+      | KernelHardening.protectedDataGating.rawValue
+      | KernelHardening.heapTypeIsolation.rawValue
+      | KernelHardening.heapZeroInitialization.rawValue
+      | KernelHardening.stackProtector.rawValue
+      | KernelHardening.addressRandomization.rawValue)
   switch architecture {
   case .aarch64:
     required.insert(.codePointerAuthentication)
     if features.contains(.mte) { required.insert(.memoryTagging) }
-  case .x64, .rv64:
+    if features.contains(.fpac) { required.insert(.faultingPointerAuthentication) }
+    if features.contains(.gcs) { required.insert(.hardwareShadowStack) }
+    if features.contains(.s1poe) { required.insert(.protectedDataPermissionOverlay) }
+    if features.contains(.aarch64EPAN) { required.insert(.enhancedUserAccessSeparation) }
+  case .x64:
+    required.insert(.heapQuarantine)
+    required.insert(.userModeInstructionPrevention)
+    if features.contains(.pks) { required.insert(.protectedDataPermissionOverlay) }
+    if features.contains(.lass) { required.insert(.enhancedUserAccessSeparation) }
+  case .rv64:
     required.insert(.heapQuarantine)
   }
   return required
@@ -117,15 +154,27 @@ public struct CpuHardeningState: Equatable {
 /// initialized CPU makes the whole boot ineligible to run user code; there is
 /// no mixed-security SMP state.
 public func bootHardeningComplete(
-  _ architecture: CpuArchitecture, cpus: [CpuHardeningState]
+  _ architecture: CpuArchitecture, cpus: UnsafeBufferPointer<CpuHardeningState>
 ) -> Bool {
   guard !cpus.isEmpty else { return false }
+  var commonFeatures = cpus[0].features
+  var commonActive = cpus[0].active
   for cpu in cpus {
-    guard let required = requiredKernelHardening(architecture, features: cpu.features),
-      cpu.active.isSuperset(of: required)
-    else { return false }
+    // Mandatory support is per CPU: one unsupported core makes the machine
+    // unsupported no matter what the other cores offer. Intersecting active
+    // evidence in the same pass is exact: a required outcome missing on any
+    // one core is absent from the intersection.
+    guard architectureCpuSupported(architecture, cpu.features) else { return false }
+    commonFeatures.formIntersection(cpu.features)
+    commonActive.formIntersection(cpu.active)
   }
-  return true
+  // Section 5.1 makes an optional feature present only when every core has
+  // it. Deriving the kernel-wide hardening requirement from the intersection
+  // prevents a heterogeneous machine from inventing a per-core security mode
+  // for MTE, GCS, FPAC, EPAN, S1POE, PKS or LASS.
+  guard let required = requiredKernelHardening(architecture, features: commonFeatures)
+  else { return false }
+  return commonActive.isSuperset(of: required)
 }
 
 /// Security mechanisms are never disabled for a process. This predicate is
@@ -133,16 +182,4 @@ public func bootHardeningComplete(
 /// flag asks for a hardening exception: no such exception exists.
 public func processHardeningExceptionPermitted() -> Bool {
   false
-}
-
-/// The device-grant security boundary of sections 5.2 and 25.1. Interrupt
-/// remapping is mandatory for every granted device. A DMA-capable device must
-/// additionally be covered by its own IOMMU translation domain before any
-/// driver receives it; a device truly incapable of DMA does not need DMA
-/// translation, but still receives interrupts only through remapping.
-public func deviceDriverGrantSecurityPermitted(
-  dmaCapable: Bool, iommuCovered: Bool, interruptRemapped: Bool
-) -> Bool {
-  guard interruptRemapped else { return false }
-  return !dmaCapable || iommuCovered
 }

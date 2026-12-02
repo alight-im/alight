@@ -1,0 +1,41 @@
+#!/bin/sh
+# Execute the positive aarch64 control-flow-integrity path on QEMU's virt machine.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT HUP INT TERM
+
+clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
+clang --target=aarch64-none-elf -c \
+  "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
+cat >"$out/layout.ld" <<'EOF'
+ENTRY(_start)
+SECTIONS {
+  . = 0x40080000;
+  .text : { *(.text.boot) *(.text*) }
+  .rodata : { *(.rodata*) }
+  .data : { *(.data*) }
+  .bss : { *(.bss*) *(COMMON) }
+}
+EOF
+ld.lld -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/entry-probe.elf"
+
+set +e
+timeout 10s qemu-system-aarch64 \
+  -machine virt,gic-version=3,secure=off,virtualization=on \
+  -cpu max -accel tcg -smp 1 -m 128M -nodefaults -nographic \
+  -serial none -monitor none -kernel "$out/entry-probe.elf" \
+  -semihosting-config enable=on,target=native \
+  >"$out/qemu.log" 2>&1
+status=$?
+set -e
+cat "$out/qemu.log"
+if [ "$status" -ne 0 ]; then
+  echo "qemu control-flow-integrity probe exited with status $status" >&2
+  exit 1
+fi
+grep -Fx 'AARCH64-CONTROL-FLOW-INTEGRITY' "$out/qemu.log" >/dev/null
+
+echo "aarch64 control-flow integrity: PAC keys, SCTLR state and BTI landing passed"

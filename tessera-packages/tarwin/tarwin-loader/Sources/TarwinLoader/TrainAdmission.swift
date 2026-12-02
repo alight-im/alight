@@ -1,24 +1,9 @@
+import TarwinSecurity
+
 /// A Tarwin train or TIR version (`YY.M.W`) in its native-image wire form.
-public struct LoaderTrainVersion: Equatable, Comparable {
-  public let year: UInt8
-  public let month: UInt8
-  public let week: UInt8
-
-  public init?(year: UInt8, month: UInt8, week: UInt8) {
-    guard (1...99).contains(year), (1...12).contains(month), (1...5).contains(week),
-      week <= thursdaysInMonth(year, month)
-    else { return nil }
-    self.year = year
-    self.month = month
-    self.week = week
-  }
-
-  public static func < (_ left: Self, _ right: Self) -> Bool {
-    if left.year != right.year { return left.year < right.year }
-    if left.month != right.month { return left.month < right.month }
-    return left.week < right.week
-  }
-}
+/// The canonical calendar type lives in the security package so revocation
+/// train ordering and loader admission cannot diverge.
+public typealias LoaderTrainVersion = TarwinTrainVersion
 
 private func leapYear(_ year: Int) -> Bool {
   year.isMultiple(of: 4)

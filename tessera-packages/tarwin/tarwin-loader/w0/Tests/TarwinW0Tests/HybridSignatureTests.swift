@@ -21,10 +21,10 @@ final class HybridSignatureTests: XCTestCase {
     var work = [Int32](repeating: 0, count: 2048)
     func verifyResult(
       _ message: Data, _ envelope: Data, _ key: Data, workspace: Int = 2048
-    ) -> HybridSignatureVerificationResult {
+    ) -> TarwinW0Verify.HybridSignatureVerificationResult {
       message.withUnsafeBytes { msg in envelope.withUnsafeBytes { sig in
         key.withUnsafeBytes { keys in work.withUnsafeMutableBufferPointer {
-          hybridSignatureVerification(message: msg, envelope: sig,
+          TarwinW0Verify.hybridSignatureVerification(message: msg, envelope: sig,
             ed25519Key: .init(rebasing: keys[52..<84]),
             mldsa65Key: .init(rebasing: keys[84..<2036]),
             work: .init(start: $0.baseAddress, count: workspace))

@@ -41,6 +41,11 @@ public struct FirmwarePowerResources: Equatable {
 public struct FirmwarePlatformNode: Equatable {
   public let node: UInt64, parent: UInt64
   public let name: FdtBytes
+  /// Canonical device-tree path evidence (`/`, then `/`-joined node names)
+  /// used as the hardware bus-path input to stable identity derivation. It is
+  /// bounded at 512 bytes and unambiguous because node names containing the
+  /// path separator reject the inventory.
+  public let path: [UInt8]
   public let compatible: FdtBytes
   public let registers: [DeviceRange]
   /// Raw binding-specific interrupt cells: the interrupt-controller driver
@@ -62,7 +67,7 @@ public struct FirmwarePlatformNode: Equatable {
   public let isVirtioMmio: Bool
 
   public init(
-    node: UInt64, parent: UInt64, name: FdtBytes, compatible: FdtBytes,
+    node: UInt64, parent: UInt64, name: FdtBytes, path: [UInt8], compatible: FdtBytes,
     registers: [DeviceRange], interruptParent: UInt32?, interrupts: FdtBytes?,
     interruptsExtended: FdtBytes?, power: FirmwarePowerResources, iommus: FdtBytes?,
     iommuMap: FdtBytes?, iommuMapMask: UInt32?, dmaCoherent: Bool?, isSimpleBus: Bool,
@@ -71,6 +76,7 @@ public struct FirmwarePlatformNode: Equatable {
     self.node = node
     self.parent = parent
     self.name = name
+    self.path = path
     self.compatible = compatible
     self.registers = registers
     self.interruptParent = interruptParent
@@ -87,7 +93,11 @@ public struct FirmwarePlatformNode: Equatable {
 }
 
 public struct FirmwareMmio: Equatable {
-  public let node: UInt64, parent: UInt64, registers: DeviceRange
+  public let node: UInt64, parent: UInt64
+  /// The same canonical device-tree path carried by the platform inventory;
+  /// virtio-mmio slot construction uses it as stable-identity bus evidence.
+  public let path: [UInt8]
+  public let registers: DeviceRange
   /// Raw binding-specific interrupt cells: the interrupt-controller driver
   /// resolves the phandle and decodes these before any vector is granted.
   public let interruptParent: UInt32?, interrupts: FdtBytes?, interruptsExtended: FdtBytes?
@@ -135,6 +145,28 @@ private func number<S: ByteSource>(_ s: S, _ p: UInt64, _ n: UInt64) -> UInt64 {
   var v: UInt64 = 0
   for i in 0..<n { v = v << 8 | UInt64(s.byteAt(p + i)) }
   return v
+}
+
+/// Canonical byte encoding of the node's device-tree path. The root is `/`;
+/// every non-root component is preceded by `/`. Names are raw DTSpec bytes:
+/// no UTF-8 normalization, escaping or case folding is applied, because any
+/// transformation could make two distinct firmware positions collide. A name
+/// containing NUL or `/` cannot be represented unambiguously and rejects the
+/// inventory. The 512-byte bound is the stable-identity bus-path bound.
+private func canonicalNodePath<S: ByteSource>(_ s: S, _ stack: [Frame]) -> [UInt8]? {
+  if stack.count == 1 { return [UInt8(ascii: "/")] }
+  var path: [UInt8] = []
+  for frame in stack.dropFirst() {
+    guard frame.name.length > 0 else { return nil }
+    path.append(UInt8(ascii: "/"))
+    for index in 0..<frame.name.length {
+      let byte = s.byteAt(frame.name.at + index)
+      guard byte != 0, byte != UInt8(ascii: "/") else { return nil }
+      path.append(byte)
+      guard path.count <= 512 else { return nil }
+    }
+  }
+  return path
 }
 
 private func validStringList<S: ByteSource>(_ s: S, _ p: UInt64, _ n: UInt64) -> Bool {
@@ -335,6 +367,7 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
   guard !cursor.failed else { return nil }
   var stack: [Frame] = []
   var entries: [InventoryEntry] = []
+  var canonicalPaths: Set<[UInt8]> = []
   var nodeCount = 0
   while !cursor.ended {
     let item = nextItem(s, c: &cursor)
@@ -357,14 +390,16 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
           // 1 size cell at that node.
           addressCells: 2, sizeCells: 1))
     case 2:
-      guard let frame = stack.last else { return nil }
+      guard let frame = stack.last, let path = canonicalNodePath(s, stack),
+        canonicalPaths.insert(path).inserted
+      else { return nil }
       if stack.count > 1, frame.enabled, let compatible = frame.compatible {
         guard let registers = physicalEntries(s, stack) else { return nil }
         entries.append(
           InventoryEntry(
             node: FirmwarePlatformNode(
               node: frame.node, parent: stack[stack.count - 2].node, name: frame.name,
-              compatible: compatible, registers: registers,
+              path: path, compatible: compatible, registers: registers,
               interruptParent: frame.interruptParent, interrupts: frame.interrupts,
               interruptsExtended: frame.extended,
               power: FirmwarePowerResources(
@@ -430,7 +465,7 @@ public func firmwareVirtioMmio<S: ByteSource>(_ s: S) -> [FirmwareMmio]? {
     guard r.base % 4 == 0, r.length >= 0x100 else { return nil }
     devices.append(
       FirmwareMmio(
-        node: entry.node.node, parent: entry.node.parent, registers: r,
+        node: entry.node.node, parent: entry.node.parent, path: entry.node.path, registers: r,
         interruptParent: entry.node.interruptParent, interrupts: entry.node.interrupts,
         interruptsExtended: entry.node.interruptsExtended))
   }

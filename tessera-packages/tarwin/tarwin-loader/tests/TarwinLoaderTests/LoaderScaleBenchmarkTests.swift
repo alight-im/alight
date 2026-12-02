@@ -128,8 +128,8 @@ final class LoaderScaleBenchmarkTests: XCTestCase {
     let pageSize = Int(segment.pageSize)
     let pages = (Int(segment.fileBytes) + pageSize - 1) / pageSize
     var verified = 0
-    try prepared.file.withUnsafeBytes { fileBytes in
-      try prepared.nodes.withUnsafeBufferPointer { nodeBytes in
+    prepared.file.withUnsafeBytes { fileBytes in
+      prepared.nodes.withUnsafeBufferPointer { nodeBytes in
         for page in 0..<pages {
           let rva = segment.rva + UInt64(page * pageSize)
           guard let offset = segment.fileOffset(pageRVA: rva) else {
@@ -256,5 +256,113 @@ final class LoaderScaleBenchmarkTests: XCTestCase {
       }
     }
     XCTAssertLessThan(best, 10_000_000_000, "16 MiB signing digest")
+  }
+
+  func testRelroValidationMergesOrderedHeadersInOnePass() throws {
+    // 8,192 interleaved PT_LOAD/PT_GNU_RELRO pairs exercise the largest
+    // realistic metadata fan-out while staying inside ELF's u16 header count.
+    // The canonical image profile sorts RELRO ranges, so validation merges
+    // once through both ordered streams. Restarting load validation for every
+    // RELRO header is hundreds of millions of header visits here.
+    let count = 8_192
+    let page = 4_096
+    let headerCount = count * 2
+    let headerEnd = 64 + headerCount * 56
+    var file = [UInt8](repeating: 0, count: (count + 1) * page)
+    func put(_ value: UInt64, at: Int, bytes: Int) {
+      for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    put(UInt64(ElfMachine.x64), at: 18, bytes: 2)
+    for index in 0..<count {
+      let base = UInt64((index + 1) * page)
+      let load = 64 + index * 2 * 56
+      put(1, at: load, bytes: 4)
+      put(6, at: load + 4, bytes: 4)
+      put(base, at: load + 8, bytes: 8)
+      put(base, at: load + 16, bytes: 8)
+      put(8, at: load + 32, bytes: 8)
+      put(8, at: load + 40, bytes: 8)
+      put(UInt64(page), at: load + 48, bytes: 8)
+      let relro = load + 56
+      put(0x6474_e552, at: relro, bytes: 4)
+      put(base, at: relro + 8, bytes: 8)
+      put(base, at: relro + 16, bytes: 8)
+      put(8, at: relro + 32, bytes: 8)
+      put(8, at: relro + 40, bytes: 8)
+    }
+    let image = InspectedImage(
+      entry: 0, notes: ImageNotes(), programHeaders: 64..<headerEnd, loaderRecords: nil)
+    file.withUnsafeBytes { bytes in
+      XCTAssertNotNil(ImageRelroCursor(image, file: bytes, addressLimit: UInt64(file.count)))
+      let best = bestOf(3) {
+        XCTAssertNotNil(ImageRelroCursor(image, file: bytes, addressLimit: UInt64(file.count)))
+      }
+      XCTAssertLessThan(best, 5_000_000_000, "8k ordered RELRO validation")
+    }
+  }
+
+  func testSharingCacheOperationsAreLogarithmicAtLargeImageScale() {
+    // Section 7.2 requires one per-train cache of verified ready images. Use
+    // sequential digest words: this is the adversarial order that degenerates
+    // an unbalanced search tree or makes sorted-array insertion quadratic.
+    let count = 100_000
+    let train = LoaderTrainVersion(year: 26, month: 11, week: 1)!
+    func key(_ value: UInt32) -> ImageSharingKey {
+      ImageSharingKey(
+        buildID: BlakeCv(
+          w0: value, w1: 0x9e37_79b9, w2: 0x85eb_ca6b, w3: 0xc2b2_ae35,
+          w4: 0x27d4_eb2f, w5: 0x1656_67b1, w6: 0xd3a2_646d, w7: 0x94d0_49bb),
+        runningTrain: train)
+    }
+
+    var nodes = [ImageSharingCacheNode](repeating: ImageSharingCacheNode(), count: count)
+    nodes.withUnsafeMutableBufferPointer { storage in
+      var cache = ImageSharingCache(nodes: storage)
+      let insertStart = DispatchTime.now().uptimeNanoseconds
+      for value in 0..<UInt32(count) {
+        switch cache.acquireVerifiedReady(key(value), backingToken: { UInt64(value) + 1 }) {
+        case .inserted:
+          continue
+        case .existing, .full, .invalid:
+          XCTFail("insertion \(value) did not install exactly one entry")
+          return
+        }
+      }
+      let insertCost = DispatchTime.now().uptimeNanoseconds - insertStart
+      XCTAssertEqual(cache.count, count)
+      XCTAssertTrue(cache.validate())
+      // 100k AVL insertions are millions of simple comparisons in a debug
+      // test build; ten seconds is far above that, while sorted-array shifting
+      // is billions of node moves and cannot meet it on this shared machine.
+      XCTAssertLessThan(insertCost, 10_000_000_000, "sharing-cache insertion at 100k images")
+
+      let probes: [UInt32] = (0..<20_000).map { UInt32(($0 &* 613) % count) }
+      let lookupBest = bestOf(3) {
+        var hits = 0
+        for value in probes {
+          if let index = cache.find(key(value)),
+            cache.backingToken(at: index) == UInt64(value) + 1
+          {
+            hits += 1
+          }
+        }
+        XCTAssertEqual(hits, probes.count)
+      }
+      XCTAssertLessThan(lookupBest, 1_000_000_000, "sharing-cache lookup at 100k images")
+
+      let evictStart = DispatchTime.now().uptimeNanoseconds
+      for value in 0..<UInt32(count) {
+        guard let index = cache.find(key(value)), cache.release(at: index),
+          cache.evictUnreferenced(at: index)
+        else {
+          XCTFail("eviction \(value) failed")
+          return
+        }
+      }
+      let evictCost = DispatchTime.now().uptimeNanoseconds - evictStart
+      XCTAssertEqual(cache.count, 0)
+      XCTAssertTrue(cache.validate())
+      XCTAssertLessThan(evictCost, 10_000_000_000, "sharing-cache eviction at 100k images")
+    }
   }
 }

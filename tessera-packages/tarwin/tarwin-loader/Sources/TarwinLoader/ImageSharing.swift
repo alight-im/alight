@@ -1,3 +1,4 @@
+import TarwinSecurity
 
 /// Identity of a verified image in the per-train sharing cache. The digest is
 /// the already-verified image identity and already covers every authenticated

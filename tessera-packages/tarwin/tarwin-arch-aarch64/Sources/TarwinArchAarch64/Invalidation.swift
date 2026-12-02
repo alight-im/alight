@@ -17,6 +17,18 @@ public enum ArmTlbiOp: UInt8, Equatable, Sendable {
   case vmalle1is = 4
 }
 
+/// Range forms of the same stage-one invalidation operations. They are
+/// optional FEAT_TLBIRANGE instructions; use requires the machine-wide
+/// `ArmOptionalProcessorFeatures.tlbiRange` intersection. The numeric values
+/// are the assembly primitive's operation selectors and deliberately do not
+/// collide with the single-page forms above.
+public enum ArmTlbiRangeOp: UInt8, Equatable, Sendable {
+  /// A contiguous range, all levels of the walk.
+  case rvae1is = 5
+  /// A contiguous range, leaf level only.
+  case rvale1is = 6
+}
+
 /// TLBI register operand: ASID in bits [63:48], VA[55:12] in bits [43:0].
 /// TTL stays zero — a level hint is an optimization, never correctness.
 /// vmalle1is carries no operand at all.
@@ -30,6 +42,124 @@ public func armTlbiOperand(_ op: ArmTlbiOp, va: UInt64, asid: UInt16) -> UInt64?
   case .vae1is, .vale1is:
     guard va < (UInt64(1) << 56), va & 16383 == 0 else { return nil }
     return (UInt64(asid) << 48) | (va >> 12)
+  }
+}
+
+/// Number of 16 KiB pages covered by one range-TLBI encoding. SCALE selects
+/// a power-of-two pair-of-pages unit and NUM selects one through 32 of those
+/// units, so every range instruction covers an even number of pages.
+public func armTlbiRangePageCount(scale: UInt8, num: UInt8) -> UInt64? {
+  guard scale <= 3, num <= 31 else { return nil }
+  return (UInt64(num) + 1) << (UInt64(scale) * 5 + 1)
+}
+
+/// FEAT_TLBIRANGE register operand for Tarwin's 16 KiB, 48-bit, non-LPA2
+/// user translation regime. The fields are ASID[63:48], TG=2[47:46],
+/// SCALE[45:44], NUM[43:39], TTL=0[38:37] and BADDR[36:0]. TTL zero is the
+/// architected no-level-hint form, matching the single-page operations.
+/// BADDR is the 16 KiB page number because FEAT_LPA2 stage-one translation is
+/// deliberately not admitted by this implementation.
+public func armTlbiRangeOperand(
+  _ op: ArmTlbiRangeOp, va: UInt64, asid: UInt16, asidBits: UInt8,
+  scale: UInt8, num: UInt8
+) -> UInt64? {
+  // The instruction-op distinction does not change the operand. Keeping the
+  // operation typed here prevents a caller from accidentally publishing a
+  // range operand through the single-page assembly selector.
+  _ = op
+  guard armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits),
+    let pageCount = armTlbiRangePageCount(scale: scale, num: num),
+    va & 16383 == 0
+  else { return nil }
+  let byteCount = pageCount << 14
+  let inputLimit = UInt64(1) << 48
+  guard va < inputLimit, byteCount <= inputLimit - va else { return nil }
+  let baseAddress = va >> 14
+  guard baseAddress < UInt64(1) << 37 else { return nil }
+  return UInt64(asid) << 48
+    | UInt64(2) << 46
+    | UInt64(scale) << 44
+    | UInt64(num) << 39
+    | baseAddress
+}
+
+/// One bounded step in a multi-instruction invalidation plan. Range
+/// instructions cover even page counts only; a final odd page therefore uses
+/// the exact single-page form rather than invalidating one extra page.
+public enum ArmTlbiInvalidationStep: Equatable, Sendable {
+  case single(operation: ArmTlbiOp, virtualAddress: UInt64, operand: UInt64)
+  case range(
+    operation: ArmTlbiRangeOp, virtualAddress: UInt64, pageCount: UInt64,
+    scale: UInt8, num: UInt8, operand: UInt64)
+}
+
+/// Fixed-storage iterative decomposition of a contiguous user range into
+/// exact broadcast invalidations. The plan never allocates
+/// and never rounds outside the requested `[startVA, endVA)` interval. It is
+/// a local construction only: the memory-management composition still owns
+/// shootdown membership, ordering around page-table writes and fallback when
+/// FEAT_TLBIRANGE is absent.
+public struct ArmTlbiInvalidationPlan: Sendable {
+  public private(set) var nextVirtualAddress: UInt64
+  public let endVirtualAddress: UInt64
+  public let asid: UInt16
+  public let asidBits: UInt8
+  public let leafOnly: Bool
+
+  public init?(
+    startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
+    leafOnly: Bool
+  ) {
+    guard startVA < endVA, startVA & 16383 == 0, endVA & 16383 == 0,
+      endVA <= UInt64(1) << 48,
+      armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits)
+    else { return nil }
+    nextVirtualAddress = startVA
+    self.endVirtualAddress = endVA
+    self.asid = asid
+    self.asidBits = asidBits
+    self.leafOnly = leafOnly
+  }
+
+  public var isFinished: Bool { nextVirtualAddress >= endVirtualAddress }
+
+  /// Produce the next exact invalidation. The largest encodable aligned-free
+  /// range is selected first; the architectural encoding does not require the
+  /// range start to be aligned to its length in the non-LPA2 regime. A final
+  /// odd page is never folded into a larger over-invalidating range.
+  public mutating func nextStep() -> ArmTlbiInvalidationStep? {
+    guard !isFinished else { return nil }
+    let va = nextVirtualAddress
+    let remainingPages = (endVirtualAddress - va) >> 14
+    let singleOp: ArmTlbiOp = leafOnly ? .vale1is : .vae1is
+    let rangeOp: ArmTlbiRangeOp = leafOnly ? .rvale1is : .rvae1is
+
+    if remainingPages != 1 {
+      var scale = 3
+      while scale >= 0 {
+        let unitPages = UInt64(2) << (UInt64(scale) * 5)
+        let units = min(remainingPages / unitPages, 32)
+        if units != 0 {
+          let num = UInt8(units - 1)
+          let unsignedScale = UInt8(scale)
+          if let pageCount = armTlbiRangePageCount(scale: unsignedScale, num: num),
+            let operand = armTlbiRangeOperand(
+              rangeOp, va: va, asid: asid, asidBits: asidBits,
+              scale: unsignedScale, num: num)
+          {
+            nextVirtualAddress = va + (pageCount << 14)
+            return .range(
+              operation: rangeOp, virtualAddress: va, pageCount: pageCount,
+              scale: unsignedScale, num: num, operand: operand)
+          }
+        }
+        scale -= 1
+      }
+    }
+
+    guard let operand = armTlbiOperand(singleOp, va: va, asid: asid) else { return nil }
+    nextVirtualAddress = va + 16384
+    return .single(operation: singleOp, virtualAddress: va, operand: operand)
   }
 }
 

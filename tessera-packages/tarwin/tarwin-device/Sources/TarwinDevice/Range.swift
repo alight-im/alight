@@ -1,5 +1,5 @@
 // Device address intervals use a base and length, never a wrapping end.
-public struct DeviceRange: Equatable {
+public struct DeviceRange: Equatable, Sendable {
   public let base: UInt64
   public let length: UInt64
 

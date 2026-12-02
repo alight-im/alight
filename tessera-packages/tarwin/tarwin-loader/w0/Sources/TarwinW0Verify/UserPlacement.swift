@@ -15,11 +15,14 @@ public enum W1SlotFormat: Equatable {
   }
 }
 
-/// Addresses only. A plan is not proof of PTEs, ASLR quality, private
-/// memory, process-key installation, import signing, or RELRO sealing.
+/// Placement proofs and derived addresses only. A plan is not proof of PTEs,
+/// private memory, process-key installation, import signing, or RELRO sealing.
 public struct W1AddressPlan {
   public let machine: UInt16
-  public let processReservation, libraryReservation: Range<UInt64>
+  /// Loader-issued placement proofs. Keeping the proof, not merely its range,
+  /// lets the later installation pass the exact reservation back to the loader;
+  /// callers cannot fabricate one for an arbitrary base address.
+  public let processReservation, libraryReservation: ImagePlacementReservation
   public let processEntry: UInt64
   /// The exact file-backed executable bytes, never a page-rounded range.
   public let libraryCode: Range<UInt64>
@@ -87,7 +90,7 @@ extension W1BootSet {
     else { return nil }
     let end = ro.upperBound + ((page - ro.upperBound % page) % page)
     return W1AddressPlan(
-      machine: machine, processReservation: p.range, libraryReservation: l.range,
+      machine: machine, processReservation: p, libraryReservation: l,
       processEntry: p.range.lowerBound + process.layout.image.entry,
       libraryCode: (l.range.lowerBound + library.layout.code.lowerBound)..<(l.range.lowerBound
         + library.layout.code.upperBound),

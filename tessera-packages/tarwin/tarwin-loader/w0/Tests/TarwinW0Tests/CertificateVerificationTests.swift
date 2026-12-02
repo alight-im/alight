@@ -47,7 +47,8 @@ final class CertificateVerificationTests: XCTestCase {
               polynomials.withUnsafeMutableBufferPointer { work in
                 validateCertificateChainSignatures(
                   chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                  workA: a, workB: b
+                  workA: a, workB: b,
+                  limitLeafValidityTo182Days: true
                 ) { obligation in
                   calls += 1
                   return verifyCertificateSignature(obligation, work: work)
@@ -120,7 +121,8 @@ final class CertificateVerificationTests: XCTestCase {
               polynomials.withUnsafeMutableBufferPointer { work in
                 validateCertificateChainSignatures(
                   chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                  workA: a, workB: b, at: 1_796_034_354
+                  workA: a, workB: b, at: 1_796_034_354,
+                  limitLeafValidityTo182Days: false
                 ) { obligation in
                   calls += 1
                   return verifyCertificateSignature(obligation, work: work)
@@ -162,7 +164,8 @@ final class CertificateVerificationTests: XCTestCase {
                 polynomials.withUnsafeMutableBufferPointer { work in
                   validateCertificateChainSignatures(
                     chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                    workA: a, workB: b, at: 1_796_034_610
+                    workA: a, workB: b, at: 1_796_034_610,
+                    limitLeafValidityTo182Days: false
                   ) { obligation in
                     calls += 1
                     return verifyCertificateSignature(obligation, work: work)
@@ -303,7 +306,8 @@ final class CertificateVerificationTests: XCTestCase {
               polynomials.withUnsafeMutableBufferPointer { work in
                 validateCertificateChainSignatures(
                   chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                  workA: a, workB: b, at: 1_796_034_354
+                  workA: a, workB: b, at: 1_796_034_354,
+                  limitLeafValidityTo182Days: false
                 ) { obligation in
                   calls += 1
                   return verifyCertificateSignature(obligation, work: work)
@@ -337,7 +341,8 @@ final class CertificateVerificationTests: XCTestCase {
               polynomials.withUnsafeMutableBufferPointer { work in
                 validateCertificateChainSignatures(
                   chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                  workA: a, workB: b, at: 1_796_034_963
+                  workA: a, workB: b, at: 1_796_034_963,
+                    limitLeafValidityTo182Days: false
                 ) { obligation in
                   calls += 1
                   return verifyCertificateSignature(obligation, work: work)
@@ -376,7 +381,8 @@ final class CertificateVerificationTests: XCTestCase {
                 polynomials.withUnsafeMutableBufferPointer { work in
                   validateCertificateChainSignatures(
                     chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                    workA: a, workB: b, at: 1_796_035_244
+                    workA: a, workB: b, at: 1_796_035_244,
+                    limitLeafValidityTo182Days: false
                   ) { obligation in
                     calls += 1
                     return verifyCertificateSignature(obligation, work: work)
@@ -457,7 +463,8 @@ final class CertificateVerificationTests: XCTestCase {
               polynomials.withUnsafeMutableBufferPointer { work in
                 validateCertificateChainSignatures(
                   chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                  workA: a, workB: b, at: 1_796_035_771
+                  workA: a, workB: b, at: 1_796_035_771,
+                    limitLeafValidityTo182Days: false
                 ) { obligation in
                   calls += 1
                   return verifyCertificateSignature(obligation, work: work)
@@ -501,7 +508,8 @@ final class CertificateVerificationTests: XCTestCase {
             workB.withUnsafeMutableBytes { b in
               validateCertificateChainSignatures(
                 chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                workA: a, workB: b, at: 1_796_035_771
+                workA: a, workB: b, at: 1_796_035_771,
+                    limitLeafValidityTo182Days: false
               ) { _ in true }
             }
           }

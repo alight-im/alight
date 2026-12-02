@@ -19,7 +19,10 @@ public enum ArmMachineContextLayout {
   public static let stackPointer = 96
   public static let fpcr = 104
   public static let fpsr = 112
-  public static let reserved = 120
+  /// Initial/current GCSPR_EL2. On CPUs without FEAT_GCS this word is inert
+  /// to hardware but still carries the thread's nonzero shadow-stack top,
+  /// keeping the context layout independent of optional-hardware probing.
+  public static let gcsPointer = 120
   public static let vectors = 128
   public static let size = 640
   public static let alignment = 16
@@ -68,11 +71,15 @@ public enum ArmExpectedCopyFault {
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_aarch64_context_init")
   private func armContextInit(
-    _ storage: UInt64, _ stackTop: UInt64, _ entry: UInt64, _ argument: UInt64
+    _ storage: UInt64, _ stackTop: UInt64, _ entry: UInt64, _ argument: UInt64,
+    _ shadowStackPointer: UInt64
   ) -> UInt64
 
   @_extern(c, "tarwin_aarch64_context_switch")
   private func armContextSwitch(_ save: UInt64, _ restore: UInt64)
+
+  @_extern(c, "tarwin_aarch64_context_switch_gcs")
+  private func armContextSwitchGCS(_ save: UInt64, _ restore: UInt64)
 
   @_extern(c, "tarwin_aarch64_install_exception_vectors")
   private func armInstallExceptionVectors(_ table: UInt64) -> UInt64
@@ -83,13 +90,31 @@ public enum ArmExpectedCopyFault {
   /// Initialize a first machine context in pinned, private storage.  The
   /// caller owns the 32 KiB kernel stack and its guard and must serialize
   /// publication of the context to the scheduler.  Entry and argument are
-  /// kernel-code facts, never user-supplied pointers.
+  /// kernel-code facts, never user-supplied pointers. `shadowStackPointer` is
+  /// the initial GCSPR_EL2 value for the thread's reserved GCS storage; even
+  /// when the machine lacks FEAT_GCS it must be nonzero and 8-byte aligned so
+  /// every thread carries the §8.3 shadow-stack fact in the same layout.
   @unsafe public func initializeArmMachineContext(
-    storage: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64
+    storage: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64,
+    shadowStackPointer: UInt64
   ) -> Bool {
     ArmMachineContextLayout.validStorage(address: storage, count: ArmMachineContextLayout.size)
       && ArmMachineContextLayout.validStackTop(stackTop)
-      && armContextInit(storage, stackTop, entry, argument) == 1
+      && shadowStackPointer != 0 && shadowStackPointer & 7 == 0
+      && armContextInit(storage, stackTop, entry, argument, shadowStackPointer) == 1
+  }
+
+  /// Initialize through stack topology proven against the private kernel
+  /// translation root. This is the normal scheduler-facing form: it cannot
+  /// accidentally pair an arbitrary aligned number with a context and call it
+  /// a §8.3 stack. The raw form above remains for the boot composition's
+  /// pre-page-table handoff only.
+  @unsafe public func initializeArmMachineContext(
+    storage: UInt64, stack: ArmKernelThreadStack, entry: UInt64, argument: UInt64
+  ) -> Bool {
+    initializeArmMachineContext(
+      storage: storage, stackTop: stack.stackTop, entry: entry, argument: argument,
+      shadowStackPointer: stack.initialShadowPointer)
   }
 
   /// Switch the current CPU from one valid machine context to another.  The
@@ -97,6 +122,14 @@ public enum ArmExpectedCopyFault {
   /// must keep both storage allocations pinned until the switch completes.
   @unsafe public func switchArmMachineContext(save: UInt64, restore: UInt64) {
     armContextSwitch(save, restore)
+  }
+
+  /// The GCS context-switch form. Select it only after the SMP composition has
+  /// proven FEAT_GCS machine-wide and enabled EL2 GCS execution; otherwise the
+  /// architected register accesses are undefined. The scheduler must use one
+  /// form consistently for every thread on the machine.
+  @unsafe public func switchArmMachineContextGCS(save: UInt64, restore: UInt64) {
+    armContextSwitchGCS(save, restore)
   }
 
   /// Install the private 2,048-byte vector table.  Interrupts remain masked
