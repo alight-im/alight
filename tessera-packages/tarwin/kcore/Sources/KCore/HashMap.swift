@@ -1,0 +1,239 @@
+/// Result of `KernelHashMap.update`.
+public enum KernelHashMapUpdate<Value> {
+  case inserted
+  case replaced(Value)
+  /// The table had to grow and the allocator refused. The map is unchanged.
+  case allocationFailed
+}
+
+/// An integer-keyed map whose table is always allocated through a
+/// caller-supplied kernel allocator. Use it where the mapped values cannot
+/// carry an intrusive link (`IntrusiveHashTable`); no operation uses Swift's
+/// implicit heap.
+///
+/// The table is open-addressed with linear probing over a power-of-two slot
+/// count and is kept at most three quarters full. Removal shifts the
+/// following run back, so there are no tombstones and a lookup never probes
+/// past the first empty slot. Lookup, update and removal are O(1) expected;
+/// an update that grows the table moves every entry once, so call
+/// `reserveCapacity` first where a bounded worst case is needed, for example
+/// before taking a spin lock.
+///
+/// Keys are mixed with a per-map seed. Give each map a seed an unprivileged
+/// caller cannot learn when it can choose the keys, so it cannot build long
+/// probe runs.
+///
+/// Like `KernelVector` the map has no implicit deallocation: call
+/// `destroy(allocator:)` with the allocator that supplied the table.
+public struct KernelHashMap<Value>: ~Copyable {
+  private var storage: UnsafeMutableRawPointer?
+  public private(set) var count: Int
+  /// Slot count: zero or a power of two.
+  public private(set) var slotCount: Int
+  public let typeIdentity: UInt64
+  private let seed: UInt64
+
+  public init(typeIdentity: UInt64, seed: UInt64) {
+    precondition(typeIdentity != 0, "kernel hash map requires a nonzero type identity")
+    self.storage = nil
+    self.count = 0
+    self.slotCount = 0
+    self.typeIdentity = typeIdentity
+    self.seed = seed
+  }
+
+  deinit {
+    precondition(storage == nil, "KernelHashMap dropped before destroy(allocator:)")
+  }
+
+  public var isEmpty: Bool { count == 0 }
+  /// Entries the current table holds without growing.
+  public var capacity: Int { slotCount / 4 * 3 }
+
+  private static var valueStride: Int { MemoryLayout<Value>.stride }
+  private static var valueAlignment: Int { MemoryLayout<Value>.alignment }
+  private static var tableAlignment: Int { max(valueAlignment, MemoryLayout<UInt64>.alignment) }
+
+  /// One allocation holds, in order, `slots` keys, `slots` values and `slots`
+  /// occupancy bytes. Returns nil when the size does not fit.
+  private static func layout(slots: Int) -> (values: Int, flags: Int, bytes: UInt64)? {
+    guard slots > 0, valueStride > 0 else { return nil }
+    let (keyBytes, o1) = slots.multipliedReportingOverflow(by: 8)
+    let (valuesAt, o2) = keyBytes.addingReportingOverflow(valueAlignment - 1)
+    let values = valuesAt & ~(valueAlignment - 1)
+    let (valueBytes, o3) = slots.multipliedReportingOverflow(by: valueStride)
+    let (flags, o4) = values.addingReportingOverflow(valueBytes)
+    let (bytes, o5) = flags.addingReportingOverflow(slots)
+    guard !o1, !o2, !o3, !o4, !o5 else { return nil }
+    return (values, flags, UInt64(bytes))
+  }
+
+  private struct Table {
+    let keys: UnsafeMutablePointer<UInt64>
+    let values: UnsafeMutablePointer<Value>
+    let flags: UnsafeMutablePointer<UInt8>
+    let mask: Int
+  }
+
+  private static func table(_ base: UnsafeMutableRawPointer, slots: Int) -> Table? {
+    guard let layout = layout(slots: slots) else { return nil }
+    return Table(
+      keys: base.assumingMemoryBound(to: UInt64.self),
+      values: base.advanced(by: layout.values).assumingMemoryBound(to: Value.self),
+      flags: base.advanced(by: layout.flags).assumingMemoryBound(to: UInt8.self),
+      mask: slots - 1)
+  }
+
+  private var table: Table? {
+    guard let storage else { return nil }
+    return Self.table(storage, slots: slotCount)
+  }
+
+  private func home(_ key: UInt64, mask: Int) -> Int {
+    Int(truncatingIfNeeded: kernelMix64(key ^ seed)) & mask
+  }
+
+  /// The slot holding `key`, or nil. Probing stops at the first empty slot;
+  /// the load bound guarantees one exists.
+  private func slot(of key: UInt64, in table: Table) -> Int? {
+    var index = home(key, mask: table.mask)
+    while table.flags[index] != 0 {
+      if table.keys[index] == key { return index }
+      index = (index + 1) & table.mask
+    }
+    return nil
+  }
+
+  public func contains(_ key: UInt64) -> Bool {
+    guard let table else { return false }
+    return slot(of: key, in: table) != nil
+  }
+
+  /// A copy of the value stored for `key`.
+  public func value(for key: UInt64) -> Value? {
+    guard let table, let index = slot(of: key, in: table) else { return nil }
+    return table.values[index]
+  }
+
+  /// Place an entry known to be absent into a table known to have room.
+  private func place(_ key: UInt64, _ value: consuming Value, in table: Table) {
+    var index = home(key, mask: table.mask)
+    while table.flags[index] != 0 { index = (index + 1) & table.mask }
+    table.keys[index] = key
+    (table.values + index).initialize(to: value)
+    table.flags[index] = 1
+  }
+
+  /// Make room for `minimumCapacity` entries without a later allocation. The
+  /// table never shrinks. On failure the map is unchanged.
+  public mutating func reserveCapacity<A: KernelAllocator>(
+    _ minimumCapacity: Int, allocator: inout A, context: KernelAllocationContext
+  ) -> Bool {
+    guard minimumCapacity >= 0 else { return false }
+    if minimumCapacity <= capacity { return true }
+    var slots = max(slotCount, 8)
+    while slots / 4 * 3 < minimumCapacity {
+      guard slots <= Int.max / 2 else { return false }
+      slots *= 2
+    }
+    guard let layout = Self.layout(slots: slots),
+      let replacement = allocator.allocate(
+        size: layout.bytes, alignment: UInt64(Self.tableAlignment), type: typeIdentity,
+        flags: context)
+    else { return false }
+    guard UInt(bitPattern: replacement) & UInt(Self.tableAlignment - 1) == 0,
+      let fresh = Self.table(replacement, slots: slots)
+    else {
+      allocator.free(replacement)
+      return false
+    }
+    // The allocator contract returns zero-filled memory, but an occupancy
+    // byte that is not zero would make a slot of uninitialized memory look
+    // live, so do not depend on it.
+    fresh.flags.update(repeating: 0, count: slots)
+    if let old = table, let oldStorage = storage {
+      for index in 0..<slotCount where old.flags[index] != 0 {
+        place(old.keys[index], (old.values + index).move(), in: fresh)
+      }
+      allocator.free(oldStorage)
+    }
+    storage = replacement
+    slotCount = slots
+    return true
+  }
+
+  /// Store `value` for `key`, replacing and returning any previous value.
+  /// Replacing never allocates.
+  public mutating func update<A: KernelAllocator>(
+    _ value: Value, for key: UInt64, allocator: inout A, context: KernelAllocationContext
+  ) -> KernelHashMapUpdate<Value> {
+    if let table, let index = slot(of: key, in: table) {
+      let old = (table.values + index).move()
+      (table.values + index).initialize(to: value)
+      return .replaced(old)
+    }
+    if count == capacity {
+      guard count < Int.max,
+        reserveCapacity(count + 1, allocator: &allocator, context: context)
+      else { return .allocationFailed }
+    }
+    guard let table else { return .allocationFailed }
+    place(key, value, in: table)
+    count += 1
+    return .inserted
+  }
+
+  /// Remove and return the value stored for `key`.
+  public mutating func remove(_ key: UInt64) -> Value? {
+    guard let table, var hole = slot(of: key, in: table) else { return nil }
+    let removed = (table.values + hole).move()
+    // Shift back every later entry of the run whose home slot is not
+    // cyclically inside (hole, next], so each stays reachable from its home.
+    var next = (hole + 1) & table.mask
+    while table.flags[next] != 0 {
+      let ideal = home(table.keys[next], mask: table.mask)
+      let staysPut = hole <= next ? (ideal > hole && ideal <= next) : (ideal > hole || ideal <= next)
+      if !staysPut {
+        table.keys[hole] = table.keys[next]
+        (table.values + hole).moveInitialize(from: table.values + next, count: 1)
+        hole = next
+      }
+      next = (next + 1) & table.mask
+    }
+    table.flags[hole] = 0
+    count -= 1
+    return removed
+  }
+
+  /// The first entry at or after slot `cursor`, and the cursor that continues
+  /// after it. Start at zero. Order is unspecified; the walk is valid only
+  /// while the map is not modified.
+  public func entry(from cursor: Int) -> (key: UInt64, value: Value, next: Int)? {
+    guard let table, cursor >= 0 else { return nil }
+    var index = cursor
+    while index < slotCount {
+      if table.flags[index] != 0 { return (table.keys[index], table.values[index], index + 1) }
+      index += 1
+    }
+    return nil
+  }
+
+  /// Deinitialize every value while keeping the table for reuse.
+  public mutating func removeAll() {
+    guard let table else { return }
+    for index in 0..<slotCount where table.flags[index] != 0 {
+      (table.values + index).deinitialize(count: 1)
+      table.flags[index] = 0
+    }
+    count = 0
+  }
+
+  /// Deinitialize every value and return the table to its allocator.
+  /// Idempotent. The allocator must be the one that supplied the table.
+  public mutating func destroy<A: KernelAllocator>(allocator: inout A) {
+    removeAll()
+    if let storage { allocator.free(storage) }
+    storage = nil
+    slotCount = 0
+  }
+}

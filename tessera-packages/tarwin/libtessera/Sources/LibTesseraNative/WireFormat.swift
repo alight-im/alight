@@ -1,0 +1,265 @@
+// Channel wire format v1 (LibTessera.md section 10.3).
+//
+// Little-endian. A message is the 24-byte header followed by the body. Fixed
+// fields sit at their natural alignment; every variable-length value (String,
+// Bytes, Vector) is a u64 count followed by its elements, padded to the next
+// 8-byte boundary. Optional<T> is a u64 presence word then T. A handle is a
+// u32 index into the message's handle array, 0xFFFF_FFFF for none.
+
+public struct MessageFlags: OptionSet, Sendable {
+  public var rawValue: UInt32
+  public init(rawValue: UInt32) { self.rawValue = rawValue }
+  public static let response = MessageFlags(rawValue: 1 << 0)
+  public static let error = MessageFlags(rawValue: 1 << 1)
+  public static let event = MessageFlags(rawValue: 1 << 2)
+}
+
+public struct MessageHeader: Equatable, Sendable {
+  public var transactionId: UInt64
+  public var ordinal: UInt64
+  public var flags: MessageFlags
+  /// Interface version as YYYYMM.
+  public var version: UInt32
+  public static let byteCount = 24
+
+  public init(transactionId: UInt64 = 0, ordinal: UInt64, flags: MessageFlags = [], version: UInt32)
+  {
+    self.transactionId = transactionId
+    self.ordinal = ordinal
+    self.flags = flags
+    self.version = version
+  }
+
+  public init?(wire b: UnsafeRawBufferPointer) {
+    guard b.count >= Self.byteCount else { return nil }
+    transactionId = Wire.u64(b, 0)
+    ordinal = Wire.u64(b, 8)
+    flags = MessageFlags(rawValue: Wire.u32(b, 16))
+    version = Wire.u32(b, 20)
+  }
+
+  public func encode(into b: UnsafeMutableRawBufferPointer) {
+    Wire.put(transactionId, b, 0)
+    Wire.put(ordinal, b, 8)
+    Wire.put(flags.rawValue, b, 16)
+    Wire.put(version, b, 20)
+  }
+
+  /// A method's ordinal: FNV-1a 64 of "ServiceName/MethodName".
+  public static func ordinal(service: StaticString, method: StaticString) -> UInt64 {
+    var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+    func mix(_ byte: UInt8) { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+    service.withUTF8Buffer { for byte in $0 { mix(byte) } }
+    mix(UInt8(ascii: "/"))
+    method.withUTF8Buffer { for byte in $0 { mix(byte) } }
+    return hash
+  }
+
+  public static func ordinal(_ qualified: UnsafeRawBufferPointer) -> UInt64 {
+    var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+    for byte in qualified { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+    return hash
+  }
+}
+
+/// Writes a message into caller storage. Running out of room latches
+/// `overflowed` and stops writing; `finish()` then reports `bufferTooSmall`,
+/// so a sequence of puts needs one check, at the end.
+public struct MessageEncoder {
+  public let bytes: UnsafeMutableRawBufferPointer
+  public let handles: UnsafeMutableBufferPointer<Handle>
+  public private(set) var count = 0
+  public private(set) var handleCount = 0
+  public private(set) var overflowed = false
+
+  /// Limits of one channel message (Tarwin.md section 32).
+  public static let maximumBytes = 65_536
+  public static let maximumHandles = 64
+  public static let noHandle: UInt32 = 0xFFFF_FFFF
+
+  public init(
+    bytes: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<Handle> = UnsafeMutableBufferPointer(start: nil, count: 0),
+    header: MessageHeader
+  ) {
+    self.bytes = bytes
+    self.handles = handles
+    if bytes.count >= MessageHeader.byteCount {
+      header.encode(into: bytes)
+      count = MessageHeader.byteCount
+    } else {
+      overflowed = true
+    }
+  }
+
+  @inline(__always)
+  private mutating func reserve(_ size: Int, alignment: Int) -> Int? {
+    let start = (count + alignment - 1) & ~(alignment - 1)
+    guard !overflowed, start + size <= bytes.count, start + size <= Self.maximumBytes else {
+      overflowed = true
+      return nil
+    }
+    for i in count..<start { bytes[i] = 0 }
+    count = start + size
+    return start
+  }
+
+  @inline(__always)
+  public mutating func put<T: FixedWidthInteger>(_ value: T) {
+    let size = MemoryLayout<T>.size
+    if let at = reserve(size, alignment: size) { Wire.put(value, bytes, at) }
+  }
+
+  public mutating func put(_ value: Bool) { put(UInt8(value ? 1 : 0)) }
+
+  /// Enumerations travel as u32.
+  public mutating func putEnum(_ value: UInt32) { put(value) }
+
+  /// String, Bytes and Vector<u8>: count, bytes, zero padding to 8.
+  public mutating func put(bytes value: UnsafeRawBufferPointer) {
+    put(UInt64(value.count))
+    let padded = (value.count + 7) & ~7
+    guard let at = reserve(padded, alignment: 8) else { return }
+    if value.count != 0 {
+      UnsafeMutableRawBufferPointer(rebasing: bytes[at..<at + value.count]).copyMemory(from: value)
+    }
+    for i in (at + value.count)..<(at + padded) { bytes[i] = 0 }
+  }
+
+  public mutating func put(string value: StaticString) {
+    value.withUTF8Buffer { put(bytes: UnsafeRawBufferPointer($0)) }
+  }
+
+  /// Opens a Vector<T>: write the element count, then put each element,
+  /// then `endVector()`.
+  public mutating func beginVector(count elements: Int) { put(UInt64(elements)) }
+
+  /// Pads the elements of a vector to the 8-byte boundary.
+  public mutating func endVector() { _ = reserve(0, alignment: 8) }
+
+  /// Optional<T>: the presence word; put the value after `true`.
+  public mutating func putPresence(_ present: Bool) { put(UInt64(present ? 1 : 0)) }
+
+  /// Moves `handle` into the message's handle array and writes its index.
+  public mutating func put(handle: Handle?) {
+    guard let handle, handle.isValid else {
+      put(Self.noHandle)
+      return
+    }
+    guard handleCount < handles.count, handleCount < Self.maximumHandles else {
+      overflowed = true
+      return
+    }
+    handles[handleCount] = handle
+    put(UInt32(handleCount))
+    handleCount += 1
+  }
+
+  public mutating func put(error: TesseraError) {
+    if let at = reserve(TesseraError.byteCount, alignment: 8) {
+      error.encode(into: UnsafeMutableRawBufferPointer(rebasing: bytes[at..<at + 16]))
+    }
+  }
+
+  /// The message length, padded to a whole 8-byte block.
+  public mutating func finish() throws(TesseraError) -> Int {
+    _ = reserve(0, alignment: 8)
+    if overflowed { throw TesseraError(.bufferTooSmall) }
+    return count
+  }
+}
+
+/// Reads a message from caller storage. Every read is bounds-checked: a
+/// short, misaligned or lying message throws `invalidArgument` and never
+/// reads outside `bytes`.
+public struct MessageDecoder {
+  public let bytes: UnsafeRawBufferPointer
+  public let handles: UnsafeBufferPointer<Handle>
+  public let header: MessageHeader
+  public private(set) var offset = MessageHeader.byteCount
+
+  public init(
+    bytes: UnsafeRawBufferPointer,
+    handles: UnsafeBufferPointer<Handle> = UnsafeBufferPointer(start: nil, count: 0)
+  ) throws(TesseraError) {
+    guard let header = MessageHeader(wire: bytes) else { throw TesseraError(.invalidArgument) }
+    self.bytes = bytes
+    self.handles = handles
+    self.header = header
+  }
+
+  public var remaining: Int { bytes.count - offset }
+
+  @inline(__always)
+  private mutating func take(_ size: Int, alignment: Int) throws(TesseraError) -> Int {
+    let start = (offset + alignment - 1) & ~(alignment - 1)
+    guard size >= 0, start <= bytes.count, size <= bytes.count - start else {
+      throw TesseraError(.invalidArgument)
+    }
+    offset = start + size
+    return start
+  }
+
+  @inline(__always)
+  public mutating func get<T: FixedWidthInteger>(_: T.Type = T.self) throws(TesseraError) -> T {
+    let at = try take(MemoryLayout<T>.size, alignment: MemoryLayout<T>.size)
+    return T(littleEndian: bytes.loadUnaligned(fromByteOffset: at, as: T.self))
+  }
+
+  public mutating func getBool() throws(TesseraError) -> Bool {
+    let raw: UInt8 = try get()
+    guard raw <= 1 else { throw TesseraError(.invalidArgument) }
+    return raw == 1
+  }
+
+  /// A view into the message; valid as long as the message bytes are.
+  public mutating func getBytes() throws(TesseraError) -> UnsafeRawBufferPointer {
+    let count: UInt64 = try get()
+    guard count <= UInt64(remaining) else { throw TesseraError(.invalidArgument) }
+    let length = Int(count)
+    let at = try take((length + 7) & ~7, alignment: 8)
+    return UnsafeRawBufferPointer(rebasing: bytes[at..<at + length])
+  }
+
+  /// The element count of a Vector<T>. `minimumElementSize` bounds the count
+  /// by what the message could possibly hold, so a hostile count cannot
+  /// drive a long loop.
+  public mutating func beginVector(minimumElementSize: Int) throws(TesseraError) -> Int {
+    let count: UInt64 = try get()
+    guard minimumElementSize > 0, count <= UInt64(remaining / minimumElementSize) else {
+      throw TesseraError(.invalidArgument)
+    }
+    return Int(count)
+  }
+
+  public mutating func endVector() throws(TesseraError) { _ = try take(0, alignment: 8) }
+
+  public mutating func getPresence() throws(TesseraError) -> Bool {
+    let raw: UInt64 = try get()
+    guard raw <= 1 else { throw TesseraError(.invalidArgument) }
+    return raw == 1
+  }
+
+  /// Nil for the "no handle" index.
+  public mutating func getHandle() throws(TesseraError) -> Handle? {
+    let index: UInt32 = try get()
+    if index == MessageEncoder.noHandle { return nil }
+    guard Int(index) < handles.count else { throw TesseraError(.invalidArgument) }
+    return handles[Int(index)]
+  }
+
+  public mutating func getError() throws(TesseraError) -> TesseraError? {
+    let at = try take(TesseraError.byteCount, alignment: 8)
+    return TesseraError(wire: UnsafeRawBufferPointer(rebasing: bytes[at..<at + 16]))
+  }
+
+  /// For a reply: throws the carried error when the ERROR flag is set. An
+  /// error reply's body is exactly one Error.
+  public mutating func throwIfErrorReply() throws(TesseraError) {
+    guard header.flags.contains(.error) else { return }
+    guard remaining == TesseraError.byteCount, let error = try getError() else {
+      throw TesseraError(.invalidArgument)
+    }
+    throw error
+  }
+}

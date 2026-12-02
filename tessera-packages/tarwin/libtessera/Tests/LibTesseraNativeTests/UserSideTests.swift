@@ -1,0 +1,500 @@
+import LibTesseraNative
+import LibTesseraTarwin
+import Synchronization
+import TarwinABI
+import Testing
+
+// The parts of LibTessera that run with no kernel entry, and the calls the
+// syscall package has no provider for (their words are checked as sent).
+
+@Test func messagesRoundTripThroughWireFormatV1() throws {
+  var storage = [UInt8](repeating: 0xAA, count: 256)
+  var handleStorage = [Handle](repeating: .invalid, count: 4)
+  let text = bytes("hello")
+  let (length, moved) = try storage.withUnsafeMutableBytes { raw in
+    try handleStorage.withUnsafeMutableBufferPointer { handles in
+      var e = MessageEncoder(
+        bytes: raw, handles: handles,
+        header: MessageHeader(transactionId: 7, ordinal: 99, flags: [.response], version: 202_610))
+      e.put(true)
+      e.put(UInt32(0xDEAD_BEEF))
+      e.put(UInt16(513))
+      e.put(Int64(-5))
+      text.withUnsafeBytes { e.put(bytes: $0) }
+      e.putPresence(true)
+      e.put(UInt64(1 << 40))
+      e.put(handle: Handle(raw: 0x123))
+      e.put(handle: nil)
+      return (try e.finish(), e.handleCount)
+    }
+  }
+  #expect(length % 8 == 0)
+  #expect(moved == 1)
+  try storage.withUnsafeBytes { raw in
+    try handleStorage.withUnsafeBufferPointer { handles in
+      var d = try MessageDecoder(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]),
+        handles: UnsafeBufferPointer(rebasing: handles[..<moved]))
+      #expect(d.header.transactionId == 7 && d.header.ordinal == 99)
+      #expect(d.header.flags == [.response] && d.header.version == 202_610)
+      #expect(try d.getBool())
+      #expect(try d.get(UInt32.self) == 0xDEAD_BEEF)
+      #expect(try d.get(UInt16.self) == 513)
+      #expect(try d.get(Int64.self) == -5)
+      #expect(string(try d.getBytes()) == "hello")
+      #expect(try d.getPresence())
+      #expect(try d.get(UInt64.self) == 1 << 40)
+      #expect(try d.getHandle() == Handle(raw: 0x123))
+      #expect(try d.getHandle() == nil)
+      // Nothing is left to read, and reading on is refused.
+      refused { _ = try d.get(UInt64.self) }
+    }
+  }
+}
+
+@Test func theOrdinalIsTheSpecHashOfTheQualifiedName() {
+  // FNV-1a 64 worked values: the empty input is the offset basis, and "a"
+  // is the published test vector.
+  let empty = [UInt8]()
+  #expect(empty.withUnsafeBytes { MessageHeader.ordinal($0) } == 0xcbf2_9ce4_8422_2325)
+  #expect(bytes("a").withUnsafeBytes { MessageHeader.ordinal($0) } == 0xaf63_dc4c_8601_ec8c)
+  let qualified = bytes("tessera.system/connectService")
+  #expect(
+    qualified.withUnsafeBytes { MessageHeader.ordinal($0) }
+      == MessageHeader.ordinal(service: "tessera.system", method: "connectService"))
+  #expect(SystemProtocol.connectService != SystemProtocol.listServices)
+}
+
+@Test func anEncoderThatRunsOutOfRoomSaysSoAndStaysInBounds() {
+  var storage = [UInt8](repeating: 0x55, count: 48)
+  let big = [UInt8](repeating: 1, count: 100)
+  storage.withUnsafeMutableBytes { raw in
+    let window = UnsafeMutableRawBufferPointer(rebasing: raw[..<40])
+    var e = MessageEncoder(bytes: window, header: MessageHeader(ordinal: 1, version: 1))
+    big.withUnsafeBytes { e.put(bytes: $0) }
+    e.put(UInt64(9))
+    refused { _ = try e.finish() }
+  }
+  #expect(storage[40...].allSatisfy { $0 == 0x55 })
+}
+
+@Test func hostileMessagesAreRefusedNotRead() throws {
+  // A vector claiming more elements than the message could hold.
+  var storage = [UInt8](repeating: 0, count: 64)
+  let length = try storage.withUnsafeMutableBytes { raw in
+    var e = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 1, version: 1))
+    e.put(UInt64.max)
+    return try e.finish()
+  }
+  storage.withUnsafeBytes { raw in
+    let message = UnsafeRawBufferPointer(rebasing: raw[..<length])
+    refused {
+      var d = try MessageDecoder(bytes: message)
+      _ = try d.getBytes()
+    }
+    refused {
+      var d = try MessageDecoder(bytes: message)
+      _ = try d.beginVector(minimumElementSize: 8)
+    }
+    refused { _ = try MessageDecoder(bytes: UnsafeRawBufferPointer(rebasing: raw[..<10])) }
+  }
+}
+
+@Test func anErrorReplyThrowsTheErrorItCarries() throws {
+  var storage = [UInt8](repeating: 0, count: 64)
+  let length = try storage.withUnsafeMutableBytes { raw in
+    var e = MessageEncoder(
+      bytes: raw,
+      header: MessageHeader(
+        transactionId: 5, ordinal: SystemProtocol.connectService, flags: [.response, .error],
+        version: SystemProtocol.version))
+    e.put(error: TesseraError(.notEntitled, detail: 77))
+    return try e.finish()
+  }
+  storage.withUnsafeBytes { raw in
+    do {
+      _ = try SystemProtocol.connectServiceReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]),
+        handles: UnsafeBufferPointer(start: nil, count: 0), transactionId: 5)
+      Issue.record("an error reply produced a channel")
+    } catch let error as TesseraError {
+      #expect(error.code == .notEntitled && error.detail == 77)
+    } catch { Issue.record("unexpected error \(error)") }
+    // The same bytes offered as the answer to another call are refused.
+    refused {
+      _ = try SystemProtocol.connectServiceReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]),
+        handles: UnsafeBufferPointer(start: nil, count: 0), transactionId: 6)
+    }
+  }
+}
+
+@Test func serviceDiscoveryRoundTrips() throws {
+  var request = [UInt8](repeating: 0, count: 128)
+  let name = bytes("tessera.namespace")
+  let length = try request.withUnsafeMutableBytes { raw in
+    try name.withUnsafeBytes { try SystemProtocol.encodeConnectService(name: $0, into: raw) }
+  }
+  try request.withUnsafeBytes { raw in
+    var d = try MessageDecoder(bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]))
+    #expect(d.header.ordinal == SystemProtocol.connectService && d.header.flags.isEmpty)
+    #expect(string(try d.getBytes()) == "tessera.namespace")
+  }
+  // The system's reply: a list of two services, one gated.
+  var reply = [UInt8](repeating: 0, count: 256)
+  let replyLength = try reply.withUnsafeMutableBytes { raw in
+    var e = MessageEncoder(
+      bytes: raw,
+      header: MessageHeader(
+        transactionId: 3, ordinal: SystemProtocol.listServices, flags: [.response],
+        version: SystemProtocol.version))
+    e.beginVector(count: 2)
+    bytes("tessera.namespace").withUnsafeBytes { e.put(bytes: $0) }
+    e.putPresence(false)
+    bytes("tessera.debug").withUnsafeBytes { e.put(bytes: $0) }
+    e.putPresence(true)
+    bytes("tessera.debug.attach").withUnsafeBytes { e.put(bytes: $0) }
+    return try e.finish()
+  }
+  var listed: [String] = []
+  try reply.withUnsafeBytes { raw in
+    try SystemProtocol.listServicesReply(
+      bytes: UnsafeRawBufferPointer(rebasing: raw[..<replyLength]), transactionId: 3
+    ) { name, entitlement in
+      listed.append(string(name) + (entitlement.map { " needs " + string($0) } ?? ""))
+    }
+  }
+  #expect(listed == ["tessera.namespace", "tessera.debug needs tessera.debug.attach"])
+}
+
+@Test func systemEventsDecodeByOrdinal() throws {
+  func event(_ method: StaticString, _ body: (inout MessageEncoder) -> Void) throws -> [UInt8] {
+    var storage = [UInt8](repeating: 0, count: 256)
+    let length = try storage.withUnsafeMutableBytes { raw in
+      var e = MessageEncoder(
+        bytes: raw,
+        header: MessageHeader(
+          ordinal: MessageHeader.ordinal(service: "tessera.system", method: method),
+          flags: [.event], version: SystemProtocol.version))
+      body(&e)
+      return try e.finish()
+    }
+    return Array(storage[..<length])
+  }
+  func decode(_ message: [UInt8], handles: [Handle] = []) throws -> SystemEvent {
+    try message.withUnsafeBytes { raw in
+      try handles.withUnsafeBufferPointer { try SystemEvent(bytes: raw, handles: $0) }
+    }
+  }
+  let lifecycle = try event("lifecycle") { e in
+    e.put(UInt64(12))
+    e.putEnum(LifecycleState.suspending.rawValue)
+    e.putPresence(true)
+    e.put(UInt64(5_000))
+    e.put(true)
+  }
+  guard case .lifecycle(12, .suspending, .some(5_000), true) = try decode(lifecycle) else {
+    Issue.record("lifecycle event decoded wrongly")
+    return
+  }
+  let revoked = try event("grantRevoked") { e in
+    e.put(UInt64(1))
+    e.put(UInt64(2))
+    e.put(UInt32(9))
+  }
+  guard case .grantRevoked(GrantId(low: 1, high: 2), 9) = try decode(revoked) else {
+    Issue.record("grantRevoked decoded wrongly")
+    return
+  }
+  let page = try event("entitlementChanged") { e in
+    e.put(UInt32(0))
+  }
+  guard case .entitlementChanged(Handle(raw: 0x88)) = try decode(page, handles: [Handle(raw: 0x88)])
+  else {
+    Issue.record("entitlementChanged decoded wrongly")
+    return
+  }
+  let volume = try event("volumeChanged") { e in
+    e.put(true)
+    bytes("Volumes/Card").withUnsafeBytes { e.put(bytes: $0) }
+  }
+  // The event borrows the message's bytes, so it is read while they live.
+  try volume.withUnsafeBytes { raw in
+    let event = try SystemEvent(bytes: raw, handles: UnsafeBufferPointer(start: nil, count: 0))
+    guard case .volumeChanged(true, let path) = event else {
+      Issue.record("volumeChanged decoded wrongly")
+      return
+    }
+    #expect(string(path) == "Volumes/Card")
+  }
+  // An event from a newer system is reported, not refused; a request
+  // dressed as an event source is refused.
+  let future = try event("somethingNew") { e in e.put(UInt64(1)) }
+  guard case .unknown = try decode(future) else {
+    Issue.record("an unknown event was not passed through")
+    return
+  }
+  var request = [UInt8](repeating: 0, count: 64)
+  let length = try request.withUnsafeMutableBytes {
+    try SystemProtocol.encodeAckLifecycle(sequence: 12, into: $0)
+  }
+  refused { _ = try decode(Array(request[..<length])) }
+  // A truncated event never reads past its end.
+  refused { _ = try decode(Array(lifecycle.dropLast(16))) }
+}
+
+@Test func theStartupMessageYieldsItsHandlesByTag() throws {
+  func message(entries: [(UInt32, UInt32)], magic: UInt32 = StartupMessage.magic) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 48 + entries.count * 8)
+    out.withUnsafeMutableBytes { raw in
+      raw.storeBytes(of: magic.littleEndian, toByteOffset: 0, as: UInt32.self)
+      raw.storeBytes(of: StartupMessage.version.littleEndian, toByteOffset: 4, as: UInt32.self)
+      raw.storeBytes(of: UInt32(entries.count).littleEndian, toByteOffset: 8, as: UInt32.self)
+      raw.storeBytes(of: UInt32(1).littleEndian, toByteOffset: 12, as: UInt32.self)
+      raw.storeBytes(of: UInt64(0xA11).littleEndian, toByteOffset: 16, as: UInt64.self)
+      raw.storeBytes(of: UInt64(42).littleEndian, toByteOffset: 24, as: UInt64.self)
+      for (i, entry) in entries.enumerated() {
+        raw.storeBytes(of: entry.0.littleEndian, toByteOffset: 48 + i * 8, as: UInt32.self)
+        raw.storeBytes(of: entry.1.littleEndian, toByteOffset: 52 + i * 8, as: UInt32.self)
+      }
+    }
+    return out
+  }
+  let handles = [Handle(raw: 0x1), Handle(raw: 0x2), Handle(raw: 0x3)]
+  func parse(_ bytes: [UInt8], _ handles: [Handle]) throws -> StartupMessage {
+    try bytes.withUnsafeBytes { raw in
+      try handles.withUnsafeBufferPointer { try StartupMessage(bytes: raw, handles: $0) }
+    }
+  }
+  let good = message(entries: [
+    (StartupTag.system.rawValue, 2), (StartupTag.presence.rawValue, 0),
+    (StartupTag.job.rawValue, 1),
+  ])
+  try good.withUnsafeBytes { raw in
+    try handles.withUnsafeBufferPointer { handles in
+      let startup = try StartupMessage(bytes: raw, handles: handles)
+      #expect(startup.handle(.system) == Handle(raw: 0x3))
+      #expect(startup.handle(.presence) == Handle(raw: 0x1))
+      #expect(startup.handle(.job) == Handle(raw: 0x2))
+      #expect(startup.handle(.bundle) == nil)
+      #expect(startup.processId == 42 && startup.appId == 0xA11)
+      #expect(startup.flags.contains(.isMainProcess))
+    }
+  }
+  // Wrong magic, an index past the handles, one handle named twice, and a
+  // length that disagrees with the count are all refused.
+  refused { _ = try parse(message(entries: [], magic: 0x1234), []) }
+  refused { _ = try parse(message(entries: [(1, 5)]), [handles[0]]) }
+  refused { _ = try parse(message(entries: [(1, 0), (2, 0)]), [handles[0], handles[1]]) }
+  refused { _ = try parse(good + [0, 0, 0, 0, 0, 0, 0, 0], handles) }
+  refused { _ = try parse(good, [handles[0]]) }
+}
+
+@Test func entitlementsAreFoundByName() throws {
+  let names = ["tessera.debug.attach", "tessera.network.client", "tessera.power.wakelock"]
+  var page = [UInt8](repeating: 0, count: 512)
+  func encode(_ names: [String], into page: inout [UInt8]) throws -> Int {
+    try page.withUnsafeMutableBytes { raw in
+      // The page is a bare body: encode through a message and drop the header.
+      var scratch = [UInt8](repeating: 0, count: raw.count + MessageHeader.byteCount)
+      let length = try scratch.withUnsafeMutableBytes { scratch in
+        var e = MessageEncoder(bytes: scratch, header: MessageHeader(ordinal: 0, version: 0))
+        e.beginVector(count: names.count)
+        for name in names {
+          bytes(name).withUnsafeBytes { e.put(bytes: $0) }
+          let hasValue = name.hasSuffix("client")
+          e.putPresence(hasValue)
+          if hasValue { bytes("outbound").withUnsafeBytes { e.put(bytes: $0) } }
+        }
+        return try e.finish()
+      }
+      raw.copyBytes(from: scratch[MessageHeader.byteCount..<length])
+      return length - MessageHeader.byteCount
+    }
+  }
+  let length = try encode(names, into: &page)
+  var offsets = [UInt32](repeating: 0, count: 8)
+  try page.withUnsafeBytes { raw in
+    try offsets.withUnsafeMutableBufferPointer { offsets in
+      let set = try EntitlementSet(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]), offsets: offsets)
+      for name in names { #expect(bytes(name).withUnsafeBytes { set.contains($0) }) }
+      #expect(!bytes("tessera.power.wake").withUnsafeBytes { set.contains($0) })
+      #expect(!bytes("").withUnsafeBytes { set.contains($0) })
+      let value = bytes("tessera.network.client").withUnsafeBytes { set.value($0) }
+      #expect(value.map(string) == "outbound")
+      #expect(bytes("tessera.debug.attach").withUnsafeBytes { set.value($0) } == nil)
+    }
+  }
+  // An unsorted page would make lookups miss: it is refused whole.
+  var unsorted = [UInt8](repeating: 0, count: 512)
+  let unsortedLength = try encode(names.reversed(), into: &unsorted)
+  unsorted.withUnsafeBytes { raw in
+    offsets.withUnsafeMutableBufferPointer { offsets in
+      refused {
+        _ = try EntitlementSet(
+          bytes: UnsafeRawBufferPointer(rebasing: raw[..<unsortedLength]), offsets: offsets)
+      }
+    }
+  }
+}
+
+@Test func pathSyntaxFollowsTheNamespaceRules() {
+  func check(_ path: String, single: Bool = false) -> TesseraError? {
+    bytes(path).withUnsafeBytes { raw -> TesseraError? in
+      do throws(TesseraError) {
+        try Path.validate(raw, singleComponent: single)
+        return nil
+      } catch { return error }
+    }
+  }
+  for good in ["", "a", "a/b/c", "..hidden", "file.tar.gz", "a/...", "ünï/cödé"] {
+    #expect(check(good) == nil, "\(good)")
+  }
+  #expect(check("name", single: true) == nil)
+  #expect(check("a/b", single: true)?.code == .invalidPath)
+  #expect(check("", single: true)?.code == .invalidPath)
+  // The detail is the offset of the offending byte.
+  #expect(check("ab/./c")?.detail == 3)
+  #expect(check("ab\u{1}")?.detail == 2)
+  #expect(check("/a")?.code == .invalidPath)
+  #expect(check("a/b/..")?.code == .invalidPath)
+  let longComponent = String(repeating: "x", count: Path.maximumComponentBytes + 1)
+  #expect(check(longComponent)?.code == .nameTooLong)
+  #expect(check(String(repeating: "x", count: Path.maximumComponentBytes)) == nil)
+  let longPath = Array(repeating: "abcdefgh", count: Path.maximumBytes / 8).joined(separator: "/")
+  #expect(check(longPath)?.code == .nameTooLong)
+}
+
+@Test func thePowerPageIsReadOnlyWhenConsistent() {
+  let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { page.deallocate() }
+  page.initializeMemory(as: UInt8.self, repeating: 0)
+  page.storeBytes(of: UInt32(64).littleEndian, toByteOffset: 0, as: UInt32.self)
+  page.storeBytes(of: UInt64(2).littleEndian, toByteOffset: 64, as: UInt64.self)
+  let reader = PowerPage(page: UnsafeRawBufferPointer(page))!
+  #expect(reader.read()?.batteryPercent == 64)
+  // A writer inside an update: no record, rather than a torn one.
+  page.storeBytes(of: UInt64(3).littleEndian, toByteOffset: 64, as: UInt64.self)
+  #expect(reader.read() == nil)
+  // A finished update is visible again; an out-of-range field is not data.
+  page.storeBytes(of: UInt32(30).littleEndian, toByteOffset: 0, as: UInt32.self)
+  page.storeBytes(of: UInt64(4).littleEndian, toByteOffset: 64, as: UInt64.self)
+  #expect(reader.read()?.batteryPercent == 30)
+  page.storeBytes(of: UInt32(250).littleEndian, toByteOffset: 0, as: UInt32.self)
+  #expect(reader.read() == nil)
+  page.storeBytes(of: PowerInfo.noBattery.littleEndian, toByteOffset: 0, as: UInt32.self)
+  #expect(reader.read()?.batteryPercent == PowerInfo.noBattery)
+}
+
+/// Word counts of the calls served by kernel packages outside the syscall
+/// package, as their providers declare them.
+let elsewhere: [UInt64: UInt32] = [
+  TarwinCall.handleClose: 1, TarwinCall.handleDuplicate: 2, TarwinCall.syncWait32: 3,
+  TarwinCall.syncWake: 2, TarwinCall.timerSet: 6, TarwinCall.timerSetPeriodic: 7,
+  TarwinCall.jobCreate: 2, TarwinCall.grantRequest: 8, TarwinCall.portWait: 4,
+  TarwinCall.objectSetName: 3, TarwinCall.memoryMap: 6,
+]
+
+@Test func handleAndTimerCallsSendTheirWordsInOrder() throws {
+  try onEveryISA(raw: elsewhere) { tessera, seen in
+    seen.rawResult = CallResult(first: 0x4242)
+    let copy = try tessera.handleDuplicate(Handle(raw: 0x11), rights: [.read, .wait])
+    #expect(copy.raw == 0x4242)
+    try tessera.timerSetPeriodic(
+      Handle(raw: 0x12), first: 100, period: 50, slack: 5, options: [.wake],
+      port: Handle(raw: 0x9), key: 200)
+    #expect(seen.raw.count == 2)
+    #expect(seen.raw[0].words == [0x11, Rights([.read, .wait]).rawValue])
+    #expect(
+      seen.raw[1].words == [0x12, 100, 50, 5, UInt64(TimerOptions.wake.rawValue), 0x9, 200])
+    // A period of zero would never be periodic.
+    refused {
+      try tessera.timerSetPeriodic(
+        Handle(raw: 0x12), first: 100, period: 0, port: Handle(raw: 0x9), key: 201)
+    }
+    #expect(seen.raw.count == 2)
+  }
+}
+
+@Test func kernelErrorsSurfaceWithTheirCodeAndDetail() throws {
+  try onEveryISA(raw: elsewhere) { tessera, seen in
+    seen.rawResult = CallResult(
+      status: UInt64(ErrorCode.notEntitled.rawValue) | 1 << 32, detail: 0x99)
+    do {
+      try tessera.handleClose(Handle(raw: 0x11))
+      Issue.record("a failed close was reported as success")
+    } catch let error as TesseraError {
+      #expect(error.code == .notEntitled && error.detail == 0x99)
+      // A policy failure always points at its audit record.
+      #expect(error.flags & TesseraError.hasAuditReference != 0)
+    } catch { Issue.record("unexpected error \(error)") }
+  }
+}
+
+@Test func writableExecutableMappingsNeverReachTheKernel() throws {
+  try onEveryISA(raw: elsewhere) { tessera, seen in
+    refused {
+      _ = try tessera.memoryMap(
+        Handle(raw: 0x31), offset: 0, length: 1 << 16, protection: [.read, .write, .execute])
+    }
+    #expect(seen.raw.isEmpty)
+  }
+}
+
+@Test func aWaitOnAChangedWordReturnsWithoutEnteringTheKernel() throws {
+  try onEveryISA(raw: elsewhere) { tessera, seen in
+    let word = UnsafeMutablePointer<Atomic<UInt32>>.allocate(capacity: 1)
+    defer { word.deallocate() }
+    word.initialize(to: Atomic(5))
+    refused { try tessera.syncWait32(word, expected: 4, deadline: Deadline.never) }
+    #expect(tessera.gate.entries == 0)
+    try tessera.syncWait32(word, expected: 5, deadline: 1_000)
+    #expect(seen.raw.count == 1)
+    #expect(seen.raw[0].words == [UInt64(UInt(bitPattern: word)), 5, 1_000])
+  }
+}
+
+@Test func anUncontendedOwnerLockMakesNoSystemCall() throws {
+  try onEveryISA(raw: elsewhere) { tessera, seen in
+    let word = UnsafeMutablePointer<Atomic<UInt32>>.allocate(capacity: 1)
+    defer { word.deallocate() }
+    word.initialize(to: Atomic(0))
+    try OwnerLock.lock(word, thread: 7, kernel: &tessera)
+    #expect(!OwnerLock.tryLock(word, thread: 8))
+    // Taking it again from the owner would sleep forever: refused.
+    refused { try OwnerLock.lock(word, thread: 7, kernel: &tessera) }
+    try OwnerLock.unlock(word, thread: 7, kernel: &tessera)
+    #expect(OwnerLock.tryLock(word, thread: 8))
+    #expect(tessera.gate.entries == 0)
+    // Releasing a word another thread owns is refused and changes nothing.
+    refused { try OwnerLock.unlock(word, thread: 7, kernel: &tessera) }
+    #expect(!OwnerLock.tryLock(word, thread: 9))
+  }
+}
+
+@Test func aContendedOwnerLockSleepsOnTheOwnerAndWakesOneWaiter() throws {
+  try onEveryISA(raw: elsewhere) { tessera, seen in
+    let word = UnsafeMutablePointer<Atomic<UInt32>>.allocate(capacity: 1)
+    defer { word.deallocate() }
+    word.initialize(to: Atomic(0))
+    #expect(OwnerLock.tryLock(word, thread: 7))
+    // Thread 8 finds the word held and times out waiting for it. The kernel
+    // was handed a word whose low bits still name the owner, which is what
+    // lets it lend thread 8's scheduling context to thread 7.
+    seen.rawResult = CallResult(status: UInt64(ErrorCode.timeout.rawValue) | 1 << 32)
+    refused { try OwnerLock.lock(word, thread: 8, deadline: 500, kernel: &tessera) }
+    #expect(seen.raw.count == 1)
+    #expect(seen.raw[0].number == TarwinCall.syncWait32)
+    let expected = UInt32(truncatingIfNeeded: seen.raw[0].words[1])
+    #expect(expected & OwnerLock.ownerMask == 7)
+    #expect(expected & OwnerLock.waiters != 0)
+    // The owner's release now has someone to wake: exactly one waiter.
+    seen.rawResult = CallResult(first: 1)
+    try OwnerLock.unlock(word, thread: 7, kernel: &tessera)
+    #expect(seen.raw.count == 2)
+    #expect(seen.raw[1].number == TarwinCall.syncWake)
+    #expect(seen.raw[1].words[1] == 1)
+    #expect(OwnerLock.tryLock(word, thread: 8))
+  }
+}

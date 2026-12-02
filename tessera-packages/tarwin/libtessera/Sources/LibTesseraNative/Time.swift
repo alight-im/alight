@@ -1,0 +1,138 @@
+import LibTesseraTarwin
+import TarwinABI
+import TarwinTime
+
+// LibTessera.md section 8.
+
+public enum Clock: UInt32, Sendable {
+  case monotonic = 0
+  case boottime = 1
+  case realtime = 2
+  case processCpu = 3
+  case threadCpu = 4
+}
+
+public struct RealtimeDetails: Equatable, Sendable {
+  public var monotonicOffset: Int64
+  public var synchronised: Bool
+  public var lastSet, errorBound: UInt64
+  public static let byteCount = 32
+  public init(wire b: UnsafeRawBufferPointer) {
+    monotonicOffset = Wire.i64(b, 0)
+    synchronised = Wire.u8(b, 8) != 0
+    lastSet = Wire.u64(b, 16)
+    errorBound = Wire.u64(b, 24)
+  }
+}
+
+public struct TimerOptions: OptionSet, Sendable {
+  public var rawValue: UInt32
+  public init(rawValue: UInt32) { self.rawValue = rawValue }
+  /// The timer wakes the system from sleep.
+  public static let wake = TimerOptions(rawValue: 1 << 0)
+}
+
+/// The architectural counter the time page is calibrated against:
+/// `CNTVCT_EL0`, the invariant TSC, or `time` (Tarwin.md section 17.1). The
+/// image supplies the one instruction; it must be ordered against memory
+/// loads, as the page's sequence check requires.
+public protocol CounterSource {
+  func ticks() -> UInt64
+}
+
+/// The kernel time page mapped into every process (Tarwin.md section 10.4).
+/// `Monotonic`, `Boottime` and `Realtime` come from it with no system call.
+public struct TimePage<C: CounterSource> {
+  public let counter: C
+  private let reader: TimePageReader
+
+  /// `page` is the whole mapped time page, at its page-aligned address.
+  public init?(page: UnsafeRawBufferPointer, counter: C) {
+    guard let reader = TimePageReader(page: page) else { return nil }
+    self.reader = reader
+    self.counter = counter
+  }
+
+  /// Where the kernel maps the page: the first page of the shared region at
+  /// the top of the user range (Appendix A.2).
+  public static func address(userRangeBits: UInt64) -> UInt64? {
+    TimePageReader.address(userRangeBits: userRangeBits)
+  }
+
+  /// Nil when the page cannot answer: a CPU clock, a suspended or torn
+  /// page, or `Realtime` before the time service has set it.
+  @inline(__always)
+  public func read(_ clock: Clock) -> UInt64? {
+    guard clock.rawValue <= Clock.realtime.rawValue else { return nil }
+    let counter = self.counter
+    guard let time = reader.read(counter: { counter.ticks() }) else { return nil }
+    switch clock {
+    case .monotonic: return time.monotonic
+    case .boottime: return time.boot
+    default: return time.utc
+    }
+  }
+}
+
+extension LibTessera {
+  /// `Time.read` through the kernel. Use the `page:` form on the hot path.
+  public mutating func timeRead(_ clock: Clock) throws(TesseraError) -> UInt64 {
+    try call(TarwinCall.timeRead, UInt64(clock.rawValue)).first
+  }
+
+  /// `Time.read` with no system call whenever the time page can answer;
+  /// the kernel is asked only for CPU clocks and for a page it is rewriting.
+  @inline(__always)
+  public mutating func timeRead<C: CounterSource>(_ clock: Clock, page: TimePage<C>)
+    throws(TesseraError) -> UInt64
+  {
+    if let now = page.read(clock) { return now }
+    return try timeRead(clock)
+  }
+
+  public mutating func timeResolution(_ clock: Clock) throws(TesseraError) -> UInt64 {
+    try call(TarwinCall.timeResolution, UInt64(clock.rawValue)).first
+  }
+
+  public mutating func timeRealtimeDetails() throws(TesseraError) -> RealtimeDetails {
+    try withRecord(RealtimeDetails.byteCount) { (bytes) throws(TesseraError) in
+      _ = try call(TarwinCall.timeRealtimeDetails, address(bytes.baseAddress))
+      return RealtimeDetails(wire: UnsafeRawBufferPointer(bytes))
+    }
+  }
+
+  // MARK: Timer
+
+  /// Timers run on `Monotonic` or `Boottime` only.
+  public mutating func timerCreate(clock: Clock) throws(TesseraError) -> Handle {
+    guard clock == .monotonic || clock == .boottime else { throw TesseraError(.invalidArgument) }
+    return Handle(raw: try call(TarwinCall.timerCreate, UInt64(clock.rawValue)).first)
+  }
+
+  /// Arms a one-shot timer, replacing any earlier arming. The completion
+  /// has kind `Timer`, result0 = 1 and result1 = the instant it fired.
+  public mutating func timerSet(
+    _ timer: Handle, deadline: UInt64, slack: UInt64 = 0, options: TimerOptions = [],
+    port: Handle, key: UInt64
+  ) throws(TesseraError) {
+    _ = try call(
+      TarwinCall.timerSet, timer.raw, deadline, slack, UInt64(options.rawValue), port.raw, key)
+  }
+
+  /// Arms a periodic timer; each completion carries the expirations since
+  /// the last one in result0 and has `MORE` set.
+  public mutating func timerSetPeriodic(
+    _ timer: Handle, first: UInt64, period: UInt64, slack: UInt64 = 0,
+    options: TimerOptions = [], port: Handle, key: UInt64
+  ) throws(TesseraError) {
+    guard period != 0 else { throw TesseraError(.invalidArgument) }
+    _ = try callWide(
+      TarwinCall.timerSetPeriodic, count: 7,
+      (timer.raw, first, period, slack, UInt64(options.rawValue), port.raw, key, 0, 0, 0, 0, 0))
+  }
+
+  /// True when a pending arming was cancelled before it fired.
+  public mutating func timerCancel(_ timer: Handle) throws(TesseraError) -> Bool {
+    try call(TarwinCall.timerCancel, timer.raw).first != 0
+  }
+}
