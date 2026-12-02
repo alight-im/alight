@@ -36,12 +36,14 @@ grep -F 'Blit passed' "$log" >/dev/null
 grep -F 'Hosted, no booted guest' "$log" >/dev/null
 # The bounded failure and adversarial-input cases are part of the hosted
 # pass: stale completions, an out-of-order release, indeterminate or never-
-# submitted commands, an expired deadline, a GPU failure event, a drain
-# timeout, malformed wire input and resource-authority refusal.
+# submitted commands, an expired deadline, execution-deadline enforcement
+# at the pre-commit resample, a GPU failure event, a drain timeout,
+# malformed wire input and resource-authority refusal.
 grep -F 'Stale-completion recovery passed' "$log" >/dev/null
 grep -F 'Out-of-order release recovery passed' "$log" >/dev/null
 grep -F 'Indeterminate submission recovery passed' "$log" >/dev/null
 grep -F 'Deadline refusal passed' "$log" >/dev/null
+grep -F 'Execution-deadline enforcement passed' "$log" >/dev/null
 grep -F 'GPU failure recovery passed' "$log" >/dev/null
 grep -F 'Drain-timeout recovery passed' "$log" >/dev/null
 grep -F 'Malformed-wire rejection passed' "$log" >/dev/null
