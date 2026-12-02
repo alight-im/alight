@@ -16,14 +16,32 @@ public protocol ChannelUserInput {
   ) -> CallResult?
 }
 
-public struct ChannelWriteCalls<S: ChannelNamespace, M: ChannelUserInput, L: HandleRetirement>:
-  CallProvider
-{
-  public var space: S, memory: M, lifecycle: L
-  public init(space: S, memory: M, lifecycle: L) {
+/// Copy-only page-transfer boundary for compositions that have not yet wired
+/// the memory manager. Its zero page size makes every payload ineligible for
+/// the §16.1 copy-on-write path; it is not a conforming production transfer
+/// owner for large aligned channel messages.
+public struct ChannelWriteNoPageTransfers: ChannelPageTransfers {
+  public var pageSize: UInt64 { 0 }
+  public init() {}
+  public mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    .internalFailure
+  }
+  public mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+  public mutating func releaseCopyOnWrite(_ token: UInt64) {}
+}
+
+public struct ChannelWriteCalls<
+  S: ChannelNamespace, M: ChannelUserInput, L: HandleRetirement,
+  T: ChannelPageTransfers
+>: CallProvider {
+  public var space: S, memory: M, lifecycle: L, transfers: T
+  public init(space: S, memory: M, lifecycle: L, transfers: T) {
     self.space = space
     self.memory = memory
     self.lifecycle = lifecycle
+    self.transfers = transfers
   }
   public func argumentCount(for n: UInt64) -> UInt32? { n == TarwinCall.channelWrite ? 5 : nil }
   public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
@@ -39,7 +57,14 @@ public struct ChannelWriteCalls<S: ChannelNamespace, M: ChannelUserInput, L: Han
     guard count == 0 || words[3] & 7 == 0,
       let names = span(words[3], count * 8, within: memory.userRange)
     else { return failure(1) }
-    let bytes = length <= 65536 ? span(words[1], length, within: memory.userRange) : nil
+    let byteSpan = length <= 65536 ? span(words[1], length, within: memory.userRange) : nil
+    let copyOnWrite = byteSpan != nil
+      && channelCopyOnWriteEligible(
+        address: words[1], byteCount: Int(length), pageSize: transfers.pageSize)
+    // An eligible large payload must not be copied into immutable capture
+    // storage first: §16.1 allows exactly one kernel-copy conversion, and the
+    // copy-on-write path is zero payload copies into the circular buffer.
+    let bytes = copyOnWrite ? nil : byteSpan
     // §9.3.2: prove the channel's type and Write right before copying user
     // memory. Resolve again under the pair/table locks before acting.
     let preflight = space.withPair(named: channel) { pair, table, notify in
@@ -63,6 +88,14 @@ public struct ChannelWriteCalls<S: ChannelNamespace, M: ChannelUserInput, L: Han
             case .found(let grant):
               grant.drop { _ in preconditionFailure("lost locked transfer reference") }
             }
+          }
+          if copyOnWrite {
+            return channelResult(
+              pair.sendCopyOnWrite(
+                from: end, address: words[1], byteCount: Int(length), names: handles,
+                transfers: &transfers, table: &table,
+                invalidate: { lifecycle.invalidate($0) }, retire: { lifecycle.retire($0) },
+                notify: notify))
           }
           if bytes != nil, let data, UInt64(data.count) == length {
             return channelResult(

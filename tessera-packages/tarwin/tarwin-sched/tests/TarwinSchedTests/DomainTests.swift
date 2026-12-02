@@ -343,6 +343,36 @@ final class TarwinSchedTests: XCTestCase {
         fractionPpb(numerator: numerator, denominator: denominator, roundingUp: false),
         expected)
     }
+    // Exercise the full width of monotonic-time and reservation inputs. The
+    // ppb quotient still fits in thirty bits because the fraction is at most
+    // one, even when both source operands occupy all 64 bits.
+    let directProductLimit = UInt64.max / 1_000_000_000
+    for numerator in [
+      directProductLimit - 1, directProductLimit, directProductLimit + 1,
+      directProductLimit + 1_000_000_000,
+    ] {
+      let denominator = numerator + 1
+      let product = numerator.multipliedFullWidth(by: 1_000_000_000)
+      let division = denominator.dividingFullWidth(product)
+      XCTAssertEqual(
+        fractionPpb(numerator: numerator, denominator: denominator, roundingUp: false),
+        division.quotient)
+      XCTAssertEqual(
+        fractionPpb(numerator: numerator, denominator: denominator, roundingUp: true),
+        division.quotient + (division.remainder == 0 ? 0 : 1))
+    }
+    for _ in 0..<256 {
+      let denominator = next() % UInt64.max + 1
+      let numerator = next() % denominator
+      let product = numerator.multipliedFullWidth(by: 1_000_000_000)
+      let division = denominator.dividingFullWidth(product)
+      XCTAssertEqual(
+        fractionPpb(numerator: numerator, denominator: denominator, roundingUp: false),
+        division.quotient)
+      XCTAssertEqual(
+        fractionPpb(numerator: numerator, denominator: denominator, roundingUp: true),
+        division.quotient + (division.remainder == 0 ? 0 : 1))
+    }
 
     // The cluster aggregate helper keeps sums wider than UInt64 exact. These
     // oracle cases cross the 64-bit limb boundary and cover empty, full,

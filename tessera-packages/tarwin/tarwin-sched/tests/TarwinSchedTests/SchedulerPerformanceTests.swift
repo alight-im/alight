@@ -1,5 +1,6 @@
-import TarwinSched
 import XCTest
+
+@testable import TarwinSched
 
 private final class BenchmarkMachine: SchedulerMachine {
   func save(thread: UInt64) {}
@@ -149,6 +150,34 @@ final class SchedulerPerformanceTests: XCTestCase {
         XCTAssertEqual(heart.serviceTime(2, now: now), now)
       }
     }
+  }
+
+  /// Parts-per-billion conversion sits inside deadline admission,
+  /// utilization sampling and work-interval scaling. Measure it over realtime
+  /// periods in the scheduler's normal millisecond domain, with budgets filling
+  /// the whole legal utilization range. The conversion must not fall back to
+  /// digit-by-digit long division merely because it also supports wider inputs.
+  func testFractionPpbBenchmarkAtDeadlinePeriodOperands() {
+    var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+    func next() -> UInt64 {
+      state = state &* 6364136223846793005 &+ 1442695040888963407
+      return state
+    }
+    var operands: [(UInt64, UInt64)] = []
+    for _ in 0..<256 {
+      let denominator = 1_000_000 + next() % 20_000_000
+      operands.append((next() % denominator, denominator))
+    }
+    var observed: UInt64 = 0
+    measure {
+      for _ in 0..<512 {
+        for (numerator, denominator) in operands {
+          observed &+= fractionPpb(
+            numerator: numerator, denominator: denominator, roundingUp: true)
+        }
+      }
+    }
+    XCTAssertNotEqual(observed, 0)
   }
 
   /// Migration snapshotting includes the queue's accounting barrier and must

@@ -185,7 +185,7 @@ private func queuedWrite(
         var gate = RegisterGate(
           calls: ChannelWriteCalls(
             space: PrivatePair(pair: qp, table: tp),
-            memory: memory, lifecycle: Lifecycle()))
+            memory: memory, lifecycle: Lifecycle(), transfers: ChannelWriteNoPageTransfers()))
         let r = NativeChannels.write(
           writer, bytes: .init(memory.b), names: .init(memory.h), gate: &gate)
         return r.status == 0 && gate.calls.lifecycle.removed == hp.pointee

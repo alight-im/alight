@@ -5,6 +5,8 @@
  * test harness's output and exit mechanism.
  */
 
+#include "../../Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Layout.h"
+
 .macro LOADQ n
     ldr q\n, [x9, #(16*\n)]
 .endm
@@ -373,8 +375,8 @@ exit_failure_block: .quad 0x20026, 1
 
 .section .bss,"aw",%nobits
 .balign 16
-context_a: .space 656
-context_b: .space 656
+context_a: .space TARWIN_CONTEXT_SIZE
+context_b: .space TARWIN_CONTEXT_SIZE
 thread_shadow_initial: .space 16
 thread_phase: .space 8
 vector_scratch: .space 16

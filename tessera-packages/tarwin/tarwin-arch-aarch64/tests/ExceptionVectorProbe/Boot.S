@@ -4,6 +4,8 @@
  * the harness output/exit mechanism; the code under test is Entry.S.
  */
 
+#include "../../Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Layout.h"
+
 .section .text.boot,"ax"
 .balign 16
 .globl _start
@@ -20,10 +22,10 @@ _start:
      */
     adr x9, percpu_control
     adr x10, exception_stack_top
-    str x10, [x9, #0]
-    str xzr, [x9, #8]
-    str xzr, [x9, #16]
-    str xzr, [x9, #24]
+    str x10, [x9, #TARWIN_PERCPU_EXCEPTION_TOP]
+    str xzr, [x9, #TARWIN_PERCPU_EXCEPTION_NESTING]
+    str xzr, [x9, #TARWIN_PERCPU_USER_GCS]
+    str xzr, [x9, #TARWIN_PERCPU_MTE]
     msr tpidr_el1, x9
 
     adr x0, tarwin_aarch64_vectors
@@ -224,7 +226,7 @@ exit_block: .quad 0x20026, 0
 
 .section .bss,"aw",%nobits
 .balign 16
-percpu_control: .space 32
+percpu_control: .space TARWIN_PERCPU_CONTROL_SIZE
 dispatch_depth: .space 8
 nested_done: .space 8
 outer_frame: .space 8

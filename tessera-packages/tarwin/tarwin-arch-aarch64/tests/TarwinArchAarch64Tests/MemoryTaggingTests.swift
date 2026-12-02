@@ -198,6 +198,9 @@ import Testing
   let packageRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
   let source = try String(contentsOf: packageRoot.appendingPathComponent("Sources/TarwinArchAarch64Asm/Entry.S"), encoding: .utf8)
+  let layout = try String(
+    contentsOf: packageRoot.appendingPathComponent(
+      "Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Layout.h"), encoding: .utf8)
   for symbol in [
     "tarwin_aarch64_mte_read_rgsr", "tarwin_aarch64_mte_write_rgsr",
     "tarwin_aarch64_mte_read_gcr", "tarwin_aarch64_mte_write_gcr",
@@ -220,7 +223,7 @@ import Testing
   #expect(source.contains("msr tfsre0_el1, xzr"))
   #expect(source.contains("msr tfsr_el2, xzr"))
   #expect(source.contains("str x14, [x0, #TARWIN_CONTEXT_MTE_FAULTS]"))
-  #expect(source.contains(".equ TARWIN_CONTEXT_SIZE, 656"))
+  #expect(layout.contains(".equ TARWIN_CONTEXT_SIZE, 656"))
   #expect(source.contains(".arch_extension memtag"))
 }
 

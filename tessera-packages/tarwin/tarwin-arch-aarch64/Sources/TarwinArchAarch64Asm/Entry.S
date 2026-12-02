@@ -7,6 +7,8 @@
  */
 #if defined(__aarch64__)
 
+#include "include/TarwinArchAarch64Layout.h"
+
 /* The mandatory aarch64.base profile of TVISA §30.2 is Armv8.5-A with BTI and
  * pointer authentication, plus PAN and the EL2 system-register CPU-interface
  * controls used below.  Spell the assembly baseline explicitly: a host
@@ -60,30 +62,6 @@
     str x8, [x17], #8
 .endm
 
-.equ TARWIN_CONTEXT_SIZE, 656
-.equ TARWIN_CONTEXT_SP, 96
-.equ TARWIN_CONTEXT_FPCR, 104
-.equ TARWIN_CONTEXT_FPSR, 112
-.equ TARWIN_CONTEXT_GCSPR, 120
-.equ TARWIN_CONTEXT_MTE_FAULTS, 640
-.equ TARWIN_CONTEXT_Q0, 128
-
-.equ TARWIN_FRAME_SIZE, 832
-.equ TARWIN_FRAME_ALLOC, 848      /* frame plus 16 bytes of entry metadata */
-.equ TARWIN_FRAME_TOTAL, 864      /* frame allocation plus entry scratch */
-.equ TARWIN_FRAME_KIND, 832
-.equ TARWIN_FRAME_FAR, 840
-.equ TARWIN_FRAME_SP, 248
-.equ TARWIN_FRAME_ELR, 256
-.equ TARWIN_FRAME_SPSR, 264
-.equ TARWIN_FRAME_ESR, 272
-.equ TARWIN_FRAME_TPIDR, 280
-.equ TARWIN_FRAME_FPCR, 288
-.equ TARWIN_FRAME_FPSR, 296
-.equ TARWIN_FRAME_USER_GCSPR, 304
-.equ TARWIN_FRAME_Q0, 320
-.equ TARWIN_VECTOR_TEMP, 96
-
 /* Per-CPU exception control at TPIDR_EL1.  The composition publishes a
  * 16-byte-aligned exception/interrupt stack top at offset 0 before installing
  * the vector table.  Offset 8 is the nesting count, owned exclusively by the
@@ -91,11 +69,8 @@
  * a dispatcher may unmask interrupts while still running on the per-CPU stack.
  * Offset 16 is nonzero only after FEAT_GCS has been proven machine-wide and
  * user GCS execution has been enabled; it gates every optional GCSPR_EL0 access.
+ * Offset 24 is the exact MTE gate described by ArmPerCPUExceptionLayout.
  */
-.equ TARWIN_PERCPU_EXCEPTION_TOP, 0
-.equ TARWIN_PERCPU_EXCEPTION_NESTING, 8
-.equ TARWIN_PERCPU_USER_GCS, 16
-.equ TARWIN_PERCPU_MTE, 24
 
 /* Reset-resistant initial boot stack storage.  tarboot and the gated memory
  * composition are responsible for the guard mappings demanded by Tarwin

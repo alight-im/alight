@@ -10,7 +10,8 @@ private final class PairOwner: ChannelNamespace {
   let heads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 4)
   let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 8)
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
-  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 16, alignment: 8)
+  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 128 * 1024, alignment: 4096)
+  let transferSlots = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
   let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: 128)
   var pair: ChannelPair, table: HandleTable
   init() {
@@ -22,15 +23,18 @@ private final class PairOwner: ChannelNamespace {
           kind: i == 3 ? TarwinKind.port : TarwinKind.channel, maximumRights: 15)!)
     }
     lengths.initialize(repeating: .init())
+    transferSlots.initialize(repeating: 0)
     table = HandleTable(storage: cells, salt: 4)!
     let lengths = self.lengths
     let payload = self.payload
     let grants = self.grants
+    let transferSlots = self.transferSlots
     func fifo(_ i: Int) -> ChannelQueue {
       ChannelQueue(
         lengths: .init(rebasing: lengths[i...i]),
-        bytes: .init(rebasing: payload[(8 * i)..<(8 * i + 8)]),
-        grants: .init(start: grants.baseAddress! + 64 * i, count: 64))!
+        bytes: .init(rebasing: payload[(64 * 1024 * i)..<(64 * 1024 * i + 64 * 1024)]),
+        grants: .init(start: grants.baseAddress! + 64 * i, count: 64),
+        transfers: .init(rebasing: transferSlots[i...i]))!
     }
     pair = ChannelPair(a: .init(heads), b: .init(heads + 1), toA: fifo(0), toB: fifo(1))!
   }
@@ -46,6 +50,8 @@ private final class PairOwner: ChannelNamespace {
     lengths.deinitialize()
     lengths.deallocate()
     payload.deallocate()
+    transferSlots.deinitialize()
+    transferSlots.deallocate()
     grants.deallocate()
   }
   func install(_ index: Int, rights: UInt64) -> UInt64 {
@@ -91,7 +97,7 @@ private final class Output: ChannelUserOutput {
 }
 
 private struct Capture: ChannelUserInput {
-  let userRange: Range<UInt64> = 1..<0x4000
+  let userRange: Range<UInt64> = 1..<0x20000
   var names: [UInt64] = [], data: [UInt8] = [3, 7]
   var fault = false
   var calls = 0
@@ -108,6 +114,20 @@ private struct Capture: ChannelUserInput {
   }
 }
 
+private final class CowTransfers: ChannelPageTransfers {
+  var pageSize: UInt64 { 4096 }
+  var captures: [(UInt64, Int)] = []
+  var releases: [UInt64] = []
+  func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    captures.append((address, byteCount))
+    return .captured(UInt64(captures.count))
+  }
+  func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { true }
+  func releaseCopyOnWrite(_ token: UInt64) { releases.append(token) }
+}
+
 private struct Events: HandleRetirement {
   var removed: [UInt64] = []
   mutating func invalidate(_ name: UInt64) { removed.append(name) }
@@ -121,7 +141,7 @@ final class WriteTests: XCTestCase {
     let writer = owner.install(0, rights: 8)
     let readOnly = owner.install(1, rights: 4)
     let denied = owner.install(2, rights: 4)
-    var calls = ChannelWriteCalls(space: owner, memory: Capture(), lifecycle: Events())
+    var calls = ChannelWriteCalls(space: owner, memory: Capture(), lifecycle: Events(), transfers: ChannelWriteNoPageTransfers())
     func send(_ name: UInt64, _ handles: [UInt64], length: UInt64 = 2, address: UInt64 = 0x2000)
       -> UInt32
     {
@@ -153,11 +173,37 @@ final class WriteTests: XCTestCase {
     XCTAssertEqual(calls.lifecycle.removed, [first, second, accepted, full, closed])
   }
 
+  func testLargeAlignedWriteUsesCopyOnWriteWithoutPayloadCapture() {
+    let owner = PairOwner()
+    let writer = owner.install(0, rights: 8)
+    let transfers = CowTransfers()
+    var input = Capture()
+    input.data = []
+    var calls = ChannelWriteCalls(
+      space: owner, memory: input, lifecycle: Events(), transfers: transfers)
+    let invalid = [writer, 0x3_0000, UInt64(16 * 1024), 0, 0].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.channelWrite, words: $0)
+    }
+    XCTAssertEqual(invalid.code, 1)
+    XCTAssertTrue(calls.transfers.captures.isEmpty)
+    let result = [writer, 0x2000, UInt64(16 * 1024), 0, 0].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.channelWrite, words: $0)
+    }
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(calls.transfers.captures.count, 1)
+    XCTAssertEqual(calls.transfers.captures.first?.0, 0x2000)
+    XCTAssertEqual(calls.transfers.captures.first?.1, 16 * 1024)
+    XCTAssertEqual(owner.pair.peek(at: .b)?.bytes, 16 * 1024)
+    var transferOwner = calls.transfers
+    owner.pair.close(.b, transfers: &transferOwner, retire: { _ in XCTFail() }, notify: { _ in })
+    XCTAssertEqual(transferOwner.releases.count, 1)
+  }
+
   func testSendingEndpointItselfTransfersLikeAnyTransferableHandle() {
     let owner = PairOwner()
     let writer = owner.install(0, rights: 8)
     let endpoint = owner.install(0, rights: 2)
-    var calls = ChannelWriteCalls(space: owner, memory: Capture(), lifecycle: Events())
+    var calls = ChannelWriteCalls(space: owner, memory: Capture(), lifecycle: Events(), transfers: ChannelWriteNoPageTransfers())
     calls.memory.names = [endpoint]
     let sent = [writer, 0x1000, 2, 0x2000, 1].withUnsafeBufferPointer {
       calls.invoke(number: TarwinCall.channelWrite, words: $0)
