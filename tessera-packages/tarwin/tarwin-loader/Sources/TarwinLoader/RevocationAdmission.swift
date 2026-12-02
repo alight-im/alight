@@ -84,6 +84,8 @@ public func validateCertificateChainSignaturesWithRevocations(
     verify: verify)
 }
 
+
+
 /// True when note 1's exact 32-byte build identifier is revoked. Malformed
 /// evidence fails closed; note preflight normally makes the malformed case
 /// unreachable.
@@ -96,4 +98,3 @@ public func nativeImageBuildIdentifierRevoked(
   else { return true }
   return revocations.buildIdentifierRevoked(identifier)
 }
-
