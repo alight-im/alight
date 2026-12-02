@@ -1,14 +1,10 @@
-/// Populate a private image reservation from its validated PT_LOAD segments.
-///
-/// `file` must be the same immutable image that produced `image`, and must
-/// not overlap the exclusive `memory`. The caller must authenticate and
-/// authorize the image separately. This initializes bytes only: it does not
-/// establish mappings, relocate slots, seal RELRO or grant execute permission.
-///
-/// Segment geometry and all file and reservation extents are checked before
-/// any write. On success holes, BSS and remaining reservation bytes are zero;
-/// on false the reservation is unchanged.
-public func installImageSegments(
+/// Validate every file, header, segment-order, overlap and reservation
+/// constraint of `installImageSegments` without writing memory. `file` must
+/// be the same immutable image that produced `image` and must not overlap the
+/// exclusive `memory`. With immutable file bytes and exclusive memory a true
+/// result means installation cannot fail later. This is structural evidence
+/// only, never image authentication or authorization.
+public func validateImageSegmentInstallation(
   _ image: InspectedImage, file: UnsafeRawBufferPointer, memory: UnsafeMutableRawBufferPointer
 ) -> Bool {
   let headers = image.programHeaders
@@ -32,7 +28,23 @@ public func installImageSegments(
       return false
     }
   }
-  guard order.seen else { return false }
+  return order.seen
+}
+
+/// Populate a private image reservation from its validated PT_LOAD segments.
+///
+/// The caller must authenticate and authorize the image separately. This
+/// initializes bytes only: it does not establish mappings, relocate
+/// slots, seal RELRO or grant execute permission. Validation is the exactly
+/// corresponding `validateImageSegmentInstallation` operation and precedes the
+/// first write. On success holes, BSS and remaining reservation bytes are
+/// zero; on false the reservation is unchanged.
+public func installImageSegments(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, memory: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard validateImageSegmentInstallation(image, file: file, memory: memory) else { return false }
+  let headers = image.programHeaders
+  let reader = ELFReader(bytes: file)
   for i in 0..<memory.count { memory[i] = 0 }
   for at in stride(from: headers.lowerBound, to: headers.upperBound, by: 56)
   where reader.u32(at) == 1 {

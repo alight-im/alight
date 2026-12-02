@@ -272,4 +272,99 @@ private func checkPlacement(_ set: W1BootSet) {
           return nil
         }))
   }
+  checkUserInstall(set, plan: plan)
+}
+
+private struct W1ProbeSigner: StoragePointerSigner {
+  var calls: [(target: UInt64, modifier: UInt64)] = []
+  var fails = false
+
+  mutating func sign(target: UInt64, modifier: UInt64) -> UInt64? {
+    calls.append((target, modifier))
+    return fails ? nil : target ^ (modifier &<< 1) ^ 0x5a00_0000_0000_0000
+  }
+}
+
+private func checkUserInstall(_ set: W1BootSet, plan: W1AddressPlan) {
+  var process = [UInt8](repeating: 0xa5, count: Int(set.process.layout.reservationBytes))
+  var library = [UInt8](repeating: 0xa5, count: Int(set.library.layout.reservationBytes))
+  var signer = W1ProbeSigner()
+  let installed = process.withUnsafeMutableBytes { pm in
+    library.withUnsafeMutableBytes { lm in
+      set.installUserImages(plan: plan, processMemory: pm, libraryMemory: lm, signer: &signer)
+    }
+  }
+  XCTAssertTrue(installed)
+  XCTAssertEqual(signer.calls.count, 1)
+  XCTAssertEqual(signer.calls.first?.target, plan.targetAddress)
+  XCTAssertEqual(signer.calls.first?.modifier, plan.storageModifier)
+
+  func expectImage(_ memory: [UInt8], _ member: W1UserMember, importSlot: Bool) {
+    var expected = [UInt8](repeating: 0, count: memory.count)
+    for at in stride(
+      from: member.layout.image.programHeaders.lowerBound,
+      to: member.layout.image.programHeaders.upperBound, by: 56
+    ) {
+      let kind = UInt32(littleEndian: member.bytes.loadUnaligned(fromByteOffset: at, as: UInt32.self))
+      guard kind == 1 else { continue }
+      let file = Int(UInt64(littleEndian: member.bytes.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self)))
+      let fileCount = Int(UInt64(littleEndian: member.bytes.loadUnaligned(fromByteOffset: at + 32, as: UInt64.self)))
+      let virtual = Int(UInt64(littleEndian: member.bytes.loadUnaligned(fromByteOffset: at + 16, as: UInt64.self)))
+      expected.replaceSubrange(virtual..<virtual + fileCount, with: member.bytes[file..<file + fileCount])
+    }
+    if importSlot {
+      // The import slot is the only post-copy mutation in this restricted pair.
+      let slot = Int(set.binding.slotRVA)
+      let signed = plan.targetAddress ^ (plan.storageModifier &<< 1) ^ 0x5a00_0000_0000_0000
+      expected.replaceSubrange(slot..<slot + 8, with: withUnsafeBytes(of: signed.littleEndian) { Array($0) })
+    }
+    XCTAssertEqual(memory, expected)
+  }
+  expectImage(process, set.process, importSlot: true)
+  expectImage(library, set.library, importSlot: false)
+
+  process = [UInt8](repeating: 0xa5, count: process.count)
+  library = [UInt8](repeating: 0xa5, count: library.count)
+  var failing = W1ProbeSigner(fails: true)
+  let originalProcess = process
+  let originalLibrary = library
+  let refused = process.withUnsafeMutableBytes { pm in
+    library.withUnsafeMutableBytes { lm in
+      set.installUserImages(plan: plan, processMemory: pm, libraryMemory: lm, signer: &failing)
+    }
+  }
+  XCTAssertFalse(refused)
+  XCTAssertEqual(process, originalProcess)
+  XCTAssertEqual(library, originalLibrary)
+
+  var short = [UInt8](repeating: 0, count: process.count - 1)
+  let shortRefused = short.withUnsafeMutableBytes { pm in
+    library.withUnsafeMutableBytes { lm in
+      set.installUserImages(plan: plan, processMemory: pm, libraryMemory: lm, signer: &signer)
+    }
+  }
+  XCTAssertFalse(shortRefused)
+  XCTAssertEqual(short, [UInt8](repeating: 0, count: short.count))
+
+  process = [UInt8](repeating: 0xa5, count: process.count)
+  var shortLibrary = [UInt8](repeating: 0, count: library.count - 1)
+  let shortLibraryRefused = process.withUnsafeMutableBytes { pm in
+    shortLibrary.withUnsafeMutableBytes { lm in
+      set.installUserImages(plan: plan, processMemory: pm, libraryMemory: lm, signer: &signer)
+    }
+  }
+  XCTAssertFalse(shortLibraryRefused)
+  XCTAssertEqual(process, [UInt8](repeating: 0xa5, count: process.count))
+  XCTAssertEqual(shortLibrary, [UInt8](repeating: 0, count: shortLibrary.count))
+
+  var overlap = [UInt8](repeating: 0x5a, count: process.count)
+  let overlapRefused = overlap.withUnsafeMutableBytes { bytes in
+    set.installUserImages(
+      plan: plan,
+      processMemory: bytes,
+      libraryMemory: .init(rebasing: bytes[..<library.count]),
+      signer: &signer)
+  }
+  XCTAssertFalse(overlapRefused)
+  XCTAssertEqual(overlap, [UInt8](repeating: 0x5a, count: overlap.count))
 }

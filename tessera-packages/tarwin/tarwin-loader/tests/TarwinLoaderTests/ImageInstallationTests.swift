@@ -37,11 +37,17 @@ final class ImageInstallationTests: XCTestCase {
     })
     XCTAssertEqual(shared, original)
     var memory = [UInt8](repeating: 0xa5, count: 0x4000)
+    func validate() -> Bool {
+      file.withUnsafeBytes { bytes in
+        memory.withUnsafeMutableBytes { validateImageSegmentInstallation(image, file: bytes, memory: $0) }
+      }
+    }
     func install() -> Bool {
       file.withUnsafeBytes { bytes in
         memory.withUnsafeMutableBytes { installImageSegments(image, file: bytes, memory: $0) }
       }
     }
+    XCTAssertTrue(validate())
     XCTAssertTrue(install())
     var expected = [UInt8](repeating: 0, count: memory.count)
     expected[0..<5] = [1, 2, 3, 4, 5]
@@ -51,18 +57,22 @@ final class ImageInstallationTests: XCTestCase {
     memory = [UInt8](repeating: 0xa5, count: memory.count)
     let before = memory
     put(0x3000, at: 120 + 8, count: 8)
+    XCTAssertFalse(validate())
     XCTAssertFalse(install(), "late file extent exceeds the source")
     XCTAssertEqual(memory, before)
     put(0x2000, at: 120 + 8, count: 8)
     put(0x2001, at: 120 + 40, count: 8)
+    XCTAssertFalse(validate())
     XCTAssertFalse(install(), "late memory extent exceeds the reservation")
     XCTAssertEqual(memory, before)
     put(0x1000, at: 120 + 40, count: 8)
     put(7, at: 120 + 4, count: 4)
+    XCTAssertFalse(validate())
     XCTAssertFalse(install(), "writable executable loads are refused")
     XCTAssertEqual(memory, before)
     put(6, at: 120 + 4, count: 4)
     put(0, at: 120 + 32, count: 8)
+    XCTAssertTrue(validate())
     XCTAssertTrue(install(), "a BSS-only load is zero-filled")
     expected[0x2000..<0x2003] = [0, 0, 0]
     XCTAssertEqual(memory, expected)
