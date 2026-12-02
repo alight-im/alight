@@ -1,11 +1,18 @@
-/// Normalized kernel policy. The ABI decoder resolves "inherit" before
-/// constructing this value. Larger QoS, band and I/O ranks are more privileged.
+/// Normalized kernel policy. ABI decoders resolve ordinary inherited axes
+/// before constructing this value; realtime nil is itself the normalized
+/// no-additional-constraint form. Larger QoS, band and I/O ranks are more
+/// privileged.
 public struct JobLimits: Equatable, Sendable {
   public var processes: UInt32
   public var threadsPerProcess: UInt32
   public var handlesPerProcess: UInt32
   public var footprint: UInt64
   public var cpuShare: UInt32
+  /// Cap on the total deadline-class reservation processes in this job may
+  /// hold at once, in parts per billion of one core. Nil states that the job
+  /// adds no cap of its own and inherits its ancestry; a value, including
+  /// `.max`, is an explicit ceiling for tightening validation.
+  public var realtimeLimitPpb: UInt64?
   public var maxQos: UInt8
   public var jetsamBand: UInt8
   public var ioRank: UInt8
@@ -16,14 +23,15 @@ public struct JobLimits: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public init(
     processes: UInt32, threadsPerProcess: UInt32, handlesPerProcess: UInt32,
-    footprint: UInt64, cpuShare: UInt32, maxQos: UInt8, jetsamBand: UInt8,
-    ioRank: UInt8, entitlements: UInt64, denials: UInt32, killOnClose: Bool
+    footprint: UInt64, cpuShare: UInt32, realtimeLimitPpb: UInt64? = nil, maxQos: UInt8,
+    jetsamBand: UInt8, ioRank: UInt8, entitlements: UInt64, denials: UInt32, killOnClose: Bool
   ) {
     self.processes = processes
     self.threadsPerProcess = threadsPerProcess
     self.handlesPerProcess = handlesPerProcess
     self.footprint = footprint
     self.cpuShare = cpuShare
+    self.realtimeLimitPpb = realtimeLimitPpb
     self.maxQos = maxQos
     self.jetsamBand = jetsamBand
     self.ioRank = ioRank
@@ -31,6 +39,37 @@ public struct JobLimits: Equatable, Sendable {
     self.denials = denials
     self.killOnClose = killOnClose
   }
+  @_semantics("tarwin.context.any")
+  private static func inheritedRealtimeLimit(_ own: UInt64?, _ ancestor: UInt64?) -> UInt64? {
+    switch (own, ancestor) {
+    case let (own?, ancestor?): min(own, ancestor)
+    case let (own?, nil): own
+    case let (nil, ancestor?): ancestor
+    case (nil, nil): nil
+    }
+  }
+
+  /// Whether every axis is no wider than `other`. For realtime, nil is the
+  /// normalized representation of no additional job constraint, so it is
+  /// within every ceiling; an explicit value must tighten an explicit
+  /// ancestor ceiling. Other axes have already been resolved by their ABI
+  /// decoders and therefore compare directly.
+  @_semantics("tarwin.context.any")
+  fileprivate func withinCeiling(_ other: Self) -> Bool {
+    let realtimeWithin: Bool
+    if let own = realtimeLimitPpb, let ancestor = other.realtimeLimitPpb {
+      realtimeWithin = own <= ancestor
+    } else {
+      realtimeWithin = true
+    }
+    return processes <= other.processes && threadsPerProcess <= other.threadsPerProcess
+      && handlesPerProcess <= other.handlesPerProcess && footprint <= other.footprint
+      && cpuShare <= other.cpuShare && realtimeWithin && maxQos <= other.maxQos
+      && jetsamBand <= other.jetsamBand && ioRank <= other.ioRank
+      && entitlements & ~other.entitlements == 0 && denials & ~other.denials == 0
+      && (!other.killOnClose || killOnClose)
+  }
+
   fileprivate var valid: Bool {
     @_semantics("tarwin.context.any")
     get {
@@ -50,7 +89,9 @@ public struct JobLimits: Equatable, Sendable {
       threadsPerProcess: min(threadsPerProcess, other.threadsPerProcess),
       handlesPerProcess: min(handlesPerProcess, other.handlesPerProcess),
       footprint: min(footprint, other.footprint),
-      cpuShare: min(cpuShare, other.cpuShare), maxQos: min(maxQos, other.maxQos),
+      cpuShare: min(cpuShare, other.cpuShare),
+      realtimeLimitPpb: Self.inheritedRealtimeLimit(realtimeLimitPpb, other.realtimeLimitPpb),
+      maxQos: min(maxQos, other.maxQos),
       jetsamBand: min(jetsamBand, other.jetsamBand), ioRank: min(ioRank, other.ioRank),
       entitlements: entitlements & other.entitlements, denials: denials | other.denials,
       killOnClose: killOnClose || other.killOnClose)
@@ -143,16 +184,31 @@ public enum ReturnGate: Equatable, Sendable { case run, frozen, terminate }
 /// What a process's place in the job tree means for the rest of the kernel
 /// (Tarwin §11.1): whether it runs, is frozen (it uses no CPU and is first
 /// in line for memory reclamation) or is to terminate, and the policies of
-/// its job as narrowed by every ancestor. The scheduler reads `cpuShare`
-/// and `maxQos`, memory pressure `jetsamBand` and `footprint` (§13.10,
-/// §13.13), the request queues `ioRank` (§20.2).
+/// its job as narrowed by every ancestor. The scheduler reads `cpuShare`,
+/// `realtimeLimitPpb` and `maxQos`, memory pressure `jetsamBand` and
+/// `footprint` (§13.10, §13.13), the request queues `ioRank` (§20.2).
 public struct ProcessStanding: Equatable, Sendable {
   public let gate: ReturnGate
   public let jetsamBand: UInt8
   public let ioRank: UInt8
   public let cpuShare: UInt32
+  public let realtimeLimitPpb: UInt64
   public let maxQos: UInt8
   public let footprint: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(
+    gate: ReturnGate, jetsamBand: UInt8, ioRank: UInt8, cpuShare: UInt32,
+    realtimeLimitPpb: UInt64 = .max, maxQos: UInt8, footprint: UInt64
+  ) {
+    self.gate = gate
+    self.jetsamBand = jetsamBand
+    self.ioRank = ioRank
+    self.cpuShare = cpuShare
+    self.realtimeLimitPpb = realtimeLimitPpb
+    self.maxQos = maxQos
+    self.footprint = footprint
+  }
 }
 
 public struct JobNode {
@@ -682,7 +738,7 @@ public struct JobTree: ~Copyable {
   ) -> JobKey? {
     let id = header.koid
     guard header.kind == TarwinKind.job, header.ownerJob == parent.id, let ceiling = policy(parent),
-      limits.valid, limits == limits.bounded(by: ceiling), walk(parent.slot, { !jobs[$0].killed }),
+      limits.valid, limits.withinCeiling(ceiling), walk(parent.slot, { !jobs[$0].killed }),
       jobIndexFind(id) == nil,
       chargeKernelMemory(parent, bytes: Self.occupiedJobMemory)
     else { return nil }
@@ -705,8 +761,37 @@ public struct JobTree: ~Copyable {
   }
   @_semantics("tarwin.context.any")
   public func tighten(_ job: JobKey, to limits: JobLimits) -> Bool {
-    guard let current = policy(job), limits.valid, limits == limits.bounded(by: current) else {
-      return false
+    guard valid(job), let stored = jobs[job.slot].limits, let current = policy(job), limits.valid
+    else { return false }
+
+    // The non-realtime axes are concrete in both the stored and effective
+    // policy, so the ancestry-effective tightening comparison is exact.
+    var requested = limits
+    requested.realtimeLimitPpb = nil
+    var currentWithoutRealtime = current
+    currentWithoutRealtime.realtimeLimitPpb = nil
+    guard requested.withinCeiling(currentWithoutRealtime) else { return false }
+
+    // Realtime nil means inheritance rather than a concrete width. It may be
+    // kept or replaced by a cap, but an existing cap may never be removed:
+    // that would be a loosening even when an ancestor currently masks it.
+    let realtimeWithinStored: Bool
+    switch (limits.realtimeLimitPpb, stored.realtimeLimitPpb) {
+    case (nil, nil): realtimeWithinStored = true
+    case (nil, .some(_)): realtimeWithinStored = false
+    case let (.some(new), .some(old)): realtimeWithinStored = new <= old
+    case (.some(_), nil): realtimeWithinStored = true
+    }
+    guard realtimeWithinStored else { return false }
+
+    // A newly stated cap is still constrained by the ancestry above this
+    // job. Root has no ancestor constraint.
+    if let requestedCap = limits.realtimeLimitPpb, let parentSlot = jobs[job.slot].parent {
+      let parentKey = JobKey(
+        slot: parentSlot, generation: jobs[parentSlot].generation, id: jobs[parentSlot].id)
+      if let ancestorCap = policy(parentKey)?.realtimeLimitPpb, requestedCap > ancestorCap {
+        return false
+      }
     }
     jobs[job.slot].limits = limits
     return true
@@ -1074,7 +1159,8 @@ public struct JobTree: ~Copyable {
     }
     return ProcessStanding(
       gate: killed ? .terminate : (frozen ? .frozen : .run), jetsamBand: limits.jetsamBand,
-      ioRank: limits.ioRank, cpuShare: limits.cpuShare, maxQos: limits.maxQos,
+      ioRank: limits.ioRank, cpuShare: limits.cpuShare,
+      realtimeLimitPpb: limits.realtimeLimitPpb ?? .max, maxQos: limits.maxQos,
       footprint: limits.footprint)
   }
   /// Visit every live job exactly once for ownership audit. Includes the

@@ -141,6 +141,45 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  func testRealtimeLimitIsInheritedAndTightestWins() {
+    graph { tree, ids in
+      var branchPolicy = ceiling
+      branchPolicy.realtimeLimitPpb = 600_000_000
+      let child = tree.create(
+        header(ids, tree.root, TarwinKind.job), under: tree.root, policy: branchPolicy)!
+
+      var widened = branchPolicy
+      widened.realtimeLimitPpb = 700_000_000
+      XCTAssertFalse(tree.tighten(child, to: widened))
+      XCTAssertNil(tree.create(header(ids, child, TarwinKind.job), under: child, policy: widened))
+      widened.realtimeLimitPpb = UInt64.max
+      XCTAssertNil(tree.create(header(ids, child, TarwinKind.job), under: child, policy: widened))
+
+      var unstated = branchPolicy
+      unstated.realtimeLimitPpb = nil
+      let inherited = tree.create(
+        header(ids, child, TarwinKind.job), under: child, policy: unstated)!
+      XCTAssertEqual(tree.policy(inherited)?.realtimeLimitPpb, 600_000_000)
+      XCTAssertTrue(tree.tighten(inherited, to: unstated))
+      XCTAssertFalse(tree.tighten(child, to: unstated))
+
+      var leafPolicy = branchPolicy
+      leafPolicy.realtimeLimitPpb = 400_000_000
+      let leaf = tree.create(header(ids, child, TarwinKind.job), under: child, policy: leafPolicy)!
+      let inside = tree.attach(header(ids, leaf, TarwinKind.process), to: leaf)!
+      let beside = tree.attach(header(ids, tree.root, TarwinKind.process), to: tree.root)!
+      XCTAssertEqual(tree.policy(leaf)?.realtimeLimitPpb, 400_000_000)
+      XCTAssertEqual(tree.standing(inside)?.realtimeLimitPpb, 400_000_000)
+      XCTAssertEqual(tree.standing(beside)?.realtimeLimitPpb, UInt64.max)
+
+      var tightened = branchPolicy
+      tightened.realtimeLimitPpb = 200_000_000
+      XCTAssertTrue(tree.tighten(child, to: tightened))
+      XCTAssertEqual(tree.policy(leaf)?.realtimeLimitPpb, 200_000_000)
+      XCTAssertEqual(tree.standing(inside)?.realtimeLimitPpb, 200_000_000)
+    }
+  }
+
   func testAncestorProcessAndFootprintReservationsAreAtomic() {
     graph { tree, ids in
       let branch = tree.create(
