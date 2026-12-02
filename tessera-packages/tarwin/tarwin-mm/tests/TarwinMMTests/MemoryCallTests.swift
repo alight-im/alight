@@ -279,8 +279,10 @@ final class MemoryCallTests: XCTestCase {
     var provider = MemorySyncCalls(context)
     let parent = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
     XCTAssertEqual(parent.status, 0)
-    let unusedObject = MemoryObjectHandle(slot: -1, generation: 0)
     for index in 0..<15 {
+      // Capacity filler never dereferences these handles, but each fresh
+      // binding still carries a distinct object identity as production does.
+      let unusedObject = MemoryObjectHandle(slot: -1 - index, generation: 0)
       XCTAssertTrue(context.memory.bind(
         koid: 1_000 + UInt64(index), object: unusedObject, options: 0))
     }
@@ -300,6 +302,109 @@ final class MemoryCallTests: XCTestCase {
       return
     }
     XCTAssertTrue(context.memory.objects.destroy(parentObject))
+  }
+
+  func testCompositionIndexesStayProbeBoundedAtScale() {
+    var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+    var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
+    var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 2)
+    var bindingSlots = [MemoryComposition.Binding](repeating: MemoryComposition.Binding(), count: 128)
+    var internalSlots = [MemoryComposition.InternalObject](
+      repeating: MemoryComposition.InternalObject(), count: 96)
+    let backing = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
+    defer { backing.deallocate() }
+    let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
+    memoryIndex.initialize(to: MemoryObjectSpaceIndex())
+    defer { memoryIndex.deallocate() }
+
+    objectSlots.withUnsafeMutableBufferPointer { objects in
+      entrySlots.withUnsafeMutableBufferPointer { entries in
+        pageSlots.withUnsafeMutableBufferPointer { pages in
+          bindingSlots.withUnsafeMutableBufferPointer { bindings in
+            internalSlots.withUnsafeMutableBufferPointer { internals in
+              let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 8192)
+              guard let objectSpace = MemoryObjectSpace(
+                objects: objects, entries: entries, pages: pages, bytes: bytes,
+                index: memoryIndex, pageCapacity: 1, pageSize: 4096)
+              else {
+                XCTFail("object space")
+                return
+              }
+              let memory = MemoryComposition(
+                objects: objectSpace, bindings: bindings, internalObjects: internals)
+
+              var bound: [(UInt64, MemoryObjectHandle)] = []
+              for index in 0..<96 {
+                let koid = UInt64(0x1000 + index * 17)
+                let object = MemoryObjectHandle(slot: -1 - index, generation: UInt64(index + 1))
+                XCTAssertTrue(memory.bind(koid: koid, object: object, options: 0))
+                bound.append((koid, object))
+              }
+              var maxKoidProbes = 0
+              var maxObjectProbes = 0
+              for (koid, object) in bound {
+                XCTAssertEqual(memory.object(forKoid: koid), object)
+                XCTAssertEqual(memory.koid(forObject: object), koid)
+                maxKoidProbes = max(maxKoidProbes, memory.bindingKoidLookupProbeCount(koid))
+                maxObjectProbes = max(maxObjectProbes, memory.bindingObjectLookupProbeCount(object))
+              }
+              XCTAssertLessThanOrEqual(maxKoidProbes, 4)
+              XCTAssertLessThanOrEqual(maxObjectProbes, 4)
+              XCTAssertFalse(memory.bind(koid: bound[0].0, object: bound[1].1, options: 0))
+              XCTAssertFalse(memory.bind(koid: 0x7777, object: bound[0].1, options: 0))
+
+              for (koid, _) in bound { memory.retireBinding(koid) }
+              var destroyed = 0
+              memory.reclaimRetiredBindings { _ in
+                destroyed += 1
+                return true
+              }
+              XCTAssertEqual(destroyed, bound.count)
+              for (koid, object) in bound {
+                XCTAssertNil(memory.object(forKoid: koid))
+                XCTAssertNil(memory.koid(forObject: object))
+              }
+              // Every reclaimed record returned to the intrusive free list.
+              for index in 0..<96 {
+                let object = MemoryObjectHandle(slot: -10_000 - index, generation: 1)
+                XCTAssertTrue(memory.bind(
+                  koid: UInt64(0x20_000 + index), object: object, options: 0))
+              }
+
+              var internalHandles: [MemoryObjectHandle] = []
+              for index in 0..<72 {
+                let object = MemoryObjectHandle(slot: -20_000 - index, generation: UInt64(index + 1))
+                XCTAssertTrue(memory.addInternalObject(
+                  object, backing: nil, queryKoid: UInt64(index + 1), mappedBytes: 4096))
+                internalHandles.append(object)
+              }
+              XCTAssertEqual(memory.internalObjectCount(), 72)
+              var maxInternalProbes = 0
+              for object in internalHandles {
+                XCTAssertTrue(memory.isInternalObject(object))
+                maxInternalProbes = max(maxInternalProbes, memory.internalObjectLookupProbeCount(object))
+              }
+              XCTAssertLessThanOrEqual(maxInternalProbes, 4)
+              XCTAssertFalse(memory.addInternalObject(
+                internalHandles[0], backing: nil, queryKoid: 999, mappedBytes: 4096))
+
+              for object in internalHandles.prefix(24) {
+                memory.noteInternalUnmapped(object, bytes: 4096)
+              }
+              var cleanup = 0
+              memory.forEachInternalCleanupCandidate { object, _ in
+                cleanup += 1
+                memory.clearInternalObject(object)
+              }
+              XCTAssertEqual(cleanup, 24)
+              XCTAssertEqual(memory.internalObjectCount(), 48)
+              XCTAssertTrue(memory.hasInternalObjectSlots(48))
+              XCTAssertFalse(memory.hasInternalObjectSlots(49))
+            }
+          }
+        }
+      }
+    }
   }
 
   func testInvalidMintIdentityRollsBackCreateAndSliceHandles() {
@@ -1392,9 +1497,20 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertTrue(context.memory.bind(koid: deviceHandle.koid, object: device, options: 0))
     XCTAssertTrue(context.memory.bind(koid: firmwareHandle.koid, object: firmware, options: 0))
     var provider = MemorySyncCalls(context)
+    XCTAssertEqual(context.memory.objects.info(device)?.cachePolicy, .device)
+    XCTAssertEqual(memoryInfo(context.memory, deviceHandle.koid)?[20], 3)
     XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [deviceHandle.handle, 2]).status, 0)
+    XCTAssertEqual(context.memory.objects.info(device)?.cachePolicy, .uncached)
+    XCTAssertEqual(memoryInfo(context.memory, deviceHandle.koid)?[20], 2)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [deviceHandle.handle, 3]).status, 0)
+    XCTAssertEqual(context.memory.objects.info(device)?.cachePolicy, .device)
+    XCTAssertEqual(memoryInfo(context.memory, deviceHandle.koid)?[20], 3)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [deviceHandle.handle, 4]).status, syscallStatus(1, 1))
     XCTAssertEqual(
       invoke(&provider, TarwinCall.memorySetCachePolicy, [firmwareHandle.handle, 2]).status,
+      syscallStatus(23, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [firmwareHandle.handle, 3]).status,
       syscallStatus(23, 1))
     let deviceView = invoke(&provider, TarwinCall.memorySlice, [deviceHandle.handle, 0, 4096, 0])
     let firmwareView = invoke(&provider, TarwinCall.memorySlice, [firmwareHandle.handle, 0, 4096, 0])

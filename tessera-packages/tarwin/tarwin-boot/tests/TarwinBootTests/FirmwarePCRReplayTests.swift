@@ -48,7 +48,11 @@ private func logEvent(_ pcr: UInt32, _ label: String, _ digest: UInt8, type: UIn
     0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
   ]
   [UInt8]().withUnsafeBytes { #expect(bytes(firmwareSHA256($0)) == emptyExpect) }
-  Array("abc".utf8).withUnsafeBytes { #expect(bytes(firmwareSHA256($0)) == abcExpect) }
+  Array("abc".utf8).withUnsafeBytes {
+    #expect(bytes(firmwareSHA256($0)) == abcExpect)
+    #expect(bootMeasurementSHA256($0).map(bytes) == abcExpect)
+  }
+  [UInt8]().withUnsafeBytes { #expect(bootMeasurementSHA256($0) == nil) }
 }
 
 @available(macOS 26, *)

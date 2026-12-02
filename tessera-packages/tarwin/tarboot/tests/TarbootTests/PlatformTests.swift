@@ -84,3 +84,18 @@ private func facts(
   #expect(!addProcessor(&cpus, mandatory: true, optional: 7))
   #expect(cpus.count == 4096 && cpus.refused)
 }
+
+@Test func platformAdmissionTokenRequiresPlatformAndCompleteProcessorEvidence() {
+  var cpus = CpuIntersection(count: 0, common: 0, refused: false)
+  #expect(admitTarwinPlatform(facts: facts(), processors: cpus) == nil)
+  #expect(addProcessor(&cpus, mandatory: true, optional: 0b1101))
+  #expect(addProcessor(&cpus, mandatory: true, optional: 0b0111))
+
+  let admitted = admitTarwinPlatform(facts: facts(), processors: cpus)
+  #expect(admitted?.processorCount == 2)
+  #expect(admitted?.commonOptionalFeatures == 0b0101)
+  #expect(admitTarwinPlatform(facts: facts(entropySource: false), processors: cpus) == nil)
+
+  #expect(!addProcessor(&cpus, mandatory: false, optional: 0))
+  #expect(admitTarwinPlatform(facts: facts(), processors: cpus) == nil)
+}

@@ -7,8 +7,12 @@ struct LoaderExtent {
   let kind: UInt32
 
   var valid: Bool {
-    base > 0 && (base | length) & 4095 == 0 && validExtent(base, length: length)
+    (base | length) & 4095 == 0 && validExtent(base, length: length)
   }
+}
+
+private func beforeLoaderExtent(_ a: LoaderExtent, _ b: LoaderExtent) -> Bool {
+  a.base < b.base
 }
 
 private func disjointHandoffRegions(
@@ -25,18 +29,43 @@ private func disjointHandoffRegions(
 }
 
 // Only exact, held EFI reservations become typed boot information or boot-set
-// entries. Adjacent, unrelated LoaderData pages never inherit either type.
+// entries, and only the exact measured kernel reservation becomes reserved
+// memory. Adjacent, unrelated LoaderData pages never inherit any of those
+// types.
 private func handoffMapPass(
   _ regions: UnsafeBufferPointer<FirmwareRegion>, archive: LoaderExtent,
-  handoff: LoaderExtent, into output: UnsafeMutableRawBufferPointer, write: Bool
+  handoff: LoaderExtent, kernel: LoaderExtent,
+  into output: UnsafeMutableRawBufferPointer, write: Bool
 ) -> Int? {
-  guard archive.valid, handoff.valid, archive.kind == 7, handoff.kind == 8,
+  guard archive.valid, handoff.valid, kernel.valid,
+    archive.kind == 7, handoff.kind == 8, kernel.kind == 1,
+    archive.base != 0, handoff.base != 0,
     disjointHandoffRegions(regions, output)
   else { return nil }
-  let first = archive.base < handoff.base ? archive : handoff
-  let second = archive.base < handoff.base ? handoff : archive
-  guard first.base + first.length <= second.base else { return nil }
-  var pins = 0
+
+  var first = archive
+  var second = handoff
+  var third = kernel
+  if beforeLoaderExtent(second, first) {
+    let value = first
+    first = second
+    second = value
+  }
+  if beforeLoaderExtent(third, second) {
+    let value = second
+    second = third
+    third = value
+    if beforeLoaderExtent(second, first) {
+      let inner = first
+      first = second
+      second = inner
+    }
+  }
+  guard first.base + first.length <= second.base,
+    second.base + second.length <= third.base
+  else { return nil }
+
+  var pinIndex = 0
   var count = 0
   var last: UInt64 = 0
   func emit(_ start: UInt64, _ end: UInt64, _ kind: UInt32, _ attributes: UInt64, _ count: inout Int) -> Bool {
@@ -59,93 +88,147 @@ private func handoffMapPass(
     // Do not release firmware boot services, stack, FDT or loader storage
     // while they are still being used in the handoff identity mapping.
     let kind = r.bootMapKind(afterExit: false)
-    while pins < 2 {
-      let pin = pins == 0 ? first : second
+    while pinIndex < 3 {
+      let pin = pinIndex == 0 ? first : pinIndex == 1 ? second : third
       if pin.base >= end { break }
       guard pin.base >= start, pin.length <= end - pin.base, r.type == 2, r.ordinaryWritableRAM,
         emit(start, pin.base, kind, r.attributes, &count),
         emit(pin.base, pin.base + pin.length, pin.kind, r.attributes, &count)
       else { return nil }
-      pins += 1
+      pinIndex += 1
       start = pin.base + pin.length
     }
     guard emit(start, end, kind, r.attributes, &count) else { return nil }
   }
-  return pins == 2 ? count : nil
+  return pinIndex == 3 ? count : nil
 }
 
 func writeHandoffMap(
   _ regions: UnsafeBufferPointer<FirmwareRegion>, archive: LoaderExtent,
-  handoff: LoaderExtent, into output: UnsafeMutableRawBufferPointer
+  handoff: LoaderExtent, kernel: LoaderExtent,
+  into output: UnsafeMutableRawBufferPointer
 ) -> Int? {
   guard let count = handoffMapPass(
-    regions, archive: archive, handoff: handoff, into: output, write: false),
-    handoffMapPass(regions, archive: archive, handoff: handoff, into: output, write: true) == count
+    regions, archive: archive, handoff: handoff, kernel: kernel,
+    into: output, write: false),
+    handoffMapPass(
+      regions, archive: archive, handoff: handoff, kernel: kernel,
+      into: output, write: true) == count
   else { return nil }
   return count
 }
 
+struct WrittenHandoff {
+  let info: BootInfo
+  let mapCount: Int
+}
+
+/// Atomic-in-composition writer for one Appendix A.1 block followed by its
+/// serialized memory map. `handoffMemory` is the exact writable identity-mapped
+/// bytes beginning at `handoffPhysicalBase`. The first pass proves capacity,
+/// ownership and extents before any output byte changes; the magic byte of the
+/// TBIB is written last.
+func writeCompleteHandoff(
+  _ initial: BootInfo,
+  regions: UnsafeBufferPointer<FirmwareRegion>,
+  handoffMemory: UnsafeMutableRawBufferPointer,
+  handoffPhysicalBase: UInt64,
+  archive: LoaderExtent,
+  archiveBytes: UInt64,
+  kernel: LoaderExtent,
+  debugFixedGeneration: DebugQEMUFixedGeneration? = nil,
+  mapCapacity: Int? = nil
+) -> WrittenHandoff? {
+  let handoff = LoaderExtent(
+    base: handoffPhysicalBase, length: UInt64(handoffMemory.count), kind: 8)
+  guard handoffMemory.count >= 8192,
+    archiveBytes > 0, archiveBytes <= archive.length,
+    archive.valid, handoff.valid, kernel.valid,
+    initial.kernelPhysical == kernel.base,
+    let destination = handoffMemory.baseAddress,
+    disjointHandoffRegions(regions, handoffMemory)
+  else { return nil }
+
+  let capacity = mapCapacity ?? handoffMemory.count - 4096
+  guard capacity >= 32, capacity <= handoffMemory.count - 4096 else { return nil }
+  let map = UnsafeMutableRawBufferPointer(
+    start: destination.advanced(by: 4096), count: capacity)
+  guard
+    let count = handoffMapPass(
+      regions, archive: archive, handoff: handoff, kernel: kernel,
+      into: map, write: false)
+  else { return nil }
+
+  var info = initial
+  info.bootSet = archive.base
+  info.bootSetSize = archiveBytes
+  info.mapAddress = handoff.base + 4096
+  info.mapCount = UInt64(count)
+  guard validBootInfo(info), debugFixedGeneration == nil || info.security == 2 else { return nil }
+
+  if info.logSize != 0 {
+    let end = info.logAddress + info.logSize
+    guard (end <= handoff.base || handoff.base + handoff.length <= info.logAddress),
+      (end <= archive.base || archive.base + archive.length <= info.logAddress),
+      (end <= kernel.base || kernel.base + kernel.length <= info.logAddress)
+    else { return nil }
+    var covered = false
+    for region in regions {
+      let kind = region.bootMapKind(afterExit: false)
+      if (kind == 1 || kind == 4 || kind == 5), info.logAddress >= region.base {
+        let offset = info.logAddress - region.base
+        if offset <= region.length && info.logSize <= region.length - offset { covered = true }
+      }
+    }
+    guard covered else { return nil }
+  }
+
+  guard
+    handoffMapPass(
+      regions, archive: archive, handoff: handoff, kernel: kernel,
+      into: map, write: true) == count
+  else { return nil }
+  let block = UnsafeMutableRawBufferPointer(start: destination, count: 4096)
+  block[0] = 0
+  for i in 1..<4096 {
+    if let debugFixedGeneration {
+      block[i] = bootInfoByte(info, debugGeneration: debugFixedGeneration, offset: UInt64(i))
+    } else {
+      block[i] = bootInfoByte(info, offset: UInt64(i))
+    }
+  }
+  block[0] = bootInfoByte(info, offset: 0)
+  return WrittenHandoff(info: info, mapCount: count)
+}
+
 #if arch(arm64) || arch(riscv64) || (arch(x86_64) && (os(Windows) || TARBOOT_EFI_PE_COFF))
   /// Finalize in the boot CPU's physical identity map after successful firmware
-  /// exit. Both allocations are exclusive, disjoint from scratch and live until
-  /// the kernel takes over. No executable mapping or signature claim is implied.
+  /// exit. The handoff, boot-set archive and exact measured-kernel allocations
+  /// are exclusive, pairwise disjoint and live until the kernel takes over. No
+  /// executable mapping or signature claim is implied. The kernel reservation
+  /// is published as reserved memory: Appendix A.1 has no kernel-specific type,
+  /// and marking any of it usable would let the kernel allocator reuse the
+  /// image under execution.
   @unsafe public func writeHandoff(
     _ initial: BootInfo, regions: UnsafeBufferPointer<FirmwareRegion>,
     storage: borrowing FirmwareBootServices.LoaderPages,
     archive: borrowing FirmwareBootServices.LoaderPages, archiveBytes: UInt64,
+    kernel: borrowing FirmwareBootServices.LoaderPages,
     debugFixedGeneration: DebugQEMUFixedGeneration? = nil, mapCapacity: Int? = nil
   ) -> Bool {
-    guard storage.length >= 8192, storage.length <= UInt64(Int.max),
-      let destination = UnsafeMutableRawPointer(bitPattern: UInt(storage.base)),
-      archiveBytes > 0, archiveBytes <= archive.length,
-      validExtent(storage.base, length: storage.length), validExtent(archive.base, length: archive.length),
-      storage.base + storage.length <= archive.base || archive.base + archive.length <= storage.base,
-      disjointHandoffRegions(
-        regions, .init(start: destination, count: Int(storage.length)))
+    guard storage.length <= UInt64(Int.max),
+      validUEFIHandoffFirmwareTables(initial),
+      let destination = UnsafeMutableRawPointer(bitPattern: UInt(storage.base))
     else { return false }
-    let capacity = mapCapacity ?? Int(storage.length) - 4096
-    guard capacity >= 32, capacity <= Int(storage.length) - 4096 else { return false }
-    let map = UnsafeMutableRawBufferPointer(start: destination.advanced(by: 4096), count: capacity)
-    let archiveExtent = LoaderExtent(base: archive.base, length: archive.length, kind: 7)
-    let handoffExtent = LoaderExtent(base: storage.base, length: storage.length, kind: 8)
-    guard
-      let n = handoffMapPass(
-        regions, archive: archiveExtent, handoff: handoffExtent, into: map, write: false)
-    else { return false }
-    var info = initial
-    info.bootSet = archive.base
-    info.bootSetSize = archiveBytes
-    info.mapAddress = storage.base + 4096
-    info.mapCount = UInt64(n)
-    guard validBootInfo(info), debugFixedGeneration == nil || info.security == 2 else { return false }
-    if info.logSize != 0 {
-      let end = info.logAddress + info.logSize
-      guard (end <= storage.base || storage.base + storage.length <= info.logAddress),
-        (end <= archive.base || archive.base + archive.length <= info.logAddress)
-      else { return false }
-      var covered = false
-      for region in regions {
-        let kind = region.bootMapKind(afterExit: false)
-        if (kind == 1 || kind == 4 || kind == 5), info.logAddress >= region.base {
-          let offset = info.logAddress - region.base
-          if offset <= region.length && info.logSize <= region.length - offset { covered = true }
-        }
-      }
-      guard covered else { return false }
-    }
-    guard
-      handoffMapPass(regions, archive: archiveExtent, handoff: handoffExtent, into: map, write: true) == n
-    else { return false }
-    let block = UnsafeMutableRawBufferPointer(start: destination, count: 4096)
-    block[0] = 0
-    for i in 1..<4096 {
-      if let debugFixedGeneration {
-        block[i] = bootInfoByte(info, debugGeneration: debugFixedGeneration, offset: UInt64(i))
-      } else {
-        block[i] = bootInfoByte(info, offset: UInt64(i))
-      }
-    }
-    block[0] = bootInfoByte(info, offset: 0)
-    return true
+    return writeCompleteHandoff(
+      initial,
+      regions: regions,
+      handoffMemory: .init(start: destination, count: Int(storage.length)),
+      handoffPhysicalBase: storage.base,
+      archive: LoaderExtent(base: archive.base, length: archive.length, kind: 7),
+      archiveBytes: archiveBytes,
+      kernel: LoaderExtent(base: kernel.base, length: kernel.length, kind: 1),
+      debugFixedGeneration: debugFixedGeneration,
+      mapCapacity: mapCapacity) != nil
   }
 #endif

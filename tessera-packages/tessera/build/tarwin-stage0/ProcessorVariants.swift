@@ -6,10 +6,12 @@ import Foundation
 
 enum BaseISA: String { case aarch64, x86_64, riscv64 }
 
-// ABI: firmware calls with 32 private aligned UInt64s and zeroes them first.
+// ABI: firmware calls with 36 private aligned UInt64s and zeroes them first.
 // No interrupt enable, exception level change, register write or mapping.
 func privilegedSnapshot(_ base: BaseISA) -> String {
-  var ir = "define void @tarwin_processor_snapshot(ptr nocapture %out) nounwind {\n"
+  var ir = ""
+  if base == .x86_64 { ir += "declare i64 @llvm.x86.rdmsr(i32)\n" }
+  ir += "define void @tarwin_processor_snapshot(ptr nocapture %out) nounwind {\n"
   func store(_ i: Int, _ value: String) {
     ir +=
       "%dst\(i) = getelementptr i64, ptr %out, i32 \(i)\nstore i64 \(value), ptr %dst\(i), align 8\n"
@@ -41,6 +43,30 @@ func privilegedSnapshot(_ base: BaseISA) -> String {
         store(n, "%v\(n)")
       }
     }
+    // SVM capabilities are in extended leaf 8000000A. CPUID itself is
+    // architecturally defined for a leaf above the maximum, but consumers use
+    // the row only when the maximum extended leaf covers it.
+    ir +=
+      "%row7 = call {i32,i32,i32,i32} asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},0,2,~{memory}\"(i32 2147483658,i32 0)\n"
+    for j in 0..<4 {
+      let n = 28 + j
+      ir += "%w\(n) = extractvalue {i32,i32,i32,i32} %row7, \(j)\n%v\(n) = zext i32 %w\(n) to i64\n"
+      store(n, "%v\(n)")
+    }
+    // VMX capability MSRs exist only when CPUID.1:ECX bit 5 reports VMX. Keep
+    // the rdmsr behind that branch: on SVM-only or non-virtualizing hardware
+    // these MSRs would fault, and zero is the required no-evidence value.
+    ir += "%vmxecx = and i32 %w10, 32\n%havevmx = icmp ne i32 %vmxecx, 0\n"
+    ir += "br i1 %havevmx, label %vmx_msrs, label %no_vmx_msrs\n"
+    ir += "vmx_msrs:\n"
+    ir += "%pinmsr = call i64 @llvm.x86.rdmsr(i32 1153)\n"
+    ir += "%secondarymsr = call i64 @llvm.x86.rdmsr(i32 1163)\n"
+    ir += "br label %vmx_done\n"
+    ir += "no_vmx_msrs:\nbr label %vmx_done\nvmx_done:\n"
+    ir += "%pinvalue = phi i64 [ %pinmsr, %vmx_msrs ], [ 0, %no_vmx_msrs ]\n"
+    ir += "%secondaryvalue = phi i64 [ %secondarymsr, %vmx_msrs ], [ 0, %no_vmx_msrs ]\n"
+    store(32, "%pinvalue")
+    store(33, "%secondaryvalue")
   case .riscv64:
     // SBI BASE: version, machine IDs, and TIME/IPI/RFENCE/HSM availability.
     // Preserve each sbiret.error beside its value; it is not an ISA feature.

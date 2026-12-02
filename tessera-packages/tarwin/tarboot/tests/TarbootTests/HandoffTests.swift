@@ -39,17 +39,18 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   ]
   let archive = LoaderExtent(base: 6 * p, length: p, kind: 7)
   let handoff = LoaderExtent(base: 2 * p, length: 2 * p, kind: 8)
-  var bytes = [UInt8](repeating: 0xaa, count: 321)
+  let kernel = LoaderExtent(base: 4 * p, length: p, kind: 1)
+  var bytes = [UInt8](repeating: 0xaa, count: 354)
   let n = efi.withUnsafeBufferPointer { regions in
     bytes.withUnsafeMutableBytes {
       writeHandoffMap(
-        regions, archive: archive, handoff: handoff, into: .init(rebasing: $0[1..<289]))
+        regions, archive: archive, handoff: handoff, kernel: kernel, into: .init(rebasing: $0[1..<321]))
     }
   }
-  #expect(n == 9 && bytes[0] == 0xaa && bytes[289...].allSatisfy { $0 == 0xaa })
+  #expect(n == 10 && bytes[0] == 0xaa && bytes[321...].allSatisfy { $0 == 0xaa })
   let expected: [(UInt64, UInt64, UInt8)] = [
-    (1, 1, 1), (2, 2, 8), (4, 2, 1), (6, 1, 7), (7, 1, 1), (10, 1, 1), (11, 1, 0), (12, 1, 1),
-    (13, 1, 1),
+    (1, 1, 1), (2, 2, 8), (4, 1, 1), (5, 1, 1), (6, 1, 7), (7, 1, 1), (10, 1, 1),
+    (11, 1, 0), (12, 1, 1), (13, 1, 1),
   ]
   bytes.withUnsafeBytes { data in
     for (i, entry) in expected.enumerated() {
@@ -66,7 +67,18 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
     let bad = LoaderExtent(base: base, length: length, kind: 7)
     let result = efi.withUnsafeBufferPointer { regions in
       bytes.withUnsafeMutableBytes {
-        writeHandoffMap(regions, archive: bad, handoff: handoff, into: $0)
+        writeHandoffMap(regions, archive: bad, handoff: handoff, kernel: kernel, into: $0)
+      }
+    }
+    #expect(result == nil && bytes == validBytes)
+  }
+  for (base, length): (UInt64, UInt64) in [
+    (4 * p + 1, p), (3 * p, p), (5 * p, 2 * p), (8 * p, p), (4 * p, 0),
+  ] {
+    let badKernel = LoaderExtent(base: base, length: length, kind: 1)
+    let result = efi.withUnsafeBufferPointer { regions in
+      bytes.withUnsafeMutableBytes {
+        writeHandoffMap(regions, archive: archive, handoff: handoff, kernel: badKernel, into: $0)
       }
     }
     #expect(result == nil && bytes == validBytes)
@@ -74,7 +86,7 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   let short = efi.withUnsafeBufferPointer { regions in
     bytes.withUnsafeMutableBytes {
       writeHandoffMap(
-        regions, archive: archive, handoff: handoff, into: .init(rebasing: $0[..<287]))
+        regions, archive: archive, handoff: handoff, kernel: kernel, into: .init(rebasing: $0[..<319]))
     }
   }
   #expect(short == nil && bytes == validBytes)
@@ -83,7 +95,8 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   shared.withUnsafeMutableBufferPointer { regions in
     let output = UnsafeMutableRawBufferPointer(regions)
     #expect(writeHandoffMap(
-      UnsafeBufferPointer(regions), archive: archive, handoff: handoff, into: output) == nil)
+      UnsafeBufferPointer(regions), archive: archive, handoff: handoff, kernel: kernel,
+      into: output) == nil)
   }
   for i in shared.indices {
     #expect(shared[i].base == before[i].0 && shared[i].length == before[i].1
@@ -101,13 +114,14 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   info.bootSet = 8 * p
   info.bootSetSize = p - 1
   info.mapAddress = 4 * p
-  info.mapCount = 2
+  info.mapCount = 3
   info.kernelVirtual = 0xffff_8000_0000_0000
   info.kernelPhysical = 9 * p
   let block = (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) }
   let entries = [
     PhysicalRegion(base: 3 * p, length: 2 * p, kind: 8, attributes: 8),
     PhysicalRegion(base: 8 * p, length: p, kind: 7, attributes: 8),
+    PhysicalRegion(base: 9 * p, length: p, kind: 1, attributes: 8),
   ]
   let map = entries.flatMap { entry in (0..<32).map { regionByte(entry, offset: UInt64($0)) } }
   let wrappingBlock = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)
@@ -159,6 +173,9 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   #expect(!accepts(block, map, blockAt: 4 * p))
   #expect(!accepts(block, map, mapAt: 6 * p))
   #expect(!accepts(block, map, blockAt: 2 * p))
+  var withoutKernel = map
+  withoutKernel[2 * 32 + 16] = 0
+  #expect(!accepts(block, withoutKernel))
   for i in [16, 48, 63] {
     var bad = map
     bad[i] ^= 1

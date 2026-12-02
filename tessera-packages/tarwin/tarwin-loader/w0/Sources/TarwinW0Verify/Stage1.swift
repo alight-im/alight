@@ -99,7 +99,7 @@ private func verifyUserArchive(
   message: UnsafeMutableRawBufferPointer,
   chainWork: UnsafeMutableRawBufferPointer, profile: UserArchiveProfile
 ) -> (bootSet: W1BootSet, configuration: Range<Int>)? {
-  guard policy.debugEmulator, imagePage(policy.machine) != 0, let utc = policy.trustedUTC, utc <= UInt64(Int64.max),
+  guard policy.debugEmulator, TarwinLoader.imagePage(policy.machine) != 0, let utc = policy.trustedUTC, utc <= UInt64(Int64.max),
     validPin(systemEnrollment, utc: utc), contract.uuid.count == 16,
     contract.textSHA256.count == 32, !contract.symbol.isEmpty,
     let (kernel, conf) = authorizedKernel(

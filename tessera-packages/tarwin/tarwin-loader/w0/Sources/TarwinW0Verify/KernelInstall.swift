@@ -27,7 +27,7 @@ public func installW0KernelImage(
 ) -> UInt64? {
   let file = kernel.bytes
   guard file.count >= 64, memory.count > 0 else { return nil }
-  let page = imagePage(elf16(file, 18))
+  let page = TarwinLoader.imagePage(elf16(file, 18))
   guard page != 0, physicalBase % page == 0,
     physicalBase <= UInt64.max - UInt64(memory.count - 1)
   else { return nil }
@@ -42,13 +42,13 @@ public func installW0KernelImage(
     let fileBytes = elf64(file, at + 32)
     let memoryBytes = elf64(file, at + 40)
     guard flags == 4 || flags == 5, fileBytes == memoryBytes,
-      imageContains(UInt64(file.count), fileOffset, fileBytes),
-      imageContains(UInt64(memory.count), address, memoryBytes)
+      TarwinLoader.imageContains(UInt64(file.count), fileOffset, fileBytes),
+      TarwinLoader.imageContains(UInt64(memory.count), address, memoryBytes)
     else { return nil }
     sawLoad = sawLoad || memoryBytes != 0
   }
-  guard sawLoad, imageContains(UInt64(memory.count), kernel.image.entry, 4) else { return nil }
-  guard installImageSegments(kernel.image, file: file, memory: memory) else { return nil }
+  guard sawLoad, TarwinLoader.imageContains(UInt64(memory.count), kernel.image.entry, 4) else { return nil }
+  guard TarwinLoader.installImageSegments(kernel.image, file: file, memory: memory) else { return nil }
   return physicalBase + kernel.image.entry
 }
 
@@ -59,7 +59,7 @@ public func installW0KernelImage(
 public func installArmKernel(
   _ kernel: W0Kernel, in image: borrowing FirmwareBootServices.LoaderPages
 ) -> UInt64? {
-  guard kernel.bytes.count >= 64, elf16(kernel.bytes, 18) == ElfMachine.aarch64,
+  guard kernel.bytes.count >= 64, elf16(kernel.bytes, 18) == TarwinLoader.ElfMachine.aarch64,
     image.length > 0, image.length <= UInt64(Int.max),
     let base = UnsafeMutableRawPointer(bitPattern: UInt(image.base))
   else { return nil }

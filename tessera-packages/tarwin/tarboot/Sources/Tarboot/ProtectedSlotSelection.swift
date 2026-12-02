@@ -5,15 +5,25 @@ public enum BootSlot: UInt8, Equatable, Sendable {
 }
 
 /// Complete protected slot-selection state.
+///
+/// `recoveryRequested` is the persistent, authenticated one-shot recovery
+/// request of BO-036. It is separate from the transient Ctrl-R input sample:
+/// tarboot consumes this bit before booting recovery for it, while a key
+/// request needs no protected-state mutation.
 public struct ProtectedSlotConfiguration: Equatable, Sendable {
   public var active: UInt8
   public var a: SlotState
   public var b: SlotState
+  public var recoveryRequested: Bool
 
-  public init(active: UInt8, a: SlotState, b: SlotState) {
+  public init(
+    active: UInt8, a: SlotState, b: SlotState,
+    recoveryRequested: Bool = false
+  ) {
     self.active = active
     self.a = a
     self.b = b
+    self.recoveryRequested = recoveryRequested
   }
 }
 
@@ -47,6 +57,19 @@ public func selectProtectedBootSlot<S: ProtectedSlotStore>(
 ) -> ProtectedBootSelection {
   if recoveryRequested { return .recovery }
   guard let current = store.read() else { return .recovery }
+
+  // A persistent recovery request is one-shot. Consume it before the recovery
+  // set may boot; otherwise power loss or a requester mistake would select
+  // recovery forever. As with update arming, an exactly committed readback is
+  // already complete even when the store lost the write acknowledgement.
+  if current.recoveryRequested {
+    var next = current
+    next.recoveryRequested = false
+    _ = store.write(next)
+    guard store.read() == next else { return .persistenceUncertain }
+    return .recovery
+  }
+
   let selection = chooseSlot(current.active, a: current.a, b: current.b, recover: false)
   guard let slot = BootSlot(rawValue: selection.slot) else { return .recovery }
   if selection.persist {
@@ -57,6 +80,41 @@ public func selectProtectedBootSlot<S: ProtectedSlotStore>(
     guard store.write(next), store.read() == next else { return .persistenceUncertain }
   }
   return .slot(slot)
+}
+
+/// Result of recording a persistent recovery boot request.
+public enum ProtectedRecoveryRequest: Equatable, Sendable {
+  /// The next boot that reads this protected state must select recovery.
+  case requested
+  /// The persistent state is malformed. Nothing was written.
+  case rejected
+  /// The write or its fresh readback was uncertain. The write may have
+  /// committed; policy must reread protected state rather than duplicating
+  /// recovery requests or assuming either outcome.
+  case persistenceUncertain
+}
+
+/// Record the authenticated one-shot recovery request of Tarwin §6.2.
+///
+/// The caller is recovery/update policy acting for a person or an installed
+/// system; this primitive only persists the request. The bit lives in the
+/// same authenticated protected object as slot state so an unauthenticated
+/// firmware variable cannot repeatedly redirect boot. An already requested
+/// state needs no write. Exact committed readback is accepted even when the
+/// store lost its write acknowledgement, matching the other idempotent
+/// protected-state transitions.
+public func requestProtectedRecoveryBoot<S: ProtectedSlotStore>(
+  _ store: inout S
+) -> ProtectedRecoveryRequest {
+  guard let current = store.read(), current.active <= 1,
+    current.a.tries <= 3, current.b.tries <= 3
+  else { return .rejected }
+  if current.recoveryRequested { return .requested }
+  var next = current
+  next.recoveryRequested = true
+  _ = store.write(next)
+  guard store.read() == next else { return .persistenceUncertain }
+  return .requested
 }
 
 /// Result of recording that the booted system reached its services.
@@ -90,4 +148,64 @@ public func confirmProtectedBootSuccess<S: ProtectedSlotStore>(
   }
   guard store.write(next), store.read() == next else { return .persistenceUncertain }
   return .confirmed
+}
+
+/// Evidence input for arming one inactive-slot update.
+///
+/// The update service is the only authority allowed to construct this value:
+/// it must first finish installing the slot's boot set and system snapshot and
+/// independently verify both. The boolean is explicit so an arming call cannot
+/// omit that verification input; the trusted service's verification itself is
+/// outside tarboot's protected-state primitive.
+public struct VerifiedInactiveSlotUpdate: Equatable, Sendable {
+  public let slot: BootSlot
+
+  public init?(slot: BootSlot, bootSetAndSystemSnapshotVerified: Bool) {
+    guard bootSetAndSystemSnapshotVerified else { return nil }
+    self.slot = slot
+  }
+}
+
+/// Result of attempting the one atomic update-activation transition.
+public enum ProtectedSlotUpdateArming: Equatable, Sendable {
+  /// The inactive slot is now active with three tries and no success evidence.
+  case armed
+  /// The request named the active slot or the persistent state is malformed.
+  /// Nothing was written.
+  case rejected
+  /// The write or its fresh readback was uncertain. The write may have
+  /// committed; recovery/update policy must reread protected state rather than
+  /// blindly retrying a possibly non-idempotent transition.
+  case persistenceUncertain
+}
+
+/// Arm an independently verified inactive-slot update.
+///
+/// This is the complete state transition of BO-014: preserve the other slot
+/// byte-for-byte as fallback, activate the updated slot, reset it to three
+/// tries and clear its success bit. The store protocol supplies atomicity and
+/// authentication of the whole object. Rearming the active slot is always
+/// rejected, including when it already carries the same three-try state,
+/// because success evidence belongs only to the boot that produced it. If the
+/// write result is false but a fresh readback is exactly the requested state,
+/// the write did commit and the operation is already complete; anything else
+/// is uncertain and never treated as armed.
+public func armProtectedSlotUpdate<S: ProtectedSlotStore>(
+  _ store: inout S, update: VerifiedInactiveSlotUpdate
+) -> ProtectedSlotUpdateArming {
+  guard let current = store.read(), current.active <= 1,
+    current.a.tries <= 3, current.b.tries <= 3,
+    current.active != update.slot.rawValue
+  else { return .rejected }
+
+  var next = current
+  next.active = update.slot.rawValue
+  switch update.slot {
+  case .a: next.a = SlotState(tries: 3, confirmed: false)
+  case .b: next.b = SlotState(tries: 3, confirmed: false)
+  }
+
+  _ = store.write(next)
+  guard store.read() == next else { return .persistenceUncertain }
+  return .armed
 }

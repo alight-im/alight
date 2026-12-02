@@ -1,6 +1,7 @@
 // QEMU-only firmware entry. Diagnostics power down through runtime services;
 // the signed boot composition instead transfers control to a separate ELF.
 import Tarboot
+import TarbootHeapProbe
 import TarwinBoot
 import TarwinBootstrap
 import TarwinMM
@@ -103,7 +104,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
       #if TARBOOT_TEST_STAGE0
         let archivePages: UInt = 256
       #else
-        let archivePages: UInt = 1
+        let archivePages: UInt = 8
       #endif
       #if TARBOOT_TEST_KERNEL_INTAKE
         let handoffPages = ColdKernelLayout.pages
@@ -308,8 +309,8 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
         guard
           writeHandoff(
             info, regions: UnsafeBufferPointer(rebasing: buffer[..<n]),
-            storage: storage, archive: archive, archiveBytes: UInt64(size), debugFixedGeneration: claim,
-            mapCapacity: mapCapacity),
+            storage: storage, archive: archive, archiveBytes: UInt64(size), kernel: owned,
+            debugFixedGeneration: claim, mapCapacity: mapCapacity),
           let p = UnsafeRawPointer(bitPattern: UInt(storage.base)) else { return false }
         let block = UnsafeRawBufferPointer(start: p, count: 4096)
         let map = UnsafeRawBufferPointer(start: p + 4096, count: mapCapacity ?? Int(storage.length) - 4096)
@@ -473,33 +474,10 @@ private func checkOwnedPage(_ pages: inout MonitoredPageArena, pageSize: UInt64)
     !pages.give(address: page.address, order: 0)
   else { return false }
   let heapPage = pages.take(order: 0)
-  guard heapPage.ok, heapPage.address != page.address,
-    let p = UnsafeMutableRawPointer(bitPattern: UInt(heapPage.address)) else {
-    return false
-  }
+  guard heapPage.ok, heapPage.address != page.address else { return false }
   // QEMU's selected Arm CPU is Cortex-A72 (no MTE). Keep this page dedicated
   // until shutdown; don't recycle a typed virtual range into the page allocator.
-  var metadata = InlineArray<2, HeapSlab>(repeating: HeapSlab())
-  return withUnsafeMutableBytes(of: &metadata) { m in
-    guard
-      var heap = HeapArena(
-        storage: .init(start: p, count: Int(pageSize)),
-        metadata: m.bindMemory(to: HeapSlab.self), policy: .noHardwareTags),
-      heap.provision(typeID: 0x11, sizeClass: 32, slots: 1),
-      heap.provision(typeID: 0x22, sizeClass: 32, slots: 1),
-      let a = heap.allocate(size: 27, alignment: 16, typeID: 0x11),
-      let b = heap.allocate(size: 27, alignment: 16, typeID: 0x22), a != b
-    else { return false }
-    a.storeBytes(of: UInt64.max, as: UInt64.self)
-    b.storeBytes(of: UInt64(19), as: UInt64.self)
-    guard heap.free(a), !heap.free(a), let pending = heap.beginQuarantine(),
-      heap.allocate(size: 27, alignment: 16, typeID: 0x11) == nil,
-      heap.completeQuarantine(pending),
-      let reused = heap.allocate(size: 27, alignment: 16, typeID: 0x11), reused == a,
-      reused.load(as: UInt64.self) == 0, b.load(as: UInt64.self) == 19
-    else { return false }
-    return true
-  }
+  return checkHeapArenaPage(heapPage.address, pageSize: pageSize)
 }
 
 @inline(never)

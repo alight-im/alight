@@ -42,7 +42,7 @@ exercise synchronous tagging, timed quarantine, job charging, or per-CPU refill.
 
 With one boot CPU, the probe then starts the bootstrap scheduler and advances an explicit test counter through tickless operation, contention, slice expiry, blocking and idle. The scheduler and counter conversion are the real modules; the context IDs and clock samples are test inputs. No hardware timer interrupt or machine context switch is exercised. Only after all checks pass does the guest issue runtime `ResetSystem(EfiResetShutdown)`. The runner requires both the entry marker and a QMP guest-shutdown event.
 
-Run on macOS with the Swift **swift.org 6.3.3 release toolchain**, QEMU with its EDK II firmware, and (for RV64) TianoCore **edk2-stable202408** BaseTools. For the last prerequisite, build `make -C BaseTools/Source/C Common GenFw` in the EDK II checkout (on Xcode 27 use `BUILD_OPTFLAGS="-O2 -Wno-macro-redefined"` for the host-side converter). No EDK II code is linked into the diagnostic.
+Build the host-side runner on macOS or Linux with a Swift **swift.org 6.4 release toolchain**; the runner carries its own host SHA-256 implementation and does not require Apple CryptoKit. Firmware execution requires QEMU **8.1 or newer** with its EDK II firmware and (for RV64) TianoCore **edk2-stable202408** BaseTools. QEMU's AArch64 `max` CPU first advertises mandatory FEAT_LSE2 in 8.1; earlier versions correctly fail Tarwin CPU admission before signed-boot verification. For the last prerequisite, build `make -C BaseTools/Source/C Common GenFw` in the EDK II checkout (on Xcode 27 use `BUILD_OPTFLAGS="-O2 -Wno-macro-redefined"` for the host-side converter). No EDK II code is linked into the diagnostic.
 
     export EMBEDDED_SWIFTC=/path/to/swift.xctoolchain/usr/bin/swiftc
     export QEMU_FIRMWARE="$(brew --prefix qemu)/share/qemu"
@@ -61,8 +61,9 @@ existing empty directory. This exercises emulated scanout, not kernel entry
 or a hardware display driver.
 
 `TARBOOT_TEST_RNG=1 bash run.sh` attaches a host-backed virtio entropy device
-and requests a 64-byte seed with EFI RNG's RAW algorithm. Placement draws use
-separate named SP 800-90 DRBG words. Provider discovery uses caller-owned
+and requests a 64-byte seed with EFI RNG's RAW algorithm. Placement uses a
+separate RAW sample conditioned by tarboot's domain-separated BLAKE3/ChaCha
+stream; raw output is never a placement word. Provider discovery uses caller-owned
 scratch and fails if it cannot hold the firmware's complete handle list.
 The virtual window must fit all 2^18 aligned starts;
 the physical draw weights validated writable, write-back conventional descriptors
@@ -161,9 +162,16 @@ archive with a signed kernel and a matching detached TSG1 from that signer:
 
 Both signatures over each of the archive and native image are checked **in
 the guest**. Only the test loader contains the public enrollment. The guest
-reads the TPM floor, EFI RTC (QEMU configured for UTC) and Arm ID registers;
-no clock, enrollment, CPU assertion or floor is loaded from the archive.
+reads the TPM floor, EFI RTC and Arm ID registers; the disposable fixture
+pins QEMU's RTC inside the short-lived enrollment validity window. No clock,
+enrollment, CPU assertion or floor is loaded from the archive.
 The accepted kernel view borrows bytes in the same held archive allocation.
+The present diagnostic reuses tarwin-loader's certificate/image parser inside
+the test composition. That parser is compiled outside the lexical
+no-allocation check and is confined to a bounded static bump arena; tarboot's
+own module remains checked and the production PE boundary must not inherit
+this diagnostic dependency. The run therefore evidences the authentication
+and entry decisions, not final release linker composition.
 Repeat with `TARBOOT_BAD_SIGNATURE=1` to flip one bit on the ESP: the run
 requires explicit refusal. This admission diagnostic does not enter the ELF.
 
@@ -171,8 +179,13 @@ requires explicit refusal. This admission diagnostic does not enter the ELF.
 diagnostic requires the 17 named features, current EL2, VHE, 16 KiB granule,
 PAN2, GIC system registers and an implemented counter frequency. On aarch64
 `TARBOOT_TEST_CPU=refusal` uses Cortex-A72 and requires a negative result.
-The x64 CPUID and RV64 SBI snapshots are *not* complete baseline checks.
-None of these tests establishes release trust or physical hardware support.
+The x64 snapshot checks the x64.v3/CET feature set, SMEP, SMAP, UMIP,
+x2APIC, invariant TSC with TSC-deadline mode, and either VMX with EPT,
+unrestricted guest and posted interrupts or SVM with NPT and AVIC. QEMU's
+TCG `max` CPU normally fails this mandatory-hardware admission because it
+exposes neither VMX nor SVM. The RV64 SBI snapshot is *not* a complete
+baseline check. None of these tests establishes release trust or physical
+hardware support.
 
 ### Enter the separate AArch64 kernel
 

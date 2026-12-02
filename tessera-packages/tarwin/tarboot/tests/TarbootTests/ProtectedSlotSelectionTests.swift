@@ -1,7 +1,7 @@
 import Tarboot
 import Testing
 
-private struct TestSlotStore: ProtectedSlotStore {
+struct TestSlotStore: ProtectedSlotStore {
   var state: ProtectedSlotConfiguration?
   var writesSucceed = true
   var commitWrite = true
@@ -69,6 +69,95 @@ private struct TestSlotStore: ProtectedSlotStore {
   #expect(store.operations.isEmpty)
 }
 
+@Test func persistentRecoveryRequestIsConsumedBeforeRecoveryBoot() {
+  let slotA = SlotState(tries: 3, confirmed: false)
+  let slotB = SlotState(tries: 2, confirmed: true)
+  let requested = ProtectedSlotConfiguration(
+    active: 0, a: slotA, b: slotB, recoveryRequested: true)
+  let consumed = ProtectedSlotConfiguration(
+    active: 0, a: slotA, b: slotB, recoveryRequested: false)
+
+  var store = TestSlotStore(state: requested)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: false) == .recovery)
+  #expect(store.operations == ["read", "write", "read"])
+  #expect(store.state == consumed)
+
+  // The consumed request does not decrement either slot's tries: no normal
+  // slot was attempted, and recovery must not turn a requested repair boot
+  // into fallback accounting.
+  #expect(store.state?.a.tries == 3 && store.state?.b.tries == 2)
+
+  // A transient key request is independent of the persistent bit. It neither
+  // reads nor mutates protected state, preserving the malformed-store recovery
+  // path and avoiding a hidden non-atomic clear.
+  store = TestSlotStore(state: requested)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: true) == .recovery)
+  #expect(store.operations.isEmpty && store.state == requested)
+}
+
+@Test func persistentRecoveryRequestRequiresExactCommittedClear() {
+  let requested = ProtectedSlotConfiguration(
+    active: 0,
+    a: SlotState(tries: 3, confirmed: false),
+    b: SlotState(tries: 3, confirmed: false),
+    recoveryRequested: true)
+  var consumed = requested
+  consumed.recoveryRequested = false
+
+  // A lost acknowledgement is complete only when fresh readback proves the
+  // exact committed clear. This is the same idempotent-transition rule as
+  // update arming.
+  var store = TestSlotStore(state: requested, writesSucceed: false)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: false) == .recovery)
+  #expect(store.operations == ["read", "write", "read"] && store.state == consumed)
+
+  store = TestSlotStore(state: requested, writesSucceed: false, commitWrite: false)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: false) == .persistenceUncertain)
+  #expect(store.operations == ["read", "write", "read"] && store.state == requested)
+
+  store = TestSlotStore(state: requested, readback: requested)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: false) == .persistenceUncertain)
+  #expect(store.operations == ["read", "write", "read"] && store.state == consumed)
+
+  store = TestSlotStore(state: requested, loseReadback: true)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: false) == .persistenceUncertain)
+  #expect(store.operations == ["read", "write", "read"] && store.state == consumed)
+}
+
+@Test func protectedRecoveryRequestIsAtomicAndIdempotent() {
+  let initial = ProtectedSlotConfiguration(
+    active: 1,
+    a: SlotState(tries: 2, confirmed: true),
+    b: SlotState(tries: 1, confirmed: false))
+  var requested = initial
+  requested.recoveryRequested = true
+
+  var store = TestSlotStore(state: initial)
+  #expect(requestProtectedRecoveryBoot(&store) == .requested)
+  #expect(store.operations == ["read", "write", "read"])
+  #expect(store.state == requested)
+
+  store = TestSlotStore(state: requested)
+  #expect(requestProtectedRecoveryBoot(&store) == .requested)
+  #expect(store.operations == ["read"] && store.state == requested)
+
+  store = TestSlotStore(state: initial, writesSucceed: false)
+  #expect(requestProtectedRecoveryBoot(&store) == .requested)
+  #expect(store.operations == ["read", "write", "read"] && store.state == requested)
+
+  store = TestSlotStore(state: initial, writesSucceed: false, commitWrite: false)
+  #expect(requestProtectedRecoveryBoot(&store) == .persistenceUncertain)
+  #expect(store.operations == ["read", "write", "read"] && store.state == initial)
+
+  store = TestSlotStore(state: nil)
+  #expect(requestProtectedRecoveryBoot(&store) == .rejected)
+  #expect(store.operations == ["read"])
+  store = TestSlotStore(state: .init(
+    active: 2, a: initial.a, b: initial.b))
+  #expect(requestProtectedRecoveryBoot(&store) == .rejected)
+  #expect(store.operations == ["read"])
+}
+
 @Test func bootSuccessRequiresDurableMatchingSlotConfirmation() {
   let attempted = SlotState(tries: 2, confirmed: false)
   let other = SlotState(tries: 3, confirmed: false)
@@ -107,4 +196,75 @@ private struct TestSlotStore: ProtectedSlotStore {
   store = TestSlotStore(state: initial, loseReadback: true)
   #expect(confirmProtectedBootSuccess(&store, slot: .a) == .persistenceUncertain)
   #expect(store.operations == ["read", "write", "read"])
+}
+
+@Test func inactiveSlotUpdateArmingIsAtomicAndPreservesFallback() {
+  let fallback = SlotState(tries: 2, confirmed: true)
+  let stale = SlotState(tries: 0, confirmed: true)
+  let initial = ProtectedSlotConfiguration(active: 0, a: fallback, b: stale)
+  guard let update = VerifiedInactiveSlotUpdate(slot: .b, bootSetAndSystemSnapshotVerified: true)
+  else {
+    Issue.record("verified update input must construct")
+    return
+  }
+  #expect(VerifiedInactiveSlotUpdate(slot: .b, bootSetAndSystemSnapshotVerified: false) == nil)
+
+  var store = TestSlotStore(state: initial)
+  #expect(armProtectedSlotUpdate(&store, update: update) == .armed)
+  #expect(store.operations == ["read", "write", "read"])
+  #expect(store.state == .init(active: 1, a: fallback, b: .init(tries: 3, confirmed: false)))
+
+  guard let updateA = VerifiedInactiveSlotUpdate(slot: .a, bootSetAndSystemSnapshotVerified: true)
+  else {
+    Issue.record("verified update input must construct")
+    return
+  }
+  store = TestSlotStore(state: .init(active: 1, a: stale, b: fallback))
+  #expect(armProtectedSlotUpdate(&store, update: updateA) == .armed)
+  #expect(store.state == .init(active: 0, a: .init(tries: 3, confirmed: false), b: fallback))
+
+  store = TestSlotStore(state: initial)
+  #expect(armProtectedSlotUpdate(&store, update: updateA) == .rejected)
+  #expect(store.operations == ["read"] && store.state == initial)
+  store = TestSlotStore(state: nil)
+  #expect(armProtectedSlotUpdate(&store, update: update) == .rejected)
+  #expect(store.operations == ["read"])
+  store = TestSlotStore(state: .init(active: 2, a: fallback, b: stale))
+  #expect(armProtectedSlotUpdate(&store, update: update) == .rejected)
+  #expect(store.operations == ["read"])
+  store = TestSlotStore(state: .init(active: 0, a: .init(tries: 4, confirmed: false), b: stale))
+  #expect(armProtectedSlotUpdate(&store, update: update) == .rejected)
+  #expect(store.operations == ["read"])
+}
+
+@Test func inactiveSlotUpdateArmingAcceptsOnlyExactCommittedReadback() {
+  let initial = ProtectedSlotConfiguration(
+    active: 0,
+    a: SlotState(tries: 2, confirmed: true),
+    b: SlotState(tries: 1, confirmed: false))
+  let desired = ProtectedSlotConfiguration(
+    active: 1,
+    a: initial.a,
+    b: SlotState(tries: 3, confirmed: false))
+  guard let update = VerifiedInactiveSlotUpdate(slot: .b, bootSetAndSystemSnapshotVerified: true)
+  else {
+    Issue.record("verified update input must construct")
+    return
+  }
+
+  var store = TestSlotStore(state: initial, writesSucceed: false)
+  #expect(armProtectedSlotUpdate(&store, update: update) == .armed)
+  #expect(store.operations == ["read", "write", "read"] && store.state == desired)
+
+  store = TestSlotStore(state: initial, writesSucceed: false, commitWrite: false)
+  #expect(armProtectedSlotUpdate(&store, update: update) == .persistenceUncertain)
+  #expect(store.operations == ["read", "write", "read"] && store.state == initial)
+
+  store = TestSlotStore(state: initial, readback: initial)
+  #expect(armProtectedSlotUpdate(&store, update: update) == .persistenceUncertain)
+  #expect(store.operations == ["read", "write", "read"] && store.state == desired)
+
+  store = TestSlotStore(state: initial, loseReadback: true)
+  #expect(armProtectedSlotUpdate(&store, update: update) == .persistenceUncertain)
+  #expect(store.operations == ["read", "write", "read"] && store.state == desired)
 }

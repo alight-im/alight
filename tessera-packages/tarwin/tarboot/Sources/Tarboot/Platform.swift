@@ -67,9 +67,7 @@ public func admitsPlatform(_ facts: PlatformFacts) -> Bool {
     return false
   }
   let minimum: UInt64 = facts.mobile ? 8_589_934_592 : 17_179_869_184
-  if facts.memoryBytes < minimum || facts.memoryBytes > (UInt64(1) << 52)
-    || facts.storageBytes < 256_000_000_000
-  {
+  if facts.memoryBytes < minimum || facts.storageBytes < 256_000_000_000 {
     return false
   }
   if facts.nvme {
@@ -99,4 +97,39 @@ public func addProcessor(_ state: inout CpuIntersection, mandatory: Bool, option
   state.common = state.count == 0 ? optional : state.common & optional
   state.count += 1
   return true
+}
+
+/// Proof that the platform and its complete processor inventory passed the
+/// section 5 admission checks. Construction is limited to
+/// `admitTarwinPlatform`; boot preparation requires this token so hardware
+/// admission is part of the composition rather than caller discipline.
+public struct PlatformAdmission: Equatable, Sendable {
+  /// Number of firmware-enabled processors that individually presented the
+  /// architecture's mandatory feature evidence.
+  public let processorCount: UInt32
+  /// Optional feature bits common to every admitted processor. Zero is a
+  /// valid intersection; the mandatory evidence is represented by admission
+  /// itself and is not re-encoded here.
+  public let commonOptionalFeatures: UInt64
+
+  fileprivate init(processorCount: UInt32, commonOptionalFeatures: UInt64) {
+    self.processorCount = processorCount
+    self.commonOptionalFeatures = commonOptionalFeatures
+  }
+}
+
+/// Admit the normalized platform evidence required by section 5.
+///
+/// `facts` is the firmware/platform discovery boundary and `processors` must
+/// have been built by calling `addProcessor` once for every firmware-enabled
+/// CPU with fresh per-CPU evidence. A zero-count or refused inventory is not
+/// a supported machine. The returned token carries only the admission result
+/// and feature intersection; it does not make the underlying evidence mutable
+/// boot authority.
+public func admitTarwinPlatform(
+  facts: PlatformFacts, processors: CpuIntersection
+) -> PlatformAdmission? {
+  guard admitsPlatform(facts), !processors.refused, processors.count > 0 else { return nil }
+  return PlatformAdmission(
+    processorCount: processors.count, commonOptionalFeatures: processors.common)
 }

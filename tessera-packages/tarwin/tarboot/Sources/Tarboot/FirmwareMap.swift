@@ -25,6 +25,13 @@ public struct FirmwareRegion {
   public let type: UInt32
   public let attributes: UInt64
 
+  public init(base: UInt64, length: UInt64, type: UInt32, attributes: UInt64) {
+    self.base = base
+    self.length = length
+    self.type = type
+    self.attributes = attributes
+  }
+
   public static var empty: Self { Self(base: 0, length: 0, type: 0, attributes: 0) }
 
   var ordinaryWritableRAM: Bool {

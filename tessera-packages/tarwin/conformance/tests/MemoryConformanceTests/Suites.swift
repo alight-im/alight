@@ -272,7 +272,9 @@ private func withMemorySpace(
 @Test func memorySuiteCompressionRoundTripPreservesPageAndTags() {
   // §13.6: memory tags are compressed alongside their pages, so the compressed
   // unit is the page plus its tag bytes and both must survive the round trip.
-  let tagBytes = 4096 / 16  // one 4-bit MTE tag per 16-byte granule, packed
+  // One 4-bit MTE tag per 16-byte granule is packed two tags per byte.
+  let tagBytes = 4096 / 32
+  #expect(4096 + tagBytes == Int(frameBytes(4096, tagged: true)))
   var input = TestBytes(4096 + tagBytes)
   for i in 0..<4096 { input.putByte(UInt64(i), value: UInt8(i % 7)) }
   for i in 0..<tagBytes { input.putByte(UInt64(4096 + i), value: UInt8(0xa0 + (i % 16))) }
@@ -1052,10 +1054,19 @@ private func withMemorySpace(
     let missingRejected = missingRandomness == nil
     #expect(missingRejected)
   }
-  // Retagging never reproduces the tag being retired.
+  // Retagging never reproduces the tag being retired. The logical tagged
+  // pointer also preserves the kernel high half: bits 56...59 are the tag,
+  // while untagging sign-extends bit 55 rather than aliasing high memory into
+  // the low half.
   for tag: UInt8 in 0..<16 {
     #expect(HeapTags.retagged(tag, random: UInt8(tag &+ 1)) != tag)
   }
+  let kernelHigh = UInt(0xffff_8000_0000_1000)
+  let taggedHigh = HeapTags.tag(kernelHigh, tag: 7, mode: .synchronousMTE)
+  #expect(HeapTags.tagOf(taggedHigh) == 7)
+  #expect(taggedHigh & (UInt(1) << 63) != 0)
+  #expect(HeapTags.untag(taggedHigh) == kernelHigh)
+  #expect(HeapTags.tag(kernelHigh, tag: 3, mode: .noHardwareTags) == kernelHigh)
 }
 
 // MARK: - §13/§14 physical memory ownership
