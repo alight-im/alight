@@ -194,7 +194,7 @@ public func unsignedInspectionScratchCount(
 /// structure only: it does not authenticate either signature, validate the ID,
 /// admit the train or target, or authorize execution. Passing exactly this
 /// count to `inspectSigningCandidate`, `inspectSigningCandidateForCPU` or
-/// `inspectSigningCandidateForExecution` gives their validation enough fixed
+/// `inspectSigningCandidatePolicyForExecution` gives their validation enough fixed
 /// caller-owned storage without allocating in the kernel.
 public func signingInspectionScratchCount(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
