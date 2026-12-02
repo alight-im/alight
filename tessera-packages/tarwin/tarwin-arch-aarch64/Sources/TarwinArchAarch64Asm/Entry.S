@@ -706,6 +706,255 @@ tarwin_aarch64_sve_restore:
 
 .arch_extension nosve
 
+/* Lazy SME and streaming-mode state copies for Tarwin §12.10.  These
+ * primitives are valid only after machine-wide SME2 feature proof, while the
+ * scheduler owns interrupt exclusion and the live user lane.  They do not
+ * infer the switching order: composition reads SVCR, saves ZA/ZT when ZA is
+ * active and saves streaming z/p state when SM is active.  For an incoming
+ * thread it publishes SVCR first, restores ZA/ZT when ZA is active, and then
+ * restores streaming z/p state last because an SM transition can change the
+ * architectural vector lane.
+ *
+ * Tarwin exposes SME2 with SMCR.EZT0 enabled and SMCR.FA64 disabled.  In
+ * streaming mode FFR therefore does not exist architecturally, so streaming
+ * z/p images have no FFR tail.  ZA/ZT images carry the streaming vector
+ * length in bytes in byte zero and zero reserved bytes through byte 63:
+ *
+ *   streaming z/p size = 64 + 32*svl + 16*(svl/8)
+ *   ZA/ZT size         = 128 + svl*svl
+ *
+ * where svl is rdsvl bytes.  Result x0 is one on success and zero on invalid
+ * shape or mode; invalid input performs no register or memory mutation other
+ * than validation reads already made.
+ */
+.arch_extension sme2
+
+.balign 16
+.globl tarwin_aarch64_sme_svcr_read
+tarwin_aarch64_sme_svcr_read:
+    bti c
+    mrs x0, SVCR
+    ret
+
+.balign 16
+.globl tarwin_aarch64_sme_svcr_write
+tarwin_aarch64_sme_svcr_write:
+    bti c
+    lsr x9, x0, #2
+    cbnz x9, 9f                 /* Only architectural SM/ZA bits are state. */
+    msr SVCR, x0
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_streaming_sve_vector_length
+tarwin_aarch64_streaming_sve_vector_length:
+    bti c
+    rdsvl x0, #1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_streaming_sve_save
+tarwin_aarch64_streaming_sve_save:
+    bti c
+    cbz x0, 9f
+    tst x0, #15
+    b.ne 9f
+    mrs x17, SVCR
+    tst x17, #1                 /* PSTATE.SM must be active. */
+    b.eq 9f
+    mrs x17, SMCR_EL2
+    tst x17, #0x80000000        /* Streaming FA64 is outside this image. */
+    b.ne 9f
+    rdsvl x9, #1
+    cmp x9, #16
+    b.lo 9f
+    cmp x9, #256
+    b.hi 9f
+    tst x9, #15
+    b.ne 9f
+    lsl x10, x9, #5             /* 32 z registers. */
+    lsr x11, x9, #3             /* Predicate bytes per register. */
+    lsl x12, x11, #4            /* 16 predicates, no streaming FFR. */
+    add x14, x10, x12
+    add x14, x14, #64
+    cmp x1, x14
+    b.lo 9f
+
+    add x15, x0, #64
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str z\n, [x15, #\n, MUL VL]
+.endr
+    add x15, x15, x10           /* Predicate image base. */
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    str p\n, [x15, #\n, MUL VL]
+.endr
+
+    stp xzr, xzr, [x0, #8]
+    stp xzr, xzr, [x0, #24]
+    stp xzr, xzr, [x0, #40]
+    str xzr, [x0, #56]
+    str x9, [x0, #0]            /* Publish the valid image last. */
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_streaming_sve_restore
+tarwin_aarch64_streaming_sve_restore:
+    bti c
+    cbz x0, 9f
+    tst x0, #15
+    b.ne 9f
+    mrs x17, SVCR
+    tst x17, #1                 /* Incoming streaming mode is already live. */
+    b.eq 9f
+    mrs x17, SMCR_EL2
+    tst x17, #0x80000000
+    b.ne 9f
+    rdsvl x9, #1
+    cmp x9, #16
+    b.lo 9f
+    cmp x9, #256
+    b.hi 9f
+    tst x9, #15
+    b.ne 9f
+    ldr x14, [x0, #0]
+    cmp x14, x9
+    b.ne 9f
+    ldp x14, x15, [x0, #8]
+    orr x14, x14, x15
+    ldp x15, x16, [x0, #24]
+    orr x14, x14, x15
+    orr x14, x14, x16
+    ldp x15, x16, [x0, #40]
+    orr x14, x14, x15
+    orr x14, x14, x16
+    ldr x15, [x0, #56]
+    orr x14, x14, x15
+    cbnz x14, 9f
+    lsl x10, x9, #5
+    lsr x11, x9, #3
+    lsl x12, x11, #4
+    add x14, x10, x12
+    add x14, x14, #64
+    cmp x1, x14
+    b.lo 9f
+
+    add x15, x0, #64
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr z\n, [x15, #\n, MUL VL]
+.endr
+    add x15, x15, x10           /* Predicate image base. */
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    ldr p\n, [x15, #\n, MUL VL]
+.endr
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_sme_za_save
+tarwin_aarch64_sme_za_save:
+    bti c
+    cbz x0, 9f
+    tst x0, #15
+    b.ne 9f
+    mrs x17, SVCR
+    tst x17, #2                 /* PSTATE.ZA must be active. */
+    b.eq 9f
+    mrs x17, SMCR_EL2
+    tst x17, #0x40000000        /* EZT0 must expose the SME2 ZT0 state. */
+    b.eq 9f
+    rdsvl x9, #1
+    cmp x9, #16
+    b.lo 9f
+    cmp x9, #256
+    b.hi 9f
+    tst x9, #15
+    b.ne 9f
+    mul x10, x9, x9             /* ZA is svl rows of svl bytes. */
+    add x14, x10, #128          /* Header plus ZA plus 64-byte ZT0. */
+    cmp x1, x14
+    b.lo 9f
+
+    mov w12, wzr
+    add x15, x0, #64
+0:  str za[w12, 0], [x15]
+    add x15, x15, x9
+    add w12, w12, #1
+    cmp x12, x9
+    b.ne 0b
+    str zt0, [x15]
+
+    stp xzr, xzr, [x0, #8]
+    stp xzr, xzr, [x0, #24]
+    stp xzr, xzr, [x0, #40]
+    str xzr, [x0, #56]
+    str x9, [x0, #0]            /* Publish the valid image last. */
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_sme_za_restore
+tarwin_aarch64_sme_za_restore:
+    bti c
+    cbz x0, 9f
+    tst x0, #15
+    b.ne 9f
+    mrs x17, SVCR
+    tst x17, #2                 /* Incoming ZA mode is already live. */
+    b.eq 9f
+    mrs x17, SMCR_EL2
+    tst x17, #0x40000000
+    b.eq 9f
+    rdsvl x9, #1
+    cmp x9, #16
+    b.lo 9f
+    cmp x9, #256
+    b.hi 9f
+    tst x9, #15
+    b.ne 9f
+    ldr x14, [x0, #0]
+    cmp x14, x9
+    b.ne 9f
+    ldp x14, x15, [x0, #8]
+    orr x14, x14, x15
+    ldp x15, x16, [x0, #24]
+    orr x14, x14, x15
+    orr x14, x14, x16
+    ldp x15, x16, [x0, #40]
+    orr x14, x14, x15
+    orr x14, x14, x16
+    ldr x15, [x0, #56]
+    orr x14, x14, x15
+    cbnz x14, 9f
+    mul x10, x9, x9
+    add x14, x10, #128
+    cmp x1, x14
+    b.lo 9f
+
+    mov w12, wzr
+    add x15, x0, #64
+0:  ldr za[w12, 0], [x15]
+    add x15, x15, x9
+    add w12, w12, #1
+    cmp x12, x9
+    b.ne 0b
+    ldr zt0, [x15]
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
+.arch_extension nosme
+
 /* Unprivileged user-copy primitives.  The labels at each access and fixup are
  * exported so the synchronous-abort dispatcher can recognize exactly one
  * expected faulting instruction and redirect ELR to the corresponding fixup.

@@ -1,7 +1,7 @@
 import XCTest
 @testable import TarwinLoader
 
-private func exceptionFixture() -> [UInt8] {
+func loaderExceptionFixture() -> [UInt8] {
   var file = [UInt8](repeating: 0, count: 0x4000)
   func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
     for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
@@ -71,7 +71,7 @@ private func exceptionFixture() -> [UInt8] {
 }
 
 private func aarch64SignedFixture() -> [UInt8] {
-  var file = exceptionFixture()
+  var file = loaderExceptionFixture()
   let trap = UInt32(0xd420_0000) | (UInt32(0x4321) << 5)
   for i in 0..<4 { file[0x1010 + i] = UInt8(truncatingIfNeeded: trap >> (8 * i)) }
   file[0x2080..<0x208e] = [10, 0, 0, 0, 0, 0, 0, 0, 1, 0x42, 0, 1, 1, 0]
@@ -81,7 +81,7 @@ private func aarch64SignedFixture() -> [UInt8] {
 }
 
 private func zAugmentedFixture() -> [UInt8] {
-  var file = exceptionFixture()
+  var file = loaderExceptionFixture()
   file[0x2080..<0x208f] = [11, 0, 0, 0, 0, 0, 0, 0, 1, 0x7a, 0, 1, 1, 0, 0]
   file[0x208f..<0x20a8] = [21, 0, 0, 0, 19, 0, 0, 0] + [UInt8](repeating: 0, count: 16) + [0]
   file[0x3120] = 40
@@ -89,7 +89,7 @@ private func zAugmentedFixture() -> [UInt8] {
 }
 
 private func lsdaFixture() -> [UInt8] {
-  var file = exceptionFixture()
+  var file = loaderExceptionFixture()
   file[0x2080..<0x2091] = [13, 0, 0, 0, 0, 0, 0, 0, 1, 0x7a, 0x4c, 0, 1, 1, 0, 1, 3]
   file[0x2091..<0x20ae] = [25, 0, 0, 0, 21, 0, 0, 0] + [UInt8](repeating: 0, count: 16)
     + [4, 0xc0, 0x10, 0, 0]
@@ -118,12 +118,17 @@ final class ImageExceptionTablesTests: XCTestCase {
     file.withUnsafeBytes { bytes in
       let image = InspectedImage(
         entry: 0x10, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
-      return inspectImageExceptionTables(image, file: bytes, machine: machine)
+      guard let scratchBytes = imageExceptionFrameScratchByteCount(image, file: bytes)
+      else { return nil }
+      var storage = [UInt8](repeating: 0, count: scratchBytes)
+      return storage.withUnsafeMutableBytes { scratch in
+        inspectImageExceptionTables(image, file: bytes, machine: machine, scratch: scratch)
+      }
     }
   }
 
   private func rv64TrapFixture(code: UInt16) -> [UInt8] {
-    var file = exceptionFixture()
+    var file = loaderExceptionFixture()
     file[18] = UInt8(ElfMachine.rv64)
     file[19] = 0
     func put32(_ value: UInt32, _ at: Int) {
@@ -145,8 +150,38 @@ final class ImageExceptionTablesTests: XCTestCase {
     return file
   }
 
+  func testRequiresSufficientDisjointCallerScratch() throws {
+    let file = loaderExceptionFixture()
+    try file.withUnsafeBytes { bytes in
+      let image = InspectedImage(
+        entry: 0x10, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      let required = try XCTUnwrap(imageExceptionFrameScratchByteCount(image, file: bytes))
+      XCTAssertGreaterThan(required, 0)
+      var short = [UInt8](repeating: 0, count: required - 1)
+      XCTAssertNil(short.withUnsafeMutableBytes { scratch in
+        inspectImageExceptionTables(image, file: bytes, machine: ElfMachine.x64, scratch: scratch)
+      })
+      var exact = [UInt8](repeating: 0, count: required)
+      XCTAssertNotNil(exact.withUnsafeMutableBytes { scratch in
+        inspectImageExceptionTables(image, file: bytes, machine: ElfMachine.x64, scratch: scratch)
+      })
+    }
+
+    var overlapping = loaderExceptionFixture()
+    try overlapping.withUnsafeMutableBytes { storage in
+      let bytes = UnsafeRawBufferPointer(storage)
+      let image = InspectedImage(
+        entry: 0x10, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      let required = try XCTUnwrap(imageExceptionFrameScratchByteCount(image, file: bytes))
+      let scratch = UnsafeMutableRawBufferPointer(
+        start: storage.baseAddress, count: min(required, storage.count))
+      XCTAssertNil(inspectImageExceptionTables(
+        image, file: bytes, machine: ElfMachine.x64, scratch: scratch))
+    }
+  }
+
   func testDiscoversValidatedTrapAndPairedUnwindTables() throws {
-    let tables = try XCTUnwrap(inspect(exceptionFixture()))
+    let tables = try XCTUnwrap(inspect(loaderExceptionFixture()))
     XCTAssertEqual(tables.unwindIndex?.fileRange, 0x2040..<0x2049)
     XCTAssertEqual(tables.unwindIndex?.imageAddress, 0x1040)
     XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x20a5)
@@ -168,7 +203,7 @@ final class ImageExceptionTablesTests: XCTestCase {
   }
 
   func testRejectsTruncatedFDEContent() {
-    var truncated = exceptionFixture()
+    var truncated = loaderExceptionFixture()
     truncated[0x208d] = 4
     XCTAssertNil(inspect(truncated))
   }
@@ -184,10 +219,10 @@ final class ImageExceptionTablesTests: XCTestCase {
   }
 
   func testRejectsFDELocationOutsideExecutableLoad() {
-    var outside = exceptionFixture()
+    var outside = loaderExceptionFixture()
     outside[0x2096] = 2
     XCTAssertNil(inspect(outside))
-    var inside = exceptionFixture()
+    var inside = loaderExceptionFixture()
     inside[0x2095] = 0x20
     XCTAssertNotNil(inspect(inside))
   }
@@ -266,27 +301,27 @@ final class ImageExceptionTablesTests: XCTestCase {
   }
 
   func testRejectsMalformedUnwindFrameRecords() {
-    var shortID = exceptionFixture()
+    var shortID = loaderExceptionFixture()
     shortID[0x2080] = 2
     XCTAssertNil(inspect(shortID))
-    var midTerminator = exceptionFixture()
+    var midTerminator = loaderExceptionFixture()
     midTerminator[0x2080..<0x2088] = [0, 0, 0, 0, 4, 0, 0, 0]
     XCTAssertNil(inspect(midTerminator))
-    var overhang = exceptionFixture()
+    var overhang = loaderExceptionFixture()
     overhang[0x2080..<0x2084] = [12, 0, 0, 0]
     XCTAssertNil(inspect(overhang))
   }
 
   func testRejectsFDENotLinkedToCIE() {
     for id: UInt8 in [16, 18, 32] {
-      var bad = exceptionFixture()
+      var bad = loaderExceptionFixture()
       bad[0x2091] = id
       XCTAssertNil(inspect(bad), "id \(id)")
     }
   }
 
   private func indexTableFixture(_ first: UInt32, _ second: UInt32) -> [UInt8] {
-    var file = exceptionFixture()
+    var file = loaderExceptionFixture()
     func put32(_ value: UInt32, _ at: Int) {
       for i in 0..<4 { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
@@ -302,14 +337,14 @@ final class ImageExceptionTablesTests: XCTestCase {
 
   func testRejectsInvalidUnwindIndexEncodings() {
     for (at, value): (Int, UInt8) in [(0x2042, 0x05), (0x2041, 0x63), (0x2041, 0xff)] {
-      var bad = exceptionFixture()
+      var bad = loaderExceptionFixture()
       bad[at] = value
       XCTAssertNil(inspect(bad), "offset \(at)")
     }
   }
 
   func testRejectsUnwindIndexPointerOutsideFrame() {
-    var bad = exceptionFixture()
+    var bad = loaderExceptionFixture()
     bad[0x2044] = 0
     bad[0x2045] = 0x20
     XCTAssertNil(inspect(bad))
@@ -321,7 +356,7 @@ final class ImageExceptionTablesTests: XCTestCase {
   }
 
   func testValidatesCFIInstructionStreams() {
-    var valid = exceptionFixture()
+    var valid = loaderExceptionFixture()
     valid[0x208d] = 24
     valid[0x20a5..<0x20a9] = [0x0c, 0x07, 0x08, 0x00]
     valid[0x3120] = 41
@@ -329,7 +364,7 @@ final class ImageExceptionTablesTests: XCTestCase {
     var unknownOp = valid
     unknownOp[0x20a5] = 0x34
     XCTAssertNil(inspect(unknownOp))
-    var truncated = exceptionFixture()
+    var truncated = loaderExceptionFixture()
     truncated[0x208d] = 22
     truncated[0x20a5..<0x20a7] = [0x0c, 0x07]
     truncated[0x3120] = 39
@@ -356,7 +391,7 @@ final class ImageExceptionTablesTests: XCTestCase {
   }
 
   func testValidatesCFIAdvanceWithinFunctionExtent() {
-    var within = exceptionFixture()
+    var within = loaderExceptionFixture()
     within[0x209d] = 0x30
     within[0x208d] = 21
     within[0x20a5] = 0x42
@@ -380,40 +415,40 @@ final class ImageExceptionTablesTests: XCTestCase {
   }
 
   func testRejectsCIEWithoutDecodableOperands() {
-    var truncated = exceptionFixture()
+    var truncated = loaderExceptionFixture()
     truncated[0x2080] = 6
     XCTAssertNil(inspect(truncated))
-    var unterminated = exceptionFixture()
+    var unterminated = loaderExceptionFixture()
     unterminated[0x2089] = 0x78
     XCTAssertNil(inspect(unterminated))
   }
 
   func testRejectsWrongCIEVersion() {
-    var wrongVersion = exceptionFixture()
+    var wrongVersion = loaderExceptionFixture()
     wrongVersion[0x2088] = 2
     XCTAssertNil(inspect(wrongVersion))
   }
 
   func testRejectsMalformedUnwindIndexVersion() {
-    var wrongVersion = exceptionFixture()
+    var wrongVersion = loaderExceptionFixture()
     wrongVersion[0x2040] = 2
     XCTAssertNil(inspect(wrongVersion))
   }
 
   func testRejectsWrongTrapBytesAndMalformedEntryPadding() {
-    var wrongCode = exceptionFixture()
+    var wrongCode = loaderExceptionFixture()
     wrongCode[0x1014] ^= 1
     XCTAssertNil(inspect(wrongCode))
-    var wrongPadding = exceptionFixture()
+    var wrongPadding = loaderExceptionFixture()
     wrongPadding[0x200a] = 1
     XCTAssertNil(inspect(wrongPadding))
   }
 
   func testRejectsTablesOutsideMatchingReadOnlyLoad() {
-    var wrongAddress = exceptionFixture()
+    var wrongAddress = loaderExceptionFixture()
     for i in 0..<8 { wrongAddress[0x3090 + i] = 0 }
     XCTAssertNil(inspect(wrongAddress))
-    var wrongOffset = exceptionFixture()
+    var wrongOffset = loaderExceptionFixture()
     for i in 0..<8 { wrongOffset[0x3098 + i] = UInt8(truncatingIfNeeded: UInt64(0x2100) >> (8 * i)) }
     XCTAssertNil(inspect(wrongOffset))
   }

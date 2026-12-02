@@ -140,12 +140,23 @@ final class ScaleBenchmarkTests: XCTestCase {
     XCTAssertFalse(list.serialRevoked(wrongRole))
 
     let needles: [RevokedSerial] = (0..<20_000).map { serial(($0 &* 613) % count) }
+    for needle in needles {
+      XCTAssertTrue(list.serialRevoked(needle))
+    }
+    // The kernel admission path looks up immutable certificate bytes in
+    // place. Measure that direct lookup rather than the compatibility wrapper
+    // that first materializes a RevokedSerial value.
+    let byteNeedles: [[UInt8]] = (0..<20_000).map { serialBytes(($0 &* 613) % count) }
     let best = bestOf(3) {
       var hits = 0
-      for needle in needles where list.serialRevoked(needle) { hits += 1 }
-      XCTAssertEqual(hits, needles.count)
+      for needle in byteNeedles {
+        needle.withUnsafeBytes { bytes in
+          if list.serialRevoked(role: .release, serialBytes: bytes) { hits += 1 }
+        }
+      }
+      XCTAssertEqual(hits, byteNeedles.count)
     }
-    XCTAssertLessThan(best, 1_000_000_000, "serial lookup cost at 500k entries")
+    XCTAssertLessThan(best, 1_000_000_000, "direct serial lookup cost at 500k entries")
   }
 
   func testMonotoneInstallCheckAtScale() {
