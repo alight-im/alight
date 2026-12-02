@@ -80,12 +80,22 @@ func wireCommand(
   return out
 }
 
-/// The phase of a TMC1 completion, or nil when the bytes are not one.
-func completionPhase(_ bytes: [UInt8]?) -> UInt64? {
-  guard let bytes, bytes.count == 32, bytes.prefix(4).elementsEqual("TMC1".utf8),
-    bytes[4] == 1, bytes[5] == 0
-  else { return nil }
-  return UInt64(bytes[6]) | UInt64(bytes[7]) << 8
+/// Whether bytes are exactly the bound frame's TMC1 completion. Pixel
+/// evidence is meaningless when a failure receipt names another frame, so the
+/// harness uses the guest transport owner's strict wire parser and compares
+/// the whole identity rather than only a phase byte.
+func completionMatches(
+  _ bytes: [UInt8]?, epoch: UInt64, serial: UInt64, surface: UInt64, phase: PresentPhase
+) -> Bool {
+  let wanted: MosaicPhase
+  switch phase {
+  case .gpuCompleted: wanted = .rendered
+  case .compositorReleased: wanted = .released
+  case .failed: wanted = .failed
+  }
+  guard let receipt = bytes.flatMap({ MosaicReceipt(bytes: $0) }) else { return false }
+  return receipt.epoch == epoch && receipt.serial == serial && receipt.surface == surface
+    && receipt.phase == wanted
 }
 
 // Replace one little-endian field of a wire command. The offsets are the
@@ -135,13 +145,21 @@ func failureRecovery(queue: MTLCommandQueue, target: any MTLTexture, console: Gu
       if event == nil { Thread.sleep(forTimeInterval: 0.001) }
     }
     let gpuEvent = try require(event, "stale: GPU completion timeout")
+    let gpuDone = vmm.completed(
+      epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
+      phase: .gpuCompleted)
     try check(
-      vmm.completed(epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
-        phase: .gpuCompleted) != nil && host.pinned,
+      completionMatches(
+        gpuDone, epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
+        phase: .gpuCompleted) && host.pinned,
       "genuine GPU completion after stale events")
+    let release = vmm.completed(
+      epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
+      phase: .compositorReleased)
     try check(
-      vmm.completed(epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
-        phase: .compositorReleased) != nil && !host.pinned,
+      completionMatches(
+        release, epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
+        phase: .compositorReleased) && !host.pinned,
       "genuine release after stale events")
     try check(vmm.close(), "stale: drain")
     console.note("Stale-completion recovery passed: foreign events released nothing, genuine sequence completed.")
@@ -158,7 +176,9 @@ func failureRecovery(queue: MTLCommandQueue, target: any MTLTexture, console: Gu
       color: 0xff80_4020)
     try check(vmm.receive(wire) == .submitted, "out-of-order: submission")
     let failure = vmm.completed(epoch: 7, serial: 1, surface: 19, phase: .compositorReleased)
-    try check(completionPhase(failure) == PresentPhase.failed.rawValue, "out-of-order release must fail the channel")
+    try check(
+      completionMatches(failure, epoch: 7, serial: 1, surface: 19, phase: .failed),
+      "out-of-order release must fail the channel")
     try check(host.pinned, "failed channel must keep its pin")
     let later = wireCommand(
       epoch: 7, serial: 2, surface: 19, source: 0, deadline: now + 5_000_000_000,
@@ -184,7 +204,9 @@ func failureRecovery(queue: MTLCommandQueue, target: any MTLTexture, console: Gu
     guard case .failed(let bytes) = vmm.receive(wire) else {
       throw CheckError(message: "indeterminate submission must fail in band")
     }
-    try check(completionPhase(bytes) == PresentPhase.failed.rawValue, "indeterminate completion phase")
+    try check(
+      completionMatches(bytes, epoch: 7, serial: 1, surface: 19, phase: .failed),
+      "indeterminate completion identity")
     try check(host.pinned, "indeterminate submission must keep its pin")
     try check(vmm.receive(wire) == .rejected, "failed channel must reject replay")
     try check(vmm.close() && !host.pinned, "drain after indeterminate submission")
@@ -256,7 +278,9 @@ func failureRecovery(queue: MTLCommandQueue, target: any MTLTexture, console: Gu
       color: 0xff80_4020)
     try check(vmm.receive(wire) == .submitted, "failure-event: submission")
     let failure = vmm.completed(epoch: 7, serial: 1, surface: 19, phase: .failed)
-    try check(completionPhase(failure) == PresentPhase.failed.rawValue, "GPU failure event must fail the channel")
+    try check(
+      completionMatches(failure, epoch: 7, serial: 1, surface: 19, phase: .failed),
+      "GPU failure event must fail the channel")
     try check(host.pinned, "failure event must keep its pin")
     try check(vmm.close() && !host.pinned, "drain after failure event")
     console.note("GPU failure recovery passed: failure completion exact, pin retained until drain.")
@@ -450,7 +474,10 @@ func run(guest: Bool) throws {
     }
     let done = try require(forward(gpuEvent, .gpuCompleted), "TVMM GPU completion")
     try check(
-      done == gpuEvent.bytes && (guest || (lane.complete(done) && !lane.reusable)) && host.pinned,
+      completionMatches(
+        done, epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
+        phase: .gpuCompleted) && done == gpuEvent.bytes
+        && (guest || (lane.complete(done) && !lane.reusable)) && host.pinned,
       "render receipt")
     var pixels = [UInt8](repeating: 0, count: pattern.count)
     pixels.withUnsafeMutableBytes {
@@ -486,7 +513,10 @@ func run(guest: Bool) throws {
     try check(composed == expected, "compositor output mismatch")
     let release = try require(forward(ack, .compositorReleased), "TVMM compositor completion")
     try check(
-      release == ack.bytes && (guest || (lane.complete(release) && lane.reusable)) && !host.pinned,
+      completionMatches(
+        release, epoch: ack.epoch, serial: ack.serial, surface: ack.surface,
+        phase: .compositorReleased) && release == ack.bytes
+        && (guest || (lane.complete(release) && lane.reusable)) && !host.pinned,
       "release receipt")
     try check(vmm.receive(wire) == .rejected, "replay")
     if guest { try console.reply(release) }
