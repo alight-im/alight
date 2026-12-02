@@ -22,6 +22,25 @@ public struct NestedRegisterPage: Equatable, Sendable {
     offset < slotCount
   }
 
+  /// Translate the first stage-two page backing this register page. The 51
+  /// architecturally used control slots occupy only its first 408 bytes, while
+  /// every supported stage-two format has a minimum 4-KiB page. Their host
+  /// displacement is therefore exact: translating each control slot
+  /// independently repeats the same page walk without admitting another shape.
+  /// Slots outside the architecturally used control area are not covered by
+  /// this helper and still translate independently below.
+  func translatedPage<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
+    operation: NestedMemoryOperation, stage2: S, memory: M
+  ) -> Result<UInt64, NestedFault> {
+    switch nestedHostWord(
+      intermediateAddress: baseIntermediateAddress, operation: operation,
+      stage2: stage2, memory: memory)
+    {
+    case .failure(let fault): return .failure(fault)
+    case .success(let translated): return .success(translated.host)
+    }
+  }
+
   private func translated<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
     slot: UInt64, operation: NestedMemoryOperation, stage2: S, memory: M
   ) -> Result<UInt64, NestedFault> {
