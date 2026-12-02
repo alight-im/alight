@@ -1089,6 +1089,22 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
 
   // MARK: Shared virtual addressing (section 13.12)
 
+  /// The exact epoch a device layer stamps on the PRI or ATS requests it
+  /// takes for `(device, pasid, process)`, or nil when no active binding
+  /// joins them. The lookup and the later fault service are separately
+  /// serialized; carrying the epoch in the request is what lets service
+  /// reject a request made stale by unbind and rebind in between.
+  @_semantics("tarwin.context.sleepable")
+  public func devicePageTableEpoch(device: UInt64, pasid: UInt32, process: UInt64) -> UInt64? {
+    let deviceBindingCount = unsafe deviceBindingStorage.count
+    guard deviceBindingCount != 0 else { return nil }
+    return serialized {
+      let table = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      return table.pageTableEpoch(device: device, pasid: pasid, process: process)
+    } ?? nil
+  }
+
   /// Bind the page tables of the process over address space `map` to
   /// `pasid` of `device` (decision MM-232). The binding's process identity
   /// is the address-space name itself: the boot-local, generation-checked

@@ -13,10 +13,16 @@ public struct DevicePageRequest: Equatable, Sendable {
   public let address: UInt64
   public let write: Bool
   public let execute: Bool
+  /// Exact epoch of the page-table binding whose translation context raised
+  /// this request. The device layer copies it from the binding when it takes
+  /// the PRI or ATS request; zero is unauthenticated legacy input and is
+  /// never serviced. The epoch makes a request queued across unbind and a
+  /// later rebind of the same tuple stale instead of valid again.
+  public let pageTableEpoch: UInt64
 
   public init(
     kind: DevicePageRequestKind, device: UInt64, pasid: UInt32, process: UInt64,
-    address: UInt64, write: Bool, execute: Bool
+    address: UInt64, write: Bool, execute: Bool, pageTableEpoch: UInt64 = 0
   ) {
     self.kind = kind
     self.device = device
@@ -25,6 +31,7 @@ public struct DevicePageRequest: Equatable, Sendable {
     self.address = address
     self.write = write
     self.execute = execute
+    self.pageTableEpoch = pageTableEpoch
   }
 }
 
@@ -34,6 +41,11 @@ public struct SharedVirtualBinding {
   fileprivate var pasid: UInt32 = 0
   fileprivate var process: UInt64 = 0
   fileprivate var generation: UInt64 = 0
+  /// Epoch of the page-table binding device requests carry. It is distinct
+  /// from the unbind handle generation: the epoch is necessarily visible to
+  /// the device layer, while the handle remains the owner's teardown
+  /// capability. Zero is never published.
+  fileprivate var pageTableEpoch: UInt64 = 0
   /// Doubly linked exact-match chains for the device/PASID and
   /// device/process indexes. Chain links belong to the binding node.
   fileprivate var tupleNext = -1
@@ -68,6 +80,16 @@ public struct SharedVirtualBindingHandle: Equatable, Sendable {
 public struct SharedVirtualAddressingIndex {
   public fileprivate(set) var freeHead = -1
   public fileprivate(set) var activeCount = 0
+  /// Whether the epoch counter has been initialized. This separate bit
+  /// lets zeroed caller storage mean "not started" while a started counter
+  /// that reached zero means exhaustion.
+  public fileprivate(set) var pageTableEpochsStarted = false
+  /// Next never-reused page-table binding epoch. Once started, zero means
+  /// the table's epoch space is exhausted; no further binding can be
+  /// published then. Keeping the counter table-wide rather than per slot is
+  /// what makes a retired epoch stale even when the replacement binding
+  /// occupies another record.
+  public fileprivate(set) var nextPageTableEpoch: UInt64 = 0
   public init() {}
 }
 
@@ -90,12 +112,22 @@ public struct SharedVirtualAddressingTable: ~Copyable {
   ) {
     for i in bindings.indices {
       let generation = unsafe bindings[i].generation
+      let pageTableEpoch = unsafe bindings[i].pageTableEpoch
       unsafe bindings[i] = SharedVirtualBinding()
       unsafe bindings[i].generation = generation
+      unsafe bindings[i].pageTableEpoch = pageTableEpoch
       unsafe bindings[i].tupleBucketHead = -1
       unsafe bindings[i].processBucketHead = -1
       unsafe bindings[i].processWideBucketHead = -1
       unsafe bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
+    }
+    // The epoch counter deliberately survives initialization once started:
+    // the table veneer is valueless state over caller-pinned storage, and
+    // resetting the counter could make a request of a retired binding valid
+    // again. Zeroed storage has not started and begins at one here.
+    if unsafe index.pointee.pageTableEpochsStarted == false {
+      unsafe index.pointee.nextPageTableEpoch = 1
+      unsafe index.pointee.pageTableEpochsStarted = true
     }
     unsafe index.pointee.freeHead = bindings.isEmpty ? -1 : 0
     unsafe index.pointee.activeCount = 0
@@ -297,11 +329,15 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     else { return nil }
     let slot = index.pointee.freeHead
     guard slot >= 0, bindings.indices.contains(slot), !bindings[slot].active,
-      index.pointee.activeCount < bindings.count, bindings[slot].generation != .max
+      index.pointee.activeCount < bindings.count, bindings[slot].generation != .max,
+      index.pointee.nextPageTableEpoch != 0
     else { return nil }
+    let pageTableEpoch = index.pointee.nextPageTableEpoch
+    index.pointee.nextPageTableEpoch = pageTableEpoch == .max ? 0 : pageTableEpoch + 1
     index.pointee.freeHead = bindings[slot].freeNext
     bindings[slot].freeNext = -1
     bindings[slot].generation += 1
+    bindings[slot].pageTableEpoch = pageTableEpoch
     bindings[slot].active = true
     bindings[slot].device = device
     bindings[slot].pasid = pasid
@@ -339,6 +375,22 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     return true
   }
 
+  /// The nonzero epoch a device layer stamps on requests of this exact
+  /// binding, or nil when no active binding joins the tuple to the process.
+  /// Lookup uses the same exact-match chain as fault servicing, so obtaining
+  /// evidence never scans unrelated bindings.
+  public borrowing func pageTableEpoch(device: UInt64, pasid: UInt32, process: UInt64) -> UInt64? {
+    guard let slot = index(device: device, pasid: pasid), bindings[slot].process == process
+    else { return nil }
+    let epoch = bindings[slot].pageTableEpoch
+    return epoch == 0 ? nil : epoch
+  }
+
+  /// Whether the request carries this binding's exact page-table epoch.
+  private func authenticated(_ request: DevicePageRequest, binding slot: Int) -> Bool {
+    request.pageTableEpoch != 0 && request.pageTableEpoch == bindings[slot].pageTableEpoch
+  }
+
   /// §13.12 full device fault servicing: like a CPU fault, the binding is
   /// validated, the mapping permission checked and the backing restored —
   /// compressed and swapped pages are as transparent to the device as they
@@ -366,7 +418,7 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     fileReadAhead: FileReadAheadContext? = nil
   ) -> ObjectFaultResolution {
     guard let slot = index(device: request.device, pasid: request.pasid),
-      bindings[slot].process == request.process
+      bindings[slot].process == request.process, authenticated(request, binding: slot)
     else { return .exception }
     return unsafe userSpace.resolveFault(
       space: space, address: request.address, write: request.write, execute: request.execute,
@@ -384,7 +436,7 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     _ request: DevicePageRequest, space: borrowing UserAddressSpace
   ) -> MappingInfo? {
     guard let slot = index(device: request.device, pasid: request.pasid),
-      bindings[slot].process == request.process
+      bindings[slot].process == request.process, authenticated(request, binding: slot)
     else { return nil }
     return space.lookup(request.address, write: request.write, execute: request.execute)
   }

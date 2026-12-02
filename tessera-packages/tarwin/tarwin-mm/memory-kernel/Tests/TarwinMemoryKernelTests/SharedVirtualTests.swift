@@ -48,12 +48,15 @@ final class SharedVirtualTests: XCTestCase {
 
   /// Service a device page request as the composition's device layer does.
   private func serve(_ host: Host, device: UInt64, pasid: UInt32, process: UInt64,
-    address: UInt64, write: Bool, execute: Bool = false
+    address: UInt64, write: Bool, execute: Bool = false, epochOverride: UInt64? = nil
   ) -> ObjectFaultResolution? {
-    host.memory.pointee.serviceDeviceFault(
+    let epoch = epochOverride
+      ?? host.memory.pointee.devicePageTableEpoch(device: device, pasid: pasid, process: process)
+      ?? 0
+    return host.memory.pointee.serviceDeviceFault(
       DevicePageRequest(
         kind: .pageRequestInterface, device: device, pasid: pasid, process: process,
-        address: address, write: write, execute: execute),
+        address: address, write: write, execute: execute, pageTableEpoch: epoch),
       translations: host.translations,
       invalidateDevice: { device, pasid, base, size in
         host.machine().invalidateDeviceTranslations(
@@ -121,6 +124,9 @@ final class SharedVirtualTests: XCTestCase {
     let read = serve(host, device: 9, pasid: 4, process: map,
       address: base, write: false, execute: false)
     XCTAssertEqual(read?.permission, .mapReadOnly)
+    let unauthenticated = serve(host, device: 9, pasid: 4, process: map,
+      address: base, write: false, execute: false, epochOverride: 0)
+    XCTAssertEqual(unauthenticated?.permission, .exception)
     let write = serve(host, device: 9, pasid: 4, process: map,
       address: base, write: true, execute: false)
     XCTAssertEqual(write?.permission, .mapWritable)
@@ -177,6 +183,9 @@ final class SharedVirtualTests: XCTestCase {
     let client = mappedClient(host)
     guard let map = client.process.pointee.initialMap else { return XCTFail("no address space") }
     guard let binding = bind(host, client) else { return XCTFail("bind") }
+    guard let retiredEpoch = host.memory.pointee.devicePageTableEpoch(
+      device: 9, pasid: 4, process: map)
+    else { return XCTFail("no page-table epoch") }
     var retired: (device: UInt64, pasid: UInt32, process: UInt64)?
     let refused = host.memory.pointee.unbindDeviceMemory(binding) { device, pasid, process in
       retired = (device, pasid, process)
@@ -194,6 +203,21 @@ final class SharedVirtualTests: XCTestCase {
     let gone = serve(host, device: 9, pasid: 4, process: map,
       address: base, write: false, execute: false)
     XCTAssertEqual(gone?.permission, .exception)
+
+    // Rebinding the same hardware tuple is a new translation context. The
+    // replacement is serviced through its own epoch; a request still carrying
+    // the retired one is stale and never receives a translation.
+    guard bind(host, client) != nil,
+      let replacementEpoch = host.memory.pointee.devicePageTableEpoch(
+        device: 9, pasid: 4, process: map)
+    else { return XCTFail("rebind") }
+    XCTAssertNotEqual(replacementEpoch, retiredEpoch)
+    let stale = serve(host, device: 9, pasid: 4, process: map,
+      address: base, write: false, execute: false, epochOverride: retiredEpoch)
+    XCTAssertEqual(stale?.permission, .exception)
+    let current = serve(host, device: 9, pasid: 4, process: map,
+      address: base, write: false, execute: false)
+    XCTAssertEqual(current?.permission, .mapReadOnly)
   }
 
   func testBindingValidationAtTheKernelBoundary() {
