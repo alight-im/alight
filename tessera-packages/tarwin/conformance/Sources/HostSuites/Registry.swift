@@ -1651,7 +1651,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "probe.power.x64-halt-idle", suite: "power",
-    path: "tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh",
+    path: "tarwin-power/power-ports/tests/HaltIdleProbe/run.sh",
     relatedCases: ["power.wake"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
@@ -1990,12 +1990,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "probe.power.aarch64-idle", suite: "power",
-    path: "tarwin-power/power-ports/Tests/Aarch64IdleProbe/run.sh",
+    path: "tarwin-power/power-ports/tests/Aarch64IdleProbe/run.sh",
     relatedCases: ["power.10000-cycles", "power.wake"],
     additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "probe.power.rv64-idle", suite: "power",
-    path: "tarwin-power/power-ports/Tests/Rv64IdleProbe/run.sh",
+    path: "tarwin-power/power-ports/tests/Rv64IdleProbe/run.sh",
     relatedCases: ["power.10000-cycles", "power.wake"],
     additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
 ]
