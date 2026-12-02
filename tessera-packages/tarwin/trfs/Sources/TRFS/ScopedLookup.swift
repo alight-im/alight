@@ -147,13 +147,20 @@ public func scopedLookup(
       let expanded = last ? targetCount : targetCount + 1 + remainder
       if expanded > 4096 { return .invalid }
       if !last {
-        // Move the not-yet-consumed suffix backward first; the target and
-        // current-path buffers are distinct, but the suffix's old and new
-        // positions inside the current path can overlap.
-        var index = remainder
-        while index > 0 {
-          index -= 1
-          path[targetCount + 1 + index] = path[at + index]
+        // Move the not-yet-consumed suffix first; the target and current-path
+        // buffers are distinct, but the suffix's old and new positions inside
+        // the current path can overlap in either direction. Copy toward the
+        // side that has not yet been read, exactly as memmove does.
+        let source = at
+        let destination = targetCount + 1
+        if destination < source {
+          for index in 0..<remainder { path[destination + index] = path[source + index] }
+        } else if destination > source {
+          var index = remainder
+          while index > 0 {
+            index -= 1
+            path[destination + index] = path[source + index]
+          }
         }
         path[targetCount] = 47
       }

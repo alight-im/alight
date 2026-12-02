@@ -169,11 +169,66 @@ private func childTable(_ rsdp: UInt64, signature: UInt64, in map: UnsafeBufferP
 
 public enum PSCIConduit: UInt8 { case smc, hvc }
 
-func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
-  guard s.byteCount() >= 132, little(s, at: 0, bytes: 4) == 0x5043_4146 else { return nil }
+/// The ACPI specification revision reported by the Fixed ACPI Description
+/// Table. Byte 8 is the major FADT revision. When the ACPI 5.1-or-later
+/// extended layout is present, the low nibble of byte 131 is the minor
+/// revision; that byte's high nibble is specification-errata evidence, not
+/// part of the numeric minor version.
+public struct FirmwareACPIVersion: Equatable, Sendable {
+  public let major: UInt8
+  public let minor: UInt8
+
+  public init(major: UInt8, minor: UInt8) {
+    self.major = major
+    self.minor = minor
+  }
+}
+
+func checksumValidFADT<S: ByteSource>(_ s: S) -> UInt64? {
+  guard s.byteCount() >= 36, little(s, at: 0, bytes: 4) == 0x5043_4146 else { return nil }
   let n = little(s, at: 4, bytes: 4)
-  guard n >= 268, n <= s.byteCount(), s.byteAt(8) > 5 || (s.byteAt(8) == 5 && s.byteAt(131) >= 1),
-    checksum(s, count: n) else { return nil }
+  guard n >= 36, n <= s.byteCount(), checksum(s, count: n) else { return nil }
+  return n
+}
+
+/// Decode the complete, checksum-valid FADT's ACPI revision. The table length
+/// must cover the layout generation its major revision claims: ACPI 6 tables
+/// continue through the hypervisor-id field, ACPI 5 tables through the sleep
+/// status register, and older tables through the original fixed layout. A
+/// pre-5.1 table has no minor-revision field; reporting zero for it is wire
+/// accuracy, not a substitute for the section 5.2 admission check.
+func fadtACPIVersion<S: ByteSource>(_ s: S) -> FirmwareACPIVersion? {
+  guard let n = checksumValidFADT(s) else { return nil }
+  let major = s.byteAt(8)
+  guard major != 0 else { return nil }
+  let minimumLength: UInt64
+  if major >= 6 {
+    minimumLength = 276
+  } else if major == 5 {
+    minimumLength = 268
+  } else if major >= 3 {
+    minimumLength = 244
+  } else if major == 2 {
+    minimumLength = 132
+  } else {
+    minimumLength = 116
+  }
+  guard n >= minimumLength else { return nil }
+  let minor = major >= 5 ? s.byteAt(131) & 15 : 0
+  return FirmwareACPIVersion(major: major, minor: minor)
+}
+
+/// Section 5.2 admits only ACPI 6.4 or later on UEFI systems. Discovery
+/// supplies this version separately from the ACPI table checksum and extent
+/// proofs; a malformed or absent FADT has no version and therefore no boot.
+func admitsFirmwareACPIVersion(_ version: FirmwareACPIVersion) -> Bool {
+  atLeast(UInt16(version.major), minor: UInt16(version.minor), needMajor: 6, needMinor: 4)
+}
+
+func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
+  guard let version = fadtACPIVersion(s),
+    version.major > 5 || (version.major == 5 && version.minor >= 1)
+  else { return nil }
   switch little(s, at: 129, bytes: 2) {
   case 1: return .smc
   case 3: return .hvc
@@ -186,6 +241,18 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
   in map: UnsafeBufferPointer<FirmwareRegion>) -> PSCIConduit? {
   guard let fadt = childTable(locations.rsdp, signature: 0x5043_4146, in: map) else { return nil }
   return fadtPSCI(fadt)
+}
+
+/// Discover the sole checksum-valid FADT's ACPI revision through the validated
+/// RSDP/XSDT chain. The result feeds the normalized `PlatformFacts` admission
+/// of section 5.2; a duplicate, malformed, unreachable or absent FADT is no
+/// version evidence and fails closed as nil.
+@unsafe public func firmwareACPIVersion(_ locations: FirmwareTableLocations,
+  in map: UnsafeBufferPointer<FirmwareRegion>) -> FirmwareACPIVersion? {
+  guard locations.rsdp != 0,
+    let fadt = childTable(locations.rsdp, signature: 0x5043_4146, in: map)
+  else { return nil }
+  return fadtACPIVersion(fadt)
 }
 
 /// Call before reclaiming any pages. Only firmware data in a single validated,

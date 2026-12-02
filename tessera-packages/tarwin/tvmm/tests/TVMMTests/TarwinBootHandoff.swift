@@ -35,13 +35,17 @@ private func bootTemplate(deviceTree: UInt64) -> BootInfo {
 
 private struct BootFixture {
   let ram = GuestAperture(base: 0x100000, length: 0x100000)
+  let kernel = GuestAperture(base: 0x110000, length: 0x10000)
   let deviceTree = GuestAperture(base: 0x170000, length: bootPage)
   let bootSet = GuestAperture(base: 0x180000, length: 2 * bootPage)
   let handoff = GuestAperture(base: 0x1fc000, length: 4 * bootPage)
   let bootSetBytes: UInt64 = 5000
 
   var reservations: [PhysicalRegion] {
-    [PhysicalRegion(base: deviceTree.base, length: deviceTree.length, kind: 1, attributes: 0)]
+    [
+      PhysicalRegion(base: kernel.base, length: kernel.length, kind: 1, attributes: 0),
+      PhysicalRegion(base: deviceTree.base, length: deviceTree.length, kind: 1, attributes: 0),
+    ]
   }
 
   func compose() -> TarwinBootHandoff? {
@@ -59,7 +63,7 @@ private struct BootFixture {
   }
   #expect(handoff.address == fixture.handoff.base)
   #expect(handoff.info.mapAddress == fixture.handoff.base + bootPage)
-  #expect(handoff.info.mapCount == 6)
+  #expect(handoff.info.mapCount == 8)
   #expect(handoff.info.bootSet == fixture.bootSet.base)
   #expect(handoff.info.bootSetSize == fixture.bootSetBytes)
 
@@ -72,7 +76,7 @@ private struct BootFixture {
   #expect(bytes[7] == 1)
   #expect(bootWord(bytes, 8, 8) == 4096)
   #expect(bootWord(bytes, 16, 8) == fixture.handoff.base + bootPage)
-  #expect(bootWord(bytes, 24, 8) == 6)
+  #expect(bootWord(bytes, 24, 8) == 8)
   #expect(bootWord(bytes, 32, 8) == 0)
   #expect(bootWord(bytes, 40, 8) == fixture.deviceTree.base)
   #expect(bootWord(bytes, 48, 8) == 0)
@@ -115,22 +119,25 @@ private struct BootFixture {
     Issue.record("valid direct-boot composition was rejected")
     return
   }
-  #expect(handoff.regions.map(\.kind) == [0, 1, 0, 7, 0, 8])
+  #expect(handoff.regions.map(\.kind) == [0, 1, 0, 1, 0, 7, 0, 8])
   #expect(handoff.regions.map(\.base) == [
     fixture.ram.base,
+    fixture.kernel.base,
+    fixture.kernel.base + fixture.kernel.length,
     fixture.deviceTree.base,
     fixture.deviceTree.base + bootPage,
     fixture.bootSet.base,
     fixture.bootSet.base + 2 * bootPage,
     fixture.handoff.base,
   ])
-  #expect(handoff.regions[0].length == 0x70000)
-  #expect(handoff.regions[2].length == 0xf000)
-  #expect(handoff.regions[4].length == 0x7a000)
+  #expect(handoff.regions[0].length == 0x10000)
+  #expect(handoff.regions[2].length == 0x50000)
+  #expect(handoff.regions[4].length == 0xf000)
+  #expect(handoff.regions[6].length == 0x7a000)
 
   let bytes = handoff.mapBytes()
-  #expect(bytes.count == 6 * 32)
-  for index in 0..<6 {
+  #expect(bytes.count == 8 * 32)
+  for index in 0..<8 {
     let region = handoff.regions[index]
     let offset = index * 32
     #expect(bootWord(bytes, offset, 8) == region.base)
@@ -159,7 +166,7 @@ private struct BootFixture {
     Issue.record("disjoint unordered reservations were rejected")
     return
   }
-  #expect(regions.map(\.kind) == [0, 1, 0, 7, 0, 8, 10])
+  #expect(regions.map(\.kind) == [0, 1, 0, 1, 0, 7, 0, 8, 10])
   #expect(regions.last?.base == outside.base)
 }
 
@@ -171,9 +178,9 @@ private struct BootFixture {
   }
 
   var wrongKind = valid.regions
-  wrongKind[5] = PhysicalRegion(
-    base: wrongKind[5].base, length: wrongKind[5].length, kind: 1,
-    attributes: wrongKind[5].attributes)
+  wrongKind[7] = PhysicalRegion(
+    base: wrongKind[7].base, length: wrongKind[7].length, kind: 1,
+    attributes: wrongKind[7].attributes)
   #expect(TarwinBootHandoff(address: valid.address, info: valid.info, regions: wrongKind) == nil)
 
   var wrongCount = valid.info
@@ -181,14 +188,27 @@ private struct BootFixture {
   #expect(TarwinBootHandoff(address: valid.address, info: wrongCount, regions: valid.regions) == nil)
 
   var overlapping = valid.regions
-  overlapping[4] = PhysicalRegion(
-    base: overlapping[4].base, length: overlapping[4].length + bootPage, kind: 0, attributes: 0)
+  overlapping[6] = PhysicalRegion(
+    base: overlapping[6].base, length: overlapping[6].length + bootPage, kind: 0, attributes: 0)
   #expect(TarwinBootHandoff(address: valid.address, info: valid.info, regions: overlapping) == nil)
 
   var noFirmware = valid.info
   noFirmware.deviceTree = 0
   noFirmware.rsdp = 0
   #expect(TarwinBootHandoff(address: valid.address, info: noFirmware, regions: valid.regions) == nil)
+
+  var kernelUsable = valid.regions
+  kernelUsable[1] = PhysicalRegion(
+    base: kernelUsable[1].base, length: kernelUsable[1].length, kind: 0,
+    attributes: kernelUsable[1].attributes)
+  #expect(TarwinBootHandoff(address: valid.address, info: valid.info, regions: kernelUsable) == nil)
+
+  let withoutKernel = fixture.reservations.filter { $0.base != fixture.kernel.base }
+  #expect(
+    TarwinBootComposition.handoff(
+      ram: fixture.ram, bootSet: fixture.bootSet, bootSetBytes: fixture.bootSetBytes,
+      handoff: fixture.handoff, reservations: withoutKernel,
+      template: bootTemplate(deviceTree: fixture.deviceTree.base)) == nil)
 }
 
 @Test func tarwinBootEventLogMustRemainInFirmwareReclaimableOrReservedMemory() {

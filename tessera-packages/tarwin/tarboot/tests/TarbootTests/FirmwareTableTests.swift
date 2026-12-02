@@ -158,7 +158,7 @@ import Testing
   let xsdtSize = 36 + 8 * count
   let other = xsdt + xsdtSize
   let fadt = other + 36
-  var storage = [UInt8](repeating: 0, count: fadt + 268)
+  var storage = [UInt8](repeating: 0, count: fadt + 276)
   storage.withUnsafeMutableBytes { bytes in
     let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
     func put(_ value: UInt64, at offset: Int, size: Int) {
@@ -186,14 +186,19 @@ import Testing
     for (i, byte) in "TEST".utf8.enumerated() { bytes[other + i] = byte }
     put(36, at: other + 4, size: 4)
     for (i, byte) in "FACP".utf8.enumerated() { bytes[fadt + i] = byte }
-    put(268, at: fadt + 4, size: 4)
-    bytes[fadt + 8] = 5
+    put(276, at: fadt + 4, size: 4)
+    bytes[fadt + 8] = 6
     bytes[fadt + 129] = 1
-    bytes[fadt + 131] = 1
-    seal(fadt, length: 268, checksum: 9)
+    bytes[fadt + 131] = 4
+    seal(fadt, length: 276, checksum: 9)
     let locations = FirmwareTableLocations(rsdp: base, deviceTree: 0, finalEvents: 0)
     let regions = [FirmwareRegion(base: base, length: UInt64(bytes.count), type: 9, attributes: 0)]
-    regions.withUnsafeBufferPointer { #expect(armPSCIConduit(locations, in: $0) == .smc) }
+    regions.withUnsafeBufferPointer {
+      #expect(armPSCIConduit(locations, in: $0) == .smc)
+      let version = firmwareACPIVersion(locations, in: $0)
+      #expect(version == FirmwareACPIVersion(major: 6, minor: 4))
+      #expect(version.map(admitsFirmwareACPIVersion) == true)
+    }
   }
 }
 
@@ -213,10 +218,67 @@ import Testing
   s.data[131] = 0
   s.seal(at: 9, through: 268)
   #expect(fadtPSCI(s) == nil)
+  // A 5.0 errata letter in the high nibble is not the ACPI 5.1 layout that
+  // introduced ARM boot flags.
+  s.data[131] = 0x10
+  s.seal(at: 9, through: 268)
+  #expect(fadtPSCI(s) == nil)
   s.data[131] = 1 // checksum now stale
   #expect(fadtPSCI(s) == nil)
   s.data.removeLast()
   #expect(fadtPSCI(s) == nil)
+}
+
+@Test func acpiVersionAdmissionUsesTheCompleteValidatedFADT() {
+  var table = Bytes(data: Array(repeating: 0, count: 276))
+  table.data.replaceSubrange(0..<4, with: "FACP".utf8)
+  table.data[4] = 20
+  table.data[5] = 1
+  table.data[8] = 6
+  table.data[131] = 4
+  table.seal(at: 9, through: 276)
+  #expect(fadtACPIVersion(table) == FirmwareACPIVersion(major: 6, minor: 4))
+  #expect(fadtACPIVersion(table).map(admitsFirmwareACPIVersion) == true)
+
+  table.data[131] = 3
+  table.seal(at: 9, through: 276)
+  #expect(fadtACPIVersion(table).map(admitsFirmwareACPIVersion) == false)
+
+  // The high nibble is an errata letter, not extra minor-version magnitude.
+  table.data[131] = 0x14
+  table.seal(at: 9, through: 276)
+  #expect(fadtACPIVersion(table) == FirmwareACPIVersion(major: 6, minor: 4))
+  #expect(fadtACPIVersion(table).map(admitsFirmwareACPIVersion) == true)
+  table.data[131] = 0x13
+  table.seal(at: 9, through: 276)
+  #expect(fadtACPIVersion(table).map(admitsFirmwareACPIVersion) == false)
+
+  table.data[8] = 7
+  table.data[131] = 0
+  table.seal(at: 9, through: 276)
+  #expect(fadtACPIVersion(table).map(admitsFirmwareACPIVersion) == true)
+
+  // The minor field exists only in the ACPI 5.1 extended layout. Bytes at
+  // that offset in an older table are reserved wire data, not version facts.
+  table.data[8] = 4
+  table.data[131] = 9
+  table.seal(at: 9, through: 276)
+  #expect(fadtACPIVersion(table) == FirmwareACPIVersion(major: 4, minor: 0))
+  #expect(fadtACPIVersion(table).map(admitsFirmwareACPIVersion) == false)
+
+  table.data[8] = 6
+  table.data[131] = 4
+  // An ACPI 6 table must continue through the hypervisor-id field. The
+  // ACPI 5 extent is complete wire data for ACPI 5, not a short ACPI 6 table.
+  table.data[4] = 12
+  table.seal(at: 9, through: 276)
+  #expect(fadtACPIVersion(table) == nil)
+  table.data[4] = 20
+  table.seal(at: 9, through: 276)
+  table.data[131] ^= 1 // The checksum is now stale: no version evidence.
+  #expect(fadtACPIVersion(table) == nil)
+  table.data.removeLast()
+  #expect(fadtACPIVersion(table) == nil)
 }
 
 private struct Bytes: ByteSource {
