@@ -115,6 +115,14 @@ checked thunk uses the full tag plus IBT or labelled LPAD; neither helper
 enables either. Seal RELRO read-only/non-executable with no writable aliases
 before entry.
 
+`captureUserExecutableSegments(processNodes:libraryNodes:)` captures the two
+verified RX segments for demand page-in. The caller supplies pinned, disjoint
+BLAKE3 witness-cache storage for each immutable ELF; construction recomputes
+each complete authenticated tree before a descriptor exists. A fault uses the
+descriptor's image RVA to select its file page and proof, verifies the exact
+private frame against the signed build identifier and only then zeroes bytes
+outside the segment. The capture neither installs a PTE nor grants entry.
+
 `InteropW1` is **host test data, not a boot set for execution**. Its two
 fresh public pins, UUID, ABI hash, entry tag, export and stub bodies are
 test-only. The writer supplied both ELF files, and the platform's
