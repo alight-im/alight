@@ -149,6 +149,9 @@ func suiteVerdict(root: String, ref: Reference, key: String, collection: UUID) -
   if limitRequirements.contains(where: { $0.key == key }) {
     return limitVerdict(root: root, ref: ref, key: key, collection: collection)
   }
+  if traceBoundRequirements.contains(where: { $0.key == key }) {
+    return traceBoundVerdict(root: root, ref: ref, key: key, collection: collection)
+  }
   if key == "objects.types-rights-signals" {
     return coverageVerdict(
       root: root, ref: ref, key: key, collection: collection,

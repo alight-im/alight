@@ -73,6 +73,7 @@ import Testing
   let keys = cases()
   #expect(keys.contains("sched.kernel-floating-point"))
   #expect(keys.contains("sched.lazy-extended-vector"))
+  #expect(keys.contains("sched.preemption-critical-section"))
   #expect(keys.contains("decision.TW-023"))
   #expect(!keys.contains("decision.TW-024"))
 }
@@ -171,6 +172,7 @@ import Testing
   #expect(text.contains("budget\tfault.anon\tlinux\t1.05\tlower-is-better\tmicroseconds\t10\n"))
   #expect(text.contains("budget\tfio.read4k.q1\tlinux-io_uring\t0.95\thigher-is-better\toperations-per-second\t10\n"))
   #expect(text.contains("budget\tpower.idle\tlinux\t1.0\tlower-is-better\twatts\t10\n"))
+  #expect(text.contains("trace-bound\tsched.preemption-critical-section\tpreemption-disabled-critical-section-maximum\tmicroseconds\t20\ttarwin-trace-bound-health\tv1\tcollection,key,arch,build,measurement,unit,bound,samples,worst,violations\n"))
 }
 
 @Test func changedDefinitionsInvalidateASealedCollection() throws {
