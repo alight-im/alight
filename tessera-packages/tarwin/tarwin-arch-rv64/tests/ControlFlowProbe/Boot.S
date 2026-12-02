@@ -12,9 +12,10 @@
  *      is exception 18 with stval 3;
  *   5. under Sv48, shadow-stack pages (write-only encoding) refuse ordinary
  *      stores and ssamoswap.d is the store that works;
- *   6. context_init publishes a new thread's first return address and the
- *      context switch pushes, pops and checks across a ping-pong;
- *      the instructions 2048 such switches retire are printed (benchmark);
+ *   6. fp_save/fp_restore and context_init/context_switch preserve the
+ *      complete legal vector state, including a nonzero interrupted element
+ *      index, across a ping-pong; the instructions 2048 such switches
+ *      retire are printed (benchmark);
  *   7. a context block whose return address was overwritten is caught by
  *      the switch before anything returns through it.
  *
@@ -27,7 +28,26 @@
 .equ UART, 0x10000000
 .equ CONTEXT_RA, 96
 .equ CONTEXT_SHADOW, 120
+.equ CONTEXT_VTYPE, 384
+.equ CONTEXT_VL, 392
+.equ CONTEXT_VSTART, 400
+.equ CONTEXT_VCSR, 408
+.equ CONTEXT_VLENB, 416
+.equ CONTEXT_VECTOR, 448
 .equ SPELP, 1 << 23
+
+/* VLEN=128 legal vector-control evidence. 0xc9 is e16/m2 with both
+   agnostic bits; 0xd1 is e32/m2 with both agnostic bits. The vstart values
+   are inside their vl values deliberately: this is live state a preempted
+   vector instruction may carry, not an encoding error. */
+.equ VECTOR_A_VTYPE, 0xc9
+.equ VECTOR_A_VL, 13
+.equ VECTOR_A_VSTART, 3
+.equ VECTOR_A_VCSR, 5
+.equ VECTOR_B_VTYPE, 0xd1
+.equ VECTOR_B_VL, 7
+.equ VECTOR_B_VSTART, 1
+.equ VECTOR_B_VCSR, 2
 
 /* Virtual addresses of the shadow stacks: one page each with an unmapped
    page above. */
@@ -68,7 +88,107 @@
     ecall
 .endm
 
-.option arch, +zicfiss, +zicfilp
+/* Fill all thirty-two vector registers with sixty-four distinct qwords and
+   then establish the legal control state. The whole-register loads are the
+   architectural VLEN form, so the values do not depend on the control state
+   they precede. */
+.macro SET_VECTOR_STATE base, vtype, avl, vstart, vcsr
+    la t0, vector_image
+    li t1, \base + 300
+    li t2, 64
+1:  sd t1, 0(t0)
+    addi t0, t0, 8
+    addi t1, t1, 1
+    addi t2, t2, -1
+    bnez t2, 1b
+    /* Establishing a new state starts the whole-register loads from zero;
+       the state being replaced may itself have a nonzero interrupted index. */
+    csrw vstart, zero
+    la t0, vector_image
+    vl8re8.v v0, (t0)
+    addi t0, t0, 128
+    vl8re8.v v8, (t0)
+    addi t0, t0, 128
+    vl8re8.v v16, (t0)
+    addi t0, t0, 128
+    vl8re8.v v24, (t0)
+    li t0, \vtype
+    li t1, \avl
+    vsetvl t3, t1, t0
+    li t0, \vstart
+    csrw vstart, t0
+    li t0, \vcsr
+    csrw vcsr, t0
+.endm
+
+/* Check exactly the state SET_VECTOR_STATE establishes. */
+.macro CHECK_VECTOR_STATE base, vtype, avl, vstart, vcsr
+    csrr t0, vtype
+    li t1, \vtype
+    bne t0, t1, fail
+    csrr t0, vl
+    li t1, \avl
+    bne t0, t1, fail
+    csrr t0, vstart
+    li t1, \vstart
+    bne t0, t1, fail
+    csrr t0, vcsr
+    li t1, \vcsr
+    bne t0, t1, fail
+    /* Whole-register stores honour vstart themselves. Verify the live
+       interrupted index above, then move the complete registers from zero
+       and put the live index back. */
+    csrw vstart, zero
+    la t0, vector_check
+    vs8r.v v0, (t0)
+    addi t0, t0, 128
+    vs8r.v v8, (t0)
+    addi t0, t0, 128
+    vs8r.v v16, (t0)
+    addi t0, t0, 128
+    vs8r.v v24, (t0)
+    li t0, \vstart
+    csrw vstart, t0
+    la t0, vector_check
+    li t1, \base + 300
+    li t2, 64
+1:  ld t3, 0(t0)
+    bne t3, t1, fail
+    addi t0, t0, 8
+    addi t1, t1, 1
+    addi t2, t2, -1
+    bnez t2, 1b
+.endm
+
+/* A newly initialised context is the zero vector state: zero control words
+   and zero bits in every architectural vector register. */
+.macro CHECK_VECTOR_ZERO
+    csrr t0, vtype
+    bnez t0, fail
+    csrr t0, vl
+    bnez t0, fail
+    csrr t0, vstart
+    bnez t0, fail
+    csrr t0, vcsr
+    bnez t0, fail
+    la t0, vector_check
+    vs8r.v v0, (t0)
+    addi t0, t0, 128
+    vs8r.v v8, (t0)
+    addi t0, t0, 128
+    vs8r.v v16, (t0)
+    addi t0, t0, 128
+    vs8r.v v24, (t0)
+    la t0, vector_check
+    li t2, 64
+1:  ld t3, 0(t0)
+    bnez t3, fail
+    addi t0, t0, 8
+    addi t2, t2, -1
+    bnez t2, 1b
+.endm
+
+.option arch, +zicfiss, +zicfilp, +v
 
 .section .text.boot,"ax",@progbits
 .balign 4
@@ -243,7 +363,37 @@ labelled_pad:
 .balign 4
 1:  TRAPPED
 
-    STEP 6
+    STEP 0x5f
+    /* The standalone floating-point/vector copies have the same complete-
+       register obligation. Dirty their storage so a whole-register move
+       that wrongly skips the prestart leaves visible evidence. */
+    csrr t0, vlenb
+    li t1, 16
+    bne t0, t1, fail
+    SET_VECTOR_STATE 0x1000, VECTOR_A_VTYPE, VECTOR_A_VL, VECTOR_A_VSTART, VECTOR_A_VCSR
+    la t0, fp_storage
+    li t1, -1
+    li t2, 128
+1:  sd t1, 0(t0)
+    addi t0, t0, 8
+    addi t2, t2, -1
+    bnez t2, 1b
+    la a0, fp_storage
+    li a1, 16
+    call tarwin_rv64_fp_save
+    SET_VECTOR_STATE 0x2000, VECTOR_B_VTYPE, VECTOR_B_VL, VECTOR_B_VSTART, VECTOR_B_VCSR
+    la a0, fp_storage
+    li a1, 16
+    call tarwin_rv64_fp_restore
+    CHECK_VECTOR_STATE 0x1000, VECTOR_A_VTYPE, VECTOR_A_VL, VECTOR_A_VSTART, VECTOR_A_VCSR
+
+    STEP 0x60
+    /* The run names vlen=128 explicitly. Never let a different emulator
+       silently overrun the 1 KiB context evidence storage. */
+    csrr t0, vlenb
+    li t1, 16
+    bne t0, t1, fail
+    STEP 0x61
     la a0, context_b
     la a1, b_stack_top
     la a2, thread_b
@@ -261,6 +411,7 @@ labelled_pad:
     ld t2, CONTEXT_SHADOW(t1)
     li t0, SHADOW_B_TOP - 8
     bne t0, t2, fail
+    STEP 0x62
     la a0, context_a
     la a1, probe_stack_top
     la a2, fail
@@ -269,6 +420,8 @@ labelled_pad:
     call tarwin_rv64_context_init
     la t0, saved_sp
     sd sp, 0(t0)
+    STEP 0x63
+    SET_VECTOR_STATE 0x1000, VECTOR_A_VTYPE, VECTOR_A_VL, VECTOR_A_VSTART, VECTOR_A_VCSR
     la a0, context_a
     la a1, context_b
     call tarwin_rv64_context_switch
@@ -280,6 +433,7 @@ a_first_resume:
     bne t0, t1, fail
     ld t0, saved_sp
     bne sp, t0, fail
+    STEP 0x66
     /* B's saved pointer names the return address B's switch pushed. */
     la t0, context_b
     ld t1, CONTEXT_SHADOW(t0)
@@ -288,6 +442,32 @@ a_first_resume:
     ld t1, 0(t1)
     la t2, b_first_resume
     bne t1, t2, fail
+    STEP 0x67
+    /* B's suspended block also carries its complete vector-control state
+       and the final qword of its thirty-two architectural registers. STEP
+       is diagnostic scratch and clobbers t0, so name the block again. */
+    la t0, context_b
+    ld t1, CONTEXT_VTYPE(t0)
+    li t2, VECTOR_B_VTYPE
+    bne t1, t2, fail
+    ld t1, CONTEXT_VL(t0)
+    li t2, VECTOR_B_VL
+    bne t1, t2, fail
+    ld t1, CONTEXT_VSTART(t0)
+    li t2, VECTOR_B_VSTART
+    bne t1, t2, fail
+    ld t1, CONTEXT_VCSR(t0)
+    li t2, VECTOR_B_VCSR
+    bne t1, t2, fail
+    ld t1, CONTEXT_VLENB(t0)
+    li t2, 16
+    bne t1, t2, fail
+    ld t1, CONTEXT_VECTOR + 8*63(t0)
+    li t2, 0x2000 + 300 + 63
+    bne t1, t2, fail
+    STEP 0x68
+    /* A's own live state returned bit-exact through the same round trip. */
+    CHECK_VECTOR_STATE 0x1000, VECTOR_A_VTYPE, VECTOR_A_VL, VECTOR_A_VSTART, VECTOR_A_VCSR
     la a0, context_a
     la a1, context_b
     call tarwin_rv64_context_switch
@@ -298,6 +478,7 @@ a_first_resume:
     li t1, 1
     bne t0, t1, fail
 
+    STEP 0x69
     /* Benchmark: instructions retired by 1024 round trips, which is 2048
        checked switches with their vector state and the two loops around
        them. The run is under -icount, so the count is exact; it is printed,
@@ -318,6 +499,10 @@ a_first_resume:
     ld t0, b_resumed
     li t1, 1025
     bne t0, t1, fail
+    STEP 0x6a
+    /* The benchmark itself was run with live vector state on both sides;
+       after its 2048 switches A still owns exactly its original state. */
+    CHECK_VECTOR_STATE 0x1000, VECTOR_A_VTYPE, VECTOR_A_VL, VECTOR_A_VSTART, VECTOR_A_VCSR
     la a0, benchmark_message
     call write_uart
     mv a0, s6
@@ -357,6 +542,7 @@ a_first_resume:
 .balign 4
 thread_b:
     lpad 0
+    STEP 0x64
     li t0, 0x5ca1ab1e
     bne a0, t0, fail
     la t0, b_stack_top
@@ -364,13 +550,18 @@ thread_b:
     csrr t0, ssp                  /* the published word was popped */
     li t1, SHADOW_B_TOP
     bne t0, t1, fail
+    CHECK_VECTOR_ZERO
+    STEP 0x65
+    SET_VECTOR_STATE 0x2000, VECTOR_B_VTYPE, VECTOR_B_VL, VECTOR_B_VSTART, VECTOR_B_VCSR
     la a0, context_b
     la a1, context_a
     call tarwin_rv64_context_switch
 b_first_resume:
+    STEP 0x6b
     csrr t0, ssp
     li t1, SHADOW_B_TOP
     bne t0, t1, fail
+    CHECK_VECTOR_STATE 0x2000, VECTOR_B_VTYPE, VECTOR_B_VL, VECTOR_B_VSTART, VECTOR_B_VCSR
 1:  la t0, b_resumed
     ld t1, 0(t0)
     addi t1, t1, 1
@@ -542,6 +733,9 @@ page_table: .zero 4096
 shadow_a_page: .zero 4096
 shadow_b_page: .zero 4096
 .balign 64
+vector_image: .zero 512
+vector_check: .zero 512
+fp_storage: .zero 1024
 context_a: .zero 1024
 context_b: .zero 1024
 .balign 16

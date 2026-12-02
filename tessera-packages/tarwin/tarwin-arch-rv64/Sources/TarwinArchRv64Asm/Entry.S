@@ -417,6 +417,11 @@ tarwin_rv64_context_switch:
     sd t0, TARWIN_RV64_CONTEXT_VL(a0)
     csrr t0, vstart
     sd t0, TARWIN_RV64_CONTEXT_VSTART(a0)
+    /* Whole-register vector moves have their own effective length and
+       still honour vstart: a nonzero interrupted element index would make
+       them skip the prestart part of every register. The interrupted index
+       is now safely in the context, so the moves below run from zero. */
+    csrw vstart, zero
     csrr t0, vcsr
     sd t0, TARWIN_RV64_CONTEXT_VCSR(a0)
     slli t2, t2, 3                  /* bytes covered by one eight-register group */
@@ -876,6 +881,10 @@ tarwin_rv64_fp_save:
     sd t0, TARWIN_RV64_FP_VL(a0)
     csrr t0, vstart
     sd t0, TARWIN_RV64_FP_VSTART(a0)
+    /* As in the machine-context switch: whole-register vector moves honour
+       vstart, so an interrupted nonzero index must be in storage and zero
+       in the CSR before they move the complete registers. */
+    csrw vstart, zero
     csrr t0, vcsr
     sd t0, TARWIN_RV64_FP_VCSR(a0)
     sd t2, TARWIN_RV64_FP_VLENB(a0)
@@ -902,6 +911,9 @@ tarwin_rv64_fp_restore:
     bne t2, a1, 9f                /* storage width evidence must match */
     ld t3, TARWIN_RV64_FP_VLENB(a0)
     bne t2, t3, 9f                /* heterogeneous VLEN cannot receive state */
+    /* Restore calls are exact even when entered outside their matching
+       save: whole-register loads must not skip a prestart left live here. */
+    csrw vstart, zero
     slli t2, t2, 3
     addi t3, a0, TARWIN_RV64_FP_VECTOR
     vl8re8.v v0, (t3)
