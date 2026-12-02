@@ -357,6 +357,66 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
     _ = mapping.detach()
   }
 
+  // A mapping is ownership of one attachment generation for as long as the
+  // value exists, not only a check at construction. Once that attachment is
+  // released and its element is attached again, the stale mapping must not
+  // publish through, clear scratch of, withdraw, or detach the newer
+  // generation.
+  func testAStaleMappingCannotActOnAReusedAttachmentGeneration() throws {
+    let segment = try codeSegment()
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let state = UnsafeMutablePointer<ImageCodeState>.allocate(capacity: 1)
+    state.initialize(to: ImageCodeState())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 1)
+    attachments.initialize(repeating: ImageAttachment())
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    frame.initialize(repeating: 0)
+    defer {
+      frame.deallocate()
+      attachments.deallocate()
+      state.deallocate()
+    }
+
+    let firstSlot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: state, attachments: attachments))
+    var stale = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: firstSlot, frame: frame,
+      machine: OwnershipMachine()))
+    _ = ImageInstanceAttachments.release(firstSlot, state: state, attachments: attachments)
+    let slot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: state, attachments: attachments))
+    XCTAssertEqual(slot, firstSlot)
+
+    frame[0] = 0x5a
+    XCTAssertFalse(stale.publishCodePage(pageRVA: segment.rva, frame: frame))
+    XCTAssertNil(state.pointee.object)
+    XCTAssertEqual(stale.populatedPages, 0)
+    stale.discardCodePage(frame)
+    XCTAssertEqual(frame[0], 0x5a)
+    XCTAssertFalse(stale.detach())
+    XCTAssertNotNil(attachments[slot].space)
+
+    var current = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: slot, frame: frame,
+      attachmentSerial: attachments[slot].reservation, machine: OwnershipMachine()))
+    XCTAssertTrue(current.publishCodePage(pageRVA: segment.rva, frame: frame))
+    XCTAssertNotNil(state.pointee.object)
+    stale.withdraw()
+    XCTAssertNotNil(state.pointee.object)
+    XCTAssertEqual(state.pointee.populatedPages, 1)
+
+    // The normal lifecycle is narrower: the last process's mapping detaches
+    // its attachment, then unloads the instance before the cache hold or
+    // attachment element can be reused.
+    XCTAssertTrue(current.detach())
+    current.withdraw()
+    XCTAssertNil(state.pointee.object)
+    XCTAssertEqual(state.pointee.populatedPages, 0)
+  }
+
   // The frame that verification proved is the only frame publication may
   // write into the code object. A same-sized foreign frame is neither
   // published nor cleared as rollback scratch.

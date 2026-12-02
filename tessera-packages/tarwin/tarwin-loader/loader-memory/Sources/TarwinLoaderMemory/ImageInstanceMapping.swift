@@ -138,6 +138,10 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   private let state: UnsafeMutablePointer<ImageCodeState>
   private let attachments: UnsafeMutableBufferPointer<ImageAttachment>
   private let frame: UnsafeMutableBufferPointer<UInt8>
+  /// The attachment generation this mapping owns. Construction proves the
+  /// serial once; every later operation proves it again because the value can
+  /// outlive the attachment it was made for.
+  private let attachmentGeneration: UInt64
   public let attachment: Int
   public let codeRVA: UInt64
   public let codePages: UInt64
@@ -162,6 +166,7 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
     guard attachment >= 0, attachment < attachments.count,
       let space = attachments[attachment].space,
       attachments[attachment].owner == state,
+      attachments[attachment].reservation != 0,
       attachmentSerial == nil
         || (attachmentSerial != 0 && attachments[attachment].reservation == attachmentSerial),
       code.pageSize == space.pointee.pageSize, Int(code.pageSize) == objects.pointee.pageSize,
@@ -183,6 +188,7 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
     self.state = state
     self.attachments = attachments
     self.frame = frame
+    attachmentGeneration = attachments[attachment].reservation
     self.attachment = attachment
     self.codeRVA = code.rva
     self.codePages = pages
@@ -190,11 +196,34 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
     self.machine = machine
   }
 
+  /// Whether the attachment element still names the generation this mapping
+  /// was made for. A detached element can be reserved by a later load; none
+  /// of this value's operations may act through that newer attachment.
+  private var liveAttachment: Bool {
+    attachments[attachment].owner == state && attachments[attachment].space != nil
+      && attachments[attachment].reservation == attachmentGeneration
+  }
+
+  /// Whether this value may still withdraw the instance. The last detach
+  /// uses its mapping to unload the instance after the attachment has gone;
+  /// that is safe only while the same generation is merely detached. Once
+  /// the element is reserved again its serial changes, and once the cache
+  /// hold is released its serial is zero, so neither successor nor free
+  /// element gives a stale mapping instance-wide authority.
+  private var withdrawAuthority: Bool {
+    liveAttachment
+      || (attachments[attachment].space == nil && attachments[attachment].owner == nil
+        && attachments[attachment].reservation == attachmentGeneration)
+  }
+
   /// Pages of the code object that are in.
-  public var populatedPages: UInt64 { state.pointee.populatedPages }
+  public var populatedPages: UInt64 {
+    liveAttachment ? state.pointee.populatedPages : 0
+  }
 
   /// The next page to verify, or nil when the object is complete.
   public var nextPageRVA: UInt64? {
+    guard liveAttachment else { return nil }
     let populated = state.pointee.populatedPages
     return populated < codePages ? codeRVA + populated * pageSize : nil
   }
@@ -205,6 +234,7 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   // MARK: ImageInstanceMemory
 
   public mutating func sealData(protections: UnsafeBufferPointer<UInt8>) -> Bool {
+    guard liveAttachment else { return false }
     let read = ImagePageProtection.read.rawValue
     let write = ImagePageProtection.write.rawValue
     let execute = ImagePageProtection.execute.rawValue
@@ -256,7 +286,7 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   }
 
   public mutating func readCodePage(fileOffset: UInt64) -> UnsafeMutableBufferPointer<UInt8>? {
-    guard !state.pointee.sealed else { return nil }
+    guard liveAttachment, !state.pointee.sealed else { return nil }
     return machine.readImagePage(fileOffset: fileOffset, into: frame) ? frame : nil
   }
 
@@ -271,7 +301,8 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
     // Only the exact pinned frame `readCodePage` filled may become a code
     // object page. A same-sized buffer at another address has not been the
     // input of the proof that authorized this publication.
-    guard !state.pointee.sealed, populated < codePages, frame.count == Int(pageSize),
+    guard liveAttachment, !state.pointee.sealed, populated < codePages,
+      frame.count == Int(pageSize),
       frame.baseAddress == self.frame.baseAddress,
       pageRVA == codeRVA + populated * pageSize, codePages <= UInt64(Int.max) / pageSize
     else { return false }
@@ -296,13 +327,16 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   public mutating func discardCodePage(_ frame: UnsafeMutableBufferPointer<UInt8>) {
     // The scratch frame held bytes that did not prove; they leave with it.
     // No other extent is cleared: a caller mistake must not turn page-in
-    // rollback into a write to memory the mapping does not own.
-    guard frame.count == self.frame.count, frame.baseAddress == self.frame.baseAddress
+    // rollback into a write to memory the mapping does not own. A stale
+    // mapping owns no generation's page-in scratch at all.
+    guard liveAttachment,
+      frame.count == self.frame.count, frame.baseAddress == self.frame.baseAddress
     else { return }
     for i in frame.indices { frame[i] = 0 }
   }
 
   public mutating func withdraw() {
+    guard withdrawAuthority else { return }
     let bytes = codePages * pageSize
     var slot = state.pointee.attachedHead
     while slot >= 0 {
@@ -328,7 +362,9 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   /// the attached process. False when a page is still missing, or the object
   /// cannot be sealed or mapped; nothing is mapped then.
   public mutating func mapCode() -> Bool {
-    guard state.pointee.populatedPages == codePages, let object = state.pointee.object else {
+    guard liveAttachment, state.pointee.populatedPages == codePages,
+      let object = state.pointee.object
+    else {
       return false
     }
     if attachments[attachment].codeMapped { return true }
@@ -351,6 +387,7 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   /// attachment is free. True when no process is left, which is when the
   /// caller unloads the instance (`unloadInstance`).
   public mutating func detach() -> Bool {
+    guard liveAttachment else { return false }
     if attachments[attachment].codeMapped {
       let start = base + codeRVA
       let bytes = codePages * pageSize
