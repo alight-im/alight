@@ -31,9 +31,12 @@
 .equ TARWIN_FRAME_USER_GCSPR, 304
 /* Interrupted GCSPR_EL2; zero unless kernel GCS is on. */
 .equ TARWIN_FRAME_KERNEL_GCSPR, 312
-/* Interrupted POR_EL0; zero unless user FEAT_S1POE state is live. The next
- * word is zero padding that keeps the vector lane sixteen-byte aligned. */
+/* Interrupted POR_EL0; zero unless user FEAT_S1POE state is live.
+ * The next word is the pinned kernel address of the runnable thread's
+ * five-pair process PAC bank when user key separation is live, zero before
+ * publication. It keeps the vector lane sixteen-byte aligned. */
 .equ TARWIN_FRAME_USER_POR, 320
+.equ TARWIN_FRAME_USER_PAC_KEYS, 328
 .equ TARWIN_FRAME_Q0, 336
 .equ TARWIN_VECTOR_TEMP, 96
 
@@ -47,11 +50,17 @@
 .equ TARWIN_PERCPU_THREAD_STACK_TOP, 48
 /* Read only when TARWIN_PERCPU_GCS_KERNEL is set. */
 .equ TARWIN_PERCPU_EXCEPTION_GCS, 56
-.equ TARWIN_PERCPU_CONTROL_SIZE, 64
+/* The pinned kernel address of the process PAC bank active at the most recent
+ * lower-EL return, zero before the first user thread. Entry copies it into a
+ * lower-EL frame before restoring kernel keys; return republishes the frame's
+ * validated binding so migration and thread work preserve the process bank. */
+.equ TARWIN_PERCPU_USER_PAC_BANK, 64
+.equ TARWIN_PERCPU_CONTROL_SIZE, 72
 /* Bits of the word at TARWIN_PERCPU_USER_GCS. */
 .equ TARWIN_PERCPU_GCS_USER, 0        /* user GCS execution is on */
 .equ TARWIN_PERCPU_GCS_KERNEL, 1      /* this CPU's kernel runs on a guarded control stack */
 .equ TARWIN_PERCPU_POE_USER, 2        /* user POR_EL0 state exists and is live */
+.equ TARWIN_PERCPU_PAC_USER, 3        /* process PAC key separation is live */
 /* GCSCR_EL2: PCRSEL and RVCHKEN; PUSHMEn, STREn and EXLOCKEN clear. */
 .equ TARWIN_GCSCR_KERNEL, 0x21
 

@@ -2,9 +2,8 @@
 ///
 /// Tarwin §8.3 gives per-CPU exception stacks the same 32 KiB size as an
 /// aarch64 thread kernel stack. The entry assembly additionally requires a
-/// pinned per-CPU control block at TPIDR_EL1 whose first five words are the
-/// stack top, entry-owned nesting count, user-GCS publication gate, MTE
-/// publication gate and entry speculation-mitigation control. This value proves both halves of that topology before
+/// pinned per-CPU control block at TPIDR_EL1 carrying the entry assembly's
+/// fixed control words. This value proves both halves of that topology before
 /// vector installation; it does not install TPIDR_EL1 or the vector table itself.
 public struct ArmPerCPUExceptionStack: Sendable {
   public static let pageBytes: UInt64 = 16384
@@ -83,16 +82,18 @@ public struct ArmPerCPUExceptionStack: Sendable {
     self.stackPhysical = stackPhysical
   }
 
-  /// Initialize the five assembly-owned control words in pinned memory for
-  /// this CPU. The caller must pass storage for the control block validated
-  /// above, perform this before vector installation, and publish TPIDR_EL1
-  /// only after all five words are visible. Offset eight is zero because no
+  /// Initialize the assembly-owned control words in pinned memory for this
+  /// CPU. The caller must pass storage for the control block validated above,
+  /// perform this before vector installation, and publish TPIDR_EL1 only
+  /// after every word is visible. Offset eight is zero because no
   /// exception frame is active; offset sixteen is zero until FEAT_GCS has
   /// been proven machine-wide and user GCS execution has been enabled; offset
   /// twenty-four is zero until machine-wide MTE admission and its exact kernel
   /// checking mode have been programmed. Offset thirty-two is this CPU's
   /// §25.8 entry mitigation: it has no default, because a zero word means
   /// "this CPU model needs none", which only the mitigation table may assert.
+  /// Offset sixty-four is zero until a validated frame return publishes the
+  /// active process PAC bank.
   // Invariant: `words.count` is checked first against the layout's minimum size
   // in words, and every offset written is a field of that layout, so each index
   // is inside the buffer; the caller of this `@unsafe` function vouches that
@@ -114,6 +115,7 @@ public struct ArmPerCPUExceptionStack: Sendable {
     unsafe words[ArmPerCPUExceptionLayout.threadWork / 8] = 0
     unsafe words[ArmPerCPUExceptionLayout.threadStackTop / 8] = 0
     unsafe words[ArmPerCPUExceptionLayout.exceptionShadowStack / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.activeUserPACKeyBank / 8] = 0
     return true
   }
 

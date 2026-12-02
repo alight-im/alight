@@ -139,3 +139,52 @@ import Testing
   #expect(ArmKernelPACKeyDerivation.separationConstant(at: ArmKernelPACKeyDerivation.outputWordCount) == nil)
   #expect(ArmKernelPACKeyDerivation.inputPair(at: ArmKernelPACKeyDerivation.outputWordCount) == nil)
 }
+
+@Test func userPACKeyBankBindingStoresOnlyThePinnedBankAddress() throws {
+  var bank = [UInt64](repeating: 0, count: ArmKernelPACKeyLayout.wordCount)
+  for index in bank.indices { bank[index] = UInt64(0x1000 + index * 0x111) }
+  let frame = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { frame.deallocate() }
+  for index in frame.indices { frame[index] = 0 }
+  var bankAddress: UInt64 = 0
+  let bound = bank.withUnsafeBufferPointer { keys in
+    guard let base = keys.baseAddress else { return false }
+    bankAddress = UInt64(UInt(bitPattern: base))
+    return unsafe bindArmUserPACKeyBank(keys, toFrame: frame)
+  }
+  #expect(bound)
+  let frameBase = try #require(frame.baseAddress)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.userPACKeyBank, as: UInt64.self) == bankAddress)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.userPACKeyBank + 8, as: UInt64.self) == 0)
+}
+
+@Test func userPACKeyBankBindingRefusesMissingZeroOrShortBanks() {
+  let frame = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { frame.deallocate() }
+  let zero = [UInt64](repeating: 0, count: ArmKernelPACKeyLayout.wordCount)
+  zero.withUnsafeBufferPointer { keys in
+    #expect(unsafe !bindArmUserPACKeyBank(keys, toFrame: frame))
+  }
+  let short = [UInt64](repeating: 1, count: ArmKernelPACKeyLayout.wordCount - 1)
+  short.withUnsafeBufferPointer { keys in
+    #expect(unsafe !bindArmUserPACKeyBank(keys, toFrame: frame))
+  }
+  let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+  #expect(unsafe !bindArmUserPACKeyBank(empty, toFrame: frame))
+}
+
+@Test func userPACKeyBankBindingRefusesShortOrUnderalignedFrames() throws {
+  let bank = [UInt64](repeating: 1, count: ArmKernelPACKeyLayout.wordCount)
+  let frame = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { frame.deallocate() }
+  let base = try #require(frame.baseAddress)
+  let short = UnsafeMutableRawBufferPointer(start: base, count: ArmTrapLayout.size - 1)
+  let underaligned = UnsafeMutableRawBufferPointer(start: base + 8, count: ArmTrapLayout.size)
+  bank.withUnsafeBufferPointer { keys in
+    #expect(unsafe !bindArmUserPACKeyBank(keys, toFrame: short))
+    #expect(unsafe !bindArmUserPACKeyBank(keys, toFrame: underaligned))
+  }
+}
