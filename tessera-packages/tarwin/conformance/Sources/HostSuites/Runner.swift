@@ -85,6 +85,10 @@ func hostRequirementSatisfied(_ requirement: HostSuiteRequirement) -> Bool {
     #else
       return false
     #endif
+  case .qemu:
+    let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    return ["qemu-system-aarch64", "qemu-system-x86_64", "qemu-system-riscv64"]
+      .allSatisfy { executableInSearchPath($0, path: path) != nil }
   }
 }
 
@@ -159,12 +163,20 @@ private func hostSafeName(_ value: String) -> String {
   })
 }
 
+private func hostSuiteExecutionKind(_ entry: HostSuiteEntry) -> String {
+  switch entry.execution {
+  case .swiftTest: return "swift-test"
+  case .script: return "script"
+  }
+}
+
 private func writeHostReport(_ results: [HostEntryResult], to url: URL) throws {
-  var text = "entry\tsuite\tpackage\tfilter\tstatus\treason\texit\tduration-ms\tlog\trelated-cases\trequirements\n"
+  var text = "entry\tsuite\texecution\tpackage\tfilter\tstatus\treason\texit\tduration-ms\tlog\trelated-cases\trequirements\n"
   for result in results {
     text += [
       result.entry.id,
       hostSuiteEntrySuites(result.entry).joined(separator: ","),
+      hostSuiteExecutionKind(result.entry),
       result.entry.packagePath,
       result.entry.filter,
       result.status.rawValue,
@@ -269,12 +281,109 @@ private func runSwiftTest(
     durationMilliseconds: duration, logPath: logURL.path, reason: reason)
 }
 
+private func runScript(
+  entry: HostSuiteEntry,
+  script: String,
+  output: URL,
+  nice: String,
+  environment: [String: String]
+) -> HostEntryResult {
+  let logURL = output.appendingPathComponent(hostSafeName(entry.id) + ".log")
+  if !FileManager.default.createFile(atPath: logURL.path, contents: nil) {
+    return HostEntryResult(
+      entry: entry, status: .notVerified, exitCode: nil, durationMilliseconds: 0,
+      logPath: logURL.path, reason: "cannot-create-log")
+  }
+  guard let log = try? FileHandle(forWritingTo: logURL) else {
+    return HostEntryResult(
+      entry: entry, status: .notVerified, exitCode: nil, durationMilliseconds: 0,
+      logPath: logURL.path, reason: "cannot-open-log")
+  }
+  defer { try? log.close() }
+
+  let configured = environment["TARWIN_HOST_SUITE_TIMEOUT_SECONDS"].flatMap(TimeInterval.init)
+  let timeout = configured.flatMap { $0 > 0 ? $0 : nil } ?? 1800
+  // The checked-in diagnostics are intentionally not executable files: they
+  // are run through the host shell discovered by `nice`/PATH, never through a
+  // fixed machine path. The process group still belongs to the controlled
+  // child, so timeout cleanup reaches the shell, compiler and emulator tree.
+  let run = runControlledProcess(
+    executable: nice,
+    arguments: ["-n", "10", "sh", script],
+    environment: environment,
+    nullInput: FileHandle.nullDevice,
+    output: log,
+    timeout: timeout)
+  let duration = run.durationMilliseconds
+  if case .spawnFailed = run.termination {
+    return HostEntryResult(
+      entry: entry, status: .notVerified, exitCode: nil, durationMilliseconds: duration,
+      logPath: logURL.path, reason: "cannot-start-script")
+  }
+  if case .waitFailed = run.termination {
+    return HostEntryResult(
+      entry: entry, status: .notVerified, exitCode: nil, durationMilliseconds: duration,
+      logPath: logURL.path, reason: "cannot-monitor-script")
+  }
+
+  let exitCode: Int32?
+  let terminatedCleanly: Bool
+  switch run.termination {
+  case .exit(let code):
+    exitCode = code
+    terminatedCleanly = code == 0
+  case .signaled:
+    exitCode = nil
+    terminatedCleanly = false
+  case .spawnFailed, .waitFailed:
+    exitCode = nil
+    terminatedCleanly = false
+  }
+  let text = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+  let hasOutput = text.contains { !$0.isWhitespace }
+  let status: HostEntryStatus
+  if run.expired {
+    status = .fail
+  } else if exitCode == 2 {
+    // The diagnostic scripts reserve exit 2 for an unavailable tool,
+    // emulator or invalid local invocation. That is missing harness
+    // evidence, not a failed kernel assertion.
+    status = .notVerified
+  } else if !terminatedCleanly {
+    status = .fail
+  } else if !hasOutput {
+    // A silent zero exit cannot be evidence that the emulator rows ran. The
+    // scripts under test print one line for each completed diagnostic.
+    status = .notVerified
+  } else {
+    status = .pass
+  }
+  let reason: String
+  if run.expired {
+    reason = "timeout"
+  } else if exitCode == 2 {
+    reason = "script-unavailable"
+  } else if case .signaled(let signal) = run.termination {
+    reason = "signal-" + String(signal)
+  } else if case .exit(let code) = run.termination, code != 0 {
+    reason = "script-exit-" + String(code)
+  } else if !hasOutput {
+    reason = "empty-script-output"
+  } else {
+    reason = "passed"
+  }
+  return HostEntryResult(
+    entry: entry, status: status, exitCode: exitCode,
+    durationMilliseconds: duration, logPath: logURL.path, reason: reason)
+}
+
 func printHostSuiteList() {
-  print("suite\tentry\tpackage\tfilter\trelated-cases\trequirements")
+  print("suite\tentry\texecution\tpackage\tfilter\trelated-cases\trequirements")
   for entry in hostSuiteEntries {
     print(
       [
-        hostSuiteEntrySuites(entry).joined(separator: ","), entry.id, entry.packagePath,
+        hostSuiteEntrySuites(entry).joined(separator: ","), entry.id, hostSuiteExecutionKind(entry),
+        entry.packagePath,
         entry.filter,
         entry.relatedCases.joined(separator: ","),
         entry.requirements.map(\.rawValue).joined(separator: ","),
@@ -315,23 +424,38 @@ public func runHostSuites(_ args: [String]) -> Int32 {
     let nice = executableInHostPath("nice", path: path)
     var results: [HostEntryResult] = []
     for entry in entries {
-      let package = URL(fileURLWithPath: root).appendingPathComponent(entry.packagePath).path
-      let manifest = URL(fileURLWithPath: package).appendingPathComponent("Package.swift").path
       let result: HostEntryResult
       let missingRequirement = entry.requirements.contains { !hostRequirementSatisfied($0) }
       var unavailable: [String] = []
-      if swift == nil { unavailable.append("missing-swift") }
       if nice == nil { unavailable.append("missing-nice") }
       if missingRequirement { unavailable.append("missing-host-requirement") }
-      if !fileManager.fileExists(atPath: manifest) { unavailable.append("missing-package") }
+      var package = ""
+      var script = ""
+      switch entry.execution {
+      case .swiftTest(let packagePath, _):
+        package = URL(fileURLWithPath: root).appendingPathComponent(packagePath).path
+        let manifest = URL(fileURLWithPath: package).appendingPathComponent("Package.swift").path
+        if swift == nil { unavailable.append("missing-swift") }
+        if !fileManager.fileExists(atPath: manifest) { unavailable.append("missing-package") }
+      case .script(let scriptPath):
+        script = URL(fileURLWithPath: root).appendingPathComponent(scriptPath).path
+        if executableInHostPath("sh", path: path) == nil { unavailable.append("missing-shell") }
+        if !fileManager.fileExists(atPath: script) { unavailable.append("missing-script") }
+      }
       if !unavailable.isEmpty {
         result = HostEntryResult(
           entry: entry, status: .notVerified, exitCode: nil, durationMilliseconds: 0, logPath: "-",
           reason: unavailable.joined(separator: ","))
       } else {
-        result = runSwiftTest(
-          entry: entry, package: package, output: outputURL, swift: swift!, nice: nice!,
-          environment: environment)
+        switch entry.execution {
+        case .swiftTest:
+          result = runSwiftTest(
+            entry: entry, package: package, output: outputURL, swift: swift!, nice: nice!,
+            environment: environment)
+        case .script:
+          result = runScript(
+            entry: entry, script: script, output: outputURL, nice: nice!, environment: environment)
+        }
       }
       results.append(result)
       print("\(result.status.rawValue)\t\(hostSuiteEntrySuites(entry).joined(separator: ","))\t\(entry.id)\t\(result.reason)")
