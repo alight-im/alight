@@ -33,6 +33,13 @@ for isa in "${@:-all}"; do
         if [[ $arch == x86_64 ]]; then flags+=(-D TARBOOT_EFI_PE_COFF); fi
         extra=()
         pe_flags=()
+        if [[ $arch == aarch64 ]]; then
+            "$bin/clang" -target aarch64-unknown-windows-msvc -c "$here/ChkstkAArch64.S" -o "$d/chkstk.obj"
+            extra+=("$d/chkstk.obj")
+        elif [[ $arch == x86_64 ]]; then
+            "$bin/clang" -target x86_64-unknown-windows-msvc -c "$here/ChkstkX64.S" -o "$d/chkstk.obj"
+            extra+=("$d/chkstk.obj")
+        fi
         if [[ ${TARBOOT_TEST_CPU:-0} != 0 ]]; then
             flags+=(-D TARBOOT_TEST_CPU -enable-experimental-feature Extern)
             if [[ ${TARBOOT_TEST_CPU:-0} == refusal ]]; then
@@ -352,8 +359,8 @@ EOF
         else
             # Use the PE target ABI for all foreign calls; the Swift frontend uses a
             # bare-metal triple because this distribution has no embedded UEFI stdlib.
-            "$bin/clang" -target "$arch-unknown-windows-msvc" -mno-stack-arg-probe -flto -Wno-override-module -O2 -c "$d/probe.ll" -o "$d/main.obj"
-            "$bin/clang" -target "$arch-unknown-windows-msvc" -mno-stack-arg-probe -flto -Wno-override-module -O2 -c "$d/heapprobe.ll" -o "$d/heapprobe.obj"
+            "$bin/clang" -target "$arch-unknown-windows-msvc" -flto -Wno-override-module -O2 -c "$d/probe.ll" -o "$d/main.obj"
+            "$bin/clang" -target "$arch-unknown-windows-msvc" -flto -Wno-override-module -O2 -c "$d/heapprobe.ll" -o "$d/heapprobe.obj"
             "$bin/lld-link" /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref ${pe_flags[@]+"${pe_flags[@]}"} "/out:$image" "$d/main.obj" "$d/heapprobe.obj" ${extra[@]+"${extra[@]}"}
             code=$arch
         fi

@@ -103,6 +103,10 @@ public enum DriverPackageRejection: Equatable, Sendable {
   case emptyUsedFamily
   case unknownOfferedFamily
   case unknownUsedFamily
+  /// The named family exists but section 18.4 gives drivers no authority to
+  /// consume it. A manifest cannot use `uses` to reach a system-service,
+  /// Ember, kernel-only or application-only family.
+  case familyNotDriverUsable
   case sharedModelForbiddenByFamily
   case emptyFirmwarePath
   case duplicateFirmwarePath
@@ -146,6 +150,8 @@ public func validateDriverPackage(_ manifest: DriverPackageManifest) -> [DriverP
         rejections.append(.emptyUsedFamily)
       } else if !catalog.contains(family) {
         rejections.append(.unknownUsedFamily)
+      } else if !FamilyAuthority.admitsDriverUse(family) {
+        rejections.append(.familyNotDriverUsable)
       }
       if !used.insert(family).inserted { rejections.append(.duplicateUsedFamily) }
     }

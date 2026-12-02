@@ -54,5 +54,8 @@ final class DriverAPICatalogTests: XCTestCase {
       validateDriverPackage(manifest(entry(offers: [""], uses: [""]))),
       [.emptyOfferedFamily, .emptyUsedFamily])
     XCTAssertEqual(validateDriverPackage(manifest(entry(offers: ["Block"], uses: ["I2C"]))), [])
+    XCTAssertEqual(
+      validateDriverPackage(manifest(entry(offers: ["Input"], uses: ["Audio"]))),
+      [.familyNotDriverUsable])
   }
 }
