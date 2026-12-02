@@ -1,6 +1,31 @@
 import XCTest
 @testable import TVMMDevices
 
+private final class FailOnceReadMemory: VirtioMemory, @unchecked Sendable {
+  let memory: ByteMemory
+  let failingAddress: UInt64
+  let failingRead: Int
+  var reads = 0
+
+  init(memory: ByteMemory, failingAddress: UInt64, failingRead: Int = 1) {
+    self.memory = memory
+    self.failingAddress = failingAddress
+    self.failingRead = failingRead
+  }
+
+  func readBytes(at address: UInt64, count: Int) throws -> [UInt8] {
+    if address == failingAddress {
+      reads += 1
+      if reads == failingRead { throw VirtioMemoryError.invalidAddress }
+    }
+    return try memory.readBytes(at: address, count: count)
+  }
+
+  func writeBytes(at address: UInt64, bytes: [UInt8]) throws {
+    try memory.writeBytes(at: address, bytes: bytes)
+  }
+}
+
 final class SplitVirtqueueTests: XCTestCase {
   private let descriptorTable: UInt64 = 0x1000
   private let driverArea: UInt64 = 0x2000
@@ -165,6 +190,54 @@ final class SplitVirtqueueTests: XCTestCase {
     XCTAssertFalse(virtioNeedEvent(event: 1, new: 1, old: 0))
     XCTAssertTrue(virtioNeedEvent(event: 0, new: 1, old: 0))
     XCTAssertFalse(virtioNeedEvent(event: 0, new: 0, old: 0xffff))
+  }
+
+  func testInterruptEvidenceFailureLeavesCompletionUnpublished() throws {
+    let bytes = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let memory = FailOnceReadMemory(memory: bytes, failingAddress: layout.usedEventAddress)
+    try descriptor(bytes, index: 0, address: 0x4000, length: 1, flags: 2)
+    try bytes.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try bytes.writeUInt16(at: layout.availableIndexAddress, value: 1)
+
+    var queue = SplitVirtqueue()
+    let chain = try XCTUnwrap(
+      queue.pop(layout: layout, memory: memory, features: VirtioFeature.version1))
+    XCTAssertThrowsError(
+      try queue.complete(
+        chain, bytesWritten: 1, layout: layout, memory: memory,
+        features: VirtioFeature.version1 | VirtioFeature.ringEventIndex))
+    XCTAssertEqual(try bytes.readUInt16(at: layout.usedIndexAddress), 0)
+    XCTAssertEqual(try bytes.readUInt64(at: layout.usedRingAddress(0)), 0)
+    XCTAssertEqual(queue.nextUsedIndex, 0)
+
+    XCTAssertTrue(
+      try queue.complete(
+        chain, bytesWritten: 1, layout: layout, memory: memory,
+        features: VirtioFeature.version1 | VirtioFeature.ringEventIndex))
+    XCTAssertEqual(try bytes.readUInt16(at: layout.usedIndexAddress), 1)
+    XCTAssertEqual(try bytes.readUInt32(at: layout.usedRingAddress(0)), 0)
+    XCTAssertEqual(try bytes.readUInt32(at: layout.usedRingAddress(0) + 4), 1)
+  }
+
+  func testPostPublicationInterruptEvidenceFailureAnswersInterrupt() throws {
+    let bytes = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let memory = FailOnceReadMemory(
+      memory: bytes, failingAddress: layout.usedEventAddress, failingRead: 2)
+    try descriptor(bytes, index: 0, address: 0x4000, length: 1, flags: 2)
+    try bytes.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try bytes.writeUInt16(at: layout.availableIndexAddress, value: 1)
+
+    var queue = SplitVirtqueue()
+    let chain = try XCTUnwrap(
+      queue.pop(layout: layout, memory: memory, features: VirtioFeature.version1))
+    XCTAssertTrue(
+      try queue.complete(
+        chain, bytesWritten: 1, layout: layout, memory: memory,
+        features: VirtioFeature.version1 | VirtioFeature.ringEventIndex))
+    XCTAssertEqual(try bytes.readUInt16(at: layout.usedIndexAddress), 1)
+    XCTAssertEqual(queue.nextUsedIndex, 1)
   }
 
   func testAvailableRingCannotAdvanceByMoreThanQueueSize() throws {
