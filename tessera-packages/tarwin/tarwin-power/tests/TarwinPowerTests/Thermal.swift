@@ -27,6 +27,25 @@ final class ThermalTests: XCTestCase {
     XCTAssertEqual(g.reserve(.background, now: 105, wanted: 100), 20)
     XCTAssertEqual(g.reserve(.initiated, now: 299, wanted: 100), 1)
   }
+  func testUncappedUseBeforeEscalationExhaustsLaterClassCaps() {
+    var governor = ClusterGovernor(limits: limits, now: 0)
+    XCTAssertTrue(governor.refresh(zones: [z(20)], skin: nil, handheld: false, fresh: true) { $0 == 3000 })
+    XCTAssertEqual(governor.reserve(.background, now: 0, wanted: 30), 30)
+    XCTAssertEqual(governor.reserve(.initiated, now: 0, wanted: 60), 60)
+
+    XCTAssertTrue(governor.refresh(zones: [z(66)], skin: nil, handheld: false, fresh: true) { $0 == 1800 })
+    // The 30 CPU-ns already granted to low-priority work exceeds the 20 CPU-ns
+    // Serious allowance. Escalation leaves no allowance; it must not trap or
+    // treat the unsigned excess as a fresh budget.
+    XCTAssertEqual(governor.reserve(.utility, now: 1, wanted: 1), 0)
+    // UserInitiated is still uncapped in Serious and continues to accrue usage.
+    XCTAssertEqual(governor.reserve(.initiated, now: 1, wanted: 5), 5)
+
+    XCTAssertTrue(governor.refresh(zones: [z(90)], skin: nil, handheld: false, fresh: true) { $0 == 1000 })
+    XCTAssertEqual(governor.reserve(.initiated, now: 2, wanted: 1), 0)
+    XCTAssertEqual(governor.reserve(.interactive, now: 2, wanted: 1), 1)
+  }
+
   func testFixedStorageThermalZoneDecision() {
     var governor = ClusterGovernor(limits: limits, now: 0)
     let zones = [z(20), z(66)]

@@ -1258,6 +1258,38 @@ tarwin_x64_cpuid:
     pop %rbx
     ret
 
+/* Architectural hardware-random instructions. Each primitive performs exactly
+ * one architectural attempt: RDSEED/RDRAND report success in CF and leave the
+ * destination register unspecified on failure, so the output word is written
+ * only on the success branch and the boolean result is explicit. Retrying a
+ * transient failure is caller policy; a hidden loop here could make entropy
+ * collection an unbounded interrupt-disabled critical section. Use requires
+ * machine-wide CPUID evidence, exactly as FEAT_RNG use does on aarch64.
+ */
+.balign 16
+.globl tarwin_x64_rdseed_checked
+tarwin_x64_rdseed_checked:
+    endbr64
+    rdseed %rdx
+    jnc 1f
+    mov %rdx, (%rdi)
+    mov $1, %eax
+    ret
+1:  xor %eax, %eax
+    ret
+
+.balign 16
+.globl tarwin_x64_rdrand_checked
+tarwin_x64_rdrand_checked:
+    endbr64
+    rdrand %rdx
+    jnc 1f
+    mov %rdx, (%rdi)
+    mov $1, %eax
+    ret
+1:  xor %eax, %eax
+    ret
+
 .balign 16
 .globl tarwin_x64_read_msr
 tarwin_x64_read_msr:

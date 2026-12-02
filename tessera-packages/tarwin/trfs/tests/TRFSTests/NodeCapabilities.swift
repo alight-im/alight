@@ -600,6 +600,24 @@ final class NodeCapabilityTests: XCTestCase {
         in: &volume, fromDirectory: sibling, fromName: bytes("moved"), toDirectory: rootNode,
         toName: bytes("sibling"), mode: .replace),
       .unsupported)
+
+    // A valid earlier move can make a younger directory the parent of an
+    // older one. Ancestor checks must follow that live parentage rather than
+    // assuming object IDs decrease toward the root.
+    _ = try namespace.create(
+      in: &volume, directory: rootNode, name: bytes("target"), kind: .directory, rights: .max
+    ).get()
+    XCTAssertNil(
+      namespace.rename(
+        in: &volume, fromDirectory: rootNode, fromName: bytes("target"), toDirectory: moved,
+        toName: bytes("target"), mode: .noReplace))
+    XCTAssertEqual(
+      namespace.lookup(
+        in: volume, base: rootNode, path: bytes("sibling/moved/target"), storage: walk,
+        rights: .max
+      ).map { _ in true },
+      .success(true))
+
     // Replace permission does not require the destination to exist: an absent
     // destination has no displaced entry needing Delete.
     XCTAssertNil(

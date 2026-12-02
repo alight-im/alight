@@ -286,6 +286,27 @@ public struct TrfsNamespace {
   }
 #endif
 
+  /// Enumerate one directory without heap storage. The callback receives
+  /// borrowed name bytes valid only for that invocation; returning false
+  /// stops the walk early and is a successful bounded enumeration, not an
+  /// error. The callback must not mutate or reenter the volume.
+  public func forEachEntry<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability,
+    body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer) -> Bool
+  ) -> TrfsNamespaceError? {
+    if let error = valid(node: directory) { return error }
+    guard directory.rights & TrfsRights.enumerate != 0 else { return .accessDenied }
+    guard let snapshot = volumeIO.snapshot else { return .damaged }
+    guard volumeIO.kind(of: directory.object, in: snapshot) == .directory else {
+      return .notDirectory
+    }
+    guard let completed = volumeIO.forEachEntry(of: directory.object, in: snapshot, body: body)
+    else { return .damaged }
+    _ = completed
+    return nil
+  }
+
+#if !hasFeature(Embedded)
   public func list<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability
   ) -> Result<[TrfsDirectoryEntry], TrfsNamespaceError> {
@@ -300,6 +321,7 @@ public struct TrfsNamespace {
     }
     return .success(entries)
   }
+#endif
 
   /// Create a file or directory and return its Node capped by the creating
   /// directory's rights. OpenExisting applies only to an existing file and
