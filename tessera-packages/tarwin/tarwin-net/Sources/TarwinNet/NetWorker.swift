@@ -26,6 +26,9 @@ public final class NetWorker {
     case datagram
     /// A raw or ICMP network-layer endpoint: the raw mailbox koid is the key itself.
     case raw
+    /// A VPN tunnel endpoint: selected inner packets queue for the
+    /// application and decapsulated packets re-enter input through it.
+    case tunnel
   }
 
   /// One outstanding asynchronous operation. `poll` returns true once the
@@ -64,10 +67,28 @@ public final class NetWorker {
   public let epoch: UInt64
   public let interfaceName: [UInt8]?
   /// True when this generation serves the driverless loopback interface:
-  /// transmit is input reinjection, never bridge or driver-ring publication.
+  /// transmit is input reinjection after the interface's own fair/paced
+  /// transmit queue admits it, never driver-ring publication.
   public let loopback: Bool
+  /// Wire MTU of the interface generation in bytes. Composition copies this
+  /// from the NetInterface's selected path MTU; it is never hard-coded here.
+  /// Every route, passive-open path and hardware-segmentation decision uses
+  /// this same link fact until the epoch ends.
+  public let linkMtu: UInt32
   /// Endpoint object koid → binding.
   private(set) var endpoints: [UInt64: Binding] = [:]
+  /// Reverse index for stream endpoints. Pump adoption notifications name
+  /// connection ids; resolving them directly keeps a pass independent of how
+  /// many unrelated endpoints exist.
+  private var streamEndpointByConnection: [UInt64: UInt64] = [:]
+  /// Reverse index for multipath session endpoints. Joined subflows are
+  /// internal transport objects, so their input invalidates the session's
+  /// owning endpoint through this index rather than an endpoint-table scan.
+  private var streamEndpointBySession: [UInt64: UInt64] = [:]
+  /// Reverse index for listener endpoints. Listener input events name pump
+  /// listener ids; resolving the owning endpoint directly keeps readiness
+  /// rendering independent of unrelated endpoint count.
+  private var listenerEndpointById: [UInt64: UInt64] = [:]
   /// Outstanding operations in submission order. FIFO polling is fair
   /// across connections because every operation polls once per pass.
   private var operations: [Operation] = []
@@ -75,6 +96,13 @@ public final class NetWorker {
   /// is the existing single-stream behavior; multi-queue compositions pass
   /// the interface's RssIngress at construction.
   private var ingress: RssIngress
+  /// Whether this interface generation's driver contract includes transport
+  /// checksum validation and UDP receive re-segmentation. Without registration
+  /// evidence there is no negotiated capability: checksum reports are ignored
+  /// (the packet still receives software validation) and coalesced reports
+  /// drop rather than being reinterpreted as wire bytes.
+  private let checksumReceiveOffload: Bool
+  private let udpReceiveOffload: Bool
   /// Independent, unpredictable 32-bit draws for the ISS secret, MPTCP
   /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
@@ -88,13 +116,23 @@ public final class NetWorker {
   /// endpoint enables the option.
   private let fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)?
   private let fastOpenCookieLifetime: UInt64
+  /// Active tunnel endpoint state and the longest-prefix table selecting
+  /// traffic into it. Routes are worker-generation state: a driver epoch
+  /// change discards them with every other binding of the old interface.
+  private var tunnels: [UInt64: NetworkTunnel] = [:]
+  private var tunnelRoutes = NetworkTunnelTable()
+  /// Valid addresses composition has assigned to this interface generation.
+  /// They are the only source inventory a wildcard or unbound endpoint may
+  /// use; the network service updates them whenever address policy changes.
+  private var interfaceAddresses: [InterfaceAddress] = []
 
   public init(
     capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
     entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
-    rssIngress: RssIngress? = nil, loopback: Bool = false
+    rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
+    interfaceOffloads: InterfaceOffloads? = nil
   ) {
     pump = NetPump(capacity: capacity)
     self.interface = interface
@@ -105,11 +143,129 @@ public final class NetWorker {
     self.fastOpenKeys = fastOpenKeys
     self.fastOpenCookieLifetime = fastOpenCookieLifetime
     self.loopback = loopback
+    self.linkMtu = linkMtu
+    checksumReceiveOffload = !loopback && (interfaceOffloads?.contains(.checksum) ?? false)
+    udpReceiveOffload = !loopback && (interfaceOffloads?.contains(.udpSegmentation) ?? false)
     ingress = rssIngress ?? RssIngress(queueCount: 1)!
+    if loopback, bridge == nil {
+      // Loopback is still an interface under §21.5: even without driver
+      // rings its transmit path must carry departure-time pacing and
+      // per-flow fair queuing. The bridge supplies both in bounded copy
+      // memory; publication failure is ordinary transport backpressure.
+      // Sixteen maximum-link frames bound the staging cost of one worker
+      // generation while leaving enough room for a handshake plus data
+      // burst inside one serialized pass.
+      let frameBytes = max(2048, Int(linkMtu))
+      self.bridge = NetTxBridge(
+        slots: 16, slotBytes: frameBytes, queuePackets: 64, queueFlows: 64,
+        attribute: { connection in connection == 0 ? 1 : connection })
+    }
+    if let interfaceOffloads, !loopback {
+      // DeviceKit's checksum capability covers the transport checksums the
+      // interface can complete; absent bits remain software-always fallback.
+      // Loopback has no device even when a legacy direct constructor hands
+      // contradictory bits, so software validation remains authoritative.
+      pump.tcpChecksumOffload = interfaceOffloads.contains(.checksum)
+      pump.udpChecksumOffload = interfaceOffloads.contains(.checksum)
+      pump.udpSegmentationOffload = interfaceOffloads.contains(.udpSegmentation)
+    }
     pump.automaticSessions = true
     pump.sessionEntropy = {
       (UInt64(entropy().0) << 32) | UInt64(entropy().0)
     }
+  }
+
+  /// Compose a worker directly from its interface registration. This is the
+  /// preferred construction: RSS shape, loopback kind, offload consumption,
+  /// identity and epoch cannot drift apart, and the composition-selected
+  /// link MTU is proven inside the driver's advertised range before use.
+  public convenience init?(
+    capacity: Int, registration: NetInterface, linkMtu: UInt32,
+    bridge: NetTxBridge? = nil, entropy: @escaping () -> (UInt32, UInt32?),
+    fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
+    fastOpenCookieLifetime: UInt64 = 900_000_000_000
+  ) {
+    // IPv4 total length and the non-jumbogram IPv6 wire format used by this
+    // stack both cap packets at 65535 bytes; a larger link MTU is not a
+    // representable route fact even when the driver range admits it.
+    guard registration.mtuRange.contains(linkMtu), linkMtu <= 65_535 else { return nil }
+    let steering = registration.rssIngress()
+    // A hardware registration whose queue shape cannot reproduce its own RSS
+    // steering must not silently degenerate to one input lane. Loopback is
+    // queueless and legitimately has no steering object.
+    guard registration.kind == .loopback || steering != nil else { return nil }
+    self.init(
+      capacity: capacity, interface: registration.index, epoch: registration.epoch,
+      bridge: bridge, entropy: entropy, interfaceName: registration.name,
+      fastOpenKeys: fastOpenKeys, fastOpenCookieLifetime: fastOpenCookieLifetime,
+      rssIngress: steering, loopback: registration.kind == .loopback,
+      linkMtu: linkMtu, interfaceOffloads: registration.offloads)
+    interfaceAddresses = registration.addresses
+  }
+
+  /// Replace the source-address inventory for this interface generation.
+  /// Address assignment is serialized network-service policy; the worker
+  /// stores only the current facts and never derives them from traffic.
+  public func updateInterfaceAddresses(_ addresses: [InterfaceAddress]) {
+    interfaceAddresses = addresses
+  }
+
+  /// The unspecified address of either IP family is a wildcard binding,
+  /// never a wire source. Keep this width-agnostic: family validation is
+  /// the caller's tuple validation.
+  static func isUnspecifiedAddress(_ address: [UInt8]) -> Bool {
+    !address.isEmpty && address.allSatisfy { $0 == 0 }
+  }
+
+  private static func isLoopbackAddress(_ address: [UInt8]) -> Bool {
+    if address.count == 4 { return address[0] == 127 }
+    if address.count == 16 {
+      return address.dropLast().allSatisfy { $0 == 0 } && address.last == 1
+    }
+    return false
+  }
+
+  private static func isLinkLocalAddress(_ address: [UInt8]) -> Bool {
+    if address.count == 4 { return address[0] == 169 && address[1] == 254 }
+    return address.count == 16 && address[0] == 0xfe && address[1] & 0xc0 == 0x80
+  }
+
+  /// Choose the interface source for a remote tuple. This is deliberately
+  /// the small correct portion of source selection that belongs in the
+  /// per-interface worker: exact loopback first, link-local for link-local
+  /// traffic, then a preferred non-link-local unicast, with valid lifetime
+  /// and preferred lifetime enforced. Multi-interface policy and RFC 6724
+  /// destination ordering remain network-service composition.
+  public func sourceAddress(forRemote remote: [UInt8], at now: UInt64) -> [UInt8]? {
+    let family: IpFamily = remote.count == 4 ? .v4 : remote.count == 16 ? .v6 : .v4
+    guard remote.count == 4 || remote.count == 16 else { return nil }
+    let candidates = interfaceAddresses.filter {
+      $0.family == family && $0.valid(at: now) && $0.preferred(at: now)
+        && !Self.isUnspecifiedAddress($0.bytes)
+    }.map(\.bytes)
+    guard !candidates.isEmpty else { return nil }
+    if Self.isLoopbackAddress(remote), let loopback = candidates.first(where: Self.isLoopbackAddress) {
+      return loopback
+    }
+    if Self.isLinkLocalAddress(remote), let linkLocal = candidates.first(where: Self.isLinkLocalAddress) {
+      return linkLocal
+    }
+    return candidates.first(where: { !Self.isLinkLocalAddress($0) && !Self.isLoopbackAddress($0) })
+      ?? candidates.first
+  }
+
+  /// Resolve the wire source for an endpoint whose binding may be wildcard.
+  /// An explicit non-wildcard binding wins. Every wildcard or unbound output
+  /// uses assigned interface inventory and fails closed when no usable source
+  /// exists; a peer address is never wire source evidence. Directly constructed
+  /// workers follow the same rule — composition installs inventory through
+  /// updateInterfaceAddresses before making endpoints.
+  private func wireSource(bound: [UInt8]?, remote: [UInt8], at now: UInt64) -> [UInt8]? {
+    // A socket binding fixes the family even when its address is the
+    // wildcard: a 0.0.0.0 bind must not admit an IPv6 connect.
+    if let bound, bound.count != remote.count { return nil }
+    if let bound, !Self.isUnspecifiedAddress(bound) { return bound }
+    return sourceAddress(forRemote: remote, at: now)
   }
 
   // MARK: - submission seam (syscall-handler side)
@@ -126,12 +282,97 @@ public final class NetWorker {
     guard endpoints[koid] == nil else { return false }
     endpoints[koid] = .unbound
     endpointMeta[koid] = (family, proto)
+    markSignalDirty(koid)
     return true
   }
 
   /// §15.2 protocol the endpoint was created with — bind branches on it.
   public func endpointProtocol(_ koid: UInt64) -> UInt32? {
     endpointMeta[koid]?.proto
+  }
+
+  // MARK: - VPN tunnel endpoints (Tarwin §21.3.3)
+
+  /// Turn a freshly created endpoint object into a tunnel endpoint. The
+  /// object remains identity-only here: the network service's ring wiring
+  /// drains with drainTunnel and injects with injectTunnel. VPN authority is
+  /// checked at activation and configuration because object rights alone do
+  /// not imply permission to capture network traffic.
+  @discardableResult
+  public func activateTunnelEndpoint(
+    koid: UInt64, entitlements: UInt64, packetLimit: Int = 256, byteLimit: Int = 1 << 20
+  ) -> EndpointError? {
+    guard entitlements & Self.networkVpn != 0 else { return .denied }
+    guard case .unbound? = endpoints[koid] else { return .wrongState }
+    guard let tunnel = NetworkTunnel(packetLimit: packetLimit, byteLimit: byteLimit) else {
+      return .invalidTuple
+    }
+    endpoints[koid] = .tunnel
+    tunnels[koid] = tunnel
+    markSignalDirty(koid)
+    return nil
+  }
+
+  /// Atomically replace the destination-prefix set this tunnel captures.
+  /// False is typed as invalidTuple because no route mutation is partial:
+  /// either the complete policy generation installed or the old one stayed.
+  @discardableResult
+  public func configureTunnel(
+    koid: UInt64, routes: [NetworkTunnelRoute], entitlements: UInt64
+  ) -> EndpointError? {
+    guard entitlements & Self.networkVpn != 0 else { return .denied }
+    guard case .tunnel? = endpoints[koid], tunnels[koid] != nil else { return .wrongState }
+    return tunnelRoutes.replace(tunnel: koid, routes: routes) ? nil : .invalidTuple
+  }
+
+  /// Withdraw all of a tunnel's routes without destroying its queued
+  /// packets. This is the network service's explicit policy-update operation;
+  /// teardown of the endpoint itself removes both routes and queue.
+  @discardableResult
+  public func clearTunnelRoutes(koid: UInt64, entitlements: UInt64) -> EndpointError? {
+    guard entitlements & Self.networkVpn != 0 else { return .denied }
+    guard case .tunnel? = endpoints[koid] else { return .wrongState }
+    tunnelRoutes.remove(tunnel: koid)
+    return nil
+  }
+
+  /// Oldest selected inner packets for the application's tunnel ring. Nil
+  /// means the koid is not a live tunnel endpoint. The returned NetEgress
+  /// values preserve departure time, flow identity and background marking —
+  /// ring serialization must not discard that scheduling metadata.
+  public func drainTunnel(koid: UInt64, maxPackets: Int) -> [NetEgress]? {
+    guard case .tunnel? = endpoints[koid], var tunnel = tunnels[koid] else { return nil }
+    let out = tunnel.drain(maxPackets: maxPackets)
+    tunnels[koid] = tunnel
+    markSignalDirty(koid)
+    return out
+  }
+
+  /// Accept one decapsulated inner packet from the VPN application into the
+  /// same ingress pipeline as driver input. False means this is not a tunnel
+  /// endpoint or the frame cannot enter the interface's RSS shape; malformed
+  /// IP bytes still receive the ordinary input chain's validation and drop
+  /// rules rather than a second, divergent validator here.
+  @discardableResult
+  public func injectTunnel(koid: UInt64, frame: [UInt8]) -> Bool {
+    guard case .tunnel? = endpoints[koid], var tunnel = tunnels[koid] else { return false }
+    guard tunnel.reserveInjection(bytes: frame.count) else { return false }
+    // Queue zero is always inside the registered shape: tunnel injection is
+    // software input, and RSS reclassification chooses the logical lane.
+    guard deliver(frame, queue: 0, tunnelSource: koid) else { return false }
+    tunnels[koid] = tunnel
+    markSignalDirty(koid)
+    return true
+  }
+
+  public func tunnelSnapshot(_ koid: UInt64)
+    -> (queuedPackets: Int, queuedBytes: Int, routes: Int, sentBytes: UInt64, receivedBytes: UInt64)?
+  {
+    guard case .tunnel? = endpoints[koid], let tunnel = tunnels[koid] else { return nil }
+    return (
+      tunnel.queuedPackets, tunnel.queuedBytes, tunnelRoutes.routeCount(for: koid),
+      tunnel.sentBytes, tunnel.receivedBytes
+    )
   }
 
   /// Read-shut endpoints: purely local — TCP carries no read-shutdown
@@ -141,19 +382,22 @@ public final class NetWorker {
   /// Mark the endpoint's read side shut (endpointShutdown how=Read).
   public func shutRead(_ koid: UInt64) {
     readShutEndpoints.insert(koid)
+    markSignalDirty(koid)
   }
 
   /// Exact fixed worker storage assigned to one bound endpoint object: the
   /// binding-table entry key and payload plus the creation-metadata entry.
+  /// Stream bindings also occupy one connection→endpoint reverse-index entry.
   /// Read-shut and linger memberships are edge-state additions present only
   /// in those states, so they enter the exact bytes only when occupied.
   /// Pump-side protocol state (connections, listeners, mailboxes and their
   /// traffic-driven buffers) is dynamic memory outside this fixed-record
   /// audit.
-  public static func endpointRecordBytes(readShut: Bool, linger: Bool) -> UInt64 {
+  public static func endpointRecordBytes(readShut: Bool, linger: Bool, stream: Bool = false) -> UInt64 {
     var bytes = UInt64(
       MemoryLayout<UInt64>.stride + MemoryLayout<Binding>.stride
         + MemoryLayout<UInt64>.stride + MemoryLayout<(family: UInt32, proto: UInt32)>.stride)
+    if stream { bytes += UInt64(MemoryLayout<UInt64>.stride * 2) }
     if readShut { bytes += UInt64(MemoryLayout<UInt64>.stride) }
     if linger { bytes += UInt64(MemoryLayout<UInt64>.stride) }
     return bytes
@@ -165,10 +409,13 @@ public final class NetWorker {
   /// the binding, regardless of bind, connect or shutdown state.
   public func forEachEndpointRecord(_ body: (UInt64, UInt64) -> Void) {
     for (koid, _) in endpoints {
+      let stream: Bool
+      if case .stream? = endpoints[koid] { stream = true } else { stream = false }
       body(
         koid,
         Self.endpointRecordBytes(
-          readShut: readShutEndpoints.contains(koid), linger: lingerEndpoints[koid] != nil))
+          readShut: readShutEndpoints.contains(koid), linger: lingerEndpoints[koid] != nil,
+          stream: stream))
     }
   }
 
@@ -204,12 +451,25 @@ public final class NetWorker {
     case .raw?:
       pump.rawMailbox(koid)?.close()
       pump.removeRawMailbox(koid)
+    case .tunnel?:
+      tunnels.removeValue(forKey: koid)
+      tunnelRoutes.remove(tunnel: koid)
     case .unbound?, .none:
       break
     }
+    if case .stream(let connection, let session)? = binding {
+      streamEndpointByConnection.removeValue(forKey: connection)
+      if let session { streamEndpointBySession.removeValue(forKey: session) }
+    }
+    if case .listener(let listener)? = binding {
+      listenerEndpointById.removeValue(forKey: listener)
+    }
+    dirtySignalEndpoints.remove(koid)
     endpoints[koid] = nil
     endpointMeta[koid] = nil
-    boundTuples[koid] = nil
+    if let tuple = boundTuples.removeValue(forKey: koid) {
+      unclaimPort(koid, local: tuple.local, port: tuple.port)
+    }
     lastSignaled[koid] = nil
     readShutEndpoints.remove(koid)
     timestampEndpoints.remove(koid)
@@ -225,9 +485,6 @@ public final class NetWorker {
     bindToInterfaces[koid] = nil
     broadcastEndpoints.remove(koid)
     reuseEndpoints.remove(koid)
-    for (key, holder) in boundPorts where holder == koid {
-      boundPorts[key] = nil
-    }
     var remaining: [Operation] = []
     for operation in operations {
       if operation.endpoint == koid {
@@ -265,13 +522,28 @@ public final class NetWorker {
   /// Rebind — state transitions are worker-internal; the seam exposes this
   /// for the syscall surface slices that implement them.
   func rebind(_ koid: UInt64, to binding: Binding) {
+    if case .stream(let old, let oldSession)? = endpoints[koid] {
+      streamEndpointByConnection.removeValue(forKey: old)
+      if let oldSession { streamEndpointBySession.removeValue(forKey: oldSession) }
+    }
+    if case .listener(let old)? = endpoints[koid] {
+      listenerEndpointById.removeValue(forKey: old)
+    }
     endpoints[koid] = binding
+    if case .stream(let connection, let session) = binding {
+      streamEndpointByConnection[connection] = koid
+      if let session { streamEndpointBySession[session] = koid }
+    }
+    if case .listener(let listener) = binding {
+      listenerEndpointById[listener] = koid
+    }
+    markSignalDirty(koid)
   }
 
   /// Bind a freshly minted accepted-stream object to its promoted
   /// connection — the accept completion path of WORKER.md §2.2.
   public func rebindStream(_ koid: UInt64, connection: UInt64) {
-    endpoints[koid] = .stream(connection: connection, session: nil)
+    rebind(koid, to: .stream(connection: connection, session: nil))
     adoptSession(for: koid)
   }
 
@@ -290,8 +562,13 @@ public final class NetWorker {
   /// `offloads`/`segmentSize` are the driver's receive-completion report,
   /// carried verbatim from the ring: a UDP segmentation bit means the frame
   /// is one coalesced train the pass must split before endpoint demux.
-  public func deliver(_ frame: [UInt8], queue: Int = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0) -> Bool {
-    ingress.enqueue(frame, arrivalQueue: queue, offloads: offloads, segmentSize: segmentSize)
+  public func deliver(
+    _ frame: [UInt8], queue: Int = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
+    tunnelSource: UInt64? = nil
+  ) -> Bool {
+    ingress.enqueue(
+      frame, arrivalQueue: queue, offloads: offloads, segmentSize: segmentSize,
+      tunnel: tunnelSource)
   }
 
   /// Promoted connection ids in completion order — the accept queue of
@@ -306,12 +583,16 @@ public final class NetWorker {
     guard let index = promotions.firstIndex(where: { $0.listener == listener }) else {
       return nil
     }
+    if let koid = listenerEndpointById[listener] { markSignalDirty(koid) }
     return promotions.remove(at: index).connection
   }
 
   /// Oldest promoted connection regardless of listener.
   public func nextPromotion() -> UInt64? {
-    promotions.isEmpty ? nil : promotions.removeFirst().connection
+    guard let first = promotions.first else { return nil }
+    if let koid = listenerEndpointById[first.listener] { markSignalDirty(koid) }
+    _ = promotions.removeFirst()
+    return first.connection
   }
 
   /// Frames the most recent pass published for the driver. Composition
@@ -420,16 +701,24 @@ public final class NetWorker {
   public static var networkClient: UInt64 { 1 << 1 }
   public static var networkServer: UInt64 { 1 << 2 }
   public static var networkLocal: UInt64 { 1 << 3 }
+  public static var networkVpn: UInt64 { 1 << 4 }
   public static var networkRaw: UInt64 { 1 << 9 }
 
   /// Bound local tuple per endpoint koid, fixed by bindEndpoint.
   private var boundTuples: [UInt64: (local: [UInt8], port: UInt16)] = [:]
 
-  /// Port ownership for conflict detection: (family-width, port) → koid.
-  /// §15.2 ReuseAddress permits sharing a port already bound with the
-  /// same option — the socket-standard SO_REUSEADDR contract for UDP;
-  /// listeners never share in this composition.
-  private var boundPorts: [[UInt8]: UInt64] = [:]
+  /// Port ownership for conflict detection: exact (family-width, address,
+  /// port) → every endpoint holding that tuple. Wildcard overlap is checked
+  /// through the wildcard key for the same width and port, so lookup cost
+  /// stays independent of the number of unrelated endpoints. §15.2
+  /// ReuseAddress permits sharing a port already bound with the same option
+  /// — the socket-standard SO_REUSEADDR contract for UDP; listeners use the
+  /// strict form and never share.
+  private var boundPorts: [[UInt8]: Set<UInt64>] = [:]
+  /// family-width+port → every holder of any address on that port. This is
+  /// the reverse fact a wildcard bind needs; without it correctness would
+  /// require scanning unrelated exact-address keys.
+  private var boundPortHolders: [[UInt8]: Set<UInt64>] = [:]
   private var reuseEndpoints: Set<UInt64> = []
 
   public func setReuseAddress(_ koid: UInt64, _ reuse: Bool) {
@@ -443,14 +732,56 @@ public final class NetWorker {
     [UInt8(local.count)] + local + [UInt8(port & 0xff), UInt8(port >> 8)]
   }
 
-  /// Sharing requires the option on BOTH endpoints.
-  func portConflict(_ koid: UInt64, local: [UInt8], port: UInt16) -> Bool {
-    guard let holder = boundPorts[portKey(local, port)], holder != koid else { return false }
-    return !(reuseEndpoints.contains(koid) && reuseEndpoints.contains(holder))
+  private func wildcardPortKey(width: Int, port: UInt16) -> [UInt8] {
+    portKey([UInt8](repeating: 0, count: width), port)
+  }
+
+  private func portOwnersKey(width: Int, port: UInt16) -> [UInt8] {
+    [UInt8(width), UInt8(port & 0xff), UInt8(port >> 8)]
+  }
+
+  /// Sharing requires the option on BOTH endpoints. A wildcard tuple
+  /// overlaps every same-family specific tuple; two specific distinct
+  /// addresses still do not conflict. Strict sharing is for listeners,
+  /// whose backlog semantics cannot be merged by ReuseAddress.
+  func portConflict(
+    _ koid: UInt64, local: [UInt8], port: UInt16, strict: Bool = false
+  ) -> Bool {
+    if Self.isUnspecifiedAddress(local) {
+      for holder in boundPortHolders[portOwnersKey(width: local.count, port: port)] ?? []
+      where holder != koid {
+        if strict || !(reuseEndpoints.contains(koid) && reuseEndpoints.contains(holder)) {
+          return true
+        }
+      }
+      return false
+    }
+    for key in [portKey(local, port), wildcardPortKey(width: local.count, port: port)] {
+      for holder in boundPorts[key] ?? [] where holder != koid {
+        if strict || !(reuseEndpoints.contains(koid) && reuseEndpoints.contains(holder)) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   func claimPort(_ koid: UInt64, local: [UInt8], port: UInt16) {
-    boundPorts[portKey(local, port)] = koid
+    boundPorts[portKey(local, port), default: []].insert(koid)
+    boundPortHolders[portOwnersKey(width: local.count, port: port), default: []].insert(koid)
+  }
+
+  func unclaimPort(_ koid: UInt64, local: [UInt8], port: UInt16) {
+    let key = portKey(local, port)
+    if var holders = boundPorts[key] {
+      holders.remove(koid)
+      if holders.isEmpty { boundPorts[key] = nil } else { boundPorts[key] = holders }
+    }
+    let ownersKey = portOwnersKey(width: local.count, port: port)
+    if var owners = boundPortHolders[ownersKey] {
+      owners.remove(koid)
+      if owners.isEmpty { boundPortHolders[ownersKey] = nil } else { boundPortHolders[ownersKey] = owners }
+    }
   }
 
   /// The bound tuple of one endpoint, for the listen composition.
@@ -481,7 +812,7 @@ public final class NetWorker {
     }
     // two listeners on one tuple is a conflict even when neither bind
     // claimed it — bindless listen is valid in this composition.
-    guard !portConflict(koid, local: local, port: port) else { return .addressInUse }
+    guard !portConflict(koid, local: local, port: port, strict: true) else { return .addressInUse }
     if boundTuples[koid] == nil {
       boundTuples[koid] = (local, port)
       claimPort(koid, local: local, port: port)
@@ -513,6 +844,8 @@ public final class NetWorker {
     listener.checksumOffload = pump.tcpChecksumOffload
     let id = pump.addListener(consume listener)
     endpoints[koid] = .listener(id)
+    listenerEndpointById[id] = koid
+    markSignalDirty(koid)
     return nil
   }
 
@@ -562,18 +895,33 @@ public final class NetWorker {
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .failure(.unknownEndpoint) : .failure(.wrongState)
     }
-    let local = boundTuples[koid]?.local ?? remote
+    guard let local = wireSource(bound: boundTuples[koid]?.local, remote: remote, at: now)
+    else { return .failure(.invalidTuple) }
+    if let bound = boundTuples[koid], bound.port != 0, bound.port != localPort {
+      return .failure(.invalidTuple)
+    }
     // the ephemeral tuple is a real claim: without one, concurrent
     // connects can collide on (local, port) and the table drops one.
     guard !portConflict(koid, local: local, port: localPort) else { return .failure(.addressInUse) }
     guard
       let path = TcpPath(
-        local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500,
+        local: local, remote: remote, localPort: localPort, remotePort: remotePort,
+        mtu: Int(linkMtu),
         hops: hopLimits[koid] ?? 64, dscp: dscpMarks[koid] ?? 0)
     else { return .failure(.invalidTuple) }
     let key: UInt64?
     if let multipathKey {
-      key = pump.multipathTokenInUse(mptcpToken(multipathKey, sha256: sha256)) ? nil : multipathKey
+      // An explicit composition key is entropy, not a uniqueness proof. If
+      // its receiver token collides with live state the active opener needs
+      // a replacement exactly as a passive responder does: using the key
+      // would misdirect MP_JOIN correlation, while silently falling back to
+      // plain TCP would make multipath availability depend on a retryable
+      // local collision. Exhausted entropy remains the RFC 8684
+      // no-alternative case and still falls back.
+      key =
+        pump.multipathTokenInUse(mptcpToken(multipathKey, sha256: sha256))
+        ? pump.freshMultipathKey(draw: pump.sessionEntropy)
+        : multipathKey
     } else {
       key = pump.freshMultipathKey(draw: pump.sessionEntropy)
     }
@@ -589,11 +937,19 @@ public final class NetWorker {
     let fastOpen = fastOpenStart(
       remote: remote, remotePort: remotePort, enabled: pendingFastOpenEnabled(koid), at: now)
     pump.connect(id, at: now, fastOpen: fastOpen) { self.publishEgress($0) }
-    endpoints[koid] = .stream(connection: id, session: nil)
-    if boundTuples[koid] == nil {
+    rebind(koid, to: .stream(connection: id, session: nil))
+    // TCP connect turns a wildcard or absent bind into the exact connected
+    // local tuple. Migrate ownership rather than claiming the resolved
+    // tuple in addition to the wildcard; otherwise destroying the endpoint
+    // would leave the specific ephemeral port claimed forever.
+    if let prior = boundTuples[koid], Self.isUnspecifiedAddress(prior.local) {
+      unclaimPort(koid, local: prior.local, port: prior.port)
       boundTuples[koid] = (local, localPort)
+      claimPort(koid, local: local, port: localPort)
+    } else if boundTuples[koid] == nil {
+      boundTuples[koid] = (local, localPort)
+      claimPort(koid, local: local, port: localPort)
     }
-    claimPort(koid, local: local, port: localPort)
     applyPendingOptions(koid, to: id)
     return .success(id)
   }
@@ -629,7 +985,17 @@ public final class NetWorker {
     guard case .stream(let connection, let existing)? = endpoints[koid], existing == nil,
       let adopted = pump.sessionFor(connection: connection)
     else { return }
-    endpoints[koid] = .stream(connection: connection, session: adopted)
+    rebind(koid, to: .stream(connection: connection, session: adopted))
+  }
+
+  /// Apply exactly the adoptions the pump completed since the last pass.
+  /// This replaces endpoint-table scans: adoption is an event keyed by the
+  /// connection, so unrelated listener/datagram/stream endpoints cost nothing.
+  private func adoptPumpSessions() {
+    for connection in pump.drainMultipathAdoptions() {
+      guard let koid = streamEndpointByConnection[connection] else { continue }
+      adoptSession(for: koid)
+    }
   }
 
   /// Write into an endpoint stream: session streams write data-level,
@@ -641,9 +1007,12 @@ public final class NetWorker {
     if let session {
       guard pump.writeSession(session, bytes) else { return 0 }
       _ = pump.serviceSession(session, at: now, publish: { self.publishEgress($0) })
+      markSignalDirty(koid)
       return bytes.count
     }
-    return pump.write(connection, bytes, at: now) { self.publishEgress($0) }
+    let accepted = pump.write(connection, bytes, at: now) { self.publishEgress($0) }
+    if accepted != 0 { markSignalDirty(koid) }
+    return accepted
   }
 
   /// Read from an endpoint stream. Returns empty for unknown or
@@ -651,13 +1020,33 @@ public final class NetWorker {
   public func readStream(_ koid: UInt64, upTo limit: Int, at now: UInt64) -> [UInt8] {
     adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return [] }
-    if let session { return pump.readSession(session, upTo: limit) }
+    if let session {
+      let out = pump.readSession(session, upTo: limit)
+      if !out.isEmpty { markSignalDirty(koid) }
+      return out
+    }
     var out: [UInt8] = []
     _ = pump.withConnectionAccess(connection) { c in
       _ = c.read(upTo: limit) { slice in
         out.append(contentsOf: slice)
         return true
       }
+    }
+    if !out.isEmpty { markSignalDirty(koid) }
+    return out
+  }
+
+  /// Copy the same ordered stream prefix without consuming it. This is the
+  /// worker surface of §15.2 Peek for both plain TCP and multipath streams;
+  /// receive-window acknowledgments and EndpointInfo delivery counters move
+  /// only when a later non-peek read consumes the bytes.
+  public func peekStream(_ koid: UInt64, upTo limit: Int) -> [UInt8] {
+    adoptSession(for: koid)
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return [] }
+    if let session { return pump.peekSession(session, upTo: limit) }
+    var out: [UInt8] = []
+    _ = pump.withConnectionAccess(connection) { c in
+      _ = c.peek(upTo: limit) { slice in out.append(contentsOf: slice) }
     }
     return out
   }
@@ -721,9 +1110,19 @@ public final class NetWorker {
       var bits: UInt32 = writable
       if let mailbox = pump.rawMailbox(koid), mailbox.count > 0 { bits |= readable }
       return bits
+    case .tunnel:
+      var bits: UInt32 = 0
+      if let tunnel = tunnels[koid] {
+        if tunnel.queuedPackets > 0 { bits |= readable }
+        if tunnel.writable { bits |= writable }
+      }
+      return bits
     case .stream(let connection, let session):
       var bits: UInt32 = 0
       if streamReadable(koid) > 0 { bits |= readable }
+      // Read shutdown is a local end-of-stream: a read never blocks again
+      // even when the peer has neither sent bytes nor FIN (WORKER.md §8).
+      if readShutEndpoints.contains(koid) { bits |= readable }
       switch streamState(koid) {
       case .established, .closeWait:
         // closeWait still accepts writes — the peer closed ITS side only.
@@ -798,6 +1197,12 @@ public final class NetWorker {
         sent = mailbox.bytesSent
         received = mailbox.bytesReceived
       }
+    case .tunnel:
+      state = 1
+      if let tunnel = tunnels[koid] {
+        sent = tunnel.sentBytes
+        received = tunnel.receivedBytes
+      }
     case .stream(let connection, let session):
       switch streamState(koid) {
       case .synSent, .synReceived: state = 3
@@ -849,9 +1254,12 @@ public final class NetWorker {
     if let session {
       guard pump.finishSession(session) else { return false }
       _ = pump.serviceSession(session, at: now, publish: { self.publishEgress($0) })
+      markSignalDirty(koid)
       return true
     }
-    return pump.finish(connection, at: now) { self.publishEgress($0) }
+    let finished = pump.finish(connection, at: now) { self.publishEgress($0) }
+    if finished { markSignalDirty(koid) }
+    return finished
   }
 
   // MARK: - endpoint options (WORKER.md §3.2)
@@ -902,7 +1310,7 @@ public final class NetWorker {
     case .stream(let connection, _):
       if case .tcpFastOpen = option { return .wrongState }
       return applyOption(option, to: connection)
-    case .listener, .datagram, .raw:
+    case .listener, .datagram, .raw, .tunnel:
       return .wrongState
     }
   }
@@ -958,7 +1366,7 @@ public final class NetWorker {
       case 4: return params.count
       default: return nil
       }
-    case .listener, .datagram, .raw:
+    case .listener, .datagram, .raw, .tunnel:
       return nil
     }
   }
@@ -984,7 +1392,7 @@ public final class NetWorker {
           return nil
         }
       } ?? nil
-    case .listener, .datagram, .raw:
+    case .listener, .datagram, .raw, .tunnel:
       return nil
     }
   }
@@ -1127,6 +1535,7 @@ public final class NetWorker {
     boundTuples[koid] = (local, port)
     claimPort(koid, local: local, port: port)
     endpoints[koid] = .datagram
+    markSignalDirty(koid)
     return nil
   }
 
@@ -1142,8 +1551,8 @@ public final class NetWorker {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
     guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
-    let local = mailbox.binding.local
-    guard !local.isEmpty else { return .invalidTuple }
+    guard let local = wireSource(bound: mailbox.binding.local, remote: destination, at: now)
+    else { return .invalidTuple }
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .denied
     }
@@ -1166,7 +1575,7 @@ public final class NetWorker {
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
-      mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+      mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
@@ -1195,8 +1604,9 @@ public final class NetWorker {
     }
     guard let mailbox = pumpMailbox(koid) else { return .failed(.unknownEndpoint) }
     guard let bridge else { return .unavailable }
-    let local = mailbox.binding.local
-    guard !local.isEmpty, payloadBytes > 0 else { return .failed(.invalidTuple) }
+    guard payloadBytes > 0,
+      let local = wireSource(bound: mailbox.binding.local, remote: destination, at: now)
+    else { return .failed(.invalidTuple) }
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .failed(.denied)
     }
@@ -1213,11 +1623,18 @@ public final class NetWorker {
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
-      mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+      mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
     // Oversize datagrams use the existing copy-mode segmentation path. Make
     // that decision before the payload checksum scan: fallback must not pay
     // one in-place pass and then one copy pass for the same bytes.
     guard frameBytes <= Int(route.mtu) else { return .unavailable }
+    // VPN selection owns every egress path, not only copy-mode publishEgress.
+    // A referenced scatter train cannot be handed to the tunnel ring as one
+    // inner packet without copying, so the endpoint call must fall back to
+    // the ordinary contiguous send path, which then captures it fail-closed.
+    if tunnelRoutes.tunnel(family: route.family, destination: destination) != nil {
+      return .unavailable
+    }
     let payloadSum: UInt32?
     if pump.udpChecksumOffload {
       payloadSum = nil
@@ -1373,6 +1790,7 @@ public final class NetWorker {
     pump.addRawMailbox(mailbox)
     boundTuples[koid] = (local, port)
     endpoints[koid] = .raw
+    markSignalDirty(koid)
     return nil
   }
 
@@ -1402,7 +1820,7 @@ public final class NetWorker {
     let output: OutputResult
     let baseRoute = RawRoute(
       family: mailbox.family, source: mailbox.local, destination: destination,
-      transportProtocol: 0, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+      transportProtocol: 0, hops: hops, mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
     switch mailbox.kind {
     case .raw:
       if mailbox.protocolNumber != 0 {
@@ -1414,7 +1832,8 @@ public final class NetWorker {
       }
       let route = RawRoute(
         family: mailbox.family, source: mailbox.local, destination: destination,
-        transportProtocol: transportProtocol, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+        transportProtocol: transportProtocol, hops: hops, mtu: linkMtu,
+        dscp: dscpMarks[koid] ?? 0)
       output = rawOutput(route, payload)
     case .icmp:
       guard destinationPort == 0 else { return .invalidTuple }
@@ -1425,9 +1844,9 @@ public final class NetWorker {
     let schedule = pump.scheduleRawPacket(
       family: mailbox.family, source: mailbox.local, destination: destination,
       transportProtocol: transportProtocol, bytes: packet.count, at: now)
-    _ = publishEgress(
+    _ = publishEgressWithProvenance(
       NetEgress(connection: 0, bytes: packet, notBefore: schedule.notBefore,
-        flow: schedule.flow, background: background))
+        flow: schedule.flow, background: background), checksumSeed: false)
     mailbox.noteSent(bytes: payload.count)
     return nil
   }
@@ -1438,7 +1857,16 @@ public final class NetWorker {
     guard let mailbox = rawMailbox(koid), mailbox.count > 0 else { return nil }
     let message = mailbox.message(at: 0)
     mailbox.dequeue()
+    markSignalDirty(koid)
     return message
+  }
+
+  /// Copy a queued raw endpoint message without dequeuing it. The offset is
+  /// needed by batched Peek receives, whose later records must inspect later
+  /// messages while leaving the entire queue intact.
+  public func peekRawMessage(_ koid: UInt64, at offset: Int = 0) -> RawEndpointMessage? {
+    guard let mailbox = rawMailbox(koid), offset >= 0, offset < mailbox.count else { return nil }
+    return mailbox.message(at: offset)
   }
 
   /// Record payload bytes a raw receive operation successfully copied.
@@ -1469,7 +1897,19 @@ public final class NetWorker {
     let message = mailbox.message(at: 0)
     let copy = (message.bytes, message.source, message.sourcePort, message.receivedAt)
     mailbox.dequeue()
+    markSignalDirty(koid)
     return copy
+  }
+
+  /// Copy a queued datagram without dequeuing it. Batched Peek receives use
+  /// the offset to inspect successive messages while preserving the entire
+  /// queue for the consuming receive that follows.
+  public func peekMailboxMessage(_ koid: UInt64, at offset: Int = 0) -> (
+    bytes: [UInt8], source: [UInt8], sourcePort: UInt16, receivedAt: UInt64
+  )? {
+    guard let mailbox = pumpMailbox(koid), offset >= 0, offset < mailbox.count else { return nil }
+    let message = mailbox.message(at: offset)
+    return (message.bytes, message.source, message.sourcePort, message.receivedAt)
   }
 
 
@@ -1794,6 +2234,11 @@ public final class NetWorker {
       return EndpointInfoSnapshot(
         state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
         bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)
+    case .tunnel:
+      let tunnel = tunnels[koid]
+      return EndpointInfoSnapshot(
+        state: .bound, bytesSent: tunnel?.sentBytes ?? 0,
+        bytesReceived: tunnel?.receivedBytes ?? 0, subflows: 0)
     case .stream(let connection, let session):
       let (sent, received) = pump.withConnectionAccess(connection, { c in
         (c.bytesSent, c.bytesReceived)
@@ -1837,11 +2282,43 @@ public final class NetWorker {
   /// changed since the last rendering report (koid, bits) through it.
   /// Headers update under the object observer lock in the sink, never
   /// here: the worker stays object-layer-free.
-  public var signalSink: ((UInt64, UInt32) -> Void)?
+  public var signalSink: ((UInt64, UInt32) -> Void)? {
+    didSet {
+      // Installing the renderer after endpoints already exist is legal:
+      // their current bits have never been rendered, so every live endpoint
+      // is dirty exactly once. This initialization scan is not part of the
+      // per-pass hot loop.
+      if oldValue == nil, signalSink != nil {
+        for koid in endpoints.keys { markSignalDirty(koid) }
+      }
+    }
+  }
   private var lastSignaled: [UInt64: UInt32] = [:]
+  /// Endpoints whose readiness may have changed since the last rendering.
+  /// Invalidations are event-driven (input object, timer expiry, operation
+  /// polling or explicit mutation); a quiet pass costs no endpoint-table scan.
+  private var dirtySignalEndpoints: Set<UInt64> = []
+
+  private func markSignalDirty(_ koid: UInt64) {
+    guard signalSink != nil else { return }
+    dirtySignalEndpoints.insert(koid)
+  }
 
   /// Time of the latest pass — providers time their emissions from it.
   public private(set) var clock: UInt64 = 0
+
+  /// The next time this task must run even if no syscall or ingress arrives:
+  /// the earlier of a transport timer and a paced packet becoming due in the
+  /// interface queue. Without the queue half, a successfully published but
+  /// future-dated loopback packet could sleep forever behind its own pacing
+  /// metadata — the connection has already done its part and may have no
+  /// retransmission timer of its own.
+  public func nextDeadline() -> UInt64? {
+    let transport = pump.nextDeadline()
+    guard let departure = bridge?.nextDeparture() else { return transport }
+    guard let transport else { return departure }
+    return min(transport, departure)
+  }
 
   public func runPass(
     at now: UInt64,
@@ -1854,27 +2331,42 @@ public final class NetWorker {
     // 1. ingress: every queued frame through the wire chain.
     while let input = ingress.dequeue() {
       let frame = input.bytes
+      // Leaving RSS staging ends the kernel-memory reservation a tunnel
+      // injection made at submission. The frame is now a pass-local copy
+      // whose lifetime is bounded by this serialized iteration.
+      if let source = input.tunnel, var tunnel = tunnels[source] {
+        tunnel.completeInjection(bytes: frame.count)
+        tunnels[source] = tunnel
+        markSignalDirty(source)
+      }
       // A driver-reported coalesced train never enters the wire chain as
       // one frame: its merged payload is not a valid singleton datagram.
       // Splitting re-heads each slice into an independent wire packet and
       // admits it through the ordinary mailbox demux — endpoint-visible
       // semantics are exactly those of uncoalesced traffic.
       if input.offloads & 4 != 0, input.segmentSize > 0 {
-        _ = pump.inputDatagramTrain(
-          frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
-          at: now, permit: datagramPermit)
+        // A coalesced train is not a valid singleton datagram. If this
+        // generation did not negotiate UDP segmentation receive offload the
+        // report is outside the driver contract and the frame must drop,
+        // never be reinterpreted byte-wise as ordinary input.
+        if udpReceiveOffload {
+          _ = pump.inputDatagramTrain(
+            frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
+            at: now, permit: datagramPermit)
+        }
         continue
       }
       _ = pump.inputWire(
-        frame, interface: interface, epoch: epoch, mtu: 1500, at: now,
+        frame, interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit,
-        publish: publish, checksumValidated: input.offloads & 1 != 0)
+        publish: publish,
+        checksumValidated: checksumReceiveOffload && input.offloads & 1 != 0)
     }
 
-    for koid in Array(endpoints.keys) { adoptSession(for: koid) }
+    adoptPumpSessions()
 
     // 2. timers: retransmission, persist, TLP, keepalive, cork, sessions.
     pump.expire(at: now, publish: publish)
@@ -1882,29 +2374,76 @@ public final class NetWorker {
 
     // 3. operations: poll each once; drop the completed.
     var remaining: [Operation] = []
-    for var operation in operations {
+    for operation in operations {
+      // Receives consume readable bytes, accepts consume promotions and
+      // connect completion observes a state transition. Even when this poll
+      // remains pending, recomputing that one endpoint is cheaper than
+      // proving which operation kind could not have changed readiness.
+      if let endpoint = operation.endpoint { markSignalDirty(endpoint) }
       if !operation.poll(now) { remaining.append(operation) }
     }
     operations = remaining
 
-    // 4. loopback: reinject inside the same pass until empty. Egress a
-    //    looped frame produces re-enters ingress immediately.
-    while pump.loopbackPending {
+    // 4. loopback: first retire every due frame from the interface's fair
+    //    transmit queue into reinjection, then reinject inside the same
+    //    pass until empty. Egress a looped frame produces re-enters the
+    //    fair queue; the outer loop drains it again when its departure
+    //    time is already due, so a conforming paced packet still cannot
+    //    leapfrog the interface scheduler.
+    while true {
+      if loopback, let bridge {
+        _ = bridge.drain(at: now, congested: false) { bytes, _ in
+          // The bridge-owned byte view ends with this synchronous transmit
+          // callback. Loopback reinjection owns an Array copy, exactly as
+          // the direct software path always did.
+          self.pump.publishLoopback(Array(bytes))
+        }
+      }
+      guard pump.loopbackPending else { break }
       _ = pump.drainLoopback(
-        interface: interface, epoch: epoch, mtu: 1500, at: now,
+        interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
 
-    for koid in Array(endpoints.keys) { adoptSession(for: koid) }
+    adoptPumpSessions()
 
-    // 5. readiness: endpoints whose signals moved report through the
-    //    sink. Delivery after loopback so one pass settles input before
-    //    anyone observes it.
+    // 5. readiness: translate pump object invalidations into endpoint koids,
+    //    then recompute only those endpoints. Delivery after loopback so one
+    //    pass settles input before anyone observes it. Draining happens even
+    //    with no sink installed: transition and invalidation queues are pump
+    //    input evidence, not a per-renderer backlog.
+    for object in pump.drainSignalObjects() {
+      switch object {
+      case .connection(let id):
+        if let koid = streamEndpointByConnection[id] { markSignalDirty(koid) }
+      case .listener(let id):
+        if let koid = listenerEndpointById[id] { markSignalDirty(koid) }
+      case .session(let id):
+        if let koid = streamEndpointBySession[id] { markSignalDirty(koid) }
+      case .datagram(let koid), .raw(let koid):
+        markSignalDirty(koid)
+      }
+    }
+    for transition in pump.drainTransitions() {
+      if let koid = streamEndpointByConnection[transition.id] {
+        markSignalDirty(koid)
+      } else if let session = pump.sessionFor(connection: transition.id),
+        let koid = streamEndpointBySession[session]
+      {
+        markSignalDirty(koid)
+      }
+    }
     if let signalSink {
-      for (koid, _) in endpoints {
+      let dirty = dirtySignalEndpoints
+      dirtySignalEndpoints.removeAll()
+      for koid in dirty {
+        guard endpoints[koid] != nil else {
+          lastSignaled[koid] = nil
+          continue
+        }
         let bits = endpointSignals(koid)
         if lastSignaled[koid] != bits {
           lastSignaled[koid] = bits
@@ -1917,30 +2456,60 @@ public final class NetWorker {
   /// Egress publication seam: with a bridge attached, frames enter the
   /// fair queue; without one they accumulate for direct driver drain.
   private func publishEgress(_ egress: NetEgress) -> Bool {
-    // Checksum-offload marking is exact, never heuristic: only UDP frames
-    // are partial-encoded in this composition, and only when the interface
-    // completes checksums in hardware. A full-checksummed frame must never
-    // carry the bit — hardware would finalize an already-correct sum.
+    publishEgressWithProvenance(egress, checksumSeed: true)
+  }
+
+  /// `checksumSeed` is egress-path provenance. Pump-generated TCP/UDP uses
+  /// the interface seed contract when its checksum offload is enabled; raw
+  /// endpoints pass false because their transport bytes are wire-exact user
+  /// data rather than kernel checksum seeds.
+  private func publishEgressWithProvenance(_ egress: NetEgress, checksumSeed: Bool) -> Bool {
+    // §21.3.3 traffic selection happens before every physical transmission
+    // path, including loopback reinjection. A selected packet never leaks
+    // onto the interface because the tunnel queue is full or the endpoint
+    // is mid-teardown: publication failure is transport backpressure/loss.
+    if let koid = tunnelRoutes.tunnel(forPacket: egress.bytes) {
+      guard var tunnel = tunnels[koid],
+        tunnel.enqueue(
+          egress,
+          finishTcpChecksum: checksumSeed && pump.tcpChecksumOffload,
+          finishUdpChecksum: checksumSeed && pump.udpChecksumOffload)
+      else { return false }
+      tunnels[koid] = tunnel
+      markSignalDirty(koid)
+      return true
+    }
+    // Checksum-offload marking uses the same egress-path provenance as
+    // tunnel completion. Raw endpoints may intentionally emit complete or
+    // even invalid wire checksums; only kernel-encoded seed packets may ask
+    // hardware to finish them.
     var offloads: UInt32 = 0
     var segmentSize: UInt32 = 0
     if egress.bytes.count >= 20 {
       let v4 = egress.bytes[0] == 0x45
       let proto = v4 ? egress.bytes[9] : egress.bytes[6]
-      if proto == 6, pump.tcpChecksumOffload { offloads |= 1 }
+      if checksumSeed, proto == 6, pump.tcpChecksumOffload { offloads |= 1 }
       if proto == 17 {
-        if pump.udpChecksumOffload { offloads |= 1 }
+        if checksumSeed, pump.udpChecksumOffload { offloads |= 1 }
         // Segmentation marking is exact for the same reason as checksum:
         // only the merged-encode path produces a UDP frame beyond the link
         // MTU in this composition, and it exists only when the interface
         // re-segments in hardware. Software-split trains never exceed it.
-        let mtu = v4 ? 1500 : 1500
-        if pump.udpSegmentationOffload, egress.bytes.count > mtu {
+        let mtu = Int(linkMtu)
+        let overhead = v4 ? 28 : 48
+        if pump.udpSegmentationOffload, egress.bytes.count > mtu, mtu > overhead {
           offloads |= 4
-          segmentSize = UInt32(mtu - (v4 ? 28 : 48))
+          segmentSize = UInt32(mtu - overhead)
         }
       }
     }
-    if loopback { return pump.publishLoopback(egress.bytes) }
+    if loopback {
+      // There is no conforming unqueued loopback fast path: §21.5 applies
+      // to every interface. A missing bridge is composition damage, so
+      // fail closed into transport backpressure rather than bypass pacing.
+      guard let bridge else { return false }
+      return bridge.publish(egress, offloads: offloads, segmentSize: segmentSize)
+    }
     if let bridge { return bridge.publish(egress, offloads: offloads, segmentSize: segmentSize) }
     driverQueue.append(egress)
     return true

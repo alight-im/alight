@@ -40,6 +40,12 @@ final class NetInterfaceTests: XCTestCase {
         queueCount: 0))
     XCTAssertNil(
       NetInterface(index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 1))
+    // Driverless loopback cannot honestly carry device offload capabilities;
+    // its bytes are software-validated by the stack itself.
+    XCTAssertNil(
+      NetInterface(
+        index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 0,
+        offloads: [.checksum, .udpSegmentation]))
   }
 
   func testLoopbackLinkCannotBeForcedDown() {
@@ -167,5 +173,68 @@ final class NetInterfaceTests: XCTestCase {
     XCTAssertTrue(o.contains(.udpSegmentation))
     XCTAssertFalse(o.contains(.tcpSegmentation))
     XCTAssertEqual(InterfaceOffloads.vlan.rawValue, 16)
+  }
+
+  func testWorkerRegistrationCompositionCarriesMtuKindAndOffloads() {
+    let registration = NetInterface(
+      index: 7, name: Array("en7".utf8), kind: .hardware, hardwareAddress: mac,
+      mtuRange: 1280...9000, queueCount: 1,
+      offloads: [.checksum, .udpSegmentation], link: .up)!
+    let worker = NetWorker(
+      capacity: 4, registration: registration, linkMtu: 1280, entropy: { (9, nil) })
+    XCTAssertNotNil(worker)
+    XCTAssertEqual(worker?.interface, 7)
+    XCTAssertEqual(worker?.epoch, registration.epoch)
+    XCTAssertEqual(worker?.interfaceName, Array("en7".utf8))
+    XCTAssertEqual(worker?.linkMtu, 1280)
+    XCTAssertFalse(worker?.loopback ?? true)
+    XCTAssertTrue(worker?.pump.tcpChecksumOffload ?? false)
+    XCTAssertTrue(worker?.pump.udpChecksumOffload ?? false)
+    XCTAssertTrue(worker?.pump.udpSegmentationOffload ?? false)
+    XCTAssertNil(
+      NetWorker(
+        capacity: 4, registration: registration, linkMtu: 1279, entropy: { (9, nil) }))
+    XCTAssertNil(
+      NetWorker(
+        capacity: 4, registration: registration, linkMtu: 9001, entropy: { (9, nil) }))
+
+    // Even inside the driver range, a link MTU beyond the non-jumbogram IP
+    // packet representation cannot become a route fact in this stack.
+    let hugeMtu = NetInterface(
+      index: 9, kind: .hardware, hardwareAddress: mac, mtuRange: 1280...70_000,
+      queueCount: 1)!
+    XCTAssertNil(
+      NetWorker(
+        capacity: 4, registration: hugeMtu, linkMtu: 65_536, entropy: { (9, nil) }))
+
+    // Multi-queue hardware without its programmed RSS key cannot reproduce
+    // flow steering; composition must refuse it rather than collapse lanes.
+    let unkeyedMulti = NetInterface(
+      index: 8, kind: .hardware, hardwareAddress: mac, mtuRange: 1280...9000,
+      queueCount: 2)!
+    XCTAssertNil(
+      NetWorker(
+        capacity: 4, registration: unkeyedMulti, linkMtu: 1500, entropy: { (9, nil) }))
+
+    let loopRegistration = NetInterface(
+      index: 0, kind: .loopback, mtuRange: 1280...65535, queueCount: 0)!
+    let loopWorker = NetWorker(
+      capacity: 4, registration: loopRegistration, linkMtu: 65535, entropy: { (9, nil) })
+    XCTAssertEqual(loopWorker?.loopback, true)
+    XCTAssertEqual(loopWorker?.linkMtu, 65535)
+    // Loopback has no rings, but §21.5 still applies: registration
+    // composition must carry a bounded fair/paced transmit queue rather
+    // than selecting an unqueued reinjection fast path.
+    XCTAssertNotNil(loopWorker?.bridge)
+
+    // The legacy direct constructor cannot reject contradictory composition
+    // bits because it is non-failable, so it must ignore them: loopback bytes
+    // are never hardware-checksummed or hardware-segmented.
+    let contradictory = NetWorker(
+      capacity: 4, interface: 0, epoch: 1, entropy: { (9, nil) }, loopback: true,
+      interfaceOffloads: [.checksum, .udpSegmentation])
+    XCTAssertFalse(contradictory.pump.tcpChecksumOffload)
+    XCTAssertFalse(contradictory.pump.udpChecksumOffload)
+    XCTAssertFalse(contradictory.pump.udpSegmentationOffload)
   }
 }

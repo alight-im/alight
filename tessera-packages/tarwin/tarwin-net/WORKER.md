@@ -13,7 +13,8 @@ One serialized network task per interface generation inside `tarwind`
 (HS-001: the network stack runs in the kernel process, not a daemon). The
 worker owns:
 
-- `NetPump` — connection table, timers, session/pipe state, listener scan
+- `NetPump` — indexed connection table, timers, session/pipe state,
+  registration-linked listener input
 - `NetTxBridge` per interface — egress publication onto driver rings
 - `NetInterface` registry — epochs, offloads, link state
 - endpoint object table — kernel object identity → live binding
@@ -99,8 +100,10 @@ GetOption reflects current values. Unknown keys → Unsupported.
 
 One pass of the serialized loop:
 
-1. **ingress**: drain driver RX rings (or loopback queue) →
-   `inputWire`/`inputDatagram` → reassembly → demux; ICMP errors feed PMTUD
+1. **ingress**: drain driver RX rings (or tunnel injection staging) →
+   `inputWire`/`inputDatagram` → reassembly → demux; ICMP errors feed PMTUD.
+   Automatic MPTCP adoption reports drain by connection id through the
+   worker's reverse endpoint index — never by scanning the endpoint table.
 2. **timers**: expire timer wheel — retransmission, persist, TLP,
    keepalive, cork deadlines, session service
 3. **operations**: poll every outstanding async operation (accept/connect/
@@ -108,9 +111,13 @@ One pass of the serialized loop:
    port rings
 4. **egress**: pump connections/sessions/UDP through paced publish into
    `NetTxBridge`; bridge drains onto driver rings honoring departure times
-5. **loopback**: `drainLoopback` until empty — looped frames re-enter
-   ingress within the same pass (≤ 8 µs loopback target forbids a
-   cross-pass hop)
+5. **loopback**: drain the loopback interface's `NetTxBridge` when each
+   packet's departure time arrives, then `drainLoopback` until empty —
+   looped frames re-enter ingress within the same pass when due (≤ 8 µs
+   loopback target forbids a cross-pass hop), while §21.5 pacing and fair
+   queuing still apply. The bridge's next departure is part of the task's
+   next wake deadline, so a future-paced packet cannot sleep behind an
+   otherwise idle worker.
 
 The loop runs on wake sources: RX ring notification, timer expiry, new
 syscall submission, loopback publication. Between wakes the task sleeps —
@@ -180,9 +187,14 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   accepts them, mid-operation copy faults surface as error completions);
   receive already scatters directly into user memory at completion;
   datagrams emit-or-drop at submission so deferred copy is meaningless.
-  True zero-copy would need scatter-gather wire emission referencing
-  user pages — driver-level territory this stack's pool-based emission
-  does not have, and a performance path, not a correctness one.
+  Zero-copy UDP transmission has since landed: nonempty user payload
+  Buffer vectors can be pinned in wire order, checksummed in place as one
+  logical concatenation across odd vector boundaries, grouped behind a
+  kernel-owned IP/UDP header as DMA vectors, published by reference
+  through NetTxBridge and completed only after pin release.
+  Copy/segmentation remains the explicit fallback for corked, oversize
+  or non-pinning sends. Stream zero-copy still requires
+  retransmission-aware pinned scatter storage and remains open.
 - close-cancellation per §2.4: destroyEndpoint cancels in-flight
   operations with Cancelled (26). Destruction also closes the transport
   binding: datagram mailboxes/listeners are removed, while streams become
@@ -210,8 +222,9 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   lifecycle. Receive counts payload bytes; send counts wire bytes held in
   egress or cork state. Stream buffer resizing stays Unsupported honestly —
   window scaling is fixed at handshake and resizing is mechanism the backend
-  lacks; DualStack likewise (no mechanism), as are Raw/ICMP endpoint
-  objects until a raw backend exists. TcpFastOpen is pre-handshake
+  lacks; DualStack likewise (no mechanism). Raw/ICMP endpoint objects have
+  since landed as system-only copy taps gated by tessera.network.raw.
+  TcpFastOpen is pre-handshake
   option 20: last-set wins on unbound endpoints, enabled listeners use
   composition-supplied rotating cookie keys, and active connects request or
   replay cookies through a bounded exact-remote worker cache. EndpointSend
@@ -222,9 +235,10 @@ Update at sequence 699 — readiness and cancellation closed:
 
 - endpointSignals(koid) computes §3.4 READABLE/WRITABLE/peerClosed from
   live state: listeners readable on queued promotions (proven to queue
-  before any accept posts), streams readable on data or end-of-stream,
-  writable exactly when write() would accept, datagrams readable on
-  queued messages; terminal stream states raise peerClosed.
+  before any accept posts), streams readable on data or end-of-stream
+  (including read shutdown, which is local end-of-stream), writable
+  exactly when write() would accept, datagrams readable on queued
+  messages; terminal stream states raise peerClosed.
 - the pass loop renders transitions automatically through the
   signalSink hook — object-layer integration applies them to headers
   with updateSignals; the worker never touches object headers.
@@ -243,6 +257,15 @@ Update at sequence 699 — readiness and cancellation closed:
   forever (data after FIN is forbidden).
 - UDP-connected endpoints expose the peer tuple and Connected state
   in EndpointInfo.
+
+Update after the scalability pass: readiness rendering is now
+event-invalidated end to end (NET-016). NetPump records typed
+connection/listener/session/datagram/raw invalidations at mutation
+points; NetWorker reverse-indexes those objects to endpoint koids,
+accounts operation polling and explicit mutations, and recomputes only
+dirty endpoints after the pass settles. The endpoint-table benchmark now
+runs with a signal sink installed, so quiet-pass cost is proven
+independent of unrelated endpoint count.
 
 REMAINING:
 - tarwind/kernel registration of the provider against real process

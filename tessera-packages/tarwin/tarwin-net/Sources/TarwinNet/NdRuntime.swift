@@ -13,9 +13,6 @@ public final class NdRuntime {
   public let interface: NeighborInterface
   private var table: NeighborTable
   private var discovery: RouterDiscovery?
-  private let retryNs: UInt64
-  /// Resolution targets with outstanding probes, re-driven by service().
-  private var pending: [[UInt8]] = []
 
   public init?(
     interface: NeighborInterface, cacheLimit: Int = 256, retryNs: UInt64 = 1_000_000_000,
@@ -26,7 +23,6 @@ public final class NdRuntime {
     else { return nil }
     self.interface = interface
     self.table = table
-    self.retryNs = retryNs
     if interface.address.count == 16, let identifier {
       discovery = RouterDiscovery(link: interface, identifier: identifier)
     }
@@ -34,17 +30,13 @@ public final class NdRuntime {
 
   /// Egress-side resolution: the wire format needs a next-hop MAC. `.send`
   /// frames must be emitted; the step passes through so the caller can
-  /// queue or drop the datagram. Targets with probes in flight are tracked
-  /// for re-driving.
+  /// queue or drop the datagram. The table itself tracks every probe in
+  /// flight for service()-driven retransmission and NUD.
   public func resolve(_ ip: [UInt8], at now: UInt64, emit: ([UInt8]) -> Bool) -> NeighborStep {
     let step = table.resolve(ip, now: now)
     if case .send(let frame) = step {
       guard emit(frame) else { return .unavailable }
-      if !pending.contains(ip) { pending.append(ip) }
       return .send(frame)
-    }
-    if case .resolved = step {
-      pending.removeAll { $0 == ip }
     }
     return step
   }
@@ -81,32 +73,35 @@ public final class NdRuntime {
     return consumed
   }
 
-  /// Timer service: re-drive pending resolutions (the table's own retry
-  /// deadline gates retransmission) and DAD probes. Returns the next
-  /// nanosecond deadline the caller must schedule, nil when nothing is
-  /// outstanding. Emit failures leave state untouched — the next service
-  /// or resolve retries.
+  /// Timer service: re-drive resolution and NUD probes through the table's
+  /// own state machine, plus DAD probes. Returns the next nanosecond
+  /// deadline the caller must schedule, nil when nothing is outstanding.
+  /// Emit failure drops only that wire attempt; the attempt has already
+  /// consumed its budget, which is the fail-closed behavior for a link
+  /// unable to accept control traffic.
   public func service(at now: UInt64, emit: ([UInt8]) -> Bool) -> UInt64? {
-    var next: UInt64?
-    for ip in pending {
-      let step = table.resolve(ip, now: now)
-      switch step {
-      case .send(let frame):
-        _ = emit(frame)
-        next = min(next ?? .max, now + retryNs)
-      case .waiting:
-        next = min(next ?? .max, now + retryNs)
-      case .resolved, .unavailable:
-        pending.removeAll { $0 == ip }
-      }
+    for step in table.service(now: now) {
+      if case .send(let frame) = step { _ = emit(frame) }
     }
-    var dadNext = now + 1_000_000_000
+    var next = table.nextDeadline()
+    let dadNext = now + 1_000_000_000
     while discovery?.probeTentative(at: now / 1_000_000_000, send: emit) == true {}
     if discovery?.addresses(at: now / 1_000_000_000).contains(where: { $0.1 == .tentative }) == true {
       next = min(next ?? .max, dadNext)
     }
     return next == .max ? nil : next
   }
+
+  /// Upper-layer forward progress for one resolved next hop. TCP (or any
+  /// protocol with end-to-end acknowledgement advancement) calls this when
+  /// its peer proves bidirectional progress; wire solicitations remain the
+  /// only way to complete first resolution.
+  public func confirmReachability(_ ip: [UInt8], at now: UInt64) -> Bool {
+    table.confirmReachability(ip, now: now)
+  }
+
+  /// The neighbor cache's next deadline, independent of SLAAC/DAD timers.
+  public func neighborDeadline() -> UInt64? { table.nextDeadline() }
 
   /// One router solicitation for the caller's RFC 4861 schedule.
   public func routerSolicitation() -> [UInt8]? { discovery?.routerSolicitation() }

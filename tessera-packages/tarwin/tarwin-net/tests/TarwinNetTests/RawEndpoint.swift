@@ -109,4 +109,152 @@ final class RawEndpointTests: XCTestCase {
         packet[view.header..<view.end], v6: true,
         source: view.source, destination: view.destination))
   }
+  func testRawViewSkipsIpv6ExtensionHeaders() {
+    let source: [UInt8] = [0x20, 0x01, 0x0d, 0xb8] + [UInt8](repeating: 0, count: 11) + [1]
+    let destination: [UInt8] = [0x20, 0x01, 0x0d, 0xb8] + [UInt8](repeating: 0, count: 11) + [2]
+    let route = RawRoute(
+      family: .v6, source: source, destination: destination,
+      transportProtocol: 58, hops: 64, mtu: 1500)
+    let message: [UInt8] = [128, 0, 0, 0, 0x12, 0x34, 0, 1]
+    guard case .packet(let base) = icmpOutput(route, message) else {
+      return XCTFail("icmp v6 output rejected valid message")
+    }
+    // Insert an eight-byte Destination Options header containing only Pad1
+    // bytes. The transport payload and its pseudo-header checksum remain
+    // unchanged, while the payload length grows by the extension.
+    var packet = base
+    packet[6] = 60
+    let payloadLength = Int(word(packet, 4)) + 8
+    packet[4] = UInt8(payloadLength >> 8)
+    packet[5] = UInt8(payloadLength & 0xff)
+    packet.insert(contentsOf: [58, 0, 0, 0, 0, 0, 0, 0], at: 40)
+    guard let view = ipPayloadView(packet) else {
+      return XCTFail("extension chain did not expose the transport payload")
+    }
+    XCTAssertEqual(view.transportProtocol, 58)
+    XCTAssertEqual(view.header, 48)
+    XCTAssertEqual(Array(packet[view.header..<view.end]), Array(base[40...]))
+  }
+
+  func testRawWildcardAndExactTapsMergeInRegistrationOrder() {
+    let route = RawRoute(
+      family: .v4, source: [192, 0, 2, 1], destination: [192, 0, 2, 2],
+      transportProtocol: 99, hops: 64, mtu: 1500)
+    guard case .packet(let packet) = rawOutput(route, [1, 2, 3]) else {
+      return XCTFail("raw output rejected valid packet")
+    }
+    func mailbox(_ koid: UInt64, _ process: UInt64, _ proto: UInt8) -> RawMailbox {
+      guard let mailbox = RawMailbox(
+        koid: koid, process: process, kind: .raw, family: .v4,
+        local: [0, 0, 0, 0], protocolNumber: proto, interface: 5, epoch: 9,
+        packets: 2, bytes: 4096)
+      else { fatalError("mailbox init") }
+      return mailbox
+    }
+    func observedOrder(exactFirst: Bool) -> [UInt64] {
+      let pump = NetPump(capacity: 4)
+      if exactFirst {
+        pump.addRawMailbox(mailbox(11, 101, 99))
+        pump.addRawMailbox(mailbox(12, 102, 0))
+      } else {
+        pump.addRawMailbox(mailbox(12, 102, 0))
+        pump.addRawMailbox(mailbox(11, 101, 99))
+      }
+      var order: [UInt64] = []
+      _ = pump.inputWire(
+        packet, interface: 5, epoch: 9, mtu: 1500, at: 10,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+        accept: { _, _ in },
+        datagramPermit: { process, _, _ in
+          order.append(process)
+          return false
+        },
+        publish: { _ in true })
+      return order
+    }
+    XCTAssertEqual(observedOrder(exactFirst: true), [101, 102])
+    XCTAssertEqual(observedOrder(exactFirst: false), [102, 101])
+  }
+
+  func testRawFourWayCandidatesMergeInRegistrationOrder() {
+    let exactLocal: [UInt8] = [192, 0, 2, 2]
+    let wildcardLocal: [UInt8] = [0, 0, 0, 0]
+    let route = RawRoute(
+      family: .v4, source: [192, 0, 2, 1], destination: exactLocal,
+      transportProtocol: 99, hops: 64, mtu: 1500)
+    guard case .packet(let packet) = rawOutput(route, [1]) else {
+      return XCTFail("raw output rejected valid packet")
+    }
+    func mailbox(
+      _ koid: UInt64, _ process: UInt64, _ proto: UInt8, _ local: [UInt8]
+    ) -> RawMailbox {
+      guard let mailbox = RawMailbox(
+        koid: koid, process: process, kind: .raw, family: .v4,
+        local: local, protocolNumber: proto, interface: 5, epoch: 9,
+        packets: 2, bytes: 4096)
+      else { fatalError("mailbox init") }
+      return mailbox
+    }
+    let pump = NetPump(capacity: 4)
+    // Deliberately interleave all four exact/wildcard protocol and local
+    // bucket combinations. The policy probe order is observable registration
+    // order, not bucket grouping order.
+    pump.addRawMailbox(mailbox(14, 104, 0, wildcardLocal))
+    pump.addRawMailbox(mailbox(12, 102, 99, wildcardLocal))
+    pump.addRawMailbox(mailbox(13, 103, 0, exactLocal))
+    pump.addRawMailbox(mailbox(11, 101, 99, exactLocal))
+    var order: [UInt64] = []
+    _ = pump.inputWire(
+      packet, interface: 5, epoch: 9, mtu: 1500, at: 10,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in },
+      datagramPermit: { process, _, _ in
+        order.append(process)
+        return false
+      },
+      publish: { _ in true })
+    XCTAssertEqual(order, [104, 102, 103, 101])
+  }
+
+  func testRawIndexRemovalAndReplacementRetainOrder() {
+    let route = RawRoute(
+      family: .v4, source: [192, 0, 2, 1], destination: [192, 0, 2, 2],
+      transportProtocol: 99, hops: 64, mtu: 1500)
+    guard case .packet(let packet) = rawOutput(route, [1]) else {
+      return XCTFail("raw output rejected valid packet")
+    }
+    func mailbox(_ koid: UInt64, _ process: UInt64, _ proto: UInt8) -> RawMailbox {
+      guard let mailbox = RawMailbox(
+        koid: koid, process: process, kind: .raw, family: .v4,
+        local: [0, 0, 0, 0], protocolNumber: proto, interface: 5, epoch: 9,
+        packets: 2, bytes: 4096)
+      else { fatalError("mailbox init") }
+      return mailbox
+    }
+    let pump = NetPump(capacity: 4)
+    pump.addRawMailbox(mailbox(11, 101, 99))
+    pump.addRawMailbox(mailbox(12, 102, 0))
+    // Replacing the wildcard object with an exact-protocol object retains
+    // its original registration position even though it changes index keys.
+    pump.addRawMailbox(mailbox(12, 202, 99))
+    func observedOrder() -> [UInt64] {
+      var order: [UInt64] = []
+      _ = pump.inputWire(
+        packet, interface: 5, epoch: 9, mtu: 1500, at: 10,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+        accept: { _, _ in },
+        datagramPermit: { process, _, _ in
+          order.append(process)
+          return false
+        },
+        publish: { _ in true })
+      return order
+    }
+    XCTAssertEqual(observedOrder(), [101, 202])
+    pump.removeRawMailbox(11)
+    XCTAssertEqual(observedOrder(), [202])
+    pump.removeRawMailbox(12)
+    XCTAssertEqual(observedOrder(), [])
+  }
+
 }

@@ -1,8 +1,9 @@
 /// Multipath TCP v1 (RFC 8684) wire mechanics: the MP_CAPABLE handshake
 /// option, key/token/IDSN derivation and the DSS data-sequence mapping.
 /// The hash primitive is caller-injected — the kernel crypto engine owns
-/// SHA-256; these types own only the wire-exact mathematics. ADD_ADDR and
-/// the coupled congestion control are not yet implemented.
+/// SHA-256; these types own only the wire-exact mathematics. ADD_ADDR,
+/// REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE and the RFC 6356 coupled
+/// congestion control are implemented in the session/scheduler layer.
 
 /// SHA-256 derivations per RFC 8684 §3.1: the key hashes in network byte
 /// order, the token is the most significant 32 bits, the IDSN the least

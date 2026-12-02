@@ -119,6 +119,12 @@ public struct IpReassembler {
       datagrams = states.count
     }
     var state = states[index]
+    // Once the first fragment has supplied the authoritative IHL, later
+    // fragments are checked against that tighter original-datagram bound
+    // rather than their own selectively copied option header's bound.
+    guard fragmentOffset <= state.payloadLimit,
+      fragment.count <= state.payloadLimit - fragmentOffset
+    else { return .invalid }
     for part in state.parts {
       if part.start == start && part.end == end {
         if part.bytes == incoming && part.more == more { return .fragment }
@@ -139,7 +145,25 @@ public struct IpReassembler {
       return .invalid
     }
     let overLimit = fragment.count > maxBytes - bytesStored
-    if header != nil { state.header = header }
+    if let header {
+      // IPv4 fragmentation selectively copies options, so a non-first
+      // fragment can legally arrive with a smaller IHL than the first
+      // fragment. The first fragment is the only authority for the
+      // reassembled header and therefore for the maximum payload bytes the
+      // original datagram may occupy. A non-first fragment may have been
+      // admitted before that tighter bound was known; prove every retained
+      // range against it once the first header arrives.
+      let exactPayloadLimit = family == .v4 ? 65_535 - headerLength : payloadLimit
+      let exceedsExactLimit = end > exactPayloadLimit || (state.end ?? 0) > exactPayloadLimit
+        || state.parts.contains { $0.end > exactPayloadLimit }
+      if exceedsExactLimit {
+        removeState(index)
+        return .invalid
+      }
+      state.header = header
+      state.headerLength = headerLength
+      state.payloadLimit = exactPayloadLimit
+    }
     if !more { state.end = end }
     let part = ReassemblyPart(start: start, bytes: incoming, more: more)
     let at = state.parts.firstIndex { $0.start > start } ?? state.parts.count
@@ -191,21 +215,27 @@ public struct IpReassembler {
   }
 
   private mutating func input4(_ packet: [UInt8], at now: UInt64) -> IpReassemblyResult {
-    guard packet.count >= 20 else { return .invalid }
-    let headerLength = Int(packet[0] & 15) * 4
-    let total = Int(word(packet, 2))
-    guard headerLength >= 20, total >= headerLength, total <= packet.count,
-      sumBytes(packet, 0, headerLength, 0) == 0xffff
-    else { return .invalid }
+    let headerLength: Int
+    let total: Int
+    switch parseIpv4Packet(packet) {
+    case .unfragmented:
+      return .notFragment
+    case .fragment(let parsedHeaderLength, let totalLength):
+      headerLength = parsedHeaderLength
+      total = totalLength
+    case .invalid:
+      return .invalid
+    case .unsupported:
+      return .unsupported
+    }
     let field = word(packet, 6)
-    guard field & 0x8000 == 0 else { return .invalid }
     let offset = Int(field & 0x1fff) * 8
     let more = field & 0x2000 != 0
-    guard offset != 0 || more else { return .notFragment }
-    // This profile does not interpret options before demux; do not pretend a
-    // copied first-header option chain is safe to deliver after reassembly.
-    guard headerLength == 20 else { return .unsupported }
-    let payloadLimit = 65_535 - headerLength
+    // Until the first fragment proves the original IHL, a non-first
+    // fragment cannot tighten the maximum payload extent: option copying
+    // makes its own IHL smaller than the original header. The no-options
+    // maximum is therefore the safe provisional bound.
+    let payloadLimit = offset == 0 ? 65_535 - headerLength : 65_535 - 20
     return insert(
       family: .v4, source: Array(packet[12..<16]), destination: Array(packet[16..<20]),
       id: UInt32(word(packet, 4)), proto: packet[9],
@@ -215,41 +245,22 @@ public struct IpReassembler {
   }
 
   private mutating func input6(_ packet: [UInt8], at now: UInt64) -> IpReassemblyResult {
-    guard packet.count >= 40 else { return .invalid }
-    let payload = Int(word(packet, 4))
-    let end = 40 + payload
-    guard end <= packet.count else { return .invalid }
-    var next = packet[6]
-    var start = 40
-    var nextField = 6
-    var destinationOptions = false
-    while next == 0 || next == 60 {
-      if (next == 0 && start != 40) || destinationOptions { return .unsupported }
-      destinationOptions = next == 60
-      guard end - start >= 2 else { return .invalid }
-      let after = start + (Int(packet[start + 1]) + 1) * 8
-      guard after <= end else { return .invalid }
-      var pos = start + 2
-      while pos < after {
-        let option = packet[pos]
-        pos += 1
-        if option == 0 { continue }
-        guard option == 1 else { return .unsupported }
-        guard pos < after else { return .invalid }
-        let stop = pos + 1 + Int(packet[pos])
-        guard stop <= after else { return .invalid }
-        pos += 1
-        while pos < stop {
-          guard packet[pos] == 0 else { return .invalid }
-          pos += 1
-        }
-      }
-      next = packet[start]
-      nextField = start
-      start = after
+    let start: Int
+    let end: Int
+    let nextField: Int
+    switch parseIpv6Chain(packet) {
+    case .fragment(let fragmentOffset, let payloadEnd, let nextFieldOffset):
+      start = fragmentOffset
+      end = payloadEnd
+      nextField = nextFieldOffset
+    case .transport, .noNextHeader:
+      return .notFragment
+    case .unsupported:
+      return .unsupported
+    case .invalid:
+      return .invalid
     }
-    guard next == 44 else { return .notFragment }
-    guard end - start >= 8, packet[start + 1] == 0 else { return .invalid }
+    guard packet[start + 1] == 0 else { return .invalid }
     let field = word(packet, start + 2)
     guard field & 6 == 0 else { return .invalid }
     let offset = Int(field >> 3) * 8

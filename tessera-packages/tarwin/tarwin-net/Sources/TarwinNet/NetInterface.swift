@@ -171,10 +171,12 @@ public struct NetInterface: Equatable, Sendable {
     case .hardware:
       guard hardwareAddress.count == 6, queueCount > 0 else { return nil }
     case .loopback:
-      // Loopback has no hardware queues: steering state would describe
-      // rings that do not exist.
+      // Loopback has no hardware queues or device offload engine: steering
+      // state would describe rings that do not exist, and an offload claim
+      // would make software-validated loopback bytes depend on a device
+      // contract that is not there.
       guard hardwareAddress.isEmpty, queueCount == 0, rssKey == nil,
-        rssIndirection == nil
+        rssIndirection == nil, offloads.isEmpty
       else { return nil }
     }
     guard mtuRange.lowerBound >= 68, addressLimit > 0, validUtf8(name) else { return nil }
