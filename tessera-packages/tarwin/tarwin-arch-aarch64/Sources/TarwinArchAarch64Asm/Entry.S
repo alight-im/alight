@@ -286,6 +286,8 @@ tarwin_aarch64_bad_entry:
  * and never leaves this shim.  Clobbers x8 through x15.
  */
 .balign 16
+.globl tarwin_aarch64_install_cfi
+.type tarwin_aarch64_install_cfi, %function
 tarwin_aarch64_install_cfi:
     mrs x10, id_aa64pfr1_el1
     and x10, x10, #0xf              /* ID_AA64PFR1_EL1.BT */

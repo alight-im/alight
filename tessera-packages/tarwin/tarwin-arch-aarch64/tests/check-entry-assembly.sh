@@ -38,6 +38,7 @@ for symbol in \
   tarwin_aarch64_streaming_sve_restore \
   tarwin_aarch64_sme_za_save \
   tarwin_aarch64_sme_za_restore \
+  tarwin_aarch64_install_cfi \
   tarwin_aarch64_install_exception_vectors \
   tarwin_aarch64_eret_frame \
   tarwin_aarch64_vectors \
