@@ -105,3 +105,45 @@ public enum ArmPermissionOverlay: Sendable {
     current & userTranslationControlEnable != 0
   }
 }
+
+#if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  /// Publish live user POR_EL0 state to this CPU's exception entry.
+  ///
+  /// FEAT_S1POE makes POR_EL0 user-writable architectural state whether or
+  /// not the composition enables overlay-indexed translation through
+  /// TCR2_EL2.E0POE. Before publication the entry keeps the frame word zero;
+  /// after it every lower-level frame captures and restores the interrupted
+  /// thread's register. This function deliberately writes neither POR_EL0 nor
+  /// TCR2_EL2: the running thread's register value and the translation
+  /// mechanism are separate composition state.
+  ///
+  /// Publication is a bring-up transition, not a thread operation. False means
+  /// the machine-wide feature intersection lacks FEAT_S1POE, no per-CPU control
+  /// block is installed, or this CPU is inside an exception frame captured
+  /// before the gate.
+  // Invariant: The caller of this `@unsafe` function vouches that TPIDR_EL1
+  // holds this CPU's installed block, whose first variable is the control
+  // words (`ArmPerCPUSection.control`, byte zero of every block), pinned
+  // private kernel memory, and that the thread cannot move to another CPU
+  // between the read of the base and the store (it runs before scheduling
+  // or with migration disabled). The control block is sixteen-byte aligned,
+  // so the variable is inside the block and aligned.
+  @_semantics("tarwin.context.any")
+  @unsafe public func armPublishUserPermissionOverlayState(
+    machineWideFeatures: ArmOptionalProcessorFeatures
+  ) -> Bool {
+    guard
+      let control = unsafe UnsafeMutablePointer<ArmPerCPUControl>(
+        bitPattern: UInt(armPerCPUBase()))
+    else { return false }
+    let current = unsafe control.pointee.userGCS
+    let nesting = unsafe control.pointee.exceptionNesting
+    guard
+      let publication = ArmPerCPUControl.userPermissionOverlayPublicationWord(
+        current: current, machineWideFeatures: machineWideFeatures,
+        exceptionNesting: nesting)
+    else { return false }
+    unsafe control.pointee.userGCS = publication
+    return true
+  }
+#endif
