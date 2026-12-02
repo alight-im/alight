@@ -287,3 +287,114 @@ import Testing
     }
   }
 }
+
+@Test func memoryObjectsUseMultiShardCompressedPoolBeyondOneShard() {
+  let objectCount = 76
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: objectCount + 8)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: (objectCount + 8) * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: (objectCount + 8) * 4096)
+        guard let space = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+        else {
+          Issue.record("space")
+          return
+        }
+
+        var compressedBytes = [UInt8](repeating: 0, count: 2 * 4096)
+        var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 128)
+        var compressedShards = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: 2)
+        var compressedPositions = [Int](repeating: 0, count: 2)
+        compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+          compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+            compressedShards.withUnsafeMutableBufferPointer { shardBuffer in
+              compressedPositions.withUnsafeMutableBufferPointer { positionBuffer in
+                guard var pool = CompressedSegment(
+                  identity: 153, storage: poolStorage, slots: slotBuffer,
+                  shards: shardBuffer, shardPositions: positionBuffer)
+                else {
+                  Issue.record("compressed pool")
+                  return
+                }
+                let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                defer { scratchMemory.deallocate() }
+                let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+                var table = TestTable()
+
+                // A one-shard pool cannot represent the 65th compressed block
+                // even when bytes remain because its fixed slot array is full.
+                // Object compression must therefore cross the shard boundary
+                // without changing memory-object ownership or lookup behavior.
+                var handles: [MemoryObjectHandle] = []
+                for index in 0..<70 {
+                  guard let object = space.create(kind: .anonymous, pages: 1) else {
+                    Issue.record("create \(index)")
+                    return
+                  }
+                  var byte = UInt8(index & 0xff)
+                  #expect(withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) })
+                  let compressed = space.compressPage(
+                    object, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+                  #expect(compressed)
+                  handles.append(object)
+                }
+                #expect(memoryIndex.compressedEntryCount == 70)
+                #expect(pool.swapCandidate(coldThreshold: 255) != nil)
+                #expect(pool.swapCandidateSelectionProbes(coldThreshold: 255) == 1)
+                let candidate = space.swapCandidate(pool: pool, coldThreshold: 255)
+                #expect(candidate != nil)
+                #expect(memoryIndex.lastCompressedCandidateVisits == 1)
+
+                // A composition-wide swap-output failure must stay a bounded
+                // pressure step even with more live compressed blocks than
+                // the original one-shard slot array could hold. Exact owner
+                // lookup normally uses one hash probe per cursor candidate.
+                var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 1)
+                let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+                let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+                defer {
+                  keyMemory.deallocate()
+                  nonceMemory.deallocate()
+                }
+                for index in 0..<32 { keyMemory[index] = UInt8(index &* 5 &+ 1) }
+                let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+                guard let swapKey = BootSwapKey(key: keyBuffer) else {
+                  Issue.record("swap key")
+                  return
+                }
+                let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+                let emptySwapOutput = UnsafeMutableBufferPointer<UInt8>(start: nil, count: 0)
+                swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+                  var ledger = SwapLedger(slots: swapSlotBuffer)
+                  let failed = space.reclaimStep(
+                    compressedPool: &pool, ledger: &ledger, key: swapKey,
+                    device: .laptop, coldThreshold: 255,
+                    frameScratch: scratch, compressedScratch: scratch,
+                    swapOutput: { _ in emptySwapOutput }, nonceScratch: nonceScratch,
+                    table: &table)
+                  #expect(failed == .exhausted)
+                  #expect(memoryIndex.lastCompressedCandidateAttempts <= 64)
+                }
+
+                for object in handles {
+                  let destroyed = space.destroy(object, compressedPool: &pool)
+                  #expect(destroyed)
+                }
+                #expect(memoryIndex.compressedEntryCount == 0)
+                #expect(pool.usedBytes == 0)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
