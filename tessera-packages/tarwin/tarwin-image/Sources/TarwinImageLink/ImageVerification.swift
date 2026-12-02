@@ -196,6 +196,10 @@ func inspectImageArtifact(
       signedImage = candidate
       hasLoaderRecords = candidate.loaderRecords != nil
     }
+    // The artifact proofs intentionally leave PT_TLS geometry to the TLS
+    // consumer. Verification performs that admission exactly rather than
+    // reporting a structurally ambiguous template as a verified image.
+    guard validImageTLSHeaders(raw) else { return .failure(.notAnImage) }
     guard let notes, let buildID = notes.buildID, let entitlements = notes.entitlements,
       let train = notes.train, let target = notes.target, let profile = notes.profile,
       train.count == 9, profile.count == 2
