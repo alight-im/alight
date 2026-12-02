@@ -166,32 +166,31 @@ private func bootHardeningListComplete(
 
   // A sealed boot key opens only when both the complete measurement state
   // and the hardware-backed unseal proof match this exact opaque reference.
-  var bootKey = KernelKey(id: 1, kind: .sealedBoot, reference: 77, sealedTo: sealedMeasurements)
-  #expect(bootKey != nil)
-  #expect(bootKey?.state == .sealed)
-  #expect(bootKey?.operate { $0 } == nil)
+  var bootKey = KernelKey(id: 1, kind: .sealedBoot, reference: 77, sealedTo: sealedMeasurements)!
+  #expect(bootKey.state == .sealed)
+  #expect(bootKey.operate { $0 } == nil)
   var backendCalls: [(reference: UInt64, measurements: BootMeasurements)] = []
-  let wrongUnseal = bootKey?.unseal(boot: wrongMeasurements) { reference, proofMeasurements in
+  let wrongUnseal = bootKey.unseal(boot: wrongMeasurements) { reference, proofMeasurements in
     backendCalls.append((reference, proofMeasurements))
     return true
   }
   #expect(wrongUnseal == false)
   #expect(backendCalls.isEmpty)
-  #expect(bootKey?.state == .sealed)
-  let backendRefusal = bootKey?.unseal(boot: sealedMeasurements) { reference, proofMeasurements in
+  #expect(bootKey.state == .sealed)
+  let backendRefusal = bootKey.unseal(boot: sealedMeasurements) { reference, proofMeasurements in
     backendCalls.append((reference, proofMeasurements))
     return false
   }
   #expect(backendRefusal == false)
-  #expect(bootKey?.state == .sealed)
-  let rightUnseal = bootKey?.unseal(boot: sealedMeasurements) { reference, proofMeasurements in
+  #expect(bootKey.state == .sealed)
+  let rightUnseal = bootKey.unseal(boot: sealedMeasurements) { reference, proofMeasurements in
     backendCalls.append((reference, proofMeasurements))
     return reference == 77 && proofMeasurements == sealedMeasurements
   }
   #expect(rightUnseal == true)
   #expect(backendCalls.count == 2)
   #expect(backendCalls.allSatisfy { $0.reference == 77 && $0.measurements == sealedMeasurements })
-  #expect(bootKey?.operate { $0 } == 77)
+  #expect(bootKey.operate { $0 } == 77)
 
   // A user key opens only on credential proof for this exact key object and
   // re-locks. A proof minted for another reference is not unlock evidence.

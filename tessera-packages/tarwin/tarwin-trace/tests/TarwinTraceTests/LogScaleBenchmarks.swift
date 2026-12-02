@@ -82,3 +82,71 @@ private func benchmarkNanoseconds() -> UInt64 {
   #expect(last <= first * 5)
   #expect(perOperation < 20_000)
 }
+
+/// Scale benchmark for the §28.1 logger-service drain path. Each step parses
+/// one fixed 288-byte canonical slot and releases one tail; validation must
+/// never scan prior entries or become slower as drained history grows.
+@Test func kernelLogDrainCostDoesNotGrowWithRingHistory() {
+  let filter = KernelLogFilter(defaultLevel: .trace)
+  guard var producer = KernelLogProducer(capacity: 64) else {
+    Issue.record("kernel log producer")
+    return
+  }
+  guard var drain = KernelLogDrain(capacity: 64) else {
+    Issue.record("kernel log drain")
+    return
+  }
+  var slots = [UInt8](repeating: 0, count: 64 * Int(KernelLogWireLayout.recordBytes))
+  var head: UInt64 = 0
+  var releasedTail: UInt64 = 0
+  let iterations = 160_000
+  let batch = 20_000
+  var batchTimes: [UInt64] = []
+  var delivered: UInt64 = 0
+  var unexpected = 0
+  var start = benchmarkNanoseconds()
+  for iteration in 0..<iterations {
+    let written = producer.recordBytes(
+      .sched, .info, filter: filter, monotonic: { UInt64(iteration + 1) }, length: 4,
+      readByte: { UInt8(65 + Int($0)) },
+      tail: { releasedTail },
+      writeByte: { slot, index, byte in
+        slots[Int(slot) * Int(KernelLogWireLayout.recordBytes) + Int(index)] = byte
+      },
+      publish: { head = $0 })
+    if written != .stored { unexpected += 1 }
+    let drained = drain.step(
+      head: head,
+      copyByte: { slot, index in
+        slots[Int(slot) * Int(KernelLogWireLayout.recordBytes) + Int(index)]
+      },
+      sink: { _ in
+        delivered += 1
+        return true
+      },
+      releaseTail: { releasedTail = $0 })
+    if drained != .progress { unexpected += 1 }
+    if (iteration + 1) % batch == 0 {
+      let end = benchmarkNanoseconds()
+      batchTimes.append(end - start)
+      start = end
+    }
+  }
+
+  #expect(unexpected == 0)
+  #expect(delivered == UInt64(iterations))
+  #expect(drain.consumed == UInt64(iterations))
+  #expect(batchTimes.count == iterations / batch)
+  guard let first = batchTimes.prefix(2).min(), let last = batchTimes.suffix(2).min(),
+    let finalBatch = batchTimes.last
+  else { return }
+  let perOperation = Double(finalBatch) / Double(batch)
+  print("kernel log produce+drain: \(perOperation) ns per entry in the final batch")
+  print("kernel log produce+drain batch times (ns per \(batch)): \(batchTimes)")
+  // Compare least-interrupted batches on this shared machine. Scanning drained
+  // history or prior slot bytes would diverge far beyond this noise allowance.
+  // The absolute ceiling is generous: the produce+drain pair copies two fixed
+  // records byte-by-byte in an unoptimized test build on a shared machine.
+  #expect(last <= first * 5)
+  #expect(perOperation < 100_000)
+}

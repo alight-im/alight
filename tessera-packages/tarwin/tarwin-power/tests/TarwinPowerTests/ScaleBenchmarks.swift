@@ -356,7 +356,7 @@ final class PowerScaleBenchmarkTests: XCTestCase {
                   resume: { _ in true }, disarmAndDrain: { _ in true },
                   parkSecondaryCPUs: { _, _ in true },
                   prepareMemorySelfRefresh: { true },
-                  parkBootCPU: { _, _ in },
+                  parkBootCPU: { _, _, _ in },
                   finishMemorySelfRefresh: {},
                   resumeSecondaryCPUs: {})
                   != .finished(.platformReturned)

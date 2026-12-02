@@ -27,6 +27,24 @@ final class VolumeKeyTests: XCTestCase {
     return value
   }
 
+  /// Derive inside array-backed unsafe storage without moving a non-copyable
+  /// key object through the generic `withUnsafeMutableBytes` result type.
+  private func deriveInStorage(
+    parent: borrowing KernelKey,
+    identity: FilesystemVolumeIdentity,
+    objectID: UInt64,
+    storage: inout [UInt8],
+    derive: (UInt64, UnsafeRawBufferPointer) -> UInt64?
+  ) -> FilesystemVolumeKey? {
+    var result: FilesystemVolumeKey? = nil
+    storage.withUnsafeMutableBytes { contextStorage in
+      result = deriveFilesystemVolumeKey(
+        parent: parent, identity: identity, objectID: objectID, contextStorage: contextStorage,
+        derive: derive)
+    }
+    return result
+  }
+
   func testVolumeGeometryRejectsEmptyAndWrappingRanges() {
     XCTAssertNotNil(identity())
     XCTAssertNil(
@@ -94,26 +112,26 @@ final class VolumeKeyTests: XCTestCase {
     var seenContext: [UInt8] = []
     let count = filesystemVolumeKeyContextByteCount()
     var storage = [UInt8](repeating: 0, count: count)
-    let key = storage.withUnsafeMutableBytes { contextStorage in
-      deriveFilesystemVolumeKey(
-        parent: parent, identity: identity, objectID: 42, contextStorage: contextStorage
-      ) { reference, context in
-        calls += 1
-        seenReference = reference
-        seenContext = Array(context)
-        return 88
-      }
+    guard
+      let key = deriveInStorage(
+        parent: parent, identity: identity, objectID: 42, storage: &storage,
+        derive: { reference, context in
+          calls += 1
+          seenReference = reference
+          seenContext = Array(context)
+          return 88
+        })
+    else {
+      XCTFail("valid derivation rejected")
+      return
     }
-    XCTAssertNotNil(key)
     XCTAssertEqual(calls, 1)
     XCTAssertEqual(seenReference, 77)
     XCTAssertEqual(seenContext.count, count)
     XCTAssertEqual(Array(seenContext.prefix(22)), Array("Tarwin TRFS XTS key v1".utf8))
     XCTAssertTrue(storage.allSatisfy { $0 == 0 }, "borrowed context is erased after derivation")
-    let mounted = key?.object(forMount: identity)
-    XCTAssertEqual(mounted?.id, 42)
-    XCTAssertEqual(mounted?.state, .ready)
-    XCTAssertEqual(mounted?.operate { $0 }, 88)
+    XCTAssertEqual(key.objectID, 42)
+    XCTAssertEqual(key.operate(forMount: identity) { $0 }, 88)
   }
 
   func testDerivationFailsClosedForWrongParentBackendFailureAndBadStorage() {
@@ -126,44 +144,34 @@ final class VolumeKeyTests: XCTestCase {
 
     let filesystemParent = KernelKey(id: 2, kind: .filesystem, reference: 100)!
     var called = false
-    XCTAssertNil(
-      storage.withUnsafeMutableBytes {
-        deriveFilesystemVolumeKey(
-          parent: filesystemParent, identity: identity, objectID: 43, contextStorage: $0
-        ) { _, _ in
+    XCTAssertTrue(
+      deriveInStorage(
+        parent: filesystemParent, identity: identity, objectID: 43, storage: &storage,
+        derive: { _, _ in
           called = true
           return 101
-        }
-      })
+        }) == nil)
     XCTAssertFalse(called)
 
     let root = KernelKey(id: 3, kind: .hardwareRoot, reference: 100)!
-    XCTAssertNil(
-      storage.withUnsafeMutableBytes {
-        deriveFilesystemVolumeKey(
-          parent: root, identity: identity, objectID: 0, contextStorage: $0
-        ) { _, _ in 101 }
-      })
-    XCTAssertNil(
-      storage.withUnsafeMutableBytes {
-        deriveFilesystemVolumeKey(
-          parent: root, identity: identity, objectID: 43, contextStorage: $0
-        ) { _, _ in nil }
-      })
-    XCTAssertNil(
-      storage.withUnsafeMutableBytes {
-        deriveFilesystemVolumeKey(
-          parent: root, identity: identity, objectID: 43, contextStorage: $0
-        ) { _, _ in 0 }
-      })
+    XCTAssertTrue(
+      deriveInStorage(
+        parent: root, identity: identity, objectID: 0, storage: &storage,
+        derive: { _, _ in 101 }) == nil)
+    XCTAssertTrue(
+      deriveInStorage(
+        parent: root, identity: identity, objectID: 43, storage: &storage,
+        derive: { _, _ in nil }) == nil)
+    XCTAssertTrue(
+      deriveInStorage(
+        parent: root, identity: identity, objectID: 43, storage: &storage,
+        derive: { _, _ in 0 }) == nil)
 
     var short = [UInt8](repeating: 0, count: count - 1)
-    XCTAssertNil(
-      short.withUnsafeMutableBytes {
-        deriveFilesystemVolumeKey(
-          parent: root, identity: identity, objectID: 43, contextStorage: $0
-        ) { _, _ in 101 }
-      })
+    XCTAssertTrue(
+      deriveInStorage(
+        parent: root, identity: identity, objectID: 43, storage: &short,
+        derive: { _, _ in 101 }) == nil)
   }
 
   func testLockedOrSealedParentCannotDeriveUntilBackendUnlocksIt() {
@@ -174,19 +182,15 @@ final class VolumeKeyTests: XCTestCase {
     var parent = KernelKey(id: 4, kind: .user, reference: 120)!
     let count = filesystemVolumeKeyContextByteCount()
     var storage = [UInt8](repeating: 0, count: count)
-    XCTAssertNil(
-      storage.withUnsafeMutableBytes {
-        deriveFilesystemVolumeKey(
-          parent: parent, identity: identity, objectID: 44, contextStorage: $0
-        ) { _, _ in 121 }
-      })
+    XCTAssertTrue(
+      deriveInStorage(
+        parent: parent, identity: identity, objectID: 44, storage: &storage,
+        derive: { _, _ in 121 }) == nil)
     XCTAssertTrue(parent.unlockUser { $0 == 120 })
-    XCTAssertNotNil(
-      storage.withUnsafeMutableBytes {
-        deriveFilesystemVolumeKey(
-          parent: parent, identity: identity, objectID: 44, contextStorage: $0
-        ) { reference, _ in reference == 120 ? 121 : nil }
-      })
+    XCTAssertTrue(
+      deriveInStorage(
+        parent: parent, identity: identity, objectID: 44, storage: &storage,
+        derive: { reference, _ in reference == 120 ? 121 : nil }) != nil)
   }
 
   func testMountBindingIsExactAndTweakIs128BitPartitionRelativeIndex() {
@@ -198,22 +202,21 @@ final class VolumeKeyTests: XCTestCase {
     var storage = [UInt8](repeating: 0, count: count)
     let parent = KernelKey(id: 5, kind: .hardwareRoot, reference: 130)!
     guard
-      let key = storage.withUnsafeMutableBytes({
-        deriveFilesystemVolumeKey(
-          parent: parent, identity: identity, objectID: 45, contextStorage: $0
-        ) { _, _ in 131 }
-      })
+      let key = deriveInStorage(
+        parent: parent, identity: identity, objectID: 45, storage: &storage,
+        derive: { _, _ in 131 })
     else {
       XCTFail("valid derivation rejected")
       return
     }
-    XCTAssertEqual(key.object(forMount: identity)?.id, 45)
+    XCTAssertEqual(key.objectID, 45)
+    XCTAssertEqual(key.operate(forMount: identity) { $0 }, 131)
     guard let wrongEpoch = self.identity(epoch: 8), let wrongStart = self.identity(firstSector: 0x41) else {
       XCTFail("valid comparison identities rejected")
       return
     }
-    XCTAssertNil(key.object(forMount: wrongEpoch))
-    XCTAssertNil(key.object(forMount: wrongStart))
+    XCTAssertNil(key.operate(forMount: wrongEpoch) { $0 })
+    XCTAssertNil(key.operate(forMount: wrongStart) { $0 })
 
     var tweak = [UInt8](repeating: 0xff, count: 16)
     XCTAssertTrue(
@@ -232,5 +235,43 @@ final class VolumeKeyTests: XCTestCase {
       shortTweak.withUnsafeMutableBytes {
         key.tweak(partitionRelativeSector: 0, into: $0)
       })
+  }
+
+  func testRetiredVolumeKeyCannotOperateEvenForExactMount() {
+    guard let identity = identity() else {
+      XCTFail("valid volume rejected")
+      return
+    }
+    var storage = [UInt8](repeating: 0, count: filesystemVolumeKeyContextByteCount())
+    let parent = KernelKey(id: 6, kind: .hardwareRoot, reference: 140)!
+    guard
+      var key = deriveInStorage(
+        parent: parent, identity: identity, objectID: 46, storage: &storage,
+        derive: { _, _ in 141 })
+    else {
+      XCTFail("valid derivation rejected")
+      return
+    }
+    var operationCalls = 0
+    XCTAssertEqual(
+      key.operate(forMount: identity) { reference in
+        operationCalls += 1
+        return reference
+      }, UInt64(141))
+    var zeroized: [UInt64] = []
+    XCTAssertTrue(
+      key.retireKey { reference in
+        zeroized.append(reference)
+        return true
+      })
+    XCTAssertEqual(zeroized, [141])
+    XCTAssertNil(
+      key.operate(forMount: identity) { reference in
+        operationCalls += 1
+        return reference
+      })
+    XCTAssertEqual(operationCalls, 1, "retirement, not the mount check alone, closes backend access")
+    XCTAssertFalse(key.retireKey { _ in true })
+    XCTAssertEqual(zeroized, [141])
   }
 }

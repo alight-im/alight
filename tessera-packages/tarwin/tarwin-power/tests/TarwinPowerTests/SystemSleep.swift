@@ -75,7 +75,8 @@ final class SystemSleepTests: XCTestCase {
             trace.append("down" + String($0))
             return true
           },
-          park: { _, t in
+          park: { _, t, wakePlan in
+            XCTAssertEqual(wakePlan, .atBoot(100))
             XCTAssertTrue(p.gate.pointee.armed(t))
             drained.enter()
             DispatchQueue.global().async {
@@ -130,7 +131,7 @@ final class SystemSleepTests: XCTestCase {
             sleep: { id in
               if id == 1 { p.gate.pointee.signal(token, cause: .networkPattern) {} }
               return true
-            }, park: { _, _ in XCTFail() },
+            }, park: { _, _, _ in XCTFail() },
             resume: {
               attempts.append($0)
               return false
@@ -173,7 +174,7 @@ final class SystemSleepTests: XCTestCase {
               XCTFail()
               return false
             },
-            park: { _, _ in XCTFail() },
+            park: { _, _, _ in XCTFail() },
             resume: { _ in
               XCTFail()
               return false
@@ -204,7 +205,7 @@ final class SystemSleepTests: XCTestCase {
               XCTFail()
               return false
             },
-            park: { _, _ in XCTFail() },
+            park: { _, _, _ in XCTFail() },
             resume: { _ in
               XCTFail()
               return false
@@ -238,7 +239,7 @@ final class SystemSleepTests: XCTestCase {
             slackToken,
             arm: { _, _ in false },
             sleep: { _ in false },
-            park: { _, _ in XCTFail() },
+            park: { _, _, _ in XCTFail() },
             resume: { _ in false },
             disarmAndDrain: { _ in true }),
           .finished(.armingFailed))
@@ -316,13 +317,24 @@ final class SystemSleepTests: XCTestCase {
             .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(9), timerSleepAdmission: .admissible,
             now: 10, expired: { _ in XCTFail() }),
           .blocked)
-        guard case .admitted = c.admit(
+        guard case .admitted(let token) = c.admit(
           .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(11), timerSleepAdmission: .admissible,
           now: 10, expired: { _ in XCTFail() })
         else {
           XCTFail("a future ordinary wake timer blocked suspend admission")
           return
         }
+        var programmed: TimerWakePlan?
+        XCTAssertEqual(
+          c.suspend(
+            token,
+            arm: { _, _ in true },
+            sleep: { _ in false },
+            park: { _, _, wakePlan in programmed = wakePlan },
+            resume: { _ in true },
+            disarmAndDrain: { _ in true }),
+          .finished(.platformReturned))
+        XCTAssertEqual(programmed, .atBoot(11))
       }
     }
   }
@@ -397,7 +409,7 @@ final class SystemSleepTests: XCTestCase {
             token,
             arm: { _, _ in false },
             sleep: { _ in false },
-            park: { _, _ in XCTFail() },
+            park: { _, _, _ in XCTFail() },
             resume: { _ in false },
             disarmAndDrain: { _ in true }),
           .finished(.armingFailed))
@@ -431,7 +443,7 @@ final class SystemSleepTests: XCTestCase {
             token,
             arm: { _, _ in false },
             sleep: { _ in false },
-            park: { _, _ in XCTFail() },
+            park: { _, _, _ in XCTFail() },
             resume: { _ in false },
             disarmAndDrain: { _ in true }),
           .finished(.armingFailed))
@@ -475,7 +487,7 @@ final class SystemSleepTests: XCTestCase {
                     slept.append($0)
                     return true
                   },
-                  park: { _, _ in },
+                  park: { _, _, _ in },
                   resume: {
                     resumed.append($0)
                     return true
@@ -533,8 +545,9 @@ final class SystemSleepTests: XCTestCase {
             trace.append("memory-prepare")
             return true
           },
-          parkBootCPU: { _, armedToken in
+          parkBootCPU: { _, armedToken, wakePlan in
             trace.append("boot-idle")
+            XCTAssertEqual(wakePlan, .none)
             XCTAssertTrue(p.gate.pointee.signal(armedToken, cause: .timer) {})
           },
           finishMemorySelfRefresh: { trace.append("memory-finish") },
@@ -591,7 +604,7 @@ final class SystemSleepTests: XCTestCase {
             trace.append("memory-prepare")
             return true
           },
-          parkBootCPU: { _, _ in trace.append("boot-idle") },
+          parkBootCPU: { _, _, _ in trace.append("boot-idle") },
           finishMemorySelfRefresh: { trace.append("memory-finish") },
           resumeSecondaryCPUs: { trace.append("secondary-up") })
         XCTAssertEqual(result, .finished(.platformRefused))
@@ -624,7 +637,7 @@ final class SystemSleepTests: XCTestCase {
             trace.append("memory-prepare-refused")
             return false
           },
-          parkBootCPU: { _, _ in trace.append("boot-idle") },
+          parkBootCPU: { _, _, _ in trace.append("boot-idle") },
           finishMemorySelfRefresh: { trace.append("memory-finish") },
           resumeSecondaryCPUs: { trace.append("secondary-up") })
         XCTAssertEqual(result, .finished(.platformRefused))
@@ -670,7 +683,7 @@ final class SystemSleepTests: XCTestCase {
             trace.append("memory-prepare")
             return true
           },
-          parkBootCPU: { _, _ in trace.append("boot-idle") },
+          parkBootCPU: { _, _, _ in trace.append("boot-idle") },
           finishMemorySelfRefresh: { trace.append("memory-finish") },
           resumeSecondaryCPUs: { trace.append("secondary-up") })
         XCTAssertEqual(result, .finished(.wake(.interrupt)))
@@ -699,7 +712,7 @@ final class SystemSleepTests: XCTestCase {
           last = t
           let result = c.suspend(
             t, arm: { _, _ in i % 4 != 0 }, sleep: { _ in i % 4 != 1 },
-            park: { _, _ in
+            park: { _, _, _ in
               parks += 1
               if i % 4 == 2 { p.gate.pointee.signal(t, cause: .interrupt) {} }
             },

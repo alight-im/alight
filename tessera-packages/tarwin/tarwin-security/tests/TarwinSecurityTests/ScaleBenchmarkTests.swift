@@ -352,16 +352,19 @@ final class ScaleBenchmarkTests: XCTestCase {
     let best = storage.withUnsafeMutableBytes { contextStorage in
       bestOf(3) {
         var minted = 0
+        var operated = 0
         for index in 0..<20_000 {
-          if deriveFilesystemVolumeKey(
+          if let key = deriveFilesystemVolumeKey(
             parent: parent, identity: identity, objectID: UInt64(index + 1),
             contextStorage: contextStorage,
-            derive: { reference, _ in reference == 7 ? 77 : nil }) != nil
+            derive: { reference, _ in reference == 7 ? 77 : nil })
           {
             minted += 1
+            if key.operate(forMount: identity, { $0 }) == 77 { operated += 1 }
           }
         }
         XCTAssertEqual(minted, 20_000)
+        XCTAssertEqual(operated, 20_000)
       }
     }
     XCTAssertLessThan(best, 1_000_000_000, "fixed-cost volume key derivation at 20k operations")

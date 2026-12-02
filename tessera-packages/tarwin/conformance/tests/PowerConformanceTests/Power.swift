@@ -374,7 +374,8 @@ private func withThermalZones<Result>(
             },
             parkSecondaryCPUs: { _, _ in true },
             prepareMemorySelfRefresh: { true },
-            parkBootCPU: { _, parkedToken in
+            parkBootCPU: { _, parkedToken, wakePlan in
+              #expect(wakePlan == .none)
               // Teardown is mandatory even while the machine depends on this
               // source for wake. The registration must remain validatable
               // until the platform disarm completes after resume.
@@ -445,8 +446,9 @@ private func withThermalZones<Result>(
           suspended.append(device)
           return true
         },
-        park: { mode, parkedToken in
+        park: { mode, parkedToken, wakePlan in
           #expect(mode == .connectedStandby)
+          #expect(wakePlan == .atBoot(100))
           let armed = gate.pointee.armed(parkedToken)
           #expect(armed)
           let signaled = gate.pointee.signal(parkedToken, cause: .timer) {}
@@ -519,8 +521,9 @@ private func withThermalZones<Result>(
           trace.append("memory-prepare")
           return true
         },
-        parkBootCPU: { _, armedToken in
+        parkBootCPU: { _, armedToken, wakePlan in
           trace.append("boot-idle")
+          #expect(wakePlan == .none)
           #expect(gate.pointee.signal(armedToken, cause: .timer) {})
         },
         finishMemorySelfRefresh: { trace.append("memory-finish") },
@@ -603,7 +606,7 @@ private func withThermalZones<Result>(
           slackToken,
           arm: { _, _ in false },
           sleep: { _ in false },
-          park: { _, _ in Issue.record("a failed arming probe unexpectedly parked") },
+          park: { _, _, _ in Issue.record("a failed arming probe unexpectedly parked") },
           resume: { _ in false },
           disarmAndDrain: { _ in true }) == .finished(.armingFailed))
 
@@ -661,14 +664,31 @@ private func withThermalZones<Result>(
         #expect(timers.takeDue(at: dueTime) == 55)
         let drainedPlan = timers.nextWake(clock: clock, counter: 100, preparingSleep: true)
         #expect(drainedPlan == .none)
-        guard case .admitted = controller.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: drainedPlan, timerSleepAdmission: .admissible,
+        #expect(
+          timers.arm(
+            deadline: 150, at: dueTime, tolerance: .strict, cookie: 56, wakeSource: true) != nil)
+        let futurePlan = timers.nextWake(clock: clock, counter: 100, preparingSleep: true)
+        #expect(futurePlan == .atBoot(150))
+        guard case .admitted(let token) = controller.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: futurePlan, timerSleepAdmission: .admissible,
           now: dueTime.boot,
           expired: { _ in Issue.record("unexpected wake-lock expiry") })
         else {
           Issue.record("a drained ordinary wake timer still blocked suspend-to-idle")
           return
         }
+        var programmed: TimerWakePlan?
+        #expect(
+          controller.suspend(
+            token,
+            arm: { _, _ in true },
+            sleep: { _ in false },
+            park: { _, _, wakePlan in programmed = wakePlan },
+            resume: { _ in true },
+            disarmAndDrain: { _ in true }) == .finished(.platformReturned))
+        // The platform receives the exact ordinary-timer wake instant admission
+        // validated, not a recomputed or independently supplied plan.
+        #expect(programmed == .atBoot(150))
       }
     }
   }

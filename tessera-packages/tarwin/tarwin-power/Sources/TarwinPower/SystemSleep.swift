@@ -31,7 +31,8 @@ extension WakeAlarms {
 public struct SystemSleep: ~Copyable {
   private let gate: UnsafePointer<WakeGate>
   private let connectedStandbySupported: Bool
-  private var devices: SleepTransaction, generation: UInt64?, outcome: SleepExit?, mode: SleepMode?
+  private var devices: SleepTransaction, generation: UInt64?, outcome: SleepExit?
+  private var mode: SleepMode?, wakePlan: TimerWakePlan?
   /// `order` must be initialized, pinned storage of at least `nodes` words
   /// and remain immutable while this controller exists. `scratch` needs the
   /// `suspendScratchCount` words only during validation and may be reused
@@ -68,6 +69,11 @@ public struct SystemSleep: ~Copyable {
   /// refuses entry because no independent low-power alarm can carry a clock
   /// that stops for the sleep interval. `.none`/`.admissible` are valid only
   /// when the folded queues contain no wake source requiring either response.
+  ///
+  /// Admission retains the exact folded plan with the cycle token. Suspend
+  /// passes that immutable value to the platform parking primitive rather than
+  /// recomputing or accepting a second plan, so admission and low-power wake
+  /// programming cannot diverge inside one serialized cycle.
   public mutating func admit(
     _ mode: SleepMode, locks: inout WakeLocks, alarms: borrowing WakeAlarms,
     timerWake: TimerWakePlan, timerSleepAdmission: TimerSleepAdmission,
@@ -92,7 +98,8 @@ public struct SystemSleep: ~Copyable {
     // nearest Boot instant. Connected standby maintenance is checked above as
     // well because admission must prove that particular periodic registration
     // rather than infer it from any queue head.
-    switch alarms.sleepWakePlan(including: timerWake) {
+    let wakePlan = alarms.sleepWakePlan(including: timerWake)
+    switch wakePlan {
     case .none:
       break
     case .atBoot(let wake):
@@ -109,6 +116,7 @@ public struct SystemSleep: ~Copyable {
     guard let token = gate.pointee.arm() else { return .busy }
     generation = token
     self.mode = mode
+    self.wakePlan = wakePlan
     return .admitted(token)
   }
   private enum ParkOutcome: Equatable {
@@ -122,10 +130,10 @@ public struct SystemSleep: ~Copyable {
   private mutating func transition(
     _ token: UInt64,
     arm: (SleepMode, UInt64) -> Bool, sleep: (Int) -> Bool,
-    park: (SleepMode, UInt64) -> ParkOutcome, resume: (Int) -> Bool,
+    park: (SleepMode, UInt64, TimerWakePlan) -> ParkOutcome, resume: (Int) -> Bool,
     disarmAndDrain: (UInt64) -> Bool
   ) -> SuspendResult {
-    guard generation == token, let mode, outcome == nil else { return .busy }
+    guard generation == token, let mode, let wakePlan, outcome == nil else { return .busy }
     if !arm(mode, token) {
       // A wake can race partial arming. Even when the arm operation then
       // reports failure, the validated cause means the machine must take the
@@ -145,7 +153,7 @@ public struct SystemSleep: ~Copyable {
       if devices.asleep != 0 { return .recovering }
     } else {
       var parkOutcome = ParkOutcome.completed
-      if gate.pointee.armed(token) { parkOutcome = park(mode, token) }
+      if gate.pointee.armed(token) { parkOutcome = park(mode, token, wakePlan) }
       if let cause = gate.pointee.cause(token) {
         outcome = .wake(cause)
       } else {
@@ -164,13 +172,14 @@ public struct SystemSleep: ~Copyable {
   public mutating func suspend(
     _ token: UInt64,
     arm: (SleepMode, UInt64) -> Bool, sleep: (Int) -> Bool,
-    park: (SleepMode, UInt64) -> Void, resume: (Int) -> Bool, disarmAndDrain: (UInt64) -> Bool
+    park: (SleepMode, UInt64, TimerWakePlan) -> Void, resume: (Int) -> Bool,
+    disarmAndDrain: (UInt64) -> Bool
   ) -> SuspendResult {
     transition(
       token,
       arm: arm, sleep: sleep,
-      park: { mode, token in
-        park(mode, token)
+      park: { mode, token, wakePlan in
+        park(mode, token, wakePlan)
         return .completed
       },
       resume: resume, disarmAndDrain: disarmAndDrain)
@@ -187,9 +196,11 @@ public struct SystemSleep: ~Copyable {
   ///
   /// `parkSecondaryCPUs` returns false only when it has left every secondary
   /// CPU running; it may use the token to fail fast on a pending wake. Memory
-  /// preparation is also a pre-effect refusal. `parkBootCPU` owns the final
-  /// atomic armed check paired with the persistent wake kick and the platform
-  /// evidence that memory reached self-refresh for the idle interval.
+  /// preparation is also a pre-effect refusal. `parkBootCPU` receives the exact
+  /// wake plan admission used, programs its independent low-power alarm from
+  /// that value (treating an instant already reached as an immediate wake), and
+  /// owns the final atomic armed check paired with the persistent wake kick and
+  /// the platform evidence that memory reached self-refresh for the idle interval.
   /// Finishing memory self-refresh and secondary resume are mandatory
   /// platform operations after a successful preparation/park pair, so they
   /// are infallible at this boundary.
@@ -199,20 +210,20 @@ public struct SystemSleep: ~Copyable {
     resume: (Int) -> Bool, disarmAndDrain: (UInt64) -> Bool,
     parkSecondaryCPUs: (SleepMode, UInt64) -> Bool,
     prepareMemorySelfRefresh: () -> Bool,
-    parkBootCPU: (SleepMode, UInt64) -> Void,
+    parkBootCPU: (SleepMode, UInt64, TimerWakePlan) -> Void,
     finishMemorySelfRefresh: () -> Void,
     resumeSecondaryCPUs: () -> Void
   ) -> SuspendResult {
     transition(
       token,
       arm: arm, sleep: sleep,
-      park: { mode, token in
+      park: { mode, token, wakePlan in
         guard parkSecondaryCPUs(mode, token) else { return .refused }
         guard prepareMemorySelfRefresh() else {
           resumeSecondaryCPUs()
           return .refused
         }
-        parkBootCPU(mode, token)
+        parkBootCPU(mode, token, wakePlan)
         finishMemorySelfRefresh()
         resumeSecondaryCPUs()
         return .completed
@@ -229,6 +240,7 @@ public struct SystemSleep: ~Copyable {
     gate.pointee.retire(token)
     generation = nil
     mode = nil
+    wakePlan = nil
     self.outcome = nil
     return .finished(outcome)
   }
