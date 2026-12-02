@@ -1722,6 +1722,23 @@ elif [ "$(uname -s)" = Darwin ]; then
         --scratch-path "$out/hosted-libtessera"
     run_swiftq swift test --package-path "$root/libtessera/namespace-tests" \
         --scratch-path "$out/hosted-libtessera-namespace"
+    # The native backend underneath LibTessera is a user-mode integration
+    # boundary of its own: the word transport and call tables, object,
+    # event and wait calls, port-ring waiting and polling, random fast paths
+    # and provider validation all have direct suites beside the domain-level
+    # integration above. TarwinHostedImage is the macOS launch boundary those
+    # clients enter through: it rewrites verified syscall and TLS traps in a
+    # task image and binds each enrolled trap to the process, thread and
+    # veneer the hosted kernel gate later decodes. Dependency builds of these
+    # packages never run their tests, so wire the direct suites here.
+    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin" \
+        --scratch-path "$out/hosted-libtessera-tarwin-backend" --filter NativeEntryTests
+    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin/ring-backend" \
+        --scratch-path "$out/hosted-libtessera-ring-backend" --filter NativeRingTests
+    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin/random-backend" \
+        --scratch-path "$out/hosted-libtessera-random-backend" --filter NativeRandomTests
+    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin/hosted/TarwinHostedImage" \
+        --scratch-path "$out/hosted-tarwin-hosted-image" --filter TarwinHostedImageTests
     run_swiftq swift test --package-path "$root/tarwin-task" \
         --scratch-path "$out/hosted-tarwin-task"
     run_swiftq swift test --package-path "$root/tarwin-task/lifecycle" \
