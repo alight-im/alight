@@ -1,7 +1,8 @@
-// GDB remote serial protocol command handling for the debug-image stub. All
-// numeric fields in these commands are hexadecimal ASCII, so no binary packet
-// unescaping is needed. The machine accessors below act only on the stopped,
-// captured CPUs and memory translation supplied by the debug composition.
+// GDB remote serial protocol command handling for the debug-image stub. Packet
+// input has already had the protocol's binary escape decoded; the X command's
+// payload is therefore raw memory bytes while numeric fields remain hexadecimal
+// ASCII. The machine accessors below act only on the stopped, captured CPUs and
+// memory translation supplied by the debug composition.
 public enum DebugPacketResult {
   case ignored, replied, resumed, stepped, detached
 }
@@ -122,10 +123,14 @@ func replyTargetXml(
     return true
   }
   let available = xmlBytes - offset
-  let count = min(min(requested, available), UInt64(1024))
+  // Copy the bounded chunk before emitting '$'. Every accessor failure happens
+  // before the frame starts, never as a torn, unterminated packet.
+  let count = min(min(requested, available), UInt64(256))
+  var chunk = InlineArray<256, UInt8>(repeating: 0)
   var index: UInt64 = 0
   while index < count {
-    if xmlByte(offset + index) == nil { return false }
+    guard let byte = xmlByte(offset + index) else { return false }
+    chunk[Int(index)] = byte
     index += 1
   }
   var out = Reply()
@@ -133,8 +138,7 @@ func replyTargetXml(
   out.byte(count < available ? 109 : 108, send)  // m more, l last
   index = 0
   while index < count {
-    guard let byte = xmlByte(offset + index) else { return false }
-    replyEscapedByte(&out, byte, send)
+    replyEscapedByte(&out, chunk[Int(index)], send)
     index += 1
   }
   out.finish(send)

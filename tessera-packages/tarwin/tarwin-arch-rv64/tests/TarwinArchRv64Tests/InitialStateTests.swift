@@ -32,6 +32,61 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
   #expect(rvUserShadowStackPage(0x300001) == 0)
 }
 
+@Test func supervisorShadowStackLeafUsesThePrivilegedZicfissEncoding() {
+  let leaf = rvSupervisorShadowStackPage(0x300000)
+  #expect(leaf != 0)
+  #expect(leaf & 1 != 0)  // valid
+  #expect(leaf & 2 == 0)  // R=0
+  #expect(leaf & 4 != 0)  // W=1: shadow-stack memory
+  #expect(leaf & 8 == 0)  // X=0
+  #expect(leaf & 16 == 0) // supervisor only
+  #expect((leaf >> 61) & 3 == 0)  // PBMT=PMA
+  #expect(rvSupervisorShadowStackPage(0x300001) == 0)
+  #expect(rvSupervisorShadowStackPage(0) == 0)
+}
+
+@Test func initialSupervisorShadowStackPublishesTheFinalReturnWord() {
+  let base = rvKernelHalfBase(sv57: false)
+  let shadow = (base + 0x8000)..<(base + 0x9000)
+  let entry = base + 0x100
+  guard let initial = rvInitialSupervisorShadowStack(
+    shadow: shadow, threadEntry: entry, sv57: false)
+  else {
+    Issue.record("valid supervisor shadow stack rejected")
+    return
+  }
+  #expect(initial.pointer == shadow.upperBound - 8)
+  #expect(initial.returnAddress == entry)
+  #expect(
+    rvInitialSupervisorShadowStack(
+      shadow: (base + 0x8001)..<(base + 0x9001), threadEntry: entry, sv57: false) == nil)
+  #expect(
+    rvInitialSupervisorShadowStack(
+      shadow: shadow, threadEntry: entry + 1, sv57: false) == nil)
+  #expect(
+    rvInitialSupervisorShadowStack(
+      shadow: UInt64(0x1_0000_0000)..<UInt64(0x1_0000_1000), threadEntry: entry,
+      sv57: false) == nil)
+}
+
+@Test func kernelStackAndPerCPUAllocationShapesAreTheArchitectureContract() {
+  guard let allocation = rvKernelStackAllocation(shadowBytes: 8192) else {
+    Issue.record("valid rv64 stack allocation rejected")
+    return
+  }
+  #expect(allocation.guardBytes == 4096)
+  #expect(allocation.stackBytes == UInt64(Rv64KernelStack.bytes))
+  #expect(allocation.shadowBytes == 8192)
+  #expect(allocation.total == 4096 + UInt64(Rv64KernelStack.bytes) + 8192)
+  #expect(rvKernelStackAllocation(guardBytes: 8192, shadowBytes: 4096) == nil)
+  #expect(rvKernelStackAllocation(stackBytes: 4096, shadowBytes: 4096) == nil)
+  #expect(rvKernelStackAllocation(shadowBytes: 2048) == nil)
+  #expect(rvKernelStackAllocation(shadowBytes: 4097) == nil)
+  #expect(Rv64PerCPULayout.validBlock(address: 0x1000, count: Rv64PerCPULayout.minimumSize))
+  #expect(!Rv64PerCPULayout.validBlock(address: 0x1008, count: Rv64PerCPULayout.minimumSize))
+  #expect(!Rv64PerCPULayout.validBlock(address: 0x1000, count: Rv64PerCPULayout.minimumSize - 1))
+}
+
 @Test func initialControlStackValidatesExactShadowPagesAndGuards() {
   guard let tables = rvInitialTestTranslation() else {
     Issue.record("translation construction failed")

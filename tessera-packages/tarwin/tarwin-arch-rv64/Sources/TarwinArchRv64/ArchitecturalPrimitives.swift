@@ -23,6 +23,16 @@
   private func readVectorLengthBytes() -> UInt64
   @_extern(c, "tarwin_rv64_write_stimecmp")
   private func writeSupervisorTimeCompare(_ value: UInt64)
+  @_extern(c, "tarwin_rv64_ssrdp")
+  private func readShadowStackPointer() -> UInt64
+  @_extern(c, "tarwin_rv64_write_ssp")
+  private func writeShadowStackPointer(_ value: UInt64)
+  @_extern(c, "tarwin_rv64_sspush")
+  private func pushShadowStack(_ value: UInt64)
+  @_extern(c, "tarwin_rv64_sspopchk")
+  private func popCheckShadowStack(_ value: UInt64)
+  @_extern(c, "tarwin_rv64_ssamoswapd")
+  private func shadowStackAtomicSwapDoubleword(_ address: UInt64, _ value: UInt64) -> UInt64
 
   @unsafe public func initializeRv64MachineContext(
     _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowSP: UInt64
@@ -123,5 +133,59 @@
   /// the scheduler composition; the CSR accepts the raw counter domain.
   public func rv64WriteSupervisorTimeCompare(_ value: UInt64) {
     writeSupervisorTimeCompare(value)
+  }
+
+  /// Exact Zicfiss SSP access for trap, context, panic and debug paths that
+  /// already own this hart. These primitives deliberately carry no thread or
+  /// scheduler policy; writing SSP incorrectly is a control-flow-integrity
+  /// violation by construction.
+  public func rv64ShadowStackPointer() -> UInt64 { readShadowStackPointer() }
+
+  public func rv64WriteShadowStackPointer(_ value: UInt64) -> Bool {
+    guard value != 0, value & 7 == 0 else { return false }
+    writeShadowStackPointer(value)
+    return true
+  }
+
+  /// Push one return continuation on the active supervisor shadow stack. The
+  /// caller must know the active SSP names the kernel lane being initialized;
+  /// do not use this to prepare another inactive thread's stack.
+  public func rv64PushShadowStack(_ value: UInt64) -> Bool {
+    guard value != 0, value & 1 == 0 else { return false }
+    pushShadowStack(value)
+    return true
+  }
+
+  /// Architectural pop-and-check primitive. A mismatch faults as required by
+  /// Zicfiss rather than returning an error, so callers use this only at a
+  /// control-transfer boundary whose expected continuation is exact.
+  public func rv64PopCheckShadowStack(_ value: UInt64) -> Bool {
+    guard value != 0, value & 1 == 0 else { return false }
+    popCheckShadowStack(value)
+    return true
+  }
+
+  /// Write one 64-bit word in inactive shadow-stack memory with the dedicated
+  /// Zicfiss atomic shadow-store instruction. Ordinary stores fault on the
+  /// write-only encoding. Returns the prior architectural word so composition
+  /// can audit reuse; fresh shadow memory starts zeroed by allocation policy.
+  public func rv64ShadowStackAtomicSwapDoubleword(address: UInt64, value: UInt64) -> UInt64? {
+    guard address != 0, address & 7 == 0 else { return nil }
+    return shadowStackAtomicSwapDoubleword(address, value)
+  }
+
+  /// Publish the single continuation a new kernel thread's inactive shadow
+  /// stack needs for its first context-switch RET. The helper validates the
+  /// kernel-half range and uses `ssamoswap.d`; it never writes through an
+  /// ordinary data-store encoding.
+  public func rv64PublishInitialSupervisorShadowStack(
+    shadow: Range<UInt64>, threadEntry: UInt64, sv57: Bool
+  ) -> UInt64? {
+    guard let initial = rvInitialSupervisorShadowStack(
+      shadow: shadow, threadEntry: threadEntry, sv57: sv57)
+    else { return nil }
+    _ = rv64ShadowStackAtomicSwapDoubleword(
+      address: initial.pointer, value: initial.returnAddress)
+    return initial.pointer
   }
 #endif

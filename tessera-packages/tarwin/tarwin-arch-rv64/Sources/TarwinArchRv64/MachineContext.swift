@@ -54,6 +54,13 @@ public enum Rv64PerCPULayout {
   public static let entryUserSSP = 56
   public static let kernelSSP = 64
   public static let minimumSize = 72
+  public static let alignment = 16
+
+  /// The block is kernel-private, pinned, aligned and large enough for every
+  /// entry-control word before stvec is installed or user execution starts.
+  public static func validBlock(address: UInt64, count: Int) -> Bool {
+    address != 0 && address & UInt64(alignment - 1) == 0 && count >= minimumSize
+  }
 }
 
 /// Kernel-stack architecture facts fixed by Tarwin §8. rv64 thread and
@@ -61,4 +68,18 @@ public enum Rv64PerCPULayout {
 public enum Rv64KernelStack {
   public static let bytes = 24 * 1024
   public static let alignment = 16
+}
+
+/// Validate the allocation shape of one rv64 kernel or per-CPU exception
+/// stack set: exactly one 4 KiB guard, exactly 24 KiB of usable ordinary
+/// stack, and a whole-page Zicfiss allocation beside it. Placement in the
+/// kernel half and the leaf attributes remain translation-composition work.
+public func rvKernelStackAllocation(
+  guardBytes: UInt64 = 4096, stackBytes: UInt64 = UInt64(Rv64KernelStack.bytes),
+  shadowBytes: UInt64
+) -> (guardBytes: UInt64, stackBytes: UInt64, shadowBytes: UInt64, total: UInt64)? {
+  guard guardBytes == 4096, stackBytes == UInt64(Rv64KernelStack.bytes),
+    shadowBytes >= 4096, shadowBytes & 4095 == 0, shadowBytes <= UInt64(1) << 20
+  else { return nil }
+  return (guardBytes, stackBytes, shadowBytes, guardBytes + stackBytes + shadowBytes)
 }

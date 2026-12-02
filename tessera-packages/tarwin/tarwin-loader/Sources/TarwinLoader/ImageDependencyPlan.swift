@@ -97,15 +97,17 @@ public func planEagerImageLoadOrder(
     let queueRange = mutableLoaderExtent(queue),
     let startsRange = mutableLoaderExtent(edgeStarts)
   else { return .invalid }
-  let mutableRanges = [orderRange, indegreeRange, queueRange, startsRange]
-  for index in mutableRanges.indices {
-    for other in index + 1..<mutableRanges.count
-    where mutableRanges[index].overlaps(mutableRanges[other]) {
-      return .invalid
-    }
-  }
-  for inputRange in [nodesRange, edgesRange] {
-    for scratch in mutableRanges where inputRange.overlaps(scratch) { return .invalid }
+  // Keep overlap validation scalar: allocation is not part of the kernel
+  // loader's dependency-planning contract, however small the temporary would be.
+  if orderRange.overlaps(indegreeRange) || orderRange.overlaps(queueRange)
+    || orderRange.overlaps(startsRange) || indegreeRange.overlaps(queueRange)
+    || indegreeRange.overlaps(startsRange) || queueRange.overlaps(startsRange)
+    || nodesRange.overlaps(orderRange) || nodesRange.overlaps(indegreeRange)
+    || nodesRange.overlaps(queueRange) || nodesRange.overlaps(startsRange)
+    || edgesRange.overlaps(orderRange) || edgesRange.overlaps(indegreeRange)
+    || edgesRange.overlaps(queueRange) || edgesRange.overlaps(startsRange)
+  {
+    return .invalid
   }
 
   var previousDependency = UInt32.zero

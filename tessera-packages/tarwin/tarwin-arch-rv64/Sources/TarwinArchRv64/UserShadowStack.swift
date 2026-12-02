@@ -8,6 +8,38 @@ public func rvUserShadowStackPage(_ pa: UInt64) -> UInt64 {
   return ((pa >> 12) << 10) | 0x15
 }
 
+/// Final 4 KiB supervisor shadow-stack leaf.  The Zicfiss write-only
+/// encoding is the same architectural memory type as the user leaf, with U
+/// clear so only supervisor shadow-stack instructions may use it. PBMT is
+/// PMA write-back memory and the page remains non-executable. Like the user
+/// encoder this is a dedicated leaf shape rather than a writability bit a
+/// caller can select through the ordinary kernel insertion interface.
+public func rvSupervisorShadowStackPage(_ pa: UInt64) -> UInt64 {
+  if pa == 0 || pa & 4095 != 0 || pa >= UInt64(1) << 56 { return 0 }
+  return ((pa >> 12) << 10) | 0x5
+}
+
+/// Initial supervisor shadow-stack publication for one kernel thread. The
+/// empty stack starts at `shadow.upperBound`; composition publishes exactly
+/// one return continuation by using `ssamoswap.d` at the final qword (never
+/// an ordinary store, which faults on shadow memory). The resulting pointer
+/// is the SSP installed in the thread's initial machine context: the first
+/// context-switch RET pops and checks `threadEntry`.
+public func rvInitialSupervisorShadowStack(
+  shadow: Range<UInt64>, threadEntry: UInt64, sv57: Bool
+) -> (pointer: UInt64, returnAddress: UInt64)? {
+  let bytes = shadow.upperBound - shadow.lowerBound
+  guard bytes >= 4096, bytes & 4095 == 0, bytes <= UInt64(1) << 20,
+    (shadow.lowerBound | shadow.upperBound) & 4095 == 0,
+    shadow.lowerBound < shadow.upperBound,
+    rvCanonicalKernelAddress(shadow.lowerBound, sv57: sv57),
+    rvCanonicalKernelAddress(shadow.upperBound - 1, sv57: sv57),
+    threadEntry != 0, threadEntry & 3 == 0,
+    rvCanonicalKernelAddress(threadEntry, sv57: sv57)
+  else { return nil }
+  return (shadow.upperBound - 8, threadEntry)
+}
+
 /// First thread only: validate the private, unpublished user shadow-stack
 /// mapping.  rv64 starts it empty at the page-aligned end; the first `sspush`
 /// decrements SSP before storing its return address.  The composition owns

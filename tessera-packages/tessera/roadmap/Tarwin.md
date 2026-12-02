@@ -475,7 +475,7 @@ Jobs form a tree rooted at the kernel's root job. A job's policy, inherited as a
 
 There is no `fork`. The Launcher service creates processes with its `Launch` resource:
 
-1. The kernel creates the address space, the handle table and the main thread (suspended); records the identity (application identifier, process identifier, developer team, code-signing source, developer mode) and the entitlements; loads the executable and its dependencies (section 7.2); sets the process's pointer-authentication keys, memory-tagging mode, `vscale`, shadow-stack configuration and system-call range; and installs the startup handles the Launcher lists, including the child's bootstrap channel.
+1. The kernel creates the address space, the handle table and the main thread (suspended); records the identity (application identifier, process identifier, developer team, code-signing source, developer mode) and the entitlements; loads the executable and its dependencies (section 7.2); sets the process's pointer-authentication keys, memory-tagging mode, `vscale`, shadow-stack configuration and system-call range; and installs the child's bootstrap channel as the process's initial handle. The startup handles the Launcher lists travel in that channel's Startup message rather than being preinstalled (LibTessera.md section 11.4).
 2. The Launcher returns a `Process` handle and a private channel to the parent (LibTessera.md section 11.1).
 3. Each process has fresh random pointer-authentication keys (aarch64: IA, IB, DA, DB, GA), shared by its threads.
 
