@@ -9,6 +9,8 @@ public products of the packages it tests.
 | --- | --- | --- | --- |
 | `image` | ELF profile, loader records, certificate DER, chain JSON, canonical base64 | `tarwin-loader` | An accepted image satisfies every section 7.1 rule; every returned range lies inside the input; loader tables tile their section; DER lengths are minimal; base64 re-encodes to its input |
 | `syscall-entry` | aarch64 `svc`, x64 `syscall`, rv64 `ecall` entry | `tarwin-syscall` | No handler runs for a trap outside LibTessera, a non-syscall trap, an unassigned call or a bad argument block; a valid call delivers exactly the section 10.2 words and writes back only the result registers |
+| `net` | TCP segments, UDP datagrams, IPv4/IPv6 fragments and reassembly, ICMP errors and echoes, neighbor requests, driver frame records | `tarwin-net` | Nothing is accepted against its own bytes: bad header, length or checksum, a fragment taken for a whole packet, a payload range outside the packet; reassembly stays inside its datagram and byte limits and returns exactly the bytes that were split, in any arrival order; a reply is never addressed to its sender's impersonated self |
+| `filesystem` | Volume protocol records and entries, TRFS volumes on tampered and failing media, ustar archives, FAT volumes, exFAT boot regions | `trfs` | Accepted records re-encode to their input and never carry a zero identity, a wrapping range or an unsafe name; a TRFS volume mounted against its expected root answers exactly as the untampered volume or fails, and takes no writes; a read-only volume finds every entry it lists, keeps sizes inside the medium and never reads past the end of a file |
 
 ## Running
 

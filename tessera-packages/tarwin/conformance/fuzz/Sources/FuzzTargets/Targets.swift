@@ -1,11 +1,13 @@
+import FileSystemFuzz
 import FuzzCore
 import ImageFuzz
+import NetFuzz
 import SyscallEntryFuzz
 
 /// Every malformed-input target of the kernel, in a stable order.
 public func fuzzDrivers() -> [FuzzDriver] {
   [
     FuzzDriver(ImageFuzz.self),
-    FuzzDriver(SyscallEntryFuzz.self),
+    FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(FileSystemFuzz.self),
   ]
 }
