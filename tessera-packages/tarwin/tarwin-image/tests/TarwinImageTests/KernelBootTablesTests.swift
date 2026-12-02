@@ -1,0 +1,223 @@
+import Testing
+
+@testable import TarwinImage
+
+/// A table encoding with the structure every supported ISA shares: bit 0
+/// valid, bit 1 table, protection in bits 2...3, address above the granule.
+private struct TestEncoding: KernelTableEncoding {
+  let format: KernelTableFormat
+  func table(_ physical: UInt64) -> UInt64 { physical | 3 }
+  func leaf(_ physical: UInt64, level: Int, protection: KernelImageProtection) -> UInt64 {
+    physical | 1 | UInt64(protection.rawValue) << 2
+  }
+  func child(_ entry: UInt64, level: Int) -> UInt64? {
+    entry & 2 != 0 ? entry & ~(format.pageBytes - 1) : nil
+  }
+  func protection(_ entry: UInt64) -> KernelImageProtection? {
+    KernelImageProtection(rawValue: UInt8(entry >> 2 & 3))
+  }
+  func physical(_ entry: UInt64, level: Int, virtual: UInt64) -> UInt64 {
+    (entry & ~(format.pageBytes - 1)) + (virtual & (format.span(level) - 1))
+  }
+}
+
+private func format(_ architecture: KernelImageArchitecture) -> KernelTableFormat {
+  architecture == .aarch64
+    ? KernelTableFormat(pageShift: 14, indexBits: 11, levels: 3, largestLeafLevel: 1)!
+    : KernelTableFormat(pageShift: 12, indexBits: 9, levels: 4, largestLeafLevel: 2)!
+}
+
+private func withTables<R>(
+  _ architecture: KernelImageArchitecture, pages: Int,
+  _ body: (inout KernelBootTables<TestEncoding>) -> R
+) -> R {
+  let encoding = TestEncoding(format: format(architecture))
+  let bytes = pages * Int(encoding.format.pageBytes)
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+  defer { storage.deallocate() }
+  // Dirty storage: the builder owns zeroing.
+  storage.initializeMemory(as: UInt8.self, repeating: 0xa5)
+  var tables = KernelBootTables(encoding: encoding, storage: storage, physical: 0x4000_0000)!
+  return body(&tables)
+}
+
+private func image(_ architecture: KernelImageArchitecture, position: UInt64) -> KernelImageMap {
+  let page = architecture.pageBytes
+  let extents = KernelImageExtents(
+    architecture: architecture, codeStart: page, codeEnd: 40 * page, readOnlyEnd: 55 * page,
+    relocatedEnd: 58 * page, imageEnd: 90 * page)!
+  return KernelImageMap(
+    extents: extents, virtualBase: kernelImagePosition(architecture, index: position)!,
+    physicalBase: 0x8020_0000 + 3 * page)!
+}
+
+private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
+
+@Suite struct KernelBootTablesTests {
+  @Test func everyImagePageTranslatesToItsPlacementWithItsProtection() {
+    for architecture in architectures {
+      let map = image(architecture, position: 77_123)
+      withTables(architecture, pages: 16) { tables in
+        let root = tables.allocateTable()!
+        do { let checked = tables.mapImage(root: root, map, identity: false); #expect(checked) }
+        let page = architecture.pageBytes
+        var rva: UInt64 = 0
+        while rva < map.extents.imageEnd + page {
+          let virtual = map.virtualBase + rva
+          let found = tables.walk(root: root, virtual: virtual)
+          if let expected = map.protection(at: virtual) {
+            #expect(found != nil)
+            if let found {
+              do { let checked = tables.encoding.protection(found.entry) == expected; #expect(checked) }
+              do { let checked = tables.encoding.physical(found.entry, level: found.level, virtual: virtual)
+                  == map.physical(for: virtual); #expect(checked) }
+            }
+          } else {
+            // The header page and everything past the image stay unmapped.
+            #expect(found == nil)
+          }
+          rva += page
+        }
+      }
+    }
+  }
+
+  @Test func nothingMappedIsBothWritableAndExecutable() {
+    for architecture in architectures {
+      let map = image(architecture, position: 5)
+      for i in 0..<KernelImageMap.mappingCount {
+        let segment = map.mapping(i)!
+        #expect(!(segment.protection.writable && segment.protection.executable))
+      }
+    }
+  }
+
+  @Test func transitionWindowMapsTheImageAtItsPhysicalAddressAndCanBeDropped() {
+    for architecture in architectures {
+      let map = image(architecture, position: 9)
+      withTables(architecture, pages: 24) { tables in
+        let root = tables.allocateTable()!
+        do { let checked = tables.mapImage(root: root, map, identity: false); #expect(checked) }
+        do { let checked = tables.mapImage(root: root, map, identity: true); #expect(checked) }
+        let code = map.mapping(0)!
+        let low = tables.walk(root: root, virtual: code.physicalAddress)
+        do { let checked = low.map { tables.encoding.protection($0.entry) } == .code; #expect(checked) }
+        do { let checked = tables.clearRoot(root, covering: code.physicalAddress); #expect(checked) }
+        do { let checked = tables.walk(root: root, virtual: code.physicalAddress) == nil; #expect(checked) }
+        do { let checked = tables.walk(root: root, virtual: code.virtualAddress) != nil; #expect(checked) }
+      }
+    }
+  }
+
+  @Test func alignedRangesUseLargeLeavesAndEdgesUsePages() {
+    for architecture in architectures {
+      withTables(architecture, pages: 16) { tables in
+        let f = tables.encoding.format
+        let root = tables.allocateTable()!
+        let window = kernelStartupWindow(.directMap)
+        let base = window.lowerBound
+        // One page short of a block, then exactly two blocks.
+        let block = f.span(1)
+        do { let checked = tables.map(
+            root: root, virtual: base + f.pageBytes, physical: block + f.pageBytes,
+            bytes: 3 * block - f.pageBytes, protection: .data); #expect(checked) }
+        do { let checked = tables.walk(root: root, virtual: base) == nil; #expect(checked) }
+        do { let checked = tables.walk(root: root, virtual: base + f.pageBytes)?.level == 0; #expect(checked) }
+        do { let checked = tables.walk(root: root, virtual: base + block)?.level == 1; #expect(checked) }
+        let last = tables.walk(root: root, virtual: base + 3 * block - 1)!
+        do { let checked = tables.encoding.physical(last.entry, level: last.level, virtual: base + 3 * block - 1)
+            == 4 * block - 1; #expect(checked) }
+        do { let checked = tables.walk(root: root, virtual: base + 3 * block) == nil; #expect(checked) }
+      }
+    }
+  }
+
+  @Test func refusesRemappingMisalignmentAndPoolExhaustion() {
+    withTables(.x64, pages: 6) { tables in
+      let root = tables.allocateTable()!
+      let base = kernelImagePosition(.x64, index: 1)!
+      do { let checked = tables.map(root: root, virtual: base, physical: 0x10_0000, bytes: 8192, protection: .data); #expect(checked) }
+      // An occupied slot is never replaced.
+      do { let checked = !tables.map(root: root, virtual: base + 4096, physical: 0x20_0000, bytes: 4096, protection: .code); #expect(checked) }
+      do { let checked = tables.walk(root: root, virtual: base + 4096).map { tables.encoding.protection($0.entry) } == .data; #expect(checked) }
+      do { let checked = !tables.map(root: root, virtual: base + 1, physical: 0x30_0000, bytes: 4096, protection: .data); #expect(checked) }
+      do { let checked = !tables.map(root: root, virtual: base + 0x10000, physical: 0x30_0000, bytes: 0, protection: .data); #expect(checked) }
+      do { let checked = !tables.map(root: root, virtual: UInt64.max - 4095, physical: 0x30_0000, bytes: 8192, protection: .data); #expect(checked) }
+      // Each distant mapping needs fresh tables until the pool is gone.
+      var mapped = 0
+      for i in 2..<40 {
+        let far = kernelStartupWindow(.directMap).lowerBound + UInt64(i) << 39
+        if tables.map(root: root, virtual: far, physical: 0x40_0000, bytes: 4096, protection: .data) {
+          mapped += 1
+        }
+      }
+      #expect(mapped < 38)
+      do { let checked = tables.allocateTable() == nil; #expect(checked) }
+    }
+  }
+
+  @Test func placementAdmissionRequiresAppliedRelocationsAndTheRunningAddress() {
+    for architecture in architectures {
+      let map = image(architecture, position: 200_000)
+      let e = map.extents
+      let v = map.virtualBase
+      let bounds = (
+        codeStart: v + e.codeStart, codeEnd: v + e.codeEnd, readOnlyEnd: v + e.readOnlyEnd,
+        relocatedEnd: v + e.relocatedEnd, imageEnd: v + e.imageEnd
+      )
+      let running = map.physicalBase + e.codeStart
+      #expect(
+        admitKernelPlacement(
+          architecture, virtualBase: v, physicalBase: map.physicalBase,
+          runningCodeStart: running, boundaries: bounds) == map)
+      // Not executing where the handoff says the image was placed.
+      #expect(
+        admitKernelPlacement(
+          architecture, virtualBase: v, physicalBase: map.physicalBase,
+          runningCodeStart: running + architecture.pageBytes, boundaries: bounds) == nil)
+      // Relocations never applied: the slots still hold link-time offsets.
+      #expect(
+        admitKernelPlacement(
+          architecture, virtualBase: v, physicalBase: map.physicalBase, runningCodeStart: running,
+          boundaries: (e.codeStart, e.codeEnd, e.readOnlyEnd, e.relocatedEnd, e.imageEnd)) == nil)
+      // A base that is not one of the kernel's positions.
+      let off = v + architecture.pageBytes
+      #expect(
+        admitKernelPlacement(
+          architecture, virtualBase: off, physicalBase: map.physicalBase, runningCodeStart: running,
+          boundaries: (
+            off + e.codeStart, off + e.codeEnd, off + e.readOnlyEnd, off + e.relocatedEnd,
+            off + e.imageEnd
+          )) == nil)
+      // Relocated for a different position than the one handed off.
+      let other = kernelImagePosition(architecture, index: 3)!
+      #expect(
+        admitKernelPlacement(
+          architecture, virtualBase: other, physicalBase: map.physicalBase,
+          runningCodeStart: running, boundaries: bounds) == nil)
+    }
+  }
+
+  @Test func benchmarkMappingAGibibyteImageAndDirectMap() {
+    let clock = ContinuousClock()
+    for architecture in architectures {
+      let page = architecture.pageBytes
+      let quarter = kernelImageByteLimit / 4
+      let extents = KernelImageExtents(
+        architecture: architecture, codeStart: page, codeEnd: quarter, readOnlyEnd: 2 * quarter,
+        relocatedEnd: 3 * quarter, imageEnd: kernelImageByteLimit)!
+      let map = KernelImageMap(
+        extents: extents, virtualBase: kernelImagePosition(architecture, index: 1)!,
+        physicalBase: 1 << 32)!
+      withTables(architecture, pages: 2048) { tables in
+        let root = tables.allocateTable()!
+        let direct = kernelStartupWindow(.directMap).lowerBound
+        let elapsed = clock.measure {
+          do { let checked = tables.mapImage(root: root, map, identity: false); #expect(checked) }
+          do { let checked = tables.map(root: root, virtual: direct, physical: 0, bytes: 1 << 40, protection: .data); #expect(checked) }
+        }
+        print("KernelBootTables \(architecture): 1 GiB image + 1 TiB direct map in \(elapsed), \(tables.usedPages) table pages")
+      }
+    }
+  }
+}

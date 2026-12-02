@@ -50,6 +50,8 @@ final class Seen {
   /// Calls with no provider in the syscall package: the raw words.
   var raw: [(number: UInt64, words: [UInt64])] = []
   var rawResult = CallResult()
+  /// When set, answers a raw call instead of `rawResult`.
+  var rawAnswer: ((UInt64, [UInt64]) -> CallResult)?
 }
 
 let wholeUserRange: Range<UInt64> = 0..<(1 << 62)
@@ -337,6 +339,7 @@ struct Kernel: CallProvider {
       return system.invoke(number: number, words: words)
     }
     seen.raw.append((number, Array(words)))
+    if let answer = seen.rawAnswer { return answer(number, Array(words)) }
     return seen.rawResult
   }
 }

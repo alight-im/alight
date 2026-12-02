@@ -54,7 +54,8 @@ public func runControlledProcess(
   nullInput: FileHandle,
   output: FileHandle,
   timeout: TimeInterval,
-  terminationGrace: TimeInterval = 2
+  terminationGrace: TimeInterval = 2,
+  stopWhen: (() -> Bool)? = nil
 ) -> ControlledProcessRun {
   let started = Date()
   var actions = posix_spawn_file_actions_t()
@@ -88,6 +89,7 @@ public func runControlledProcess(
   let grace = terminationGrace >= 0 ? terminationGrace : 0
   var termination: ControlledTermination?
   var expired = false
+  var stopRequested = false
   var terminateSent = false
   var killSent = false
   var killDeadline = Date.distantFuture
@@ -116,6 +118,16 @@ public func runControlledProcess(
       if pid > 1 { kill(-pid, SIGTERM) }
       killDeadline = now.addingTimeInterval(grace)
     }
+    if !terminateSent, stopWhen?() == true {
+      // A controlled early stop (for example a completed emulator transcript)
+      // is not a timeout. It still owes the whole process group the same
+      // TERM/grace/KILL sequence so emulator or compiler descendants cannot
+      // escape onto a shared build machine.
+      stopRequested = true
+      terminateSent = true
+      if pid > 1 { kill(-pid, SIGTERM) }
+      killDeadline = now.addingTimeInterval(grace)
+    }
     if terminateSent, !killSent, now >= killDeadline {
       killSent = true
       if pid > 1 { kill(-pid, SIGKILL) }
@@ -129,7 +141,7 @@ public func runControlledProcess(
   // group member. `kill(-pid, 0)` is the membership probe; the direct child
   // has already been reaped, so any remaining member is a descendant that
   // would otherwise escape the timeout.
-  if expired, pid > 1, !killSent {
+  if (expired || stopRequested), pid > 1, !killSent {
     while Date() < killDeadline {
       if !processGroupExists(pid) { break }
       Thread.sleep(forTimeInterval: 0.01)

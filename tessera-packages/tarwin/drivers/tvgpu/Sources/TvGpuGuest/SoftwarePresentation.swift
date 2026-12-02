@@ -178,6 +178,29 @@ public struct TvGpuSoftwareSurface: ~Copyable {
   public var isRetired: Bool { retired }
 }
 
+/// Exact topmost hit in a latched portable composition. Epoch is part of the
+/// destination because surface IDs may be reused only across non-overlapping
+/// slot epochs; input routing must never collapse them.
+public struct TvGpuSoftwareHit: Equatable, Sendable {
+  public let client: UInt64
+  public let context: UInt64
+  public let surface: UInt64
+  public let epoch: UInt64
+  public let x: UInt32
+  public let y: UInt32
+
+  init(
+    client: UInt64, context: UInt64, surface: UInt64, epoch: UInt64, x: UInt32, y: UInt32
+  ) {
+    self.client = client
+    self.context = context
+    self.surface = surface
+    self.epoch = epoch
+    self.x = x
+    self.y = y
+  }
+}
+
 /// One validated layer in a compositor transaction. The layer storage and
 /// images are caller-owned and immutable until the frame generation retires.
 public struct TvGpuSoftwareLayer {
@@ -329,7 +352,7 @@ public struct TvGpuSoftwareComposition {
 
   /// Hit test the latched layout in reverse z-order. The seat router must
   /// still check the live input grant before delivering the event.
-  public func hit(x: UInt32, y: UInt32) -> (client: UInt64, context: UInt64, surface: UInt64, x: UInt32, y: UInt32)? {
+  public func hit(x: UInt32, y: UInt32) -> TvGpuSoftwareHit? {
     guard latched, !removed, x < width, y < height else { return nil }
     var index = layers.count
     while index != 0 {
@@ -338,7 +361,10 @@ public struct TvGpuSoftwareComposition {
       let dx = Int64(x) - Int64(layer.x)
       let dy = Int64(y) - Int64(layer.y)
       if dx >= 0 && dy >= 0 && dx < layer.grant.width && dy < layer.grant.height {
-        return (layer.grant.client, layer.grant.context, layer.grant.surface, UInt32(dx), UInt32(dy))
+        return TvGpuSoftwareHit(
+          client: layer.grant.client, context: layer.grant.context,
+          surface: layer.grant.surface, epoch: layer.grant.epoch,
+          x: UInt32(dx), y: UInt32(dy))
       }
     }
     return nil
