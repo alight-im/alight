@@ -166,3 +166,82 @@ public struct TvGpuLaneCounters: Equatable, Sendable {
     }
   }
 }
+
+/// Adapter-wide performance state, explicitly labeled by adapter identity
+/// because it can include activity from more than one client. Lane-attributed
+/// submission/completion/fault/presentation events are folded in by attached
+/// lanes at the moment they occur; adapter resets, power transitions and the
+/// adapter memory-pressure gauge are recorded once by the device service
+/// rather than once per affected lane. Counts saturate rather than wrapping.
+/// A read is a value copy and requires the caller's live broader profiler
+/// entitlement evaluation.
+public struct TvGpuAdapterCounters: Equatable, Sendable {
+  public let adapter: UInt64
+  public private(set) var submissions: UInt64 = 0
+  public private(set) var completions: UInt64 = 0
+  public private(set) var faults: UInt64 = 0
+  public private(set) var memoryPressureBytes: UInt64 = 0
+  public private(set) var resets: UInt64 = 0
+  public private(set) var presentationLatencySamples: UInt64 = 0
+  public private(set) var presentationLatencyNanosecondsTotal: UInt64 = 0
+  public private(set) var presentationLatencyNanosecondsMaximum: UInt64 = 0
+  public private(set) var powerTransitions: UInt64 = 0
+
+  public init?(adapter: UInt64) {
+    guard adapter != 0 else { return nil }
+    self.adapter = adapter
+  }
+
+  private static func incremented(_ value: UInt64) -> UInt64 {
+    value == .max ? .max : value + 1
+  }
+
+  public mutating func recordSubmission() {
+    submissions = Self.incremented(submissions)
+  }
+
+  public mutating func recordCompletion() {
+    completions = Self.incremented(completions)
+  }
+
+  public mutating func recordFault() {
+    faults = Self.incremented(faults)
+  }
+
+  /// Record one adapter reset once. Per-lane reset observations remain in the
+  /// context-isolated lane counters; duplicating those observations here
+  /// would overstate one physical adapter event.
+  public mutating func recordReset() {
+    resets = Self.incremented(resets)
+  }
+
+  /// Record one adapter power-state transition once, using the same scope
+  /// rule as resets.
+  public mutating func recordPowerTransition() {
+    powerTransitions = Self.incremented(powerTransitions)
+  }
+
+  /// Adapter memory pressure is a current gauge owned by the device service,
+  /// not a sum inferred by scanning lanes. The service passes the exact bytes
+  /// it attributes to the adapter at this instant.
+  public mutating func setMemoryPressure(bytes: UInt64) {
+    memoryPressureBytes = bytes
+  }
+
+  public mutating func recordPresentationLatency(nanoseconds: UInt64) {
+    presentationLatencySamples = Self.incremented(presentationLatencySamples)
+    presentationLatencyNanosecondsTotal =
+      presentationLatencyNanosecondsTotal > UInt64.max - nanoseconds
+      ? UInt64.max : presentationLatencyNanosecondsTotal + nanoseconds
+    if nanoseconds > presentationLatencyNanosecondsMaximum {
+      presentationLatencyNanosecondsMaximum = nanoseconds
+    }
+  }
+
+  /// Adapter-wide state may reveal other clients' activity. The boolean must
+  /// be the recorded result of Tarwin's live `tessera.ember.performance`
+  /// entitlement query for the reader; it is not authority by itself.
+  public func read(performanceEntitled: Bool) -> TvGpuAdapterCounters? {
+    performanceEntitled ? self : nil
+  }
+}
