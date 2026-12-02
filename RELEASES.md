@@ -208,6 +208,12 @@ compile or test failure carrying incremental-cache corruption signatures is
 retried once from a clean tree; genuine compile errors match no corruption
 signature, fail once and stay red.
 
+The weekly full matrix and an explicit full manual dispatch are the exception
+to restoration: they do not restore incremental object trees. Exact reuse can
+leave unchanged inputs uncompiled, so the environmental backstop would
+otherwise only relink and test what a previous environment compiled. Those
+cold builds still save their green trees for later incremental ranges.
+
 Registration alone does not make a package buildable in the mirror. Before
 matrix creation the workflow omits a package whose transitive local
 dependency closure is absent from the public checkout and reports that
@@ -429,9 +435,15 @@ debug symbols carrying object paths are stripped at link time and macOS links
 omit the otherwise random `LC_UUID`, so the two independent scratch exports
 can differ only through a genuine nondeterminism defect rather than through
 metadata nobody checked. Linux release binaries link the Swift standard
-library statically, so a downloaded tool runs on a machine that carries no
-Swift installation of its own rather than depending on the release
-container's private standard-library install.
+library statically. Their ELF dynamic dependencies are inspected on the
+builder and again after the artifact round trip: no entry may name the
+toolchain's Swift runtime, core libraries or test libraries, and no
+dependency may be spelled as a non-portable path rather than a system
+soname. macOS binaries are inspected on their builder, where `otool` is
+available, and may dynamically reference only the operating system's own
+`/usr/lib` and `/System/Library` objects. A downloaded tool therefore does
+not require the build toolchain, a package manager installation or another
+private runtime layout.
 
 Tarwin packages carry no manifest version: the numeric version in their tag
 must have a nonempty train section in
