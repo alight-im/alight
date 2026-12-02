@@ -385,6 +385,91 @@ final class HostMachMessageTests: XCTestCase {
       .deadName, for: send, notifyOn: send))
   }
 
+  func testGuardedMoveTransfersUnguardedReceiveRight() throws {
+    let destination = try HostPort.receive()
+    let destinationSend = try destination.makeSend()
+    let transferred = try HostPort.receive()
+    let payloadStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4, alignment: 1)
+    defer { payloadStorage.deallocate() }
+    for (index, byte) in [UInt8]([3, 1, 4, 1]).enumerated() { payloadStorage[index] = byte }
+    try HostMachTransport.sendMovingReceive(
+      payload: UnsafeRawBufferPointer(payloadStorage), id: 101, to: destinationSend,
+      receive: transferred, timeoutMilliseconds: 1_000)
+
+    let message = try HostMachTransport.receiveComplex(
+      on: destination, maximumPayloadBytes: 4, maximumPortDescriptors: 1,
+      timeoutMilliseconds: 1_000, acceptGuardedPortDescriptors: true)
+    XCTAssertEqual(message.payload, [3, 1, 4, 1])
+    XCTAssertEqual(message.descriptors.count, 1)
+    guard case .guardedPort(let descriptor) = message.descriptors[0] else {
+      XCTFail("expected a guarded port descriptor")
+      return
+    }
+    XCTAssertEqual(descriptor.kind, .receive)
+    XCTAssertEqual(descriptor.guardContext, 0)
+    XCTAssertTrue(descriptor.guardFlags?.contains(.unguardedOnSend) == true)
+    XCTAssertFalse(descriptor.guardFlags?.contains(.immovableReceive) == true)
+
+    let received = try descriptor.adoptPort()
+    let sendBack = try received.makeSend()
+    let answer: [UInt8] = [2, 7, 1, 8]
+    try answer.withUnsafeBytes {
+      try HostMachTransport.sendSimple(payload: $0, id: 102, to: sendBack)
+    }
+    let loopback = try HostMachTransport.receiveSimple(
+      on: received, maximumPayloadBytes: 4, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(loopback.payload, answer)
+  }
+
+  func testGuardedReceiveRejectsMovableMoveBeforeSending() throws {
+    let destination = try HostPort.receive()
+    let destinationSend = try destination.makeSend()
+    let transferred = try HostPort.guardedReceive(context: 0x7461_7277_696e_0003)
+    let payloadStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4, alignment: 1)
+    defer { payloadStorage.deallocate() }
+    for (index, byte) in [UInt8]([6, 0, 2, 5]).enumerated() { payloadStorage[index] = byte }
+    do {
+      try HostMachTransport.sendMovingReceive(
+        payload: UnsafeRawBufferPointer(payloadStorage), id: 104, to: destinationSend,
+        receive: transferred, timeoutMilliseconds: 1_000)
+      XCTFail("a movable transfer of a guarded receive right must be rejected locally")
+    } catch {
+      XCTAssertEqual((error as? HostError)?.code, EINVAL)
+    }
+  }
+
+  func testGuardedReceiveMovesIntoImmovableGuardedOwnership() throws {
+    do {
+      let strictReceive = try HostPort.guardedReceive(
+        context: 0x7461_7277_696e_0001, strict: true, immovable: true)
+      XCTAssertEqual(strictReceive.kind, .receive)
+    }
+
+    let destination = try HostPort.receive()
+    let destinationSend = try destination.makeSend()
+    let context: UInt64 = 0x7461_7277_696e_0002
+    let transferred = try HostPort.guardedReceive(context: context)
+    let payloadStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4, alignment: 1)
+    defer { payloadStorage.deallocate() }
+    for (index, byte) in [UInt8]([5, 8, 13, 21]).enumerated() { payloadStorage[index] = byte }
+    try HostMachTransport.sendMovingReceive(
+      payload: UnsafeRawBufferPointer(payloadStorage), id: 103, to: destinationSend,
+      receive: transferred, immovableReceive: true, timeoutMilliseconds: 1_000)
+
+    let message = try HostMachTransport.receiveComplex(
+      on: destination, maximumPayloadBytes: 4, maximumPortDescriptors: 1,
+      timeoutMilliseconds: 1_000, acceptGuardedPortDescriptors: true)
+    guard case .guardedPort(let descriptor) = message.descriptors[0] else {
+      XCTFail("expected a guarded port descriptor")
+      return
+    }
+    XCTAssertTrue(descriptor.guardFlags?.contains(.immovableReceive) == true)
+    XCTAssertFalse(descriptor.guardFlags?.contains(.unguardedOnSend) == true)
+    let receivedContext = try XCTUnwrap(descriptor.guardContext)
+    let received = try descriptor.adoptPort()
+    XCTAssertEqual(received.guardContext, receivedContext)
+  }
+
   func testPortSetReceivesThroughMember() throws {
     let receive = try HostPort.receive()
     let send = try receive.makeSend()
