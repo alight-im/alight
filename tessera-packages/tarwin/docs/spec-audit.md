@@ -1,4 +1,345 @@
 # Tarwin specification audit
+Round 154, first increment, at 17815: fold the Tarwin-affecting landed
+changes of 17697 to 17815. They are 17697 (UEFI runtime-service admission is bound to memory ownership: the system
+table, runtime-services table and callable entry extents are re-walked against
+the immutable memory map, allocator-owned bytes cannot become firmware
+authority, physical-mode entry points require executable firmware memory, and
+malformed or mutated map bytes are exact refusal evidence rather than a
+trusted pointer shape; sections 6 and 13),
+17699 (loader image-instance mappings carry the attachment generation for the
+value's whole lifetime, re-prove it before publication, scratch use, mapping,
+detach, exposure and withdrawal, and let only the last detach withdraw shared
+code while the element remains the same merely detached generation; sections 7
+and 13),
+17700 (the SMP idle-governor probe places its sleeper threads exactly, so the
+governed idle-state evidence names the intended resident processor rather than
+whatever placement the machine happened to choose; sections 12, 26 and 34),
+17702 (the hosted Mach transport supports guarded receive-right transfer:
+received port rights have exact ownership and close discipline, unadopted
+rights close exactly once, and simple-message audit evidence survives Mach's
+four-byte payload granularity; sections 16 and 34),
+17704 (the hosted MosaicMetal device lane composes the ring transport with its
+trapped doorbell page and bound completion interrupt under the software
+device-service ownership contract; retired Metal devices are quarantined so
+terminal lanes cannot consume later ring bytes, malformed ring bytes
+quarantine the lane, reset before completion publishes exact failure, surface
+rebind waits for frame evidence to drain, and valid, no-edge,
+protocol-violation, power-loss, rebind, negotiation-mismatch and fixed-cost
+empty passes run on the real Metal queue; section 22),
+17705 (machine IOMMU attachment composition turns inventory evidence into
+exact per-group attach-or-refuse plans: requester membership remains
+deterministic, sorted and unique, one group cannot be split across
+incompatible units, malformed or duplicate coverage fails closed for exactly
+the affected group, and attachment lookup is by stable group rather than
+bus-number coincidence; sections 13 and 19),
+17710 (the embedded block-QoS kernel package integrates with kernel scheduler
+standing state so block enforcement follows the same level scheduler/I/O
+publications as the rest of the kernel rather than maintaining a parallel
+policy snapshot; sections 12, 16 and 20),
+17712 (no-acknowledgement debugging is a transport fact recorded as OB-123:
+TCP compositions may advertise and accept `QStartNoAckMode`, serial
+compositions answer unsupported, every connection starts with acknowledgements
+on, the accepting `OK` is emitted under the old mode before suppression,
+checksum framing still gates dispatch, damaged no-ack packets are dropped
+without machine access, and closing the connection is the only return to the
+default mode; section 28),
+17713 (`Object.waitAsync` fixed observer-storage and destination
+completion-reservation exhaustion is `OutOfMemory` (30), synchronously and
+through port-ring completion, while `TooManyHandles` remains handle-namespace
+evidence only, recorded as EX-216; sections 9, 16 and 32),
+17714 (job policy carries the realtime reservation cap as inherited,
+monotonically tightening optional state (JT-010), and lifecycle scheduler/I/O
+projection republishes the tightest inherited value beside CPU share, QoS, I/O
+rank, freeze and termination state without making it a reservation counter
+(TA-017); sections 11 and 12),
+17715 (nested virtualization preserves cancellation precedence: nested window
+system-register access is memory rather than an exit, outer interception wins,
+run-control exits are never reflected, entry reserves its budget before inner
+execution and cancellation or host interruption is not hidden by an inner or
+synthesized exit; section 23),
+17717 (the hosted removable batch launcher starts every valid partition in
+disk order, validates each volume before allocating its ring, preserves
+exact-volume changed-identity refusal and does not fall through malformed MBR
+evidence to whole-media bytes; sections 20 and 34),
+17718 (legacy UFS transfer slots complete independently before any timeout,
+SCSI framing precedes completion acknowledgement and the discard/write-same
+validation and ownership paths retain their existing fail-closed boundaries;
+sections 20 and 24),
+17719 (usb-serial supports the FT8U232AM bridge beside the existing FTDI
+generations, with chip generation distinguished by the latency probe and FTDI
+status bytes kept off the client byte stream; section 19),
+17720 (raw-SoC measured-kernel placement uses separate fresh entropy words for
+the virtual position and unbiased physical rejection sampling over suitable
+bank positions, excludes static reservations and every pinned or
+firmware-owned extent, never reuses a draw-again word, fails closed after
+eight physical draws, performs no write or mapping and requires the returned
+physical extent to become a memory-map reservation before installation;
+sections 6, 7 and 13),
+17721 (the rv64 performance port executes at the machine boundary in QEMU
+against machine-mode SBI CPPC firmware, recorded as PW-148: malformed
+functional-fixed-hardware descriptions never reach firmware, field widths are
+probed exactly, maximum is written before desired, an over-wide value is
+refused before any write, a desired-write refusal follows the maximum write, a
+maximum-write refusal suppresses the desired write, and firmware journals
+observe ordering at real `ecall` transitions; sections 26 and 34),
+17722 (`TarwinMemoryKernel` is held to the freestanding kernel object profile,
+extending the compile-time evidence that memory-kernel code does not drift
+into host allocation or unrelated platform facilities; sections 8 and 13),
+17723 (the aarch64 system-power-transition probe executes the production reset
+path in the architecture's bare-metal harness, adding machine evidence for the
+system-transition boundary rather than only hosted admission arithmetic;
+sections 5, 26 and 34),
+17724 (tvmm virtio-blk retains waiting requests exactly across host
+backpressure: an unaccepted chain remains device-owned with its immutable
+bytes, retried ahead of younger work and cancelled only by reset rather than
+dropped or duplicated; section 24),
+17728 (the aarch64 reset probe's capability boundary is corrected so the run
+claims only the firmware and power-control capabilities the machine evidence
+actually supplies; sections 26 and 34),
+17729 (W1 user executable paging capture is exact: both authenticated RX
+segments are captured for demand paging, caller-pinned disjoint witness caches
+recompute each signed ELF's complete BLAKE3 tree against its authenticated
+build identifier before a descriptor exists, a fault's page RVA selects the
+file offset only through that descriptor, and execution authority, RELRO, CFI
+and entry remain separate later steps; section 7),
+17730 (the conformance registry and platform wiring add the new architecture
+probes and the `powerPublishInfo` conformance surface, keeping the catalog
+tied to the real implementations rather than unnamed host evidence; sections
+26 and 34),
+17732 (platform compile gates are submitted through the machine-wide compile
+queue, so the root gate remains a validation composition rather than bypassing
+shared-machine build admission; section 34),
+17733 (batch closure installation is the process-wide completion point of its
+closure: `installLinkClosure` finishes the load after the last install and
+before answering `.installed`, publishes the static-TLS late-load surplus
+required before any initializer, treats an unpublishable finish as
+`.finishRefused` and rolls the batch back newest first, while successful batch
+unload keeps the surplus as process-lifetime state; section 7),
+17736 (hosted measured-firmware conformance now executes beside the
+object-population, handle-lifetime, ring, port-completion, system-call,
+user-copy and channel semantics checks in the hosted suite; sections 6, 30 and
+34),
+17738 (compile-only integration gates invoked by platform validation are
+routed through swiftq rather than nested unqueued compiler invocations;
+section 34),
+17743 (hosted recovery fixture exclusivity is repaired, preserving the
+invariant so concurrent conformance work cannot share mutable recovery media
+while it composes production reinstallation and repair; sections 30 and 34),
+17744 (checked hardware entropy collection is canonicalized as SE-089: word
+sources expose word/busy/failure, all waiting is bounded, repetition health
+carries across samples, incomplete output is volatile-zeroed, four checked
+words form the one little-endian 32-byte sample, secure-element entropy
+consumes the native whole-sample command with failure latched, and the hosted
+service adapts into the same collector; sections 5, 6 and 31),
+17745 (MosaicMetal ring execution is bound to registered memory backing: exact
+clear and blit pixels publish only into registered memory, expired deadlines
+fail without writing pixels and reset or unconsumed publication cannot execute
+bytes the lane no longer owns; section 22),
+17748 (the hosted transmit bridge owns its TxBridge storage, so packet copies
+and referenced pins remain accounted inside the bridge across backpressure;
+full pools are backpressure rather than loss, oversized or malformed scatter
+input is rejected before enqueue, removal reports outstanding referenced pins
+and drain supplies exact offload metadata; section 21),
+17750 (clean-file eviction joins the backing handoff: eviction revokes the
+lease and releases pager backing only after epoch completion, while incomplete
+fanout is cancelled and retried from live consumers rather than stranded
+behind a mutation that did not finish; section 13),
+17751 (raw-SoC memory publication keeps adjacent memory owned exactly:
+adjacent nodes form one contiguous physical extent before rounding, unaligned
+outer edges are reserved rather than released, an unaligned edge shared inside
+that contiguous backing remains owned memory, and every candidate page remains
+independently owned without per-bank or per-descriptor placement bias;
+sections 6 and 13),
+17753 (the kernel completion-port embedded compile gate now includes
+TarwinTimeDeep, the block core and the QoS modules, holding
+TarwinBlockQosKernel to the freestanding allocation-free target on aarch64,
+x64 and rv64; sections 8, 12, 16, 20 and 34),
+17754 (GPU queue priority is fixed for a queue generation: a realtime queue
+must be admitted through the live executable/job entitlement intersection,
+every command carries that frozen scheduling class, a priority change is a
+drained replacement generation rather than an in-place rewrite and work already
+consumed by the device cannot be reordered; sections 12 and 22),
+17755 (IOMMU attachment composition is hardened further at the same exact
+group boundary, closing residual ambiguity in how coverage evidence becomes an
+attach or refusal decision; sections 13 and 19),
+17756 (ALPS v1 and v2 touchpads are implemented beside the existing support:
+controller detection selects absolute mode, version-one and version-two
+packets use their own button and coordinate layouts, pressure hysteresis,
+tap-and-drag interruption, wheel deltas, bare pass-through dropping and resume
+publication are exact; section 19),
+17759 (rv64 implements Zicboz cache-block zeroing through the
+cache-maintenance port: rv64.base fixes the 64-byte block, zeroing requires
+whole-block ownership because partial edge blocks would overwrite unrequested
+memory, operations run in ascending address order between ordering fences and
+the machine probe exercises the primitive on the target; sections 5, 13 and
+34),
+17760 (the hosted Mach surface exposes exact audit identities: the complete
+audit user, effective user/group, real user/group, process, process-version
+and session fields are decoded through the host audit-token operations, while
+callers are told to prefer that live identity over a reusable process number;
+sections 16 and 35),
+17761 (sleep resume becomes a machine clock-refresh generation recorded as
+TS-186: the initiator must be in the captured target set, publication happens
+once through the Power resource, each lane discards stale pre-sleep
+comparator-program belief before reprogramming its architectural comparator in
+the new counter epoch, projections are republished before remote delivery is
+accepted and interrupt-safe forms mask the complete critical section; sections
+12 and 26),
+17762 (`Timer.set` and `Timer.setPeriodic` report destination-port
+completion-reservation exhaustion as `OutOfMemory` (30), synchronously and in
+ring submission, while a busy ring backend leaves the record for a later turn
+rather than completing it, recorded as EX-217; sections 16, 17 and 32),
+17765 (debug stop replies carry expedited frame-pointer, stack-pointer and
+program-counter registers before the thread field whenever the composition
+supplies the exact captured bytes in the architecture's register layout,
+recorded as OB-124; the canonical sets are x29/sp/pc, rbp/rsp/rip and
+fp/sp/pc, omitted when not provable rather than invented, and their presence
+makes the reply a `T` packet even on one processor; section 28),
+17766 (device-tree inventory is bound to immutable memory ownership: the
+complete flattened tree consumed by the one-pass parser, not merely its header
+prefix, must be readable non-allocator memory in the re-walked handoff map,
+with wraparound, allocator overlap and incomplete coverage exact refusal
+evidence; sections 6, 13 and 19),
+17767 (hosted production kernel tests are wired into the host-suite catalogue
+as production evidence distinct from the hosted conformance composition
+checks; sections 8, 16 and 34),
+17768 (the platform gate wires the power-boundary probes, making the
+architecture power ports part of the normal target validation composition;
+sections 26 and 34),
+17771 (the SMP scheduling probe proves work-interval boost preemption with
+exact sibling-execution overlap evidence on the isolated-core scenario;
+sections 12 and 34),
+17773 (tvmm virtio-net retains waiting transmit exactly across host
+backpressure, preserving ordered ownership of the queued chain and retrying it
+before younger work rather than dropping, duplicating or completing it early;
+section 24),
+17775 (writable FAT implements allocation modes with exact zero-range behavior
+inside the file, truthful unsupported answers for modes the format or backing
+cannot perform, full-volume and in-use read-only boundaries, agreement
+fixtures and power-cut coverage at every write; section 20),
+17778 (the platform gate wires the native hosted launch backend tests, keeping
+launch behavior in the root validation composition; sections 8 and 34),
+17779 (ACPI GPIO enumeration is exact: standard trigger forms decode,
+nonstandard interrupt evidence remains controller-domain evidence, connections
+resolve in resource order on their controller, direction restrictions are
+enforced, unknown or ambiguous controllers and missing pins fail closed, and
+field service cost does not scan every controller; section 19),
+17781 (expedited debug-register evidence is proven exactly at the serial,
+network-endpoint and network-device synchronous-stop boundaries: the stopped
+thread's accessors are passed through unchanged, another thread's stop-info
+answer carries no invented register fields and the protocol bytes match the
+architecture's own target byte order; section 28),
+17787 (device page requests are authenticated by binding epoch: the device
+layer copies the never-reused page-table epoch when it takes the request, zero
+is unauthenticated legacy input, a request queued across unbind cannot be
+serviced by a replacement binding, fixed binding records carry exact
+device/PASID, device/process and process-wide indexes, and reclamation can
+invalidate every device translation of a bound process without scanning
+unrelated slots; sections 13 and 19),
+17788 (tvmm corrects virtio-net transmit queue notification so the device
+notifies exactly the queue whose complete waiting chain is ready for service
+rather than dropping the edge or crediting another queue; section 24),
+17790 (mirror staging now produces complete release trees: mirror layouts
+compose canonical train catalogs and release members as a servable tree rather
+than isolated archives, catalog entries remain derived from exact TRM1 bytes
+and reproduction checking requires the same metadata input; sections 33 and
+36),
+17791 (late-TLS closure initialization rollback is proven directly: late
+images initialize before a loading-thread batch answers, a finish failure
+rolls back the closure before evidence is given out, successful install
+publishes the surplus before answering and unloading the batch keeps it
+process-lifetime state; section 7),
+17792 (the aarch64 memory performance port runs in bare-metal QEMU as PW-149:
+malformed memory-space, width, access-size and alignment inputs are refused
+before writes, byte through quad-word accesses execute in the embedded build,
+narrow fields preserve surrounding bits, maximum-only and whole-register forms
+work and overlapping passive-memory fields make maximum-before-desired
+ordering observable; sections 26 and 34),
+17794 (the tarwin-block kernel-ports test target is normalized to the tree's
+lowercase `tests` layout with an explicit SwiftPM path, removing case-variant
+directory merging as a cross-workspace validation hazard; section 34),
+17796 (ALPS v6 touchpads are supported: controller detection writes the
+version-six mode register and the packet decoder carries the version's
+contact, button, pressure and resume behavior through the same checked PS/2
+touchpad boundary; section 19),
+17798 (mediated GPU queue submission rechecks device epoch authority at
+publication after copying before validation, so a tightened job ceiling or
+revoked epoch cannot be admitted merely because it was live when submission
+began; drain remains exact ordered ownership and the lifecycle benchmark stays
+constant with history; section 22),
+17799 (the user-trap probe validates exact syscall trap instructions on the
+production boundary, distinguishing real syscall entries from other
+instructions and exercising the per-process range and terminal `TARWIN-S0001`
+path end to end; sections 10 and 34),
+17801 (the aarch64 performance-port probe is wired into the root platform
+tests; sections 26 and 34),
+17802 (tvmm machine lanes are bound to hosted Metal memory through
+`MetalLaneBinding`, so the machine-facing lane uses the same registered-memory
+ownership discipline as the MosaicMetal device lane rather than treating host
+Metal storage as ambient memory; sections 13 and 22),
+17803 (aarch64 user guarded control stacks are published through the
+production boundary: one optional-state word gates every GCSPR_EL0 access
+after machine-wide FEAT_GCS evidence, zero is fatal composition state rather
+than a user-enterable stack on first entry, trap frames capture and restore
+user and kernel GCS pointers only under their live bits, thread switches order
+guarded-stack memory effects and the process-boundary barrier remains part of
+the primitive; sections 5, 11 and 25),
+17805 (DeviceKit implements the shared-virtual-addressing process-consent
+broker: only the client process's own authenticated submission mints a
+consent, the consent binds that exact process to the exact live slot lease of
+a node whose family needs SVA, `SvaDomain.bind` authenticates exact equality,
+withdrawal, process exit and state, binding or epoch changes revoke exactly
+the affected consents, and lookup, revalidation and revocation are indexed by
+process, node and identifier; sections 13 and 19),
+17808 (raw network endpoint mailboxes are converted to fixed owner memory:
+budget changes move inside fixed memory before binding, receive counters
+remain exact, raw wildcard/exact taps merge in registration order, ICMP
+checksum ownership stays with the endpoint and pre-bind buffer sizing prepares
+fixed storage before use; section 21),
+17810 (the power-ports package normalizes every probe and test target to the
+same lowercase `tests` layout with explicit paths, removing the
+case-insensitive macOS directory-merge hazard from that package; section 34),
+17811 (tvmm console output retained across backpressure remains device-owned
+exactly: waiting output is retried in order rather than truncated, duplicated
+or completed before the host accepts it; section 24),
+17812 (the user-trap probe compiles its embedded exact trap sources rather
+than relying on externally staged artifacts, keeping the instructions under
+test inside the probe composition; sections 10 and 34),
+17814 (UEFI boot claims the panic-record extent before loader memory can hand
+out the same pages: boot-set, boot-information, kernel and panic-record
+extents participate in the memory-map geometry before allocation, the panic
+record is part of the owned handoff layout and every architecture's UEFI entry
+composes the same order; sections 6, 13 and 30),
+and 17815 (nested control-page translation is batched: because architecturally
+used control slots occupy only the first 408 bytes of one aligned page, one
+stage-two translation covers that control displacement exactly, malformed
+control fails whole-page before any partial inner CPU is selected, writeback
+translates and writes complete state, and the entry/writeback benchmark stays
+constant as history grows; section 23).
+
+Sequences 17698, 17701, 17703, 17706, 17707, 17708, 17709, 17711, 17716,
+17725, 17726, 17727, 17731, 17734, 17735, 17737, 17740, 17741, 17742,
+17746, 17747, 17749, 17757, 17758, 17763, 17764, 17769, 17770, 17772,
+17774, 17776, 17780, 17782, 17783, 17784, 17785, 17786, 17789, 17793,
+17795, 17797, 17804, 17806, 17807 and 17809 are KiOS, swift-package,
+mirror or release/continuous-integration automation work with no Tarwin
+implementation change in their landed paths. Sequences 17739, 17752,
+17777, 17800 and 17813 are documentation, decision-rationale or comment
+folds with no implementation behavior change. Sequences after 17815 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the coverage evidence
+update and the implementation-decision copies are recorded in their own
+files.
+
+Decision-log integrity repaired in this increment: OB-123 and OB-124 are
+rendered from `tarwin-trace/decisions.md`, EX-216 and EX-217 from
+`tarwin-syscall/decisions.md`, JT-010 from `tarwin-object/decisions.md`,
+TA-017 from `tarwin-task/decisions.md`, PW-148 and PW-149 from
+`tarwin-power/decisions.md`, SE-089 from `tarwin-security/decisions.md` and
+TS-186 from `tarwin-time/decisions.md`. The central ledger's remaining
+duplicate identifiers AR-045, RC-014 and SY-001 still require implementer
+renumbering.
+
 Round 153, first increment, at 17696: fold the Tarwin-affecting landed
 changes of 17645 to 17696. They are 17645 (lifecycle admission's fixed
 memory charge includes one `LifecyclePolicyProjectionRecord` of capacity
