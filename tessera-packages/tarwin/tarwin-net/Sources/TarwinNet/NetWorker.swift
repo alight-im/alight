@@ -89,6 +89,14 @@ public final class NetWorker {
   /// listener ids; resolving the owning endpoint directly keeps readiness
   /// rendering independent of unrelated endpoint count.
   private var listenerEndpointById: [UInt64: UInt64] = [:]
+  /// Dual-stack listener composition: primary v6 listener id → shadow v4
+  /// listener id, and shadow id → primary id. Both pump objects are one
+  /// endpoint; accept promotions canonicalize to the primary.
+  private var listenerAlternates: [UInt64: UInt64] = [:]
+  private var canonicalListeners: [UInt64: UInt64] = [:]
+  /// Wire-family port claims made only for a dual-stack shadow. Primary
+  /// surface tuple claims remain in boundTuples.
+  private var shadowPortClaims: [UInt64: (local: [UInt8], port: UInt16)] = [:]
   /// Outstanding operations in submission order. FIFO polling is fair
   /// across connections because every operation polls once per pass.
   private var operations: [Operation] = []
@@ -291,6 +299,68 @@ public final class NetWorker {
     return sourceAddress(forRemote: remote, at: now)
   }
 
+  /// Normalize an endpoint-surface destination into its wire address. On a
+  /// dual-stack IPv6 endpoint, and only there, ::ffff/96 means an IPv4 wire
+  /// destination. Every other tuple remains family-exact.
+  private func wireRemote(for koid: UInt64, surface remote: [UInt8]) -> [UInt8]? {
+    guard let width = endpointAddressWidth(koid), remote.count == width else { return nil }
+    if width == 16, endpointDualStack(koid), let mapped = ipv4MappedBytes(remote) { return mapped }
+    return remote
+  }
+
+  /// Normalize a local binding for an already normalized wire remote. A
+  /// dual-stack wildcard binding admits either family; a mapped binding is
+  /// the corresponding IPv4 binding. Native IPv6 and IPv4 bindings never
+  /// cross families.
+  private func wireLocal(for koid: UInt64, surface bound: [UInt8]?, wireRemote remote: [UInt8])
+    -> [UInt8]?
+  {
+    guard let bound else { return [UInt8](repeating: 0, count: remote.count) }
+    // An exact IPv4-mapped binding is an IPv4-only tuple despite its IPv6
+    // surface width. It must never become the source of a native IPv6 flow.
+    if endpointDualStack(koid), bound.count == 16, ipv4MappedBytes(bound) != nil,
+      remote.count == 16
+    {
+      return nil
+    }
+    if bound.count == remote.count { return bound }
+    guard endpointDualStack(koid), bound.count == 16, remote.count == 4 else { return nil }
+    if Self.isUnspecifiedAddress(bound) { return [UInt8](repeating: 0, count: 4) }
+    return ipv4MappedBytes(bound)
+  }
+
+  /// Resolve the wire source for an endpoint, applying the dual-stack
+  /// normalization above before the ordinary inventory rule.
+  private func endpointWireSource(
+    _ koid: UInt64, bound: [UInt8]?, wireRemote remote: [UInt8], at now: UInt64
+  ) -> [UInt8]? {
+    guard let local = wireLocal(for: koid, surface: bound, wireRemote: remote) else { return nil }
+    return wireSource(bound: local, remote: remote, at: now)
+  }
+
+  /// IPv4 wire tuple shadowed by an IPv6 dual-stack local binding. Only a
+  /// wildcard or explicitly mapped binding captures IPv4; native IPv6 never
+  /// aliases into IPv4 ownership.
+  private func dualStackShadowLocal(_ koid: UInt64, local: [UInt8]) -> [UInt8]? {
+    guard endpointDualStack(koid), local.count == 16 else { return nil }
+    if Self.isUnspecifiedAddress(local) { return [UInt8](repeating: 0, count: 4) }
+    return ipv4MappedBytes(local)
+  }
+
+  /// Endpoint-surface spelling of a wire tuple. IPv4 tuples owned by a
+  /// dual-stack IPv6 endpoint are ::ffff/96 addresses; every other tuple is
+  /// already in the endpoint family's spelling.
+  private func surfaceAddress(_ wire: [UInt8], for koid: UInt64) -> [UInt8] {
+    wire.count == 4 && endpointDualStack(koid) ? ipv4MappedAddress(wire) : wire
+  }
+
+  /// Public endpoint-boundary mapping used by syscall serialization. Wire
+  /// packets remain family-exact inside the stack; only user-visible
+  /// NetAddress structures gain the IPv4-mapped spelling.
+  public func surfaceNetAddress(_ wire: [UInt8], for koid: UInt64) -> [UInt8] {
+    surfaceAddress(wire, for: koid)
+  }
+
   // MARK: - submission seam (syscall-handler side)
 
   /// Bind a freshly created endpoint object. False when the koid is
@@ -298,15 +368,55 @@ public final class NetWorker {
   /// collision means a kernel object-table bug, not user error.
   /// §15.2 family/protocol declared at endpointCreate. Defaults keep the
   /// pre-topic surface source-compatible; the provider always passes them.
-  private var endpointMeta: [UInt64: (family: UInt32, proto: UInt32)] = [:]
+  /// dualStack is meaningful only for IPv6 TCP/UDP endpoints: IPv4-mapped
+  /// surface addresses are normalized to IPv4 wire tuples inside the stack.
+  private struct EndpointMeta {
+    var family: UInt32
+    var proto: UInt32
+    var dualStack: Bool
+  }
+  private var endpointMeta: [UInt64: EndpointMeta] = [:]
+  /// Last IpV6Only mutation before binding. nil means the creation-time
+  /// DualStack flag remains authoritative.
+  private var ipv6OnlyOverrides: [UInt64: Bool] = [:]
 
   @discardableResult
-  public func createEndpoint(koid: UInt64, family: UInt32 = 0, proto: UInt32 = 0) -> Bool {
+  public func createEndpoint(
+    koid: UInt64, family: UInt32 = 0, proto: UInt32 = 0, dualStack: Bool = false
+  ) -> Bool {
     guard endpoints[koid] == nil else { return false }
     endpoints[koid] = .unbound
-    endpointMeta[koid] = (family, proto)
+    endpointMeta[koid] = EndpointMeta(
+      family: family, proto: proto, dualStack: family == 1 && proto <= 1 && dualStack)
     markSignalDirty(koid)
     return true
+  }
+
+  /// Whether this endpoint accepts IPv4-mapped IPv6 tuples. The creation
+  /// flag or an explicit pre-bind IpV6Only(false) enables it; an explicit
+  /// IpV6Only(true) disables it. IPv4 endpoints never widen.
+  public func endpointDualStack(_ koid: UInt64) -> Bool {
+    guard let meta = endpointMeta[koid], meta.family == 1, meta.proto <= 1 else { return false }
+    if let only = ipv6OnlyOverrides[koid] { return !only }
+    return meta.dualStack
+  }
+
+  /// §15.2 IpV6Only is pre-bind listener/connect state. Mutating it after a
+  /// tuple exists would silently change ownership of already-admitted traffic.
+  @discardableResult
+  public func setIpV6Only(_ koid: UInt64, _ only: Bool) -> EndpointError? {
+    guard let meta = endpointMeta[koid] else { return .unknownEndpoint }
+    guard meta.family == 1, meta.proto <= 1 else { return .invalidTuple }
+    guard case .unbound? = endpoints[koid] else { return .wrongState }
+    ipv6OnlyOverrides[koid] = only
+    return nil
+  }
+
+  /// Readback follows the effective dual-stack state, inverted into the
+  /// option's positive-only spelling.
+  public func ipV6Only(_ koid: UInt64) -> Bool? {
+    guard endpointMeta[koid]?.family == 1 else { return nil }
+    return !endpointDualStack(koid)
   }
 
   /// §15.2 family the endpoint was created with. Accepted children inherit
@@ -475,6 +585,11 @@ public final class NetWorker {
       }
     case .listener(let listener)?:
       pump.removeListener(listener)
+      if let alternate = listenerAlternates.removeValue(forKey: listener) {
+        pump.removeListener(alternate)
+        canonicalListeners.removeValue(forKey: alternate)
+        listenerEndpointById.removeValue(forKey: alternate)
+      }
     case .datagram?:
       pumpMailbox(koid)?.close()
       pump.removeMailbox(koid)
@@ -500,6 +615,10 @@ public final class NetWorker {
     if let tuple = boundTuples.removeValue(forKey: koid) {
       unclaimPort(koid, local: tuple.local, port: tuple.port)
     }
+    if let shadow = shadowPortClaims.removeValue(forKey: koid) {
+      unclaimPort(koid, local: shadow.local, port: shadow.port)
+    }
+    ipv6OnlyOverrides[koid] = nil
     lastSignaled[koid] = nil
     readShutEndpoints.remove(koid)
     timestampEndpoints.remove(koid)
@@ -721,11 +840,18 @@ public final class NetWorker {
   /// Endpoint objects are family-bound by §15.1: an IPv4 object never
   /// becomes an IPv6 transport through a differently shaped bind or
   /// connect, and the reverse is equally true. Dual-stack is the one
-  /// architected exception; it remains unavailable rather than silently
-  /// widening every IPv6 endpoint.
+  /// architected exception, and even it widens only explicit IPv4-mapped
+  /// spellings rather than every IPv6 endpoint.
   private func endpointAddressWidth(_ koid: UInt64) -> Int? {
     guard let family = endpointMeta[koid]?.family else { return nil }
     return family == 1 ? 16 : 4
+  }
+
+  /// Locality evidence for a surface binding. A mapped address is the IPv4
+  /// address it names; otherwise the surface tuple itself is authoritative.
+  private func localOnlyEvidence(_ koid: UInt64, local: [UInt8]) -> [UInt8] {
+    if endpointDualStack(koid), let mapped = ipv4MappedBytes(local) { return mapped }
+    return local
   }
 
   /// endpointBind: fix the local tuple on an unbound endpoint. Rechecks
@@ -745,10 +871,18 @@ public final class NetWorker {
     // endpoints bind only link-local or multicast tuples.
     let unrestricted = entitlements & Self.networkClient != 0
       || entitlements & Self.networkServer != 0
-    guard unrestricted || Self.isLocalOnlyTuple(local) else { return .denied }
+    guard unrestricted || Self.isLocalOnlyTuple(localOnlyEvidence(koid, local: local)) else { return .denied }
     guard !portConflict(koid, local: local, port: port) else { return .addressInUse }
+    let shadow = dualStackShadowLocal(koid, local: local)
+    if let shadow, portConflict(koid, local: shadow, port: port) {
+      return .addressInUse
+    }
     boundTuples[koid] = (local, port)
     claimPort(koid, local: local, port: port)
+    if let shadow {
+      claimPort(koid, local: shadow, port: port)
+      shadowPortClaims[koid] = (shadow, port)
+    }
     return nil
   }
 
@@ -871,9 +1005,17 @@ public final class NetWorker {
     // two listeners on one tuple is a conflict even when neither bind
     // claimed it — bindless listen is valid in this composition.
     guard !portConflict(koid, local: local, port: port, strict: true) else { return .addressInUse }
+    let shadowLocal = dualStackShadowLocal(koid, local: local)
+    if let shadowLocal, portConflict(koid, local: shadowLocal, port: port, strict: true) {
+      return .addressInUse
+    }
     if boundTuples[koid] == nil {
       boundTuples[koid] = (local, port)
       claimPort(koid, local: local, port: port)
+      if let shadowLocal {
+        claimPort(koid, local: shadowLocal, port: port)
+        shadowPortClaims[koid] = (shadowLocal, port)
+      }
     }
     let fastOpenAuthority: TcpFastOpenCookieAuthority?
     if pendingFastOpenEnabled(koid), let keys = fastOpenKeys {
@@ -889,18 +1031,35 @@ public final class NetWorker {
       addressId: 0
     )
     let negotiatedReceiveBytes = configuredStreamReceiveBytes(koid, fallback: receiveBytes)
-    guard
-      var listener = TcpListener(
-        serverEntitled: true, local: local, port: port, interface: UInt64(interface),
+    func makeListener(_ listenerLocal: [UInt8]) -> TcpListener? {
+      TcpListener(
+        serverEntitled: true, local: listenerLocal, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: negotiatedReceiveBytes, control: control,
         fastOpen: fastOpenAuthority,
         multipathKeys: multipathKeys ?? sessionEntropy, multipathJoin: join,
         multipathJoinParameters: multipathJoin == nil
           ? pump.makeMultipathJoinParameterResolver() : nil)
+    }
+    // Dual-stack capture exists for the wildcard binding and for an exact
+    // mapped binding. A native IPv6 binding never captures IPv4 traffic.
+    guard
+      var listener = makeListener(local)
     else { return .invalidTuple }
     listener.checksumOffload = pump.tcpChecksumOffload
     listener.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
     let id = pump.addListener(consume listener)
+    if let shadowLocal, var shadow = makeListener(shadowLocal) {
+      shadow.checksumOffload = pump.tcpChecksumOffload
+      shadow.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
+      let shadowId = pump.addListener(consume shadow)
+      listenerAlternates[id] = shadowId
+      canonicalListeners[shadowId] = id
+      listenerEndpointById[shadowId] = koid
+      if shadowPortClaims[koid] == nil {
+        claimPort(koid, local: shadowLocal, port: port)
+        shadowPortClaims[koid] = (shadowLocal, port)
+      }
+    }
     endpoints[koid] = .listener(id)
     listenerEndpointById[id] = koid
     markSignalDirty(koid)
@@ -953,11 +1112,13 @@ public final class NetWorker {
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .failure(.unknownEndpoint) : .failure(.wrongState)
     }
-    guard let width = endpointAddressWidth(koid), remote.count == width else {
+    guard let wireRemote = wireRemote(for: koid, surface: remote) else {
       return .failure(.invalidTuple)
     }
-    guard let local = wireSource(bound: boundTuples[koid]?.local, remote: remote, at: now)
+    guard let local = endpointWireSource(
+      koid, bound: boundTuples[koid]?.local, wireRemote: wireRemote, at: now)
     else { return .failure(.invalidTuple) }
+    let remote = wireRemote
     if let bound = boundTuples[koid], bound.port != 0, bound.port != localPort {
       return .failure(.invalidTuple)
     }
@@ -1011,6 +1172,9 @@ public final class NetWorker {
     // would leave the specific ephemeral port claimed forever.
     if let prior = boundTuples[koid], Self.isUnspecifiedAddress(prior.local) {
       unclaimPort(koid, local: prior.local, port: prior.port)
+      if let shadow = shadowPortClaims.removeValue(forKey: koid) {
+        unclaimPort(koid, local: shadow.local, port: shadow.port)
+      }
       boundTuples[koid] = (local, localPort)
       claimPort(koid, local: local, port: localPort)
     } else if boundTuples[koid] == nil {
@@ -1251,7 +1415,7 @@ public final class NetWorker {
   public func endpointInfo(_ koid: UInt64) -> [UInt8]? {
     adoptSession(for: koid)
     guard let binding = endpoints[koid] else { return nil }
-    let meta = endpointMeta[koid] ?? (0, 0)
+    let meta = endpointMeta[koid] ?? EndpointMeta(family: 0, proto: 0, dualStack: false)
     var state: UInt32 = 0
     var local: (bytes: [UInt8], port: UInt16) = ([], 0)
     var peer: (bytes: [UInt8], port: UInt16) = ([], 0)
@@ -1277,7 +1441,7 @@ public final class NetWorker {
         sent = mailbox.bytesSent
         received = mailbox.bytesReceived
         if !mailbox.binding.peer.isEmpty || mailbox.binding.peerPort != 0 {
-          peer = (mailbox.binding.peer, mailbox.binding.peerPort)
+          peer = (surfaceAddress(mailbox.binding.peer, for: koid), mailbox.binding.peerPort)
           state = 4
         }
       }
@@ -1301,8 +1465,8 @@ public final class NetWorker {
       case .closed, .reset, .timedOut, .idle, .none: state = 5
       }
       _ = pump.withConnectionAccess(connection) { c in
-        local = (c.path.local, c.path.localPort)
-        peer = (c.path.remote, c.path.remotePort)
+        local = (surfaceAddress(c.path.local, for: koid), c.path.localPort)
+        peer = (surfaceAddress(c.path.remote, for: koid), c.path.remotePort)
         sent = c.bytesSent
         received = c.bytesReceived
       }
@@ -1601,11 +1765,16 @@ public final class NetWorker {
     guard let width = endpointAddressWidth(koid), local.count == width else { return .invalidTuple }
     let unrestricted = entitlements & Self.networkClient != 0
       || entitlements & Self.networkServer != 0
-    guard unrestricted || Self.isLocalOnlyTuple(local) else { return .denied }
+    guard unrestricted || Self.isLocalOnlyTuple(localOnlyEvidence(koid, local: local)) else { return .denied }
     guard !portConflict(koid, local: local, port: port) else { return .addressInUse }
+    let shadow = dualStackShadowLocal(koid, local: local)
+    if let shadow, portConflict(koid, local: shadow, port: port) {
+      return .addressInUse
+    }
     let family: IpFamily = width == 16 ? .v6 : .v4
     var binding = UdpEndpoint(process: process, family: family, port: port, limit: packets)
     binding.local = local
+    binding.dualStack = endpointDualStack(koid)
     guard
       let mailbox = UdpMailbox(
         koid: koid, binding: binding, interface: interface, epoch: epoch,
@@ -1626,6 +1795,10 @@ public final class NetWorker {
     pump.addMailbox(mailbox)
     boundTuples[koid] = (local, port)
     claimPort(koid, local: local, port: port)
+    if let shadow {
+      claimPort(koid, local: shadow, port: port)
+      shadowPortClaims[koid] = (shadow, port)
+    }
     endpoints[koid] = .datagram
     markSignalDirty(koid)
     return nil
@@ -1643,7 +1816,9 @@ public final class NetWorker {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
     guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
-    guard let local = wireSource(bound: mailbox.binding.local, remote: destination, at: now)
+    guard let destination = wireRemote(for: koid, surface: destination),
+      let local = endpointWireSource(
+        koid, bound: mailbox.binding.local, wireRemote: destination, at: now)
     else { return .invalidTuple }
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .denied
@@ -1697,7 +1872,9 @@ public final class NetWorker {
     guard let mailbox = pumpMailbox(koid) else { return .failed(.unknownEndpoint) }
     guard let bridge else { return .unavailable }
     guard payloadBytes > 0,
-      let local = wireSource(bound: mailbox.binding.local, remote: destination, at: now)
+      let destination = wireRemote(for: koid, surface: destination),
+      let local = endpointWireSource(
+        koid, bound: mailbox.binding.local, wireRemote: destination, at: now)
     else { return .failed(.invalidTuple) }
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .failed(.denied)
@@ -1799,7 +1976,7 @@ public final class NetWorker {
     }
     guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
     guard !mailbox.binding.local.isEmpty,
-      destination.count == (mailbox.binding.family == .v4 ? 4 : 16)
+      wireRemote(for: koid, surface: destination) != nil
     else { return .invalidTuple }
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .denied
@@ -1833,7 +2010,10 @@ public final class NetWorker {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
     guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
-    guard peerPort != 0, peer.count == (mailbox.binding.family == .v4 ? 4 : 16) else {
+    guard peerPort != 0,
+      let wirePeer = wireRemote(for: koid, surface: peer),
+      endpointWireSource(koid, bound: mailbox.binding.local, wireRemote: wirePeer, at: clock) != nil
+    else {
       return .invalidTuple
     }
     mailbox.binding.peer = peer
@@ -2511,7 +2691,9 @@ public final class NetWorker {
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
-        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit,
+        accept: { connection, listener in
+          self.promotions.append((connection: connection, listener: self.canonicalListeners[listener] ?? listener))
+        }, datagramPermit: datagramPermit,
         publish: publish,
         checksumValidated: checksumReceiveOffload && input.offloads & 1 != 0,
         icmp6ErrorSource: { replyDestination, originalDestination in
@@ -2559,7 +2741,9 @@ public final class NetWorker {
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
-        accept: { self.promotions.append((connection: $0, listener: $1)) },
+        accept: { connection, listener in
+          self.promotions.append((connection: connection, listener: self.canonicalListeners[listener] ?? listener))
+        },
         datagramPermit: datagramPermit, publish: publish,
         icmp6ErrorSource: { replyDestination, originalDestination in
           self.icmp6ErrorSource(

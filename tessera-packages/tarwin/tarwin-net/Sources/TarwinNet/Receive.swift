@@ -57,6 +57,10 @@ public struct UdpEndpoint: Equatable {
   /// Enforcement happens at the interface's loopback decision; the endpoint
   /// only records the choice. Default true, the socket-standard default.
   public var multicastLoop = true
+  /// IPv6 endpoint surface that also admits IPv4 wire traffic (LibTessera
+  /// DualStack). Wire tuples remain IPv4; surface presentation maps them
+  /// back to ::ffff/96 at the endpoint boundary.
+  public var dualStack = false
   public internal(set) var receives: [RegisteredReceive] = []
   public internal(set) var first: Int = 0
   public internal(set) var count: Int = 0
@@ -100,9 +104,24 @@ public struct UdpEndpoint: Equatable {
     default: return .noMatch
     }
   }
+  private func surfaceMatch(_ bound: [UInt8], wire: [UInt8]) -> Bool {
+    if bound.isEmpty || bound.allSatisfy({ $0 == 0 }) { return true }
+    if bound.count == wire.count { return bound == wire }
+    guard dualStack, bound.count == 16, wire.count == 4,
+      let mapped = ipv4MappedBytes(bound)
+    else { return false }
+    return mapped == wire
+  }
+
+  private func groupMatch(_ destination: [UInt8]) -> Bool {
+    groups.contains(destination)
+      || (destination.count == 4 && groups.contains(ipv4MappedAddress(destination)))
+  }
+
   func matches(_ d: Datagram, _ bytes: [UInt8], _ iface: UInt64) -> Bool {
     let width = d.family == .v4 ? 4 : 16
     let start = d.family == .v4 ? 12 : 8
+    let source = Array(bytes[start..<(start + width)])
     let destination = Array(bytes[(start + width)..<(start + 2 * width)])
     let multicast =
       d.family == .v4 ? destination[0] & 0xf0 == 0xe0 : destination[0] == 0xff
@@ -111,11 +130,12 @@ public struct UdpEndpoint: Equatable {
     // IP_ADD_MEMBERSHIP semantics. Unicast falls to the local binding.
     let localMatch =
       multicast
-      ? groups.contains(destination)
-      : addressMatches(bytes, start + width, width, local) || groups.contains(destination)
-    return d.family == family && d.destinationPort == port
+      ? groupMatch(destination)
+      : surfaceMatch(local, wire: destination) || groupMatch(destination)
+    let familyMatch = d.family == family || (family == .v6 && dualStack && d.family == .v4)
+    return familyMatch && d.destinationPort == port
       && (interfaceId == 0 || interfaceId == iface) && (peerPort == 0 || peerPort == d.sourcePort)
-      && addressMatches(bytes, start, width, peer)
+      && surfaceMatch(peer, wire: source)
       && localMatch
   }
   /// Hop limit for a datagram to `destination` when the route offers

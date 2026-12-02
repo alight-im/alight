@@ -11,30 +11,43 @@ private func probeHardening(for architecture: ProbeArchitecture) -> UInt64 {
 private let elfTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
 private let elfCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
 
+private func nativeEntryFixture(_ architecture: ProbeArchitecture) -> (code: [UInt8], entry: UInt64) {
+  switch architecture {
+  case .x64:
+    return ([0x90, 0x90, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xc3], 3)
+  case .aarch64:
+    // Four filler bytes, BTI c, then RET (little-endian instruction words).
+    return ([0, 0, 0, 0, 0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6], 4)
+  case .rv64:
+    // Four filler bytes, LPAD label zero, then uncompressed RET.
+    return ([0, 0, 0, 0, 0x17, 0, 0, 0, 0x67, 0x80, 0, 0], 4)
+  }
+}
+
 private func emissionFixture(
   architecture: ProbeArchitecture,
   terms: [ProbeTerm],
-  maps: [ProbeMapShape],
-  entryOffset: UInt64 = 3
-) -> (result: ProbeImageEmission, bytes: [UInt8])? {
+  maps: [ProbeMapShape]
+) -> (result: ProbeImageEmission, bytes: [UInt8], entry: UInt64, code: [UInt8])? {
+  let native = nativeEntryFixture(architecture)
   let manifestLength = ProbeManifestLayout.headerBytes
     + UInt64(maps.count) * ProbeManifestLayout.mapBytes
   guard let plan = planProbeELFImage(
-    codeBytes: UInt64(elfCode.count), entryOffset: entryOffset,
+    codeBytes: UInt64(native.code.count), entryOffset: native.entry,
     manifestBytes: manifestLength)
   else { return nil }
   var output = [UInt8](repeating: 0, count: Int(plan.imageBytes))
   let result = emitVerifiedProbeELFImage(
     terms: terms, hook: .tracepoint, hookIdentifier: 77,
     maps: maps, architecture: architecture, train: elfTrain, hardening: probeHardening(for: architecture),
-    codeBytes: UInt64(elfCode.count), codeByte: { elfCode[Int($0)] },
-    entryOffset: entryOffset, elfFlags: 0,
+    codeBytes: UInt64(native.code.count), codeByte: { native.code[Int($0)] },
+    entryOffset: native.entry, elfFlags: 0,
     write: { offset, byte in
       guard offset < UInt64(output.count) else { return false }
       output[Int(offset)] = byte
       return true
     })
-  return (result, output)
+  return (result, output, native.entry, native.code)
 }
 
 @Test func compilePipelineBuildsCanonicalELFAroundTheVerifiedManifest() {
@@ -61,8 +74,8 @@ private func emissionFixture(
       Issue.record("emitted image rejected")
       continue
     }
-    #expect(image.entry == 0x1003)
-    #expect(image.executableBytes == UInt64(elfCode.count))
+    #expect(image.entry == 0x1000 + fixture.entry)
+    #expect(image.executableBytes == UInt64(fixture.code.count))
 
     guard let manifest = parseProbeManifest(
       image.manifestLength, { fixture.bytes[Int(image.manifestOffset + $0)] },
@@ -78,8 +91,8 @@ private func emissionFixture(
     #expect(
       manifest.map(0, read: { fixture.bytes[Int(image.manifestOffset + $0)] }) == shape)
 
-    for index in elfCode.indices {
-      #expect(fixture.bytes[0x1000 + index] == elfCode[index])
+    for index in fixture.code.indices {
+      #expect(fixture.bytes[0x1000 + index] == fixture.code[index])
     }
   }
 }

@@ -250,7 +250,10 @@ public func emitVerifiedProbeELFImage(
     })
   else { return .manifestInvalid }
   guard planProbeELFImage(
-    codeBytes: codeBytes, entryOffset: entryOffset, manifestBytes: manifestLength) != nil
+    codeBytes: codeBytes, entryOffset: entryOffset, manifestBytes: manifestLength) != nil,
+    probeEntryLandingPadValid(
+      architecture: architecture, codeBytes: codeBytes,
+      entryOffset: entryOffset, byte: codeByte)
   else { return .imageInvalid }
   let imageBytes = emitProbeELFImage(
     architecture: architecture,

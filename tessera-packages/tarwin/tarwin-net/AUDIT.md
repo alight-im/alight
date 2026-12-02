@@ -210,9 +210,11 @@ ReuseAddress.
     than silent no-ops remain where the backend lacks the mechanism: stream
     resizing no longer applies: ReceiveBuffer is exact pre-handshake state
     and SendBuffer dynamically bounds TCP/MPTCP payload occupancy. Deliberate
-    unsupported remains for IpV6Only/DualStack (no IPv4-mapped backend).
     Raw/ICMP endpoint objects are implemented as
-    system-only copy taps.
+    system-only copy taps. IPv6 TCP/UDP DualStack and pre-bind IpV6Only are
+    implemented through IPv4-mapped endpoint-surface normalization, IPv4
+    wire transport, cross-family port ownership, a passive TCP shadow
+    listener and dual-family UDP demux.
 14. ~~UDP broadcast send absent~~ FIXED. Broadcast is a datagram-only u32
     gate; limited-broadcast egress rejects unless enabled, while multicast
     is never miscounted as broadcast.

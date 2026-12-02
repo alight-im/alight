@@ -1737,3 +1737,182 @@ final class NetWorkerStreamEmissionOptionTests: XCTestCase {
     XCTAssertEqual(worker.dscp(70), 1)
   }
 }
+
+// MARK: - IPv4-mapped dual-stack endpoints
+
+final class NetWorkerDualStackTests: XCTestCase {
+  private let client: UInt64 = 1 << 1
+  private let server: UInt64 = 1 << 2
+  private let wildcard6: [UInt8] = [UInt8](repeating: 0, count: 16)
+
+  private func mapped(_ v4: [UInt8]) -> [UInt8] { ipv4MappedAddress(v4) }
+
+  private func makeWorker() -> NetWorker {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!,
+      InterfaceAddress(
+        family: .v6,
+        bytes: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        prefixLength: 64)!,
+    ])
+    return worker
+  }
+
+  func testDualStackUdpSendsMappedDestinationAsIPv4AndReceivesIPv4() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 1, family: 1, proto: 1, dualStack: true))
+    XCTAssertNil(worker.bindDatagramEndpoint(
+      1, process: 7, local: wildcard6, port: 5000, packets: 4, bytes: 8192,
+      entitlements: client | server))
+    XCTAssertNil(worker.sendDatagramTo(
+      1, destination: mapped([10, 0, 0, 2]), destinationPort: 6000, payload: [1, 2, 3],
+      hops: 64, at: 0))
+    guard let egress = worker.drainDriver().first else { return XCTFail("no datagram egress") }
+    XCTAssertEqual(egress.bytes[0] >> 4, 4, "mapped destination must use IPv4 wire transport")
+    XCTAssertEqual(Array(egress.bytes[12..<16]), [10, 0, 0, 1])
+    XCTAssertEqual(Array(egress.bytes[16..<20]), [10, 0, 0, 2])
+
+    let inbound = UdpRoute(
+      family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+      sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+    guard case .packet(let frame) = udpOutput(inbound, [9, 8]) else {
+      return XCTFail("no inbound datagram")
+    }
+    XCTAssertTrue(worker.deliver(frame))
+    worker.runPass(at: 1)
+    guard let message = worker.readMailboxMessage(1) else { return XCTFail("IPv4 input not delivered") }
+    XCTAssertEqual(message.bytes, [9, 8])
+    XCTAssertEqual(message.source, [10, 0, 0, 2], "wire evidence remains IPv4 inside the mailbox")
+    XCTAssertEqual(worker.surfaceNetAddress(message.source, for: 1), mapped([10, 0, 0, 2]))
+  }
+
+  func testIPv6OnlyUdpDoesNotReceiveIPv4() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 1, family: 1, proto: 1, dualStack: false))
+    XCTAssertNil(worker.bindDatagramEndpoint(
+      1, process: 7, local: wildcard6, port: 5000, packets: 4, bytes: 8192,
+      entitlements: client | server))
+    let inbound = UdpRoute(
+      family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+      sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+    guard case .packet(let frame) = udpOutput(inbound, [9]) else { return XCTFail("no datagram") }
+    XCTAssertTrue(worker.deliver(frame))
+    worker.runPass(at: 1)
+    XCTAssertNil(worker.readMailboxMessage(1))
+  }
+
+  func testDualStackTcpConnectMappedPeerEmitsIPv4Syn() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 2, family: 1, proto: 0, dualStack: true))
+    guard case .success = worker.connectEndpoint(
+      2, remote: mapped([10, 0, 0, 2]), remotePort: 80, localPort: 9999,
+      initialSequence: 1000, receiveBytes: 4096, retries: 3, entitlements: client, at: 0)
+    else { return XCTFail("mapped connect refused") }
+    guard let syn = worker.drainDriver().first.flatMap({ tcpSegment($0.bytes) }) else {
+      return XCTFail("no SYN")
+    }
+    XCTAssertEqual(syn.source.count, 4)
+    XCTAssertEqual(syn.destination.count, 4)
+    XCTAssertEqual(syn.source, [10, 0, 0, 1])
+    XCTAssertEqual(syn.destination, [10, 0, 0, 2])
+  }
+
+  func testDualStackTcpListenerAcceptsIPv4ThroughShadowAndCanonicalPromotion() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 3, family: 1, proto: 0, dualStack: true))
+    XCTAssertNil(worker.bindEndpoint(3, local: wildcard6, port: 80, entitlements: server))
+    XCTAssertNil(worker.listenEndpoint(
+      3, local: wildcard6, port: 80, backlog: 4, receiveBytes: 4096, entitlements: server))
+    guard case .listener(let listener)? = worker.binding(of: 3) else {
+      return XCTFail("not listening")
+    }
+    guard let path = TcpPath(
+      local: [10, 0, 0, 2], remote: [10, 0, 0, 1], localPort: 40000, remotePort: 80,
+      mtu: 1500)
+    else { return XCTFail("bad path") }
+    worker.deliver(path.encode(500, 0, 2, 4096, [], []))
+    worker.runPass(at: 1)
+    guard let synAck = worker.drainDriver().first.flatMap({ tcpSegment($0.bytes) }) else {
+      return XCTFail("IPv4 SYN did not reach dual-stack listener")
+    }
+    worker.deliver(path.encode(501, synAck.sequence &+ 1, 16, 4096, [], []))
+    worker.runPass(at: 2)
+    guard let promoted = worker.takePromotion(forListener: listener) else {
+      return XCTFail("shadow promotion not canonicalized to the primary listener")
+    }
+    guard let acceptedPath = worker.pump.withConnectionAccess(promoted, { $0.path }) else {
+      return XCTFail("accepted connection missing")
+    }
+    XCTAssertEqual(acceptedPath.remote, [10, 0, 0, 2])
+    XCTAssertEqual(worker.surfaceNetAddress(acceptedPath.remote, for: 3), mapped([10, 0, 0, 2]))
+  }
+
+  func testIPv6OnlyOptionIsPrebindStateAndControlsAdmission() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 4, family: 1, proto: 1, dualStack: true))
+    XCTAssertFalse(worker.ipV6Only(4) ?? true)
+    XCTAssertNil(worker.setIpV6Only(4, true))
+    XCTAssertTrue(worker.ipV6Only(4) ?? false)
+    XCTAssertNil(worker.bindDatagramEndpoint(
+      4, process: 7, local: wildcard6, port: 5100, packets: 4, bytes: 8192,
+      entitlements: client))
+    XCTAssertEqual(worker.setIpV6Only(4, false), .wrongState)
+  }
+
+
+  func testDualStackIcmpErrorMatchesMappedLocalAndPeer() {
+    let pump = NetPump(capacity: 4)
+    var binding = UdpEndpoint(process: 101, family: .v6, port: 5000, limit: 1)
+    binding.local = mapped([10, 0, 0, 1])
+    binding.peer = mapped([10, 0, 0, 2])
+    binding.peerPort = 6000
+    binding.dualStack = true
+    pump.addMailbox(UdpMailbox(koid: 1, binding: binding, interface: 5, epoch: 1, packets: 1, bytes: 128)!)
+    let error = IcmpError(
+      family: .v4, kind: .portUnreachable, originalFamily: .v4, originalProtocol: 17,
+      originalSource: [10, 0, 0, 1], originalDestination: [10, 0, 0, 2],
+      sourcePort: 5000, destinationPort: 6000)
+    XCTAssertEqual(pump.inputIcmpError(error, at: 1), .udpNotified)
+    XCTAssertEqual(pump.mailbox(1)?.takeIcmpError(), .portUnreachable)
+  }
+
+  func testMappedMulticastBindUsesIPv4LocalityEvidence() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 7, family: 1, proto: 1, dualStack: true))
+    XCTAssertNil(worker.bindDatagramEndpoint(
+      7, process: 7, local: mapped([239, 0, 0, 1]), port: 5400, packets: 4, bytes: 8192,
+      entitlements: NetWorker.networkLocal))
+  }
+
+
+  func testExactMappedUdpBindCannotConnectNativeIPv6Peer() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 8, family: 1, proto: 1, dualStack: true))
+    XCTAssertNil(worker.bindDatagramEndpoint(
+      8, process: 7, local: mapped([10, 0, 0, 1]), port: 5500, packets: 4, bytes: 8192,
+      entitlements: client))
+    XCTAssertEqual(
+      worker.connectDatagram(
+        8,
+        peer: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+        peerPort: 6000),
+      .invalidTuple)
+    XCTAssertNil(
+      worker.connectDatagram(8, peer: mapped([10, 0, 0, 2]), peerPort: 6000))
+  }
+
+  func testDualStackWildcardOwnsTheIPv4WildcardPort() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 5, family: 1, proto: 1, dualStack: true))
+    XCTAssertNil(worker.bindDatagramEndpoint(
+      5, process: 7, local: wildcard6, port: 5200, packets: 4, bytes: 8192,
+      entitlements: client))
+    XCTAssertTrue(worker.createEndpoint(koid: 6, family: 0, proto: 1))
+    XCTAssertEqual(
+      worker.bindDatagramEndpoint(
+        6, process: 7, local: [10, 0, 0, 1], port: 5200, packets: 4, bytes: 8192,
+        entitlements: client),
+      .addressInUse)
+  }
+}

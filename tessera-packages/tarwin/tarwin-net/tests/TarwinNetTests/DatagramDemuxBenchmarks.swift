@@ -181,4 +181,29 @@ final class DatagramDemuxBenchmarkTests: XCTestCase {
     XCTAssertEqual(pump.mailbox(1)?.takeIcmpError(), .portUnreachable)
     XCTAssertNil(pump.mailbox(2)?.takeIcmpError())
   }
+
+  func testDualStackInputCostDoesNotScanUnrelatedMailboxes() {
+    let pump = NetPump(capacity: 4)
+    var binding = UdpEndpoint(process: 101, family: .v6, port: 9, limit: 1)
+    binding.local = Array(repeating: 0, count: 16)
+    binding.dualStack = true
+    pump.addMailbox(UdpMailbox(koid: 1, binding: binding, interface: 5, epoch: 1, packets: 1, bytes: 128)!)
+    let bytes = packet(to: 9)
+    XCTAssertEqual(input(pump, bytes), .denied)
+
+    for index in 0..<512 {
+      pump.addMailbox(mailbox(koid: UInt64(index + 10), port: UInt16(20_000 + index)))
+    }
+    var failures = 0
+    let iterations = 20_000
+    let start = Self.nanoseconds()
+    for _ in 0..<iterations {
+      if input(pump, bytes) != .denied { failures += 1 }
+    }
+    let elapsed = Self.nanoseconds() - start
+    XCTAssertEqual(failures, 0)
+    print("UDP dual-stack demux: \(Double(elapsed) / Double(iterations)) ns per input")
+    XCTAssertLessThan(Double(elapsed) / Double(iterations), 200_000)
+  }
+
 }

@@ -104,6 +104,19 @@ public enum RvExtensionBit {
   public static let svinval: UInt64 = 75
 }
 
+/// Optional rv64 CPU features exactly as Tarwin uses them. The raw bits are a
+/// Tarwin evidence set, not the discovery snapshot's extension numbering.
+public struct RvOptionalProcessorFeatures: OptionSet, Sendable {
+  public let rawValue: UInt8
+  public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+  public static let sv57 = Self(rawValue: 1 << 0)
+  public static let smmtt = Self(rawValue: 1 << 1)
+  public static let hardwareEntropy = Self(rawValue: 1 << 2)
+  public static let vectorCrypto = Self(rawValue: 1 << 3)
+  public static let svvptc = Self(rawValue: 1 << 4)
+}
+
 public struct RvProcessorFeatures {
   /// Every mandatory extension of the RVA23U64 user-profile closure plus the
   /// Zicfiss/Zicfilp pair TVISA adds to rv64.base, validated as one exact set.
@@ -128,6 +141,7 @@ public struct RvProcessorFeatures {
   // Optional features are exact hart-local facts. Before use, the SMP
   // composition intersects this set across every online hart: Tarwin §5.1
   // counts a feature as present only when every hart has it.
+  public let optionalFeatures: RvOptionalProcessorFeatures
   public let sv57: Bool
   public let smmtt: Bool
   public let hardwareEntropy: Bool
@@ -217,10 +231,72 @@ public struct RvProcessorFeatures {
       && has(RvExtensionBit.zvknhb) && has(RvExtensionBit.zacas)
       && has(RvExtensionBit.zfh) && has(RvExtensionBit.zvfh)
     svvptc = has(RvExtensionBit.svvptc)
+    var optional = RvOptionalProcessorFeatures()
+    if sv57 { optional.insert(.sv57) }
+    if smmtt { optional.insert(.smmtt) }
+    if hardwareEntropy { optional.insert(.hardwareEntropy) }
+    if vectorCrypto { optional.insert(.vectorCrypto) }
+    if svvptc { optional.insert(.svvptc) }
+    optionalFeatures = optional
     vectorLengthBytes = v[6]
 
     // SBI 2.0: the spec-version return carries major in bits 30...24.
     let sbiMajor = (v[4] >> 24) & 0x7f
     sbi2 = sbiMajor >= 2
+  }
+}
+
+/// Cross-hart admission evidence for one rv64 SMP machine. Tarwin §5.1 makes
+/// a machine unsupported when any hart misses the mandatory closure, and an
+/// optional feature usable only when every online hart has it. RVV adds one
+/// stronger architectural constraint: the machine context is sized by the
+/// implementation's `vlenb`, so migration requires one nonzero power-of-two
+/// length on every hart (decision AR-022).
+///
+/// The accumulator is fixed storage and performs no allocation. The hart
+/// enumerator folds each online hart's validated snapshot into it before
+/// optional hardware behavior is published.
+public struct RvProcessorSetFeatures: Sendable {
+  public private(set) var hartCount: UInt32 = 0
+  public private(set) var mandatoryOnEveryHart = true
+  public private(set) var commonOptionalFeatures = RvOptionalProcessorFeatures()
+  public private(set) var uniformVectorLengthBytes: UInt64? = nil
+
+  public init() {}
+
+  /// Fold one online hart into the machine-wide evidence. Membership in the
+  /// online-hart set is enumerator composition state; this value treats every
+  /// insertion as one distinct hart and fails closed on count overflow.
+  public mutating func insert(_ hart: RvProcessorFeatures) {
+    if hartCount == UInt32.max {
+      mandatoryOnEveryHart = false
+      return
+    }
+    let first = hartCount == 0
+    hartCount += 1
+    mandatoryOnEveryHart = mandatoryOnEveryHart && hart.mandatoryComplete
+
+    if first {
+      commonOptionalFeatures = hart.optionalFeatures
+      uniformVectorLengthBytes = hart.vectorLengthValid ? hart.vectorLengthBytes : nil
+    } else {
+      commonOptionalFeatures.formIntersection(hart.optionalFeatures)
+      if uniformVectorLengthBytes != hart.vectorLengthBytes || !hart.vectorLengthValid {
+        uniformVectorLengthBytes = nil
+      }
+    }
+  }
+
+  /// No empty or heterogeneous-VLEN set is a supported Tarwin machine. A
+  /// nonnil uniform length is already valid: invalid per-hart evidence and
+  /// heterogeneous evidence both clear the optional during insertion.
+  public var supportsTarwin: Bool {
+    hartCount != 0 && mandatoryOnEveryHart && uniformVectorLengthBytes != nil
+  }
+
+  /// Machine-wide optional-feature evidence. Feature use additionally needs
+  /// the controlling composition to enable and validate that feature.
+  public func featureIsMachineWide(_ feature: RvOptionalProcessorFeatures) -> Bool {
+    supportsTarwin && !feature.isEmpty && commonOptionalFeatures.isSuperset(of: feature)
   }
 }

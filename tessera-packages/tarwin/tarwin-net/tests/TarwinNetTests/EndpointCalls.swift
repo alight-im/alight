@@ -205,10 +205,10 @@ final class EndpointCallsTests: XCTestCase {
         0)
       XCTAssertEqual(ctx.worker.binding(of: koid) != nil, true)
     }
-    // DualStack is meaningful only on IPv6 and is unsupported with no
-    // IPv4-mapped backend; on IPv4 it is malformed.
+    // DualStack is meaningful on IPv6; on IPv4 it is malformed.
     result = invoke(&provider, TarwinCall.endpointCreate, [1, 0, 2])
-    XCTAssertEqual(result.status, 10 | (6 << 32))
+    XCTAssertEqual(result.status, 0)
+    XCTAssertNotEqual(result.first, 0)
     result = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 2])
     XCTAssertEqual(result.status, 1 | (6 << 32))
   }
@@ -480,6 +480,31 @@ final class EndpointCallsTests: XCTestCase {
       let badLength = invoke(&provider, TarwinCall.endpointSetOption, [handle, 0, 0x2000, length])
       XCTAssertEqual(badLength.status, 1 | (6 << 32))
     }
+  }
+
+
+  func testIpV6OnlyOptionRoundtripThroughProvider() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = 1 << 1
+    var provider = EndpointSyncCalls(ctx)
+    let created = invoke(&provider, TarwinCall.endpointCreate, [1, 1, 2])
+    XCTAssertEqual(created.status, 0)
+    let handle = created.first
+    let koid = ctx.koidByHandle[handle]!
+    XCTAssertFalse(ctx.worker.ipV6Only(koid) ?? true)
+    ctx.userMemory[0x2100] = [1, 0, 0, 0]
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointSetOption, [handle, 21, 0x2100, 4]).status, 0)
+    XCTAssertTrue(ctx.worker.ipV6Only(koid) ?? false)
+    ctx.userMemory[0x3100] = [0, 0, 0, 0]
+    let got = invoke(&provider, TarwinCall.endpointGetOption, [handle, 21, 0x3100, 4])
+    XCTAssertEqual(got.status, 0)
+    XCTAssertEqual(ctx.userMemory[0x3100], [1, 0, 0, 0])
+    ctx.userMemory[0x4100] = netAddress(1, 5300, [UInt8](repeating: 0, count: 16))
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointBind, [handle, 0x4100]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.endpointSetOption, [handle, 21, 0x2100, 4]).status,
+      23 | (6 << 32))
   }
 
   func testWrongHandleTypeRejected() {

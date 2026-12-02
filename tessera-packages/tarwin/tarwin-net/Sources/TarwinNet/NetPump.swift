@@ -1375,6 +1375,16 @@ public final class NetPump {
     case noMailbox
   }
 
+
+  private func udpWireMatch(_ bound: [UInt8], wire: [UInt8], dualStack: Bool) -> Bool {
+    if bound.isEmpty || bound.allSatisfy({ $0 == 0 }) { return true }
+    if bound.count == wire.count { return bound == wire }
+    guard dualStack, bound.count == 16, wire.count == 4,
+      let mapped = ipv4MappedBytes(bound)
+    else { return false }
+    return mapped == wire
+  }
+
   /// ICMP error demux: the quoted datagram is one this stack sent, so its
   /// source/destination ARE the connection's local/remote — no reversal.
   @discardableResult
@@ -1389,12 +1399,11 @@ public final class NetPump {
         // The quoted packet is one this endpoint sent: its source is the
         // mailbox's local, its destination the peer. A fixed peer must
         // match exactly; an unbound local matches any source address.
-        if !binding.local.isEmpty, !binding.local.allSatisfy({ $0 == 0 }),
-          binding.local != error.originalSource
-        { continue }
+        guard udpWireMatch(binding.local, wire: error.originalSource, dualStack: binding.dualStack)
+        else { continue }
         if !binding.peer.isEmpty || binding.peerPort != 0 {
           guard binding.peerPort == destinationPort,
-            binding.peer.isEmpty || binding.peer == error.originalDestination
+            udpWireMatch(binding.peer, wire: error.originalDestination, dualStack: binding.dualStack)
           else { continue }
         }
         signalObjects.insert(.datagram(koid))
@@ -1469,23 +1478,31 @@ public final class NetPump {
     mailboxDemuxIndex[udpDemuxKey(family: family, port: port)] ?? []
   }
 
+  private func udpDemuxFamilies(_ binding: UdpEndpoint) -> [IpFamily] {
+    binding.family == .v6 && binding.dualStack ? [.v6, .v4] : [binding.family]
+  }
+
+  private func udpDemuxKeys(_ binding: UdpEndpoint) -> [UInt32] {
+    udpDemuxFamilies(binding).map { udpDemuxKey(family: $0, port: binding.port) }
+  }
+
   private func removeMailboxFromDemuxIndex(_ mailbox: UdpMailbox) {
-    let key = udpDemuxKey(family: mailbox.binding.family, port: mailbox.binding.port)
-    guard var koids = mailboxDemuxIndex[key],
-      let position = koids.firstIndex(of: mailbox.koid)
-    else { return }
-    koids.remove(at: position)
-    if koids.isEmpty { mailboxDemuxIndex.removeValue(forKey: key) } else { mailboxDemuxIndex[key] = koids }
+    for key in udpDemuxKeys(mailbox.binding) {
+      guard var koids = mailboxDemuxIndex[key],
+        let position = koids.firstIndex(of: mailbox.koid)
+      else { continue }
+      koids.remove(at: position)
+      if koids.isEmpty { mailboxDemuxIndex.removeValue(forKey: key) } else { mailboxDemuxIndex[key] = koids }
+    }
   }
 
   /// Register a mailbox for input demux. Keyed by koid; registration order
   /// inside one family+port candidate set is demux order. Replacement of a
   /// koid retires the old binding's index entry before installing the new one.
   public func addMailbox(_ mailbox: UdpMailbox) {
-    let key = udpDemuxKey(family: mailbox.binding.family, port: mailbox.binding.port)
+    let keys = udpDemuxKeys(mailbox.binding)
     if let existing = mailboxes[mailbox.koid] {
-      let oldKey = udpDemuxKey(family: existing.binding.family, port: existing.binding.port)
-      if oldKey == key {
+      if udpDemuxKeys(existing.binding) == keys {
         // Same koid and same demux key: replacing the object does not disturb
         // its existing registration-order position.
         mailboxes[mailbox.koid] = mailbox
@@ -1494,7 +1511,9 @@ public final class NetPump {
       removeMailboxFromDemuxIndex(existing)
     }
     mailboxes[mailbox.koid] = mailbox
-    mailboxDemuxIndex[key, default: []].append(mailbox.koid)
+    for key in keys {
+      mailboxDemuxIndex[key, default: []].append(mailbox.koid)
+    }
   }
 
   /// Live lookup for composition seams resolving endpoint objects to

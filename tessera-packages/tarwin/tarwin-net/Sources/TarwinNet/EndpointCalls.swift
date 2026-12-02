@@ -180,10 +180,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func create(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let family = words[0], proto = words[1], options = words[2]
     guard family <= 1, proto <= 3, options & ~3 == 0 else { return endpointCallError(1) }
-    // IPv4-mapped dual-stack has no backend in this package. §15.3 permits
-    // Unsupported for a backend lack; silently treating it as IPv6-only
-    // would be a correctness bug.
-    if options & 2 != 0 { return endpointCallError(family == 1 ? 10 : 1) }
+    // DualStack is meaningful only on an IPv6 endpoint: it permits the
+    // IPv4-mapped surface form while the transport itself remains IPv4.
+    if options & 2 != 0, family != 1 { return endpointCallError(1) }
     let entitlements = context.callerEntitlements()
     if proto >= 2 {
       guard entitlements & NetWorker.networkRaw != 0 else { return endpointCallError(5) }
@@ -193,7 +192,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     guard let minted = context.mintEndpoint(rights: TarwinRights.defaultCreated) else { return endpointCallError(32) }
     guard context.worker.createEndpoint(
-      koid: minted.koid, family: UInt32(family), proto: UInt32(proto))
+      koid: minted.koid, family: UInt32(family), proto: UInt32(proto),
+      dualStack: options & 2 != 0)
     else { return endpointCallError(32) }
     // §15.2 EndpointOptions: ReuseAddress bit0 permits port sharing when
     // both endpoints carry it.
@@ -400,7 +400,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           return true
         }
         guard worker.createEndpoint(
-          koid: minted.koid, family: worker.endpointFamily(koid) ?? 0, proto: 0)
+          koid: minted.koid, family: worker.endpointFamily(koid) ?? 0, proto: 0,
+          dualStack: worker.endpointDualStack(koid))
         else {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(32, 6), result0: 0, result1: 0, aux: 0)
@@ -409,11 +410,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         worker.rebindStream(minted.koid, connection: connection, inheritingFrom: koid)
         // out_peer: the promoted connection's remote tuple, §15.2 layout.
         if let path = worker.pump.withConnectionAccess(connection, { $0.path }) {
+          let surfaceRemote = worker.surfaceNetAddress(path.remote, for: minted.koid)
           var peer = [UInt8](repeating: 0, count: 32)
-          peer[0] = UInt8(path.remote.count == 4 ? 0 : 1)
+          peer[0] = UInt8(surfaceRemote.count == 4 ? 0 : 1)
           peer[4] = UInt8(path.remotePort & 0xff)
           peer[5] = UInt8(path.remotePort >> 8)
-          for (i, b) in path.remote.enumerated() { peer[8 + i] = b }
+          for (i, b) in surfaceRemote.enumerated() { peer[8 + i] = b }
           _ = ctx.copyOut(address: peerOut, bytes: peer)
         }
         ctx.postCompletion(port: port, key: key, error: 0, result0: minted.handle, result1: 0, aux: 0)
@@ -878,11 +880,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let capacity = spans.reduce(0) { $0 + $1.length }
     func writeSource(_ bytes: [UInt8], port sourcePort: UInt16) {
       guard let sourceOut else { return }
+      let surfaceBytes = worker.surfaceNetAddress(bytes, for: koid)
       var source = [UInt8](repeating: 0, count: 32)
-      source[0] = bytes.count == 4 ? 0 : 1
+      source[0] = surfaceBytes.count == 4 ? 0 : 1
       source[4] = UInt8(sourcePort & 0xff)
       source[5] = UInt8(sourcePort >> 8)
-      for (i, b) in bytes.enumerated() { source[8 + i] = b }
+      for (i, b) in surfaceBytes.enumerated() { source[8 + i] = b }
       _ = ctx.copyOut(address: sourceOut, bytes: source)
     }
     let writePayload: (ArraySlice<UInt8>) -> Bool = { payload in
@@ -1424,6 +1427,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         endpointOptionResult(worker.setBindToInterface(koid, name: raw))
       }
     }
+    if words[1] == 21 {
+      // IpV6Only: u32 boolean, meaningful only before binding/listening.
+      guard let value = copyOptionU32(words) else { return endpointCallError(1) }
+      let worker = context.worker
+      return withEndpoint(words[0], need: 512) { koid in
+        endpointOptionResult(worker.setIpV6Only(koid, value != 0))
+      }
+    }
     // KeepAlive knobs: 1 enables with the accumulated parameters, 2/3/4
     // set idle/interval/count in seconds and count. §15.3 values are u32.
     if (1...4).contains(words[1]) {
@@ -1471,6 +1482,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         encoded = u32le(mailbox.binding.multicastLoop ? 1 : 0)
       case 15:
         encoded = u32le(worker.receiveTimestamps(koid) ? 1 : 0)
+      case 21:
+        guard let only = worker.ipV6Only(koid) else { return endpointCallError(10) }
+        encoded = u32le(only ? 1 : 0)
       case 14:
         guard let seconds = worker.linger(koid) else { return endpointCallError(23) }
         encoded = u32le(seconds)

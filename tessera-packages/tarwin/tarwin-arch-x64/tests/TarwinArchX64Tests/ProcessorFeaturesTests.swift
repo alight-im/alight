@@ -155,3 +155,79 @@ import TarwinArchX64
     cpuid7EDX: UInt64(1) << 24, xsaveSubleaf1EAX: xfd, xcr0Low32: xcr0)
   #expect(tileOnly.usableLazyAMX && !tileOnly.bf16 && !tileOnly.int8)
 }
+
+@Test func machineWideAdmissionIntersectsOptionalFactsAndVirtualizationEvidence() {
+  func controlMSR(_ allowedOnes: [Int]) -> UInt64 {
+    var result: UInt64 = 0
+    for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
+    return result
+  }
+  let pin = controlMSR([7]), primary = controlMSR([31]), secondary = controlMSR([1, 7])
+  let eptCap = (UInt64(1) << 6) | (UInt64(1) << 14)
+  func vmx(_ complete: Bool = true) -> X64HypervisorEvidence {
+    X64HypervisorEvidence(
+      vmxCPUID: true,
+      pinBasedControls: complete ? pin : 0,
+      primaryControls: complete ? primary : 0,
+      secondaryControls: complete ? secondary : 0,
+      eptVpidCapability: complete ? eptCap : 0,
+      svmCPUID: false, svmFeaturesEDX: 0)
+  }
+  func svm(_ complete: Bool = true) -> X64HypervisorEvidence {
+    X64HypervisorEvidence(
+      vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
+      eptVpidCapability: 0, svmCPUID: true,
+      svmFeaturesEDX: complete ? UInt64(1) | (UInt64(1) << 13) : 0)
+  }
+  func target(pks: Bool, la57: Bool, ibpb: Bool, dropX2APIC: Bool = false) -> X64TargetFeatures {
+    var snapshot = [UInt64](repeating: 0, count: 32)
+    snapshot[0] = 13
+    snapshot[4] = 0x80000007
+    let required = [
+      (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
+      (11, [4, 5, 9]),
+      (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]),
+      (18, [0, 5]), (23, [8]), (24, [0, 1, 2]),
+    ]
+    for (row, bits) in required {
+      for bit in bits { snapshot[row] |= UInt64(1) << UInt64(bit) }
+    }
+    if pks { snapshot[14] |= UInt64(1) << 31 }
+    if la57 { snapshot[14] |= UInt64(1) << 16 }
+    if ibpb { snapshot[15] |= UInt64(1) << 26 }
+    if dropX2APIC { snapshot[10] &= ~(UInt64(1) << 21) }
+    return snapshot.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+
+  let first = X64CPUFeatureEvidence(target: target(pks: true, la57: true, ibpb: true), hypervisor: vmx())
+  let second = X64CPUFeatureEvidence(target: target(pks: false, la57: true, ibpb: true), hypervisor: vmx())
+  var machine = X64ProcessorSetFeatures()
+  machine.insert(first)
+  #expect(machine.featureIsMachineWide(.supervisorProtectionKeys))
+  machine.insert(second)
+
+  #expect(machine.cpuCount == 2)
+  #expect(machine.supportsTarwin)
+  #expect(machine.machineWideHypervisorInterface)
+  #expect(!machine.featureIsMachineWide(.supervisorProtectionKeys))
+  #expect(machine.featureIsMachineWide(.la57))
+  #expect(machine.featureIsMachineWide(.indirectBranchPredictionBarrier))
+
+  var mixed = X64ProcessorSetFeatures()
+  mixed.insert(first)
+  mixed.insert(X64CPUFeatureEvidence(target: target(pks: true, la57: true, ibpb: true), hypervisor: svm()))
+  #expect(mixed.supportsTarwin)
+  #expect(!mixed.machineWideHypervisorInterface)
+
+  var deficient = X64ProcessorSetFeatures()
+  deficient.insert(first)
+  deficient.insert(X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true, dropX2APIC: true), hypervisor: vmx()))
+  #expect(!deficient.supportsTarwin)
+
+  var noVirtualization = X64ProcessorSetFeatures()
+  noVirtualization.insert(X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true), hypervisor: vmx(false)))
+  #expect(!noVirtualization.supportsTarwin)
+  #expect(X64ProcessorSetFeatures().supportsTarwin == false)
+}
