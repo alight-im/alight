@@ -61,6 +61,38 @@ final class TcpConnectionTests: XCTestCase {
       XCTAssertEqual(c.state, .closed)
     }
   }
+
+  func testReceiverSwsReopensWireWindowOnlyAfterMssIncrement() {
+    let syn = tcpSegment(
+      wire(.max, [], flags: 18, options: [2, 4, 0, 3], ack: 5, window: 60000))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 8, control: .cubic)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(0, Array(repeating: 7, count: 8), ack: 5, window: 60000))!, at: 2) {
+        _ in true
+      })
+    var windows: [UInt32] = []
+    func pump(_ now: UInt64) {
+      XCTAssertTrue(
+        c.pump(at: now) { bytes in
+          if let segment = tcpSegment(bytes) { windows.append(UInt32(segment.window)) }
+          return true
+        })
+    }
+    pump(2)
+    windows.removeAll()
+    for (index, expected) in [0, 0, 3].enumerated() {
+      XCTAssertEqual(c.read(upTo: 1) { _ in true }, 1)
+      pump(UInt64(3 + index))
+      XCTAssertEqual(windows.last, UInt32(expected))
+      windows.removeAll()
+    }
+  }
+
   func testRetryBudgetAndAbortNeverPublishAfterTerminalState() {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 33092, remotePort: 80, mtu: 1500)!

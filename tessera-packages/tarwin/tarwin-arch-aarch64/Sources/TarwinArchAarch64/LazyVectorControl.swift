@@ -6,7 +6,7 @@
 /// the EL1-enable bit must also be set. These helpers therefore treat every
 /// unit as one exact two-bit pair and never leave the architecturally partial
 /// forms to chance. Unrelated CPACR bits are preserved exactly.
-public enum ArmUserVectorAccessUnit: UInt8, CaseIterable, Sendable {
+public enum ArmUserVectorAccessUnit: UInt8, Sendable {
   case ordinaryFloatingPoint = 0
   case sve = 1
   case sme = 2
@@ -32,7 +32,7 @@ public struct ArmUserVectorAccessMask: OptionSet, Sendable {
     }
   }
 
-  public static var ordinaryUserThread: Self { [.ordinaryFloatingPoint] }
+  public static var ordinaryUserThread: Self { .ordinaryFloatingPoint }
 }
 
 private func armCPACRPair(for unit: ArmUserVectorAccessUnit) -> UInt64 {
@@ -66,8 +66,9 @@ private func armCPACRUnitHasPartialEncoding(_ value: UInt64, _ unit: ArmUserVect
 /// did not come from this composition. Returning nil lets publication fail
 /// closed instead of silently normalizing unknown machine state.
 public func armCPACRUserAccessMask(_ value: UInt64) -> ArmUserVectorAccessMask? {
-  for unit in ArmUserVectorAccessUnit.allCases
-  where armCPACRUnitHasPartialEncoding(value, unit)
+  if armCPACRUnitHasPartialEncoding(value, .ordinaryFloatingPoint)
+    || armCPACRUnitHasPartialEncoding(value, .sve)
+    || armCPACRUnitHasPartialEncoding(value, .sme)
   {
     return nil
   }
@@ -76,6 +77,25 @@ public func armCPACRUserAccessMask(_ value: UInt64) -> ArmUserVectorAccessMask? 
   if armCPACRUnitEnabled(value, .sve) { result.insert(.sve) }
   if armCPACRUnitEnabled(value, .sme) { result.insert(.sme) }
   return result
+}
+
+private func armCPACRMaskContains(_ mask: ArmUserVectorAccessMask, _ unit: ArmUserVectorAccessUnit) -> Bool {
+  switch unit {
+  case .ordinaryFloatingPoint: mask.contains(.ordinaryFloatingPoint)
+  case .sve: mask.contains(.sve)
+  case .sme: mask.contains(.sme)
+  }
+}
+
+private func armCPACRWriteUnit(
+  _ value: inout UInt64, unit: ArmUserVectorAccessUnit, enabled: Bool
+) {
+  let pair = armCPACRPair(for: unit)
+  if enabled {
+    value |= pair
+  } else {
+    value &= ~pair
+  }
 }
 
 /// Construct the CPACR value for one incoming user thread. Every named pair
@@ -87,19 +107,11 @@ public func armCPACRValue(
   current: UInt64, userAccess: ArmUserVectorAccessMask
 ) -> UInt64 {
   var result = current
-  for unit in ArmUserVectorAccessUnit.allCases {
-    let pair = armCPACRPair(for: unit)
-    let enabled = switch unit {
-    case .ordinaryFloatingPoint: userAccess.contains(.ordinaryFloatingPoint)
-    case .sve: userAccess.contains(.sve)
-    case .sme: userAccess.contains(.sme)
-    }
-    if enabled {
-      result |= pair
-    } else {
-      result &= ~pair
-    }
-  }
+  armCPACRWriteUnit(
+    &result, unit: .ordinaryFloatingPoint,
+    enabled: armCPACRMaskContains(userAccess, .ordinaryFloatingPoint))
+  armCPACRWriteUnit(&result, unit: .sve, enabled: armCPACRMaskContains(userAccess, .sve))
+  armCPACRWriteUnit(&result, unit: .sme, enabled: armCPACRMaskContains(userAccess, .sme))
   return result
 }
 

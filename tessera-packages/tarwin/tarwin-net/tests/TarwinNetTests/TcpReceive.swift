@@ -131,6 +131,19 @@ final class TcpReceiveTests: XCTestCase {
     XCTAssertEqual(w.read(upTo: 9) { Array($0) == [5, 6, 7] }, 3)
     XCTAssertTrue(w.atEnd)
   }
+
+  func testReceiverSwsWithholdsSmallWindowReopensUntilMssIncrement() {
+    var w = TcpReceiveWindow(next: 100, capacity: 8, sackNegotiated: false, swsMss: 3)!
+    _ = w.receive(tcpSegment(wire(100, Array(repeating: 7, count: 8)))!) { _ in true }
+    XCTAssertEqual(w.acknowledgement.window, 0)
+    XCTAssertEqual(w.read(upTo: 1) { _ in true }, 1)
+    XCTAssertEqual(w.acknowledgement.window, 0)
+    XCTAssertEqual(w.read(upTo: 1) { _ in true }, 1)
+    XCTAssertEqual(w.acknowledgement.window, 0)
+    XCTAssertEqual(w.read(upTo: 1) { _ in true }, 1)
+    XCTAssertEqual(w.acknowledgement.window, 3)
+  }
+
   func testOverlappingWindowMatchesIndependentFirstArrivalOracle() {
     let origin: UInt32 = 0xffff_ff8a
     var w = TcpReceiveWindow(next: origin, capacity: 24, maxGaps: 24, sackNegotiated: true)!

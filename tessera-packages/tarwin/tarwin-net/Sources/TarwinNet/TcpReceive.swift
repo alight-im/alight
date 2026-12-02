@@ -20,20 +20,34 @@ public struct TcpReceiveAck: Equatable {
 public struct TcpReceiveWindow: ~Copyable {
   private var base: UInt32, head: Int = 0, ready: Int = 0, fin: Int?, bytes: [UInt8],
     spans: [Range<Int>] = []
-  private let limit: Int, sack: Bool
-  public init?(next: UInt32, capacity: Int, maxGaps: Int = 16, sackNegotiated: Bool) {
-    guard (1...1_048_576).contains(capacity), (1...32).contains(maxGaps) else { return nil }
+  /// Free bytes the application has already returned but which RFC 9293
+  /// receiver SWS avoidance does not yet advertise. The right edge therefore
+  /// moves in MSS-sized (or half-buffer) increments rather than trailing every
+  /// small read.
+  private var withheld = 0
+  private let limit: Int, sack: Bool, swsThreshold: Int
+  public init?(
+    next: UInt32, capacity: Int, maxGaps: Int = 16, sackNegotiated: Bool,
+    swsMss: Int? = nil
+  ) {
+    guard (1...1_048_576).contains(capacity), (1...32).contains(maxGaps),
+      swsMss == nil || swsMss! > 0
+    else { return nil }
     base = next
     limit = maxGaps
     sack = sackNegotiated
     bytes = Array(repeating: 0, count: capacity)
     spans.reserveCapacity(limit)
+    // RFC 9293 §3.8.6.2.2: open the right edge only when the unadvertised
+    // reduction reaches min(1/2 RCV.BUFF, Eff.snd.MSS). Without a connection
+    // MSS the half-buffer term is the conservative whole threshold.
+    swsThreshold = max(1, min(capacity / 2, swsMss ?? capacity))
   }
   public var acknowledgement: TcpReceiveAck {
     let closed = fin == ready
     return TcpReceiveAck(
       next: base &+ UInt32(ready) &+ (closed ? 1 : 0),
-      window: closed ? 0 : UInt32(bytes.count - ready), finished: closed,
+      window: closed ? 0 : UInt32(max(0, bytes.count - ready - withheld)), finished: closed,
       sacks: sack
         ? spans.prefix(4).compactMap {
           SackBlock(left: base &+ UInt32($0.lowerBound), right: base &+ UInt32($0.upperBound))
@@ -133,7 +147,9 @@ public struct TcpReceiveWindow: ~Copyable {
       for i in spans.indices { spans[i] = (spans[i].lowerBound - n)..<(spans[i].upperBound - n) }
       left -= n
       done += n
+      withheld += n
     }
+    if withheld >= swsThreshold { withheld = 0 }
     return done
   }
 }

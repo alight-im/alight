@@ -2,10 +2,10 @@
 ///
 /// Tarwin §8.3 gives per-CPU exception stacks the same 32 KiB size as an
 /// aarch64 thread kernel stack. The entry assembly additionally requires a
-/// pinned per-CPU control block at TPIDR_EL1 whose first three words are the
-/// stack top, entry-owned nesting count and user-GCS publication gate. This
-/// value proves both halves of that topology before vector installation; it
-/// does not install TPIDR_EL1 or the vector table itself.
+/// pinned per-CPU control block at TPIDR_EL1 whose first four words are the
+/// stack top, entry-owned nesting count, user-GCS publication gate and MTE
+/// publication gate. This value proves both halves of that topology before
+/// vector installation; it does not install TPIDR_EL1 or the vector table itself.
 public struct ArmPerCPUExceptionStack: Sendable {
   public static let pageBytes: UInt64 = 16384
   public static let stackBytes: UInt64 = 32768
@@ -79,12 +79,14 @@ public struct ArmPerCPUExceptionStack: Sendable {
     self.stackPhysical = stackPhysical
   }
 
-  /// Initialize the three assembly-owned control words in pinned memory for
+  /// Initialize the four assembly-owned control words in pinned memory for
   /// this CPU. The caller must pass storage for the control block validated
   /// above, perform this before vector installation, and publish TPIDR_EL1
-  /// only after all three words are visible. Offset eight is zero because no
+  /// only after all four words are visible. Offset eight is zero because no
   /// exception frame is active; offset sixteen is zero until FEAT_GCS has
-  /// been proven machine-wide and user GCS execution has been enabled.
+  /// been proven machine-wide and user GCS execution has been enabled; offset
+  /// twenty-four is zero until machine-wide MTE admission and its exact kernel
+  /// checking mode have been programmed.
   @unsafe public func initializeControlWords(
     _ words: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {

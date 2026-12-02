@@ -14,10 +14,12 @@ public enum ArmTrapLayout {
 }
 
 /// Per-CPU control words consumed directly by the exception-entry assembly at
-/// TPIDR_EL1. The block itself is pinned private kernel memory. Offsets zero
-/// and eight must be initialized before vector installation. Offset sixteen
-/// is zero until the SMP composition has proved FEAT_GCS machine-wide and
-/// enabled user GCS execution; only then may it publish `userGCSActive`.
+/// TPIDR_EL1. The block itself is pinned private kernel memory. Offsets zero,
+/// eight and twenty-four must be initialized before vector installation.
+/// Offset sixteen is zero until the SMP composition has proved FEAT_GCS
+/// machine-wide and enabled user GCS execution; only then may it publish
+/// `userGCSActive`. Offset twenty-four remains zero until machine-wide MTE
+/// admission and exact checking-mode programming permit its controlled bits.
 public enum ArmPerCPUExceptionLayout {
   public static let exceptionStackTop = 0
   public static let exceptionNesting = 8
