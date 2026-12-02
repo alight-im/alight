@@ -15,8 +15,8 @@ import KCore
   @_extern(c, "tarwin_aarch64_read_cnthp_cval") private func readCNTHPCompare() -> UInt64
   @_extern(c, "tarwin_aarch64_write_cnthp_cval") private func writeCNTHPCompare(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_write_cnthp_tval") private func writeCNTHPTimerValue(_ value: UInt64)
-  @_extern(c, "tarwin_aarch64_rndr") private func readRNDR() -> UInt64
-  @_extern(c, "tarwin_aarch64_rndrrs") private func readRNDRRS() -> UInt64
+  @_extern(c, "tarwin_aarch64_rndr_checked") private func readRNDRChecked(_ out: UInt64) -> UInt64
+  @_extern(c, "tarwin_aarch64_rndrrs_checked") private func readRNDRRSChecked(_ out: UInt64) -> UInt64
   @_extern(c, "tarwin_aarch64_read_id_registers") private func readIDRegisters(_ out: UInt64)
   @_extern(c, "tarwin_aarch64_read_hcr") private func readHCR() -> UInt64
   @_extern(c, "tarwin_aarch64_write_hcr") private func writeHCR(_ value: UInt64)
@@ -93,11 +93,29 @@ import KCore
   public func armWriteEL2PhysicalTimerCompare(_ value: UInt64) { writeCNTHPCompare(value) }
   public func armWriteEL2PhysicalTimerValue(_ value: UInt64) { writeCNTHPTimerValue(value) }
 
-  /// Raw FEAT_RNG outputs. Use requires the machine-wide RNG proof in
-  /// `ArmProcessorSetFeatures`; these primitives deliberately perform no
+  /// Read one FEAT_RNG output word into caller-owned aligned storage.
+  /// Returns false for the architecture's transient failure indication and
+  /// leaves the output word unchanged. The boolean is mandatory evidence:
+  /// RNDR/RNDRRS encode success in NZCV and do not reserve a value in the
+  /// random word itself. Use requires machine-wide RNG proof in
+  /// `ArmProcessorSetFeatures`; the primitives deliberately perform no
   /// probing because the register encodings are absent before the feature.
-  public func armHardwareRandomWord() -> UInt64 { readRNDR() }
-  public func armHardwareRandomReseededWord() -> UInt64 { readRNDRRS() }
+  @unsafe public func armHardwareRandomWord(
+    into word: UnsafeMutablePointer<UInt64>
+  ) -> Bool {
+    guard UInt(bitPattern: word) & 7 == 0 else { return false }
+    return readRNDRChecked(UInt64(UInt(bitPattern: word))) != 0
+  }
+
+  /// Read one freshly reseeded FEAT_RNG output word. This is the entropy
+  /// primitive for seed material; ordinary RNDR output is a conditioned DRBG
+  /// word and is not equivalent evidence for reseeding another generator.
+  @unsafe public func armHardwareRandomReseededWord(
+    into word: UnsafeMutablePointer<UInt64>
+  ) -> Bool {
+    guard UInt(bitPattern: word) & 7 == 0 else { return false }
+    return readRNDRRSChecked(UInt64(UInt(bitPattern: word))) != 0
+  }
 
   /// Fill at least seventeen words in the exact order consumed by
   /// `ArmProcessorFeatures`.  The caller owns pinned writable kernel memory;
