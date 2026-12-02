@@ -93,10 +93,9 @@ public struct PciFunctionEvidence: Equatable {
   public let securityCapabilities: PciConfigSecurityCapabilityList?
   /// The decoded ATS/PRI/PASID evidence, including the control/status state
   /// enumeration found. Non-nil even when all three capabilities are absent
-  /// whenever the extended chain was valid; nil means there was no extended
-  /// decode (a conventional function, no extended space or a malformed
-  /// chain). `svaDiscoveryRejection` is the exact body decode failure when
-  /// the chain was valid but the SVA registers themselves were malformed.
+  /// whenever the extended chain was valid; nil means there was no decode
+  /// (a conventional function or no extended space) or decoding failed.
+  /// `svaDiscoveryRejection` is the exact chain or body decode failure.
   public let svaFacts: PciSvaConfigurationFacts?
   public let svaDiscoveryRejection: PciSvaDiscoveryRejection?
 
@@ -282,10 +281,18 @@ public func probePciFunction<A: PciEnumerationAccess>(
           acsControl = UInt16(read(&access, offset + 4) >> 16)
           break
         }
-      case .failure:
+      case .failure(let chainRejection):
         // A chain the kernel cannot parse proves nothing: no ACS assurance,
         // and no configuration write filter can be built for the function.
         security = nil
+        switch chainRejection {
+        case .malformedConfigurationRead:
+          svaRejection = .malformedConfigurationRead
+        case .malformedExtendedCapabilityList:
+          svaRejection = .malformedExtendedCapabilityList
+        case .capabilityListCycle:
+          svaRejection = .capabilityListCycle
+        }
       }
     }
   }
