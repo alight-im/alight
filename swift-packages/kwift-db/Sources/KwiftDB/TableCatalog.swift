@@ -106,8 +106,14 @@ public actor TableCatalog {
   public func query(_ query: Query) async throws -> [Document] {
     try await ensureCurrent(query.table)
     let chosen = try Self.validate(query)
+    if query.limit == 0 { return [] }
     let range = try Self.sourceRange(table: query.table, chosen: chosen)
-    let candidates = try await readCandidates(query.table, chosen: chosen, range: range)
+    let candidates = try await readCandidates(
+      query.table,
+      chosen: chosen,
+      range: range,
+      scanLimit: Self.sourceOrderedLimit(query, chosen: chosen)
+    )
     let filtered = try candidates.filter { try Self.matches(query.conditions, row: $0, schema: query.table.schema) }
     let ordered = try filtered.sorted { try Self.rowPrecedes($0, $1, query: query) }
     let limited = query.limit.map { Array(ordered.prefix(max(0, $0))) } ?? ordered
@@ -213,8 +219,60 @@ public actor TableCatalog {
     }
   }
 
-  private func readCandidates(_ table: Table, chosen: TablePlan, range: KeyRange) async throws -> [Document] {
-    let entries = try await session.scanKeys(from: range.start, to: range.end)
+  /// The number of source candidates a limited query may read when the
+  /// source's key order is exactly the query's result order and the source
+  /// range accounts for every condition. Any residual predicate, descending
+  /// term or ordering that does not follow the source key needs rows after the
+  /// first `limit` candidates, so those queries keep their whole-range scan.
+  private static func sourceOrderedLimit(_ query: Query, chosen: TablePlan) -> Int? {
+    guard let limit = query.limit, limit > 0 else { return nil }
+    let accountedConditions = chosen.equalityCount + (chosen.range == nil ? 0 : 1)
+    guard query.conditions.count == accountedConditions else { return nil }
+    let constantColumns = Set(chosen.equalities.map(\.column))
+    let keyColumns = chosen.indexPosition.map { query.table.schema.indexes[$0].columns } ?? query.table.schema.primaryKey
+    let everyIndexColumnMustBeOrdered = chosen.indexPosition != nil
+    guard keyOrderMatchesResultOrder(
+      orders: query.orders,
+      keyColumns: keyColumns,
+      constantColumns: constantColumns,
+      everyUnconstrainedColumnMustBeOrdered: everyIndexColumnMustBeOrdered
+    ) else { return nil }
+    return limit
+  }
+
+  /// Compares the requested ordering with a primary or secondary key's
+  /// ascending byte order. Equality-constrained leading columns are constant
+  /// across the scanned range, so they need not be ordered explicitly. The
+  /// primary key is always the query's final tie-break, making its remaining
+  /// columns compatible after the explicit orders end; secondary-index columns
+  /// are not part of that tie-break, so every non-constant one must be explicit.
+  private static func keyOrderMatchesResultOrder(
+    orders: [Order],
+    keyColumns: [String],
+    constantColumns: Set<String>,
+    everyUnconstrainedColumnMustBeOrdered: Bool
+  ) -> Bool {
+    var orderIndex = 0
+    for column in keyColumns {
+      if orderIndex < orders.count, orders[orderIndex].column == column {
+        guard orders[orderIndex].direction == .ascending else { return false }
+        orderIndex += 1
+      } else if constantColumns.contains(column) {
+        continue
+      } else if everyUnconstrainedColumnMustBeOrdered || orderIndex < orders.count {
+        return false
+      }
+    }
+    return orderIndex == orders.count
+  }
+
+  private func readCandidates(_ table: Table, chosen: TablePlan, range: KeyRange, scanLimit: Int? = nil) async throws -> [Document] {
+    let entries: [KeyValue]
+    if let scanLimit {
+      entries = try await session.scanPrefix(from: range.start, to: range.end, count: scanLimit)
+    } else {
+      entries = try await session.scanKeys(from: range.start, to: range.end)
+    }
     if let indexPosition = chosen.indexPosition {
       var seen = Set<Data>()
       var rowKeys: [[UInt8]] = []

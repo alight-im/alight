@@ -29,6 +29,149 @@ struct DatabaseScanPrefixTests {
     try await database.close()
   }
 
+  @Test func limitedPrimaryQueryUsesTheBoundedSessionScan() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "database-query-prefix-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let database = try Database(directory: root)
+    let catalog = TableCatalog(session: PrefixOnlySession(database: database))
+    let table = try await Self.writeEntries(through: catalog)
+
+    let rows = try await catalog.query(Query(table: table, limit: 5))
+
+    #expect(rows.compactMap { $0["id"] } == (0..<5).map { Value.number(Number(Int64($0))) })
+    try await database.close()
+  }
+
+  /// The common page shape — one equality-constrained primary-key prefix and
+  /// ascending order on the next key column — follows the stored key order.
+  /// Its limit can therefore bound the storage scan itself.
+  @Test func limitedCompoundPrimaryQueryUsesTheBoundedSessionScan() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "database-compound-query-prefix-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let database = try Database(directory: root)
+    let catalog = TableCatalog(session: PrefixOnlySession(database: database))
+    let schema = try TableSchema(
+      name: "tenantEntries",
+      columns: [
+        Column(name: "tenant", type: .text),
+        Column(name: "id", type: .number),
+      ],
+      primaryKey: ["tenant", "id"]
+    )
+    let table = try await catalog.create(schema)
+    for tenant in ["a", "z"] {
+      for row in 0..<10 {
+        try await catalog.insert(try Document([
+          DocumentField("tenant", .text(tenant)),
+          DocumentField("id", .number(Number(Int64(row)))),
+        ]), into: table)
+      }
+    }
+
+    let rows = try await catalog.query(Query(
+      table: table,
+      conditions: [.compare(Comparison(column: "tenant", relation: .equal, value: .text("a")))],
+      orders: [Order(column: "id")],
+      limit: 4
+    ))
+
+    #expect(rows.compactMap { $0["id"] } == (0..<4).map { Value.number(Number(Int64($0))) })
+    try await database.close()
+  }
+
+  /// A secondary index already emits rows in indexed-column then primary-key
+  /// order. When that is the query's ordering, a limit bounds the index scan;
+  /// the indexed rows themselves are then read as one batch.
+  @Test func limitedIndexOrderedQueryUsesTheBoundedSessionScan() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "database-index-query-prefix-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let database = try Database(directory: root)
+    let catalog = TableCatalog(session: PrefixOnlySession(database: database))
+    let schema = try TableSchema(
+      name: "members",
+      columns: [
+        Column(name: "id", type: .number),
+        Column(name: "group", type: .text),
+        Column(name: "ordinal", type: .number),
+      ],
+      primaryKey: ["id"],
+      indexes: [IndexSchema(name: "byGroup", columns: ["group", "ordinal"])]
+    )
+    let table = try await catalog.create(schema)
+    for row in 0..<12 {
+      try await catalog.insert(try Document([
+        DocumentField("id", .number(Number(Int64(row)))),
+        DocumentField("group", .text(row % 2 == 0 ? "even" : "odd")),
+        DocumentField("ordinal", .number(Number(Int64(row)))),
+      ]), into: table)
+    }
+
+    let rows = try await catalog.query(Query(
+      table: table,
+      conditions: [.compare(Comparison(column: "group", relation: .equal, value: .text("even")))],
+      orders: [Order(column: "ordinal")],
+      limit: 3
+    ))
+
+    #expect(rows.compactMap { $0["ordinal"] } == [0, 2, 4].map { Value.number(Number(Int64($0))) })
+    try await database.close()
+  }
+
+  /// A limit must never discard candidates before a residual predicate has
+  /// filtered them. The matching rows are deliberately after the first two
+  /// primary-key candidates, so truncating the scan at the limit would answer
+  /// an empty page instead of these rows.
+  @Test func residualPredicateReadsBeyondInitialLimitedCandidates() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "database-residual-query-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let database = try Database(directory: root)
+    let catalog = database.tables()
+    let schema = try TableSchema(
+      name: "filteredEntries",
+      columns: [
+        Column(name: "id", type: .number),
+        Column(name: "payload", type: .text),
+      ],
+      primaryKey: ["id"]
+    )
+    let table = try await catalog.create(schema)
+    for row in 1...20 {
+      try await catalog.insert(try Document([
+        DocumentField("id", .number(Number(Int64(row)))),
+        DocumentField("payload", .text(row >= 18 ? "wanted" : "other")),
+      ]), into: table)
+    }
+
+    let rows = try await catalog.query(Query(
+      table: table,
+      conditions: [
+        .compare(Comparison(column: "id", relation: .greater, value: .number(Number(Int64(0))))),
+        .compare(Comparison(column: "payload", relation: .equal, value: .text("wanted"))),
+      ],
+      orders: [Order(column: "id")],
+      limit: 2
+    ))
+
+    #expect(rows.compactMap { $0["id"] } == [18, 19].map { Value.number(Number(Int64($0))) })
+    try await database.close()
+  }
+
   /// A recorded run keeps invalidation to the page it actually read. When the
   /// catalog falls back to a whole-range scan, rows after the page are inside
   /// the recorded range and every later write to them invalidates the query.
