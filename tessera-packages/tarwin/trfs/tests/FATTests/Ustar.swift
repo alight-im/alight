@@ -88,12 +88,19 @@ private func readLinkThroughServer<M: VolumeMedia>(
   serverCall(.readLink, volume: volume, node: node, capacity: capacity, status: status)
 }
 
+private func executableOnPath(_ name: String, fileManager: FileManager) -> String? {
+  for directory in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+    let path = URL(fileURLWithPath: String(directory)).appendingPathComponent(name).path
+    if fileManager.isExecutableFile(atPath: path) { return path }
+  }
+  return nil
+}
+
 final class UstarTests: XCTestCase {
   func testIndependentUstarWithSplitPrefixThroughFileRead() throws {
     let fm = FileManager.default
-    let exe = "/usr/bin/bsdtar"
-    guard fm.isExecutableFile(atPath: exe) else {
-      throw XCTSkip("bsdtar required for independent archive fixture")
+    guard let exe = executableOnPath("tar", fileManager: fm) else {
+      throw XCTSkip("tar required for independent archive fixture")
     }
     let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let source = tmp.appendingPathComponent("src")

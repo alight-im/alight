@@ -16,6 +16,8 @@ for symbol in \
   tarwin_rv64_secondary_entry \
   tarwin_rv64_context_init \
   tarwin_rv64_context_switch \
+  tarwin_rv64_fp_save \
+  tarwin_rv64_fp_restore \
   tarwin_rv64_trap_entry \
   tarwin_rv64_sret_frame \
   tarwin_rv64_user_load8 \
@@ -132,15 +134,15 @@ test "$(grep -c '^[^:]*:.*fld' "$out/disassembly")" -ge 64
 # and carries vlenb as heterogeneous-migration evidence. LLVM's disassembler
 # does not render every vector mnemonic in this toolchain, so cross-assembly
 # is the encoding check and these are exact source-boundary checks.
-test "$(grep -c 'vs8r[.]v' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 4
-test "$(grep -c 'vl8re8[.]v' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 4
-test "$(grep -c 'csrr t0, vtype' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
-test "$(grep -c 'csrr t0, vl' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
-test "$(grep -c 'csrr t0, vstart' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
-test "$(grep -c 'csrr t0, vcsr' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
-test "$(grep -c 'vsetvl x0, t1, t0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
-test "$(grep -c 'csrw vstart' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
-test "$(grep -c 'csrw vcsr' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
+test "$(grep -c 'vs8r[.]v' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 8
+test "$(grep -c 'vl8re8[.]v' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 8
+test "$(grep -c 'csrr t0, vtype' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'csrr t0, vl' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'csrr t0, vstart' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'csrr t0, vcsr' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'vsetvl x0, t1, t0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 2
+test "$(grep -c 'csrw vstart' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'csrw vcsr' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
 test "$(grep -c 'csrr a0, vlenb' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
 test "$(grep -c 'vmv[.]v[.]i v0, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
 test "$(grep -c 'vmv[.]v[.]i v8, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1

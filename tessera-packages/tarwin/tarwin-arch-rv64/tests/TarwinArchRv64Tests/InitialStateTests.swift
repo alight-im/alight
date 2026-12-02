@@ -69,6 +69,26 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
       sv57: false) == nil)
 }
 
+@Test func kernelFloatingPointStorageFollowsTheMachineVectorWidth() {
+  for vlenb in [16 as UInt64, 32, 64] {
+    #expect(Rv64KernelFloatingPointLayout.size(vlenb: vlenb)
+      == Rv64KernelFloatingPointLayout.fixedHeaderBytes + Int(32 * vlenb))
+    let size = Rv64KernelFloatingPointLayout.size(vlenb: vlenb)!
+    #expect(Rv64KernelFloatingPointLayout.validStorage(
+      address: 0x20000, count: size, vlenb: vlenb))
+    #expect(Rv64KernelFloatingPointLayout.validStorage(
+      address: 0x20000, count: size + 4096, vlenb: vlenb))
+    #expect(!Rv64KernelFloatingPointLayout.validStorage(
+      address: 0x20020, count: size, vlenb: vlenb))
+    #expect(!Rv64KernelFloatingPointLayout.validStorage(
+      address: 0x20000, count: size - 1, vlenb: vlenb))
+    #expect(!Rv64KernelFloatingPointLayout.validStorage(
+      address: 0, count: size, vlenb: vlenb))
+  }
+  #expect(Rv64KernelFloatingPointLayout.size(vlenb: 0) == nil)
+  #expect(Rv64KernelFloatingPointLayout.size(vlenb: 24) == nil)
+}
+
 @Test func kernelStackAndPerCPUAllocationShapesAreTheArchitectureContract() {
   guard let allocation = rvKernelStackAllocation(shadowBytes: 8192) else {
     Issue.record("valid rv64 stack allocation rejected")

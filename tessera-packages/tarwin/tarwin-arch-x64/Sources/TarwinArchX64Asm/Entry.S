@@ -496,6 +496,38 @@ tarwin_x64_context_switch:
     ret
 8:  ud2
 
+/* Standalone ordinary floating-point/vector copies for the scheduler's
+ * @KernelFloatingPoint bracket.  The storage is independent of both machine
+ * contexts and user trap frames: one 64-byte-aligned 1,024-byte standard
+ * XSAVE image.  x87|SSE|AVX is Tarwin's eager ordinary-state mask; AMX and
+ * other optional XSAVE components are deliberately outside this bracket and
+ * remain lazy per-thread state.  Interrupt/nesting ownership and the restore
+ * obligation are scheduler composition invariants, not hidden policy here.
+ */
+.balign 16
+.globl tarwin_x64_fp_save
+tarwin_x64_fp_save:
+    endbr64
+    test $63, %rdi
+    jne 9f
+    mov $7, %eax
+    xor %edx, %edx
+    xsave64 (%rdi)
+    ret
+9:  ud2
+
+.balign 16
+.globl tarwin_x64_fp_restore
+tarwin_x64_fp_restore:
+    endbr64
+    test $63, %rdi
+    jne 9f
+    mov $7, %eax
+    xor %edx, %edx
+    xrstor64 (%rdi)
+    ret
+9:  ud2
+
 /* User-copy primitives.  The access and fixup symbols are the exact expected-
  * fault boundary used by the page-fault dispatcher.  SMAP is mandatory, so
  * every user access is bracketed by STAC/CLAC after composition range checks.

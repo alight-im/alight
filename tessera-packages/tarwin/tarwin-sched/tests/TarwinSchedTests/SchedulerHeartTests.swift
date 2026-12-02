@@ -3,13 +3,13 @@ import XCTest
 
 private final class Machine: SchedulerMachine {
   enum Event: Equatable {
-    case save(UInt64), restore(UInt64), fpSave(UInt64), fpRestore(UInt64), idle
+    case save(UInt64), restore(UInt64), fpSave(UInt64, Int), fpRestore(UInt64, Int), idle
   }
   var events: [Event] = []
   func save(thread: UInt64) { events.append(.save(thread)) }
   func restore(thread: UInt64) { events.append(.restore(thread)) }
-  func saveUserFPForKernel(thread: UInt64) { events.append(.fpSave(thread)) }
-  func restoreUserFPForKernel(thread: UInt64) { events.append(.fpRestore(thread)) }
+  func saveUserFPForKernel(thread: UInt64, depth: Int) { events.append(.fpSave(thread, depth)) }
+  func restoreUserFPForKernel(thread: UInt64, depth: Int) { events.append(.fpRestore(thread, depth)) }
   func enterIdle() { events.append(.idle) }
   func endCPUAccounting(executing: UInt64, charging: UInt64) {}
   func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
@@ -24,8 +24,8 @@ private final class AccountingMachine: SchedulerMachine {
   var events: [Event] = []
   func save(thread: UInt64) { events.append(.save(thread)) }
   func restore(thread: UInt64) { events.append(.restore(thread)) }
-  func saveUserFPForKernel(thread: UInt64) {}
-  func restoreUserFPForKernel(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
   func enterIdle() { events.append(.idle) }
   func endCPUAccounting(executing: UInt64, charging: UInt64) {
     events.append(.endCPU(executing: executing, charging: charging))
@@ -43,13 +43,120 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
     XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
 
-    heart.enterKernelFloatingPoint()
-    heart.leaveKernelFloatingPoint()
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    XCTAssertEqual(heart.kernelFloatingPointDepth, 1)
+    XCTAssertEqual(heart.leaveKernelFloatingPoint(now: 0), .completed(.unchanged(thread: 7)))
+    XCTAssertEqual(heart.kernelFloatingPointDepth, 0)
     XCTAssertEqual(machine.events.filter {
       if case .fpSave = $0 { return true }
       if case .fpRestore = $0 { return true }
       return false
-    }, [.fpSave(7), .fpRestore(7)])
+    }, [.fpSave(7, 0), .fpRestore(7, 0)])
+  }
+
+  func testKernelFloatingPointNestingUsesStrictLIFOFrames() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    machine.events.removeAll()
+
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    XCTAssertEqual(heart.kernelFloatingPointDepth, 2)
+    XCTAssertEqual(heart.leaveKernelFloatingPoint(now: 1), .nested(depth: 1))
+    XCTAssertEqual(heart.kernelFloatingPointDepth, 1)
+    XCTAssertEqual(heart.leaveKernelFloatingPoint(now: 2), .completed(.unchanged(thread: 7)))
+    XCTAssertEqual(heart.kernelFloatingPointDepth, 0)
+    XCTAssertEqual(machine.events, [
+      .fpSave(7, 0), .fpSave(7, 1), .fpRestore(7, 1), .fpRestore(7, 0),
+    ])
+  }
+
+  func testKernelFloatingPointDefersPreemptionUntilUserStateIsLive() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 8, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    machine.events.removeAll()
+
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    // The wake is not lost: its run-queue mutation is complete, but selection
+    // and accounting ownership cannot move while the machine still executes
+    // thread 7 with kernel FP state in live registers.
+    XCTAssertEqual(heart.wake(8, now: 1), .unchanged(thread: 7))
+    XCTAssertEqual(machine.events, [.fpSave(7, 0)])
+
+    XCTAssertEqual(
+      heart.leaveKernelFloatingPoint(now: 2), .completed(.switched(from: 7, to: 8)))
+    // The user-state restore strictly precedes the eager machine-frame save;
+    // kernel registers therefore cannot leak into thread 7's user frame.
+    XCTAssertEqual(machine.events, [
+      .fpSave(7, 0), .fpRestore(7, 0), .save(7), .restore(8),
+    ])
+  }
+
+  func testKernelFloatingPointNestedInterruptPreemptionDefersOnlyToOuterExit() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 8, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    machine.events.removeAll()
+
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    XCTAssertEqual(heart.wake(8, now: 1), .unchanged(thread: 7))
+    XCTAssertEqual(heart.leaveKernelFloatingPoint(now: 2), .nested(depth: 1))
+    XCTAssertEqual(machine.events, [.fpSave(7, 0), .fpSave(7, 1), .fpRestore(7, 1)])
+    XCTAssertEqual(
+      heart.leaveKernelFloatingPoint(now: 3), .completed(.switched(from: 7, to: 8)))
+    XCTAssertEqual(machine.events, [
+      .fpSave(7, 0), .fpSave(7, 1), .fpRestore(7, 1),
+      .fpRestore(7, 0), .save(7), .restore(8),
+    ])
+  }
+
+  func testKernelFloatingPointDepthOverflowAndUnpairedLeaveFailClosed() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    for _ in 0..<SchedulerHeart<Machine>.maximumKernelFloatingPointDepth {
+      XCTAssertTrue(heart.enterKernelFloatingPoint())
+    }
+    XCTAssertFalse(heart.enterKernelFloatingPoint())
+    XCTAssertEqual(heart.kernelFloatingPointDepth, SchedulerHeart<Machine>.maximumKernelFloatingPointDepth)
+
+    for depth in stride(from: SchedulerHeart<Machine>.maximumKernelFloatingPointDepth - 1, through: 1, by: -1) {
+      XCTAssertEqual(heart.leaveKernelFloatingPoint(now: 0), .nested(depth: depth))
+    }
+    XCTAssertEqual(heart.leaveKernelFloatingPoint(now: 0), .completed(.remainedIdle))
+    XCTAssertEqual(heart.kernelFloatingPointDepth, 0)
+    XCTAssertNil(heart.leaveKernelFloatingPoint(now: 0))
+
+    let saves = machine.events.compactMap { event -> Int? in
+      guard case .fpSave(_, let depth) = event else { return nil }
+      return depth
+    }
+    let restores = machine.events.compactMap { event -> Int? in
+      guard case .fpRestore(_, let depth) = event else { return nil }
+      return depth
+    }
+    XCTAssertEqual(saves, Array(0..<SchedulerHeart<Machine>.maximumKernelFloatingPointDepth))
+    XCTAssertEqual(restores, Array(stride(
+      from: SchedulerHeart<Machine>.maximumKernelFloatingPointDepth - 1, through: 0, by: -1)))
+  }
+
+  func testBlockingMachineTransitionsAreRejectedInsideKernelFloatingPoint() throws {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: Machine())
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    XCTAssertTrue(heart.enterKernelFloatingPoint())
+    XCTAssertNil(heart.blockRunning(now: 1))
+    XCTAssertNil(heart.remove(7, now: 1))
+    XCTAssertEqual(heart.running, 7)
+    XCTAssertEqual(heart.leaveKernelFloatingPoint(now: 2), .completed(.unchanged(thread: 7)))
+    XCTAssertEqual(heart.blockRunning(now: 3), .enteredIdle(from: 7))
   }
 
   func testRunningEffectiveClassFollowsDeadlineBudgetAndWorkIntervalBoost() throws {

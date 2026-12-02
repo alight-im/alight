@@ -75,8 +75,8 @@ private final class FrameMachine: SchedulerMachine {
   var events: [Event] = []
   func save(thread: UInt64) { events.append(.save(thread)) }
   func restore(thread: UInt64) { events.append(.restore(thread)) }
-  func saveUserFPForKernel(thread: UInt64) {}
-  func restoreUserFPForKernel(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
   func enterIdle() { events.append(.idle) }
   func endCPUAccounting(executing: UInt64, charging: UInt64) {}
   func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
