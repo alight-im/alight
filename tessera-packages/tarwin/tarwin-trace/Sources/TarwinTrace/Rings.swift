@@ -300,11 +300,16 @@ public struct PerformanceSession: ~Copyable {
     return counter.stop(disableReadAndRelease)
   }
 
-  /// Object-destruction path. After this returns true no operation on any
-  /// handle to the object can program or read the counter again. If hardware
-  /// was active it is disabled and released before the object is closed.
-  public mutating func close(caller: UInt64, _ disableReadAndRelease: (UInt64) -> UInt64) -> Bool {
-    guard usable(by: caller) else { return false }
+  /// Object-destruction path. Destruction is kernel authority, not an
+  /// operation performed through a handle: the closing process may be a
+  /// transferee that never had access to the creator's counters. Once the
+  /// last object reference is gone there is no capability left to confused-
+  /// deputy protect, so destruction releases active hardware unconditionally
+  /// and seals the payload exactly once.
+  public mutating func closeForObjectDestruction(
+    _ disableReadAndRelease: (UInt64) -> UInt64
+  ) -> Bool {
+    guard !closed else { return false }
     if counter.hardware != 0 && !counter.stop(disableReadAndRelease) { return false }
     closed = true
     return true
