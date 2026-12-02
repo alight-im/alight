@@ -79,7 +79,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
       return
     }
     XCTAssertEqual(clearWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { _ in nil })
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { _ in nil })
     }, .accepted)
     for pixelIndex in 0..<16 {
       XCTAssertEqual(pixel(target, pixelIndex * 4), [0x44, 0x33, 0x22, 0x11])
@@ -90,7 +90,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
     // A non-increasing serial is not consumed, and release of the completed
     // copy is a separate event from rendering.
     XCTAssertEqual(clearWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { _ in nil })
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { _ in nil })
     }, .notSubmitted)
     XCTAssertEqual(
       surface.release(by: 9, epoch: grant.epoch, serial: clearCommand.serial),
@@ -102,7 +102,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
       return
     }
     XCTAssertEqual(blitWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { id in
         id == 77 ? sourceGrant(pixels: sourceImage) : nil
       })
     }, .accepted)
@@ -118,7 +118,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
     let aliasWire = wireCommand(grant: grant, serial: 3, operation: .blit(78))
     target.storeBytes(of: UInt8(0xa5), as: UInt8.self)
     XCTAssertEqual(aliasWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { id in
         id == 78 ? sourceGrant(image: 78, pixels: targetImage) : nil
       })
     }, .notSubmitted)
@@ -127,22 +127,22 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
     // A resolver proof from another client, context or epoch, or one naming a
     // different local image, cannot borrow the destination lane's authority.
     XCTAssertEqual(aliasWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { id in
         id == 78 ? sourceGrant(image: 78, client: 6, pixels: sourceImage) : nil
       })
     }, .notSubmitted)
     XCTAssertEqual(aliasWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { id in
         id == 78 ? sourceGrant(image: 78, context: 45, pixels: sourceImage) : nil
       })
     }, .notSubmitted)
     XCTAssertEqual(aliasWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { id in
         id == 78 ? sourceGrant(image: 78, epoch: 8, pixels: sourceImage) : nil
       })
     }, .notSubmitted)
     XCTAssertEqual(aliasWire.withUnsafeBytes {
-      surface.submit(buffer: $0, by: 5, resolveRead: { id in
+      surface.submit(buffer: $0, by: 5, now: 1, resolveRead: { id in
         id == 78 ? sourceGrant(image: 79, pixels: sourceImage) : nil
       })
     }, .notSubmitted)
@@ -220,7 +220,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
 
     XCTAssertEqual(device.pollCommand(into: deviceBuffer), .copied)
     XCTAssertEqual(
-      surface.submit(buffer: UnsafeRawBufferPointer(deviceBuffer), by: 5) { _ in nil },
+      surface.submit(buffer: UnsafeRawBufferPointer(deviceBuffer), by: 5, now: 1) { _ in nil },
       .accepted)
     guard let rendered = surface.poll() else {
       XCTFail("software backend did not complete rendered work")
@@ -354,7 +354,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
       return
     }
     XCTAssertEqual(
-      wire.withUnsafeBytes { surface.submit(buffer: $0, by: 5) { _ in nil } },
+      wire.withUnsafeBytes { surface.submit(buffer: $0, by: 5, now: 1) { _ in nil } },
       .accepted)
     XCTAssertEqual(surface.outstanding, command)
     surface.revoke()

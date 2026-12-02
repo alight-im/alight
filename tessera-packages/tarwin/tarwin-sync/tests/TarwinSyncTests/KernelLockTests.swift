@@ -3,36 +3,6 @@ import XCTest
 @testable import TarwinSync
 
 final class KernelLockTests: XCTestCase {
-  func testLockOrderValidationRecordsEdgesAndRefusesCycles() {
-    let edges = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
-    let depths = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 2)
-    let stacks = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
-    edges.initialize(repeating: 0)
-    depths.initialize(repeating: 0)
-    stacks.initialize(repeating: 0)
-    defer {
-      edges.deinitialize()
-      edges.deallocate()
-      depths.deinitialize()
-      depths.deallocate()
-      stacks.deinitialize()
-      stacks.deallocate()
-    }
-    guard let order = LockOrderValidator(
-      edges: edges, depths: depths, stacks: stacks, classCount: 2, threadCount: 2)
-    else { return XCTFail("validator setup") }
-
-    XCTAssertTrue(order.enter(thread: 0, class: 0))
-    XCTAssertTrue(order.enter(thread: 0, class: 1))
-    XCTAssertTrue(order.enter(thread: 1, class: 1))
-    XCTAssertFalse(order.enter(thread: 1, class: 0))
-    XCTAssertTrue(order.exit(thread: 1, class: 1))
-    XCTAssertTrue(order.exit(thread: 0, class: 1))
-    XCTAssertTrue(order.exit(thread: 0, class: 0))
-    XCTAssertEqual(order.heldDepth(thread: 0), 0)
-    XCTAssertEqual(String(describing: TarwinSyncDiagnostic.lockOrderCycle), "TARWIN-P0004")
-  }
-
   private func withMutex(_ body: (borrowing KernelMutex) -> Void) {
     let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 4)
     let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)

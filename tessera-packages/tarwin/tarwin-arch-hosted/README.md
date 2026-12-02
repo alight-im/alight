@@ -46,3 +46,40 @@ Run `swift build` and `swift test`. The exception tests run an isolated helper
 process with a thread-level exception port, deliberately fault at address
 0x1000, check decoded registers/address, then test both resumption and task
 termination. No fault is deliberately raised in the XCTest process.
+
+## The hosted architecture port
+
+`TarwinArchHostedMachine` is what the hardware ports (`tarwin-arch-aarch64`
+and its siblings) are to a kernel package, for a run on the host. It depends
+only on `kcore`, builds on macOS and Linux, and lets a kernel package run
+the code it would run on hardware in its host tests:
+
+- `HostedMachine`: a fixed set of virtual CPUs, each executed by one host
+  thread at a time (`enter`/`leave`, `run(cpu:)`, `start(cpu:)`), with a
+  per-CPU base (section 8.4), an interrupt mask, an invariant counter
+  (host clock or manual) and a one-shot deadline comparator per CPU.
+- Interrupts (section 18): device lines with edge or level trigger, an
+  ordinary and a non-maskable class, acknowledge-and-mask on delivery and
+  `completeLine` to unmask; reschedule, remote-call and stop
+  inter-processor interrupts. Interrupts are delivered on the receiving
+  CPU's thread when it unmasks, polls or waits for an interrupt, never
+  asynchronously.
+- `HostedInterruptMask` (kcore's `KernelInterruptMask`) and
+  `HostedSleepBackend` (kcore's `KernelSleepLockBackend` and
+  `KernelRwLockBackend`), so kcore's locks work unchanged.
+- `HostedKernelStack` (guard page below, measured depth) and
+  `HostedMachineContext` with `switchContext(to:)` (section 8.3).
+- `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
+  checked access that fails instead of faulting, per-CPU translation
+  caches tagged by space, invalidation by inter-processor interrupt.
+- `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
+  host can guarantee; memory tagging and shadow stacks are not offered.
+
+Higher layers' boundaries (`SchedulerCounterSource`, `UserCopyPrimitive`)
+are matched member for member without importing them, so the conformance
+is an empty extension in the higher package. Choices the specification
+leaves open are rows `AH-001` onward in `../docs/decisions.md`.
+
+Tests and benchmarks: `swift test --filter TarwinArchHostedMachineTests`
+(`HostedMachineBenchmarks` prints the cost of each operation at a small
+and a large size).

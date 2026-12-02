@@ -1,0 +1,5 @@
+# Composition facts of the context-switch probe for tests/check-stack-depth.sh.
+# The probe's boot code loads SP with its own stack top before any push.
+frame _start 0
+# The only thread the probe starts runs probe_thread_main.
+calls tarwin_aarch64_thread_entry probe_thread_main

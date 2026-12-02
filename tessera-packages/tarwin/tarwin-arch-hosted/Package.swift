@@ -1,7 +1,17 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
-var targets: [Target] = []
+// `TarwinArchHostedMachine` is the hosted architecture port: virtual CPUs,
+// interrupts, stacks and contexts over host threads, on any host. The
+// `TarwinArchHosted` host services are per operating system.
+var targets: [Target] = [
+  .target(
+    name: "TarwinArchHostedMachine",
+    dependencies: [.product(name: "KCore", package: "kcore")]),
+  .testTarget(
+    name: "TarwinArchHostedMachineTests",
+    dependencies: ["TarwinArchHostedMachine", .product(name: "KCore", package: "kcore")]),
+]
 
 #if os(macOS)
 targets += [
@@ -20,6 +30,10 @@ targets += [
 
 let package = Package(
   name: "TarwinArchHosted", platforms: [.macOS(.v15)],
-  products: [.library(name: "TarwinArchHosted", targets: ["TarwinArchHosted"])],
+  products: [
+    .library(name: "TarwinArchHosted", targets: ["TarwinArchHosted"]),
+    .library(name: "TarwinArchHostedMachine", targets: ["TarwinArchHostedMachine"]),
+  ],
+  dependencies: [.package(path: "../kcore")],
   targets: targets,
   swiftLanguageModes: [.v6])

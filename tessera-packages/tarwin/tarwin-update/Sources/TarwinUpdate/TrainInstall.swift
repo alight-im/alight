@@ -1,0 +1,212 @@
+import TarwinBoot
+
+// Tarwin §29.1: installing a train. The update service has downloaded the
+// train's manifest, its boot set and the system image delta; this verifies
+// all three before anything is changed, applies the delta to a TRFS snapshot
+// in the inactive slot and marks that slot to boot next (§6.5).
+
+/// What a boot set's own signed header claims, as the boot-set verifier of
+/// §6.3 reports it after checking the signature against the platform keys.
+public struct BootSetClaims: Equatable, Sendable {
+  public let securityVersion: UInt64
+  /// The system image root the boot set authenticates.
+  public let systemRoot: Digest256
+
+  public init(securityVersion: UInt64, systemRoot: Digest256) {
+    self.securityVersion = securityVersion
+    self.systemRoot = systemRoot
+  }
+}
+
+/// The platform key chain (§25.5) as the update path uses it.
+public protocol TrainAuthority {
+  /// Whether `signature` is a valid train-key signature over `manifest`.
+  func manifestAuthentic(
+    _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> Bool
+  /// Verify a boot set's signature; nil when it does not verify.
+  func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims?
+  /// The anti-rollback floor: the platform's monotonic counter (§6.5).
+  func securityFloor() -> UInt64
+}
+
+/// TRFS as the installer uses it: one system snapshot under construction in
+/// a slot, built by reference from an existing snapshot.
+public protocol SystemSnapshotStore {
+  /// Fork a writable head from the retained snapshot `base` for `slot`.
+  /// False when `base` is not retained or the slot cannot take a head.
+  mutating func branch(from base: Digest256, slot: BootSlot) -> Bool
+  mutating func apply(_ operation: SystemDeltaOperation) -> Bool
+  /// Freeze the head and return its authenticated root digest.
+  mutating func seal() -> Digest256?
+  /// Durably make the sealed head the slot's system snapshot.
+  mutating func publish() -> Bool
+  /// Drop the head under construction; the slot keeps what it had.
+  mutating func discard()
+}
+
+/// The slot's boot set storage.
+public protocol BootSetStore {
+  /// Durably replace `slot`'s boot set.
+  mutating func write(_ bootSet: UnsafeRawBufferPointer, slot: BootSlot) -> Bool
+  /// Read `slot`'s boot set back from storage and hand it to `body`; false
+  /// when it cannot be read or `body` returns false.
+  mutating func read(slot: BootSlot, _ body: (UnsafeRawBufferPointer) -> Bool) -> Bool
+}
+
+public enum TrainInstallRefusal: Equatable {
+  case manifestMalformed
+  case manifestSignature
+  /// The train is not newer than the running one.
+  case trainNotNewer
+  /// A built-in device's driver uses a Driver API version the train's
+  /// twelve-month window excludes (DeviceKit §19.2); this is the driver.
+  case driverBlocks(RequiredDriver)
+  case bootSetCorrupt
+  /// TARWIN-B0001.
+  case bootSetSignature
+  /// TARWIN-B0002.
+  case bootSetRollback
+  /// The boot set's signed claims disagree with the manifest.
+  case bootSetMismatch
+  case deltaCorrupt
+  case deltaMalformed
+  /// The delta's roots disagree with the manifest.
+  case deltaMismatch
+  /// Slot state cannot be read; nothing was changed.
+  case slotStateUnreadable
+  /// A previously installed train is armed and has not booted yet.
+  case updatePending
+  /// The snapshot the delta applies to is not retained on this system.
+  case baseSnapshotMissing
+  case deltaApplyFailed
+  /// The built snapshot's root is not the one the train signed.
+  case snapshotRootMismatch
+  case snapshotPublishFailed
+  case bootSetWriteFailed
+  /// The inactive slot now holds a complete train but could not be armed.
+  case slotArmRejected
+  /// The arming write may or may not have persisted (§6.5).
+  case slotArmUncertain
+
+  /// The boot diagnostic number this refusal reports, or zero.
+  public var bootDiagnostic: UInt32 {
+    switch self {
+    case .bootSetSignature: return 1
+    case .bootSetRollback: return 2
+    default: return 0
+    }
+  }
+}
+
+public enum TrainInstallResult: Equatable {
+  /// `slot` holds the train and boots next; `path` is how to switch to it.
+  case installed(slot: BootSlot, path: UpdatePath)
+  case refused(TrainInstallRefusal)
+}
+
+/// The slot that is not `slot`.
+public func otherSlot(_ slot: BootSlot) -> BootSlot { slot == .a ? .b : .a }
+
+/// Check a downloaded train without changing anything. Returns the decoded
+/// manifest and validated delta view, or the refusal.
+public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
+  manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+  bootSet: UnsafeRawBufferPointer, delta deltaBytes: UnsafeRawBufferPointer,
+  running: RunningSystem, authority: borrowing A, drivers: borrowing D
+) -> (manifest: TrainManifest?, delta: SystemDelta?, refusal: TrainInstallRefusal?) {
+  // Signature first: no field of an unauthenticated manifest is interpreted.
+  guard manifestBytes.count == trainManifestBytes else {
+    return (nil, nil, .manifestMalformed)
+  }
+  guard authority.manifestAuthentic(manifestBytes, signature: signature) else {
+    return (nil, nil, .manifestSignature)
+  }
+  guard let manifest = TrainManifest(decoding: manifestBytes) else {
+    return (nil, nil, .manifestMalformed)
+  }
+  guard running.train.precedes(manifest.train) else { return (nil, nil, .trainNotNewer) }
+  if let driver = driverBlocking(train: manifest.train, inventory: drivers) {
+    return (nil, nil, .driverBlocks(driver))
+  }
+  guard UInt64(bootSet.count) == manifest.bootSetSize,
+    SHA256.hash(bootSet) == manifest.bootSetDigest
+  else { return (nil, nil, .bootSetCorrupt) }
+  let claims = authority.authenticateBootSet(bootSet)
+  switch bootSetError(
+    claims != nil, version: claims?.securityVersion ?? 0, floor: authority.securityFloor())
+  {
+  case 0: break
+  case 2: return (nil, nil, .bootSetRollback)
+  default: return (nil, nil, .bootSetSignature)
+  }
+  guard let claims, claims.securityVersion == manifest.securityVersion,
+    claims.systemRoot == manifest.targetRoot
+  else { return (nil, nil, .bootSetMismatch) }
+  guard UInt64(deltaBytes.count) == manifest.deltaSize,
+    SHA256.hash(deltaBytes) == manifest.deltaDigest
+  else { return (nil, nil, .deltaCorrupt) }
+  guard let delta = SystemDelta(deltaBytes) else { return (nil, nil, .deltaMalformed) }
+  guard delta.baseRoot == manifest.baseRoot, delta.targetRoot == manifest.targetRoot
+  else { return (nil, nil, .deltaMismatch) }
+  return (manifest, delta, nil)
+}
+
+/// Install a downloaded train into the slot the system is not running from.
+///
+/// Every check of the manifest, boot set and delta completes before the
+/// inactive slot is touched. The slot is armed only after its snapshot is
+/// published with the signed root and its boot set reads back intact, so an
+/// interruption at any point leaves the running slot bootable and selected.
+public func installTrain<
+  A: TrainAuthority, D: RequiredDriverInventory, S: SystemSnapshotStore, B: BootSetStore,
+  P: ProtectedSlotStore
+>(
+  manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+  bootSet: UnsafeRawBufferPointer, delta deltaBytes: UnsafeRawBufferPointer,
+  running: RunningSystem, authority: borrowing A, drivers: borrowing D,
+  snapshots: inout S, bootSets: inout B, slots: inout P
+) -> TrainInstallResult {
+  let verified = verifyTrain(
+    manifest: manifestBytes, signature: signature, bootSet: bootSet, delta: deltaBytes,
+    running: running, authority: authority, drivers: drivers)
+  guard let manifest = verified.manifest, let delta = verified.delta else {
+    return .refused(verified.refusal ?? .manifestMalformed)
+  }
+  guard let configuration = slots.read() else { return .refused(.slotStateUnreadable) }
+  guard configuration.active == running.slot.rawValue else { return .refused(.updatePending) }
+  let target = otherSlot(running.slot)
+
+  guard snapshots.branch(from: manifest.baseRoot, slot: target) else {
+    return .refused(.baseSnapshotMissing)
+  }
+  guard delta.forEachOperation({ snapshots.apply($0) }) else {
+    snapshots.discard()
+    return .refused(.deltaApplyFailed)
+  }
+  guard let root = snapshots.seal(), root == manifest.targetRoot else {
+    snapshots.discard()
+    return .refused(.snapshotRootMismatch)
+  }
+  guard snapshots.publish() else {
+    snapshots.discard()
+    return .refused(.snapshotPublishFailed)
+  }
+  let expected = manifest.bootSetDigest
+  let size = bootSet.count
+  guard bootSets.write(bootSet, slot: target),
+    bootSets.read(slot: target, { $0.count == size && SHA256.hash($0) == expected })
+  else { return .refused(.bootSetWriteFailed) }
+
+  guard
+    let update = VerifiedInactiveSlotUpdate(slot: target, bootSetAndSystemSnapshotVerified: true)
+  else { return .refused(.slotArmRejected) }
+  switch armProtectedSlotUpdate(&slots, update: update) {
+  case .armed:
+    return .installed(slot: target, path: updatePath(manifest: manifest, running: running))
+  case .rejected:
+    return .refused(.slotArmRejected)
+  case .persistenceUncertain:
+    return .refused(.slotArmUncertain)
+  }
+}

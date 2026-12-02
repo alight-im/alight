@@ -1,0 +1,173 @@
+import KCore
+import XCTest
+
+@testable import TarwinArchHostedMachine
+
+/// Benchmarks: each operation is timed at a small and a large size. The
+/// printed figures are the record; the assertion only catches an operation
+/// whose cost has started to grow with the size it must not depend on.
+final class HostedMachineBenchmarks: XCTestCase {
+  private func nanosPerOperation(_ iterations: Int, _ body: () -> Void) -> Double {
+    var best = Double.infinity
+    for _ in 0..<5 {
+      let start = hostMonotonicNanos()
+      for _ in 0..<iterations { body() }
+      best = min(best, Double(hostMonotonicNanos() - start) / Double(iterations))
+    }
+    return best
+  }
+
+  /// Sizes differ by well over an order of magnitude; an operation that
+  /// scanned would be many times slower at the large one.
+  private func assertFlat(_ name: String, small: Double, large: Double) {
+    print("benchmark \(name): small \(Int(small)) ns/op, large \(Int(large)) ns/op")
+    XCTAssertLessThan(large, small * 8 + 2_000, "\(name) grows with size")
+  }
+
+  func testInterruptDeliveryDoesNotGrowWithLineCount() throws {
+    func measure(lines: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: lines))
+      let last = lines - 1
+      machine.setInterruptHandler { interrupt in
+        _ = machine.completeLine(last, sequence: interrupt.sequence)
+      }
+      machine.enableLine(last, target: 0)
+      return machine.run(cpu: 0) {
+        machine.restoreInterrupts(0)
+        return nanosPerOperation(20_000) {
+          machine.raiseLine(last)
+          machine.pollInterrupts()
+        }
+      }!
+    }
+    assertFlat("raise+deliver+complete", small: try measure(lines: 8), large: try measure(lines: HostedMachine.maximumLineCount))
+  }
+
+  func testIdlePollAndMaskDoNotGrowWithMachineSize() throws {
+    func measure(cpus: Int, lines: Int) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: lines))
+      return machine.run(cpu: cpus - 1) {
+        machine.restoreInterrupts(0)
+        let poll = nanosPerOperation(200_000) { machine.pollInterrupts() }
+        let mask = nanosPerOperation(200_000) { machine.restoreInterrupts(machine.maskInterrupts()) }
+        return (poll, mask)
+      }!
+    }
+    let small = try measure(cpus: 1, lines: 0)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, lines: HostedMachine.maximumLineCount)
+    assertFlat("poll with nothing pending", small: small.0, large: large.0)
+    assertFlat("mask+restore", small: small.1, large: large.1)
+  }
+
+  func testRescheduleDoesNotGrowWithCPUCount() throws {
+    func measure(cpus: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      machine.setInterruptHandler { _ in }
+      return machine.run(cpu: 0) {
+        machine.restoreInterrupts(0)
+        return nanosPerOperation(50_000) {
+          machine.sendReschedule(to: 0)
+          machine.pollInterrupts()
+        }
+      }!
+    }
+    assertFlat("reschedule to self", small: try measure(cpus: 1), large: try measure(cpus: HostedMachine.maximumCPUCount))
+  }
+
+  func testRemoteCallRoundTrip() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2))
+    let done = Flag()
+    let thread = try XCTUnwrap(machine.start(cpu: 1) {
+      machine.restoreInterrupts(0)
+      while !done.isSet { machine.waitForInterrupt() }
+    })
+    let cost = machine.run(cpu: 0) {
+      nanosPerOperation(5_000) { machine.remoteCall(on: [1], wait: true) { _ in } }
+    }!
+    print("benchmark remote call round trip: \(Int(cost)) ns/op")
+    done.set()
+    machine.sendReschedule(to: 1)
+    thread.join()
+  }
+
+  func testParkingLotWakeDoesNotGrowWithWaitedWords() throws {
+    // Many words with a waiter each; waking one word must not look at the rest.
+    func measure(words: Int) -> Double {
+      let backend = HostedSleepBackend()
+      let storage = UnsafeMutablePointer<KernelAtomicUInt64>.allocate(capacity: words + 1)
+      for index in 0...words { (storage + index).initialize(to: KernelAtomicUInt64(0)) }
+      defer { storage.deallocate() }
+      let threads = (0..<words).compactMap { index in
+        let address = UInt(bitPattern: storage + index)
+        return HostThreadHandle(stack: nil) { _ = backend.wait64(wordAddress: address, expected: 0) }
+      }
+      for index in 0..<words {
+        while backend.lot.waiterCount(wordAddress: UInt(bitPattern: storage + index)) == 0 { usleep(50) }
+      }
+      let idle = UInt(bitPattern: storage + words)
+      let cost = nanosPerOperation(100_000) { _ = backend.wake(wordAddress: idle, count: 1) }
+      for index in 0..<words { _ = backend.wake(wordAddress: UInt(bitPattern: storage + index), count: 1) }
+      threads.forEach { $0.join() }
+      return cost
+    }
+    assertFlat("wake with other words waited on", small: measure(words: 2), large: measure(words: 200))
+  }
+
+  func testUncontendedMutexAndContextSwitch() throws {
+    let box = MutexBox(HostedSleepBackend())
+    let mutex = nanosPerOperation(200_000) {
+      _ = box.mutex.lock()
+      box.mutex.unlock()
+    }
+    print("benchmark uncontended KernelMutex lock+unlock: \(Int(mutex)) ns/op")
+
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let stop = Flag()
+    let home = Recorder<HostedMachineContext>()
+    let cost: Double = machine.run(cpu: 0) {
+      let boot = machine.currentContext!
+      home.append(boot)
+      let worker = HostedMachineContext(stack: HostedKernelStack()!) {
+        while !stop.isSet { _ = machine.switchContext(to: home.values[0]) }
+        return home.values[0]
+      }!
+      let cost = nanosPerOperation(2_000) { _ = machine.switchContext(to: worker) }
+      stop.set()
+      _ = machine.switchContext(to: worker)
+      worker.join()
+      return cost
+    }!
+    print("benchmark context switch round trip: \(Int(cost)) ns/op")
+  }
+
+  func testUserCopyDoesNotGrowWithMappedPages() throws {
+    func measure(pages: Int) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+      let space = HostedAddressSpace(machine: machine)
+      let page = space.pageBytes
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: page, alignment: page)
+      memory.initializeMemory(as: UInt8.self, repeating: 0, count: page)
+      defer { memory.deallocate() }
+      // Every user page aliases one host page: the table size is what varies.
+      for index in 0..<pages {
+        XCTAssertTrue(space.map(UInt(0x100000 + index * page), host: memory, pageCount: 1, access: [.read, .write]))
+      }
+      let copy = HostedUserCopy(machine: machine)
+      return machine.run(cpu: 0) {
+        machine.activate(space)
+        var address = 0
+        let cached = nanosPerOperation(200_000) { _ = copy.loadUserWord(from: 0x100000) }
+        // Stride over more pages than the cache holds, so each load walks.
+        let walking = nanosPerOperation(100_000) {
+          address = (address + 257) % pages
+          _ = copy.loadUserWord(from: UInt64(0x100000 + address * page))
+        }
+        return (cached, walking)
+      }!
+    }
+    let small = try measure(pages: 1_024)
+    let large = try measure(pages: 262_144)
+    assertFlat("user word load, cached", small: small.0, large: large.0)
+    assertFlat("user word load, table walk", small: small.1, large: large.1)
+  }
+}

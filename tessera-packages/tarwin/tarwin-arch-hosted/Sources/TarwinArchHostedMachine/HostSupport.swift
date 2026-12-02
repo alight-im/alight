@@ -1,0 +1,177 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
+/// A host mutex and condition variable pair. Timed waits use the host's
+/// monotonic clock, so wall-clock adjustments never shorten or extend them.
+final class HostMonitor: @unchecked Sendable {
+  private let mutex: UnsafeMutablePointer<pthread_mutex_t>
+  private let condition: UnsafeMutablePointer<pthread_cond_t>
+
+  init() {
+    mutex = .allocate(capacity: 1)
+    mutex.initialize(to: pthread_mutex_t())
+    condition = .allocate(capacity: 1)
+    condition.initialize(to: pthread_cond_t())
+    var result = pthread_mutex_init(mutex, nil)
+    precondition(result == 0, "host mutex")
+    #if os(Linux)
+      var attributes = pthread_condattr_t()
+      pthread_condattr_init(&attributes)
+      pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC)
+      result = pthread_cond_init(condition, &attributes)
+      pthread_condattr_destroy(&attributes)
+    #else
+      result = pthread_cond_init(condition, nil)
+    #endif
+    precondition(result == 0, "host condition")
+  }
+
+  deinit {
+    pthread_cond_destroy(condition)
+    pthread_mutex_destroy(mutex)
+    condition.deallocate()
+    mutex.deallocate()
+  }
+
+  func lock() { pthread_mutex_lock(mutex) }
+  func unlock() { pthread_mutex_unlock(mutex) }
+  func wait() { pthread_cond_wait(condition, mutex) }
+  func signal() { pthread_cond_signal(condition) }
+  func broadcast() { pthread_cond_broadcast(condition) }
+
+  /// Waits until signalled or until the host monotonic counter reaches
+  /// `deadline` nanoseconds. Spurious returns are the caller's to re-check.
+  func wait(untilHostNanos deadline: UInt64) {
+    #if os(Linux)
+      var absolute = timespec(
+        tv_sec: Int(deadline / 1_000_000_000), tv_nsec: Int(deadline % 1_000_000_000))
+      pthread_cond_timedwait(condition, mutex, &absolute)
+    #else
+      let now = hostMonotonicNanos()
+      guard deadline > now else { return }
+      let delta = deadline - now
+      var relative = timespec(
+        tv_sec: Int(delta / 1_000_000_000), tv_nsec: Int(delta % 1_000_000_000))
+      pthread_cond_timedwait_relative_np(condition, mutex, &relative)
+    #endif
+  }
+
+  func withLock<R>(_ body: () -> R) -> R {
+    lock()
+    defer { unlock() }
+    return body()
+  }
+}
+
+/// Nanoseconds of the host's monotonic clock, the hosted invariant counter.
+func hostMonotonicNanos() -> UInt64 {
+  var now = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &now)
+  return UInt64(now.tv_sec) * 1_000_000_000 + UInt64(now.tv_nsec)
+}
+
+/// The host's page granule in bytes.
+func hostPageBytes() -> Int {
+  let value = sysconf(Int32(_SC_PAGESIZE))
+  return value > 0 ? value : 4096
+}
+
+/// Per-host-thread record: the virtual CPU the thread currently executes
+/// for, its sleeping-lock owner token and the interrupt-mask state used
+/// while the thread executes for no virtual CPU.
+final class HostedThreadRecord {
+  var cpu: HostedCPU?
+  var machine: HostedMachine?
+  var unboundMask: UInt64 = 0
+  var ownerToken: UInt32 = 0
+  var context: HostedMachineContext?
+  deinit { if ownerToken != 0 { HostedOwnerTokens.shared.release(ownerToken) } }
+}
+
+private let hostedThreadKey: pthread_key_t = {
+  var key = pthread_key_t()
+  #if canImport(Darwin)
+    let result = pthread_key_create(&key) { Unmanaged<HostedThreadRecord>.fromOpaque($0).release() }
+  #else
+    let result = pthread_key_create(&key) {
+      if let pointer = $0 { Unmanaged<HostedThreadRecord>.fromOpaque(pointer).release() }
+    }
+  #endif
+  precondition(result == 0, "host thread-local key")
+  return key
+}()
+
+/// The calling host thread's record, created on first use and released when
+/// the thread exits.
+func hostedThreadRecord() -> HostedThreadRecord {
+  if let existing = pthread_getspecific(hostedThreadKey) {
+    return Unmanaged<HostedThreadRecord>.fromOpaque(existing).takeUnretainedValue()
+  }
+  let record = HostedThreadRecord()
+  pthread_setspecific(hostedThreadKey, Unmanaged.passRetained(record).toOpaque())
+  return record
+}
+
+/// A joinable host thread running one closure.
+final class HostThreadHandle: @unchecked Sendable {
+  private final class Start {
+    let body: @Sendable () -> Void
+    init(_ body: @escaping @Sendable () -> Void) { self.body = body }
+  }
+  private var thread: pthread_t
+  private let monitor = HostMonitor()
+  private var joined = false
+
+  /// `stack` is caller-owned memory the thread runs on; nil uses the host's
+  /// default thread stack.
+  init?(stack: UnsafeMutableRawBufferPointer?, body: @escaping @Sendable () -> Void) {
+    var attributes = pthread_attr_t()
+    guard pthread_attr_init(&attributes) == 0 else { return nil }
+    defer { pthread_attr_destroy(&attributes) }
+    if let stack, let base = stack.baseAddress {
+      guard pthread_attr_setstack(&attributes, base, stack.count) == 0 else { return nil }
+    }
+    let start = Unmanaged.passRetained(Start(body))
+    #if canImport(Darwin)
+      var created: pthread_t?
+      let result = pthread_create(&created, &attributes, { raw in
+        Unmanaged<Start>.fromOpaque(raw).takeRetainedValue().body()
+        return nil
+      }, start.toOpaque())
+      guard result == 0, let created else {
+        start.release()
+        return nil
+      }
+      thread = created
+    #else
+      var created = pthread_t()
+      let result = pthread_create(&created, &attributes, { raw in
+        if let raw { Unmanaged<Start>.fromOpaque(raw).takeRetainedValue().body() }
+        return nil
+      }, start.toOpaque())
+      guard result == 0 else {
+        start.release()
+        return nil
+      }
+      thread = created
+    #endif
+  }
+
+  var isCallingThread: Bool { pthread_equal(pthread_self(), thread) != 0 }
+
+  /// Waits for the thread to finish; later calls return immediately.
+  func join() {
+    monitor.lock()
+    let first = !joined
+    joined = true
+    monitor.unlock()
+    if first { pthread_join(thread, nil) }
+  }
+
+  deinit { if !joined { pthread_detach(thread) } }
+}
