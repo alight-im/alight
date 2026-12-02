@@ -62,7 +62,7 @@ public protocol PortRingCallBackend: ~Copyable {
   ) -> RingOperationOutcome
 }
 
-private enum RingChannelWriteStep {
+enum RingChannelWriteStep {
   case status(ChannelStatus)
   case memoryFailed
   case malformed
@@ -74,7 +74,7 @@ private enum RingChannelReadStep {
   case malformed
 }
 
-private func ringChannelStatusError(_ status: ChannelStatus) -> UInt32 {
+func ringChannelStatusError(_ status: ChannelStatus) -> UInt32 {
   switch status {
   case .ok: return 0
   case .shouldWait: return 24
@@ -83,9 +83,92 @@ private func ringChannelStatusError(_ status: ChannelStatus) -> UInt32 {
   case .invalidHandle: return 2
   case .accessDenied: return 4
   case .handleLimit: return 33
+  case .invalidArgument: return 1
   case .bufferTooSmall: return 7
   case .transferFailed: return 90
   }
+}
+
+func ringChannelCopyHandles<Memory: RingSubmissionMemory & ~Copyable>(
+  memory: inout Memory, scratch: UnsafeMutableBufferPointer<UInt64>,
+  address: UInt64, count: Int
+) -> Bool {
+  guard count != 0 else { return true }
+  guard address & 7 == 0, let base = scratch.baseAddress else { return false }
+  let byteCount = count &* MemoryLayout<UInt64>.stride
+  let copied: Bool? = memory.withReadableBytes(address: address, count: byteCount) { source in
+    guard source.count == byteCount else { return false }
+    UnsafeMutableRawBufferPointer(start: base, count: byteCount).copyMemory(from: source)
+    return true
+  }
+  return copied ?? false
+}
+
+/// Copy or capture one channel write after its handle names have been copied
+/// into kernel-owned scratch. This helper is shared by ordinary writes and
+/// asynchronous Channel.call requests so both paths have identical payload,
+/// copy-on-write and handle-consumption behavior.
+func ringChannelWriteWithHandles<
+  Memory: RingSubmissionMemory & ~Copyable,
+  Transfers: ChannelPageTransfers & ~Copyable,
+  Events: RingChannelEvents & ~Copyable
+>(
+  pair: inout ChannelPair, end: ChannelEnd, message: ChannelMessageSubmission,
+  table: inout HandleTable, memory: inout Memory, transfers: inout Transfers,
+  events: inout Events, scratch: UnsafeMutableBufferPointer<UInt64>
+) -> RingChannelWriteStep {
+  let handleCount = Int(message.handleCount)
+  guard ringChannelCopyHandles(
+    memory: &memory, scratch: scratch, address: message.handlesAddress, count: handleCount)
+  else {
+    return handleCount != 0 && message.handlesAddress & 7 != 0 ? .malformed : .memoryFailed
+  }
+  let names = UnsafeBufferPointer(start: scratch.baseAddress, count: handleCount)
+  let byteCount = Int(message.byteCount)
+  if channelCopyOnWriteEligible(
+    address: message.bytesAddress, byteCount: byteCount, pageSize: transfers.pageSize)
+  {
+    return .status(
+      pair.sendCopyOnWrite(
+        from: end, address: message.bytesAddress, byteCount: byteCount,
+        names: names, transfers: &transfers, table: &table,
+        invalidate: { events.invalidateHandle($0) },
+        retire: { events.retireObject($0) },
+        notify: { events.notifyChannel($0) }))
+  }
+  if byteCount == 0 {
+    let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+    return .status(
+      pair.send(
+        from: end, empty, names: names, table: &table,
+        invalidate: { events.invalidateHandle($0) },
+        retire: { events.retireObject($0) },
+        notify: { events.notifyChannel($0) }))
+  }
+  let result: ChannelStatus? = memory.withReadableBytes(
+    address: message.bytesAddress, count: byteCount
+  ) { bytes in
+    pair.send(
+      from: end, bytes, names: names, table: &table,
+      invalidate: { events.invalidateHandle($0) },
+      retire: { events.retireObject($0) },
+      notify: { events.notifyChannel($0) })
+  }
+  guard let result else {
+    // A payload-copy fault is still a failed Channel.write. Transferable
+    // handles therefore leave the sender and are closed exactly as they are
+    // for backpressure or peer death; an invalid or non-transferable list
+    // is preflighted by moveForChannel and remains untouched.
+    switch table.moveForChannel(
+      names, invalidate: { events.invalidateHandle($0) },
+      take: { (grant: consuming ObjectGrant) in grant.drop { events.retireObject($0) } })
+    {
+    case .allowed: return .memoryFailed
+    case .accessDenied: return .status(.accessDenied)
+    case .invalidHandle, .wrongType: return .status(.invalidHandle)
+    }
+  }
+  return .status(result)
 }
 
 /// Concrete executor for the FIFO halves of namespace-zero channel ring
@@ -126,64 +209,14 @@ public struct RingChannelExecutor<
     self.handleScratch = handleScratch
   }
 
-  private static func copyHandles(
-    memory: inout Memory, scratch: UnsafeMutableBufferPointer<UInt64>,
-    address: UInt64, count: Int
-  ) -> Bool {
-    guard count != 0 else { return true }
-    guard address & 7 == 0, let base = scratch.baseAddress else { return false }
-    let byteCount = count &* MemoryLayout<UInt64>.stride
-    let copied: Bool? = memory.withReadableBytes(address: address, count: byteCount) { source in
-      guard source.count == byteCount else { return false }
-      UnsafeMutableRawBufferPointer(start: base, count: byteCount).copyMemory(from: source)
-      return true
-    }
-    return copied ?? false
-  }
-
   private static func writeWithHandles(
     pair: inout ChannelPair, end: ChannelEnd, message: ChannelMessageSubmission,
     table: inout HandleTable, memory: inout Memory, transfers: inout Transfers,
     events: inout Events, scratch: UnsafeMutableBufferPointer<UInt64>
   ) -> RingChannelWriteStep {
-    let handleCount = Int(message.handleCount)
-    guard copyHandles(
-      memory: &memory, scratch: scratch, address: message.handlesAddress, count: handleCount)
-    else {
-      return handleCount != 0 && message.handlesAddress & 7 != 0 ? .malformed : .memoryFailed
-    }
-    let names = UnsafeBufferPointer(start: scratch.baseAddress, count: handleCount)
-    let byteCount = Int(message.byteCount)
-    if channelCopyOnWriteEligible(
-      address: message.bytesAddress, byteCount: byteCount, pageSize: transfers.pageSize)
-    {
-      return .status(
-        pair.sendCopyOnWrite(
-          from: end, address: message.bytesAddress, byteCount: byteCount,
-          names: names, transfers: &transfers, table: &table,
-          invalidate: { events.invalidateHandle($0) },
-          retire: { events.retireObject($0) },
-          notify: { events.notifyChannel($0) }))
-    }
-    if byteCount == 0 {
-      let empty = UnsafeRawBufferPointer(start: nil, count: 0)
-      return .status(
-        pair.send(
-          from: end, empty, names: names, table: &table,
-          invalidate: { events.invalidateHandle($0) },
-          retire: { events.retireObject($0) },
-          notify: { events.notifyChannel($0) }))
-    }
-    let result: ChannelStatus? = memory.withReadableBytes(
-      address: message.bytesAddress, count: byteCount
-    ) { bytes in
-      pair.send(
-        from: end, bytes, names: names, table: &table,
-        invalidate: { events.invalidateHandle($0) },
-        retire: { events.retireObject($0) },
-        notify: { events.notifyChannel($0) })
-    }
-    return result.map(RingChannelWriteStep.status) ?? .memoryFailed
+    ringChannelWriteWithHandles(
+      pair: &pair, end: end, message: message, table: &table,
+      memory: &memory, transfers: &transfers, events: &events, scratch: scratch)
   }
 
   public mutating func writeChannel(
@@ -205,7 +238,7 @@ public struct RingChannelExecutor<
     case .value(.malformed):
       return .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0)
     case .value(.memoryFailed):
-      return .finished(error: 6, result0: 0, result1: 0, aux: 0, detail: 0)
+      return .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0)
     case .value(.status(let status)):
       if status == .ok {
         return .success(result0: message.byteCount, result1: message.handleCount, aux: 0)
@@ -254,7 +287,7 @@ public struct RingChannelExecutor<
     case .value(.malformed):
       return .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0)
     case .value(.memoryFailed):
-      return .finished(error: 6, result0: 0, result1: 0, aux: 0, detail: 0)
+      return .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0)
     case .value(.status(let status, let size)):
       if status == .ok {
         return .success(

@@ -25,6 +25,86 @@ public enum FsOp: UInt16, Equatable {
   case removeXattr = 20
 }
 
+public enum FsShareRequirement: UInt8, Equatable {
+  case forbidden, optional, required
+}
+
+/// Direction of the request-exclusive Memory shares an operation may use.
+/// This is a capability-minimization boundary, not a server convenience:
+/// even a well-behaved server never receives a writable output share for an
+/// operation that cannot produce output, nor an input share it cannot consume.
+public struct FsOperationShape: Equatable {
+  public let input: FsShareRequirement
+  public let output: FsShareRequirement
+  public let producesOutput: Bool
+
+  public init(
+    input: FsShareRequirement, output: FsShareRequirement, producesOutput: Bool
+  ) {
+    self.input = input
+    self.output = output
+    self.producesOutput = producesOutput
+  }
+}
+
+public func fsOperationShape(_ op: FsOp) -> FsOperationShape {
+  switch op {
+  case .lookup:
+    return .init(input: .required, output: .required, producesOutput: true)
+  case .getAttributes:
+    return .init(input: .forbidden, output: .required, producesOutput: true)
+  case .setAttributes:
+    return .init(input: .optional, output: .forbidden, producesOutput: false)
+  case .read:
+    return .init(input: .forbidden, output: .optional, producesOutput: true)
+  case .write:
+    return .init(input: .optional, output: .forbidden, producesOutput: false)
+  case .create:
+    return .init(input: .required, output: .required, producesOutput: true)
+  case .remove:
+    return .init(input: .required, output: .forbidden, producesOutput: false)
+  case .rename:
+    return .init(input: .required, output: .forbidden, producesOutput: false)
+  case .readDirectory:
+    return .init(input: .forbidden, output: .required, producesOutput: true)
+  case .link:
+    return .init(input: .required, output: .forbidden, producesOutput: false)
+  case .symbolicLink:
+    return .init(input: .required, output: .required, producesOutput: true)
+  case .readLink:
+    return .init(input: .forbidden, output: .required, producesOutput: true)
+  case .flush, .sync:
+    return .init(input: .forbidden, output: .forbidden, producesOutput: false)
+  case .statFileSystem:
+    return .init(input: .forbidden, output: .required, producesOutput: true)
+  case .watch:
+    return .init(input: .optional, output: .optional, producesOutput: true)
+  case .getXattr:
+    return .init(input: .required, output: .required, producesOutput: true)
+  case .setXattr, .removeXattr:
+    return .init(input: .required, output: .forbidden, producesOutput: false)
+  case .listXattr:
+    return .init(input: .forbidden, output: .required, producesOutput: true)
+  }
+}
+
+private func shareAllowed(
+  _ requirement: FsShareRequirement, _ id: UInt64, _ bytes: UInt32
+) -> Bool {
+  switch requirement {
+  case .forbidden: return id == 0 && bytes == 0
+  case .optional: return (id == 0) == (bytes == 0)
+  case .required: return id != 0 && bytes != 0
+  }
+}
+
+public func fsRequestShapeValid(_ record: FsRecord) -> Bool {
+  let shape = fsOperationShape(record.op)
+  return shareAllowed(shape.input, record.input, record.inputBytes)
+    && shareAllowed(shape.output, record.output, record.outputBytes)
+}
+
+/// A write offset of UInt64.max is the protocol's atomic append position.
 public struct FsRecord: Equatable {
   public let op: FsOp
   public let id: UInt64
@@ -89,11 +169,12 @@ extension FsRecord {
     guard id != 0, node != 0, (other != 0) == (op == .rename || op == .link),
       (input == 0) == (n == 0), (out == 0) == (m == 0), input == 0 || input != out,
       op != .read || m == 0 || UInt64(m - 1) <= .max - off,
-      op != .write || n == 0 || UInt64(n - 1) <= .max - off
+      op != .write || n == 0 || off == .max || UInt64(n - 1) <= .max - off
     else { return nil }
     self.init(
       op: op, id: id, node: node, other: other, offset: off, input: input, output: out,
       inputBytes: n, outputBytes: m)
+    guard fsRequestShapeValid(self) else { return nil }
   }
 }
 
@@ -104,6 +185,8 @@ public enum FsStatus: UInt16 {
   case notFound, denied, invalid, io, noSpace, unsupported, busy, exists, notDirectory, notEmpty,
     readOnly
 }
+/// `produced` is output bytes for output-producing operations and consumed
+/// input bytes for `write`; it is zero for every other successful operation.
 public struct FsReply: Equatable {
   public let epoch: UInt64, id: UInt64, status: FsStatus, produced: UInt32
   public init?(epoch: UInt64, id: UInt64, status: FsStatus, produced: UInt32) {

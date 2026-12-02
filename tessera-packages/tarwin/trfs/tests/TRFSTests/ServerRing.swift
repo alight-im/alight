@@ -4,7 +4,10 @@ import XCTest
 
 final class ServerRingTests: XCTestCase {
   func testRecordsAreScopedAndReleaseSharesBeforeCompleting() {
-    var c = FsChannel(volume: 10, epoch: 2, limit: 2)
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 2)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var c = FsChannel(volume: 10, epoch: 2, slots: slots)!
     let root = VolumeNode(volume: 10, node: 0xfe)
     let none = VolumeNode(volume: 0, node: 0)
     let outside = VolumeNode(volume: 9, node: 0xfe)
@@ -34,8 +37,56 @@ final class ServerRingTests: XCTestCase {
     XCTAssertTrue(!c.finish(2, 1, 0, yes))
   }
 
+  func testOperationShareShapesAreEnforcedBeforePublication() {
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 1)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var c = FsChannel(volume: 10, epoch: 2, slots: slots)!
+    let root = VolumeNode(volume: 10, node: 1)
+    let none = VolumeNode(volume: 0, node: 0)
+    let inputShare = FsShare(volume: 10, id: 7, backing: 88, offset: 0, length: 64, writable: false)
+    let outputShare = FsShare(volume: 10, id: 8, backing: 99, offset: 0, length: 64, writable: true)
+    let shares: (UInt64) -> FsShare? = {
+      $0 == 7 ? inputShare : $0 == 8 ? outputShare : nil
+    }
+    var publications = 0
+    let post: (FsRecord) -> Bool = { _ in
+      publications += 1
+      return true
+    }
+    XCTAssertFalse(c.begin(.flush, root, none, 0, 0, 0, 8, 64, shares, post))
+    XCTAssertFalse(c.begin(.read, root, none, 0, 7, 64, 8, 64, shares, post))
+    XCTAssertFalse(c.begin(.write, root, none, 0, 7, 64, 8, 64, shares, post))
+    XCTAssertFalse(c.begin(.lookup, root, none, 0, 0, 0, 8, 64, shares, post))
+    XCTAssertEqual(publications, 0)
+    XCTAssertEqual(c.live, 0)
+    XCTAssertTrue(c.begin(.read, root, none, 0, 0, 0, 8, 64, shares, post))
+    XCTAssertEqual(publications, 1)
+    XCTAssertTrue(c.finish(2, 1, 3, { _ in true }))
+  }
+
+  func testWriteCompletionCountIsBoundedByInputShare() {
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 1)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var c = FsChannel(volume: 10, epoch: 2, slots: slots)!
+    let root = VolumeNode(volume: 10, node: 1)
+    let none = VolumeNode(volume: 0, node: 0)
+    let input: (UInt64) -> FsShare? = { id in
+      id == 7 ? FsShare(volume: 10, id: id, backing: 88, offset: 0, length: 64, writable: false) : nil
+    }
+    XCTAssertTrue(c.begin(.write, root, none, 0, 7, 64, 0, 0, input, { _ in true }))
+    XCTAssertFalse(c.finish(2, 1, 65, { _ in true }), "write count is not bounded by absent output")
+    XCTAssertEqual(c.live, 1, "a protocol-invalid count must not consume or revoke the request")
+    XCTAssertTrue(c.finish(2, 1, 17, { r in r.input == 7 && r.output == 0 }))
+    XCTAssertEqual(c.live, 0)
+  }
+
   func testDeadServerCannotSubmitWhileRevocationIsPending() {
-    var c = FsChannel(volume: 10, epoch: 2, limit: 1)
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 1)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var c = FsChannel(volume: 10, epoch: 2, slots: slots)!
     let root = VolumeNode(volume: 10, node: 1)
     let none = VolumeNode(volume: 0, node: 0)
     let valid: (UInt64) -> FsShare? = { _ in nil }
@@ -50,8 +101,38 @@ final class ServerRingTests: XCTestCase {
     XCTAssertTrue(failed == 1 && c.live == 0)
   }
 
+  func testCompletionCompactsFixedSlotsAndReusesThemWithoutGrowth() {
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 2)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var c = FsChannel(volume: 10, epoch: 1, slots: slots)!
+    let root = VolumeNode(volume: 10, node: 1)
+    let none = VolumeNode(volume: 0, node: 0)
+    let valid: (UInt64) -> FsShare? = { _ in nil }
+    let post: (FsRecord) -> Bool = { _ in true }
+    let yes: (FsRecord) -> Bool = { _ in true }
+    XCTAssertTrue(c.begin(.sync, root, none, 0, 0, 0, 0, 0, valid, post))
+    XCTAssertTrue(c.begin(.flush, root, none, 0, 0, 0, 0, 0, valid, post))
+    XCTAssertFalse(c.begin(.sync, root, none, 0, 0, 0, 0, 0, valid, post))
+    XCTAssertEqual(c.live, 2)
+
+    // Finish the older first slot. Compaction moves the newer live record
+    // rather than leaving a hole or growing replacement storage.
+    XCTAssertTrue(c.finish(1, 1, 0, yes))
+    XCTAssertEqual(c.live, 1)
+    XCTAssertTrue(c.finish(1, 2, 0, yes))
+    XCTAssertEqual(c.live, 0)
+    XCTAssertTrue(c.begin(.sync, root, none, 0, 0, 0, 0, 0, valid, post))
+    XCTAssertTrue(c.begin(.flush, root, none, 0, 0, 0, 0, 0, valid, post))
+    XCTAssertTrue(c.finish(1, 4, 0, yes))
+    XCTAssertTrue(c.finish(1, 3, 0, yes))
+  }
+
   func testGrantAliasesStayExcludedAcrossFailedRevocation() {
-    var c = FsChannel(volume: 10, epoch: 1, limit: 3)
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 3)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var c = FsChannel(volume: 10, epoch: 1, slots: slots)!
     let root = VolumeNode(volume: 10, node: 1)
     let none = VolumeNode(volume: 0, node: 0)
     func grant(_ id: UInt64) -> FsShare? {

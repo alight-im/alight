@@ -16,7 +16,7 @@ import TarwinReadOnlyFS
 /// and the kind in `offset` (1 file, 2 directory) and returns the new node;
 /// `remove` takes the name; `rename` takes `old 0x00 new` from directory
 /// `node` to directory `other`; `setAttributes` sets the file size to
-/// `offset`; `statFileSystem` returns total and free bytes.
+/// `offset`; `statFileSystem` returns the fixed 64-byte `FsVolumeStatistics`.
 public final class HostFolderVolume: @unchecked Sendable {
   public static let root: UInt64 = 1
   public let readOnly: Bool
@@ -188,10 +188,10 @@ public final class HostFolderVolume: @unchecked Sendable {
       #if os(macOS)
       let n = withUnsafeBytes(of: e.pointee.d_name) { Array($0.prefix(Int(e.pointee.d_namlen))) }
       #else
-      let name = withUnsafeBytes(of: e.pointee.d_name) {
-        String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
-      }
-      let n = Array(name.utf8)
+      // Linux has no d_namlen. Copy bytes up to the format's NUL without
+      // passing through Unicode validation: host filenames and A.5 names are
+      // byte strings, so even a non-UTF-8 name must remain byte exact.
+      let n = withUnsafeBytes(of: e.pointee.d_name) { Array($0.prefix(while: { $0 != 0 })) }
       #endif
       guard Self.validName(n), e.pointee.d_type != DT_LNK else { continue }
       out.append(n)
@@ -267,25 +267,31 @@ public final class HostFolderVolume: @unchecked Sendable {
       return reply(Array(buf.prefix(done)))
 
     case .write:
-      guard r.output == 0, r.offset <= UInt64(Int64.max) else { return (.invalid, 0) }
+      guard r.output == 0, r.offset == UInt64.max || r.offset <= UInt64(Int64.max)
+      else { return (.invalid, 0) }
       guard r.inputBytes <= 1 << 20,
         let data = r.inputBytes == 0
           ? [] : shares.load(request: r.id, share: r.input, length: r.inputBytes),
         data.count == Int(r.inputBytes)
       else { return (.denied, 0) }
-      let fd = openFile(path, O_WRONLY)
+      let append = r.offset == UInt64.max
+      let fd = openFile(path, O_WRONLY | (append ? O_APPEND : 0))
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
-      var done = 0
-      while done < data.count {
-        let n = data.withUnsafeBytes {
-          pwrite(fd, $0.baseAddress! + done, $0.count - done, off_t(r.offset) + off_t(done))
+      if data.isEmpty { return (.ok, 0) }
+      // One system call is the strongest host append-position guarantee: an
+      // append is never split into separately positioned writes. Short writes
+      // are legal File results, so there is no loop after a partial transfer.
+      var n: Int
+      repeat {
+        n = data.withUnsafeBytes {
+          append
+            ? write(fd, $0.baseAddress!, $0.count)
+            : pwrite(fd, $0.baseAddress!, $0.count, off_t(r.offset))
         }
-        if n < 0 && errno == EINTR { continue }
-        guard n > 0 else { return (Self.status(errno), 0) }
-        done += n
-      }
-      return (.ok, 0)
+      } while n < 0 && errno == EINTR
+      guard n >= 0 else { return (Self.status(errno), 0) }
+      return (.ok, UInt32(n))
 
     case .setAttributes:
       guard r.input == 0, r.output == 0, r.offset <= UInt64(Int64.max) else { return (.invalid, 0) }
@@ -354,11 +360,26 @@ public final class HostFolderVolume: @unchecked Sendable {
       return fsync(fd) == 0 ? (.ok, 0) : (.io, 0)
 
     case .statFileSystem:
-      guard r.input == 0, r.offset == 0, r.outputBytes >= 16 else { return (.invalid, 0) }
+      guard r.input == 0, r.offset == 0, r.outputBytes >= 64 else { return (.invalid, 0) }
       var s = statvfs()
       guard fstatvfs(rootFD, &s) == 0 else { return (.io, 0) }
-      let bs = UInt64(s.f_frsize != 0 ? s.f_frsize : s.f_bsize)
-      return reply(le(UInt64(s.f_blocks) * bs) + le(UInt64(s.f_bavail) * bs))
+      // A.5 carries allocation units, not host byte totals. statvfs counts
+      // are already in the host's fragment units; if that unit is not a
+      // power of two the fixed wire shape cannot represent this volume and
+      // the request fails rather than silently rescaling the counts.
+      let unit = UInt64(s.f_frsize != 0 ? s.f_frsize : s.f_bsize)
+      guard unit.nonzeroBitCount == 1,
+        let stats = FsVolumeStatistics(
+          blockBytes: unit,
+          totalBlocks: UInt64(s.f_blocks),
+          freeBlocks: UInt64(s.f_bfree),
+          availableBlocks: UInt64(s.f_bavail),
+          totalNodes: UInt64(s.f_files),
+          freeNodes: UInt64(s.f_ffree),
+          flags: readOnly ? FsVolumeStatistics.readOnly : 0,
+          maxNameBytes: 255)
+      else { return (.io, 0) }
+      return reply(stats.bytes())
 
     default:
       return (.unsupported, 0)

@@ -140,6 +140,80 @@ final class OperationScaleBenchmarkTests: XCTestCase {
     Self.checkScale(batchTimes, batch: batch, iterations: iterations, "port reserve+finish+take")
   }
 
+  /// One operation cancels and completes one target while increasingly many
+  /// unrelated operations remain pending in the same port. Cancellation must
+  /// use the live key chain, not scan the slot slab; the target slot is
+  /// recycled every iteration so the later stages also prove chain
+  /// unlink/relink stability. Each stage uses its best batch to reject host
+  /// scheduling noise rather than hide a complexity regression.
+  func testPortCancellationCostDoesNotGrowWithUnrelatedOperations() {
+    var slab = [PortSlot](repeating: PortSlot(), count: 4096)
+    let stages = 6
+    let decoysPerStage = 512
+    let rounds = 3
+    let iterations = 150
+    var stageTimes: [UInt64] = []
+    var failures = 0
+    slab.withUnsafeMutableBufferPointer { storage in
+      var port = CompletionPort(storage: storage)!
+      let decoyOwner = OperationHandle(process: 9, name: 99)!
+      let targetOwner = OperationHandle(process: 9, name: 100)!
+      var nextDecoy = 0
+      func runBatch(_ iterationBase: Int) -> UInt64 {
+        let start = Self.nanoseconds()
+        for iteration in 0..<iterations {
+          guard let op = port.reserve(object: 5000, key: 42, kind: 2, owner: targetOwner) else {
+            failures &+= 1
+            continue
+          }
+          var scheduled = 0
+          let cancelCount = port.cancel(key: 42) { cancelOp in
+            if cancelOp == op { scheduled &+= 1 }
+          }
+          if cancelCount != 1 || scheduled != 1 { failures &+= 1 }
+          if port.finish(op, at: UInt64(iterationBase + iteration), result: { PortPacket() }) != 1 {
+            failures &+= 1
+          }
+          guard let packet = port.take(), packet.error == 26 else {
+            failures &+= 1
+            continue
+          }
+        }
+        return Self.nanoseconds() - start
+      }
+      for stage in 0..<stages {
+        for _ in 0..<decoysPerStage {
+          nextDecoy += 1
+          guard port.reserve(
+            object: UInt64(nextDecoy), key: UInt64(1000 + nextDecoy), kind: 2,
+            owner: decoyOwner
+          ) != nil else {
+            failures &+= 1
+            break
+          }
+        }
+        var best = UInt64.max
+        for round in 0..<rounds {
+          best = min(best, runBatch((stage * rounds + round) * iterations))
+        }
+        stageTimes.append(best)
+      }
+      port.close()
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(stageTimes.count, stages)
+    guard let first = stageTimes.first, let last = stageTimes.last else { return }
+    let perOperation = Double(last) / Double(iterations)
+    print("port cancel+finish+take: \(perOperation) ns per operation")
+    print("port cancellation stage times (best ns per \(iterations)): \(stageTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "cancellation cost grew from \(first) to \(last) ns as unrelated operations occupied the port")
+    XCTAssertLessThan(
+      perOperation, 200_000,
+      "cancellation cost \(perOperation) ns exceeds the constant-time bound for the state machine")
+  }
+
   /// One operation is copying no additional state while validating one fixed
   /// submission record. Parsing must remain a constant-size decode even after
   /// millions of logical submissions; the ring never scans entries backward.

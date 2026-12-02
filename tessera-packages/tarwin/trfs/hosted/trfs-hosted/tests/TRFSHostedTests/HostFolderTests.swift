@@ -1,5 +1,4 @@
 #if os(macOS)
-#if os(macOS)
 import Darwin
 #else
 import Glibc
@@ -10,6 +9,12 @@ import TarwinFsWire
 import TarwinIPC
 import TarwinReadOnlyFS
 import XCTest
+
+#if os(macOS)
+private typealias ControlLength = socklen_t
+#else
+private typealias ControlLength = Int
+#endif
 
 @testable import TarwinHostFolder
 
@@ -61,6 +66,11 @@ final class HostFolderTests: XCTestCase {
     return (s, Array(shares.output.prefix(Int(n))))
   }
   func id(_ b: [UInt8]) -> UInt64 { b.reversed().reduce(0) { $0 << 8 | UInt64($1) } }
+  func withPathBytes<R>(_ bytes: [UInt8], _ body: (UnsafePointer<CChar>) -> R) -> R {
+    (bytes + [0]).withUnsafeBufferPointer {
+      $0.withMemoryRebound(to: CChar.self) { body($0.baseAddress!) }
+    }
+  }
   func lookup(_ parent: UInt64, _ name: String) -> UInt64? {
     let (s, b) = call(.lookup, parent, input: Array(name.utf8), out: 8)
     return s == .ok ? id(b) : nil
@@ -77,6 +87,26 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(first?.name, Array("a.txt".utf8))
     XCTAssertEqual(call(.readDirectory, docs, offset: 1, out: 300).1, [], "symlinks are hidden")
     XCTAssertEqual(call(.lookup, docs, input: Array("missing".utf8), out: 8).0, .notFound)
+  }
+
+  func testNonUTF8NamesRemainByteExact() throws {
+    let invalid: [UInt8] = [0xff, 0x80]
+    let full = Array(dir.utf8) + Array("/docs/".utf8) + invalid
+    let fd = withPathBytes(full) { open($0, O_WRONLY | O_CREAT | O_EXCL, 0o644) }
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    if fd >= 0 { close(fd) }
+    let docs = try XCTUnwrap(lookup(1, "docs"))
+    XCTAssertEqual(call(.lookup, docs, input: invalid, out: 8).0, .ok)
+
+    var entry: FsEntry?
+    for offset in UInt64(0)..<8 {
+      let bytes = call(.readDirectory, docs, offset: offset, out: 300).1
+      if bytes.isEmpty { break }
+      if let candidate = FsEntry(bytes: bytes), candidate.name == invalid { entry = candidate }
+    }
+    XCTAssertNotNil(entry)
+    XCTAssertEqual(call(.remove, docs, input: invalid).0, .ok)
+    XCTAssertEqual(call(.lookup, docs, input: invalid, out: 8).0, .notFound)
   }
 
   func testNeverLeavesGrantedFolder() throws {
@@ -102,7 +132,34 @@ final class HostFolderTests: XCTestCase {
     let newDir = id(b)
     let f = id(call(.create, newDir, offset: 1, input: Array("f".utf8), out: 8).1)
     XCTAssertEqual(call(.create, newDir, offset: 1, input: Array("f".utf8), out: 8).0, .exists)
-    XCTAssertEqual(call(.write, f, offset: 0, input: Array("hello world".utf8)).0, .ok)
+    let written = Array("hello".utf8)
+    shares.input = written
+    let writeRecord = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: UInt32(written.count), outputBytes: 0)
+    nextID += 1
+    let writeResult = v.handle(writeRecord, shares: &shares)
+    XCTAssertEqual(writeResult.0, .ok)
+    XCTAssertEqual(writeResult.1, UInt32(written.count), "writes report consumed input bytes")
+    let suffix = Array(" world".utf8)
+    shares.input = suffix
+    let appendRecord = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: UInt64.max, input: 1, output: 0,
+      inputBytes: UInt32(suffix.count), outputBytes: 0)
+    nextID += 1
+    let appendResult = v.handle(appendRecord, shares: &shares)
+    XCTAssertEqual(appendResult.0, .ok)
+    XCTAssertEqual(appendResult.1, UInt32(suffix.count))
+    XCTAssertEqual(readFile(dir + "/new/f"), "hello world")
+    shares.input = []
+    let emptyRecord = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: UInt64.max, input: 0, output: 0,
+      inputBytes: 0, outputBytes: 0)
+    nextID += 1
+    let emptyResult = v.handle(emptyRecord, shares: &shares)
+    XCTAssertEqual(emptyResult.0, .ok)
+    XCTAssertEqual(emptyResult.1, 0)
+    XCTAssertEqual(readFile(dir + "/new/f"), "hello world")
     XCTAssertEqual(call(.setAttributes, f, offset: 5).0, .ok)
     XCTAssertEqual(call(.flush, f).0, .ok)
     XCTAssertEqual(readFile(dir + "/new/f"), "hello")
@@ -116,7 +173,13 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(call(.read, f, out: 16).0, .notFound)
     XCTAssertEqual(call(.remove, 1, input: Array("new".utf8)).0, .ok)
     XCTAssertEqual(call(.sync, 1).0, .ok)
-    XCTAssertEqual(call(.statFileSystem, 1, out: 16).1.count, 16)
+    let statistics = try XCTUnwrap(FsVolumeStatistics(bytes: call(.statFileSystem, 1, out: 64).1))
+    XCTAssertEqual(statistics.blockBytes.nonzeroBitCount, 1)
+    XCTAssertLessThanOrEqual(statistics.freeBlocks, statistics.totalBlocks)
+    XCTAssertLessThanOrEqual(statistics.availableBlocks, statistics.freeBlocks)
+    XCTAssertEqual(statistics.maxNameBytes, 255)
+    XCTAssertEqual(statistics.flags & FsVolumeStatistics.readOnly, 0)
+    XCTAssertEqual(call(.statFileSystem, 1, out: 16).0, .invalid)
   }
 
   func testReadOnlyGrant() throws {
@@ -124,6 +187,9 @@ final class HostFolderTests: XCTestCase {
     let docs = try XCTUnwrap(id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
     XCTAssertEqual(call(.create, docs, offset: 1, input: Array("x".utf8), out: 8, on: ro).0, .readOnly)
     XCTAssertEqual(call(.remove, docs, input: Array("a.txt".utf8), on: ro).0, .readOnly)
+    let statistics = try XCTUnwrap(
+      FsVolumeStatistics(bytes: call(.statFileSystem, 1, out: 64, on: ro).1))
+    XCTAssertEqual(statistics.flags & FsVolumeStatistics.readOnly, FsVolumeStatistics.readOnly)
     XCTAssertEqual(readFile(dir + "/docs/a.txt"), "alpha")
   }
 
@@ -131,8 +197,11 @@ final class HostFolderTests: XCTestCase {
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
     defer { raw.deallocate() }
     let m = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 80)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
     var kernel = FsRingSession(
-      volume: 9, epoch: 17, limit: 80, requests: m.endpoint(completion: false, producer: true)!,
+      volume: 9, epoch: 17, slots: slots, requests: m.endpoint(completion: false, producer: true)!,
       replies: m.endpoint(completion: true, producer: false)!)!
     var server = HostFolderServer(
       volume: v, epoch: 17, requests: m.endpoint(completion: false, producer: false)!,
@@ -161,7 +230,12 @@ final class HostFolderTests: XCTestCase {
   /// The fd crosses a socket with SCM_RIGHTS, as it does over XPC.
   func testServesPassedDirectoryFD() throws {
     var sv: [Int32] = [0, 0]
-    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+    #if os(macOS)
+    let socketType = SOCK_STREAM
+    #else
+    let socketType = Int32(SOCK_STREAM.rawValue)
+    #endif
+    XCTAssertEqual(socketpair(AF_UNIX, socketType, 0, &sv), 0)
     defer { close(sv[0]); close(sv[1]) }
     let sent = open(dir, O_RDONLY | O_DIRECTORY)
     XCTAssertTrue(sendFD(sent, on: sv[0]))
@@ -189,10 +263,12 @@ final class HostFolderTests: XCTestCase {
       return withUnsafeMutablePointer(to: &iov) { iovp in
         control.withUnsafeMutableBytes { cb in
           var m = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: iovp, msg_iovlen: 1,
-            msg_control: cb.baseAddress, msg_controllen: socklen_t(space), msg_flags: 0)
+            msg_control: cb.baseAddress, msg_controllen: ControlLength(space), msg_flags: 0)
           let c = cb.baseAddress!.assumingMemoryBound(to: cmsghdr.self)
-          c.pointee = cmsghdr(cmsg_len: socklen_t(MemoryLayout<cmsghdr>.size + 4),
-            cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS)
+          c.pointee = cmsghdr()
+          c.pointee.cmsg_len = ControlLength(MemoryLayout<cmsghdr>.size + 4)
+          c.pointee.cmsg_level = Int32(SOL_SOCKET)
+          c.pointee.cmsg_type = Int32(SCM_RIGHTS)
           (cb.baseAddress! + MemoryLayout<cmsghdr>.size).storeBytes(of: fd, as: Int32.self)
           return sendmsg(sock, &m, 0) == 1
         }
@@ -208,7 +284,7 @@ final class HostFolderTests: XCTestCase {
       return withUnsafeMutablePointer(to: &iov) { iovp in
         control.withUnsafeMutableBytes { cb -> Int32? in
           var m = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: iovp, msg_iovlen: 1,
-            msg_control: cb.baseAddress, msg_controllen: socklen_t(space), msg_flags: 0)
+            msg_control: cb.baseAddress, msg_controllen: ControlLength(space), msg_flags: 0)
           guard recvmsg(sock, &m, 0) == 1 else { return nil }
           let c = cb.baseAddress!.assumingMemoryBound(to: cmsghdr.self)
           guard c.pointee.cmsg_type == SCM_RIGHTS else { return nil }
@@ -219,4 +295,3 @@ final class HostFolderTests: XCTestCase {
   }
   func CMSG_SPACE_INT() -> Int { (MemoryLayout<cmsghdr>.size + 4 + 7) & ~7 }
 }
-#endif

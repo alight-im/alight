@@ -12,8 +12,11 @@ final class FsRingSessionTests: XCTestCase {
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
     defer { raw.deallocate() }
     let m = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 65)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
     var s = FsRingSession(
-      volume: 11, epoch: 42, limit: 65, requests: m.endpoint(completion: false, producer: true)!,
+      volume: 11, epoch: 42, slots: slots, requests: m.endpoint(completion: false, producer: true)!,
       replies: m.endpoint(completion: true, producer: false)!)!
     var server = m.endpoint(completion: false, producer: false)!
     var returns = m.endpoint(completion: true, producer: true)!
@@ -102,14 +105,22 @@ final class FsRingSessionTests: XCTestCase {
   func testRecordCodecRejectsInvalidRangesAndReservedWords() {
     for raw: UInt16 in 1...20 {
       let op = TRFS.FsOp(rawValue: raw)!
+      let shape = TarwinFsWire.fsOperationShape(op)
+      let input: UInt64 = shape.input == .forbidden ? 0 : 4
+      let output: UInt64 = shape.output == .forbidden ? 0 : 5
       let p = TRFS.FsRecord(
-        op: op, id: 1, node: 2, other: op == .rename || op == .link ? 3 : 0, offset: 0, input: 4,
-        output: 5, inputBytes: 1, outputBytes: 1)
+        op: op, id: 1, node: 2, other: op == .rename || op == .link ? 3 : 0, offset: 0,
+        input: input, output: output,
+        inputBytes: input == 0 ? 0 : 1, outputBytes: output == 0 ? 0 : 1)
       XCTAssertEqual(TRFS.FsRecord(record: p.record()), p)
       var r = p.record()
       r.words[1] = 1
       XCTAssertNil(TRFS.FsRecord(record: r))
     }
+    let wrongDirection = TRFS.FsRecord(
+      op: .flush, id: 1, node: 2, other: 0, offset: 0, input: 0, output: 5,
+      inputBytes: 0, outputBytes: 1)
+    XCTAssertNil(TRFS.FsRecord(record: wrongDirection.record()))
     let p = TRFS.FsRecord(
       op: .read, id: 1, node: 2, other: 0, offset: .max, input: 0, output: 1, inputBytes: 0,
       outputBytes: 2)

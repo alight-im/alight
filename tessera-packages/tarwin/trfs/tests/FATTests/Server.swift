@@ -6,6 +6,18 @@ import TarwinIPC
 import TarwinReadOnlyFS
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func monotonicNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
 private struct Shares: FatShares {
   var request: UInt64 = 1, input: [UInt8] = [], capacity: UInt32 = 0, output: [UInt8] = [],
     writes = 0
@@ -26,8 +38,11 @@ func mounted<V: ReadOnlyVolume>(
   let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
   defer { raw.deallocate() }
   let m = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+  let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 80)
+  slots.initialize(repeating: FsPendingSlot())
+  defer { slots.deallocate() }
   var kernel = FsRingSession(
-    volume: 9, epoch: 17, limit: 80, requests: m.endpoint(completion: false, producer: true)!,
+    volume: 9, epoch: 17, slots: slots, requests: m.endpoint(completion: false, producer: true)!,
     replies: m.endpoint(completion: true, producer: false)!)!
   var server = ReadOnlyServer(
     volume: v, epoch: 17, requests: m.endpoint(completion: false, producer: false)!,
@@ -84,18 +99,106 @@ func throughServer<V: ReadOnlyVolume>(_ v: V, folders: [String], file: String, e
     let attr = FsEntry(bytes: call(.getAttributes, 0, [], 96))
     XCTAssertEqual(attr?.size, UInt64(expected.count))
     XCTAssertEqual(attr?.directory, false)
+    let statistics = FsVolumeStatistics(bytes: call(.statFileSystem, 0, [], 64))
+    XCTAssertEqual(statistics?.blockBytes, v.geometry.blockBytes)
+    XCTAssertEqual(statistics?.totalBlocks, v.geometry.totalBlocks)
+    XCTAssertEqual(statistics?.totalNodes, v.geometry.totalNodes)
+    XCTAssertEqual(statistics?.freeBlocks, v.geometry.freeBlocks)
+    XCTAssertEqual(statistics?.availableBlocks, 0)
+    XCTAssertEqual(statistics?.freeNodes, 0)
+    XCTAssertEqual(statistics?.flags, FsVolumeStatistics.readOnly)
+    XCTAssertEqual(statistics?.maxNameBytes, UInt64(V.maxNameBytes))
+    _ = call(.statFileSystem, 0, [], 63, .invalid)
     XCTAssertEqual(call(.read, 0, [], UInt32(expected.count + 20)), expected)
     _ = call(.write, 0, [1], 0, .readOnly)
     _ = call(.watch, 0, [], 0, .unsupported)
   }
 }
 final class FatServerTests: XCTestCase {
+  func testVolumeStatisticsCodecIsFixedSizeAndRejectsImpossibleShape() {
+    let statistics = FsVolumeStatistics(
+      blockBytes: 4096, totalBlocks: 100, freeBlocks: 0, availableBlocks: 0,
+      totalNodes: 7, freeNodes: 0, flags: FsVolumeStatistics.readOnly, maxNameBytes: 255)
+    XCTAssertEqual(statistics?.bytes().count, 64)
+    XCTAssertEqual(statistics, statistics.flatMap { FsVolumeStatistics(bytes: $0.bytes()) })
+    XCTAssertNil(FsVolumeStatistics(bytes: Array((statistics?.bytes() ?? []).dropLast())))
+    XCTAssertNil(FsVolumeStatistics(
+      blockBytes: 3000, totalBlocks: 100, freeBlocks: 0, availableBlocks: 0,
+      totalNodes: 7, freeNodes: 0, flags: FsVolumeStatistics.readOnly, maxNameBytes: 255))
+    XCTAssertNil(FsVolumeStatistics(
+      blockBytes: 4096, totalBlocks: 100, freeBlocks: 101, availableBlocks: 0,
+      totalNodes: 7, freeNodes: 0, flags: FsVolumeStatistics.readOnly, maxNameBytes: 255))
+    XCTAssertNil(FsVolumeStatistics(
+      blockBytes: 4096, totalBlocks: 100, freeBlocks: 0, availableBlocks: 0,
+      totalNodes: 7, freeNodes: 0, flags: 2, maxNameBytes: 255))
+
+    let link = FsEntry(id: 4, size: 0, type: .symlink, name: [108])
+    XCTAssertEqual(link, link.flatMap { FsEntry(bytes: $0.bytes()) })
+    var badType = link?.bytes() ?? []
+    badType[16] = 3
+    XCTAssertNil(FsEntry(bytes: badType))
+  }
+
   func testMountOwnsNodeIdsAndRevokesEveryOutputBeforeDelivery() throws {
     let v = try FatVolume(sample())
     let id = try v.lookup(parent: 1, name: Array("README.TXT".utf8))
     throughServer(
       v, folders: [], file: "readme.txt", expected: try v.bytes(node: id, offset: 0, count: 2048))
   }
+  func testStatFileSystemCostDoesNotGrowWithRequestHistory() throws {
+    mounted(try FatVolume(sample())) { kernel, server in
+      var shares = Shares()
+      shares.capacity = 64
+      let iterations = 5_000, batch = 500
+      var times: [UInt64] = []
+      var failures = 0
+      var start = monotonicNanoseconds()
+      for iteration in 0..<iterations {
+        let submitted = kernel.submit(
+          .statFileSystem, node: VolumeNode(volume: 9, node: 1),
+          other: VolumeNode(volume: 0, node: 0), offset: 0,
+          input: 0, inputBytes: 0, output: 2, outputBytes: 64,
+          resolveShare: { id in
+            FsShare(volume: 9, id: id, backing: 30, offset: 0, length: 64, writable: true)
+          })
+        guard case .ring(.transferred) = submitted else {
+          failures += 1
+          break
+        }
+        if server.step(shares: &shares, signalSpace: {}, signalReply: {}) != .replied {
+          failures += 1
+        }
+        if kernel.poll(signalSpace: {}, revoke: { _ in false }, deliver: { _, _ in }) != .retiring {
+          failures += 1
+        }
+        var completed = false
+        if kernel.poll(
+          signalSpace: {}, revoke: { _ in true },
+          deliver: { _, done in completed = done.status == .ok && done.produced == 64 }) != .completed
+          || !completed
+        {
+          failures += 1
+        }
+        shares.request += 1
+        if (iteration + 1) % batch == 0 {
+          let end = monotonicNanoseconds()
+          times.append(end - start)
+          start = end
+        }
+      }
+      XCTAssertEqual(failures, 0)
+      XCTAssertEqual(times.count, iterations / batch)
+      let window = max(1, times.count / 4)
+      if let first = times.prefix(window).min(), let last = times.suffix(window).min(),
+        let final = times.last
+      {
+        print("statFileSystem batch times (ns per \(batch)): \(times)")
+        XCTAssertLessThanOrEqual(last, first * 3)
+        XCTAssertLessThan(Double(final) / Double(batch), 100_000)
+      }
+    }
+  }
+
   func testFullReplyRingNeverRepeatsShareWrite() throws {
     mounted(try FatVolume(sample())) { kernel, server in
       var shares = Shares()

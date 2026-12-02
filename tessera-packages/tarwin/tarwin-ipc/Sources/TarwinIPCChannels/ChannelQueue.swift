@@ -6,7 +6,9 @@ import TarwinObject
 /// invariant failure because that queue must be drained through its owner.
 private struct NoChannelPageTransfers: ChannelPageTransfers {
   var pageSize: UInt64 { 0 }
-  func captureCopyOnWrite(address: UInt64, byteCount: Int) -> UInt64? { nil }
+  func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    .internalFailure
+  }
   func readCopyOnWrite(
     _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
   ) -> Bool { false }
@@ -17,6 +19,8 @@ private struct NoChannelPageTransfers: ChannelPageTransfers {
 
 public enum ChannelStatus: Equatable {
   case ok, shouldWait, peerClosed, outOfRange, invalidHandle, accessDenied, handleLimit
+  /// The user payload range faulted while the memory manager captured it.
+  case invalidArgument
   case bufferTooSmall(bytes: Int, handles: Int)
   /// The memory manager could not capture or read a copy-on-write payload.
   /// This is not a user wire error; composition maps it to its internal
@@ -38,7 +42,8 @@ public struct ChannelSize: Equatable {
 /// the relevant process's table writer lock in kernel lock order. Buffers
 /// passed to read/write must already be pinned and disjoint from the queue.
 public struct ChannelQueue: ~Copyable {
-  public static var maxMessages: Int { 1024 }
+  public static var defaultMessages: Int { 1024 }
+  public static var maxMessages: Int { 65_536 }
   public static var maxBytes: Int { 4 * 1024 * 1024 }
   private let lengths: UnsafeMutableBufferPointer<ChannelSize>
   private let payload: UnsafeMutableRawBufferPointer
@@ -189,11 +194,14 @@ public struct ChannelQueue: ~Copyable {
     let slot = (first + count) % lengths.count
     var token: UInt64 = 0
     if status == .ok {
-      if let captured = transfers.captureCopyOnWrite(address: address, byteCount: byteCount),
-        captured != 0
-      {
+      switch transfers.captureCopyOnWrite(address: address, byteCount: byteCount) {
+      case .captured(let captured) where captured != 0:
         token = captured
-      } else {
+      case .captured:
+        status = .transferFailed
+      case .invalidUser:
+        status = .invalidArgument
+      case .internalFailure:
         status = .transferFailed
       }
     }

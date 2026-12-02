@@ -64,6 +64,44 @@ public func inlineCall(_ bytes: UInt32, _ handles: UInt32) -> Bool {
   return bytes <= 128 && handles <= 4
 }
 
+@inline(__always)
+private func serviceWireWord(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<8 { value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
+  return value
+}
+
+@inline(__always)
+private func serviceWireFlags(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
+  UInt32(bytes[16]) | UInt32(bytes[17]) << 8 | UInt32(bytes[18]) << 16
+    | UInt32(bytes[19]) << 24
+}
+
+/// Decode the fixed v1 service header fields the kernel needs for transport
+/// routing. The body, ordinal, version and protocol-specific flag bits remain
+/// user wire data; the kernel validates only the transaction/routing shape it
+/// relies on. A valid request carries a nonzero transaction and none of the
+/// RESPONSE, ERROR or EVENT bits. A valid reply carries the same nonzero
+/// transaction, RESPONSE and not EVENT; ERROR remains meaningful on replies.
+public func serviceRequestTransactionValid(
+  _ bytes: UnsafeRawBufferPointer, transaction: UInt64
+) -> Bool {
+  guard bytes.count >= 24, transaction != 0,
+    serviceWireWord(bytes, at: 0) == transaction
+  else { return false }
+  return serviceWireFlags(bytes) & 7 == 0
+}
+
+public func serviceReplyTransactionValid(
+  _ bytes: UnsafeRawBufferPointer, transaction: UInt64
+) -> Bool {
+  guard bytes.count >= 24, transaction != 0,
+    serviceWireWord(bytes, at: 0) == transaction
+  else { return false }
+  let flags = serviceWireFlags(bytes)
+  return flags & 1 != 0 && flags & 4 == 0
+}
+
 public func channelMessageFits(_ bytes: UInt64, _ handles: UInt64) -> Bool {
   return bytes <= 65536 && handles <= 64
 }

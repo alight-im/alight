@@ -31,12 +31,14 @@ public struct FsRingSession: ~Copyable {
   public var epoch: UInt64 { channel.epoch }
   public var lastPublished: UInt64 { channel.last }
   public init?(
-    volume: UInt64, epoch: UInt64, limit: Int, requests: consuming RingEndpoint,
+    volume: UInt64, epoch: UInt64, slots: UnsafeMutableBufferPointer<FsPendingSlot>,
+    requests: consuming RingEndpoint,
     replies: consuming RingEndpoint
   ) {
-    guard volume != 0, epoch != 0, (1...65536).contains(limit) else { return nil }
-    channel = FsChannel(volume: volume, epoch: epoch, limit: limit)
-    channel.pending.reserveCapacity(limit)
+    guard volume != 0, epoch != 0,
+      let channel = FsChannel(volume: volume, epoch: epoch, slots: slots)
+    else { return nil }
+    self.channel = channel
     self.requests = requests
     self.replies = replies
   }
@@ -80,8 +82,8 @@ public struct FsRingSession: ~Copyable {
         return .invalidReply
       }
       guard let done = FsReply(record: r), done.epoch == channel.epoch,
-        let p = channel.pending.prefix(channel.live).first(where: { $0.record.id == done.id }),
-        done.produced <= p.record.outputBytes
+        let p = channel.pendingRecord(done.id),
+        done.produced <= fsProducedLimit(p)
       else {
         failed = true
         return .invalidReply

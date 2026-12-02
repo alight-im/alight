@@ -58,7 +58,7 @@ public struct MountedRead: ~Copyable {
         UInt64(length - 1) <= UInt64.max - s.offset
       else { return .invalid }
     }
-    switch table.pinWithinEpoch(name, kind: TarwinKind.file, need: 4) {
+    switch table.pinWithinEpoch(name, kind: TarwinKind.file, need: TarwinRights.read) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
@@ -67,7 +67,7 @@ public struct MountedRead: ~Copyable {
         f.drop(retire: retire)
         return .unmounted
       }
-      switch table.pinWithinEpoch(port, kind: TarwinKind.port, need: 8) {
+      switch table.pinWithinEpoch(port, kind: TarwinKind.port, need: TarwinRights.write) {
       case .invalidHandle:
         f.drop(retire: retire)
         return .invalidHandle

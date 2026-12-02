@@ -5,6 +5,12 @@ import TarwinObject
 import TarwinSyscall
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private final class TimerFixture: TimerCaller, SignalPorts {
   let source = KoidSource()
   let headers = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 8)
@@ -105,6 +111,131 @@ private final class TimerFixture: TimerCaller, SignalPorts {
     return result.first
   }
   func take() -> PortPacket? { queue.take() }
+}
+
+/// Scale fixture with enough independent timer objects and port reservation
+/// slots to measure cost shape rather than fixed-table bookkeeping noise.
+private final class TimerScaleFixture: SignalPorts {
+  let capacity: Int
+  let source = KoidSource()
+  let headers: UnsafeMutablePointer<ObjectHeader>
+  let cells: UnsafeMutableBufferPointer<HandleCell>
+  let timerSlots: UnsafeMutableBufferPointer<TimerSlot>
+  let portSlots: UnsafeMutableBufferPointer<PortSlot>
+  var table: HandleTable
+  var timers: TimerTable
+  var queue: CompletionPort
+  var minted = 0
+  var now: UInt64 = 1000
+  var process: UInt64 = 7
+  var wakes: [(UInt64, Int)] = []
+  let portKoid: UInt64
+  let portName: UInt64
+  var timerNames: [UInt64] = []
+  var timerKoids: [UInt64] = []
+
+  init?(capacity: Int) {
+    self.capacity = capacity
+    headers = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: capacity + 1)
+    cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity + 1)
+    timerSlots = UnsafeMutableBufferPointer<TimerSlot>.allocate(capacity: capacity)
+    portSlots = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: capacity)
+    timerSlots.initialize(repeating: TimerSlot())
+    portSlots.initialize(repeating: PortSlot())
+    guard let port = ObjectHeader(
+      source: source, ownerJob: 1, kind: TarwinKind.port,
+      maximumRights: TarwinRights.defaultCreated)
+    else { return nil }
+    portKoid = port.koid
+    headers.initialize(to: port)
+    minted = 1
+    guard var table = HandleTable(storage: cells, salt: 3),
+      let queue = CompletionPort(storage: portSlots)
+    else { return nil }
+    guard case .installed(let name) = table.install(
+      UnsafePointer(headers), rights: TarwinRights.write)
+    else { return nil }
+    self.table = table
+    timers = TimerTable(storage: timerSlots)
+    self.queue = queue
+    portName = name
+  }
+
+  deinit {
+    for i in 0..<minted { (headers + i).deinitialize(count: 1) }
+    headers.deallocate()
+    cells.deinitialize()
+    cells.deallocate()
+    timerSlots.deinitialize()
+    timerSlots.deallocate()
+    portSlots.deinitialize()
+    portSlots.deallocate()
+  }
+
+  func addTimer() -> (name: UInt64, koid: UInt64)? {
+    guard minted < capacity + 1,
+      let header = ObjectHeader(
+        source: source, ownerJob: 1, kind: TarwinKind.timer,
+        maximumRights: TarwinRights.defaultCreated)
+    else { return nil }
+    let koid = header.koid
+    (headers + minted).initialize(to: header)
+    minted += 1
+    let pointer = UnsafePointer(headers + minted - 1)
+    guard timers.register(koid) else {
+      minted -= 1
+      (headers + minted).deinitialize(count: 1)
+      return nil
+    }
+    guard case .installed(let name) = table.install(
+      pointer, rights: TarwinRights.defaultCreated)
+    else {
+      timers.free(koid)
+      minted -= 1
+      (headers + minted).deinitialize(count: 1)
+      return nil
+    }
+    timerNames.append(name)
+    timerKoids.append(koid)
+    return (name, koid)
+  }
+
+  func arm(index: Int, deadline: UInt64, slack: UInt64 = 0) -> TimerArmResult {
+    var ports = self
+    return timers.arm(
+      process: process, source: timerNames[index], first: deadline, period: 0,
+      slack: slack, wake: false, wakeEntitled: false, destination: portName, key: deadline,
+      table: table, at: now, ports: &ports)
+  }
+
+  func cancelTimer(index: Int) {
+    var ports = self
+    XCTAssertEqual(timers.cancel(timerKoids[index], at: now, ports: &ports), true)
+  }
+
+  func unregisterTimer(index: Int) {
+    var ports = self
+    timers.unregister(timerKoids[index], at: now, ports: &ports)
+  }
+
+  func fireDue(_ now: UInt64) {
+    var ports = self
+    timers.fireDue(now, ports: &ports)
+  }
+
+  func withPort<R>(_ id: UInt64, _ body: (inout CompletionPort) -> R) -> R? {
+    id == portKoid ? body(&queue) : nil
+  }
+
+  func wake(port: UInt64, count: Int) { wakes.append((port, count)) }
+
+  func take() -> PortPacket? { queue.take() }
+}
+
+private func timerNanoseconds() -> UInt64 {
+  var ts = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &ts)
+  return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
 }
 
 final class TimerTests: XCTestCase {
@@ -304,5 +435,171 @@ final class TimerTests: XCTestCase {
     XCTAssertEqual(f.armRing(source: timer, first: 1100, wake: true, key: 1), .notEntitled)
     f.wakeEntitled = true
     XCTAssertEqual(f.armRing(source: timer, first: 1100, wake: true, key: 1), .armed)
+  }
+
+  func testSlackCoalescesProgrammedDeadlineWithinWindows() {
+    let f = TimerScaleFixture(capacity: 4)!
+    for _ in 0..<3 {
+      guard f.addTimer() != nil else { return XCTFail("timer object did not register") }
+    }
+    XCTAssertEqual(f.arm(index: 0, deadline: 100, slack: 50), .armed)
+    XCTAssertEqual(f.timers.nextDeadline, 150)
+    // A second overlapping window moves the programmed wakeup to its earlier
+    // end, never before its own exact deadline and never past either slack.
+    XCTAssertEqual(f.arm(index: 1, deadline: 120, slack: 20), .armed)
+    XCTAssertEqual(f.timers.nextDeadline, 140)
+    // A precise timer closes the first window immediately at its deadline.
+    XCTAssertEqual(f.arm(index: 2, deadline: 130), .armed)
+    XCTAssertEqual(f.timers.nextDeadline, 130)
+    f.cancelTimer(index: 2)
+    XCTAssertEqual(f.timers.nextDeadline, 140)
+    // Delivery still uses exact deadlines: by the coalesced instant the two
+    // overlapping live timers are due in exact-deadline order.
+    f.fireDue(140)
+    var fired: [UInt64] = []
+    while let packet = f.take() {
+      if packet.error == 0 { fired.append(packet.key) }
+    }
+    XCTAssertEqual(fired, [100, 120])
+  }
+
+  func testSlackWindowEndSaturatesAndPeriodicRearmCarriesSlack() {
+    let f = TimerScaleFixture(capacity: 2)!
+    guard f.addTimer() != nil else { return XCTFail("timer object did not register") }
+    XCTAssertEqual(f.arm(index: 0, deadline: .max - 4, slack: 10), .armed)
+    XCTAssertEqual(f.timers.nextDeadline, .max)
+    f.cancelTimer(index: 0)
+    _ = f.take()
+    var ports = f
+    XCTAssertEqual(
+      f.timers.arm(
+        process: f.process, source: f.timerNames[0], first: 100, period: 20,
+        slack: 7, wake: false, wakeEntitled: false, destination: f.portName,
+        key: 91, table: f.table, at: f.now, ports: &ports), .armed)
+    XCTAssertEqual(f.timers.nextDeadline, 107)
+    f.fireDue(100)
+    XCTAssertEqual(f.timers.nextDeadline, 127)
+    guard let fired = f.take() else { return XCTFail("periodic timer did not fire") }
+    XCTAssertEqual([fired.key, fired.result0], [91, 1])
+  }
+
+  func testDualSlackHeapsSurviveInterleavedArmCancelRearm() {
+    let f = TimerScaleFixture(capacity: 32)!
+    for _ in 0..<12 {
+      guard f.addTimer() != nil else { return XCTFail("timer object did not register") }
+    }
+    var armed: [Int: (deadline: UInt64, slack: UInt64)] = [:]
+    var state: UInt64 = 0x853c_49e6_748f_ea9b
+    func random() -> UInt64 {
+      state = state &* 6364136223846793005 &+ 1442695040888963407
+      return state >> 11
+    }
+    for step in 0..<240 {
+      let index = Int(random() % 12)
+      if armed[index] != nil, random() % 3 == 0 {
+        f.cancelTimer(index: index)
+        armed[index] = nil
+      } else {
+        let deadline = 100 + random() % 500
+        let slack = random() % 120
+        XCTAssertEqual(f.arm(index: index, deadline: deadline, slack: slack), .armed, "step \(step)")
+        armed[index] = (deadline, slack)
+      }
+      while f.take() != nil {}
+      let expected = armed.values.map {
+        $0.deadline + min($0.slack, UInt64.max - $0.deadline)
+      }.min()
+      XCTAssertEqual(f.timers.nextDeadline, expected, "step \(step)")
+    }
+  }
+
+  /// The deadline heap orders arbitrary insertions and survives removal of an
+  /// interior element. The cancellation completion is the first queued packet;
+  /// every later successful completion then appears in deadline order.
+  func testDeadlineHeapFiresEarliestAfterInteriorCancellation() {
+    let f = TimerScaleFixture(capacity: 8)!
+    let deadlines: [UInt64] = [500, 300, 700, 200, 600, 100, 400, 800]
+    for (index, deadline) in deadlines.enumerated() {
+      guard f.addTimer() != nil else { return XCTFail("timer object \(index) did not register") }
+      XCTAssertEqual(f.arm(index: index, deadline: deadline), .armed)
+    }
+    XCTAssertEqual(f.timers.nextDeadline, 100)
+    f.cancelTimer(index: 1)
+    XCTAssertEqual(f.timers.nextDeadline, 100)
+    f.fireDue(1000)
+    guard let cancelled = f.take() else { return XCTFail("cancelled timer completion missing") }
+    XCTAssertEqual([cancelled.key, UInt64(cancelled.error)], [300, 26])
+    var fired: [UInt64] = []
+    while let packet = f.take() {
+      XCTAssertEqual(packet.error, 0)
+      fired.append(packet.key)
+    }
+    XCTAssertEqual(fired, [100, 200, 400, 500, 600, 700, 800])
+    XCTAssertNil(f.timers.nextDeadline)
+  }
+
+  /// A free registration slot can share its physical index with live heap
+  /// array storage. Unregistering and reusing it must preserve that metadata;
+  /// otherwise the root disappears exactly when a later object reuses slot 0.
+  func testHeapMetadataSurvivesUnregisteredSlotReuse() {
+    let f = TimerScaleFixture(capacity: 5)!
+    for _ in 0..<4 {
+      guard f.addTimer() != nil else { return XCTFail("timer object did not register") }
+    }
+    XCTAssertEqual(f.arm(index: 1, deadline: 300), .armed)
+    XCTAssertEqual(f.arm(index: 2, deadline: 100), .armed)
+    XCTAssertEqual(f.arm(index: 3, deadline: 200), .armed)
+    XCTAssertEqual(f.timers.nextDeadline, 100)
+    f.unregisterTimer(index: 0)
+    XCTAssertEqual(f.timers.nextDeadline, 100)
+    guard f.addTimer() != nil else { return XCTFail("unregistered slot did not accept reuse") }
+    XCTAssertEqual(f.arm(index: 4, deadline: 50), .armed)
+    XCTAssertEqual(f.timers.nextDeadline, 50)
+    f.fireDue(400)
+    var fired: [UInt64] = []
+    while let packet = f.take() { fired.append(packet.key) }
+    XCTAssertEqual(fired, [50, 100, 200, 300])
+    XCTAssertNil(f.timers.nextDeadline)
+  }
+
+  /// A timer-wheel turn with no due timer must not inspect unrelated armed
+  /// objects. Measure repeated not-yet-due turns as the fixed table fills;
+  /// the embedded heap root answers without visiting those objects.
+  func testUndueFireCostDoesNotGrowWithLiveTimers() {
+    let capacity = 256
+    let perStage = 64
+    let iterations = 2000
+    let f = TimerScaleFixture(capacity: capacity)!
+    var stageTimes: [UInt64] = []
+    var armed = 0
+    for _ in 0..<(capacity / perStage) {
+      for _ in 0..<perStage {
+        guard f.addTimer() != nil else { return XCTFail("scale timer did not register") }
+        XCTAssertEqual(f.arm(index: armed, deadline: 10_000 + UInt64(armed)), .armed)
+        armed += 1
+      }
+      var best = UInt64.max
+      for _ in 0..<3 {
+        let start = timerNanoseconds()
+        for _ in 0..<iterations { f.fireDue(999) }
+        best = min(best, timerNanoseconds() - start)
+      }
+      stageTimes.append(best)
+    }
+    XCTAssertEqual(f.timers.count, capacity)
+    XCTAssertEqual(f.timers.nextDeadline, 10_000)
+    XCTAssertEqual(stageTimes.count, capacity / perStage)
+    guard let first = stageTimes.first, let last = stageTimes.last else { return }
+    print("timer undue-fire batch times: \(stageTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "undue fire cost grew from \(first) to \(last) ns as live timers occupied the table")
+    // Reverse cancellation removes interior and leaf heap elements through the
+    // exact-object chain. Registration remains; only the armings disappear.
+    for index in stride(from: capacity - 1, through: 0, by: -1) {
+      f.cancelTimer(index: index)
+    }
+    XCTAssertNil(f.timers.nextDeadline)
+    XCTAssertEqual(f.timers.count, capacity)
   }
 }

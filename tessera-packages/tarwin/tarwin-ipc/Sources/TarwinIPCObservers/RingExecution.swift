@@ -189,7 +189,10 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
         process: process, object: submission.object, mask: wait.mask, mode: mode,
         key: key, table: &table, at: now, port: port, queue: &queue)
       if result.status == .armed {
-        if result.wake > 0 { backend.wakeOne(port: port) }
+        // CompletionPort reports how many ordered packets became deliverable,
+        // not merely whether the queue is nonempty. A port's waiters are a
+        // work pool: exactly one waiter is woken for each of those packets.
+        for _ in 0..<result.wake { backend.wakeOne(port: port) }
         return true
       }
       return postAndWake(
@@ -280,8 +283,8 @@ public struct SignalTimerRingBackend<
     port: UInt64, queue: inout CompletionPort
   ) -> TimerArmResult {
     timers.armInPort(
-      process: process, source: object, first: first, period: period, wake: wake,
-      wakeEntitled: wakeEntitled, key: key, table: table, at: now,
+      process: process, source: object, first: first, period: period, slack: slack,
+      wake: wake, wakeEntitled: wakeEntitled, key: key, table: table, at: now,
       port: port, queue: &queue, ports: &ports)
   }
 

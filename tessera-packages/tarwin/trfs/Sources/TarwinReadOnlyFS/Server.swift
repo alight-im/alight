@@ -91,10 +91,25 @@ public struct ReadOnlyServer<V: ReadOnlyVolume>: ~Copyable {
         }
         guard let size = UInt64(exactly: entry.size),
           let record = FsEntry(
-            id: entry.id, size: size, directory: entry.directory,
+            id: entry.id, size: size,
+            type: entry.directory ? .directory : entry.symlink ? .symlink : .file,
             name: Array(entry.name.utf8))
         else { return (.invalid, 0) }
         bytes = record.bytes()
+      case .statFileSystem:
+        guard r.input == 0, r.offset == 0, r.outputBytes >= 64,
+          let statistics = FsVolumeStatistics(
+            blockBytes: volume.geometry.blockBytes, totalBlocks: volume.geometry.totalBlocks,
+            freeBlocks: volume.geometry.freeBlocks, availableBlocks: 0,
+            totalNodes: volume.geometry.totalNodes,
+            freeNodes: 0, flags: FsVolumeStatistics.readOnly,
+            maxNameBytes: UInt64(V.maxNameBytes))
+        else { return (.invalid, 0) }
+        bytes = statistics.bytes()
+      case .readLink:
+        guard r.input == 0, r.offset == 0 else { return (.invalid, 0) }
+        guard let target = try volume.linkTarget(node: node.id) else { return (.notFound, 0) }
+        bytes = target
       case .flush, .sync:
         guard r.input == 0, r.output == 0, r.offset == 0 else { return (.invalid, 0) }
         return (.ok, 0)

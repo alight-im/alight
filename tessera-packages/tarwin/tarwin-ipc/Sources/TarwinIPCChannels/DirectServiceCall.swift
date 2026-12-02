@@ -5,8 +5,8 @@ import TarwinObject
 /// Handle names must already be captured in the thread's register-save area,
 /// not a writable user alias. Both table writers are held in process order.
 public struct ServiceMessage {
-  let bytes: UnsafeRawBufferPointer
-  let names: UnsafeBufferPointer<UInt64>
+  public let bytes: UnsafeRawBufferPointer
+  public let names: UnsafeBufferPointer<UInt64>
   public init(bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>) {
     self.bytes = bytes
     self.names = names
@@ -101,7 +101,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     }
     if expire(now, cpu: &cpu) { return false }
     var next = call
-    guard sender.owns(serverTable), next.reply(transaction, cpu.running, now),
+    guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
+      sender.owns(serverTable), next.reply(transaction, cpu.running, now),
       cpu.reply(
         loan, now: now,
         deliver: {
