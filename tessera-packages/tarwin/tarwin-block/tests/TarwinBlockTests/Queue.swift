@@ -66,12 +66,22 @@ final class QueueTests: XCTestCase {
   func testAtMostOneIssuedLowerClassPrecedesInteractiveRead() {
     let slab = BlockTestSlotSlab(count: 8)
     var q = BlockQueue(limits: queueLimits(64), queueCount: 1, pendingLimit: 8, depth: 8, slots: slab.slots)!
-    let active = q.enqueue(cmd(.read, 0, 1, .standard, 0))
+    let active = q.enqueue(cmd(.read, 0, 1, .utility, 0))
+    let queuedLow = q.enqueue(cmd(.read, 1, 1, .background, 0))
     XCTAssertEqual(q.dispatch(0), active)
-    _ = q.enqueue(cmd(.read, 1, 1, .initiated, 0))
+    // Low-class requests are admitted conservatively: even if several were
+    // queued before a foreground arrival, only one can already be in flight
+    // on this hardware queue and therefore ahead of that arrival.
     XCTAssertEqual(q.dispatch(0), 0)
-    let ui = q.enqueue(cmd(.read, 2, 1, .interactive, 0))
+    // UserInitiated and UserInteractive are never themselves admission-limited
+    // behind that low request; both bypass the queued low-class work.
+    let initiated = q.enqueue(cmd(.read, 2, 1, .initiated, 0))
+    let ui = q.enqueue(cmd(.read, 3, 1, .interactive, 0))
     XCTAssertEqual(q.dispatch(0), ui)
+    XCTAssertEqual(q.dispatch(0), initiated)
+    XCTAssertEqual(q.dispatch(0), 0)
+    XCTAssertTrue(q.complete(0, 1, active))
+    XCTAssertEqual(q.dispatch(0), queuedLow)
   }
 
   func testFlushSpansQueuesAndRestartRejectsStaleCompletion() {

@@ -266,7 +266,13 @@ public struct BlockQueue: ~Copyable {
         slots[index].state == .issued
       else { continue }
       active += 1
-      if priority(slots[index].qos) < priority(.interactive) { lowInFlight = true }
+      // Only the classes §20.2 names for bypass count against the one-low-
+      // request latency target. UserInitiated must itself remain eligible to
+      // bypass queued Utility/Background work even while one such request is
+      // in flight; Default throughput is not a background throttling class.
+      if slots[index].qos == .utility || slots[index].qos == .background {
+        lowInFlight = true
+      }
     }
     if active >= depth { return nil }
     var best: Int = -1
@@ -276,7 +282,13 @@ public struct BlockQueue: ~Copyable {
       guard slots[at].scheduled, slots[at].queue == queue, slots[at].state == .pending
       else { continue }
       let qos = priority(slots[at].qos)
-      if qos < priority(.interactive) && lowInFlight { continue }
+      // Admit at most one bypassable low-class request to the hardware queue.
+      // Crucially, this admission limit never blocks UserInitiated or higher:
+      // those classes must bypass queued Utility and Background work rather
+      // than queue-uselessly behind the one low request already in flight.
+      if (slots[at].qos == .utility || slots[at].qos == .background) && lowInFlight {
+        continue
+      }
       if slots[at].qos == .background && throttled { continue }
       var blocked = false
       for earlier in 0..<slots.count
