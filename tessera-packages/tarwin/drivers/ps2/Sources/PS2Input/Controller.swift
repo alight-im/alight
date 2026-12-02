@@ -70,6 +70,8 @@ public enum PS2DeviceKind: Equatable, Sendable {
   case elantechTouchpad(PS2ElantechTouchpadInfo)
   /// A Cypress touchpad in its native absolute mode.
   case cypressTouchpad(PS2CypressTouchpadInfo)
+  /// An ALPS touchpad in its native absolute mode.
+  case alpsTouchpad(PS2ALPSTouchpadInfo)
 }
 
 public enum PS2Limits {
@@ -684,6 +686,148 @@ public final class I8042Controller {
     }
   }
 
+  /// One ALPS report command: resolution zero, the repeated scaling or
+  /// wrap command three times, then GET_INFO. The answer is the E6, E7 or
+  /// EC report depending on the repeated command.
+  private func alpsReport(_ port: PS2Port, repeated: UInt8) throws(DriverError) -> [UInt8] {
+    try send(port, [0xe8, 0])
+    try send(port, [repeated, repeated, repeated])
+    let answer = try send(port, [0xe9], expecting: 3)
+    guard answer.count == 3 else { throw .deviceNotResponding }
+    return answer
+  }
+
+  /// Reads the E6, E7 and EC reports and matches the model table. Nil is
+  /// another pointing device or an ALPS generation or packet form this
+  /// driver does not serve; it is not a controller failure.
+  private func alpsIdentify(_ port: PS2Port) throws(DriverError) -> PS2ALPSTouchpadInfo? {
+    let e6 = try alpsReport(port, repeated: 0xe6)
+    guard e6[0] & 0xf8 == 0, e6[1] == 0, e6[2] == 10 || e6[2] == 100 else { return nil }
+    let e7 = try alpsReport(port, repeated: 0xe7)
+    let ec = try alpsReport(port, repeated: 0xec)
+    try send(port, [0xea])
+
+    let dualpoint: UInt16 = 0x02
+    let pass: UInt16 = 0x04
+    let wheel: UInt16 = 0x08
+    let frontBack1: UInt16 = 0x10
+    let frontBack2: UInt16 = 0x20
+    let fourButtons: UInt16 = 0x40
+    let interleaved: UInt16 = 0x80
+    let models: [([UInt8], version: Int, byte0: UInt8, mask0: UInt8, flags: UInt16)] = [
+      ([0x20, 0x02, 0x0e], 2, 0xf8, 0xf8, pass | dualpoint),
+      ([0x22, 0x02, 0x0a], 2, 0xf8, 0xf8, pass | dualpoint),
+      ([0x22, 0x02, 0x14], 2, 0xff, 0xff, pass | dualpoint),
+      ([0x32, 0x02, 0x14], 2, 0xf8, 0xf8, pass | dualpoint),
+      ([0x33, 0x02, 0x0a], 1, 0x88, 0xf8, 0),
+      ([0x52, 0x01, 0x14], 2, 0xff, 0xff, pass | dualpoint | interleaved),
+      ([0x53, 0x02, 0x0a], 2, 0xf8, 0xf8, 0),
+      ([0x53, 0x02, 0x14], 2, 0xf8, 0xf8, 0),
+      ([0x60, 0x03, 0xc8], 2, 0xf8, 0xf8, 0),
+      ([0x62, 0x02, 0x14], 2, 0xcf, 0xcf, pass | dualpoint | interleaved),
+      ([0x63, 0x02, 0x0a], 2, 0xf8, 0xf8, 0),
+      ([0x63, 0x02, 0x14], 2, 0xf8, 0xf8, 0),
+      ([0x63, 0x02, 0x28], 2, 0xf8, 0xf8, frontBack2),
+      ([0x63, 0x02, 0x3c], 2, 0x8f, 0x8f, wheel),
+      ([0x63, 0x02, 0x50], 2, 0xef, 0xef, frontBack1),
+      ([0x63, 0x02, 0x64], 2, 0xf8, 0xf8, 0),
+      ([0x63, 0x03, 0xc8], 2, 0xf8, 0xf8, pass | dualpoint),
+      ([0x73, 0x00, 0x0a], 2, 0xf8, 0xf8, dualpoint),
+      ([0x73, 0x00, 0x14], 6, 0xff, 0xff, dualpoint),
+      ([0x73, 0x02, 0x0a], 2, 0xf8, 0xf8, 0),
+      ([0x73, 0x02, 0x14], 2, 0xf8, 0xf8, frontBack2),
+      ([0x73, 0x02, 0x50], 2, 0xcf, 0xcf, fourButtons),
+    ]
+    guard let model = models.first(where: { $0.0 == e7 }), model.version == 1 || model.version == 2,
+      model.flags & interleaved == 0
+    else { return nil }
+
+    let frontBack: PS2ALPSFrontBackButtons
+    if model.flags & frontBack1 != 0 {
+      frontBack = .firstForm
+    } else if model.flags & frontBack2 != 0 {
+      frontBack = .secondForm
+    } else {
+      frontBack = .none
+    }
+    return PS2ALPSTouchpadInfo(
+      protocolVersion: model.version,
+      deviceID: UInt32(e7[0]) << 16 | UInt32(e7[1]) << 8 | UInt32(e7[2]),
+      firmwareVersion: UInt32(ec[0]) << 16 | UInt32(ec[1]) << 8 | UInt32(ec[2]),
+      byte0: model.byte0,
+      mask0: model.mask0,
+      hasPassThrough: model.flags & pass != 0,
+      hasDualPoint: model.flags & dualpoint != 0,
+      hasWheel: model.flags & wheel != 0,
+      frontBackButtons: frontBack,
+      hasFourButtons: model.flags & fourButtons != 0,
+      usesInterleavedPackets: model.flags & interleaved != 0)
+  }
+
+  /// Selects whether commands pass through a DualPoint device to its
+  /// stick. The device may answer with as many as three bytes; they are
+  /// command noise and are discarded, as the hardware expects.
+  private func alpsPassthrough(_ port: PS2Port, enable: Bool) throws(DriverError) {
+    let scaling: UInt8 = enable ? 0xe7 : 0xe6
+    try send(port, [scaling, scaling, scaling, 0xf5])
+    for _ in 0..<3 {
+      guard let (from, byte) = try take(within: 100_000) else { return }
+      if from != port { keep(from, byte) }
+    }
+  }
+
+  /// Enables hardware tapping: GET_INFO, two disables, rate 10, then the
+  /// three-disable status query the firmware expects after the change.
+  private func alpsTapMode(_ port: PS2Port) throws(DriverError) {
+    _ = try send(port, [0xe9], expecting: 3)
+    try send(port, [0xf5, 0xf5, 0xf3, 0x0a])
+    try send(port, [0xf5, 0xf5, 0xf5])
+    _ = try send(port, [0xe9], expecting: 3)
+  }
+
+  /// Puts a version 1 or 2 touchpad in absolute mode. The four-disable
+  /// knock followed by enable is the mode selection; poll mode keeps motion
+  /// out of the rest of bring-up, and stream mode is restored afterwards.
+  private func alpsStart(_ port: PS2Port, _ info: PS2ALPSTouchpadInfo) throws(DriverError) {
+    if info.hasPassThrough { try alpsPassthrough(port, enable: true) }
+    try alpsTapMode(port)
+    try send(port, [0xf5, 0xf5, 0xf5, 0xf5, 0xf4, 0xf0])
+    if info.hasPassThrough { try alpsPassthrough(port, enable: false) }
+    try send(port, [0xea])
+  }
+
+  /// Resets the touchpad before redetection. The identity byte after the
+  /// power-on test is reset noise, not input.
+  private func alpsReset(_ port: PS2Port, preservingInput: Bool = false) throws(DriverError) {
+    let held = preservingInput ? backlog.filter { $0.port == port } : []
+    if preservingInput { backlog.removeAll { $0.port == port } }
+    let test = try send(port, [0xff], expecting: 1, within: PS2Limits.resetMicroseconds)
+    guard test.first == 0xaa else { throw .deviceNotResponding }
+    try send(port, [0xf5])
+    backlog.removeAll { $0.port == port }
+    if preservingInput { backlog.insert(contentsOf: held, at: 0) }
+  }
+
+  /// Detects and starts a version 1 or 2 ALPS touchpad. Nil is both no
+  /// such touchpad and one whose native mode cannot be started; the device
+  /// is then served as the relative mouse it still emulates.
+  private func alpsTouchpad(_ port: PS2Port) throws(DriverError) -> PS2ALPSTouchpadInfo? {
+    do throws(DriverError) {
+      try send(port, [0xf6])
+      guard let info = try alpsIdentify(port) else { return nil }
+      do throws(DriverError) {
+        try alpsStart(port, info)
+        return info
+      } catch {
+        _ = try? alpsReset(port)
+        return nil
+      }
+    } catch {
+      guard error == .deviceNotResponding else { throw error }
+      return nil
+    }
+  }
+
   /// One three-byte query in the form version-3-and-later Elantech firmware
   /// understands: the custom-command prefix, the query, then GET_INFO.
   private func elantechFastQuery(_ port: PS2Port, _ query: UInt8) throws(DriverError) -> [UInt8] {
@@ -1036,6 +1180,9 @@ public final class I8042Controller {
       } else if let touchpad = try cypressTouchpad(port) {
         devices[port] = .cypressTouchpad(touchpad)
         identities[port] = touchpad.product
+      } else if let touchpad = try alpsTouchpad(port) {
+        devices[port] = .alpsTouchpad(touchpad)
+        identities[port] = touchpad.product
       } else {
         // The wheel and five-button forms are unlocked by sample-rate
         // sequences; the identity then says which form the mouse took.
@@ -1192,6 +1339,16 @@ public final class I8042Controller {
                 if try cypressDetected(port), (try? cypressHardware(port)) == information {
                   kept = true
                   try cypressStart(port)
+                  try send(port, [0xf4])
+                }
+              case .alpsTouchpad(let information):
+                // The report signatures are stable across power, while the
+                // absolute-mode knock is not. Redetect the exact model
+                // before trusting its packet stream and rewrite the mode.
+                try alpsReset(port, preservingInput: true)
+                if try alpsIdentify(port) == information {
+                  kept = true
+                  try alpsStart(port, information)
                   try send(port, [0xf4])
                 }
               }
