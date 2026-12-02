@@ -1184,6 +1184,29 @@ tarwin_x64_write_cr4:
     mov %rdi, %cr4
     ret
 
+/* XCR0 is the machine's architectural XSAVE component control.  XGETBV and
+ * XSETBV use ecx=0 for XCR0; the composition proves component support through
+ * CPUID before setting optional bits.  XFD remains the per-thread lazy-AMX
+ * control, so XCR0 is not rewritten as a per-thread fast path.
+ */
+.balign 16
+.globl tarwin_x64_xgetbv0
+tarwin_x64_xgetbv0:
+    xor %ecx, %ecx
+    xgetbv
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+.balign 16
+.globl tarwin_x64_xsetbv0
+tarwin_x64_xsetbv0:
+    mov %rdi, %rax
+    mov %rdi, %rdx
+    shr $32, %rdx
+    xor %ecx, %ecx
+    xsetbv
+    ret
+
 /* Local x2APIC deadline-timer primitives.  The composition proves x2APIC,
  * invariant-TSC and TSC-deadline support before using them.  These wrappers
  * expose exactly the architectural MSRs and never install a vector, change

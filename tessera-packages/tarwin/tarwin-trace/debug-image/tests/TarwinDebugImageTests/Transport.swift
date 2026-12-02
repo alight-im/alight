@@ -139,3 +139,65 @@ private func feed(
   #expect(ignored == nil)
   #expect(output.count == afterClose && machine.resumes == 1)
 }
+
+@Test func continuedMachineIsInaccessibleUntilTheSynchronousStopEvent() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+
+  // No stop event can belong to the session before it resumes the machine.
+  let prematureStop = transport.machineStopped(send: { output.append($0) })
+  #expect(!prematureStop)
+  #expect(output.isEmpty)
+
+  var result = feed(rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .resumed)
+  #expect(output == [43])  // frame ACK; execution itself has no reply packet
+
+  // A racing register read is acknowledged but receives an empty reply and
+  // never touches the running machine.
+  let beforeRead = output.count
+  result = feed(rspPacket("g"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(machine.registerReads == 0)
+  #expect(unpackTransportReply(Array(output[beforeRead...])) == "")
+
+  // The synchronous halt event emits S05 once and reopens stopped-machine
+  // access only after the state transition.
+  let beforeStop = output.count
+  let stopAccepted = transport.machineStopped(send: { output.append($0) })
+  #expect(stopAccepted)
+  let repeatedStop = transport.machineStopped(send: { output.append($0) })
+  #expect(!repeatedStop)
+  let stopBytes = Array(output[beforeStop...])
+  #expect(stopBytes.count == 7)
+  #expect(stopBytes[0] == 36 && stopBytes[1] == 83 && stopBytes[2] == 48 && stopBytes[3] == 53)
+  #expect(stopBytes[4] == 35)
+
+  result = feed(rspPacket("g"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(machine.registerReads == 2)
+}
+
+@Test func detachWhileRunningClosesAndPerformsExactlyOneCloseoutResume() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [0xab], memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+  var result = feed(rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .resumed)
+
+  result = feed(rspPacket("D"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .detached)
+  #expect(machine.resumes == 1 && !transport.connected)
+
+  // Repeated transport closeout is inert even when the first close happened
+  // in the running state.
+  transport.disconnect(resumeAll: { machine.resumes += 1 })
+  #expect(machine.resumes == 1)
+}

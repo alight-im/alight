@@ -79,6 +79,7 @@ private func withPreparedKernelResult(
   selection: ProtectedBootSelection = .slot(.a),
   securityFloor: UInt64? = 7,
   measurementSucceeds: Bool = true,
+  admissionHook: ((ProtectedBootSetAdmission) -> Bool)? = nil,
   memoryCount: Int = 0x3000,
   virtualBase: UInt64 = 0xffff_8000_0000_0000,
   physicalBase: UInt64 = 0x4000_0000,
@@ -126,6 +127,13 @@ private func withPreparedKernelResult(
                       events.append("kernel")
                       return file.count == kernelBytes.count && notes.signature != nil
                     },
+                    afterAdmission: { admission in
+                      if let admissionHook {
+                        events.append("floor")
+                        return admissionHook(admission)
+                      }
+                      return true
+                    },
                     reserveKernel: { geometry in
                       events.append("reserve")
                       guard geometry.bytes == 0x3000, geometry.alignment == 0x1000 else {
@@ -168,6 +176,52 @@ private func withPreparedKernelResult(
   #expect(Array(memory[0..<4]) == [1, 2, 3, 4])
   #expect(Array(memory[0x2000..<0x2008]) == preparationLE(0xffff_8000_0000_0010))
   #expect(memory[0x2010...].allSatisfy { $0 == 0 })
+}
+
+@Test func measuredKernelPreparationAdvancesConfirmedFloorBeforeMeasurement() {
+  let fixture = PreparationFixture()
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var sawNormalA = false
+  withPreparedKernelResult(
+    fixture,
+    admissionHook: { admission in
+      if case .normal(.a, _) = admission { sawNormalA = true }
+      return true
+    },
+    events: &events,
+    memory: &memory,
+    body: { result in
+      guard case .prepared = result else {
+        Issue.record("expected preparation after a discharged floor")
+        return
+      }
+    })
+  #expect(sawNormalA)
+  #expect(events == ["signature", "floor", "measure", "reserve", "kernel"])
+
+  for outcome: ConfirmedBootFloorAdvance in [
+    .floorAtConfirmedVersion, .notConfirmed, .inadmissible,
+  ] {
+    #expect(confirmedBootFloorAdvancePermitsBoot(outcome))
+  }
+  for outcome: ConfirmedBootFloorAdvance in [.slotStateUnavailable, .advanceFailed] {
+    #expect(!confirmedBootFloorAdvancePermitsBoot(outcome))
+  }
+
+  events = []
+  var refused = false
+  withPreparedKernelResult(
+    fixture,
+    admissionHook: { _ in false },
+    events: &events,
+    memory: &memory,
+    body: { result in
+      if case .securityFloorAdvanceFailed = result { refused = true }
+    })
+  #expect(refused)
+  #expect(events == ["signature", "floor"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
 }
 
 @Test func measuredKernelPreparationRefusesBeforeSideEffects() {
