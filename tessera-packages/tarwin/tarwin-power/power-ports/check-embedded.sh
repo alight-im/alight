@@ -4,7 +4,7 @@
 # architecture package. The ports are kernel code only, so a hosted build
 # compiles their decisions and not the ports; this does, and assembles the
 # rv64 firmware calls. It does not link or boot a kernel
-# (`Tests/HaltIdleProbe/run.sh` does, for x64).
+# (`Tests/HaltIdleProbe/run.sh` and `Tests/MwaitIdleProbe/run.sh` do, for x64).
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
