@@ -267,6 +267,21 @@ final class BridgeTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testFT232HPSinglePortGeneration() throws {
+    // The HP single-port chips speak the high-speed channelled encoding of
+    // the FT232H. Product and bcdDevice identity are the whole difference
+    // the serial driver sees; power delivery is another function's concern.
+    let hp = try BridgeRig(SimulatedFTDI(highSpeed: true, product: 0x6045, release: 0x3300))
+    try exercise(
+      hp, rates: [300, 9600, 115_200, 3_000_000, 12_000_000],
+      framings: [coding(250_000, 7, .odd)])
+
+    let ft233 = try BridgeRig(SimulatedFTDI(highSpeed: true, product: 0x6044, release: 0x3200))
+    XCTAssertEqual(ft233.function.controlInterface, 0)
+    XCTAssertNotNil(try ft233.start())
+    ft233.assertClean()
+  }
+
   func testAnFTDIChipsStatusBytesNeverReachTheClient() throws {
     for highSpeed in [false, true] {
       let rig = try BridgeRig(SimulatedFTDI(highSpeed: highSpeed))
@@ -504,6 +519,9 @@ final class BridgeTests: XCTestCase {
   func testEachChipIsDrivenFromTheNodeThatReachesItsRequests() async throws {
     let makers: [(name: String, make: () -> SimulatedSerialBridge, node: UInt8?)] = [
       ("FTDI", { SimulatedFTDI() }, nil), ("FT232H", { SimulatedFTDI(highSpeed: true) }, nil),
+      (
+        "FT232HP",
+        { SimulatedFTDI(highSpeed: true, product: 0x6045, release: 0x3300) }, nil),
       ("CH340", { SimulatedCH340() }, nil), ("CP210x", { SimulatedCP210x() }, 0),
       ("CP2105 second port", { SimulatedCP210x(ports: 2) }, 1),
       ("PL2303", { SimulatedPL2303() }, nil),
@@ -585,10 +603,13 @@ final class BridgeTests: XCTestCase {
   /// name the port's channel, and no other port is touched.
   private func exerciseMultiPort(
     ports: Int, highSpeed: Bool, interface: UInt8, rates: [UInt32],
+    product: UInt16? = nil, release: UInt16? = nil,
     file: StaticString = #filePath, line: UInt = #line
   ) throws {
     let rig = try BridgeRig(
-      SimulatedFTDIMulti(ports: ports, highSpeed: highSpeed), interface: interface)
+      SimulatedFTDIMulti(
+        ports: ports, highSpeed: highSpeed, product: product, release: release),
+      interface: interface)
     let registration = try XCTUnwrap(try rig.start(), file: file, line: line)
     XCTAssertEqual(rig.driver.state, .running, file: file, line: line)
     XCTAssertEqual(rig.events, [.ready(registration)], file: file, line: line)
@@ -655,6 +676,33 @@ final class BridgeTests: XCTestCase {
     try exerciseMultiPort(
       ports: 4, highSpeed: true, interface: 3,
       rates: [300, 9600, 115_200, 921_600, 3_000_000])
+  }
+
+  func testFT2232HPSecondPort() throws {
+    try exerciseMultiPort(
+      ports: 2, highSpeed: true, interface: 1,
+      rates: [300, 9600, 115_200, 921_600, 3_000_000, 12_000_000],
+      product: 0x6042, release: 0x3000)
+  }
+
+  func testFTDIHPMultiPortIdentitiesAreKnown() throws {
+    let identities: [(product: UInt16, release: UInt16, ports: Int)] = [
+      (0x6040, 0x2800, 2),  // FT2233HP
+      (0x6041, 0x2900, 4),  // FT4233HP
+      (0x6042, 0x3000, 2),  // FT2232HP
+      (0x6043, 0x3100, 4),  // FT4232HP
+      (0x6048, 0x3600, 4),  // FT4232HA
+    ]
+    for identity in identities {
+      let bridge = try XCTUnwrap(UsbSerialBridge.known(vendor: 0x0403, product: identity.product))
+      XCTAssertTrue(bridge.multiport, "\(String(identity.product, radix: 16))")
+      let chip = SimulatedFTDIMulti(
+        ports: identity.ports, highSpeed: true, product: identity.product,
+        release: identity.release)
+      let interface = UInt8(identity.ports - 1)
+      let rig = try BridgeRig(chip, interface: interface)
+      XCTAssertEqual(rig.function.controlInterface, interface)
+    }
   }
 
   func testFT2232CIsFullSpeedWithChannels() throws {

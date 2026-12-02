@@ -6,9 +6,10 @@ PSTN 1.2), which is what development boards, modems, debug probes and
 USB-to-serial adapters present when they need no vendor driver, and the
 bridge chips most adapters and boards are built on, which speak their
 makers' requests instead: Silicon Labs CP210x, FTDI's single-port chips
-(FT232B, FT232R, FT232H, FT-X), WCH CH340/CH341 and Prolific's
-single-port PL2303 family. Decisions PD-073 to PD-077 and PD-114 to PD-117
-record what the specifications leave open.
+(FT232B, FT232R, FT232H, FT-X and the single-port HP generation), FTDI's
+multi-port C, H, HP and automotive HA generations, WCH CH340/CH341 and
+Prolific's single-port PL2303 family. Decisions PD-073 to PD-077 and
+PD-114 to PD-117 record what the specifications leave open.
 
 - `SerialPort` (its own target) is the `Serial` family as a driver registers
   it: `SerialPortDescription`, `SerialPortState` with its counters, the
@@ -32,12 +33,14 @@ record what the specifications leave open.
   bytes at the head of every packet are taken out of the bytes and turned
   into modem signals and line errors; a CH34x tells its input lines on its
   interrupt endpoint.
-  FTDI's channelled generations (the FT2232C, FT2232H and FT4232H, and the
-  single-port FT232H with them) address every request to one port: the
-  channel, one more than the port's interface number, is the index's low
-  byte, and the divisor's bits 16 and up move to its high byte, where the
-  older single-port chips have the divisor's bit 16 in the low bits and no
-  channels at all.
+  FTDI's channelled generations (the FT2232C, FT2232H and FT4232H, the
+  single-port FT232H with them, the FT2233HP/FT4233HP, FT2232HP/FT4232HP,
+  FT233HP/FT232HP and the automotive FT4232HA) address every request to one
+  port: the channel, one more than the port's interface number, is the
+  index's low byte, and the divisor's bits 16 and up move to its high byte,
+  where the older single-port chips have the divisor's bit 16 in the low
+  bits and no channels at all. The HP chips' USB Power Delivery function is
+  not serial traffic and is outside this driver.
 - `UsbSerialDriver` is the driver of one function. It holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of the port's ring
@@ -96,9 +99,8 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
-- The multi-port PL256x family, the FT8U232AM and the FT232HP/FT2232HP
-  generation, bridges sold under another vendor
-  and product than the chip maker's, and the other PSTN models.
+- The multi-port PL256x family, the FT8U232AM, bridges sold under another
+  vendor and product than the chip maker's, and the other PSTN models.
 - Break on a bridge chip (it is a level the driver would have to time, and
   the port has no timer), and a CP210x's input lines (it has to be asked;
   it does not tell).
