@@ -356,7 +356,10 @@ private func relocatedSegments(
         }
       }
     }
-    for kind in [LoaderTableKind.authenticated, .imports, .runtime, .dispatch, .tls, .features, .gpu] {
+    for kind in [
+      LoaderTableKind.authenticated, .imports, .runtime, .dispatch, .dispatchFields, .tls,
+      .features, .gpu,
+    ] {
       let table = directory[kind]
       guard table.count != 0 else { continue }
       let data = Data(records[table.bytes])
