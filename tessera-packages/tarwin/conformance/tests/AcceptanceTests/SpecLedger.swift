@@ -262,3 +262,114 @@ private func budget(named name: String) -> Budget? {
     #expect(keys.allSatisfy(catalog.contains), Comment(rawValue: suite))
   }
 }
+
+private func decimalScalar(in text: String, pattern: String) -> Double? {
+  guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
+  let range = NSRange(text.startIndex..<text.endIndex, in: text)
+  guard let match = expression.firstMatch(in: text, range: range),
+    let tokenRange = Range(match.range(at: 1), in: text)
+  else { return nil }
+  return Double(text[tokenRange])
+}
+
+private func performanceRatioAndDirection(_ requirement: String) -> (Double, Bool)? {
+  let lower = requirement.hasPrefix("≤")
+  guard lower || requirement.hasPrefix("≥") else { return nil }
+  if requirement.contains("×") {
+    guard let ratio = decimalScalar(in: requirement, pattern: #"([0-9]+(?:\.[0-9]+)?)×"#)
+    else { return nil }
+    return (ratio, lower)
+  }
+  return requirement.contains("Linux") ? (1, lower) : nil
+}
+
+private func performanceBaseline(_ requirement: String) -> String? {
+  if requirement.contains("io_uring") { return "linux-io_uring" }
+  if requirement.contains("ext4") && requirement.contains("btrfs") { return "best-fs" }
+  if requirement.contains("KVM") { return "kvm" }
+  return requirement.contains("Linux") ? "linux" : nil
+}
+
+// The table's ratios are normative, not merely reminders that a row exists.
+// Compare every key assigned to a comparative benchmark with the exact
+// multiplier, direction and comparator spelled by §34.2.
+@Test func performanceBudgetLimitsTrackTheNormativeSection342Requirements() throws {
+  let rows = try markdownTable("###", "34.2 Performance gates")
+  let keysByRow: [String: [String]] = [
+    "Thread switch, wake-up latency, IPC round trip (against futex, pipe and Unix-socket ping-pong)": [
+      "switch", "wake", "ipc.pipe", "ipc.unix-socket", "ipc.futex",
+    ],
+    "Anonymous and file page-fault latency": ["fault.anon", "fault.file"],
+    "Process launch to first instruction of `main` (against `posix_spawn` of an equivalent program)": [
+      "launch.main"
+    ],
+    "fio 4 KiB random read and write, queue depth 1 and 32; sequential 1 MiB": [
+      "fio.read4k.q1", "fio.write4k.q1", "fio.read4k.q32", "fio.write4k.q32",
+      "fio.read1m.seq", "fio.write1m.seq",
+    ],
+    "File metadata operations (create, look up, rename, delete)": [
+      "metadata.create", "metadata.lookup", "metadata.rename", "metadata.delete",
+    ],
+    "iperf3 TCP throughput; netperf TCP_RR; UDP packets per second": [
+      "iperf3.tcp", "netperf.tcp_rr", "udp.pps",
+    ],
+    "SPEC CPU 2017 rate and speed (same compiler and options)": [
+      "spec2017.rate", "spec2017.speed",
+    ],
+    "Building the corpus of TIR packages with `tirc`": ["tirc.corpus"],
+    "Guest kernel build in a virtual machine": ["guest.kernel-build.rate"],
+    "Idle and video-playback power on battery devices": ["power.idle", "power.video"],
+  ]
+  #expect(Set(rows.keys).isSuperset(of: Set(keysByRow.keys)))
+  for (row, keys) in keysByRow {
+    let requirement = try #require(rows[row], Comment(rawValue: row))
+    let (ratio, lower) = try #require(
+      performanceRatioAndDirection(requirement), Comment(rawValue: requirement))
+    let baseline = try #require(performanceBaseline(requirement), Comment(rawValue: requirement))
+    for key in keys {
+      let budget = try #require(budget(named: key), Comment(rawValue: key))
+      #expect(budget.limit == ratio && budget.lower == lower && budget.baseline == baseline,
+        Comment(rawValue: row + " / " + key))
+    }
+  }
+}
+
+// §23.8's exact hypervisor targets are train-relevant budgets even though
+// they are outside the summary table in §34.2. Anchor their direction,
+// comparator and numeric limits rather than leaving them as unreviewed
+// constants in the archive definitions.
+@Test func hypervisorBudgetsTrackTheNormativeSection238Targets() throws {
+  let rows = try markdownTable("###", "23.8 Targets")
+  #expect(Set(rows.keys) == [
+    "MMIO exit round trip to the VMM and back", "Hypercall handled in the kernel",
+    "Guest CPU-bound performance",
+  ])
+  for (row, name) in [
+    "MMIO exit round trip to the VMM and back": "hv.mmio-us",
+    "Hypercall handled in the kernel": "hv.hypercall-us",
+  ] {
+    let target = try #require(rows[row], Comment(rawValue: row))
+    let ceiling = try #require(microsecondCeiling(target), Comment(rawValue: target))
+    let budget = try #require(budget(named: name), Comment(rawValue: name))
+    #expect(budget.limit == ceiling && budget.lower && budget.baseline == "absolute")
+  }
+  let cpuRow = try #require(rows["Guest CPU-bound performance"], Comment(rawValue: "cpu-bound"))
+  let percent = try #require(
+    decimalScalar(in: cpuRow, pattern: #"≥ ([0-9]+(?:\.[0-9]+)?)% of bare metal"#),
+    Comment(rawValue: cpuRow))
+  let cpu = try #require(budget(named: "hv.cpu-bound"), Comment(rawValue: "hv.cpu-bound"))
+  #expect(cpu.limit == percent / 100 && !cpu.lower && cpu.baseline == "bare-metal")
+}
+
+// The trivial-probe overhead budget is a single normative sentence in §27.4.
+@Test func probeBudgetTracksTheNormativeTrivialHookOverhead() throws {
+  let text = try normativeSpecification()
+  let nanoseconds = try #require(
+    decimalScalar(
+      in: text,
+      pattern: #"Overhead of an attached trivial probe: ≤ ([0-9]+(?:\.[0-9]+)?) ns per hook hit"#),
+    Comment(rawValue: "missing §27.4 trivial-probe overhead"))
+  let probe = try #require(budget(named: "probe.trivial-ns"), Comment(rawValue: "probe.trivial-ns"))
+  #expect(probe.limit == nanoseconds && probe.lower && probe.baseline == "absolute")
+  #expect(probe.unit == "nanoseconds")
+}
