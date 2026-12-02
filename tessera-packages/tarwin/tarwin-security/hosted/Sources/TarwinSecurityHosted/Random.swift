@@ -23,6 +23,22 @@ public enum HostedRandomReseedOutcome: Equatable, Sendable {
   case generationUnavailable
 }
 
+/// The hosted entropy instruction adapted to the canonical hardware-entropy
+/// word-source contract. `HostedMachineEntropy.draw` already has the same
+/// three outcomes; the wrapper exists because Swift cannot overload that
+/// method purely by the canonical result type.
+private struct HostedHardwareEntropyWords: HardwareEntropyWords {
+  var entropy: HostedMachineEntropy
+
+  mutating func draw() -> HardwareEntropyWord {
+    switch entropy.draw() {
+    case .word(let word): return .word(word)
+    case .busy: return .busy
+    case .failed: return .failed
+    }
+  }
+}
+
 /// Kernel randomness on the hosted machine (Tarwin.md sections 5.2 and 31).
 ///
 /// This is the portable machine half that `KernelRandom` deliberately does
@@ -54,8 +70,8 @@ public final class HostedKernelRandom: @unchecked Sendable {
   private let lock = Mutex(())
   private let machine: HostedMachine
   private let random: UnsafeMutablePointer<KernelRandom>
-  private var entropy: HostedMachineEntropy
-  private var health = HostedEntropyHealth()
+  private var entropy: HostedHardwareEntropyWords
+  private var health = HardwareEntropyHealth()
   private let source: CheckedEntropySource
   private var current: RandomEpoch?
   private var generationPageStorage: UnsafeMutableRawBufferPointer?
@@ -75,23 +91,11 @@ public final class HostedKernelRandom: @unchecked Sendable {
 
   private static func fillHardwareSample(
     into output: UnsafeMutableRawBufferPointer,
-    from entropy: inout HostedMachineEntropy,
-    health: inout HostedEntropyHealth
-  ) -> HostedEntropyFill {
-    guard output.count == 32 else { return .failed }
-    var words = InlineArray<4, UInt64>(repeating: 0)
-    let outcome = hostedFillEntropyWords(
-      &words, from: &entropy, health: &health, draws: sampleDrawBudget)
-    if outcome == .filled {
-      for word in 0..<4 {
-        for byte in 0..<8 {
-          output[word * 8 + byte] = UInt8(
-            truncatingIfNeeded: words[word] >> UInt64(byte * 8))
-        }
-      }
-    }
-    withUnsafeMutableBytes(of: &words) { volatileZeroBytes($0) }
-    return outcome
+    from entropy: inout HostedHardwareEntropyWords,
+    health: inout HardwareEntropyHealth
+  ) -> HardwareEntropyFill {
+    fillHardwareEntropySample32(
+      into: output, from: &entropy, health: &health, draws: sampleDrawBudget) ?? .failed
   }
 
   /// Establish the hosted random service from the boot composition's
@@ -139,8 +143,9 @@ public final class HostedKernelRandom: @unchecked Sendable {
     source: CheckedEntropySource = .physicalHardware,
     generationPageBytes: Int? = nil
   ) {
-    guard var entropy = HostedMachineEntropy(machine: machine) else { return nil }
-    var health = HostedEntropyHealth()
+    guard let machineEntropy = HostedMachineEntropy(machine: machine) else { return nil }
+    var entropy = HostedHardwareEntropyWords(entropy: machineEntropy)
+    var health = HardwareEntropyHealth()
     var pageStorage: UnsafeMutableRawBufferPointer?
     var pageWriter: UnsafeMutablePointer<RandomGenerationPageWriter>?
     var initialPublication: RandomEpoch?
