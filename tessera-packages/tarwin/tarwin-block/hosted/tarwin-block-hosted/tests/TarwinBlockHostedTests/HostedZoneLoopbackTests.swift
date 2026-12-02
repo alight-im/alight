@@ -128,6 +128,72 @@ final class HostedZoneLoopbackTests: XCTestCase {
     XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 1)
   }
 
+  func testZonedWritePointerOrdersWritesBeforeQoSOnTheRealWire() throws {
+    let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
+    defer { ringMemory.deallocate() }
+    guard var rings = LoopbackRings(memory: ringMemory) else {
+      return XCTFail("ring mapping rejected")
+    }
+    let memory = LoopbackMemory()
+    let device = try HostedBlockDevice.create(path: dir + "/zoned-order.img", blocks: 8, zoneBlocks: 4)
+    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let slots = makeSlots(8)
+    defer {
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var queue = BlockQueue(
+      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 2, slots: slots)!
+
+    func grant(_ seed: UInt8) -> (list: UInt64, data: UnsafeMutableRawBufferPointer) {
+      let data = memory.allocate(bytes: HostedBlockDevice.blockBytes)
+      data.initializeMemory(as: UInt8.self, repeating: seed)
+      let address = UInt64(UInt(bitPattern: data.baseAddress!))
+      return (memory.vectorList([(address: address, bytes: UInt32(HostedBlockDevice.blockBytes))]), data)
+    }
+    let firstGrant = grant(0x31)
+    let secondGrant = grant(0x72)
+    let first = queue.enqueue(
+      BlockCommand(op: .write, lba: 0, blocks: 1, qos: .standard, queue: 0))
+    let second = queue.enqueue(
+      BlockCommand(op: .write, lba: 1, blocks: 1, qos: .deadline, queue: 0))
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(second, 0)
+    let grants = [first: firstGrant.list, second: secondGrant.list]
+    func publish() -> BlockPublish {
+      queue.publish(
+        queue: 0,
+        payload: { id, _ in grants[id].map { BlockPayload(list: $0, vectors: 1) } },
+        ring: &rings.requestWriter)
+    }
+
+    // Even though the second write is Deadline work and touches disjoint
+    // blocks, the zone write pointer makes the earlier Standard write the
+    // only operation the device may see first.
+    guard case .ring(.transferred) = publish() else {
+      return XCTFail("the first zoned write did not reach the ring")
+    }
+    XCTAssertEqual(publish(), .idle)
+    let firstResult = serveOne(&queue, service: service, rings: &rings, memory: memory)
+    XCTAssertEqual(firstResult?.id, first)
+    XCTAssertEqual(firstResult?.status, .ok)
+
+    guard case .ring(.transferred) = publish() else {
+      return XCTFail("the second zoned write did not reach the ring")
+    }
+    let secondResult = serveOne(&queue, service: service, rings: &rings, memory: memory)
+    XCTAssertEqual(secondResult?.id, second)
+    XCTAssertEqual(secondResult?.status, .ok)
+    XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 2)
+
+    let onDisk = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: HostedBlockDevice.blockBytes * 2, alignment: 4096)
+    defer { onDisk.deallocate() }
+    XCTAssertTrue(device.read(0, into: onDisk))
+    XCTAssertEqual(Array(onDisk.prefix(HostedBlockDevice.blockBytes)), Array(firstGrant.data))
+    XCTAssertEqual(Array(onDisk.suffix(HostedBlockDevice.blockBytes)), Array(secondGrant.data))
+  }
+
   /// A completion can be lost after a zoned write and its pointer advance
   /// are already durable. Restart replay is then not a second write: the
   /// byte-exact command and payload come back under a new epoch, the hosted

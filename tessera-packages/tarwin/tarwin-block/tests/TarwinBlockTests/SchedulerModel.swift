@@ -18,9 +18,15 @@ private struct SchedulerModel {
 
   var entries: [Entry] = []
   let depth: UInt32
+  var zoneBlocks: UInt64
   /// Per queue: the newest accepted id when a Utility or Background
   /// operation last left the device there.
   var lowMark: [UInt32: UInt64] = [:]
+
+  init(depth: UInt32, zoneBlocks: UInt64 = 0) {
+    self.depth = depth
+    self.zoneBlocks = zoneBlocks
+  }
 
   /// An issued operation leaves the device (completed or withdrawn).
   mutating func left(_ entry: Entry, newest: UInt64) {
@@ -47,7 +53,7 @@ private struct SchedulerModel {
     func blocked(_ entry: Entry) -> Bool {
       entries.contains { earlier in
         earlier.id < entry.id
-          && (conflicts(earlier.command, entry.command)
+          && (conflicts(earlier.command, entry.command, zoneBlocks: zoneBlocks)
             || (entry.replay && earlier.replay && !earlier.issued))
       }
     }
@@ -73,7 +79,7 @@ private struct SchedulerModel {
       if !entry.replay {
         if (qos == .utility || qos == .background) && lowInFlight { continue }
         let awaited = entries.contains {
-          $0.id > entry.id && conflicts(entry.command, $0.command)
+          $0.id > entry.id && conflicts(entry.command, $0.command, zoneBlocks: zoneBlocks)
         }
         if qos == .background && throttled && !awaited { continue }
         if deficit && depth > 1 && qos != .background && active.count + 1 >= Int(depth) {
@@ -110,7 +116,7 @@ final class SchedulerModelTests: XCTestCase {
       zero: true, readOnly: false, atomicUnit: 1)!
     var queue = BlockQueue(
       limits: limits, queueCount: queues, pendingLimit: slots, depth: depth, slots: slab.slots)!
-    var model = SchedulerModel(depth: depth)
+    var model = SchedulerModel(depth: depth, zoneBlocks: limits.zoneBlocks)
     var random = Random(state: seed)
     // The second mix leaves Background work as the only candidate often
     // enough to exercise its throttle, floor and waiting rules.

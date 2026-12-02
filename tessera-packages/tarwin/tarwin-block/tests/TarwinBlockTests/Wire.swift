@@ -49,6 +49,9 @@ final class BlockWireTests: XCTestCase {
     XCTAssertFalse(limits.supports(request(.zero, vector: false)))
     XCTAssertTrue(limits.supports(request(.zone, at: 0, count: 16, vector: false, zone: .reset)))
     XCTAssertFalse(limits.supports(request(.zone, at: 0, count: 8, vector: false, zone: .reset)))
+    XCTAssertTrue(limits.supportsShape(op: .write, lba: 8, blocks: 8))
+    XCTAssertFalse(limits.supportsShape(op: .write, lba: 9, blocks: 8))
+    XCTAssertTrue(limits.supportsShape(op: .write, lba: 16, blocks: 8))
     let r = request(.read)
     let allow: (UInt64, UInt64, Bool) -> Bool = { addr, n, w in
       (addr == 0x1000 && n == 16 && !w) || (addr == 0x2000 && n == 4096 && w)

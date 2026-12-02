@@ -211,6 +211,12 @@ public struct BlockLimits: Equatable {
     guard blocks != 0, lba < capacity, blocks <= capacity - lba else { return false }
     if op == .read { return true }
     if readOnly { return false }
+    // Sequential-media writes may fill part of a zone but never cross its
+    // boundary; reads are not part of the write-pointer machine and may cross.
+    if zoneBlocks != 0, (op == .write || op == .fua || op == .zero || op == .atomic) {
+      let zoneOffset = lba % zoneBlocks
+      guard blocks <= zoneBlocks - zoneOffset else { return false }
+    }
     switch op {
     case .write: return true
     case .fua: return fua
