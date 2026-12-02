@@ -12,11 +12,19 @@ public enum BootSetObjectPath {
   case slotB
   case recovery
 
-  var ascii: StaticString {
+  var archiveASCII: StaticString {
     switch self {
     case .slotA: return "\\EFI\\TARWIN\\BOOT-A.TIR"
     case .slotB: return "\\EFI\\TARWIN\\BOOT-B.TIR"
     case .recovery: return "\\EFI\\TARWIN\\BOOT-RECOVERY.TIR"
+    }
+  }
+
+  var signatureASCII: StaticString {
+    switch self {
+    case .slotA: return "\\EFI\\TARWIN\\BOOT-A.SIG"
+    case .slotB: return "\\EFI\\TARWIN\\BOOT-B.SIG"
+    case .recovery: return "\\EFI\\TARWIN\\BOOT-RECOVERY.SIG"
     }
   }
 }
@@ -44,18 +52,19 @@ public func bootSetUsesRecoveryVolume(_ selection: ProtectedBootSelection) -> Bo
 /// and is never allocated or retained here. On success the return value is the
 /// count to pass as a `UnsafeBufferPointer<UInt16>` to `readBootFile`; it
 /// includes the terminating nul that protocol wrapper requires.
-public func writeBootSetPath(
+private func writeSelectedBootObjectPath(
   _ selection: ProtectedBootSelection,
+  asciiFor object: (BootSetObjectPath) -> StaticString,
   into output: UnsafeMutableBufferPointer<UInt16>
 ) -> Int? {
-  let object: BootSetObjectPath
+  let objectPath: BootSetObjectPath
   switch selection {
-  case .slot(.a): object = .slotA
-  case .slot(.b): object = .slotB
-  case .recovery: object = .recovery
+  case .slot(.a): objectPath = .slotA
+  case .slot(.b): objectPath = .slotB
+  case .recovery: objectPath = .recovery
   case .persistenceUncertain: return nil
   }
-  let ascii = object.ascii
+  let ascii = object(objectPath)
   let count = ascii.utf8CodeUnitCount
   guard count + 1 <= output.count, count + 1 <= maximumBootSetPathUTF16Count else { return nil }
   for index in 0..<count {
@@ -67,4 +76,21 @@ public func writeBootSetPath(
   }
   output[count] = 0
   return count + 1
+}
+
+public func writeBootSetPath(
+  _ selection: ProtectedBootSelection,
+  into output: UnsafeMutableBufferPointer<UInt16>
+) -> Int? {
+  writeSelectedBootObjectPath(selection, asciiFor: { $0.archiveASCII }, into: output)
+}
+
+/// Write the detached-signature path beside the selected boot-set object.
+/// A and B signatures are on the launching volume; the recovery signature is
+/// valid only on the same singleton recovery volume as its archive.
+public func writeBootSetSignaturePath(
+  _ selection: ProtectedBootSelection,
+  into output: UnsafeMutableBufferPointer<UInt16>
+) -> Int? {
+  writeSelectedBootObjectPath(selection, asciiFor: { $0.signatureASCII }, into: output)
 }

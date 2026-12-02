@@ -22,7 +22,14 @@ func validParentStartupEntries(_ bytes: UnsafeRawBufferPointer) -> Bool {
   var at = 0
   while at < bytes.count {
     let tag = wireUInt32(bytes, at: at)
-    guard (tag >= 3 && tag <= 14) || tag >= 4096 else { return false }
+    // Fixed startup authorities are minted by the Launcher, not inherited
+    // from parent-controlled handles: System/Presence, the container and
+    // bundle nodes, the entitlement and launch-info Memory objects, the
+    // private parent channel, the job and the executable node. A parent may
+    // redirect the three standard byte streams and use the application tag
+    // range; accepting any other fixed tag would let the parent counterfeit
+    // launcher-owned authority in the child's Startup message.
+    guard (tag >= 9 && tag <= 11) || tag >= 4096 else { return false }
     at += 16
   }
   return true

@@ -5,6 +5,10 @@ private func writePath(_ selection: ProtectedBootSelection, into storage: inout 
   storage.withUnsafeMutableBufferPointer { writeBootSetPath(selection, into: $0) }
 }
 
+private func writeSignaturePath(_ selection: ProtectedBootSelection, into storage: inout [UInt16]) -> Int? {
+  storage.withUnsafeMutableBufferPointer { writeBootSetSignaturePath(selection, into: $0) }
+}
+
 private func utf16(_ count: Int?, _ output: [UInt16]) -> [UInt16]? {
   guard let count else { return nil }
   return Array(output.prefix(count))
@@ -32,6 +36,16 @@ private func utf16(_ count: Int?, _ output: [UInt16]) -> [UInt16]? {
     #expect(!path.contains(UInt16(Character(":").asciiValue!)))
   }
   #expect(writePath(.persistenceUncertain, into: &storage) == nil)
+
+  let sigA = utf16(writeSignaturePath(.slot(.a), into: &storage), storage)
+  let sigB = utf16(writeSignaturePath(.slot(.b), into: &storage), storage)
+  let sigRecovery = utf16(writeSignaturePath(.recovery, into: &storage), storage)
+  #expect(sigA == Array("\\EFI\\TARWIN\\BOOT-A.SIG".utf16) + [0])
+  #expect(sigB == Array("\\EFI\\TARWIN\\BOOT-B.SIG".utf16) + [0])
+  #expect(sigRecovery == Array("\\EFI\\TARWIN\\BOOT-RECOVERY.SIG".utf16) + [0])
+  #expect(sigA != sigB && sigA != sigRecovery && sigB != sigRecovery)
+  #expect(writeSignaturePath(.persistenceUncertain, into: &storage) == nil)
+
   #expect(bootSetUsesRecoveryVolume(.slot(.a)) == false)
   #expect(bootSetUsesRecoveryVolume(.slot(.b)) == false)
   #expect(bootSetUsesRecoveryVolume(.recovery) == true)
@@ -48,4 +62,5 @@ private func utf16(_ count: Int?, _ output: [UInt16]) -> [UInt16]? {
   guard let count else { return }
   var clipped = [UInt16](repeating: 0xffff, count: count - 1)
   #expect(writePath(.recovery, into: &clipped) == nil)
+  #expect(writeSignaturePath(.recovery, into: &clipped) == nil)
 }
