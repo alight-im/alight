@@ -6,6 +6,7 @@ import _Volatile
 
 @_extern(c, "tarwin_clock_ticks") private func ticks() -> UInt64
 @_extern(c, "tarwin_clock_hz") private func hz() -> UInt64
+@_extern(c, "tarwin_psci_smc") private func psci(_ fid: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64
 
 private struct Tree: ByteSource {
   let bytes: UnsafeRawBufferPointer
@@ -55,6 +56,10 @@ public func probe(_ dtb: UInt, _ mpidr: UInt64) -> UInt32 {
   guard count == 2, a == boot || b == boot else { return 0 }
   guard ids[0].usesPSCI && ids[1].usesPSCI else { return 2 }
   guard let rate = calibratePL031() else { return 0 }
-  return checkTwoCPUs(boot: boot, peer: a == boot ? b : a, rate: rate, stopped: armSMCCPUIsOff,
-    start: startOffArmSMCCPU) ? 1 : 0
+  let peer = a == boot ? b : a
+  let psciVersion = UInt32(truncatingIfNeeded: psci(0x8400_0000, 0, 0, 0))
+  guard psciVersion >= 0x10001 && psciVersion < 0x8000_0000 else { return 21 }
+  guard psci(0xc400_0004, peer, 0, 0) == 1 else { return 22 }
+  return checkTwoCPUs(boot: boot, peer: peer, rate: rate, stopped: armSMCCPUIsOff,
+    start: startOffArmSMCCPU)
 }

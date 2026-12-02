@@ -186,8 +186,10 @@ ReuseAddress.
     BindToInterface, ReceiveErrorQueue, TcpFastOpen, ReuseAddress, multicast
     options and receive timestamps. Deliberate `Unsupported` results rather
     than silent no-ops remain where the backend lacks the mechanism: stream
-    buffer resizing (fixed handshake window scaling) and IpV6Only/DualStack
-    (no IPv4-mapped backend). Raw/ICMP endpoint objects are implemented as
+    resizing no longer applies: ReceiveBuffer is exact pre-handshake state
+    and SendBuffer dynamically bounds TCP/MPTCP payload occupancy. Deliberate
+    unsupported remains for IpV6Only/DualStack (no IPv4-mapped backend).
+    Raw/ICMP endpoint objects are implemented as
     system-only copy taps.
 14. ~~UDP broadcast send absent~~ FIXED. Broadcast is a datagram-only u32
     gate; limited-broadcast egress rejects unless enabled, while multicast

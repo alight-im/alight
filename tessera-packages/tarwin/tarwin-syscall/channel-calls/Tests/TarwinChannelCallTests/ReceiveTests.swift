@@ -112,6 +112,7 @@ private struct Events: HandleRetirement {
   var removed: [UInt64] = []
   mutating func invalidate(_ name: UInt64) { removed.append(name) }
   func retire(_ header: UnsafePointer<ObjectHeader>) { XCTFail("fixture holds a reference") }
+  mutating func lastHandleClosed(koid: UInt64, kind: UInt32) {}
 }
 
 final class WriteTests: XCTestCase {

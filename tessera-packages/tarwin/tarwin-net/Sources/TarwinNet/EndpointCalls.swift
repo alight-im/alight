@@ -404,7 +404,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             port: port, key: key, error: syscallStatus(32, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
-        worker.rebindStream(minted.koid, connection: connection)
+        worker.rebindStream(minted.koid, connection: connection, inheritingFrom: koid)
         // out_peer: the promoted connection's remote tuple, §15.2 layout.
         if let path = worker.pump.withConnectionAccess(connection, { $0.path }) {
           var peer = [UInt8](repeating: 0, count: 32)
@@ -1365,14 +1365,24 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           return worker.setDatagramBuffer(koid, receive: words[1] == 5, bytes: value)
             ? CallResult() : endpointCallError(2)
         }
+        if worker.endpointProtocol(koid) == 0 {
+          if words[1] == 5 {
+            // TCP receive capacity chooses the window scale at connect or
+            // listen; zero cannot express a usable initial window and values
+            // above the mechanism's bounded receive ring are invalid here.
+            guard value > 0, value <= 1_048_576 else { return endpointCallError(1) }
+            guard case .unbound? = worker.binding(of: koid) else { return endpointCallError(23) }
+          }
+          return worker.setStreamBuffer(koid, receive: words[1] == 5, bytes: value)
+            ? CallResult() : endpointCallError(2)
+        }
         if words[1] == 5,
           let proto = worker.endpointProtocol(koid), proto == 2 || proto == 3
         {
           return worker.setRawReceiveBuffer(koid, bytes: value)
             ? CallResult() : endpointCallError(2)
         }
-        // Stream buffer resizing is meaningful in sockets but unsupported by
-        // this fixed-window backend; raw SendBuffer has no exact mechanism.
+        // Raw SendBuffer has no exact endpoint-owned egress mechanism.
         return endpointCallError(10)
       }
     }
@@ -1465,6 +1475,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         if worker.endpointProtocol(koid) == 1 {
           guard let bytes = worker.datagramBuffer(koid, receive: words[1] == 5)
           else { return endpointCallError(2) }
+          encoded = u32le(bytes)
+        } else if worker.endpointProtocol(koid) == 0,
+          let bytes = worker.streamBuffer(koid, receive: words[1] == 5)
+        {
           encoded = u32le(bytes)
         } else if words[1] == 5, let bytes = worker.rawReceiveBuffer(koid) {
           encoded = u32le(bytes)

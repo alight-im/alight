@@ -5,8 +5,8 @@ pkg=$(cd "$here/../.." && pwd)
 bin=$(dirname "${EMBEDDED_SWIFTC:?Embedded Swift toolchain required}")
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-flags=(-target aarch64-none-none-elf -enable-experimental-feature Embedded -no-allocations
-       -enable-experimental-feature Extern -enable-experimental-feature Volatile -swift-version 6
+flags=(-target aarch64-none-none-elf -enable-experimental-feature Embedded -no-allocations -enable-builtin-module
+       -enable-experimental-feature Extern -enable-experimental-feature Volatile -enable-experimental-feature RawLayout -swift-version 6
        -Osize -wmo -parse-as-library -Xfrontend -disable-stack-protector -Xcc -mgeneral-regs-only)
 mode=timer
 if [[ ${ARM_WATCHDOG:-0} == 1 ]]; then
@@ -33,7 +33,7 @@ for src in "$here/Boot" "$pkg/tools/ArmCounter" "$pkg/tools/ArmTimer"; do
 done
 printf '%s\n' 'ENTRY(_start)' 'SECTIONS { . = 0x40080000; .text : { *(.text.boot) *(.text*) *(.rodata*) } .bss : { *(.bss*) } }' > "$d/layout"
 "$bin/ld.lld" --gc-sections -T "$d/layout" "$d"/*.o -o "$d/guest.elf"
-m=virt-11.1,gic-version=3,secure=off,virtualization=off
+m=virt,gic-version=3,secure=off,virtualization=off
 cpu=(-cpu max)
 image="$d/guest.elf"
 if [[ $mode == watchdog ]]; then
@@ -41,8 +41,8 @@ if [[ $mode == watchdog ]]; then
     -icount shift=4,align=off,sleep=off)
   qemu-system-aarch64 -machine "$m,dumpdtb=$d/virt.dtb" "${cpu[@]}" -smp 1 -m 128M -nodefaults -display none
   node=/watchdog@f001000
-  [[ $(fdtget "$d/virt.dtb" "$node" compatible) == arm,sbsa-gwdt &&
-     $(fdtget -t x "$d/virt.dtb" "$node" reg) == '0 f001000 0 1000 0 f000000 0 1000' ]]
+  [[ $(python3 "$here/../fdt.py" get "$d/virt.dtb" "$node" compatible) == arm,sbsa-gwdt &&
+     $(python3 "$here/../fdt.py" get -t x "$d/virt.dtb" "$node" reg) == '0 f001000 0 1000 0 f000000 0 1000' ]]
   cpu+=(-dtb "$d/virt.dtb" -trace 'enable=sbsa_gwdt_*' -trace enable=watchdog_perform_action)
   image="$d/guest.bin"
   "$bin/llvm-objcopy" -O binary "$d/guest.elf" "$image"
@@ -60,9 +60,9 @@ if [[ $mode == watchdog ]]; then
     /watchdog_perform_action/ && ws1 == 1 {acted++} END {exit !(ws0 == 1 && ws1 == 1 && acted == 1)}' "$d/int"
   for invalid in overlapping absent; do
     if [[ $invalid == overlapping ]]; then
-      fdtput -t x "$d/virt.dtb" "$node" reg 0 f001000 0 1000 0 f001000 0 1000
+      python3 "$here/../fdt.py" put -t x "$d/virt.dtb" "$node" reg 0 f001000 0 1000 0 f001000 0 1000
     else
-      fdtput -r "$d/virt.dtb" "$node"
+      python3 "$here/../fdt.py" rm "$d/virt.dtb" "$node"
     fi
     run
     grep -Fx ARM-WATCHDOG-FIRMWARE-REFUSED "$d/log"
