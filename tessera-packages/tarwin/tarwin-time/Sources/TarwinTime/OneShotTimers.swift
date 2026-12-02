@@ -83,6 +83,26 @@ public struct TimerExpiration: Equatable, Sendable {
   }
 }
 
+/// The clock identity measured by one timer queue. Monotonic, Boot and UTC
+/// are system-wide clocks and take `.system`. ThreadCpu and ProcessCpu are
+/// per-object clocks: the nonzero KOID is part of the queue's meaning, not a
+/// caller-supplied deadline attribute, because reusing the same queue for a
+/// different thread or process would compare deadlines against the wrong
+/// clock. The binding is fixed for the lifetime of the caller-owned storage.
+public enum TimerClockBinding: Equatable, Sendable {
+  case system
+  case thread(UInt64)
+  case process(UInt64)
+
+  func matches(_ domain: TimerDomain) -> Bool {
+    switch (domain, self) {
+    case (.monotonic, .system), (.boot, .system), (.utc, .system): true
+    case (.threadCpu, .thread(let id)), (.processCpu, .process(let id)): id != 0
+    default: false
+    }
+  }
+}
+
 /// One clock domain per queue, holding one-shot and multi-shot timers. The
 /// OneShotTimers name is retained as the established public type name from the
 /// original one-shot-only interface; periodic arming does not change storage,
@@ -95,6 +115,7 @@ public struct TimerExpiration: Equatable, Sendable {
 /// across queues.
 public struct OneShotTimers: ~Copyable {
   let domain: TimerDomain
+  public let clockBinding: TimerClockBinding
   let wakesSystem: Bool
   private let owner: UInt64
   private let slots: UnsafeMutableBufferPointer<TimerSlot>
@@ -103,14 +124,22 @@ public struct OneShotTimers: ~Copyable {
   private var wakeCount = 0
   public private(set) var count = 0
 
+  /// Construct the queue permanently bound to its clock. CPU-time domains
+  /// require the nonzero identity whose consumed CPU time they measure;
+  /// system-clock domains require `.system`. Invalid combinations fail
+  /// construction rather than producing a queue that can be armed against
+  /// the wrong clock.
   @unsafe public init?(
     storage: UnsafeMutableBufferPointer<TimerSlot>, identity: UInt64, domain: TimerDomain,
-    wakesSystem: Bool
+    wakesSystem: Bool, clockBinding: TimerClockBinding = .system
   ) {
-    guard identity != 0, !storage.isEmpty, storage.count <= 65_536 else { return nil }
+    guard identity != 0, !storage.isEmpty, storage.count <= 65_536,
+      clockBinding.matches(domain)
+    else { return nil }
     slots = storage
     owner = identity
     self.domain = domain
+    self.clockBinding = clockBinding
     self.wakesSystem = wakesSystem
     for i in storage.indices {
       slots[i] = TimerSlot()
