@@ -16,9 +16,9 @@ within each section.
    SYN-SENT unreachables into connect failure, and records UDP fatal or
    extended errors. Generation is wired for UDP port-unreachable, TCP reset
    generation answers unclaimed TCP input, and echo requests receive paced
-   replies subject to the anti-smurf rules. Remaining absent pieces are a
-   dedicated ping client/service surface and Raw/ICMP endpoint objects; the
-   kernel packet mechanism itself is integrated.
+   replies subject to the anti-smurf rules, and system-only Raw/ICMP copy-tap
+   endpoint objects exist. The remaining absent piece is a dedicated ping
+   client/service surface above the kernel packet mechanism.
 2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the
    semantic: RFC 9293 urgent-pointer processing with in-stream delivery (the
    only consistent reading — LibTessera §15 exposes no out-of-band surface).
@@ -43,13 +43,21 @@ quiet-time policy across worker generations remains a composition concern.
 
 ### Boundaries that stand (documented, deliberate)
 
-5. Neighbor discovery is resolution-only: no neighbor-unreachability
-   detection state machine, no RFC 7217 identifiers, no temporary addresses.
+5. Neighbor discovery now has RFC 4861-style unreachability detection:
+   stale mappings remain usable through delay, unicast probes are bounded,
+   failures remove the entry and upper-layer forward progress refreshes an
+   existing mapping. Remaining boundaries are no RFC 7217 identifiers, no
+   temporary addresses, and deliberately restrictive unsolicited-cache
+   update policy.
 6. IGMPv2/MLDv1 only: no v3/v2 source filtering, no querier election, no
    multicast routing.
-7. UDP GSO/GRO (`UdpOffload`) is mechanism-only: neither segmentation nor
-   coalescing is integrated into the endpoint send/receive path or the
-   interface ring negotiation.
+7. UDP GSO/GRO is integrated at the worker and ring metadata level:
+   software fallback emits independently valid MTU-sized segments,
+   segmentation-capable interfaces carry one merged TX frame with exact
+   segment metadata, and reported coalesced receive trains are re-headed and
+   demuxed only when the interface generation negotiated UDP segmentation
+   receive offload. Remaining work is validation against real multi-offload
+   NICs, not first composition.
 8. MPTCP v1: composed through the session layer. MP_CAPABLE negotiates on
    active and passive opens with silent fallback; the DSS data plane runs
    on the first subflow with table-driven mappings (retransmissions
@@ -87,11 +95,13 @@ quiet-time policy across worker generations remains a composition concern.
    automatic adoption, refreshes endpoint bindings before operations, and
    immediately services accepted session writes and closes. Ordinary TCP
    endpoints now offer or answer MP_CAPABLE with fresh worker entropy and
-   fall back to plain TCP for peers without it. Passive MP_JOIN resolves
-   live session tokens, refuses collisions, and attaches without creating
-   a second accepted endpoint; a session lost during the handshake gets a
-   retryable reset. Generating a replacement key on a token collision
-   remains open. Worker-managed MP_JOIN handshakes use session-scoped,
+   fall back to plain TCP for peers without it. Explicit active keys are
+   composition entropy rather than uniqueness proofs: a receiver-token
+   collision redraws through the same bounded replacement budget as passive
+   keys, with ordinary TCP only when no alternative exists. Passive MP_JOIN
+   resolves live session tokens, refuses collisions, and attaches without
+   creating a second accepted endpoint; a session lost during the handshake
+   gets a retryable reset. Worker-managed MP_JOIN handshakes use session-scoped,
    single-use PRF nonces on both sides and stable source-address IDs;
    the initial address has ID zero, ADD_ADDR uses the same local bindings,
    and exhaustion rejects new addresses. IDs remain reserved after
@@ -132,21 +142,25 @@ quiet-time policy across worker generations remains a composition concern.
     rotation, exact remote cookie caching, endpoint option 20 and
     pre-handshake mutation rules are implemented and tested. Packetdrill
     conformance remains absent. Loopback now exists as a driverless
-    `NetInterface` kind, but the ≤ 8 µs round-trip target remains
-    unmeasured and the worker still uses direct loopback reinjection rather
-    than a fully composed loopback interface data path.
+    `NetInterface` kind whose worker transmit path is the same bounded
+    departure-time/fair-queue bridge shape as a ring-backed interface;
+    due frames reinject in the serialized pass and future departures form
+    the worker wake deadline. The ≤ 8 µs round-trip target remains
+    unmeasured on reference hardware.
 
 ## §21.2 Endpoints — zero copy
 
-11. **No end-to-end zero-copy transmit.** Spec: "Sends of large buffers pin
-    pages and transmit without copying." `NetTxBridge` referenced packets now
-    dispatch as borrowed pinned memory rather than being copied at drain time,
-    but endpoint, TCP and UDP emission still materialize complete contiguous
-    wire byte arrays before publication. Both `EndpointSend` (stream) and the
-    UDP send path copy into bounded kernel staging/egress storage and complete
-    the Net operation at copy time. The copying is deliberate backpressure
-    design, but there is no large-buffer pin-and-transmit path at any size.
-    This remains the largest structural gap against §21.2.
+11. **Zero-copy transmit is partial, not absent.** Spec: "Sends of large
+    buffers pin pages and transmit without copying." Vectored UDP payloads
+    now have an end-to-end path: every nonempty payload span is pinned in
+    wire order and the logical concatenation is checksummed in place across
+    odd vector boundaries, the kernel owns only the IP/UDP header, scatter
+    DMA vectors publish by reference through `NetTxBridge`, and completion
+    waits for pin release. Corked, oversize and non-pinning datagrams remain
+    copy-mode by design. TCP stream emission still materializes contiguous
+    wire bytes because retransmission needs pinned scatter storage and
+    resegmentation support; that stream half remains the largest structural
+    gap against §21.2.
 12. Receive is closer: `EndpointReceive`/`DatagramReceive` fill pinned
     scatter buffers directly, but "buffers registered in advance, which the
     network stack fills directly" implies a registered-buffer ring the stack
@@ -156,6 +170,15 @@ quiet-time policy across worker generations remains a composition concern.
 
 ## §21.3 Policy / LibTessera §15 surface
 
+Endpoint wildcard semantics are now corrected: the family unspecified address
+matches every same-family destination on input, is resolved from assigned
+interface inventory before output, overlaps same-family same-port ownership in
+both bind directions without scanning unrelated tuples, and fails closed when
+no usable source inventory exists. Unbound output follows the same inventory
+rule; a peer address is never wire source evidence, including in directly
+constructed worker composition. Strict listener ownership is not shared by
+ReuseAddress.
+
 13. Endpoint option coverage is now mostly wired. Implemented and
     boundary-tested: NoDelay, KeepAlive×4, datagram ReceiveBuffer/SendBuffer
     budgets, Ttl/HopLimit including live stream mutation, Broadcast, Linger,
@@ -163,8 +186,9 @@ quiet-time policy across worker generations remains a composition concern.
     BindToInterface, ReceiveErrorQueue, TcpFastOpen, ReuseAddress, multicast
     options and receive timestamps. Deliberate `Unsupported` results rather
     than silent no-ops remain where the backend lacks the mechanism: stream
-    buffer resizing (fixed handshake window scaling), IpV6Only/DualStack
-    (no IPv4-mapped backend), and Raw/ICMP endpoint objects.
+    buffer resizing (fixed handshake window scaling) and IpV6Only/DualStack
+    (no IPv4-mapped backend). Raw/ICMP endpoint objects are implemented as
+    system-only copy taps.
 14. ~~UDP broadcast send absent~~ FIXED. Broadcast is a datagram-only u32
     gate; limited-broadcast egress rejects unless enabled, while multicast
     is never miscounted as broadcast.
@@ -175,21 +199,29 @@ quiet-time policy across worker generations remains a composition concern.
     byte counters are session totals.
 16. Entitlement checks are per-operation in the syscall layer that exists
     (accept); the full client/server/local/raw matrix is composition-layer.
-    VPN tunnel endpoints and packet-filter probes are out of scope for this
-    package by design.
+    VPN tunnel endpoint mechanism now exists: entitlement-gated endpoint
+    activation, atomic longest-prefix selection, bounded application handoff
+    preserving pacing/QoS metadata, fail-closed capture backpressure and
+    decapsulated reinjection into ordinary input. The remaining VPN gap is
+    syscall/ring serialization and multi-interface network-service routing
+    composition, not the kernel packet mechanism. Packet-filter probes are
+    the worker's permit hooks; the signed-probe implementation belongs to
+    section 27's probe package.
 
 ## §21.4 Interfaces and drivers
 
 17. Ring-pair-per-hardware-queue exists and `RssKey` implements the
-    Toeplitz hash used for queue selection. Remaining gap: no multi-queue
-    input composition consumes the hash for steering — input demux is still
-    single-stream.
-18. `InterfaceOffloads` now enumerates checksum, TCP segmentation, UDP
+    Toeplitz hash used for queue selection. Multi-queue input composition now
+    consumes the programmed key and indirection table through `RssIngress`;
+    registration-based worker construction refuses hardware whose steering
+    cannot be reproduced rather than collapsing it into one lane.
+18. `InterfaceOffloads` enumerates checksum, TCP segmentation, UDP
     segmentation, receive coalescing and VLAN capabilities, and loopback is
-    a first-class driverless interface kind. Remaining gap: the endpoint and
-    ring data paths do not yet negotiate or consume those capabilities —
-    checksum is software-always in the wire codecs, and UDP GSO/GRO remains
-    disconnected from interface offload state.
+    a first-class driverless interface kind. Registration-based workers now
+    consume checksum and UDP segmentation capabilities in both directions and
+    carry exact offload metadata through the ring. TCP segmentation and VLAN
+    capabilities remain unconsumed mechanism, and every offload path still
+    needs real-NIC validation.
 
 ## §21.5 Queueing
 

@@ -305,6 +305,10 @@ final class MpPipeTests: XCTestCase {
     feedInbound(&c, seq: 71, dsn: serverIdsn, payload: payload, at: 5)
     pipe.input(subflow: 1, connection: &c)
     XCTAssertEqual(pipe.readableBytes, 50)
+    XCTAssertEqual(pipe.peek(upTo: 12), Array(payload.prefix(12)))
+    XCTAssertEqual(pipe.readableBytes, 50)
+    XCTAssertEqual(pipe.peek(upTo: 100), payload)
+    XCTAssertEqual(pipe.readableBytes, 50)
     XCTAssertEqual(pipe.read(upTo: 100), payload)
     XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 50)
   }

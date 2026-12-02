@@ -24,6 +24,23 @@ public struct NetEgress: Equatable {
   public let background: Bool
 }
 
+/// Transport-state object whose endpoint-visible state may have changed.
+/// The pump records object identity at the mutation point so the worker's
+/// readiness renderer never scans unrelated endpoints to discover input,
+/// timer or error effects. Ids are typed: connection/listener ids live in
+/// the transport namespace while datagram/raw ids are endpoint koids.
+public enum PumpSignalObject: Hashable {
+  case connection(UInt64)
+  case listener(UInt64)
+  /// A multipath session whose endpoint-visible receive plane may have
+  /// changed through any subflow. Session input is connection-addressed;
+  /// without this identity the worker would have to scan endpoints to find
+  /// the one session owning an internal joined subflow.
+  case session(UInt64)
+  case datagram(UInt64)
+  case raw(UInt64)
+}
+
 public final class NetPump {
   public let table: ConnectionTable
   private var timers = TimerQueue()
@@ -40,6 +57,11 @@ public final class NetPump {
   /// composition's rendering of these transitions.
   private var states: [UInt64: TcpState] = [:]
   private var transitions: [(id: UInt64, from: TcpState, to: TcpState)] = []
+  /// Conservative endpoint-readiness invalidations since composition last
+  /// drained them. A set is enough: duplicate input events do not change the
+  /// answer, and even if a user of NetPump never drains, storage is bounded
+  /// by the registered objects rather than by packet count.
+  private var signalObjects: Set<PumpSignalObject> = []
   /// Loopback reinjection queue: frames published onto a loopback
   /// interface return as input on the next cycle, per the interface
   /// kind's contract (driverless, no rings — input reinjection IS the
@@ -47,14 +69,32 @@ public final class NetPump {
   /// which is the only correct re-entry: demux, reassembly and listener
   /// scan all apply to looped traffic exactly as to wire traffic.
   private var loopbackQueue: [[UInt8]] = []
-  /// Registered UDP mailboxes by koid, scanned in input-demux order.
+  /// Registered UDP mailboxes by koid. Input demux indexes them by
+  /// family+destination port: a packet never scans unrelated endpoints,
+  /// while the per-key registration-order array preserves overlapping-bind
+  /// and multicast replication order exactly.
   private var mailboxes: [UInt64: UdpMailbox] = [:]
-  private var mailboxOrder: [UInt64] = []
+  private var mailboxDemuxIndex: [UInt32: [UInt64]] = [:]
+  /// Exact input tuple of one raw tap registration. Local is the bound
+  /// address itself; all-zero is the wildcard binding by endpoint contract.
+  private struct RawDemuxKey: Hashable {
+    let family: UInt8
+    let protocolNumber: UInt8
+    let interface: UInt32
+    let epoch: UInt64
+    let local: [UInt8]
+  }
+  private static let rawWildcardV4: [UInt8] = [0, 0, 0, 0]
+  private static let rawWildcardV6: [UInt8] = Array(repeating: 0, count: 16)
   /// Registered raw/ICMP endpoint mailboxes. These are independent taps:
   /// every matching endpoint receives a copy and normal protocol demux
-  /// always continues afterward.
+  /// always continues afterward. Input indexes candidates by family,
+  /// interface generation, transport protocol and bound local; registration
+  /// ordinals merge the exact/wildcard buckets in the original binding order
+  /// without scanning unrelated taps.
   private var rawMailboxes: [UInt64: RawMailbox] = [:]
-  private var rawMailboxOrder: [UInt64] = []
+  private var rawDemuxIndex: [RawDemuxKey: [(order: UInt64, koid: UInt64)]] = [:]
+  private var nextRawMailboxOrdinal: UInt64 = 0
   /// UDP pacing state by flow hash: datagrams have no connection object,
   /// but the fair queue still needs per-flow departure spacing.
   private var udpPacers: [UInt64: FlowPacer] = [:]
@@ -121,6 +161,13 @@ public final class NetPump {
   public var automaticSessions = false
   private var icmpTokens = 8, icmpLastRefill: UInt64 = 0
   private var listeners: [UInt64: ListenerBox] = [:]
+  /// Registration-order intrusive links. Input demux walks these directly:
+  /// sorting the dictionary on every packet would allocate and scale with
+  /// unrelated listeners, while removal through the links stays constant-time.
+  private var listenerHead: UInt64?
+  private var listenerTail: UInt64?
+  private var listenerNext: [UInt64: UInt64] = [:]
+  private var listenerPrevious: [UInt64: UInt64] = [:]
   private var nextListenerOrdinal: UInt64 = 0
   /// MPTCP session state: the pipe owns scheduling/reassembly, the pump
   /// owns the subflow↔connection binding. Session ids are their own
@@ -136,6 +183,12 @@ public final class NetPump {
     init(_ pipe: MpPipe) { self.pipe = pipe }
   }
   private var sessions: [UInt64: SessionBox] = [:]
+  /// Connections whose automatic multipath adoption completed since the
+  /// composition last drained this notification queue. State transitions
+  /// remain a separate, lossless fact: adoption is the exact event the
+  /// endpoint table needs, and draining it cannot consume connect/close
+  /// transition evidence.
+  private var multipathAdoptions: [UInt64] = []
   /// connectionId → (session, subflow) for input post-processing.
   private var connectionSession: [UInt64: (session: UInt64, subflow: UInt64)] = [:]
   /// Active joins minted but not yet sent must recheck session path policy.
@@ -144,6 +197,30 @@ public final class NetPump {
   /// Listener ids carry the top bit so they can never collide with
   /// connection-table ids (generation occupies at most bits 32...62).
   private static var listenerBit: UInt64 { 0x8000_0000_0000_0000 }
+
+  /// Exact multiset of receiver tokens reserved by live connections,
+  /// half-open listener negotiations and sessions. Key uniqueness checks
+  /// read only this index; they never scan unrelated transport state.
+  private let multipathTokens = MultipathTokenRegistry()
+  /// Last token reservation attributed to each connection. Connection
+  /// multipath state can appear at connect, disappear at fallback and end
+  /// at a terminal state; rearm is the single synchronization point.
+  private var connectionMultipathTokens: [UInt64: UInt32] = [:]
+  /// Session ids by receiver token. Lookup filters this tiny candidate set
+  /// for live subflows/fast-close state instead of scanning every session.
+  private var sessionsByToken: [UInt32: [UInt64]] = [:]
+  private struct SessionKeyPair: Hashable {
+    let localKey: UInt64, peerKey: UInt64
+  }
+  /// Session ids by immutable key pair. MP_JOIN adoption correlates through
+  /// this index rather than scanning unrelated sessions for every join.
+  private var sessionsByKeyPair: [SessionKeyPair: [UInt64]] = [:]
+
+  /// Indexed candidates for one immutable MP_JOIN key pair. Internal so the
+  /// adoption path and its scale benchmark exercise the same lookup.
+  func sessionIds(forJoinKeys localKey: UInt64, peerKey: UInt64) -> [UInt64] {
+    sessionsByKeyPair[SessionKeyPair(localKey: localKey, peerKey: peerKey)] ?? []
+  }
 
   public init(capacity: Int) {
     table = ConnectionTable(capacity: capacity)
@@ -166,6 +243,9 @@ public final class NetPump {
       _ = detachSubflow(session: binding.session, connection: id)
     }
     _ = table.remove(id)
+    if let token = connectionMultipathTokens.removeValue(forKey: id) {
+      multipathTokens.release(token)
+    }
     pendingJoinSessions.removeValue(forKey: id)
     pacers[id] = nil
     background.remove(id)
@@ -178,6 +258,31 @@ public final class NetPump {
     pacers[id]?.setRate(bytesPerSecond)
   }
 
+  /// Keep the connection side of the token multiset exact. A key reserves
+  /// its receiver token only while the connection using it is live: idle
+  /// objects have not emitted or accepted multipath state yet, and terminal
+  /// connections cannot be joined. Fallback connections reserve nothing.
+  private func syncConnectionMultipathToken(_ id: UInt64, state: TcpState?, key: UInt64?) {
+    let live: Bool
+    switch state {
+    case .synSent?, .synReceived?, .established?, .closeWait?, .finWait1?, .finWait2?, .closing?,
+      .lastAck?, .timeWait?:
+      live = true
+    case .idle?, .closed?, .reset?, .timedOut?, .none:
+      live = false
+    }
+    let token = live && key != nil ? mptcpToken(key!, sha256: sha256) : nil
+    let old = connectionMultipathTokens[id]
+    guard old != token else { return }
+    if let old { multipathTokens.release(old) }
+    if let token {
+      multipathTokens.reserve(token)
+      connectionMultipathTokens[id] = token
+    } else {
+      connectionMultipathTokens.removeValue(forKey: id)
+    }
+  }
+
   /// Re-arm the connection's deadline after any mutation. Cheap and
   /// idempotent: callers should invoke it liberally rather than track
   /// which mutations matter.
@@ -186,25 +291,35 @@ public final class NetPump {
     // deadline registry and the control law's current pacing rate both
     // refresh here, so no caller can update one and forget the other.
     let state = table.withConnection(id) {
-      ($0.nextDeadline, $0.pacingBytesPerSecond, $0.state)
+      (
+        deadline: $0.nextDeadline, rate: $0.pacingBytesPerSecond, tcpState: $0.state,
+        multipathKey: $0.multipathLocalKey
+      )
     }
-    if let (_, rate, _) = state { pacers[id]?.setRate(rate) }
-    if let (_, _, current) = state, let previous = states[id], previous != current {
+    if let state {
+      syncConnectionMultipathToken(id, state: state.tcpState, key: state.multipathKey)
+    } else {
+      syncConnectionMultipathToken(id, state: nil, key: nil)
+    }
+    if let state { pacers[id]?.setRate(state.rate) }
+    if let current = state?.tcpState, let previous = states[id], previous != current {
       transitions.append((id, previous, current))
       states[id] = current
       if current == .established, automaticSessions { adoptMultipath(connectionId: id) }
-    } else if let (_, _, current) = state, current == .established, automaticSessions,
+    } else if state?.tcpState == .established, automaticSessions,
       table.withConnection(id, { !$0.multipathIsPassive && $0.multipathJoinSessionKeys != nil }) == true
     {
       adoptMultipath(connectionId: id)
     }
     if let binding = connectionSession[id], let box = sessions[binding.session] {
-      let terminal = state.map { $0.2 == .closed || $0.2 == .reset || $0.2 == .timedOut } ?? true
+      let terminal = state.map {
+        $0.tcpState == .closed || $0.tcpState == .reset || $0.tcpState == .timedOut
+      } ?? true
       if terminal || !box.pipe.hasSubflow(binding.subflow) {
         _ = detachSubflow(session: binding.session, connection: id)
       }
     }
-    var deadline = state?.0
+    var deadline = state?.deadline
     if let binding = connectionSession[id], let box = sessions[binding.session],
       let probe = box.pipe.removalProbeDeadline(binding.subflow)
     {
@@ -238,6 +353,26 @@ public final class NetPump {
   public func drainTransitions() -> [(id: UInt64, from: TcpState, to: TcpState)] {
     let out = transitions
     transitions = []
+    return out
+  }
+
+  /// Drain endpoint-readiness invalidations. Ordering is not semantic — the
+  /// worker recomputes current bits after the serialized pass — so returning
+  /// the set directly avoids a second ordering structure.
+  public func drainSignalObjects() -> Set<PumpSignalObject> {
+    let out = signalObjects
+    signalObjects.removeAll()
+    return out
+  }
+
+  /// Drain connections whose automatic multipath adoption completed, in
+  /// adoption order. Unlike state transitions this queue is owned by the
+  /// endpoint-binding composition: only adopted connections can change an
+  /// endpoint from plain-stream to session-stream shape, so passes never
+  /// scan unrelated endpoints looking for adoption.
+  public func drainMultipathAdoptions() -> [UInt64] {
+    let out = multipathAdoptions
+    multipathAdoptions = []
     return out
   }
 
@@ -404,8 +539,11 @@ public final class NetPump {
     _ = reassembler.expire(at: now)
     for id in timers.expire(now: now) {
       if NetPump.isListener(id) {
+        signalObjects.insert(.listener(id))
         pumpListener(id, at: now, publish: publish)
       } else {
+        signalObjects.insert(.connection(id))
+        if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
         pump(id, at: now, publish: publish)
       }
     }
@@ -450,6 +588,8 @@ public final class NetPump {
       local: segment.destination, remote: segment.source, localPort: segment.destinationPort,
       remotePort: segment.sourcePort)
     guard let id = table.find(tuple) else { return false }
+    signalObjects.insert(.connection(id))
+    if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
     let result = table.withConnection(id) { conn in
       let accepted = conn.input(segment, at: now, admit: admit)
       // Session subflows: every input drains mapping/control events into
@@ -473,12 +613,30 @@ public final class NetPump {
   /// the writeSession/readSession/serviceSession surface.
   public func addSession(_ session: MpSession) -> UInt64 {
     nextSessionOrdinal &+= 1
+    let token = session.receiverToken
     sessions[nextSessionOrdinal] = SessionBox(MpPipe(session: session))
+    sessionsByToken[token, default: []].append(nextSessionOrdinal)
+    sessionsByKeyPair[
+      SessionKeyPair(localKey: session.localKey, peerKey: session.peerKey), default: []
+    ].append(nextSessionOrdinal)
+    multipathTokens.reserve(token)
     return nextSessionOrdinal
   }
 
   public func removeSession(_ session: UInt64) {
-    guard let box = sessions.removeValue(forKey: session) else { return }
+    guard let box = sessions[session] else { return }
+    let token = box.pipe.session.receiverToken
+    if var ids = sessionsByToken[token], let index = ids.firstIndex(of: session) {
+      ids.remove(at: index)
+      if ids.isEmpty { sessionsByToken.removeValue(forKey: token) } else { sessionsByToken[token] = ids }
+    }
+    let pair = SessionKeyPair(localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
+    if var ids = sessionsByKeyPair[pair], let index = ids.firstIndex(of: session) {
+      ids.remove(at: index)
+      if ids.isEmpty { sessionsByKeyPair.removeValue(forKey: pair) } else { sessionsByKeyPair[pair] = ids }
+    }
+    multipathTokens.release(token)
+    sessions.removeValue(forKey: session)
     for entry in box.subflows { connectionSession[entry.connection] = nil }
   }
 
@@ -580,6 +738,13 @@ public final class NetPump {
     return out
   }
 
+  /// Ordered connection-level bytes without consuming them or counting
+  /// application delivery. EndpointInfo counts bytes the stream read
+  /// consumed; repeated peeks of one byte must never inflate that total.
+  public func peekSession(_ session: UInt64, upTo limit: Int) -> [UInt8] {
+    sessions[session]?.pipe.peek(upTo: limit) ?? []
+  }
+
   /// EndpointInfo counters and subflow cardinality for one session. These
   /// are session-surface totals, never a sum of subflow TCP counters:
   /// retransmission, redundancy and pipe-internal reads must not appear as
@@ -676,12 +841,13 @@ public final class NetPump {
   }
 
   /// Resolve only an unambiguous, live receiver token. A collision must
-  /// not attach a joining peer to an arbitrarily selected session.
+  /// not attach a joining peer to an arbitrarily selected session. The
+  /// token index confines the ambiguity check to sessions that can match;
+  /// unrelated sessions are never visited.
   func sessionKeys(forToken token: UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
     var match: (localKey: UInt64, peerKey: UInt64)?
-    for box in sessions.values where !box.pipe.fastClosed && !box.subflows.isEmpty
-      && box.pipe.session.receiverToken == token
-    {
+    for id in sessionsByToken[token] ?? [] {
+      guard let box = sessions[id], !box.pipe.fastClosed && !box.subflows.isEmpty else { continue }
       guard match == nil else { return nil }
       match = (box.pipe.session.localKey, box.pipe.session.peerKey)
     }
@@ -691,46 +857,10 @@ public final class NetPump {
   /// Whether any live multipath connection, half-open listener exchange or
   /// session already uses this receiver token. Sessions count even with no
   /// currently attached subflow: break-before-make may still rejoin them.
+  /// The multiset is maintained at each owner's state transition, making
+  /// the query constant-cost instead of a scan of unrelated transport state.
   func multipathTokenInUse(_ token: UInt32) -> Bool {
-    for box in sessions.values where box.pipe.session.receiverToken == token { return true }
-    for id in table.liveIds() {
-      let used = table.withConnection(id) { conn in
-        switch conn.state {
-        case .idle, .closed, .reset, .timedOut:
-          return false
-        case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2, .closing,
-          .lastAck, .timeWait:
-          break
-        }
-        guard let key = conn.multipathLocalKey else { return false }
-        return mptcpToken(key, sha256: sha256) == token
-      } ?? false
-      if used { return true }
-    }
-    for box in listeners.values where box.listener.hasMultipathToken(token) { return true }
-    return false
-  }
-
-  /// Snapshot every token currently reserved by sessions, connections and
-  /// half-open listener exchanges. inputListening computes this before
-  /// mutating a listener, avoiding re-entrant access during key generation.
-  private func multipathTokenSnapshot() -> Set<UInt32> {
-    var tokens: Set<UInt32> = []
-    for box in sessions.values { tokens.insert(box.pipe.session.receiverToken) }
-    for id in table.liveIds() {
-      let key = table.withConnection(id, { conn -> UInt64? in
-        switch conn.state {
-        case .idle, .closed, .reset, .timedOut:
-          return nil
-        case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2, .closing,
-          .lastAck, .timeWait:
-          return conn.multipathLocalKey
-        }
-      }).flatMap { $0 }
-      if let key { tokens.insert(mptcpToken(key, sha256: sha256)) }
-    }
-    for box in listeners.values { tokens.formUnion(box.listener.multipathTokens()) }
-    return tokens
+    multipathTokens.contains(token)
   }
 
   /// Draw a replacement until the token is unique. The bounded budget keeps
@@ -748,9 +878,8 @@ public final class NetPump {
     -> (nonce: UInt32, addressId: UInt8)?
   {
     var match: SessionBox?
-    for box in sessions.values where !box.pipe.fastClosed && !box.subflows.isEmpty
-      && box.pipe.session.receiverToken == token
-    {
+    for id in sessionsByToken[token] ?? [] {
+      guard let box = sessions[id], !box.pipe.fastClosed && !box.subflows.isEmpty else { continue }
       guard match == nil else { return nil }
       match = box
     }
@@ -875,9 +1004,8 @@ public final class NetPump {
     guard let info else { return }
     if let joinKeys = info.joinKeys {
       // Joined subflow: correlate to the session with the same key pair.
-      for (sessionId, box) in sessions where box.pipe.session.localKey == joinKeys.localKey
-        && box.pipe.session.peerKey == joinKeys.peerKey
-      {
+      for sessionId in sessionIds(forJoinKeys: joinKeys.localKey, peerKey: joinKeys.peerKey) {
+        guard let box = sessions[sessionId] else { continue }
         let localIdsn = box.pipe.session.localIdsn
         let peerIdsn = box.pipe.session.peerIdsn
         let checksum = box.pipe.session.checksumRequired
@@ -895,6 +1023,7 @@ public final class NetPump {
           session: sessionId, connection: connectionId, subflow: nextSubflow,
           mss: UInt64(max(1, info.mss)))
         {
+          multipathAdoptions.append(connectionId)
           // The backup bit is the JOINING host's request about data the
           // OTHER side sends — it binds the receiver's scheduler only.
           if passive, info.backup == true {
@@ -914,13 +1043,24 @@ public final class NetPump {
         conn.installScheduler()
       } ?? false
       guard armed else { return }
-      _ = attachSubflow(
+      if attachSubflow(
         session: sessionId, connection: connectionId, subflow: 1, mss: UInt64(max(1, info.mss)))
+      {
+        multipathAdoptions.append(connectionId)
+      }
     }
   }
 
 
   // MARK: - Listener integration
+
+  private func applyMultipathTokenEvents(_ events: [(token: UInt32, delta: Int)]) {
+    for event in events {
+      if event.delta > 0 { multipathTokens.reserve(event.token) } else if event.delta < 0 {
+        multipathTokens.release(event.token)
+      }
+    }
+  }
 
   /// Register a listener. The id shares the timer registry and the pacing
   /// infrastructure with connections but is disjoint from connection ids.
@@ -928,12 +1068,46 @@ public final class NetPump {
     nextListenerOrdinal &+= 1
     let id = NetPump.listenerBit | nextListenerOrdinal
     listeners[id] = ListenerBox(consume listener)
+    if let tail = listenerTail {
+      listenerNext[tail] = id
+      listenerPrevious[id] = tail
+    } else {
+      listenerHead = id
+    }
+    listenerTail = id
     pacers[id] = FlowPacer()
     rearmListener(id)
     return id
   }
 
   public func removeListener(_ id: UInt64) {
+    guard let box = listeners[id] else { return }
+    // Retiring the listener retires every half-open token reservation with
+    // it, even when the composition removes it without a separate close.
+    box.listener.close()
+    applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
+    let previous = listenerPrevious[id]
+    let next = listenerNext[id]
+    if let previous {
+      if let next {
+        listenerNext[previous] = next
+      } else {
+        listenerNext.removeValue(forKey: previous)
+      }
+    } else {
+      listenerHead = next
+    }
+    if let next {
+      if let previous {
+        listenerPrevious[next] = previous
+      } else {
+        listenerPrevious.removeValue(forKey: next)
+      }
+    } else {
+      listenerTail = previous
+    }
+    listenerNext.removeValue(forKey: id)
+    listenerPrevious.removeValue(forKey: id)
     listeners[id] = nil
     pacers[id] = nil
     timers.disarm(id)
@@ -965,6 +1139,7 @@ public final class NetPump {
     box.listener.pump(at: now) { path, bytes in
       self.emitPacket(id, now, self.flow(of: path), false, bytes, publish)
     }
+    applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
     rearmListener(id)
     return true
   }
@@ -982,25 +1157,41 @@ public final class NetPump {
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool
   ) -> Bool {
-    let reservedMultipathTokens = multipathTokenSnapshot()
-    for (id, box) in listeners.sorted(by: { $0.key < $1.key }) {
+    // Token uniqueness queries hit the independently class-boxed multiset:
+    // no snapshot, no scan, and no re-entry into the listener being mutated.
+    let multipathTokens = self.multipathTokens
+    var listenerCursor = listenerHead
+    while let id = listenerCursor {
+      guard let box = listeners[id] else {
+        listenerCursor = listenerNext[id]
+        continue
+      }
+      let nextListener = listenerNext[id]
       let result = box.listener.input(
         segment, path: path, interface: interface, epoch: epoch, at: now,
         permit: permit, initial: { initialForPath?(path) ?? initial() }, canPromote: canPromote,
         emit: { p, bytes in
           self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
         },
-        multipathTokenInUse: { reservedMultipathTokens.contains($0) })
+        multipathTokenInUse: { token in
+          multipathTokens.contains(token)
+        })
+      applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
       rearmListener(id)
       switch consume result {
       case .ignored:
+        listenerCursor = nextListener
         continue
       case .pending:
+        signalObjects.insert(.listener(id))
         return true
       case .full:
+        signalObjects.insert(.listener(id))
         return true
       case .established(let connection):
+        signalObjects.insert(.listener(id))
         if let connectionId = table.insert(consume connection) {
+          signalObjects.insert(.connection(connectionId))
           pacers[connectionId] = FlowPacer()
           states[connectionId] = table.withConnection(connectionId) { $0.state }
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
@@ -1059,19 +1250,21 @@ public final class NetPump {
       guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
       else { return .noTuple }
       var matched = false, filtered = false
-      for koid in mailboxOrder {
+      for koid in udpMailboxCandidates(family: error.originalFamily, port: sourcePort) {
         guard let mailbox = mailboxes[koid], !mailbox.closed else { continue }
         let binding = mailbox.binding
-        guard binding.port == sourcePort else { continue }
         // The quoted packet is one this endpoint sent: its source is the
         // mailbox's local, its destination the peer. A fixed peer must
         // match exactly; an unbound local matches any source address.
-        if !binding.local.isEmpty, binding.local != error.originalSource { continue }
+        if !binding.local.isEmpty, !binding.local.allSatisfy({ $0 == 0 }),
+          binding.local != error.originalSource
+        { continue }
         if !binding.peer.isEmpty || binding.peerPort != 0 {
           guard binding.peerPort == destinationPort,
             binding.peer.isEmpty || binding.peer == error.originalDestination
           else { continue }
         }
+        signalObjects.insert(.datagram(koid))
         switch udpIcmpErrorClass(family: error.family, kind: error.kind) {
         case .extended:
           // Linux UDP reports transient errors only when IP_RECVERR opted
@@ -1101,6 +1294,8 @@ public final class NetPump {
       local: error.originalSource, remote: error.originalDestination,
       localPort: sourcePort, remotePort: destinationPort)
     guard let id = table.find(tuple) else { return .noConnection }
+    signalObjects.insert(.connection(id))
+    if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
     let disposition: IcmpErrorDisposition = table.withConnection(id) { conn in
       switch error.kind {
       case .fragmentationNeeded(let mtu):
@@ -1130,11 +1325,43 @@ public final class NetPump {
     mailboxes[koid]?.takeIcmpError()
   }
 
-  /// Register a mailbox for input demux. Keyed by koid; order of
-  /// registration is demux order.
+  /// Family is part of the demux key: equal port numbers in IPv4 and IPv6
+  /// are unrelated endpoint namespaces, and an ICMP error quoting one family
+  /// must never notify an endpoint of the other.
+  private func udpDemuxKey(family: IpFamily, port: UInt16) -> UInt32 {
+    (family == .v4 ? 0 : 0x0001_0000) | UInt32(port)
+  }
+
+  private func udpMailboxCandidates(family: IpFamily, port: UInt16) -> [UInt64] {
+    mailboxDemuxIndex[udpDemuxKey(family: family, port: port)] ?? []
+  }
+
+  private func removeMailboxFromDemuxIndex(_ mailbox: UdpMailbox) {
+    let key = udpDemuxKey(family: mailbox.binding.family, port: mailbox.binding.port)
+    guard var koids = mailboxDemuxIndex[key],
+      let position = koids.firstIndex(of: mailbox.koid)
+    else { return }
+    koids.remove(at: position)
+    if koids.isEmpty { mailboxDemuxIndex.removeValue(forKey: key) } else { mailboxDemuxIndex[key] = koids }
+  }
+
+  /// Register a mailbox for input demux. Keyed by koid; registration order
+  /// inside one family+port candidate set is demux order. Replacement of a
+  /// koid retires the old binding's index entry before installing the new one.
   public func addMailbox(_ mailbox: UdpMailbox) {
-    if mailboxes[mailbox.koid] == nil { mailboxOrder.append(mailbox.koid) }
+    let key = udpDemuxKey(family: mailbox.binding.family, port: mailbox.binding.port)
+    if let existing = mailboxes[mailbox.koid] {
+      let oldKey = udpDemuxKey(family: existing.binding.family, port: existing.binding.port)
+      if oldKey == key {
+        // Same koid and same demux key: replacing the object does not disturb
+        // its existing registration-order position.
+        mailboxes[mailbox.koid] = mailbox
+        return
+      }
+      removeMailboxFromDemuxIndex(existing)
+    }
     mailboxes[mailbox.koid] = mailbox
+    mailboxDemuxIndex[key, default: []].append(mailbox.koid)
   }
 
   /// Live lookup for composition seams resolving endpoint objects to
@@ -1142,12 +1369,14 @@ public final class NetPump {
   public func mailbox(_ koid: UInt64) -> UdpMailbox? { mailboxes[koid] }
 
   public func removeMailbox(_ koid: UInt64) {
+    if let mailbox = mailboxes[koid] { removeMailboxFromDemuxIndex(mailbox) }
     mailboxes[koid] = nil
-    mailboxOrder.removeAll { $0 == koid }
   }
 
   /// Inbound UDP demux: offer the validated wire packet to each mailbox in
   /// registration order. The first non-ignored admission ends the scan.
+  /// Only the destination family+port candidate set is scanned; endpoints
+  /// that decode would certainly ignore cannot make input cost grow.
   @discardableResult
   public func inputDatagram(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
@@ -1161,15 +1390,18 @@ public final class NetPump {
     guard ip.count >= 20 else { return .ignored }
     let v4 = ip[0] >> 4 == 4
     guard v4 || ip[0] >> 4 == 6, ip.count >= (v4 ? 20 : 40) else { return .ignored }
+    guard case .accepted(let datagram) = decodeUdp(ip, checksumValidated: checksumValidated)
+    else { return .ignored }
     let replicating =
       v4 ? (ip[16] & 0xf0 == 224 || ip[16] == 255) : ip[24] == 0xff
     var best: DatagramAdmission = .ignored
-    for koid in mailboxOrder {
+    for koid in udpMailboxCandidates(family: datagram.family, port: datagram.destinationPort) {
       guard let mailbox = mailboxes[koid] else { continue }
-      let result = mailbox.input(
-        ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped,
-        checksumValidated: checksumValidated)
+      let result = mailbox.inputAccepted(
+        ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
+        permit: permit, looped: looped)
       if result != .ignored {
+        signalObjects.insert(.datagram(koid))
         if !replicating { return result }
         if case .queued = result { best = .queued }
         if best == .ignored { best = result }
@@ -1640,7 +1872,7 @@ public final class NetPump {
     guard udpLength >= 8, ipHeader + udpLength <= packet.count else { return nil }
     let width = v6 ? 16 : 4
     let a0 = v6 ? 8 : 12
-    var pseudo = sumBytes(packet, a0, width * 2, 0) + UInt32(udpLength) + 17
+    let pseudo = sumBytes(packet, a0, width * 2, 0) + UInt32(udpLength) + 17
     var sum = sumBytes(packet, ipHeader, udpLength, 0)
     sum += (pseudo & 0xffff) + (pseudo >> 16)
     while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
@@ -1719,16 +1951,145 @@ public final class NetPump {
     return count
   }
 
-  /// Register/remove raw endpoint taps in worker binding order.
+  private func rawDemuxKey(
+    family: IpFamily, protocolNumber: UInt8, interface: UInt32, epoch: UInt64, local: [UInt8]
+  ) -> RawDemuxKey {
+    RawDemuxKey(
+      family: family == .v4 ? 0 : 1, protocolNumber: protocolNumber,
+      interface: interface, epoch: epoch, local: local)
+  }
+
+  private func rawDemuxKey(for mailbox: RawMailbox) -> RawDemuxKey {
+    let protocolNumber: UInt8
+    switch mailbox.kind {
+    case .raw:
+      // Zero is the wildcard bucket by the endpoint contract.
+      protocolNumber = mailbox.protocolNumber
+    case .icmp:
+      protocolNumber = mailbox.family == .v4 ? 1 : 58
+    }
+    return rawDemuxKey(
+      family: mailbox.family, protocolNumber: protocolNumber,
+      interface: mailbox.interface, epoch: mailbox.epoch, local: mailbox.local)
+  }
+
+  private func insertRawMailboxInDemuxIndex(_ mailbox: RawMailbox, order: UInt64) {
+    let key = rawDemuxKey(for: mailbox)
+    var entries = rawDemuxIndex[key] ?? []
+    let position = entries.firstIndex { $0.order > order } ?? entries.count
+    entries.insert((order: order, koid: mailbox.koid), at: position)
+    rawDemuxIndex[key] = entries
+  }
+
+  private func removeRawMailboxFromDemuxIndex(_ mailbox: RawMailbox) {
+    let key = rawDemuxKey(for: mailbox)
+    guard var entries = rawDemuxIndex[key], let position = entries.firstIndex(where: { $0.koid == mailbox.koid })
+    else { return }
+    entries.remove(at: position)
+    if entries.isEmpty { rawDemuxIndex.removeValue(forKey: key) } else { rawDemuxIndex[key] = entries }
+  }
+
+  /// Register/remove raw endpoint taps in worker binding order. Replacement
+  /// retains the original registration ordinal exactly as the former order
+  /// array did, even if the replacement object selects another protocol key.
   public func addRawMailbox(_ mailbox: RawMailbox) {
-    if rawMailboxes[mailbox.koid] == nil { rawMailboxOrder.append(mailbox.koid) }
+    let order: UInt64
+    if let existing = rawMailboxes[mailbox.koid],
+      let entries = rawDemuxIndex[rawDemuxKey(for: existing)],
+      let position = entries.firstIndex(where: { $0.koid == mailbox.koid })
+    {
+      order = entries[position].order
+      removeRawMailboxFromDemuxIndex(existing)
+    } else {
+      nextRawMailboxOrdinal &+= 1
+      order = nextRawMailboxOrdinal
+    }
     rawMailboxes[mailbox.koid] = mailbox
+    insertRawMailboxInDemuxIndex(mailbox, order: order)
   }
 
   public func removeRawMailbox(_ koid: UInt64) {
-    rawMailboxes[koid]?.close()
+    guard let mailbox = rawMailboxes[koid] else { return }
+    removeRawMailboxFromDemuxIndex(mailbox)
+    mailbox.close()
     rawMailboxes[koid] = nil
-    rawMailboxOrder.removeAll { $0 == koid }
+  }
+
+  /// Visit the exact/wildcard protocol and exact/wildcard local-address
+  /// candidate buckets in original registration order. Interface, epoch,
+  /// family, protocol and local binding facts are all immutable, so endpoints
+  /// outside this input tuple are never even cursor inputs. The four-way
+  /// merge is constant-width; its cost is linear only in endpoints that can
+  /// actually receive this packet.
+  private func forEachRawCandidate(
+    family: IpFamily, protocolNumber: UInt8, interface: UInt32, epoch: UInt64,
+    destination: [UInt8], body: (UInt64) -> Void
+  ) {
+    let wildcardLocal = family == .v4 ? Self.rawWildcardV4 : Self.rawWildcardV6
+    let destinationIsWildcard = destination == wildcardLocal
+    func key(_ proto: UInt8, _ local: [UInt8]) -> RawDemuxKey {
+      rawDemuxKey(
+        family: family, protocolNumber: proto, interface: interface, epoch: epoch, local: local)
+    }
+    let exactProtocolExactLocal =
+      rawDemuxIndex[key(protocolNumber, destination)] ?? []
+    let exactProtocolWildcardLocal =
+      destinationIsWildcard ? [] : rawDemuxIndex[key(protocolNumber, wildcardLocal)] ?? []
+    // Protocol zero is already the wildcard selector. When the input itself
+    // names zero the exact and wildcard protocol buckets are the same key;
+    // the same collapsing applies when destination is the wildcard address.
+    let wildcardProtocolExactLocal =
+      protocolNumber == 0 ? [] : rawDemuxIndex[key(0, destination)] ?? []
+    let wildcardProtocolWildcardLocal =
+      protocolNumber == 0 || destinationIsWildcard
+      ? [] : rawDemuxIndex[key(0, wildcardLocal)] ?? []
+
+    var exactExactIndex = 0, exactWildcardIndex = 0
+    var wildcardExactIndex = 0, wildcardWildcardIndex = 0
+    while true {
+      var bestOrder = UInt64.max
+      var bestBucket = -1
+      if exactExactIndex < exactProtocolExactLocal.count,
+        exactProtocolExactLocal[exactExactIndex].order < bestOrder
+      {
+        bestOrder = exactProtocolExactLocal[exactExactIndex].order
+        bestBucket = 0
+      }
+      if exactWildcardIndex < exactProtocolWildcardLocal.count,
+        exactProtocolWildcardLocal[exactWildcardIndex].order < bestOrder
+      {
+        bestOrder = exactProtocolWildcardLocal[exactWildcardIndex].order
+        bestBucket = 1
+      }
+      if wildcardExactIndex < wildcardProtocolExactLocal.count,
+        wildcardProtocolExactLocal[wildcardExactIndex].order < bestOrder
+      {
+        bestOrder = wildcardProtocolExactLocal[wildcardExactIndex].order
+        bestBucket = 2
+      }
+      if wildcardWildcardIndex < wildcardProtocolWildcardLocal.count,
+        wildcardProtocolWildcardLocal[wildcardWildcardIndex].order < bestOrder
+      {
+        bestOrder = wildcardProtocolWildcardLocal[wildcardWildcardIndex].order
+        bestBucket = 3
+      }
+      switch bestBucket {
+      case 0:
+        body(exactProtocolExactLocal[exactExactIndex].koid)
+        exactExactIndex += 1
+      case 1:
+        body(exactProtocolWildcardLocal[exactWildcardIndex].koid)
+        exactWildcardIndex += 1
+      case 2:
+        body(wildcardProtocolExactLocal[wildcardExactIndex].koid)
+        wildcardExactIndex += 1
+      case 3:
+        body(wildcardProtocolWildcardLocal[wildcardWildcardIndex].koid)
+        wildcardWildcardIndex += 1
+      default:
+        return
+      }
+    }
   }
 
   public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
@@ -1763,11 +2124,14 @@ public final class NetPump {
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
     permit: (UInt64, UInt32, [UInt8]) -> Bool
   ) {
-    guard !rawMailboxOrder.isEmpty, let view = ipPayloadView(packet) else { return }
-    for koid in rawMailboxOrder {
+    guard !rawDemuxIndex.isEmpty, let view = ipPayloadView(packet) else { return }
+    forEachRawCandidate(
+      family: view.family, protocolNumber: view.transportProtocol,
+      interface: interface, epoch: epoch, destination: view.destination
+    ) { koid in
       guard let mailbox = rawMailboxes[koid], !mailbox.closed,
         mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
-      else { continue }
+      else { return }
       let protocolMatches: Bool
       switch mailbox.kind {
       case .raw:
@@ -1775,21 +2139,24 @@ public final class NetPump {
       case .icmp:
         protocolMatches = view.transportProtocol == (view.family == .v4 ? 1 : 58)
       }
-      guard protocolMatches else { continue }
-      guard Self.wildcard(mailbox.local) || mailbox.local == view.destination else { continue }
-      guard permit(mailbox.process, interface, packet) else { continue }
+      guard protocolMatches else { return }
+      guard Self.wildcard(mailbox.local) || mailbox.local == view.destination else { return }
+      guard permit(mailbox.process, interface, packet) else { return }
       var payload = Array(packet[view.header..<view.end])
       if mailbox.kind == .icmp {
         guard icmpChecksumValid(payload[...], v6: view.family == .v6,
           source: view.source, destination: view.destination)
-        else { continue }
-        guard payload.count >= 4 else { continue }
+        else { return }
+        guard payload.count >= 4 else { return }
         payload[2] = 0
         payload[3] = 0
       }
-      _ = mailbox.enqueue(
+      if mailbox.enqueue(
         payload, source: view.source,
         sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
+      {
+        signalObjects.insert(.raw(koid))
+      }
     }
   }
 
@@ -1820,10 +2187,28 @@ public final class NetPump {
       return .malformed
     }
     guard packet.count >= 20 else { return .malformed }
-    let v4 = packet[0] == 0x45
+    let v4 = packet[0] >> 4 == 4
     guard v4 || packet[0] >> 4 == 6 else { return .malformed }
-    let ipHeader = v4 ? 20 : 40
-    let proto = v4 ? packet[9] : packet[6]
+    var ipHeader = 20
+    var proto = packet[9]
+    if v4 {
+      // Reassembly has already classified fragments. Transport demux must
+      // use the real header length: IPv4 options change where UDP/TCP and
+      // ICMP's quoted transport header begin.
+      guard case .unfragmented(let headerLength, _) = parseIpv4Packet(packet)
+      else { return .malformed }
+      ipHeader = headerLength
+    } else {
+      switch parseIpv6Chain(packet) {
+      case .transport(let upper, let offset, _):
+        proto = upper
+        ipHeader = offset
+      case .noNextHeader:
+        return .undeliverable
+      case .fragment, .unsupported, .invalid:
+        return .malformed
+      }
+    }
     inputRawEndpoints(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
     switch proto {
     case 6:

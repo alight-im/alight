@@ -22,6 +22,11 @@ public struct RssIngress: Equatable, Sendable {
     /// completion. Zero is an ordinary frame.
     public let offloads: UInt32
     public let segmentSize: UInt32
+    /// Tunnel endpoint whose decapsulated write supplied the frame, nil for
+    /// driver/loopback input. The worker uses this only to release the
+    /// endpoint's bounded input-memory reservation when the frame leaves
+    /// staging; steering and wire validation remain identical.
+    public let tunnel: UInt64?
   }
 
   public let key: RssKey?
@@ -75,13 +80,14 @@ public struct RssIngress: Equatable, Sendable {
   /// caller rather than silently entering the wrong lane.
   @discardableResult
   public mutating func enqueue(
-    _ bytes: [UInt8], arrivalQueue: Int, offloads: UInt32 = 0, segmentSize: UInt32 = 0
+    _ bytes: [UInt8], arrivalQueue: Int, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
+    tunnel: UInt64? = nil
   ) -> Bool {
     guard let lane = steeringQueue(for: bytes, arrivalQueue: arrivalQueue) else { return false }
     lanes[lane].append(
       Frame(
         bytes: bytes, arrivalQueue: arrivalQueue, steeringQueue: lane,
-        offloads: offloads, segmentSize: segmentSize))
+        offloads: offloads, segmentSize: segmentSize, tunnel: tunnel))
     return true
   }
 

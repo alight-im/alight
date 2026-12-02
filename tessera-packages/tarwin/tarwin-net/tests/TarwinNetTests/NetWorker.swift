@@ -91,18 +91,39 @@ final class NetWorkerTests: XCTestCase {
     XCTAssertEqual(draws.count, 2)
   }
 
-  func testActiveOpenWithCollidingExplicitKeyFallsBackToTcp() {
+  private func collidingActiveSyn(draws: KeyDraws) -> (worker: NetWorker, syn: TcpSegment)? {
     let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    worker.pump.sessionEntropy = { draws.next() }
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: collisionServer, prefixLength: 24)!
+    ])
     occupyMultipathToken(worker)
     XCTAssertTrue(worker.createEndpoint(koid: 2))
     guard case .success = worker.connectEndpoint(
       2, remote: collisionClient, remotePort: 5000, localPort: 6000,
       receiveBytes: 4096, retries: 3, entitlements: NetWorker.networkClient,
       multipathKey: collisionKey, at: 1)
-    else { return XCTFail("connect refused") }
+    else { XCTFail("connect refused"); return nil }
     guard let syn = worker.drainDriver().compactMap({ tcpSegment($0.bytes) }).first
-    else { return XCTFail("no SYN") }
-    XCTAssertFalse(syn.options.multipath.contains { $0.subtype == 0 })
+    else { return nil }
+    return (worker, syn)
+  }
+
+  func testActiveOpenWithCollidingExplicitKeyDrawsReplacement() {
+    let draws = KeyDraws([replacementKey])
+    guard let open = collidingActiveSyn(draws: draws) else { return XCTFail("no SYN") }
+    XCTAssertTrue(open.syn.options.multipath.contains { $0.subtype == 0 })
+    XCTAssertTrue(
+      open.worker.pump.multipathTokenInUse(mptcpToken(replacementKey, sha256: sha256)),
+      "the replacement key, not the colliding explicit key, must own the receiver token")
+    XCTAssertEqual(draws.count, 1)
+  }
+
+  func testActiveOpenWithCollidingExplicitKeyAndNoAlternativeFallsBackToTcp() {
+    let draws = KeyDraws([collisionKey])
+    guard let open = collidingActiveSyn(draws: draws) else { return XCTFail("no SYN") }
+    XCTAssertFalse(open.syn.options.multipath.contains { $0.subtype == 0 })
+    XCTAssertEqual(draws.count, 16)
   }
 
   /// Loopback pair: both ends local. The client connects from
@@ -127,9 +148,12 @@ final class NetWorkerTests: XCTestCase {
   }
 
 
-  func testComposedLoopbackTransmitsByImmediateReinjection() {
+  func testComposedLoopbackTransmitsThroughFairQueueInSamePass() {
     let worker = NetWorker(
       capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true)
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: server, prefixLength: 8)!
+    ])
     XCTAssertTrue(worker.createEndpoint(koid: 1))
     XCTAssertNil(worker.listenEndpoint(
       1, local: server, port: 80, backlog: 4, receiveBytes: 4096,
@@ -140,9 +164,12 @@ final class NetWorkerTests: XCTestCase {
       entitlements: NetWorker.networkClient, at: 0)
     else { return XCTFail("connect refused") }
 
-    // Loopback transmission is not driver egress: the bytes are already in
-    // the reinjection queue before the pass loop runs.
-    XCTAssertTrue(worker.pump.loopbackPending)
+    // Loopback transmission is not driver egress, but it is still interface
+    // transmission: the SYN waits in the worker's bounded fair-queue bridge
+    // until a pass retires it into reinjection. A due packet completes the
+    // whole loop inside that same pass, preserving the §21.6 latency shape.
+    XCTAssertNotNil(worker.bridge)
+    XCTAssertFalse(worker.pump.loopbackPending)
     XCTAssertTrue(worker.drainDriver().isEmpty)
     worker.runPass(at: 1)
     XCTAssertFalse(worker.pump.loopbackPending)
@@ -151,9 +178,28 @@ final class NetWorkerTests: XCTestCase {
   }
 
 
+  func testLoopbackQueueDepartureFormsWorkerWakeDeadline() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true)
+    guard let bridge = worker.bridge else { return XCTFail("loopback has no transmit queue") }
+    XCTAssertNil(worker.nextDeadline())
+    let frame = Array(repeating: UInt8(0), count: 60)
+    XCTAssertTrue(
+      bridge.publish(
+        NetEgress(connection: 0, bytes: frame, notBefore: 500, flow: 42, background: false)))
+    XCTAssertEqual(worker.nextDeadline(), 500)
+    worker.runPass(at: 499)
+    XCTAssertEqual(worker.nextDeadline(), 500)
+    worker.runPass(at: 500)
+    XCTAssertNil(worker.nextDeadline())
+  }
+
   func testLoopbackRequestResponseRoundTripMeasurement() {
     let worker = NetWorker(
       capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true)
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: server, prefixLength: 8)!
+    ])
     XCTAssertTrue(worker.createEndpoint(koid: 1))
     XCTAssertNil(worker.listenEndpoint(
       1, local: server, port: 80, backlog: 4, receiveBytes: 4096,
@@ -172,32 +218,62 @@ final class NetWorkerTests: XCTestCase {
     let request: [UInt8] = Array(repeating: 0x51, count: 32)
     let response: [UInt8] = Array(repeating: 0xa7, count: 32)
     var best = Int64.max
+    var bestSimulated: UInt64 = .max
     var tick: UInt64 = 10
+
+    // Pacing is part of the interface transmit path. Advance the simulated
+    // clock until the fair queue retires the write rather than assuming that
+    // every packet is due one nanosecond after submission.
+    func readWithin8us(_ koid: UInt64, after start: UInt64) -> (bytes: [UInt8], at: UInt64)? {
+      var now = start + 1
+      while now <= start + 8_000 {
+        worker.runPass(at: now)
+        let bytes = worker.readStream(koid, upTo: 128, at: now)
+        if !bytes.isEmpty { return (bytes, now) }
+        now += 100
+      }
+      return nil
+    }
+
     for _ in 0..<100 {
       let start = ContinuousClock.now
-      let acceptedRequest = worker.writeStream(2, request[...], at: tick)
-      worker.runPass(at: tick + 1)
-      let receivedRequest = worker.readStream(3, upTo: 128, at: tick + 2)
-      let acceptedResponse = worker.writeStream(3, response[...], at: tick + 3)
-      worker.runPass(at: tick + 4)
-      let receivedResponse = worker.readStream(2, upTo: 128, at: tick + 5)
+      let writeStart = tick
+      let acceptedRequest = worker.writeStream(2, request[...], at: writeStart)
+      guard acceptedRequest == request.count,
+        let requestInput = readWithin8us(3, after: writeStart)
+      else {
+        XCTFail("loopback request did not arrive within the simulated target")
+        return
+      }
+      let responseStart = requestInput.at
+      let acceptedResponse = worker.writeStream(3, response[...], at: responseStart)
+      guard acceptedResponse == response.count,
+        let responseInput = readWithin8us(2, after: responseStart)
+      else {
+        XCTFail("loopback response did not arrive within the simulated target")
+        return
+      }
+      let receivedRequest = requestInput.bytes
+      let receivedResponse = responseInput.bytes
       let elapsed = ContinuousClock.now - start
-      if acceptedRequest != request.count || receivedRequest != request
-        || acceptedResponse != response.count || receivedResponse != response
-      {
+      if receivedRequest != request || receivedResponse != response {
         XCTFail("loopback request-response data mismatch")
         return
       }
       let parts = elapsed.components
       best = min(best, parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000)
-      tick += 10
+      bestSimulated = min(bestSimulated, responseInput.at - writeStart)
+      tick = responseInput.at + 10
     }
-    print("loopback request-response best ns", best)
+    print("loopback request-response best host ns", best, "best simulated ns", bestSimulated)
     // The §21.6 limit is a reference-device release gate, not a host debug
-    // assertion. This regression fixes the measurement harness and data
-    // correctness; the same-pass test above is the structural latency rule.
+    // assertion. This regression fixes the measurement harness, exercises
+    // fair-queue pacing and proves the simulated fast path settles inside
+    // the same 8 µs envelope the release gate measures.
     XCTAssertGreaterThan(best, 0)
+    XCTAssertLessThanOrEqual(bestSimulated, 8_000)
   }
+
 
   func testLoopbackHandshakeAndDataThroughWorkerPasses() {
     let worker = makeWorker()
@@ -302,6 +378,9 @@ final class NetWorkerEndpointTests: XCTestCase {
 
   func testConnectRequiresClientEntitlement() {
     let worker = makeWorker()
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!
+    ])
     _ = worker.createEndpoint(koid: 2)
     guard
       case .failure(let error) = worker.connectEndpoint(
@@ -324,6 +403,9 @@ final class NetWorkerEndpointTests: XCTestCase {
 
   func testConnectClaimsEphemeralTuple() {
     let worker = makeWorker()
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!
+    ])
     _ = worker.createEndpoint(koid: 10)
     _ = worker.createEndpoint(koid: 11)
     // first connect claims (127.0.0.1, 9999)
@@ -387,6 +469,232 @@ final class NetWorkerEndpointTests: XCTestCase {
       worker.listenEndpoint(
         8, local: [10, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096, entitlements: server),
       .wrongState)
+  }
+
+  func testWildcardListenerAcceptsAnyLocalDestination() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 20)
+    XCTAssertNil(
+      worker.listenEndpoint(
+        20, local: [0, 0, 0, 0], port: 80, backlog: 4, receiveBytes: 4096,
+        entitlements: server))
+    guard case .listener(let listener)? = worker.binding(of: 20) else {
+      return XCTFail("wildcard listener not bound")
+    }
+    let serverAddress: [UInt8] = [192, 0, 2, 2]
+    let clientPath = TcpPath(
+      local: [192, 0, 2, 1], remote: serverAddress, localPort: 40_000,
+      remotePort: 80, mtu: 1500)!
+    worker.deliver(clientPath.encode(500, 0, 2, 4096, [], []))
+    worker.runPass(at: 1)
+    guard let synAckFrame = worker.drainDriver().first,
+      let synAck = tcpSegment(synAckFrame.bytes)
+    else { return XCTFail("wildcard listener emitted no SYN/ACK") }
+    XCTAssertEqual(synAck.source, serverAddress)
+    XCTAssertEqual(synAck.destination, [192, 0, 2, 1])
+    XCTAssertEqual(synAck.ack, 501)
+    worker.deliver(clientPath.encode(501, synAck.sequence &+ 1, 16, 4096, [], []))
+    worker.runPass(at: 2)
+    XCTAssertNotNil(worker.takePromotion(forListener: listener))
+  }
+
+  func testWildcardDatagramReceivesAndSelectsSource() {
+    let worker = makeWorker()
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
+    ])
+    _ = worker.createEndpoint(koid: 21)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        21, process: 21, local: [0, 0, 0, 0], port: 5000, packets: 4, bytes: 4096,
+        entitlements: server))
+    let inbound = UdpRoute(
+      family: .v4, source: [192, 0, 2, 1], destination: [192, 0, 2, 2],
+      sourcePort: 40_000, destinationPort: 5000, hops: 64, mtu: 1500)
+    guard case .packet(let packet) = udpOutput(inbound, [1, 2, 3]) else {
+      return XCTFail("fixture did not encode")
+    }
+    worker.deliver(packet)
+    worker.runPass(at: 1)
+    XCTAssertEqual(worker.pumpMailbox(21)?.count, 1)
+
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        21, destination: [192, 0, 2, 1], destinationPort: 40_000, payload: [4],
+        hops: 64, at: 2))
+    guard let egress = worker.drainDriver().first else { return XCTFail("no datagram egress") }
+    XCTAssertEqual(Array(egress.bytes[12..<16]), [192, 0, 2, 2])
+  }
+
+  func testWildcardDatagramSendWithoutAddressInventoryFailsClosed() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 22)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        22, process: 22, local: [0, 0, 0, 0], port: 5000, packets: 4, bytes: 4096,
+        entitlements: server))
+    XCTAssertEqual(
+      worker.sendDatagramTo(
+        22, destination: [192, 0, 2, 1], destinationPort: 40_000, payload: [1],
+        hops: 64, at: 1),
+      .invalidTuple)
+    XCTAssertTrue(worker.drainDriver().isEmpty)
+  }
+
+  func testWildcardAndSpecificPortBindingsConflictBothWays() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 30)
+    _ = worker.createEndpoint(koid: 31)
+    _ = worker.createEndpoint(koid: 32)
+    XCTAssertNil(
+      worker.bindEndpoint(30, local: [0, 0, 0, 0], port: 5000, entitlements: server))
+    XCTAssertEqual(
+      worker.bindEndpoint(31, local: [192, 0, 2, 2], port: 5000, entitlements: server),
+      .addressInUse)
+    XCTAssertEqual(
+      worker.bindEndpoint(32, local: [0, 0, 0, 0], port: 5000, entitlements: server),
+      .addressInUse)
+    worker.destroyEndpoint(koid: 30)
+    XCTAssertNil(
+      worker.bindEndpoint(31, local: [192, 0, 2, 2], port: 5000, entitlements: server))
+    XCTAssertEqual(
+      worker.bindEndpoint(32, local: [0, 0, 0, 0], port: 5000, entitlements: server),
+      .addressInUse)
+    _ = worker.createEndpoint(koid: 33)
+    XCTAssertNil(
+      worker.bindEndpoint(33, local: [192, 0, 2, 3], port: 5000, entitlements: server))
+  }
+
+  func testUnboundConnectWithoutAddressInventoryFailsClosed() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 49)
+    if case .failure(let error) = worker.connectEndpoint(
+      49, remote: [192, 0, 2, 1], remotePort: 80, localPort: 40_000,
+      receiveBytes: 4096, retries: 3, entitlements: client, at: 1
+    ) {
+      XCTAssertEqual(error, .invalidTuple)
+    } else {
+      XCTFail("unbound connect invented its peer as source")
+    }
+    XCTAssertTrue(worker.drainDriver().isEmpty)
+  }
+
+  func testWildcardConnectSelectsInterfaceSource() {
+    let worker = makeWorker()
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [169, 254, 0, 2], prefixLength: 16)!,
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
+    ])
+    _ = worker.createEndpoint(koid: 50)
+    XCTAssertNil(worker.bindEndpoint(50, local: [0, 0, 0, 0], port: 40_000, entitlements: client))
+    if case .failure(let error) = worker.connectEndpoint(
+      50, remote: [192, 0, 2, 1], remotePort: 80, localPort: 40_000, receiveBytes: 4096,
+      retries: 3, entitlements: client, at: 1)
+    { XCTFail("wildcard connect failed: \(error)") }
+    guard let egress = worker.drainDriver().first, let syn = tcpSegment(egress.bytes) else {
+      return XCTFail("wildcard connect emitted no SYN")
+    }
+    XCTAssertEqual(syn.source, [192, 0, 2, 2])
+    XCTAssertNotEqual(syn.source, [0, 0, 0, 0])
+  }
+
+  func testWildcardConnectMigratesOwnershipAndRejectsTupleMismatch() {
+    let worker = makeWorker()
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
+    ])
+    _ = worker.createEndpoint(koid: 52)
+    XCTAssertNil(worker.bindEndpoint(52, local: [0, 0, 0, 0], port: 40_000, entitlements: client))
+    if case .failure(let error) = worker.connectEndpoint(
+      52, remote: [192, 0, 2, 1], remotePort: 80, localPort: 40_001, receiveBytes: 4096,
+      retries: 3, entitlements: client, at: 1)
+    { XCTAssertEqual(error, .invalidTuple) } else { XCTFail("mismatched bound port connected") }
+    guard case .success = worker.connectEndpoint(
+      52, remote: [192, 0, 2, 1], remotePort: 80, localPort: 40_000, receiveBytes: 4096,
+      retries: 3, entitlements: client, at: 1)
+    else { return XCTFail("wildcard connect refused") }
+    XCTAssertEqual(worker.boundTuple(of: 52)?.local, [192, 0, 2, 2])
+    worker.destroyEndpoint(koid: 52)
+    _ = worker.createEndpoint(koid: 53)
+    XCTAssertNil(
+      worker.bindEndpoint(53, local: [192, 0, 2, 2], port: 40_000, entitlements: client))
+  }
+
+  func testWildcardBindingFixesSocketFamily() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 54)
+    XCTAssertNil(worker.bindEndpoint(54, local: [0, 0, 0, 0], port: 40_000, entitlements: client))
+    if case .failure(let error) = worker.connectEndpoint(
+      54,
+      remote: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+      remotePort: 80, localPort: 40_000, receiveBytes: 4096, retries: 3,
+      entitlements: client, at: 1)
+    { XCTAssertEqual(error, .invalidTuple) } else { XCTFail("cross-family wildcard connected") }
+  }
+
+  func testLinkLocalConnectPrefersLinkLocalSource() {
+    let worker = makeWorker()
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!,
+      InterfaceAddress(family: .v4, bytes: [169, 254, 0, 2], prefixLength: 16)!
+    ])
+    _ = worker.createEndpoint(koid: 51)
+    if case .failure(let error) = worker.connectEndpoint(
+      51, remote: [169, 254, 0, 1], remotePort: 80, localPort: 40_001, receiveBytes: 4096,
+      retries: 3, entitlements: client, at: 1)
+    { XCTFail("link-local connect failed: \(error)") }
+    guard let egress = worker.drainDriver().first, let syn = tcpSegment(egress.bytes) else {
+      return XCTFail("link-local connect emitted no SYN")
+    }
+    XCTAssertEqual(syn.source, [169, 254, 0, 2])
+  }
+
+  func testWildcardConflictLookupIgnoresUnrelatedPortScale() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 900)
+    XCTAssertNil(worker.bindEndpoint(900, local: [192, 0, 2, 2], port: 1, entitlements: server))
+    for i: UInt64 in 0..<2_048 {
+      XCTAssertTrue(worker.createEndpoint(koid: 1_000 + i))
+      XCTAssertNil(
+        worker.bindEndpoint(
+          1_000 + i, local: [192, 0, 2, UInt8(i % 250 + 1)], port: UInt16(20_000 + i),
+          entitlements: server))
+    }
+    var conflict = false
+    var best = Int64.max
+    for _ in 0..<30 {
+      let start = ContinuousClock.now
+      for _ in 0..<200 {
+        conflict = worker.portConflict(9_999, local: [0, 0, 0, 0], port: 1)
+      }
+      let elapsed = ContinuousClock.now - start
+      let parts = elapsed.components
+      best = min(best, parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000)
+    }
+    print("wildcard port-conflict probe ns at 2048 unrelated bindings", Double(best) / 200)
+    XCTAssertTrue(conflict)
+    XCTAssertGreaterThan(best, 0)
+  }
+
+  func testListenerConflictsEvenWhenBothEndpointsReuseAddress() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 40)
+    _ = worker.createEndpoint(koid: 41)
+    worker.setReuseAddress(40, true)
+    worker.setReuseAddress(41, true)
+    XCTAssertNil(
+      worker.bindEndpoint(40, local: [192, 0, 2, 2], port: 80, entitlements: server))
+    XCTAssertNil(
+      worker.listenEndpoint(
+        40, local: [192, 0, 2, 2], port: 80, backlog: 4, receiveBytes: 4096,
+        entitlements: server))
+    XCTAssertNil(
+      worker.bindEndpoint(41, local: [192, 0, 2, 2], port: 80, entitlements: server))
+    XCTAssertEqual(
+      worker.listenEndpoint(
+        41, local: [192, 0, 2, 2], port: 80, backlog: 4, receiveBytes: 4096,
+        entitlements: server),
+      .addressInUse)
   }
 }
 
@@ -464,7 +772,13 @@ final class NetWorkerStreamTests: XCTestCase {
   private let clientBits: UInt64 = 1 << 1
 
   private func makeWorker() -> NetWorker {
-    NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!,
+      InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!,
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!,
+    ])
+    return worker
   }
 
   private func route(_ worker: NetWorker) {
@@ -525,6 +839,9 @@ final class NetWorkerStreamTests: XCTestCase {
       random &+= 1
       return (random, nil)
     })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!
+    ])
     let client = establishedPair(worker)
     guard let connection = worker.streamConnection(of: client) else {
       return XCTFail("no stream binding")
@@ -643,7 +960,13 @@ final class NetWorkerOptionTests: XCTestCase {
   private let clientBits: UInt64 = 1 << 1
 
   private func makeWorker() -> NetWorker {
-    NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!,
+      InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!,
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!,
+    ])
+    return worker
   }
 
   func testPendingOptionsApplyAtConnect() {
@@ -741,7 +1064,13 @@ final class NetWorkerDatagramTests: XCTestCase {
   private let clientBits: UInt64 = 1 << 1
 
   private func makeWorker() -> NetWorker {
-    NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!,
+      InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!,
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!,
+    ])
+    return worker
   }
 
   func testBindDatagramAndSendTo() {
@@ -798,7 +1127,9 @@ final class NetWorkerDatagramTests: XCTestCase {
   }
 
   func testCoalescedUdpTrainSplitsIntoIndependentDatagrams() {
-    let worker = makeWorker()
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
+      interfaceOffloads: [.udpSegmentation])
     _ = worker.createEndpoint(koid: 36)
     XCTAssertNil(
       worker.bindDatagramEndpoint(
@@ -844,6 +1175,72 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertNotEqual(ordinary, [first, second, third])
   }
 
+  func testRegistrationWithoutUdpSegmentationDropsReportedCoalescedTrain() {
+    func makeTrain() -> [UInt8] {
+      let route = UdpRoute(
+        family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+        sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+      let first = [UInt8](repeating: 0xaa, count: 100)
+      let second = [UInt8](repeating: 0xbb, count: 100)
+      guard case .packet(let head) = udpOutput(route, first) else {
+        XCTFail("no datagram")
+        return []
+      }
+      var train = head + second
+      let total = train.count
+      train[2] = UInt8(total >> 8)
+      train[3] = UInt8(total & 0xff)
+      return train
+    }
+    func workerWithOffloads(_ offloads: InterfaceOffloads) -> NetWorker {
+      let registration = NetInterface(
+        index: 1, kind: .hardware, hardwareAddress: [2, 0, 0, 0, 0, 1],
+        mtuRange: 1280...9000, queueCount: 1, offloads: offloads, link: .up)!
+      return NetWorker(
+        capacity: 8, registration: registration, linkMtu: 1500, entropy: { (77, nil) })!
+    }
+    func received(_ worker: NetWorker, _ koid: UInt64) -> [[UInt8]] {
+      var out: [[UInt8]] = []
+      while let message = worker.readMailboxMessage(koid) { out.append(message.bytes) }
+      return out
+    }
+    let train = makeTrain()
+
+    // A direct construction without interface facts has no negotiated
+    // segmentation capability either; the same malformed report drops.
+    let unnegotiated = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    _ = unnegotiated.createEndpoint(koid: 47)
+    XCTAssertNil(
+      unnegotiated.bindDatagramEndpoint(
+        47, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    XCTAssertTrue(unnegotiated.deliver(train, queue: 0, offloads: 4, segmentSize: 100))
+    unnegotiated.runPass(at: 1)
+    XCTAssertEqual(received(unnegotiated, 47), [])
+
+    let incapable = workerWithOffloads([])
+    _ = incapable.createEndpoint(koid: 48)
+    XCTAssertNil(
+      incapable.bindDatagramEndpoint(
+        48, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    XCTAssertTrue(incapable.deliver(train, queue: 0, offloads: 4, segmentSize: 100))
+    incapable.runPass(at: 1)
+    XCTAssertEqual(received(incapable, 48), [])
+
+    let capable = workerWithOffloads([.udpSegmentation])
+    _ = capable.createEndpoint(koid: 49)
+    XCTAssertNil(
+      capable.bindDatagramEndpoint(
+        49, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    XCTAssertTrue(capable.deliver(train, queue: 0, offloads: 4, segmentSize: 100))
+    capable.runPass(at: 1)
+    XCTAssertEqual(
+      received(capable, 49),
+      [[UInt8](repeating: 0xaa, count: 100), [UInt8](repeating: 0xbb, count: 100)])
+  }
+
   func testUdpChecksumValidationAndOffloadBypass() {
     func datagram(_ payload: [UInt8]) -> [UInt8] {
       let route = UdpRoute(
@@ -885,14 +1282,24 @@ final class NetWorkerDatagramTests: XCTestCase {
     dropped.runPass(at: 1)
     XCTAssertEqual(received(dropped, 41), [])
 
-    // The same corrupt frame passes when the driver reported checksum
-    // validation: the offload report is the proof, software does not
-    // second-guess it.
-    let offloaded = makeWorker()
-    binding(offloaded, 42)
+    // A checksum report without the generation's negotiated checksum
+    // capability is not evidence; software validation still drops the frame.
+    let unnegotiated = makeWorker()
+    binding(unnegotiated, 42)
+    XCTAssertTrue(unnegotiated.deliver(corrupt, queue: 0, offloads: 1, segmentSize: 0))
+    unnegotiated.runPass(at: 1)
+    XCTAssertEqual(received(unnegotiated, 42), [])
+
+    // The same corrupt frame passes when the interface generation carries
+    // checksum offload and the driver reported validation: the report is
+    // the proof, software does not second-guess it.
+    let offloaded = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
+      interfaceOffloads: [.checksum])
+    binding(offloaded, 43)
     XCTAssertTrue(offloaded.deliver(corrupt, queue: 0, offloads: 1, segmentSize: 0))
     offloaded.runPass(at: 1)
-    XCTAssertEqual(received(offloaded, 42), [[1, 2, 3]])
+    XCTAssertEqual(received(offloaded, 43), [[1, 2, 3]])
   }
 
   func testWorkerPingEmitsAndDrains() {
@@ -1075,6 +1482,55 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertFalse(worker.deliver(frame(p0, 0x12), queue: 2))
   }
 
+  func testDatagramSoftwareSegmentationUsesWorkerLinkMtu() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) }, linkMtu: 1280)
+    _ = worker.createEndpoint(koid: 46)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        46, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
+        entitlements: clientBits))
+    let payload = [UInt8](repeating: 5, count: 1300)
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        46, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
+        hops: 64, at: 0))
+    let egress = worker.drainDriver()
+    // IPv4 overhead is 28 bytes, so a 1280-byte link carries 1252 payload
+    // bytes per segment. A hard-coded 1500-byte MTU would emit one frame.
+    XCTAssertEqual(egress.count, 2)
+    XCTAssertEqual(egress[0].bytes.count, 1280)
+    XCTAssertEqual(egress[1].bytes.count, 28 + 48)
+    var reassembled: [UInt8] = []
+    for frame in egress {
+      XCTAssertLessThanOrEqual(frame.bytes.count, 1280)
+      guard case .accepted(let datagram) = decodeUdp(frame.bytes) else {
+        XCTFail("each link-MTU segment must be valid wire traffic")
+        return
+      }
+      reassembled.append(contentsOf: frame.bytes[datagram.payload..<datagram.payload + datagram.length])
+    }
+    XCTAssertEqual(reassembled, payload)
+  }
+
+  func testActiveConnectAdvertisesMssFromWorkerLinkMtu() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, linkMtu: 1280)
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!
+    ])
+    XCTAssertTrue(worker.createEndpoint(koid: 47))
+    guard
+      case .success = worker.connectEndpoint(
+        47, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9999,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    guard let frame = worker.drainDriver().first, let syn = tcpSegment(frame.bytes)
+    else { return XCTFail("no outbound SYN") }
+    XCTAssertEqual(syn.options.mss, 1280 - 20 - 20)
+  }
+
   func testInboundDatagramReachesMailbox() {
     let worker = makeWorker()
     _ = worker.createEndpoint(koid: 33)
@@ -1105,6 +1561,9 @@ final class NetWorkerSignalTests: XCTestCase {
 
   func testSignalSinkReportsTransitionsOncePerChange() {
     let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!
+    ])
     var reports: [(UInt64, UInt32)] = []
     worker.signalSink = { reports.append(($0, $1)) }
     _ = worker.createEndpoint(koid: 50)
@@ -1132,6 +1591,73 @@ final class NetWorkerSignalTests: XCTestCase {
     drive(5...8)
     XCTAssertEqual(reports.count, count)
   }
+
+  func testDatagramInputInvalidatesOnlyOwningEndpoint() {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    var reports: [(UInt64, UInt32)] = []
+    worker.signalSink = { reports.append(($0, $1)) }
+    XCTAssertTrue(worker.createEndpoint(koid: 51))
+    XCTAssertTrue(worker.createEndpoint(koid: 52))
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        51, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: client))
+    worker.runPass(at: 0)
+    reports.removeAll()
+
+    let route = UdpRoute(
+      family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+      sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+    guard case .packet(let frame) = udpOutput(route, [5, 6, 7]) else {
+      return XCTFail("no datagram encoded")
+    }
+    XCTAssertTrue(worker.deliver(frame))
+    worker.runPass(at: 1)
+    XCTAssertEqual(reports.count, 1)
+    XCTAssertEqual(reports.first?.0, 51)
+    XCTAssertEqual(reports.first?.1, 3, "datagram input must report readable|writable")
+    worker.runPass(at: 2)
+    XCTAssertEqual(reports.count, 1, "a quiet pass republished unchanged readiness")
+  }
+
+  func testReadShutdownIsReadableEndOfStreamAndInvalidatesEndpoint() {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!
+    ])
+    var reports: [(UInt64, UInt32)] = []
+    worker.signalSink = { reports.append(($0, $1)) }
+    func route() {
+      for egress in worker.drainDriver() { XCTAssertTrue(worker.pump.publishLoopback(egress.bytes)) }
+    }
+    XCTAssertTrue(worker.createEndpoint(koid: 10))
+    XCTAssertNil(
+      worker.listenEndpoint(
+        10, local: [127, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096,
+        entitlements: server))
+    XCTAssertTrue(worker.createEndpoint(koid: 11))
+    guard
+      case .success = worker.connectEndpoint(
+        11, remote: [127, 0, 0, 1], remotePort: 80, localPort: 9999,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: client, at: 0)
+    else { return XCTFail("connect refused") }
+    for tick: UInt64 in 1...12 {
+      worker.runPass(at: tick)
+      route()
+    }
+    guard let connection = worker.streamConnection(of: 11),
+      worker.pump.state(of: connection) == .established
+    else { return XCTFail("client did not establish") }
+    reports.removeAll()
+
+    worker.shutRead(11)
+    XCTAssertEqual(worker.endpointSignals(11) & 1, 1, "read shutdown is local end-of-stream")
+    worker.runPass(at: 20)
+    XCTAssertTrue(
+      reports.contains { $0.0 == 11 && $0.1 & 1 == 1 },
+      "read shutdown did not invalidate the endpoint's rendered signals: \(reports)")
+  }
 }
 
 // MARK: - stream IP emission options
@@ -1141,6 +1667,9 @@ final class NetWorkerStreamEmissionOptionTests: XCTestCase {
 
   func testStreamHopLimitAndDscpReachInitialSynAndLivePath() {
     let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!
+    ])
     _ = worker.createEndpoint(koid: 70)
     worker.setHopLimit(70, 9)
     worker.setDscp(70, 46)

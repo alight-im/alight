@@ -62,6 +62,23 @@ final class TcpReceiveTests: XCTestCase {
       tcpSegment(wire(1, [], options: sack))?.options.sacks,
       [SackBlock(left: 0xffff_fffe, right: 2)!])
   }
+  func testTcpEnvelopeAcceptsFramedIpv4Options() {
+    var raw = wire(0xdead_beef, [0, 1, 2], flags: 16)
+    raw[0] = 0x46
+    let total = Int(word(raw, 2)) + 4
+    raw[2] = UInt8(total >> 8)
+    raw[3] = UInt8(truncatingIfNeeded: total)
+    raw.insert(contentsOf: [1, 1, 0, 0], at: 20)
+    raw[10] = 0
+    raw[11] = 0
+    raw.replaceSubrange(10..<12, with: checksum(Array(raw[..<24])))
+    guard let segment = tcpSegment(raw) else {
+      return XCTFail("IPv4 options blocked TCP delivery")
+    }
+    XCTAssertEqual(segment.sequence, 0xdead_beef)
+    XCTAssertEqual(Array(segment.payload), [0, 1, 2])
+  }
+
   func testWrapFirstCopyWinsAndFinAtGap() {
     let base: UInt32 = 0xffff_fffc
     var w = TcpReceiveWindow(next: base, capacity: 12, maxGaps: 2, sackNegotiated: true)!

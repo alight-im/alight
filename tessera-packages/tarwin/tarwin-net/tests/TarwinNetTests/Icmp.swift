@@ -177,6 +177,46 @@ final class IcmpTests: XCTestCase {
     XCTAssertEqual(r?.error.sourcePort, 5000)
   }
 
+  func testV6EmbeddedExtensionHeadersStillYieldPorts() {
+    // Original: TCP packet with one Destination Options header. ICMP errors
+    // are evidence about a packet already sent, so extension bytes must be
+    // walked structurally to recover the transport tuple rather than treated
+    // as an end-host acceptance decision.
+    var original: [UInt8] = [0x60, 0, 0, 0, 0, 28, 60, 64]
+    for i in 0..<16 { original.append(v6dst[i]) }
+    for i in 0..<16 { original.append(v6src[i]) }
+    original += [6, 0, 1, 4, 0, 0, 0, 0]  // next TCP, PadN(4)
+    original += [0x13, 0x88, 0x01, 0xbb]  // TCP ports 5000 -> 443
+    var buf = [UInt8](repeating: 0, count: 256)
+    let n = icmpErrorEncode(
+      &buf, at: 0, v6: true, kind: .fragmentationNeeded(mtu: 1280),
+      original: original[...], v6Source: v6src, v6Destination: v6dst)
+    XCTAssertNotNil(n)
+    let decoded = icmpError(
+      Array(buf[0..<n!]), v6: true, v6Source: v6src, v6Destination: v6dst)
+    XCTAssertEqual(decoded?.error.originalProtocol, 6)
+    XCTAssertEqual(decoded?.error.sourcePort, 5000)
+    XCTAssertEqual(decoded?.error.destinationPort, 443)
+  }
+
+  func testV6EmbeddedNonFirstFragmentKeepsProtocolButNoPorts() {
+    var original: [UInt8] = [0x60, 0, 0, 0, 0, 16, 44, 64]
+    for i in 0..<16 { original.append(v6dst[i]) }
+    for i in 0..<16 { original.append(v6src[i]) }
+    original += [17, 0, 0, 8, 0, 0, 0, 1]  // UDP, fragment offset 8 bytes
+    original += [0, 0, 0, 0, 0, 0, 0, 0]  // fragment body, never ports
+    var buf = [UInt8](repeating: 0, count: 256)
+    let n = icmpErrorEncode(
+      &buf, at: 0, v6: true, kind: .timeExceeded,
+      original: original[...], v6Source: v6src, v6Destination: v6dst)
+    XCTAssertNotNil(n)
+    let decoded = icmpError(
+      Array(buf[0..<n!]), v6: true, v6Source: v6src, v6Destination: v6dst)
+    XCTAssertEqual(decoded?.error.originalProtocol, 17)
+    XCTAssertNil(decoded?.error.sourcePort)
+    XCTAssertNil(decoded?.error.destinationPort)
+  }
+
   func testTruncatedBodiesRejected() {
     XCTAssertNil(icmpError([3, 3, 0, 0], v6: false))
     XCTAssertNil(icmpEcho([8, 0, 0, 0, 0, 1], v6: false))

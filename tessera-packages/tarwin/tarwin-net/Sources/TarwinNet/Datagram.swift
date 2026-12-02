@@ -60,54 +60,35 @@ public func decodeUdp(_ bytes: [UInt8], checksumValidated: Bool = false) -> UdpD
   var start: Int = 0
   var sum: UInt32 = 0
   if version == 4 {
-    if bytes.count < 20 { return .invalid }
-    start = Int(bytes[0] & 15) * 4
-    end = Int(word(bytes, 2))
-    if start < 20 || end < start || end > bytes.count { return .invalid }
-    if sumBytes(bytes, 0, start, 0) != 0xffff { return .invalid }
-    let flags = word(bytes, 6)
-    if (flags & 0x8000) != 0 { return .invalid }
-    if (flags & 0x3fff) != 0 { return .fragment }
+    switch parseIpv4Packet(bytes) {
+    case .unfragmented(let headerLength, let totalLength):
+      start = headerLength
+      end = totalLength
+    case .fragment:
+      return .fragment
+    case .invalid:
+      return .invalid
+    case .unsupported:
+      return .unsupported
+    }
     if bytes[9] != 17 { return .unsupported }
-    // Options must be interpreted before delivery (e.g. source routing).
-    if start != 20 { return .unsupported }
     sum = sumBytes(bytes, 12, 8, 0)
   } else if version == 6 {
-    if bytes.count < 40 { return .invalid }
     family = .v6
-    end = 40 + Int(word(bytes, 4))
-    if end > bytes.count { return .invalid }
-    start = 40
-    var next = bytes[6]
-    var destinationOptions = false
-    // RFC 8200: hop-by-hop first, then at most one final destination header.
-    // Only padding is a no-op. Do not deliver a packet past an unhandled option.
-    while next == 0 || next == 60 {
-      if (next == 0 && start != 40) || destinationOptions { return .unsupported }
-      destinationOptions = next == 60
-      guard end - start >= 2 else { return .invalid }
-      let after = start + (Int(bytes[start + 1]) + 1) * 8
-      guard after <= end else { return .invalid }
-      var pos = start + 2
-      while pos < after {
-        let option = bytes[pos]
-        pos += 1
-        if option == 0 { continue }
-        guard option == 1 else { return .unsupported }
-        guard pos < after else { return .invalid }
-        let stop = pos + 1 + Int(bytes[pos])
-        guard stop <= after else { return .invalid }
-        pos += 1
-        while pos < stop {
-          guard bytes[pos] == 0 else { return .invalid }
-          pos += 1
-        }
-      }
-      next = bytes[start]
-      start = after
+    switch parseIpv6Chain(bytes) {
+    case .transport(let proto, let offset, let payloadEnd):
+      guard proto == 17 else { return .unsupported }
+      start = offset
+      end = payloadEnd
+    case .fragment:
+      return .fragment
+    case .unsupported:
+      return .unsupported
+    case .noNextHeader:
+      return .unsupported
+    case .invalid:
+      return .invalid
     }
-    if next == 44 { return .fragment }
-    if next != 17 { return .unsupported }
     sum = sumBytes(bytes, 8, 32, 0)
   } else {
     return .unsupported

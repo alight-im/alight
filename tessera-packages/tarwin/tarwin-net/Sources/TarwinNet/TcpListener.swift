@@ -67,6 +67,11 @@ private struct HalfOpen {
   var fastOpenCookie: [UInt8]?
   var mpResponder: MpResponder?
   var mpJoinResponder: MpJoinResponder?
+  /// Whether this half-open currently contributes its MP_CAPABLE receiver
+  /// token to the pump-wide reservation index. The flag makes expiry,
+  /// reset, promotion and close release exactly the reservation created at
+  /// admission, never a fallback or never-negotiated responder.
+  var mpTokenReserved = false
   func response(_ capacity: Int, now: UInt64) -> [UInt8] {
     let ts = offset.map { $0 &+ UInt32(truncatingIfNeeded: now / 1_000_000) }
     return peer.reply(
@@ -92,8 +97,16 @@ public struct TcpListener: ~Copyable {
   public var checksumOffload = false
   private let local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64, limit: Int,
     capacity: Int, control: TcpControlLaw
+  /// True when `local` is the family unspecified address: the listener
+  /// accepts a SYN for any assigned local destination of that family.
+  private let wildcard: Bool
   private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
   private var joinResets: [PendingJoinReset] = []
+  /// Token-reservation changes since the pump last drained them. Listener
+  /// input mutates one value-type listener at a time; carrying the delta
+  /// out lets the pump maintain its global index without scanning every
+  /// listener or re-entering this one while it is being mutated.
+  private var multipathTokenEvents: [(token: UInt32, delta: Int)] = []
   public var pending: Int { entries.count + joinResets.count }
   /// Tokens reserved by half-open MP_CAPABLE negotiations.
   func multipathTokens() -> Set<UInt32> {
@@ -146,6 +159,7 @@ public struct TcpListener: ~Copyable {
       (1...1024).contains(backlog), (1...1_048_576).contains(receiveBytes)
     else { return nil }
     self.local = local
+    wildcard = local.allSatisfy { $0 == 0 }
     self.port = port
     self.interface = interface
     self.epoch = epoch
@@ -160,12 +174,38 @@ public struct TcpListener: ~Copyable {
   }
   public mutating func close() {
     closed = true
+    for entry in entries { releaseMultipathToken(entry) }
     entries.removeAll()
     joinResets.removeAll()
+  }
+
+  /// Half-open MP_CAPABLE tokens are reservations while the negotiation is
+  /// live. Fallback responders never reserve: their key was not accepted as
+  /// multipath state. Events are deltas because the listener cannot touch
+  /// the pump's index while the pump is mutating this listener.
+  private mutating func reserveMultipathToken(_ responder: MpResponder?) -> Bool {
+    guard let responder, responder.outcome != .fallback else { return false }
+    multipathTokenEvents.append((token: mptcpToken(responder.localKey, sha256: sha256), delta: 1))
+    return true
+  }
+
+  private mutating func releaseMultipathToken(_ entry: HalfOpen) {
+    guard entry.mpTokenReserved, let responder = entry.mpResponder else { return }
+    multipathTokenEvents.append((token: mptcpToken(responder.localKey, sha256: sha256), delta: -1))
+  }
+
+  /// Deltas in admission order. The pump applies them to its token index;
+  /// tests can therefore prove both sides of every reservation lifecycle.
+  mutating func drainMultipathTokenEvents() -> [(token: UInt32, delta: Int)] {
+    let out = multipathTokenEvents
+    multipathTokenEvents.removeAll()
+    return out
   }
   private mutating func advance(_ now: UInt64) -> Bool {
     guard !closed, now >= clock else { return false }
     clock = now
+    let expired = entries.filter { $0.expires <= now }
+    for entry in expired { releaseMultipathToken(entry) }
     entries.removeAll { $0.expires <= now }
     joinResets.removeAll { $0.expires <= now }
     return true
@@ -192,8 +232,8 @@ public struct TcpListener: ~Copyable {
     }
   }
   /// Draw a unique token for this host. The listener checks its own
-  /// half-open keys directly; composition supplies a snapshot covering the
-  /// other live connections and listeners so the draw never re-enters the
+  /// half-open keys directly; composition answers from the pump-wide token
+  /// index, an independent class-boxed object that cannot re-enter the
   /// listener currently being mutated.
   private func drawMultipathResponder(tokenInUse: ((UInt32) -> Bool)?) -> MpResponder? {
     guard let draw = multipathKeys else { return nil }
@@ -218,7 +258,7 @@ public struct TcpListener: ~Copyable {
     // SYN/ACK replies, promoted connections, join rejections — inherits it.
     var path = path
     path.checksumOffload = checksumOffload
-    guard interface == self.interface, epoch == self.epoch, path.local == local,
+    guard interface == self.interface, epoch == self.epoch, wildcard || path.local == local,
       path.localPort == port,
       path.matches(p), permit(p), advance(now)
     else { return .ignored }
@@ -238,6 +278,7 @@ public struct TcpListener: ~Copyable {
       if p.flags & 4 != 0 {
         if e.sent, p.sequence == e.peer.sequence &+ 1, p.flags & 16 == 0 || p.ack == e.sequence &+ 1
         {
+          releaseMultipathToken(entries[i])
           entries.remove(at: i)
         }
         return .ignored
@@ -265,6 +306,7 @@ public struct TcpListener: ~Copyable {
         let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
         joinResponder?.receiveAck(body)
         if joinResponder?.outcome == .failed || !p.payload.isEmpty || p.flags & 1 != 0 {
+          releaseMultipathToken(entries[i])
           entries.remove(at: i)
           return rejectJoin(
             path: path, sequence: p.ack, acknowledgment: 0, flags: 4, now: now, emit: emit)
@@ -278,6 +320,7 @@ public struct TcpListener: ~Copyable {
           multipathResponder: responder, multipathJoinResponder: joinResponder),
         c.input(p, at: now, admit: { _ in true })
       else { return .ignored }
+      releaseMultipathToken(entries[i])
       entries.remove(at: i)
       return .established(c)
     }
@@ -337,7 +380,7 @@ public struct TcpListener: ~Copyable {
     // post-handshake retransmission, never to listener memory.
     syn.payload = Array(syn.payload.prefix(syn.fastOpenAcceptedBytes))
     var responder: MpResponder?
-    if joinResponder == nil {
+    if joinResponder == nil, syn.mpSynBody != nil {
       responder = drawMultipathResponder(tokenInUse: multipathTokenInUse)
       responder?.receiveSyn(syn.mpSynBody?[...])
     }
@@ -363,12 +406,13 @@ public struct TcpListener: ~Copyable {
       else { return .ignored }
       return .established(c)
     }
-    entries.append(
-      HalfOpen(
-        path: path, peer: syn, sequence: iss,
-        offset: p.options.timestamp == nil ? nil : ts, expires: tcpLater(now, 60_000_000_000),
-        retryAt: now, accurate: control == .prague, fastOpenCookie: issuedCookie,
-        mpResponder: responder, mpJoinResponder: joinResponder))
+    var halfOpen = HalfOpen(
+      path: path, peer: syn, sequence: iss,
+      offset: p.options.timestamp == nil ? nil : ts, expires: tcpLater(now, 60_000_000_000),
+      retryAt: now, accurate: control == .prague, fastOpenCookie: issuedCookie,
+      mpResponder: responder, mpJoinResponder: joinResponder)
+    halfOpen.mpTokenReserved = reserveMultipathToken(responder)
+    entries.append(halfOpen)
     reply(entries.count - 1, now: now, emit: emit)
     return .pending
   }

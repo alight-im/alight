@@ -1,0 +1,112 @@
+import XCTest
+
+@testable import TarwinNet
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// TCP input that misses the connection table must not scan every live
+/// connection merely in case a later MP_CAPABLE SYN needs token-uniqueness
+/// evidence. This benchmark keeps one nonmatching listener registered so the
+/// listener path itself is exercised; with lazy token inventory, population
+/// of unrelated connections does not enter the cost.
+final class NetPumpBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  private func connection(port: UInt16) -> TcpConnection {
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80, remotePort: port,
+      mtu: 1500)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 1)!
+  }
+
+  func testListenerRemovalPreservesRegistrationOrder() {
+    let pump = NetPump(capacity: 4)
+    func listener() -> TcpListener {
+      TcpListener(
+        serverEntitled: true, local: [192, 0, 2, 2], port: 0x8144, interface: 1, epoch: 1,
+        backlog: 4, receiveBytes: 4096)!
+    }
+    let first = pump.addListener(listener())
+    let second = pump.addListener(listener())
+    guard let segment = tcpSegment(wire(70, [], flags: 2, ack: 0, window: 64)),
+      let path = TcpPath(
+        local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+        mtu: 1500)
+    else { return XCTFail("segment fixture construction failed") }
+    var published: [NetEgress] = []
+    func offer() {
+      _ = pump.inputListening(
+        segment, path: path, interface: 1, epoch: 1, at: 0,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { false },
+        accept: { _, _ in }, publish: { packet in
+          published.append(packet)
+          return true
+        })
+    }
+    offer()
+    XCTAssertEqual(published.first?.connection, first)
+    pump.removeListener(first)
+    offer()
+    XCTAssertEqual(published.last?.connection, second)
+  }
+
+  func testListenerMissCostDoesNotScanLiveConnections() {
+    let capacity = 512
+    let pump = NetPump(capacity: capacity)
+    var failures = 0
+
+    func populate(from startIndex: Int, to endIndex: Int) {
+      for index in startIndex..<endIndex {
+        if pump.add(connection(port: UInt16(20_000 + index))) == nil { failures += 1 }
+      }
+    }
+
+    guard
+      let listener = TcpListener(
+        serverEntitled: true, local: [192, 0, 2, 2], port: 999, interface: 1, epoch: 1,
+        backlog: 4, receiveBytes: 4096)
+    else { return XCTFail("listener construction failed") }
+    _ = pump.addListener(listener)
+
+    guard let segment = tcpSegment(wire(70, [], flags: 2, ack: 0, window: 64)),
+      let path = TcpPath(
+        local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+        mtu: 1500)
+    else { return XCTFail("segment fixture construction failed") }
+
+    let iterations = 20_000
+    func measure() -> UInt64 {
+      let start = Self.nanoseconds()
+      for _ in 0..<iterations {
+        if pump.inputListening(
+          segment, path: path, interface: 1, epoch: 1, at: 0,
+          permit: { _ in true }, initial: { (1, nil) }, canPromote: { false },
+          accept: { _, _ in failures += 1 }, publish: { _ in false })
+        { failures += 1 }
+      }
+      return Self.nanoseconds() - start
+    }
+
+    populate(from: 0, to: 128)
+    let sparse = measure()
+    populate(from: 128, to: 512)
+    let dense = measure()
+    XCTAssertEqual(failures, 0)
+    let perInput = Double(dense) / Double(iterations)
+    print(
+      "listener-miss input: \(perInput) ns per input "
+        + "(sparse batch \(sparse), dense batch \(dense))")
+    XCTAssertLessThanOrEqual(
+      dense, sparse * 3,
+      "listener-miss input grew from \(sparse) to \(dense) ns as unrelated connections filled")
+    XCTAssertLessThan(perInput, 200_000, "listener-miss input exceeded the constant-time bound")
+  }
+}

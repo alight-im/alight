@@ -75,6 +75,11 @@ public final class NetTxBridge {
     for pin in outstanding { pin.released(pin.external, .deviceRemoved) }
   }
 
+  /// Earliest departure time waiting in the interface queue. Composition
+  /// includes this in the network task's next wake: a paced packet cannot
+  /// rely on unrelated ingress or timer work for its transmission pass.
+  public func nextDeparture() -> UInt64? { box.queue.nextDeparture() }
+
   /// Copy one egress into the pool and enqueue it. False when the packet is
   /// malformed for the queue or the pool/queue is full — the pump keeps its
   /// output retryable, so a full queue is backpressure, not loss.
