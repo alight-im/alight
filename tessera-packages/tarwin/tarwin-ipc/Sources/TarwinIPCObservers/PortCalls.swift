@@ -61,6 +61,19 @@ public struct PortObject: ~Copyable {
     return bindFreshRing(process: process, words: mapping.storage)
   }
 
+  /// Ring-backed creation commits ring initialization and handle publication
+  /// under the same port/table serialization. Composition has already
+  /// resolved and pinned the exact Memory range and keeps that ownership for
+  /// the port's lifetime; this object only owns the ring state machine.
+  public mutating func publishWithFreshRing(
+    process: UInt64, memory: UnsafeMutableRawBufferPointer, count: UInt32, stride: UInt32,
+    in table: inout HandleTable
+  ) -> CallResult {
+    guard initializeFreshRing(process: process, memory: memory, count: count, stride: stride)
+    else { return portError(23) }
+    return publish(in: &table)
+  }
+
   /// Hold the port, mapping and caller table locks. If the result is
   /// wouldSleep, enroll under this same port lock before releasing it.
   /// Never install this as a blocking call without a resumable park path.
@@ -141,8 +154,48 @@ public protocol PortNotifications: ~Copyable {
   mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation)
 }
 
+/// Parsed private port-ring creation descriptor. The public `Port.create`
+/// options word remains zero; a nonzero train-private word is the aligned
+/// user address of six u64 words: memory handle, page-aligned offset, exact
+/// byte length, entry count, entry stride and zero flags. The memory object
+/// and its pin/lifetime stay composition-owned.
+public struct PortRingCreate: Equatable {
+  public let memory: UInt64
+  public let offset: UInt64
+  public let length: UInt64
+  public let count: UInt32
+  public let stride: UInt32
+  public static let byteCount: UInt64 = 48
+
+  public static func requiredLength(count: UInt32, stride: UInt32) -> UInt64? {
+    guard stride == 64, count >= 64, count <= 65_536, count & (count - 1) == 0
+    else { return nil }
+    return RingFormat.records + 2 * UInt64(count) * UInt64(stride)
+  }
+
+  public init?(
+    memory: UInt64, offset: UInt64, length: UInt64,
+    count: UInt64, stride: UInt64, flags: UInt64
+  ) {
+    guard memory != 0, flags == 0, count <= UInt64(UInt32.max),
+      stride <= UInt64(UInt32.max), offset & 4095 == 0,
+      let required = Self.requiredLength(count: UInt32(count), stride: UInt32(stride)),
+      length == required, offset <= UInt64.max - length
+    else { return nil }
+    self.memory = memory
+    self.offset = offset
+    self.length = length
+    self.count = UInt32(count)
+    self.stride = UInt32(stride)
+  }
+}
+
 public protocol PortNamespace {
   associatedtype Notifications: PortNotifications
+  /// Create, pin, share and publish a ring-backed port in one serialized
+  /// composition operation. The default preserves source compatibility for
+  /// compositions that have not yet wired their Memory object owner.
+  mutating func createRingPort(_ request: PortRingCreate) -> CallResult
   /// Allocate and charge a fresh port to the caller's job, then hold the
   /// registry/table locks until publication commits or rolls back.
   mutating func withNewPort(_ body: (inout PortObject, inout HandleTable) -> CallResult)
@@ -158,6 +211,12 @@ public protocol PortNamespace {
   var userRange: Range<UInt64> { get }
   /// Fault-recoverable copy, before acquiring the port or table lock.
   mutating func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool
+}
+
+extension PortNamespace {
+  public mutating func createRingPort(_ request: PortRingCreate) -> CallResult {
+    portError(10)
+  }
 }
 
 private func portError(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 1)) }
@@ -181,8 +240,20 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
     guard words.count == Int(n) else { return portError(1) }
     let name = words[0]
     if number == TarwinCall.portCreate {
-      guard name == 0 else { return portError(1) }
-      return context.withNewPort { $0.publish(in: &$1) }
+      guard name != 0 else { return context.withNewPort { $0.publish(in: &$1) } }
+      let range = context.userRange
+      guard name & 7 == 0,
+        syscallTailInRange(name, PortRingCreate.byteCount, range.lowerBound, range.upperBound)
+      else { return portError(1) }
+      var raw = InlineArray<6, UInt64>(repeating: 0)
+      guard
+        withUnsafeMutableBytes(
+          of: &raw, { context.readWords(from: name, into: $0.bindMemory(to: UInt64.self)) }),
+        let request = PortRingCreate(
+          memory: raw[0], offset: raw[1], length: raw[2],
+          count: raw[3], stride: raw[4], flags: raw[5])
+      else { return portError(1) }
+      return context.createRingPort(request)
     }
     var packet = PortPacket()
     if number == TarwinCall.portPost {

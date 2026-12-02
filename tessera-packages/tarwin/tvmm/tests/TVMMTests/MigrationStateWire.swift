@@ -137,6 +137,10 @@ private func migrationStateNanoseconds() -> UInt64 {
   // bit arithmetic or application callback.
   let outOfRangeAccepted = receiver.accept(stateFrame(3, 4, .device(index: 64, payload: [1])), apply: apply)
   #expect(!outOfRangeAccepted)
+  let oversizedPayload = [UInt8](repeating: 0, count: Int(MigrationStateWireLimit.payloadBytes) + 1)
+  let oversizedAccepted = receiver.accept(
+    stateFrame(3, 4, .device(index: 0, payload: oversizedPayload)), apply: apply)
+  #expect(!oversizedAccepted)
   #expect(applied.count == 4)
 
   // Unrequired and repeated device records are not additional owners.

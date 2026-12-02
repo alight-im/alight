@@ -14,8 +14,12 @@ public enum X64CR4 {
   public static let smap: UInt64 = 1 << 21
   public static let pke: UInt64 = 1 << 22
   public static let cet: UInt64 = 1 << 23
+  public static let pks: UInt64 = 1 << 24
   public static let la57: UInt64 = 1 << 12
 
+  /// Mandatory controls only. PKS remains an optional accelerator for the
+  /// gated writer because §5.1 lists it under "used when present"; absence of
+  /// the bit never licenses skipping the writer's read-only/aliasing rules.
   public static let tarwinMandatory = umip | smep | smap | cet
 }
 

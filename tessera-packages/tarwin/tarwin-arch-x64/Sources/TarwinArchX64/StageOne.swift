@@ -130,17 +130,19 @@ public func x64CanonicalKernelAddress(_ address: UInt64, la57: Bool) -> Bool {
 /// identical meaning on every CPU and never for per-CPU windows.
 public func x64KernelPageCached(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
-  cachePolicy: MemoryCachePolicy, global: Bool = false
+  cachePolicy: MemoryCachePolicy, global: Bool = false, protectionKey: UInt8 = 0
 ) -> UInt64 {
   if paBits < 32 || paBits > 52 || (write && execute) || (pa & 4095) != 0
     || pa >= (UInt64(1) << UInt64(paBits))
+    || !X64SupervisorProtectionKeys.validKey(protectionKey)
   {
     return 0
   }
   let rw: UInt64 = write ? 2 : 0
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
   let globalBit: UInt64 = global ? 1 << 8 : 0
-  return pa | 1 | rw | nx | globalBit | x64CacheLeafBits(cachePolicy)
+  let keyBits = X64SupervisorProtectionKeys.leafKeyBits(protectionKey) ?? 0
+  return pa | 1 | rw | nx | globalBit | keyBits | x64CacheLeafBits(cachePolicy)
 }
 
 /// Final 4 KiB supervisor shadow-stack leaf. CET recognizes Write=0/Dirty=1
@@ -162,18 +164,21 @@ public func x64SupervisorShadowStackPage(_ pa: UInt64, paBits: UInt8) -> UInt64 
 /// base-page encoder.
 public func x64KernelLargePageCached(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
-  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, global: Bool = false
+  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, global: Bool = false,
+  protectionKey: UInt8 = 0
 ) -> UInt64 {
   let size = level.bytes
   let physicalLimit = paBits < 64 ? UInt64(1) << UInt64(paBits) : 0
   if paBits < 32 || paBits > 52 || (write && execute) || pa & (size - 1) != 0
     || physicalLimit == 0 || pa >= physicalLimit || size > physicalLimit - pa
+    || !X64SupervisorProtectionKeys.validKey(protectionKey)
   {
     return 0
   }
   let rw: UInt64 = write ? 2 : 0
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
   let globalBit: UInt64 = global ? 1 << 8 : 0
-  return pa | 1 | rw | nx | globalBit | (UInt64(1) << 7)
+  let keyBits = X64SupervisorProtectionKeys.leafKeyBits(protectionKey) ?? 0
+  return pa | 1 | rw | nx | globalBit | keyBits | (UInt64(1) << 7)
     | x64LargeCacheLeafBits(cachePolicy)
 }

@@ -252,11 +252,13 @@ public struct MigrationStateReceiver: Sendable {
     switch frame.content {
     case .cpu(let index, let payload):
       let cpu = Int(index)
-      guard cpu < cpuCount, !cpuCovered(cpu), !payload.isEmpty else { return false }
+      guard cpu < cpuCount, !cpuCovered(cpu),
+        migrationStatePayloadValid(payload, cpu: true)
+      else { return false }
       guard apply(frame.content) else { return false }
       coverCpu(cpu)
-    case .device(let index, _):
-      guard index < 64 else { return false }
+    case .device(let index, let payload):
+      guard index < 64, migrationStatePayloadValid(payload, cpu: false) else { return false }
       let bit = UInt64(1) << UInt64(index)
       guard requiredDevices & bit != 0, acceptedDevices & bit == 0 else { return false }
       guard apply(frame.content) else { return false }
