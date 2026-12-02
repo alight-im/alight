@@ -91,7 +91,7 @@ private let syscallCases = ["syscall.valid-index", "syscall.invalid-index"]
 private let schedulerCases = [
   "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
   "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
-  "sched.kernel-floating-point", "sched.lazy-extended-vector",
+  "sched.kernel-floating-point", "sched.lazy-extended-vector", "sched.preemption-critical-section",
 ]
 private let memoryCases = [
   "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
@@ -261,6 +261,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "syscall.call-index", suite: "system-calls", package: "tarwin-syscall",
     filter: "CallIndexTests", relatedCases: syscallCases + ["train.native-abi"]),
+  HostSuiteEntry(
+    "syscall.continuous-fuzz", suite: "system-calls", package: "tarwin-syscall",
+    filter: "SyscallFuzzTests", relatedCases: ["syscall.continuous-fuzz"]),
   HostSuiteEntry(
     "syscall.providers", suite: "system-calls", package: "tarwin-syscall/providers",
     filter: "TarwinProviderTests",

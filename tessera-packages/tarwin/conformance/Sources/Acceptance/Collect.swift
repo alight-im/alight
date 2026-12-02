@@ -125,6 +125,9 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
   for fuzz in fuzzRequirements where required.contains(fuzz.key) {
     lines.append(fuzz.row)
   }
+  for bound in traceBoundRequirements where required.contains(bound.key) {
+    lines.append(bound.row)
+  }
   if ref.target == .physical {
     for budget in budgets(ref.battery) {
       lines.append(

@@ -213,6 +213,25 @@ public struct TvGpuSoftwareComposition {
   private var latched = false
   private var removed = false
 
+  /// Begin composition into a backbuffer acquired through `TvGpuOutput`.
+  /// The proof is compositor-local ownership evidence rather than a client
+  /// capability; the managed composition still validates that it names this
+  /// compositor and that the exact output image matches the acquired mode's
+  /// dimensions before any byte is touched. The output manager remains the
+  /// serialization point that proves the acquisition is current.
+  public static func beginManaged(
+    by owner: UInt64,
+    output: TvGpuSoftwareImage,
+    acquisition: TvGpuOutputBackbufferProof,
+    layers: UnsafeBufferPointer<TvGpuSoftwareLayer>
+  ) -> (Admission, TvGpuSoftwareComposition?) {
+    guard acquisition.compositor == owner,
+      output.width == acquisition.mode.width,
+      output.height == acquisition.mode.height
+    else { return (.invalidOutput, nil) }
+    return begin(by: owner, output: output, layers: layers)
+  }
+
   private static func layerValid(
     _ layer: TvGpuSoftwareLayer, owner: UInt64, output: TvGpuSoftwareImage
   ) -> Bool {

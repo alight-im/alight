@@ -213,7 +213,7 @@ private func budget(named name: String) -> Budget? {
     "Scheduling": [
       "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
       "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
-      "sched.kernel-floating-point", "sched.lazy-extended-vector",
+      "sched.kernel-floating-point", "sched.lazy-extended-vector", "sched.preemption-critical-section",
     ],
     "Memory": [
       "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
@@ -332,6 +332,24 @@ private func performanceBaseline(_ requirement: String) -> String? {
         Comment(rawValue: row + " / " + key))
     }
   }
+}
+
+// §12.9 is a hard tracing bound, unlike the geometric-mean comparator rows.
+// The archive definition must carry the same microsecond ceiling so CI cannot
+// average away one over-long preemption-disabled critical section.
+@Test func preemptionTraceBoundTracksTheNormativeSection129Limit() throws {
+  let text = try normativeSpecification()
+  let microseconds = try #require(
+    decimalScalar(
+      in: text,
+      pattern: #"MUST NOT exceed ([0-9]+(?:\.[0-9]+)?) µs on reference devices"#),
+    Comment(rawValue: "missing §12.9 preemption-critical-section bound"))
+  let requirement = try #require(
+    traceBoundRequirements.first { $0.key == "sched.preemption-critical-section" },
+    Comment(rawValue: "missing preemption trace-bound definition"))
+  #expect(requirement.unit == "microseconds")
+  #expect(Double(requirement.bound) == microseconds)
+  #expect(requirement.measurement == "preemption-disabled-critical-section-maximum")
 }
 
 // §23.8's exact hypervisor targets are train-relevant budgets even though

@@ -22,7 +22,7 @@ func cases() -> [String] {
     "ring.continuous-fuzz",
     "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
     "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
-    "sched.kernel-floating-point", "sched.lazy-extended-vector",
+    "sched.kernel-floating-point", "sched.lazy-extended-vector", "sched.preemption-critical-section",
     "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
     "memory.large-pages", "memory.tags", "memory.sva", "allocator.type-isolation",
     "allocator.zero-tag-quarantine", "allocator.failure", "loader.relocations",

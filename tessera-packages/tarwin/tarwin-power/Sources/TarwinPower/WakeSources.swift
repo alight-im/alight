@@ -372,9 +372,11 @@ public struct WakeSourceRegistry: ~Copyable {
   /// Arm every enabled live registration for one admitted suspend token.
   /// `scratch` is caller-pinned storage with at least `count` words and is
   /// used only to roll back the armed prefix in reverse order if a platform
-  /// operation refuses. A false return from `arm` must mean that source was
-  /// left unarmed; rollback disarm is infallible because no system sleep effect
-  /// has happened yet. The registry must not be mutated from either callback.
+  /// operation refuses. The first refusal ends the walk immediately: unrelated
+  /// later registrations are neither probed nor disarmed. A false return from
+  /// `arm` must mean that source was left unarmed; rollback disarm is
+  /// infallible because no system sleep effect has happened yet. The registry
+  /// must not be mutated from either callback.
   /// Armed state is explicit so resume disarms exactly the sources that were
   /// armed even if a registration is already pending process teardown.
   public mutating func armForSleep(
@@ -385,10 +387,10 @@ public struct WakeSourceRegistry: ~Copyable {
     var armed = 0
     var failed = false
     var slot = activeHead
-    while slot >= 0 {
+    while slot >= 0 && !failed {
       let current = slot
       slot = slots[current].activeNext
-      guard !failed, let source = slots[current].source else { continue }
+      guard let source = slots[current].source else { continue }
       // A still-armed source means the previous suspend recovery has not
       // drained. Treat it as an arming failure rather than silently entering
       // another cycle with an untracked wake source.

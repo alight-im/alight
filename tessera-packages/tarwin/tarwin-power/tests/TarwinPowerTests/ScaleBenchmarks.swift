@@ -407,6 +407,49 @@ final class PowerScaleBenchmarkTests: XCTestCase {
       "wake-source sleep-program cost grew from \(small) to \(large) ns per batch when capacity grew")
   }
 
+  /// A refusal by the first platform arm rolls back only the armed prefix. It
+  /// must stop immediately rather than walking unrelated later registrations:
+  /// failure cost is proportional to work already performed, not table occupancy.
+  func testWakeSourceEarlyArmingFailureCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeSources(capacity) { registry in
+        let occupants = capacity * 3 / 4
+        for index in 0..<occupants {
+          XCTAssertNotEqual(
+            registry.register(
+              owner: UInt64(index + 1), device: UInt64(index + 2), kind: .interrupt,
+              pattern: nil),
+            0)
+        }
+        var scratchStorage = [UInt64](repeating: 0, count: registry.count)
+        return scratchStorage.withUnsafeMutableBufferPointer { scratch in
+          var failures = 0
+          let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+            var arms = 0
+            var rollbackDisarms = 0
+            if registry.armForSleep(
+              token: 1, scratch: scratch,
+              arm: { _, _ in
+                arms &+= 1
+                return false
+              },
+              disarm: { _, _ in rollbackDisarms &+= 1 })
+              || arms != 1 || rollbackDisarms != 0
+            { failures &+= 1 }
+          }
+          XCTAssertEqual(failures, 0)
+          return measured.min()!
+        }
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-source early-arm-failure quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-source early-arming-failure cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
   /// Process teardown follows the victim owner's hash chain rather than all
   /// live wake registrations. Re-registering the victim inside the measured
   /// operation keeps the test in steady state; unrelated occupants at the same

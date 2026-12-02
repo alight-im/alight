@@ -91,6 +91,7 @@ import Testing
         root: root, ref: ref, key: diagnostic.key, collection: id)
     }
     try makePowerCapture(root: root, ref: ref, collection: id)
+    try makeTraceBoundCapture(root: root, ref: ref, collection: id)
     #expect(collect(try acceptanceTool("true"), root.path, ref, id))
   }
   #expect(run(args) == 0)
