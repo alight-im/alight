@@ -149,3 +149,42 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   #expect(read(lacking)?.mandatoryComplete == false)
   #expect(read(lacking)?.sv57 == true)
 }
+
+@Test func machineWideAdmissionIntersectsOptionalFactsAndRequiresOneVectorLength() {
+  func features(optionalBits: [UInt64], vectorLength: UInt64, dropMandatory: UInt64? = nil) -> RvProcessorFeatures {
+    var snapshot = rvFeatureSnapshot()
+    for bit in optionalBits {
+      snapshot[1 + Int(bit / 64)] |= UInt64(1) << (bit % 64)
+    }
+    if let dropMandatory {
+      snapshot[1 + Int(dropMandatory / 64)] ^= UInt64(1) << (dropMandatory % 64)
+    }
+    snapshot[6] = vectorLength
+    return read(snapshot)!
+  }
+
+  let zkr = RvExtensionBit.zkr
+  let first = features(optionalBits: [zkr], vectorLength: 16)
+  let second = features(optionalBits: [], vectorLength: 16)
+  var machine = RvProcessorSetFeatures()
+  machine.insert(first)
+  #expect(machine.featureIsMachineWide(.hardwareEntropy))
+  machine.insert(second)
+
+  #expect(machine.hartCount == 2)
+  #expect(machine.supportsTarwin)
+  #expect(!machine.featureIsMachineWide(.hardwareEntropy))
+  #expect(machine.uniformVectorLengthBytes == 16)
+
+  var heterogeneous = RvProcessorSetFeatures()
+  heterogeneous.insert(first)
+  heterogeneous.insert(features(optionalBits: [zkr], vectorLength: 32))
+  #expect(!heterogeneous.supportsTarwin)
+  #expect(heterogeneous.uniformVectorLengthBytes == nil)
+
+  var missingMandatory = RvProcessorSetFeatures()
+  missingMandatory.insert(first)
+  missingMandatory.insert(features(optionalBits: [zkr], vectorLength: 16, dropMandatory: RvExtensionBit.h))
+  #expect(!missingMandatory.supportsTarwin)
+  #expect(RvProcessorSetFeatures().supportsTarwin == false)
+}

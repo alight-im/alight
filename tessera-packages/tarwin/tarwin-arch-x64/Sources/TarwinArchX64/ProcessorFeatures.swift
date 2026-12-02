@@ -1,9 +1,23 @@
+/// Optional x64 capabilities representable in the architecture port's fixed
+/// discovery snapshot. The raw bits are Tarwin evidence, never CPUID bit
+/// numbers; optional units with separate machine-state evidence (AVX-512 and
+/// AMX) keep their exact decomposed evidence types rather than collapsing to
+/// one bit here.
+public struct X64OptionalProcessorFeatures: OptionSet, Sendable {
+  public let rawValue: UInt8
+  public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+  public static let la57 = Self(rawValue: 1 << 0)
+  public static let supervisorProtectionKeys = Self(rawValue: 1 << 1)
+  public static let indirectBranchPredictionBarrier = Self(rawValue: 1 << 2)
+}
+
 /// Decomposed virtualization evidence for Tarwin §5.1. CPUID proves only the
 /// VMX/SVM instruction family; the VMX control MSRs prove whether the exact
 /// EPT, unrestricted-guest and posted-interrupt controls may be enabled. The
 /// control MSR format is architectural: bits 31...0 are the allowed-zero
 /// settings and bits 63...32 the allowed-one settings.
-public struct X64HypervisorEvidence {
+public struct X64HypervisorEvidence: Sendable {
   public let vmxMandatory: Bool
   public let svmMandatory: Bool
   public var mandatoryComplete: Bool { vmxMandatory || svmMandatory }
@@ -41,7 +55,7 @@ public struct X64HypervisorEvidence {
 // snapshots simply lack AMD's extended IBPB evidence and never use unrelated
 // leaf-8000000A words as a substitute.
 // These are CPU capabilities, not enabled OS state or a launch decision.
-public struct X64TargetFeatures {
+public struct X64TargetFeatures: Sendable {
   public let namedBaseline: Bool
   public let shadowStack: Bool
   public let indirectBranchTracking: Bool
@@ -62,6 +76,10 @@ public struct X64TargetFeatures {
   /// becomes usable only after machine-wide intersection and CR4.PKS
   /// activation; it is never part of the mandatory admission closure.
   public let supervisorProtectionKeys: Bool
+  /// CPUID.7.0:ECX[16], the optional five-level paging mode.
+  public let la57: Bool
+  /// Optional snapshot facts whose use requires machine-wide intersection.
+  public let optionalFeatures: X64OptionalProcessorFeatures
 
   /// Every non-virtualization CPU fact §5.1 makes mandatory for x64.
   public var nonVirtualizationMandatoryComplete: Bool {
@@ -97,6 +115,12 @@ public struct X64TargetFeatures {
     let amdIBPB = v.count >= 40 && v[4] >= 0x8000_0008 && v[37] & (UInt64(1) << 12) != 0
     indirectBranchPredictionBarrier = has(15, 1 << 26) || amdIBPB
     supervisorProtectionKeys = has(14, UInt64(1) << 31)
+    la57 = has(14, UInt64(1) << 16)
+    var optional = X64OptionalProcessorFeatures()
+    if la57 { optional.insert(.la57) }
+    if supervisorProtectionKeys { optional.insert(.supervisorProtectionKeys) }
+    if indirectBranchPredictionBarrier { optional.insert(.indirectBranchPredictionBarrier) }
+    optionalFeatures = optional
     // CPUID.1:ECX (SSE3,PCLMUL,SSSE3,FMA,CX16,SSE4.1/2,MOVBE,POPCNT,
     // AES,XSAVE,AVX,F16C,RDRAND). 7:EBX (BMI1/2,AVX2,ERMS,RDSEED).
     // SMEP, SMAP, UMIP, supervisor shadow stacks and IBT are Tarwin-mandatory
@@ -139,5 +163,90 @@ public struct X64AMXFeatureEvidence: Equatable, Sendable {
     int8 = cpuid7EDX & (UInt64(1) << 25) != 0
     xfd = xsaveSubleaf1EAX & (UInt64(1) << 4) != 0
     xcr0Components = xcr0Low32 & x64XSaveAMXComponentMask == x64XSaveAMXComponentMask
+  }
+}
+
+/// One CPU's paired admission evidence. CPUID and virtualization controls are
+/// folded together so a composition cannot accidentally combine facts read on
+/// different processors.
+public struct X64CPUFeatureEvidence: Sendable {
+  public let target: X64TargetFeatures
+  public let hypervisor: X64HypervisorEvidence
+
+  public init(target: X64TargetFeatures, hypervisor: X64HypervisorEvidence) {
+    self.target = target
+    self.hypervisor = hypervisor
+  }
+
+  public var mandatoryComplete: Bool {
+    target.mandatoryComplete(hypervisor: hypervisor)
+  }
+}
+
+/// Cross-core admission evidence for one x64 SMP machine. Tarwin §5.1 makes a
+/// machine unsupported when any CPU misses the mandatory closure and makes an
+/// optional capability usable only when every online CPU has it. The
+/// accumulator has fixed storage and performs no allocation; CPU enumeration
+/// and the decision to bring a deficient CPU online remain composition work.
+///
+/// VMX and SVM are tracked both as the architectural per-CPU alternatives and
+/// as machine-wide intersections. A heterogeneous machine can satisfy the
+/// hardware-admission sentence while having no single machine-wide hypervisor
+/// interface; `supportsTarwin` reports only hardware admission, and the
+/// hypervisor composition must separately require one of the two machine-wide
+/// interface bits.
+public struct X64ProcessorSetFeatures: Sendable {
+  public private(set) var cpuCount: UInt32 = 0
+  public private(set) var nonVirtualizationMandatoryOnEveryCPU = true
+  public private(set) var virtualizationMandatoryOnEveryCPU = true
+  public private(set) var vmxMandatoryOnEveryCPU = true
+  public private(set) var svmMandatoryOnEveryCPU = true
+  public private(set) var commonOptionalFeatures = X64OptionalProcessorFeatures()
+
+  public init() {}
+
+  /// Fold one online CPU into the machine-wide evidence. CPU identity and
+  /// duplicate exclusion belong to the enumerator; this value treats every
+  /// insertion as one distinct CPU and fails closed on count overflow.
+  public mutating func insert(_ cpu: X64CPUFeatureEvidence) {
+    if cpuCount == UInt32.max {
+      nonVirtualizationMandatoryOnEveryCPU = false
+      virtualizationMandatoryOnEveryCPU = false
+      return
+    }
+    let first = cpuCount == 0
+    cpuCount += 1
+    nonVirtualizationMandatoryOnEveryCPU = nonVirtualizationMandatoryOnEveryCPU
+      && cpu.target.nonVirtualizationMandatoryComplete
+    virtualizationMandatoryOnEveryCPU = virtualizationMandatoryOnEveryCPU
+      && cpu.hypervisor.mandatoryComplete
+    vmxMandatoryOnEveryCPU = vmxMandatoryOnEveryCPU && cpu.hypervisor.vmxMandatory
+    svmMandatoryOnEveryCPU = svmMandatoryOnEveryCPU && cpu.hypervisor.svmMandatory
+
+    if first {
+      commonOptionalFeatures = cpu.target.optionalFeatures
+    } else {
+      commonOptionalFeatures.formIntersection(cpu.target.optionalFeatures)
+    }
+  }
+
+  /// Whether the folded machine satisfies §5.1's x64 hardware admission
+  /// closure. This is deliberately independent of whether the hypervisor can
+  /// use one uniform VMX or SVM implementation on every CPU.
+  public var supportsTarwin: Bool {
+    cpuCount != 0 && nonVirtualizationMandatoryOnEveryCPU && virtualizationMandatoryOnEveryCPU
+  }
+
+  /// A single virtualization interface usable across the machine. Absence on
+  /// a supported heterogeneous machine is not license to mix VMX and SVM
+  /// execution state in one virtual machine; it is a composition refusal.
+  public var machineWideHypervisorInterface: Bool {
+    supportsTarwin && (vmxMandatoryOnEveryCPU || svmMandatoryOnEveryCPU)
+  }
+
+  /// Machine-wide optional-feature evidence. Feature use additionally needs
+  /// the controlling composition to enable and validate that feature.
+  public func featureIsMachineWide(_ feature: X64OptionalProcessorFeatures) -> Bool {
+    supportsTarwin && !feature.isEmpty && commonOptionalFeatures.isSuperset(of: feature)
   }
 }

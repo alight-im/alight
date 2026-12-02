@@ -5,7 +5,7 @@ import Testing
 
 private let bindingTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
 private let bindingHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
-private let bindingCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
+private let bindingCode: [UInt8] = [0x90, 0x90, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xc3]
 
 private struct BindingFixture {
   let terms: [ProbeTerm]

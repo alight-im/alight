@@ -8,11 +8,20 @@ let package = Package(
     .library(name: "TvGpuGuest", targets: ["TvGpuGuest"]),
     .library(name: "MosaicMetal", targets: ["MosaicMetal"]),
   ],
-  dependencies: [],
+  dependencies: [
+    .package(path: "../../tarwin-gpu"),
+    .package(path: "../../tarwin-object"),
+  ],
   targets: [
     .target(name: "TvGpuGuest", dependencies: []),
     .target(name: "MosaicMetal", dependencies: ["TvGpuGuest"]),
     .testTarget(name: "MosaicMetalTests", dependencies: ["MosaicMetal", "TvGpuGuest"]),
-    .testTarget(name: "TvGpuGuestTests", dependencies: ["TvGpuGuest"]),
+    .testTarget(
+      name: "TvGpuGuestTests",
+      dependencies: [
+        "TvGpuGuest",
+        .product(name: "TarwinGPU", package: "tarwin-gpu"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+      ]),
   ]
 )
