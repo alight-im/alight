@@ -1,5 +1,6 @@
-// Train-private panic format: commit byte, version, two reserved bytes, length
-// and CRC32 (little endian); payload TLVs: kind:u8, size:u32, bytes. The writer
+// Train-private panic format: commit byte, version, little-endian online-CPU
+// count:u16, length and CRC32 (little endian); payload TLVs: kind:u8, size:u32,
+// bytes. The checksum covers the CPU count followed by the payload. The writer
 // can only address the reserved region through the composition-provided accessors.
 public enum PanicLayout {
   public static let header: UInt64 = 12
@@ -69,15 +70,25 @@ public struct PanicWriter {
     self.capacity = capacity
   }
 
-  public mutating func begin(_ put: (UInt64, UInt8) -> Void, _ persist: () -> Void) -> Bool {
-    if capacity < PanicLayout.header { return false }
+  /// Start a record for a machine with exactly `cpuCount` online CPUs. The
+  /// count is part of the fixed header so validation can prove that the dense
+  /// register/backtrace sequence accounts for every CPU without trusting an
+  /// external machine description or a mutable runtime count.
+  public mutating func begin(
+    cpuCount: UInt64, _ put: (UInt64, UInt8) -> Void, _ persist: () -> Void
+  ) -> Bool {
+    if capacity < PanicLayout.header || cpuCount == 0 || cpuCount > 4096 { return false }
     put(0, 0)
     persist()
     put(1, 1)
-    put(2, 0)
-    put(3, 0)
+    put(2, UInt8(cpuCount & 255))
+    put(3, UInt8((cpuCount >> 8) & 255))
     cursor = PanicLayout.header
-    crc = 0xffff_ffff
+    // The checksum covers the CPU-count metadata as well as the TLV payload.
+    // Without this, a two-byte header corruption could make a partial capture
+    // look like a complete record for a smaller machine while the payload CRC
+    // remained unchanged.
+    crc = crcByte(crcByte(0xffff_ffff, UInt8(cpuCount & 255)), UInt8((cpuCount >> 8) & 255))
     sealed = false
     return true
   }
@@ -126,12 +137,17 @@ public struct PanicWriter {
   }
 }
 
+/// Validate a committed panic record. Bytes 2...3 of the fixed header carry
+/// the little-endian online-CPU count bound by the writer. Section 28.4
+/// requires registers and a backtrace for every CPU, so a dense pair sequence
+/// that stops before that count (or continues past it) is invalid even when
+/// its checksum is internally consistent.
 public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
-  if capacity < PanicLayout.header || get(0) != PanicLayout.committed || get(1) != 1
-    || get(2) != 0 || get(3) != 0
-  {
+  if capacity < PanicLayout.header || get(0) != PanicLayout.committed || get(1) != 1 {
     return 0
   }
+  let cpuCount = UInt64(get(2)) | (UInt64(get(3)) << 8)
+  if cpuCount == 0 || cpuCount > 4096 { return 0 }
   var length: UInt64 = 0
   var expected: UInt64 = 0
   var i: UInt64 = 0
@@ -145,7 +161,7 @@ public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
   {
     return 0
   }
-  var crc: UInt32 = 0xffff_ffff
+  var crc = crcByte(crcByte(0xffff_ffff, get(2)), get(3))
   i = PanicLayout.header
   while i < length {
     crc = crcByte(crc, get(i))
@@ -186,7 +202,7 @@ public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
     }
     i = payload + payloadLength
   }
-  if expectBacktrace || nextCPU == 0 || i >= length || get(i) != 3 { return 0 }
+  if expectBacktrace || nextCPU != cpuCount || i >= length || get(i) != 3 { return 0 }
   guard let logLength = panicTLVLength(length, at: i, get) else { return 0 }
   i += 5 + logLength
   if i >= length || get(i) != 4 { return 0 }

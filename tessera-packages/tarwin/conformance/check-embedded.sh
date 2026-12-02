@@ -80,6 +80,35 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             failures="$failures $target:$module"
             targetfailures="$targetfailures $module"
         fi
+        # tarboot is a separate PE/SoC payload rather than a kernel-linkage
+        # layer, but section 6.2 puts it under the same kernel-profile language
+        # rules. Compile it immediately after its TarwinBoot dependency. Its
+        # loader half lives in a subdirectory, so the generic one-directory
+        # module loop cannot spell it.
+        if [ "$path" = tarwin-boot/Sources/TarwinBoot ]; then
+            echo "COMPILE $target:Tarboot"
+            # x64 UEFI uses the Microsoft PE/COFF calling convention even
+            # though the bare-metal object target is not Windows. Match the
+            # firmware build so the x64 compile covers the UEFI half instead
+            # of conditionally excluding it.
+            tarboot_x64_pe=
+            case $target in x86_64-*) tarboot_x64_pe=TARBOOT_EFI_PE_COFF ;; esac
+            if [ -n "$tarboot_x64_pe" ]; then
+                compile_result=0
+                compile "$@" -D "$tarboot_x64_pe" -module-name Tarboot -I "$dir" -emit-module -emit-module-path "$dir/Tarboot.swiftmodule" \
+                    -c "$root"/tarboot/Sources/Tarboot/*.swift "$root"/tarboot/Sources/Tarboot/BootLoader/*.swift \
+                    -o "$dir/Tarboot.o" || compile_result=1
+            else
+                compile_result=0
+                compile "$@" -module-name Tarboot -I "$dir" -emit-module -emit-module-path "$dir/Tarboot.swiftmodule" \
+                    -c "$root"/tarboot/Sources/Tarboot/*.swift "$root"/tarboot/Sources/Tarboot/BootLoader/*.swift \
+                    -o "$dir/Tarboot.o" || compile_result=1
+            fi
+            if [ "$compile_result" != 0 ]; then
+                failures="$failures $target:Tarboot"
+                targetfailures="$targetfailures Tarboot"
+            fi
+        fi
     done
     echo "COMPILE $target:RegisterCallCheck"
     if ! compile "$@" -module-name RegisterCallCheck -I "$dir" \

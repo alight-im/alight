@@ -48,7 +48,7 @@ public func capturePanic(
   var assigned: UInt64 = 0
 
   var writer = PanicWriter(capacity: limit)
-  guard writer.begin(put, persist),
+  guard writer.begin(cpuCount: UInt64(cpus), put, persist),
     writer.section(
       PanicLayout.causeKind, PanicLayout.causeBytes,
       { cause.codeByte($0) }, put)

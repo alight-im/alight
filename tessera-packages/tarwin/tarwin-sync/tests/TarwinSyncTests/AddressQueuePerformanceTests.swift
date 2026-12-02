@@ -106,4 +106,56 @@ final class AddressQueuePerformanceTests: XCTestCase {
       }
     }
   }
+  /// Object.wait admission is also a hot scheduler path. With a large live
+  /// object-wait population, arming and cancelling one waiter must remain
+  /// bucket-indexed slot surgery; the post-insertion publication recheck is
+  /// constant-time and must not reintroduce a population scan.
+  func testObjectArmAndCancelBenchmarkAtScale() {
+    let sleeperCount = 1024
+    let buckets = UnsafeMutableBufferPointer<AddressBucket>.allocate(capacity: 64)
+    let sleepers = UnsafeMutableBufferPointer<AddressSleeper>.allocate(capacity: sleeperCount)
+    for i in buckets.indices {
+      buckets.baseAddress!.advanced(by: i).initialize(to: AddressBucket())
+    }
+    for i in sleepers.indices {
+      sleepers.baseAddress!.advanced(by: i).initialize(to: AddressSleeper())
+    }
+    defer {
+      for i in buckets.indices {
+        buckets.baseAddress!.advanced(by: i).deinitialize(count: 1)
+      }
+      for i in sleepers.indices {
+        sleepers.baseAddress!.advanced(by: i).deinitialize(count: 1)
+      }
+      buckets.deallocate()
+      sleepers.deallocate()
+    }
+    guard let queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+      return XCTFail("address queue setup")
+    }
+
+    let key = WaitAddress(frame: 19, offset: 0)
+    let noChange: (AddressChange) -> Void = { _ in }
+    for slot in 0..<(sleeperCount - 1) {
+      guard case .blocked = queue.armObject(
+        slot: slot, key: key, objectMask: 0x4, deadline: .max,
+        load: { 0 }, now: { 0 }, change: noChange)
+      else { return XCTFail("initial object waiter \(slot) did not block") }
+    }
+
+    let slot = sleeperCount - 1
+    measure {
+      for _ in 0..<4096 {
+        guard case .blocked(let ticket) = queue.armObject(
+          slot: slot, key: key, objectMask: 0x4, deadline: .max,
+          load: { 0 }, now: { 0 }, change: noChange)
+        else {
+          XCTFail("object waiter did not rearm")
+          return
+        }
+        XCTAssertTrue(queue.finish(ticket, reason: .cancelled, change: noChange))
+      }
+    }
+  }
+
 }

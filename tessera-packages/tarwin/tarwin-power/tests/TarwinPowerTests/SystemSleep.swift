@@ -1,5 +1,6 @@
 import Dispatch
 import TarwinPower
+import TarwinTime
 import XCTest
 
 private final class PinnedGate: @unchecked Sendable {
@@ -278,6 +279,36 @@ final class SystemSleepTests: XCTestCase {
           maintenanceWake: maintenance, now: 10, expired: { _ in XCTFail() })
         else {
           XCTFail("a drained non-maintenance wake alarm still blocks connected standby")
+          return
+        }
+      }
+    }
+  }
+
+  func testOrdinaryWakeTimerPlanBlocksDueOrUnavailableSuspendAdmission() {
+    let p = PinnedGate()
+    withWakeLocks(0) { locks in
+      withSystemSleep(nodes: 0, dependencies: [], gate: p.gate) { c, alarms in
+        XCTAssertEqual(
+          c.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .unavailable,
+            now: 10, expired: { _ in XCTFail() }),
+          .blocked)
+        XCTAssertEqual(
+          c.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(10),
+            now: 10, expired: { _ in XCTFail() }),
+          .blocked)
+        XCTAssertEqual(
+          c.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(9),
+            now: 10, expired: { _ in XCTFail() }),
+          .blocked)
+        guard case .admitted = c.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(11),
+          now: 10, expired: { _ in XCTFail() })
+        else {
+          XCTFail("a future ordinary wake timer blocked suspend admission")
           return
         }
       }

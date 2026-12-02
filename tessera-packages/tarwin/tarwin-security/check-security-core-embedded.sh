@@ -1,11 +1,13 @@
 #!/bin/sh
-# Compile the allocation-free kernel security-core boundary as Embedded Swift
-# for every kernel target. This covers hardening admission, speculative
-# mitigation lookup, canonical entitlement admission, sandbox authority,
-# IOMMU grant evidence, user-copy gating, protected-data gating, executable
-# mapping policy and train revocation lookup. It is not a linked-kernel proof;
-# it is the targeted proof that these kernel-resident decisions have no
-# implicit allocation or host-runtime dependency.
+# Compile the complete allocation-free kernel security module as Embedded
+# Swift for every kernel target. This covers hardening admission, speculative
+# mitigation lookup, canonical entitlement admission and operation decisions,
+# sandbox authority, IOMMU grant evidence, user-copy gating, protected-data
+# gating, executable mapping policy, key objects, volume keys, measurements,
+# cryptography and train revocation lookup. The source glob is deliberate:
+# every file in the kernel module is part of this gate, so a new security file
+# cannot accidentally sit outside the no-allocation proof. It is not a
+# linked-kernel proof.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
@@ -16,20 +18,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
         -module-name TarwinSecurityCoreEmbedded \
         -c \
-        "$root/Sources/TarwinSecurity/TrainVersion.swift" \
-        "$root/Sources/TarwinSecurity/CodeImage.swift" \
-        "$root/Sources/TarwinSecurity/Trust.swift" \
-        "$root/Sources/TarwinSecurity/RevocationWire.swift" \
-        "$root/Sources/TarwinSecurity/Hardening.swift" \
-        "$root/Sources/TarwinSecurity/SecurityEnforcement.swift" \
-        "$root/Sources/TarwinSecurity/IommuSecurity.swift" \
-        "$root/Sources/TarwinSecurity/GatedWriter.swift" \
-        "$root/Sources/TarwinSecurity/ProtectedMapping.swift" \
-        "$root/Sources/TarwinSecurity/UserCopyGate.swift" \
-        "$root/Sources/TarwinSecurity/CpuMitigationTable.swift" \
-        "$root/Sources/TarwinSecurity/ExecutableMappings.swift" \
-        "$root/Sources/TarwinSecurity/CanonicalEntitlements.swift" \
-        "$root/Sources/TarwinSecurity/SandboxAuthority.swift" \
+        "$root/Sources/TarwinSecurity"/*.swift \
         -o "$out/security-core-$target.o"
     echo "Compiled security core: $target"
 done

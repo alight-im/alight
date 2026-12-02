@@ -1,3 +1,5 @@
+import TarwinTime
+
 public enum SleepMode: Equatable { case suspendToIdle, connectedStandby }
 public enum SleepExit: Equatable {
   case wake(WakeCause)
@@ -43,8 +45,18 @@ public struct SystemSleep: ~Copyable {
   /// generationed lookup is the admission proof that Tarwin's periodic wake
   /// half of connected standby is armed; a maintenance deadline already
   /// reached blocks admission until the wake is drained and rearmed.
+  ///
+  /// `timerWake` is the folded `OneShotTimers.nextWake(preparingSleep: true)`
+  /// plan for every timer queue serialized with this admission. It is part of
+  /// the wake-source contract rather than a hint: a plan already at or before
+  /// the current Boot time is a pending wake and must be drained first, while
+  /// `.unavailable` means a live wake-marked timer cannot be preserved across
+  /// deep idle and therefore also refuses admission. `.none` is valid only
+  /// when the folded queues contain no wake source that needs a low-power
+  /// alarm.
   public mutating func admit(
     _ mode: SleepMode, locks: inout WakeLocks, alarms: borrowing WakeAlarms,
+    timerWake: TimerWakePlan = .none,
     maintenanceWake: UInt64? = nil, now: UInt64,
     expired: (WakeHolder) -> Void
   ) -> SleepAdmission {
@@ -54,6 +66,14 @@ public struct SystemSleep: ~Copyable {
         let maintenance = alarms.alarm(id: maintenanceWake), maintenance.period != 0
       else { return .unsupported }
       guard maintenance.deadline > now else { return .blocked }
+    }
+    switch timerWake {
+    case .none:
+      break
+    case .atBoot(let wake):
+      if wake <= now { return .blocked }
+    case .unavailable:
+      return .blocked
     }
     // Every registered Power.scheduleWake alarm is a wake timer. While the
     // alarm is inside its post-deadline tolerance window the platform can

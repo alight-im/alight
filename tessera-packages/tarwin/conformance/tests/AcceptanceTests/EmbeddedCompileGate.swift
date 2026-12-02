@@ -84,6 +84,21 @@ import Testing
     previous = range.lowerBound
   }
 
+  // tarboot is separate from the kernel linkage layers but is still kernel-profile
+  // freestanding code. Because its loader half is a subdirectory, the gate must
+  // compile both globs as one module after TarwinBoot rather than dropping it
+  // into the generic one-directory loop.
+  let tarwinBootOrder = script.range(of: "tarwin-boot/Sources/TarwinBoot")
+  let tarbootOrder = script.range(of: "tarboot/Sources/Tarboot/*.swift")
+  #expect(tarwinBootOrder != nil)
+  #expect(tarbootOrder != nil)
+  if let tarwinBootOrder, let tarbootOrder {
+    #expect(tarbootOrder.lowerBound > tarwinBootOrder.lowerBound)
+  }
+  #expect(script.contains("tarboot/Sources/Tarboot/BootLoader/*.swift"))
+  #expect(script.contains("-module-name Tarboot"))
+  #expect(script.contains("TARBOOT_EFI_PE_COFF"))
+
   for hosted in [
     "tarwin-task/Sources/TarwinTaskTransport",
     "tarwin-task/Sources/TarwinTaskHost",

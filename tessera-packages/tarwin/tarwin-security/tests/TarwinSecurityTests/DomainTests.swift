@@ -57,4 +57,36 @@ final class TarwinSecurityTests: XCTestCase {
         sealedByCompileServiceRole: true, deviceSignatureValid: true, localDevice: true,
         targetSignedMask: dynamicMask, targetJobCeiling: 0))
   }
+
+  func testKernelEntitlementOperationsUseExactEffectiveGrants() {
+    func bit(_ entitlement: KernelEntitlement) -> UInt64 {
+      UInt64(1) << entitlement.rawValue
+    }
+    let realtime = bit(.realtimeScheduling)
+    let hypervisor = bit(.hypervisor)
+    let memory = bit(.extendedMemoryLimit)
+    let unrelated = bit(.networkServer)
+
+    XCTAssertTrue(deadlineSchedulingPermitted(signedMask: realtime, jobCeiling: realtime))
+    XCTAssertFalse(deadlineSchedulingPermitted(signedMask: realtime, jobCeiling: 0))
+    XCTAssertFalse(deadlineSchedulingPermitted(signedMask: unrelated, jobCeiling: unrelated))
+
+    XCTAssertTrue(virtualMachineCreationPermitted(
+      signedMask: hypervisor, jobCeiling: hypervisor, hypervisorResourceAuthorized: false))
+    XCTAssertFalse(virtualMachineCreationPermitted(
+      signedMask: hypervisor, jobCeiling: 0, hypervisorResourceAuthorized: false))
+    XCTAssertFalse(virtualMachineCreationPermitted(
+      signedMask: realtime, jobCeiling: realtime, hypervisorResourceAuthorized: false))
+    // Section 23.1's Hypervisor resource is an independent capability. It
+    // does not depend on, or broaden, the process entitlement mask.
+    XCTAssertTrue(virtualMachineCreationPermitted(
+      signedMask: 0, jobCeiling: 0, hypervisorResourceAuthorized: true))
+
+    XCTAssertTrue(extendedMemoryFootprintLimitPermitted(
+      signedMask: memory, jobCeiling: memory))
+    XCTAssertFalse(extendedMemoryFootprintLimitPermitted(
+      signedMask: memory, jobCeiling: hypervisor))
+    XCTAssertFalse(extendedMemoryFootprintLimitPermitted(
+      signedMask: hypervisor, jobCeiling: hypervisor))
+  }
 }

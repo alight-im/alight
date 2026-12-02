@@ -174,8 +174,33 @@ public struct AddressQueue: ~Copyable {
     sleepers[slot].objectWakeSignals.store(0, ordering: .releasing)
     sleepers[slot].width = 4
     append(slot, b)
+    // Close the publication race after enqueueing, while the bucket lock still
+    // serializes against wakeObject. If the first sample was stale and the
+    // matching publication already passed this queue, the second sample must
+    // complete the wait locally; otherwise a wake after this point observes
+    // the appended waiter. Retraction is private because no block event has
+    // been committed to the scheduler yet.
+    guard let republished = load() else {
+      retractUnpublished(slot, b)
+      return .fault
+    }
+    let republishedSignals = UInt32(truncatingIfNeeded: republished)
+    if republishedSignals & objectMask != 0 {
+      retractUnpublished(slot, b)
+      return .ready(republishedSignals)
+    }
     change(.block(ticket, key: key, owner: 0))
     return .blocked(ticket)
+  }
+
+  /// Remove a waiter that was appended but whose scheduler block event was
+  /// never committed. This is not a ready/timeout/cancel completion and must
+  /// not synthesize one.
+  private func retractUnpublished(_ slot: Int, _ b: Int) {
+    unlink(slot, b)
+    sleepers[slot].objectMask = 0
+    sleepers[slot].width = 0
+    sleepers[slot].bucket.store(-1, ordering: .releasing)
   }
 
   private func ready(_ slot: Int, _ b: Int, _ reason: WaitEnd, _ change: (AddressChange) -> Void) {

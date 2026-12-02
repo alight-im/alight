@@ -9,7 +9,7 @@ services, drivers, tools and apps.
 | Folder | What it is |
 | --- | --- |
 | `tessera/` | The OS build: `kernel/`, `patches/`, `sysroot/`, `scripts/`, `build/`, `roadmap/` and `ROADMAP.md`. `HANDOFF.md` tracks work in progress |
-| `tarwin/` | Native Swift Tarwin kernel and boot loader under development, separate from the Linux build. Platform packages: `kcore`, `tarboot`, `tarwin-block`, `tarwin-boot`, `tarwin-device`, `tarwin-ipc`, `tarwin-loader`, `tarwin-mm`, `tarwin-power`, `tarwin-security`, `tarwin-sched`, `tarwin-time`, `trfs`, and `tarwin-arch-{aarch64,x64,rv64}`. `tarwin/tvmm/` is the virtual machine monitor — virtio device models, the `tvmm run` binary (Virtualization.framework on macOS hosts) and the Android window bridge |
+| `tarwin/` | Native Swift Tarwin kernel and boot loader under development, separate from the Linux build. Platform packages: `kcore`, `tarboot`, `tarwin-block`, `tarwin-boot`, `tarwin-device`, `tarwin-gpu`, `tarwin-ipc`, `tarwin-loader`, `tarwin-mm`, `tarwin-power`, `tarwin-security`, `tarwin-sched`, `tarwin-time`, `trfs`, and `tarwin-arch-{aarch64,x64,rv64}`. `tarwin/tvmm/` is the virtual machine monitor — virtio device models, the `tvmm run` binary (Virtualization.framework on macOS hosts) and the Android window bridge |
 | `tessera/build/tarwin/` | Tarwin bootstrap composition: boot CPU run queue and deadlines, image preflight, W1 authorized-init PCR 10 measurement and paired process/library address reservations |
 | `tessera/build/tarwin-profile/` | Hosted KLF Swift kernel-profile preflight; rejects app-profile output instead of relabeling it |
 | `tessera/build/tarwin-stage0/` | Non-allocating Embedded Swift W0 kernel and hosted A12 image packaging; unsigned signing input, not a release |
@@ -62,6 +62,7 @@ services, drivers, tools and apps.
 | --- | --- |
 | `ccid-driver/` | A sample user-space smart-card driver |
 | `tablet-driver/` | A sample user-space driver for QEMU's tablet |
+| `tarwin/drivers/tvgpu/` | The paravirtual GPU guest driver and hosted/portable MosaicDisplay presentation providers |
 
 ## Command-line tools
 

@@ -812,4 +812,47 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+  func testObjectArmRechecksSignalsAfterEnqueueBeforeCommittingBlock() {
+    let objectKey = WaitAddress(frame: 23, offset: 0)
+    withAddressQueue { queue in
+      var stale = true
+      var events = 0
+      let change: (AddressChange) -> Void = { _ in events += 1 }
+      switch queue.armObject(
+        slot: 0, key: objectKey, objectMask: 0x4, deadline: .max,
+        load: {
+          if stale {
+            stale = false
+            return 0
+          }
+          return 0x4
+        }, now: { 0 }, change: change)
+      {
+      case .ready(let signals): XCTAssertEqual(signals, 0x4)
+      default: XCTFail("a publication before queue insertion was not rechecked")
+      }
+      XCTAssertEqual(events, 0)
+      XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x4, change: change), 0)
+
+      var loads = 0
+      switch queue.armObject(
+        slot: 0, key: objectKey, objectMask: 0x4, deadline: .max,
+        load: {
+          loads += 1
+          return loads == 1 ? 0 : nil
+        }, now: { 0 }, change: change)
+      {
+      case .fault: break
+      default: XCTFail("a failed post-enqueue sample did not fault")
+      }
+      XCTAssertEqual(events, 0)
+      guard case .blocked(let ticket) = queue.armObject(
+        slot: 0, key: objectKey, objectMask: 0x4, deadline: .max,
+        load: { 0 }, now: { 0 }, change: change)
+      else { return XCTFail("retracted slot did not rearm") }
+      XCTAssertEqual(events, 1)
+      XCTAssertTrue(queue.finish(ticket, reason: .cancelled, change: change))
+    }
+  }
+
 }

@@ -6,13 +6,22 @@
 /// throughout the runtime; RouterDiscovery's second-based lifetimes are
 /// converted at the boundary.
 ///
-/// The runtime deliberately does no rate policy beyond what the mechanisms
-/// enforce: router solicitations are caller-scheduled per RFC 4861, and
-/// resolutions re-drive through service() using the table's own deadlines.
+/// RFC 4861 router solicitation is part of this runtime: activation starts a
+/// bounded three-transmission exchange with four-second spacing, a valid
+/// router advertisement stops it, and interface activation supplies any
+/// randomized initial delay. Resolutions re-drive through service() using
+/// the table's own deadlines.
 public final class NdRuntime {
   public let interface: NeighborInterface
   private var table: NeighborTable
   private var discovery: RouterDiscovery?
+  private static let routerSolicitationIntervalNs: UInt64 = 4_000_000_000
+  private static let routerSolicitationMaximumDelayNs: UInt64 = 1_000_000_000
+  private static let routerSolicitationTransmits = 3
+  private var routerSolicitationsActive = false
+  private var routerSolicitationAnswered = false
+  private var routerSolicitationsSent = 0
+  private var nextRouterSolicitationNs: UInt64?
 
   public init?(
     interface: NeighborInterface, cacheLimit: Int = 256, retryNs: UInt64 = 1_000_000_000,
@@ -64,8 +73,14 @@ public final class NdRuntime {
       consumed = true
     }
     if ethertype == 0x86dd, frame.count > 54, frame[20] == 58, frame[54] == 134 {
-      consumed = discovery?.receiveAdvertisement(
-        frame, at: now / 1_000_000_000, allowRouter: allowRouter) ?? false || consumed
+      let valid = discovery?.receiveAdvertisement(
+        frame, at: now / 1_000_000_000, allowRouter: allowRouter) ?? false
+      if valid {
+        routerSolicitationAnswered = true
+        routerSolicitationsActive = false
+        nextRouterSolicitationNs = nil
+      }
+      consumed = valid || consumed
     }
     if ethertype == 0x86dd, frame.count > 54, frame[20] == 58, frame[54] == 135 || frame[54] == 136 {
       consumed = discovery?.observeConflict(frame, at: now / 1_000_000_000) ?? false || consumed
@@ -73,21 +88,77 @@ public final class NdRuntime {
     return consumed
   }
 
+  /// Begin the interface's RFC 4861 router-solicitation exchange and return
+  /// its first deadline. `delayNs` is the activation owner's randomized
+  /// initial delay (zero is legal for a composition that has already
+  /// randomized activation). The first service at or after that deadline
+  /// transmits; a valid advertisement ends the exchange. Nil means this is
+  /// not an IPv6 runtime, the delay is outside RFC 4861's bound, or an
+  /// exchange is already running or complete.
+  @discardableResult
+  public func startRouterSolicitations(at now: UInt64, delayNs: UInt64 = 0) -> UInt64? {
+    guard discovery != nil, !routerSolicitationAnswered, !routerSolicitationsActive,
+      routerSolicitationsSent == 0, delayNs <= Self.routerSolicitationMaximumDelayNs,
+      now <= UInt64.max - delayNs, now + delayNs != UInt64.max
+    else { return nil }
+    routerSolicitationsActive = true
+    nextRouterSolicitationNs = now + delayNs
+    return now + delayNs
+  }
+
+  private static func saturatedAdd(_ value: UInt64, _ addend: UInt64) -> UInt64 {
+    value > UInt64.max - addend ? UInt64.max : value + addend
+  }
+
+  /// Service the bounded solicitation exchange. A wire emission failure is
+  /// backpressure rather than a transmitted solicitation: it does not spend
+  /// the RFC transmission budget, but it does wait one interval so a full
+  /// ring cannot spin the serialized task.
+  private func serviceRouterSolicitations(at now: UInt64, emit: ([UInt8]) -> Bool) -> UInt64? {
+    guard routerSolicitationsActive, !routerSolicitationAnswered,
+      routerSolicitationsSent < Self.routerSolicitationTransmits,
+      var next = nextRouterSolicitationNs
+    else { return nil }
+    if now < next { return next }
+    if let frame = discovery?.routerSolicitation(), emit(frame) {
+      routerSolicitationsSent += 1
+    }
+    guard routerSolicitationsSent < Self.routerSolicitationTransmits else {
+      routerSolicitationsActive = false
+      nextRouterSolicitationNs = nil
+      return nil
+    }
+    // A deadline beyond the representable clock cannot be serviced without
+    // spinning at UInt64.max. Ending the exchange there is fail-closed clock
+    // exhaustion behavior.
+    guard now <= UInt64.max - Self.routerSolicitationIntervalNs else {
+      routerSolicitationsActive = false
+      nextRouterSolicitationNs = nil
+      return nil
+    }
+    next = now + Self.routerSolicitationIntervalNs
+    nextRouterSolicitationNs = next
+    return next
+  }
+
   /// Timer service: re-drive resolution and NUD probes through the table's
-  /// own state machine, plus DAD probes. Returns the next nanosecond
-  /// deadline the caller must schedule, nil when nothing is outstanding.
-  /// Emit failure drops only that wire attempt; the attempt has already
-  /// consumed its budget, which is the fail-closed behavior for a link
-  /// unable to accept control traffic.
+  /// own state machine, plus DAD and router solicitation probes. Returns
+  /// the next nanosecond deadline the caller must schedule, nil when
+  /// nothing is outstanding. Emit failure drops only that wire attempt;
+  /// resolution attempts have already consumed their budget, while a
+  /// router solicitation is not counted until the interface accepts it.
   public func service(at now: UInt64, emit: ([UInt8]) -> Bool) -> UInt64? {
     for step in table.service(now: now) {
       if case .send(let frame) = step { _ = emit(frame) }
     }
     var next = table.nextDeadline()
-    let dadNext = now + 1_000_000_000
+    let dadNext = Self.saturatedAdd(now, 1_000_000_000)
     while discovery?.probeTentative(at: now / 1_000_000_000, send: emit) == true {}
     if discovery?.addresses(at: now / 1_000_000_000).contains(where: { $0.1 == .tentative }) == true {
       next = min(next ?? .max, dadNext)
+    }
+    if let solicitationNext = serviceRouterSolicitations(at: now, emit: emit) {
+      next = min(next ?? .max, solicitationNext)
     }
     return next == .max ? nil : next
   }
@@ -103,7 +174,9 @@ public final class NdRuntime {
   /// The neighbor cache's next deadline, independent of SLAAC/DAD timers.
   public func neighborDeadline() -> UInt64? { table.nextDeadline() }
 
-  /// One router solicitation for the caller's RFC 4861 schedule.
+  /// One router solicitation frame for diagnostics or an externally driven
+  /// exchange. Ordinary interface activation uses startRouterSolicitations
+  /// so the runtime owns the RFC retry schedule.
   public func routerSolicitation() -> [UInt8]? { discovery?.routerSolicitation() }
 
   public func defaultRouters(at now: UInt64) -> [[UInt8]] {
