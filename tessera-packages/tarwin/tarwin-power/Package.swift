@@ -7,10 +7,15 @@ let package = Package(
   products: [.library(name: "TarwinPower", targets: ["TarwinPower"])],
   dependencies: [.package(path: "../tarwin-sched")],
   targets: [
-    .target(name: "TarwinPower", dependencies: []),
+    .target(
+      name: "TarwinPower",
+      dependencies: [.product(name: "TarwinSched", package: "tarwin-sched")]),
     .testTarget(
       name: "TarwinPowerTests",
-      dependencies: ["TarwinPower", .product(name: "TarwinSched", package: "tarwin-sched")],
+      dependencies: [
+        "TarwinPower",
+        .product(name: "TarwinSched", package: "tarwin-sched"),
+      ],
       path: "tests/TarwinPowerTests"),
   ]
 )

@@ -32,10 +32,16 @@ public struct EnergyCounter: Equatable {
 }
 public struct EnergyAccountSlot {
   fileprivate var generation: UInt64 = 0, usage: EnergyUsage?
+  /// Inverse fixed-storage indexes used by sampling and teardown. They keep
+  /// those operations proportional to the CPUs and counters attributed to
+  /// this process rather than to every CPU or driver slot in the machine.
+  fileprivate var activeCPUs: Int = 0, activeCounters: Int = 0
+  fileprivate var cpuHead: Int = -1
   public init() {}
 }
 public struct EnergyCPUSlot {
   fileprivate var account: EnergyAccount?, last: UInt64 = 0, microwatts: UInt32?
+  fileprivate var previousForAccount: Int = -1, nextForAccount: Int = -1
   public init() {}
 }
 public struct EnergyCounterSlot {
@@ -56,10 +62,17 @@ public struct EnergyLedger: ~Copyable {
     counters: UnsafeMutableBufferPointer<EnergyCounterSlot>
   ) {
     guard id != 0, accounts.count > 0, cpus.count > 0 else { return nil }
-    for i in 0..<accounts.count where accounts[i].generation != 0 || accounts[i].usage != nil {
+    for i in 0..<accounts.count
+    where accounts[i].generation != 0 || accounts[i].usage != nil
+      || accounts[i].activeCPUs != 0 || accounts[i].activeCounters != 0
+      || accounts[i].cpuHead != -1
+    {
       return nil
     }
-    for i in 0..<cpus.count where cpus[i].account != nil || cpus[i].last != 0 { return nil }
+    for i in 0..<cpus.count
+    where cpus[i].account != nil || cpus[i].last != 0
+      || cpus[i].previousForAccount != -1 || cpus[i].nextForAccount != -1
+    { return nil }
     for i in 0..<counters.count where counters[i].generation != 0 || counters[i].account != nil {
       return nil
     }
@@ -95,6 +108,29 @@ public struct EnergyLedger: ~Copyable {
     }
     cpus[i].last = now
   }
+  private mutating func linkCPU(_ cpu: Int, to account: EnergyAccount) {
+    let head = accounts[account.slot].cpuHead
+    cpus[cpu].previousForAccount = -1
+    cpus[cpu].nextForAccount = head
+    if head >= 0 { cpus[head].previousForAccount = cpu }
+    accounts[account.slot].cpuHead = cpu
+    accounts[account.slot].activeCPUs += 1
+  }
+
+  private mutating func unlinkCPU(_ cpu: Int, from account: EnergyAccount) {
+    let previous = cpus[cpu].previousForAccount
+    let next = cpus[cpu].nextForAccount
+    if previous >= 0 {
+      cpus[previous].nextForAccount = next
+    } else {
+      accounts[account.slot].cpuHead = next
+    }
+    if next >= 0 { cpus[next].previousForAccount = previous }
+    cpus[cpu].previousForAccount = -1
+    cpus[cpu].nextForAccount = -1
+    accounts[account.slot].activeCPUs -= 1
+  }
+
   /// Call on dispatch, observed frequency change and entry to idle. An unknown
   /// OPP records unmodelled time instead of silently using the previous rate.
   public mutating func switchCPU(
@@ -105,7 +141,12 @@ public struct EnergyLedger: ~Copyable {
     guard cpus.indices.contains(i), now >= cpus[i].last,
       next != nil || frequencyHz == 0
     else { return false }
+    let previous = cpus[i].account
     settle(i, to: now)
+    if previous != next {
+      if let previous { unlinkCPU(i, from: previous) }
+      if let next { linkCPU(i, to: next) }
+    }
     cpus[i].account = next
     cpus[i].microwatts = next == nil || frequencyHz == 0 ? nil : model(i, frequencyHz)
     return true
@@ -124,6 +165,7 @@ public struct EnergyLedger: ~Copyable {
     counters[i].source = source
     counters[i].sequence = 0
     counters[i].total = baseline
+    accounts[a.slot].activeCounters += 1
     return EnergyCounter(book: book, generation: counters[i].generation, slot: i)
   }
   private func liveCounter(_ c: EnergyCounter) -> Bool {
@@ -144,6 +186,7 @@ public struct EnergyLedger: ~Copyable {
   /// the binding. On slot loss the trusted teardown path records the gap.
   public mutating func finish(_ c: EnergyCounter, sequence: UInt64, cumulative: UInt64) -> Bool {
     guard report(c, sequence: sequence, cumulative: cumulative) else { return false }
+    if let account = counters[c.slot].account { accounts[account.slot].activeCounters -= 1 }
     counters[c.slot].account = nil
     return true
   }
@@ -151,21 +194,36 @@ public struct EnergyLedger: ~Copyable {
     guard liveCounter(c), let a = counters[c.slot].account else { return false }
     let gaps = accounts[a.slot].usage!.lostReports
     accounts[a.slot].usage!.lostReports = energySum(gaps, 1)
+    accounts[a.slot].activeCounters -= 1
     counters[c.slot].account = nil
     return true
   }
   public mutating func sample(_ a: EnergyAccount, at now: UInt64) -> EnergyUsage? {
     guard live(a) else { return nil }
-    for i in 0..<cpus.count where cpus[i].account == a && cpus[i].last > now { return nil }
-    for i in cpus.indices where cpus[i].account == a { settle(i, to: now) }
+    var cpu = accounts[a.slot].cpuHead
+    var seen = 0
+    while cpu >= 0 {
+      guard cpus.indices.contains(cpu), seen < accounts[a.slot].activeCPUs else { return nil }
+      if cpus[cpu].last > now { return nil }
+      seen += 1
+      cpu = cpus[cpu].nextForAccount
+    }
+    guard seen == accounts[a.slot].activeCPUs else { return nil }
+    cpu = accounts[a.slot].cpuHead
+    while cpu >= 0 {
+      let next = cpus[cpu].nextForAccount
+      settle(cpu, to: now)
+      cpu = next
+    }
     return accounts[a.slot].usage
   }
   /// Archive the returned summary before recycling the process slot. A live
   /// device binding or CPU interval prevents reuse even after process exit.
+  /// The inverse counts make that proof direct rather than a scan of every
+  /// CPU and driver counter in the machine.
   public mutating func close(_ a: EnergyAccount) -> EnergyUsage? {
-    guard live(a) else { return nil }
-    for i in 0..<cpus.count where cpus[i].account == a { return nil }
-    for i in 0..<counters.count where counters[i].account == a { return nil }
+    guard live(a), accounts[a.slot].activeCPUs == 0, accounts[a.slot].activeCounters == 0
+    else { return nil }
     let u = accounts[a.slot].usage
     accounts[a.slot].usage = nil
     return u

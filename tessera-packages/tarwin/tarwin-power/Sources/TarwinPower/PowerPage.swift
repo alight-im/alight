@@ -85,7 +85,13 @@ public func readPowerPage(_ page: UnsafeRawBufferPointer) -> PowerSample? {
     let gpu = load(6)
     let now = load(7)
     guard load(8) == seq else { continue }
-    guard mode <= 1, gpu <= 100 else { return nil }
+    let percent = UInt32(truncatingIfNeeded: a)
+    let state = UInt32(a >> 32)
+    let external = UInt32(truncatingIfNeeded: b)
+    let cpuThrottle = UInt32(rates >> 32)
+    guard mode <= 1, percent <= 100 || percent == .max, state <= 4, external <= 4,
+      cpuThrottle <= 100, gpu <= 100
+    else { return nil }
     let band: ThermalBand
     switch b >> 32 {
     case 0: band = .nominal
@@ -95,10 +101,10 @@ public func readPowerPage(_ page: UnsafeRawBufferPointer) -> PowerSample? {
     default: return nil
     }
     return PowerSample(
-      percent: UInt32(truncatingIfNeeded: a), state: UInt32(a >> 32),
-      external: UInt32(truncatingIfNeeded: b), thermal: band, lowPower: mode == 1,
+      percent: percent, state: state,
+      external: external, thermal: band, lowPower: mode == 1,
       timeToEmpty: empty, timeToFull: full, drawMilliwatts: UInt32(truncatingIfNeeded: rates),
-      cpuThrottle: UInt32(rates >> 32), gpuThrottle: UInt32(gpu), updated: now)
+      cpuThrottle: cpuThrottle, gpuThrottle: UInt32(gpu), updated: now)
   }
   return nil
 }
