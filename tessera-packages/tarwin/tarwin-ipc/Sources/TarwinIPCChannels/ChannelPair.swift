@@ -273,12 +273,31 @@ public struct ChannelPair: ~Copyable {
     names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
     transfers: inout Transfers, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ChannelStatus {
-    let result: ChannelStatus
+    receiveIfValid(
+      at: end, into: bytes, names: names, table: &table, size: &size,
+      transfers: &transfers, validate: { _ in true }, notify: notify).0
+  }
+
+  /// Transfer-aware receive with an admission predicate. The service path uses
+  /// this to leave ordinary channel input queued rather than consuming it as a
+  /// malformed service request; a false admission result means no handle moved
+  /// and no queue entry was consumed.
+  public mutating func receiveIfValid<Transfers: ChannelPageTransfers & ~Copyable>(
+    at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer,
+    names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
+    transfers: inout Transfers, validate: (UnsafeRawBufferPointer) -> Bool,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> (ChannelStatus, Bool) {
+    let result: (ChannelStatus, Bool)
     switch end {
     case .a:
-      result = toA.read(into: bytes, names: names, to: &table, size: &size, transfers: &transfers)
+      result = toA.readIfValid(
+        into: bytes, names: names, to: &table, size: &size, transfers: &transfers,
+        validate: validate)
     case .b:
-      result = toB.read(into: bytes, names: names, to: &table, size: &size, transfers: &transfers)
+      result = toB.readIfValid(
+        into: bytes, names: names, to: &table, size: &size, transfers: &transfers,
+        validate: validate)
     }
     refresh(notify)
     return result

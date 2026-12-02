@@ -255,14 +255,31 @@ public struct ChannelQueue: ~Copyable {
     names: UnsafeMutableBufferPointer<UInt64>, to table: inout HandleTable,
     size: inout ChannelSize, transfers: inout Transfers
   ) -> ChannelStatus {
+    readIfValid(
+      into: bytes, names: names, to: &table, size: &size, transfers: &transfers,
+      validate: { _ in true }).0
+  }
+
+  /// Dequeue one message only when its copied bytes satisfy `validate`. The
+  /// validator runs after the payload copy and before any handle is installed
+  /// or the copy-on-write snapshot released. Rejection therefore leaves the
+  /// message and every handle queued exactly as they were; the output buffer
+  /// may contain bytes copied for inspection, but those bytes are unspecified
+  /// scratch for a kernel caller rather than a consumed message.
+  public mutating func readIfValid<Transfers: ChannelPageTransfers & ~Copyable>(
+    into bytes: UnsafeMutableRawBufferPointer,
+    names: UnsafeMutableBufferPointer<UInt64>, to table: inout HandleTable,
+    size: inout ChannelSize, transfers: inout Transfers,
+    validate: (UnsafeRawBufferPointer) -> Bool
+  ) -> (ChannelStatus, Bool) {
     size = ChannelSize()
     guard let next = nextSize else {
-      return senderClosed || receiverClosed ? .peerClosed : .shouldWait
+      return (senderClosed || receiverClosed ? .peerClosed : .shouldWait, false)
     }
     guard next.bytes <= bytes.count, next.handles <= names.count else {
-      return .bufferTooSmall(bytes: next.bytes, handles: next.handles)
+      return (.bufferTooSmall(bytes: next.bytes, handles: next.handles), false)
     }
-    guard table.freeCount >= next.handles else { return .handleLimit }
+    guard table.freeCount >= next.handles else { return (.handleLimit, false) }
     let token = transferSlots?[first] ?? 0
     if next.bytes != 0 {
       if token == 0 {
@@ -273,8 +290,11 @@ public struct ChannelQueue: ~Copyable {
             from: payload.baseAddress!, byteCount: next.bytes - leading)
         }
       } else if !transfers.readCopyOnWrite(token, byteCount: next.bytes, into: bytes) {
-        return .transferFailed
+        return (.transferFailed, false)
       }
+    }
+    guard validate(UnsafeRawBufferPointer(start: bytes.baseAddress, count: next.bytes)) else {
+      return (.ok, false)
     }
     for i in 0..<next.handles {
       let g = (grants.baseAddress! + first * 64 + i).move()
@@ -288,7 +308,7 @@ public struct ChannelQueue: ~Copyable {
     }
     size = next
     pop()
-    return .ok
+    return (.ok, true)
   }
 
   private mutating func pop() {
