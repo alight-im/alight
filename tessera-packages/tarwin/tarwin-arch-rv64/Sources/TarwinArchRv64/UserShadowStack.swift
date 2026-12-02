@@ -40,6 +40,14 @@ public func rvInitialSupervisorShadowStack(
   return (shadow.upperBound - 8, threadEntry)
 }
 
+private func rvUserPageUnmapped(tables: borrowing RvUserTranslation, _ va: UInt64) -> Bool {
+  let base2MiB = va & ~(RvLargePageLevel.page2MiB.bytes - 1)
+  let base1GiB = va & ~(RvLargePageLevel.page1GiB.bytes - 1)
+  return tables.leaf(va) == nil
+    && tables.largeLeaf(base2MiB, level: .page2MiB) == nil
+    && tables.largeLeaf(base1GiB, level: .page1GiB) == nil
+}
+
 /// First thread only: validate the private, unpublished user shadow-stack
 /// mapping.  rv64 starts it empty at the page-aligned end; the first `sspush`
 /// decrements SSP before storing its return address.  The composition owns
@@ -60,8 +68,8 @@ public struct RvInitialControlStack {
       shadow.upperBound <= limit - page,
       (shadow.lowerBound | shadow.upperBound | physical) & (page - 1) == 0,
       bytes <= physicalLimit, physical != 0, physical <= physicalLimit - bytes,
-      tables.leaf(shadow.lowerBound - page) == nil,
-      tables.leaf(shadow.upperBound) == nil
+      rvUserPageUnmapped(tables: tables, shadow.lowerBound - page),
+      rvUserPageUnmapped(tables: tables, shadow.upperBound)
     else { return nil }
     var offset: UInt64 = 0
     while offset < bytes {

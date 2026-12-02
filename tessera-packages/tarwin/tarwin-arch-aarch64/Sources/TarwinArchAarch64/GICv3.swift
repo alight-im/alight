@@ -170,9 +170,9 @@ public struct ArmGICAffinity: Equatable, Sendable {
 /// all of Aff1...Aff3; membership and CPU serialization are composition
 /// invariants because one register value cannot encode a cross-cluster mask.
 ///
-/// SGIs are the architectural IPI mechanism used by §18.3. This helper does
-/// not assign Tarwin's rescheduling, remote-call or stop interrupt numbers;
-/// the scheduler composition owns that policy. `rangeSelectorsSupported` is
+/// SGIs are the architectural IPI mechanism used by §18.3. `ArmKernelIPI`
+/// assigns Tarwin's rescheduling, remote-call and stop interrupt numbers and
+/// calls this encoder. `rangeSelectorsSupported` is
 /// the intersection of the local CPU interface's RSS capability and the
 /// distributor's RSS capability. A nonzero range without both capabilities is
 /// architecturally constrained-unpredictable on some implementations, so it is

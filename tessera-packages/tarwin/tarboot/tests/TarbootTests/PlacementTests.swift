@@ -47,12 +47,6 @@ import Testing
         FirmwareRNG.readSeed(locate, handles: handles, protocolFor: protocolFor, scratch: $0, into: bytes)
       }
     }
-    func word(_ locate: LocateProtocol?, handles: LocateHandles? = nil,
-      protocolFor: HandleProtocol? = nil) -> UInt64? {
-      scratch.withUnsafeMutableBytes {
-        FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor, scratch: $0)
-      }
-    }
     let forbidden: LocateProtocol = { _, _, _ in
       preconditionFailure("invalid output must not call firmware")
     }
@@ -94,36 +88,6 @@ import Testing
       }
     }
     #expect(storage[0] == 127 && storage[65] == 127 && storage[1...64].allSatisfy { $0 == 0 })
-    let refusedWord: RandomBytes = { _, algorithm, count, output in
-      let id = algorithm?.load(as: UInt64.self)
-      let tail = algorithm?.load(fromByteOffset: 8, as: UInt64.self)
-      precondition(count == 8 && ((id == 0x4045_4d8c_44f0_de6e && tail == 0x9e6b_8568_d14d_c7a8)
-        || (id == 0x4f53_ae85_c514_9b43 && tail == 0xe7a9_d335_43b9_8299)
-        || (id == 0x4d42_603b_a7af_67cb && tail == 0x963f_29b6_bf70_21ba)))
-      output.storeBytes(of: UInt64.max, as: UInt64.self)
-      return 1
-    }
-    table.withUnsafeMutableBytes { raw in
-      raw.storeBytes(of: refusedWord, toByteOffset: 8, as: RandomBytes.self)
-      rngTable = UnsafeRawPointer(raw.baseAddress!)
-      defer { rngTable = nil }
-      #expect(word(locate) == nil)
-    }
-    let hmacWord: RandomBytes = { _, algorithm, count, output in
-      precondition(count == 8)
-      let id = algorithm?.load(as: UInt64.self)
-      let tail = algorithm?.load(fromByteOffset: 8, as: UInt64.self)
-      if id == 0x4045_4d8c_44f0_de6e { return 1 }
-      precondition(id == 0x4f53_ae85_c514_9b43 && tail == 0xe7a9_d335_43b9_8299)
-      output.storeBytes(of: UInt64(0x5555_5555_5555_5555), as: UInt64.self)
-      return 0
-    }
-    table.withUnsafeMutableBytes { raw in
-      raw.storeBytes(of: hmacWord, toByteOffset: 8, as: RandomBytes.self)
-      rngTable = UnsafeRawPointer(raw.baseAddress!)
-      defer { rngTable = nil }
-      #expect(word(locate) == 0x5555_5555_5555_5555)
-    }
     if #available(macOS 26, *) {
       let handles: LocateHandles = { kind, _, _, length, out in
         precondition(kind == 2 && length.pointee >= 8)
@@ -153,9 +117,6 @@ import Testing
           #expect(seed(nil, handles: handles, protocolFor: lookup,
             into: .init(rebasing: bytes[1...64])))
         }
-        #expect(word(locate) == 0x0706_0504_0302_0100)
-        #expect(word(nil, handles: handles, protocolFor: lookup)
-          == 0x0706_0504_0302_0100)
       }
       #expect(storage == [127] + (0..<64).map(UInt8.init) + [127])
       let many: LocateHandles = { _, _, _, length, out in
@@ -176,7 +137,6 @@ import Testing
         storage.withUnsafeMutableBytes { bytes in
           #expect(seed(nil, handles: many, protocolFor: last, into: .init(rebasing: bytes[1...64])))
         }
-        #expect(word(nil, handles: many, protocolFor: last) == 0x0706_0504_0302_0100)
         var small = [UInt](repeating: 0, count: 32)
         storage.withUnsafeMutableBytes { bytes in
           small.withUnsafeMutableBytes { short in

@@ -1,0 +1,490 @@
+import TarwinImage
+import TarwinLoader
+
+// Tarwin §7.5. A static position-independent link of the kernel (a
+// conventional ET_DYN carrying `.rela.dyn`, `.dynamic` and friends) becomes
+// a Tessera-profile image of profile `kernel`:
+//
+// - every dynamic relocation must be the architecture's relative relocation;
+//   its addend is stored in the slot and the slot is recorded in the
+//   `.tirload` relative table, which is the only thing tarboot applies;
+// - the dynamic linking apparatus is removed: no PT_DYNAMIC, no PT_INTERP,
+//   no symbol tables;
+// - code, read-only data, relocated read-only data and writable data become
+//   page-separated PT_LOADs that are never writable and executable;
+// - the Tessera notes carry profile `kernel`, kind `kernel`, the train, the
+//   CPU target and the BLAKE3 build identifier. The result is the unsigned
+//   intermediate of IMAGE-WIRE; the signer adds note 2.
+
+private enum SegmentClass: Int {
+  case code = 0
+  case readOnly = 1
+  case relocated = 2
+  case data = 3
+
+  var flags: UInt32 {
+    switch self {
+    case .code: return 5
+    case .readOnly: return 4
+    case .relocated, .data: return 6
+    }
+  }
+}
+
+private struct InputSection {
+  var name: String
+  var type: UInt32
+  var flags: UInt64
+  var address: UInt64
+  var offset: UInt64
+  var size: UInt64
+  var alignment: UInt64
+  var segment: SegmentClass
+  var fileBacked: Bool { type != 8 }
+}
+
+private struct Reader {
+  let bytes: [UInt8]
+  func has(_ at: UInt64, _ count: UInt64) -> Bool {
+    at <= UInt64(bytes.count) && count <= UInt64(bytes.count) - at
+  }
+  func load<T: FixedWidthInteger>(_ at: UInt64) -> T {
+    precondition(has(at, UInt64(MemoryLayout<T>.size)))
+    return bytes.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: Int(at), as: T.self)) }
+  }
+  func u16(_ at: UInt64) -> UInt16 { load(at) }
+  func u32(_ at: UInt64) -> UInt32 { load(at) }
+  func u64(_ at: UInt64) -> UInt64 { load(at) }
+}
+
+/// The retained section inventory of a kernel image and the protection
+/// class and ELF shape each name must have.
+private func segmentClass(name: String, type: UInt32, flags: UInt64) -> SegmentClass? {
+  let allocated: UInt64 = 2
+  let writable: UInt64 = 1
+  let executable: UInt64 = 4
+  // SHF_MERGE, SHF_STRINGS and architecture hints carry no protection.
+  let protection = flags & (allocated | writable | executable)
+  switch name {
+  case ".text.startup", ".text", ".text.cold":
+    return type == 1 && protection == allocated | executable ? .code : nil
+  case ".rodata", ".eh_frame_hdr", ".eh_frame", ".tirtrap":
+    return type == 1 && protection == allocated ? .readOnly : nil
+  case ".data.rel.ro":
+    return type == 1 && protection & ~writable == allocated ? .relocated : nil
+  case ".data":
+    return type == 1 && protection == allocated | writable ? .data : nil
+  case ".bss":
+    return type == 8 && protection == allocated | writable ? .data : nil
+  default:
+    return nil
+  }
+}
+
+/// Allocated sections of a static-PIE link that exist only for a dynamic
+/// loader. The kernel image carries none of them.
+private let dynamicApparatus: Set<String> = [
+  ".rela.dyn", ".dynamic", ".dynsym", ".dynstr", ".hash", ".gnu.hash",
+]
+
+public struct KernelImageLayout: Equatable, Sendable {
+  public let entry: UInt64
+  public let extents: KernelImageExtents
+  public let relativeRelocationCount: Int
+}
+
+public struct LinkedKernelImage: Sendable {
+  public let bytes: [UInt8]
+  public let layout: KernelImageLayout
+  /// BLAKE3-256 build identifier, as stored in note 1.
+  public let buildID: [UInt8]
+}
+
+private func relativeRelocationType(_ architecture: KernelImageArchitecture) -> UInt32 {
+  switch architecture {
+  case .aarch64: return 1027
+  case .x64: return 8
+  case .rv64: return 3
+  }
+}
+
+private func note(_ type: UInt32, _ descriptor: [UInt8]) -> [UInt8] {
+  var out = le32(8) + le32(UInt32(descriptor.count)) + le32(type)
+  out += Array("Tessera".utf8) + [0]
+  out += descriptor
+  while out.count % 4 != 0 { out.append(0) }
+  return out
+}
+
+/// Convert a static position-independent kernel link into the unsigned
+/// Tessera-profile kernel image for `architecture`.
+public func linkKernelImage(
+  _ input: [UInt8], architecture: KernelImageArchitecture, metadata: KernelImageMetadata
+) throws(KernelLinkError) -> LinkedKernelImage {
+  let r = Reader(bytes: input)
+  let page = architecture.pageBytes
+  guard input.count >= 64, r.u32(0) == 0x464c_457f, input[4] == 2, input[5] == 1 else {
+    throw .notPositionIndependentELF("not a little-endian ELF64 file")
+  }
+  guard r.u16(16) == 3 else {
+    throw .notPositionIndependentELF("not ET_DYN: the kernel must be linked position independent")
+  }
+  guard r.u16(18) == architecture.machine else {
+    throw .notPositionIndependentELF("machine does not match the architecture")
+  }
+  let sectionOffset = r.u64(40)
+  let sectionCount = UInt64(r.u16(60))
+  let nameIndex = UInt64(r.u16(62))
+  guard r.u16(58) == 64, sectionCount > 1, nameIndex < sectionCount,
+    r.has(sectionOffset, sectionCount * 64)
+  else { throw .notPositionIndependentELF("missing or malformed section table") }
+  let namesAt = r.u64(sectionOffset + nameIndex * 64 + 24)
+  let namesSize = r.u64(sectionOffset + nameIndex * 64 + 32)
+  guard r.has(namesAt, namesSize) else {
+    throw .notPositionIndependentELF("malformed section names")
+  }
+  func name(_ at: UInt64) throws(KernelLinkError) -> String {
+    guard at < namesSize else { throw .notPositionIndependentELF("malformed section name") }
+    var end = namesAt + at
+    while end < namesAt + namesSize, input[Int(end)] != 0 { end += 1 }
+    guard end < namesAt + namesSize else {
+      throw .notPositionIndependentELF("unterminated section name")
+    }
+    return String(decoding: input[Int(namesAt + at)..<Int(end)], as: UTF8.self)
+  }
+
+  // Classify every section. Anything allocated must be either part of the
+  // kernel inventory or dynamic-loader apparatus that is dropped.
+  var sections: [InputSection] = []
+  var dropped: [Range<UInt64>] = []
+  var relocationTables: [Range<UInt64>] = []
+  for index in 1..<sectionCount {
+    let at = sectionOffset + index * 64
+    let type = r.u32(at + 4)
+    let flags = r.u64(at + 8)
+    let address = r.u64(at + 16)
+    let offset = r.u64(at + 24)
+    let size = r.u64(at + 32)
+    let sectionName = try name(UInt64(r.u32(at)))
+    // SHT_REL, SHT_RELR and Android packed forms hide relocations this
+    // linker would otherwise never see.
+    if type == 9 || type == 19 || type >= 0x6000_0001 && type <= 0x6000_0002 {
+      if size != 0 { throw .relocation("unsupported relocation table \(sectionName)") }
+      continue
+    }
+    if type == 4 {
+      guard r.has(offset, size), size % 24 == 0, r.u64(at + 56) == 24 else {
+        throw .relocation("malformed relocation table \(sectionName)")
+      }
+      // Only the dynamic table of the final link is expected; a table that
+      // applies to a section (sh_info != 0) means the input is relocatable.
+      if flags & 2 == 0 && size != 0 {
+        throw .relocation("static relocation table \(sectionName) in a final link")
+      }
+      if size != 0 { relocationTables.append(offset..<(offset + size)) }
+      if flags & 2 != 0 && size != 0 {
+        guard address <= UInt64.max - size else { throw .layout("section \(sectionName) wraps") }
+        dropped.append(address..<(address + size))
+      }
+      continue
+    }
+    guard flags & 2 != 0, size != 0 else { continue }
+    guard address <= UInt64.max - size else { throw .layout("section \(sectionName) wraps") }
+    if dynamicApparatus.contains(sectionName) {
+      dropped.append(address..<(address + size))
+      continue
+    }
+    guard flags & 0x400 == 0, type != 7 else {
+      throw .foreignSection(sectionName)
+    }
+    guard let segment = segmentClass(name: sectionName, type: type, flags: flags) else {
+      throw .foreignSection(sectionName)
+    }
+    if type != 8 {
+      guard r.has(offset, size) else { throw .layout("section \(sectionName) outside the file") }
+    }
+    sections.append(
+      InputSection(
+        name: sectionName, type: type, flags: flags & 7, address: address, offset: offset,
+        size: size, alignment: max(1, r.u64(at + 48)), segment: segment))
+  }
+  sections.sort { $0.address < $1.address }
+
+  // One PT_LOAD per protection class, in class order, never sharing a page.
+  struct Load {
+    var start: UInt64
+    var fileEnd: UInt64
+    var memoryEnd: UInt64
+  }
+  var loads: [SegmentClass: Load] = [:]
+  var seenNames: Set<String> = []
+  var previousEnd: UInt64 = 0
+  var previousClass = -1
+  for section in sections {
+    guard seenNames.insert(section.name).inserted else {
+      throw .layout("section \(section.name) appears twice")
+    }
+    guard section.address >= previousEnd else {
+      throw .layout("section \(section.name) overlaps its predecessor")
+    }
+    guard section.segment.rawValue >= previousClass else {
+      throw .layout("section \(section.name) is out of protection order")
+    }
+    let end = section.address + section.size
+    if var load = loads[section.segment] {
+      if section.fileBacked {
+        guard load.fileEnd == load.memoryEnd else {
+          throw .layout("file-backed \(section.name) follows zero-fill memory")
+        }
+        load.fileEnd = end
+      }
+      load.memoryEnd = end
+      loads[section.segment] = load
+    } else {
+      guard section.address % page == 0 else {
+        throw .layout("\(section.name) does not start its protection class on a page boundary")
+      }
+      if previousClass >= 0 {
+        guard section.address >= (previousEnd + page - 1) / page * page else {
+          throw .layout("\(section.name) shares a page with a different protection")
+        }
+      }
+      loads[section.segment] = Load(
+        start: section.address, fileEnd: section.fileBacked ? end : section.address,
+        memoryEnd: end)
+    }
+    previousEnd = end
+    previousClass = section.segment.rawValue
+  }
+  guard let code = loads[.code] else { throw .layout("the image has no code") }
+  guard code.start >= page else {
+    throw .layout("code must start above the first page, which holds no image content")
+  }
+  let imageEnd = (previousEnd + page - 1) / page * page
+  guard imageEnd <= kernelImageByteLimit else { throw .layout("image exceeds the kernel limit") }
+  for range in dropped {
+    for load in loads.values where range.lowerBound < load.memoryEnd && load.start < range.upperBound {
+      throw .layout("dynamic-loader data lies inside a kernel segment")
+    }
+  }
+  func pageUp(_ value: UInt64) -> UInt64 { (value + page - 1) / page * page }
+  let codeEnd = pageUp(code.memoryEnd)
+  let readOnlyEnd = loads[.readOnly].map { pageUp($0.memoryEnd) } ?? codeEnd
+  let relocatedEnd = loads[.relocated].map { pageUp($0.memoryEnd) } ?? readOnlyEnd
+  guard
+    let extents = KernelImageExtents(
+      architecture: architecture, codeStart: code.start, codeEnd: codeEnd,
+      readOnlyEnd: readOnlyEnd, relocatedEnd: relocatedEnd, imageEnd: imageEnd)
+  else { throw .layout("segments are not ascending page-aligned extents") }
+
+  let entry = r.u64(24)
+  guard entry >= code.start, entry < code.fileEnd else {
+    throw .entry("the entry point is not inside kernel code")
+  }
+
+  // The image's file bytes mirror its memory: file offset equals RVA.
+  let lastFileEnd = loads.values.map(\.fileEnd).max() ?? 0
+  var out = [UInt8](repeating: 0, count: Int(pageUp(lastFileEnd)))
+  for section in sections where section.fileBacked {
+    out.replaceSubrange(
+      Int(section.address)..<Int(section.address + section.size),
+      with: input[Int(section.offset)..<Int(section.offset + section.size)])
+  }
+
+  // §7.5: nothing but relative relocations. Each slot is a whole aligned
+  // word of relocatable data; its link-time value is the target RVA.
+  let relative = relativeRelocationType(architecture)
+  var slots: [UInt64] = []
+  // File-backed relocatable data, shortened so a whole word always fits.
+  var relocatable: [Range<UInt64>] = []
+  for segment in [SegmentClass.relocated, .data] {
+    if let load = loads[segment], load.fileEnd - load.start >= 8 {
+      relocatable.append(load.start..<(load.fileEnd - 7))
+    }
+  }
+  for table in relocationTables {
+    var at = table.lowerBound
+    while at < table.upperBound {
+      let offset = r.u64(at)
+      let info = r.u64(at + 8)
+      let addend = r.u64(at + 16)
+      at += 24
+      let type = UInt32(truncatingIfNeeded: info)
+      if type == 0 && info >> 32 == 0 { continue }
+      guard type == relative, info >> 32 == 0 else {
+        throw .nonRelativeRelocation(type: type, offset: offset)
+      }
+      guard offset % 8 == 0 else {
+        throw .relocation("relative relocation slot is not 8-byte aligned")
+      }
+      let writable = relocatable.contains { offset >= $0.lowerBound && offset < $0.upperBound }
+      guard writable else {
+        throw .relocation(
+          "relative relocation slot is outside file-backed relocatable data (a text or read-only relocation)"
+        )
+      }
+      guard addend <= imageEnd else {
+        throw .relocation("relative relocation target is outside the image")
+      }
+      for byte in 0..<8 {
+        out[Int(offset) + byte] = UInt8(truncatingIfNeeded: addend >> (UInt64(byte) * 8))
+      }
+      slots.append(offset)
+    }
+  }
+  slots.sort()
+  for index in slots.indices.dropFirst() where slots[index] == slots[index - 1] {
+    throw .relocation("two relative relocations share a slot")
+  }
+
+  // Program headers.
+  struct Program {
+    var type: UInt32
+    var flags: UInt32
+    var offset: UInt64
+    var address: UInt64
+    var fileBytes: UInt64
+    var memoryBytes: UInt64
+    var alignment: UInt64
+  }
+  var programs: [Program] = []
+  for segment in [SegmentClass.code, .readOnly, .relocated, .data] {
+    guard let load = loads[segment] else { continue }
+    programs.append(
+      Program(
+        type: 1, flags: segment.flags, offset: load.start, address: load.start,
+        fileBytes: load.fileEnd - load.start, memoryBytes: load.memoryEnd - load.start,
+        alignment: page))
+  }
+  if let load = loads[.relocated] {
+    programs.append(
+      Program(
+        type: 0x6474_e552, flags: 4, offset: load.start, address: load.start,
+        fileBytes: load.fileEnd - load.start, memoryBytes: load.memoryEnd - load.start,
+        alignment: 1))
+  }
+  let programBytes = 64 + (programs.count + 1) * 56
+  guard UInt64(programBytes) <= code.start else {
+    throw .layout("no room for the program headers below the code")
+  }
+
+  // Non-loaded metadata after the last loaded file page: notes, `.tirload`,
+  // section names and the section table.
+  var notes = note(1, [UInt8](repeating: 0, count: 32))
+  let buildIDAt = out.count + notes.count - 32
+  notes += note(3, Array("[]".utf8))
+  notes += note(4, metadata.trainDescriptor())
+  notes += note(5, try metadata.targetDescriptor())
+  notes += note(7, [3, 4])
+  let notesAt = out.count
+  out += notes
+  while out.count % 8 != 0 { out.append(0) }
+  let records = try kernelLoaderRecords(relativeSlots: slots)
+  let recordsAt = out.count
+  out += records
+  programs.append(
+    Program(
+      type: 4, flags: 4, offset: UInt64(notesAt), address: 0, fileBytes: UInt64(notes.count),
+      memoryBytes: UInt64(notes.count), alignment: 4))
+
+  var names: [UInt8] = [0]
+  struct Header {
+    var name: UInt32
+    var type: UInt32
+    var flags: UInt64
+    var address: UInt64
+    var offset: UInt64
+    var size: UInt64
+    var alignment: UInt64
+  }
+  func intern(_ text: String) -> UInt32 {
+    let at = UInt32(names.count)
+    names += Array(text.utf8) + [0]
+    return at
+  }
+  var headers: [Header] = []
+  for section in sections {
+    // Zero-fill sections occupy no file bytes; their offset is where the
+    // load's file bytes end.
+    let offset = section.fileBacked ? section.address : loads[section.segment]!.fileEnd
+    headers.append(
+      Header(
+        name: intern(section.name), type: section.type, flags: section.flags,
+        address: section.address, offset: offset, size: section.size,
+        alignment: section.alignment))
+  }
+  headers.append(
+    Header(
+      name: intern(".note.tessera"), type: 7, flags: 0, address: 0, offset: UInt64(notesAt),
+      size: UInt64(notes.count), alignment: 4))
+  headers.append(
+    Header(
+      name: intern(".tirload"), type: 1, flags: 0, address: 0, offset: UInt64(recordsAt),
+      size: UInt64(records.count), alignment: 8))
+  let namesHeaderName = intern(".shstrtab")
+  let namesFileAt = out.count
+  out += names
+  headers.append(
+    Header(
+      name: namesHeaderName, type: 3, flags: 0, address: 0, offset: UInt64(namesFileAt),
+      size: UInt64(names.count), alignment: 1))
+  while out.count % 8 != 0 { out.append(0) }
+  let tableAt = out.count
+  out += [UInt8](repeating: 0, count: 64)
+  for header in headers {
+    out += le32(header.name) + le32(header.type) + le64(header.flags) + le64(header.address)
+    out += le64(header.offset) + le64(header.size) + le32(0) + le32(0)
+    out += le64(header.alignment) + le64(0)
+  }
+
+  // ELF header and program headers in the otherwise empty first page.
+  var head: [UInt8] = [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  head += le16(3) + le16(architecture.machine) + le32(1) + le64(entry) + le64(64)
+  head += le64(UInt64(tableAt)) + le32(r.u32(48)) + le16(64) + le16(56)
+  head += le16(UInt16(programs.count)) + le16(64) + le16(UInt16(headers.count + 1))
+  head += le16(UInt16(headers.count))
+  for program in programs {
+    head += le32(program.type) + le32(program.flags) + le64(program.offset)
+    head += le64(program.address) + le64(program.address) + le64(program.fileBytes)
+    head += le64(program.memoryBytes) + le64(program.alignment)
+  }
+  out.replaceSubrange(0..<head.count, with: head)
+
+  // Build identifier over the final bytes with its own descriptor zero,
+  // then prove the artifact against the loader that will consume it.
+  let machine = architecture.machine
+  var buildID: [UInt8] = []
+  var accepted = false
+  out.withUnsafeBytes { raw in
+    let scratch = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: 64)
+    defer { scratch.deallocate() }
+    scratch.initialize(repeating: zeroChainingValue)
+    if let id = unsignedBuildID(raw, descriptor: buildIDAt..<(buildIDAt + 32), scratch: scratch) {
+      for word in [id.w0, id.w1, id.w2, id.w3, id.w4, id.w5, id.w6, id.w7] {
+        buildID += le32(word)
+      }
+    }
+  }
+  guard buildID.count == 32 else { throw .rejectedByLoader }
+  out.replaceSubrange(buildIDAt..<(buildIDAt + 32), with: buildID)
+  out.withUnsafeBytes { raw in
+    guard
+      let count = unsignedInspectionScratchCount(
+        raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+        requiresEntry: true)
+    else { return }
+    let scratch = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: count)
+    defer { scratch.deallocate() }
+    scratch.initialize(repeating: zeroChainingValue)
+    accepted =
+      inspectUnsignedArtifact(
+        raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+        requiresEntry: true, scratch: scratch) != nil
+  }
+  guard accepted else { throw .rejectedByLoader }
+  return LinkedKernelImage(
+    bytes: out,
+    layout: KernelImageLayout(
+      entry: entry, extents: extents, relativeRelocationCount: slots.count),
+    buildID: buildID)
+}

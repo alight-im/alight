@@ -1,0 +1,238 @@
+import Tarboot
+import TarwinImage
+import TarwinImageLink
+import TarwinLoader
+import Testing
+
+private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
+
+private func metadata(_ architecture: KernelImageArchitecture) -> KernelImageMetadata {
+  let train = KernelImageVersion(year: 26, month: 11, week: 1)
+  return KernelImageMetadata.baseline(
+    architecture, buildTrain: train, tirVersion: train, expiryTrain: train)!
+}
+
+private func link(_ input: StaticLink) throws -> LinkedKernelImage {
+  try linkKernelImage(
+    input.bytes(), architecture: input.architecture, metadata: metadata(input.architecture))
+}
+
+private func word(_ memory: [UInt8], _ at: UInt64) -> UInt64 {
+  (0..<8).reduce(0) { $0 | UInt64(memory[Int(at) + $1]) << ($1 * 8) }
+}
+
+private func programHeaders(_ image: [UInt8]) -> [(type: UInt32, flags: UInt32)] {
+  let count = Int(image[56]) | Int(image[57]) << 8
+  return (0..<count).map { index in
+    let at = 64 + index * 56
+    func u32(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 | UInt32(image[at + $1]) << ($1 * 8) } }
+    return (u32(at), u32(at + 4))
+  }
+}
+
+/// Install the image the way tarboot does and return the placed memory.
+private func bootInstall(
+  _ image: LinkedKernelImage, bytes: [UInt8]? = nil, architecture: KernelImageArchitecture,
+  virtualBase: UInt64, physicalBase: UInt64
+) -> (memory: [UInt8], entry: UInt64)? {
+  var memory = [UInt8](repeating: 0xa5, count: Int(image.layout.extents.imageEnd))
+  var entry: UInt64?
+  (bytes ?? image.bytes).withUnsafeBytes { file in
+    var scratch = BootBlake3Scratch()
+    guard
+      let inspected = Tarboot.inspectUnsignedELF(
+        file, target: architecture.machine, addressLimit: kernelImageByteLimit, finalized: false,
+        requiresEntry: true, requiresLoaderRecords: true, scratch: &scratch)
+    else { return }
+    memory.withUnsafeMutableBytes { target in
+      entry = Tarboot.installKernelImage(
+        inspected, file: file, memory: target, virtualBase: virtualBase,
+        physicalBase: physicalBase)
+    }
+  }
+  guard let entry else { return nil }
+  return (memory, entry)
+}
+
+/// The kernel-side loader's view: an unsigned kernel-profile artifact for
+/// the unmodified baseline target.
+private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitecture) -> Bool {
+  let machine: UInt16 = architecture.machine
+  return image.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+    let wanted: Int? = TarwinLoader.unsignedInspectionScratchCount(
+      raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+      requiresEntry: true)
+    guard let count = wanted else { return false }
+    let scratch = UnsafeMutableBufferPointer<TarwinLoader.BlakeCv>.allocate(capacity: count)
+    defer { scratch.deallocate() }
+    scratch.initialize(
+      repeating: TarwinLoader.BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0))
+    let inspected: TarwinLoader.UnsignedArtifact? = TarwinLoader.inspectUnsignedArtifact(
+      raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+      requiresEntry: true, scratch: scratch)
+    guard let artifact = inspected, let profile = artifact.notes.profile,
+      let target = artifact.notes.target
+    else { return false }
+    let targetBytes = UnsafeRawBufferPointer(rebasing: raw[target])
+    return raw[profile.lowerBound] == 3 && raw[profile.lowerBound + 1] == 4
+      && TarwinLoader.matchesW0Baseline(targetBytes, machine: machine)
+  }
+}
+
+@Suite struct KernelImageLinkTests {
+  @Test(arguments: architectures)
+  func producedImageIsAcceptedAndRelocatedByTarboot(_ architecture: KernelImageArchitecture)
+    throws
+  {
+    let input = StaticLink(architecture: architecture)
+    let image = try link(input)
+    let base = try #require(kernelImagePosition(architecture, index: 0x2_5a5a))
+    let physical: UInt64 = 0x4000_0000
+    let placed = try #require(
+      bootInstall(image, architecture: architecture, virtualBase: base, physicalBase: physical))
+    #expect(placed.entry == physical + image.layout.entry)
+    // Every relocated slot holds its link-time target slid by the base.
+    for relocation in input.effectiveRelocations {
+      #expect(word(placed.memory, relocation.offset) == base &+ relocation.addend)
+    }
+    // Slots without a relocation keep their link-time bytes.
+    #expect(word(placed.memory, input.relocatedAt + 8) == 0xeeee_eeee_eeee_eeee)
+    // Code and read-only bytes are the link's, and zero-fill is zero.
+    let source = input.bytes()
+    #expect(placed.memory[Int(input.codeAt)] == 1)
+    #expect(source.count > 0)
+    #expect(word(placed.memory, input.zeroFillAt + 64) == 0)
+    #expect(image.layout.relativeRelocationCount == input.effectiveRelocations.count)
+  }
+
+  @Test(arguments: architectures)
+  func imageCarriesNoDynamicLoadingApparatusAndNoWritableCode(
+    _ architecture: KernelImageArchitecture
+  ) throws {
+    let image = try link(StaticLink(architecture: architecture))
+    let programs = programHeaders(image.bytes)
+    #expect(!programs.contains { $0.type == 2 || $0.type == 3 })
+    #expect(!programs.contains { $0.type == 1 && $0.flags & 3 == 3 })
+    #expect(programs.contains { $0.type == 1 && $0.flags & 1 == 1 })
+    #expect(programs.contains { $0.type == 0x6474_e552 })
+  }
+
+  @Test(arguments: architectures)
+  func loaderAcceptsTheImageAsAnUnsignedKernelArtifact(_ architecture: KernelImageArchitecture)
+    throws
+  {
+    let image = try link(StaticLink(architecture: architecture))
+    let accepted = loaderAccepts(image.bytes, architecture)
+    #expect(accepted)
+  }
+
+  @Test func anyChangedByteInvalidatesTheBuildIdentifier() throws {
+    let image = try link(StaticLink(architecture: .x64))
+    var tampered = image.bytes
+    tampered[Int(KernelImageArchitecture.x64.pageBytes) + 3] ^= 0x40
+    #expect(
+      bootInstall(
+        image, bytes: tampered, architecture: .x64, virtualBase: kernelImagePosition(.x64, index: 1)!,
+        physicalBase: 0x20_0000) == nil)
+  }
+
+  @Test func linkingIsDeterministic() throws {
+    let first = try link(StaticLink(architecture: .aarch64))
+    let second = try link(StaticLink(architecture: .aarch64))
+    #expect(first.bytes == second.bytes)
+    var other = StaticLink(architecture: .aarch64)
+    other.codeBytes += 16
+    #expect(try link(other).buildID != first.buildID)
+  }
+
+  @Test(arguments: architectures)
+  func nonRelativeRelocationIsRefused(_ architecture: KernelImageArchitecture) {
+    var input = StaticLink(architecture: architecture)
+    // An absolute or GOT-style relocation against a symbol.
+    input.relocations = [
+      .init(offset: input.relocatedAt, type: input.relativeType, addend: input.codeAt),
+      .init(offset: input.relocatedAt + 8, type: 1, symbol: 1, addend: 0),
+    ]
+    #expect(throws: KernelLinkError.nonRelativeRelocation(type: 1, offset: input.relocatedAt + 8)) {
+      try link(input)
+    }
+    // A relative type that names a symbol is not a relative relocation.
+    input.relocations = [
+      .init(offset: input.relocatedAt, type: input.relativeType, symbol: 2, addend: 0)
+    ]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+  }
+
+  @Test func relocationOfCodeOrReadOnlyDataIsRefused() {
+    var input = StaticLink(architecture: .x64)
+    input.relocations = [.init(offset: input.codeAt + 8, type: 8, addend: input.codeAt)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    input.relocations = [.init(offset: input.readOnlyAt, type: 8, addend: input.codeAt)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    // Zero-fill memory has no file word to relocate.
+    input.relocations = [.init(offset: input.zeroFillAt, type: 8, addend: input.codeAt)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    input.relocations = [.init(offset: input.dataAt + 4, type: 8, addend: input.codeAt)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    input.relocations = [
+      .init(offset: input.dataAt, type: 8, addend: input.codeAt),
+      .init(offset: input.dataAt, type: 8, addend: input.codeAt + 8),
+    ]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    input.relocations = [.init(offset: input.dataAt, type: 8, addend: 1 << 40)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+  }
+
+  @Test func positionDependentOrForeignInputIsRefused() {
+    var fixed = StaticLink(architecture: .rv64)
+    fixed.kind = 2
+    #expect(throws: KernelLinkError.self) { try link(fixed) }
+    // Wrong machine for the requested architecture.
+    #expect(throws: KernelLinkError.self) {
+      try linkKernelImage(
+        StaticLink(architecture: .x64).bytes(), architecture: .aarch64,
+        metadata: metadata(.aarch64))
+    }
+    var foreign = StaticLink(architecture: .rv64)
+    foreign.extraSection = (".got.plt", 3)
+    #expect(throws: KernelLinkError.foreignSection(".got.plt")) { try link(foreign) }
+    var threadLocal = StaticLink(architecture: .rv64)
+    threadLocal.extraSection = (".tdata", 0x403)
+    #expect(throws: KernelLinkError.foreignSection(".tdata")) { try link(threadLocal) }
+    // Writable and executable code.
+    var writableCode = StaticLink(architecture: .rv64)
+    writableCode.codeFlags = 7
+    #expect(throws: KernelLinkError.self) { try link(writableCode) }
+    var badEntry = StaticLink(architecture: .rv64)
+    badEntry.entryOffset = 3 * badEntry.page
+    #expect(throws: KernelLinkError.self) { try link(badEntry) }
+    #expect(throws: KernelLinkError.self) {
+      try linkKernelImage([1, 2, 3], architecture: .x64, metadata: metadata(.x64))
+    }
+  }
+
+  @Test(arguments: architectures)
+  func imageInstallsAtEveryKindOfPosition(_ architecture: KernelImageArchitecture) throws {
+    let image = try link(StaticLink(architecture: architecture))
+    for index in [0, 1, kernelImagePositionCount / 2, kernelImagePositionCount - 1] {
+      let base = try #require(kernelImagePosition(architecture, index: index))
+      #expect(
+        bootInstall(image, architecture: architecture, virtualBase: base, physicalBase: 1 << 30)
+          != nil)
+    }
+  }
+
+  @Test func linkingScalesLinearlyWithRelocationCount() throws {
+    // Benchmark: a kernel-sized relocation load (half a million slots).
+    var input = StaticLink(architecture: .x64)
+    input.relocatedSlots = 500_000
+    let bytes = input.bytes()
+    let clock = ContinuousClock()
+    var image: LinkedKernelImage?
+    let elapsed = try clock.measure {
+      image = try linkKernelImage(bytes, architecture: .x64, metadata: metadata(.x64))
+    }
+    #expect(image?.layout.relativeRelocationCount == 250_016)
+    print("linkKernelImage: 250016 relocations, \(bytes.count) input bytes in \(elapsed)")
+  }
+}

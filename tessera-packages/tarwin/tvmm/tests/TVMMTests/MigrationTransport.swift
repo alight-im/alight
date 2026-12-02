@@ -1,0 +1,294 @@
+import Testing
+
+@testable import TVMM
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func transportKey() -> MigrationAuthenticationKey {
+  MigrationAuthenticationKey([UInt8](repeating: 0x5a, count: 32))!
+}
+
+private func transportPage(_ page: UInt64) -> [UInt8] {
+  [UInt8](repeating: UInt8(truncatingIfNeeded: page &+ 1), count: 4096)
+}
+
+private func transportNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+@Test func authenticatedMemoryTransportMovesACompleteImageAcrossOneConcatenatedStream() throws {
+  let key = transportKey()
+  var envelopes: [[UInt8]] = []
+  let emitted = emitAuthenticatedMigrationMemoryFrames(
+    epoch: 12, firstSequence: 0, firstPage: 0, pageCount: 2, pageShift: 12, key: key,
+    read: { page in transportPage(page) },
+    emit: { frame, envelope in
+      #expect(frame.sequence == UInt64(envelopes.count))
+      envelopes.append(envelope)
+      return true
+    })
+  #expect(emitted)
+  #expect(envelopes.count == 1)
+
+  let finish = MigrationFrame(epoch: 12, sequence: 1, pageShift: 12, content: .finish)
+  envelopes.append(try #require(sealAuthenticatedMigrationMemoryFrame(key: key, frame: finish)))
+  let stream = envelopes.reduce(into: [UInt8]()) { $0.append(contentsOf: $1) }
+
+  var receiver = try #require(
+    MigrationMemoryReceiver(epoch: 12, memoryBytes: 2 * 4096, pageShift: 12))
+  var destination = [UInt8](repeating: 0, count: 2 * 4096)
+  var writes = 0
+  var position = 0
+  while position < stream.count {
+    switch acceptAuthenticatedMigrationMemoryEnvelope(
+      key: key, bytes: Array(stream[position...]), receiver: &receiver,
+      write: { offset, bytes in
+        writes += 1
+        guard offset <= UInt64(destination.count),
+          bytes.count <= destination.count - Int(offset)
+        else { return false }
+        destination.replaceSubrange(Int(offset)..<(Int(offset) + bytes.count), with: bytes)
+        return true
+      })
+    {
+    case .success(let consumed):
+      #expect(consumed > 0)
+      position += consumed
+    case .failure(let error):
+      Issue.record("authenticated memory stream was rejected: \(error)")
+      return
+    }
+  }
+
+  #expect(position == stream.count)
+  #expect(writes == 1)
+  #expect(receiver.finished)
+  #expect(Array(destination[0..<4096]) == transportPage(0))
+  #expect(Array(destination[4096..<8192]) == transportPage(1))
+}
+
+@Test func authenticatedMemoryTransportLeavesBackpressuredSequenceForRetransmission() throws {
+  let key = transportKey()
+  let run = try #require(MigrationMemoryRun(firstPage: 0, pageCount: 1))
+  let frame = MigrationFrame(
+    epoch: 3, sequence: 0, pageShift: 12, content: .memory(run, transportPage(0)))
+  let envelope = try #require(sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame))
+  var receiver = try #require(
+    MigrationMemoryReceiver(epoch: 3, memoryBytes: 4096, pageShift: 12))
+
+  var ready = false
+  var writes = 0
+  func write(_: UInt64, _: [UInt8]) -> Bool {
+    writes += 1
+    return ready
+  }
+
+  #expect(
+    acceptAuthenticatedMigrationMemoryEnvelope(
+      key: key, bytes: envelope, receiver: &receiver, write: write)
+      == .failure(.receiverRejected))
+  #expect(receiver.nextSequence == 0 && writes == 1)
+
+  ready = true
+  switch acceptAuthenticatedMigrationMemoryEnvelope(
+    key: key, bytes: envelope, receiver: &receiver, write: write)
+  {
+  case .success(let consumed): #expect(consumed == envelope.count)
+  case .failure(let error): Issue.record("retransmitted frame was rejected: \(error)")
+  }
+  #expect(receiver.nextSequence == 1 && writes == 2)
+
+  // Exactly the same authenticated bytes remain a replay after acceptance.
+  // Authentication succeeds, but no second memory effect or sequence advance
+  // can occur.
+  #expect(
+    acceptAuthenticatedMigrationMemoryEnvelope(
+      key: key, bytes: envelope, receiver: &receiver, write: write)
+      == .failure(.receiverRejected))
+  #expect(receiver.nextSequence == 1 && writes == 2)
+}
+
+@Test func authenticatedMemoryTransportAuthenticatesBeforeAnyWrite() throws {
+  let key = transportKey()
+  let run = try #require(MigrationMemoryRun(firstPage: 0, pageCount: 1))
+  let frame = MigrationFrame(
+    epoch: 5, sequence: 0, pageShift: 12, content: .memory(run, transportPage(0)))
+  var envelope = try #require(sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame))
+  envelope[envelope.count - 1] ^= 1
+  var receiver = try #require(
+    MigrationMemoryReceiver(epoch: 5, memoryBytes: 4096, pageShift: 12))
+  var writes = 0
+
+  #expect(
+    acceptAuthenticatedMigrationMemoryEnvelope(
+      key: key, bytes: envelope, receiver: &receiver,
+      write: { _, _ in
+        writes += 1
+        return true
+      }) == .failure(.envelope(.authenticationFailed)))
+  #expect(writes == 0 && receiver.nextSequence == 0)
+}
+
+@Test func authenticatedStateTransportMovesEveryOwnerExactlyOnce() throws {
+  let key = transportKey()
+  var envelopes: [[UInt8]] = []
+  let emitted = emitAuthenticatedMigrationStateFrames(
+    epoch: 14, firstSequence: 0, cpuCount: 2, requiredDevices: 0b0101, key: key,
+    cpuState: { index in [UInt8(index + 1), 0xaa] },
+    deviceState: { index in index == 0 ? [] : [0xbb, UInt8(index)] },
+    emit: { _, envelope in
+      envelopes.append(envelope)
+      return true
+    })
+  #expect(emitted)
+  #expect(envelopes.count == 5)
+
+  var receiver = try #require(
+    MigrationStateReceiver(epoch: 14, cpuCount: 2, requiredDevices: 0b0101))
+  var applied: [MigrationStateFrameContent] = []
+  let stream = envelopes.reduce(into: [UInt8]()) { $0.append(contentsOf: $1) }
+  var position = 0
+  while position < stream.count {
+    switch acceptAuthenticatedMigrationStateEnvelope(
+      key: key, bytes: Array(stream[position...]), receiver: &receiver,
+      apply: { content in
+        applied.append(content)
+        return true
+      })
+    {
+    case .success(let consumed): position += consumed
+    case .failure(let error):
+      Issue.record("authenticated state stream was rejected: \(error)")
+      return
+    }
+  }
+
+  #expect(position == stream.count)
+  #expect(receiver.finished)
+  #expect(
+    applied == [
+      .cpu(index: 0, payload: [1, 0xaa]),
+      .cpu(index: 1, payload: [2, 0xaa]),
+      .device(index: 0, payload: []),
+      .device(index: 2, payload: [0xbb, 2]),
+      .finish,
+    ])
+}
+
+@Test func authenticatedStateTransportLeavesBackpressuredSequenceForRetransmission() throws {
+  let key = transportKey()
+  let frame = MigrationStateFrame(
+    epoch: 16, sequence: 0, content: .cpu(index: 0, payload: [0xcc]))
+  let envelope = try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: frame))
+  var receiver = try #require(
+    MigrationStateReceiver(epoch: 16, cpuCount: 1, requiredDevices: 0))
+  var ready = false
+  var attempts = 0
+  func apply(_: MigrationStateFrameContent) -> Bool {
+    attempts += 1
+    return ready
+  }
+
+  #expect(
+    acceptAuthenticatedMigrationStateEnvelope(
+      key: key, bytes: envelope, receiver: &receiver, apply: apply)
+      == .failure(.receiverRejected))
+  #expect(receiver.nextSequence == 0 && attempts == 1)
+
+  ready = true
+  switch acceptAuthenticatedMigrationStateEnvelope(
+    key: key, bytes: envelope, receiver: &receiver, apply: apply)
+  {
+  case .success(let consumed): #expect(consumed == envelope.count)
+  case .failure(let error): Issue.record("retransmitted state frame was rejected: \(error)")
+  }
+  #expect(receiver.nextSequence == 1 && attempts == 2)
+}
+
+@Test func authenticatedDirtyTransportPreservesResumeSequenceAndFrameFacts() throws {
+  let key = transportKey()
+  var words = [UInt64](repeating: 0, count: 1)
+  words[0] = 0b10011
+  var frames: [MigrationFrame] = []
+  var envelopes: [[UInt8]] = []
+  let emitted = emitAuthenticatedMigrationDirtyFrames(
+    epoch: 18, firstSequence: 7, words: words, firstPage: 0, pageCount: 8,
+    pageShift: 12, key: key,
+    read: { page in transportPage(page) },
+    emit: { frame, envelope in
+      frames.append(frame)
+      envelopes.append(envelope)
+      return true
+    })
+  #expect(emitted)
+  #expect(frames.map(\.sequence) == [7, 8])
+
+  for (frame, envelope) in zip(frames, envelopes) {
+    switch openExactAuthenticatedMigrationMemoryFrame(key: key, bytes: envelope) {
+    case .success(let decoded): #expect(decoded == frame)
+    case .failure(let error): Issue.record("dirty envelope did not authenticate: \(error)")
+    }
+  }
+  guard case .memory(let firstRun, _) = frames[0].content,
+    case .memory(let secondRun, _) = frames[1].content
+  else {
+    Issue.record("dirty emission did not produce memory frames")
+    return
+  }
+  #expect(firstRun.firstPage == 0 && firstRun.pageCount == 2)
+  #expect(secondRun.firstPage == 4 && secondRun.pageCount == 1)
+}
+
+/// The integrated seal/open/receiver path does fixed work for one fixed-size
+/// frame. Accepting more migration history must not make the next frame more
+/// expensive, even when a page is legitimately dirtied and redelivered.
+@Test func authenticatedMigrationTransportCostDoesNotGrowWithFrameHistory() throws {
+  let key = transportKey()
+  var receiver = try #require(
+    MigrationMemoryReceiver(epoch: 21, memoryBytes: 4096, pageShift: 12))
+  var destination = [UInt8](repeating: 0, count: 4096)
+  let payload = transportPage(0)
+  let run = try #require(MigrationMemoryRun(firstPage: 0, pageCount: 1))
+  let iterations = 1_000
+  let batch = 100
+  var batchTimes: [UInt64] = []
+  var accepted = 0
+  var start = transportNanoseconds()
+
+  for iteration in 0..<iterations {
+    let frame = MigrationFrame(
+      epoch: 21, sequence: UInt64(iteration), pageShift: 12,
+      content: .memory(run, payload))
+    guard let envelope = sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame),
+      case .success = acceptAuthenticatedMigrationMemoryEnvelope(
+        key: key, bytes: envelope, receiver: &receiver,
+        write: { offset, bytes in
+          guard offset == 0, bytes.count == destination.count else { return false }
+          destination.replaceSubrange(0..<destination.count, with: bytes)
+          return true
+        })
+    else { continue }
+    accepted += 1
+    if (iteration + 1) % batch == 0 {
+      let end = transportNanoseconds()
+      batchTimes.append(end - start)
+      start = end
+    }
+  }
+
+  #expect(accepted == iterations)
+  let halves = batchTimes.count / 2
+  // Minima are the scaling evidence under a shared CI host: interference can
+  // only add time to a batch, so compare the least-interfered early and late
+  // fixed-size operations rather than treating scheduler noise as crypto cost.
+  let early = batchTimes[..<halves].min() ?? 0
+  let late = batchTimes[halves...].min() ?? 0
+  print("authenticated migration transport batch times (ns per \(batch)): \(batchTimes)")
+  #expect(late <= max(early * 2, 2_000_000))
+}

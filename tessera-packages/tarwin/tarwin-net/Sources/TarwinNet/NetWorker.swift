@@ -134,6 +134,41 @@ public final class NetWorker {
   /// use; the network service updates them whenever address policy changes.
   private var interfaceAddresses: [InterfaceAddress] = []
 
+  /// One attached packet filter. The handler is the probe dispatcher or a
+  /// composition test double; this layer never executes unverified native
+  /// code itself. Order is attachment order, which is the network service's
+  /// rule ordering for this interface generation.
+  private struct PacketFilterAttachment {
+    let token: UInt64
+    let direction: PacketFilterDirection
+    let handler: (PacketFilterContext) -> PacketFilterVerdict
+  }
+  /// Owner-fixed bound on simultaneous attachments per worker generation.
+  /// The bound keeps hook-chain memory and worst-case chain iteration fixed
+  /// kernel facts; the signed probe's own instruction budget is enforced by
+  /// tarwin-probe before the handler ever runs here.
+  public static let packetFilterLimit = 64
+  private var packetFilters: [PacketFilterAttachment] = []
+  private var ingressPacketFilterCount = 0
+  private var egressPacketFilterCount = 0
+  /// Composition consumer for mark metadata. The worker invokes it once for
+  /// the mark verdict that terminates a chain; the mark also travels in
+  /// NetEgress for egress/tunnel consumers. It is intentionally opaque —
+  /// the network service owns what a mark means.
+  public var packetMarkSink: ((PacketFilterContext, UInt64) -> Void)?
+
+  enum PacketFilterOutcome {
+    case pass(mark: UInt64)
+    case drop
+    case redirect(UInt64)
+  }
+
+  private enum TunnelCaptureResult {
+    case captured
+    case backpressure
+    case unavailable
+  }
+
   public init(
     capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
     entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
@@ -224,6 +259,160 @@ public final class NetWorker {
   /// stores only the current facts and never derives them from traffic.
   public func updateInterfaceAddresses(_ addresses: [InterfaceAddress]) {
     interfaceAddresses = addresses
+  }
+
+  // MARK: - packet-filter hooks (§21.3, §27.3)
+
+  /// Attach one packet filter to this worker generation. `hookToken` is the
+  /// exact nonzero hook-point identity the probe attachment machinery signs
+  /// and resolves; tokens are unique across both directions so a detached
+  /// hook cannot be confused with another attachment. Array order is
+  /// evaluation order. False refuses a zero/duplicate token or the fixed
+  /// attachment bound without changing the chain.
+  @discardableResult
+  public func attachPacketFilter(
+    hookToken: UInt64, direction: PacketFilterDirection,
+    handler: @escaping (PacketFilterContext) -> PacketFilterVerdict
+  ) -> Bool {
+    guard hookToken != 0, packetFilters.count < Self.packetFilterLimit,
+      !packetFilters.contains(where: { $0.token == hookToken })
+    else { return false }
+    packetFilters.append(PacketFilterAttachment(
+      token: hookToken, direction: direction, handler: handler))
+    switch direction {
+    case .ingress: ingressPacketFilterCount += 1
+    case .egress: egressPacketFilterCount += 1
+    }
+    return true
+  }
+
+  /// Detach one live filter exactly once. Packets already serialized before
+  /// this call in the owning network task are unaffected; because the task
+  /// itself performs detach, no handler can be executing concurrently here.
+  @discardableResult
+  public func detachPacketFilter(hookToken: UInt64) -> Bool {
+    guard let index = packetFilters.firstIndex(where: { $0.token == hookToken })
+    else { return false }
+    let attachment = packetFilters.remove(at: index)
+    switch attachment.direction {
+    case .ingress: ingressPacketFilterCount -= 1
+    case .egress: egressPacketFilterCount -= 1
+    }
+    return true
+  }
+
+  /// Resolution rule a probe dispatcher must use before accepting redirect:
+  /// the identifier names a live tunnel endpoint of this interface
+  /// generation. Tunnel endpoints are the endpoint kind whose transport unit
+  /// is already an IP packet; a stream or datagram endpoint cannot honestly
+  /// consume an arbitrary redirected interface packet as transport state.
+  public func packetFilterRedirectEndpointValid(_ endpoint: UInt64) -> Bool {
+    guard endpoint != 0, case .tunnel? = endpoints[endpoint], tunnels[endpoint] != nil
+    else { return false }
+    return true
+  }
+
+  /// Number of live hooks in one direction. Exposed for composition tests
+  /// and for zero-copy publication decisions without scanning the chain.
+  public func packetFilterCount(_ direction: PacketFilterDirection) -> Int {
+    switch direction {
+    case .ingress: return ingressPacketFilterCount
+    case .egress: return egressPacketFilterCount
+    }
+  }
+
+  func evaluatePacketFilters(
+    bytes: [UInt8], direction: PacketFilterDirection, flow: UInt64?
+  ) -> PacketFilterOutcome {
+    guard packetFilterCount(direction) != 0 else { return .pass(mark: 0) }
+    // Egress transports already paid for their exact 5-tuple queue identity;
+    // do not hash the packet again merely to expose the same scalar context.
+    // Ingress has no upstream identity, so its first hook hit derives it here.
+    let facts = packetFilterFacts(bytes, includeFlow: flow == nil)
+    let context = PacketFilterContext(
+      interface: interface, direction: direction, bytes: bytes,
+      transportProtocol: facts.transportProtocol, flow: flow ?? facts.flow)
+    for attachment in packetFilters where attachment.direction == direction {
+      switch attachment.handler(context) {
+      case .pass:
+        continue
+      case .drop:
+        return .drop
+      case .redirect(let endpoint):
+        return .redirect(endpoint)
+      case .mark(let mark):
+        packetMarkSink?(context, mark)
+        return .pass(mark: mark)
+      }
+    }
+    return .pass(mark: 0)
+  }
+
+  private func withPacketMark(_ egress: NetEgress, _ mark: UInt64) -> NetEgress {
+    guard mark != egress.packetMark else { return egress }
+    return NetEgress(
+      connection: egress.connection, bytes: egress.bytes, notBefore: egress.notBefore,
+      flow: egress.flow, background: egress.background,
+      tcpSegmentSize: egress.tcpSegmentSize, packetMark: mark)
+  }
+
+  /// Capture one egress into a live tunnel endpoint. This is the shared
+  /// mechanism for destination-prefix VPN selection and packet-filter
+  /// redirect verdicts: bounded atomic handoff, checksum-seed completion,
+  /// TSO expansion and pacing/QoS metadata preservation are inseparable.
+  private func captureInTunnel(
+    _ egress: NetEgress, koid: UInt64, checksumSeed: Bool
+  ) -> TunnelCaptureResult {
+    guard var tunnel = tunnels[koid] else { return .unavailable }
+    var batch = [egress]
+    if egress.tcpSegmentSize > 0 {
+      // Tunnel endpoints consume real inner IP packets, not a link-layer
+      // pre-segmentation representation. Expand the superframe here and
+      // accept the expansion atomically; if the endpoint queue cannot hold
+      // every segment, the connection remains retryable exactly as though
+      // the physical interface had declined the original frame.
+      guard let segments = tcpSoftwareSegments(egress.bytes, segmentSize: Int(egress.tcpSegmentSize))
+      else { return .backpressure }
+      batch = segments.map {
+        NetEgress(
+          connection: egress.connection, bytes: $0, notBefore: egress.notBefore,
+          flow: egress.flow, background: egress.background, packetMark: egress.packetMark)
+      }
+    }
+    guard tunnel.canEnqueueAll(batch) else { return .backpressure }
+    for packet in batch {
+      let segmentedExpansion = batch.count > 1
+      guard tunnel.enqueue(
+        packet,
+        finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
+        finishUdpChecksum: checksumSeed && pump.udpChecksumOffload)
+      else { return .backpressure }
+    }
+    tunnels[koid] = tunnel
+    markSignalDirty(koid)
+    return .captured
+  }
+
+  /// Ingress hook application. True means ordinary input continues. False
+  /// means the hook consumed the interface unit — either intentional filter
+  /// loss or a redirect into a tunnel endpoint. Redirect handoff fullness is
+  /// loss on ingress because there is no transport publication to retry.
+  private func ingressPacketFilterAdmits(_ frame: [UInt8], at now: UInt64) -> Bool {
+    guard ingressPacketFilterCount != 0 else { return true }
+    switch evaluatePacketFilters(bytes: frame, direction: .ingress, flow: nil) {
+    case .pass:
+      return true
+    case .drop:
+      return false
+    case .redirect(let endpoint):
+      guard packetFilterRedirectEndpointValid(endpoint) else { return false }
+      let facts = packetFilterFacts(frame)
+      let redirected = NetEgress(
+        connection: 0, bytes: frame, notBefore: now,
+        flow: facts.flow == 0 ? 1 : facts.flow, background: false)
+      _ = captureInTunnel(redirected, koid: endpoint, checksumSeed: false)
+      return false
+    }
   }
 
   /// The unspecified address of either IP family is a wildcard binding,
@@ -1871,6 +2060,11 @@ public final class NetWorker {
     }
     guard let mailbox = pumpMailbox(koid) else { return .failed(.unknownEndpoint) }
     guard let bridge else { return .unavailable }
+    // Packet-filter probes receive bounded access to the exact contiguous
+    // interface unit. A scatter pin cannot provide that byte accessor without
+    // another user-memory translation layer, so filtered egress uses the
+    // ordinary contiguous publication path instead of bypassing policy.
+    guard egressPacketFilterCount == 0 else { return .unavailable }
     guard payloadBytes > 0,
       let destination = wireRemote(for: koid, surface: destination),
       let local = endpointWireSource(
@@ -2669,6 +2863,12 @@ public final class NetWorker {
         tunnels[source] = tunnel
         markSignalDirty(source)
       }
+      // Packet-filter probes are the first network consumer of an ingress
+      // interface unit. They run before GRO splitting, reassembly or
+      // transport demux because those stages would change the packet shape
+      // the interface delivered. A consuming verdict never falls through
+      // to ordinary demux.
+      guard ingressPacketFilterAdmits(frame, at: now) else { continue }
       // A driver-reported coalesced train never enters the wire chain as
       // one frame: its merged payload is not a valid singleton datagram.
       // Splitting re-heads each slice into an independent wire packet and
@@ -2748,7 +2948,8 @@ public final class NetWorker {
         icmp6ErrorSource: { replyDestination, originalDestination in
           self.icmp6ErrorSource(
             replyDestination: replyDestination, originalDestination: originalDestination, at: now)
-        })
+        },
+        inputFilter: { self.ingressPacketFilterAdmits($0, at: now) })
     }
 
     adoptPumpSessions()
@@ -2811,40 +3012,31 @@ public final class NetWorker {
   /// the interface seed contract when its checksum offload is enabled; raw
   /// endpoints pass false because their transport bytes are wire-exact user
   /// data rather than kernel checksum seeds.
-  private func publishEgressWithProvenance(_ egress: NetEgress, checksumSeed: Bool) -> Bool {
+  private func publishEgressWithProvenance(_ original: NetEgress, checksumSeed: Bool) -> Bool {
+    var egress = original
+    // §21.3 packet filters run before VPN selection or interface queueing.
+    // A drop is intentional filter loss and therefore a consumed publication
+    // (true), never transport backpressure that would retry the same packet
+    // forever. Redirect reuses the tunnel capture path; a missing or wrong
+    // endpoint kind fails closed as a drop, while a live full tunnel remains
+    // ordinary egress backpressure for reliable transports.
+    if egressPacketFilterCount != 0 {
+      switch evaluatePacketFilters(bytes: egress.bytes, direction: .egress, flow: egress.flow) {
+      case .pass(let mark):
+        egress = withPacketMark(egress, mark)
+      case .drop:
+        return true
+      case .redirect(let endpoint):
+        guard packetFilterRedirectEndpointValid(endpoint) else { return true }
+        return captureInTunnel(egress, koid: endpoint, checksumSeed: checksumSeed) == .captured
+      }
+    }
     // §21.3.3 traffic selection happens before every physical transmission
     // path, including loopback reinjection. A selected packet never leaks
     // onto the interface because the tunnel queue is full or the endpoint
     // is mid-teardown: publication failure is transport backpressure/loss.
     if let koid = tunnelRoutes.tunnel(forPacket: egress.bytes) {
-      guard var tunnel = tunnels[koid] else { return false }
-      var batch = [egress]
-      if egress.tcpSegmentSize > 0 {
-        // Tunnel endpoints consume real inner IP packets, not a link-layer
-        // pre-segmentation representation. Expand the superframe here and
-        // accept the expansion atomically; if the endpoint queue cannot hold
-        // every segment, the connection remains retryable exactly as though
-        // the physical interface had declined the original frame.
-        guard let segments = tcpSoftwareSegments(egress.bytes, segmentSize: Int(egress.tcpSegmentSize))
-        else { return false }
-        batch = segments.map {
-          NetEgress(
-            connection: egress.connection, bytes: $0, notBefore: egress.notBefore,
-            flow: egress.flow, background: egress.background)
-        }
-      }
-      guard tunnel.canEnqueueAll(batch) else { return false }
-      for packet in batch {
-        let segmentedExpansion = batch.count > 1
-        guard tunnel.enqueue(
-          packet,
-          finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
-          finishUdpChecksum: checksumSeed && pump.udpChecksumOffload)
-        else { return false }
-      }
-      tunnels[koid] = tunnel
-      markSignalDirty(koid)
-      return true
+      return captureInTunnel(egress, koid: koid, checksumSeed: checksumSeed) == .captured
     }
     // Checksum-offload marking uses the same egress-path provenance as
     // tunnel completion. Raw endpoints may intentionally emit complete or

@@ -274,8 +274,15 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       info.format = 0
     }
 
-    let selection = selectProtectedBootSlot(
-      &protectedStore, recoveryRequested: firmware.recoveryKeyRequested())
+    // The state is read once more inside selection; this copy only decides
+    // whether leaving the active slot is the TARWIN-B0003 fallback. A key
+    // request selects recovery without consulting slot state at all.
+    let recoveryKey = firmware.recoveryKeyRequested()
+    let stateBeforeSelection = recoveryKey ? nil : protectedStore.read()
+    let selection = selectProtectedBootSlot(&protectedStore, recoveryRequested: recoveryKey)
+    if let fallback = bootDiagnostic(forSelection: selection, before: stateBeforeSelection) {
+      firmware.report(fallback)
+    }
     if case .persistenceUncertain = selection { return .selectionUnavailable }
     guard
       let bootPair = readSelectedUEFIBootSetPair(
@@ -335,6 +342,9 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       })
 
     guard case .prepared = preparation else {
+      // TARWIN-B0001/B0002: the set is rejected with nothing measured,
+      // installed or entered, and the console names why.
+      if let rejection = bootDiagnostic(for: preparation) { firmware.report(rejection) }
       return uefiPreparationFailure(preparation)
     }
     guard let kernelReservation = ownedKernel else { return .kernelReservationUnavailable }
