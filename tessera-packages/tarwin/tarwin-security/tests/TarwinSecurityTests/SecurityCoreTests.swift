@@ -7,6 +7,10 @@ private func measurement(_ seed: UInt64) -> Measurement256 {
   Measurement256(w0: seed, w1: seed &+ 0x10, w2: seed &+ 0x20, w3: seed &+ 0x30)
 }
 
+private func attestationNonce(_ seed: UInt8 = 1) -> [UInt8] {
+  (0..<attestationNonceMinimumBytes).map { seed &+ UInt8($0) }
+}
+
 private func bootMeasurements(_ seed: UInt64 = 1) -> BootMeasurements {
   BootMeasurements(
     bootSet: measurement(seed), bootConfiguration: measurement(seed &+ 1), earlyProcesses: measurement(seed &+ 2),
@@ -183,7 +187,7 @@ final class SecurityCoreTests: XCTestCase {
     let measurements = bootMeasurements()
     let mode = InstallationMode(kind: .standard, developerMode: true, debugImage: false)
     let statement = AttestationStatement(
-      bootMeasurements: measurements, nonce: [1, 2, 3], identityCertificate: [4], quote: [5],
+      bootMeasurements: measurements, nonce: attestationNonce(1), identityCertificate: [4], quote: [5],
       mode: mode)
     guard let catalog = AttestationMeasurementCatalog([measurements]) else {
       XCTFail("one measurement set must form a valid catalog")
@@ -191,25 +195,25 @@ final class SecurityCoreTests: XCTestCase {
     }
     XCTAssertTrue(
       validAttestation(
-        statement, expectedNonce: [1, 2, 3], trustedMeasurements: catalog,
+        statement, expectedNonce: attestationNonce(1), trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: true, measuredDebugImage: false,
         quoteValid: { $0.quote == [5] }, identityChainValid: { $0 == [4] }))
     XCTAssertFalse(
       validAttestation(
-        statement, expectedNonce: [1, 2, 4], trustedMeasurements: catalog,
+        statement, expectedNonce: attestationNonce(2), trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: true, measuredDebugImage: false,
         quoteValid: { _ in true }, identityChainValid: { _ in true }))
     XCTAssertFalse(
       validAttestation(
-        statement, expectedNonce: [1, 2, 3], trustedMeasurements: catalog,
+        statement, expectedNonce: attestationNonce(1), trustedMeasurements: catalog,
         certifiedReleaseRoot: true, enrolledUserRoot: false,
         measuredDeveloperMode: true, measuredDebugImage: false,
         quoteValid: { _ in true }, identityChainValid: { _ in true }))
     XCTAssertFalse(
       validAttestation(
-        statement, expectedNonce: [1, 2, 3], trustedMeasurements: catalog,
+        statement, expectedNonce: attestationNonce(1), trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: false, measuredDebugImage: false,
         quoteValid: { _ in true }, identityChainValid: { _ in true }))
@@ -242,7 +246,7 @@ final class SecurityCoreTests: XCTestCase {
         mode: statement.mode)
       XCTAssertFalse(
         validAttestation(
-          wrongStatement, expectedNonce: [1, 2, 3], trustedMeasurements: catalog,
+          wrongStatement, expectedNonce: attestationNonce(1), trustedMeasurements: catalog,
           certifiedReleaseRoot: false, enrolledUserRoot: true,
           measuredDeveloperMode: true, measuredDebugImage: false,
           quoteValid: { _ in true }, identityChainValid: { _ in true }))
@@ -296,17 +300,17 @@ final class SecurityCoreTests: XCTestCase {
     let measurements = bootMeasurements()
     let mode = InstallationMode(kind: .standard, developerMode: true, debugImage: true)
     let statement = AttestationStatement(
-      bootMeasurements: measurements, nonce: [9, 8, 7], identityCertificate: [1, 2, 3, 4],
+      bootMeasurements: measurements, nonce: attestationNonce(9), identityCertificate: [1, 2, 3, 4],
       quote: [5, 6], mode: mode)
     let catalog = AttestationMeasurementCatalog([measurements])!
-    let transcriptBytes = try! XCTUnwrap(attestationTranscriptByteCount(nonceBytes: 3, identityCertificateBytes: 4))
-    XCTAssertEqual(transcriptBytes, 199)
+    let transcriptBytes = try! XCTUnwrap(attestationTranscriptByteCount(nonceBytes: statement.nonce.count, identityCertificateBytes: 4))
+    XCTAssertEqual(transcriptBytes, 212)
     var transcriptStorage = [UInt8](repeating: 0, count: transcriptBytes)
     var quotedTranscript: [UInt8] = []
     var quotedQuote: [UInt8] = []
     let accepted = transcriptStorage.withUnsafeMutableBytes { storage in
       validBoundAttestation(
-        statement, expectedNonce: [9, 8, 7], trustedMeasurements: catalog,
+        statement, expectedNonce: attestationNonce(9), trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: true, measuredDebugImage: true,
         transcriptStorage: storage,
@@ -324,15 +328,15 @@ final class SecurityCoreTests: XCTestCase {
     XCTAssertEqual(quotedTranscript[21], 0)
     XCTAssertEqual(quotedTranscript[182], 1)
     XCTAssertEqual(quotedTranscript[183], 3)
-    XCTAssertEqual(Array(quotedTranscript[184..<188]), [3, 0, 0, 0])
-    XCTAssertEqual(Array(quotedTranscript[188..<191]), [9, 8, 7])
-    XCTAssertEqual(Array(quotedTranscript[191..<195]), [4, 0, 0, 0])
-    XCTAssertEqual(Array(quotedTranscript[195..<199]), [1, 2, 3, 4])
+    XCTAssertEqual(Array(quotedTranscript[184..<188]), [UInt8(attestationNonceMinimumBytes), 0, 0, 0])
+    XCTAssertEqual(Array(quotedTranscript[188..<204]), attestationNonce(9))
+    XCTAssertEqual(Array(quotedTranscript[204..<208]), [4, 0, 0, 0])
+    XCTAssertEqual(Array(quotedTranscript[208..<212]), [1, 2, 3, 4])
 
     var quoteCalled = false
     let rejected = transcriptStorage.withUnsafeMutableBytes { storage in
       validBoundAttestation(
-        statement, expectedNonce: [9, 8, 8], trustedMeasurements: catalog,
+        statement, expectedNonce: attestationNonce(10), trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: true, measuredDebugImage: true,
         transcriptStorage: storage,
@@ -346,11 +350,65 @@ final class SecurityCoreTests: XCTestCase {
     XCTAssertFalse(quoteCalled)
   }
 
+  func testAttestationNoncePolicyBoundsChallengerControlledTranscripts() {
+    let certificate: [UInt8] = [1]
+    XCTAssertNil(
+      attestationTranscriptByteCount(
+        nonceBytes: attestationNonceMinimumBytes - 1, identityCertificateBytes: certificate.count))
+    XCTAssertNotNil(
+      attestationTranscriptByteCount(
+        nonceBytes: attestationNonceMinimumBytes, identityCertificateBytes: certificate.count))
+    XCTAssertNotNil(
+      attestationTranscriptByteCount(
+        nonceBytes: attestationNonceMaximumBytes, identityCertificateBytes: certificate.count))
+    XCTAssertNil(
+      attestationTranscriptByteCount(
+        nonceBytes: attestationNonceMaximumBytes + 1, identityCertificateBytes: certificate.count))
+
+    let measurements = bootMeasurements()
+    let shortNonce = [UInt8](repeating: 7, count: attestationNonceMinimumBytes - 1)
+    let statement = AttestationStatement(
+      bootMeasurements: measurements, nonce: shortNonce, identityCertificate: certificate,
+      quote: [1], mode: InstallationMode(kind: .certified, developerMode: false, debugImage: false))
+    let catalog = AttestationMeasurementCatalog([measurements])!
+    var quoteCalled = false
+    XCTAssertFalse(
+      validAttestation(
+        statement, expectedNonce: shortNonce, trustedMeasurements: catalog,
+        certifiedReleaseRoot: true, enrolledUserRoot: false,
+        measuredDeveloperMode: false, measuredDebugImage: false,
+        quoteValid: { _ in
+          quoteCalled = true
+          return true
+        }, identityChainValid: { _ in true }))
+    XCTAssertFalse(quoteCalled)
+
+    var transcriptStorage = [UInt8](repeating: 0, count: 512)
+    var quoteStorage = [UInt8](repeating: 0, count: 8)
+    var backendCalls = 0
+    let longNonce = [UInt8](repeating: 8, count: attestationNonceMaximumBytes + 1)
+    transcriptStorage.withUnsafeMutableBytes { transcript in
+      quoteStorage.withUnsafeMutableBytes { quote in
+        XCTAssertNil(
+          issueAttestationStatement(
+            currentMeasurements: measurements, challengerNonce: longNonce,
+            deviceIdentityCertificate: certificate,
+            installation: InstallationMode(kind: .certified, developerMode: false, debugImage: false),
+            transcriptStorage: transcript, quoteStorage: quote,
+            quoteBackend: { _, _ in
+              backendCalls += 1
+              return 1
+            }))
+      }
+    }
+    XCTAssertEqual(backendCalls, 0)
+  }
+
   func testAttestationTranscriptRejectsOverlappingInputAndOutput() {
     var storage = [UInt8](repeating: 0, count: 220)
     let written = storage.withUnsafeMutableBytes { whole -> Int? in
-      let nonce = UnsafeRawBufferPointer(rebasing: whole[0..<3])
-      let certificate = UnsafeRawBufferPointer(rebasing: whole[8..<12])
+      let nonce = UnsafeRawBufferPointer(rebasing: whole[0..<16])
+      let certificate = UnsafeRawBufferPointer(rebasing: whole[24..<28])
       let overlapping = UnsafeMutableRawBufferPointer(rebasing: whole[2..<220])
       return writeAttestationTranscript(
         measurements: bootMeasurements(), nonce: nonce, identityCertificate: certificate,
@@ -363,7 +421,7 @@ final class SecurityCoreTests: XCTestCase {
   func testIssueAttestationProducesAStatementOverTheCanonicalTranscript() throws {
     let measurements = bootMeasurements()
     let mode = InstallationMode(kind: .standard, developerMode: true, debugImage: false)
-    let nonce: [UInt8] = [9, 8, 7]
+    let nonce = attestationNonce(9)
     let certificate: [UInt8] = [1, 2, 3, 4]
     let transcriptBytes = try XCTUnwrap(
       attestationTranscriptByteCount(nonceBytes: nonce.count, identityCertificateBytes: certificate.count))
@@ -395,8 +453,8 @@ final class SecurityCoreTests: XCTestCase {
     XCTAssertEqual(backendInput[21], 0)
     XCTAssertEqual(backendInput[182], 1)
     XCTAssertEqual(backendInput[183], 1)
-    XCTAssertEqual(Array(backendInput[188..<191]), nonce)
-    XCTAssertEqual(Array(backendInput[195..<199]), certificate)
+    XCTAssertEqual(Array(backendInput[188..<204]), nonce)
+    XCTAssertEqual(Array(backendInput[208..<212]), certificate)
     XCTAssertEqual(produced.bootMeasurements, measurements)
     XCTAssertEqual(produced.nonce, nonce)
     XCTAssertEqual(produced.identityCertificate, certificate)
@@ -439,7 +497,7 @@ final class SecurityCoreTests: XCTestCase {
         XCTAssertEqual(backendCalls, 0)
         XCTAssertNil(
           issueAttestationStatement(
-            currentMeasurements: measurements, challengerNonce: [1],
+            currentMeasurements: measurements, challengerNonce: attestationNonce(1),
             deviceIdentityCertificate: [1], installation: mode,
             transcriptStorage: transcript, quoteStorage: quote,
             quoteBackend: { _, _ in
@@ -448,7 +506,7 @@ final class SecurityCoreTests: XCTestCase {
             }))
         XCTAssertNil(
           issueAttestationStatement(
-            currentMeasurements: measurements, challengerNonce: [1],
+            currentMeasurements: measurements, challengerNonce: attestationNonce(1),
             deviceIdentityCertificate: [1], installation: mode,
             transcriptStorage: transcript, quoteStorage: quote,
             quoteBackend: { _, _ in 9 }))
@@ -460,7 +518,7 @@ final class SecurityCoreTests: XCTestCase {
       let overlappingQuote = UnsafeMutableRawBufferPointer(rebasing: whole[100..<108])
       XCTAssertNil(
         issueAttestationStatement(
-          currentMeasurements: measurements, challengerNonce: [1],
+          currentMeasurements: measurements, challengerNonce: attestationNonce(1),
           deviceIdentityCertificate: [1], installation: mode,
           transcriptStorage: transcript, quoteStorage: overlappingQuote,
           quoteBackend: { _, _ in 1 }))

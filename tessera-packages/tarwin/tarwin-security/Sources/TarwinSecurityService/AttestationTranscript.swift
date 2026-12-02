@@ -22,6 +22,17 @@ private func transcriptRangesDisjoint(
     || right.upperBound <= left.lowerBound
 }
 
+/// The security service accepts only a nonce with at least 128 bits of
+/// challenge space and a fixed small upper bound. The bound keeps one
+/// challenger-controlled attestation transcript bounded independently of
+/// request history; the verifier still requires exact equality.
+public let attestationNonceMinimumBytes = 16
+public let attestationNonceMaximumBytes = 64
+
+public func attestationNonceAdmissible(_ byteCount: Int) -> Bool {
+  byteCount >= attestationNonceMinimumBytes && byteCount <= attestationNonceMaximumBytes
+}
+
 private func writeTranscriptU32(
   _ value: UInt32, into output: UnsafeMutableRawBufferPointer, at position: inout Int
 ) {
@@ -49,8 +60,8 @@ private func writeTranscriptMeasurement(
 public func attestationTranscriptByteCount(
   nonceBytes: Int, identityCertificateBytes: Int
 ) -> Int? {
-  guard nonceBytes >= 0, identityCertificateBytes >= 0,
-    nonceBytes <= Int(UInt32.max), identityCertificateBytes <= Int(UInt32.max)
+  guard attestationNonceAdmissible(nonceBytes), identityCertificateBytes >= 0,
+    identityCertificateBytes <= Int(UInt32.max)
   else { return nil }
   // Domain plus NUL, five 32-byte measurements, kind and mode bytes, and two
   // 32-bit lengths.
@@ -127,7 +138,7 @@ public func writeAttestationTranscript(
   return position == needed ? position : nil
 }
 
-private func attestationPolicyHolds(
+func attestationPolicyHolds(
   _ statement: AttestationStatement,
   expectedNonce: [UInt8],
   trustedMeasurements: AttestationMeasurementCatalog,
@@ -136,7 +147,7 @@ private func attestationPolicyHolds(
   measuredDeveloperMode: Bool,
   measuredDebugImage: Bool
 ) -> Bool {
-  guard !statement.nonce.isEmpty, statement.nonce == expectedNonce,
+  guard attestationNonceAdmissible(statement.nonce.count), statement.nonce == expectedNonce,
     trustedMeasurements.contains(statement.bootMeasurements),
     !statement.identityCertificate.isEmpty, !statement.quote.isEmpty,
     statement.mode.developerMode == measuredDeveloperMode,
@@ -209,7 +220,8 @@ public func issueAttestationStatement(
   quoteStorage: UnsafeMutableRawBufferPointer,
   quoteBackend: (UnsafeRawBufferPointer, UnsafeMutableRawBufferPointer) -> Int?
 ) -> AttestationStatement? {
-  guard !challengerNonce.isEmpty, !deviceIdentityCertificate.isEmpty else { return nil }
+  guard attestationNonceAdmissible(challengerNonce.count), !deviceIdentityCertificate.isEmpty
+  else { return nil }
   var transcriptCount: Int?
   challengerNonce.withUnsafeBytes { nonce in
     deviceIdentityCertificate.withUnsafeBytes { certificate in

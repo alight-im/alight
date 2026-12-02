@@ -117,7 +117,7 @@ final class TpmAttestationQuoteTests: XCTestCase {
 
   func testTpmBoundAttestationComposesGenericPolicyAndExactQuote() throws {
     let measurements = tpmBootMeasurements()
-    let nonce: [UInt8] = [9, 8, 7]
+    let nonce: [UInt8] = (0..<attestationNonceMinimumBytes).map { UInt8(9 + $0) }
     let certificate: [UInt8] = [1, 2, 3, 4]
     let mode = InstallationMode(kind: .standard, developerMode: true, debugImage: false)
     let transcriptBytes = try XCTUnwrap(

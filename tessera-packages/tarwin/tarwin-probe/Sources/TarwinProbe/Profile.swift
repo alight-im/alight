@@ -1,3 +1,5 @@
+import TarwinObject
+
 // §27 conservative cost algebra over compiler-verified structured Embedded
 // Swift control flow. Values above the limit poison the enclosing expression.
 public enum ProbeLimit {
@@ -135,6 +137,11 @@ public struct ProbeAttachment: ~Copyable {
   public internal(set) var image: UInt64 = 0
   public internal(set) var hookToken: UInt64 = 0
   public internal(set) var hook = ProbeHook.tracepoint
+  /// Kernel-object identifier of the Probe object whose handles keep this
+  /// attachment alive. Zero means the attachment is not yet bound at the
+  /// public object boundary; hook dispatch never treats the integer itself as
+  /// authority.
+  public internal(set) var objectKoid: UInt64 = 0
   public internal(set) var verifiedCost: UInt64 = 0
   public internal(set) var mapPinCount: UInt64 = 0
   private var mapPins: InlineArray<64, UInt64> = .init(repeating: 0)
@@ -261,7 +268,24 @@ public struct ProbeAttachment: ~Copyable {
     image = 0
     hookToken = 0
     hook = .tracepoint
+    objectKoid = 0
     verifiedCost = 0
     return true
+  }
+
+  /// §27/§9 last-close lifetime transition. The handle table reports the
+  /// one-to-zero closeable-handle transition separately from destruction; only
+  /// that exact report for this attachment's Probe object unpublishes and
+  /// drains the hook before pins are released. Destruction, a wrong koid or a
+  /// non-last close changes no hook state.
+  public mutating func detachForLastHandleClose(
+    _ outcome: HandleCloseOutcome,
+    _ unpublishAndDrain: (UInt64, UInt64) -> Bool,
+    _ unpin: (UInt64) -> Void, _ unpinMap: (UInt64) -> Void
+  ) -> Bool {
+    guard outcome.closed, outcome.lastHandle, outcome.kind == TarwinKind.probe,
+      outcome.koid == objectKoid, objectKoid != 0
+    else { return false }
+    return detach(unpublishAndDrain, unpin, unpinMap)
   }
 }
