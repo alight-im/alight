@@ -677,4 +677,52 @@ final class PowerScaleBenchmarkTests: XCTestCase {
       large, small * 3,
       "thermal-zone evaluation cost grew from \(small) to \(large) ns per batch when capacity grew")
   }
+
+  /// Battery usage reporting enumerates the same small set of open process
+  /// accounts through the intrusive account list. Empty account slots and the
+  /// machine's CPU/counter capacities must stay out of that reporting path.
+  func testEnergyBatteryScanCostDoesNotGrowWithMachineCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      var accounts = [EnergyAccountSlot](repeating: .init(), count: capacity)
+      var cpus = [EnergyCPUSlot](repeating: .init(), count: capacity)
+      var counters = [EnergyCounterSlot](repeating: .init(), count: capacity)
+      return accounts.withUnsafeMutableBufferPointer { accountStorage in
+        cpus.withUnsafeMutableBufferPointer { cpuStorage in
+          counters.withUnsafeMutableBufferPointer { counterStorage in
+            var ledger = EnergyLedger(
+              id: 94, accounts: accountStorage, cpus: cpuStorage, counters: counterStorage)!
+            var processes: [EnergyAccount] = []
+            for slot in 0..<8 {
+              guard let process = ledger.openProcess(at: slot) else {
+                XCTFail()
+                return 0
+              }
+              processes.append(process)
+            }
+            XCTAssertTrue(
+              ledger.switchCPU(0, at: 0, to: processes[0], frequencyHz: 100) { _, _ in 4 })
+            var failures = 0
+            var rows = 0
+            let measured = Self.batches(iterations: 4_000, batch: 1_000) { iteration in
+              rows = 0
+              let scan = ledger.sampleActiveAccounts(at: UInt64(iteration + 1)) { _ in
+                rows &+= 1
+              }
+              if scan.activeAccounts != 8 || scan.sampledAccounts != 8
+                || scan.unavailableAccounts != 0 || rows != 8
+              { failures &+= 1 }
+            }
+            XCTAssertEqual(failures, 0)
+            return measured.min()!
+          }
+        }
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("energy battery-scan quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "energy battery-scan cost grew from \(small) to \(large) ns per batch when machine capacity grew")
+  }
 }

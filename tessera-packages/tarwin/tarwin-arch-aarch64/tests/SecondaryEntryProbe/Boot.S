@@ -38,9 +38,44 @@ wait_secondary:
     adrp x9, secondary_phase
     add x9, x9, :lo12:secondary_phase
     ldar x10, [x9]
-    cbnz x10, pass_boot
+    cbnz x10, secondary_reported
     subs x19, x19, #1
     b.ne wait_secondary
+    b fail_boot
+
+    /* PSCI AFFINITY_INFO at lowest affinity level zero must report the
+     * running secondary as ON before the stop request.  This distinguishes
+     * a successful CPU_OFF transition below from a CPU that never came up.
+     */
+secondary_reported:
+    mov x0, #4                   /* PSCI AFFINITY_INFO (SMC64): 0xc4000004. */
+    movk x0, #0xc400, lsl #16
+    mov x1, #1
+    mov x2, #0
+    bl tarwin_psci_smc
+    cbnz x0, fail_boot
+
+    /* Release the secondary from its WFE loop.  It performs CPU_OFF itself;
+     * successful PSCI CPU_OFF never returns to the powering-down CPU.
+     */
+    adrp x9, secondary_stop
+    add x9, x9, :lo12:secondary_stop
+    mov x10, #1
+    stlr x10, [x9]
+    sev
+
+    movz x19, #0x4240, lsl #16
+    movk x19, #0x9896
+wait_cpu_off:
+    mov x0, #4                   /* PSCI AFFINITY_INFO (SMC64): 0xc4000004. */
+    movk x0, #0xc400, lsl #16
+    mov x1, #1
+    mov x2, #0
+    bl tarwin_psci_smc
+    cmp x0, #1                   /* PSCI AFFINITY_LEVEL_OFF. */
+    b.eq pass_boot
+    subs x19, x19, #1
+    b.ne wait_cpu_off
     b fail_boot
 
 pass_boot:
@@ -96,8 +131,24 @@ tarwin_kernel_secondary_bootstrap:
     add x9, x9, :lo12:secondary_phase
     mov x10, #1
     stlr x10, [x9]
-1:  wfe
+1:  adrp x9, secondary_stop
+    add x9, x9, :lo12:secondary_stop
+    ldar x10, [x9]
+    cbnz x10, secondary_power_off
+    wfe
     b 1b
+
+secondary_power_off:
+    mov x0, #2                   /* PSCI CPU_OFF: 0x84000002. */
+    movk x0, #0x8400, lsl #16
+    mov x1, xzr
+    mov x2, xzr
+    mov x3, xzr
+    bl tarwin_psci_smc
+    /* CPU_OFF success does not return.  Any return is a rejection or broken
+     * firmware and becomes handoff failure evidence on the boot CPU.
+     */
+    b fail_secondary
 
 fail_secondary:
     adrp x9, secondary_failed
@@ -137,7 +188,7 @@ tarwin_aarch64_exception_dispatch:
     b fail_boot
 
 .section .rodata,"a",%progbits
-pass_message: .asciz "AARCH64-SECONDARY-ENTRY-PSCI\n"
+pass_message: .asciz "AARCH64-SECONDARY-ENTRY-PSCI-CPUOFF\n"
 failure_message: .asciz "AARCH64-SECONDARY-ENTRY-FAILED\n"
 secondary_failure_message_text: .asciz "AARCH64-SECONDARY-ENTRY-BAD-HANDOFF\n"
 .balign 8
@@ -156,6 +207,7 @@ key_block:
 .balign 32
 handoff: .space 32
 secondary_phase: .space 8
+secondary_stop: .space 8
 secondary_failed: .space 8
 .balign 16
 .space 4096

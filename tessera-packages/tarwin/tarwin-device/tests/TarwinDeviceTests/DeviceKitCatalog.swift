@@ -23,8 +23,9 @@ final class DriverAPICatalogTests: XCTestCase {
     XCTAssertFalse(catalog.contains("NoSuchFamily"))
   }
 
-  func testCatalogIsEmptyBeforeTheFirstDriverAPIAndInheritedLater() {
-    XCTAssertTrue(DriverAPICatalog.families(in: DriverAPIVersion(year: 26, month: 10)!).isEmpty)
+  func testVersionsBeforeFirstDriverAPIAreUnrepresentableAndCatalogIsInheritedLater() {
+    XCTAssertNil(DriverAPIVersion(year: 26, month: 10))
+    XCTAssertNil(DriverAPIVersion(year: 26, month: 1))
     XCTAssertTrue(
       DriverAPICatalog.contains("Block", in: DriverAPIVersion(year: 27, month: 1)!))
   }
