@@ -259,6 +259,20 @@ private func tarwinRoot() -> URL {
   #expect(!entry.requirements.contains(.apple))
 }
 
+@Test func hostedKernelSuiteRunsTheProductionKernelTarget() throws {
+  let entry = try #require(hostSuiteEntry(id: "integration.tarwind-kernel"))
+  #expect(
+    entry.execution == .swiftTest(
+      packagePath: "../tessera/build/tarwin-hosted", filter: "TarwindKernelTests"))
+  #expect(entry.requirements == [.apple])
+  let package = tarwinRoot().appendingPathComponent(entry.packagePath).standardizedFileURL
+  #expect(FileManager.default.fileExists(atPath: package.appendingPathComponent("Package.swift").path))
+  #expect(hostSuiteEntries(suite: "system-calls").contains(entry))
+  for suite in entry.additionalSuites {
+    #expect(hostSuiteEntries(suite: suite).contains(entry), Comment(rawValue: suite))
+  }
+}
+
 @Test func gpuSuiteWiringCoversEverySpecGpuCase() {
   let required: Set<String> = [
     "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
