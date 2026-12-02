@@ -65,16 +65,34 @@ extension HostExceptionSink {
 
 private final class ExceptionLoop: @unchecked Sendable {
   let port: HostPort
+  private let control: HostPort
+  private let controlSend: HostPort
+  private let receiveSet: HostPortSet
   let sink: any HostExceptionSink
   private let lock = NSLock()
   private var stopped = false
+  private var wakePosted = false
   init(sink: any HostExceptionSink) throws {
     port = try HostPort.receive()
+    control = try HostPort.receive()
+    controlSend = try control.makeSend()
+    receiveSet = try HostPortSet()
     self.sink = sink
+    try receiveSet.insert(port)
+    try receiveSet.insert(control)
   }
   func stop() {
     lock.lock()
-    stopped = true
+    let wake = !stopped
+    if wake {
+      stopped = true
+      // The control port has its own queue, so a flood of exception requests
+      // cannot crowd out shutdown. A nonblocking send is required because the
+      // worker itself may be the thread releasing the service.
+      let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+      wakePosted = (try? HostMachTransport.sendSimple(payload: empty,
+        id: 0, to: controlSend, timeoutMilliseconds: 0)) != nil
+    }
     lock.unlock()
   }
   private static func decode(_ event: th_exception) -> HostException {
@@ -86,40 +104,63 @@ private final class ExceptionLoop: @unchecked Sendable {
       thread: HostThreadIdentity(port: event.thread_port, threadID: event.thread_id),
       handlingError: event.handling_error)
   }
+
+  private func receiveOnce(
+    receiveName: UInt32, controlName: UInt32, timeoutMilliseconds: UInt32
+  ) -> Int32 {
+    th_exception_receive(receiveName, controlName, timeoutMilliseconds, { context, raw in
+      guard let context, let raw else { return 0 }
+      let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
+      let exception = ExceptionLoop.decode(raw.pointee)
+      guard exception.kind != .unknown else { return 0 }
+      switch loop.sink.handle(exception) {
+      case .terminate: return 0
+      case .resume(let state):
+        guard state.x.count == 29 else { return 0 }
+        raw.pointee.pc = state.pc
+        raw.pointee.sp = state.sp
+        withUnsafeMutableBytes(of: &raw.pointee.x) { bytes in
+          let words = bytes.bindMemory(to: UInt64.self)
+          for i in 0..<29 { words[i] = state.x[i] }
+        }
+        return 1
+      }
+    }, { context, raw in
+      guard let context, let raw else { return }
+      let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
+      loop.sink.taskWillTerminate(ExceptionLoop.decode(raw.pointee))
+    }, { context, raw, status in
+      guard let context, let raw else { return }
+      let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
+      let exception = ExceptionLoop.decode(raw.pointee)
+      loop.sink.taskTerminationFinished(exception, status: status)
+    }, Unmanaged.passUnretained(self).toOpaque())
+  }
+
+  private func drainAccepted() {
+    while true {
+      // Restoration has already cut over new faults. A short empty-read
+      // timeout lets exception sends that were in flight during the cutover
+      // arrive without turning shutdown into a fixed polling delay.
+      let result = receiveOnce(receiveName: receiveSet.rawName, controlName: 0, timeoutMilliseconds: 1)
+      if result != 0 { return }
+    }
+  }
+
   func run() {
     while true {
       lock.lock()
-      let done = stopped
+      let done = stopped && !wakePosted
       lock.unlock()
       if done { return }
-      let result = th_exception_receive(port.rawName, { context, raw in
-        guard let context, let raw else { return 0 }
-        let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
-        let exception = ExceptionLoop.decode(raw.pointee)
-        guard exception.kind != .unknown else { return 0 }
-        switch loop.sink.handle(exception) {
-        case .terminate: return 0
-        case .resume(let state):
-          guard state.x.count == 29 else { return 0 }
-          raw.pointee.pc = state.pc
-          raw.pointee.sp = state.sp
-          withUnsafeMutableBytes(of: &raw.pointee.x) { bytes in
-            let words = bytes.bindMemory(to: UInt64.self)
-            for i in 0..<29 { words[i] = state.x[i] }
-          }
-          return 1
-        }
-      }, { context, raw in
-        guard let context, let raw else { return }
-        let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
-        loop.sink.taskWillTerminate(ExceptionLoop.decode(raw.pointee))
-      }, { context, raw, status in
-        guard let context, let raw else { return }
-        let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
-        let exception = ExceptionLoop.decode(raw.pointee)
-        loop.sink.taskTerminationFinished(exception, status: status)
-      }, Unmanaged.passUnretained(self).toOpaque())
-      if result != 0 { stop() }
+      let result = receiveOnce(
+        receiveName: receiveSet.rawName, controlName: control.rawName, timeoutMilliseconds: 100)
+      if result == th_exception_timeout_code() { continue }
+      if result == th_exception_stop_code() {
+        drainAccepted()
+        return
+      }
+      if result != 0 { return }
     }
   }
 }
@@ -136,6 +177,7 @@ private final class HostExceptionInstallation {
 
 /// Owns an EXCEPTION_DEFAULT/MACH_EXCEPTION_CODES receive loop with ARM_THREAD_STATE64 decoding.
 /// Installations capture heterogeneous prior exception ports and restore them exactly once.
+/// Releasing the service restores active installations before synchronously draining accepted requests.
 public final class HostExceptionPort: @unchecked Sendable {
   private let loop: ExceptionLoop
   private let worker: HostThread
@@ -194,12 +236,16 @@ public final class HostExceptionPort: @unchecked Sendable {
   }
 
   deinit {
-    loop.stop()
     installationsLock.lock()
     let pending = Array(installations.values)
     installations.removeAll()
     installationsLock.unlock()
+    // Restore first so new faults rejoin the prior handler chain. The control
+    // wake then stops acceptance, and the worker drains already delivered
+    // requests before it exits.
     for installation in pending { _ = th_exception_restore_saved(&installation.state) }
+    loop.stop()
+    if !worker.isCurrent { worker.waitUntilFinished() }
   }
 }
 #endif

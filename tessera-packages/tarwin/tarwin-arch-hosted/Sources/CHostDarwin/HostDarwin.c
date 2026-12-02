@@ -167,14 +167,27 @@ kern_return_t hcatch_hosted_exception_raise(mach_port_t port, mach_port_t thread
   return result;
 }
 
-int th_exception_receive(mach_port_t port, th_exception_callback handler,
+int th_exception_stop_code(void) {
+  return 0x7fffff01;
+}
+
+int th_exception_timeout_code(void) {
+  return 0x7fffff02;
+}
+
+int th_exception_receive(mach_port_t port, mach_port_t control,
+    mach_msg_timeout_t timeout, th_exception_callback handler,
     th_exception_will_terminate_callback will_terminate,
     th_exception_termination_callback terminated, void *context) {
   union { mach_msg_header_t header; uint8_t bytes[4096]; } request, reply;
   kern_return_t result = mach_msg(&request.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-      0, sizeof(request), port, 100, MACH_PORT_NULL);
-  if (result == MACH_RCV_TIMED_OUT) return 0;
+      0, sizeof(request), port, timeout, MACH_PORT_NULL);
+  if (result == MACH_RCV_TIMED_OUT) return th_exception_timeout_code();
   if (result != KERN_SUCCESS) return result;
+  if (control != MACH_PORT_NULL && request.header.msgh_local_port == control) {
+    mach_msg_destroy(&request.header);
+    return th_exception_stop_code();
+  }
   callback = handler;
   will_terminate_callback = will_terminate;
   termination_callback = terminated;
