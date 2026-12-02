@@ -7,6 +7,7 @@ public enum CrashReportLayout {
   public static let header: UInt64 = 12
   public static let maxBytes: UInt64 = 262_144
   public static let committed: UInt8 = 0xc3
+  public static let version: UInt8 = 2
 }
 
 func littleEndian(_ value: UInt64, _ index: UInt64, _ bytes: UInt64) -> UInt8 {
@@ -43,7 +44,7 @@ public struct CrashReportWriter {
     if limit < CrashReportLayout.header { return false }
     put(0, 0)
     persist()
-    put(1, 1)
+    put(1, CrashReportLayout.version)
     put(2, 0)
     put(3, 0)
     cursor = CrashReportLayout.header
@@ -102,7 +103,7 @@ public struct CrashReportWriter {
 public protocol CrashSnapshot {
   var process: UInt64 { get }
   var thread: UInt64 { get }
-  var runtimeCode: UInt16 { get }
+  var runtimeCode: UInt32 { get }
   var faultAddress: UInt64 { get }
   var signingSource: UInt8 { get }
   var developerMode: UInt8 { get }
@@ -116,10 +117,11 @@ public protocol CrashSnapshot {
   func frame(_ index: UInt16) -> UInt64
 }
 
-// Header payload: runtime code, signing source, developer mode, truncation
-// flag, process, thread, fault address and the two identity lengths. Every
-// integer is little endian. TLVs: 1 header, 2 application identifier, 3 team,
-// 4 register bytes, 5 frame count plus stored PCs. The fixed header is 40 bytes.
+// Header payload: the 32-bit LibTessera fault reason/runtime code, signing
+// source, developer mode, truncation flag, process, thread, fault address and
+// the two identity lengths. Every integer is little endian. TLVs: 1 header,
+// 2 application identifier, 3 team, 4 register bytes, 5 frame count plus stored
+// PCs. The fixed header is 40 bytes.
 public func captureCrashReport(
   _ snapshot: some CrashSnapshot, capacity: UInt64,
   put: (UInt64, UInt8) -> Void, persist: () -> Void
@@ -147,10 +149,10 @@ public func captureCrashReport(
   if !writer.section(
     1, headerLength,
     { i in
-      if i < 2 { return littleEndian(UInt64(snapshot.runtimeCode), i, 2) }
-      if i == 2 { return snapshot.signingSource }
-      if i == 3 { return snapshot.developerMode }
-      if i == 4 { return truncated ? 1 : 0 }
+      if i < 4 { return littleEndian(UInt64(snapshot.runtimeCode), i, 4) }
+      if i == 4 { return snapshot.signingSource }
+      if i == 5 { return snapshot.developerMode }
+      if i == 6 { return truncated ? 1 : 0 }
       if i < 8 { return 0 }
       if i < 16 { return littleEndian(snapshot.process, i - 8, 8) }
       if i < 24 { return littleEndian(snapshot.thread, i - 16, 8) }
@@ -184,7 +186,8 @@ public func captureCrashReport(
 }
 
 public func crashReportSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
-  if capacity < CrashReportLayout.header || get(0) != CrashReportLayout.committed || get(1) != 1
+  if capacity < CrashReportLayout.header || get(0) != CrashReportLayout.committed
+    || get(1) != CrashReportLayout.version
     || get(2) != 0 || get(3) != 0
   {
     return 0
@@ -217,10 +220,10 @@ public func crashReportSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UIn
     get(i) == 1 && fixedLength == 40
   else { return 0 }
   let fixed = i + 5
-  let developerMode = get(fixed + 3)
-  let truncated = get(fixed + 4)
-  if developerMode > 1 || truncated > 1 || get(fixed + 5) != 0 || get(fixed + 6) != 0
-    || get(fixed + 7) != 0 || crashInteger(get, fixed + 36, 4) != 0
+  let developerMode = get(fixed + 5)
+  let truncated = get(fixed + 6)
+  if developerMode > 1 || truncated > 1 || get(fixed + 7) != 0
+    || crashInteger(get, fixed + 36, 4) != 0
   {
     return 0
   }

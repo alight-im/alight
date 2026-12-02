@@ -92,5 +92,14 @@ import Testing
   #expect(rvUserShadowStackBytes(stackBytes: 24 * 1024) == 16 * 1024)
   #expect(rvUserShadowStackBytes(stackBytes: 256 * 1024) == 32 * 1024)
   #expect(rvLandingPadImmediateValid(4095))
-  #expect(!rvLandingPadImmediateValid(4096))
+  #expect(rvLandingPadImmediateValid(4096))
+  #expect(rvLandingPadImmediateValid(0xfffff))
+  #expect(!rvLandingPadImmediateValid(0x1_00000))
+
+  #expect(rvLandingPadInstruction(0) == 0x17)
+  #expect(rvLandingPadInstruction(0x12345) == 0x1234_5017)
+  #expect(rvLandingPadInstruction(0xfffff) == 0xffff_f017)
+  #expect(rvLandingPadInstruction(0x1_00000) == nil)
+  #expect(rvLandingPadImmediate(of: 0x1234_5017) == 0x12345)
+  #expect(rvLandingPadImmediate(of: 0x1234_5097) == nil)  // AUIPC x1 is not LPAD.
 }

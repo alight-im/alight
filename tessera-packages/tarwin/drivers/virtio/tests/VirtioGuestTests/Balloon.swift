@@ -289,6 +289,204 @@ final class BalloonTests: XCTestCase {
     XCTAssertTrue(ledger.mayUse(physicalAddress: 0x11_0000))
   }
 
+  func testFreePageHintingLifecycleOwnershipAndCommandWireEncoding() {
+    var disabled = VirtioBalloonLedger(mustTellHost: true)
+    XCTAssertNil(disabled.updateFreePageHintCommand(2))
+    XCTAssertNil(disabled.submitFreePageHints(physicalAddresses: [0x12_0000], publish: { _ in true }))
+    XCTAssertNil(disabled.finishFreePageHinting(publish: { _ in true }))
+
+    var ledger = VirtioBalloonLedger(mustTellHost: true, pageReporting: true, freePageHinting: true)
+    let high = UInt64(1) << 39
+    XCTAssertEqual(ledger.updateFreePageHintCommand(2), .start(2))
+    XCTAssertEqual(ledger.updateFreePageHintCommand(2), .some(.none))
+
+    var encoded = [UInt8](repeating: 0, count: 4)
+    VirtioBalloonHintSubmission.encodeCommand(0x0102_0304) { encoded[$0] = $1 }
+    XCTAssertEqual(encoded, [4, 3, 2, 1])
+
+    guard
+      let first = ledger.submitFreePageHints(
+        physicalAddresses: [0x12_0000, high],
+        publish: { submission in
+          XCTAssertEqual(submission.outputCommands, [2])
+          XCTAssertEqual(submission.outputByteCount, 4)
+          XCTAssertEqual(submission.inputByteCount, 8192)
+          return true
+        })
+    else { return XCTFail("first free-page hint batch was rejected") }
+    XCTAssertEqual(first.physicalAddresses, [0x12_0000, high])
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x12_0000))
+    XCTAssertFalse(ledger.mayUse(physicalAddress: high))
+    XCTAssertNil(ledger.submitInflate(physicalAddresses: [0x12_0000], publish: { _ in true }))
+    XCTAssertNil(ledger.submitPageReport(physicalAddresses: [high], publish: { _ in true }))
+
+    guard
+      let continuation = ledger.submitFreePageHints(physicalAddresses: [0x13_0000], publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [])
+        XCTAssertEqual(submission.outputByteCount, 0)
+        return true
+      })
+    else { return XCTFail("input-only continuation batch was rejected") }
+    XCTAssertEqual(continuation.physicalAddresses, [0x13_0000])
+
+    guard
+      let stop = ledger.finishFreePageHinting(publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [VirtioBalloonHintSubmission.stopCommand])
+        XCTAssertEqual(submission.outputByteCount, 4)
+        XCTAssertEqual(submission.inputByteCount, 0)
+        return true
+      })
+    else { return XCTFail("hint completion output was rejected") }
+    XCTAssertEqual(stop.physicalAddresses, [])
+    XCTAssertNil(ledger.submitFreePageHints(physicalAddresses: [0x14_0000], publish: { _ in true }))
+    XCTAssertEqual(ledger.updateFreePageHintCommand(2), .some(.none))
+
+    XCTAssertEqual(ledger.updateFreePageHintCommand(3), .start(3))
+    XCTAssertNotNil(ledger.submitFreePageHints(physicalAddresses: [0x14_0000], publish: { _ in true }))
+    XCTAssertNotNil(ledger.finishFreePageHinting(publish: { _ in true }))
+    XCTAssertEqual(ledger.updateFreePageHintCommand(0), .stop)
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x12_0000))
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x13_0000))
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x14_0000))
+
+    guard case .done(let released) = ledger.updateFreePageHintCommand(1) else {
+      return XCTFail("DONE did not release hinted pages")
+    }
+    XCTAssertEqual(released, [0x12_0000, high, 0x13_0000, 0x14_0000])
+    for address in released { XCTAssertTrue(ledger.mayUse(physicalAddress: address)) }
+  }
+
+  func testFreePageHintValidationAndPublicationRollback() {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
+    guard
+      let inflate = ledger.submitInflate(physicalAddresses: [0x15_0000], publish: { _ in true }),
+      ledger.acknowledgeInflate(inflate)
+    else { return XCTFail("inflate setup failed") }
+    XCTAssertEqual(ledger.updateFreePageHintCommand(4), .start(4))
+
+    for addresses in [
+      [UInt64](),
+      [0x15_0000],
+      [0x16_0001],
+      [0x16_0000, 0x16_0000],
+    ] {
+      var invoked = false
+      XCTAssertNil(
+        ledger.submitFreePageHints(physicalAddresses: addresses, publish: { _ in
+          invoked = true
+          return true
+        }))
+      XCTAssertFalse(invoked)
+    }
+
+    XCTAssertNil(ledger.updateFreePageHintCommand(5))
+    XCTAssertNil(
+      ledger.submitFreePageHints(physicalAddresses: [0x16_0000], publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [4])
+        return false
+      }))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x16_0000))
+
+    guard
+      let retry = ledger.submitFreePageHints(physicalAddresses: [0x16_0000], publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [4], "a failed first publication must not consume the command output")
+        return true
+      })
+    else { return XCTFail("rolled-back hint batch could not be retried") }
+    XCTAssertEqual(retry.physicalAddresses, [0x16_0000])
+
+    XCTAssertNil(ledger.finishFreePageHinting(publish: { _ in false }))
+    guard
+      let finish = ledger.finishFreePageHinting(publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [VirtioBalloonHintSubmission.stopCommand])
+        return true
+      })
+    else { return XCTFail("failed completion publication could not be retried") }
+    XCTAssertEqual(finish.inputByteCount, 0)
+  }
+
+  func testDeviceStopInvalidatesActiveHintRoundWithoutReleasingPages() {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
+    XCTAssertEqual(ledger.updateFreePageHintCommand(9), .start(9))
+    XCTAssertNotNil(ledger.submitFreePageHints(physicalAddresses: [0x17_0000], publish: { _ in true }))
+
+    XCTAssertEqual(ledger.updateFreePageHintCommand(0), .stop)
+    XCTAssertNil(ledger.submitFreePageHints(physicalAddresses: [0x18_0000], publish: { _ in true }))
+    XCTAssertNil(ledger.finishFreePageHinting(publish: { _ in true }))
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x17_0000))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x18_0000))
+
+    guard case .done(let released) = ledger.updateFreePageHintCommand(1) else {
+      return XCTFail("DONE did not release a stopped round's pages")
+    }
+    XCTAssertEqual(released, [0x17_0000])
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x17_0000))
+  }
+
+  func testEmptyFreePageHintRoundPublishesCommandAndStopAsSeparateOutputs() {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
+    XCTAssertEqual(ledger.updateFreePageHintCommand(7), .start(7))
+    guard
+      let finish = ledger.finishFreePageHinting(publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [7, VirtioBalloonHintSubmission.stopCommand])
+        XCTAssertEqual(submission.outputByteCount, 8)
+        return true
+      })
+    else { return XCTFail("empty hint round was rejected") }
+    XCTAssertEqual(finish.physicalAddresses, [])
+    XCTAssertNil(ledger.finishFreePageHinting(publish: { _ in true }))
+    XCTAssertEqual(ledger.updateFreePageHintCommand(8), .start(8))
+  }
+
+  /// DONE completion is indexed by hinted pages. It must not scan unrelated
+  /// balloon ownership as the managed memory population grows.
+  func testFreePageHintDoneBenchmarkAtBalloonScale() {
+    func populated(_ count: Int) -> VirtioBalloonLedger {
+      var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
+      for index in 0..<count {
+        let address = UInt64(0x20_0000 + index * 0x1000)
+        guard
+          let operation = ledger.submitInflate(physicalAddresses: [address], publish: { _ in true }),
+          ledger.acknowledgeInflate(operation)
+        else {
+          XCTFail("benchmark balloon population was rejected")
+          return ledger
+        }
+      }
+      return ledger
+    }
+    func measure(_ input: VirtioBalloonLedger, iterations: Int) -> UInt64 {
+      var ledger = input
+      var completed = 0
+      let start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        let hinted = UInt64(0x2000_0000 + iteration * 0x1000)
+        guard
+          ledger.updateFreePageHintCommand(UInt32(2 + iteration)) == .start(UInt32(2 + iteration)),
+          ledger.submitFreePageHints(physicalAddresses: [hinted], publish: { _ in true }) != nil,
+          ledger.finishFreePageHinting(publish: { _ in true }) != nil,
+          case .done = ledger.updateFreePageHintCommand(1)
+        else {
+          XCTFail("benchmark hint cycle was rejected")
+          return 0
+        }
+        completed += 1
+      }
+      let elapsed = Self.nanoseconds() - start
+      XCTAssertEqual(completed, iterations)
+      return elapsed
+    }
+
+    let iterations = 1_024
+    let small = measure(populated(512), iterations: iterations)
+    let large = measure(populated(4096), iterations: iterations)
+    print(
+      "virtio-balloon hint completion benchmark: \(small) ns small, \(large) ns large for \(iterations) cycles")
+    XCTAssertLessThanOrEqual(
+      large, small * 3 + 1_000_000,
+      "hint DONE completion cost grew toward a scan of unrelated balloon pages")
+  }
+
   /// A report-batch validation touches only its own pages. Cost must not grow
   /// with unrelated balloon ownership: the ledger is consulted on memory
   /// pressure and can sit beside a large ballooned population.

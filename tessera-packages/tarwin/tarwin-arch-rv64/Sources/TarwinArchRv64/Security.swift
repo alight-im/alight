@@ -58,9 +58,27 @@ public func rvUserShadowStackBytes(stackBytes: UInt64) -> UInt64? {
   return remainder == 0 ? minimum : minimum + 4096 - remainder
 }
 
-/// An LPAD immediate is 12 bits in the base Zicfilp encoding. Tarwin kernel
-/// exported primitive entries use label zero; nonzero labels are user ABI work.
-public func rvLandingPadImmediateValid(_ immediate: UInt32) -> Bool { immediate < 4096 }
+/// An LPAD immediate is the architectural 20-bit landing-pad label. Tarwin
+/// kernel exported primitive entries use label zero; nonzero labels are user
+/// ABI work. The Zicfilp encoding is the otherwise nonsensical AUIPC form
+/// with destination x0: bits 31...12 carry the label, bits 11...7 are zero
+/// and bits 6...0 are the AUIPC opcode 0x17.
+public func rvLandingPadImmediateValid(_ immediate: UInt32) -> Bool { immediate < (1 << 20) }
+
+/// Serialize one LPAD instruction. Keeping this as one exact control-format
+/// encoder prevents a nonzero user label from being truncated into the wrong
+/// architectural label by a composition-specific bit splice.
+public func rvLandingPadInstruction(_ immediate: UInt32) -> UInt32? {
+  guard rvLandingPadImmediateValid(immediate) else { return nil }
+  return (immediate << 12) | 0x17
+}
+
+/// Decode one exact LPAD instruction. AUIPC forms with a nonzero destination
+/// register remain ordinary AUIPC instructions, never landing pads.
+public func rvLandingPadImmediate(of instruction: UInt32) -> UInt32? {
+  guard instruction & 0xfff == 0x17 else { return nil }
+  return instruction >> 12
+}
 
 /// Whether an stvec base is a direct-mode kernel entry address in the active
 /// translation mode. rv64 kernel text is upper-half; the boundary is Sv48 or

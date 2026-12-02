@@ -38,6 +38,49 @@ public struct VirtioBalloonPageReportSubmission: Equatable {
   }
 }
 
+/// One atomic free-page-hinting publication. Every command in
+/// `outputCommands` is a separate four-byte output buffer on the free-page
+/// queue, in array order and before every input page of this publication; the
+/// command identifier itself appears at most once in a round. The pages are
+/// individual scatter-gather input elements, as in page reporting.
+public struct VirtioBalloonHintSubmission: Equatable {
+  public static let stopCommand = UInt32(0)
+  public static let doneCommand = UInt32(1)
+
+  public let outputCommands: [UInt32]
+  public let physicalAddresses: [UInt64]
+  public var outputByteCount: Int { outputCommands.count * 4 }
+  public var inputByteCount: UInt64 { UInt64(physicalAddresses.count) * 4096 }
+
+  init(outputCommands: [UInt32], physicalAddresses: [UInt64]) {
+    self.outputCommands = outputCommands
+    self.physicalAddresses = physicalAddresses
+  }
+
+  /// Encode one four-byte little-endian command output. The transport calls
+  /// this once for every element of `outputCommands`; each encoded command
+  /// occupies its own output buffer.
+  public static func encodeCommand(_ command: UInt32, writeByte: (Int, UInt8) -> Void) {
+    writeByte(0, UInt8(command & 0xff))
+    writeByte(1, UInt8((command >> 8) & 0xff))
+    writeByte(2, UInt8((command >> 16) & 0xff))
+    writeByte(3, UInt8((command >> 24) & 0xff))
+  }
+}
+
+/// The committed effect of observing `free_page_hint_cmd_id`.
+public enum VirtioBalloonHintCommandEffect: Equatable {
+  /// No state changed (for example the same active command was re-read).
+  case none
+  /// A new non-reserved command may begin one hinting round.
+  case start(UInt32)
+  /// Hinting stops, but already hinted pages remain withheld from the guest.
+  case stop
+  /// Hinting is complete; these exact pages return to the guest. Their prior
+  /// contents are not evidence: they are uninitialized memory.
+  case done([UInt64])
+}
+
 private enum BalloonPageState: Equatable {
   case inflating(VirtioBalloonOperation)
   case ballooned
@@ -49,6 +92,10 @@ private enum BalloonPageState: Equatable {
   /// written before the memory manager may reuse the page.
   case deflatedRequiringPoison
   case reporting(VirtioBalloonOperation)
+  /// A page whose contents have been hinted as discardable for the command.
+  /// The ledger conservatively keeps it withheld until DONE; early reuse is
+  /// optional in virtio, never required.
+  case hinting(UInt32)
 }
 
 private enum BalloonOperationKind: Equatable {
@@ -65,6 +112,13 @@ public struct VirtioBalloonLedger {
   private var pages: [UInt64: BalloonPageState] = [:]
   private var operations: [VirtioBalloonOperation: (kind: BalloonOperationKind, pages: [UInt64])] =
     [:]
+  private var activeHintCommand: UInt32?
+  private var activeHintCommandPublished = false
+  private var activeHintRoundCompleted = false
+  /// Insertion-ordered PFN index of pages awaiting DONE. DONE touches this
+  /// index rather than scanning unrelated balloon/reporting ownership, so its
+  /// cost is proportional only to the hinted pages being released.
+  private var hintedPageOrder: [UInt64] = []
   /// Whether VIRTIO_BALLOON_F_PAGE_REPORTING was negotiated. The reporting
   /// methods fail closed when it was not; a queue that does not exist cannot
   /// become a covert ownership-transfer path.
@@ -75,11 +129,19 @@ public struct VirtioBalloonLedger {
   /// those callbacks are where the compositor writes the negotiated poison
   /// value before memory reuse or publication.
   public let pagePoison: Bool
+  /// Whether VIRTIO_BALLOON_F_FREE_PAGE_HINT was negotiated. Without it the
+  /// free-page queue does not exist and command observation/submission fail
+  /// closed rather than manufacturing hints no device asked for.
+  public let freePageHinting: Bool
 
-  public init(mustTellHost: Bool, pageReporting: Bool = false, pagePoison: Bool = false) {
+  public init(
+    mustTellHost: Bool, pageReporting: Bool = false, pagePoison: Bool = false,
+    freePageHinting: Bool = false
+  ) {
     self.mustTellHost = mustTellHost
     self.pageReporting = pageReporting
     self.pagePoison = pagePoison
+    self.freePageHinting = freePageHinting
   }
 
   /// Validate physical addresses and encode their virtio PFN array as little
@@ -111,7 +173,7 @@ public struct VirtioBalloonLedger {
     switch pages[shifted] {
     case nil:
       return true
-    case .inflating, .ballooned, .reporting, .deflatedRequiringPoison:
+    case .inflating, .ballooned, .reporting, .deflatedRequiringPoison, .hinting:
       return false
     case .deflating:
       return !mustTellHost && !pagePoison
@@ -279,6 +341,108 @@ public struct VirtioBalloonLedger {
     for pfn in record.pages { pages.removeValue(forKey: pfn) }
     operations.removeValue(forKey: operation)
     return true
+  }
+
+  /// Apply one read of the device-written `free_page_hint_cmd_id`. STOP and
+  /// DONE invalidate an active round. DONE is the only transition that returns
+  /// hinted pages to the guest, because stopping only ends additional hinting;
+  /// it is not reuse authority. A non-reserved command starts a round when no
+  /// command is active, or after the driver completed the prior round with its
+  /// own STOP output. A different non-reserved command inside an unfinished
+  /// round is malformed device evidence and returns nil without changing state.
+  /// The ledger is serialized by its caller, so output publication and config
+  /// observation cannot interleave inside one transition.
+  @discardableResult
+  public mutating func updateFreePageHintCommand(_ commandID: UInt32)
+    -> VirtioBalloonHintCommandEffect?
+  {
+    guard freePageHinting else { return nil }
+    if commandID == VirtioBalloonHintSubmission.stopCommand {
+      activeHintCommand = nil
+      activeHintCommandPublished = false
+      activeHintRoundCompleted = false
+      return .stop
+    }
+    if commandID == VirtioBalloonHintSubmission.doneCommand {
+      activeHintCommand = nil
+      activeHintCommandPublished = false
+      activeHintRoundCompleted = false
+      let released = hintedPageOrder.map { $0 << 12 }
+      for address in released { pages.removeValue(forKey: address >> 12) }
+      hintedPageOrder.removeAll(keepingCapacity: true)
+      return .done(released)
+    }
+
+    if let active = activeHintCommand {
+      if active == commandID { return .some(.none) }
+      guard activeHintRoundCompleted else { return nil }
+    }
+    activeHintCommand = commandID
+    activeHintCommandPublished = false
+    activeHintRoundCompleted = false
+    return .start(commandID)
+  }
+
+  /// Publish one non-empty batch of pages for the active hint command. Pages
+  /// are validated before any state changes, withheld from guest use as soon as
+  /// publication commits, and never overlap balloon, reporting or other hinted
+  /// pages. The command identifier is emitted as a four-byte output buffer on
+  /// exactly the first committed batch of a round; following batches are input
+  /// only, matching the free-page queue's command-then-pages stream. If atomic
+  /// queue publication fails, ownership and the command-publication bit roll
+  /// back together.
+  public mutating func submitFreePageHints(
+    physicalAddresses: [UInt64], publish: (VirtioBalloonHintSubmission) -> Bool
+  ) -> VirtioBalloonHintSubmission? {
+    guard freePageHinting, let command = activeHintCommand, !activeHintRoundCompleted,
+      !physicalAddresses.isEmpty, UInt64(physicalAddresses.count) <= UInt64.max / 4096
+    else { return nil }
+    var seen = Set<UInt64>()
+    seen.reserveCapacity(physicalAddresses.count)
+    for address in physicalAddresses {
+      guard address & 0xfff == 0, address <= UInt64.max - 4095,
+        seen.insert(address).inserted, pages[address >> 12] == nil
+      else { return nil }
+    }
+
+    let outputCommands = activeHintCommandPublished ? [] : [command]
+    let submission = VirtioBalloonHintSubmission(
+      outputCommands: outputCommands, physicalAddresses: physicalAddresses)
+    let pfns = physicalAddresses.map { $0 >> 12 }
+    for pfn in pfns {
+      pages[pfn] = .hinting(command)
+      hintedPageOrder.append(pfn)
+    }
+    let commandWasPublished = activeHintCommandPublished
+    activeHintCommandPublished = true
+
+    guard publish(submission) else {
+      for pfn in pfns { pages.removeValue(forKey: pfn) }
+      hintedPageOrder.removeLast(pfns.count)
+      activeHintCommandPublished = commandWasPublished
+      return nil
+    }
+    return submission
+  }
+
+  /// Finish the active hint round because the memory manager has no more pages
+  /// to supply. Every output command is a separate four-byte buffer. If this
+  /// round never committed a page batch, its initial command identifier and
+  /// STOP are emitted together (still as separate output buffers); otherwise
+  /// only STOP is emitted. No page ownership changes here: STOP is completion
+  /// of supply, not reuse authority.
+  public mutating func finishFreePageHinting(
+    publish: (VirtioBalloonHintSubmission) -> Bool
+  ) -> VirtioBalloonHintSubmission? {
+    guard freePageHinting, let command = activeHintCommand, !activeHintRoundCompleted
+    else { return nil }
+    var outputCommands: [UInt32] = []
+    if !activeHintCommandPublished { outputCommands.append(command) }
+    outputCommands.append(VirtioBalloonHintSubmission.stopCommand)
+    let submission = VirtioBalloonHintSubmission(outputCommands: outputCommands, physicalAddresses: [])
+    guard publish(submission) else { return nil }
+    activeHintRoundCompleted = true
+    return submission
   }
 
   private static func pageFrameNumbers(physicalAddresses: [UInt64]) -> [UInt32]? {

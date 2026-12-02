@@ -151,9 +151,25 @@ uninitialized memory after acknowledgement. An acknowledged deflated page is
 not reusable until its exact poison write succeeds, while a
 no-MUST_TELL_HOST deflate accepts that write in its exact outstanding
 operation because virtio permits early reuse. Validation is indexed by page
-and benchmarked flat beside a 4,096-page unrelated balloon population. The
-split-ring publication and DMA pinning of the report pages, the poison memory
-writes themselves, configuration `num_pages` policy, statistics, free-page
-hinting and the memory manager's page selection remain integration
-obligations; no QTest or reset-interaction evidence is claimed for this
-ledger yet.
+and benchmarked flat beside a 4,096-page unrelated balloon population.
+
+Free-page hinting ownership (VIRTIO_BALLOON_F_FREE_PAGE_HINT, DV-074) is also
+in the ledger. A non-reserved `free_page_hint_cmd_id` starts exactly one
+round; the first committed page batch carries the four-byte little-endian
+command output, continuation batches carry input pages only because the
+active command already heads the stream, and completion emits a separate
+four-byte STOP output. Pages are validated before publication; while hinted
+they are withheld from guest reuse and from balloon/report overlap. Ownership
+and command-publication state roll back together if atomic queue publication
+fails. STOP invalidates the round without releasing memory; DONE is the only
+transition that releases all hinted pages, in submission order, as
+uninitialized free memory. The implementation deliberately does not use the
+specification's optional early-release permission, so no pre-DONE hinted page
+can be reused without initialization. DONE uses an insertion-ordered hinted
+page index rather than scanning unrelated balloon ownership, with benchmark
+evidence beside a 4,096-page population.
+
+The split-ring publication and DMA pinning of report/hint pages, the poison
+memory writes themselves, configuration `num_pages` policy, statistics and
+the memory manager's page selection remain integration obligations; no QTest
+or reset-interaction evidence is claimed for this ledger yet.
