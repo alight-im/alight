@@ -138,12 +138,15 @@ let uefiPanicRecordVariableAttributes: UInt32 = 3
 /// The address a UEFI machine's panic record variable remembers, from one
 /// `GetVariable` result: nil unless the variable is exactly eight bytes,
 /// non-volatile and reachable only while boot services run (so nothing after
-/// firmware exit can have moved it), and names a page above the first.
+/// firmware exit can have moved it), and names a page at or above the first
+/// MiB. The lower bound is part of the variable's provenance: the fresh-region
+/// placement below never chooses the first MiB, so a remembered address there
+/// cannot be one tarboot previously handed to a kernel.
 public func rememberedPanicRecordBase(
   status: UInt, attributes: UInt32, size: UInt, value: UInt64
 ) -> UInt64? {
-  guard status == 0, attributes == uefiPanicRecordVariableAttributes, size == 8, value != 0,
-    value & 4095 == 0,
+  guard status == 0, attributes == uefiPanicRecordVariableAttributes, size == 8,
+    value >= UInt64(1) << 20, value & 4095 == 0,
     validExtent(value, length: uefiPanicRecordBytes)
   else { return nil }
   return value
