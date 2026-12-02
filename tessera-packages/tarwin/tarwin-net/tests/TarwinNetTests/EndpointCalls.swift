@@ -213,6 +213,50 @@ final class EndpointCallsTests: XCTestCase {
     XCTAssertEqual(result.status, 1 | (6 << 32))
   }
 
+  func testEndpointFamilyBoundsBindListenAndConnect() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = NetWorker.networkClient | NetWorker.networkServer
+    var provider = EndpointSyncCalls(ctx)
+    let v4: [UInt8] = [127, 0, 0, 1]
+    let v6: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let invalid = UInt64(1) | (6 << 32)
+
+    for proto: UInt64 in [0, 1] {
+      for endpointFamily: UInt64 in [0, 1] {
+        let endpoint = invoke(&provider, TarwinCall.endpointCreate, [endpointFamily, proto, 0])
+        XCTAssertEqual(endpoint.status, 0)
+        let foreignFamily: UInt32 = endpointFamily == 0 ? 1 : 0
+        let foreignBytes = endpointFamily == 0 ? v6 : v4
+        let at = UInt64(0x2000 + proto * 0x200 + endpointFamily * 0x80)
+        ctx.userMemory[at] = netAddress(foreignFamily, 8080, foreignBytes)
+        XCTAssertEqual(
+          invoke(&provider, TarwinCall.endpointBind, [endpoint.first, at]).status, invalid)
+        let koid = ctx.koidByHandle[endpoint.first]!
+        if proto == 0 {
+          guard case .unbound? = ctx.worker.binding(of: koid) else {
+            XCTFail("foreign bind changed endpoint state")
+            continue
+          }
+          XCTAssertEqual(
+            ctx.worker.listenEndpoint(
+              koid, local: foreignBytes, port: 8080, backlog: 1, receiveBytes: 4096,
+              entitlements: ctx.entitlements),
+            .invalidTuple)
+          ctx.userMemory[at + 0x40] = netAddress(foreignFamily, 80, foreignBytes)
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.endpointConnect, [endpoint.first, at + 0x40, 9, 10]).status,
+            invalid)
+          guard case .unbound? = ctx.worker.binding(of: koid) else {
+            XCTFail("foreign connect changed endpoint state")
+            continue
+          }
+        }
+        ctx.worker.destroyEndpoint(koid: koid)
+      }
+    }
+  }
+
   func testRawEndpointSendToLoopsBackAndReceiveFromReportsProtocol() {
     let ctx = MockContext()
     ctx.setup()
@@ -3961,11 +4005,18 @@ final class EndpointV6Tests: XCTestCase {
     _ = invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
     drive(1...15)
     XCTAssertEqual(ctx.completions.count, 2)
+    guard let accepted = ctx.completions.first(where: { $0.key == 77 }) else {
+      return XCTFail("v6 accept never completed")
+    }
+    let acceptedKoid = ctx.koidByHandle[accepted.result0]!
+    let acceptedInfo = ctx.worker.endpointInfo(acceptedKoid)!
+    XCTAssertEqual(UInt32(acceptedInfo[0]), 1)
+    XCTAssertEqual(UInt32(acceptedInfo[4]), 0)
     // server receives what the client sends, v6 wire throughout
     ctx.completions.removeAll()
     ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
     ctx.userMemory[0x6000] = vector([(0x5000, 32)])
-    _ = invoke(TarwinCall.endpointReceive, [ctx.lastChildHandle, 0x6000, 1, 0, 55, 985])
+    _ = invoke(TarwinCall.endpointReceive, [accepted.result0, 0x6000, 1, 0, 55, 985])
     let payload = Array("v6 stream proof".utf8)
     ctx.userMemory[0x7000] = payload
     ctx.userMemory[0x7200] = vector([(0x7000, payload.count)])

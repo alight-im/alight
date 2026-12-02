@@ -765,6 +765,214 @@ tarwin_rv64_user_store8_fixup:
     li a0, 0
     ret
 
+/* Fault-recoverable byte copies through user permissions. a0 is the kernel
+ * destination and a1 the user source for copyin; a0 is the user destination
+ * and a1 the kernel source for copyout. a2 is the byte count. The caller has
+ * already proven that the user span is inside the current process's valid user
+ * range and that the kernel span is private kernel memory. These routines
+ * enforce fail-closed zero/null/overflow shape and keep sstatus.SUM set only
+ * for the copy body. A user fault redirects sepc to the function's fixup, which
+ * clears SUM and returns zero. Kernel-side faults are not at an exported access
+ * label and are deliberately not recoverable.
+ *
+ * When source and destination have the same low three address bits, the copy
+ * first aligns both to eight bytes and then uses one user doubleword access per
+ * eight bytes. Otherwise it remains byte granular: an unaligned rv64 load or
+ * store may trap or be emulated, so relying on it would violate the port's
+ * exact fault boundary (decision AR-031).
+ */
+.balign 16
+.globl tarwin_rv64_copyin
+tarwin_rv64_copyin:
+    lpad 0
+    beqz a2, 8f
+    beqz a0, 9f
+    beqz a1, 9f
+    add t0, a0, a2
+    bltu t0, a0, 9f
+    add t0, a1, a2
+    bltu t0, a1, 9f
+    li t2, 0x40000
+    csrs sstatus, t2
+    xor t0, a0, a1
+    andi t0, t0, 7
+    bnez t0, 4f
+
+1:  andi t0, a1, 7
+    beqz t0, 2f
+.globl tarwin_rv64_copyin_head_access
+tarwin_rv64_copyin_head_access:
+    lbu t1, 0(a1)
+    sb t1, 0(a0)
+    addi a0, a0, 1
+    addi a1, a1, 1
+    addi a2, a2, -1
+    bnez a2, 1b
+    j 7f
+
+2:  li t0, 8
+    bltu a2, t0, 3f
+.globl tarwin_rv64_copyin_chunk_access
+tarwin_rv64_copyin_chunk_access:
+    ld t1, 0(a1)
+    sd t1, 0(a0)
+    addi a0, a0, 8
+    addi a1, a1, 8
+    addi a2, a2, -8
+    li t0, 8
+    bgeu a2, t0, 2b
+
+3:  beqz a2, 7f
+.globl tarwin_rv64_copyin_tail_access
+tarwin_rv64_copyin_tail_access:
+    lbu t1, 0(a1)
+    sb t1, 0(a0)
+    addi a0, a0, 1
+    addi a1, a1, 1
+    addi a2, a2, -1
+    bnez a2, 3b
+    j 7f
+
+4:  /* The relative alignment differs; no number of common leading bytes can
+     * align both sides, so every user access stays byte granular.
+     */
+.globl tarwin_rv64_copyin_byte_access
+tarwin_rv64_copyin_byte_access:
+    lbu t1, 0(a1)
+    sb t1, 0(a0)
+    addi a0, a0, 1
+    addi a1, a1, 1
+    addi a2, a2, -1
+    bnez a2, 4b
+
+7:  li t2, 0x40000
+    csrc sstatus, t2
+8:  li a0, 1
+    ret
+9:  li a0, 0
+    ret
+.globl tarwin_rv64_copyin_fixup
+tarwin_rv64_copyin_fixup:
+    li t2, 0x40000
+    csrc sstatus, t2
+    li a0, 0
+    ret
+
+.balign 16
+.globl tarwin_rv64_copyout
+tarwin_rv64_copyout:
+    lpad 0
+    beqz a2, 8f
+    beqz a0, 9f
+    beqz a1, 9f
+    add t0, a0, a2
+    bltu t0, a0, 9f
+    add t0, a1, a2
+    bltu t0, a1, 9f
+    li t2, 0x40000
+    csrs sstatus, t2
+    xor t0, a0, a1
+    andi t0, t0, 7
+    bnez t0, 4f
+
+1:  andi t0, a0, 7
+    beqz t0, 2f
+    lbu t1, 0(a1)
+.globl tarwin_rv64_copyout_head_access
+tarwin_rv64_copyout_head_access:
+    sb t1, 0(a0)
+    addi a0, a0, 1
+    addi a1, a1, 1
+    addi a2, a2, -1
+    bnez a2, 1b
+    j 7f
+
+2:  li t0, 8
+    bltu a2, t0, 3f
+    ld t1, 0(a1)
+.globl tarwin_rv64_copyout_chunk_access
+tarwin_rv64_copyout_chunk_access:
+    sd t1, 0(a0)
+    addi a0, a0, 8
+    addi a1, a1, 8
+    addi a2, a2, -8
+    li t0, 8
+    bgeu a2, t0, 2b
+
+3:  beqz a2, 7f
+    lbu t1, 0(a1)
+.globl tarwin_rv64_copyout_tail_access
+tarwin_rv64_copyout_tail_access:
+    sb t1, 0(a0)
+    addi a0, a0, 1
+    addi a1, a1, 1
+    addi a2, a2, -1
+    bnez a2, 3b
+    j 7f
+
+4:  /* See copyin: byte granularity is the exact conservative form when the
+     * two sides can never become doubleword-aligned together.
+     */
+    lbu t1, 0(a1)
+.globl tarwin_rv64_copyout_byte_access
+tarwin_rv64_copyout_byte_access:
+    sb t1, 0(a0)
+    addi a0, a0, 1
+    addi a1, a1, 1
+    addi a2, a2, -1
+    bnez a2, 4b
+
+7:  li t2, 0x40000
+    csrc sstatus, t2
+8:  li a0, 1
+    ret
+9:  li a0, 0
+    ret
+.globl tarwin_rv64_copyout_fixup
+tarwin_rv64_copyout_fixup:
+    li t2, 0x40000
+    csrc sstatus, t2
+    li a0, 0
+    ret
+
+/* Publish the exact link addresses expected by the exception dispatcher. a0
+ * is caller-owned storage for fourteen UInt64 words in the order defined by
+ * RvExpectedUserCopyFaults.
+ */
+.balign 16
+.globl tarwin_rv64_populate_user_copy_faults
+tarwin_rv64_populate_user_copy_faults:
+    lpad 0
+    la t0, tarwin_rv64_user_load8_access
+    sd t0, 0(a0)
+    la t0, tarwin_rv64_user_load8_fixup
+    sd t0, 8(a0)
+    la t0, tarwin_rv64_user_store8_access
+    sd t0, 16(a0)
+    la t0, tarwin_rv64_user_store8_fixup
+    sd t0, 24(a0)
+    la t0, tarwin_rv64_copyin_head_access
+    sd t0, 32(a0)
+    la t0, tarwin_rv64_copyin_chunk_access
+    sd t0, 40(a0)
+    la t0, tarwin_rv64_copyin_tail_access
+    sd t0, 48(a0)
+    la t0, tarwin_rv64_copyin_byte_access
+    sd t0, 56(a0)
+    la t0, tarwin_rv64_copyin_fixup
+    sd t0, 64(a0)
+    la t0, tarwin_rv64_copyout_head_access
+    sd t0, 72(a0)
+    la t0, tarwin_rv64_copyout_chunk_access
+    sd t0, 80(a0)
+    la t0, tarwin_rv64_copyout_tail_access
+    sd t0, 88(a0)
+    la t0, tarwin_rv64_copyout_byte_access
+    sd t0, 96(a0)
+    la t0, tarwin_rv64_copyout_fixup
+    sd t0, 104(a0)
+    ret
+
 /* Translation and ordering primitives. */
 .globl tarwin_rv64_sfence_vma
 tarwin_rv64_sfence_vma:

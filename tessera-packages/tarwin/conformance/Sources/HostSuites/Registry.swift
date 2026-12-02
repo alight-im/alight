@@ -445,6 +445,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "HostedConformanceTests", relatedCases: syscallCases + deviceCases,
     additionalSuites: ["devices"], requirements: [.apple]),
   HostSuiteEntry(
+    script: "platform.embedded-compile", suite: "platform",
+    path: "conformance/check-embedded.sh",
+    relatedCases: ["train.kernel-profile", "train.layers"]),
+  HostSuiteEntry(
     script: "integration.qemu-stage-two", suite: "hypervisor",
     path: "conformance/check-guest-entry.sh",
     relatedCases: qemuStageTwoCases + ["hv.vmx-ept"] + qemuStageTwoTimerCases,

@@ -32,6 +32,17 @@ for symbol in \
   tarwin_x64_user_store8 \
   tarwin_x64_user_store8_access \
   tarwin_x64_user_store8_fixup \
+  tarwin_x64_copyin \
+  tarwin_x64_copyin_head_access \
+  tarwin_x64_copyin_chunk_access \
+  tarwin_x64_copyin_tail_access \
+  tarwin_x64_copyin_fixup \
+  tarwin_x64_copyout \
+  tarwin_x64_copyout_head_access \
+  tarwin_x64_copyout_chunk_access \
+  tarwin_x64_copyout_tail_access \
+  tarwin_x64_copyout_fixup \
+  tarwin_x64_populate_user_copy_faults \
   tarwin_x64_invlpg \
   tarwin_x64_invpcid \
   tarwin_x64_invlpgb \
@@ -198,5 +209,24 @@ grep -q iretq "$out/disassembly"
 grep -q lgdt "$out/disassembly"
 grep -q lidt "$out/disassembly"
 grep -Eq "ltr" "$out/disassembly"
+# Bulk user copies keep one STAC/CLAC bracket around the whole copy, publish
+# twelve exact fault-boundary addresses, and leave input-shape failure outside
+# the AC bracket.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+for name in ('copyin', 'copyout'):
+    start = text.index('tarwin_x64_' + name + ':')
+    end = text.index('tarwin_x64_' + ('copyout' if name == 'copyin' else 'populate_user_copy_faults') + ':', start)
+    body = text[start:end]
+    if body.count('stac') != 1:
+        raise SystemExit(name + ' does not have exactly one STAC bracket')
+    if body.count('clac') != 2:
+        raise SystemExit(name + ' does not clear AC on success and fault fixup')
+publisher = text[text.index('tarwin_x64_populate_user_copy_faults:'):]
+publisher = publisher[:publisher.index('/* Fixed-stride indirect-branch thunks')]
+if publisher.count('mov %rax,') != 12:
+    raise SystemExit('x64 user-copy fault publisher does not write exactly twelve words')
+PY
 
 echo "x64 entry assembly: cross-assembled and link boundary checked"

@@ -590,6 +590,185 @@ tarwin_x64_user_store8_fixup:
     xor %eax, %eax
     ret
 
+/* Fault-recoverable byte copies through user permissions.  rdi is the kernel
+ * destination and rsi the user source for copyin; rdi is the user destination
+ * and rsi the kernel source for copyout.  rdx is the byte count.  The caller
+ * has already proven that the user span is inside the current process's valid
+ * user range and that the kernel span is private kernel memory.  These routines
+ * enforce only fail-closed zero/null/overflow shape and perform the user side
+ * exclusively while AC is set.  A user fault redirects RIP to the function's
+ * fixup, which clears AC and returns zero.  Kernel-side faults are not at an
+ * exported access label and are deliberately not recoverable.
+ *
+ * x64 ordinary MOV permits unaligned operands at supervisor privilege.  The
+ * copy therefore aligns the user side for the common case but never falls back
+ * to a byte-at-a-time copy merely because the kernel side's relative alignment
+ * differs; doing so would multiply the cost of ordinary IPC copies without any
+ * architectural correctness benefit (decision AX-028).
+ */
+.balign 16
+.globl tarwin_x64_copyin
+tarwin_x64_copyin:
+    endbr64
+    test %rdx, %rdx
+    je 8f
+    test %rdi, %rdi
+    je 9f
+    test %rsi, %rsi
+    je 9f
+    mov %rdi, %rax
+    add %rdx, %rax
+    jc 9f
+    mov %rsi, %rax
+    add %rdx, %rax
+    jc 9f
+    stac
+
+1:  test $7, %rsi
+    je 2f
+.globl tarwin_x64_copyin_head_access
+tarwin_x64_copyin_head_access:
+    mov (%rsi), %al
+    mov %al, (%rdi)
+    inc %rdi
+    inc %rsi
+    dec %rdx
+    jne 1b
+    jmp 7f
+
+2:  cmp $8, %rdx
+    jb 3f
+.globl tarwin_x64_copyin_chunk_access
+tarwin_x64_copyin_chunk_access:
+    mov (%rsi), %rax
+    mov %rax, (%rdi)
+    add $8, %rdi
+    add $8, %rsi
+    sub $8, %rdx
+    cmp $8, %rdx
+    jae 2b
+
+3:  test %rdx, %rdx
+    je 7f
+.globl tarwin_x64_copyin_tail_access
+tarwin_x64_copyin_tail_access:
+    mov (%rsi), %al
+    mov %al, (%rdi)
+    inc %rdi
+    inc %rsi
+    dec %rdx
+    jne 3b
+
+7:  clac
+8:  mov $1, %eax
+    ret
+9:  xor %eax, %eax
+    ret
+.globl tarwin_x64_copyin_fixup
+tarwin_x64_copyin_fixup:
+    clac
+    xor %eax, %eax
+    ret
+
+.balign 16
+.globl tarwin_x64_copyout
+tarwin_x64_copyout:
+    endbr64
+    test %rdx, %rdx
+    je 8f
+    test %rdi, %rdi
+    je 9f
+    test %rsi, %rsi
+    je 9f
+    mov %rdi, %rax
+    add %rdx, %rax
+    jc 9f
+    mov %rsi, %rax
+    add %rdx, %rax
+    jc 9f
+    stac
+
+1:  test $7, %rdi
+    je 2f
+    mov (%rsi), %al
+.globl tarwin_x64_copyout_head_access
+tarwin_x64_copyout_head_access:
+    mov %al, (%rdi)
+    inc %rdi
+    inc %rsi
+    dec %rdx
+    jne 1b
+    jmp 7f
+
+2:  cmp $8, %rdx
+    jb 3f
+    mov (%rsi), %r8
+.globl tarwin_x64_copyout_chunk_access
+tarwin_x64_copyout_chunk_access:
+    mov %r8, (%rdi)
+    add $8, %rdi
+    add $8, %rsi
+    sub $8, %rdx
+    cmp $8, %rdx
+    jae 2b
+
+3:  test %rdx, %rdx
+    je 7f
+    mov (%rsi), %al
+.globl tarwin_x64_copyout_tail_access
+tarwin_x64_copyout_tail_access:
+    mov %al, (%rdi)
+    inc %rdi
+    inc %rsi
+    dec %rdx
+    jne 3b
+
+7:  clac
+8:  mov $1, %eax
+    ret
+9:  xor %eax, %eax
+    ret
+.globl tarwin_x64_copyout_fixup
+tarwin_x64_copyout_fixup:
+    clac
+    xor %eax, %eax
+    ret
+
+/* Publish the exact link addresses expected by the exception dispatcher.
+ * rdi is caller-owned storage for twelve UInt64 words in the order defined by
+ * X64ExpectedUserCopyFaults.  RIP-relative materialization keeps the table
+ * correct for the kernel's linked base without runtime relocations.
+ */
+.balign 16
+.globl tarwin_x64_populate_user_copy_faults
+tarwin_x64_populate_user_copy_faults:
+    endbr64
+    lea tarwin_x64_user_load8_access(%rip), %rax
+    mov %rax, 0(%rdi)
+    lea tarwin_x64_user_load8_fixup(%rip), %rax
+    mov %rax, 8(%rdi)
+    lea tarwin_x64_user_store8_access(%rip), %rax
+    mov %rax, 16(%rdi)
+    lea tarwin_x64_user_store8_fixup(%rip), %rax
+    mov %rax, 24(%rdi)
+    lea tarwin_x64_copyin_head_access(%rip), %rax
+    mov %rax, 32(%rdi)
+    lea tarwin_x64_copyin_chunk_access(%rip), %rax
+    mov %rax, 40(%rdi)
+    lea tarwin_x64_copyin_tail_access(%rip), %rax
+    mov %rax, 48(%rdi)
+    lea tarwin_x64_copyin_fixup(%rip), %rax
+    mov %rax, 56(%rdi)
+    lea tarwin_x64_copyout_head_access(%rip), %rax
+    mov %rax, 64(%rdi)
+    lea tarwin_x64_copyout_chunk_access(%rip), %rax
+    mov %rax, 72(%rdi)
+    lea tarwin_x64_copyout_tail_access(%rip), %rax
+    mov %rax, 80(%rdi)
+    lea tarwin_x64_copyout_fixup(%rip), %rax
+    mov %rax, 88(%rdi)
+    ret
+
 /* Fixed-stride indirect-branch thunks.  Every entry is exactly sixteen bytes:
  * one near jump plus trap padding.  The composition constructs IDT descriptors
  * at runtime as base + vector * 16, avoiding absolute code-address data in the
