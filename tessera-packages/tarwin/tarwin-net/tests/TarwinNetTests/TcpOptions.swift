@@ -50,6 +50,34 @@ final class TcpOptionsTests: XCTestCase {
     let c = opened()
     XCTAssertTrue(c.corkSmallWrites)
   }
+  func testSendBufferCapsFreshAdmissionWithoutDroppingAcceptedBytes() {
+    var c = opened()
+    func emit(_ b: [UInt8]) -> Bool { true }
+    XCTAssertEqual(c.write([UInt8](repeating: 7, count: 100)[...], at: 2, emit: emit), 100)
+    XCTAssertTrue(c.setSendBufferLimit(50))
+    // The 100 bytes already owned by TCP are not dropped by the shrink, but
+    // they occupy the whole budget until acknowledged.
+    XCTAssertEqual(c.write([9][...], at: 3, emit: emit), 0)
+    XCTAssertEqual(c.unacknowledged, 100)
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(71, [], flags: 16, ack: 1101, window: 60000))!, at: 4) { _ in true })
+    XCTAssertEqual(c.write([UInt8](repeating: 8, count: 30)[...], at: 5, emit: emit), 30)
+    // With 30 bytes in flight and a 50-byte budget, a larger write admits
+    // exactly the remaining prefix rather than exceeding endpoint memory.
+    XCTAssertEqual(c.write([UInt8](repeating: 9, count: 30)[...], at: 6, emit: emit), 20)
+    XCTAssertEqual(c.unacknowledged, 50)
+  }
+
+  func testInvalidAndZeroSendBufferLimitsAreExact() {
+    var c = opened()
+    XCTAssertFalse(c.setSendBufferLimit(16 * 1024 * 1024 + 1))
+    XCTAssertTrue(c.setSendBufferLimit(0))
+    func emit(_ b: [UInt8]) -> Bool { true }
+    XCTAssertEqual(c.write([1][...], at: 2, emit: emit), 0)
+    XCTAssertEqual(c.writableBytes, 0)
+    XCTAssertEqual(c.outputRoom, 0)
+  }
+
   // MARK: - TcpUserTimeout (RFC 5482)
 
   func testUserTimeoutKillsConnectionWithUnacknowledgedData() {

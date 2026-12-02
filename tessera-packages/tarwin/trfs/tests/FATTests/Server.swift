@@ -137,6 +137,15 @@ final class FatServerTests: XCTestCase {
     var badType = link?.bytes() ?? []
     badType[16] = 3
     XCTAssertNil(FsEntry(bytes: badType))
+
+    // Attributes of a root node carry an empty name. Exercise the same
+    // fixed-buffer codec the kernel uses; hosted array conversion is only a
+    // compatibility wrapper around it.
+    let root = FsEntry(id: 1, size: 0, type: .directory, name: [])
+    var fixed = [UInt8](repeating: 0xaa, count: 24)
+    let produced = fixed.withUnsafeMutableBufferPointer { root?.encode(into: $0) }
+    XCTAssertEqual(produced, 24)
+    XCTAssertEqual(root, fixed.withUnsafeBufferPointer { FsEntry(bytes: $0) })
   }
 
   func testMountOwnsNodeIdsAndRevokesEveryOutputBeforeDelivery() throws {

@@ -71,6 +71,8 @@ func channelResult(_ result: ChannelStatus, size: ChannelSize = ChannelSize()) -
   case .outOfRange: return failure(6)
   case .invalidHandle: return failure(2)
   case .accessDenied: return failure(4)
+  case .invalidArgument: return failure(1)
+  case .transferFailed: return failure(90)
   }
 }
 

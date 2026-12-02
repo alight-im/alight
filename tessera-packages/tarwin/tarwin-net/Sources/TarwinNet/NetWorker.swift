@@ -479,6 +479,8 @@ public final class NetWorker {
     dscpMarks[koid] = nil
     datagramReceiveBuffers[koid] = nil
     datagramSendBuffers[koid] = nil
+    streamReceiveBuffers[koid] = nil
+    streamSendBuffers[koid] = nil
     rawReceiveBuffers[koid] = nil
     receiveErrorQueueEndpoints.remove(koid)
     lingerEndpoints[koid] = nil
@@ -541,8 +543,17 @@ public final class NetWorker {
   }
 
   /// Bind a freshly minted accepted-stream object to its promoted
-  /// connection — the accept completion path of WORKER.md §2.2.
-  public func rebindStream(_ koid: UInt64, connection: UInt64) {
+  /// connection — the accept completion path of WORKER.md §2.2. Listener
+  /// buffer options are endpoint-template state: the accepted child inherits
+  /// them once, while later mutation of either object stays independent.
+  public func rebindStream(_ koid: UInt64, connection: UInt64, inheritingFrom listener: UInt64? = nil) {
+    if let listener {
+      if let receive = streamReceiveBuffers[listener] { streamReceiveBuffers[koid] = receive }
+      if let send = streamSendBuffers[listener] {
+        streamSendBuffers[koid] = send
+        _ = pump.withConnectionAccess(connection, { $0.setSendBufferLimit(Int(send)) })
+      }
+    }
     rebind(koid, to: .stream(connection: connection, session: nil))
     adoptSession(for: koid)
   }
@@ -835,10 +846,11 @@ public final class NetWorker {
       nonce: { UInt32(truncatingIfNeeded: sessionEntropy()) },
       addressId: 0
     )
+    let negotiatedReceiveBytes = configuredStreamReceiveBytes(koid, fallback: receiveBytes)
     guard
       var listener = TcpListener(
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
-        epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
+        epoch: epoch, backlog: backlog, receiveBytes: negotiatedReceiveBytes, control: control,
         fastOpen: fastOpenAuthority,
         multipathKeys: multipathKeys ?? sessionEntropy, multipathJoin: join,
         multipathJoinParameters: multipathJoin == nil
@@ -930,12 +942,16 @@ public final class NetWorker {
     }
     var stampedPath = path
     stampedPath.checksumOffload = pump.tcpChecksumOffload
+    let negotiatedReceiveBytes = configuredStreamReceiveBytes(koid, fallback: receiveBytes)
     guard
-      let connection = TcpConnection(
+      var connection = TcpConnection(
         path: stampedPath, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
-        receiveBytes: receiveBytes,
+        receiveBytes: negotiatedReceiveBytes,
         retries: retries, multipathKey: key)
     else { return .failure(.invalidTuple) }
+    if let bytes = configuredStreamSendBytes(koid) {
+      guard connection.setSendBufferLimit(bytes) else { return .failure(.invalidTuple) }
+    }
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
     let fastOpen = fastOpenStart(
       remote: remote, remotePort: remotePort, enabled: pendingFastOpenEnabled(koid), at: now)
@@ -988,6 +1004,9 @@ public final class NetWorker {
     guard case .stream(let connection, let existing)? = endpoints[koid], existing == nil,
       let adopted = pump.sessionFor(connection: connection)
     else { return }
+    if let bytes = configuredStreamSendBytes(koid) {
+      _ = pump.setSessionSendBufferLimit(adopted, bytes: bytes)
+    }
     rebind(koid, to: .stream(connection: connection, session: adopted))
   }
 
@@ -1008,10 +1027,12 @@ public final class NetWorker {
     adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
     if let session {
-      guard pump.writeSession(session, bytes) else { return 0 }
+      let room = pump.sessionSendBufferRemaining(session) ?? 0
+      let count = min(bytes.count, room)
+      guard count > 0, pump.writeSession(session, bytes.prefix(count)) else { return 0 }
       _ = pump.serviceSession(session, at: now, publish: { self.publishEgress($0) })
       markSignalDirty(koid)
-      return bytes.count
+      return count
     }
     let accepted = pump.write(connection, bytes, at: now) { self.publishEgress($0) }
     if accepted != 0 { markSignalDirty(koid) }
@@ -2087,6 +2108,63 @@ public final class NetWorker {
   public func bindToInterface(_ koid: UInt64) -> [UInt8]? {
     guard endpoints[koid] != nil else { return nil }
     return bindToInterfaces[koid] ?? []
+  }
+
+  /// Stream endpoint buffer state. ReceiveBuffer is pre-negotiation state:
+  /// TCP window scaling fixes receive capacity at connect/listen, so a live
+  /// stream cannot honestly resize it. SendBuffer is dynamic backpressure:
+  /// a shrink never drops accepted payload, it only refuses fresh admission
+  /// until acknowledgments drain the excess.
+  private var streamReceiveBuffers: [UInt64: UInt32] = [:]
+  private var streamSendBuffers: [UInt64: UInt32] = [:]
+
+  @discardableResult
+  public func setStreamBuffer(_ koid: UInt64, receive: Bool, bytes: UInt32) -> Bool {
+    guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return false }
+    if receive {
+      guard bytes > 0, bytes <= 1_048_576, case .unbound? = endpoints[koid] else { return false }
+      streamReceiveBuffers[koid] = bytes
+      return true
+    }
+    guard bytes <= 16 * 1024 * 1024 else { return false }
+    streamSendBuffers[koid] = bytes
+    if case .stream(let connection, let session)? = endpoints[koid] {
+      if let session {
+        return pump.setSessionSendBufferLimit(session, bytes: Int(bytes))
+      }
+      return pump.withConnectionAccess(connection, { $0.setSendBufferLimit(Int(bytes)) }) == true
+    }
+    return true
+  }
+
+  public func streamBuffer(_ koid: UInt64, receive: Bool) -> UInt32? {
+    guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return nil }
+    if receive {
+      if let configured = streamReceiveBuffers[koid] { return configured }
+      if case .stream(let connection, _)? = endpoints[koid],
+        let bytes = pump.withConnectionAccess(connection, { $0.receiveBufferBytes })
+      {
+        return UInt32(bytes)
+      }
+      return 65_536
+    }
+    if let configured = streamSendBuffers[koid] { return configured }
+    if case .stream(let connection, let session)? = endpoints[koid] {
+      if let session, let bytes = pump.sessionSendBufferLimit(session) { return UInt32(bytes) }
+      if session == nil,
+        let bytes = pump.withConnectionAccess(connection, { $0.sendBufferLimit })
+      {
+        return UInt32(bytes)
+      }
+    }
+    return 1 << 20
+  }
+
+  private func configuredStreamReceiveBytes(_ koid: UInt64, fallback: Int) -> Int {
+    streamReceiveBuffers[koid].map(Int.init) ?? fallback
+  }
+  private func configuredStreamSendBytes(_ koid: UInt64) -> Int? {
+    streamSendBuffers[koid].map(Int.init)
   }
 
   /// §15.2 datagram queue byte budgets. They are endpoint state from
