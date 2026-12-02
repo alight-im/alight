@@ -58,3 +58,11 @@ public func ringProducerValid(
 public func ringConsumerValid(_ last: UInt32, _ consumer: UInt32, _ produced: UInt32) -> Bool {
   return consumer >= last && consumer <= produced
 }
+
+/// A.4's monotonic u32 indices never wrap. When the final logical index has
+/// been published the ring pair is exhausted forever; recycling it would make
+/// the simple monotonic producer/consumer comparisons ambiguous. Composition
+/// must create a fresh Memory mapping rather than resetting cursors in place.
+public func ringCursorCanAdvance(_ index: UInt32) -> Bool {
+  index != .max
+}

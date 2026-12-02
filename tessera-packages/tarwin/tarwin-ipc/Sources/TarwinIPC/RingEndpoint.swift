@@ -77,7 +77,7 @@ public struct RingEndpoint: ~Copyable {
 
   fileprivate mutating func peerReady() -> RingStep? {
     if failed { return .invalidPeer }
-    if local == .max { return .exhausted }
+    if !ringCursorCanAdvance(local) { return .exhausted }
     // Pairs with the peer's publish-then-check-idle sequence. The SC
     // ordering rules out both sides observing their old values.
     for attempt in 0..<2 {

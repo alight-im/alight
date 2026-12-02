@@ -231,4 +231,83 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertEqual(emitted.first?.count, 20 + 20 + 1460)
   }
 
+  private func smallSegmentConnection(control: TcpControlLaw = .cubic) -> TcpConnection {
+    let syn = tcpSegment(
+      wire(.max, [], flags: 18, options: [2, 4, 0, 8, 4, 2, 0, 0], ack: 5, window: 60_000))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 128, control: control)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    return c
+  }
+
+  func testNagleBuffersSmallWritesBehindUnacknowledgedPayloadUntilAck() {
+    var c = smallSegmentConnection()
+    var payloads: [[UInt8]] = []
+    func emit(_ bytes: [UInt8]) -> Bool {
+      guard let segment = tcpSegment(bytes) else { return false }
+      payloads.append(Array(segment.payload))
+      return true
+    }
+    XCTAssertEqual(c.writeBuffered([1, 2, 3][...], at: 2, emit: emit), 3)
+    XCTAssertEqual(payloads, [[1, 2, 3]])
+    // The second write is accepted into kernel memory but must not become
+    // another small wire segment while the first payload is unacknowledged.
+    XCTAssertEqual(c.writeBuffered([4, 5, 6][...], at: 3, emit: emit), 3)
+    XCTAssertEqual(payloads, [[1, 2, 3]])
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(0, [], ack: 8, window: 60_000))!, at: 4) { _ in true })
+    XCTAssertTrue(c.pump(at: 4, emit: emit))
+    XCTAssertEqual(payloads, [[1, 2, 3], [4, 5, 6]])
+  }
+
+  func testNagleStillEmitsWholeEffectiveMssSegments() {
+    var c = smallSegmentConnection()
+    var emitted = 0
+    func emit(_ bytes: [UInt8]) -> Bool {
+      emitted += 1
+      return true
+    }
+    XCTAssertEqual(c.writeBuffered([UInt8](repeating: 1, count: 8)[...], at: 2, emit: emit), 8)
+    XCTAssertEqual(c.writeBuffered([UInt8](repeating: 2, count: 8)[...], at: 3, emit: emit), 8)
+    XCTAssertEqual(emitted, 2)
+    XCTAssertEqual(c.writeBuffered([9][...], at: 4, emit: emit), 1)
+    XCTAssertEqual(emitted, 2)
+  }
+
+  func testNagleExactWriteRefusalIsRetryableAfterAck() {
+    var c = smallSegmentConnection()
+    var payloads: [[UInt8]] = []
+    func emit(_ bytes: [UInt8]) -> Bool {
+      guard let segment = tcpSegment(bytes) else { return false }
+      if !segment.payload.isEmpty { payloads.append(Array(segment.payload)) }
+      return true
+    }
+    XCTAssertEqual(c.write([1, 2, 3][...], at: 2, emit: emit), 3)
+    // Exact one-shot writes cannot accept the suffix into a resegmentable
+    // output queue: MPTCP mappings depend on that exact span. Nagle therefore
+    // refuses the write as retryable transport backpressure.
+    XCTAssertEqual(c.write([4, 5, 6][...], at: 3, emit: emit), 0)
+    XCTAssertEqual(payloads, [[1, 2, 3]])
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(0, [], ack: 8, window: 60_000))!, at: 4) { _ in true })
+    XCTAssertEqual(c.write([4, 5, 6][...], at: 5, emit: emit), 3)
+    XCTAssertEqual(payloads, [[1, 2, 3], [4, 5, 6]])
+  }
+
+  func testNoDelayDisablesNagleSmallWriteInhibition() {
+    var c = smallSegmentConnection()
+    c.corkSmallWrites = false
+    var emitted = 0
+    func emit(_ bytes: [UInt8]) -> Bool {
+      emitted += 1
+      return true
+    }
+    XCTAssertEqual(c.writeBuffered([1, 2, 3][...], at: 2, emit: emit), 3)
+    XCTAssertEqual(c.writeBuffered([4, 5, 6][...], at: 3, emit: emit), 3)
+    XCTAssertEqual(emitted, 2)
+  }
+
 }

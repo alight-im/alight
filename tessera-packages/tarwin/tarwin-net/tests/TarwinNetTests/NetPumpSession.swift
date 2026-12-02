@@ -439,21 +439,45 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.serviceSession(session, at: 5) { _ in false }, 0)
     XCTAssertEqual(pump.withConnectionAccess(id) { $0.reduceMtu(700) } ?? nil, 660)
     let sink = Sink()
-    XCTAssertEqual(pump.serviceSession(session, at: 6) { sink.publish($0) }, payload.count)
-    let segments = sink.packets.compactMap { tcpSegment($0.bytes) }.filter { !$0.payload.isEmpty }
+    // The first effective-MSS fragment can leave immediately. Nagle keeps
+    // the short remainder kernel-owned until that payload is acknowledged;
+    // it must not be resegmented into the first mapping or emitted early.
+    XCTAssertEqual(pump.serviceSession(session, at: 6) { sink.publish($0) }, 632)
+    guard let first = sink.packets.compactMap({ tcpSegment($0.bytes) }).first(where: { !$0.payload.isEmpty })
+    else { return XCTFail("no first mapping fragment") }
     XCTAssertTrue(sink.packets.allSatisfy { $0.bytes.count <= 700 })
-    XCTAssertEqual(segments.map { $0.payload.count }, [632, 68])
-    XCTAssertEqual(segments.flatMap { $0.payload }, payload)
-    let mappings = segments.compactMap { segment -> DssOption? in
+    XCTAssertEqual(first.payload.count, 632)
+    let firstPayload = Array(first.payload)
+    func mapping(in segment: TcpSegment) -> DssOption? {
       guard let option = segment.options.multipath.first(where: { $0.subtype == 2 }) else {
         return nil
       }
       return DssOption.decode(option.body, checksumNegotiated: true)
     }
-    XCTAssertEqual(mappings.map(\.dataLevelLength), [632, 68])
+    guard let firstMapping = mapping(in: first) else { return XCTFail("no first DSS mapping") }
     let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
-    XCTAssertEqual(mappings.map(\.dataSequence), [dsn, dsn &+ 632])
-    for (segment, mapping) in zip(segments, mappings) {
+    // MPTCP acknowledgments must carry DSS evidence; a plain TCP ACK is
+    // option-stripping evidence and lawfully starts infinite fallback.
+    let ackBody = DssOption(
+      dataAck: dsn &+ 632, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var ackOptions: [UInt8] = [30, UInt8(2 + ackBody.count)] + ackBody
+    while ackOptions.count % 4 != 0 { ackOptions.append(1) }
+    let acked = first.sequence &+ UInt32(first.payload.count)
+    XCTAssertTrue(pump.input(
+      tcpSegment(wire(71, [], flags: 16, options: ackOptions, ack: acked, window: 60000))!, at: 7))
+    sink.packets.removeAll()
+    XCTAssertEqual(pump.serviceSession(session, at: 8) { sink.publish($0) }, 68)
+    guard let tail = sink.packets.compactMap({ tcpSegment($0.bytes) }).first(where: { !$0.payload.isEmpty }),
+      let tailMapping = mapping(in: tail)
+    else { return XCTFail("no tail mapping fragment") }
+    XCTAssertTrue(sink.packets.allSatisfy { $0.bytes.count <= 700 })
+    XCTAssertEqual(tail.payload.count, 68)
+    XCTAssertEqual(firstPayload + Array(tail.payload), payload)
+    XCTAssertEqual([firstMapping.dataLevelLength, tailMapping.dataLevelLength], [632, 68])
+    XCTAssertEqual([firstMapping.dataSequence, tailMapping.dataSequence], [dsn, dsn &+ 632])
+    for (segment, mapping) in [(first, firstMapping), (tail, tailMapping)] {
       guard let sequence = mapping.dataSequence, let subflow = mapping.subflowSequence,
         let length = mapping.dataLevelLength
       else { return XCTFail("incomplete mapping") }
@@ -546,13 +570,30 @@ final class NetPumpSessionTests: XCTestCase {
     let repeated = sink.packets.compactMap { tcpSegment($0.bytes) }
       .filter { !$0.payload.isEmpty }.map { Array($0.payload) }
     XCTAssertEqual(repeated, [[1]])
+    // Reopening the window does not acknowledge the probe. Nagle therefore
+    // permits only the probe retransmission; the unsent tail remains held
+    // behind unacknowledged payload rather than becoming a small segment.
     let reopened = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 60000))!
     XCTAssertTrue(pump.input(reopened, at: retry + 1))
     sink.packets.removeAll()
     pump.expire(at: retry + 2) { sink.publish($0) }
+    let inhibited = sink.packets.compactMap { tcpSegment($0.bytes) }
+      .filter { !$0.payload.isEmpty }.map { Array($0.payload) }
+    XCTAssertEqual(inhibited, [[1]])
+    let dataAck = DssOption(
+      dataAck: (mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1) &+ 1,
+      dataSequence: nil, subflowSequence: nil, dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var acknowledgedOptions: [UInt8] = [30, UInt8(2 + dataAck.count)] + dataAck
+    while acknowledgedOptions.count % 4 != 0 { acknowledgedOptions.append(1) }
+    let acknowledged = tcpSegment(
+      wire(71, [], flags: 16, options: acknowledgedOptions, ack: 1002, window: 60000))!
+    XCTAssertTrue(pump.input(acknowledged, at: retry + 3))
+    sink.packets.removeAll()
+    pump.expire(at: retry + 4) { sink.publish($0) }
     let payloads = sink.packets.compactMap { tcpSegment($0.bytes) }
       .filter { !$0.payload.isEmpty }.map { Array($0.payload) }
-    XCTAssertEqual(payloads, [[1], [2, 3]])
+    XCTAssertEqual(payloads, [[2, 3]])
   }
 
   func testSessionInputReassemblesIntoSessionReadable() {
