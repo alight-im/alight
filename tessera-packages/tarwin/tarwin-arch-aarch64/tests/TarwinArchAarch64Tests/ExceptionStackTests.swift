@@ -38,10 +38,14 @@ import Testing
   #expect(valid.stackPhysical == stackPA..<stackPA + 2 * page)
   #expect(valid.stackTop == stackVA + 2 * page)
 
-  let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+  let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 5)
   defer { words.deallocate() }
   words.initialize(repeating: .max)
-  #expect(valid.initializeControlWords(words))
+  let loop = ArmEntrySpeculationControl.branchLoop(iterations: 32)!
+  #expect(valid.initializeControlWords(words, speculation: loop))
+  #expect(words[4] == 2 | 32 << 8)
+  let short = UnsafeMutableBufferPointer<UInt64>(start: words.baseAddress, count: 4)
+  #expect(!valid.initializeControlWords(short, speculation: .none))
   #expect(words[0] == valid.stackTop)
   #expect(words[1] == 0)
   #expect(words[2] == 0)
@@ -90,5 +94,5 @@ import Testing
   let shortWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
   defer { shortWords.deallocate() }
   shortWords.initialize(repeating: 0)
-  #expect(!valid.initializeControlWords(shortWords))
+  #expect(!valid.initializeControlWords(shortWords, speculation: .none))
 }

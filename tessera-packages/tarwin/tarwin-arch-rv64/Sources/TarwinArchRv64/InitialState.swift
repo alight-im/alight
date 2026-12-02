@@ -21,6 +21,14 @@ public struct RvInitialState {
     return leaf & 1 != 0 && leaf & 2 != 0 && leaf & 4 != 0 && leaf & 8 == 0 && leaf & 16 != 0
   }
 
+  private static func unmappedUserPage(tables: borrowing RvUserTranslation, _ va: UInt64) -> Bool {
+    let base2MiB = va & ~(RvLargePageLevel.page2MiB.bytes - 1)
+    let base1GiB = va & ~(RvLargePageLevel.page1GiB.bytes - 1)
+    return tables.leaf(va) == nil
+      && tables.largeLeaf(base2MiB, level: .page2MiB) == nil
+      && tables.largeLeaf(base1GiB, level: .page1GiB) == nil
+  }
+
   /// Supply the verified process entry/RX, installed bootstrap channel name,
   /// initialized TCB, committed usable stack and validated initial user SSP
   /// from the same process under exclusive map ownership.  This checks
@@ -46,7 +54,7 @@ public struct RvInitialState {
     else { return nil }
     var guardVA = stack.lowerBound - guardBytes
     while guardVA < stack.lowerBound {
-      guard tables.leaf(guardVA) == nil else { return nil }
+      guard Self.unmappedUserPage(tables: tables, guardVA) else { return nil }
       guardVA += page
     }
     var va = stack.lowerBound

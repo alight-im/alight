@@ -1221,8 +1221,9 @@ tarwin_aarch64_install_exception_vectors:
 .macro TARWIN_VECTOR_STUB number
 tarwin_vector_stub_\number:
     /* Tarwin's mandatory CPU baseline includes FEAT_SB.  Stop user-to-kernel
-     * speculative execution before the entry shim touches kernel memory;
-     * model-specific branch-history mitigation remains composition policy.
+     * speculative execution before the entry shim touches kernel memory.
+     * The per-CPU branch-history mitigation runs in tarwin_vector_common
+     * once the per-CPU block is addressable.
      */
     sb
     /* Close the nesting window before touching entry state. Dispatchers may
@@ -1378,6 +1379,45 @@ tarwin_vector_common:
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
     str x30, [sp, #240]
+
+    /* Tarwin §18.4 and §25.8: apply this CPU's user-to-kernel branch-history
+     * mitigation before the first indirect branch or return of the entry.
+     * The per-CPU word was resolved from the train's CPU-model table by
+     * `ArmEntrySpeculationControl`; heterogeneous cores carry different
+     * words.  Bits 7:0 select the form (0 none, 1 FEAT_CLRBHB instruction,
+     * 2 architected branch loop, 3 SMCCC_ARCH_WORKAROUND_3) and bits 23:8
+     * hold the loop's iteration count.  x0...x8 and x13...x17 are already in
+     * the frame, so the loop counter and the SMCCC result registers are free.
+     * A word no form describes stops the CPU.  Every other path, including
+     * same-EL entries and the unmitigated form, joins at one SB: a mispredicted selection branch therefore cannot carry
+     * user-trained history past this point speculatively.
+     */
+    cmp x10, #8
+    b.lo 29f                      /* same-EL entry: no user-trained history */
+    ldr x13, [x9, #TARWIN_PERCPU_SPECULATION]
+    and x14, x13, #0xff
+    cmp x14, #TARWIN_SPECULATION_CLEAR_INSTRUCTION
+    b.eq 25f
+    cmp x14, #TARWIN_SPECULATION_BRANCH_LOOP
+    b.eq 26f
+    cmp x14, #TARWIN_SPECULATION_FIRMWARE
+    b.eq 28f
+    cbz x14, 29f
+    b tarwin_vector_no_percpu     /* unknown form: stop, never run unmitigated */
+25: hint #22                      /* CLRBHB */
+    isb
+    b 29f
+26: ubfx x14, x13, #8, #16
+    cbz x14, tarwin_vector_no_percpu  /* a zero-length loop clears nothing */
+27: b 271f
+271:
+    subs x14, x14, #1
+    b.ne 27b
+    b 29f
+28: mov w0, #0x3fff               /* SMCCC_ARCH_WORKAROUND_3 = 0x80003fff */
+    movk w0, #0x8000, lsl #16
+    smc #0                        /* SMCCC 1.1: x4...x17 are preserved */
+29: sb
 
     cmp x10, #8
     b.hs 3f
