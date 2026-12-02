@@ -9,7 +9,10 @@ import XCTest
 /// test pattern. The provider under test decodes arguments, gates rights
 /// and entitlements, and drives the composition state as the kernel will.
 private final class MockMemoryContext: MemoryCallContext {
-  var memory: MemoryComposition { compositionPtr!.pointee }
+  var memory: MemoryComposition {
+    _read { yield compositionPtr!.pointee }
+    _modify { yield &compositionPtr!.pointee }
+  }
   var compositionPtr: UnsafeMutablePointer<MemoryComposition>?
   var spacePtr: UnsafeMutablePointer<UserAddressSpace>?
   var memoryIndexPtr: UnsafeMutablePointer<MemoryObjectSpaceIndex>?
@@ -247,7 +250,7 @@ private struct HarnessStorage {
   }
 }
 
-private func internalObjectStates(_ memory: MemoryComposition) -> [(
+private func internalObjectStates(_ memory: borrowing MemoryComposition) -> [(
   object: MemoryObjectHandle, backing: MemoryFileBacking?, mappedBytes: UInt64
 )] {
   var result: [(MemoryObjectHandle, MemoryFileBacking?, UInt64)] = []
@@ -257,7 +260,7 @@ private func internalObjectStates(_ memory: MemoryComposition) -> [(
   return result
 }
 
-private func memoryInfo(_ memory: MemoryComposition, _ koid: UInt64) -> [UInt8]? {
+private func memoryInfo(_ memory: borrowing MemoryComposition, _ koid: UInt64) -> [UInt8]? {
   var bytes = [UInt8](repeating: 0, count: 48)
   let ok = bytes.withUnsafeMutableBufferPointer { memory.writeMemoryInfo(koid, into: $0) }
   return ok ? bytes : nil
@@ -330,7 +333,7 @@ final class MemoryCallTests: XCTestCase {
                 XCTFail("object space")
                 return
               }
-              let memory = MemoryComposition(
+              var memory = MemoryComposition(
                 objects: objectSpace, bindings: bindings, internalObjects: internals)
 
               var bound: [(UInt64, MemoryObjectHandle)] = []
@@ -391,12 +394,12 @@ final class MemoryCallTests: XCTestCase {
               for object in internalHandles.prefix(24) {
                 memory.noteInternalUnmapped(object, bytes: 4096)
               }
-              var cleanup = 0
+              var cleanupObjects: [MemoryObjectHandle] = []
               memory.forEachInternalCleanupCandidate { object, _ in
-                cleanup += 1
-                memory.clearInternalObject(object)
+                cleanupObjects.append(object)
               }
-              XCTAssertEqual(cleanup, 24)
+              for object in cleanupObjects { memory.clearInternalObject(object) }
+              XCTAssertEqual(cleanupObjects.count, 24)
               XCTAssertEqual(memory.internalObjectCount(), 48)
               XCTAssertTrue(memory.hasInternalObjectSlots(48))
               XCTAssertFalse(memory.hasInternalObjectSlots(49))

@@ -88,7 +88,9 @@ public func readAheadPages(
   case (.strided, .background):
     wanted = stridePages == 1 ? 1 : 0
   }
-  return min(wanted, available, 32)
+  // The variadic stdlib overload materializes even an empty trailing array;
+  // kernel code uses only the scalar binary operation.
+  return min(min(wanted, available), 32)
 }
 
 public enum CompressionPoint: UInt8, Equatable, Sendable {

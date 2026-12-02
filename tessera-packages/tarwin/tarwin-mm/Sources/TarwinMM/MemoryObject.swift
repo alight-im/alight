@@ -1166,9 +1166,18 @@ public struct MemoryObjectSpace: ~Copyable {
   private func resizeContiguous(_ object: Int, pages count: Int) -> Bool {
     let oldCount = objects[object].pages
     if count == oldCount { return true }
-    if objects[object].physicalBase == 0,
-      (0..<oldCount).allSatisfy({ entries[entryIndex(object, page: $0)].page < 0 })
-    {
+    // Sequence predicates materialize a protocol witness table containing
+    // allocating array entry points; use the same bounded scan explicitly.
+    var allZeroPages = true
+    if objects[object].physicalBase == 0 {
+      for page in 0..<oldCount {
+        if entries[entryIndex(object, page: page)].page >= 0 {
+          allZeroPages = false
+          break
+        }
+      }
+    }
+    if objects[object].physicalBase == 0 && allZeroPages {
       if count < oldCount {
         for page in count..<oldCount { replaceBackingEntry(entryIndex(object, page: page), with: MemoryObjectPage()) }
         objects[object].pages = count
@@ -1868,9 +1877,10 @@ public struct MemoryObjectSpace: ~Copyable {
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return true }
       let entry = entries[location.index]
-      if entry.fileLease != 0
-        && (fileLeaseIsPinned(location.object, page: location.page) || unpinFilePage == nil)
-      { return true }
+      if entry.fileLease != 0 {
+        if fileLeaseIsPinned(location.object, page: location.page) { return true }
+        if case .none = unpinFilePage { return true }
+      }
     }
     return false
   }
@@ -3957,12 +3967,20 @@ public struct MemoryObjectSpace: ~Copyable {
       if !hasAnyBacking(object) { unlinkVolatileObject(object) }
       return discarded
     }
-    if objects[object].kind == .clone && fileBacked(object)
-      && (0..<objects[object].pages).contains(where: {
-        let entry = entries[entryIndex(object, page: $0)]
-        return entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0
-      })
-    {
+    // A Range `contains(where:)` witness table contains the stdlib's
+    // allocating contiguous-array entry points even when this call never uses
+    // them. Keep the scan explicit in no-allocation kernel code.
+    var cloneHasPrivateBacking = false
+    if objects[object].kind == .clone && fileBacked(object) {
+      for page in 0..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 {
+          cloneHasPrivateBacking = true
+          break
+        }
+      }
+    }
+    if objects[object].kind == .clone && fileBacked(object) && cloneHasPrivateBacking {
       // Losing any private contents makes the whole object's survival result
       // false, so every page must become zero, including untouched file holes.
       for page in 0..<objects[object].pages {
@@ -3970,9 +3988,10 @@ public struct MemoryObjectSpace: ~Copyable {
         guard entry.writeSealReferences == 0,
           entry.page < 0 || pages[entry.page].pins == 0
         else { return 0 }
-        if entry.fileLease != 0
-          && (fileLeaseIsPinned(object, page: page) || unpinFilePage == nil)
-        { return 0 }
+        if entry.fileLease != 0 {
+          if fileLeaseIsPinned(object, page: page) { return 0 }
+          if case .none = unpinFilePage { return 0 }
+        }
         if let compressed = entry.compressed, !validateCompressed(compressed) { return 0 }
         if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return 0 }
       }
@@ -4005,8 +4024,8 @@ public struct MemoryObjectSpace: ~Copyable {
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]
       if entry.writeSealReferences != 0 { continue }
-      if entry.fileLease != 0 && !fileLeaseIsPinned(object, page: page) && unpinFilePage == nil {
-        return 0
+      if entry.fileLease != 0 && !fileLeaseIsPinned(object, page: page) {
+        if case .none = unpinFilePage { return 0 }
       }
       if let compressed = entry.compressed, !validateCompressed(compressed) { return 0 }
       if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return 0 }
