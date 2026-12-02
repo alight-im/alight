@@ -334,7 +334,7 @@ public func executeVirtVolatilePurgeBatch(
     var refused = false
     for page in 0..<info.pages {
       let backing = space.backingIdentity(of: candidate, page: page)
-      backingScratch[page] = backing
+      unsafe backingScratch[page] = backing
       guard let backing, virtPurgeStorageNeedsTransfer(backing.storage) else { continue }
       let step = executeVirtPurgeRevocation(
         object: candidate, page: page, backing: backing, director: director,
@@ -362,7 +362,7 @@ public func executeVirtVolatilePurgeBatch(
 
     var finishRefused = false
     for page in 0..<info.pages {
-      guard let before = backingScratch[page], virtPurgeStorageNeedsTransfer(before.storage)
+      guard let before = unsafe backingScratch[page], virtPurgeStorageNeedsTransfer(before.storage)
       else { continue }
       let pageDiscarded: Bool
       if discarded == 0 {

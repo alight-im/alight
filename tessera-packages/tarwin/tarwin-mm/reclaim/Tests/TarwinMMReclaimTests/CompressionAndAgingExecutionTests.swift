@@ -182,7 +182,7 @@ import Testing
               var directory = CompressedPoolDirectory(records: directoryBuffer)
               guard let poolSegment = directory.register(capacity: 4096)
               else { Issue.record("register"); return }
-              var frame = reclaimTestBuffer(4096, fill: 0x61)
+              let frame = reclaimTestBuffer(4096, fill: 0x61)
               var table = ReclaimTestTable()
               guard pool.store(frame, tagged: false, table: &table) != nil
               else { Issue.record("store"); return }
