@@ -589,7 +589,18 @@ lazily, and loopback reinjection drains through a head cursor in arrival
 order, making a burst cost the frames drained rather than the square of
 the burst as array head removal did. The hosted arrays remain hosted;
 their fixed capacity and linear work order are the invariants the later
-owner-supplied forms preserve.
+owner-supplied forms preserve. NET-118 removes the transmit bridge's
+parallel hosted implementation: `NetTxBridge` now supplies the queue,
+pool, free-slot and pin storage once and delegates publication, pacing,
+fair-queue dispatch, recovery and pin completion to the converted
+`TxBridge`, retaining only endpoint attribution and the hosted per-pin
+release callbacks. Scatter vector lending is explicit in the kernel
+form: the owner invokes the validation/transmission continuation while
+its vector memory is in scope rather than returning a pointer whose
+lifetime the type system cannot express. The array-based worker
+surface remains a hosted adapter over the same mechanism. The malformed
+scatter offload fixture was corrected with it: a nonzero segment size is
+valid only with a segmentation offload bit.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
