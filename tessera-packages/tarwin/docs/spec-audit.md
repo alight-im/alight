@@ -1,4 +1,179 @@
 # Tarwin specification audit
+Round 151, first increment, at 17592: fold the Tarwin-affecting landed
+changes of 17543 to 17592. They are 17544 (virtio-pmem flush ownership is exact: a validated flush begins
+    asynchronously, its descriptor chain is retained inside the device ahead
+    of younger work while backing completion is pending, repeated begin
+    backpressure starts no second flush, an unknown request answers the wire
+    negative-one without touching backing, malformed shape breaks the queue
+    before a backing flush, and reset consumes the backing generation as the
+    cancellation point without losing ownership when reset itself refuses;
+    section 24), 17545 (macOS train releases gain a canonical uncompressed
+    ZIP64 transport archive for authenticated release layouts, with end-to-end
+    validation, command-line pack/unpack entry points, documentation and
+    targeted behavior and performance tests; sections 33 and 36), 17546 (the
+    hosted I/O runner proves warm-remount boot preflight development evidence:
+    the child reports the exact ordered boot stages and measurement witness,
+    checks in over Mach, is terminated and reaped, writes one authenticated
+    data file, shuts down, reboots the same data image and reads the file
+    back, while an absent image and two damaged anchors both fail; sections 6,
+    20 and 34), 17547 (MosaicMetal revalidates the trusted execution clock
+    before command-buffer or encoder creation and immediately before commit,
+    so expiry during encoding is definite non-submission with unchanged lane
+    state and pixels; the hosted trusted clock is part of `HostedMetalGPU`,
+    and blit source admission no longer requires render-target usage when the
+    backing is exact readable BGRA8; section 22), 17550 (clock refreshes
+    republish external UTC projections inside the same kernel-clock snapshot
+    as lane-owned republication, after it and before the one comparator
+    replan, with failure counted in `publicationsCurrent` and the interrupt
+    mask held across the external half; recorded as TS-184; sections 17 and
+    26), 17551 (the platform gate now runs the TRFS external-reference
+    conformance half explicitly: XTS is checked against the NIST CAVP vectors
+    and the pinned Python cryptography reference, the dependency-free second
+    writer is read back by production TRFS, and absence of the machine-local
+    pinned Python is reported rather than treated as format evidence; sections
+    20 and 34), 17553 (MosaicMetal completes the execution-deadline boundary
+    by sampling the trusted clock immediately before render and blit encoder
+    creation as well as before buffer creation and commit, with the actual-
+    Metal regression advancing time only after those admission samples and
+    proving target bytes unchanged; section 22), 17554 (non-kernel boot-set
+    image links accept `.tdata` and `.tbss`: the template is emitted as one
+    contiguous writable nonexecutable PT_LOAD object with a singular PT_TLS
+    header whose file and memory geometry match the TLS decision, relative
+    relocations in file-backed TLS slots are admitted, TVISA order and SHF_TLS
+    are preserved, kernel images still refuse TLS, and independent
+    verification applies the same singular-template containment and alignment
+    rule; sections 7, 8 and 33), 17556 (usb-serial supports FTDI single-port
+    HP and multi-port HP/HA generations: channelled requests address one port
+    through the index low byte, high divisor bits move into the index high
+    byte where the binding requires it, and the USB Power Delivery function
+    remains outside the serial driver; section 19), 17557 (the hosted loader
+    links DISPATCH64 data fields as part of dispatch resolution: every field
+    receives the same virtual address as the dispatch slot it references,
+    AArch64 signs each destination separately rather than copying the signed
+    slot word, and the group is returned in input order only after the batch
+    maps; section 7), 17559 (scheduler reclassification dispatch remains
+    processor-local: validation changes resident queue state atomically, the
+    caller settles only its own processor and the resident processor is
+    notified to select again, so reclassification never switches another
+    processor's machine context from the caller's context; section 12), 17560
+    (the channel write/read and peek providers join the system-call layer's
+    three-architecture kernel-profile gate, as does the aarch64 first-entry
+    bootstrap on aarch64; IPC enters as serialized module interfaces whose
+    implementations remain under tarwin-ipc's own gate, recorded as EX-214;
+    sections 8, 16 and 34), 17562 (the kernel-profile recursion rule accepts a
+    stated activation bound of one for a multi-function indirect cycle when
+    every member states a bound, while direct self-recursion still requires a
+    bound greater than one and unstated cycle members fail closed, aligning
+    the SIL rule with static stack analysis; section 8), 17563
+    (`KernelPacketWakeDispatcher` is the production composition join between
+    the kernel wake-source space and the packet-wake binding set: arming lends
+    the pinned registry and rollback scratch through one serialized operation,
+    supplies the serialized packet-match closure, routes board wake sources
+    separately and keeps rollback evidence exact, recorded as PW-146; section
+    26), 17564 (the remote debug stub answers `qOffsets` only from explicit
+    composition facts passed through the serial and network boundaries;
+    unknown text or data offsets remain the protocol's empty answer rather
+    than an invented zero slide; section 28), 17565 (recursion-bound analysis
+    tracks direct self edges independently of multi-function cycles, so a
+    function participating in both cannot hide a direct bound of one behind
+    the indirect cycle, the Tarjan walk remains linear and the diagnostic
+    names the invalid direct bound precisely; section 8), 17566 (the hosted
+    Metal integration proof now requires execution-deadline enforcement at the
+    pre-commit trusted-clock resample beside valid submission, a GPU failure
+    event, drain timeout, malformed wire input and resource-authority refusal;
+    this remains hosted development evidence; sections 22 and 34), 17571
+    (aarch64 gains FEAT_S1POE permission-overlay primitives: exact POIndex and
+    four-bit permission encoding, masking semantics with read-write-execute as
+    the unrestricted value, TCR2 POE/E0POE control forms, POR_EL2 access, and
+    suspend context coverage for POR_EL2 plus the live user thread's POR_EL0;
+    sections 5 and 25), 17572 (the PS/2 driver implements Elantech hardware
+    versions 1 through 3 in native absolute mode with generation-specific
+    queries and register conversations, range selection, parity and packet
+    validation, semi-multi-touch HID translation, debounce and jumpy-cursor
+    handling, and restart bring-up; section 19), 17573 (`platform-tests.sh`
+    adds the production kernel/net-wake package to the host integration loop,
+    so the packet-wake dispatcher is compiled and tested with the other kernel
+    primitive packages rather than only in its own package; sections 26 and
+    34), 17574 (update download backing files prepare themselves through the
+    service node: open read/write, take an exclusive byte-range lock before
+    sizing, grow short backing without truncating resumable bytes, synchronize
+    the growth and release the lock deterministically, recorded as UP-069 with
+    scripted-kernel tests and benchmark coverage; section 29), 17575 (the
+    hosted `boot.live-update` conformance case exercises production update-
+    path selection, TPM PCR 11 measured live activation, service and process
+    snapshot migration, capacity and mismatch refusals and restart-failure
+    reboot disposition, with execution coverage registered; sections 29 and
+    34), 17576 (machine inventory composes direct device-tree `iommus`
+    specifiers into exact translation evidence: the unit node and complete
+    variable-width cells are published without guessing which cell is the
+    stream number, repeated specifiers of one device alias, shared exact
+    unit/specifier pairs and explicit `dmaGroup` evidence join inseparable
+    groups transitively, malformed evidence uncovers only the device described
+    badly, and translation-unit nodes become kernel-owned even when
+    unreferenced; section 19), 17578 (the SVM run path completes AVIC
+    incomplete-IPI trap exits through the in-kernel xAPIC/x2APIC command-
+    register model, including fixed IPI delivery, INIT/SIPI-style non-fixed
+    messages, wide x2APIC destinations and clearing the trapped busy bit,
+    while invalid backing pages still fail and unaccelerated backing-page
+    accesses remain explicitly uncomposed; section 23), 17582 (x64 VT-d
+    interrupt remapping consults the enhanced-set-table-pointer capability
+    before invalidating entries after table-pointer publication, and the QEMU
+    probe performs cold start, global and selective queued invalidation,
+    validated IRTE retargeting and replacement-vector COM1 delivery through
+    the real interrupt entry; sections 18, 19 and 34), 17583 (the virtio QTest
+    fixture gains `--net-tap`: private datagram socket pairs are inherited
+    into QEMU through explicitly scoped `posix_spawn` descriptor handling and
+    frames are bridged while QTest waits, with the macOS multiqueue tap
+    assertion and QEMU 11.1 header limitation documented; sections 24 and 34),
+    17584 (TCP connection slabs move into the same owner memory as the
+    connection object table, recorded as NET-116: every flow-table slot has a
+    uniform word-and-byte slab laid out by `TcpConnectionLayout`, creation
+    uses the exact slot the insertion will take, oversize creation is refused
+    before table mutation, and NetPump/NetWorker active, joined and promoted
+    connections no longer allocate a slab per connection; sections 8 and 21),
+    17587 (the signed boot-set fixture is regenerated through the production
+    link, sign, boot-set and fixture-signing pipeline because its kernel
+    predated TVISA 18.2 section-order enforcement; the reproducible fixture
+    now authenticates end to end against its enrolled root and the damaged-
+    envelope/certificate parity test executes rather than skipping; sections
+    6, 25 and 34), 17588 (kernel randomness consumes the boot composition's
+    exact-once seed only through the establishment operation, transcribing the
+    words in loader byte order, erasing the transferred owner before
+    construction and erasing temporary seed bytes on success or refusal,
+    recorded as SE-087; sections 6, 25 and 31), 17589 (the host-suite registry
+    registers the production kernel/net-wake test target for power and network
+    validation and traces it to the packet-wake/filter acceptance cases;
+    section 34), 17590 (the hosted Mach transport implements port lifecycle
+    notifications as primitive owned messages: no-senders for receive rights,
+    dead-name and send-possible for send or send-once rights, exact
+    replacement/cancellation ownership including automatic send-once
+    notification drainage, and exact decoding of no-senders, send-possible,
+    dead-name, port-deleted, port-destroyed and send-once messages; sections
+    10, 34 and 36), 17592 (rv64 gains bare-metal boot-entry and system-reset
+    probes under QEMU/OpenSBI: entry assembly enables floating-point and
+    vector state from initially disabled dirty-state evidence, and the
+    production SRST presence primitive plus terminal system-reset ECALL
+    sequence is proven by the pre-call pass marker and QEMU's clean exit;
+    sections 5, 6, 26 and 34).
+
+Sequences 17543, 17548, 17549, 17552, 17555, 17558, 17561, 17567,
+17568, 17569, 17570, 17577, 17579, 17580, 17585, 17586 and 17591 are
+KiOS, swift-package, mirror or release/continuous-integration automation
+work with no Tarwin implementation change in their landed paths. Sequence
+17581 is this audit system's own previous landing. Sequences after 17592
+remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+coverage evidence update and the implementation-decision copy are
+recorded in their own files.
+
+Decision-log integrity repaired in this increment: TS-184 is rendered
+from `tarwin-time/decisions.md`, EX-214 from
+`tarwin-syscall/decisions.md`, PW-146 from `tarwin-power/decisions.md`,
+UP-069 from `tarwin-update/decisions.md`, and SE-087 from
+`tarwin-security/decisions.md`. No other new package decision row landed
+in this interval. The central ledger's remaining duplicate identifiers
+AR-045, RC-014 and SY-001 still require implementer renumbering.
+
 Round 150, first increment, at 17542: fold the Tarwin-affecting landed
 changes of 17489 to 17542. They are 17489 (the residual lowercase
 aarch64 power-idle probe copies left by the earlier case normalization
