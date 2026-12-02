@@ -21,6 +21,8 @@ for symbol in \
   tarwin_x64_context_init \
   tarwin_x64_context_switch \
   tarwin_x64_context_switch_process \
+  tarwin_x64_context_switch_xsave \
+  tarwin_x64_context_switch_process_xsave \
   tarwin_x64_fp_save \
   tarwin_x64_fp_restore \
   tarwin_x64_xsave_mask \
@@ -172,6 +174,31 @@ for required in ('mov $0x49, %ecx', 'mov $1, %eax', 'xor %edx, %edx', 'wrmsr', '
         raise SystemExit('process prediction barrier is missing ' + required)
 if body.index('wrmsr') != body.index('jmp tarwin_x64_context_switch') - 1:
     raise SystemExit('IBPB is not immediately followed by the ordinary switch tail')
+PY
+# The complete eager-vector switch performs one mask-exact save/restore pair
+# inside the integer/CET transition, and its process-boundary form carries the
+# two storage arguments across the MSR write before tail-entering it.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+start = text.index('tarwin_x64_context_switch_process_xsave:')
+end = text.index('/* Complete eager-vector machine-context switch.', start)
+body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
+body = [line for line in body if line]
+for required in ('mov %rdx, %r9', 'mov %rcx, %r10', 'wrmsr', 'mov %r9, %rdx', 'mov %r10, %rcx', 'jmp tarwin_x64_context_switch_xsave'):
+    if required not in body:
+        raise SystemExit('extended process switch is missing ' + required)
+if not (body.index('wrmsr') < body.index('mov %r9, %rdx') < body.index('jmp tarwin_x64_context_switch_xsave')):
+    raise SystemExit('extended process switch does not restore storage operands after IBPB')
+start = text.index('tarwin_x64_context_switch_xsave:')
+end = text.index('/* Standalone ordinary floating-point/vector copies', start)
+body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
+body = [line for line in body if line]
+for required in ('cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8', 'xsave64 (%r9)', 'xrstor64 (%r10)', 'rstorssp (%rcx)', 'saveprevssp', 'ret'):
+    if required not in body:
+        raise SystemExit('extended context switch is missing ' + required)
+if not (body.index('xsave64 (%r9)') < body.index('mov TARWIN_X64_CONTEXT_RSP(%rsi), %rsp') < body.index('xrstor64 (%r10)') < body.index('rstorssp (%rcx)')):
+    raise SystemExit('extended context switch orders XSAVE around the machine transition incorrectly')
 PY
 grep -q invlpgb "$out/disassembly"
 grep -q tlbsync "$out/disassembly"

@@ -49,6 +49,39 @@ import Testing
   #expect(coalesceDeadline(1_000, slack: 0, programmed: 1_001) == 1_000)
 }
 
+@Test func monotonicWakeSourceControlsSystemSleepAdmission() throws {
+  // Section 17.2: a wake-source timer must not silently become deferred.
+  // Monotonic stops while asleep, so the only exact implementation is sleep
+  // refusal; Boot can instead carry the wake on the independent alarm.
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let now = try #require(clock.read(counter: 0))
+  var monotonicSlots = Array(repeating: TimerSlot(), count: 2)
+  monotonicSlots.withUnsafeMutableBufferPointer { storage in
+    guard var queue = OneShotTimers(
+      storage: storage, identity: 1, domain: .monotonic, wakesSystem: true),
+      let deferred = queue.arm(
+        deadline: 1_000, at: now, tolerance: .strict, cookie: 1, wakeSource: false)
+    else { Issue.record("timer setup refused"); return }
+    #expect(queue.systemSleepAdmission == .admissible)
+    let marked = queue.setWakeSource(deferred, true)
+    #expect(marked)
+    #expect(queue.systemSleepAdmission == .refuseMonotonicWakeSource)
+    let cancelled = queue.cancel(deferred)
+    #expect(cancelled)
+    #expect(queue.systemSleepAdmission == .admissible)
+  }
+  var bootSlots = Array(repeating: TimerSlot(), count: 1)
+  bootSlots.withUnsafeMutableBufferPointer { storage in
+    guard var queue = OneShotTimers(
+      storage: storage, identity: 2, domain: .boot, wakesSystem: true)
+    else { Issue.record("boot queue refused"); return }
+    #expect(queue.arm(
+      deadline: 1_000, at: now, tolerance: .strict, cookie: 2, wakeSource: true) != nil)
+    #expect(queue.systemSleepAdmission == .admissible)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(1_000))
+  }
+}
+
 @Test func deadlineTicksAreTheEarliestTickReachingTheDeadline() {
   // Section 17.2.3: deadline timers are programmed on the architectural
   // comparator, so the conversion must round up, never down — a rounded-down

@@ -100,7 +100,8 @@ private func withTimers(
       let key = try #require(armed)
       #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: false) == .atBoot(start + limit))
       // Monotonic stops with the system, so sleep cannot make this timer
-      // cross its deadline. It neither blocks sleep nor programs a wake.
+      // cross its deadline. Wake programming is separate from sleep admission:
+      // it never programs the independent alarm for this clock.
       #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
       #expect(queue.nextWake(clock: clock, counter: start, preparingSleep: true) == .none)
       try withTimers(.boot, id: 2) { other in
@@ -167,14 +168,49 @@ private func withTimers(
     #expect(queue.arm(deadline: 1_000, at: now, tolerance: .strict, cookie: 77) != nil)
     #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: false) == .atBoot(1_000))
     // While awake the per-CPU comparator still uses the Monotonic deadline.
-    // Sleep itself must not be refused or awakened for that deadline because
-    // the Monotonic clock stops for exactly the same interval.
+    // The independent sleep alarm is never programmed for that clock; explicit
+    // wake-source marks instead refuse entry through systemSleepAdmission.
     #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
     #expect(queue.nextWake(clock: clock, counter: 1_100, preparingSleep: true) == .none)
   }
 
   try withTimers(.boot, wake: true, count: 1) { queue in
     #expect(queue.arm(deadline: 1_000, at: now, tolerance: .strict, cookie: 88, wakeSource: true) != nil)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(1_000))
+  }
+}
+
+@Test func monotonicWakeSourceRefusesSystemSleepAdmission() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let now = try #require(clock.read(counter: 0))
+  try withTimers(.monotonic, wake: true, count: 2) { queue in
+    #expect(queue.systemSleepAdmission == .admissible)
+    guard let deferred = queue.arm(
+      deadline: 1_000, at: now, tolerance: .strict, cookie: 77, wakeSource: false),
+      let alarm = queue.arm(
+        deadline: 2_000, at: now, tolerance: .strict, cookie: 78, wakeSource: true)
+    else { Issue.record("arm refused"); return }
+    #expect(queue.systemSleepAdmission == .refuseMonotonicWakeSource)
+    // Awake programming is unchanged: the refusal is for system sleep, not
+    // for the per-CPU architectural comparator that can fire while running.
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: false) == .atBoot(1_000))
+    let clearedAlarm = queue.setWakeSource(alarm, false)
+    #expect(clearedAlarm)
+    #expect(queue.systemSleepAdmission == .admissible)
+    let markedDeferred = queue.setWakeSource(deferred, true)
+    #expect(markedDeferred)
+    #expect(queue.systemSleepAdmission == .refuseMonotonicWakeSource)
+    let cancelledDeferred = queue.cancel(deferred)
+    #expect(cancelledDeferred)
+    #expect(queue.systemSleepAdmission == .admissible)
+  }
+
+  // Boot and UTC wake sources can be carried by the independent wake alarm,
+  // so they do not refuse sleep; they program it instead.
+  try withTimers(.boot, wake: true, count: 1) { queue in
+    #expect(queue.arm(
+      deadline: 1_000, at: now, tolerance: .strict, cookie: 88, wakeSource: true) != nil)
+    #expect(queue.systemSleepAdmission == .admissible)
     #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(1_000))
   }
 }

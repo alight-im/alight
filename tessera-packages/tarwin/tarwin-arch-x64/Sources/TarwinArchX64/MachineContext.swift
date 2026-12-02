@@ -2,7 +2,8 @@
 /// The primitive saves the callee-owned integer registers, the interrupted
 /// kernel stack and instruction pointers, and the ordinary x87/SSE/AVX state
 /// in a fixed XSAVE image.  Tarwin §11.3 makes that ordinary vector state
-/// eager; XFD/AMX and optional wider units remain lazy scheduler state.
+/// eager.  Machines exposing wider AVX state use the separate complete eager
+/// XSAVE switch; only XFD/AMX state remains lazy scheduler state.
 public enum X64MachineContextLayout {
   public static let rbx = 0
   public static let rbp = 8
