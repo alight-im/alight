@@ -204,6 +204,130 @@ check "missing file refused" 1 \
 check "unknown platform rejected" 2 \
     bash "$scripts/validate_binary.sh" "$binaries/good-x86" plan9-mips
 
+echo "== validate_runtime_dependencies.sh =="
+
+# Dependency inspection is host-tool based rather than byte-only, so fixture
+# readelf and otool implementations supply exact observable output. They stay
+# on PATH for the artifact-set checks below, proving that the round-trip
+# validation really propagates a Linux runtime-closure refusal.
+runtime_tools="$work/runtime-tools"
+mkdir -p "$runtime_tools"
+cat > "$runtime_tools/readelf" <<'EOF'
+#!/bin/bash
+case "${READELF_FIXTURE:-clean}" in
+    clean)
+        printf '%s\n' \
+            'Dynamic section at offset 0x100 contains 5 entries:' \
+            '  Tag        Type                         Name/Value' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libstdc++.so.6]'
+        ;;
+    static)
+        printf '%s\n' 'There is no dynamic section in this file.'
+        ;;
+    swift)
+        printf '%s\n' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libswiftCore.so]' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]'
+        ;;
+    foundation)
+        printf '%s\n' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libFoundation.so]' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libdispatch.so]'
+        ;;
+    path)
+        printf '%s\n' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [/opt/swift/usr/lib/libswiftCore.so]'
+        ;;
+    broken)
+        printf '%s\n' 'readelf: not an ELF binary' >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$runtime_tools/readelf"
+
+cat > "$runtime_tools/otool" <<'EOF'
+#!/bin/bash
+case "${OTOOL_FIXTURE:-clean}" in
+    clean)
+        printf '%s\n' "$2:" \
+            ' /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)' \
+            ' /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 1.0.0, weak)' \
+            ' /usr/lib/swift/libswiftCore.dylib (compatibility version 0.0.0, current version 0.0.0)'
+        ;;
+    fat)
+        printf '%s\n' "$2 (architecture x86_64):" \
+            ' /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)' \
+            "$2 (architecture arm64):" \
+            ' /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)' \
+            ' /usr/lib/swift/libswiftCore.dylib (compatibility version 0.0.0, current version 0.0.0)'
+        ;;
+    homebrew)
+        printf '%s\n' "$2:" \
+            ' /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)' \
+            ' /opt/homebrew/lib/libbad.dylib (compatibility version 1.0.0, current version 1.0.0)'
+        ;;
+    rpath)
+        printf '%s\n' "$2:" \
+            ' @rpath/libbad.dylib (compatibility version 1.0.0, current version 1.0.0)'
+        ;;
+    broken)
+        printf '%s\n' 'otool: not a Mach-O binary' >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$runtime_tools/otool"
+export PATH="$runtime_tools:$PATH"
+
+runtime_fixture="$work/runtime-fixture"
+: > "$runtime_fixture"
+runtime_validate() {
+    mode=$1
+    platform=$2
+    env READELF_FIXTURE="$mode" OTOOL_FIXTURE="$mode" \
+        bash "$scripts/validate_runtime_dependencies.sh" \
+        "$runtime_fixture" "$platform"
+}
+
+check "Linux system runtime closure accepted" 0 \
+    runtime_validate clean linux-x86_64
+check "fully static Linux binary accepted" 0 \
+    runtime_validate static linux-aarch64
+check "Linux Swift runtime dependency refused" 1 \
+    runtime_validate swift linux-x86_64
+expect_in "Swift runtime refusal names the contract" \
+    "depends on Swift toolchain runtime"
+check "Linux Foundation runtime dependency refused" 1 \
+    runtime_validate foundation linux-aarch64
+expect_in "Foundation refusal names the dependency" "libFoundation.so"
+check "Linux absolute dependency path refused" 1 \
+    runtime_validate path linux-x86_64
+expect_in "path refusal names the contract" "non-portable path"
+check "uninspectable Linux binary refused" 1 \
+    runtime_validate broken linux-x86_64
+expect_in "Linux inspection failure says so" "could not inspect ELF"
+
+check "macOS system runtime closure accepted" 0 \
+    runtime_validate clean macos-arm64
+check "fat macOS architecture headers are not dependencies" 0 \
+    runtime_validate fat macos-arm64
+check "macOS Homebrew dependency refused" 1 \
+    runtime_validate homebrew macos-arm64
+expect_in "Homebrew refusal names the dependency" "/opt/homebrew/lib/libbad.dylib"
+check "macOS rpath dependency refused" 1 \
+    runtime_validate rpath macos-arm64
+expect_in "rpath refusal names the dependency" "@rpath/libbad.dylib"
+check "uninspectable macOS binary refused" 1 \
+    runtime_validate broken macos-arm64
+expect_in "macOS inspection failure says so" "could not inspect Mach-O"
+check "runtime validation rejects an unknown platform" 2 \
+    bash "$scripts/validate_runtime_dependencies.sh" "$runtime_fixture" plan9-mips
+check "runtime validation refuses a missing file" 1 \
+    bash "$scripts/validate_runtime_dependencies.sh" "$work/absent-runtime" linux-x86_64
+
 echo "== check_release_tag.sh =="
 
 # A local bare remote plus a client clone: ls-remote resolves `origin`
@@ -505,6 +629,13 @@ printf 'not a binary' > "$artifact_dist/tool-linux-x86_64"
 check "corrupt artifact refused by content revalidation" 1 \
     bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
 expect_in "corruption refusal names ELF" "not an ELF"
+
+refuse_dist
+check "toolchain-dependent artifact refused after the round-trip" 1 \
+    env READELF_FIXTURE=swift \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "round-trip runtime refusal names the contract" \
+    "depends on Swift toolchain runtime"
 
 refuse_dist
 check "empty plan refused" 1 \
@@ -1959,6 +2090,10 @@ grep -Fq 'bash .github/scripts/gate_release_results.sh' "$release_workflow" || \
     structural_error "release job does not gate through gate_release_results.sh"
 grep -Fq 'bash .github/scripts/check_release_artifacts.sh' "$release_workflow" || \
     structural_error "release job does not validate through check_release_artifacts.sh"
+if [ "$(grep -Fc 'bash .github/scripts/validate_runtime_dependencies.sh' \
+        "$release_workflow")" -ne 2 ]; then
+    structural_error "macOS and Linux build legs do not both inspect runtime dependencies"
+fi
 grep -Fq 'RELEASE_RUN_ID: ${{ github.run_id }}' "$release_workflow" || \
     structural_error "publication is not scoped to the workflow run id"
 grep -Fq 'RELEASE_TAG_STATE: ${{ needs.plan.outputs.tag_state }}' "$release_workflow" || \

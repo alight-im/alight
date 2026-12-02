@@ -1,0 +1,134 @@
+#!/bin/bash
+# Validate one staged release binary's dynamic dependencies against the
+# release portability contract. A release download is one executable file,
+# not the private Swift toolchain installation that built it: Linux artifacts
+# must not carry NEEDED entries for the Swift runtime, core libraries or
+# test libraries the toolchain provides, while macOS artifacts may reference
+# only the operating system's own `/usr/lib` and `/System/Library` objects.
+# Validation is deliberately separate from validate_binary.sh's object-format
+# proof: that proof is byte-only and platform-neutral, while dependency
+# inspection uses the host platform's readelf or otool on the builder that
+# produced the artifact. Linux artifacts are inspected again after the
+# artifact round-trip in the Ubuntu release job.
+#
+# Usage: validate_runtime_dependencies.sh <file> <platform>
+#   platform: macos-arm64 | linux-x86_64 | linux-aarch64
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: validate_runtime_dependencies.sh <file> <platform>" >&2
+    exit 2
+fi
+file=$1
+platform=$2
+
+[ -f "$file" ] || { echo "$file: missing" >&2; exit 1; }
+
+validate_linux() {
+    readelf_tool=
+    if command -v readelf >/dev/null 2>&1; then
+        readelf_tool=readelf
+    elif command -v llvm-readelf >/dev/null 2>&1; then
+        readelf_tool=llvm-readelf
+    else
+        echo "neither readelf nor llvm-readelf is available; cannot inspect Linux runtime dependencies" >&2
+        exit 1
+    fi
+
+    dynamic=$(LC_ALL=C "$readelf_tool" -d "$file" 2>&1) || {
+        echo "$file: could not inspect ELF dynamic dependencies" >&2
+        printf '%s\n' "$dynamic" >&2
+        exit 1
+    }
+    dependencies=$(printf '%s\n' "$dynamic" | awk '
+        /\(NEEDED\)/ {
+            line = $0
+            if (match(line, /\[[^]]+\]/)) {
+                print substr(line, RSTART + 1, RLENGTH - 2)
+            }
+        }
+    ')
+
+    bad_dependencies=
+    bad_paths=
+    while IFS= read -r dependency; do
+        [ -n "$dependency" ] || continue
+        lower=$(printf '%s' "$dependency" | tr '[:upper:]' '[:lower:]')
+        case "$dependency" in
+            */*)
+                bad_paths="$bad_paths $dependency"
+                ;;
+        esac
+        case "$lower" in
+            *swift*|libfoundation*|lib_foundation*|libdispatch*|libblocksruntime*|libxctest*|libtesting*)
+                bad_dependencies="$bad_dependencies $dependency"
+                ;;
+        esac
+    done <<<"$dependencies"
+
+    if [ -n "$bad_paths" ]; then
+        echo "$file: ELF runtime dependency is a non-portable path:${bad_paths}" >&2
+        echo "a release executable must resolve system libraries by soname, not bake in the build host's layout" >&2
+        exit 1
+    fi
+    if [ -n "$bad_dependencies" ]; then
+        echo "$file: Linux release binary depends on Swift toolchain runtime:${bad_dependencies}" >&2
+        echo "release artifacts statically link that runtime; a machine without the build toolchain could not start this download" >&2
+        exit 1
+    fi
+
+    echo "$file: no Swift toolchain or non-portable path runtime dependencies"
+}
+
+validate_macos() {
+    if ! command -v otool >/dev/null 2>&1; then
+        echo "otool is unavailable; cannot inspect macOS runtime dependencies" >&2
+        exit 1
+    fi
+
+    listing=$(LC_ALL=C otool -L "$file" 2>&1) || {
+        echo "$file: could not inspect Mach-O dynamic dependencies" >&2
+        printf '%s\n' "$listing" >&2
+        exit 1
+    }
+    dependencies=$(printf '%s\n' "$listing" | awk '
+        NR > 1 && $0 ~ /^[[:space:]]/ {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+\([^)]*\).*$/, "", line)
+            if (line != "") print line
+        }
+    ')
+
+    bad_dependencies=
+    while IFS= read -r dependency; do
+        [ -n "$dependency" ] || continue
+        case "$dependency" in
+            /usr/lib/*|/System/Library/*) ;;
+            *)
+                bad_dependencies="$bad_dependencies $dependency"
+                ;;
+        esac
+    done <<<"$dependencies"
+
+    if [ -n "$bad_dependencies" ]; then
+        echo "$file: macOS release binary depends on non-system runtime:${bad_dependencies}" >&2
+        echo "release artifacts are single executables and may dynamically use only the operating system's own libraries" >&2
+        exit 1
+    fi
+
+    echo "$file: macOS runtime dependencies are portable"
+}
+
+case "$platform" in
+    linux-x86_64|linux-aarch64)
+        validate_linux
+        ;;
+    macos-arm64)
+        validate_macos
+        ;;
+    *)
+        echo "unknown platform '$platform'" >&2
+        exit 2
+        ;;
+esac

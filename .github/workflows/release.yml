@@ -70,7 +70,12 @@ name: Release
 #   arm64 or a non-executable object cannot pass as a release binary. Linux
 #   artifacts statically link the Swift standard library rather than requiring
 #   the release container's private copy of it on the machine that runs the
-#   download;
+#   download; their dynamic dependency closure is inspected before upload and
+#   again after the artifact round-trip so a toolchain runtime library cannot
+#   re-enter as a hidden runtime requirement. macOS binaries are likewise
+#   inspected on their builder and may dynamically reference only system
+#   libraries, never a toolchain, Homebrew or package-manager installation
+#   the single-file download does not carry;
 # - the release job requires exactly the artifact set the plan promised, so
 #   a missing or unexpected upload can never become a partial release;
 # - a tag already pointing at this commit is treated as resumable publication
@@ -341,6 +346,8 @@ jobs:
         run: |
           bash .github/scripts/validate_binary.sh \
             "out/${{ matrix.bin.product }}-macos-arm64" macos-arm64
+          bash .github/scripts/validate_runtime_dependencies.sh \
+            "out/${{ matrix.bin.product }}-macos-arm64" macos-arm64
       # The upload is the leg's only network mutation. Retry it once after a
       # backoff; overwrite is already true, so a truncated artifact left by
       # a dropped first attempt cannot turn the retry into a collision.
@@ -397,6 +404,9 @@ jobs:
       - name: Validate the staged binary
         run: |
           bash .github/scripts/validate_binary.sh \
+            "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}" \
+            "linux-${{ matrix.bin.arch }}"
+          bash .github/scripts/validate_runtime_dependencies.sh \
             "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}" \
             "linux-${{ matrix.bin.arch }}"
       # Same transient-outage isolation as the macOS artifact upload.
