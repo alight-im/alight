@@ -24,7 +24,9 @@
 # Usage: verify_reproducible_build.sh <package-path> <product> [output-file]
 # RELEASE_PATHS must carry the package and its local dependency closure, one
 # checkout-relative path per line. The verified binary is copied to output-file
-# when one is given.
+# when one is given, beside a `<output-file>.sha256` builder digest binding the
+# exact staged bytes to their artifact name for validation after the artifact
+# round-trip.
 set -euo pipefail
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
@@ -222,6 +224,17 @@ fi
 if [ -n "$output" ]; then
     mkdir -p "$(dirname "$output")"
     cp "$second_bin" "$output"
+    # Bind the artifact service round-trip to the exact bytes this builder
+    # produced. The release job cannot see the builder's file, but it can
+    # require this name-bound digest beside the downloaded artifact before
+    # publication; a checksum generated only after download would merely
+    # fingerprint whatever the transfer delivered.
+    staged_hash=$(hash_of "$output")
+    if [ "$staged_hash" != "$first" ]; then
+        echo "staged copy of $product does not reproduce the verified build" >&2
+        exit 1
+    fi
+    printf '%s  %s\n' "$staged_hash" "$(basename "$output")" > "$output.sha256"
 fi
 
 echo "$product is reproducible: sha256 $first across two independent exports"
