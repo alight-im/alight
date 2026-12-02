@@ -30,7 +30,9 @@ private struct Machine {
 private func runBytes(
   _ bytes: [UInt8], _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop,
   xmlByte: ((UInt64) -> UInt8?)? = nil,
-  readMemoryOverride: ((UInt64) -> UInt8?)? = nil
+  readMemoryOverride: ((UInt64) -> UInt8?)? = nil,
+  textOffset: UInt64? = nil,
+  dataOffset: UInt64? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
   var session = session
@@ -78,6 +80,8 @@ private func runBytes(
       if let xmlByte { return xmlByte(index) }
       return index < xml.count ? xml[Int(index)] : nil
     },
+    textOffset: textOffset,
+    dataOffset: dataOffset,
     send: { output.append($0) })
   return (result, output)
 }
@@ -121,6 +125,22 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   #expect(unpack(result.1) == "OK" && machine.registers == [0x10, 0x20])
   result = run("G10x0", &machine, session: session)
   #expect(unpack(result.1) == "E01" && machine.registers == [0x10, 0x20])
+}
+
+@Test
+func remoteProtocolAnswersLoadOffsetsOnlyWhenTheCompositionKnowsThem() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  var result = run("qOffsets", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = runBytes(
+    packetBytes("qOffsets"), &machine, session: session,
+    textOffset: 0x4000_0000, dataOffset: 0x4000_8000)
+  #expect(result.0 == .replied && unpack(result.1) == "Text=40000000;Data=40008000")
+  result = runBytes(packetBytes("qOffsets"), &machine, session: session, textOffset: 0)
+  #expect(unpack(result.1) == "Text=0")
+  result = runBytes(packetBytes("qOffsetsX"), &machine, session: session, textOffset: 1)
+  #expect(result.0 == .replied && unpack(result.1) == "")
 }
 
 @Test

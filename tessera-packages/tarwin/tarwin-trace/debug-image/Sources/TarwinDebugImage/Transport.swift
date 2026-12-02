@@ -68,6 +68,8 @@ public struct DebugTransport: ~Copyable {
     selectThread: (UInt64) -> Bool = { $0 == 1 },
     registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
     selectRunThread: (UInt64) -> Bool = { _ in true },
+    textOffset: UInt64? = nil,
+    dataOffset: UInt64? = nil,
     resumeAll: () -> Void,
     send: (UInt8) -> Void
   ) -> DebugPacketResult? {
@@ -103,6 +105,8 @@ public struct DebugTransport: ~Copyable {
         selectThread: selectThread,
         registerSpan: registerSpan,
         selectRunThread: selectRunThread,
+        textOffset: textOffset,
+        dataOffset: dataOffset,
         send: send)
       if case .detached = result { disconnect(resumeAll: resumeAll) }
       return result

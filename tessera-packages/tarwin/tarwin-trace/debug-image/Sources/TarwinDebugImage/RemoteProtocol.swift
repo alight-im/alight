@@ -104,6 +104,30 @@ func replyPacketSize(_ send: (UInt8) -> Void, targetXml: Bool) {
   out.finish(send)
 }
 
+/// Reply to qOffsets with the load offsets the verified composition
+/// explicitly supplied. No offset is invented: a composition that does not
+/// know where its image was loaded receives the protocol's empty answer.
+func replyOffsets(text: UInt64?, data: UInt64?, _ send: (UInt8) -> Void) -> Bool {
+  if text == nil && data == nil { return false }
+  let textLabel: InlineArray<5, UInt8> = [84, 101, 120, 116, 61]  // Text=
+  let dataLabel: InlineArray<5, UInt8> = [68, 97, 116, 97, 61]  // Data=
+  var out = Reply()
+  send(36)
+  var separator = false
+  if let text {
+    for i in 0..<5 { out.byte(textLabel[i], send) }
+    replyHexNumber(&out, text, send)
+    separator = true
+  }
+  if let data {
+    if separator { out.byte(59, send) }  // ;
+    for i in 0..<5 { out.byte(dataLabel[i], send) }
+    replyHexNumber(&out, data, send)
+  }
+  out.finish(send)
+  return true
+}
+
 func replyEscapedByte(_ out: inout Reply, _ byte: UInt8, _ send: (UInt8) -> Void) {
   if byte == 36 || byte == 35 || byte == 125 || byte == 42 {  // $ # } *
     out.byte(125, send)
@@ -225,6 +249,8 @@ public func handleDebugPacket(
   selectThread: (UInt64) -> Bool = { $0 == 1 },
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
   selectRunThread: (UInt64) -> Bool = { _ in true },
+  textOffset: UInt64? = nil,
+  dataOffset: UInt64? = nil,
   send: (UInt8) -> Void
 ) -> DebugPacketResult {
   if n == 0 || n > 4096 { return .ignored }
@@ -283,6 +309,14 @@ public func handleDebugPacket(
   {  // qfThreadInfo starts the list of threads, qsThreadInfo continues it
     if get(1) == 102 { session.threadCursor = 1 }
     replyThreads(&session, threadCount, send)
+    return .replied
+  }
+  if n == 8 && command == 113 && get(1) == 79 && get(2) == 102 && get(3) == 102
+    && get(4) == 115 && get(5) == 101 && get(6) == 116 && get(7) == 115
+  {  // qOffsets
+    if !replyOffsets(text: textOffset, data: dataOffset, send) {
+      finishSimpleReply(0, send)
+    }
     return .replied
   }
   if n == 2 && command == 113 && get(1) == 67 {  // qC
