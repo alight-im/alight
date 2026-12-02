@@ -8,7 +8,7 @@ import Testing
   import Darwin
 #endif
 
-private final class RuntimeCpu: TvmmCpuBackend {
+private final class RuntimeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
   var registers = [UInt64](repeating: 0, count: 32)
   var mmioReads: [(register: Int, width: Int, value: UInt64)] = []
   var mmioWrites: [(width: Int, data: UInt64)] = []
@@ -16,10 +16,12 @@ private final class RuntimeCpu: TvmmCpuBackend {
   var portOutputs: [(port: UInt16, width: Int, data: UInt64)] = []
   var hypercallReturns: [UInt64] = []
   var starts: [(entry: UInt64, context: UInt64)] = []
+  var initialBoots: [(entry: UInt64, state: TarwinBootEntryState)] = []
   var stops = 0
   var failCompletion = false
   var failWrite = false
   var failStop = false
+  var failInitialBoot = false
 
   func integerRegister(_ index: Int) -> UInt64? {
     registers.indices.contains(index) ? registers[index] : nil
@@ -61,6 +63,11 @@ private final class RuntimeCpu: TvmmCpuBackend {
   func stop() -> Bool {
     guard !failStop else { return false }
     stops += 1
+    return true
+  }
+  func prepareInitialBoot(entry: UInt64, state: TarwinBootEntryState) -> Bool {
+    guard !failInitialBoot else { return false }
+    initialBoots.append((entry, state))
     return true
   }
 }
@@ -358,6 +365,22 @@ private func runtimeNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_MONOTONIC, &time)
   return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+
+@Test func runtimeProgramsInitialBootOnlyWithArchitectureMatchedState() throws {
+  let fixture = try RuntimeFixture()
+  let boot = fixture.cpus[0]
+  #expect(fixture.runtime.prepareInitialBoot(entry: 0x410000, state: .aarch64(x0: 0x1fc000)))
+  #expect(boot.initialBoots.count == 1)
+  #expect(boot.initialBoots[0].entry == 0x410000)
+  #expect(boot.initialBoots[0].state == .aarch64(x0: 0x1fc000))
+
+  #expect(!fixture.runtime.prepareInitialBoot(entry: 0x410000, state: .x64(rdi: 0x1fc000)))
+  #expect(boot.initialBoots.count == 1)
+  boot.failInitialBoot = true
+  #expect(!fixture.runtime.prepareInitialBoot(entry: 0x410000, state: .aarch64(x0: 0x1fc000)))
+  #expect(boot.initialBoots.count == 1)
 }
 
 @Test func runtimeMmioDispatchCostStaysConstantAtTheMachineCpuLimit() throws {

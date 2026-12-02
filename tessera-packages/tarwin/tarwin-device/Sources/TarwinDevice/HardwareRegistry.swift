@@ -170,13 +170,21 @@ public struct HardwareRegistry: ~Copyable {
       if replacedLocations.contains(node.device.location) || !unchanged { mark(i) }
     }
     // A newly attached group member changes the isolation boundary even if
-    // every old member's individual firmware resources are unchanged.
+    // every old member's individual firmware resources are unchanged. Expand
+    // one group at most once: on a large replacement its members otherwise
+    // rescan the same membership list once per member, making reconciliation
+    // quadratic in the group population even though every duplicate mark is
+    // a no-op.
+    var boundaryChangedGroups = Set<UInt64>()
     for d in snapshot
     where existingIndexByLocation[d.location].map({ nodes[$0].device == d }) != true {
-      if let g = d.group, let members = membersByGroup[g] {
+      if let g = d.group, boundaryChangedGroups.insert(g).inserted,
+        let members = membersByGroup[g]
+      {
         for i in members { mark(i) }
       }
     }
+    var expandedGroups = boundaryChangedGroups
     var cursor = 0
     while cursor < work.count {
       let n = nodes[work[cursor]]
@@ -184,7 +192,9 @@ public struct HardwareRegistry: ~Copyable {
       if let children = childrenByParent[n.id] {
         for i in children { mark(i) }
       }
-      if let group = n.device.group, let members = membersByGroup[group] {
+      if let group = n.device.group, expandedGroups.insert(group).inserted,
+        let members = membersByGroup[group]
+      {
         for i in members { mark(i) }
       }
     }
