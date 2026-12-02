@@ -60,5 +60,8 @@ final class JobFreezeSchedulerTests: XCTestCase {
     XCTAssertEqual(heart.stopAtUserReturn(1, now: 0), .unchanged(thread: 2))
     XCTAssertEqual(heart.wake(1, now: 10), .unchanged(thread: 2))
     XCTAssertEqual(heart.running, 2)
+    // A frozen competitor cannot win a future dispatch and must not program
+    // an immediate timer storm; its release is the operation that redispatches.
+    XCTAssertNil(heart.nextSliceEnd(now: 10))
   }
 }

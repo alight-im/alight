@@ -40,6 +40,23 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
+  func testCoordinatorRejectsNoncompactClusterIdentifiers() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 1, energy: 20),
+    ])
+    XCTAssertEqual(SchedulerSMPCoordinator<SMPMachine>.maximumCPUs, 4_096)
+
+    fixture.references[0] = SchedulerCPUReference(
+      heart: fixture.heart(0), cluster: 2,
+      features: .max, capacity: 1_000, energy: 10, efficiency: false,
+      isolatedSiblings: false)
+    let immutable = UnsafeBufferPointer(rebasing: fixture.references[..<fixture.count])
+    if let coordinator = SchedulerSMPCoordinator(cpus: immutable) {
+      XCTFail("noncompact cluster identifier was accepted for \(coordinator.count) CPUs")
+    }
+  }
+
   func testClusterFrequencyGovernorCompositionAppliesRunningQoSBoost() throws {
     let fixture = SMPFixture([
       SMPTopology(cluster: 0, energy: 10),
@@ -71,6 +88,77 @@ final class SMPCoordinatorTests: XCTestCase {
             boostPolicy: policy, governor: &governor), nil)
       }
     }
+  }
+
+  func testMeasuredClusterUtilizationAggregatesCPUsAndComposesGovernor() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 0, energy: 20),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    let policy = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
+
+    var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+    samples.withUnsafeMutableBufferPointer { storage in
+      fixture.withCoordinator { coordinator in
+        // One of two CPUs busy from boot through 100 is exactly half cluster
+        // utilization; both elapsed windows count, including the idle CPU.
+        XCTAssertEqual(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 100, samples: storage),
+          500_000_000)
+        XCTAssertNotNil(storage[0])
+        XCTAssertNotNil(storage[1])
+
+        XCTAssertEqual(fixture.heart(0).pointee.blockRunning(now: 100), .enteredIdle(from: 1))
+        XCTAssertEqual(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 200, samples: storage), 0)
+
+        XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 200), .leftIdle(to: 1))
+        XCTAssertEqual(fixture.heart(1).pointee.wake(2, now: 200), .leftIdle(to: 2))
+        XCTAssertEqual(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 300, samples: storage),
+          1_000_000_000)
+        XCTAssertNil(
+          coordinator.measureClusterUtilizationPpb(cluster: 7, now: 300, samples: storage))
+      }
+    }
+
+    let points = [
+      FrequencyPoint(hz: 100, capacity: 400_000_000, energy: 1),
+      FrequencyPoint(hz: 200, capacity: 500_000_000, energy: 2),
+      FrequencyPoint(hz: 300, capacity: 900_000_000, energy: 3),
+    ]
+    var governor = ClusterFrequencyGovernor()
+    samples.withUnsafeMutableBufferPointer { storage in
+      points.withUnsafeBufferPointer { points in
+        fixture.withCoordinator { coordinator in
+          // Both CPUs remain running through the next frequency window. A
+          // full-utilization sample selects the highest capacity point.
+          XCTAssertEqual(
+            coordinator.updateClusterFrequencyGovernor(
+              cluster: 0, now: 400, utilizationSamples: storage,
+              workIntervalPpb: 0, points: points, thermalCeilingHz: 300,
+              boostPolicy: policy, governor: &governor), 2)
+        }
+      }
+    }
+
+    // A nonmonotonic caller snapshot is rejected before any snapshot is
+    // consumed, leaving the complete accounting window available for retry.
+    samples[0] = SchedulerCPUUtilizationSample(at: 1_000, executionNS: 0)
+    let before0 = samples[0]
+    let before1 = samples[1]
+    samples.withUnsafeMutableBufferPointer { storage in
+      fixture.withCoordinator { coordinator in
+        XCTAssertNil(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 400, samples: storage))
+      }
+    }
+    XCTAssertEqual(samples[0], before0)
+    XCTAssertEqual(samples[1], before1)
   }
 
   func testFrequencyBoostPolicyRejectsOvercommittingEntries() throws {
@@ -305,6 +393,11 @@ final class SMPCoordinatorTests: XCTestCase {
     cluster: UInt32,
     environments: [SchedulerCPUEnvironment],
     ledger: inout DeadlineClusterLedger,
+    placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement = { _, _ in
+      SchedulerThreadPlacement(
+        job: 7, requiredFeatures: 0, demand: 100,
+        jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+    },
     migrateMachineFrame: (UInt64, Int, Int) -> Bool = { _, _, _ in true }
   ) -> SchedulerBalanceOutcome {
     var queues = [CpuRunQueue](
@@ -317,11 +410,7 @@ final class SMPCoordinatorTests: XCTestCase {
             coordinator.balanceCluster(
               cluster, now: 100, environments: environmentBuffer,
               queueScratch: queueBuffer, offerScratch: offerBuffer, ledger: &ledger,
-              placement: { _, _ in
-                SchedulerThreadPlacement(
-                  job: 7, requiredFeatures: 0, demand: 100,
-                  jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
-              },
+              placement: placement,
               migrateMachineFrame: migrateMachineFrame)
           }
         }
@@ -996,6 +1085,152 @@ final class SMPCoordinatorTests: XCTestCase {
     XCTAssertEqual(destinationUse, reservation)
     XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .running)
     XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
+  }
+
+  func testIdlePullSkipsPlacementIneligibleCandidateAndMigratesNextReadyThread() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, features: 1, energy: 5),
+      SMPTopology(cluster: 1, features: 3, energy: 1),
+    ])
+    let source = fixture.heart(1)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(source.pointee.create(id: 3, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertNotNil(source.pointee.wake(2, now: 0))
+    XCTAssertNotNil(source.pointee.wake(3, now: 0))
+
+    var frameMoves: [(UInt64, Int, Int)] = []
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger,
+        placement: { thread, _ in
+          SchedulerThreadPlacement(
+            job: 7, requiredFeatures: thread == 3 ? 0 : 2, demand: 100,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+        },
+        migrateMachineFrame: { thread, source, destination in
+          frameMoves.append((thread, source, destination))
+          return true
+        })
+      XCTAssertEqual(outcome, .migrated(thread: 3, from: 1, to: 0, transition: .leftIdle(to: 3)))
+    }
+    XCTAssertEqual(frameMoves.count, 1)
+    XCTAssertEqual(frameMoves.first?.0, 3)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .running)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 3), .absent)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 3), .running)
+  }
+
+  func testIdlePullTreatsDemandAsPreferenceRatherThanHardRejection() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, capacity: 1_000, energy: 5),
+      SMPTopology(cluster: 1, capacity: 1_000, energy: 1),
+    ])
+    let source = fixture.heart(1)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertNotNil(source.pointee.wake(2, now: 0))
+
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger,
+        placement: { _, _ in
+          SchedulerThreadPlacement(
+            job: 7, requiredFeatures: 0, demand: 1_500,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+        })
+      XCTAssertEqual(outcome, .migrated(thread: 2, from: 1, to: 0, transition: .leftIdle(to: 2)))
+    }
+  }
+
+  func testIdlePullExhaustsIneligibleClusterDonorBeforeUsingSystemDonor() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, features: 1, energy: 5),
+      SMPTopology(cluster: 0, features: 3, energy: 4),
+      SMPTopology(cluster: 1, features: 3, energy: 1),
+    ])
+    let clusterDonor = fixture.heart(1)
+    XCTAssertTrue(clusterDonor.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(clusterDonor.pointee.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertEqual(clusterDonor.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertNotNil(clusterDonor.pointee.wake(2, now: 0))
+    let systemDonor = fixture.heart(2)
+    XCTAssertTrue(systemDonor.pointee.create(id: 3, qos: SchedClass.normal))
+    XCTAssertTrue(systemDonor.pointee.create(id: 4, qos: SchedClass.normal))
+    XCTAssertEqual(systemDonor.pointee.wake(3, now: 0), .leftIdle(to: 3))
+    XCTAssertNotNil(systemDonor.pointee.wake(4, now: 0))
+
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger,
+        placement: { thread, _ in
+          SchedulerThreadPlacement(
+            job: 7, requiredFeatures: thread <= 2 ? 2 : 0, demand: 100,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+        })
+      XCTAssertEqual(outcome, .migrated(thread: 4, from: 2, to: 0, transition: .leftIdle(to: 4)))
+    }
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .running)
+    XCTAssertEqual(fixture.heart(2).pointee.residence(of: 4), .absent)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 4), .running)
+  }
+
+  func testIdlePullRejectsDemandAboveDestinationCapacityAndMigratesNextFitThread() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, capacity: 50, energy: 5),
+      SMPTopology(cluster: 1, capacity: 100, energy: 1),
+    ])
+    let source = fixture.heart(1)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(source.pointee.create(id: 3, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertNotNil(source.pointee.wake(2, now: 0))
+    XCTAssertNotNil(source.pointee.wake(3, now: 0))
+
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger,
+        placement: { thread, _ in
+          SchedulerThreadPlacement(
+            job: 7, requiredFeatures: 0, demand: thread == 3 ? 50 : 100,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+        })
+      XCTAssertEqual(outcome, .migrated(thread: 3, from: 1, to: 0, transition: .leftIdle(to: 3)))
+    }
+    XCTAssertEqual(source.pointee.residence(of: 2), .running)
+    XCTAssertEqual(source.pointee.residence(of: 3), .absent)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 3), .running)
+  }
+
+  func testPeriodicBalanceSkipsIneligibleCandidateAndMigratesMovableReadyThread() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, features: 3, energy: 8),
+      SMPTopology(cluster: 0, features: 1, energy: 3),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(source.pointee.create(id: 3, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertNotNil(source.pointee.wake(2, now: 0))
+    XCTAssertNotNil(source.pointee.wake(3, now: 0))
+
+    threeClusterLedger { ledger in
+      let outcome = balanceOutcome(
+        fixture: fixture, cluster: 0, environments: fixture.environments(), ledger: &ledger,
+        placement: { thread, _ in
+          SchedulerThreadPlacement(
+            job: 7, requiredFeatures: thread == 3 ? 0 : 2, demand: 100,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+        })
+      XCTAssertEqual(outcome, .migrated(thread: 3, from: 0, to: 1, transition: .leftIdle(to: 3)))
+    }
+    XCTAssertEqual(source.pointee.residence(of: 2), .running)
+    XCTAssertEqual(source.pointee.residence(of: 3), .absent)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 3), .running)
   }
 
 }

@@ -110,10 +110,10 @@ final class TimerPerformanceTests: XCTestCase {
     }
   }
 
-  /// ProcessCpu accounting snapshots scale only with the fixed lane array,
-  /// never with timer or thread history. Keep the physical-limit lane array
-  /// mostly idle with eight live consumers so the scan exercises both active
-  /// sampling and inactive-lane skipping without allocating thread objects.
+  /// ProcessCpu accounting snapshots scale with this process's live consumers,
+  /// never with timer/thread history or the number of inactive CPUs. Keep the
+  /// physical-limit lane array mostly idle with eight live consumers; the
+  /// sampler also proves the snapshot does not even read the other 4,088 lanes.
   func testProcessCPUAccountingBenchmarkAtPhysicalLimit() throws {
     var lanes = Array(repeating: CPUTimeLane(), count: 4_096)
     lanes.withUnsafeMutableBufferPointer { storage in
@@ -137,14 +137,22 @@ final class TimerPerformanceTests: XCTestCase {
       XCTAssertNotNil(process.begin(&thread6, on: 3_000, counter: 1_000))
       XCTAssertNotNil(process.begin(&thread7, on: 4_095, counter: 1_000))
 
+      let activeCPUs: Set<Int> = [0, 17, 231, 999, 1_731, 2_048, 3_000, 4_095]
+      var sampledInactiveLane = false
       measure {
         for _ in 0..<128 {
+          var sampled = 0
           let sample = process.processAccounting { cpu in
-            cpu <= 4_095 ? 2_000 : nil
+            sampled += 1
+            if !activeCPUs.contains(cpu) { sampledInactiveLane = true }
+            return activeCPUs.contains(cpu) ? 2_000 : nil
           }
           XCTAssertEqual(sample?.activeConsumers, 8)
+          XCTAssertEqual(sampled, 8)
         }
       }
+      XCTAssertFalse(sampledInactiveLane)
     }
   }
+
 }

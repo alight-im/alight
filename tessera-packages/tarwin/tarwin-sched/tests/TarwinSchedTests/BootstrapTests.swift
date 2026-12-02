@@ -25,6 +25,57 @@ final class BootstrapTests: XCTestCase {
     XCTAssertEqual(occupied(), [])
   }
 
+  func testThreadIdentityLookupSurvivesHashChainsChurnAndMigration() throws {
+    func mixed(_ value: UInt64) -> UInt64 {
+      var x = value
+      x ^= x >> 33
+      x = x &* 0xff51_afd7_ed55_8ccd
+      x ^= x >> 33
+      x = x &* 0xc4ce_b9fe_1a85_ec53
+      x ^= x >> 33
+      return x
+    }
+    func bucket(_ value: UInt64) -> UInt64 { mixed(value) & 127 }
+
+    let chainedBucket = bucket(1)
+    var chained: [UInt64] = []
+    for candidate: UInt64 in 1...4096 where bucket(candidate) == chainedBucket {
+      chained.append(candidate)
+      if chained.count == 12 { break }
+    }
+    XCTAssertEqual(chained.count, 12)
+
+    var cpu = BootstrapCPU(now: 0, identity: 9)
+    for id in chained {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+    }
+    for id in chained {
+      XCTAssertEqual(cpu.residence(of: id), .suspended)
+      XCTAssertFalse(cpu.create(id: id, qos: SchedClass.normal))
+    }
+
+    for id in chained.dropFirst() {
+      XCTAssertTrue(cpu.remove(id, now: 0))
+      XCTAssertEqual(cpu.residence(of: id), .absent)
+      XCTAssertEqual(cpu.residence(of: chained[0]), .suspended)
+    }
+    XCTAssertFalse(cpu.remove(chained[1], now: 0))
+    for id in chained.dropFirst() {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+    }
+
+    var destination = BootstrapCPU(now: 0, identity: 10)
+    let migration = try XCTUnwrap(cpu.migrationSnapshot(chained[0], now: 0))
+    XCTAssertTrue(cpu.exportMigration(migration, now: 0))
+    XCTAssertEqual(cpu.residence(of: chained[0]), .absent)
+    for id in chained.dropFirst() {
+      XCTAssertEqual(cpu.residence(of: id), .suspended)
+    }
+    XCTAssertTrue(destination.importMigration(
+      migration, now: 0, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(destination.residence(of: chained[0]), .suspended)
+  }
+
   func testDirectSwitchPreservesCallerSliceAndRevokesWhilePreempted() throws {
     var cpu = BootstrapCPU(now: 0, identity: 7)
     for (id, qos) in [
@@ -76,6 +127,30 @@ final class BootstrapTests: XCTestCase {
         XCTFail()
         return true
       })
+  }
+
+  func testDonatedServerMachineThreadCanBlockAndWakeByServerID() throws {
+    var cpu = BootstrapCPU(now: 0, identity: 9)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.normal))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    let waiting = try XCTUnwrap(cpu.waitForService(44, now: 0))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let loan = try XCTUnwrap(cpu.call(44, waiting: waiting, now: 0) { true })
+    XCTAssertEqual(cpu.running, 2)
+    XCTAssertEqual(cpu.charging, 1)
+
+    XCTAssertTrue(cpu.sleep(2, now: 100))
+    XCTAssertEqual(cpu.running, 0)
+    XCTAssertTrue(cpu.wake(2, now: 200))
+    XCTAssertEqual(cpu.select(now: 200), 2)
+    XCTAssertEqual(cpu.running, 2)
+    XCTAssertEqual(cpu.charging, 1)
+    XCTAssertTrue(cpu.reply(loan, now: 300) { true })
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(cpu.charging, 1)
   }
 
   func testReceiverCannotCrossCPUOrLaterReceive() throws {
@@ -280,6 +355,73 @@ final class BootstrapTests: XCTestCase {
     XCTAssertTrue((73...77).contains(counts[2]), "second peer got \(counts[2])/300")
   }
 
+  func testDeadlineInteractiveAccountingDoesNotDependOnObservationProbes() {
+    for (budget, period, priority, slice): (UInt64, UInt64, Int, UInt64) in [
+      (997, 4_097, -16, 1_000_001),
+      (1_013, 5_009, 15, 1_000_003),
+    ] {
+      func makeCPU() -> BootstrapCPU {
+        var cpu = BootstrapCPU(now: 0)
+        XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive, priority: -1, slice: 1_000_001))
+        XCTAssertTrue(cpu.createDeadline(
+          id: 2, budget: budget, period: period, deadline: period,
+          priority: priority, slice: slice,
+          jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+        XCTAssertTrue(cpu.wake(1, now: 0))
+        XCTAssertTrue(cpu.wake(2, now: 0))
+        XCTAssertEqual(cpu.select(now: 0), 2)
+        return cpu
+      }
+      var probed = makeCPU()
+      var unprobed = makeCPU()
+      for step in 1...80 {
+        let now = UInt64(step) * 499
+        _ = probed.serviceTime(2, now: now - 199)
+        XCTAssertEqual(probed.select(now: now), unprobed.select(now: now))
+        XCTAssertEqual(probed.nextSliceEnd(now: now), unprobed.nextSliceEnd(now: now))
+      }
+      XCTAssertEqual(probed.serviceTime(2, now: 39_921), unprobed.serviceTime(2, now: 39_921))
+    }
+
+    var random: UInt64 = 0x9e37_79b9_7f4a_7c15
+    func next(_ limit: UInt64) -> UInt64 {
+      random ^= random << 13
+      random ^= random >> 7
+      random ^= random << 17
+      return random % limit
+    }
+    for _ in 0..<40 {
+      let period = 2_000 + next(18_000)
+      let budget = 1 + next(period * 4 / 5)
+      let priority = Int(next(32)) - 16
+      let peerPriority = Int(next(32)) - 16
+      let slice = 1_000_000 + next(19_000_000)
+      func makeCPU() -> BootstrapCPU {
+        var cpu = BootstrapCPU(now: 0)
+        XCTAssertTrue(cpu.create(
+          id: 1, qos: SchedClass.interactive, priority: peerPriority, slice: 1_000_001))
+        XCTAssertTrue(cpu.createDeadline(
+          id: 2, budget: budget, period: period, deadline: period,
+          priority: priority, slice: slice,
+          jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+        XCTAssertTrue(cpu.wake(1, now: 0))
+        XCTAssertTrue(cpu.wake(2, now: 0))
+        XCTAssertEqual(cpu.select(now: 0), 2)
+        return cpu
+      }
+      var probed = makeCPU()
+      var unprobed = makeCPU()
+      var now = UInt64(0)
+      for _ in 1...60 {
+        let previous = now
+        now += 100 + next(1_400)
+        _ = probed.serviceTime(2, now: previous + (now - previous) / 2)
+        XCTAssertEqual(probed.select(now: now), unprobed.select(now: now))
+        XCTAssertEqual(probed.nextSliceEnd(now: now), unprobed.nextSliceEnd(now: now))
+      }
+    }
+  }
+
   func testDeadlineAccountingMatchesRegularObservationAcrossPeriods() {
     func makeCPU() -> BootstrapCPU {
       var cpu = BootstrapCPU(now: 0)
@@ -304,6 +446,48 @@ final class BootstrapTests: XCTestCase {
       let instant = now + UInt64(step) * 500_000
       XCTAssertEqual(delayed.select(now: instant), incremental.select(now: instant))
       XCTAssertEqual(delayed.nextSliceEnd(now: instant), incremental.nextSliceEnd(now: instant))
+    }
+  }
+
+  func testCompressedDeadlineAccountingMatchesIncrementalObservationAtAwkwardWeights() {
+    var random: UInt64 = 0x243f_6a88_85a3_08d3
+    func next(_ limit: UInt64) -> UInt64 {
+      random ^= random << 13
+      random ^= random >> 7
+      random ^= random << 17
+      return random % limit
+    }
+    for _ in 0..<20 {
+      let period = 2_000 + next(18_000)
+      let budget = 1 + next(period * 4 / 5)
+      let priority = Int(next(32)) - 16
+      let peerPriority = Int(next(32)) - 16
+      func makeCPU() -> BootstrapCPU {
+        var cpu = BootstrapCPU(now: 0)
+        XCTAssertTrue(cpu.create(
+          id: 1, qos: SchedClass.interactive, priority: peerPriority, slice: 1_000_001))
+        XCTAssertTrue(cpu.createDeadline(
+          id: 2, budget: budget, period: period, deadline: period,
+          priority: priority, slice: 1_000_001,
+          jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+        XCTAssertTrue(cpu.wake(1, now: 0))
+        XCTAssertTrue(cpu.wake(2, now: 0))
+        XCTAssertEqual(cpu.select(now: 0), 2)
+        return cpu
+      }
+      var incremental = makeCPU()
+      var delayed = makeCPU()
+      let horizon = period * 5 + 997
+      for step in 1...40 {
+        let instant = UInt64(step) * (horizon / 40) + UInt64(step % 3)
+        if instant < horizon { _ = incremental.serviceTime(2, now: instant) }
+      }
+      XCTAssertEqual(delayed.serviceTime(2, now: horizon), incremental.serviceTime(2, now: horizon))
+      for step in 0...12 {
+        let instant = horizon + UInt64(step) * 499
+        XCTAssertEqual(delayed.select(now: instant), incremental.select(now: instant))
+        XCTAssertEqual(delayed.nextSliceEnd(now: instant), incremental.nextSliceEnd(now: instant))
+      }
     }
   }
 
@@ -384,9 +568,7 @@ final class BootstrapTests: XCTestCase {
   }
 
   func testWaitPropagationIsTransitiveTemporaryAndCycleSafe() {
-    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 4)
-    slots.withUnsafeMutableBufferPointer { storage in
-      let propagation = WaitPropagation(storage: storage)
+    withWaitPropagation(capacity: 4) { propagation in
       XCTAssertEqual(
         propagation.begin(
           .mutex, waiter: 1, owner: 2,
@@ -425,9 +607,7 @@ final class BootstrapTests: XCTestCase {
   }
 
   func testWaitPropagationMatchesReferenceAcrossRandomMutation() {
-    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 20)
-    slots.withUnsafeMutableBufferPointer { storage in
-      let propagation = WaitPropagation(storage: storage)
+    withWaitPropagation(capacity: 20) { propagation in
       var model: [UInt64: (owner: UInt64, qos: UInt8, channel: WaitPropagationChannel)] = [:]
       var randomState = UInt64(0x9e37_79b9_7f4a_7c15)
       func random() -> UInt64 {
@@ -498,9 +678,7 @@ final class BootstrapTests: XCTestCase {
   }
 
   func testWaitPropagationReplacementSucceedsInFullStorageAndFailedInsertIsAtomic() {
-    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 2)
-    slots.withUnsafeMutableBufferPointer { storage in
-      let propagation = WaitPropagation(storage: storage)
+    withWaitPropagation(capacity: 2) { propagation in
       XCTAssertNotNil(propagation.begin(
         .mutex, waiter: 1, owner: 2,
         waiterClass: SchedClass.interactive, ownerClass: SchedClass.normal))
@@ -527,10 +705,33 @@ final class BootstrapTests: XCTestCase {
     }
   }
 
-  func testForEachActiveWaiterVisitsExactlyTheLiveEdges() {
-    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 3)
+  func testWaitPropagationRejectsUndersizedIndexStorage() {
+    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 2)
+    var waiterIndex = [Int](repeating: -1, count: 1)
+    var ownerIndex = [Int](repeating: -1, count: 1)
     slots.withUnsafeMutableBufferPointer { storage in
-      let propagation = WaitPropagation(storage: storage)
+      waiterIndex.withUnsafeMutableBufferPointer { waiters in
+        ownerIndex.withUnsafeMutableBufferPointer { owners in
+          var propagation = WaitPropagation(
+            storage: storage, waiterIndex: waiters, ownerIndex: owners)
+          XCTAssertNil(propagation.begin(
+            .mutex, waiter: 1, owner: 2,
+            waiterClass: SchedClass.interactive, ownerClass: SchedClass.background))
+          XCTAssertFalse(propagation.reclassify(waiter: 1, to: SchedClass.normal))
+          XCTAssertFalse(propagation.end(.mutex, waiter: 1, owner: 2))
+          var visited = 0
+          propagation.forEachActiveWaiter { _ in visited += 1 }
+          XCTAssertEqual(visited, 0)
+          XCTAssertEqual(
+            propagation.propagatedClass(for: 2, baseClass: SchedClass.background),
+            SchedClass.background)
+        }
+      }
+    }
+  }
+
+  func testForEachActiveWaiterVisitsExactlyTheLiveEdges() {
+    withWaitPropagation(capacity: 3) { propagation in
       func waiters() -> [UInt64] {
         var ids: [UInt64] = []
         propagation.forEachActiveWaiter { ids.append($0) }
@@ -554,9 +755,7 @@ final class BootstrapTests: XCTestCase {
   }
 
   func testWaitPropagationCyclesAndSingleWaiterReplacementStayBounded() {
-    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 3)
-    slots.withUnsafeMutableBufferPointer { storage in
-      let propagation = WaitPropagation(storage: storage)
+    withWaitPropagation(capacity: 3) { propagation in
       XCTAssertEqual(
         propagation.begin(
           .mutex, waiter: 1, owner: 2,

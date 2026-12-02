@@ -2,25 +2,19 @@
 // division avoids overflowing even for nanosecond periods near UInt64.max.
 public func reservationPpb(_ budget: UInt64, _ period: UInt64, _ deadline: UInt64) -> UInt64 {
   if budget == 0 || budget > deadline || deadline > period { return 0 }
-  if budget == period { return 1_000_000_000 }
-  var result: UInt64 = 0
-  var remainder = budget
-  for _ in 0..<9 {
-    let add = remainder
-    var carry: UInt64 = 0
-    remainder = 0
-    for _ in 0..<10 {
-      if remainder >= period - add {
-        remainder -= period - add
-        carry += 1
-      } else {
-        remainder += add
-      }
-    }
-    result = result * 10 + carry
-  }
-  if remainder != 0 { result += 1 }
-  return result
+  return fractionPpb(numerator: budget, denominator: period, roundingUp: true)
+}
+
+/// Largest integer parts-per-billion utilization at or below 90% of a
+/// cluster's integer capacity. The exact rational boundary can itself be
+/// fractional (for example 90% of 19 ppb is 17.1 ppb), so integer admission
+/// accounting uses its floor. Full-width multiplication keeps the conversion
+/// exact for every representable firmware capacity rather than only for the
+/// section-32 CPU count.
+public func deadlineAdmissionLimitPpb(_ clusterCapacityPpb: UInt64) -> UInt64 {
+  let product = clusterCapacityPpb.multipliedFullWidth(by: 9)
+  return divideFullWidthBySmall(
+    high: product.high, low: product.low, divisor: 10).quotient
 }
 
 // clusterCapacityPpb is the normalized available CPU capacity, i.e. 1e9
@@ -30,7 +24,7 @@ public func canAdmit(
   jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
 ) -> Bool {
   if !entitled || request == 0 || request > 1_000_000_000 { return false }
-  let limit = clusterCapacityPpb / 10 * 9 + clusterCapacityPpb % 10 * 9 / 10
+  let limit = deadlineAdmissionLimitPpb(clusterCapacityPpb)
   if clusterUsed > limit || jobUsedPpb > jobLimitPpb { return false }
   return request <= limit - clusterUsed && request <= jobLimitPpb - jobUsedPpb
 }
@@ -80,16 +74,32 @@ public struct DeadlineClusterSlot {
 /// it. Every failure leaves the ledger unchanged.
 public struct DeadlineClusterLedger: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<DeadlineClusterSlot>
+  private var count = 0
 
   @unsafe public init(storage: UnsafeMutableBufferPointer<DeadlineClusterSlot>) {
     slots = storage
     for i in slots.indices { slots[i] = DeadlineClusterSlot() }
   }
 
+  /// Live cluster records are a sorted prefix. Lookup is logarithmic in the
+  /// cluster count; insertion is the only shifting operation and happens only
+  /// while the platform enumerates clusters, never in admission, release or
+  /// migration.
+  private func insertionIndex(of cluster: UInt32) -> (index: Int, found: Bool) {
+    var low = 0
+    var high = count
+    while low < high {
+      let middle = low + (high - low) / 2
+      if slots[middle].cluster == cluster { return (middle, true) }
+      if slots[middle].cluster < cluster { low = middle + 1 } else { high = middle }
+    }
+    return (low, false)
+  }
+
   private func index(of cluster: UInt32) -> Int? {
     guard cluster != .max else { return nil }
-    for i in slots.indices where slots[i].cluster == cluster { return i }
-    return nil
+    let location = insertionIndex(of: cluster)
+    return location.found ? location.index : nil
   }
 
   public func capacityPpb(of cluster: UInt32) -> UInt64? {
@@ -106,14 +116,19 @@ public struct DeadlineClusterLedger: ~Copyable {
   /// and is fixed while the ledger lives. Zero capacity admits nothing, so
   /// it is rejected rather than carried as a dead slot.
   public mutating func addCluster(_ cluster: UInt32, capacityPpb: UInt64) -> Bool {
-    guard cluster != .max, capacityPpb != 0, index(of: cluster) == nil else { return false }
-    for i in slots.indices where slots[i].cluster == .max {
-      slots[i].cluster = cluster
-      slots[i].capacityPpb = capacityPpb
-      slots[i].usedPpb = 0
-      return true
+    guard cluster != .max, capacityPpb != 0, count < slots.count else { return false }
+    let location = insertionIndex(of: cluster)
+    guard !location.found else { return false }
+    var index = count
+    while index > location.index {
+      slots[index] = slots[index - 1]
+      index -= 1
     }
-    return false
+    slots[location.index].cluster = cluster
+    slots[location.index].capacityPpb = capacityPpb
+    slots[location.index].usedPpb = 0
+    count += 1
+    return true
   }
 
   /// Admit one thread's reservation. `request` is reservationPpb(budget,
@@ -189,7 +204,7 @@ public struct DeadlineClusterLedger: ~Copyable {
     else { return false }
     if source == destination { return true }
     guard let d = index(of: destination) else { return false }
-    let limit = slots[d].capacityPpb / 10 * 9 + slots[d].capacityPpb % 10 * 9 / 10
+    let limit = deadlineAdmissionLimitPpb(slots[d].capacityPpb)
     return slots[d].usedPpb <= limit && request <= limit - slots[d].usedPpb
   }
 

@@ -1,0 +1,124 @@
+import TarwinTime
+
+/// Source of the current CPU's invariant-frequency counter. The scheduler
+/// samples it only at serialized execution-boundary hooks, so implementations
+/// may read an architectural counter, a per-CPU copy or a platform counter.
+public protocol SchedulerCounterSource {
+  mutating func sample() -> UInt64
+}
+
+/// Process/thread CPU-clock owner boundary. The implementation resolves a
+/// kernel thread KOID to its caller-owned `ThreadCPUTime` and process
+/// `ProcessCPUTime` objects, opens a lane run at an execution boundary and
+/// later closes exactly that run. Returning nil or false is an accounting
+/// failure, never a reason for the scheduler to fabricate or drop time.
+public protocol SchedulerCPUAccountingBinding {
+  mutating func begin(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun?
+  mutating func end(_ run: CPUTimeRun, counter: UInt64) -> Bool
+}
+
+/// Scheduler-machine adapter that makes the accounting hooks of §12.5/§17.1
+/// operational. The wrapped architecture machine still owns context frames;
+/// this adapter owns only the exact pairing and ordering of CPU-clock runs.
+///
+/// A run is closed in the end hook before the outgoing frame save and opened
+/// in the begin hook after the incoming frame restore. The accounting subject
+/// is `charging`, not `executing`, so synchronous-IPC donation charges the
+/// lender across the server's execution. Once open, the same subject must be
+/// closed by the matching end hook. A mismatch, counter regression rejected by
+/// the clock owner, lane collision or overflow is latched as failed rather
+/// than silently producing a partially ordered clock. Kernel startup code is
+/// responsible for treating a latched failure as fatal to accounting.
+public struct CPUAccountingMachine<
+  Machine: SchedulerMachine,
+  Binding: SchedulerCPUAccountingBinding,
+  Counter: SchedulerCounterSource
+>: SchedulerMachine {
+  public var machine: Machine
+  public var binding: Binding
+  public var counter: Counter
+  public let cpu: Int
+  private var activeRun: CPUTimeRun?
+  private var activeExecuting: UInt64 = 0
+  private var activeSubject: UInt64 = 0
+  public private(set) var accountingFailed = false
+
+  public init(machine: Machine, binding: Binding, counter: Counter, cpu: Int) {
+    self.machine = machine
+    self.binding = binding
+    self.counter = counter
+    self.cpu = cpu
+  }
+
+  public var activeAccountingSubject: UInt64 { activeSubject }
+  public var activeAccountingExecuting: UInt64 { activeExecuting }
+  public var hasActiveAccountingRun: Bool { activeRun != nil }
+
+  public mutating func save(thread: UInt64) {
+    machine.save(thread: thread)
+  }
+
+  public mutating func restore(thread: UInt64) {
+    machine.restore(thread: thread)
+  }
+
+  public mutating func saveUserFPForKernel(thread: UInt64) {
+    machine.saveUserFPForKernel(thread: thread)
+  }
+
+  public mutating func restoreUserFPForKernel(thread: UInt64) {
+    machine.restoreUserFPForKernel(thread: thread)
+  }
+
+  public mutating func enterIdle() {
+    machine.enterIdle()
+  }
+
+  public mutating func enterIdle(state: Int?) {
+    machine.enterIdle(state: state)
+  }
+
+  public mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {
+    machine.endCPUAccounting(executing: executing, charging: charging)
+    guard executing != 0, charging != 0 else {
+      if activeRun != nil || activeExecuting != 0 || activeSubject != 0 {
+        accountingFailed = true
+      }
+      return
+    }
+    guard let run = activeRun, activeExecuting == executing, activeSubject == charging else {
+      accountingFailed = true
+      return
+    }
+    let sample = counter.sample()
+    guard binding.end(run, counter: sample) else {
+      accountingFailed = true
+      return
+    }
+    activeRun = nil
+    activeExecuting = 0
+    activeSubject = 0
+  }
+
+  public mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {
+    machine.beginCPUAccounting(executing: executing, charging: charging)
+    guard executing != 0, charging != 0 else {
+      if activeRun != nil || activeExecuting != 0 || activeSubject != 0 {
+        accountingFailed = true
+      }
+      return
+    }
+    guard activeRun == nil, activeExecuting == 0, activeSubject == 0 else {
+      accountingFailed = true
+      return
+    }
+    let sample = counter.sample()
+    guard let run = binding.begin(thread: charging, cpu: cpu, counter: sample) else {
+      accountingFailed = true
+      return
+    }
+    activeRun = run
+    activeExecuting = executing
+    activeSubject = charging
+  }
+}

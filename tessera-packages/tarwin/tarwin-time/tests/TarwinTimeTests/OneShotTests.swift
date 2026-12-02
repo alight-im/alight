@@ -120,7 +120,7 @@ private func withTimers(
   try withTimers(.boot, wake: true) { wake in
     try withTimers(.boot) { deferred in
       try withTimers(.monotonic) { active in
-        _ = wake.arm(deadline: 100, at: now, tolerance: .strict, cookie: 71)
+        _ = wake.arm(deadline: 100, at: now, tolerance: .strict, cookie: 71, wakeSource: true)
         _ = deferred.arm(deadline: 50, at: now, tolerance: .strict, cookie: 72)
         _ = active.arm(deadline: 80, at: now, tolerance: .strict, cookie: 73)
         #expect(deferred.nextWake(clock: clock, counter: 3, preparingSleep: true) == .none)
@@ -145,7 +145,7 @@ private func withTimers(
     #expect(key == nil)
     #expect(clock.stepUTC(to: 1_000, counter: 0) == true)
     let t = try #require(clock.read(counter: 0))
-    _ = queue.arm(deadline: 21_000, at: t, tolerance: .strict, cookie: 99)
+    _ = queue.arm(deadline: 21_000, at: t, tolerance: .strict, cookie: 99, wakeSource: true)
     for (shift, target) in [(Int64(80), UInt64(19_991)), (-80,20_010), (1,19_999)] {
       #expect(clock.slewUTC(by: shift, counter: 0) == true)
       #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(target))
@@ -174,7 +174,7 @@ private func withTimers(
   }
 
   try withTimers(.boot, wake: true, count: 1) { queue in
-    #expect(queue.arm(deadline: 1_000, at: now, tolerance: .strict, cookie: 88) != nil)
+    #expect(queue.arm(deadline: 1_000, at: now, tolerance: .strict, cookie: 88, wakeSource: true) != nil)
     #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(1_000))
   }
 }
@@ -254,9 +254,11 @@ private func withTimers(
       let legacyDefault = queue.arm(deadline: 150, at: now, tolerance: .strict, cookie: 3)
     else { Issue.record("arm refused"); return }
 
+    // A wake-capable queue does not mark a newly armed timer by default:
+    // only the explicit TimerOptions.Wake mark may wake the system.
     #expect(queue.isWakeSource(deferred) == false)
     #expect(queue.isWakeSource(alarm) == true)
-    #expect(queue.isWakeSource(legacyDefault) == true)
+    #expect(queue.isWakeSource(legacyDefault) == false)
     #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: false) == .atBoot(50))
     #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(100))
 
@@ -264,10 +266,12 @@ private func withTimers(
     #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(50))
     #expect(queue.setWakeSource(alarm, false) == true)
     #expect(queue.setWakeSource(deferred, false) == true)
-    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(150))
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
 
     // Rearm preserves an unmentioned mark and the wake heap follows the new
     // closing window; explicitly clearing it leaves no wake-source timer.
+    #expect(queue.setWakeSource(legacyDefault, true) == true)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(150))
     #expect(queue.rearm(
       legacyDefault, deadline: 80, at: now, tolerance: .strict) == true)
     #expect(queue.isWakeSource(legacyDefault) == true)

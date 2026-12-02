@@ -61,7 +61,7 @@ import Testing
     } == true)
     #expect(replans == [.none])
     let armedAt = try #require(owner.snapshot?.read(counter: 0))
-    _ = timers.arm(deadline: 21_000, at: armedAt, tolerance: .strict, cookie: 99)
+    _ = timers.arm(deadline: 21_000, at: armedAt, tolerance: .strict, cookie: 99, wakeSource: true)
     var sawPublishedUTC = false
     #expect(owner.update(.slewUTC(80), counter: 0, authorizedBy: 77) { clock, counter in
       sawPublishedUTC = reader.read(counter: { counter })?.utc == clock.read(counter: counter)?.utc
