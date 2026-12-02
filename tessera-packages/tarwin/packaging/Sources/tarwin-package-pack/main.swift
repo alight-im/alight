@@ -78,6 +78,16 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack macosarchive --release <release-directory> --output <zip>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack macosarchivecheck --release-archive <zip>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrorcheck --package <archive>
            --host <host> [--port <port>] --prefix <path>
            (--release-root <der> | --platform-root <der>)...
@@ -136,7 +146,8 @@ guard let mode = arguments.first,
   [
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
-    "bootdisk", "bootdiskcheck", "release", "releasecheck", "mirrorcheck",
+    "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
+    "macosarchivecheck", "mirrorcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -149,6 +160,7 @@ var metadataPath: String?
 var mediaPath: String?
 var imagePath: String?
 var releasePath: String?
+var releaseArchivePath: String?
 var mirrorHost: String?
 var mirrorPort: UInt16 = 80
 var mirrorPrefix: String?
@@ -173,6 +185,7 @@ while !arguments.isEmpty {
   case "--media": mediaPath = value
   case "--image": imagePath = value
   case "--release": releasePath = value
+  case "--release-archive": releaseArchivePath = value
   case "--host": mirrorHost = value
   case "--prefix": mirrorPrefix = value
   case "--port":
@@ -250,6 +263,11 @@ func printReleaseReport(_ report: TrainReleaseLayoutReport) {
     print("\(name)\t\(object.size)\t\(hex(object.digest))")
   }
   print(trainReleaseInventoryObjectName)
+}
+
+func printMacOSArchiveReport(_ report: MacOSReleaseArchiveReport) {
+  printReleaseReport(report.release)
+  print("macos archive \(report.archiveBytes) bytes")
 }
 
 do {
@@ -347,6 +365,16 @@ do {
     guard let releasePath else { usage() }
     printReleaseReport(
       try validateTrainReleaseLayout(release: releasePath, options: validationOptions()))
+  case "macosarchive":
+    guard let releasePath, let output else { usage() }
+    printMacOSArchiveReport(
+      try stageMacOSTrainReleaseArchive(
+        release: releasePath, output: output, options: validationOptions()))
+  case "macosarchivecheck":
+    guard let releaseArchivePath else { usage() }
+    printReleaseReport(
+      try validateMacOSTrainReleaseArchive(
+        path: releaseArchivePath, options: validationOptions()))
   case "mirrorcheck":
     guard let package, let mirrorHost, let mirrorPrefix else { usage() }
     printMirrorReport(
@@ -368,6 +396,8 @@ do {
 } catch let error as TrainReleaseLayoutError {
   stop(1, error.description)
 } catch let error as TrainMirrorValidationError {
+  stop(1, error.description)
+} catch let error as MacOSReleaseArchiveError {
   stop(1, error.description)
 } catch {
   stop(1, "\(error)")
