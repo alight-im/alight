@@ -245,7 +245,7 @@ public func probeMain() -> UInt64 {
 
   // Overlapping fields make write order observable even in passive memory:
   // maximum bits 0...7 first, then desired bits 4...11, leaves 0x1ff for a
-  // 0x1f request. The reverse order would leave only 0x1f.
+  // 0x1f request. The reverse order would leave 0x11f.
   guard port.request(0x1f, cpu: 4), unsafe overlapWord.pointee == 0x1ff else { return 10 }
 
   // Width validation happens before any write: either side being too narrow
