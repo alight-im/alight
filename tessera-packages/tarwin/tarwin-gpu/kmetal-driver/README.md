@@ -393,7 +393,7 @@ rule 3). Recording moves nothing: a frame presented while operations ordered
 before it have not executed is submitted to the queue exactly as a published
 one is — timeline point reserved, source retained — but the device never
 sees it; its serial is zero until publication because completion evidence
-can never match first. `service(reached:signal:)` runs the ordering machine:
+can never match first. `service(textures:reached:signal:)` runs the ordering machine:
 the driver answers each wait from its own resolution of the timeline (a
 coherent fence word or another event of the driver, never client bytes),
 each signal whose turn has come is delivered exactly once in submission
@@ -410,6 +410,34 @@ the ring geometry, and a full store refuses recording with nothing ordered.
 Queue loss discards the operations with the queue and fails the waiting
 frame's point, so no waiter on the queue's own timeline is left
 indeterminate (section 22.9 rule 3). Tests: `KMetalTimelineOperationTests`.
+
+## Protected presentation
+
+`KMetalOutputProtection` is the negotiated protection state of the connector
+a family backend puts frames on (Tarwin.md section 22.10 rule 5): disconnected,
+unprotected, authenticating, or protected at a nonzero ordered level. A
+protected texture may be presented only by a live context carrying the
+`protected` operation class and only when the backend's current state
+completes the required level. The caller states the content's minimum in
+`present`; zero means the weakest completed protected negotiation. Passing a
+nonzero level for unprotected content is meaningless and is refused rather
+than carried silently.
+
+Admission is not only checked once. A protected frame held behind timeline
+operations is rechecked immediately before publication. If protection has
+weakened, the device never sees its source: the frame's timeline point fails,
+the never-submitted texture returns to the client at once, the driver reports
+`protectionFailed`, and the serial queue itself stays usable. This is the
+smallest honest failure: a connector downgrade is not evidence that the
+transport is corrupt. If a downgrade happens after publication, the family
+backend must serialize the recheck with the operation that puts the image on
+the link and report the frame `.failed(serial:)` when plaintext presentation
+can no longer be ruled out; it must never present it silently.
+
+`KMetalExportedPresentation` forwards `sourceRequirement` and
+`outputProtection` exactly from its wrapped backend, so exporting a fence
+cannot widen the admitted texture profile or invent a protected display path.
+Tests: `KMetalPresentationQueueTests` and `KMetalExportedEventTests`.
 
 ## Exported shared events
 

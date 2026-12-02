@@ -16,12 +16,12 @@ final class KMetalTimelineOperationTests: XCTestCase {
       XCTAssertFalse(queue.drawableAvailable)
       var satisfied = false
       XCTAssertEqual(
-        queue.service(reached: { _ in satisfied }, signal: { _ in }), .none)
+        queue.service(textures: &textures, reached: { _ in satisfied }, signal: { _ in }), .none)
       XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0)
       satisfied = true
       guard
         case .deferredPublication(let published) = queue.service(
-          reached: { _ in satisfied }, signal: { _ in })
+          textures: &textures, reached: { _ in satisfied }, signal: { _ in })
       else { return XCTFail("a satisfied wait did not publish its frame") }
       XCTAssertEqual(published.signalValue, frame.signalValue)
       XCTAssertNotEqual(published.serial, 0)
@@ -46,7 +46,7 @@ final class KMetalTimelineOperationTests: XCTestCase {
       XCTAssertTrue(textures.inUse(texture), "a waiting frame's source was not retained")
       guard
         case .deferredPublication(let published) = queue.service(
-          reached: { _ in true }, signal: { _ in })
+          textures: &textures, reached: { _ in true }, signal: { _ in })
       else { return XCTFail("a satisfied wait did not publish its frame") }
       XCTAssertEqual(published.serial, 1)
       XCTAssertEqual(published.signalValue, 1)
@@ -67,15 +67,15 @@ final class KMetalTimelineOperationTests: XCTestCase {
       XCTAssertNil(queue.signal(point, context: context))
       var delivered: [KMetalTimelinePoint] = []
       XCTAssertEqual(
-        queue.service(reached: { _ in false }, signal: { delivered.append($0) }), .none)
+        queue.service(textures: &textures, reached: { _ in false }, signal: { delivered.append($0) }), .none)
       XCTAssertEqual(delivered, [], "a signal executed before the work ordered before it")
       XCTAssertEqual(queue.poll(now: 2, textures: &textures), .gpuCompleted(frame, late: false))
       XCTAssertEqual(
-        queue.service(reached: { _ in false }, signal: { delivered.append($0) }), .none)
+        queue.service(textures: &textures, reached: { _ in false }, signal: { delivered.append($0) }), .none)
       XCTAssertEqual(delivered, [point])
       // The signal was delivered exactly once.
       XCTAssertEqual(
-        queue.service(reached: { _ in false }, signal: { delivered.append($0) }), .none)
+        queue.service(textures: &textures, reached: { _ in false }, signal: { delivered.append($0) }), .none)
       XCTAssertEqual(delivered.count, 1)
       XCTAssertEqual(queue.poll(now: 2, textures: &textures), .released(frame))
     }
@@ -87,7 +87,7 @@ final class KMetalTimelineOperationTests: XCTestCase {
       XCTAssertNil(queue.signal(point, context: context))
       var delivered: [KMetalTimelinePoint] = []
       XCTAssertEqual(
-        queue.service(reached: { _ in false }, signal: { delivered.append($0) }), .none)
+        queue.service(textures: &textures, reached: { _ in false }, signal: { delivered.append($0) }), .none)
       XCTAssertEqual(delivered, [point], "an idle queue held a signal with nothing before it")
       // With the signal executed, a present publishes synchronously.
       guard
@@ -107,10 +107,10 @@ final class KMetalTimelineOperationTests: XCTestCase {
       XCTAssertNil(queue.signal(point, context: context))
       var delivered: [KMetalTimelinePoint] = []
       XCTAssertEqual(
-        queue.service(reached: { _ in false }, signal: { delivered.append($0) }), .none)
+        queue.service(textures: &textures, reached: { _ in false }, signal: { delivered.append($0) }), .none)
       XCTAssertEqual(delivered, [], "a signal passed the wait ordered before it")
       XCTAssertEqual(
-        queue.service(reached: { $0 == gate }, signal: { delivered.append($0) }), .none)
+        queue.service(textures: &textures, reached: { $0 == gate }, signal: { delivered.append($0) }), .none)
       XCTAssertEqual(delivered, [point])
     }
   }
@@ -150,7 +150,7 @@ final class KMetalTimelineOperationTests: XCTestCase {
       // The operations died with the queue: service neither waits nor signals.
       var delivered = false
       XCTAssertEqual(
-        queue.service(reached: { _ in true }, signal: { _ in delivered = true }), .none)
+        queue.service(textures: &textures, reached: { _ in true }, signal: { _ in delivered = true }), .none)
       XCTAssertFalse(delivered)
       XCTAssertTrue(queue.retire(textures: &textures, drained: { true }))
     }
@@ -164,11 +164,11 @@ final class KMetalTimelineOperationTests: XCTestCase {
           .clear(0), deadline: 9, now: 1, context: context, textures: &textures)
       else { return XCTFail() }
       queue.withBackend { $0.submissions = [.full] }
-      XCTAssertEqual(queue.service(reached: { _ in true }, signal: { _ in }), .none)
+      XCTAssertEqual(queue.service(textures: &textures, reached: { _ in true }, signal: { _ in }), .none)
       XCTAssertEqual(queue.withBackend { $0.submitted.count }, 1, "a full ring was retried wrong")
       guard
         case .deferredPublication(let published) = queue.service(
-          reached: { _ in true }, signal: { _ in })
+          textures: &textures, reached: { _ in true }, signal: { _ in })
       else { return XCTFail("a drained ring did not take the waiting frame") }
       XCTAssertEqual(published.signalValue, frame.signalValue)
     }
@@ -183,7 +183,7 @@ final class KMetalTimelineOperationTests: XCTestCase {
       else { return XCTFail() }
       queue.withBackend { $0.submissions = [.fault] }
       XCTAssertEqual(
-        queue.service(reached: { _ in true }, signal: { _ in }), .failed(frame))
+        queue.service(textures: &textures, reached: { _ in true }, signal: { _ in }), .failed(frame))
       XCTAssertEqual(queue.event.outcome(of: frame.signalValue), .failed)
       XCTAssertTrue(queue.isLost)
     }
