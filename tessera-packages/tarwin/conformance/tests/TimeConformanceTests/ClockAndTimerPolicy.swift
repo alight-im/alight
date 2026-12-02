@@ -118,3 +118,32 @@ import Testing
   let overflow = counterDuration(.max, frequency: 1)
   #expect(!overflow.valid)
 }
+
+private func timerQueueConstructs(
+  storage: UnsafeMutableBufferPointer<TimerSlot>, domain: TimerDomain,
+  binding: TimerClockBinding
+) -> Bool {
+  guard let queue = OneShotTimers(
+    storage: storage, identity: 1, domain: domain, wakesSystem: false, clockBinding: binding)
+  else { return false }
+  _ = consume queue
+  return true
+}
+
+@Test func cpuClockTimerQueuesAreBoundToExactlyOneMeasuredIdentity() {
+  // Sections 17.1 and 17.2 put ThreadCpu and ProcessCpu clocks in the timer
+  // contract. A queue measuring consumed CPU time is meaningful only for the
+  // one thread or process whose clock it follows; system clocks have no such
+  // object identity. Construction refuses mismatches rather than allowing a
+  // deadline on one CPU clock to be sampled from another.
+  var slots = Array(repeating: TimerSlot(), count: 1)
+  slots.withUnsafeMutableBufferPointer { storage in
+    #expect(timerQueueConstructs(storage: storage, domain: .monotonic, binding: .system))
+    #expect(timerQueueConstructs(storage: storage, domain: .threadCpu, binding: .thread(11)))
+    #expect(timerQueueConstructs(storage: storage, domain: .processCpu, binding: .process(12)))
+    #expect(!timerQueueConstructs(storage: storage, domain: .threadCpu, binding: .system))
+    #expect(!timerQueueConstructs(storage: storage, domain: .threadCpu, binding: .thread(0)))
+    #expect(!timerQueueConstructs(storage: storage, domain: .processCpu, binding: .thread(11)))
+    #expect(!timerQueueConstructs(storage: storage, domain: .utc, binding: .process(12)))
+  }
+}

@@ -6,10 +6,45 @@ private func withTimers(
   _ body: (inout OneShotTimers) throws -> Void
 ) throws {
   var slots = Array(repeating: TimerSlot(), count: count)
+  let binding: TimerClockBinding = switch domain {
+  case .threadCpu: .thread(7)
+  case .processCpu: .process(8)
+  default: .system
+  }
   try slots.withUnsafeMutableBufferPointer {
-    guard var queue = OneShotTimers(storage: $0, identity: id, domain: domain, wakesSystem: wake)
+    guard var queue = OneShotTimers(
+      storage: $0, identity: id, domain: domain, wakesSystem: wake, clockBinding: binding)
     else { Issue.record("queue refused"); return }
     try body(&queue)
+  }
+}
+
+private func constructsQueue(
+  storage: UnsafeMutableBufferPointer<TimerSlot>, domain: TimerDomain,
+  binding: TimerClockBinding
+) -> Bool {
+  guard let queue = OneShotTimers(
+    storage: storage, identity: 1, domain: domain, wakesSystem: false, clockBinding: binding)
+  else { return false }
+  _ = consume queue
+  return true
+}
+
+@Test func cpuTimerQueuesRequireTheirMeasuredClockIdentity() throws {
+  var slots = Array(repeating: TimerSlot(), count: 1)
+  slots.withUnsafeMutableBufferPointer { storage in
+    // A system-wide binding cannot interpret consumed thread or process CPU
+    // time, and CPU-time bindings would make a system clock depend on one object.
+    #expect(!constructsQueue(storage: storage, domain: .threadCpu, binding: .system))
+    #expect(!constructsQueue(storage: storage, domain: .processCpu, binding: .thread(7)))
+    #expect(!constructsQueue(storage: storage, domain: .boot, binding: .process(8)))
+    #expect(!constructsQueue(storage: storage, domain: .threadCpu, binding: .thread(0)))
+
+    guard let threadQueue = OneShotTimers(
+      storage: storage, identity: 1, domain: .threadCpu, wakesSystem: false,
+      clockBinding: .thread(7))
+    else { Issue.record("valid thread CPU queue refused"); return }
+    #expect(threadQueue.clockBinding == .thread(7))
   }
 }
 
