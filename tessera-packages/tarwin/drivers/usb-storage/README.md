@@ -73,16 +73,17 @@ multi-command queueing remains outside this boot transport.
 a card reader, a composite stick with a CD-ROM emulation unit — once when
 the interface is claimed. Every unit from zero to the maximum GET MAX LUN
 returns is asked for its INQUIRY answer and nothing more: a direct-access
-block device, a device of another peripheral type, or nothing there (the
-no-device peripheral qualifier, or even INQUIRY refused with ILLEGAL
-REQUEST). A device that STALLs GET MAX LUN has unit zero only, and one
-reporting sixteen or more units is outside the transport's four-bit unit
-field and refused rather than truncated. The scan is transport-generic:
-Bulk-Only units are scanned through `USBMassStorageUnits(pipes:interface:)`
-directly, and a UAS composition scans through per-unit transports, since
-each UAS transport carries its unit in every information unit. Each
-direct-access unit is then brought up as a `USBDisk` of its own; whether
-it has a medium and what its geometry is remains the disk's own bring-up.
+block device, an optical drive, a device of another peripheral type, or
+nothing there (the no-device peripheral qualifier, or even INQUIRY refused
+with ILLEGAL REQUEST). A device that STALLs GET MAX LUN has unit zero only,
+and one reporting sixteen or more units is outside the transport's
+four-bit unit field and refused rather than truncated. The scan is
+transport-generic: Bulk-Only units are scanned through
+`USBMassStorageUnits(pipes:interface:)` directly, and a UAS composition
+scans through per-unit transports, since each UAS transport carries its
+unit in every information unit. Each direct-access and optical unit
+(`diskLUNs`) is then brought up as a `USBDisk` of its own; whether it has
+a medium and what its geometry is remains the disk's own bring-up.
 The SCSI command contract stays serialized across all of an interface's
 units: the one worker the interface's composition is built around owns
 every disk it makes, so two units never have a command on the wire at
@@ -90,9 +91,16 @@ once.
 
 `USBDisk` probes a LUN and its geometry. It supports read/write (10 and 16),
 SYNCHRONIZE CACHE, and FUA only if reported. It never retries an ambiguous
-write or exposes partial read data. Media changes invalidate the cached
+write or exposes partial read data. Flushing a read-only unit is a no-op:
+nothing the driver wrote can be in its cache. Media changes invalidate the
+cached
 geometry. Bulk-Only reset recovery clears both endpoint halts and resets data
-toggles; a failed recovery detaches the transport.
+toggles; a failed recovery detaches the transport. An optical unit is a
+read-only disk of its medium's geometry (a pressed CD or DVD in the drive,
+a boot stick's CD-ROM emulation unit) whatever the mode header's
+write-protect bit says: recordable optical media are written in the MMC
+write model, not with direct-access writes, and neither UNMAP nor the
+write commands reach such a unit.
 
 Writable SPC-3 or newer devices can advertise SCSI UNMAP. The driver checks
 the supported VPD page list, the LBPU flag and positive descriptor and LBA
@@ -119,7 +127,9 @@ runs Bulk-Only and UAS disks through the real xHCI core on the register-level
 simulated controller, including SuperSpeed UAS streams and high-speed
 stream-less operation, scans a five-unit Bulk-Only device (two direct-access
 units with media of their own, an empty unit, a unit of another device type
-and one that refuses even INQUIRY) and a multi-unit UAS device, and drives
+and one that refuses even INQUIRY), brings an optical unit up as a
+read-only 2048-byte-block disk whose pressed bytes read back at its own
+geometry while writes never reach the bus, and a multi-unit UAS device, and drives
 the same disk through the ring session
 transport: probe, reads and writes, a removal that detaches the transport
 and a host that stops answering. UAS is driven through the ring host at
