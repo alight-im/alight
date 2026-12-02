@@ -4,7 +4,7 @@ The kernel image (Tarwin §7.5) and kernel address randomization (§7.6).
 
 | Target | What it holds |
 | --- | --- |
-| `TarwinImage` | Kernel-linkable, non-allocating. The kernel code model: per-architecture image region and its exactly 2^18 aligned positions; admission of a handed-off virtual and physical base; the image's own protection map (code R-X, read-only, relocated read-only, data RW, nothing W+X); and the separately randomized startup ranges (direct map, allocator regions, per-CPU areas, kernel stacks) with unbiased draws. |
+| `TarwinImage` | Kernel-linkable, non-allocating. The kernel code model: per-architecture image region and its exactly 2^18 aligned positions; admission of a handed-off virtual and physical base; the image's own protection map (code R-X, read-only, relocated read-only, data RW, nothing W+X); the separately randomized startup ranges (direct map, allocator regions, per-CPU areas, kernel stacks) with unbiased draws; admission of the handed-off placement (`admitKernelPlacement`); and `KernelBootTables`, the architecture-neutral builder of the kernel's first translation tables. |
 | `TarwinImageLink` | Hosted. `linkKernelImage` converts the kernel's static position-independent link into the unsigned Tessera-profile image of profile `kernel`: refuses every relocation that is not relative, removes the dynamic-loader apparatus, emits page-separated segments, a RELR `.tirload` relative table, the Tessera notes and the BLAKE3 build identifier, and proves the result against `TarwinLoader`. |
 | `tarwin-image-link` | Command-line front end used by the kernel composition (`tessera/build/tarwin-kernel`). |
 

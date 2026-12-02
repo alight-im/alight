@@ -37,6 +37,39 @@ private func logHandle(_ url: URL) throws -> FileHandle {
   #expect(try String(contentsOf: logURL, encoding: .utf8) == "controlled-output")
 }
 
+// A controlled early stop is not a timeout: the emulator adapter uses it
+// after the guest writes a complete transcript, and the process-group cleanup
+// discipline must be the same as for an expired deadline.
+@Test func stopWhenTerminatesTheGroupWithoutMarkingATimeout() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let readyURL = root.appendingPathComponent("ready")
+  let pidURL = root.appendingPathComponent("pid")
+  let logURL = root.appendingPathComponent("child.log")
+  let log = try logHandle(logURL)
+  let shell = try shellPath()
+  let command = "printf '%s' $$ > " + pidURL.path + "; : > " + readyURL.path
+    + "; (sleep 30) & wait"
+  let run = runControlledProcess(
+    executable: shell,
+    arguments: ["-c", command],
+    environment: [:],
+    nullInput: FileHandle.nullDevice,
+    output: log,
+    timeout: 5,
+    terminationGrace: 0.1,
+    stopWhen: { FileManager.default.fileExists(atPath: readyURL.path) })
+  try? log.close()
+  #expect(!run.expired)
+  if case .signaled = run.termination {} else {
+    Issue.record("expected the stopped shell to terminate by signal, got \(run.termination)")
+  }
+  let pidText = try String(contentsOf: pidURL, encoding: .utf8)
+  let pid = try #require(pid_t(pidText))
+  #expect(kill(-pid, 0) != 0)
+}
+
 // A timeout is a group termination, not only termination of the direct shell:
 // the background sleeper below must not escape and continue consuming the
 // shared machine after the harness has reaped the shell.

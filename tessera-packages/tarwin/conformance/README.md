@@ -121,6 +121,71 @@ emulator evidence only: they never become physical acceptance, W0/W1 milestone
 evidence, or a performance-gate result. `--qemu` remains the separate
 aarch64-only W0/W1 milestone archive.
 
+### Conformance-owned QEMU-suite executor
+
+`tarwin-qemu-suite-adapter` is the conformance-owned executor invoked once for
+each enrolled emulator machine. Its arguments are the controller's sealed
+`<arch> <serial> <build> <linux-build> <output-root> <plan>` invocation. The
+Linux build field is empty for a qemu-suite row because no comparator trials
+exist. It
+requires `TARWIN_QEMU_SUITE_IMAGE_DIR` to contain two files for that machine:
+
+- `<build>.<arch>.elf`, the conformance image QEMU boots with `-kernel`;
+- `<build>.<arch>.<serial>.machine.tsv`, the machine-description sidecar.
+
+The sidecar is exact TSV with header `tarwin-qemu-machine	v1`, terminator
+`end	tarwin-qemu-machine`, unique keys, `nested` and `confidential` values of
+`yes` or `no`, and on x64 a mutually exclusive `backend` of `vmx` or `svm`.
+The executor rejects extra, missing or architecture-inappropriate keys. It
+cross-checks the sidecar against the sealed plan, so a machine cannot choose
+the refusal form of a conditional virtualization test after declaring the
+facility, or claim execution evidence for a facility it does not expose. The
+sidecar is inventory evidence, not result evidence: declaring a facility never
+writes a passing row by itself.
+
+The guest contract is deliberately small. QEMU receives the collection UUID,
+sealed plan and exact test definitions through the `opt/tarwin/collection`,
+`opt/tarwin/plan` and `opt/tarwin/definitions` firmware-configuration keys, and
+writes its transcript to the first serial device. The guest begins with
+`tarwin-qemu-suite	v1	26.11.1` followed by collection, architecture, build,
+the byte-exact plan and definitions payloads, and `begin	tarwin-qemu-suite`.
+For each planned case it emits a `case-begin	<key>	<pass|fail>	<bytes>`
+control line, exactly that many raw capture bytes, one LF delimiter and a
+matching `case-end	<key>` line. It finishes with `end	tarwin-qemu-suite` and
+`complete` or `incomplete`, then powers the virtual machine off so QEMU exits
+zero. The adapter's delayed termination after a terminator is only cleanup of
+a guest that failed that shutdown contract; the resulting signal never becomes
+valid evidence. Captures are length-framed binary rather than text,
+so control characters in kernel evidence cannot alter transcript structure.
+The executor enforces the planned order and keys, the suite's capture and
+transcript bounds, a maximum case count, exact replay of the inputs, and no
+trailing bytes.
+
+Only case frames in that bound transcript become result rows. QEMU stdout,
+adapter messages and serial bytes outside valid frames are diagnostics, never
+evidence. Before booting, the executor verifies the image is a regular file,
+hashes it with SHA-256, checks comma-sensitive QEMU paths, discovers the
+architecture's system emulator and `nice` from `PATH`, and composes the ISA's
+virtualization machine shape (`virt` GICv3 on aarch64, VMX or SVM on x64 q35,
+and the hypervisor/AIA shape on rv64). x64 uses KVM because TCG may omit VMX
+or SVM after warning; a missing or mismatched hardware backend must fail the
+enrolled machine rather than silently produce an easier CPU. QEMU runs sequentially in its own
+process group under `nice -n 10`; a terminator starts bounded cleanup if the
+guest has not powered off, while expiry escalates TERM and KILL to the group.
+Only a zero-exit QEMU process is clean execution evidence. The executor verifies that the image hash is unchanged
+afterwards. Missing tools, malformed input, a mismatched machine description,
+QEMU failure, timeout, transcript corruption, replay or wrong-architecture
+binding all exit nonzero without manufacturing missing rows.
+
+`TARWIN_QEMU_SMP` (1–64), `TARWIN_QEMU_MEMORY_MIB` (64–65536) and
+`TARWIN_QEMU_TIMEOUT_SECONDS` (1–7200) bound shared-machine resource use. On
+rv64 the executor selects the newest ratified hypervisor CPU extension spelling
+reported by the installed QEMU; `TARWIN_QEMU_RV64_CPU` may explicitly select a
+CPU model for controlled inventories. x64 inventories enroll VMX and SVM as
+separate machine descriptions. The adapter is an executor and archival
+boundary, not a conformance implementation: it supplies no kernel behavior and
+never substitutes host test results for a guest frame.
+
 ### Development milestones versus physical evidence
 
 `swift run --package-path conformance tarwin-qemu-matrix /path/to/tarwin /new/output-dir`

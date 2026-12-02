@@ -400,8 +400,37 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         XCTAssertEqual(hit.client, client.member.id)
         XCTAssertEqual(hit.context, contextProof.context)
         XCTAssertEqual(hit.surface, 19)
+        XCTAssertEqual(hit.epoch, grant.epoch)
         XCTAssertEqual(hit.x, 1)
         XCTAssertEqual(hit.y, 1)
+
+        let inputSlotPointer = UnsafeMutablePointer<TvGpuInputGrantSlot>.allocate(capacity: 1)
+        inputSlotPointer.initialize(to: TvGpuInputGrantSlot())
+        defer {
+          inputSlotPointer.deinitialize(count: 1)
+          inputSlotPointer.deallocate()
+        }
+        let inputSlots = UnsafeMutableBufferPointer(start: inputSlotPointer, count: 1)
+        guard var seatRouter = TvGpuSeatRouter(compositor: 9, storage: inputSlots),
+          let inputGrant = seatRouter.publishInputGrant(grant)
+        else { return XCTFail("seat router rejected the exact live surface grant") }
+        let preFocusPointer = seatRouter.routePointer(hit: hit, inputGrant: inputGrant)
+        XCTAssertEqual(preFocusPointer?.target.surface, 19)
+        XCTAssertNil(seatRouter.routeKeyboard(inputGrant: inputGrant))
+        XCTAssertTrue(seatRouter.setFocus(inputGrant))
+        XCTAssertFalse(
+          preFocusPointer.map { seatRouter.validatePending($0) } == true,
+          "focus acquisition left routing from the prior focus epoch deliverable")
+        guard let routedPointer = seatRouter.routePointer(hit: hit, inputGrant: inputGrant)
+        else { return XCTFail("live input grant did not route in the current focus epoch") }
+        XCTAssertEqual(routedPointer.target.surface, 19)
+        XCTAssertEqual(routedPointer.localX, hit.x)
+        XCTAssertEqual(routedPointer.localY, hit.y)
+        let routedKeyboard = seatRouter.routeKeyboard(inputGrant: inputGrant)
+        XCTAssertEqual(routedKeyboard?.target.surface, 19)
+        XCTAssertNil(routedKeyboard?.localX)
+        XCTAssertTrue(seatRouter.validatePending(routedPointer))
+        XCTAssertTrue(routedKeyboard.map { seatRouter.validatePending($0) } == true)
 
         XCTAssertEqual(
           deviceLane.publishRelease(
@@ -416,6 +445,13 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
           "driver completion did not finish the exact presentation interval")
         frame.retire()
         XCTAssertTrue(outputManager.releaseScanout())
+        seatRouter.invalidateOutput()
+        XCTAssertFalse(
+          seatRouter.validatePending(routedPointer),
+          "output revocation left a copied pointer routing decision deliverable")
+        XCTAssertFalse(
+          routedKeyboard.map { seatRouter.validatePending($0) } == true,
+          "output revocation left a copied keyboard routing decision deliverable")
         XCTAssertTrue(
           outputManager.unregister(slot: 0, backing: outputBacking, referencesDrained: true),
           "drained scanout backing could not leave the compositor pool")
