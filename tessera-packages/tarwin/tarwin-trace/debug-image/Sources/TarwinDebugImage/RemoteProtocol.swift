@@ -255,7 +255,7 @@ func replyStop(
   var expeditedOffsets = InlineArray<3, UInt64>(repeating: 0)
   var expeditedBytes = InlineArray<3, UInt64>(repeating: 0)
   var expeditedCount: UInt64 = 0
-  if let targetArchitecture, registerBytes != 0 {
+  if let targetArchitecture, registerBytes == targetArchitecture.registerBytes {
     var ordinal: UInt64 = 0
     while ordinal < targetArchitecture.expeditedRegisterCount {
       if let number = targetArchitecture.expeditedRegister(ordinal),
