@@ -10,10 +10,6 @@ public enum PanicLayout {
   public static let causeRecordBytes: UInt64 = 5 + causeBytes
 }
 
-func asciiDigitValue(_ byte: UInt8) -> UInt16 {
-  return byte >= 48 && byte <= 57 ? UInt16(byte - 48) : UInt16.max
-}
-
 func panicDiagnosticAtHeader(_ get: (UInt64) -> UInt8) -> TarwinDiagnostic? {
   if get(PanicLayout.header) != PanicLayout.causeKind { return nil }
   var declared: UInt64 = 0
@@ -24,25 +20,10 @@ func panicDiagnosticAtHeader(_ get: (UInt64) -> UInt8) -> TarwinDiagnostic? {
   }
   if declared != PanicLayout.causeBytes { return nil }
   let payload = PanicLayout.header + 5
-  var fixed: UInt64 = 0
-  while fixed < 7 {
-    let expected = TarwinDiagnostic.unexpectedKernelFault.codeByte(fixed)
-    if get(payload + fixed) != expected { return nil }
-    fixed += 1
-  }
-  guard let area = TarwinDiagnosticArea(rawValue: get(payload + 7)) else { return nil }
-  let thousands = asciiDigitValue(get(payload + 8))
-  let hundreds = asciiDigitValue(get(payload + 9))
-  let tens = asciiDigitValue(get(payload + 10))
-  let ones = asciiDigitValue(get(payload + 11))
-  if thousands == UInt16.max || hundreds == UInt16.max || tens == UInt16.max
-    || ones == UInt16.max
-  {
-    return nil
-  }
-  let number = thousands * 1000 + hundreds * 100 + tens * 10 + ones
-  guard let diagnostic = tarwinDiagnostic(area: area, number: number),
-    diagnostic.area == .panic && diagnostic.response == .panicKernel
+  guard let diagnostic = parseTarwinDiagnosticCode(
+    length: PanicLayout.causeBytes,
+    byte: { get(payload + $0) }
+  ), diagnostic.area == .panic && diagnostic.response == .panicKernel
   else { return nil }
   return diagnostic
 }

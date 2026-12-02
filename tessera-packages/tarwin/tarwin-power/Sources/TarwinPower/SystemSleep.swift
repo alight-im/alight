@@ -55,6 +55,16 @@ public struct SystemSleep: ~Copyable {
       else { return .unsupported }
       guard maintenance.deadline > now else { return .blocked }
     }
+    // Every registered Power.scheduleWake alarm is a wake timer. While the
+    // alarm is inside its post-deadline tolerance window the platform can
+    // still program the window end as the low-power wake. Once that end has
+    // also been reached, however, the alarm is a pending wake source rather
+    // than merely work that may be noticed after resume: entering suspend
+    // before draining it could leave no future timer interrupt. Connected
+    // standby maintenance is checked above as well because admission must
+    // prove that particular periodic registration rather than infer it from
+    // any queue head.
+    if let latestWake = alarms.nextWakeLimit, latestWake <= now { return .blocked }
     // Expiry and the prevents-sleep test are one atomic policy-lock operation:
     // a CPU lock whose Boot-time deadline has passed must never block admission.
     // Attribution cannot be discarded here: the power service owes each holder

@@ -1,0 +1,149 @@
+import Builtin
+
+/// Scheduler boundary for sleeping kernel locks. kcore owns the mutex word
+/// state machine; the scheduler owns thread identity, runnability, bounded
+/// processor relaxation, atomic queueing and priority propagation.
+///
+/// An owner token is a nonzero thread identity in bits [30:0]. The
+/// implementation chooses the token and guarantees that no two live threads
+/// share one. Bit 31 is reserved for the waiters flag, so token zero and
+/// tokens outside that range are invalid rather than silently truncatable.
+///
+/// `wait32` is the critical atomicity boundary: it may block only if the
+/// addressed word still equals `expected` at the instant the current thread is
+/// queued. While queued it applies the waiter's scheduling priority to
+/// `ownerToken` according to the scheduler's priority-inheritance rules, and
+/// it must wake after a matching `wake32` even though the woken thread then
+/// races normally for ownership. Returning false means the value changed (or
+/// the wait was interrupted by a scheduler-defined primitive) without sleeping
+/// through the state transition.
+public protocol KernelSleepLockBackend {
+  func currentOwnerToken() -> UInt32?
+  func ownerCanSpin(_ ownerToken: UInt32) -> Bool
+  func spinPause()
+  func wait32(wordAddress: UInt, expected: UInt32, ownerToken: UInt32) -> Bool
+  func wake32(wordAddress: UInt, count: UInt32) -> UInt32
+}
+
+/// Tarwin §15.1 sleeping mutex. The word layout is the §15.2 PI-capable shape:
+/// low 31 bits hold the nonzero owner token and bit 31 records that a waiter
+/// has committed to the scheduler queue path. Ownership transfer itself is
+/// never encoded in a waiter: wakeups retry acquisition, preventing a wake or
+/// owner death ordering bug from becoming an ownership leak.
+///
+/// The lock adaptively spins only while scheduler evidence says the owner can
+/// run. It then commits the waiters bit before calling the atomic sleep
+/// boundary, so an unlock cannot pass between publishing demand and queueing
+/// without making the expected word stale. All operations are fixed-storage
+/// and allocate nothing.
+public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
+  private static var waitersBit: UInt32 { 0x8000_0000 }
+  private static var ownerMask: UInt32 { 0x7fff_ffff }
+  private static var adaptiveSpinLimit: Int { 64 }
+
+  private let backend: Backend
+  private let state = KernelAtomicUInt32(0)
+
+  public init(backend: Backend) {
+    self.backend = backend
+  }
+
+  public static func validOwnerToken(_ token: UInt32) -> Bool {
+    token != 0 && token & Self.waitersBit == 0
+  }
+
+  private func ownerToken() -> UInt32? {
+    guard let token = backend.currentOwnerToken(), Self.validOwnerToken(token)
+    else { return nil }
+    return token
+  }
+
+  /// Try to acquire without spinning or sleeping.
+  public borrowing func tryLock() -> Bool {
+    guard let token = ownerToken() else { return false }
+    let observed = state.loadAcquire()
+    guard observed & Self.ownerMask == 0 else { return false }
+    return state.compareExchangeAcqRel(expected: observed, desired: token).exchanged
+  }
+
+  /// Acquire the mutex, returning false only when the scheduler boundary cannot
+  /// supply a valid current-owner token. Recursive locking is a caller bug.
+  public borrowing func lock() -> Bool {
+    guard let token = ownerToken() else { return false }
+
+    for _ in 0..<Self.adaptiveSpinLimit {
+      let observed = state.loadAcquire()
+      let owner = observed & Self.ownerMask
+      if owner == 0 {
+        if state.compareExchangeAcqRel(expected: observed, desired: token).exchanged {
+          return true
+        }
+        continue
+      }
+      precondition(owner != token, "KernelMutex locked recursively")
+      guard backend.ownerCanSpin(owner) else { break }
+      backend.spinPause()
+    }
+
+    while true {
+      let observed = state.loadSeqCst()
+      let owner = observed & Self.ownerMask
+      if owner == 0 {
+        if state.compareExchangeAcqRel(expected: observed, desired: token).exchanged {
+          return true
+        }
+        continue
+      }
+      precondition(owner != token, "KernelMutex locked recursively")
+
+      var expected = observed
+      if observed & Self.waitersBit == 0 {
+        let published = state.compareExchangeSeqCst(
+          expected: observed, desired: observed | Self.waitersBit)
+        guard published.exchanged else { continue }
+        expected = observed | Self.waitersBit
+      }
+
+      _ = backend.wait32(
+        wordAddress: state.waitQueueAddress, expected: expected, ownerToken: owner)
+    }
+  }
+
+  /// Release the mutex. Bit 31 records demand only until unlock; woken waiters
+  /// publish it again if they lose the ownership race, so no separate handoff
+  /// owner exists and no waiter's identity is forged by the unlocking thread.
+  public borrowing func unlock() {
+    guard let token = ownerToken() else {
+      preconditionFailure("KernelMutex unlocked without a valid owner token")
+    }
+    while true {
+      let observed = state.loadSeqCst()
+      precondition(
+        observed & Self.ownerMask == token,
+        "KernelMutex unlocked by a non-owner")
+      if state.compareExchangeAcqRel(expected: observed, desired: 0).exchanged {
+        if observed & Self.waitersBit != 0 {
+          _ = backend.wake32(wordAddress: state.waitQueueAddress, count: 1)
+        }
+        return
+      }
+    }
+  }
+
+  public borrowing func withLock<R: ~Copyable>(_ body: () -> R) -> R? {
+    guard lock() else { return nil }
+    defer { unlock() }
+    return body()
+  }
+}
+
+extension KernelAtomicUInt32 {
+  /// Stable address of the backing word, for the scheduler's wait-on-address
+  /// table. The containing lock object must remain pinned for the entire time
+  /// a thread can queue on it; this address carries no lifetime ownership and
+  /// must never be dereferenced directly outside the scheduler's atomic-word
+  /// implementation.
+  @unsafe public var waitQueueAddress: UInt {
+    UInt(bitPattern: UnsafeMutablePointer<UInt32>(Builtin.addressOfRawLayout(self)))
+  }
+}

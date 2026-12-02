@@ -8,9 +8,10 @@
 # plans, the fixed per-train sharing-cache index, and the BLAKE3 page-in
 # integrity state used before executable publication, certificate-chain
 # structure/signature obligation validation, canonical revocation-wire
-# enforcement at load, and hybrid Ed25519/ML-DSA-65 signature verification.
-# It is not a linked-kernel proof; it is the targeted proof that these
-# load-time decisions have no implicit allocation or host-runtime dependency.
+# enforcement at load, hybrid Ed25519/ML-DSA-65 signature verification,
+# and the sealed initializer invocation plan. It is not a linked-kernel
+# proof; it is the targeted proof that these load-time decisions have no
+# implicit allocation or host-runtime dependency.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
@@ -52,6 +53,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinLoader/RevocationAdmissionWire.swift" \
         "$root/Sources/TarwinLoader/HybridSignatureVerification.swift" \
         "$root/Sources/TarwinLoader/CertificateSignatureVerification.swift" \
+        "$root/Sources/TarwinLoader/ImageInitializers.swift" \
         "$root/Sources/TarwinLoader/PageIntegrity.swift" \
         "$root/Sources/TarwinLoader/PinnedPage.swift" \
         "$root/Sources/TarwinLoader/ImageDigest.swift" \

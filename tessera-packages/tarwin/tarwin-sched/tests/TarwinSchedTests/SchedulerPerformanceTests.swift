@@ -323,6 +323,46 @@ final class SchedulerPerformanceTests: XCTestCase {
     }
   }
 
+  /// Applying one upstream wait mutation must recompute a deep downstream
+  /// chain and every side fan-in edge once. Recomputing each owner with an
+  /// independent reverse flood would square the depth; this fan-in shape makes
+  /// that regression visible while the cascade remains linear in the affected
+  /// subgraph. 768 forward owners plus 768 side waiters is well beyond one
+  /// CPU's resident-set scale and exercises the composition-level worst case.
+  func testWaitPropagationCascadeBenchmarkAtDeepFanInScale() {
+    let depth = 768
+    withWaitPropagation(capacity: depth * 2) { propagation in
+      for waiter in UInt64(1)...UInt64(depth) {
+        XCTAssertNotNil(propagation.begin(
+          .mutex, waiter: waiter, owner: waiter + 1,
+          waiterClass: waiter == 1 ? SchedClass.initiated : SchedClass.normal,
+          ownerClass: SchedClass.background))
+        XCTAssertNotNil(propagation.begin(
+          .waitOnAddress, waiter: 10_000 + waiter, owner: waiter + 1,
+          waiterClass: waiter % 2 == 0 ? SchedClass.utility : SchedClass.initiated,
+          ownerClass: SchedClass.background))
+      }
+
+      var visited = 0
+      var observed = SchedClass.background
+      measure {
+        for _ in 0..<32 {
+          visited = 0
+          XCTAssertTrue(propagation.forEachPropagationUpdate(
+            from: 2,
+            baseClass: { _ in SchedClass.background },
+            body: { _, propagated in
+              visited += 1
+              observed = propagated
+              return true
+            }))
+        }
+      }
+      XCTAssertEqual(visited, depth)
+      XCTAssertEqual(observed, SchedClass.initiated)
+    }
+  }
+
   /// SMP thread-location probes ask every CPU whether it owns one identity.
   /// Keep the resident set full and query both present and absent identities;
   /// exact-match lookup must stay a short hash-chain walk rather than a scan
