@@ -1126,11 +1126,10 @@ if have_swiftq; then
     # paravirtual drivers stand in this portable loop as well: tvgpu's
     # MosaicMetal cases are behind canImport(Metal), so non-macOS hosts still
     # exercise its portable guest-driver integration while macOS additionally
-    # reads back through the real queue. drivers/rtc and
-    # drivers/usb are absent: their test graphs pull the NativeDriverKit and
-    # LibTesseraTarwin packages, whose macOS v15 floor conflicts with the
-    # train's macOS v26 products, so their suites cannot compile until those
-    # packages' platforms are raised.
+    # reads back through the real queue. drivers/rtc and drivers/usb stand in
+    # the same loop: their suites exercise the portable driver state machines,
+    # QEMU device models where the host offers them and the native user-mode
+    # slot, MMIO, interrupt and client-boundary calls through recording gates.
     for driver_package in \
         drivers/acpi-ec \
         drivers/acpi-power \
@@ -1145,9 +1144,11 @@ if have_swiftq; then
         drivers/pinctrl \
         drivers/platform \
         drivers/ps2 \
+        drivers/rtc \
         drivers/scmi \
         drivers/tvgpu \
         drivers/ufs \
+        drivers/usb \
         drivers/usb-audio \
         drivers/usb-bluetooth \
         drivers/usb-ccid \
@@ -1175,7 +1176,7 @@ if have_swiftq; then
     # boots boot them; neither substitutes for each package's own unit
     # evidence, exactly as with the drivers above. tarwin-power/thermal
     # stands with them: its parity reference is the host-built LibTesseraNative
-    # decoder, not the NativeDriverKit graph of the exclusions above.
+    # decoder.
     for kernel_package in \
         kcore \
         tarboot \
@@ -1260,15 +1261,19 @@ if have_swiftq; then
     # portable host suites over their production implementations. The
     # aggregate package tests above do not reach these targets: their own
     # suites are the host component evidence for the paths the boots
-    # exercise. The kmetal-driver address and fence packages are absent for
-    # the same NativeDriverKit platform-floor conflict as drivers/rtc above.
-    # The TRFS external reference stands below the loop rather than in it:
+    # exercise. The kmetal-driver address and fence packages stand beside the
+    # core contract: their suites drive GPU address-space reservation and
+    # shared-event fencing through LibTessera's native backend against the
+    # kernel providers. The TRFS external reference stands below the loop rather
+    # than in it:
     # its suite skips every reference comparison unless TRFS_XREF_PYTHON
     # names a Python carrying the pinned cryptography package, so a plain
     # swift test of the package is no evidence of the external references
     # at all.
     for unit_package in \
         tarwin-gpu/kmetal-driver \
+        tarwin-gpu/kmetal-driver/tarwin-address \
+        tarwin-gpu/kmetal-driver/tarwin-fence \
         tarwin-ipc/large \
         tarwin-mm/reclaim \
         tarwin-mm/virt \
