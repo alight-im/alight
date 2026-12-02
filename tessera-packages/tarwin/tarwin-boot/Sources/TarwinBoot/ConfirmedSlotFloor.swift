@@ -1,5 +1,3 @@
-import TarwinBoot
-
 /// Advance the rollback floor only for an authenticated, confirmed slot.
 ///
 /// The caller must obtain `slot` from protected persistent state and must

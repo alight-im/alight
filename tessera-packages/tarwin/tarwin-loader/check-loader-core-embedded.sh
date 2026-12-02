@@ -7,10 +7,10 @@
 # segment staging, placement/TLS reservations, page sharing and protection
 # plans, the fixed per-train sharing-cache index, and the BLAKE3 page-in
 # integrity state used before executable publication, certificate-chain
-# structure/signature obligation validation, and canonical revocation-wire
-# enforcement at load. It is not a
-# linked-kernel proof; it is the targeted proof that these load-time decisions
-# have no implicit allocation or host-runtime dependency.
+# structure/signature obligation validation, canonical revocation-wire
+# enforcement at load, and hybrid Ed25519/ML-DSA-65 signature verification.
+# It is not a linked-kernel proof; it is the targeted proof that these
+# load-time decisions have no implicit allocation or host-runtime dependency.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
@@ -31,6 +31,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/../tarwin-security/Sources/TarwinSecurity/CodeImage.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/Trust.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/RevocationWire.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/SHA512.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/SHAKE.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/MLDSA65.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/Ed25519.swift" \
         -o "$out/security-$target.o"
     "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
@@ -46,6 +50,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinLoader/X509Certificate.swift" \
         "$root/Sources/TarwinLoader/CertificateChain.swift" \
         "$root/Sources/TarwinLoader/RevocationAdmissionWire.swift" \
+        "$root/Sources/TarwinLoader/HybridSignatureVerification.swift" \
+        "$root/Sources/TarwinLoader/CertificateSignatureVerification.swift" \
         "$root/Sources/TarwinLoader/PageIntegrity.swift" \
         "$root/Sources/TarwinLoader/PinnedPage.swift" \
         "$root/Sources/TarwinLoader/ImageDigest.swift" \

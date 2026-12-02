@@ -10,7 +10,7 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../../tarwin-net"), .package(path: "../../tarwin-block"),
-    .package(path: "../../tarwin-ipc"),
+    .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
   ],
   targets: [
     .target(
@@ -28,7 +28,9 @@ let package = Package(
       ]),
     .testTarget(
       name: "VirtioGuestTests",
-      dependencies: ["VirtioGuest", "VirtioBlockService", "VirtioNetService"],
-      path: "tests/VirtioGuestTests"),
+      dependencies: [
+        "VirtioGuest", "VirtioBlockService", "VirtioNetService",
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+      ], path: "tests/VirtioGuestTests"),
   ]
 )

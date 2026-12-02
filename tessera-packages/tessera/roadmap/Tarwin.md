@@ -357,7 +357,7 @@ Every kernel object has a header holding its type, a kernel object identifier (`
 
 ### 9.2 Object types
 
-Tarwin implements LibTessera's object types 0 to 18 (LibTessera.md section 3.2) and adds:
+Tarwin implements LibTessera's object types 0 to 16 (LibTessera.md section 3.2; codes 17 and 18 are reserved there) and adds:
 
 | Code | Type | Purpose | Section |
 | --- | --- | --- | --- |
