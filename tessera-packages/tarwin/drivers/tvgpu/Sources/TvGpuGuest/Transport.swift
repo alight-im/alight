@@ -92,18 +92,18 @@ public struct TvGpuNoCompletionInterruptHook: TvGpuCompletionInterruptHook {
 public struct TvGpuGuestEndpoint: ~Copyable {
   private var commands: TvGpuSpscRing
   private var receipts: TvGpuSpscRing
+  public let negotiation: TvGpuQueueNegotiation
 
   public static func initialize(
     commandMemory: UnsafeMutableRawBufferPointer,
     receiptMemory: UnsafeMutableRawBufferPointer,
-    commandCapacity: Int,
-    receiptCapacity: Int
+    negotiation: TvGpuQueueNegotiation
   ) -> Self? {
-    guard TvGpuTransportLayout.validCapacity(commandCapacity),
-      TvGpuTransportLayout.validCapacity(receiptCapacity),
-      TvGpuTransportMemory.disjoint(
-        commandMemory: commandMemory, receiptMemory: receiptMemory,
-        commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
+    let commandCapacity = negotiation.commandCapacity
+    let receiptCapacity = negotiation.receiptCapacity
+    guard TvGpuTransportMemory.disjoint(
+      commandMemory: commandMemory, receiptMemory: receiptMemory,
+      commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing.initialize(
         memory: commandMemory, capacity: commandCapacity,
         slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .producer),
@@ -111,20 +111,19 @@ public struct TvGpuGuestEndpoint: ~Copyable {
         memory: receiptMemory, capacity: receiptCapacity,
         slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .consumer)
     else { return nil }
-    return Self(commands: commands, receipts: receipts)
+    return Self(commands: commands, receipts: receipts, negotiation: negotiation)
   }
 
   public init?(
     openingCommandMemory commandMemory: UnsafeMutableRawBufferPointer,
     receiptMemory: UnsafeMutableRawBufferPointer,
-    commandCapacity: Int,
-    receiptCapacity: Int
+    negotiation: TvGpuQueueNegotiation
   ) {
-    guard TvGpuTransportLayout.validCapacity(commandCapacity),
-      TvGpuTransportLayout.validCapacity(receiptCapacity),
-      TvGpuTransportMemory.disjoint(
-        commandMemory: commandMemory, receiptMemory: receiptMemory,
-        commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
+    let commandCapacity = negotiation.commandCapacity
+    let receiptCapacity = negotiation.receiptCapacity
+    guard TvGpuTransportMemory.disjoint(
+      commandMemory: commandMemory, receiptMemory: receiptMemory,
+      commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing(
         opening: commandMemory, capacity: commandCapacity,
         slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .producer),
@@ -132,12 +131,16 @@ public struct TvGpuGuestEndpoint: ~Copyable {
         opening: receiptMemory, capacity: receiptCapacity,
         slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .consumer)
     else { return nil }
-    self.init(commands: commands, receipts: receipts)
+    self.init(commands: commands, receipts: receipts, negotiation: negotiation)
   }
 
-  private init(commands: consuming TvGpuSpscRing, receipts: consuming TvGpuSpscRing) {
+  private init(
+    commands: consuming TvGpuSpscRing, receipts: consuming TvGpuSpscRing,
+    negotiation: TvGpuQueueNegotiation
+  ) {
     self.commands = commands
     self.receipts = receipts
+    self.negotiation = negotiation
   }
 
   /// Copy one encoded 64-byte presentation command into shared memory.
@@ -175,6 +178,7 @@ public struct TvGpuGuestEndpoint: ~Copyable {
 public struct TvGpuDeviceEndpoint: ~Copyable {
   private var commands: TvGpuSpscRing
   private var receipts: TvGpuSpscRing
+  public let negotiation: TvGpuQueueNegotiation
 
   /// First initialization when the paravirtual-device side creates the
   /// shared pages. Exactly one side performs initialization before the peer
@@ -182,14 +186,13 @@ public struct TvGpuDeviceEndpoint: ~Copyable {
   public static func initialize(
     commandMemory: UnsafeMutableRawBufferPointer,
     receiptMemory: UnsafeMutableRawBufferPointer,
-    commandCapacity: Int,
-    receiptCapacity: Int
+    negotiation: TvGpuQueueNegotiation
   ) -> Self? {
-    guard TvGpuTransportLayout.validCapacity(commandCapacity),
-      TvGpuTransportLayout.validCapacity(receiptCapacity),
-      TvGpuTransportMemory.disjoint(
-        commandMemory: commandMemory, receiptMemory: receiptMemory,
-        commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
+    let commandCapacity = negotiation.commandCapacity
+    let receiptCapacity = negotiation.receiptCapacity
+    guard TvGpuTransportMemory.disjoint(
+      commandMemory: commandMemory, receiptMemory: receiptMemory,
+      commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing.initialize(
         memory: commandMemory, capacity: commandCapacity,
         slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .consumer),
@@ -197,20 +200,19 @@ public struct TvGpuDeviceEndpoint: ~Copyable {
         memory: receiptMemory, capacity: receiptCapacity,
         slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .producer)
     else { return nil }
-    return Self(commands: commands, receipts: receipts)
+    return Self(commands: commands, receipts: receipts, negotiation: negotiation)
   }
 
   public init?(
     openingCommandMemory commandMemory: UnsafeMutableRawBufferPointer,
     receiptMemory: UnsafeMutableRawBufferPointer,
-    commandCapacity: Int,
-    receiptCapacity: Int
+    negotiation: TvGpuQueueNegotiation
   ) {
-    guard TvGpuTransportLayout.validCapacity(commandCapacity),
-      TvGpuTransportLayout.validCapacity(receiptCapacity),
-      TvGpuTransportMemory.disjoint(
-        commandMemory: commandMemory, receiptMemory: receiptMemory,
-        commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
+    let commandCapacity = negotiation.commandCapacity
+    let receiptCapacity = negotiation.receiptCapacity
+    guard TvGpuTransportMemory.disjoint(
+      commandMemory: commandMemory, receiptMemory: receiptMemory,
+      commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing(
         opening: commandMemory, capacity: commandCapacity,
         slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .consumer),
@@ -218,12 +220,16 @@ public struct TvGpuDeviceEndpoint: ~Copyable {
         opening: receiptMemory, capacity: receiptCapacity,
         slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .producer)
     else { return nil }
-    self.init(commands: commands, receipts: receipts)
+    self.init(commands: commands, receipts: receipts, negotiation: negotiation)
   }
 
-  private init(commands: consuming TvGpuSpscRing, receipts: consuming TvGpuSpscRing) {
+  private init(
+    commands: consuming TvGpuSpscRing, receipts: consuming TvGpuSpscRing,
+    negotiation: TvGpuQueueNegotiation
+  ) {
     self.commands = commands
     self.receipts = receipts
+    self.negotiation = negotiation
   }
 
   /// Copy out the oldest 64-byte command. Validate the copy before using any

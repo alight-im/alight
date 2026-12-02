@@ -103,10 +103,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     defer { fixture.deallocate() }
     guard let guest = TvGpuGuestEndpoint.initialize(
       commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       let device = TvGpuDeviceEndpoint(
         openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-        commandCapacity: 64, receiptCapacity: 64),
+        negotiation: tvGpuTestNegotiation()!),
       let grant = MosaicGrant(
         client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
         chargedBytes: 4 * 4 * 4),
@@ -184,10 +184,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     defer { fixture.deallocate() }
     guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       var device = TvGpuDeviceEndpoint(
         openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-        commandCapacity: 64, receiptCapacity: 64),
+        negotiation: tvGpuTestNegotiation()!),
       let grant = MosaicGrant(
         client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
         chargedBytes: 4 * 4 * 4),
@@ -266,10 +266,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     defer { fixture.deallocate() }
     guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       let device = TvGpuDeviceEndpoint(
         openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-        commandCapacity: 64, receiptCapacity: 64),
+        negotiation: tvGpuTestNegotiation()!),
       let grant = MosaicGrant(
         client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
         chargedBytes: 4 * 4 * 4),
@@ -316,10 +316,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     defer { second.deallocate() }
     guard var guest2 = TvGpuGuestEndpoint.initialize(
       commandMemory: second.commandBuffer, receiptMemory: second.receiptBuffer,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       let device2 = TvGpuDeviceEndpoint(
         openingCommandMemory: second.commandBuffer, receiptMemory: second.receiptBuffer,
-        commandCapacity: 64, receiptCapacity: 64),
+        negotiation: tvGpuTestNegotiation()!),
       let grant2 = MosaicGrant(
         client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
         chargedBytes: 4 * 4 * 4),
@@ -367,10 +367,10 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     defer { fixture.deallocate() }
     guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       let device = TvGpuDeviceEndpoint(
         openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
-        commandCapacity: 64, receiptCapacity: 64),
+        negotiation: tvGpuTestNegotiation()!),
       let grant = MosaicGrant(
         client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
         chargedBytes: 4 * 4 * 4),

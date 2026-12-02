@@ -141,6 +141,21 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
   #expect(!validMap(beyond, 1, .max))
 }
 
+@Test func memoryObjectByteLimitIsSpecExactAcrossSupportedPageSizes() {
+  let byteLimit: UInt64 = 1 << 46
+  for pageSize in [4_096, 16_384] {
+    let pages = memoryObjectPageLimit(pageSize: pageSize)
+    #expect(pages != nil)
+    if let pages {
+      #expect(UInt64(pages) * UInt64(pageSize) == byteLimit)
+      #expect(UInt64(pages + 1) * UInt64(pageSize) > byteLimit)
+    }
+  }
+  for unsupported in [0, 1, 2_048, 8_192, 65_536] {
+    #expect(memoryObjectPageLimit(pageSize: unsupported) == nil)
+  }
+}
+
 @Test func cpuAndPhysicalMemoryLimitsAreSpecExact() {
   #expect(physicalMemoryAddressLimit == 4_503_599_627_370_496)
   let exactEnd = [

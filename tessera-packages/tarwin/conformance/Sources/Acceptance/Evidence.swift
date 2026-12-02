@@ -163,7 +163,31 @@ func positive(_ text: String) -> Double? {
 func geometricMean(_ values: [Double]) -> Double? {
   guard values.count == 10, values.allSatisfy({ $0 > 0 && $0.isFinite }) else { return nil }
   if values.allSatisfy({ $0 == values[0] }) { return values[0] }
-  return exp(values.map(log).reduce(0, +) / 10)
+
+  // Work in the values' binary exponent representation. Applying `exp` to a
+  // mean natural logarithm can overflow or underflow even though the mean of
+  // ten representable positive measurements is itself representable.
+  var exponentSum = 0
+  var significandLog2Sum = 0.0
+  for value in values {
+    exponentSum += value.exponent
+    significandLog2Sum += log2(value.significand)
+  }
+  var exponent = exponentSum / 10
+  var remainder = exponentSum % 10
+  if remainder < 0 {
+    // Swift integer division truncates toward zero. The exponent split must
+    // instead be a floor division so the fractional binary exponent stays in
+    // [0, 1) for both subnormal and large measurements.
+    exponent -= 1
+    remainder += 10
+  }
+  var fraction = Double(remainder) / 10 + significandLog2Sum / 10
+  if fraction >= 1 {
+    exponent += 1
+    fraction -= 1
+  }
+  return scalbn(exp2(fraction), exponent)
 }
 
 enum Verdict: String {
