@@ -1,8 +1,8 @@
 #!/bin/sh
-# Compile TarwinBlockKernel and the kernel modules it joins as freestanding
-# Embedded Swift with heap allocation disabled, for every Tarwin target. A
-# change that type-checks on the host but cannot enter the kernel image fails
-# here. It does not link or boot a kernel.
+# Compile TarwinBlockKernel, TarwinBlockQosKernel and the kernel modules they
+# join as freestanding Embedded Swift with heap allocation disabled, for every
+# Tarwin target. A change that type-checks on the host but cannot enter the
+# kernel image fails here. It does not link or boot a kernel.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -31,6 +31,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinSyscall tarwin-syscall/Sources/TarwinSyscall
     compile_module KCore kcore/Sources/KCore
     compile_module TarwinTime tarwin-time/Sources/TarwinTime
+    compile_module TarwinTimeDeep tarwin-time/deep/Sources/TarwinTimeDeep
     compile_module TarwinObject tarwin-object/Sources/TarwinObject
     compile_module TarwinSync tarwin-sync/Sources/TarwinSync
     compile_module TarwinSched tarwin-sched/Sources/TarwinSched
@@ -45,6 +46,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinChannelCalls tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
     compile_module TarwinIPCKernel tarwin-ipc/kernel/Sources/TarwinIPCKernel
     compile_module TarwinIoCompletion tarwin-device/Sources/TarwinIoCompletion
+    compile_module TarwinBlockWire tarwin-block/Sources/TarwinBlockWire
+    compile_module TarwinBlock tarwin-block/Sources/TarwinBlock
+    compile_module TarwinBlockQos tarwin-block/qos/Sources/TarwinBlockQos
+    compile_module TarwinBlockQosKernel tarwin-block/qos/kernel/Sources/TarwinBlockQosKernel
     compile_module TarwinBlockKernel tarwin-block/kernel-ports/Sources/TarwinBlockKernel
-    echo "Compiled TarwinBlockKernel: $target"
+    echo "Compiled TarwinBlockKernel and TarwinBlockQosKernel: $target"
 done
