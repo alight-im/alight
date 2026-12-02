@@ -249,6 +249,16 @@ Substreams carry §19.4(5): `installContext` binds a process's own pinned stage 
 
 The suite drives these against an independent model of the architectural stream → context → table walk, so "a device reaches only what its domain maps" is checked by walking what was written rather than by reading it back. Nested stage 2 for guests, PRI queue service, MSI routing of the unit's own interrupts, stream-ID discovery (IORT or device tree `iommu-map`) and execution against a physical or emulated unit remain composition and integration evidence.
 
+## RISC-V IOMMU: first-stage translation
+
+`RiscvIommuUnit`, `RiscvIommuDomain` and `RiscvIommuBinding` are the RISC-V IOMMU backend for Tarwin.md §19.4 on riscv64 (DV-084), with the same shape and rules as the SMMUv3 backend. The unit is refused unless it is version 1 with Sv39 first-stage translation and little-endian structures. `start` is a cold start: the unit must be off, which disallows every transaction, with both queues disabled; a translating or pass-through unit is never taken over. It enables the command and fault queues, installs an empty device directory of the depth the routed device-ID width needs (base or extended device contexts as the unit reports) and invalidates every cached context and translation. A unit that does not accept that depth is refused.
+
+A slot's domain is a first-stage Sv39 address space with its own nonzero address-space ID and 4 KiB leaves. With process IDs it is process 0 of the group's process directory, which requests without a process ID use, and `installContext`, `detachContext`, `invalidateContext` (per bound device), `invalidateContextPage` and `releaseContext` bind and retire process address spaces (Sv39, Sv48 or Sv57 as the unit supports) for §19.4(5). Every command batch ends in a fence that also drains earlier reads and writes and is polled to completion; a timeout, an illegal command, a queue memory fault or a device that does not answer its ATS invalidation leaves the IOVA, process ID or device quarantined, and latched errors are acknowledged so the queue keeps working. As on AArch64, the tables cannot express write-only access, so `mapPage` refuses `.deviceWrite` unless the caller holds read authority over the same memory.
+
+`nextFault` consumes the fault queue without allocating: page faults, disallowed transaction types and unbound process IDs are `outsideDomain`; a device without a context is `unassigned`; anything about the unit's own structures is `integrity`. Overflow is reported, never hidden.
+
+The suite drives these against an independent model of the architectural device directory → process directory → table walk at every directory depth and both context formats. Second-stage translation for guests, MSI page tables, the page-request queue, device-ID discovery and execution against a physical or emulated unit remain composition and integration evidence.
+
 ## Physical device registry
 
 The PCI walker takes reusable scratch for all 256 bus numbers and streams
