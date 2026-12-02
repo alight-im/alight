@@ -37,8 +37,11 @@ jobs:
         with:
           repository: tessera-os/swallowed-error-check
           path: swift-packages/swallowed-error-check
-      - name: Use the newest Xcode 27
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - name: Require Xcode 27
+        run: |
+          version="$(xcodebuild -version)"
+          echo "$version"
+          grep -q '^Xcode 27\.' <<<"$version"
       - name: Test
         working-directory: swift-packages/ai-subscriptions
         run: swift test
@@ -62,8 +65,11 @@ jobs:
         with:
           repository: tessera-os/swallowed-error-check
           path: swift-packages/swallowed-error-check
-      - name: Use the newest Xcode 27
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - name: Require Xcode 27
+        run: |
+          version="$(xcodebuild -version)"
+          echo "$version"
+          grep -q '^Xcode 27\.' <<<"$version"
       - name: Test on the iOS simulator
         working-directory: swift-packages/ai-subscriptions
         # SwiftPM only, no xcodebuild: build the tests for the simulator,
