@@ -561,6 +561,19 @@ device bindings while interrupts, wake timers, hardware-matching network
 devices and unbound patterns go to the board operations the composition
 supplies, with rollback using the same routing.
 
+`kernel-net-wake` (product `TarwinPowerKernelNetWake`) is the composition
+boundary that puts that dispatcher into a kernel (PW-146). A pinned
+`KernelPacketWakeDispatcher` joins one pinned `KernelWakeSourceSpace` with one
+pinned `PacketWakeBindingSet`. Its arming entry uses the space's serialized
+`armForSleep(token:through:)` borrow, so the registry and rollback scratch are
+the kernel space's own pinned storage rather than copies, and supplies the
+packet-match closure itself: the worker tap names the device and the closure
+enters `withRegistry` to run `matchPacket` under the wake-source lock. Resume
+routing likewise enters `withRegistry` and uses the binding table's exact
+armed-list disarm routing. Hardware wake, timers and unbound or
+hardware-matching network devices still belong to the board operations the
+composition passes to the dispatcher.
+
 In `net-wake/`, `swift test --filter TarwinPowerNetWakeTests` delivers
 datagrams to a real worker beside a real registry, gate and watch: a match
 wakes once with its attribution and still reaches the rest of the chain, a
@@ -573,8 +586,16 @@ The registry dispatch test proves table and board sources reach their own
 operations in one armed cycle and are disarmed through the same routes.
 A tapped packet is measured with 16 and 4,096 devices holding patterns, and
 table lookup at 16 and 4,096 registered devices. No network driver registers
-with `wakeOnPattern` set yet, and no production kernel composition consumes
-the table from its sleep path yet.
+with `wakeOnPattern` set yet; the kernel dispatcher exists in
+`kernel-net-wake`, but no machine composition pins one in its sleep path yet.
+
+In `kernel-net-wake/`, `swift test --filter DispatcherTests` places the
+dispatcher beside a real worker, gate, pinned kernel wake-source space and
+binding table. The tests prove that board and worker-tap sources are armed
+through one serialized kernel pass, that the dispatcher's own retained match
+closure enters the space's registry serialization and attributes exactly the
+matching port wake, that rollback uses the space's pinned scratch to remove
+shared taps, and that disabled registrations never reach either route.
 
 Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
 suspend and resume on planes of 64 and 4,096 devices and plane construction
