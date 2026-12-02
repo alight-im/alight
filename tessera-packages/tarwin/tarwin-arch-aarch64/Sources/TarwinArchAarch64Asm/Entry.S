@@ -17,6 +17,10 @@
 .arch_extension ras
 .arch_extension rng
 .arch_extension sb
+/* FEAT_MTE instructions and system registers are optional at execution time:
+ * the composition calls their entry points only after machine-wide MTE proof.
+ * Assembling them does not make the baseline require the feature. */
+.arch_extension memtag
 
 /* TBIB entropy seed offset within the Appendix A.1 block. */
 .equ TARWIN_TBIB_ENTROPY, 96
@@ -56,11 +60,12 @@
     str x8, [x17], #8
 .endm
 
-.equ TARWIN_CONTEXT_SIZE, 640
+.equ TARWIN_CONTEXT_SIZE, 656
 .equ TARWIN_CONTEXT_SP, 96
 .equ TARWIN_CONTEXT_FPCR, 104
 .equ TARWIN_CONTEXT_FPSR, 112
 .equ TARWIN_CONTEXT_GCSPR, 120
+.equ TARWIN_CONTEXT_MTE_FAULTS, 640
 .equ TARWIN_CONTEXT_Q0, 128
 
 .equ TARWIN_FRAME_SIZE, 832
@@ -90,6 +95,7 @@
 .equ TARWIN_PERCPU_EXCEPTION_TOP, 0
 .equ TARWIN_PERCPU_EXCEPTION_NESTING, 8
 .equ TARWIN_PERCPU_USER_GCS, 16
+.equ TARWIN_PERCPU_MTE, 24
 
 /* Reset-resistant initial boot stack storage.  tarboot and the gated memory
  * composition are responsible for the guard mappings demanded by Tarwin
@@ -449,7 +455,28 @@ tarwin_aarch64_context_switch_common:
     tbz x12, #0, 1f
     mrs x13, s3_4_c2_c5_1          /* GCSPR_EL2 */
     str x13, [x0, #TARWIN_CONTEXT_GCSPR]
-1:  stp q0, q1, [x0, #(TARWIN_CONTEXT_Q0 + 0)]
+1:
+    /* Synchronize and consume pending asynchronous allocation-tag faults at
+     * the outgoing thread boundary when per-CPU control bit one says a user
+     * asynchronous/asymmetric mode can run.  TPIDR_EL1 is Tarwin's per-CPU
+     * base; the register encodings exist only under the machine-wide MTE proof
+     * represented by that control word.  Low bits are TFSRE0_EL1 and bits
+     * 8...15 TFSR_EL2, the exact ArmMTETagFaultSnapshot encoding.
+     */
+    mov x14, xzr
+    mrs x15, tpidr_el1
+    cbz x15, 2f
+    ldr x15, [x15, #TARWIN_PERCPU_MTE]
+    tbz x15, #1, 2f
+    dsb sy
+    isb
+    mrs x14, tfsre0_el1
+    mrs x16, tfsr_el2
+    orr x14, x14, x16, lsl #8
+    msr tfsre0_el1, xzr
+    msr tfsr_el2, xzr
+2:  str x14, [x0, #TARWIN_CONTEXT_MTE_FAULTS]
+    stp q0, q1, [x0, #(TARWIN_CONTEXT_Q0 + 0)]
     stp q2, q3, [x0, #(TARWIN_CONTEXT_Q0 + 32)]
     stp q4, q5, [x0, #(TARWIN_CONTEXT_Q0 + 64)]
     stp q6, q7, [x0, #(TARWIN_CONTEXT_Q0 + 96)]
@@ -1335,6 +1362,18 @@ tarwin_vector_common:
     b.ne tarwin_vector_no_percpu
     mov sp, x13
 2:
+    /* Exception entry sets PSTATE.TCO, suppressing allocation-tag checking.
+     * When the per-CPU MTE word proves the machine-wide feature and kernel
+     * synchronous checking have been activated, immediately re-enable checking
+     * for this exception's kernel execution.  The gate is mandatory because the
+     * TCO encoding does not exist before FEAT_MTE.  ERET restores the
+     * interrupted PSTATE, including its TCO bit, from SPSR_EL2.
+     */
+    ldr x13, [x9, #TARWIN_PERCPU_MTE]
+    tbz x13, #0, 21f
+    msr tco, #0
+    isb
+21:
 
     sub sp, sp, #TARWIN_FRAME_ALLOC
     str x10, [sp, #TARWIN_FRAME_KIND]
@@ -2622,6 +2661,174 @@ tarwin_aarch64_write_gcspr:
 tarwin_aarch64_gcsb_dsync:
     bti c
     .inst 0xd503227f               /* gcsb dsync */
+    ret
+
+/* Optional FEAT_MTE primitives.  Every entry point is called only after the
+ * SMP composition proves the feature machine-wide.  Swift performs extent,
+ * alignment and tag-value validation; these routines are exact serialized
+ * architectural operations and deliberately do not probe for support.
+ */
+.balign 16
+.globl tarwin_aarch64_mte_read_rgsr
+tarwin_aarch64_mte_read_rgsr:
+    bti c
+    mrs x0, rgsr_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mte_write_rgsr
+tarwin_aarch64_mte_write_rgsr:
+    bti c
+    msr rgsr_el1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mte_read_gcr
+tarwin_aarch64_mte_read_gcr:
+    bti c
+    mrs x0, gcr_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mte_write_gcr
+tarwin_aarch64_mte_write_gcr:
+    bti c
+    msr gcr_el1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mte_read_tfsr_el2
+tarwin_aarch64_mte_read_tfsr_el2:
+    bti c
+    mrs x0, tfsr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mte_write_tfsr_el2
+tarwin_aarch64_mte_write_tfsr_el2:
+    bti c
+    msr tfsr_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mte_read_tfsre0_el1
+tarwin_aarch64_mte_read_tfsre0_el1:
+    bti c
+    mrs x0, tfsre0_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mte_write_tfsre0_el1
+tarwin_aarch64_mte_write_tfsre0_el1:
+    bti c
+    msr tfsre0_el1, x0
+    isb
+    ret
+
+/* x0 is exactly zero to enable checking or nonzero to set the TCO override. */
+.balign 16
+.globl tarwin_aarch64_mte_write_tco
+tarwin_aarch64_mte_write_tco:
+    bti c
+    cbnz x0, 1f
+    msr tco, #0
+    b 2f
+1:  msr tco, #1
+2:  isb
+    ret
+
+/* Insert a random allocation tag into the canonical input address using the
+ * RGSR/GCR state programmed by composition. */
+.balign 16
+.globl tarwin_aarch64_mte_irg
+tarwin_aarch64_mte_irg:
+    bti c
+    irg x0, x0
+    ret
+
+/* Load the allocation tag of one validated 16-byte-granule-aligned address. */
+.balign 16
+.globl tarwin_aarch64_mte_load_granule_tag
+tarwin_aarch64_mte_load_granule_tag:
+    bti c
+    ldg x0, [x0]
+    ubfx x0, x0, #56, #4
+    ret
+
+/* Store tag x1 bits [3:0] into the granule at address x0.  STG reads the tag
+ * from bits [59:56] of its source register; all other source bits are inert.
+ */
+.balign 16
+.globl tarwin_aarch64_mte_store_granule_tag
+tarwin_aarch64_mte_store_granule_tag:
+    bti c
+    lsl x1, x1, #56
+    stg x1, [x0]
+    ret
+
+/* Zero x1 bytes (a nonzero multiple of 16 validated in Swift) at x0 and tag
+ * every granule with x2.  Pair-granule stores keep allocator initialization
+ * proportional to memory size rather than to a per-instruction Swift call. */
+.balign 16
+.globl tarwin_aarch64_mte_zero_and_tag
+tarwin_aarch64_mte_zero_and_tag:
+    bti c
+    lsl x2, x2, #56
+1:  cmp x1, #32
+    b.lo 2f
+    stz2g x2, [x0], #32
+    sub x1, x1, #32
+    b 1b
+2:  cbz x1, 3f
+    stzg x2, [x0]
+3:  ret
+
+/* Save the 1,024 allocation tags of one 16 KiB page at x0 into exactly 512
+ * bytes at x1.  Even granules occupy low nibbles and odd granules high nibbles,
+ * the compression/swap layout shared with tarwin-mm. */
+.balign 16
+.globl tarwin_aarch64_mte_save_page_tags
+tarwin_aarch64_mte_save_page_tags:
+    bti c
+    mov x2, #512
+    mov x3, x0
+    mov x4, x1
+1:  ldg x5, [x3]
+    add x3, x3, #16
+    ubfx x5, x5, #56, #4
+    ldg x6, [x3]
+    add x3, x3, #16
+    ubfx x6, x6, #56, #4
+    orr x5, x5, x6, lsl #4
+    strb w5, [x4], #1
+    subs x2, x2, #1
+    b.ne 1b
+    ret
+
+/* Restore the packed 512-byte tag image at x1 into the 16 KiB page at x0.
+ * The destination remains unpublished until the caller has validated and
+ * released the complete frame. */
+.balign 16
+.globl tarwin_aarch64_mte_restore_page_tags
+tarwin_aarch64_mte_restore_page_tags:
+    bti c
+    mov x2, #512
+    mov x3, x0
+    mov x4, x1
+1:  ldrb w5, [x4], #1
+    and x6, x5, #0xf
+    lsl x6, x6, #56
+    stg x6, [x3]
+    add x3, x3, #16
+    lsr x6, x5, #4
+    lsl x6, x6, #56
+    stg x6, [x3]
+    add x3, x3, #16
+    subs x2, x2, #1
+    b.ne 1b
     ret
 
 /* Scheduler and spin-wait hints. */

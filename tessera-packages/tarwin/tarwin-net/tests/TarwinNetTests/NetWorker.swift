@@ -148,6 +148,34 @@ final class NetWorkerTests: XCTestCase {
   }
 
 
+  func testIcmp6ParameterProblemUsesAssignedSourceForMulticastInput() {
+    let worker = makeWorker()
+    let assigned: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [9]
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v6, bytes: assigned, prefixLength: 64)!
+    ])
+    var packet = wire(7, [], flags: 0x10, v6: true)
+    // Insert a Hop-by-Hop header whose first option has action bits 10:
+    // discard and report the unrecognized option even to multicast input.
+    let upper = packet[6]
+    packet[6] = 0
+    let payload = Int(word(packet, 4)) + 8
+    packet[4] = UInt8(payload >> 8)
+    packet[5] = UInt8(payload & 0xff)
+    packet.insert(contentsOf: [upper, 0, 0x80, 0, 0, 0, 0, 0], at: 40)
+    packet[24] = 0xff
+
+    XCTAssertTrue(worker.deliver(packet))
+    worker.runPass(at: 1)
+    let output = worker.drainDriver()
+    guard output.count == 1 else {
+      return XCTFail("expected one Parameter Problem, got \(output.count)")
+    }
+    XCTAssertEqual(output[0].bytes[40], 4)
+    XCTAssertEqual(output[0].bytes[41], 2)
+    XCTAssertEqual(Array(output[0].bytes[8..<24]), assigned)
+  }
+
   func testComposedLoopbackTransmitsThroughFairQueueInSamePass() {
     let worker = NetWorker(
       capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true)

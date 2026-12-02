@@ -255,7 +255,7 @@ public struct IpReassembler {
       nextField = nextFieldOffset
     case .transport, .noNextHeader:
       return .notFragment
-    case .unsupported:
+    case .unsupported, .parameterProblem:
       return .unsupported
     case .invalid:
       return .invalid
