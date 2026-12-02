@@ -2,20 +2,23 @@ import TarwinImage
 import TarwinLoader
 import TarwinSecurity
 
-// Tarwin §7.5. A static position-independent link of the kernel (a
+// Tarwin §7.5 and IMAGE-WIRE. A static position-independent link (a
 // conventional ET_DYN carrying `.rela.dyn`, `.dynamic` and friends) becomes
-// a Tessera-profile image of profile `kernel`:
+// the unsigned Tessera-profile image of its role:
 //
 // - every dynamic relocation must be the architecture's relative relocation;
-//   its addend is stored in the slot and the slot is recorded in the
-//   `.tirload` relative table, which is the only thing tarboot applies;
+//   its addend is stored in the slot and the slot is recorded in the output
+//   `.tirload` relative table, which this converter alone emits from RELA;
+// - non-relative loader evidence of an input `.tirload` is carried exactly
+//   into the re-emitted directory, with `.tirimport`, `.tirfeat` and TLD1 v2
+//   dispatch-field placement proved through the link consumer before return;
 // - the dynamic linking apparatus is removed: no PT_DYNAMIC, no PT_INTERP,
-//   no symbol tables;
+//   no dynamic-loader symbol resolution apparatus;
 // - code, read-only data, relocated read-only data and writable data become
 //   page-separated PT_LOADs that are never writable and executable;
-// - the Tessera notes carry profile `kernel`, kind `kernel`, the train, the
-//   CPU target and the BLAKE3 build identifier. The result is the unsigned
-//   intermediate of IMAGE-WIRE; the signer adds note 2.
+// - the Tessera notes carry the role, train, CPU target and BLAKE3 build
+//   identifier. The result is the unsigned intermediate of IMAGE-WIRE; the
+//   signer adds note 2.
 
 private enum SegmentClass: Int {
   case code = 0
@@ -54,6 +57,15 @@ private struct InputMetadataSection {
   var name: String
   var offset: UInt64
   var size: UInt64
+}
+
+/// The input link's loader-record evidence. It is metadata for conversion,
+/// never a section retained in the output in its input form.
+private struct InputLoaderRecordSection {
+  var offset: UInt64
+  var size: UInt64
+  var address: UInt64
+  var allocated: Bool
 }
 
 /// The input link's native dynamic export table. The converter validates it
@@ -106,7 +118,7 @@ private func segmentClass(name: String, type: UInt32, flags: UInt64, role: Image
     return type == 1 && protection == allocated ? .readOnly : nil
   case ".rodata", ".tirtrap":
     return type == 1 && protection == allocated ? .readOnly : nil
-  case ".data.rel.ro":
+  case ".data.rel.ro", ".tirimport", ".tirfeat":
     return type == 1 && protection & ~writable == allocated ? .relocated : nil
   case ".data":
     return type == 1 && protection == allocated | writable ? .data : nil
@@ -317,6 +329,7 @@ public func linkKernelImage(
   // kernel inventory or dynamic-loader apparatus that is dropped.
   var sections: [InputSection] = []
   var initializers: InputMetadataSection?
+  var inputLoaderRecords: InputLoaderRecordSection?
   var passThroughMetadata: [String: InputMetadataSection] = [:]
   var dynamicSymbols: InputDynamicSymbolTable?
   var dynamicStrings: InputDynamicStringTable?
@@ -383,6 +396,21 @@ public func linkKernelImage(
       }
       continue
     }
+    if sectionName == ".tirload" {
+      // The static link's loader evidence is an input contract, not output
+      // bytes. A read-only allocated spelling is accepted because ELF linkers
+      // commonly place the section beside read-only data; either spelling is
+      // re-emitted as the image's one non-loaded `.tirload` after conversion.
+      guard inputLoaderRecords == nil, type == 1, size != 0, r.has(offset, size),
+        (flags == 0 && address == 0) || (flags == 2 && address != 0)
+      else { throw .metadata(".tirload is not one input loader-record section") }
+      if flags == 2 {
+        guard address <= UInt64.max - size else { throw .layout(".tirload wraps") }
+      }
+      inputLoaderRecords = InputLoaderRecordSection(
+        offset: offset, size: size, address: address, allocated: flags == 2)
+      continue
+    }
     if sectionName == ".tirinit" {
       // The native initializer list is signed metadata, never memory of the
       // protection classes above. One non-loaded nonempty SHT_PROGBITS input
@@ -436,6 +464,14 @@ public func linkKernelImage(
         offset: offset, size: size, alignment: alignment, segment: segment))
   }
   sections.sort { $0.address < $1.address }
+  if let inputLoaderRecords, inputLoaderRecords.allocated {
+    let loaderRange = inputLoaderRecords.address..<(inputLoaderRecords.address + inputLoaderRecords.size)
+    for section in sections
+    where section.address < loaderRange.upperBound && loaderRange.lowerBound < section.address + section.size
+    {
+      throw .metadata(".tirload overlaps allocated image content")
+    }
+  }
 
   // One PT_LOAD per protection class, in class order, never sharing a page.
   // TLS is writable data but a load object of its own: PT_TLS must name one
@@ -589,6 +625,16 @@ public func linkKernelImage(
   }
   let imageEnd = (previousEnd + page - 1) / page * page
   guard imageEnd <= kernelImageByteLimit else { throw .layout("image exceeds the kernel limit") }
+  var nonRelativeRecords: InputLoaderRecordTables?
+  if let inputLoaderRecords {
+    let lower = Int(inputLoaderRecords.offset)
+    let upper = Int(inputLoaderRecords.offset + inputLoaderRecords.size)
+    let recordBytes = Array(input[lower..<upper])
+    guard let parsed = InputLoaderRecordTables.parse(recordBytes, addressLimit: imageEnd) else {
+      throw .metadata(".tirload is not a canonical non-relative input loader-record directory")
+    }
+    nonRelativeRecords = parsed
+  }
   for range in dropped {
     for load in loads.values where range.lowerBound < load.memoryEnd && load.start < range.upperBound {
       throw .layout("dynamic-loader data lies inside a kernel segment")
@@ -781,7 +827,7 @@ public func linkKernelImage(
   let notesAt = out.count
   out += notes
   while out.count % 8 != 0 { out.append(0) }
-  let records = try kernelLoaderRecords(relativeSlots: slots)
+  let records = try imageLoaderRecords(relativeSlots: slots, input: nonRelativeRecords)
   let recordsAt = out.count
   out += records
   var initializerOutput: (section: InputMetadataSection, at: Int)?
@@ -932,22 +978,56 @@ public func linkKernelImage(
   guard buildID.count == 32 else { throw .rejectedByLoader }
   out.replaceSubrange(buildIDAt..<(buildIDAt + 32), with: buildID)
   out.withUnsafeBytes { raw in
+    let recordRange = recordsAt..<(recordsAt + records.count)
+    let recordBytes = UnsafeRawBufferPointer(rebasing: raw[recordRange])
     guard
-      let count = unsignedInspectionScratchCount(
+      let directory = inspectLoaderRecords(recordBytes, addressLimit: imageEnd),
+      let writeCount = loaderWriteSetEntryCount(
+        directory, section: recordBytes, imageSize: imageEnd),
+      let minimumCount = unsignedInspectionScratchCount(
         raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
         requiresEntry: metadata.role.hasEntry)
     else { return }
-    let scratch = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: count)
+    let scratch = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: minimumCount)
     defer { scratch.deallocate() }
     scratch.initialize(repeating: zeroChainingValue)
-    if inspectUnsignedArtifact(
-      raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
-      requiresEntry: metadata.role.hasEntry, scratch: scratch) != nil
-    {
+    guard
+      inspectUnsignedArtifact(
+        raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+        requiresEntry: metadata.role.hasEntry, scratch: scratch) != nil,
       // The loader's general ELF proof intentionally leaves PT_TLS to the
       // consumer that reserves a thread block. This producer is that image's
       // first consumer: a malformed or duplicate template never leaves it.
-      accepted = validImageTLSHeaders(raw)
+      validImageTLSHeaders(raw)
+    else { return }
+    var writeScratch = [LoaderWriteDestination](
+      repeating: LoaderWriteDestination(start: 0, bytes: 0), count: writeCount)
+    let writeSetValid = writeScratch.withUnsafeMutableBufferPointer { buffer in
+      validateLoaderWriteSet(
+        directory, section: recordBytes, imageSize: imageEnd, scratch: buffer)
+    }
+    guard writeSetValid else { return }
+    // `validateLoaderWriteSet` proves the complete write set disjoint inside
+    // the reservation; the producer then ties every destination back to the
+    // exact writable PT_LOAD file bytes it emitted. BSS-only memory cannot be
+    // a relocation input because there is no immutable file word to inspect.
+    func fileBackedWritable(_ write: LoaderWriteDestination) -> Bool {
+      for program in programs where program.type == 1 && program.flags == 6 {
+        guard write.start >= program.address, write.start >= program.offset else { continue }
+        let memoryDisplacement = write.start - program.address
+        let fileDisplacement = write.start - program.offset
+        if memoryDisplacement == fileDisplacement,
+          imageContains(program.fileBytes, memoryDisplacement, write.bytes)
+        {
+          return true
+        }
+      }
+      return false
+    }
+    accepted = true
+    for index in 0..<writeCount where !fileBackedWritable(writeScratch[index]) {
+      accepted = false
+      break
     }
   }
   guard accepted else { throw .rejectedByLoader }
