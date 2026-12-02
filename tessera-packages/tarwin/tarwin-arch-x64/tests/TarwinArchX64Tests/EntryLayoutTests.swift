@@ -25,6 +25,20 @@ import Testing
   #expect(!X64PerCPULayout.validBlock(address: 0x2000, count: 63))
 }
 
+@Test func kernelFloatingPointBracketStorageValidationIsExact() {
+  let size = X64KernelFloatingPointLayout.size
+  let alignment = UInt64(X64KernelFloatingPointLayout.alignment)
+  #expect(size % X64KernelFloatingPointLayout.alignment == 0)
+  #expect(X64KernelFloatingPointLayout.validStorage(
+    address: 0x10000, count: size))
+  #expect(X64KernelFloatingPointLayout.validStorage(
+    address: 0x10000, count: size + 4096))
+  #expect(!X64KernelFloatingPointLayout.validStorage(
+    address: 0x10000 + alignment / 2, count: size))
+  #expect(!X64KernelFloatingPointLayout.validStorage(address: 0x10000, count: size - 1))
+  #expect(!X64KernelFloatingPointLayout.validStorage(address: 0, count: size))
+}
+
 @Test func trapFrameLayoutAndBoundedResultMutation() {
   #expect(X64TrapLayout.xsave == 256)
   #expect(X64TrapLayout.xsave % X64TrapLayout.alignment == 0)

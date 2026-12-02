@@ -20,6 +20,8 @@ for symbol in \
   tarwin_x64_ap_trampoline_address \
   tarwin_x64_context_init \
   tarwin_x64_context_switch \
+  tarwin_x64_fp_save \
+  tarwin_x64_fp_restore \
   tarwin_x64_syscall_entry \
   tarwin_x64_iret_frame \
   tarwin_x64_vector_stub_base \
@@ -121,8 +123,11 @@ if grep -q notrack "$out/disassembly"; then
   echo 'NOTRACK indirect branch found in kernel text' >&2
   exit 1
 fi
-grep -q xsave64 "$out/disassembly"
-grep -q xrstor64 "$out/disassembly"
+test "$(grep -c xsave64 "$out/disassembly")" -ge 2
+test "$(grep -c xrstor64 "$out/disassembly")" -ge 2
+# The standalone kernel-FP bracket uses exactly the ordinary eager mask in
+# both save and restore paths; optional lazy components are outside it.
+test "$(grep -Fc 'mov $7, %eax' "$root/Sources/TarwinArchX64Asm/Entry.S")" -ge 4
 grep -q invlpgb "$out/disassembly"
 grep -q tlbsync "$out/disassembly"
 python3 - "$out/disassembly" <<'PY'

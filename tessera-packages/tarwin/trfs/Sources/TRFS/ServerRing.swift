@@ -21,10 +21,26 @@ public struct VolumeNode: Equatable {
     self.node = node
   }
 }
-public func fsRequestBytes(_ r: FsRecord) -> [UInt8] {
+/// Encode one request into caller-owned memory without heap allocation.
+/// This is the kernel spelling of the wire helper; the array convenience is
+/// hosted-only because Swift arrays allocate implicitly.
+@discardableResult
+public func fsEncodeRequest(_ r: FsRecord, into output: UnsafeMutableBufferPointer<UInt8>) -> Bool {
+  guard output.count == 64 else { return false }
   let record = r.record()
-  return (0..<64).map { i in UInt8(truncatingIfNeeded: record.words[i / 4] >> ((i % 4) * 8)) }
+  for i in 0..<64 {
+    output[i] = UInt8(truncatingIfNeeded: record.words[i / 4] >> ((i % 4) * 8))
+  }
+  return true
 }
+
+#if !hasFeature(Embedded)
+public func fsRequestBytes(_ r: FsRecord) -> [UInt8] {
+  var output = [UInt8](repeating: 0, count: 64)
+  let encoded = output.withUnsafeMutableBufferPointer { fsEncodeRequest(r, into: $0) }
+  return encoded ? output : []
+}
+#endif
 /// Private, normalized range from the VM share resolver. Views of the same
 /// bytes must resolve to the same backing ID and backing-relative offsets.
 public struct FsShare: Equatable {

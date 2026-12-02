@@ -104,6 +104,26 @@ public struct TrfsFileLockTable {
     return true
   }
 
+  private func ownerSegmentCount(_ file: UInt64) -> Int {
+    var result = 0
+    for index in 0..<segmentCount where segments[index].file == file { result += 1 }
+    return result
+  }
+
+  private func freeWaiterIndex() -> Int? {
+    for index in waiters.indices where waiters[index].ticket == 0 { return index }
+    return nil
+  }
+
+  private func waiterIndex(ticket: UInt64, waitingOnly: Bool) -> Int? {
+    for index in waiters.indices
+      where waiters[index].ticket == ticket && (!waitingOnly || !waiters[index].acquired)
+    {
+      return index
+    }
+    return nil
+  }
+
   /// Number of canonical owner segments after overlaying [start,end). Because
   /// the table invariant forbids overlapping same-owner segments, only the two
   /// outside pieces of edge-overlapped segments survive; interior overlapped
@@ -203,8 +223,7 @@ public struct TrfsFileLockTable {
   ) -> TrfsLockBegin {
     guard file != 0, let (start, end) = range(offset, length) else { return .invalid }
     if conflicts(file: file, start: start, end: end, mode: mode.stored) {
-      guard nextTicket != 0 && nextTicket != .max,
-        let free = waiters.indices.first(where: { waiters[$0].ticket == 0 })
+      guard nextTicket != 0 && nextTicket != .max, let free = freeWaiterIndex()
       else { return .full }
       let ticket = nextTicket
       nextTicket += 1
@@ -213,9 +232,7 @@ public struct TrfsFileLockTable {
       return .waiting(ticket)
     }
     let projected = projectedSegments(file: file, start: start, end: end, inserting: true)
-    let otherOwners = segmentCount - (0..<segmentCount).reduce(0) {
-      $0 + (segments[$1].file == file ? 1 : 0)
-    }
+    let otherOwners = segmentCount - ownerSegmentCount(file)
     guard otherOwners + projected <= segments.count else { return .full }
     overlay(file: file, start: start, end: end, mode: mode.stored)
     return .acquired
@@ -227,9 +244,7 @@ public struct TrfsFileLockTable {
   public mutating func unlock(file: UInt64, offset: UInt64, length: UInt64) -> TrfsLockUnlock {
     guard file != 0, let (start, end) = range(offset, length) else { return .invalid }
     let projected = projectedSegments(file: file, start: start, end: end, inserting: false)
-    let otherOwners = segmentCount - (0..<segmentCount).reduce(0) {
-      $0 + (segments[$1].file == file ? 1 : 0)
-    }
+    let otherOwners = segmentCount - ownerSegmentCount(file)
     guard otherOwners + projected <= segments.count else { return .full }
     overlay(file: file, start: start, end: end, mode: 0)
     promoteWaiters()
@@ -267,9 +282,7 @@ public struct TrfsFileLockTable {
       else { continue }
       let projected = projectedSegments(
         file: waiter.file, start: waiter.start, end: waiter.end, inserting: true)
-      let ownerCount = (0..<segmentCount).reduce(0) {
-        $0 + (segments[$1].file == waiter.file ? 1 : 0)
-      }
+      let ownerCount = ownerSegmentCount(waiter.file)
       guard segmentCount - ownerCount + projected <= segments.count else { continue }
       overlay(file: waiter.file, start: waiter.start, end: waiter.end, mode: waiter.mode)
       waiters[w].acquired = true
@@ -281,9 +294,8 @@ public struct TrfsFileLockTable {
   /// and only File.unlock or close can release those bytes.
   @discardableResult
   public mutating func cancel(_ ticket: UInt64) -> Bool {
-    guard ticket != 0, let i = waiters.indices.first(where: {
-      waiters[$0].ticket == ticket && !waiters[$0].acquired
-    }) else { return false }
+    guard ticket != 0, let i = waiterIndex(ticket: ticket, waitingOnly: true)
+    else { return false }
     waiters[i] = TrfsLockWaiter()
     return true
   }
@@ -292,7 +304,7 @@ public struct TrfsFileLockTable {
   /// already represented in the lock table, so a lost wakeup cannot lose the
   /// lock itself; the synchronization layer may retry polling after requeueing.
   public mutating func poll(_ ticket: UInt64) -> TrfsLockPoll {
-    guard ticket != 0, let i = waiters.indices.first(where: { waiters[$0].ticket == ticket })
+    guard ticket != 0, let i = waiterIndex(ticket: ticket, waitingOnly: false)
     else { return .invalid }
     if !waiters[i].acquired { return .waiting }
     waiters[i] = TrfsLockWaiter()

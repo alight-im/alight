@@ -5,8 +5,8 @@ import XCTest
 private final class IdleMachine: SchedulerMachine {
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}
-  func saveUserFPForKernel(thread: UInt64) {}
-  func restoreUserFPForKernel(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
   func enterIdle() {}
   func endCPUAccounting(executing: UInt64, charging: UInt64) {}
   func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
@@ -18,8 +18,8 @@ private final class StatefulIdleMachine: SchedulerMachine {
 
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}
-  func saveUserFPForKernel(thread: UInt64) {}
-  func restoreUserFPForKernel(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
   func enterIdle() { plainEntries += 1 }
   func enterIdle(state: Int?) { states.append(state) }
   func endCPUAccounting(executing: UInt64, charging: UInt64) {}

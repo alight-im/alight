@@ -2,21 +2,28 @@
 /// layout of a machine frame; the architecture owns saving the outgoing
 /// thread, restoring the incoming thread and entering the idle context.
 /// Implementations must make the FP/vector part of every user frame eager,
-/// apply their lazy extended-unit mask inside save/restore, and implement the
-/// kernel-FP bracket without letting kernel register use leak into user state.
+/// apply their lazy extended-unit mask inside save/restore, and provide the
+/// interrupt-excluded frame copies used by the scheduler-owned kernel-FP
+/// nesting bracket without letting kernel register use leak into user state.
 public protocol SchedulerMachine {
   /// Save the complete machine context of a thread that was dispatched on
   /// this CPU. The thread is never destroyed by this call.
   mutating func save(thread: UInt64)
   /// Restore the complete machine context of a thread selected for this CPU.
   mutating func restore(thread: UInt64)
-  /// Enter a strictly paired @KernelFloatingPoint bracket for the thread whose
-  /// user frame is live on this CPU. Implementations own nesting/interruption
-  /// reentrancy and per-CPU save storage; thread zero is the idle context.
-  mutating func saveUserFPForKernel(thread: UInt64)
-  /// Leave the paired @KernelFloatingPoint bracket and restore the exact user
-  /// FP/vector state owned by the same thread before user execution resumes.
-  mutating func restoreUserFPForKernel(thread: UInt64)
+  /// Save the live FP/vector state into one zero-based per-CPU nesting frame
+  /// for a @KernelFloatingPoint bracket. Implementations own at least
+  /// SchedulerHeart.maximumKernelFloatingPointDepth frames per CPU. The copy
+  /// executes with interrupt exclusion on this CPU lane: the scheduler claims
+  /// a frame before saving and releases it only after restoring, so an
+  /// interrupting bracket can never overwrite a partially copied frame.
+  /// Thread zero is the idle context.
+  mutating func saveUserFPForKernel(thread: UInt64, depth: Int)
+  /// Restore the exact state previously saved in the same zero-based lane
+  /// frame. The scheduler passes frames in strict LIFO order; at depth zero
+  /// this is the user state that must be live before any user execution or
+  /// machine-frame switch.
+  mutating func restoreUserFPForKernel(thread: UInt64, depth: Int)
   /// Enter the architecture's idle context. No user frame is loaded for the
   /// idle context and no user frame is saved into it.
   mutating func enterIdle()
@@ -53,6 +60,14 @@ public enum SchedulerSwitch: Equatable, Sendable {
   case leftIdle(to: UInt64)
 }
 
+/// Result of leaving a kernel floating-point bracket. A nested exit only
+/// unwinds one frame; the outermost exit restores the user state and performs
+/// any dispatch that was deferred while kernel FP state occupied the lane.
+public enum SchedulerKernelFloatingPointExit: Equatable, Sendable {
+  case nested(depth: Int)
+  case completed(SchedulerSwitch)
+}
+
 /// Serialize one CPU's run queue with its architecture switch. This type is
 /// deliberately small: all policy remains in BootstrapCPU, while the switch
 /// side effects are impossible to reorder or omit. A dispatching operation
@@ -62,6 +77,9 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public private(set) var cpu: BootstrapCPU
   public var machine: Machine
   private var pendingIdleState: Int?
+  private var kernelFPDepth = 0
+  private var kernelFPThread = UInt64(0)
+  private var kernelFPDeferredDispatch = false
 
   public init(now: UInt64, identity: UInt64, machine: Machine) {
     cpu = BootstrapCPU(now: now, identity: identity)
@@ -111,18 +129,60 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     pendingIdleState = state
   }
 
-  /// Strictly paired kernel-FP brackets used by code marked
-  /// @KernelFloatingPoint. The scheduler supplies the thread whose user frame
-  /// is live; the architecture owns nesting, interrupted-kernel reentrancy and
-  /// the actual register save area. These forwarders deliberately carry no
-  /// depth counter of their own: duplicating that state here could disagree
-  /// with the architecture's per-CPU truth.
-  public mutating func enterKernelFloatingPoint() {
-    machine.saveUserFPForKernel(thread: running)
+  /// Fixed nesting depth of the portable kernel-FP bracket. Eight frames
+  /// cover ordinary nested kernel uses plus the bounded interrupt levels that
+  /// can interrupt them while keeping every per-CPU architecture frame small
+  /// and fixed. Depth is per heart, and therefore per hardware CPU lane.
+  public static var maximumKernelFloatingPointDepth: Int { 8 }
+
+  /// Active kernel-FP bracket depth on this CPU lane. Diagnostics and the
+  /// user-return path can use a nonzero value as proof that user FP state is
+  /// not live and user execution must not resume yet.
+  public var kernelFloatingPointDepth: Int { kernelFPDepth }
+
+  /// Enter a strictly paired kernel-FP bracket. The depth is claimed before
+  /// the architecture copy, so an interrupt arriving after that claim uses a
+  /// distinct frame; the architecture copy itself excludes interrupts. Nested
+  /// entries save the interrupted kernel FP state, while the depth-zero entry
+  /// saves the live user state. False means the fixed nesting capacity is
+  /// exhausted; the caller must not execute floating-point code. While the
+  /// depth is nonzero the lane is a short per-CPU critical section: wake- and
+  /// timer-driven selection is deferred to the outermost exit, while operations
+  /// that themselves block, retire or donate a thread fail closed rather than
+  /// moving queue accounting away from the machine thread still executing here.
+  @discardableResult
+  public mutating func enterKernelFloatingPoint() -> Bool {
+    guard kernelFPDepth < Self.maximumKernelFloatingPointDepth else { return false }
+    let thread = running
+    if kernelFPDepth == 0 {
+      kernelFPThread = thread
+    } else if kernelFPThread != thread {
+      return false
+    }
+    let frame = kernelFPDepth
+    kernelFPDepth += 1
+    machine.saveUserFPForKernel(thread: thread, depth: frame)
+    return true
   }
 
-  public mutating func leaveKernelFloatingPoint() {
-    machine.restoreUserFPForKernel(thread: running)
+  /// Leave one kernel-FP bracket. The frame remains claimed until after the
+  /// architecture restore completes, so an interrupting bracket cannot reuse
+  /// the frame being restored. The outermost restore makes exact user state
+  /// live again before any machine-frame save. If a dispatch was deferred
+  /// while kernel FP state occupied this lane, it is performed at this first
+  /// safe preemption point. Nil means an unpaired or cross-thread exit; the
+  /// bracket state is unchanged and the caller must treat it as a kernel bug.
+  @discardableResult
+  public mutating func leaveKernelFloatingPoint(now: UInt64) -> SchedulerKernelFloatingPointExit? {
+    guard kernelFPDepth != 0, kernelFPThread == running else { return nil }
+    let frame = kernelFPDepth - 1
+    machine.restoreUserFPForKernel(thread: kernelFPThread, depth: frame)
+    kernelFPDepth = frame
+    if frame != 0 { return .nested(depth: frame) }
+    kernelFPThread = 0
+    guard kernelFPDeferredDispatch else { return .completed(steady()) }
+    kernelFPDeferredDispatch = false
+    return .completed(dispatch(now: now))
   }
 
   private mutating func steady() -> SchedulerSwitch {
@@ -133,9 +193,12 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   private mutating func performSwitch(
     from old: UInt64, charging oldCharging: UInt64, to next: UInt64
   ) -> SchedulerSwitch {
+    if old == next {
+      pendingIdleState = nil
+      return steady()
+    }
     let idleState = pendingIdleState
     pendingIdleState = nil
-    if old == next { return steady() }
     if old != 0 {
       machine.endCPUAccounting(executing: old, charging: oldCharging)
       machine.save(thread: old)
@@ -153,6 +216,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Yield and slice-expiry semantics are exactly those of BootstrapCPU.
   @discardableResult
   public mutating func dispatch(now: UInt64, yield: Bool = false) -> SchedulerSwitch {
+    // Defer before EEVDF selection changes the active accounting subject. The
+    // machine still executes the bracket owner, so charging must continue to
+    // accrue to that owner until the outermost leave performs this rescan.
+    if kernelFPDepth != 0 {
+      kernelFPDeferredDispatch = true
+      return steady()
+    }
     let old = cpu.running
     let oldCharging = cpu.charging
     let next = cpu.select(now: now, yield: yield)
@@ -166,6 +236,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public mutating func applyThermalThrottlePolicy(
     _ policy: ThermalThrottlePolicy?, now: UInt64
   ) -> SchedulerSwitch? {
+    guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
     let oldCharging = cpu.charging
     guard cpu.setThermalThrottlePolicy(policy, now: now) else { return nil }
@@ -236,6 +307,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// once, after the queue has accounted its execution.
   @discardableResult
   public mutating func blockRunning(now: UInt64) -> SchedulerSwitch? {
+    guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
     let oldCharging = cpu.charging
     guard cpu.sleepRunning(now: now) else { return nil }
@@ -247,6 +319,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// state changes without a machine switch; blocking the incumbent dispatches.
   @discardableResult
   public mutating func block(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
+    guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
     let oldCharging = cpu.charging
     guard cpu.sleep(id, now: now) else { return nil }
@@ -260,6 +333,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// final save so the owning object can drop the frame at its own safe point.
   @discardableResult
   public mutating func remove(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
+    guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
     let oldCharging = cpu.charging
     let wasRunning = old == id
@@ -398,6 +472,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public mutating func waitForService(
     _ service: UInt64, now: UInt64
   ) -> (receiver: BootstrapCPU.Receiver, transition: SchedulerSwitch)? {
+    guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
     let oldCharging = cpu.charging
     guard let receiver = cpu.waitForService(service, now: now) else { return nil }
@@ -420,6 +495,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     _ service: UInt64, waiting receiver: BootstrapCPU.Receiver, now: UInt64,
     deliver: () -> Bool
   ) -> BootstrapCPU.Donation? {
+    guard kernelFPDepth == 0 else { return nil }
     let old = cpu.running
     let oldCharging = cpu.charging
     guard let loan = cpu.call(service, waiting: receiver, now: now, deliver: deliver) else {
@@ -434,6 +510,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public mutating func reply(
     _ loan: BootstrapCPU.Donation, now: UInt64, deliver: () -> Bool
   ) -> Bool {
+    guard kernelFPDepth == 0 else { return false }
     let old = cpu.running
     let oldCharging = cpu.charging
     guard cpu.reply(loan, now: now, deliver: deliver) else { return false }
@@ -444,6 +521,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Revoke a loan; a blocked receiver returns the now-runnable caller.
   @discardableResult
   public mutating func revoke(_ loan: BootstrapCPU.Donation, now: UInt64) -> Bool {
+    guard kernelFPDepth == 0 else { return false }
     let old = cpu.running
     let oldCharging = cpu.charging
     guard cpu.revoke(loan, now: now) else { return false }

@@ -44,6 +44,35 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   private let state: UnsafeMutablePointer<TrfsPagerState<Store>>
   public init(state: UnsafeMutablePointer<TrfsPagerState<Store>>) { self.state = state }
 
+  private func firstLeaseIndex(whereFree free: Bool, token: UInt64 = 0) -> Int? {
+    let leases = state.pointee.leases
+    for index in leases.indices {
+      if free {
+        if leases[index].token == 0 { return index }
+      } else if leases[index].token == token {
+        return index
+      }
+    }
+    return nil
+  }
+
+  private func firstPageIndex(
+    object: UInt64, offset: UInt64, availableOrReusable: Bool
+  ) -> Int? {
+    let pages = state.pointee.pages
+    if !availableOrReusable {
+      for index in pages.indices where pages[index].object == object && pages[index].offset == offset {
+        return index
+      }
+      return nil
+    }
+    for index in pages.indices where pages[index].object == 0 { return index }
+    for index in pages.indices where pages[index].references == 0 && !pages[index].dirty {
+      return index
+    }
+    return nil
+  }
+
   public mutating func pinFilePage(
     _ object: UInt64, offset: UInt64, validBytes: UInt64,
     pageSize: UInt64, write: Bool
@@ -56,19 +85,15 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     else { return none }
     let pages = state.pointee.pages
     let leases = state.pointee.leases
-    guard let lease = leases.indices.first(where: { leases[$0].token == 0 }) else { return none }
+    guard let lease = firstLeaseIndex(whereFree: true) else { return none }
     let index: Int
-    if let existing = pages.indices.first(where: {
-      pages[$0].object == object && pages[$0].offset == offset
-    }) {
+    if let existing = firstPageIndex(object: object, offset: offset, availableOrReusable: false) {
       guard pages[existing].size == pageSize, pages[existing].valid == validBytes,
         !pages[existing].writer, !write || pages[existing].references == 0
       else { return none }
       index = existing
     } else {
-      guard
-        let available = pages.indices.first(where: { pages[$0].object == 0 })
-          ?? pages.indices.first(where: { pages[$0].references == 0 && !pages[$0].dirty })
+      guard let available = firstPageIndex(object: 0, offset: 0, availableOrReusable: true)
       else { return none }
       index = available
       discardClean(index)
@@ -106,7 +131,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     let none = FilePageLease(token: 0, physical: 0)
     let pages = state.pointee.pages
     let leases = state.pointee.leases
-    guard token != 0, let lease = leases.indices.first(where: { leases[$0].token == token })
+    guard token != 0, let lease = firstLeaseIndex(whereFree: false, token: token)
     else { return none }
     let index = leases[lease].page
     guard !leases[lease].writable, pages[index].references == 1, !pages[index].writer,
@@ -120,7 +145,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   public mutating func unpinFilePage(_ token: UInt64, dirty: Bool) {
     let pages = state.pointee.pages
     let leases = state.pointee.leases
-    guard token != 0, let i = leases.indices.first(where: { leases[$0].token == token }) else {
+    guard token != 0, let i = firstLeaseIndex(whereFree: false, token: token) else {
       return
     }
     let index = leases[i].page
@@ -162,7 +187,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   /// A failed writeback or an outstanding lease keeps the slab alive.
   public mutating func shutdown() -> Bool {
     let pages = state.pointee.pages
-    if pages.contains(where: { $0.references != 0 }) { return false }
+    for index in pages.indices where pages[index].references != 0 { return false }
     for i in pages.indices where pages[i].object != 0 {
       guard flush(object: pages[i].object) else { return false }
       discardClean(i)

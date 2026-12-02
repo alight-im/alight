@@ -62,12 +62,12 @@ public struct CPUAccountingMachine<
     machine.restore(thread: thread)
   }
 
-  public mutating func saveUserFPForKernel(thread: UInt64) {
-    machine.saveUserFPForKernel(thread: thread)
+  public mutating func saveUserFPForKernel(thread: UInt64, depth: Int) {
+    machine.saveUserFPForKernel(thread: thread, depth: depth)
   }
 
-  public mutating func restoreUserFPForKernel(thread: UInt64) {
-    machine.restoreUserFPForKernel(thread: thread)
+  public mutating func restoreUserFPForKernel(thread: UInt64, depth: Int) {
+    machine.restoreUserFPForKernel(thread: thread, depth: depth)
   }
 
   public mutating func enterIdle() {
