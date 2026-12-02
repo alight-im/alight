@@ -381,6 +381,25 @@ public struct X64LocalApicRegisters: Sendable {
     return .send(message)
   }
 
+  /// Write the complete interrupt-command value the current mode exposes.
+  /// xAPIC software reaches the register through two 32-bit stores, but an
+  /// AVIC incomplete-IPI exit reports the whole architectural command after
+  /// the second store; x2APIC software writes the whole value through its
+  /// MSR. Keeping that as one operation makes the after-the-fact exit exact:
+  /// no message is sent when only the destination half has changed.
+  public mutating func writeInterruptCommand(_ value: UInt64) -> X64ApicWrite {
+    switch mode {
+    case .disabled: return .fault
+    case .xapic: return send(value, wide: false)
+    case .x2apic:
+      // The trapped command may carry the read-only delivery-status bit;
+      // every other reserved bit would have faulted the original MSR write
+      // before AVIC could report this trap.
+      guard value & ~(UInt64(1) << 12) & 0x0000_0000_fff3_3000 == 0 else { return .fault }
+      return send(value, wide: true)
+    }
+  }
+
   // MARK: xAPIC page
 
   /// A 32-bit load from the page. Nil when the page is not decoded (the
