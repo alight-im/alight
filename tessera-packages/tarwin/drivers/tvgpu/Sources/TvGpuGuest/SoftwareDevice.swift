@@ -46,6 +46,10 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   private var transportFailed = false
   private let identity: TvGpuLaneIdentity
   private var counters = TvGpuLaneCounters()
+  /// Fixed driver-service storage for adapter-wide aggregation. It is not
+  /// owned or lifetime-managed by this lane; callers attach it only while
+  /// the lane is serviced on the same serialized device path.
+  private let adapterCounters: UnsafeMutablePointer<TvGpuAdapterCounters>?
   private var firstFaultReport: TvGpuFaultReport?
   private var secondFaultReport: TvGpuFaultReport?
 
@@ -54,14 +58,23 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     endpoint: consuming TvGpuDeviceEndpoint,
     identity: TvGpuLaneIdentity,
     commandScratch: UnsafeMutableRawBufferPointer,
-    completionScratch: UnsafeMutableRawBufferPointer
+    completionScratch: UnsafeMutableRawBufferPointer,
+    adapterCounters: UnsafeMutablePointer<TvGpuAdapterCounters>? = nil
   ) {
+    if let adapterCounters {
+      let counterBytes = UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(adapterCounters), count: MemoryLayout<TvGpuAdapterCounters>.stride)
+      guard !TvGpuSoftwareImage.overlaps(counterBytes, UnsafeRawBufferPointer(commandScratch)),
+        !TvGpuSoftwareImage.overlaps(counterBytes, UnsafeRawBufferPointer(completionScratch))
+      else { return nil }
+    }
     guard commandScratch.count == TvGpuTransportLayout.commandSlotBytes,
       completionScratch.count == TvGpuTransportLayout.receiptSlotBytes,
       commandScratch.baseAddress != nil, completionScratch.baseAddress != nil,
       !TvGpuSoftwareImage.overlaps(
         UnsafeRawBufferPointer(commandScratch), UnsafeRawBufferPointer(completionScratch)),
-      endpoint.negotiation.binds(grant: surface.grant)
+      endpoint.negotiation.binds(grant: surface.grant),
+      adapterCounters == nil || adapterCounters?.pointee.adapter == identity.adapter
     else { return nil }
     grant = surface.grant
     self.surface = consume surface
@@ -69,6 +82,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     self.identity = identity
     self.commandScratch = commandScratch
     self.completionScratch = completionScratch
+    self.adapterCounters = adapterCounters
   }
 
   public var outstanding: MetalSurfaceCommand? { surface.outstanding }
@@ -108,13 +122,29 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   }
   public mutating func recordPresentationLatency(nanoseconds: UInt64) {
     counters.recordPresentationLatency(nanoseconds: nanoseconds)
+    adapterCounters?.pointee.recordPresentationLatency(nanoseconds: nanoseconds)
+  }
+
+  private mutating func recordSubmissionEvent() {
+    counters.recordSubmission()
+    adapterCounters?.pointee.recordSubmission()
+  }
+
+  private mutating func recordCompletionEvent() {
+    counters.recordCompletion()
+    adapterCounters?.pointee.recordCompletion()
+  }
+
+  private mutating func recordFaultEvent() {
+    counters.recordFault()
+    adapterCounters?.pointee.recordFault()
   }
 
   private mutating func recordFault(
     scope: TvGpuFaultScope, kind: TvGpuFaultKind, serial: UInt64,
     recoveryPossible: Bool
   ) {
-    counters.recordFault()
+    recordFaultEvent()
     guard let report = TvGpuFaultReport(
       scope: scope, adapter: identity.adapter, context: grant.context,
       queue: identity.queue, serial: serial, kind: kind,
@@ -151,7 +181,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     }
     switch endpoint.complete(UnsafeRawBufferPointer(completionScratch)) {
     case .written:
-      counters.recordCompletion()
+      recordCompletionEvent()
       interrupt.raise()
       return .published
     case .full:
@@ -174,7 +204,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     }
     switch endpoint.complete(UnsafeRawBufferPointer(completionScratch)) {
     case .written:
-      counters.recordCompletion()
+      recordCompletionEvent()
       pending = followingPending
       followingPending = nil
       interrupt.raise()
@@ -216,7 +246,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     case .copied:
       break
     }
-    counters.recordSubmission()
+    recordSubmissionEvent()
     let copied = UnsafeRawBufferPointer(commandScratch)
     guard let command = MetalSurfaceCommand(buffer: copied, grant: grant) else {
       recordFault(scope: .queue, kind: .malformedCommand, serial: 0, recoveryPossible: false)
@@ -381,7 +411,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
         transportFault()
         return .transportFault
       case .copied:
-        counters.recordSubmission()
+        recordSubmissionEvent()
         let copied = UnsafeRawBufferPointer(commandScratch)
         guard let parsed = MetalSurfaceCommand(buffer: copied, grant: grant) else {
           recordFault(

@@ -176,6 +176,143 @@ final class TvGpuSoftwareDeviceTests: XCTestCase {
     XCTAssertTrue(channel.reusable)
   }
 
+  func testAdapterCountersAggregateLaneEventsWithoutBecomingContextState() {
+    guard let fixture = RingFixture.make() else {
+      XCTFail("fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    let aggregatePointer = UnsafeMutablePointer<TvGpuAdapterCounters>.allocate(capacity: 1)
+    aggregatePointer.initialize(to: TvGpuAdapterCounters(adapter: 31)!)
+    defer {
+      aggregatePointer.deinitialize(count: 1)
+      aggregatePointer.deallocate()
+    }
+    XCTAssertNil(TvGpuAdapterCounters(adapter: 0))
+
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+      negotiation: tvGpuTestNegotiation()!),
+      let device = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        negotiation: tvGpuTestNegotiation()!),
+      let grant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image = fixture.surfaceImage,
+      let surface = TvGpuSoftwareSurface(grant: grant, target: image)
+    else {
+      XCTFail("endpoints rejected")
+      return
+    }
+    guard var channel = TvGpuPresentationChannel(
+      grant: grant, endpoint: guest,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.commandScratch, count: 64),
+      receiptScratch: UnsafeMutableRawBufferPointer(start: fixture.receiptScratch, count: 64)),
+      var lane = TvGpuSoftwareDeviceLane(
+        surface: surface, endpoint: device,
+        identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+        commandScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCommandScratch, count: 64),
+        completionScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCompletionScratch, count: 64),
+        adapterCounters: aggregatePointer)
+    else {
+      XCTFail("channel or adapter-attached device lane rejected")
+      return
+    }
+
+    var doorbell = CountingDoorbell()
+    guard let firstWireCommand = channel.present(
+      by: 5, epoch: 7, now: 1, deadline: 20, operation: .clear(0xff20_1040),
+      canRead: { _ in false }, doorbell: &doorbell)
+    else {
+      XCTFail("first present rejected")
+      return
+    }
+    var interrupt = CountingInterrupt()
+    XCTAssertEqual(lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(lane.pollRendered(interrupt: &interrupt), .published)
+    XCTAssertEqual(channel.pollCompletion(), .completed)
+    lane.holdForCopy()
+    lane.endCopy()
+    XCTAssertEqual(
+      lane.publishRelease(
+        by: 9, epoch: grant.epoch, serial: firstWireCommand.serial, interrupt: &interrupt), .published)
+    XCTAssertEqual(channel.pollCompletion(), .completed)
+    XCTAssertTrue(channel.reusable)
+    lane.recordPresentationLatency(nanoseconds: 7)
+
+    guard channel.present(
+      by: 5, epoch: 7, now: 2, deadline: 21, operation: .clear(0xff30_5060),
+      canRead: { _ in false }, doorbell: &doorbell) != nil
+    else {
+      XCTFail("reused lane rejected its second frame")
+      return
+    }
+    XCTAssertEqual(lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(lane.revoke(kind: .reset, recoveryPossible: false, interrupt: &interrupt), .published)
+
+    lane.recordReset()
+    aggregatePointer.pointee.recordReset()
+    aggregatePointer.pointee.recordPowerTransition()
+    aggregatePointer.pointee.setMemoryPressure(bytes: 1234)
+    XCTAssertNil(aggregatePointer.pointee.read(performanceEntitled: false))
+    guard let aggregate = aggregatePointer.pointee.read(performanceEntitled: true) else {
+      XCTFail("entitled adapter-wide counter read rejected")
+      return
+    }
+    XCTAssertEqual(aggregate.adapter, 31)
+    XCTAssertEqual(aggregate.submissions, 2)
+    XCTAssertEqual(aggregate.completions, 3)
+    XCTAssertEqual(aggregate.faults, 1)
+    XCTAssertEqual(aggregate.resets, 1)
+    XCTAssertEqual(aggregate.powerTransitions, 1)
+    XCTAssertEqual(aggregate.memoryPressureBytes, 1234)
+    XCTAssertEqual(aggregate.presentationLatencySamples, 1)
+    XCTAssertEqual(aggregate.presentationLatencyNanosecondsTotal, 7)
+    XCTAssertEqual(aggregate.presentationLatencyNanosecondsMaximum, 7)
+
+    // Aggregation is additive cross-client evidence, not a replacement for
+    // the lane's own exact context-isolated counters.
+    let laneCounters = lane.performanceCounters(performanceEntitled: true)
+    XCTAssertEqual(laneCounters?.submissions, 2)
+    XCTAssertEqual(laneCounters?.resets, 1)
+  }
+
+  func testDeviceLaneRejectsCountersForAnotherAdapter() {
+    guard let fixture = RingFixture.make() else {
+      XCTFail("fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    let aggregatePointer = UnsafeMutablePointer<TvGpuAdapterCounters>.allocate(capacity: 1)
+    aggregatePointer.initialize(to: TvGpuAdapterCounters(adapter: 32)!)
+    defer {
+      aggregatePointer.deinitialize(count: 1)
+      aggregatePointer.deallocate()
+    }
+    guard let device = TvGpuDeviceEndpoint(
+      openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+      negotiation: tvGpuTestNegotiation()!),
+      let grant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image = fixture.surfaceImage,
+      let surface = TvGpuSoftwareSurface(grant: grant, target: image)
+    else {
+      XCTFail("endpoint or surface rejected")
+      return
+    }
+    if case .some = TvGpuSoftwareDeviceLane(
+      surface: surface, endpoint: device,
+      identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCommandScratch, count: 64),
+      completionScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCompletionScratch, count: 64),
+      adapterCounters: aggregatePointer)
+    {
+      XCTFail("a lane accepted another adapter's aggregate counter storage")
+    }
+  }
+
   func testDeviceLaneRetainsExactCompletionAcrossRingBackpressure() {
     guard let fixture = RingFixture.make() else {
       XCTFail("fixture rejected")

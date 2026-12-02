@@ -22,7 +22,11 @@ public struct DriverSlotGrant: Equatable, Hashable, Sendable {
 
 /// A family endpoint grant. Driver-consumed endpoints are part of the launch
 /// inventory; endpoints the driver offers are not ambient authority and are
-/// published through `DriverContext.register` instead.
+/// published through `DriverContext.register` instead. The grant's `node` is
+/// the consumer node whose binding is allowed to use the endpoint, not the
+/// provider endpoint's target node. Section 8.6 keeps endpoint authority per
+/// bound node even when one shared driver process serves several nodes, which
+/// is also what makes `revokingNode` exact.
 public struct DriverFamilyEndpointGrant: Equatable, Hashable, Sendable {
   public let node: UInt64
   public let family: String

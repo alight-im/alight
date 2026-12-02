@@ -146,6 +146,7 @@ final class TvGpuSoftwareScaleBenchmarkTests: XCTestCase {
 
   func testCounterRecordingCostDoesNotGrowWithHistory() {
     var counters = TvGpuLaneCounters()
+    var adapterCounters = TvGpuAdapterCounters(adapter: 31)!
     let iterations = 5000
     let batch = 500
     var times: [UInt64] = []
@@ -154,6 +155,9 @@ final class TvGpuSoftwareScaleBenchmarkTests: XCTestCase {
       counters.recordSubmission()
       counters.recordCompletion()
       counters.recordPresentationLatency(nanoseconds: UInt64(iteration % 101))
+      adapterCounters.recordSubmission()
+      adapterCounters.recordCompletion()
+      adapterCounters.recordPresentationLatency(nanoseconds: UInt64(iteration % 101))
       if (iteration + 1) % batch == 0 {
         let end = Self.nanoseconds()
         times.append(end - start)
@@ -163,6 +167,9 @@ final class TvGpuSoftwareScaleBenchmarkTests: XCTestCase {
     XCTAssertEqual(counters.submissions, UInt64(iterations))
     XCTAssertEqual(counters.completions, UInt64(iterations))
     XCTAssertEqual(counters.presentationLatencySamples, UInt64(iterations))
+    XCTAssertEqual(adapterCounters.submissions, UInt64(iterations))
+    XCTAssertEqual(adapterCounters.completions, UInt64(iterations))
+    XCTAssertEqual(adapterCounters.presentationLatencySamples, UInt64(iterations))
     scaleAssertion(times, iterations: iterations, batch: batch, label: "counter recording")
   }
 

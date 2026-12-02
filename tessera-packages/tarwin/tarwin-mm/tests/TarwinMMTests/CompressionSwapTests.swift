@@ -150,43 +150,83 @@ import Testing
   #expect((0..<130).allSatisfy { bytes[$0] == original[$0] })
 }
 
-@Test func xchacha20VectorAndCounterBoundary() {
-  let expectedHex = "b3f5fd44d1f0b4cd44afa4b98830d98ead81604d42128e4e119af97db2184d008a7f2997cdd1525a933634d0eb00b693694af58d4b129c479dc06f90d4847661816c253c7265420165c483438a488077ad7198e2876ea21fb914fbca98efefdf4b589e0142a428b1764a402a41013839dbd8821cd051f2531b6e7adb16cd79d2dccd"
-  var expected: [UInt8] = []
-  var hexIndex = expectedHex.startIndex
-  while hexIndex < expectedHex.endIndex {
-    let next = expectedHex.index(hexIndex, offsetBy: 2)
-    guard let byte = UInt8(expectedHex[hexIndex..<next], radix: 16) else {
-      Issue.record("bad test vector")
-      return
-    }
-    expected.append(byte)
-    hexIndex = next
+private func decodeHexBytes(_ hex: String) -> [UInt8]? {
+  guard hex.count & 1 == 0 else { return nil }
+  var output: [UInt8] = []
+  output.reserveCapacity(hex.count / 2)
+  var index = hex.startIndex
+  while index < hex.endIndex {
+    let next = hex.index(index, offsetBy: 2)
+    guard let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
+    output.append(byte)
+    index = next
+  }
+  return output
+}
+
+@Test func xchacha20MatchesIndependentVectorAndCounterBoundary() {
+  // draft-irtf-cfrg-xchacha-03, section A.3.2.2. This is an independent
+  // XChaCha20 stream vector, not output recorded from Tarwin itself.
+  guard let plaintext = decodeHexBytes("""
+    5468652064686f6c65202870726f6e6f756e6365642022646f6c652229206973\
+    20616c736f206b6e6f776e2061732074686520417369617469632077696c6420\
+    646f672c2072656420646f672c20616e642077686973746c696e6720646f672e\
+    2049742069732061626f7574207468652073697a65206f662061204765726d61\
+    6e20736865706865726420627574206c6f6f6b73206d6f7265206c696b652061\
+    206c6f6e672d6c656767656420666f782e205468697320686967686c7920656c\
+    757369766520616e6420736b696c6c6564206a756d70657220697320636c6173\
+    736966696564207769746820776f6c7665732c20636f796f7465732c206a6163\
+    6b616c732c20616e6420666f78657320696e20746865207461786f6e6f6d6963\
+    2066616d696c792043616e696461652e
+    """),
+    let expected = decodeHexBytes("""
+    7d0a2e6b7f7c65a236542630294e063b7ab9b555a5d5149aa21e4ae1e4fbce87\
+    ecc8e08a8b5e350abe622b2ffa617b202cfad72032a3037e76ffdcdc4376ee05\
+    3a190d7e46ca1de04144850381b9cb29f051915386b8a710b8ac4d027b8b050f\
+    7cba5854e028d564e453b8a968824173fc16488b8970cac828f11ae53cabd201\
+    12f87107df24ee6183d2274fe4c8b1485534ef2c5fbc1ec24bfc3663efaa08bc\
+    047d29d25043532db8391a8a3d776bf4372a6955827ccb0cdd4af403a7ce4c63\
+    d595c75a43e045f0cce1f29c8b93bd65afc5974922f214a40b7c402cdb91ae73\
+    c0b63615cdad0480680f16515a7ace9d39236464328a37743ffc28f4ddb324f4\
+    d0f5bbdc270c65b1749a6efff1fbaa09536175ccd29fb9e6057b307320d31683\
+    8a9c71f70b5b5907a66f7ea49aadc409
+    """),
+    plaintext.count == expected.count
+  else {
+    Issue.record("bad independent XChaCha20 vector")
+    return
   }
 
   let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
   let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
-  let byteMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 130)
+  let byteMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: plaintext.count)
   defer {
     keyMemory.deallocate()
     nonceMemory.deallocate()
     byteMemory.deallocate()
   }
-  for i in 0..<32 { keyMemory[i] = UInt8(i &+ 1) }
-  for i in 0..<130 { byteMemory[i] = UInt8((i * 7) & 255) }
+  for i in 0..<32 { keyMemory[i] = UInt8(0x80 + i) }
+  // The vector's 24-byte IV is ASCII-ish bytes 40...58 with 57 followed by 58.
+  let vectorNonce: [UInt8] = [
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x58,
+  ]
+  for i in 0..<24 { nonceMemory[i] = vectorNonce[i] }
+  for i in plaintext.indices { byteMemory[i] = plaintext[i] }
   let key = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
   let nonce = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
-  let bytes = UnsafeMutableBufferPointer(start: byteMemory, count: 130)
-  guard swapNonceBytes(1, output: nonce), let swapKey = BootSwapKey(key: key) else {
+  let bytes = UnsafeMutableBufferPointer(start: byteMemory, count: plaintext.count)
+  guard let swapKey = BootSwapKey(key: key) else {
     Issue.record("key setup")
     return
   }
-  let encrypted = swapKey.apply(bytes: bytes, nonce: nonce, counter: 0)
+  let encrypted = swapKey.apply(bytes: bytes, nonce: nonce, counter: 1)
   #expect(encrypted)
-  #expect((0..<130).allSatisfy { bytes[$0] == expected[$0] })
-  let decrypted = swapKey.apply(bytes: bytes, nonce: nonce, counter: 0)
+  #expect((0..<bytes.count).allSatisfy { bytes[$0] == expected[$0] })
+  let decrypted = swapKey.apply(bytes: bytes, nonce: nonce, counter: 1)
   #expect(decrypted)
-  #expect((0..<130).allSatisfy { bytes[$0] == UInt8(($0 * 7) & 255) })
+  #expect((0..<bytes.count).allSatisfy { bytes[$0] == plaintext[$0] })
 
   // The counter exhausts exactly at UInt32.max: one final block may use it,
   // but a second block would wrap to zero and reuse key stream.
