@@ -1,0 +1,15 @@
+# Stack facts of Entry.S that its instructions do not state, for
+# tarwin-stack-depth-rv64 (Tarwin section 8.3, TARWIN-K0002).
+#
+# These functions load sp with the top of a different stack. Nothing they
+# store afterwards is on the stack they were entered on, so their frame on
+# the new stack is what follows the load: nothing.
+frame tarwin_rv64_kernel_entry 0
+frame tarwin_rv64_secondary_entry 0
+frame tarwin_rv64_context_switch 0
+frame tarwin_rv64_sret_frame 0
+# Trap entry allocates one trap frame, TARWIN_RV64_FRAME_ALLOC (560 bytes),
+# and then aligns sp down to 16 bytes. A first-level entry does so on the
+# per-CPU exception stack, whose top is checked to be aligned; a nested one
+# below the interrupted sp, where the alignment costs at most 15 more bytes.
+frame tarwin_rv64_trap_entry 576

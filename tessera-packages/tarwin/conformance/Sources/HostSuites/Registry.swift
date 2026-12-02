@@ -454,6 +454,52 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "HostedConformanceTests", relatedCases: syscallCases + deviceCases,
     additionalSuites: ["devices"], requirements: [.apple]),
   HostSuiteEntry(
+    "platform.arch-hosted-machine", suite: "platform", package: "tarwin-arch-hosted",
+    filter: "TarwinArchHostedMachineTests", relatedCases: platformCases,
+    additionalSuites: ["scheduling"]),
+  HostSuiteEntry(
+    "syscall.libtessera-native", suite: "system-calls", package: "libtessera",
+    filter: "LibTesseraNativeTests", relatedCases: syscallCases),
+  HostSuiteEntry(
+    "fuzz.core", suite: "system-calls", package: "conformance/fuzz", filter: "FuzzCoreTests",
+    relatedCases: ["syscall.continuous-fuzz", "ring.continuous-fuzz"],
+    additionalSuites: ["objects-ipc"]),
+  HostSuiteEntry(
+    "fuzz.syscall-entry", suite: "system-calls", package: "conformance/fuzz",
+    filter: "SyscallEntryFuzzTests", relatedCases: syscallCases + ["syscall.continuous-fuzz"]),
+  HostSuiteEntry(
+    "fuzz.image", suite: "loader-signing", package: "conformance/fuzz",
+    filter: "ImageFuzzTests", relatedCases: ["loader.image-integrity", "loader.relocations"]),
+  HostSuiteEntry(
+    "fuzz.net", suite: "network", package: "conformance/fuzz", filter: "NetFuzzTests",
+    relatedCases: ["net.packetdrill", "net.ipv6", "net.filters"]),
+  HostSuiteEntry(
+    "fuzz.filesystem", suite: "storage", package: "conformance/fuzz",
+    filter: "FileSystemFuzzTests", relatedCases: ["storage.trfs-format-reference"]),
+  HostSuiteEntry(
+    "image.core", suite: "loader-signing", package: "tarwin-image",
+    filter: "TarwinImageTests", relatedCases: ["loader.image-integrity"],
+    additionalSuites: ["boot-update"]),
+  HostSuiteEntry(
+    "image.link", suite: "loader-signing", package: "tarwin-image",
+    filter: "TarwinImageLinkTests", relatedCases: ["loader.relocations", "loader.image-integrity"],
+    additionalSuites: ["boot-update"]),
+  HostSuiteEntry(
+    "drivers.input", suite: "devices", package: "drivers/input", filter: "HIDInputTests",
+    relatedCases: ["device.hotplug-removal", "device.restart-under-load"]),
+  HostSuiteEntry(
+    "drivers.rtc", suite: "devices", package: "drivers/rtc",
+    filter: "RealTimeClockDriverTests",
+    relatedCases: ["device.interrupts", "device.restart-under-load"],
+    additionalSuites: ["power"]),
+  HostSuiteEntry(
+    "trace.panic", suite: "probes", package: "tarwin-panic", filter: "TarwinPanicTests",
+    relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
+  HostSuiteEntry(
+    "boot.update", suite: "boot-update", package: "tarwin-update",
+    filter: "TarwinUpdateTests", relatedCases: bootCases + ["loader.train-target"],
+    additionalSuites: ["loader-signing"]),
+  HostSuiteEntry(
     script: "platform.embedded-compile", suite: "platform",
     path: "conformance/check-embedded.sh",
     relatedCases: ["train.kernel-profile", "train.layers"]),

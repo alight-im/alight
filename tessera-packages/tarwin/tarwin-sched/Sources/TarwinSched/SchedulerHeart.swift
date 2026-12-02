@@ -86,6 +86,23 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     self.machine = machine
   }
 
+  /// A heart whose run queue extends into caller-pinned storage, one more
+  /// resident thread per element. The storage stays exclusively owned by
+  /// this heart for its whole lifetime.
+  @unsafe public init?(
+    now: UInt64, identity: UInt64, machine: consuming Machine,
+    extending storage: UnsafeMutableBufferPointer<SchedulerQueueSlot>
+  ) {
+    guard let queue = BootstrapCPU(now: now, identity: identity, extending: storage) else {
+      return nil
+    }
+    cpu = queue
+    self.machine = machine
+  }
+
+  /// Resident-thread capacity of this heart's run queue.
+  public var capacity: Int { cpu.capacity }
+
   public var running: UInt64 {
     mutating get { cpu.running }
   }
@@ -118,6 +135,10 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   /// Observational resident-class mix used by the idle governor. The closure
   /// does not outlive the queue lock and is not a mutable snapshot.
+  public mutating func forEachResidentClass(_ body: (UInt8) -> Void) {
+    cpu.forEachResidentClass(body)
+  }
+
   public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
     cpu.forEachResidentEffectiveClass(body)
   }

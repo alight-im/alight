@@ -38,11 +38,24 @@ public struct SchedulerCPUUtilizationSample: Equatable, Sendable {
 /// a thread ID for the architecture switch; zero selects the idle context.
 public struct BootstrapCPU: ~Copyable {
   fileprivate enum State { case free, suspended, ready, running, sleeping, receiving, serving }
-  private struct Slot {
+  fileprivate struct Slot {
     var id: UInt64 = 0
-    // Exact-match identity-index chain. UInt8.max is the empty link; the
-    // fixed queue never has more than 64 valid slot numbers.
-    var idNext: UInt8 = .max
+    // Exact-match identity-index chain. UInt32.max is the empty link; a
+    // queue never has that many slot numbers.
+    var idNext: UInt32 = .max
+    // Position of this slot in the resident prefix of the slot permutation,
+    // and in the dense deadline-resident index (UInt32.max when the base
+    // class is not Deadline). Both are assigned after the slot is installed
+    // and consumed before it is reset.
+    var residentPosition: UInt32 = .max
+    var deadlinePosition: UInt32 = .max
+    // Scratch chain for entries temporarily lifted out of their class tree
+    // during one migration enumeration; `visitEpoch` below is the stamp of
+    // the last enumeration that lifted this slot.
+    var skipNext: UInt32 = .max
+    // Effective class under which this resident is currently counted.
+    var countedClass: UInt8 = .max
+    var visitEpoch: UInt64 = 0
     var state: State = .free
     var qos: UInt8 = 0
     var inheritedQos: UInt8 = 0
@@ -55,12 +68,12 @@ public struct BootstrapCPU: ~Copyable {
     var virtualStart: UInt64 = 0
     var virtualDeadline: UInt64 = 0
     var receiveEpoch: UInt64 = 0
-    var executor: UInt8 = .max
+    var executor: UInt32 = .max
     // Reverse synchronous-service link owned by the receiver slot while it
     // is serving: the caller scheduling slot currently executing its machine
     // thread. This makes operations addressed to the machine thread exact
     // rather than a scan of every resident slot.
-    var servingSource: UInt8 = .max
+    var servingSource: UInt32 = .max
     var relativeDeadline: UInt64 = 0
     var period: UInt64 = 0
     var budgetCapacity: UInt64 = 0
@@ -81,51 +94,103 @@ public struct BootstrapCPU: ~Copyable {
     // service divided by this thread's fixed weight. It survives request
     // boundaries so preemption does not discard fractional virtual service.
     var virtualServiceRemainder: UInt64 = 0
-    // Position in the per-class runnable ordering heaps. A thread is queued
-    // in exactly one heap while its state is ready or running; heapClass is
-    // the effective class at insertion. The two heap families make selection
-    // logarithmic in the fixed resident-set capacity instead of scanning all
-    // slots for every timer, wake or yield.
+    // Membership in the per-class runnable indexes. A thread is queued in
+    // exactly one class while its state is ready or running; heapClass is
+    // the effective class at insertion. A queued thread stopped at the
+    // user-return boundary is parked: it is counted for its class but held
+    // out of the ordered indexes, so dispatch never steps over it. Every
+    // other queued thread is a node of its class's ordered tree and, in a
+    // class with a starvation bound, an entry of that class's ready-age heap
+    // at heapPosition.
     var heapClass: UInt8 = .max
-    var heapPosition: UInt8 = .max
-    var heapEligible = false
+    var heapPosition: UInt32 = .max
+    var parked = false
+    var treeHeight: UInt8 = 0
+    var treeLeft: UInt32 = .max
+    var treeRight: UInt32 = .max
+    var treeParent: UInt32 = .max
+    // Least virtual start in this node's subtree.
+    var treeMinStart: UInt64 = .max
   }
-  private var slots = InlineArray<64, Slot>(repeating: Slot())
-  /// Occupancy is independent of run state: a bit stays set from create or
-  /// migration import until remove/export. The mask lets observational scans
-  /// visit resident threads without inspecting every fixed empty slot.
-  private var occupiedSlots: UInt64 = 0
-  // Exact-match thread identity index over the fixed occupied slots. The
-  // kernel owns thread IDs, so avalanche mixing makes sequential IDs occupy
+  /// Slot storage in two tiers sharing one index space: the first 64 slots
+  /// live inline so an early or small queue needs no caller memory, and
+  /// every later index lives in the caller-pinned extension. Accessors address
+  /// the slot in place; nothing copies a slot to read or write one field.
+  fileprivate struct SlotTable: ~Copyable {
+    var inline = InlineArray<64, Slot>(repeating: Slot())
+    var extended: UnsafeMutablePointer<SchedulerQueueSlot>? = nil
+    // Both accessors address the slot where it lives, through an exclusive
+    // access to the table. A shared borrow of the inline tier, or a
+    // coroutine that yields from either tier, is compiled as a copy of the
+    // whole inline tier before one field is read. The exclusive access to
+    // `inline` names the queue's own storage, which stays put and exclusively
+    // held for as long as the caller's access to the table lasts.
+    @inline(__always)
+    private mutating func address(_ i: Int) -> UnsafeMutablePointer<Slot> {
+      if i < 64 {
+        return withUnsafeMutablePointer(to: &inline) {
+          UnsafeMutableRawPointer($0).assumingMemoryBound(to: Slot.self) + i
+        }
+      }
+      return withUnsafeMutablePointer(to: &extended.unsafelyUnwrapped[i - 64].slot) { $0 }
+    }
+    func residentID(_ i: Int) -> UInt64 {
+      i < 64 ? inline[i].id : extended.unsafelyUnwrapped[i - 64].slot.id
+    }
+    subscript(i: Int) -> Slot {
+      mutating unsafeAddress { UnsafePointer(address(i)) }
+      unsafeMutableAddress { address(i) }
+    }
+  }
+  private var slots = SlotTable()
+  /// Total slot capacity: the inline tier plus the caller-pinned extension.
+  public let capacity: Int
+  /// Slot permutation. The first `residentCount` entries are exactly the
+  /// occupied slots and the rest are exactly the free ones, so allocation,
+  /// release and resident enumeration never inspect an unrelated slot. A
+  /// slot is resident from create or migration import until remove/export,
+  /// independent of run state.
+  private var inlinePermutation = InlineArray<64, UInt32>(repeating: 0)
+  private var residentCount = 0
+  // Exact-match thread identity index over the occupied slots. The kernel
+  // owns thread IDs, so avalanche mixing makes sequential IDs occupy
   // independent buckets while every lookup remains exact. Chains live in the
-  // slots themselves and need no allocation or tombstones.
-  private var idBuckets = InlineArray<128, UInt8>(repeating: .max)
-  // Resident slots whose base class is Deadline. Most SMP CPUs have none;
-  // the mask makes periodic-deadline catch-up cost proportional to realtime
-  // residents instead of scanning the whole fixed queue on every accounting
-  // event. Effective-class demotions remain visible through budget state.
-  private var deadlineSlots: UInt64 = 0
+  // slots themselves and need no allocation or tombstones. Two buckets per
+  // slot of capacity, rounded down to a power of two.
+  private var inlineBuckets = InlineArray<128, UInt32>(repeating: .max)
+  private let bucketMask: UInt64
+  // Dense index of resident slots whose base class is Deadline, bounded by
+  // `deadlineResidentLimit`. Most SMP CPUs have none; the index makes
+  // periodic-deadline catch-up cost proportional to realtime residents, and
+  // the bound keeps that cost fixed however many threads the queue holds.
+  // Effective-class demotions remain visible through budget state.
+  private var inlineDeadlineIndex = InlineArray<64, UInt32>(repeating: 0)
+  private var deadlineCount = 0
+  /// Most Deadline-class threads one CPU queue hosts at a time.
+  public static var deadlineResidentLimit: Int { 64 }
+  private var visitEpoch: UInt64 = 0
+  // Residents by effective class, runnable or not, so the idle governor
+  // reads the resident class mix without visiting residents.
+  private var residentClassCounts = InlineArray<7, UInt32>(repeating: 0)
   private var clocks = InlineArray<7, UInt64>(repeating: 0)
   private var weights = InlineArray<7, UInt64>(repeating: 0)
-  // Flat per-class binary heaps over slot indices, 64 entries per scheduling
-  // class. Eligible EEVDF threads are ordered by virtual deadline; ineligible
-  // threads by virtual start. Deadline reservations use only the eligible
-  // family ordered by absolute deadline. Positions live in each slot, making
-  // removal and key replacement logarithmic without allocation.
-  private var eligibleHeaps = InlineArray<448, UInt8>(repeating: 0)
-  private var ineligibleHeaps = InlineArray<448, UInt8>(repeating: 0)
-  private var eligibleCounts = InlineArray<7, UInt8>(repeating: 0)
-  private var ineligibleCounts = InlineArray<7, UInt8>(repeating: 0)
-  // Runnable threads vetoed at the user-return boundary, indexed by their
-  // queued effective class. This count lets empty or fully frozen classes be
-  // skipped without repeatedly dismantling their heaps.
-  private var stoppedCounts = InlineArray<7, UInt8>(repeating: 0)
-  // Conservative oldest-ready evidence for the three classes that have a
-  // section-12.2 starvation bound. A hint may be older than the true minimum
-  // after the minimum-thread leaves or resets its request, but never newer:
-  // insertion lowers it and a scan recomputes it. That makes a negative
-  // answer exact without paying a second ordered heap on every dispatch.
-  private var starvationReadyHints = InlineArray<7, UInt64>(repeating: .max)
+  // Runnable ordering, one balanced tree per scheduling class threaded
+  // through the slots. Ordinary classes order by virtual deadline and carry
+  // each subtree's least virtual start, which answers the EEVDF questions in
+  // logarithmic time without tracking eligibility as membership: the
+  // earliest-deadline eligible thread, the earliest-starting thread when none
+  // is eligible, and the first instant at which a not-yet-eligible peer
+  // would win. The Deadline class orders by absolute deadline.
+  private var classRoots = InlineArray<7, UInt32>(repeating: .max)
+  private var classCounts = InlineArray<7, UInt32>(repeating: 0)
+  // Runnable threads vetoed at the user-return boundary, by queued class.
+  private var parkedCounts = InlineArray<7, UInt32>(repeating: 0)
+  // Per-class binary heaps over slot indices ordered by ready time, kept for
+  // the classes with a section-12.2 starvation bound. The root is the
+  // longest-waiting dispatchable thread of its class, so both the starvation
+  // grant and the timer that enforces the bound read one entry.
+  private var ageHeaps = InlineArray<448, UInt32>(repeating: 0)
+  private var ageCounts = InlineArray<7, UInt32>(repeating: 0)
   // Fixed-slot fractional class-clock state. The denominator is the last
   // nonzero aggregate weight; conversion at a weight change is floored,
   // keeping the integer clock monotone without allocation or widening state.
@@ -149,6 +214,104 @@ public struct BootstrapCPU: ~Copyable {
     initializedAt = now
     last = now
     thermalWindowStart = now
+    capacity = 64
+    bucketMask = 127
+    for i in 0..<64 { inlinePermutation[i] = UInt32(i) }
+  }
+
+  /// A queue whose resident capacity is the 64 inline slots plus one slot per
+  /// element of `storage`. The platform sizes it for the threads this CPU
+  /// may host (section 32 allows 65,536 per process); the storage stays
+  /// pinned and exclusively owned by this queue for its whole lifetime.
+  /// Every operation costs the same as on the inline queue: identity lookup
+  /// is one hash probe, slot allocation and release are constant, and run
+  /// ordering is logarithmic in the runnable threads of one class.
+  @unsafe public init?(
+    now: UInt64, identity: UInt64 = 0,
+    extending storage: UnsafeMutableBufferPointer<SchedulerQueueSlot>
+  ) {
+    guard storage.count < Int(UInt32.max) - 64 else { return nil }
+    self.identity = identity
+    initializedAt = now
+    last = now
+    thermalWindowStart = now
+    capacity = 64 + storage.count
+    var buckets = 128
+    while buckets * 2 <= 128 + 2 * storage.count { buckets *= 2 }
+    bucketMask = UInt64(buckets - 1)
+    for i in 0..<64 { inlinePermutation[i] = UInt32(i) }
+    if let base = storage.baseAddress, storage.count != 0 {
+      for k in 0..<storage.count {
+        (base + k).initialize(to: SchedulerQueueSlot())
+        base[k].permutation = UInt32(64 + k)
+      }
+      slots.extended = base
+    }
+  }
+
+  private mutating func permutation(_ position: Int) -> Int {
+    position < 64
+      ? Int(inlinePermutation[position])
+      : Int(slots.extended.unsafelyUnwrapped[position - 64].permutation)
+  }
+
+  private mutating func setPermutation(_ position: Int, _ index: Int) {
+    if position < 64 { inlinePermutation[position] = UInt32(index) }
+    else { slots.extended.unsafelyUnwrapped[position - 64].permutation = UInt32(index) }
+  }
+
+  private mutating func deadlineIndex(_ position: Int) -> Int {
+    Int(inlineDeadlineIndex[position])
+  }
+
+  private mutating func setDeadlineIndex(_ position: Int, _ index: Int) {
+    inlineDeadlineIndex[position] = UInt32(index)
+  }
+
+  private mutating func bucketHead(_ bucket: Int) -> UInt32 {
+    bucket < 128
+      ? inlineBuckets[bucket]
+      : slots.extended.unsafelyUnwrapped[(bucket - 128) / 2].buckets[(bucket - 128) % 2]
+  }
+
+  private mutating func setBucketHead(_ bucket: Int, _ head: UInt32) {
+    if bucket < 128 { inlineBuckets[bucket] = head }
+    else { slots.extended.unsafelyUnwrapped[(bucket - 128) / 2].buckets[(bucket - 128) % 2] = head }
+  }
+
+  /// Make an installed slot resident. `i` is the slot `firstFreeSlot`
+  /// returned, which is the first entry of the permutation's free suffix.
+  private mutating func occupy(_ i: Int) {
+    slots[i].residentPosition = UInt32(residentCount)
+    slots[i].countedClass = .max
+    residentCount += 1
+    recountResident(i)
+  }
+
+  /// Keep the per-class resident counts in step after anything that can
+  /// change a resident's effective class.
+  private mutating func recountResident(_ i: Int) {
+    let now = effectiveClass(i)
+    let counted = slots[i].countedClass
+    guard counted != now else { return }
+    if counted != .max { residentClassCounts[Int(counted)] -= 1 }
+    residentClassCounts[Int(now)] += 1
+    slots[i].countedClass = now
+  }
+
+  /// Return a resident slot to the free suffix before it is reset.
+  private mutating func vacate(_ i: Int) {
+    if slots[i].countedClass != .max {
+      residentClassCounts[Int(slots[i].countedClass)] -= 1
+      slots[i].countedClass = .max
+    }
+    let position = Int(slots[i].residentPosition)
+    let lastPosition = residentCount - 1
+    let last = permutation(lastPosition)
+    setPermutation(position, last)
+    slots[last].residentPosition = UInt32(position)
+    setPermutation(lastPosition, i)
+    residentCount = lastPosition
   }
   // Mutating reads let Embedded Swift borrow individual inline slots in place.
   public var running: UInt64 {
@@ -172,12 +335,15 @@ public struct BootstrapCPU: ~Copyable {
   /// Visit the thread id of every occupied slot exactly once for ownership
   /// audit. A slot is occupied from create until remove, regardless of
   /// whether the thread is ready, sleeping, suspended or migrating.
+  /// This is the one non-mutating reader, kept so an auditor holding only a
+  /// shared borrow of the queue can use it; nothing on a scheduling path
+  /// calls it.
   public func forEachOccupiedSlot(_ body: (UInt64) -> Void) {
-    var bits = occupiedSlots
-    while bits != 0 {
-      let i = bits.trailingZeroBitCount
-      body(slots[i].id)
-      bits &= bits - 1
+    for position in 0..<residentCount {
+      let i = position < 64
+        ? Int(inlinePermutation[position])
+        : Int(slots.extended.unsafelyUnwrapped[position - 64].permutation)
+      body(slots.residentID(i))
     }
   }
 
@@ -185,22 +351,9 @@ public struct BootstrapCPU: ~Copyable {
   /// tiebreak. Sleeping, suspended, receiving and donated-server slots are
   /// not independently runnable and therefore contribute nothing.
   public var runnableLoad: UInt32 {
-    mutating get {
-      var load: UInt32 = 0
-      for qos in 1...Int(SchedClass.deadline) {
-        var ordinal = 0
-        while ordinal < totalRunHeapCount(qos) {
-          let i = runHeapEntry(qos, ordinal: ordinal)
-          if (slots[i].state == .ready || slots[i].state == .running)
-            && !slots[i].userReturnStopped
-          {
-            load += 1
-          }
-          ordinal += 1
-        }
-      }
-      return load
-    }
+    var load: UInt32 = 0
+    for qos in 1...Int(SchedClass.deadline) { load += classCounts[qos] }
+    return load
   }
 
   /// Locate a thread without accounting or otherwise mutating queue state.
@@ -217,17 +370,21 @@ public struct BootstrapCPU: ~Copyable {
     }
   }
 
-  /// Visit the effective class of every resident thread once. This is an
-  /// observational snapshot under the caller's queue lock: sleeping and
+  /// Visit each effective class that has at least one resident thread, once
+  /// per class. This is an observational snapshot under the caller's queue lock: sleeping and
   /// suspended threads count because a later wake can still target this CPU,
   /// and donated or interval-boosted precedence is the class that matters.
-  public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
-    var bits = occupiedSlots
-    while bits != 0 {
-      let i = bits.trailingZeroBitCount
-      body(effectiveClass(i))
-      bits &= bits - 1
+  public mutating func forEachResidentClass(_ body: (UInt8) -> Void) {
+    for qos in 0...Int(SchedClass.deadline) where residentClassCounts[qos] != 0 {
+      body(UInt8(qos))
     }
+  }
+
+  /// Visit the effective class of every resident thread, once per resident.
+  /// The cost is proportional to the resident set; a caller that needs only
+  /// the class mix uses `forEachResidentClass`.
+  public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
+    for position in 0..<residentCount { body(effectiveClass(permutation(position))) }
   }
 
   /// Whether this resident thread is stopped at the user-return boundary by
@@ -255,36 +412,40 @@ public struct BootstrapCPU: ~Copyable {
     _ id: UInt64, stopped: Bool, now: UInt64
   ) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free else { return false }
-    let wasStopped = slots[i].userReturnStopped
-    slots[i].userReturnStopped = stopped
-    if wasStopped != stopped, queuedInRunHeap(i) {
+    guard slots[i].userReturnStopped != stopped else { return true }
+    if queuedInRunHeap(i) {
+      // Parking follows the stop bit: leave under the old bit, rejoin under
+      // the new one.
       let qos = Int(slots[i].heapClass)
-      if stopped { stoppedCounts[qos] += 1 }
-      else if stoppedCounts[qos] != 0 { stoppedCounts[qos] -= 1 }
+      removeRunHeap(i)
+      slots[i].userReturnStopped = stopped
+      insertRunHeap(i, qos: qos)
+    } else {
+      slots[i].userReturnStopped = stopped
     }
     return true
   }
 
   @inline(__always)
-  private static func idBucket(_ id: UInt64) -> Int {
-    Int(mixedKernelThreadID(id) & 127)
+  private func idBucket(_ id: UInt64) -> Int {
+    Int(mixedKernelThreadID(id) & bucketMask)
   }
 
   private mutating func linkID(_ i: Int) {
-    let bucket = Self.idBucket(slots[i].id)
-    slots[i].idNext = idBuckets[bucket]
-    idBuckets[bucket] = UInt8(i)
+    let bucket = idBucket(slots[i].id)
+    slots[i].idNext = bucketHead(bucket)
+    setBucketHead(bucket, UInt32(i))
   }
 
   private mutating func unlinkID(_ i: Int) {
-    let bucket = Self.idBucket(slots[i].id)
-    var previous = UInt8.max
-    var current = idBuckets[bucket]
+    let bucket = idBucket(slots[i].id)
+    var previous = UInt32.max
+    var current = bucketHead(bucket)
     while current != .max {
-      if current == UInt8(i) {
+      if current == UInt32(i) {
         let next = slots[Int(current)].idNext
         if previous == .max {
-          idBuckets[bucket] = next
+          setBucketHead(bucket, next)
         } else {
           slots[Int(previous)].idNext = next
         }
@@ -299,7 +460,7 @@ public struct BootstrapCPU: ~Copyable {
 
   private mutating func find(_ id: UInt64) -> Int? {
     guard id != 0 else { return nil }
-    var current = idBuckets[Self.idBucket(id)]
+    var current = bucketHead(idBucket(id))
     while current != .max {
       let i = Int(current)
       if slots[i].id == id { return i }
@@ -308,24 +469,27 @@ public struct BootstrapCPU: ~Copyable {
     return nil
   }
 
-  @inline(__always)
-  private static func slotBit(_ i: Int) -> UInt64 {
-    UInt64(1) << UInt64(i)
-  }
-
-  /// First free fixed slot, or nil at the explicit capacity. The occupancy
-  /// mask is maintained at create/remove and migration import/export, so
-  /// allocation never scans unrelated resident slots.
-  private func firstFreeSlot() -> Int? {
-    occupiedSlots == .max ? nil : (~occupiedSlots).trailingZeroBitCount
+  /// A free slot, or nil at the queue's capacity. Free slots are exactly
+  /// the suffix of the slot permutation, so allocation never scans.
+  private mutating func firstFreeSlot() -> Int? {
+    residentCount == capacity ? nil : permutation(residentCount)
   }
 
   private mutating func markDeadlineSlot(_ i: Int) {
-    deadlineSlots |= Self.slotBit(i)
+    guard slots[i].deadlinePosition == .max else { return }
+    slots[i].deadlinePosition = UInt32(deadlineCount)
+    setDeadlineIndex(deadlineCount, i)
+    deadlineCount += 1
   }
 
   private mutating func clearDeadlineSlot(_ i: Int) {
-    deadlineSlots &= ~Self.slotBit(i)
+    guard slots[i].deadlinePosition != .max else { return }
+    let position = Int(slots[i].deadlinePosition)
+    let last = deadlineIndex(deadlineCount - 1)
+    setDeadlineIndex(position, last)
+    slots[last].deadlinePosition = UInt32(position)
+    slots[i].deadlinePosition = .max
+    deadlineCount -= 1
   }
 
   /// Deadline admission is not available before SMP startup.
@@ -339,7 +503,7 @@ public struct BootstrapCPU: ~Copyable {
     slots[i] = Slot(
       id: id, state: .suspended, qos: qos, weight: UInt64(priority + 17), slice: slice)
     linkID(i)
-    occupiedSlots |= UInt64(1) << UInt64(i)
+    occupy(i)
     return true
   }
 
@@ -353,7 +517,7 @@ public struct BootstrapCPU: ~Copyable {
     clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     let request = reservationPpb(budget, period, deadline)
-    guard id != 0, find(id) == nil, request != 0,
+    guard id != 0, find(id) == nil, request != 0, deadlineCount < Self.deadlineResidentLimit,
       canAdmit(
         request, deadlineUsedPpb, clusterCapacityPpb,
         jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled),
@@ -371,7 +535,7 @@ public struct BootstrapCPU: ~Copyable {
     deadlineUsedPpb += request
     linkID(i)
     markDeadlineSlot(i)
-    occupiedSlots |= UInt64(1) << UInt64(i)
+    occupy(i)
     return true
   }
 
@@ -527,45 +691,41 @@ public struct BootstrapCPU: ~Copyable {
     return max(max(slots[i].qos, slots[i].inheritedQos), slots[i].workIntervalQos)
   }
 
+
+  private mutating func thermalClassOpen(_ qos: Int) -> Bool {
+    guard let limit = thermalLimit(for: UInt8(qos)) else { return true }
+    return thermalService[qos] < limit
+  }
+
+  private mutating func queuedInRunHeap(_ i: Int) -> Bool {
+    slots[i].heapClass != .max
+  }
+
+  /// Whether the slot is a node of its class's ordered tree: queued and not
+  /// parked at the user-return boundary.
+  private mutating func inRunTree(_ i: Int) -> Bool {
+    slots[i].heapClass != .max && !slots[i].parked
+  }
+
+  /// Dispatchable runnable threads of a class: queued and not parked.
+  private func totalRunHeapCount(_ qos: Int) -> Int {
+    Int(classCounts[qos])
+  }
+
+  /// Every runnable thread of a class, parked ones included.
+  private func queuedCount(_ qos: Int) -> Int {
+    Int(classCounts[qos]) + Int(parkedCounts[qos])
+  }
+
+  // MARK: Ordered class trees
+
   @inline(__always)
-  private static func heapIndex(_ qos: Int, _ position: Int) -> Int {
-    qos * 64 + position
-  }
-
-  private mutating func heapCount(_ qos: Int, eligible: Bool) -> Int {
-    Int(eligible ? eligibleCounts[qos] : ineligibleCounts[qos])
-  }
-
-  private mutating func setHeapCount(_ qos: Int, eligible: Bool, _ count: Int) {
-    if eligible { eligibleCounts[qos] = UInt8(count) }
-    else { ineligibleCounts[qos] = UInt8(count) }
-  }
-
-  private mutating func heapValue(_ qos: Int, _ position: Int, eligible: Bool) -> Int {
-    let at = Self.heapIndex(qos, position)
-    return Int(eligible ? eligibleHeaps[at] : ineligibleHeaps[at])
-  }
-
-  private mutating func placeHeapValue(
-    _ index: Int, _ qos: Int, _ position: Int, eligible: Bool
-  ) {
-    let at = Self.heapIndex(qos, position)
-    if eligible { eligibleHeaps[at] = UInt8(index) }
-    else { ineligibleHeaps[at] = UInt8(index) }
-    slots[index].heapClass = UInt8(qos)
-    slots[index].heapPosition = UInt8(position)
-    slots[index].heapEligible = eligible
-  }
-
-  private mutating func heapBefore(_ lhs: Int, _ rhs: Int, qos: Int, eligible: Bool) -> Bool {
+  private mutating func treeBefore(_ lhs: Int, _ rhs: Int, qos: Int) -> Bool {
     if qos == Int(SchedClass.deadline) {
       let leftDeadline = Self.sum(slots[lhs].release, slots[lhs].relativeDeadline)
       let rightDeadline = Self.sum(slots[rhs].release, slots[rhs].relativeDeadline)
       return leftDeadline == rightDeadline ? slots[lhs].id < slots[rhs].id
         : leftDeadline < rightDeadline
-    }
-    if !eligible && slots[lhs].virtualStart != slots[rhs].virtualStart {
-      return slots[lhs].virtualStart < slots[rhs].virtualStart
     }
     if slots[lhs].virtualDeadline != slots[rhs].virtualDeadline {
       return slots[lhs].virtualDeadline < slots[rhs].virtualDeadline
@@ -573,70 +733,354 @@ public struct BootstrapCPU: ~Copyable {
     return slots[lhs].id < slots[rhs].id
   }
 
-  private mutating func repairHeap(
-    _ index: Int, from: Int, qos: Int, eligible: Bool, count: Int
+  @inline(__always)
+  private mutating func treeHeight(_ link: UInt32) -> Int {
+    link == .max ? 0 : Int(slots[Int(link)].treeHeight)
+  }
+
+  @inline(__always)
+  private mutating func treeMinStart(_ link: UInt32) -> UInt64 {
+    link == .max ? .max : slots[Int(link)].treeMinStart
+  }
+
+  @inline(__always)
+  private mutating func refreshTreeNode(_ n: Int) {
+    let left = slots[n].treeLeft
+    let right = slots[n].treeRight
+    slots[n].treeHeight = UInt8(1 + max(treeHeight(left), treeHeight(right)))
+    slots[n].treeMinStart = min(
+      slots[n].virtualStart, min(treeMinStart(left), treeMinStart(right)))
+  }
+
+  /// Point `parent`'s link to `old` at `new` instead (the class root when
+  /// `parent` is empty).
+  private mutating func replaceTreeChild(
+    of parent: UInt32, _ old: Int, with new: UInt32, qos: Int
   ) {
+    if parent == .max {
+      classRoots[qos] = new
+    } else if slots[Int(parent)].treeLeft == UInt32(old) {
+      slots[Int(parent)].treeLeft = new
+    } else {
+      slots[Int(parent)].treeRight = new
+    }
+    if new != .max { slots[Int(new)].treeParent = parent }
+  }
+
+  private mutating func rotateTreeLeft(_ x: Int, qos: Int) -> Int {
+    let y = Int(slots[x].treeRight)
+    let inner = slots[y].treeLeft
+    replaceTreeChild(of: slots[x].treeParent, x, with: UInt32(y), qos: qos)
+    slots[x].treeRight = inner
+    if inner != .max { slots[Int(inner)].treeParent = UInt32(x) }
+    slots[y].treeLeft = UInt32(x)
+    slots[x].treeParent = UInt32(y)
+    refreshTreeNode(x)
+    refreshTreeNode(y)
+    return y
+  }
+
+  private mutating func rotateTreeRight(_ x: Int, qos: Int) -> Int {
+    let y = Int(slots[x].treeLeft)
+    let inner = slots[y].treeRight
+    replaceTreeChild(of: slots[x].treeParent, x, with: UInt32(y), qos: qos)
+    slots[x].treeLeft = inner
+    if inner != .max { slots[Int(inner)].treeParent = UInt32(x) }
+    slots[y].treeRight = UInt32(x)
+    slots[x].treeParent = UInt32(y)
+    refreshTreeNode(x)
+    refreshTreeNode(y)
+    return y
+  }
+
+  /// Restore height balance and subtree summaries upward from `start`. An
+  /// ancestor sees a subtree only through its height and least start, so the
+  /// walk ends at the first position whose two summaries came out unchanged.
+  /// A node whose stored summaries do not describe its position before the
+  /// change (a fresh leaf, a successor moved into a removed node's place)
+  /// carries that position's previous summaries when the walk starts.
+  private mutating func rebalanceTree(from start: UInt32, qos: Int) {
+    var link = start
+    while link != .max {
+      var n = Int(link)
+      let heightBefore = slots[n].treeHeight
+      let minStartBefore = slots[n].treeMinStart
+      refreshTreeNode(n)
+      let left = slots[n].treeLeft
+      let right = slots[n].treeRight
+      let balance = treeHeight(left) - treeHeight(right)
+      if balance > 1 {
+        let l = Int(left)
+        if treeHeight(slots[l].treeLeft) < treeHeight(slots[l].treeRight) {
+          _ = rotateTreeLeft(l, qos: qos)
+        }
+        n = rotateTreeRight(n, qos: qos)
+      } else if balance < -1 {
+        let r = Int(right)
+        if treeHeight(slots[r].treeRight) < treeHeight(slots[r].treeLeft) {
+          _ = rotateTreeRight(r, qos: qos)
+        }
+        n = rotateTreeLeft(n, qos: qos)
+      }
+      if slots[n].treeHeight == heightBefore, slots[n].treeMinStart == minStartBefore { return }
+      link = slots[n].treeParent
+    }
+  }
+
+  private mutating func insertTree(_ i: Int, qos: Int) {
+    slots[i].treeLeft = .max
+    slots[i].treeRight = .max
+    slots[i].treeHeight = 0
+    slots[i].treeMinStart = .max
+    var parent = UInt32.max
+    var link = classRoots[qos]
+    var goesLeft = false
+    while link != .max {
+      parent = link
+      goesLeft = treeBefore(i, Int(link), qos: qos)
+      link = goesLeft ? slots[Int(link)].treeLeft : slots[Int(link)].treeRight
+    }
+    slots[i].treeParent = parent
+    if parent == .max {
+      classRoots[qos] = UInt32(i)
+    } else if goesLeft {
+      slots[Int(parent)].treeLeft = UInt32(i)
+    } else {
+      slots[Int(parent)].treeRight = UInt32(i)
+    }
+    rebalanceTree(from: UInt32(i), qos: qos)
+  }
+
+  /// Unlink a node by its links alone. The node's own key is never read, so
+  /// a caller may change the key first and reinsert afterwards.
+  private mutating func removeTree(_ i: Int, qos: Int) {
+    let parent = slots[i].treeParent
+    let left = slots[i].treeLeft
+    let right = slots[i].treeRight
+    if left == .max {
+      replaceTreeChild(of: parent, i, with: right, qos: qos)
+      rebalanceTree(from: parent, qos: qos)
+    } else if right == .max {
+      replaceTreeChild(of: parent, i, with: left, qos: qos)
+      rebalanceTree(from: parent, qos: qos)
+    } else {
+      var successor = Int(right)
+      while slots[successor].treeLeft != .max { successor = Int(slots[successor].treeLeft) }
+      var repair = UInt32(successor)
+      if successor != Int(right) {
+        let successorParent = slots[successor].treeParent
+        replaceTreeChild(
+          of: successorParent, successor, with: slots[successor].treeRight, qos: qos)
+        slots[successor].treeRight = right
+        slots[Int(right)].treeParent = UInt32(successor)
+        repair = successorParent
+      }
+      slots[successor].treeLeft = left
+      slots[Int(left)].treeParent = UInt32(successor)
+      replaceTreeChild(of: parent, i, with: UInt32(successor), qos: qos)
+      // The successor now stands where the removed node stood. Repair the
+      // path below it first, then the path from it, which compares against
+      // the removed node's summaries for that position.
+      if repair != UInt32(successor) {
+        slots[successor].treeHeight = 0
+        slots[successor].treeMinStart = .max
+        rebalanceTree(from: repair, qos: qos)
+        if slots[successor].treeHeight != 0 {
+          // The lower walk already passed through and repaired upward.
+          slots[i].treeLeft = .max
+          slots[i].treeRight = .max
+          slots[i].treeParent = .max
+          slots[i].treeHeight = 0
+          slots[i].treeMinStart = .max
+          return
+        }
+      }
+      slots[successor].treeHeight = slots[i].treeHeight
+      slots[successor].treeMinStart = slots[i].treeMinStart
+      rebalanceTree(from: UInt32(successor), qos: qos)
+    }
+    slots[i].treeLeft = .max
+    slots[i].treeRight = .max
+    slots[i].treeParent = .max
+    slots[i].treeHeight = 0
+    slots[i].treeMinStart = .max
+  }
+
+  /// The thread section 12.2 dispatches next within one class: earliest
+  /// absolute deadline in the Deadline class; otherwise the eligible thread
+  /// with the earliest virtual deadline, or, when no thread is eligible, the
+  /// one with the earliest virtual start.
+  private mutating func peekBestRunHeapEntry(_ qos: Int) -> Int? {
+    var link = classRoots[qos]
+    guard link != .max else { return nil }
+    if qos == Int(SchedClass.deadline) {
+      while slots[Int(link)].treeLeft != .max { link = slots[Int(link)].treeLeft }
+      return Int(link)
+    }
+    let clock = clocks[qos]
+    let least = slots[Int(link)].treeMinStart
+    // Eligible threads are those whose start is at or before the clock. When
+    // none is, every start exceeds the clock and the least start is sought
+    // exactly; both searches take the leftmost match, the earliest deadline.
+    let eligible = least <= clock
+    while true {
+      let n = Int(link)
+      let left = slots[n].treeLeft
+      let leftLeast = treeMinStart(left)
+      if left != .max, eligible ? leftLeast <= clock : leftLeast == least {
+        link = left
+        continue
+      }
+      let start = slots[n].virtualStart
+      if eligible ? start <= clock : start == least { return n }
+      link = slots[n].treeRight
+    }
+  }
+
+  /// Least virtual start among the class's nodes ordered strictly before
+  /// `i`, which need not itself be in the tree. UInt64.max when none is.
+  private mutating func leastStartBefore(_ i: Int, qos: Int) -> UInt64 {
+    var least = UInt64.max
+    var link = classRoots[qos]
+    while link != .max {
+      let n = Int(link)
+      if n != i, treeBefore(n, i, qos: qos) {
+        least = min(least, min(slots[n].virtualStart, treeMinStart(slots[n].treeLeft)))
+        link = slots[n].treeRight
+      } else {
+        link = slots[n].treeLeft
+      }
+    }
+    return least
+  }
+
+  /// Least virtual start among the class's nodes ordered strictly after `i`.
+  private mutating func leastStartAfter(_ i: Int, qos: Int) -> UInt64 {
+    var least = UInt64.max
+    var link = classRoots[qos]
+    while link != .max {
+      let n = Int(link)
+      if n != i, treeBefore(i, n, qos: qos) {
+        least = min(least, min(slots[n].virtualStart, treeMinStart(slots[n].treeRight)))
+        link = slots[n].treeLeft
+      } else {
+        link = slots[n].treeRight
+      }
+    }
+    return least
+  }
+
+  // MARK: Ready-age heaps
+
+  @inline(__always)
+  private mutating func ageEntry(_ qos: Int, _ position: Int) -> Int {
+    position < 64
+      ? Int(ageHeaps[qos * 64 + position])
+      : Int(slots.extended.unsafelyUnwrapped[position - 64].age[qos])
+  }
+
+  @inline(__always)
+  private mutating func placeAgeEntry(_ index: Int, _ qos: Int, _ position: Int) {
+    if position < 64 {
+      ageHeaps[qos * 64 + position] = UInt32(index)
+    } else {
+      slots.extended.unsafelyUnwrapped[position - 64].age[qos] = UInt32(index)
+    }
+    slots[index].heapPosition = UInt32(position)
+  }
+
+  /// Longest-waiting first. Equal ready times fall back to the class's
+  /// virtual-deadline order, then thread identity.
+  @inline(__always)
+  private mutating func ageBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+    if slots[lhs].readyAt != slots[rhs].readyAt {
+      return slots[lhs].readyAt < slots[rhs].readyAt
+    }
+    if slots[lhs].virtualDeadline != slots[rhs].virtualDeadline {
+      return slots[lhs].virtualDeadline < slots[rhs].virtualDeadline
+    }
+    return slots[lhs].id < slots[rhs].id
+  }
+
+  private mutating func repairAgeHeap(_ index: Int, from: Int, qos: Int, count: Int) {
     var position = from
     while position > 0 {
       let parent = (position - 1) / 2
-      let other = heapValue(qos, parent, eligible: eligible)
-      guard heapBefore(index, other, qos: qos, eligible: eligible) else { break }
-      placeHeapValue(other, qos, position, eligible: eligible)
+      let other = ageEntry(qos, parent)
+      guard ageBefore(index, other) else { break }
+      placeAgeEntry(other, qos, position)
       position = parent
     }
     while position * 2 + 1 < count {
       var child = position * 2 + 1
-      if child + 1 < count,
-        heapBefore(
-          heapValue(qos, child + 1, eligible: eligible),
-          heapValue(qos, child, eligible: eligible), qos: qos, eligible: eligible)
-      {
+      if child + 1 < count, ageBefore(ageEntry(qos, child + 1), ageEntry(qos, child)) {
         child += 1
       }
-      let other = heapValue(qos, child, eligible: eligible)
-      guard heapBefore(other, index, qos: qos, eligible: eligible) else { break }
-      placeHeapValue(other, qos, position, eligible: eligible)
+      let other = ageEntry(qos, child)
+      guard ageBefore(other, index) else { break }
+      placeAgeEntry(other, qos, position)
       position = child
     }
-    placeHeapValue(index, qos, position, eligible: eligible)
+    placeAgeEntry(index, qos, position)
   }
 
-  private mutating func queuedInRunHeap(_ i: Int) -> Bool {
-    slots[i].heapClass != .max
+  private mutating func insertAgeHeap(_ i: Int, qos: Int) {
+    let count = Int(ageCounts[qos])
+    repairAgeHeap(i, from: count, qos: qos, count: count + 1)
+    ageCounts[qos] = UInt32(count + 1)
   }
+
+  /// Remove by position; like `removeTree`, the departing entry's key is
+  /// never read.
+  private mutating func removeAgeHeap(_ i: Int, qos: Int) {
+    let position = Int(slots[i].heapPosition)
+    let count = Int(ageCounts[qos]) - 1
+    if position < count {
+      repairAgeHeap(ageEntry(qos, count), from: position, qos: qos, count: count)
+    }
+    ageCounts[qos] = UInt32(count)
+    slots[i].heapPosition = .max
+  }
+
+  /// Reposition a queued thread whose ready time changed.
+  private mutating func updateReadyAge(_ i: Int) {
+    guard slots[i].heapPosition != .max else { return }
+    let qos = Int(slots[i].heapClass)
+    removeAgeHeap(i, qos: qos)
+    insertAgeHeap(i, qos: qos)
+  }
+
+  // MARK: Runnable membership
 
   private mutating func insertRunHeap(_ i: Int, qos: Int) {
     guard !queuedInRunHeap(i) else { return }
-    let eligible = qos == Int(SchedClass.deadline) || slots[i].virtualStart <= clocks[qos]
-    let count = heapCount(qos, eligible: eligible)
-    guard count < 64 else { return }
-    repairHeap(i, from: count, qos: qos, eligible: eligible, count: count + 1)
-    setHeapCount(qos, eligible: eligible, count + 1)
-    if starvationBound(UInt8(qos)) != 0,
-      slots[i].readyAt < starvationReadyHints[qos]
-    {
-      starvationReadyHints[qos] = slots[i].readyAt
+    slots[i].heapClass = UInt8(qos)
+    if slots[i].userReturnStopped {
+      slots[i].parked = true
+      parkedCounts[qos] += 1
+      return
     }
-    if slots[i].userReturnStopped { stoppedCounts[qos] += 1 }
+    insertTree(i, qos: qos)
+    classCounts[qos] += 1
+    if starvationBound(UInt8(qos)) != 0 { insertAgeHeap(i, qos: qos) }
   }
 
   private mutating func removeRunHeap(_ i: Int) {
     guard queuedInRunHeap(i) else { return }
     let qos = Int(slots[i].heapClass)
-    let eligible = slots[i].heapEligible
-    let position = Int(slots[i].heapPosition)
-    let count = heapCount(qos, eligible: eligible) - 1
-    if position < count {
-      let moved = heapValue(qos, count, eligible: eligible)
-      repairHeap(moved, from: position, qos: qos, eligible: eligible, count: count)
+    if slots[i].parked {
+      parkedCounts[qos] -= 1
+      slots[i].parked = false
+    } else {
+      removeTree(i, qos: qos)
+      classCounts[qos] -= 1
+      if slots[i].heapPosition != .max { removeAgeHeap(i, qos: qos) }
     }
-    setHeapCount(qos, eligible: eligible, count)
-    if slots[i].userReturnStopped, stoppedCounts[qos] != 0 { stoppedCounts[qos] -= 1 }
     slots[i].heapClass = .max
-    slots[i].heapPosition = .max
-    slots[i].heapEligible = false
   }
 
+  /// Requeue a thread whose ordering keys changed while it stayed runnable
+  /// in the same class.
   private mutating func updateRunHeap(_ i: Int) {
     guard queuedInRunHeap(i) else { return }
     let qos = Int(slots[i].heapClass)
@@ -644,71 +1088,12 @@ public struct BootstrapCPU: ~Copyable {
     insertRunHeap(i, qos: qos)
   }
 
-  private mutating func migrateEligibleRunHeapEntries(_ qos: Int) {
-    guard qos != Int(SchedClass.deadline) else { return }
-    while heapCount(qos, eligible: false) != 0 {
-      let root = heapValue(qos, 0, eligible: false)
-      guard slots[root].virtualStart <= clocks[qos] else { return }
-      removeRunHeap(root)
-      insertRunHeap(root, qos: qos)
-    }
-  }
-
-  private mutating func migrateAllEligibleRunHeapEntries() {
-    for qos in 1...Int(SchedClass.deadline) { migrateEligibleRunHeapEntries(qos) }
-  }
-
-  private func totalRunHeapCount(_ qos: Int) -> Int {
-    Int(eligibleCounts[qos]) + Int(ineligibleCounts[qos])
-  }
-
-  /// Return one queued slot by ordinal within a class, eligible entries first.
-  /// This is an enumeration primitive for rare scans, not dispatcher order:
-  /// each heap only promises its root ordering. It keeps those scans
-  /// proportional to runnable occupancy instead of the fixed slot capacity.
-  private mutating func runHeapEntry(_ qos: Int, ordinal: Int) -> Int {
-    let eligibleCount = Int(eligibleCounts[qos])
-    return ordinal < eligibleCount
-      ? heapValue(qos, ordinal, eligible: true)
-      : heapValue(qos, ordinal - eligibleCount, eligible: false)
-  }
-
-  private mutating func thermalClassOpen(_ qos: Int) -> Bool {
-    guard let limit = thermalLimit(for: UInt8(qos)) else { return true }
-    return thermalService[qos] < limit
-  }
-
-  private mutating func peekBestRunHeapEntry(_ qos: Int) -> Int? {
-    migrateEligibleRunHeapEntries(qos)
-    if heapCount(qos, eligible: true) != 0 { return heapValue(qos, 0, eligible: true) }
-    guard qos != Int(SchedClass.deadline), heapCount(qos, eligible: false) != 0 else { return nil }
-    return heapValue(qos, 0, eligible: false)
-  }
-
-  /// Return the first candidate in exact class order that is not vetoed at
-  /// the user-return boundary. Stopped entries are temporarily removed only
-  /// while probing and then restored; ordinary selections cost one heap-root
-  /// read. Thermal exclusion is class-wide and is checked before the probe.
+  /// The class's next thread unless thermal policy has closed the class.
+  /// Threads stopped at the user-return boundary are parked outside the
+  /// ordering, so this is one tree descent whatever the frozen population.
   private mutating func bestDispatchableRunHeapEntry(_ qos: Int) -> Int? {
-    guard thermalClassOpen(qos),
-      totalRunHeapCount(qos) > Int(stoppedCounts[qos])
-    else { return nil }
-    var skipped = InlineArray<64, UInt8>(repeating: 0)
-    var skippedCount = 0
-    var result: Int?
-    while let root = peekBestRunHeapEntry(qos) {
-      if !slots[root].userReturnStopped {
-        result = root
-        break
-      }
-      removeRunHeap(root)
-      skipped[skippedCount] = UInt8(root)
-      skippedCount += 1
-    }
-    for index in 0..<skippedCount {
-      insertRunHeap(Int(skipped[index]), qos: qos)
-    }
-    return result
+    guard thermalClassOpen(qos) else { return nil }
+    return peekBestRunHeapEntry(qos)
   }
 
   private mutating func account(_ now: UInt64) -> Bool {
@@ -719,11 +1104,11 @@ public struct BootstrapCPU: ~Copyable {
     // Ready threads consume no budget, so their missed releases can be caught
     // up immediately. The running thread cannot: accountInterval reconstructs
     // its budget consumption through every period in the unaccounted span.
-    var initialDeadlineBits = deadlineSlots
+    var initialDeadlineBits = deadlineCount
     while initialDeadlineBits != 0 {
-      let i = initialDeadlineBits.trailingZeroBitCount
+      initialDeadlineBits -= 1
+      let i = deadlineIndex(initialDeadlineBits)
       if slots[i].state == .ready { replenishDeadline(i, at: cursor) }
-      initialDeadlineBits &= initialDeadlineBits - 1
     }
     while cursor < now {
       var end = now
@@ -735,26 +1120,26 @@ public struct BootstrapCPU: ~Copyable {
       }
       // A waiting exhausted deadline thread changes the interactive weight
       // once when its next period begins, even if the timer arrives late.
-      var exhaustedDeadlineBits = deadlineSlots
+      var exhaustedDeadlineBits = deadlineCount
       while exhaustedDeadlineBits != 0 {
-        let i = exhaustedDeadlineBits.trailingZeroBitCount
+        exhaustedDeadlineBits -= 1
+        let i = deadlineIndex(exhaustedDeadlineBits)
         if slots[i].state == .ready && slots[i].deadlineArmed
           && slots[i].remainingBudget == 0
         {
           let release = Self.sum(slots[i].release, slots[i].period)
           if release > cursor { end = min(end, release) }
         }
-        exhaustedDeadlineBits &= exhaustedDeadlineBits - 1
       }
       accountInterval(
         from: cursor, to: end,
         chargeThermal: thermalPolicy == nil || cursor >= thermalWindowStart)
       cursor = end
-      var boundaryDeadlineBits = deadlineSlots
+      var boundaryDeadlineBits = deadlineCount
       while boundaryDeadlineBits != 0 {
-        let i = boundaryDeadlineBits.trailingZeroBitCount
+        boundaryDeadlineBits -= 1
+        let i = deadlineIndex(boundaryDeadlineBits)
         if slots[i].state == .ready { replenishDeadline(i, at: cursor) }
-        boundaryDeadlineBits &= boundaryDeadlineBits - 1
       }
     }
     return true
@@ -771,6 +1156,7 @@ public struct BootstrapCPU: ~Copyable {
     slots[i].remainingBudget = slots[i].budgetCapacity
     slots[i].periodService = 0
     let new = effectiveClass(i)
+    recountResident(i)
     if slots[i].state == .ready || slots[i].state == .running {
       if old != new {
         removeRunHeap(i)
@@ -867,6 +1253,7 @@ public struct BootstrapCPU: ~Copyable {
       slots[i].served = Self.sum(slots[i].served, elapsed)
     }
     if keyReposition { insertRunHeap(i, qos: Int(new)) }
+    recountResident(i)
     slots[i].totalService = Self.sum(slots[i].totalService, elapsed)
     if shouldChargeThermal {
       chargeThermal(SchedClass.deadline, elapsed: deadlineService)
@@ -893,7 +1280,7 @@ public struct BootstrapCPU: ~Copyable {
     guard let i = find(id) else { return nil }
     if slots[i].state == .serving {
       let source = slots[i].servingSource
-      guard source != .max, slots[Int(source)].executor == UInt8(i) else { return nil }
+      guard source != .max, slots[Int(source)].executor == UInt32(i) else { return nil }
       return Int(source)
     }
     return slots[i].executor == .max ? i : nil
@@ -976,6 +1363,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   private mutating func moveClass(_ i: Int, from old: UInt8, to new: UInt8) {
+    recountResident(i)
     guard old != new else { return }
     let runnable = slots[i].state == .ready || slots[i].state == .running
     if runnable {
@@ -1140,7 +1528,9 @@ public struct BootstrapCPU: ~Copyable {
     clusterCapacityPpb: UInt64
   ) -> (request: UInt64, netUsed: UInt64)? {
     let request = reservationPpb(budget, period, deadline)
-    guard request != 0 else { return nil }
+    guard request != 0,
+      slots[i].qos == SchedClass.deadline || deadlineCount < Self.deadlineResidentLimit
+    else { return nil }
     if slots[i].deadlineArmed && period != slots[i].period {
       guard slots[i].qos != SchedClass.deadline, now >= slots[i].release,
         now - slots[i].release >= slots[i].period
@@ -1211,8 +1601,10 @@ public struct BootstrapCPU: ~Copyable {
   public mutating func sleepRunning(now: UInt64) -> Bool {
     guard let i = active, account(now) else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
-    deschedule(i, now: now, freezing: true)
+    // Leave the runnable indexes first: closing the request rewrites the
+    // keys, and a thread on its way out has no position to keep current.
     removeRunHeap(i)
+    deschedule(i, now: now, freezing: true)
     slots[i].state = .sleeping
     return true
   }
@@ -1225,13 +1617,13 @@ public struct BootstrapCPU: ~Copyable {
       slots[i].state == .ready || slots[i].state == .running, account(now)
     else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
+    removeRunHeap(i)
     if active == i {
       deschedule(i, now: now, freezing: true)
     } else {
       closeRequest(i, now: now)
       freezeVirtualPosition(i)
     }
-    removeRunHeap(i)
     slots[i].state = .sleeping
     return true
   }
@@ -1250,8 +1642,8 @@ public struct BootstrapCPU: ~Copyable {
     removeRunHeap(i)
     clearDeadlineSlot(i)
     unlinkID(i)
+    vacate(i)
     slots[i] = Slot()
-    occupiedSlots &= ~(UInt64(1) << UInt64(i))
     return true
   }
 
@@ -1343,108 +1735,92 @@ public struct BootstrapCPU: ~Copyable {
     !slots[i].userReturnStopped && thermalAllows(i)
   }
 
-  /// Find the strongest strictly starved lower-class candidate. Per-class
-  /// ready-age hints give an exact negative answer without touching the
-  /// runnable set: when even the oldest possible resident of a class has not
-  /// strictly exceeded that class's bound, no scan of that class can find a
-  /// candidate. A stale hint costs one scan, which recomputes the minimum;
-  /// the starvation decision itself keeps the exact dispatchBefore order.
+  /// Find the strongest strictly starved lower-class candidate. Each bounded
+  /// class keeps its dispatchable threads ordered by ready time, so the
+  /// longest waiter of a class is that heap's root and the answer reads one
+  /// entry per class. The oldest strictly violated bound wins; between
+  /// classes an equal violation goes to the higher class.
   private mutating func starvationCandidate(now: UInt64, highest: UInt8) -> Int? {
     guard highest > SchedClass.background else { return nil }
     var best: Int?
     var bestWait: UInt64 = 0
     for heapClass in Int(SchedClass.background)..<Int(highest) {
-      let heapClassQos = UInt8(heapClass)
-      let bound = starvationBound(heapClassQos)
-      guard bound != 0, totalRunHeapCount(heapClass) != 0 else { continue }
-      let hint = starvationReadyHints[heapClass]
-      // This is exactly the negation of DispatchKey.starvationWait != 0 for
-      // every thread whose ready time is at or after the hint. Overflow cannot
-      // occur because the subtraction is guarded by now >= hint.
-      if now < hint || now - hint <= bound { continue }
-
-      var oldestQueued = UInt64.max
-      var ordinal = 0
-      while ordinal < totalRunHeapCount(heapClass) {
-        let i = runHeapEntry(heapClass, ordinal: ordinal)
-        ordinal += 1
-        oldestQueued = min(oldestQueued, slots[i].readyAt)
-        guard dispatchEligible(i) else { continue }
-        let qos = effectiveClass(i)
-        guard qos == heapClassQos else { continue }
-        let wait = key(i).starvationWait(now)
-        guard wait != 0 else { continue }
-        guard let old = best else {
-          best = i
-          bestWait = wait
-          continue
-        }
-        if wait > bestWait
-          || (wait == bestWait && dispatchBefore(key(i), key(old), now, highestClass: highest))
-        {
-          best = i
-          bestWait = wait
-        }
+      let bound = starvationBound(UInt8(heapClass))
+      guard bound != 0, ageCounts[heapClass] != 0, thermalClassOpen(heapClass) else { continue }
+      let i = ageEntry(heapClass, 0)
+      let ready = slots[i].readyAt
+      guard now >= ready, now - ready > bound else { continue }
+      let wait = now - ready - bound
+      if best == nil || wait >= bestWait {
+        best = i
+        bestWait = wait
       }
-      // Even a currently stopped or thermally vetoed resident can become
-      // dispatchable later without changing its original waiting age. The
-      // hint therefore remains the oldest queued resident, not merely the
-      // oldest currently eligible one; that is conservative in exactly the
-      // direction that cannot miss a starvation boundary.
-      starvationReadyHints[heapClass] = oldestQueued
     }
     return best
   }
 
-  /// Choose the next runnable slot from the indexed per-class heaps while
-  /// preserving dispatchBefore's cross-class starvation rule. A nonnegative
-  /// starvation result means the returned index received a starvation grant.
-  private mutating func selectQueuedCandidate(now: UInt64) -> (index: Int?, starvation: Bool) {
-    migrateAllEligibleRunHeapEntries()
-    var highest = SchedClass.idle
+  /// Highest class holding a dispatchable thread, Idle when none does.
+  private mutating func highestDispatchableClass() -> UInt8 {
     for reverseQoS in 1...Int(SchedClass.deadline) {
       let qos = Int(SchedClass.deadline) + 1 - reverseQoS
-      guard totalRunHeapCount(qos) > Int(stoppedCounts[qos]), thermalClassOpen(qos)
-      else { continue }
-      highest = UInt8(qos)
-      break
+      if classCounts[qos] != 0, thermalClassOpen(qos) { return UInt8(qos) }
     }
-    guard highest != SchedClass.idle else { return (nil, false) }
-    if highest != SchedClass.deadline,
-      let starved = starvationCandidate(now: now, highest: highest)
-    {
-      return (starved, true)
+    return SchedClass.idle
+  }
+
+  /// First queued thread in dispatchBefore order, where `highest` is the
+  /// class against which lower classes measure starvation. Deadline threads
+  /// come first; then the strongest starved lower-class thread; then the
+  /// best thread of the highest class present.
+  private mutating func firstQueuedCandidate(
+    now: UInt64, highest: UInt8
+  ) -> (index: Int?, starvation: Bool) {
+    if let realtime = bestDispatchableRunHeapEntry(Int(SchedClass.deadline)) {
+      return (realtime, false)
     }
-    for reverseQoS in 1...Int(SchedClass.deadline) {
+    if let starved = starvationCandidate(now: now, highest: highest) { return (starved, true) }
+    for reverseQoS in 2...Int(SchedClass.deadline) {
       let qos = Int(SchedClass.deadline) + 1 - reverseQoS
-      guard totalRunHeapCount(qos) > Int(stoppedCounts[qos]) else { continue }
+      guard classCounts[qos] != 0 else { continue }
       if let candidate = bestDispatchableRunHeapEntry(qos) { return (candidate, false) }
     }
     return (nil, false)
+  }
+
+  /// Choose the next runnable slot from the per-class indexes while
+  /// preserving dispatchBefore's cross-class starvation rule. A true
+  /// starvation result means the returned index received a starvation grant.
+  private mutating func selectQueuedCandidate(now: UInt64) -> (index: Int?, starvation: Bool) {
+    let highest = highestDispatchableClass()
+    guard highest != SchedClass.idle else { return (nil, false) }
+    return firstQueuedCandidate(now: now, highest: highest)
   }
 
   /// Call on wake, block, yield or timer expiry; a preemption before the
   /// end of a request preserves the outstanding virtual deadline.
   public mutating func select(now: UInt64, yield: Bool = false) -> UInt64 {
     guard account(now) else { return running }
-    var selectDeadlineBits = deadlineSlots
+    var selectDeadlineBits = deadlineCount
     while selectDeadlineBits != 0 {
-      let i = selectDeadlineBits.trailingZeroBitCount
+      selectDeadlineBits -= 1
+      let i = deadlineIndex(selectDeadlineBits)
       if slots[i].state == .ready || slots[i].state == .running {
         replenishDeadline(i, at: now)
       }
-      selectDeadlineBits &= selectDeadlineBits - 1
     }
     if let i = active {
       if yield || slots[i].served >= slots[i].slice || !dispatchEligible(i) {
         deschedule(i, now: now)
       } else {
-        if starvationQuantum && totalRunHeapCount(Int(SchedClass.deadline)) == 0 {
+        if starvationQuantum && queuedCount(Int(SchedClass.deadline)) == 0 {
           return running
         }
         // A deadline may interrupt a starvation grant, but the remaining
         // quantum stays owed and keeps its original waiting age.
-        if !starvationQuantum { slots[i].readyAt = now }
+        if !starvationQuantum {
+          slots[i].readyAt = now
+          updateReadyAge(i)
+        }
       }
       slots[i].state = .ready
     }
@@ -1454,51 +1830,110 @@ public struct BootstrapCPU: ~Copyable {
     starvationQuantum = selection.starvation
     let q = Int(effectiveClass(i))
     clocks[q] = max(clocks[q], slots[i].virtualStart)
-    migrateEligibleRunHeapEntries(q)
     slots[i].state = .running
     return running
   }
 
   /// Thermal window renewal is needed only when a runnable resident belongs
-  /// to a capped class. Keep the scan out of line: `nextSliceEnd` is on the
-  /// timer-programming path and its own frame has a strict embedded budget.
+  /// to a capped class; the per-class runnable counts answer that directly.
   @inline(never)
   private mutating func thermalRenewalEnd() -> UInt64? {
     guard let policy = thermalPolicy else { return nil }
-    let boundary = Self.sum(thermalWindowStart, policy.windowNS)
     for qos in 1...Int(SchedClass.deadline) {
-      var ordinal = 0
-      while ordinal < totalRunHeapCount(qos) {
-        let i = runHeapEntry(qos, ordinal: ordinal)
-        if slots[i].state == .ready || slots[i].state == .running,
-          thermalCapPpb(for: effectiveClass(i)) != nil
-        { return boundary }
-        ordinal += 1
+      if queuedCount(qos) != 0, thermalCapPpb(for: UInt8(qos)) != nil {
+        return Self.sum(thermalWindowStart, policy.windowNS)
       }
     }
     return nil
   }
 
-  /// Earliest event caused by a ready competitor. Outlining the scan keeps
-  /// only its result in the public timer-programming frame; `readyEvent` is
-  /// already the exact per-competitor ordering helper.
+  /// Earliest event caused by a ready competitor of the running thread `i`,
+  /// answered from the class indexes instead of visiting each competitor:
+  /// the release of an exhausted deadline resident, an immediate preemption
+  /// by a higher class or an earlier peer, the instant a not-yet-eligible
+  /// peer with an earlier virtual deadline becomes eligible, and the first
+  /// starvation boundary of each lower class. Kept out of line so only its
+  /// result lives in the public timer-programming frame.
   @inline(never)
   private mutating func competitorEventEnd(
     running i: Int, now: UInt64
   ) -> (end: UInt64, hasCompetitor: Bool) {
+    let runningClass = Int(effectiveClass(i))
+    let deadlineClass = Int(SchedClass.deadline)
+    let runningQueued = inRunTree(i)
     var end = UInt64.max
     var hasCompetitor = false
-    for qos in 1...Int(SchedClass.deadline) {
-      var ordinal = 0
-      while ordinal < totalRunHeapCount(qos) {
-        let j = runHeapEntry(qos, ordinal: ordinal)
-        ordinal += 1
-        guard slots[j].state == .ready, dispatchEligible(j) else { continue }
-        hasCompetitor = true
-        end = min(end, readyEvent(j, running: i, now: now))
+
+    for qos in 1...deadlineClass {
+      var competitors = Int(classCounts[qos])
+      if runningQueued, Int(slots[i].heapClass) == qos { competitors -= 1 }
+      guard competitors > 0, thermalClassOpen(qos) else { continue }
+      hasCompetitor = true
+      if qos > runningClass {
+        if !starvationQuantum || qos == deadlineClass { end = now }
+      } else if qos < runningClass {
+        let bound = starvationBound(UInt8(qos))
+        if !starvationQuantum, runningClass != deadlineClass, bound != 0, ageCounts[qos] != 0 {
+          let exactBoundary = Self.sum(slots[ageEntry(qos, 0)].readyAt, bound)
+          let strictBoundary = exactBoundary == .max ? .max : exactBoundary + 1
+          end = min(end, max(now, strictBoundary))
+        }
+      } else if qos == deadlineClass {
+        // Earliest deadline first: any resident ordered before the incumbent.
+        if earlierDeadlineResident(than: i) { end = now }
+      } else if !starvationQuantum {
+        let clock = clocks[qos]
+        let start = slots[i].virtualStart
+        // Peers with an earlier virtual deadline than the incumbent. One
+        // that is already eligible wins now. Otherwise the earliest-starting
+        // one wins at the exact execution instant the class clock, which
+        // advances with the aggregate runnable weight, reaches its start;
+        // until then eligibility keeps it behind the incumbent.
+        let earlier = leastStartBefore(i, qos: qos)
+        if earlier <= clock {
+          end = now
+        } else if start > clock,
+          earlier <= start || leastStartAfter(i, qos: qos) < start
+        {
+          // The incumbent is itself ineligible: any eligible peer, or an
+          // ineligible one that starts sooner, is ahead of it.
+          end = now
+        } else if earlier != .max {
+          let weight = weights[qos]
+          normalizeClassClockRemainder(qos, weight: weight)
+          let wait = Self.realTime(
+            forVirtualDelta: earlier - clock, weight: weight,
+            remainder: clockRemainders[qos])
+          end = min(end, Self.sum(now, wait))
+        }
       }
     }
+
+    // A ready deadline resident that exhausted its budget competes in the
+    // interactive class until its next period releases it.
+    var position = deadlineCount
+    while position != 0 {
+      position -= 1
+      let j = deadlineIndex(position)
+      guard j != i, slots[j].state == .ready, slots[j].deadlineArmed,
+        slots[j].remainingBudget == 0, inRunTree(j),
+        thermalClassOpen(Int(slots[j].heapClass))
+      else { continue }
+      end = min(end, max(now, Self.sum(slots[j].release, slots[j].period)))
+    }
     return (end, hasCompetitor)
+  }
+
+  /// Whether the Deadline class tree holds a thread ordered before `i`.
+  private mutating func earlierDeadlineResident(than i: Int) -> Bool {
+    let qos = Int(SchedClass.deadline)
+    var link = classRoots[qos]
+    while link != .max {
+      let n = Int(link)
+      if n != i, treeBefore(n, i, qos: qos) { return true }
+      link = slots[n].treeLeft
+    }
+    return false
   }
 
   /// A lone ordinary thread is tickless unless thermal policy caps its
@@ -1637,18 +2072,69 @@ extension BootstrapCPU {
   }
 
   private func hasMigrationSlot() -> Bool {
-    occupiedSlots != .max
+    residentCount < capacity
   }
 
-  /// Catch up ready deadline residents using the realtime occupancy mask.
+  /// Catch up ready deadline residents through the dense Deadline index.
   /// Migration observation must see the same release state as dispatch, but
   /// must not pay a scan of empty slots or non-deadline residents for it.
   private mutating func replenishReadyDeadlines(at now: UInt64) {
-    var bits = deadlineSlots
+    var bits = deadlineCount
     while bits != 0 {
-      let i = bits.trailingZeroBitCount
+      bits -= 1
+      let i = deadlineIndex(bits)
       if slots[i].state == .ready { replenishDeadline(i, at: now) }
-      bits &= bits - 1
+    }
+  }
+
+  /// Lift a thread out of the runnable indexes for the rest of one migration
+  /// visit, chaining it for `endMigrationVisit`.
+  private mutating func liftForMigrationVisit(_ i: Int, lifted: inout UInt32, epoch: UInt64) {
+    removeRunHeap(i)
+    guard slots[i].visitEpoch != epoch else { return }
+    slots[i].visitEpoch = epoch
+    slots[i].skipNext = lifted
+    lifted = UInt32(i)
+  }
+
+  /// Start visiting ready threads in dispatch order. The running thread is
+  /// not a migration candidate and does not set the class against which the
+  /// ready threads measure starvation, so it is lifted first.
+  private mutating func beginMigrationVisit(
+    now: UInt64
+  ) -> (highest: UInt8, lifted: UInt32, epoch: UInt64) {
+    replenishReadyDeadlines(at: now)
+    visitEpoch &+= 1
+    var lifted = UInt32.max
+    if let running = active, inRunTree(running) {
+      liftForMigrationVisit(running, lifted: &lifted, epoch: visitEpoch)
+    }
+    return (highestDispatchableClass(), lifted, visitEpoch)
+  }
+
+  /// Next migratable ready thread in dispatch order. Each call costs one
+  /// index query per thread it passes; a thread whose scheduling context is
+  /// on loan to a synchronous-IPC server is passed over, not offered.
+  private mutating func nextMigrationCandidate(
+    now: UInt64, highest: UInt8, lifted: inout UInt32, epoch: UInt64
+  ) -> Int? {
+    while let i = firstQueuedCandidate(now: now, highest: highest).index {
+      liftForMigrationVisit(i, lifted: &lifted, epoch: epoch)
+      if slots[i].state == .ready, slots[i].executor == .max { return i }
+    }
+    return nil
+  }
+
+  /// Return every lifted thread to the runnable indexes.
+  private mutating func endMigrationVisit(_ lifted: UInt32) {
+    var link = lifted
+    while link != .max {
+      let i = Int(link)
+      link = slots[i].skipNext
+      slots[i].skipNext = .max
+      if slots[i].state == .ready || slots[i].state == .running {
+        insertRunHeap(i, qos: Int(effectiveClass(i)))
+      }
     }
   }
 
@@ -1657,31 +2143,11 @@ extension BootstrapCPU {
   /// work for an idle puller; running threads require machine-level quiescing.
   public mutating func readyMigrationCandidate(now: UInt64) -> UInt64? {
     guard account(now) else { return nil }
-    replenishReadyDeadlines(at: now)
-    var highest: UInt8 = SchedClass.idle
-    for heapClass in 1...Int(SchedClass.deadline) {
-      var ordinal = 0
-      while ordinal < totalRunHeapCount(heapClass) {
-        let i = runHeapEntry(heapClass, ordinal: ordinal)
-        if slots[i].state == .ready, dispatchEligible(i) {
-          highest = max(highest, effectiveClass(i))
-        }
-        ordinal += 1
-      }
-    }
-    var best: Int?
-    for heapClass in 1...Int(SchedClass.deadline) {
-      var ordinal = 0
-      while ordinal < totalRunHeapCount(heapClass) {
-        let i = runHeapEntry(heapClass, ordinal: ordinal)
-        ordinal += 1
-        guard slots[i].state == .ready, slots[i].executor == .max, dispatchEligible(i)
-        else { continue }
-        if let old = best, !dispatchBefore(key(i), key(old), now, highestClass: highest) { continue }
-        best = i
-      }
-    }
-    guard let i = best else { return nil }
+    var visit = beginMigrationVisit(now: now)
+    let candidate = nextMigrationCandidate(
+      now: now, highest: visit.highest, lifted: &visit.lifted, epoch: visit.epoch)
+    endMigrationVisit(visit.lifted)
+    guard let i = candidate else { return nil }
     return slots[i].id
   }
 
@@ -1690,46 +2156,27 @@ extension BootstrapCPU {
   /// closure is observational: it may preflight a candidate but must not
   /// mutate this queue. Returns false when the timestamp or an internal
   /// snapshot invariant is rejected; otherwise true even when the closure
-  /// stopped the visit early. Iteration uses the runnable heaps and the
-  /// realtime occupancy mask, never allocation or a scan proportional to
-  /// empty queue storage.
+  /// stopped the visit early. The visit costs one logarithmic index query
+  /// per thread it reaches, so stopping early never pays for the rest of
+  /// the runnable set.
   @discardableResult
   public mutating func forEachReadyMigrationCandidate(
     now: UInt64, _ body: (UInt64, Migration) -> Bool
   ) -> Bool {
     guard account(now) else { return false }
-    replenishReadyDeadlines(at: now)
-    var emitted = UInt64(0)
-    while true {
-      var highest: UInt8 = SchedClass.idle
-      for heapClass in 1...Int(SchedClass.deadline) {
-        var ordinal = 0
-        while ordinal < totalRunHeapCount(heapClass) {
-          let i = runHeapEntry(heapClass, ordinal: ordinal)
-          if slots[i].state == .ready, dispatchEligible(i) {
-            highest = max(highest, effectiveClass(i))
-          }
-          ordinal += 1
-        }
+    var visit = beginMigrationVisit(now: now)
+    var complete = true
+    while let i = nextMigrationCandidate(
+      now: now, highest: visit.highest, lifted: &visit.lifted, epoch: visit.epoch)
+    {
+      guard let migration = migrationSnapshot(slots[i].id, now: now) else {
+        complete = false
+        break
       }
-      var best: Int?
-      for heapClass in 1...Int(SchedClass.deadline) {
-        var ordinal = 0
-        while ordinal < totalRunHeapCount(heapClass) {
-          let i = runHeapEntry(heapClass, ordinal: ordinal)
-          ordinal += 1
-          guard slots[i].state == .ready, slots[i].executor == .max, dispatchEligible(i),
-            emitted & (UInt64(1) << UInt64(i)) == 0
-          else { continue }
-          if let old = best, !dispatchBefore(key(i), key(old), now, highestClass: highest) { continue }
-          best = i
-        }
-      }
-      guard let i = best else { return true }
-      emitted |= UInt64(1) << UInt64(i)
-      guard let migration = migrationSnapshot(slots[i].id, now: now) else { return false }
-      if !body(slots[i].id, migration) { return true }
+      if !body(slots[i].id, migration) { break }
     }
+    endMigrationVisit(visit.lifted)
+    return complete
   }
 
   /// Capture a non-running, non-donated thread for migration. Running threads
@@ -1811,6 +2258,7 @@ extension BootstrapCPU {
   ) -> Bool {
     guard now >= last, Self.migratable(migration.state), migration.thread != 0,
       find(migration.thread) == nil, hasMigrationSlot(), migrationAdmissionValid(migration),
+      migration.qos != SchedClass.deadline || deadlineCount < Self.deadlineResidentLimit,
       virtualSlice(migration.slice, Int(migration.weight) - 17) != 0
     else { return false }
     if migration.reservation == 0 { return true }
@@ -1834,8 +2282,8 @@ extension BootstrapCPU {
     removeRunHeap(i)
     clearDeadlineSlot(i)
     unlinkID(i)
+    vacate(i)
     slots[i] = Slot()
-    occupiedSlots &= ~(UInt64(1) << UInt64(i))
     return true
   }
 
@@ -1913,7 +2361,7 @@ extension BootstrapCPU {
     linkID(i)
     if slot.qos == SchedClass.deadline { markDeadlineSlot(i) }
     if slot.state == .ready { insertRunHeap(i, qos: Int(q)) }
-    occupiedSlots |= UInt64(1) << UInt64(i)
+    occupy(i)
     return true
   }
 }
@@ -1967,16 +2415,16 @@ extension BootstrapCPU {
     guard let i = active, slots[i].executor == .max, service == waiting.service,
       matches(waiting, .receiving), account(now), deliver()
     else { return nil }
-    slots[i].executor = UInt8(waiting.slot)
-    slots[waiting.slot].servingSource = UInt8(i)
+    slots[i].executor = UInt32(waiting.slot)
+    slots[waiting.slot].servingSource = UInt32(i)
     slots[waiting.slot].state = .serving
     return Donation(receiver: waiting, caller: slots[i].id, source: i)
   }
 
   private mutating func outstanding(_ loan: Donation) -> Bool {
     matches(loan.receiver, .serving) && slots[loan.source].id == loan.caller
-      && slots[loan.source].executor == UInt8(loan.receiver.slot)
-      && slots[loan.receiver.slot].servingSource == UInt8(loan.source)
+      && slots[loan.source].executor == UInt32(loan.receiver.slot)
+      && slots[loan.receiver.slot].servingSource == UInt32(loan.source)
   }
 
   private mutating func restore(_ loan: Donation, now: UInt64) {
@@ -2003,4 +2451,17 @@ extension BootstrapCPU {
     restore(loan, now: now)
     return true
   }
+}
+
+/// Caller-pinned storage for one additional thread slot of a scheduler run
+/// queue, with that slot's share of the queue's indexes: its entry in the
+/// slot permutation, one position of every per-class ready-age heap, and two
+/// identity-hash buckets. The contents are private to the
+/// queue that owns the storage.
+public struct SchedulerQueueSlot {
+  fileprivate var slot = BootstrapCPU.Slot()
+  fileprivate var permutation: UInt32 = 0
+  fileprivate var age = InlineArray<7, UInt32>(repeating: 0)
+  fileprivate var buckets = InlineArray<2, UInt32>(repeating: .max)
+  public init() {}
 }

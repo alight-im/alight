@@ -56,6 +56,7 @@ import Testing
 }
 
 @Test func backgroundRecompressionPublishesZstdOrKeepsLz4() {
+  var workspace = ZstdWorkspace()
   var backing = [UInt8](repeating: 0, count: 4096)
   var slots = [CompressedSlot](repeating: .init(), count: 5)
   backing.withUnsafeMutableBufferPointer { bytes in
@@ -73,7 +74,7 @@ import Testing
       }
       #expect(pool.codec(lz4) == .lz4Reclaim)
       var scratch = buffer(4096)
-      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch, table: &table) else {
+      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch, table: &table, workspace: &workspace) else {
         Issue.record("recompress")
         return
       }
@@ -83,7 +84,7 @@ import Testing
       let restoredOK = pool.restore(zstd, into: &restored, tagged: false)
       #expect(restoredOK)
       #expect(restored.data == frame.data)
-      let missing = pool.recompressZstd(lz4, scratch: &scratch, table: &table)
+      let missing = pool.recompressZstd(lz4, scratch: &scratch, table: &table, workspace: &workspace)
       #expect(missing == nil)
       // A periodic sparse frame now gains a real zstd compressed block rather
       // than falling back to a page-sized raw block.
@@ -93,7 +94,7 @@ import Testing
         Issue.record("sparse lz4")
         return
       }
-      guard let sparseRecompressed = pool.recompressZstd(sparseLz4, scratch: &scratch, table: &table)
+      guard let sparseRecompressed = pool.recompressZstd(sparseLz4, scratch: &scratch, table: &table, workspace: &workspace)
       else {
         Issue.record("sparse recompress")
         return
@@ -120,7 +121,7 @@ import Testing
         Issue.record("fragmented lz4")
         return
       }
-      let fragmentedRecompressed = pool.recompressZstd(fragmentedLz4, scratch: &scratch, table: &table)
+      let fragmentedRecompressed = pool.recompressZstd(fragmentedLz4, scratch: &scratch, table: &table, workspace: &workspace)
       #expect(fragmentedRecompressed == nil)
       #expect(pool.codec(fragmentedLz4) == .lz4Reclaim)
       var fragmentedRestored = buffer(4096)
@@ -131,6 +132,7 @@ import Testing
 }
 
 @Test func backgroundRecompressionPreservesColdnessAndFailureDoesNotRefresh() {
+  var workspace = ZstdWorkspace()
   var backing = [UInt8](repeating: 0, count: 4096)
   var slots = [CompressedSlot](repeating: .init(), count: 2)
   backing.withUnsafeMutableBufferPointer { bytes in
@@ -154,7 +156,7 @@ import Testing
         return
       }
       var scratch = buffer(4096)
-      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch, table: &table) else {
+      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch, table: &table, workspace: &workspace) else {
         Issue.record("recompress")
         return
       }
@@ -192,7 +194,7 @@ import Testing
       // The one metadata slot is occupied, so the replacement can never be
       // published. Failed maintenance must leave both the compressed bytes and
       // their coldness unchanged rather than making the page look recently used.
-      #expect(pool.recompressZstd(lz4, scratch: &scratch, table: &table) == nil)
+      #expect(pool.recompressZstd(lz4, scratch: &scratch, table: &table, workspace: &workspace) == nil)
       #expect(pool.codec(lz4) == .lz4Reclaim)
       #expect(pool.accessAge(lz4) == coldAge)
       #expect(pool.recompressCandidate(coldThreshold: coldAge) == lz4)
@@ -230,6 +232,7 @@ import Testing
 
 
 @Test func backgroundCompactorCandidatesReflectCompressedAge() {
+  var workspace = ZstdWorkspace()
   var backing = [UInt8](repeating: 0, count: 4096)
   var slots = [CompressedSlot](repeating: .init(), count: 3)
   backing.withUnsafeMutableBufferPointer { bytes in
@@ -270,7 +273,7 @@ import Testing
       pool.ageCompressedBlocks()
       #expect(pool.recompressCandidate(coldThreshold: 31) == page)
       var scratch = buffer(4096)
-      guard let zstd = pool.recompressZstd(page, scratch: &scratch, table: &table) else {
+      guard let zstd = pool.recompressZstd(page, scratch: &scratch, table: &table, workspace: &workspace) else {
         Issue.record("recompress")
         return
       }
@@ -285,6 +288,7 @@ import Testing
 }
 
 @Test func multiShardCompressedPoolScalesBeyondOneShardAndKeepsCandidatesIndexed() {
+  var workspace = ZstdWorkspace()
   let shardCount = 4
   let slotsPerShard = 64
   var backing = [UInt8](repeating: 0, count: shardCount * 4096)
@@ -328,7 +332,7 @@ import Testing
           // or a change in object-visible representation.
           var recompressionScratch = buffer(4096)
           guard let recompressed = pool.recompressZstd(
-            references[1], scratch: &recompressionScratch, table: &table)
+            references[1], scratch: &recompressionScratch, table: &table, workspace: &workspace)
           else {
             Issue.record("cross-shard recompression")
             return

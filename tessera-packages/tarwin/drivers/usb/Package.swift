@@ -1,0 +1,31 @@
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+  name: "UsbHost", platforms: [.macOS(.v26)],
+  products: [
+    .library(name: "UsbHost", targets: ["UsbHost"]),
+    .library(name: "UsbHID", targets: ["UsbHID"]),
+  ],
+  dependencies: [
+    .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
+    .package(path: "../input"),
+  ],
+  targets: [
+    .target(
+      name: "UsbHost",
+      dependencies: [.product(name: "TarwinDeviceKit", package: "tarwin-device")]),
+    .target(
+      name: "UsbHID",
+      dependencies: [
+        "UsbHost", .product(name: "HIDInput", package: "input"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+      ]),
+    .testTarget(
+      name: "UsbHostTests",
+      dependencies: [
+        "UsbHost", "UsbHID", .product(name: "HIDInput", package: "input"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+      ], path: "tests/UsbHostTests"),
+  ])

@@ -254,8 +254,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// they cannot consume this cluster's frequency. Unknown members are not
   /// errors here because this is a frequency observation rather than a queue
   /// mutation; they simply have no resident execution to provision. Only the
-  /// selected cluster is searched, keeping a per-cluster frequency update
-  /// independent of the size of every other cluster. An unknown cluster fails
+  /// selected cluster's CPUs are asked, each through its identity index, so a
+  /// per-cluster frequency update is independent of the size of every other
+  /// cluster and of the number of threads resident on any CPU. An unknown cluster fails
   /// closed.
   public borrowing func workIntervalFrequencyDemand(
     cluster: UInt32, interval: borrowing WorkInterval, now: UInt64
@@ -270,14 +271,16 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     let demand = interval.frequencyDemandPpb(representative, now: now)
     guard demand != 0 else { return 0 }
 
+    // Ask each cluster CPU's identity index about each demanding member.
+    // The work is bounded by the interval's membership and the cluster's
+    // CPUs; it does not grow with the threads resident on those CPUs.
     var found = false
     var cpuIndex = firstCPU(inCluster: cluster)
     while let i = cpuIndex, !found {
-      // Scan each fixed CPU slot table once. Only occupied resident IDs cost
-      // an interval membership lookup; asking every member against every CPU
-      // would multiply the scan by empty or unrelated slots.
-      cpus[i].heart.pointee.forEachOccupiedSlot { resident in
-        if !found, interval.frequencyDemandPpb(resident, now: now) != 0 {
+      interval.forEachMember { member in
+        if !found, interval.frequencyDemandPpb(member, now: now) != 0,
+          cpus[i].heart.pointee.residence(of: member) != .absent
+        {
           found = true
         }
       }

@@ -809,4 +809,29 @@ final class PowerScaleBenchmarkTests: XCTestCase {
       large, small * 3,
       "cpu-energy lookup cost grew from \(small) to \(large) ns per batch when CPU capacity grew")
   }
+
+  /// A power state change settles one residency counter and writes one event;
+  /// it must not depend on how many cycles the machine has already made.
+  func testPowerStateChangeCostDoesNotGrowWithCompletedCycles() {
+    var machine = SystemPowerStateMachine(
+      bootNow: 0, standby: StandbyPolicy(maintenanceBudget: 10, spuriousLimit: 4))
+    var now: UInt64 = 0
+    var sink: UInt64 = 0
+    let iterations = 400_000
+    let batch = 50_000
+    let times = Self.batches(iterations: iterations, batch: batch) { iteration in
+      now += 3
+      let mode: SleepMode = iteration % 2 == 0 ? .suspendToIdle : .connectedStandby
+      guard let entered = machine.beginSleep(mode, at: now) else { return XCTFail("entry") }
+      sink &+= entered.traceValue
+      now += 5
+      guard let finished = machine.finishSleep(.wake(.interrupt), at: now) else {
+        return XCTFail("finish")
+      }
+      sink &+= finished.event.traceValue
+    }
+    XCTAssertNotEqual(sink, 0)
+    XCTAssertEqual(machine.residency(at: now)?.sleepEntries, UInt64(iterations))
+    Self.checkScale(times, batch: batch, iterations: iterations, "power state change")
+  }
 }
