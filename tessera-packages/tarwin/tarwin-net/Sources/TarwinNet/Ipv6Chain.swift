@@ -1,11 +1,12 @@
 /// IPv6 extension-header chain validation shared by transport demux and
 /// fragment reassembly. The parser implements RFC 8200's option action
 /// bits: unknown options whose action is "skip" do not block delivery,
-/// while options requiring a discard verdict are unsupported here because
-/// this layer cannot originate the required ICMP Parameter Problem itself.
-/// Routing, authentication, mobility and jumbogram processing remain outside
-/// the network stack's supported profile and are never reinterpreted as
-/// ordinary transport bytes.
+/// while options requiring a discard verdict either drop silently or carry
+/// exact evidence for the ICMP Parameter Problem owned by the input pump.
+/// Live routing-header processing, authentication, mobility and jumbograms
+/// remain outside the network stack's supported profile and are never
+/// reinterpreted as ordinary transport bytes; RFC 8200's exact zero-segments
+/// and unrecognized-type behavior is retained.
 enum Ipv6Chain: Equatable {
   /// A transport or other upper-layer protocol starts at `offset`. `end` is
   /// the end of the IPv6 payload, excluding link padding.
@@ -17,8 +18,11 @@ enum Ipv6Chain: Equatable {
   /// A valid packet with No Next Header. There is nothing to demux.
   case noNextHeader(end: Int)
   /// Valid enough to recognize as outside the implemented profile. The
-  /// owner drops it; generating any required ICMP error is composition work.
+  /// owner drops it silently.
   case unsupported
+  /// RFC 8200-required ICMPv6 Parameter Problem evidence. `pointer` is the
+  /// byte offset in the invoking packet named by the error.
+  case parameterProblem(code: UInt8, pointer: Int)
   /// Malformed length, ordering or option encoding.
   case invalid
 }
@@ -26,6 +30,7 @@ enum Ipv6Chain: Equatable {
 private enum Ipv6OptionScan: Equatable {
   case end(Int)
   case unsupported
+  case parameterProblem(code: UInt8, pointer: Int)
   case invalid
 }
 
@@ -54,11 +59,23 @@ private func ipv6OptionHeaderEnd(_ packet: [UInt8], start: Int, end: Int) -> Ipv
     } else {
       // RFC 8200 §4.2: the option type's high two bits specify behavior for
       // an unrecognized option. Only 00 (skip it) permits delivery here;
-      // 01/10/11 all require discard, with ICMP evidence owned above demux.
+      // 01 discards silently, 10 discards with Parameter Problem code 2,
+      // and 11 does the same only for a non-multicast destination. The
+      // pointer names the Option Type byte, not the TLV payload.
       // Known router-alert/jumbo types are deliberately not special-cased:
       // router alert is meaningful to routers, and jumbograms are outside
       // this stack's 16-bit payload-length profile.
-      guard type >> 6 == 0 else { return .unsupported }
+      switch type >> 6 {
+      case 0:
+        break
+      case 1:
+        return .unsupported
+      case 2:
+        return .parameterProblem(code: 2, pointer: position - 2)
+      default:
+        if packet[24] == 0xff { return .unsupported }
+        return .parameterProblem(code: 2, pointer: position - 2)
+      }
     }
     position += length
   }
@@ -77,7 +94,6 @@ func parseIpv6Chain(_ packet: [UInt8]) -> Ipv6Chain {
   var start = 40
   var lastNextField = 6
   var hopByHopSeen = false
-  var destinationSeen = false
 
   while next == 0 || next == 43 || next == 44 || next == 60 {
     switch next {
@@ -92,28 +108,40 @@ func parseIpv6Chain(_ packet: [UInt8]) -> Ipv6Chain {
         next = packet[start]
         start = after
       case .unsupported: return .unsupported
+      case .parameterProblem(let code, let pointer):
+        return .parameterProblem(code: code, pointer: pointer)
       case .invalid: return .invalid
       }
     case 60:
-      // Routing headers are outside the supported profile, so at most one
-      // destination-final header can be meaningful here. A chain with a
-      // routing header is rejected before either of its two permitted
-      // destination headers can be interpreted.
-      guard !destinationSeen else { return .unsupported }
-      destinationSeen = true
+      // RFC 8200 requires destination nodes to accept Destination Options
+      // headers in any order and any number. Their options still receive
+      // exactly the same TLV validation and unknown-action behavior.
       switch ipv6OptionHeaderEnd(packet, start: start, end: end) {
       case .end(let after):
         lastNextField = start
         next = packet[start]
         start = after
       case .unsupported: return .unsupported
+      case .parameterProblem(let code, let pointer):
+        return .parameterProblem(code: code, pointer: pointer)
       case .invalid: return .invalid
       }
     case 43:
-      // Routing headers alter the packet's destination processing. Never
-      // skip one and deliver as though the original destination had been
-      // the final recipient.
-      return .unsupported
+      // This host profile recognizes no Routing Type. RFC 8200 §4.4 then
+      // has exact behavior even without routing-extension support: a
+      // zero-segments-left header is ignored, while a nonzero one discards
+      // with Parameter Problem code 0 pointing at the Routing Type byte.
+      // What it must never do is skip live routing state and deliver as
+      // though the original destination had been final.
+      guard end - start >= 2 else { return .invalid }
+      let after = start + (Int(packet[start + 1]) + 1) * 8
+      guard after <= end, end - start >= 4 else { return .invalid }
+      guard packet[start + 3] == 0 else {
+        return .parameterProblem(code: 0, pointer: start + 2)
+      }
+      lastNextField = start
+      next = packet[start]
+      start = after
     case 44:
       guard end - start >= 8 else { return .invalid }
       return .fragment(offset: start, end: end, lastNextField: lastNextField)

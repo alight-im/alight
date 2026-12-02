@@ -82,7 +82,7 @@ public func decodeUdp(_ bytes: [UInt8], checksumValidated: Bool = false) -> UdpD
       end = payloadEnd
     case .fragment:
       return .fragment
-    case .unsupported:
+    case .unsupported, .parameterProblem:
       return .unsupported
     case .noNextHeader:
       return .unsupported

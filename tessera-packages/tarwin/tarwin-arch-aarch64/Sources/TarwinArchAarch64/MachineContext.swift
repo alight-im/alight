@@ -24,7 +24,12 @@ public enum ArmMachineContextLayout {
   /// keeping the context layout independent of optional-hardware probing.
   public static let gcsPointer = 120
   public static let vectors = 128
-  public static let size = 640
+  /// Exact asynchronous tag-fault evidence consumed at the switch boundary,
+  /// encoded by `armMTETagFaultSnapshot`. Zero means no pending fault. The
+  /// scheduler handles and clears this word before the context is reused as
+  /// evidence for another switch.
+  public static let memoryTagFaults = 640
+  public static let size = 656
   public static let alignment = 16
 
   public static func validStorage(address: UInt64, count: Int) -> Bool {

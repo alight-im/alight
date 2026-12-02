@@ -312,6 +312,43 @@ printf '%s\n' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_write
 printf '%s\n' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_write_smcr>:/,/^$/p')" \
   | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
 
+# Optional MTE primitives and fault synchronization are exact architectural
+# operations. Context switch consumes asynchronous tag-fault state only behind
+# per-CPU control bit one, orders indirect TFSR writes with DSB+ISB before the
+# reads, clears both status registers and stores the snapshot at context word
+# 640 (#0x280). Save/restore use one packed byte per two 16-byte granules.
+context=$(llvm-objdump -d "$out/Entry.o"   | sed -n '/<tarwin_aarch64_context_switch_common>:/,/^$/p')
+printf '%s
+' "$context" | grep -Eiq 'mrs[[:space:]]+x15,[[:space:]]*tpidr_el1'
+printf '%s
+' "$context" | grep -Eq 'ldr[[:space:]]+x15,[[:space:]]*\[x15,[[:space:]]*#0x18\]'
+printf '%s
+' "$context" | grep -Eiq 'tbz[[:space:]]+w15,[[:space:]]*#0x1'
+printf '%s
+' "$context" | grep -Eiq 'dsb[[:space:]]+sy'
+printf '%s
+' "$context" | grep -Eiq 'mrs[[:space:]]+x14,[[:space:]]*tfsre0_el1'
+printf '%s
+' "$context" | grep -Eiq 'mrs[[:space:]]+x16,[[:space:]]*tfsr_el2'
+printf '%s
+' "$context" | grep -Eiq 'msr[[:space:]]+tfsre0_el1,[[:space:]]*xzr'
+printf '%s
+' "$context" | grep -Eiq 'msr[[:space:]]+tfsr_el2,[[:space:]]*xzr'
+printf '%s
+' "$context" | grep -Eq 'str[[:space:]]+x14,[[:space:]]*\[x0,[[:space:]]*#0x280\]'
+printf '%s
+' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_mte_irg>:/,/^$/p')"   | grep -Eq 'irg[[:space:]]+x0,[[:space:]]*x0'
+mtesave=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_mte_save_page_tags>:/,/^$/p')
+mterestore=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_mte_restore_page_tags>:/,/^$/p')
+test "$(printf '%s
+' "$mtesave" | grep -cE '^[[:space:]]+[0-9a-f]+:[[:space:]].*ldg[[:space:]]')" -eq 2
+test "$(printf '%s
+' "$mterestore" | grep -cE '^[[:space:]]+[0-9a-f]+:[[:space:]].*stg[[:space:]]')" -eq 2
+printf '%s
+' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_mte_zero_and_tag>:/,/^$/p')"   | grep -Eq 'stz2g[[:space:]]+x2,'
+printf '%s
+' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_vector_common>:/,/^$/p')"   | grep -Eiq 'msr[[:space:]]+tco,[[:space:]]*#0x0'
+
 # Every callable exported function carries a branch-target pad so composition
 # may map kernel text guarded: forward-edge integrity must not depend on how
 # a call site is constructed.  Data symbols, the vector table itself and the

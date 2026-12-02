@@ -187,6 +187,23 @@ void tarwin_aarch64_mmio_store64(uint64_t address, uint64_t value);
 void tarwin_aarch64_mmio_order(void);
 void tarwin_aarch64_mmio_sync(void);
 
+/* Optional FEAT_MTE primitives, used only after machine-wide feature proof. */
+uint64_t tarwin_aarch64_mte_read_rgsr(void);
+void tarwin_aarch64_mte_write_rgsr(uint64_t value);
+uint64_t tarwin_aarch64_mte_read_gcr(void);
+void tarwin_aarch64_mte_write_gcr(uint64_t value);
+uint64_t tarwin_aarch64_mte_read_tfsr_el2(void);
+void tarwin_aarch64_mte_write_tfsr_el2(uint64_t value);
+uint64_t tarwin_aarch64_mte_read_tfsre0_el1(void);
+void tarwin_aarch64_mte_write_tfsre0_el1(uint64_t value);
+void tarwin_aarch64_mte_write_tco(uint64_t value);
+uint64_t tarwin_aarch64_mte_irg(uint64_t address);
+uint64_t tarwin_aarch64_mte_load_granule_tag(uint64_t address);
+void tarwin_aarch64_mte_store_granule_tag(uint64_t address, uint64_t tag);
+void tarwin_aarch64_mte_zero_and_tag(uint64_t address, uint64_t byteCount, uint64_t tag);
+void tarwin_aarch64_mte_save_page_tags(uint64_t page, uint64_t storage);
+void tarwin_aarch64_mte_restore_page_tags(uint64_t page, uint64_t storage);
+
 /* Scheduler and spin-wait hints. */
 void tarwin_aarch64_wfi(void);
 void tarwin_aarch64_sev(void);

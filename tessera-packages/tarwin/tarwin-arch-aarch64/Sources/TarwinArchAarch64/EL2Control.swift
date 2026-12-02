@@ -22,7 +22,8 @@ public func armKernelRootTTBR1Value(physicalRoot: UInt64) -> UInt64? {
 /// Complete stage-one translation-control state for the fixed Tarwin EL2&0
 /// layout: 48-bit input addresses, 16 KiB granule in both halves, inner-
 /// shareable write-back/write-allocate table walks, no hardware dirty state,
-/// no top-byte ignore and no LPA2 descriptor reinterpretation.
+/// no top-byte ignore until machine-wide MTE evidence selects the exact
+/// data-only tagged-pointer controls, and no LPA2 descriptor reinterpretation.
 ///
 /// `physicalAddressBits` is machine-wide ID evidence. A 52-bit machine is
 /// admitted with a 48-bit output-size field because this implementation
@@ -88,10 +89,13 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     tcr |= UInt64(3) << 28  // SH1.
     tcr |= UInt64(1) << 30  // TG1: 16 KiB.
     if asidBits == 16 { tcr |= UInt64(1) << 36 }  // AS: sixteen-bit ASIDs.
+    if machineWideFeatures.contains(.mte2) {
+      tcr = armMTETranslationControlWrite(current: tcr)
+    }
 
     translationControl = tcr
     translationControl2 = tcr2
-    memoryAttributes = armCacheMair
+    memoryAttributes = machineWideFeatures.contains(.mte2) ? armTaggedCacheMair : armCacheMair
     permissionIndirection = pir
     userPermissionIndirection = pire0
     physicalOutputBits = outputBits

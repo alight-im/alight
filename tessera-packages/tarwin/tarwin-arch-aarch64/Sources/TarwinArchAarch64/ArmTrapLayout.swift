@@ -22,7 +22,8 @@ public enum ArmPerCPUExceptionLayout {
   public static let exceptionStackTop = 0
   public static let exceptionNesting = 8
   public static let userGCS = 16
-  public static let minimumSize = 24
+  public static let memoryTagging = 24
+  public static let minimumSize = 32
   public static let userGCSActive: UInt64 = 1
 }
 

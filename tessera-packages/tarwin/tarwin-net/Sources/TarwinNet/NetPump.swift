@@ -1724,6 +1724,8 @@ public final class NetPump {
     case undeliverable
     /// Failed decode or checksum — dropped silently as the wire requires.
     case malformed
+    /// Valid enough to classify, outside the implemented IPv6/IPv4 profile.
+    case unsupported
     /// A fragment consumed into the reassembly cache; nothing to demux yet.
     case fragmentBuffered
     /// A valid fragment dropped because the bounded cache is full.
@@ -1955,6 +1957,70 @@ public final class NetPump {
     return bytes
   }
 
+  /// Spend one ICMP error-generation token. The bucket refills lazily so a
+  /// quiet interface does no timer work merely to accumulate permission.
+  private func spendIcmpToken(at now: UInt64) -> Bool {
+    if icmpTokens == 0 {
+      let elapsed = now &- icmpLastRefill
+      let refill = icmpErrorRefill == 0 ? icmpErrorCapacity : Int(elapsed / icmpErrorRefill)
+      if refill > 0 {
+        icmpTokens = min(icmpErrorCapacity, refill)
+        icmpLastRefill = now
+      }
+    }
+    guard icmpTokens > 0 else { return false }
+    icmpTokens -= 1
+    icmpLastRefill = icmpLastRefill == 0 ? now : icmpLastRefill
+    return true
+  }
+
+  /// Publish the RFC 8200 Parameter Problem required for an IPv6 extension
+  /// header discard. The error shares ICMP rate limiting and ordinary paced
+  /// egress; publish failure consumes the token exactly like other ICMP
+  /// generation, because retrying control traffic would amplify input.
+  private func emitIpv6ParameterProblemEvidence(
+    _ packet: [UInt8], code: UInt8, pointer: Int, at now: UInt64,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
+    publish: (NetEgress) -> Bool
+  ) {
+    let replyDestination = Array(packet[8..<24])
+    let originalDestination = Array(packet[24..<40])
+    var source: [UInt8]?
+    if let icmp6ErrorSource {
+      guard let selected = icmp6ErrorSource(replyDestination, originalDestination) else { return }
+      source = selected
+    }
+    guard pointer >= 0, pointer <= Int(UInt32.max),
+      let reply = icmp6ParameterProblemPacket(
+        offending: packet, code: code, pointer: UInt32(pointer), hops: 64, source: source),
+      spendIcmpToken(at: now)
+    else { return }
+    let flow = flowKey(
+      family: .v6,
+      source: Array(reply[8..<24]), destination: Array(reply[24..<40]),
+      sourcePort: 0, destinationPort: 0, transportProtocol: 58)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
+    udpPacers[flow] = pacer
+    _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+  }
+
+  /// Re-read extension evidence on a reassembler unsupported verdict. This
+  /// exceptional path is deliberately outside the per-packet fast path; the
+  /// extra parse happens only after delivery has already been rejected.
+  private func emitIpv6ParameterProblemIfNeeded(
+    _ packet: [UInt8], at now: UInt64,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
+    publish: (NetEgress) -> Bool
+  ) {
+    guard packet.first.map({ $0 >> 4 == 6 }) == true,
+      case .parameterProblem(let code, let pointer) = parseIpv6Chain(packet)
+    else { return }
+    emitIpv6ParameterProblemEvidence(
+      packet, code: code, pointer: pointer, at: now,
+      icmp6ErrorSource: icmp6ErrorSource, publish: publish)
+  }
+
   /// UDP port-unreachable generation for the wire path: validates the
   /// datagram header and checksum before spending a rate-limited token.
   /// Returns .undeliverable when a token published the error, nil when the
@@ -1962,6 +2028,7 @@ public final class NetPump {
   /// limiting requires). The error itself is paced like everything else.
   private func udpPortUnreachable(
     _ packet: [UInt8], ipHeader: Int, v6: Bool, at now: UInt64,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
     publish: (NetEgress) -> Bool
   ) -> WireInput? {
     guard packet.count >= ipHeader + 8 else { return nil }
@@ -1987,24 +2054,23 @@ public final class NetPump {
     if field != 0 {
       guard sum == 0xffff else { return nil }
     } else if v6 { return nil }
-    if icmpTokens == 0 {
-      // Refill lazily: elapsed intervals since the last spend.
-      let elapsed = now &- icmpLastRefill
-      let refill = icmpErrorRefill == 0 ? icmpErrorCapacity : Int(elapsed / icmpErrorRefill)
-      if refill > 0 {
-        icmpTokens = min(icmpErrorCapacity, refill)
-        icmpLastRefill = now
-      }
+    var icmp6Source: [UInt8]?
+    if v6, let icmp6ErrorSource {
+      guard
+        let selected = icmp6ErrorSource(
+          Array(packet[a0..<a0 + width]), Array(packet[a0 + width..<a0 + width * 2]))
+      else { return nil }
+      icmp6Source = selected
     }
-    guard icmpTokens > 0 else { return .undeliverable }
-    guard let reply = icmpErrorPacket(offending: packet, kind: .portUnreachable, hops: 64)
+    guard
+      let reply = icmpErrorPacket(
+        offending: packet, kind: .portUnreachable, hops: 64, source: icmp6Source)
     else { return nil }
-    icmpTokens -= 1
-    icmpLastRefill = icmpLastRefill == 0 ? now : icmpLastRefill
+    guard spendIcmpToken(at: now) else { return .undeliverable }
     let flow = flowKey(
       family: v6 ? .v6 : .v4,
-      source: Array(packet[a0 + width..<a0 + width * 2]),
-      destination: Array(packet[a0..<a0 + width]),
+      source: Array(reply[a0..<a0 + width]),
+      destination: Array(reply[a0 + width..<a0 + width * 2]),
       sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
     var pacer = udpPacers[flow] ?? FlowPacer()
     let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
@@ -2038,7 +2104,8 @@ public final class NetPump {
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
-    publish: (NetEgress) -> Bool
+    publish: (NetEgress) -> Bool,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil
   ) -> Int {
     var count = 0
     while !loopbackQueue.isEmpty {
@@ -2050,7 +2117,8 @@ public final class NetPump {
         frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
         permit: permit, initial: initial, initialForPath: initialForPath,
         canPromote: canPromote, accept: accept,
-        datagramPermit: datagramPermit, publish: publish, looped: true)
+        datagramPermit: datagramPermit, publish: publish, looped: true,
+        icmp6ErrorSource: icmp6ErrorSource)
       count += 1
     }
     return count
@@ -2276,7 +2344,8 @@ public final class NetPump {
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
-    publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false
+    publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil
   ) -> WireInput {
     var packet = packet
     switch reassembler.input(packet, at: now) {
@@ -2288,8 +2357,12 @@ public final class NetPump {
       return .fragmentBuffered
     case .full:
       return .reassemblyFull
-    case .invalid, .unsupported:
+    case .invalid:
       return .malformed
+    case .unsupported:
+      emitIpv6ParameterProblemIfNeeded(
+        packet, at: now, icmp6ErrorSource: icmp6ErrorSource, publish: publish)
+      return .unsupported
     }
     guard packet.count >= 20 else { return .malformed }
     let v4 = packet[0] >> 4 == 4
@@ -2310,8 +2383,15 @@ public final class NetPump {
         ipHeader = offset
       case .noNextHeader:
         return .undeliverable
-      case .fragment, .unsupported, .invalid:
+      case .parameterProblem(let code, let pointer):
+        emitIpv6ParameterProblemEvidence(
+          packet, code: code, pointer: pointer, at: now,
+          icmp6ErrorSource: icmp6ErrorSource, publish: publish)
+        return .unsupported
+      case .fragment, .invalid:
         return .malformed
+      case .unsupported:
+        return .unsupported
       }
     }
     inputRawEndpoints(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
@@ -2369,7 +2449,8 @@ public final class NetPump {
       // limited, when the UDP header itself decodes. Anything malformed
       // drops silently as the wire requires.
       if admission == .ignored, let error = udpPortUnreachable(
-        packet, ipHeader: ipHeader, v6: !v4, at: now, publish: publish)
+        packet, ipHeader: ipHeader, v6: !v4, at: now,
+        icmp6ErrorSource: icmp6ErrorSource, publish: publish)
       {
         return error
       }

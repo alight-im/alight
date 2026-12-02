@@ -88,12 +88,26 @@ public struct ArmPerCPUExceptionStack: Sendable {
   @unsafe public func initializeControlWords(
     _ words: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    guard words.count >= 3, let base = words.baseAddress,
+    guard words.count >= 4, let base = words.baseAddress,
       UInt(bitPattern: base) & 7 == 0
     else { return false }
     words[ArmPerCPUExceptionLayout.exceptionStackTop / 8] = stackTop
     words[ArmPerCPUExceptionLayout.exceptionNesting / 8] = 0
     words[ArmPerCPUExceptionLayout.userGCS / 8] = 0
+    words[ArmPerCPUExceptionLayout.memoryTagging / 8] = 0
+    return true
+  }
+
+  /// Publish the exact MTE exception-control byte set computed by
+  /// `armMTEExceptionControl`. This word is local CPU control state, not a
+  /// feature proof: composition may set bit zero only after machine-wide MTE
+  /// admission, tagged MAIR/TCR state and synchronous kernel checking are all
+  /// programmed, and may set bit one only when asynchronous user modes can run.
+  @unsafe public func writeMemoryTaggingControl(
+    _ words: UnsafeMutableBufferPointer<UInt64>, value: UInt64
+  ) -> Bool {
+    guard words.count >= 4, armMTEExceptionControlValid(value) else { return false }
+    words[ArmPerCPUExceptionLayout.memoryTagging / 8] = value
     return true
   }
 }
