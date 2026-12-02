@@ -29,12 +29,12 @@ public func hashOperation(
   _ capacity: UInt64, _ key: UInt64, _ value: UInt64, _ hash: UInt64, _ op: HashOp,
   _ get: (UInt64) -> HashEntry, _ put: (UInt64, HashEntry) -> Void
 ) -> HashReply {
-  if capacity == 0 || capacity > ProbeLimit.entries || (capacity & (capacity - 1)) != 0 {
+  if capacity == 0 || capacity > ProbeLimit.entries {
     return HashReply(status: .full, value: 0)
   }
   let limit = capacity < 64 ? capacity : UInt64(64)
   var free = capacity
-  var index = hash & (capacity - 1)
+  var index = hash % capacity
   var n: UInt64 = 0
   while n < limit {
     let item = get(index)
@@ -48,7 +48,7 @@ public func hashOperation(
     }
     if item.state != .present && free == capacity { free = index }
     if item.state == .empty { break }
-    index = (index + 1) & (capacity - 1)
+    index = index + 1 == capacity ? 0 : index + 1
     n += 1
   }
   if op != .insert { return HashReply(status: .absent, value: 0) }

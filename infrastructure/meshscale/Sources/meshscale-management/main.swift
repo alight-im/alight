@@ -1,0 +1,107 @@
+import Foundation
+import KwiftLog
+import KwiftLogShipping
+import MeshScaleCore
+import MeshScaleManagement
+import NIOPosix
+
+/// `meshscale-management` — the MeshScale control plane.
+///
+///   MESH_ADMIN_TOKEN     admin credential        (required)
+///   MESH_MGMT_HOST       bind address            (default ::)
+///   MESH_MGMT_PORT       bind port               (default 8081)
+///   MESH_TLS_CERT        PEM chain; with MESH_TLS_KEY serves over TLS
+///   MESH_TLS_KEY         PEM private key
+///   MESH_SIGNAL_URL      advertised signal       (default [::1]:8082)
+///   MESH_RELAY_URL       advertised relay        (default none)
+///   MESH_DNS_ZONE        magic dns zone          (default mesh)
+///   MESH_DNS_UPSTREAM    comma-list of upstreams (default 2606:4700:4700::1111,2001:4860:4860::8888)
+///   MESH_POOL            overlay cidr            (default fd6d:6573:6800::/48)
+///   MESH_STATE_DIR       registry snapshot dir   (default $STATE_DIRECTORY,
+///                                                  systemd's; unset: in memory)
+///   MESH_NAME            federation name         (default hostname)
+///   MESH_ID              stable mesh identity    (generated once per boot
+///                                                  unless set — set it in
+///                                                  production)
+///   MESH_ENDPOINT        public base URL partners pull maps from
+///                                                  (required to federate)
+///   MESH_FED_SECRET      shared secret for federation offers on meshes
+///                                                  not gated by TCS
+///   TCS_ADDRESS          tcsd URL; set to accept TCS tokens at enroll
+///   TCS_PROJECT          optional required tcsd project
+///   TCS_TOKEN            this control plane's TCS service token — needed
+///                        for iam/simulate federation permission checks
+///   MESH_LOG_URL         a log service to send entries to as well as
+///                        standard error; MESH_LOG_TOKEN its bearer token
+let env = ProcessInfo.processInfo.environment
+let logShipper = HTTPLogShipper.install(endpoint: env["MESH_LOG_URL"], token: env["MESH_LOG_TOKEN"])
+
+guard (env["MESH_TLS_CERT"] == nil) == (env["MESH_TLS_KEY"] == nil) else {
+  #log(.error, "TLS needs both MESH_TLS_CERT and MESH_TLS_KEY", in: "meshscale.mgmt")
+  exit(2)
+}
+guard let adminToken = env["MESH_ADMIN_TOKEN"], !adminToken.isEmpty else {
+  #log(.error, "MESH_ADMIN_TOKEN is required", in: "meshscale.mgmt")
+  exit(2)
+}
+
+let pool = env["MESH_POOL"].flatMap(IPPrefix.init(cidr:)) ?? AddressAllocator.defaultPool
+let dns = DNSConfig(
+  zone: env["MESH_DNS_ZONE"] ?? "mesh",
+  upstreams: (env["MESH_DNS_UPSTREAM"] ?? "2606:4700:4700::1111,2001:4860:4860::8888")
+    .split(separator: ",").map { String($0) })
+
+var tcsBridge: TCSBridge?
+if let tcsAddress = env["TCS_ADDRESS"], let url = URL(string: tcsAddress) {
+  tcsBridge = TCSBridge(
+    address: url, requiredProject: env["TCS_PROJECT"],
+    serviceToken: env["TCS_TOKEN"])
+  #log(.info, "tcs bridge enabled", in: "meshscale.mgmt") {
+    "tcs" => tcsAddress
+  }
+}
+
+/// A federatable mesh needs a stable identity and a reachable endpoint.
+/// Without `MESH_ENDPOINT` the control plane runs standalone.
+var identity: MeshDescriptor?
+if let endpoint = env["MESH_ENDPOINT"] {
+  let descriptor = MeshDescriptor(
+    id: env["MESH_ID"].map(MeshID.init(rawValue:)) ?? MeshID(),
+    name: env["MESH_NAME"] ?? ProcessInfo.processInfo.hostName,
+    endpoint: endpoint, pool: pool, dnsZone: dns.zone)
+  identity = descriptor
+  #log(.info, "federation enabled", in: "meshscale.mgmt") {
+    "mesh" => descriptor.name
+    "endpoint" => endpoint
+  }
+}
+
+let stateDirectory = env["MESH_STATE_DIR"] ?? env["STATE_DIRECTORY"]
+let registry = try PeerRegistry(
+  dns: dns, pool: pool,
+  store: stateDirectory.map { try RegistryStore(directory: URL(filePath: $0)) })
+if let stateDirectory {
+  #log(.info, "registry persisted", in: "meshscale.mgmt") { "directory" => stateDirectory }
+} else {
+  #log(.warning, "no MESH_STATE_DIR: the registry lives in memory", in: "meshscale.mgmt")
+}
+let service = ManagementService(
+  registry: registry,
+  configuration: .init(
+    host: env["MESH_MGMT_HOST"] ?? "::",
+    port: Int(env["MESH_MGMT_PORT"] ?? "8081") ?? 8081,
+    adminToken: adminToken,
+    mesh: .init(
+      signalURL: env["MESH_SIGNAL_URL"] ?? "[::1]:8082",
+      relayURL: env["MESH_RELAY_URL"],
+      dns: dns, pool: pool),
+    tcsBridge: tcsBridge,
+    identity: identity,
+    federationSecret: env["MESH_FED_SECRET"],
+    tlsCertificate: env["MESH_TLS_CERT"], tlsPrivateKey: env["MESH_TLS_KEY"]))
+
+if let logShipper {
+  try await logShipper.sending { try await service.run() }
+} else {
+  try await service.run()
+}

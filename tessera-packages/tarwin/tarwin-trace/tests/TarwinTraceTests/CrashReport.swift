@@ -56,4 +56,45 @@ func crashReportTruncatesOnlyFramesAndMarksThatTruncation() {
   fixture = CrashFixture()
   fixture.applicationIdentifierBytes = 129
   #expect(!captureCrashReport(fixture, capacity: 4096, put: { _, _ in }, persist: {}))
+  fixture = CrashFixture()
+  fixture.developerMode = 2
+  #expect(!captureCrashReport(fixture, capacity: 4096, put: { _, _ in }, persist: {}))
+}
+
+@Test
+func crashReportValidationRejectsNoncanonicalOrderAndInconsistentFrameCounts() {
+  var ordered = [UInt8](repeating: 0, count: 32)
+  var writer = CrashReportWriter(capacity: 32)
+  let orderedBegan = writer.begin({ ordered[Int($0)] = $1 }, {})
+  #expect(orderedBegan)
+  let empty: (UInt64) -> UInt8 = { _ in 0 }
+  let sectionWritten = writer.section(2, 0, empty, { ordered[Int($0)] = $1 })
+  #expect(sectionWritten)
+  let committed = writer.commit({ ordered[Int($0)] = $1 }, {})
+  #expect(committed)
+  #expect(crashReportSize(32, { ordered[Int($0)] }) == 0)
+
+  var canonical = [UInt8](repeating: 0, count: 106)
+  let canonicalWritten = captureCrashReport(
+    CrashFixture(), capacity: 106, put: { canonical[Int($0)] = $1 }, persist: {})
+  #expect(canonicalWritten)
+  var inconsistent = [UInt8](repeating: 0, count: 106)
+  var rewrite = CrashReportWriter(capacity: 106)
+  let rewriteBegan = rewrite.begin({ inconsistent[Int($0)] = $1 }, {})
+  #expect(rewriteBegan)
+  let fixed = rewrite.section(1, 40, { canonical[17 + Int($0)] }, { inconsistent[Int($0)] = $1 })
+  let application = rewrite.section(2, 4, { canonical[62 + Int($0)] }, { inconsistent[Int($0)] = $1 })
+  let team = rewrite.section(3, 3, { canonical[71 + Int($0)] }, { inconsistent[Int($0)] = $1 })
+  let registers = rewrite.section(4, 2, { canonical[79 + Int($0)] }, { inconsistent[Int($0)] = $1 })
+  let frames = rewrite.section(
+    5, 20,
+    { index in
+      // Declared frame count two, stored count one, but space for two frames.
+      if index == 2 { return 1 }
+      return canonical[86 + Int(index)]
+    }, { inconsistent[Int($0)] = $1 })
+  #expect(fixed && application && team && registers && frames)
+  let rewriteCommitted = rewrite.commit({ inconsistent[Int($0)] = $1 }, {})
+  #expect(rewriteCommitted)
+  #expect(crashReportSize(106, { inconsistent[Int($0)] }) == 0)
 }

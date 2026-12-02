@@ -1,0 +1,10 @@
+row w9=0 outpos w27=0 poolcur x25=16fdfd3eb mask=ff distcur x10=16fdfd3f5
+row w9=1 outpos w27=8 poolcur x25=16fdfd3f3 mask=00 distcur x10=16fdfd3f5
+row w9=2 outpos w27=16 poolcur x25=16fdfd3f3 mask=00 distcur x10=16fdfd3f5
+row w9=3 outpos w27=24 poolcur x25=16fdfd3f3 mask=01 distcur x10=16fdfd3f5
+row w9=4 outpos w27=32 poolcur x25=16fdfd3f4 mask=01 distcur x10=16fdfd3f5
+row w9=5 outpos w27=40 poolcur x25=16fdfd3f5 mask=00 distcur x10=16fdfd3f5
+row w9=6 outpos w27=48 poolcur x25=16fdfd3f5 mask=00 distcur x10=16fdfd3f5
+row w9=7 outpos w27=56 poolcur x25=16fdfd3f5 mask=00 distcur x10=16fdfd3f5
+row w9=8 outpos w27=64 poolcur x25=16fdfd3f5 mask=00 distcur x10=16fdfd3f5
+row w9=9 outpos w27=72 poolcur x25=16fdfd3f5 mask=00 distcur x10=16fdfd3f5

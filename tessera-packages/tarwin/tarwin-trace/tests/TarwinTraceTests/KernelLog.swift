@@ -1,6 +1,34 @@
 import TarwinTrace
 import Testing
 
+@Test func kernelLogCategoriesAndLevelsMatchTheSpecExactly() {
+  let categories: [KernelCategory] = [
+    .boot, .sched, .vm, .alloc, .ipc, .loader, .security, .device, .block, .trfs,
+    .net, .gpu, .hypervisor, .power, .thermal, .probe, .panic,
+  ]
+  #expect(categories.count == 17)
+  for index in 0..<categories.count {
+    #expect(categories[index].rawValue == UInt8(index))
+  }
+  let levels: [KernelLogLevel] = [.trace, .debug, .info, .notice, .warning, .error, .fault]
+  #expect(levels.count == 7)
+  for index in 0..<levels.count {
+    #expect(levels[index].rawValue == UInt8(index))
+  }
+}
+
+@Test func kernelLogSubsystemIsCanonicalAndAllocationFreeBytes() {
+  #expect(KernelLogSubsystem.byteCount == 14)
+  let expected: [UInt8] = [116, 101, 115, 115, 101, 114, 97, 46, 107, 101, 114, 110, 101, 108]
+  var emitted: [UInt8] = []
+  KernelLogSubsystem.write { emitted.append($0) }
+  #expect(emitted == expected)
+  for index in 0..<UInt64(expected.count) {
+    #expect(KernelLogSubsystem.byte(index) == expected[Int(index)])
+  }
+  #expect(KernelLogSubsystem.byte(14) == 0 && KernelLogSubsystem.byte(.max) == 0)
+}
+
 @Test func logFilterSkipsWorkAndPublishesBoundedPrivateBytes() {
   var filter = KernelLogFilter(defaultLevel: .warning)
   filter.set(.security, minimum: .info)
@@ -41,4 +69,125 @@ import Testing
   for _ in 1..<64 { #expect(emit(.vm, .warning, length: 1) == .stored) }
   #expect(emit(.panic, .fault, length: .max) == .full)
   #expect(head == 64 && samples == 64 && reads == 319 && log.dropped == 1)
+}
+
+@Test func kernelLogWireIsCanonicalAndByteProducerPublishesWholeSlots() {
+  let filter = KernelLogFilter(defaultLevel: .trace)
+  var log = KernelLogProducer(capacity: 64)
+  var slots = [UInt8](repeating: 0xff, count: 64 * Int(KernelLogWireLayout.recordBytes))
+  var writes = 0
+  var head: UInt64 = 0
+  let stored = log.recordBytes(
+    .security, .error, filter: filter,
+    monotonic: { 0x0102 }, length: 300,
+    readByte: { UInt8(0x80 + Int($0 % 16)) }, tail: { 0 },
+    writeByte: { slot, index, byte in
+      writes += 1
+      slots[Int(slot) * Int(KernelLogWireLayout.recordBytes) + Int(index)] = byte
+    },
+    publish: { head = $0 })
+  #expect(stored == .stored)
+  #expect(writes == Int(KernelLogWireLayout.recordBytes) && head == 1)
+  let first = Array(slots[0..<Int(KernelLogWireLayout.recordBytes)])
+  guard let parsed = parseKernelLogRecord({ first[Int($0)] }) else {
+    Issue.record("parse")
+    return
+  }
+  #expect(parsed.monotonicNanos == 0x0102 && parsed.category == .security)
+  #expect(parsed.level == .error && parsed.length == 256 && parsed.truncated)
+  #expect(parsed.bytes[0] == 0x80 && parsed.bytes[255] == 0x8f)
+  #expect(slots[Int(KernelLogWireLayout.recordBytes)...].allSatisfy { $0 == 0xff })
+
+  var damaged = first
+  damaged[32 + 255] = 0
+  damaged[4] = 255
+  #expect(parseKernelLogRecord({ damaged[Int($0)] }) == nil)
+  damaged = first
+  damaged[17] = 1
+  #expect(parseKernelLogRecord({ damaged[Int($0)] }) == nil)
+}
+
+@Test func kernelLogWireRejectsNonzeroBytesAfterAShortMessage() {
+  let entry = KernelLogEntry(
+    monotonicNanos: 1, category: .boot, level: .info, length: 2, truncated: false)
+  var bytes = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+  encodeKernelLogRecord(entry, { bytes[Int($0)] = $1 })
+  bytes[32] = 65
+  bytes[33] = 66
+  #expect(parseKernelLogRecord({ bytes[Int($0)] }) != nil)
+  bytes[34] = 1
+  #expect(parseKernelLogRecord({ bytes[Int($0)] }) == nil)
+}
+
+@Test func kernelLogDrainValidatesBeforeTailAndHonorsLoggerBackpressure() {
+  let filter = KernelLogFilter(defaultLevel: .trace)
+  var producer = KernelLogProducer(capacity: 64)
+  var slots = [UInt8](repeating: 0, count: 64 * Int(KernelLogWireLayout.recordBytes))
+  var head: UInt64 = 0
+  let written = producer.recordBytes(
+    .probe, .warning, filter: filter, monotonic: { 44 }, length: 3,
+    readByte: { UInt8(65 + Int($0)) }, tail: { 0 },
+    writeByte: { slot, index, byte in
+      slots[Int(slot) * Int(KernelLogWireLayout.recordBytes) + Int(index)] = byte
+    }, publish: { head = $0 })
+  #expect(written == .stored && head == 1)
+
+  guard var drain = KernelLogDrain(capacity: 64) else {
+    Issue.record("drain creation")
+    return
+  }
+  var delivered: [(KernelCategory, KernelLogLevel, UInt16, UInt8)] = []
+  var tails: [UInt64] = []
+  func copy(_ slot: UInt64, _ index: UInt64) -> UInt8? {
+    slots[Int(slot) * Int(KernelLogWireLayout.recordBytes) + Int(index)]
+  }
+  var accept = false
+  let first = drain.step(
+    head: head, copyByte: copy,
+    sink: { entry in
+      #expect(entry.monotonicNanos == 44 && entry.length == 3)
+      return accept
+    }, releaseTail: { tails.append($0) })
+  #expect(first == .backpressure && drain.consumed == 0 && tails.isEmpty)
+
+  accept = true
+  let second = drain.step(
+    head: head, copyByte: copy,
+    sink: { entry in
+      delivered.append((entry.category, entry.level, entry.length, entry.bytes[2]))
+      return true
+    }, releaseTail: { tails.append($0) })
+  #expect(second == .progress)
+  #expect(delivered.count == 1)
+  #expect(delivered[0].0 == .probe && delivered[0].1 == .warning)
+  #expect(delivered[0].2 == 3 && delivered[0].3 == 67)
+  #expect(drain.consumed == 1 && tails == [1])
+  #expect(
+    drain.step(head: head, copyByte: copy, sink: { _ in true }, releaseTail: { tails.append($0) })
+      == .empty)
+}
+
+@Test func kernelLogDrainRejectsMalformedSlotsAndImpossibleHeadsWithoutSkippingThem() {
+  let entry = KernelLogEntry(
+    monotonicNanos: 9, category: .boot, level: .info, length: 1, truncated: false)
+  var slot = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+  encodeKernelLogRecord(entry, { slot[Int($0)] = $1 })
+  slot[32 + 1] = 1  // Noncanonical payload padding.
+
+  guard var drain = KernelLogDrain(capacity: 64) else {
+    Issue.record("drain creation")
+    return
+  }
+  var tails: [UInt64] = []
+  let malformed = drain.step(
+    head: 1, copyByte: { copiedSlot, index in copiedSlot == 0 ? slot[Int(index)] : nil },
+    sink: { _ in true }, releaseTail: { tails.append($0) })
+  #expect(malformed == .invalid && drain.consumed == 0 && tails.isEmpty)
+  #expect(
+    drain.step(
+      head: 66, copyByte: { _, _ in 0 }, sink: { _ in true }, releaseTail: { _ in }) == .invalid)
+  switch KernelLogDrain(capacity: 63) {
+  case .some: Issue.record("invalid drain capacity accepted")
+  case .none: break
+  }
 }

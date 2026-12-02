@@ -1,0 +1,29 @@
+# LZBITMAP mode-array corpus (lldb live trace — lzbitmap_decode_rle_unsafe call0 output)
+# cap=64 always: the interleaved nibble stream RLE-decodes to a 64-entry array.
+# input -> decoded mode array (hex bytes, one nibble value per byte)
+row2pos0:      0503040403 then 3s   (4s at indices 2,3)
+row3pos0:      0503030404 03 then 3s (4s at indices 3,4)
+row4pos0:      0503030304 04 then 3s (4s at indices 4,5)
+row5pos0:      0503030303 0404 3s    (4s at indices 5,6)
+row6pos0:      0503030303 030404 3s  (4s at indices 6,7)
+lit2lit5:      05 03 04 04 03 06 03 03 04 03 3s  (4@2,3; 6@5; 4@8)
+lit2lit3same:  05 03 04 03 04 03 3s            (4@2,4; 3@3)
+lit2lit3diff:  05 03 04 04 04 03 3s            (4@2,3,4)
+allsame41:     04 then 3s                      (4@0 only)
+allzero:       04 then 3s                      (4@0 only — identical to allsame41!)
+lit2pos3:      05 03 04 04 03 3s               (same as row2pos0 — position-in-row irrelevant to modes)
+
+# KEY FACTS from the live trace:
+# 1. lzbitmap_decode_rle_unsafe operates on BYTES (16-byte SIMD copies),
+#    escape byte value 0x0f — NOT 0xff: fill byte = byte before the escape,
+#    run = 3+count, count chains while count == 0x0f.
+# 2. The source passed to it is the DEINTERLEAVED nibble stream, one nibble
+#    per byte, in interleave order lo0,hi0,lo1,hi1,... of the raw secC bytes
+#    (verified: row3pos0 raw secC 35 43 34 ff ff 0a ... -> buffer
+#    05 03 03 04 04 03 0f 0f 0f 0f 0a ...).
+# 3. The first rle decode produces the 64-entry array above. Only ONE rle
+#    call happens for sparse vectors — literals/masks are consumed by other
+#    machinery (not this helper) or from the same decoded stream.
+# 4. allzero and allsame41 produce IDENTICAL arrays -> modes are structural,
+#    content-independent: mode 3 = repeat/copy row, the first entry (4 or 5)
+#    describes the literal-anchor row.

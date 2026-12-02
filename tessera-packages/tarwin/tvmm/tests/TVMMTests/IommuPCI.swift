@@ -1,0 +1,420 @@
+import Testing
+
+@testable import TVMM
+
+private func iommuMachine(maxMappings: Int = 8) -> VirtioIommuMachine {
+  VirtioIommuMachine(
+    inputStart: 0, inputEnd: 0xffff_ffff, domainStart: 1, domainEnd: 64,
+    pageSize: 4096, maxMappingsPerDomain: maxMappings,
+    ram: GuestAperture(base: 0, length: 1 << 20))!
+}
+
+private func iommuRequest(_ type: UInt8, _ body: [(offset: Int, value: UInt64, width: Int)], length: Int)
+  -> [UInt8]
+{
+  var bytes = [UInt8](repeating: 0, count: length)
+  bytes[0] = type
+  for field in body {
+    for index in 0..<field.width {
+      bytes[field.offset + index] = UInt8(truncatingIfNeeded: field.value >> UInt64(index * 8))
+    }
+  }
+  return bytes
+}
+
+private func attachRequest(domain: UInt32, endpoint: UInt32, flags: UInt64 = 0, reserved: UInt8 = 0)
+  -> [UInt8]
+{
+  var request = iommuRequest(
+    1,
+    [(4, UInt64(domain), 4), (8, UInt64(endpoint), 4), (12, flags, 4)],
+    length: 20)
+  request[16] = reserved
+  return request
+}
+
+private func mapRequest(domain: UInt32, start: UInt64 = 0x1000, end: UInt64 = 0x1fff,
+  physical: UInt64 = 0x4000, flags: UInt64 = 3) -> [UInt8]
+{
+  iommuRequest(
+    3,
+    [(4, UInt64(domain), 4), (8, start, 8), (16, end, 8), (24, physical, 8), (32, flags, 4)],
+    length: 36)
+}
+
+private func unmapRequest(domain: UInt32, start: UInt64 = 0x1000, end: UInt64 = 0x1fff) -> [UInt8]
+{
+  iommuRequest(
+    4,
+    [(4, UInt64(domain), 4), (8, start, 8), (16, end, 8)],
+    length: 28)
+}
+
+private func detachRequest(domain: UInt32, endpoint: UInt32, reserved: UInt8 = 0) -> [UInt8] {
+  var request = iommuRequest(
+    2,
+    [(4, UInt64(domain), 4), (8, UInt64(endpoint), 4)],
+    length: 16)
+  request[12] = reserved
+  return request
+}
+
+private func exists(_ endpoint: UInt32) -> Bool { endpoint == 8 || endpoint == 9 }
+
+@Test func virtioIommuAttachMapUnmapAndDetachCommitExactSnapshots() {
+  var machine = iommuMachine()
+  var snapshots: [[VirtioIommuDomainState]] = []
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool {
+    snapshots.append(domains)
+    return true
+  }
+
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(machine.domains.count == 1 && machine.domains[0].endpoints == [8])
+  #expect(snapshots.count == 1 && snapshots[0].count == 1)
+
+  #expect(
+    machine.command(
+      mapRequest(domain: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(machine.domains[0].translations.maps.count == 1)
+  let translation = machine.domains[0].translations.maps[0]
+  #expect(
+    translation.start == 0x1000 && translation.end == 0x1fff
+      && translation.physical == 0x4000 && translation.flags == 3)
+
+  #expect(
+    machine.command(
+      unmapRequest(domain: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(machine.domains[0].translations.maps.isEmpty)
+
+  #expect(
+    machine.command(
+      detachRequest(domain: 1, endpoint: 8, reserved: 99), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(machine.domains.isEmpty)
+}
+
+@Test func virtioIommuMovesEndpointsWithoutDuplicationAndRejectsBeforeEffects() {
+  var machine = iommuMachine()
+  var installAllowed = true
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { installAllowed }
+
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 9), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(machine.domains.count == 1 && machine.domains[0].endpoints == [8, 9])
+
+  #expect(
+    machine.command(
+      attachRequest(domain: 2, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(machine.domains.count == 2)
+  #expect(machine.domains[0].endpoints == [9] && machine.domains[1].endpoints == [8])
+
+  installAllowed = false
+  #expect(
+    machine.command(
+      attachRequest(domain: 3, endpoint: 9), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 3)
+  #expect(machine.domains.count == 2)
+  #expect(machine.domains[0].endpoints == [9] && machine.domains[1].endpoints == [8])
+
+  #expect(
+    machine.command(
+      attachRequest(domain: 3, endpoint: 9, flags: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 4)
+  #expect(
+    machine.command(
+      attachRequest(domain: 65, endpoint: 9), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 5)
+  #expect(
+    machine.command(
+      attachRequest(domain: 3, endpoint: 10), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 6)
+  #expect(machine.domains.count == 2)
+}
+
+@Test func virtioIommuMapValidationAndMalformedFramesHaveNoDeviceEffects() {
+  var machine = iommuMachine()
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+
+  #expect(
+    machine.command(
+      mapRequest(domain: 1), mapUnmapNegotiated: false,
+      endpointExists: exists, install: install) == 2)
+  #expect(
+    machine.command(
+      mapRequest(domain: 2), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 6)
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, end: 0x1_0000_0000), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 5)
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, flags: 4), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 4)
+  #expect(machine.domains.count == 1 && machine.domains[0].translations.maps.isEmpty)
+
+  #expect(
+    machine.command(
+      [9, 0, 0, 0], mapUnmapNegotiated: true, endpointExists: exists, install: install) == nil)
+  #expect(
+    machine.command(
+      Array(attachRequest(domain: 1, endpoint: 8).dropLast()), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == nil)
+}
+
+private final class IommuHostFixture: IommuHost {
+  let ram = GuestAperture(base: 0, length: 1 << 20)
+  var memory: [UInt64: UInt8] = [:]
+  var installed: [[VirtioIommuDomainState]] = []
+  var installResult = true
+
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool { true }
+  func reset() -> Bool { true }
+  func setBusMaster(_ enabled: Bool) -> Bool { true }
+  func withPinnedPayload(_ spans: [Segment], _ body: () -> QueueTransfer) -> QueueTransfer {
+    body()
+  }
+  func readByte(_ address: UInt64) -> UInt8 { memory[address] ?? 0 }
+  func writeByte(_ address: UInt64, _ value: UInt8) { memory[address] = value }
+  func endpointExists(_ endpoint: UInt32) -> Bool { endpoint == 8 }
+  func installTranslations(_ domains: [VirtioIommuDomainState]) -> Bool {
+    installed.append(domains)
+    return installResult
+  }
+  func schedule(waitingForHost: Bool) {}
+  func inject(message: UInt64, data: UInt32) -> Bool { true }
+  func setINTx(asserted: Bool) {}
+  func load16Acquire(_ guest: UInt64) -> UInt16 { 0 }
+  func store16Release(_ guest: UInt64, _ value: UInt16) {}
+  func read(_ guest: UInt64, count: Int) -> [UInt8] { [] }
+  func store32(_ guest: UInt64, _ value: UInt32) {}
+  func beforeNotificationCheck() {}
+}
+
+@Test func virtioIommuUnmapFollowsWholeMappingBoundarySemantics() {
+  var machine = iommuMachine()
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(
+    machine.command(
+      mapRequest(domain: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+
+  // An unaligned range that covers the entire mapping succeeds and removes it.
+  #expect(
+    machine.command(
+      unmapRequest(domain: 1, start: 0x800, end: 0x27ff), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  #expect(machine.domains[0].translations.maps.isEmpty)
+
+  #expect(
+    machine.command(
+      mapRequest(domain: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  // A boundary inside the mapping would split it: the command fails atomically.
+  #expect(
+    machine.command(
+      unmapRequest(domain: 1, start: 0x1800, end: 0x27ff), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 5)
+  #expect(machine.domains[0].translations.maps.count == 1)
+
+  // Overlapping MAP is INVAL, distinct from a split-UNMAP RANGE failure.
+  #expect(
+    machine.command(
+      mapRequest(domain: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 4)
+  #expect(machine.domains[0].translations.maps.count == 1)
+}
+
+@Test func virtioIommuWireReplyUsesExactTailAndPublishesAtomicState() {
+  let host = IommuHostFixture()
+  var machine = iommuMachine()
+  let request = attachRequest(domain: 1, endpoint: 8)
+  for (index, byte) in request.enumerated() { host.memory[0x1000 + UInt64(index)] = byte }
+  let segments = [
+    Segment(address: 0x1000, length: UInt64(request.count), writable: false),
+    Segment(address: 0x2000, length: 4, writable: true),
+  ]
+  #expect(
+    VirtioIOMMU.transfer(
+      segments: segments, host: host, machine: &machine, mapUnmapNegotiated: true)
+      == .complete(4))
+  #expect(host.memory[0x2000] == 0 && host.memory[0x2001] == 0)
+  #expect(machine.domains.count == 1 && host.installed.count == 1)
+
+  for (index, byte) in request.enumerated() { host.memory[0x3000 + UInt64(index)] = byte }
+  host.memory[0x3000] = 99
+  let unknown = [
+    Segment(address: 0x3000, length: UInt64(request.count), writable: false),
+    Segment(address: 0x2004, length: 4, writable: true),
+  ]
+  #expect(
+    VirtioIOMMU.transfer(
+      segments: unknown, host: host, machine: &machine, mapUnmapNegotiated: true)
+      == .complete(0))
+  #expect(host.memory[0x2004] == nil)
+
+  let mixed = [
+    Segment(address: 0x2008, length: 4, writable: true),
+    Segment(address: 0x1000, length: UInt64(request.count), writable: false),
+  ]
+  #expect(
+    VirtioIOMMU.transfer(
+      segments: mixed, host: host, machine: &machine, mapUnmapNegotiated: true) == .invalid)
+}
+
+private final class IommuQueuePort: QueueTestRAM, IommuHost {
+  let ram = GuestAperture(base: 0, length: 4096)
+  var payloadPinned = false
+  var line = false
+  var installed: [[VirtioIommuDomainState]] = []
+
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool { true }
+  func reset() -> Bool { true }
+  func setBusMaster(_ enabled: Bool) -> Bool { true }
+  func withPinnedPayload(_ spans: [Segment], _ body: () -> QueueTransfer) -> QueueTransfer {
+    payloadPinned = true
+    defer { payloadPinned = false }
+    return body()
+  }
+  func readByte(_ address: UInt64) -> UInt8 { bytes[Int(address)] }
+  func writeByte(_ address: UInt64, _ value: UInt8) {
+    #expect(payloadPinned)
+    bytes[Int(address)] = value
+  }
+  func endpointExists(_ endpoint: UInt32) -> Bool { endpoint == 8 }
+  func installTranslations(_ domains: [VirtioIommuDomainState]) -> Bool {
+    installed.append(domains)
+    return true
+  }
+  func schedule(waitingForHost: Bool) {}
+  func inject(message: UInt64, data: UInt32) -> Bool { true }
+  func setINTx(asserted: Bool) { line = asserted }
+}
+
+@Test func virtioIommuPublishesHostFaultsInOrderWithoutSplittingReports() throws {
+  let host = IommuQueuePort()
+  let device = try #require(
+    VirtioIOMMU(
+      queueSize: 4, vectors: 4, host: host,
+      inputStart: 0, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 4096, maxMappingsPerDomain: 8))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 7) && put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+
+  // Configure and enable queue one (eventq): descriptors at 512, driver ring
+  // at 640, device ring at 768. Buffer zero is intentionally too small;
+  // buffer one is a conforming independent 24-byte event buffer.
+  try #require(put(22, 2, 1) && put(32, 8, 512) && put(40, 8, 640) && put(48, 8, 768))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+  host.put(512, 1024, 8)
+  host.put(520, 8, 4)
+  host.put(524, 2, 2)
+  host.put(528, 1044, 8)
+  host.put(536, 24, 4)
+  host.put(540, 2, 2)
+  host.put(644, 0, 2)
+  host.put(646, 1, 2)
+  host.put(642, 2, 2)
+
+  // With no host fault, the undersized buffer returns unused but the valid
+  // posted buffer remains device-owned rather than completing empty.
+  #expect(device.function.common.transport.ready())
+  #expect(device.function.common.queues[1].enabled)
+  #expect(device.function.common.queues[1].descriptor == 512)
+  #expect(device.function.common.queues[1].driver == 640)
+  #expect(device.function.common.queues[1].device == 768)
+  #expect(put(4096 + 4, 2, 1))
+  #expect(host.load16Acquire(770) == 1)
+  #expect(vword(host.bytes, 772, 4) == 0 && vword(host.bytes, 776, 4) == 0)
+
+  let fault = try #require(
+    VirtioIommuFault(reason: 2, flags: 0x103, endpoint: 8, address: 0x1234_5678_9abc_def0))
+  #expect(device.reportFault(fault))
+  #expect(host.load16Acquire(770) == 2)
+  #expect(vword(host.bytes, 780, 4) == 1 && vword(host.bytes, 784, 4) == 24)
+  #expect(host.bytes[1044] == 2 && host.bytes[1045...1047] == [0, 0, 0])
+  #expect(host.bytes[1048...1051] == [3, 1, 0, 0])
+  #expect(host.bytes[1052...1055] == [8, 0, 0, 0])
+  #expect(host.bytes[1056...1059] == [0, 0, 0, 0])
+  #expect(host.bytes[1060...1067] == [0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12])
+  #expect(host.line)
+
+  // Fault construction is closed to unknown reasons and flags.
+  #expect(VirtioIommuFault(reason: 3, flags: 0, endpoint: 8, address: 0) == nil)
+  #expect(VirtioIommuFault(reason: 2, flags: 4, endpoint: 8, address: 0) == nil)
+}
+
+@Test func virtioIommuPublishesExactConfigurationAndFeatureProfile() throws {
+  let host = IommuHostFixture()
+  let device = try #require(
+    VirtioIOMMU(
+      queueSize: 16, vectors: 4, host: host,
+      inputStart: 0x1000, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 16384, maxMappingsPerDomain: 8))
+  #expect(device.function.common.transport.offered & 7 == 7)
+  #expect(device.function.common.transport.offered & (1 << 32) != 0)
+  #expect(device.function.read(256, 8) == 1 << 14)
+  #expect(device.function.read(264, 8) == 0x1000)
+  #expect(device.function.read(272, 8) == 0xffff_ffff)
+  #expect(device.function.read(280, 4) == 1)
+  #expect(device.function.read(284, 4) == 64)
+  #expect(device.function.write(280, 4, 2) == false)
+}
+
+@Test func virtioIommuSaturatedCommandCostIsBounded() {
+  var machine = iommuMachine(maxMappings: 64)
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 0)
+  for index in 0..<64 {
+    let start = UInt64(index + 1) * 4096
+    #expect(
+      machine.command(
+        mapRequest(domain: 1, start: start, end: start + 4095, physical: start),
+        mapUnmapNegotiated: true, endpointExists: exists, install: install) == 0)
+  }
+  let startTime = ContinuousClock.now
+  var checksum: UInt64 = 0
+  for _ in 0..<100 {
+    checksum &+= UInt64(
+      machine.command(
+        mapRequest(domain: 1, start: 0x1000, end: 0x1fff),
+        mapUnmapNegotiated: true, endpointExists: exists, install: install) ?? 99)
+  }
+  #expect(ContinuousClock.now - startTime < .milliseconds(20))
+  #expect(checksum == 400)  // overlapping saturated mappings are INVAL (4), with no growth or mutation
+}

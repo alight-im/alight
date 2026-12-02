@@ -52,8 +52,21 @@ public struct DaxWindow {
     }
     let end = start + length
     var result: [DaxExtent] = []
+    result.reserveCapacity(live.count + 1)
+    let insertion = file == 0
+      ? nil
+      : DaxExtent(start: start, end: end, file: file, offset: offset, writable: writable)
+    var inserted = insertion == nil
     for old in live {
-      if old.end <= start || old.start >= end {
+      if old.end <= start {
+        result.append(old)
+        continue
+      }
+      if old.start >= end {
+        if !inserted {
+          result.append(insertion!)
+          inserted = true
+        }
         result.append(old)
         continue
       }
@@ -64,18 +77,102 @@ public struct DaxWindow {
           ))
       }
       if old.end > end {
+        if !inserted {
+          result.append(insertion!)
+          inserted = true
+        }
         result.append(
           DaxExtent(
             start: end, end: old.end, file: old.file,
             offset: old.offset + (end - old.start), writable: old.writable))
       }
     }
-    if file != 0 {
-      result.append(
-        DaxExtent(start: start, end: end, file: file, offset: offset, writable: writable))
+    if !inserted { result.append(insertion!) }
+    // `live` is sorted and disjoint by construction. The single-pass edit
+    // above preserves that order directly; sorting the array again would make
+    // every replacement pay for comparisons that cannot change the result.
+    if result.count > extentLimit || !install(result) { return false }
+    live = result
+    return true
+  }
+
+  /// Atomically remove a batch of driver-supplied ranges. Ranges must be
+  /// disjoint: overlapping removals would make the result depend on entry
+  /// order, while the FUSE operation has one atomic response. As with a single
+  /// replacement, the backing installation is all-or-nothing and `live` keeps
+  /// its previous snapshot when validation or installation fails.
+  public mutating func removeBatch(
+    _ generation: UInt64, _ ranges: [(start: UInt64, length: UInt64)],
+    _ install: ([DaxExtent]) -> Bool
+  ) -> Bool {
+    guard generation == epoch, align != 0, (align & (align - 1)) == 0,
+      !ranges.isEmpty, ranges.count <= 256
+    else { return false }
+    let ordered = ranges.sorted { $0.start < $1.start }
+    var previousEnd: UInt64? = nil
+    for range in ordered {
+      guard range.length != 0, range.start % align == 0, range.length % align == 0,
+        range.start <= size, range.length <= size - range.start
+      else { return false }
+      if let end = previousEnd {
+        guard range.start >= end else { return false }
+      }
+      previousEnd = range.start + range.length
+    }
+
+    var result = live
+    for range in ordered {
+      result = Self.removing(range.start, range.start + range.length, from: result)
     }
     if result.count > extentLimit || !install(result) { return false }
     live = result
     return true
+  }
+
+  private static func removing(
+    _ start: UInt64, _ end: UInt64, from input: [DaxExtent]
+  ) -> [DaxExtent] {
+    var result: [DaxExtent] = []
+    for old in input {
+      if old.end <= start || old.start >= end {
+        result.append(old)
+        continue
+      }
+      if old.start < start {
+        result.append(
+          DaxExtent(
+            start: old.start, end: start, file: old.file, offset: old.offset,
+            writable: old.writable))
+      }
+      if old.end > end {
+        result.append(
+          DaxExtent(
+            start: end, end: old.end, file: old.file,
+            offset: old.offset + (end - old.start), writable: old.writable))
+      }
+    }
+    result.sort { $0.start < $1.start }
+    return result
+  }
+
+  /// Find the extent containing one window offset in logarithmic time. The
+  /// extent array is sorted and disjoint by construction; callers use this as
+  /// the index for every CPU-memory access rather than scanning the mapping
+  /// history.
+  public func extent(at offset: UInt64) -> DaxExtent? {
+    var low = 0
+    var high = live.count
+    while low < high {
+      let middle = low + (high - low) / 2
+      let candidate = live[middle]
+      if offset < candidate.start {
+        high = middle
+      } else if offset >= candidate.end {
+        low = middle + 1
+      } else {
+        return candidate
+      }
+    }
+    return nil
   }
 }

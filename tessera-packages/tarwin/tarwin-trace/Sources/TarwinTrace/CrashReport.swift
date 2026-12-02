@@ -14,6 +14,22 @@ func littleEndian(_ value: UInt64, _ index: UInt64, _ bytes: UInt64) -> UInt8 {
   return UInt8((value >> (index * 8)) & 255)
 }
 
+func crashInteger(_ get: (UInt64) -> UInt8, _ at: UInt64, _ bytes: UInt64) -> UInt64 {
+  var value: UInt64 = 0
+  var index: UInt64 = 0
+  while index < bytes {
+    value |= UInt64(get(at + index)) << (index * 8)
+    index += 1
+  }
+  return value
+}
+
+func crashTLVLength(_ length: UInt64, _ at: UInt64, _ get: (UInt64) -> UInt8) -> UInt64? {
+  if at > length || length - at < 5 { return nil }
+  let declared = crashInteger(get, at + 1, 4)
+  return declared <= length - at - 5 ? declared : nil
+}
+
 public struct CrashReportWriter {
   public let capacity: UInt64
   public internal(set) var cursor: UInt64 = 0
@@ -113,7 +129,8 @@ public func captureCrashReport(
   let team = UInt64(snapshot.developerTeamBytes)
   let registers = UInt64(snapshot.registerBytes)
   let frames = UInt64(snapshot.frameCount)
-  if snapshot.process == 0 || snapshot.thread == 0 || application == 0 || application > 128
+  if snapshot.process == 0 || snapshot.thread == 0 || snapshot.developerMode > 1
+    || application == 0 || application > 128
     || team > 128 || registers == 0 || registers > 4096 || frames > 256
   {
     return false
@@ -192,22 +209,54 @@ public func crashReportSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UIn
     i += 1
   }
   if UInt64(crc ^ 0xffff_ffff) != expected { return 0 }
+  // Canonical reports are not merely a set of TLVs: every required section is
+  // in capture order, with the identity lengths in the fixed header defining
+  // the following section lengths exactly.
   i = CrashReportLayout.header
-  var kinds: UInt32 = 0
-  while i < length {
-    if length - i < 5 || get(i) == 0 || get(i) > 5 { return 0 }
-    let kind = UInt32(get(i))
-    if (kinds & (UInt32(1) << kind)) != 0 { return 0 }
-    kinds |= UInt32(1) << kind
-    var n: UInt64 = 0
-    var j: UInt64 = 0
-    while j < 4 {
-      n |= UInt64(get(i + 1 + j)) << (j * 8)
-      j += 1
-    }
-    i += 5
-    if n > length - i { return 0 }
-    i += n
+  guard let fixedLength = crashTLVLength(length, i, get),
+    get(i) == 1 && fixedLength == 40
+  else { return 0 }
+  let fixed = i + 5
+  let developerMode = get(fixed + 3)
+  let truncated = get(fixed + 4)
+  if developerMode > 1 || truncated > 1 || get(fixed + 5) != 0 || get(fixed + 6) != 0
+    || get(fixed + 7) != 0 || crashInteger(get, fixed + 36, 4) != 0
+  {
+    return 0
   }
-  return kinds == 62 ? length : 0
+  let process = crashInteger(get, fixed + 8, 8)
+  let thread = crashInteger(get, fixed + 16, 8)
+  let application = crashInteger(get, fixed + 32, 2)
+  let team = crashInteger(get, fixed + 34, 2)
+  if process == 0 || thread == 0 || application == 0 || application > 128 || team > 128 {
+    return 0
+  }
+  i += 45
+
+  guard let applicationLength = crashTLVLength(length, i, get),
+    get(i) == 2 && applicationLength == application
+  else { return 0 }
+  i += 5 + applicationLength
+  guard let teamLength = crashTLVLength(length, i, get),
+    get(i) == 3 && teamLength == team
+  else { return 0 }
+  i += 5 + teamLength
+  guard let registerLength = crashTLVLength(length, i, get),
+    get(i) == 4 && registerLength != 0 && registerLength <= 4096
+  else { return 0 }
+  i += 5 + registerLength
+
+  guard let frameLength = crashTLVLength(length, i, get),
+    get(i) == 5 && frameLength >= 4 && (frameLength - 4) % 8 == 0
+  else { return 0 }
+  let framePayload = i + 5
+  let frames = crashInteger(get, framePayload, 2)
+  let storedFrames = crashInteger(get, framePayload + 2, 2)
+  if frames > 256 || storedFrames > frames || storedFrames != (frameLength - 4) / 8
+    || (truncated == 0) != (storedFrames == frames)
+  {
+    return 0
+  }
+  i += 5 + frameLength
+  return i == length ? length : 0
 }

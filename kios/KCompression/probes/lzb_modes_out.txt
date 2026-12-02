@@ -1,0 +1,17 @@
+base: n=512 allzero
+b30hi=0: n=512 allzero
+b30hi=1: n=512 allzero
+b30hi=2: n=512 allzero
+b30hi=3: n=512 allzero
+b30hi=4: n=512 allzero
+b30hi=5: n=512 allzero
+b30hi=6: n=512 allzero
+b30hi=7: n=512 allzero
+b30hi=8: n=512 allzero
+b30hi=9: n=512 allzero
+b30hi=a: n=512 allzero
+b30hi=b: n=512 allzero
+b30hi=c: n=512 allzero
+b30hi=d: n=512 allzero
+b30hi=e: n=512 allzero
+b30hi=f: n=512 allzero

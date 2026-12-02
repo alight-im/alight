@@ -1,0 +1,317 @@
+import Testing
+
+@testable import TVMM
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private final class NetPort: QueueTestRAM, NetHost {
+  let ram = GuestAperture(base: 0, length: 16_384)
+
+  override init() {
+    super.init()
+    bytes = Array(repeating: 0, count: 16_384)
+  }
+
+  var pinned = false
+  var pinQueues: [Int] = []
+  var master = false
+  var transmitAnswer: NetIoAnswer = .completed
+  var receiveAnswer: NetFrameAnswer = .wait
+  var transmitCalls = 0
+  var packets: [NetTxPacket] = []
+  var receiveCalls = 0
+  var waiting: [(Int, Bool)] = []
+  var line = false
+
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool {
+    pinQueues.append(queue)
+    return true
+  }
+  func reset() -> Bool { true }
+  func setBusMaster(_ enabled: Bool) -> Bool {
+    master = enabled
+    return true
+  }
+  func withPinnedPayload(_ spans: [Segment], _ body: () -> QueueTransfer) -> QueueTransfer {
+    pinned = true
+    defer { pinned = false }
+    return body()
+  }
+  func readByte(_ address: UInt64) -> UInt8 {
+    #expect(pinned)
+    return bytes[Int(address)]
+  }
+  func writeByte(_ address: UInt64, _ value: UInt8) {
+    #expect(pinned)
+    bytes[Int(address)] = value
+  }
+  func writeBytes(_ address: UInt64, _ contents: ArraySlice<UInt8>) {
+    #expect(pinned)
+    bytes.replaceSubrange(Int(address)..<(Int(address) + contents.count), with: contents)
+  }
+  func transmit(_ packet: NetTxPacket) -> NetIoAnswer {
+    #expect(pinned)
+    transmitCalls += 1
+    guard transmitAnswer == .completed else { return transmitAnswer }
+    packets.append(packet)
+    return .completed
+  }
+  func receiveFrame(maximumBytes: Int) -> NetFrameAnswer {
+    #expect(pinned)
+    receiveCalls += 1
+    return receiveAnswer
+  }
+  func schedule(queue: Int, waiting: Bool) { self.waiting.append((queue, waiting)) }
+  func inject(message: UInt64, data: UInt32) -> Bool { false }
+  func setINTx(asserted: Bool) { line = asserted }
+}
+
+private func netProfile(
+  pairs: Int = 1, checksum: Bool = true, tso4: Bool = true, tso6: Bool = true
+) -> VirtioNetProfile {
+  VirtioNetProfile(
+    mac: [2, 0, 0x54, 0x45, 0x53, 1], mtu: 1500, pairs: pairs, checksum: checksum,
+    tso4: tso4, tso6: tso6)
+}
+
+private func writeNetBytes(_ host: NetPort, _ at: Int, _ bytes: [UInt8]) {
+  for (index, byte) in bytes.enumerated() { host.bytes[at + index] = byte }
+}
+
+private func netHeader(
+  flags: UInt8 = 0, gso: UInt8 = 0, headerLength: UInt64 = 0, segmentSize: UInt64 = 0,
+  checksumStart: UInt64 = 0, checksumOffset: UInt64 = 0
+) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: 12)
+  bytes[0] = flags
+  bytes[1] = gso
+  bytes[2] = UInt8(headerLength & 255)
+  bytes[3] = UInt8(headerLength >> 8)
+  bytes[4] = UInt8(segmentSize & 255)
+  bytes[5] = UInt8(segmentSize >> 8)
+  bytes[6] = UInt8(checksumStart & 255)
+  bytes[7] = UInt8(checksumStart >> 8)
+  bytes[8] = UInt8(checksumOffset & 255)
+  bytes[9] = UInt8(checksumOffset >> 8)
+  return bytes
+}
+
+@Test func virtioNetTransmitCompletesChecksumAndRetriesAtomically() throws {
+  let host = NetPort()
+  var command = netHeader(flags: 1, checksumStart: 0, checksumOffset: 0)
+  command.append(contentsOf: (0..<16).map(UInt8.init))
+  writeNetBytes(host, 1024, command)
+  let chain = [Segment(address: 1024, length: UInt64(command.count), writable: false)]
+
+  host.transmitAnswer = .wait
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 1)
+      == .waitForHost)
+  #expect(host.transmitCalls == 1 && host.packets.isEmpty)
+
+  host.transmitAnswer = .completed
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 1)
+      == .complete(0))
+  try #require(host.packets.count == 1)
+  let packet = host.packets[0]
+  #expect(packet.frame.count == 16)
+  #expect(packet.frame[0] == 199 && packet.frame[1] == 191)
+  #expect(packet.checksumStart == .max && packet.gsoType == 0)
+
+  // NEEDS_CSUM is driver-visible only after the checksum feature negotiation.
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .invalid)
+}
+
+@Test func virtioNetTransmitPassesTsoExactlyWithoutSegmentingInTheDevice() throws {
+  let host = NetPort()
+  var command = netHeader(
+    gso: 1, headerLength: 40, segmentSize: 1200, checksumStart: 14, checksumOffset: 16)
+  command.append(contentsOf: Array(repeating: 0x5a, count: 100))
+  writeNetBytes(host, 1024, command)
+  let chain = [Segment(address: 1024, length: UInt64(command.count), writable: false)]
+
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 1)
+      == .invalid)
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 1, host: host, profile: netProfile(),
+      acceptedFeatures: (1 << 0) | (1 << 11)) == .complete(0))
+  try #require(host.packets.count == 1)
+  let packet = host.packets[0]
+  #expect(packet.gsoType == 1)
+  #expect(packet.headerLength == 40 && packet.segmentSize == 1200)
+  #expect(packet.checksumStart == 14 && packet.checksumOffset == 16)
+  #expect(packet.frame.allSatisfy { $0 == 0x5a })
+
+  var ecn = command
+  ecn[1] = 0x81
+  writeNetBytes(host, 1024, ecn)
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 1, host: host, profile: netProfile(),
+      acceptedFeatures: (1 << 0) | (1 << 11)) == .invalid)
+}
+
+@Test func virtioNetReceivePublishesOneHeaderAndFrameAcrossAtomicWait() {
+  let host = NetPort()
+  let frame = Array(repeating: UInt8(0xa5), count: 60)
+  host.receiveAnswer = .frame(frame)
+  for index in 0..<100 { host.bytes[2048 + index] = 0xff }
+  let chain = [Segment(address: 2048, length: 100, writable: true)]
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 0, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .complete(72))
+  #expect(host.bytes[2048] == 0 && host.bytes[2058] == 1 && host.bytes[2059] == 0)
+  #expect(host.bytes[2060] == 0xa5 && host.bytes[2119] == 0xa5)
+  #expect(host.receiveCalls == 1)
+
+  host.receiveAnswer = .wait
+  for index in 0..<100 { host.bytes[2048 + index] = 0xff }
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, queue: 0, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .waitForHost)
+  #expect(host.bytes[2048] == 0xff && host.bytes[2119] == 0xff)
+  #expect(
+    VirtioNet.transfer(
+      segments: [Segment(address: 2048, length: 20, writable: true)], queue: 0,
+      host: host, profile: netProfile(), acceptedFeatures: 0) == .invalid)
+}
+
+@Test func virtioNetPublishesMacStatusMtuAndMultiqueueConfiguration() throws {
+  let host = NetPort()
+  let device = try #require(
+    VirtioNet(queueSize: 8, vectors: 8, profile: netProfile(pairs: 3), host: host))
+  #expect(device.pairCount == 3)
+  #expect(device.function.read(256, 1) == 2)
+  #expect(device.function.read(257, 1) == 0)
+  #expect(device.function.read(258, 1) == 0x54)
+  #expect(device.function.read(261, 1) == 1)
+  #expect(device.function.read(256 + 6, 2) == 1)
+  #expect(device.function.read(256 + 8, 2) == 3)
+  #expect(device.function.read(256 + 10, 2) == 1500)
+  #expect(!device.function.write(256, 1, 9))
+  #expect(VirtioNet(queueSize: 8, vectors: 8, profile: netProfile(checksum: false), host: host) == nil)
+}
+
+@Test func virtioNetAdditionalPairsRequireNegotiatedMultiqueue() throws {
+  let host = NetPort()
+  let device = try #require(
+    VirtioNet(queueSize: 4, vectors: 8, profile: netProfile(pairs: 2), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  // CSUM, MTU, MAC, HOST_TSO4/6 and STATUS, but deliberately not MQ (bit 22).
+  try #require(put(8, 4, 0) && put(12, 4, 0x11829))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 2))
+  try #require(put(32, 8, 256) && put(40, 8, 320) && put(48, 8, 384))
+  #expect(!put(28, 2, 1))
+  #expect(host.pinQueues.isEmpty)
+}
+
+
+@Test func virtioNetReceiveRetriesAPostedBufferWithoutASecondKick() throws {
+  let host = NetPort()
+  let device = try #require(
+    VirtioNet(queueSize: 4, vectors: 8, profile: netProfile(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0x11829))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0))
+  try #require(put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  try #require(put(20, 1, 15))
+  #expect(host.pinQueues == [0])
+
+  // One writable RX buffer at guest address 1024.
+  host.put(0, 1024, 8)
+  host.put(8, 100, 4)
+  host.put(12, 2, 2)
+  host.put(14, 0, 2)
+  host.put(66, 1, 1)
+  host.receiveAnswer = .wait
+  #expect(put(4096, 2, 0))
+  #expect(host.waiting.count == 1 && host.waiting[0].0 == 0 && host.waiting[0].1)
+  #expect(host.load16Acquire(130) == 0)
+
+  host.receiveAnswer = .frame(Array(repeating: 0x66, count: 60))
+  #expect(device.resume(queue: 0))
+  #expect(host.load16Acquire(130) == 1 && vword(host.bytes, 136, 4) == 72)
+  #expect(host.bytes[1024 + 10] == 1 && host.bytes[1024 + 12] == 0x66)
+  #expect(host.bytes[1024 + 71] == 0x66)
+}
+
+private func netTimerNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+private func networkScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64) -> Bool {
+  // Timing noise can only add time. Compare post-warm-up batch minima so a
+  // shared-host scheduling burst does not masquerade as algorithmic growth.
+  let samples = times.dropFirst()
+  guard samples.count >= 4 else { return false }
+  let half = samples.count / 2
+  guard let early = samples.prefix(half).min(), let late = samples.suffix(half).min()
+  else { return false }
+  return late <= max(early * 2, floor)
+}
+
+/// §1.3/workspace scale rule for §24.3 virtio-net: a fixed-size TX packet
+/// costs proportionally to its own bytes, not to the number of packets the
+/// device has already processed.
+@Test func virtioNetTransmitCostDoesNotGrowWithProcessedPackets() {
+  let host = NetPort()
+  var command = netHeader()
+  command.append(contentsOf: Array(repeating: 33, count: 512))
+  writeNetBytes(host, 1024, command)
+  let chain = [Segment(address: 1024, length: UInt64(command.count), writable: false)]
+  var times: [UInt64] = []
+  var completed = 0
+  var start = netTimerNanoseconds()
+  for iteration in 0..<6_000 {
+    if VirtioNet.transfer(
+      segments: chain, queue: 1, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .complete(0)
+    { completed += 1 }
+    if (iteration + 1) % 500 == 0 {
+      let end = netTimerNanoseconds()
+      times.append(end - start)
+      start = end
+    }
+  }
+  #expect(completed == 6_000)
+  print("virtio-net transmit batch times (ns per 500): \(times)")
+  #expect(networkScaleBatchesAreConstant(times, floor: 500_000))
+}

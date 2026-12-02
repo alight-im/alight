@@ -10,19 +10,23 @@ private func arg(_ i: UInt64) -> UInt8 { UInt8(1 + Int(i)) }
 func userTraceRecordRoundTripsOpaqueCategoryNameAndArguments() {
   var bytes = [UInt8](repeating: 0, count: 256)
   #expect(encodeUserTraceRecord(
-    0x0102_0304_0506_0708, .flow, 77, 1,
+    0x0102_0304_0506_0708, .instant, 77, 0,
     3, cat, 4, name, 2, arg,
     { bytes[Int($0)] = $1 }))
   guard let parsed = parseUserTraceRecord({ bytes[Int($0)] }) else {
     Issue.record("parse")
     return
   }
-  #expect(parsed.kind == .flow && parsed.phase == 1 && parsed.value == 77)
+  #expect(parsed.kind == .instant && parsed.phase == 0 && parsed.value == 77)
   #expect(parsed.monotonicNanos == 0x0102_0304_0506_0708)
   #expect(parsed.categoryBytes == 3 && parsed.nameBytes == 4 && parsed.argsBytes == 2)
   #expect(Array(bytes[32..<35]) == [97, 98, 99])
   #expect(Array(bytes[35..<39]) == [110, 111, 112, 113])
   #expect(Array(bytes[39..<41]) == [1, 2])
+  #expect(bytes[41...].allSatisfy { $0 == 0 })
+  bytes[255] = 1
+  #expect(parseUserTraceRecord({ bytes[Int($0)] }) == nil)
+  bytes[255] = 0
   bytes[2] = 1
   #expect(parseUserTraceRecord({ bytes[Int($0)] }) == nil)
   bytes[2] = 0
@@ -32,18 +36,40 @@ func userTraceRecordRoundTripsOpaqueCategoryNameAndArguments() {
     0, .end, 0, 0, 3, cat, 1, name, 0, arg, { _, _ in }))
   #expect(!encodeUserTraceRecord(
     0, .instant, 0, 0, 65, cat, 1, name, 0, arg, { _, _ in }))
+  #expect(!encodeUserTraceRecord(
+    0, .flow, 1, 1, 3, cat, 4, name, 1, arg, { _, _ in }))
+  var flowBytes = [UInt8](repeating: 0, count: 256)
+  #expect(encodeUserTraceRecord(
+    0, .flow, 99, 2, 3, cat, 4, name, 0, arg, { flowBytes[Int($0)] = $1 }))
+  #expect(parseUserTraceRecord({ flowBytes[Int($0)] })?.phase == 2)
 }
 
 @Test
 func disabledUserTraceDoesNoWorkAndProducerPublishesWholeRecords() {
-  var producer = UserTraceProducer(capacity: 64)
+  switch UserTraceProducer(thread: 44, capacity: 63) {
+  case .some: Issue.record("small user trace capacity accepted")
+  case .none: break
+  }
+  switch UserTraceProducer(thread: 44, capacity: 65_537) {
+  case .some: Issue.record("oversized user trace capacity accepted")
+  case .none: break
+  }
+  switch UserTraceProducer(thread: 44, capacity: 96) {
+  case .some: Issue.record("unaligned user trace capacity accepted")
+  case .none: break
+  }
+  guard var producer = UserTraceProducer(thread: 44, capacity: 64) else {
+    Issue.record("producer")
+    return
+  }
   var monotonicSamples = 0
   var reads = 0
   var writes = 0
   var head: UInt64 = 0
-  func write(enabled: Bool, tail: UInt64) -> UserTraceWriteResult {
+  var slots = [UInt8](repeating: 0xff, count: 64 * Int(UserTraceLayout.recordBytes))
+  func write(enabled: Bool, thread: UInt64 = 44, tail: UInt64) -> UserTraceWriteResult {
     producer.write(
-      enabled: enabled,
+      enabled: enabled, currentThread: thread,
       {
         monotonicSamples += 1
         return 99
@@ -53,18 +79,22 @@ func disabledUserTraceDoesNoWorkAndProducerPublishesWholeRecords() {
       4, { i in reads += 1; return name(i) },
       2, { i in reads += 1; return arg(i) },
       tail: { tail },
-      writeByte: { slot, index, _ in
+      writeByte: { slot, index, byte in
         writes += 1
-        #expect(slot == head && index < 41)
+        #expect(slot == head && index < UserTraceLayout.recordBytes)
+        slots[Int(slot) * Int(UserTraceLayout.recordBytes) + Int(index)] = byte
       },
       publish: {
         head = $0
       })
   }
-  #expect(write(enabled: false, tail: 0) == .disabled)
+  #expect(write(enabled: false, thread: 45, tail: 0) == .disabled)
+  #expect(monotonicSamples == 0 && reads == 0 && writes == 0)
+  #expect(write(enabled: true, thread: 45, tail: 0) == .wrongThread)
   #expect(monotonicSamples == 0 && reads == 0 && writes == 0)
   #expect(write(enabled: true, tail: 0) == .stored)
-  #expect(monotonicSamples == 1 && reads == 9 && writes == 41 && head == 1)
+  #expect(monotonicSamples == 1 && reads == 9 && writes == Int(UserTraceLayout.recordBytes) && head == 1)
+  #expect(slots[41..<Int(UserTraceLayout.recordBytes)].allSatisfy { $0 == 0 })
   #expect(write(enabled: true, tail: 2) == .full)
   #expect(producer.dropped == 1)
 }

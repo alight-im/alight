@@ -1,0 +1,129 @@
+name: Release
+
+# A tagged binary release for one package, run by hand: pick the package
+# path (one of releaseProducts in .github/scripts/detect_dirty.swift) and a
+# tag; the workflow builds every release product of that package — macOS on
+# xcode-27, Linux in the Swift container — and creates the GitHub release
+# with the binaries attached.
+#
+# Day-to-day binaries do not come from here: every push already uploads the
+# latest builds as Actions artifacts (ci.yml's `binaries-*` jobs). This
+# workflow is for pinning a tag to them.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Package path, e.g. infrastructure/meshscale"
+        required: true
+      tag:
+        description: "Release tag, e.g. meshscale-26.11.4"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.package }}
+
+jobs:
+  plan:
+    name: Release plan
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-noble
+    outputs:
+      macos: ${{ steps.info.outputs.macos }}
+      linux: ${{ steps.info.outputs.linux }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: info
+        run: swift .github/scripts/detect_dirty.swift --release-info "${{ inputs.package }}"
+
+  build-macos:
+    name: ${{ matrix.bin.product }} (macOS)
+    needs: plan
+    if: needs.plan.outputs.macos != '[]'
+    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: ${{ fromJSON(needs.plan.outputs.macos) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the newest Xcode 27
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - name: Build ${{ matrix.bin.product }}
+        working-directory: ${{ matrix.bin.path }}
+        run: swift build -c release --product "${{ matrix.bin.product }}"
+      - name: Stage the binary
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
+            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
+          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
+          cp "$bin" "out/${{ matrix.bin.product }}-macos-arm64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rel-${{ matrix.bin.product }}-macos-arm64
+          path: out/
+          retention-days: 7
+
+  build-linux:
+    name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
+    needs: plan
+    if: needs.plan.outputs.linux != '[]'
+    runs-on: ${{ matrix.bin.runner }}
+    container: swift:6.4.2-noble
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: ${{ fromJSON(needs.plan.outputs.linux) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.bin.product }}
+        working-directory: ${{ matrix.bin.path }}
+        run: swift build -c release --product "${{ matrix.bin.product }}"
+      - name: Stage the binary
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
+            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
+          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
+          cp "$bin" "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rel-${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
+          path: out/
+          retention-days: 7
+
+  release:
+    name: Tag ${{ inputs.tag }}
+    needs: [plan, build-macos, build-linux]
+    if: ${{ always() && !failure() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rel-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PKG: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          [ "$(find dist -type f | wc -l)" -gt 0 ] || {
+            echo "no binaries were built" >&2; exit 1; }
+          if [ -f "$PKG/RELEASE.md" ]; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+              --notes-file "$PKG/RELEASE.md" dist/*
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+              --generate-notes dist/*
+          fi

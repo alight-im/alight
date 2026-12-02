@@ -70,3 +70,69 @@ import Testing
   #expect(written == PerformanceSampleLayout.headerBytes + 8)
   #expect(bytes[4] == 0 && bytes[6] == 1 && bytes[24] == 0x34 && bytes[25] == 0x12)
 }
+
+@Test func statisticalProfilingExtensionIsPreferredWherePresent() {
+  #expect(
+    preferredPerformanceSampleBackend(
+      PerformanceSamplingCapabilities(framePointer: true, shadowStack: true)) == .framePointer)
+  #expect(
+    preferredPerformanceSampleBackend(PerformanceSamplingCapabilities(shadowStack: true))
+      == .shadowStack)
+  #expect(
+    preferredPerformanceSampleBackend(
+      PerformanceSamplingCapabilities(framePointer: true, shadowStack: true, armSPE: true))
+      == .armSPE)
+  #expect(
+    preferredPerformanceSampleBackend(
+      PerformanceSamplingCapabilities(framePointer: true, intelPEBS: true)) == .intelPEBS)
+  #expect(
+    preferredPerformanceSampleBackend(
+      PerformanceSamplingCapabilities(framePointer: true, amdIBS: true)) == .amdIBS)
+  #expect(
+    preferredPerformanceSampleBackend(
+      PerformanceSamplingCapabilities(armSPE: true, intelPEBS: true)) == nil)
+  #expect(preferredPerformanceSampleBackend(PerformanceSamplingCapabilities()) == nil)
+}
+
+@Test func performanceSampleValidationRoundTripsOnlyCanonicalRecords() {
+  var bytes = [UInt8](repeating: 0, count: Int(PerformanceSampleLayout.recordBytes))
+  let written = writePerformanceSample(
+    99, 7, backend: .intelPEBS, firstFrame: 100,
+    frameStep: { $0 == 100 ? (0, 0xaa) : nil },
+    shadowPC: { $0 == 0 ? 0xdd : nil },
+    capacity: UInt64(bytes.count),
+    write: { at, byte in
+      bytes[Int(at)] = byte
+      return true
+    })
+  #expect(written == 40)
+  guard let parsed = parsePerformanceSample(written, { bytes[Int($0)] }) else {
+    Issue.record("canonical sample rejected")
+    return
+  }
+  #expect(parsed.monotonicNanos == 99)
+  #expect(parsed.target == 7)
+  #expect(parsed.backend == .intelPEBS)
+  #expect(parsed.frameCount == 1 && parsed.shadowCount == 1)
+  #expect(parsed.frameOffset == 24 && parsed.shadowOffset == 32 && parsed.recordBytes == 40)
+  #expect(parsePerformanceSample(written + 1, { bytes[Int($0)] }) == nil)
+  #expect(parsePerformanceSample(written - 1, { bytes[Int($0)] }) == nil)
+
+  var tampered = bytes
+  tampered[1] = 99
+  #expect(parsePerformanceSample(written, { tampered[Int($0)] }) == nil)
+  tampered = bytes
+  tampered[2] = 1
+  #expect(parsePerformanceSample(written, { tampered[Int($0)] }) == nil)
+  tampered = bytes
+  tampered[16] = 0
+  tampered[17] = 0
+  #expect(parsePerformanceSample(written, { tampered[Int($0)] }) == nil)
+  tampered = bytes
+  tampered[24] = 0
+  tampered[25] = 0
+  #expect(parsePerformanceSample(written, { tampered[Int($0)] }) == nil)
+  tampered = bytes
+  tampered[4] = 129
+  #expect(parsePerformanceSample(written, { tampered[Int($0)] }) == nil)
+}

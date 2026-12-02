@@ -1,0 +1,562 @@
+libcompression.dylib`lzbitmap_decode:
+libcompression.dylib[0x191771f68] <+0>:    cmp    w3, #0x4
+libcompression.dylib[0x191771f6c] <+4>:    b.hs   0x191771f78               ; <+16>
+libcompression.dylib[0x191771f70] <+8>:    mov    w0, #0x0                  ; =0 
+libcompression.dylib[0x191771f74] <+12>:   ret    
+libcompression.dylib[0x191771f78] <+16>:   pacibsp 
+libcompression.dylib[0x191771f7c] <+20>:   sub    sp, sp, #0x150
+libcompression.dylib[0x191771f80] <+24>:   stp    d9, d8, [sp, #0xe0]
+libcompression.dylib[0x191771f84] <+28>:   stp    x28, x27, [sp, #0xf0]
+libcompression.dylib[0x191771f88] <+32>:   stp    x26, x25, [sp, #0x100]
+libcompression.dylib[0x191771f8c] <+36>:   stp    x24, x23, [sp, #0x110]
+libcompression.dylib[0x191771f90] <+40>:   stp    x22, x21, [sp, #0x120]
+libcompression.dylib[0x191771f94] <+44>:   stp    x20, x19, [sp, #0x130]
+libcompression.dylib[0x191771f98] <+48>:   stp    x29, x30, [sp, #0x140]
+libcompression.dylib[0x191771f9c] <+52>:   add    x29, sp, #0x140
+libcompression.dylib[0x191771fa0] <+56>:   mov    x21, x2
+libcompression.dylib[0x191771fa4] <+60>:   ldrh   w8, [x2]
+libcompression.dylib[0x191771fa8] <+64>:   ldrb   w9, [x2, #0x2]
+libcompression.dylib[0x191771fac] <+68>:   mov    w10, #0x425a              ; =16986 
+libcompression.dylib[0x191771fb0] <+72>:   cmp    w8, w10
+libcompression.dylib[0x191771fb4] <+76>:   mov    w8, #0x4d                 ; =77 
+libcompression.dylib[0x191771fb8] <+80>:   ccmp   w9, w8, #0x0, eq
+libcompression.dylib[0x191771fbc] <+84>:   b.ne   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191771fc0] <+88>:   ldrb   w8, [x21, #0x3]
+libcompression.dylib[0x191771fc4] <+92>:   and    w9, w8, #0x8
+libcompression.dylib[0x191771fc8] <+96>:   cmp    w8, #0xf
+libcompression.dylib[0x191771fcc] <+100>:  ccmp   w9, #0x0, #0x4, ls
+libcompression.dylib[0x191771fd0] <+104>:  b.eq   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191771fd4] <+108>:  and    w9, w8, #0x3
+libcompression.dylib[0x191771fd8] <+112>:  sub    w10, w9, #0x2
+libcompression.dylib[0x191771fdc] <+116>:  cmp    w10, #0x2
+libcompression.dylib[0x191771fe0] <+120>:  b.lo   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191771fe4] <+124>:  mov    x19, x4
+libcompression.dylib[0x191771fe8] <+128>:  mov    x20, x3
+libcompression.dylib[0x191771fec] <+132>:  mov    x23, x0
+libcompression.dylib[0x191771ff0] <+136>:  cbnz   w9, 0x191771ffc           ; <+148>
+libcompression.dylib[0x191771ff4] <+140>:  mov    w3, #0x4000               ; =16384 
+libcompression.dylib[0x191771ff8] <+144>:  b      0x191772000               ; <+152>
+libcompression.dylib[0x191771ffc] <+148>:  mov    w3, #0x8000               ; =32768 
+libcompression.dylib[0x191772000] <+152>:  cbz    w1, 0x1917727d8           ; <+2160>
+libcompression.dylib[0x191772004] <+156>:  mov    w27, #0x0                 ; =0 
+libcompression.dylib[0x191772008] <+160>:  mov    w9, #0x1040               ; =4160 
+libcompression.dylib[0x19177200c] <+164>:  add    x24, x19, x9
+libcompression.dylib[0x191772010] <+168>:  ubfx   w8, w8, #2, #1
+libcompression.dylib[0x191772014] <+172>:  str    w8, [sp, #0x24]
+libcompression.dylib[0x191772018] <+176>:  eor    w8, w8, #0x1
+libcompression.dylib[0x19177201c] <+180>:  lsr    w9, w3, #4
+libcompression.dylib[0x191772020] <+184>:  str    w9, [sp, #0x20]
+libcompression.dylib[0x191772024] <+188>:  sub    w4, w8, #0xd
+libcompression.dylib[0x191772028] <+192>:  mov    w5, #0x4                  ; =4 
+libcompression.dylib[0x19177202c] <+196>:  movi.2d v25, #0000000000000000
+libcompression.dylib[0x191772030] <+200>:  movi.16b v21, #0xf
+libcompression.dylib[0x191772034] <+204>:  adrp   x8, 91
+libcompression.dylib[0x191772038] <+208>:  ldr    d8, [x8, #0x390]
+libcompression.dylib[0x19177203c] <+212>:  adrp   x8, 91
+libcompression.dylib[0x191772040] <+216>:  ldr    q22, [x8, #0x3a0]
+libcompression.dylib[0x191772044] <+220>:  adrp   x8, 91
+libcompression.dylib[0x191772048] <+224>:  ldr    q23, [x8, #0x3b0]
+libcompression.dylib[0x19177204c] <+228>:  adrp   x8, 91
+libcompression.dylib[0x191772050] <+232>:  ldr    q24, [x8, #0x3c0]
+libcompression.dylib[0x191772054] <+236>:  adrp   x6, 148
+libcompression.dylib[0x191772058] <+240>:  add    x6, x6, #0x8e0            ; lzbitmap_unpack_perm_table
+libcompression.dylib[0x19177205c] <+244>:  movi.2d v26, #0xffffffffffffffff
+libcompression.dylib[0x191772060] <+248>:  movi.8b v9, #0x3
+libcompression.dylib[0x191772064] <+252>:  adrp   x7, 58
+libcompression.dylib[0x191772068] <+256>:  movi.2d v27, #0000000000000000
+libcompression.dylib[0x19177206c] <+260>:  str    w1, [sp, #0x64]
+libcompression.dylib[0x191772070] <+264>:  stp    q23, q22, [sp, #0x40]
+libcompression.dylib[0x191772074] <+268>:  str    q24, [sp, #0x30]
+libcompression.dylib[0x191772078] <+272>:  add    w8, w5, #0x6
+libcompression.dylib[0x19177207c] <+276>:  cmp    w8, w20
+libcompression.dylib[0x191772080] <+280>:  b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772084] <+284>:  add    x22, x21, w5, uxtw
+libcompression.dylib[0x191772088] <+288>:  ldr    w9, [x22]
+libcompression.dylib[0x19177208c] <+292>:  and    w25, w9, #0xffffff
+libcompression.dylib[0x191772090] <+296>:  ldur   w9, [x22, #0x2]
+libcompression.dylib[0x191772094] <+300>:  lsr    w11, w9, #8
+libcompression.dylib[0x191772098] <+304>:  add    w10, w11, #0x6
+libcompression.dylib[0x19177209c] <+308>:  cmp    w11, w3
+libcompression.dylib[0x1917720a0] <+312>:  ccmp   w25, w10, #0x2, ls
+libcompression.dylib[0x1917720a4] <+316>:  b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x1917720a8] <+320>:  add    w2, w11, w27
+libcompression.dylib[0x1917720ac] <+324>:  cmp    w2, w1
+libcompression.dylib[0x1917720b0] <+328>:  csel   w30, w2, w1, lo
+libcompression.dylib[0x1917720b4] <+332>:  cmp    w10, w25
+libcompression.dylib[0x1917720b8] <+336>:  b.ne   0x191772154               ; <+492>
+libcompression.dylib[0x1917720bc] <+340>:  cmp    w9, #0x100
+libcompression.dylib[0x1917720c0] <+344>:  b.lo   0x191772804               ; <+2204>
+libcompression.dylib[0x1917720c4] <+348>:  sub    w2, w30, w27
+libcompression.dylib[0x1917720c8] <+352>:  add    w9, w2, w8
+libcompression.dylib[0x1917720cc] <+356>:  cmp    w9, w20
+libcompression.dylib[0x1917720d0] <+360>:  b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x1917720d4] <+364>:  add    x0, x23, w27, uxtw
+libcompression.dylib[0x1917720d8] <+368>:  add    x1, x21, w8, uxtw
+libcompression.dylib[0x1917720dc] <+372>:  mov    x26, x3
+libcompression.dylib[0x1917720e0] <+376>:  mov    x27, x4
+libcompression.dylib[0x1917720e4] <+380>:  str    x19, [sp, #0x28]
+libcompression.dylib[0x1917720e8] <+384>:  mov    x28, x24
+libcompression.dylib[0x1917720ec] <+388>:  mov    x24, x5
+libcompression.dylib[0x1917720f0] <+392>:  stp    q27, q25, [sp, #0x70]
+libcompression.dylib[0x1917720f4] <+396>:  mov    x22, x6
+libcompression.dylib[0x1917720f8] <+400>:  mov    x19, x7
+libcompression.dylib[0x1917720fc] <+404>:  str    x30, [sp, #0x68]
+libcompression.dylib[0x191772100] <+408>:  bl     0x1980ec180
+libcompression.dylib[0x191772104] <+412>:  ldp    q27, q25, [sp, #0x70]
+libcompression.dylib[0x191772108] <+416>:  mov    x7, x19
+libcompression.dylib[0x19177210c] <+420>:  movi.2d v26, #0xffffffffffffffff
+libcompression.dylib[0x191772110] <+424>:  mov    x6, x22
+libcompression.dylib[0x191772114] <+428>:  ldp    q24, q23, [sp, #0x30]
+libcompression.dylib[0x191772118] <+432>:  ldr    q22, [sp, #0x50]
+libcompression.dylib[0x19177211c] <+436>:  movi.16b v21, #0xf
+libcompression.dylib[0x191772120] <+440>:  mov    x5, x24
+libcompression.dylib[0x191772124] <+444>:  mov    x24, x28
+libcompression.dylib[0x191772128] <+448>:  ldr    x19, [sp, #0x28]
+libcompression.dylib[0x19177212c] <+452>:  mov    x4, x27
+libcompression.dylib[0x191772130] <+456>:  mov    x3, x26
+libcompression.dylib[0x191772134] <+460>:  ldr    w1, [sp, #0x64]
+libcompression.dylib[0x191772138] <+464>:  add    w5, w25, w5
+libcompression.dylib[0x19177213c] <+468>:  ldr    x8, [sp, #0x68]
+libcompression.dylib[0x191772140] <+472>:  mov    x27, x8
+libcompression.dylib[0x191772144] <+476>:  mov    x0, x27
+libcompression.dylib[0x191772148] <+480>:  cmp    w27, w1
+libcompression.dylib[0x19177214c] <+484>:  b.lo   0x191772078               ; <+272>
+libcompression.dylib[0x191772150] <+488>:  b      0x1917727dc               ; <+2164>
+libcompression.dylib[0x191772154] <+492>:  add    w5, w25, w5
+libcompression.dylib[0x191772158] <+496>:  cmp    w25, #0x21
+libcompression.dylib[0x19177215c] <+500>:  ccmp   w5, w20, #0x2, hs
+libcompression.dylib[0x191772160] <+504>:  b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772164] <+508>:  ldur   w10, [x22, #0x5]
+libcompression.dylib[0x191772168] <+512>:  lsr    x9, x10, #8
+libcompression.dylib[0x19177216c] <+516>:  ldr    w8, [x22, #0x8]
+libcompression.dylib[0x191772170] <+520>:  lsr    x17, x8, #8
+libcompression.dylib[0x191772174] <+524>:  ldur   w8, [x22, #0xb]
+libcompression.dylib[0x191772178] <+528>:  lsr    x8, x8, #8
+libcompression.dylib[0x19177217c] <+532>:  sub    w14, w25, #0x11
+libcompression.dylib[0x191772180] <+536>:  cmp    w10, #0xf00
+libcompression.dylib[0x191772184] <+540>:  ccmp   w9, w17, #0x2, hs
+libcompression.dylib[0x191772188] <+544>:  ccmp   w17, w8, #0x2, ls
+libcompression.dylib[0x19177218c] <+548>:  ccmp   w14, w8, #0x0, ls
+libcompression.dylib[0x191772190] <+552>:  b.lo   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772194] <+556>:  mov    w10, #0x0                 ; =0 
+libcompression.dylib[0x191772198] <+560>:  sub    w11, w30, w27
+libcompression.dylib[0x19177219c] <+564>:  add    w11, w11, #0x3f
+libcompression.dylib[0x1917721a0] <+568>:  lsr    w11, w11, #3
+libcompression.dylib[0x1917721a4] <+572>:  and    w28, w11, #0x1ffffff8
+libcompression.dylib[0x1917721a8] <+576>:  stur   q25, [x29, #-0x80]
+libcompression.dylib[0x1917721ac] <+580>:  sub    x11, x29, #0x80
+libcompression.dylib[0x1917721b0] <+584>:  bfxil  x11, x10, #0, #4
+libcompression.dylib[0x1917721b4] <+588>:  strb   wzr, [x11]
+libcompression.dylib[0x1917721b8] <+592>:  sub    x11, x29, #0x90
+libcompression.dylib[0x1917721bc] <+596>:  bfxil  x11, x10, #0, #4
+libcompression.dylib[0x1917721c0] <+600>:  ldur   q25, [x29, #-0x80]
+libcompression.dylib[0x1917721c4] <+604>:  stur   q27, [x29, #-0x90]
+libcompression.dylib[0x1917721c8] <+608>:  strb   w10, [x11]
+libcompression.dylib[0x1917721cc] <+612>:  ldur   q27, [x29, #-0x90]
+libcompression.dylib[0x1917721d0] <+616>:  add    w10, w10, #0x1
+libcompression.dylib[0x1917721d4] <+620>:  cmp    w10, #0x3
+libcompression.dylib[0x1917721d8] <+624>:  b.ne   0x1917721a8               ; <+576>
+libcompression.dylib[0x1917721dc] <+628>:  mov    w10, #0x0                 ; =0 
+libcompression.dylib[0x1917721e0] <+632>:  add    x11, x22, x9
+libcompression.dylib[0x1917721e4] <+636>:  str    x11, [sp, #0x28]
+libcompression.dylib[0x1917721e8] <+640>:  add    x25, x22, #0xf
+libcompression.dylib[0x1917721ec] <+644>:  add    x26, x22, w14, uxtw
+libcompression.dylib[0x1917721f0] <+648>:  mov    w9, #0x3                  ; =3 
+libcompression.dylib[0x1917721f4] <+652>:  mov    w11, w10
+libcompression.dylib[0x1917721f8] <+656>:  lsr    x11, x11, #3
+libcompression.dylib[0x1917721fc] <+660>:  ldrh   w11, [x26, x11]
+libcompression.dylib[0x191772200] <+664>:  and    w12, w10, #0x6
+libcompression.dylib[0x191772204] <+668>:  lsr    w12, w11, w12
+libcompression.dylib[0x191772208] <+672>:  ubfx   w11, w12, #8, #2
+libcompression.dylib[0x19177220c] <+676>:  cmp    w11, #0x3
+libcompression.dylib[0x191772210] <+680>:  b.eq   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772214] <+684>:  str    q25, [sp, #0x90]
+libcompression.dylib[0x191772218] <+688>:  add    x13, sp, #0x90
+libcompression.dylib[0x19177221c] <+692>:  bfxil  x13, x9, #0, #4
+libcompression.dylib[0x191772220] <+696>:  strb   w12, [x13]
+libcompression.dylib[0x191772224] <+700>:  add    x12, sp, #0xa0
+libcompression.dylib[0x191772228] <+704>:  bfxil  x12, x9, #0, #4
+libcompression.dylib[0x19177222c] <+708>:  ldr    q25, [sp, #0x90]
+libcompression.dylib[0x191772230] <+712>:  str    q27, [sp, #0xa0]
+libcompression.dylib[0x191772234] <+716>:  strb   w11, [x12]
+libcompression.dylib[0x191772238] <+720>:  ldr    q27, [sp, #0xa0]
+libcompression.dylib[0x19177223c] <+724>:  add    w9, w9, #0x1
+libcompression.dylib[0x191772240] <+728>:  add    w11, w4, w9
+libcompression.dylib[0x191772244] <+732>:  add    w10, w10, #0xa
+libcompression.dylib[0x191772248] <+736>:  cmp    w11, #0x3
+libcompression.dylib[0x19177224c] <+740>:  b.ne   0x1917721f4               ; <+652>
+libcompression.dylib[0x191772250] <+744>:  sub    w9, w14, w8
+libcompression.dylib[0x191772254] <+748>:  ldr    w10, [sp, #0x24]
+libcompression.dylib[0x191772258] <+752>:  cbnz   w10, 0x191772308          ; <+928>
+libcompression.dylib[0x19177225c] <+756>:  ldr    w10, [sp, #0x20]
+libcompression.dylib[0x191772260] <+760>:  cmp    w9, w10
+libcompression.dylib[0x191772264] <+764>:  b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772268] <+768>:  str    x17, [sp]
+libcompression.dylib[0x19177226c] <+772>:  stp    w2, w5, [sp, #0x10]
+libcompression.dylib[0x191772270] <+776>:  str    x30, [sp, #0x68]
+libcompression.dylib[0x191772274] <+780>:  stp    q27, q25, [sp, #0x70]
+libcompression.dylib[0x191772278] <+784>:  stp    w4, w3, [sp, #0x18]
+libcompression.dylib[0x19177227c] <+788>:  add    x10, x22, x8
+libcompression.dylib[0x191772280] <+792>:  str    w14, [sp, #0xc]
+libcompression.dylib[0x191772284] <+796>:  cmp    w14, w8
+libcompression.dylib[0x191772288] <+800>:  b.eq   0x1917722b0               ; <+840>
+libcompression.dylib[0x19177228c] <+804>:  mov    x8, #0x0                  ; =0 
+libcompression.dylib[0x191772290] <+808>:  ldr    q0, [x10, x8]
+libcompression.dylib[0x191772294] <+812>:  and.16b v1, v0, v21
+libcompression.dylib[0x191772298] <+816>:  ushr.16b v2, v0, #0x4
+libcompression.dylib[0x19177229c] <+820>:  add    x11, x24, x8, lsl #1
+libcompression.dylib[0x1917722a0] <+824>:  st2.16b { v1, v2 }, [x11]
+libcompression.dylib[0x1917722a4] <+828>:  add    x8, x8, #0x10
+libcompression.dylib[0x1917722a8] <+832>:  cmp    x8, x9
+libcompression.dylib[0x1917722ac] <+836>:  b.lo   0x191772290               ; <+808>
+libcompression.dylib[0x1917722b0] <+840>:  mov    x0, x19
+libcompression.dylib[0x1917722b4] <+844>:  mov    x1, x28
+libcompression.dylib[0x1917722b8] <+848>:  mov    x2, x24
+libcompression.dylib[0x1917722bc] <+852>:  bl     0x191782738               ; lzbitmap_decode_rle_unsafe
+libcompression.dylib[0x1917722c0] <+856>:  movi.16b v21, #0xf
+libcompression.dylib[0x1917722c4] <+860>:  ldr    x8, [sp]
+libcompression.dylib[0x1917722c8] <+864>:  add    x8, x22, w8, uxtw
+libcompression.dylib[0x1917722cc] <+868>:  ldr    w1, [sp, #0x64]
+libcompression.dylib[0x1917722d0] <+872>:  ldp    w4, w3, [sp, #0x18]
+libcompression.dylib[0x1917722d4] <+876>:  ldp    w2, w5, [sp, #0x10]
+libcompression.dylib[0x1917722d8] <+880>:  ldp    q23, q22, [sp, #0x40]
+libcompression.dylib[0x1917722dc] <+884>:  ldr    q24, [sp, #0x30]
+libcompression.dylib[0x1917722e0] <+888>:  ldp    q27, q25, [sp, #0x70]
+libcompression.dylib[0x1917722e4] <+892>:  adrp   x6, 148
+libcompression.dylib[0x1917722e8] <+896>:  add    x6, x6, #0x8e0            ; lzbitmap_unpack_perm_table
+libcompression.dylib[0x1917722ec] <+900>:  movi.2d v26, #0xffffffffffffffff
+libcompression.dylib[0x1917722f0] <+904>:  adrp   x7, 58
+libcompression.dylib[0x1917722f4] <+908>:  ldr    x30, [sp, #0x68]
+libcompression.dylib[0x1917722f8] <+912>:  ldr    x22, [sp, #0x28]
+libcompression.dylib[0x1917722fc] <+916>:  ldr    w14, [sp, #0xc]
+libcompression.dylib[0x191772300] <+920>:  cbnz   w28, 0x191772348          ; <+992>
+libcompression.dylib[0x191772304] <+924>:  b      0x1917723c4               ; <+1116>
+libcompression.dylib[0x191772308] <+928>:  cmp    w9, w28, lsr #1
+libcompression.dylib[0x19177230c] <+932>:  b.lo   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772310] <+936>:  add    x9, x22, x8
+libcompression.dylib[0x191772314] <+940>:  cbz    w28, 0x1917723bc          ; <+1108>
+libcompression.dylib[0x191772318] <+944>:  mov    x8, #0x0                  ; =0 
+libcompression.dylib[0x19177231c] <+948>:  lsr    w10, w28, #1
+libcompression.dylib[0x191772320] <+952>:  ldr    q0, [x9, x8]
+libcompression.dylib[0x191772324] <+956>:  and.16b v1, v0, v21
+libcompression.dylib[0x191772328] <+960>:  ushr.16b v2, v0, #0x4
+libcompression.dylib[0x19177232c] <+964>:  add    x11, x19, x8, lsl #1
+libcompression.dylib[0x191772330] <+968>:  st2.16b { v1, v2 }, [x11]
+libcompression.dylib[0x191772334] <+972>:  add    x8, x8, #0x10
+libcompression.dylib[0x191772338] <+976>:  cmp    x8, x10
+libcompression.dylib[0x19177233c] <+980>:  b.lo   0x191772320               ; <+952>
+libcompression.dylib[0x191772340] <+984>:  add    x8, x22, w17, uxtw
+libcompression.dylib[0x191772344] <+988>:  ldr    x22, [sp, #0x28]
+libcompression.dylib[0x191772348] <+992>:  mov    x9, #0x0                  ; =0 
+libcompression.dylib[0x19177234c] <+996>:  mov    x10, x8
+libcompression.dylib[0x191772350] <+1000>: cmp    x10, x26
+libcompression.dylib[0x191772354] <+1004>: b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772358] <+1008>: ldr    d0, [x19, x9]
+libcompression.dylib[0x19177235c] <+1012>: cmhi.8b v1, v9, v0
+libcompression.dylib[0x191772360] <+1016>: ldr    d2, [x7, #0xb90]
+libcompression.dylib[0x191772364] <+1020>: and.8b v1, v1, v2
+libcompression.dylib[0x191772368] <+1024>: uaddlp.4h v1, v1
+libcompression.dylib[0x19177236c] <+1028>: uaddlp.2s v1, v1
+libcompression.dylib[0x191772370] <+1032>: uaddlp.1d v1, v1
+libcompression.dylib[0x191772374] <+1036>: tbl.8b v2, { v27 }, v0
+libcompression.dylib[0x191772378] <+1040>: str    d2, [x19, x9]
+libcompression.dylib[0x19177237c] <+1044>: tbl.8b v0, { v25 }, v0
+libcompression.dylib[0x191772380] <+1048>: ldr    d2, [x10]
+libcompression.dylib[0x191772384] <+1052>: umov.b w11, v1[0]
+libcompression.dylib[0x191772388] <+1056>: ldr    d1, [x6, x11, lsl #3]
+libcompression.dylib[0x19177238c] <+1060>: tbl.8b v1, { v2 }, v1
+libcompression.dylib[0x191772390] <+1064>: orr.8b v0, v1, v0
+libcompression.dylib[0x191772394] <+1068>: str    d0, [x24, x9]
+libcompression.dylib[0x191772398] <+1072>: fmov   s0, w11
+libcompression.dylib[0x19177239c] <+1076>: cnt.8b v0, v0
+libcompression.dylib[0x1917723a0] <+1080>: addv.8b b0, v0
+libcompression.dylib[0x1917723a4] <+1084>: fmov   w11, s0
+libcompression.dylib[0x1917723a8] <+1088>: add    x10, x10, x11
+libcompression.dylib[0x1917723ac] <+1092>: add    x9, x9, #0x8
+libcompression.dylib[0x1917723b0] <+1096>: cmp    x9, x28
+libcompression.dylib[0x1917723b4] <+1100>: b.lo   0x191772350               ; <+1000>
+libcompression.dylib[0x1917723b8] <+1104>: b      0x1917723c4               ; <+1116>
+libcompression.dylib[0x1917723bc] <+1108>: add    x8, x22, x17
+libcompression.dylib[0x1917723c0] <+1112>: ldr    x22, [sp, #0x28]
+libcompression.dylib[0x1917723c4] <+1116>: mov    w9, #0x0                  ; =0 
+libcompression.dylib[0x1917723c8] <+1120>: add    w10, w27, #0x40
+libcompression.dylib[0x1917723cc] <+1124>: mov    w11, #0x8                 ; =8 
+libcompression.dylib[0x1917723d0] <+1128>: cmp    w10, w30
+libcompression.dylib[0x1917723d4] <+1132>: b.hi   0x191772704               ; <+1948>
+libcompression.dylib[0x1917723d8] <+1136>: cmp    w14, #0x3f
+libcompression.dylib[0x1917723dc] <+1140>: b.lo   0x191772704               ; <+1948>
+libcompression.dylib[0x1917723e0] <+1144>: mov    w9, #0x0                  ; =0 
+libcompression.dylib[0x1917723e4] <+1148>: mov    x10, x22
+libcompression.dylib[0x1917723e8] <+1152>: ldr    x12, [x19, w9, uxtw]
+libcompression.dylib[0x1917723ec] <+1156>: ldr    x14, [x24, w9, uxtw]
+libcompression.dylib[0x1917723f0] <+1160>: cbz    x12, 0x191772668          ; <+1792>
+libcompression.dylib[0x1917723f4] <+1164>: fmov   d0, x12
+libcompression.dylib[0x1917723f8] <+1168>: ushl.8b v1, v0, v8
+libcompression.dylib[0x1917723fc] <+1172>: tbl.16b v0, { v0, v1 }, v22
+libcompression.dylib[0x191772400] <+1176>: addv.4s s0, v0
+libcompression.dylib[0x191772404] <+1180>: fmov   w12, s0
+libcompression.dylib[0x191772408] <+1184>: and    x15, x12, #0xff
+libcompression.dylib[0x19177240c] <+1188>: add    x13, x10, x15
+libcompression.dylib[0x191772410] <+1192>: ldr    d0, [x13]
+libcompression.dylib[0x191772414] <+1196>: ldr    d1, [x10]
+libcompression.dylib[0x191772418] <+1200>: mov.s  v1[3], w11
+libcompression.dylib[0x19177241c] <+1204>: ubfx   w10, w12, #16, #8
+libcompression.dylib[0x191772420] <+1208>: adrp   x11, 150
+libcompression.dylib[0x191772424] <+1212>: add    x11, x11, #0x8e0          ; lzbitmap_unpack_dist_perm_table
+libcompression.dylib[0x191772428] <+1216>: ldr    q2, [x11, w10, uxtw #4]
+libcompression.dylib[0x19177242c] <+1220>: tbl.16b v1, { v1 }, v2
+libcompression.dylib[0x191772430] <+1224>: mov.s  v0[3], v1[3]
+libcompression.dylib[0x191772434] <+1228>: lsr    w10, w12, #24
+libcompression.dylib[0x191772438] <+1232>: ldr    q2, [x11, w10, uxtw #4]
+libcompression.dylib[0x19177243c] <+1236>: tbl.16b v0, { v0 }, v2
+libcompression.dylib[0x191772440] <+1240>: dup.4s v3, w27
+libcompression.dylib[0x191772444] <+1244>: add.4s v2, v3, v23
+libcompression.dylib[0x191772448] <+1248>: uqsub.4s v6, v2, v1
+libcompression.dylib[0x19177244c] <+1252>: fmov   d1, x14
+libcompression.dylib[0x191772450] <+1256>: cnt.8b v1, v1
+libcompression.dylib[0x191772454] <+1260>: rev16.8b v2, v1
+libcompression.dylib[0x191772458] <+1264>: add.4h v17, v1, v2
+libcompression.dylib[0x19177245c] <+1268>: ubfx   x10, x14, #8, #8
+libcompression.dylib[0x191772460] <+1272>: ldr    d1, [x6, x10, lsl #3]
+libcompression.dylib[0x191772464] <+1276>: and    w10, w14, #0xff
+libcompression.dylib[0x191772468] <+1280>: and    x11, x14, #0xff
+libcompression.dylib[0x19177246c] <+1284>: ldr    d18, [x6, x11, lsl #3]
+libcompression.dylib[0x191772470] <+1288>: fmov   s2, w10
+libcompression.dylib[0x191772474] <+1292>: cnt.8b v2, v2
+libcompression.dylib[0x191772478] <+1296>: addv.8b b2, v2
+libcompression.dylib[0x19177247c] <+1300>: dup.8b v2, v2[0]
+libcompression.dylib[0x191772480] <+1304>: uqadd.8b v1, v1, v2
+libcompression.dylib[0x191772484] <+1308>: mov.d  v18[1], v1[0]
+libcompression.dylib[0x191772488] <+1312>: lsr    w10, w14, #24
+libcompression.dylib[0x19177248c] <+1316>: ldr    d1, [x6, x10, lsl #3]
+libcompression.dylib[0x191772490] <+1320>: ubfx   x10, x14, #16, #8
+libcompression.dylib[0x191772494] <+1324>: ldr    d7, [x6, x10, lsl #3]
+libcompression.dylib[0x191772498] <+1328>: fmov   s2, w10
+libcompression.dylib[0x19177249c] <+1332>: cnt.8b v2, v2
+libcompression.dylib[0x1917724a0] <+1336>: addv.8b b2, v2
+libcompression.dylib[0x1917724a4] <+1340>: dup.8b v2, v2[0]
+libcompression.dylib[0x1917724a8] <+1344>: uqadd.8b v1, v1, v2
+libcompression.dylib[0x1917724ac] <+1348>: mov.d  v7[1], v1[0]
+libcompression.dylib[0x1917724b0] <+1352>: ubfx   x10, x14, #40, #8
+libcompression.dylib[0x1917724b4] <+1356>: ldr    d2, [x6, x10, lsl #3]
+libcompression.dylib[0x1917724b8] <+1360>: ubfx   x11, x14, #32, #8
+libcompression.dylib[0x1917724bc] <+1364>: ldr    d1, [x6, x11, lsl #3]
+libcompression.dylib[0x1917724c0] <+1368>: lsr    x10, x14, #53
+libcompression.dylib[0x1917724c4] <+1372>: and    x10, x10, #0x7f8
+libcompression.dylib[0x1917724c8] <+1376>: ldr    d5, [x6, x10]
+libcompression.dylib[0x1917724cc] <+1380>: ubfx   x14, x14, #48, #8
+libcompression.dylib[0x1917724d0] <+1384>: ldr    d4, [x6, x14, lsl #3]
+libcompression.dylib[0x1917724d4] <+1388>: ldr    q19, [x25]
+libcompression.dylib[0x1917724d8] <+1392>: umov.h w10, v17[0]
+libcompression.dylib[0x1917724dc] <+1396>: and    x10, x10, #0x1f
+libcompression.dylib[0x1917724e0] <+1400>: umov.h w15, v17[1]
+libcompression.dylib[0x1917724e4] <+1404>: and    x15, x15, #0x1f
+libcompression.dylib[0x1917724e8] <+1408>: add    x10, x25, x10
+libcompression.dylib[0x1917724ec] <+1412>: add    x15, x10, x15
+libcompression.dylib[0x1917724f0] <+1416>: ldr    q20, [x10]
+libcompression.dylib[0x1917724f4] <+1420>: ldr    q16, [x15]
+libcompression.dylib[0x1917724f8] <+1424>: umov.h w10, v17[2]
+libcompression.dylib[0x1917724fc] <+1428>: and    x10, x10, #0x1f
+libcompression.dylib[0x191772500] <+1432>: umov.h w16, v17[3]
+libcompression.dylib[0x191772504] <+1436>: and    x16, x16, #0x1f
+libcompression.dylib[0x191772508] <+1440>: add    x10, x15, x10
+libcompression.dylib[0x19177250c] <+1444>: add    x25, x10, x16
+libcompression.dylib[0x191772510] <+1448>: ldr    q17, [x10]
+libcompression.dylib[0x191772514] <+1452>: tbl.16b v19, { v19 }, v18
+libcompression.dylib[0x191772518] <+1456>: cmeq.16b v18, v18, v26
+libcompression.dylib[0x19177251c] <+1460>: mov.s  w10, v6[1]
+libcompression.dylib[0x191772520] <+1464>: mov.s  w16, v6[2]
+libcompression.dylib[0x191772524] <+1468>: mov.s  w17, v6[3]
+libcompression.dylib[0x191772528] <+1472>: fmov   w15, s6
+libcompression.dylib[0x19177252c] <+1476>: ldr    d6, [x23, w15, uxtw]
+libcompression.dylib[0x191772530] <+1480>: and.8b v6, v6, v18
+libcompression.dylib[0x191772534] <+1484>: orr.8b v6, v6, v19
+libcompression.dylib[0x191772538] <+1488>: add    x15, x23, w27, uxtw
+libcompression.dylib[0x19177253c] <+1492>: str    d6, [x15]
+libcompression.dylib[0x191772540] <+1496>: ldr    d6, [x23, w10, uxtw]
+libcompression.dylib[0x191772544] <+1500>: ext.16b v18, v18, v18, #0x8
+libcompression.dylib[0x191772548] <+1504>: and.8b v6, v6, v18
+libcompression.dylib[0x19177254c] <+1508>: ext.16b v18, v19, v19, #0x8
+libcompression.dylib[0x191772550] <+1512>: orr.8b v6, v6, v18
+libcompression.dylib[0x191772554] <+1516>: ubfx   w10, w12, #8, #8
+libcompression.dylib[0x191772558] <+1520>: add    x10, x13, x10
+libcompression.dylib[0x19177255c] <+1524>: add.4s v3, v3, v24
+libcompression.dylib[0x191772560] <+1528>: uqsub.4s v3, v3, v0
+libcompression.dylib[0x191772564] <+1532>: tbl.16b v18, { v20 }, v7
+libcompression.dylib[0x191772568] <+1536>: cmeq.16b v7, v7, v26
+libcompression.dylib[0x19177256c] <+1540>: str    d6, [x15, #0x8]
+libcompression.dylib[0x191772570] <+1544>: ldr    d6, [x23, w16, uxtw]
+libcompression.dylib[0x191772574] <+1548>: and.8b v6, v6, v7
+libcompression.dylib[0x191772578] <+1552>: orr.8b v6, v6, v18
+libcompression.dylib[0x19177257c] <+1556>: str    d6, [x15, #0x10]
+libcompression.dylib[0x191772580] <+1560>: ldr    d6, [x23, w17, uxtw]
+libcompression.dylib[0x191772584] <+1564>: ext.16b v7, v7, v7, #0x8
+libcompression.dylib[0x191772588] <+1568>: and.8b v6, v6, v7
+libcompression.dylib[0x19177258c] <+1572>: fmov   s7, w11
+libcompression.dylib[0x191772590] <+1576>: ext.16b v18, v18, v18, #0x8
+libcompression.dylib[0x191772594] <+1580>: orr.8b v6, v6, v18
+libcompression.dylib[0x191772598] <+1584>: fmov   s18, w14
+libcompression.dylib[0x19177259c] <+1588>: str    d6, [x15, #0x18]
+libcompression.dylib[0x1917725a0] <+1592>: mov.s  w12, v3[1]
+libcompression.dylib[0x1917725a4] <+1596>: mov.s  w13, v3[2]
+libcompression.dylib[0x1917725a8] <+1600>: mov.s  w14, v3[3]
+libcompression.dylib[0x1917725ac] <+1604>: fmov   w11, s3
+libcompression.dylib[0x1917725b0] <+1608>: ldr    d3, [x23, w11, uxtw]
+libcompression.dylib[0x1917725b4] <+1612>: mov.s  w11, v0[3]
+libcompression.dylib[0x1917725b8] <+1616>: cnt.8b v0, v7
+libcompression.dylib[0x1917725bc] <+1620>: addv.8b b0, v0
+libcompression.dylib[0x1917725c0] <+1624>: dup.8b v0, v0[0]
+libcompression.dylib[0x1917725c4] <+1628>: uqadd.8b v0, v2, v0
+libcompression.dylib[0x1917725c8] <+1632>: mov.d  v1[1], v0[0]
+libcompression.dylib[0x1917725cc] <+1636>: cnt.8b v0, v18
+libcompression.dylib[0x1917725d0] <+1640>: addv.8b b0, v0
+libcompression.dylib[0x1917725d4] <+1644>: dup.8b v0, v0[0]
+libcompression.dylib[0x1917725d8] <+1648>: uqadd.8b v0, v5, v0
+libcompression.dylib[0x1917725dc] <+1652>: mov.d  v4[1], v0[0]
+libcompression.dylib[0x1917725e0] <+1656>: tbl.16b v0, { v16 }, v1
+libcompression.dylib[0x1917725e4] <+1660>: tbl.16b v2, { v17 }, v4
+libcompression.dylib[0x1917725e8] <+1664>: cmeq.16b v4, v4, v26
+libcompression.dylib[0x1917725ec] <+1668>: cmeq.16b v1, v1, v26
+libcompression.dylib[0x1917725f0] <+1672>: and.8b v3, v3, v1
+libcompression.dylib[0x1917725f4] <+1676>: orr.8b v3, v3, v0
+libcompression.dylib[0x1917725f8] <+1680>: str    d3, [x15, #0x20]
+libcompression.dylib[0x1917725fc] <+1684>: ldr    d3, [x23, w12, uxtw]
+libcompression.dylib[0x191772600] <+1688>: ext.16b v1, v1, v1, #0x8
+libcompression.dylib[0x191772604] <+1692>: and.8b v1, v3, v1
+libcompression.dylib[0x191772608] <+1696>: ext.16b v0, v0, v0, #0x8
+libcompression.dylib[0x19177260c] <+1700>: orr.8b v0, v1, v0
+libcompression.dylib[0x191772610] <+1704>: str    d0, [x15, #0x28]
+libcompression.dylib[0x191772614] <+1708>: ldr    d0, [x23, w13, uxtw]
+libcompression.dylib[0x191772618] <+1712>: and.8b v0, v0, v4
+libcompression.dylib[0x19177261c] <+1716>: orr.8b v0, v0, v2
+libcompression.dylib[0x191772620] <+1720>: str    d0, [x15, #0x30]
+libcompression.dylib[0x191772624] <+1724>: ldr    d0, [x23, w14, uxtw]
+libcompression.dylib[0x191772628] <+1728>: ext.16b v1, v4, v4, #0x8
+libcompression.dylib[0x19177262c] <+1732>: and.8b v0, v0, v1
+libcompression.dylib[0x191772630] <+1736>: ext.16b v1, v2, v2, #0x8
+libcompression.dylib[0x191772634] <+1740>: orr.8b v0, v0, v1
+libcompression.dylib[0x191772638] <+1744>: str    d0, [x15, #0x38]
+libcompression.dylib[0x19177263c] <+1748>: add    w9, w9, #0x8
+libcompression.dylib[0x191772640] <+1752>: add    w12, w27, #0x80
+libcompression.dylib[0x191772644] <+1756>: add    w27, w27, #0x40
+libcompression.dylib[0x191772648] <+1760>: cmp    w12, w30
+libcompression.dylib[0x19177264c] <+1764>: b.hi   0x1917727ac               ; <+2116>
+libcompression.dylib[0x191772650] <+1768>: cmp    x10, x26
+libcompression.dylib[0x191772654] <+1772>: b.hi   0x1917727ac               ; <+2116>
+libcompression.dylib[0x191772658] <+1776>: add    x12, x25, #0x30
+libcompression.dylib[0x19177265c] <+1780>: cmp    x12, x26
+libcompression.dylib[0x191772660] <+1784>: b.hi   0x1917727ac               ; <+2116>
+libcompression.dylib[0x191772664] <+1788>: b      0x1917723e8               ; <+1152>
+libcompression.dylib[0x191772668] <+1792>: cbz    x14, 0x191772690          ; <+1832>
+libcompression.dylib[0x19177266c] <+1796>: cmn    x14, #0x1
+libcompression.dylib[0x191772670] <+1800>: b.ne   0x1917723f4               ; <+1164>
+libcompression.dylib[0x191772674] <+1804>: ldp    q1, q0, [x25]
+libcompression.dylib[0x191772678] <+1808>: ldp    q3, q2, [x25, #0x20]
+libcompression.dylib[0x19177267c] <+1812>: add    x12, x23, w27, uxtw
+libcompression.dylib[0x191772680] <+1816>: stp    q3, q2, [x12, #0x20]
+libcompression.dylib[0x191772684] <+1820>: stp    q1, q0, [x12]
+libcompression.dylib[0x191772688] <+1824>: add    x25, x25, #0x40
+libcompression.dylib[0x19177268c] <+1828>: b      0x19177263c               ; <+1748>
+libcompression.dylib[0x191772690] <+1832>: cmp    w27, w11
+libcompression.dylib[0x191772694] <+1836>: b.lo   0x1917723f4               ; <+1164>
+libcompression.dylib[0x191772698] <+1840>: mov    x12, #0x0                 ; =0 
+libcompression.dylib[0x19177269c] <+1844>: add    x13, x23, w27, uxtw
+libcompression.dylib[0x1917726a0] <+1848>: sub    x12, x12, w11, uxtw
+libcompression.dylib[0x1917726a4] <+1852>: ldr    d0, [x13, x12]
+libcompression.dylib[0x1917726a8] <+1856>: str    d0, [x13]
+libcompression.dylib[0x1917726ac] <+1860>: add    x14, x13, #0x8
+libcompression.dylib[0x1917726b0] <+1864>: ldr    d0, [x14, x12]
+libcompression.dylib[0x1917726b4] <+1868>: str    d0, [x13, #0x8]
+libcompression.dylib[0x1917726b8] <+1872>: add    x14, x13, #0x10
+libcompression.dylib[0x1917726bc] <+1876>: ldr    d0, [x14, x12]
+libcompression.dylib[0x1917726c0] <+1880>: str    d0, [x13, #0x10]
+libcompression.dylib[0x1917726c4] <+1884>: add    x14, x13, #0x18
+libcompression.dylib[0x1917726c8] <+1888>: ldr    d0, [x14, x12]
+libcompression.dylib[0x1917726cc] <+1892>: str    d0, [x13, #0x18]
+libcompression.dylib[0x1917726d0] <+1896>: add    x14, x13, #0x20
+libcompression.dylib[0x1917726d4] <+1900>: ldr    d0, [x14, x12]
+libcompression.dylib[0x1917726d8] <+1904>: str    d0, [x13, #0x20]
+libcompression.dylib[0x1917726dc] <+1908>: add    x14, x13, #0x28
+libcompression.dylib[0x1917726e0] <+1912>: ldr    d0, [x14, x12]
+libcompression.dylib[0x1917726e4] <+1916>: str    d0, [x13, #0x28]
+libcompression.dylib[0x1917726e8] <+1920>: add    x14, x13, #0x30
+libcompression.dylib[0x1917726ec] <+1924>: ldr    d0, [x14, x12]
+libcompression.dylib[0x1917726f0] <+1928>: str    d0, [x13, #0x30]
+libcompression.dylib[0x1917726f4] <+1932>: add    x14, x13, #0x38
+libcompression.dylib[0x1917726f8] <+1936>: ldr    d0, [x14, x12]
+libcompression.dylib[0x1917726fc] <+1940>: str    d0, [x13, #0x38]
+libcompression.dylib[0x191772700] <+1944>: b      0x19177263c               ; <+1748>
+libcompression.dylib[0x191772704] <+1948>: mov    x10, x22
+libcompression.dylib[0x191772708] <+1952>: b      0x1917727ac               ; <+2116>
+libcompression.dylib[0x19177270c] <+1956>: mov    w0, #0x0                  ; =0 
+libcompression.dylib[0x191772710] <+1960>: cmp    x10, x26
+libcompression.dylib[0x191772714] <+1964>: b.hi   0x1917727dc               ; <+2164>
+libcompression.dylib[0x191772718] <+1968>: cmp    x25, x26
+libcompression.dylib[0x19177271c] <+1972>: b.hi   0x1917727dc               ; <+2164>
+libcompression.dylib[0x191772720] <+1976>: ldrb   w12, [x19, w9, uxtw]
+libcompression.dylib[0x191772724] <+1980>: cmp    w12, #0x2
+libcompression.dylib[0x191772728] <+1984>: b.eq   0x19177273c               ; <+2004>
+libcompression.dylib[0x19177272c] <+1988>: cmp    w12, #0x1
+libcompression.dylib[0x191772730] <+1992>: b.ne   0x191772740               ; <+2008>
+libcompression.dylib[0x191772734] <+1996>: ldrb   w11, [x10], #0x1
+libcompression.dylib[0x191772738] <+2000>: b      0x191772740               ; <+2008>
+libcompression.dylib[0x19177273c] <+2004>: ldrh   w11, [x10], #0x2
+libcompression.dylib[0x191772740] <+2008>: subs   w12, w27, w11
+libcompression.dylib[0x191772744] <+2012>: b.hs   0x191772754               ; <+2028>
+libcompression.dylib[0x191772748] <+2016>: ldrb   w13, [x24, w9, uxtw]
+libcompression.dylib[0x19177274c] <+2020>: cmp    w13, #0xff
+libcompression.dylib[0x191772750] <+2024>: b.ne   0x1917727d8               ; <+2160>
+libcompression.dylib[0x191772754] <+2028>: cmp    w27, w30
+libcompression.dylib[0x191772758] <+2032>: b.hs   0x1917727a8               ; <+2112>
+libcompression.dylib[0x19177275c] <+2036>: mov    w13, w27
+libcompression.dylib[0x191772760] <+2040>: add    x15, x13, #0x1
+libcompression.dylib[0x191772764] <+2044>: mov    w14, #0x1                 ; =1 
+libcompression.dylib[0x191772768] <+2048>: ldrb   w16, [x24, w9, uxtw]
+libcompression.dylib[0x19177276c] <+2052>: add    x17, x23, w12, uxtw
+libcompression.dylib[0x191772770] <+2056>: tst    w14, w16
+libcompression.dylib[0x191772774] <+2060>: csel   x16, x25, x17, ne
+libcompression.dylib[0x191772778] <+2064>: cinc   x25, x25, ne
+libcompression.dylib[0x19177277c] <+2068>: ldrb   w16, [x16]
+libcompression.dylib[0x191772780] <+2072>: strb   w16, [x23, x13]
+libcompression.dylib[0x191772784] <+2076>: add    w27, w27, #0x1
+libcompression.dylib[0x191772788] <+2080>: cmp    w14, #0x7f
+libcompression.dylib[0x19177278c] <+2084>: b.hi   0x1917727a8               ; <+2112>
+libcompression.dylib[0x191772790] <+2088>: lsl    w14, w14, #1
+libcompression.dylib[0x191772794] <+2092>: add    x13, x13, #0x1
+libcompression.dylib[0x191772798] <+2096>: add    w12, w12, #0x1
+libcompression.dylib[0x19177279c] <+2100>: cmp    x15, x30
+libcompression.dylib[0x1917727a0] <+2104>: add    x15, x15, #0x1
+libcompression.dylib[0x1917727a4] <+2108>: b.lo   0x191772768               ; <+2048>
+libcompression.dylib[0x1917727a8] <+2112>: add    w9, w9, #0x1
+libcompression.dylib[0x1917727ac] <+2116>: cmp    w27, w30
+libcompression.dylib[0x1917727b0] <+2120>: b.lo   0x19177270c               ; <+1956>
+libcompression.dylib[0x1917727b4] <+2124>: cmp    w2, w1
+libcompression.dylib[0x1917727b8] <+2128>: b.ls   0x1917727cc               ; <+2148>
+libcompression.dylib[0x1917727bc] <+2132>: cmp    x25, x22
+libcompression.dylib[0x1917727c0] <+2136>: ccmp   x10, x8, #0x2, ls
+libcompression.dylib[0x1917727c4] <+2140>: b.hi   0x1917727d8               ; <+2160>
+libcompression.dylib[0x1917727c8] <+2144>: b      0x191772144               ; <+476>
+libcompression.dylib[0x1917727cc] <+2148>: cmp    x25, x22
+libcompression.dylib[0x1917727d0] <+2152>: ccmp   x10, x8, #0x0, eq
+libcompression.dylib[0x1917727d4] <+2156>: b.eq   0x191772144               ; <+476>
+libcompression.dylib[0x1917727d8] <+2160>: mov    w0, #0x0                  ; =0 
+libcompression.dylib[0x1917727dc] <+2164>: ldp    x29, x30, [sp, #0x140]
+libcompression.dylib[0x1917727e0] <+2168>: ldp    x20, x19, [sp, #0x130]
+libcompression.dylib[0x1917727e4] <+2172>: ldp    x22, x21, [sp, #0x120]
+libcompression.dylib[0x1917727e8] <+2176>: ldp    x24, x23, [sp, #0x110]
+libcompression.dylib[0x1917727ec] <+2180>: ldp    x26, x25, [sp, #0x100]
+libcompression.dylib[0x1917727f0] <+2184>: ldp    x28, x27, [sp, #0xf0]
+libcompression.dylib[0x1917727f4] <+2188>: ldp    d9, d8, [sp, #0xe0]
+libcompression.dylib[0x1917727f8] <+2192>: add    sp, sp, #0x150
+libcompression.dylib[0x1917727fc] <+2196>: autibsp 
+libcompression.dylib[0x191772800] <+2200>: ret    
+libcompression.dylib[0x191772804] <+2204>: mov    x0, x27
+libcompression.dylib[0x191772808] <+2208>: b      0x1917727dc               ; <+2164>
+libcompression.dylib`BrotliDecoderStateInit:
+libcompression.dylib[0x19177280c] <+0>:    pacibsp 
+libcompression.dylib[0x191772810] <+4>:    stp    x20, x19, [sp, #-0x20]!
+libcompression.dylib[0x191772814] <+8>:    stp    x29, x30, [sp, #0x10]
+libcompression.dylib[0x191772818] <+12>:   add    x29, sp, #0x10
+libcompression.dylib[0x19177281c] <+16>:   mov    x19, x0
+libcompression.dylib[0x191772820] <+20>:   adrp   x16, -6
+libcompression.dylib[0x191772824] <+24>:   add    x16, x16, #0xae0          ; BrotliDefaultAllocFunc

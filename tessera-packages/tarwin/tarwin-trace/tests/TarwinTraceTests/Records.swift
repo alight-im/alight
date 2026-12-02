@@ -11,17 +11,29 @@ func persist() {}
 @Test
 func panicCommitIsBoundedAndTornRecordsAreRejected() {
   panicBytes = []
-  for _ in 0..<32 { panicBytes.append(0) }
-  var writer = PanicWriter(capacity: 32)
+  for _ in 0..<63 { panicBytes.append(0) }
+  var writer = PanicWriter(capacity: 63)
   #expect(writer.begin(putByte, persist) == true)
-  #expect(writer.section(1, 16, payload, putByte) == false)
-  #expect(writer.section(1, 15, payload, putByte) == true)
-  #expect(panicSize(32, readByte) == 0)
+  let causeWritten = writer.section(
+    PanicLayout.causeKind, PanicLayout.causeBytes,
+    { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, putByte)
+  #expect(causeWritten)
+  let cpuZero: (UInt64) -> UInt8 = { _ in 0 }
+  let registers: (UInt64) -> UInt8 = { $0 < 4 ? 0 : 0x52 }
+  let oversized = writer.section(1, 30, payload, putByte)
+  let fitting = writer.section(1, 5, registers, putByte)
+  let backtrace = writer.section(2, 4, cpuZero, putByte)
+  let log = writer.section(3, 0, payload, putByte)
+  let trace = writer.section(4, 0, payload, putByte)
+  #expect(!oversized)
+  #expect(fitting && backtrace && log && trace)
+  #expect(panicSize(63, readByte) == 0)
   #expect(writer.commit(putByte, persist) == true)
-  #expect(panicSize(32, readByte) == 32)
-  #expect(panicSize(31, readByte) == 0)
-  panicBytes[31] = 0
-  #expect(panicSize(32, readByte) == 0)
+  #expect(panicSize(63, readByte) == 58)
+  #expect(panicRecordCause(63, readByte) == .kernelAssertionFailed)
+  #expect(panicSize(57, readByte) == 0)
+  panicBytes[38] = 0
+  #expect(panicSize(63, readByte) == 0)
 }
 
 nonisolated(unsafe) private var lastSlot: UInt64 = 99
@@ -41,4 +53,43 @@ func invalidSharedTailCannotAdvancePrivateRingHead() {
   #expect(lastHead == 65)
   #expect(producer.dropped == 2)
   #expect(!counterAccess(.system, 4, 4, false))
+}
+
+@Test
+func panicValidationRequiresCanonicalCpuPairsBeforeTheTails() {
+  func record(reordered: Bool = false, mismatchedCPU: Bool = false, missingBacktrace: Bool = false)
+    -> [UInt8]
+  {
+    var bytes = [UInt8](repeating: 0, count: 128)
+    var writer = PanicWriter(capacity: 128)
+    var ok = writer.begin({ bytes[Int($0)] = $1 }, {})
+    ok = writer.section(
+      PanicLayout.causeKind, PanicLayout.causeBytes,
+      { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, { bytes[Int($0)] = $1 }) && ok
+    let registers: (UInt64) -> UInt8 = { $0 < 4 ? 0 : 0x52 }
+    let backtraceCPU: (UInt64) -> UInt8 = { index in
+      index == 0 && mismatchedCPU ? 1 : 0
+    }
+    if reordered {
+      ok = writer.section(2, 4, backtraceCPU, { bytes[Int($0)] = $1 }) && ok
+      ok = writer.section(1, 5, registers, { bytes[Int($0)] = $1 }) && ok
+    } else {
+      ok = writer.section(1, 5, registers, { bytes[Int($0)] = $1 }) && ok
+      if !missingBacktrace {
+        ok = writer.section(2, 4, backtraceCPU, { bytes[Int($0)] = $1 }) && ok
+      }
+    }
+    ok = writer.section(3, 0, { _ in 0 }, { bytes[Int($0)] = $1 }) && ok
+    ok = writer.section(4, 0, { _ in 0 }, { bytes[Int($0)] = $1 }) && ok
+    ok = writer.commit({ bytes[Int($0)] = $1 }, {}) && ok
+    #expect(ok)
+    return bytes
+  }
+
+  #expect(panicSize(128, { record()[Int($0)] }) != 0)
+  for variant in [
+    record(reordered: true), record(mismatchedCPU: true), record(missingBacktrace: true),
+  ] {
+    #expect(panicSize(128, { variant[Int($0)] }) == 0)
+  }
 }

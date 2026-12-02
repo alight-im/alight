@@ -1,0 +1,4 @@
+#!/bin/sh
+# xcodebuild → kcode shim. Put this directory on PATH before /usr/bin and
+# tools that shell out to `xcodebuild` get KCode instead.
+exec kcode --xcodebuild "$@"

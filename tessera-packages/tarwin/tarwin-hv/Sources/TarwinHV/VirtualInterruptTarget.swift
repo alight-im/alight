@@ -1,9 +1,11 @@
-/// Software-backed Group 1 SGI/PPI/SPI. Never accepts a physical INTID,
-/// sets the HW bit, or programs an occupied list register.
+/// Software-backed Group 1 SGI/PPI/SPI/LPI. Never accepts a physical or
+/// special INTID (1020...1023) or the reserved 1024...8191 namespace, sets
+/// the HW bit, or programs an occupied list register. GICv3 list registers
+/// carry the 32-bit virtual INTID, so LPIs are representable here.
 public struct ArmVirtualIRQ {
   public let listValue: UInt64
   public init?(interrupt: UInt32, priority: UInt8) {
-    guard interrupt < 1020 else { return nil }
+    guard interrupt < 1020 || interrupt >= 8192 else { return nil }
     listValue = (UInt64(1) << 62) | (UInt64(1) << 60) | (UInt64(priority) << 48) | UInt64(interrupt)
   }
 

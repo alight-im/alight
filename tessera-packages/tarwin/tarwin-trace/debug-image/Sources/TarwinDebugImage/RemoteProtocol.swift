@@ -6,6 +6,14 @@ public enum DebugPacketResult {
   case ignored, replied, resumed, stepped, detached
 }
 
+public enum DebugBreakpointType: UInt8, Sendable {
+  case software = 0
+  case hardware = 1
+  case writeWatchpoint = 2
+  case readWatchpoint = 3
+  case accessWatchpoint = 4
+}
+
 struct HexField {
   let value: UInt64
   let next: UInt64
@@ -70,16 +78,67 @@ func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
   out.finish(send)
 }
 
-func replyPacketSize(_ send: (UInt8) -> Void) {
-  // "PacketSize=1000". The input reader accepts the trailing checksum after
-  // a 4,096-byte payload; advertising the same size keeps replies within it.
+func replyPacketSize(_ send: (UInt8) -> Void, targetXml: Bool) {
+  // "PacketSize=1000" in hexadecimal, with target-description transfer only
+  // when the verified composition actually supplied XML. The input reader
+  // accepts the trailing checksum after a 4,096-byte payload.
   let bytes: InlineArray<15, UInt8> = [
     80, 97, 99, 107, 101, 116, 83, 105, 122, 101, 61, 49, 48, 48, 48,
+  ]
+  let xfer: InlineArray<21, UInt8> = [
+    59, 113, 88, 102, 101, 114, 58, 102, 101, 97, 116, 117, 114, 101, 115, 58, 114,
+    101, 97, 100, 43,
   ]
   var out = Reply()
   send(36)
   for i in 0..<15 { out.byte(bytes[i], send) }
+  if targetXml { for i in 0..<21 { out.byte(xfer[i], send) } }
   out.finish(send)
+}
+
+func replyEscapedByte(_ out: inout Reply, _ byte: UInt8, _ send: (UInt8) -> Void) {
+  if byte == 36 || byte == 35 || byte == 125 || byte == 42 {  // $ # } *
+    out.byte(125, send)
+    out.byte(byte ^ 0x20, send)
+  } else {
+    out.byte(byte, send)
+  }
+}
+
+// Reply to qXfer:features:read:target.xml. XML bytes come from the verified
+// debug composition for the actual target register layout; this generic stub
+// neither invents an architecture description nor lets a partial accessor
+// failure become a torn packet.
+func replyTargetXml(
+  _ offset: UInt64, _ requested: UInt64, _ xmlBytes: UInt64,
+  _ xmlByte: (UInt64) -> UInt8?, _ send: (UInt8) -> Void
+) -> Bool {
+  if xmlBytes == 0 || requested == 0 { return false }
+  if offset >= xmlBytes {
+    var out = Reply()
+    send(36)
+    out.byte(108, send)  // l, empty final chunk
+    out.finish(send)
+    return true
+  }
+  let available = xmlBytes - offset
+  let count = min(min(requested, available), UInt64(1024))
+  var index: UInt64 = 0
+  while index < count {
+    if xmlByte(offset + index) == nil { return false }
+    index += 1
+  }
+  var out = Reply()
+  send(36)
+  out.byte(count < available ? 109 : 108, send)  // m more, l last
+  index = 0
+  while index < count {
+    guard let byte = xmlByte(offset + index) else { return false }
+    replyEscapedByte(&out, byte, send)
+    index += 1
+  }
+  out.finish(send)
+  return true
 }
 
 // Returns .replied whenever a complete RSP reply was emitted. continue/step
@@ -94,6 +153,10 @@ public func handleDebugPacket(
   writeMemory: (UInt64, UInt8) -> Bool,
   continueAll: () -> Bool,
   stepAll: () -> Bool,
+  setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+  clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+  targetXmlBytes: UInt64 = 0,
+  targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
   send: (UInt8) -> Void
 ) -> DebugPacketResult {
   if !session.stopped || n == 0 || n > 4096 { return .ignored }
@@ -102,11 +165,36 @@ public func handleDebugPacket(
     finishSimpleReply(3, send)
     return .replied
   }
-  if n == 10 && command == 113 && get(1) == 83 && get(2) == 117 && get(3) == 112
+  if n >= 10 && command == 113 && get(1) == 83 && get(2) == 117 && get(3) == 112
     && get(4) == 112 && get(5) == 111 && get(6) == 114 && get(7) == 116
-    && get(8) == 101 && get(9) == 100
-  {  // qSupported
-    replyPacketSize(send)
+    && get(8) == 101 && get(9) == 100 && (n == 10 || get(10) == 58)
+  {  // qSupported, with any client capability list after ':'
+    replyPacketSize(send, targetXml: targetXmlBytes != 0)
+    return .replied
+  }
+  if n > 31 && command == 113 && get(1) == 88 && get(2) == 102 && get(3) == 101
+    && get(4) == 114 && get(5) == 58 && get(6) == 102 && get(7) == 101
+    && get(8) == 97 && get(9) == 116 && get(10) == 117 && get(11) == 114
+    && get(12) == 101 && get(13) == 115 && get(14) == 58 && get(15) == 114
+    && get(16) == 101 && get(17) == 97 && get(18) == 100 && get(19) == 58
+    && get(20) == 116 && get(21) == 97 && get(22) == 114 && get(23) == 103
+    && get(24) == 101 && get(25) == 116 && get(26) == 46 && get(27) == 120
+    && get(28) == 109 && get(29) == 108 && get(30) == 58
+  {  // qXfer:features:read:target.xml:offset,length
+    let offset = scanHex(n, get, 31)
+    if !offset.valid || offset.next >= n || get(offset.next) != 44 {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    let length = scanHex(n, get, offset.next + 1)
+    if !length.valid || length.next != n || length.value == 0 {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    if replyTargetXml(offset.value, length.value, targetXmlBytes, targetXmlByte, send) {
+      return .replied
+    }
+    finishSimpleReply(0, send)
     return .replied
   }
   if n == 12 && get(0) == 113 && get(1) == 102 && get(2) == 84 && get(3) == 104
@@ -240,6 +328,37 @@ public func handleDebugPacket(
       offset += 1
     }
     finishSimpleReply(wrote ? 1 : 2, send)
+    return .replied
+  }
+  if command == 90 || command == 122 {  // Z or z
+    // z<type>,<address>,<kind>. The type digit is decimal by protocol, while
+    // address and kind follow the RSP hexadecimal-number convention. The
+    // architecture composition owns the meaning and support of kind (the
+    // software-breakpoint encoding or watchpoint length) and applies one
+    // operation atomically while every CPU is stopped.
+    if n < 7 || get(1) < 48 || get(1) > 52 || get(2) != 44 {  // 0...4, comma
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    guard let type = DebugBreakpointType(rawValue: get(1) - 48) else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    let address = scanHex(n, get, 3)
+    if !address.valid || address.next >= n || get(address.next) != 44 {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let kind = scanHex(n, get, address.next + 1)
+    if !kind.valid || kind.next != n || kind.value == 0 {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let changed =
+      command == 90
+      ? setBreakpoint(type, address.value, kind.value)
+      : clearBreakpoint(type, address.value, kind.value)
+    finishSimpleReply(changed ? 1 : 2, send)
     return .replied
   }
   if command == 99 && n == 1 {  // c

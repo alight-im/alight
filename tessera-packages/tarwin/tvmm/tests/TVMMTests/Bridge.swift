@@ -5,14 +5,14 @@ import Testing
 private final class Backend: VirtioPCIBackend {
   let ram = GuestAperture(base: 0, length: 1 << 16)
   var pins: [Int] = [], kicks: [Int] = [], messages: [UInt64] = [], lines: [Bool] = []
-  var resetCount = 0, busy = false, busMaster = false
+  var resetCount = 0, busy = false, busMaster = false, failReset = false
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool {
     pins.append(queue)
     return true
   }
   func reset() -> Bool {
     resetCount += 1
-    return true
+    return !failReset
   }
   func setBusMaster(_ enabled: Bool) -> Bool {
     if busy && !enabled { return false }
@@ -130,4 +130,34 @@ private struct Machine {
   #expect(!m.put(pending, 4, 0) && m.get(64, 1) == 0)
   #expect(m.put(table + 44, 4, 0) && m.get(pending, 4) == 0 && m.b.messages == [42, 99])
   #expect(m.put(26, 2, 65535) && m.fn.queueInterrupt(1) && m.b.messages.count == 2)
+}
+
+@Test func removalHidesImmediatelyAndQuarantinesFailedCleanup() throws {
+  let m = try Machine()
+  try m.enable()
+  #expect(m.cfg(0, 4) == 0x1042_1af4 && m.get(256, 4) != nil)
+  m.b.failReset = true
+  #expect(!m.bridge.remove(slot: 3))
+  #expect(m.bridge.isQuarantined(slot: 3))
+  #expect(m.cfg(0, 4) == 0xffff_ffff && m.get(256, 4) == nil)
+  #expect(!m.b.busMaster)
+  let replacement = try Machine()
+  #expect(!m.bridge.install(replacement.fn, slot: 3))
+  #expect(m.set(0, 4, 0))  // absent-function writes are harmless
+  m.b.failReset = false
+  #expect(m.bridge.remove(slot: 3))
+  #expect(!m.bridge.isQuarantined(slot: 3))
+  #expect(m.b.resetCount >= 2 && m.b.lines.last == false)
+  #expect(m.bridge.install(replacement.fn, slot: 3))
+  #expect(m.cfg(0, 4) == 0x1042_1af4)
+}
+
+@Test func removeRejectsEmptyAndOutOfRangeSlots() throws {
+  let m = try Machine()
+  #expect(!m.bridge.remove(slot: -1) && !m.bridge.remove(slot: 32))
+  #expect(!m.bridge.remove(slot: 4))
+  #expect(m.cfg(0, 4) == 0x1042_1af4)
+  #expect(m.bridge.remove(slot: 3))
+  #expect(m.cfg(0, 4) == 0xffff_ffff)
+  #expect(!m.bridge.remove(slot: 3))
 }

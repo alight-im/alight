@@ -5,7 +5,10 @@ import Testing
 
 @Test func kernelTraceProducerDrainsExactPerfettoBytesAfterBackpressure() throws {
   var producer = TraceProducer(capacity: 64)
-  var drain = try #require(TraceDrain(source: .kernelCPU, capacity: 64, track: 7))
+  guard var drain = TraceDrain(source: .kernelCPU, capacity: 64, track: 7) else {
+    Issue.record("drain")
+    return
+  }
   var slots = [UInt64: TraceRecord]()
   var head: UInt64 = 0
   var tail: UInt64 = 0
@@ -27,7 +30,10 @@ import Testing
 }
 
 @Test func userRingCannotForgeKernelEventsOrSelectArbitraryTracks() throws {
-  var d = try #require(TraceDrain(source: .userThread, capacity: 64, track: 4))
+  guard var d = TraceDrain(source: .userThread, capacity: 64, track: 4) else {
+    Issue.record("drain")
+    return
+  }
   var publishes = 0
   func step(_ kind: TraceKind, _ time: UInt64, _ head: UInt64, _ counter: UInt64?) -> DrainResult {
     d.step(
@@ -46,29 +52,50 @@ import Testing
 }
 
 @Test func fixedUserTraceRecordExportsCategoryNameFlowAndOpaqueArguments() throws {
-  var drain = try #require(TraceDrain(source: .userThread, capacity: 64, track: 4))
+  guard var drain = TraceDrain(source: .userThread, capacity: 64, track: 4) else {
+    Issue.record("drain")
+    return
+  }
   var record = [UInt8](repeating: 0, count: 256)
   #expect(encodeUserTraceRecord(
     9, .flow, 77, 1,
     3, { UInt8(97 + Int($0)) },
     4, { UInt8(110 + Int($0)) },
-    2, { UInt8(1 + Int($0)) },
+    0, { _ in 0 },
     { record[Int($0)] = $1 }))
   var tail: UInt64 = 0
   let expected = perfettoEvent(
-    4, 9, .instant, "abc", "nopq", 77, flow: 77, terminateFlow: false, argsHex: "0102")
+    4, 9, .instant, "abc", "nopq", 77, flow: 77, terminateFlow: false)
   let first = drain.stepUser(
     head: 1, copyByte: { slot, index in slot == 0 ? record[Int(index)] : nil },
     counterTrack: { _, _ in nil }, sink: { $0 == expected }, releaseTail: { tail = $0 })
   #expect(first == .progress && tail == 1)
+
+  var instant = [UInt8](repeating: 0, count: 256)
+  #expect(encodeUserTraceRecord(
+    10, .instant, 78, 0,
+    3, { UInt8(97 + Int($0)) },
+    4, { UInt8(110 + Int($0)) },
+    2, { UInt8(1 + Int($0)) },
+    { instant[Int($0)] = $1 }))
+  let expectedInstant = perfettoEvent(
+    4, 10, .instant, "abc", "nopq", 78, argsHex: "0102")
   #expect(drain.stepUser(
-    head: 2, copyByte: { _, _ in nil },
+    head: 2, copyByte: { slot, index in slot == 1 ? instant[Int(index)] : nil },
+    counterTrack: { _, _ in nil }, sink: { $0 == expectedInstant }, releaseTail: { tail = $0 })
+    == .progress)
+  #expect(tail == 2)
+  #expect(drain.stepUser(
+    head: 3, copyByte: { _, _ in nil },
     counterTrack: { _, _ in nil }, sink: { _ in true }, releaseTail: { _ in }) == .invalid)
-  #expect(tail == 1)
+  #expect(tail == 2)
 }
 
 @Test func userCounterUsesServiceInternedCounterTrack() throws {
-  var drain = try #require(TraceDrain(source: .userThread, capacity: 64, track: 4))
+  guard var drain = TraceDrain(source: .userThread, capacity: 64, track: 4) else {
+    Issue.record("drain")
+    return
+  }
   var record = [UInt8](repeating: 0, count: 256)
   #expect(encodeUserTraceRecord(
     3, .counter, 44, 0,
@@ -94,4 +121,36 @@ import Testing
     counterTrack: { _, _ in 9 }, sink: { $0 == expected }, releaseTail: { tail = $0 })
     == .progress)
   #expect(tail == 1)
+}
+
+@Test func kernelWireDrainValidatesCanonicalBytesBeforeExportingOrAdvancing() throws {
+  guard var drain = TraceDrain(source: .kernelCPU, capacity: 64, track: 7) else {
+    Issue.record("drain")
+    return
+  }
+  let record = TraceRecord(monotonicNanos: 12, kind: .block, subject: 5, value: 99)
+  var slot = [UInt8](repeating: 0, count: Int(KernelTraceWireLayout.recordBytes))
+  #expect(encodeKernelTraceRecord(record, { slot[Int($0)] = $1 }))
+  var tail: UInt64 = 0
+  let expected = perfettoEvent(7, 12, .instant, "kernel", "block I/O", 99, subject: 5, value: 99)
+  let progress = drain.stepKernel(
+    head: 1, copyByte: { at, index in at == 0 ? slot[Int(index)] : nil },
+    sink: { $0 == expected }, releaseTail: { tail = $0 })
+  #expect(progress == .progress && tail == 1 && drain.consumed == 1)
+
+  slot[3] = 1
+  let invalid = drain.stepKernel(
+    head: 2, copyByte: { _, index in slot[Int(index)] },
+    sink: { _ in true }, releaseTail: { _ in Issue.record("advanced malformed bytes") })
+  #expect(invalid == .invalid && drain.consumed == 1)
+
+  guard var userDrain = TraceDrain(source: .userThread, capacity: 64, track: 4) else {
+    Issue.record("drain")
+    return
+  }
+  slot[3] = 0
+  #expect(
+    userDrain.stepKernel(
+      head: 1, copyByte: { _, index in slot[Int(index)] }, sink: { _ in true },
+      releaseTail: { _ in }) == .invalid)
 }

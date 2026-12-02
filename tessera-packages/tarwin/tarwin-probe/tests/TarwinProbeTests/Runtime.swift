@@ -6,6 +6,11 @@ private let runtimeShape = ProbeMapShape(kind: .arrayMap, capacity: 1, elementSi
 private func runtimeMap(_ index: UInt64) -> ProbeMapShape? {
   index == 0 ? runtimeShape : nil
 }
+private func runtimeObject(_ index: UInt64) -> ProbeMapObject? {
+  index == 0 ? ProbeMapObject(object: 3, shape: runtimeShape) : nil
+}
+private func runtimePinMap(_ object: UInt64) -> UInt64 { object == 3 ? 4 : 0 }
+private func runtimeUnpinMap(_ token: UInt64) {}
 private func runtimeVerify(_ module: UInt64, _ hook: UInt64) -> UInt64 { 9 }
 private func runtimePublish(_ hook: UInt64, _ image: UInt64) -> Bool { true }
 private func runtimeUnpin(_ image: UInt64) {}
@@ -16,7 +21,8 @@ private func attachedProbe(_ hook: ProbeHook, cost: UInt64 = 10) -> ProbeAttachm
     module: 1, hookToken: 2, hook: hook, declaredHook: hook,
     worstCaseCost: cost, mapCount: 1, cpus: 1, byteQuota: 1)
   let attached = attachment.attach(
-    true, request, runtimeMap, runtimeMap, runtimeVerify, runtimePublish, runtimeUnpin)
+    true, request, runtimeMap, runtimeObject, runtimePinMap, runtimeUnpinMap, runtimeVerify,
+    runtimePublish, runtimeUnpin)
   #expect(attached)
   return attachment
 }
@@ -36,7 +42,7 @@ private func verdictName(_ result: ProbeHitResult) -> String {
 }
 
 private func meteredHit(
-  _ attachment: ProbeAttachment, _ hook: ProbeHook, _ token: UInt64,
+  _ attachment: borrowing ProbeAttachment, _ hook: ProbeHook, _ token: UInt64,
   _ before: UInt64, _ after: UInt64, _ verdict: ProbeVerdict, entries: inout Int
 ) -> ProbeHitResult {
   var first = true
@@ -65,7 +71,7 @@ func hookHitRunsOnlyMatchingAttachmentAndAcceptsOnlyItsVerdictDomain() {
   #expect(verdictName(meteredHit(attachment, .packet, 2, 10, 21, .pass, entries: &entries)) == "budgetExceeded")
   #expect(verdictName(meteredHit(attachment, .packet, 2, 20, 10, .pass, entries: &entries)) == "budgetExceeded")
   #expect(entries == 4)
-  let detached = attachment.detach({ _, _ in true }, runtimeUnpin)
+  let detached = attachment.detach({ _, _ in true }, runtimeUnpin, runtimeUnpinMap)
   #expect(detached)
   #expect(verdictName(meteredHit(attachment, .packet, 2, 0, 0, .pass, entries: &entries)) == "inactive")
 }
@@ -77,4 +83,31 @@ func observingHookHasNoVerdict() {
   #expect(verdictName(meteredHit(attachment, .audit, 2, 0, 7, .none, entries: &entries)) == "none")
   #expect(verdictName(meteredHit(attachment, .audit, 2, 0, 7, .pass, entries: &entries)) == "invalidVerdict")
   #expect(entries == 2)
+}
+
+@Test
+func packetRedirectVerdictRequiresAResolvedEndpointObject() {
+  let attachment = attachedProbe(.packet)
+  var queries: [UInt64] = []
+  func hit(_ hook: ProbeHook, _ verdict: ProbeVerdict) -> ProbeHitResult {
+    var meterValue: UInt64 = 0
+    return runProbe(
+      attachment, hook, 2,
+      {
+        meterValue += 1
+        return meterValue
+      },
+      { verdict },
+      redirectEndpointValid: { endpoint in
+        queries.append(endpoint)
+        return endpoint == 7
+      })
+  }
+
+  #expect(verdictName(hit(.packet, .redirect(7))) == "redirect")
+  #expect(verdictName(hit(.packet, .redirect(8))) == "invalidVerdict")
+  #expect(verdictName(hit(.packet, .redirect(0))) == "invalidVerdict")
+  #expect(verdictName(hit(.packet, .pass)) == "pass")
+  #expect(verdictName(hit(.endpoint, .redirect(7))) == "wrongHook")
+  #expect(queries == [7, 8])
 }

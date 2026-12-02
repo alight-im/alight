@@ -1,0 +1,5 @@
+row2pos0: secC=3544f3ffbf0004f00f maskbits=[50, 60, 61, 62, 63, 64, 65, 66, 67]
+row3pos0: secC=354334ffff0a0004f00f maskbits=[58, 68, 69, 70, 71, 72, 73, 74, 75]
+row4pos0: secC=353344f3ff9f0004f00f maskbits=[47, 58, 68, 69, 70, 71, 72, 73, 74, 75]
+row5pos0: secC=350f44f3ff8f0004f00f maskbits=[47, 58, 68, 69, 70, 71, 72, 73, 74, 75]
+row6pos0: secC=351f44f3ff7f0004f00f maskbits=[45, 46, 58, 68, 69, 70, 71, 72, 73, 74, 75]

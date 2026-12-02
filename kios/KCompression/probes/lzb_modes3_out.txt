@@ -1,0 +1,18 @@
+secCstart=29 bytes: 354334ffff0a
+base: n=512 nz=24=41
+hi=0: FAIL
+hi=1: FAIL
+hi=2: FAIL
+hi=3: FAIL
+hi=4: FAIL
+hi=5: FAIL
+hi=6: FAIL
+hi=7: FAIL
+hi=8: FAIL
+hi=9: FAIL
+hi=a: FAIL
+hi=b: FAIL
+hi=c: FAIL
+hi=d: FAIL
+hi=e: FAIL
+hi=f: FAIL
