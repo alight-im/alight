@@ -210,6 +210,11 @@ final class PowerSpaceTests: XCTestCase {
     XCTAssertNotEqual(client.signals(lock) & TarwinSignal.peerClosed, 0)
     XCTAssertEqual(host.read { $0.signalChanges }, changes + 1)
     XCTAssertEqual(host.read { $0.announced.last }, .max)
+    let expired = host.read { $0.wakeLockEnds }
+    XCTAssertEqual(expired.count, 1)
+    XCTAssertEqual(expired.first?.state, .expired)
+    XCTAssertEqual(expired.first?.holder.process, client.koid)
+    XCTAssertEqual(expired.first?.holder.kind, .cpu)
     info = client.info(lock)
     XCTAssertEqual(word(info.record, 0, 4), UInt64(WakeLockState.expired.rawValue))
     // The object lives until its handle closes.
@@ -243,6 +248,11 @@ final class PowerSpaceTests: XCTestCase {
     XCTAssertTrue(host.power.pointee.revoke(id, machine: host.machine))
     XCTAssertFalse(host.power.pointee.withState(machine: host.machine) { l, _ in l.preventsSleep(.device(3)) })
     XCTAssertNotEqual(client.signals(lock) & TarwinSignal.peerClosed, 0)
+    let revoked = host.read { $0.wakeLockEnds }
+    XCTAssertEqual(revoked.count, 1)
+    XCTAssertEqual(revoked.first?.state, .revoked)
+    XCTAssertEqual(revoked.first?.holder.process, client.koid)
+    XCTAssertEqual(revoked.first?.holder.kind, .network)
     let info = client.info(lock)
     XCTAssertEqual(word(info.record, 0, 4), UInt64(WakeLockState.revoked.rawValue))
     XCTAssertEqual(word(info.record, 4, 4), 3)
@@ -250,6 +260,7 @@ final class PowerSpaceTests: XCTestCase {
     let changes = host.read { $0.signalChanges }
     XCTAssertFalse(host.power.pointee.service(machine: host.machine))
     XCTAssertEqual(host.read { $0.signalChanges }, changes, "an ended lock does not end again")
+    XCTAssertEqual(host.read { $0.wakeLockEnds.count }, 1, "an ended lock is not observed again")
     client.close(lock)
     XCTAssertFalse(host.power.pointee.revoke(id, machine: host.machine))
   }

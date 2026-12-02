@@ -151,6 +151,22 @@ final class TarwinPowerKernelLogTests: XCTestCase {
     XCTAssertTrue(entries.allSatisfy { $0.category == .thermal })
   }
 
+  func testTerminalWakeLockEndsAreLoggedAndActiveOnesAreNot() {
+    let box = Log()
+    let holder = WakeHolder(process: 44, id: 9, scope: .system, kind: .network)
+
+    XCTAssertNil(box.log.reportWakeLockEnd(holder, state: .active, cpu: 0, at: { box.tick() }))
+    XCTAssertEqual(
+      box.log.reportWakeLockEnd(holder, state: .expired, cpu: 0, at: { box.tick() }), .stored)
+    XCTAssertEqual(
+      box.log.reportWakeLockEnd(holder, state: .revoked, cpu: 0, at: { box.tick() }), .stored)
+
+    let entries = box.take()
+    XCTAssertEqual(entries.count, 2)
+    XCTAssertTrue(entries.allSatisfy { $0.category == .power })
+    XCTAssertNotEqual(entries[0].text, entries[1].text)
+  }
+
   func testFrequencyProgrammingOutcomeIsLoggedOnlyWhenHardwareIsTouched() {
     let box = Log()
 
