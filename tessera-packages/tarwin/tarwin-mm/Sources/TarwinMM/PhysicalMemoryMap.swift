@@ -98,12 +98,6 @@ private func forEachUsableRun(
   var start: UInt64 = 0
   var end: UInt64 = 0
 
-  func close() -> Bool {
-    guard open else { return true }
-    open = false
-    return emit(start, end)
-  }
-
   for entry in entries {
     guard let kind = entry.kind() else { return false }
     let entryEnd = entry.base + entry.length
@@ -111,16 +105,17 @@ private func forEachUsableRun(
       if open && entry.base == end {
         end = entryEnd
       } else {
-        guard close() else { return false }
+        if open && !emit(start, end) { return false }
         open = true
         start = entry.base
         end = entryEnd
       }
-    } else {
-      guard close() else { return false }
+    } else if open {
+      open = false
+      if !emit(start, end) { return false }
     }
   }
-  return close()
+  return !open || emit(start, end)
 }
 
 private func alignUp(_ value: UInt64, alignment: UInt64) -> UInt64 {

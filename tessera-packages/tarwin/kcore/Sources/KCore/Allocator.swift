@@ -33,7 +33,7 @@ public struct KernelAllocationRequest {
 /// is not caller-controlled data beyond the two §14.5 execution contexts:
 /// `sleepable` may wait for reclamation, while `anyContext` is legal with
 /// interrupts disabled or spinlocks held and must fail rather than sleep.
-public protocol KernelAllocator {
+public protocol KernelAllocator: ~Copyable {
   mutating func allocate(
     size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer?

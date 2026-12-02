@@ -40,6 +40,54 @@ public enum HeapTagPolicy {
   case synchronousMTE
 }
 
+/// Platform entropy for memory-tag draws. A C-convention function plus an
+/// explicit context is the kernel composition boundary: it can name boot or
+/// per-CPU entropy state without embedding a capturing, escaping Swift
+/// closure in fixed allocator metadata.
+public struct MemoryTagEntropy {
+  public typealias Draw = @convention(c) (UnsafeRawPointer?) -> UInt8
+
+  #if !hasFeature(Embedded)
+    /// Hosted tests may use an ordinary Swift closure. The box is retained by
+    /// this value so the C-convention kernel boundary never depends on a
+    /// dangling capture. This adapter is compiled out of the kernel profile.
+    private final class ClosureBox {
+      let closure: () -> UInt8
+      init(_ closure: @escaping () -> UInt8) { self.closure = closure }
+    }
+  #endif
+
+  private let context: UnsafeRawPointer?
+  private let draw: Draw
+  #if !hasFeature(Embedded)
+    private let closureBox: ClosureBox?
+  #endif
+
+  public init(context: UnsafeRawPointer? = nil, draw: Draw) {
+    self.context = context
+    self.draw = draw
+    #if !hasFeature(Embedded)
+      closureBox = nil
+    #endif
+  }
+
+  #if !hasFeature(Embedded)
+    public init(closure: @escaping () -> UInt8) {
+      let box = ClosureBox(closure)
+      context = UnsafeRawPointer(Unmanaged.passUnretained(box).toOpaque())
+      draw = { context in
+        guard let context else { return 0 }
+        return Unmanaged<ClosureBox>.fromOpaque(context).takeUnretainedValue().closure()
+      }
+      closureBox = box
+    }
+  #endif
+
+  public func drawTag() -> UInt8 {
+    draw(context)
+  }
+}
+
 public struct HeapQuarantineBatch {
   fileprivate let owner: UInt
   fileprivate let serial: UInt64
@@ -67,7 +115,7 @@ public struct HeapArena: ~Copyable {
   var lastQuarantineBeginVisits = 0
   var lastQuarantineCompleteVisits = 0
   private let policy: HeapTagPolicy
-  private let randomTag: (() -> UInt8)?
+  private let randomTag: MemoryTagEntropy?
 
   /// Both mappings are exclusively owned for the arena lifetime, never shared
   /// with users or other arenas. Storage stays bound to this allocator and its
@@ -77,7 +125,7 @@ public struct HeapArena: ~Copyable {
   @unsafe public init?(
     storage: UnsafeMutableRawBufferPointer,
     metadata: UnsafeMutableBufferPointer<HeapSlab>, policy: HeapTagPolicy,
-    randomTag: (() -> UInt8)? = nil
+    randomTag: MemoryTagEntropy? = nil
   ) {
     guard let base = storage.baseAddress,
       let m = metadata.baseAddress, metadata.count > 0, metadata.count <= 4096, storage.count >= 16
@@ -94,6 +142,20 @@ public struct HeapArena: ~Copyable {
     self.policy = policy
     self.randomTag = randomTag
   }
+
+  #if !hasFeature(Embedded)
+    /// Hosted-test convenience; kernel composition uses the explicit
+    /// `MemoryTagEntropy` function-pointer binding above.
+    @unsafe public init?(
+      storage: UnsafeMutableRawBufferPointer,
+      metadata: UnsafeMutableBufferPointer<HeapSlab>, policy: HeapTagPolicy,
+      randomTag randomTagClosure: @escaping () -> UInt8
+    ) {
+      self.init(
+        storage: storage, metadata: metadata, policy: policy,
+        randomTag: MemoryTagEntropy(closure: randomTagClosure))
+    }
+  #endif
 
   /// Negative when the key orders before `slab`, zero when exactly equal and
   /// positive when after it. The complete type identifier participates, so no
@@ -305,7 +367,7 @@ public struct HeapArena: ~Copyable {
       if policy == .synchronousMTE {
         guard let randomTag else { return nil }
         if slabs[i].tagged & bit == 0 {
-          let drawn = randomTag() & 15
+          let drawn = randomTag.drawTag() & 15
           writeTag(i, slot: slot, tag: drawn)
           slabs[i].tagged |= bit
         }
@@ -359,7 +421,7 @@ public struct HeapArena: ~Copyable {
       else { return false }
       slabs[i].live &= ~bit
       clear(untagged, count: Int(stride))
-      writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag()))
+      writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag.drawTag()))
       slabs[i].ready |= bit
       return true
     }
@@ -441,7 +503,7 @@ public struct HeapArena: ~Copyable {
       guard let randomTag else { return nil }
       let bit = UInt64(1) << slot
       if slabs[slab].tagged & bit == 0 {
-        writeTag(slab, slot: slot, tag: randomTag() & 15)
+        writeTag(slab, slot: slot, tag: randomTag.drawTag() & 15)
         slabs[slab].tagged |= bit
       }
       return HeapTags.tag(untagged, tag: readTag(slab, slot: slot), mode: .synchronousMTE)

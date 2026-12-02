@@ -13,15 +13,6 @@ public struct ObjectGrant: ~Copyable {
     self.countsHandle = countsHandle
   }
 
-  /// A newly minted closeable handle capability. The object reference is
-  /// supplied separately by the caller; this counts only the capability.
-  static func newHandle(
-    header: UnsafePointer<ObjectHeader>, rights: UInt64
-  ) -> ObjectGrant? {
-    guard header.pointee.retainHandle() else { return nil }
-    return ObjectGrant(header: header, rights: rights, countsHandle: true)
-  }
-
   /// A closeable handle capability moving between tables or through a message.
   /// Its handle count was established when the capability was minted and is
   /// preserved exactly once until the grant is dropped without installation.
@@ -277,16 +268,14 @@ public struct HandleTable: ~Copyable {
     guard rights & header.pointee.maximumRights == rights else { return .accessDenied }
     guard freeCount > 0 else { return .limit }
     guard header.pointee.retainIfLive() else { return .invalidHandle }
-    let grant: ObjectGrant?
-    if borrowed {
-      grant = ObjectGrant(header: header, rights: rights, countsHandle: false)
-    } else {
-      grant = ObjectGrant.newHandle(header: header, rights: rights)
-    }
-    guard let grant else {
+    // Keep the move-only grant out of an Optional in the no-allocation kernel
+    // profile: capability accounting is settled before construction, then the
+    // value moves exactly once into publication.
+    if !borrowed, !header.pointee.retainHandle() {
       _ = header.pointee.release()
       return .limit
     }
+    let grant = ObjectGrant(header: header, rights: rights, countsHandle: !borrowed)
     return .installed(publish(grant, permanent: permanent))
   }
 

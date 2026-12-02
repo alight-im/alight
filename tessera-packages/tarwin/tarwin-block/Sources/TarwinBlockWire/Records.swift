@@ -122,6 +122,60 @@ public struct BlockCompletion {
   }
 }
 
+private func dmaVectorPrecedes(
+  _ vectors: UnsafeBufferPointer<BlockDmaVector>, _ lhs: UInt32, _ rhs: UInt32
+) -> Bool {
+  let a = vectors[Int(lhs)]
+  let b = vectors[Int(rhs)]
+  if a.address != b.address { return a.address < b.address }
+  if a.bytes != b.bytes { return a.bytes < b.bytes }
+  return lhs < rhs
+}
+
+private func siftDmaVectorOrder(
+  _ vectors: UnsafeBufferPointer<BlockDmaVector>,
+  _ order: UnsafeMutableBufferPointer<UInt32>, _ start: Int, _ end: Int
+) {
+  var root = start
+  while true {
+    var child = root * 2 + 1
+    if child >= end { return }
+    if child + 1 < end
+      && dmaVectorPrecedes(vectors, order[child], order[child + 1])
+    {
+      child += 1
+    }
+    guard dmaVectorPrecedes(vectors, order[root], order[child]) else { return }
+    let temporary = order[root]
+    order[root] = order[child]
+    order[child] = temporary
+    root = child
+  }
+}
+
+/// Deterministic allocation-free heap sort of vector indices. The vector
+/// snapshot itself is immutable private input; caller-owned scratch receives
+/// the ordering and keeps validation linearithmic even at the protocol's
+/// 65,536-vector registration ceiling.
+private func sortDmaVectorOrder(
+  _ vectors: UnsafeBufferPointer<BlockDmaVector>,
+  _ order: UnsafeMutableBufferPointer<UInt32>, count: Int
+) {
+  var start = count / 2
+  while start != 0 {
+    start -= 1
+    siftDmaVectorOrder(vectors, order, start, count)
+  }
+  var end = count
+  while end > 1 {
+    end -= 1
+    let temporary = order[0]
+    order[0] = order[end]
+    order[end] = temporary
+    siftDmaVectorOrder(vectors, order, 0, end)
+  }
+}
+
 /// Registration snapshots the device's limits. An unavailable feature must
 /// be reported as unsupported, never silently downgraded (notably FUA/atomic).
 public struct BlockLimits: Equatable {
@@ -177,6 +231,11 @@ public struct BlockLimits: Equatable {
   /// Read the vector list ONCE from a pinned, read-only grant into private
   /// storage before calling. validate checks the exact pin, slot and access
   /// direction for both the list and data. No physical-address fallback.
+  /// This is the basic shape/grant validation; it deliberately does not sort
+  /// or reorder the logical vector list and therefore cannot by itself prove
+  /// data ranges pairwise disjoint. A driver that may issue DMA must use
+  /// checkDisjointVectors with caller-owned scratch before programming the
+  /// transfer.
   public func checkVectors(
     _ r: BlockRequest, snapshot: UnsafeBufferPointer<BlockDmaVector>,
     validate: (UInt64, UInt64, Bool) -> Bool
@@ -197,5 +256,33 @@ public struct BlockLimits: Equatable {
       remaining -= n
     }
     return remaining == 0
+  }
+
+  /// Complete vector validation for issuing DMA: every checkVectors rule plus
+  /// pairwise disjoint data ranges. `scratch` is caller-owned writable memory
+  /// with at least one u32 per vector; its first vector-count entries are
+  /// overwritten. Keeping the scratch outside this API preserves the kernel
+  /// profile's no-implicit-allocation rule while making overlap detection
+  /// linearithmic rather than quadratic in the vector count.
+  public func checkDisjointVectors(
+    _ r: BlockRequest, snapshot: UnsafeBufferPointer<BlockDmaVector>,
+    scratch: UnsafeMutableBufferPointer<UInt32>,
+    validate: (UInt64, UInt64, Bool) -> Bool
+  ) -> Bool {
+    guard scratch.count >= snapshot.count,
+      checkVectors(r, snapshot: snapshot, validate: validate)
+    else { return false }
+    for index in 0..<snapshot.count { scratch[index] = UInt32(index) }
+    sortDmaVectorOrder(snapshot, scratch, count: snapshot.count)
+    var havePrevious = false
+    var furthestEnd: UInt64 = 0
+    for position in 0..<snapshot.count {
+      let vector = snapshot[Int(scratch[position])]
+      if havePrevious && vector.address < furthestEnd { return false }
+      let end = vector.address + UInt64(vector.bytes)
+      if !havePrevious || end > furthestEnd { furthestEnd = end }
+      havePrevious = true
+    }
+    return true
   }
 }
