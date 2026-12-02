@@ -275,6 +275,16 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.readyMigrationCandidate(now: now)
   }
 
+  /// Visit every donor-side ready thread in dispatcher order while `body`
+  /// keeps returning true. False stops the visit; false as the returned value
+  /// means a candidate's migration snapshot invariant failed.
+  @discardableResult
+  public mutating func forEachReadyMigrationCandidate(
+    now: UInt64, _ body: (UInt64, BootstrapCPU.Migration) -> Bool
+  ) -> Bool {
+    cpu.forEachReadyMigrationCandidate(now: now, body)
+  }
+
   /// Capture a quiesced thread for migration to another CPU. The migration
   /// itself carries no machine frame; the architecture remains the owner of
   /// frame lifetime and must move or recreate it under its own locks.
@@ -447,6 +457,19 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     guard cpu.propagateQoS(id, to: inherited, now: now) else { return false }
     _ = dispatch(now: now)
     return true
+  }
+
+  /// Zero-execution origin for the first cluster frequency window.
+  public func initialUtilizationSample() -> SchedulerCPUUtilizationSample {
+    cpu.initialUtilizationSample()
+  }
+
+  /// Snapshot this CPU's cumulative scheduler-attributed execution for the
+  /// cluster frequency composer. This forwarding point keeps the accounting
+  /// barrier inside the same queue lock as dispatch while preserving the
+  /// machine switch's ownership of architectural overhead.
+  public mutating func utilizationSample(now: UInt64) -> SchedulerCPUUtilizationSample? {
+    cpu.utilizationSample(now: now)
   }
 
   @discardableResult

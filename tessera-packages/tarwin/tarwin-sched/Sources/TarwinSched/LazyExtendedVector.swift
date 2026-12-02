@@ -16,6 +16,13 @@ public struct LazyExtendedVectorState: Equatable, Sendable {
 
   public init() {}
 
+  /// Restore a mask already validated by the scheduler migration boundary.
+  /// Not public: users of the policy object observe first-use traps rather
+  /// than inventing use history.
+  init(validatedMask: UInt8) {
+    usedMask = validatedMask
+  }
+
   /// Record a first-use trap for `unit`. Returns true exactly once per thread
   /// and unit: that is the trap on which the architecture must enable the
   /// unit. Later uses do not trap, but the unit remains in the save mask for

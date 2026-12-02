@@ -65,3 +65,22 @@ import Testing
   let text = try String(contentsOf: report, encoding: .utf8)
   #expect(text == "arch\tcase\tstatus\tcapture\trunner-log\nx64\tdevelopment.hv.stage-two\tnot-verified\t-\trunner.log\n")
 }
+
+// The storage profile is part of the three-ISA matrix, so its fixture build
+// cannot be macOS-only or omit the digest implementation used by EarlyVolume.
+@Test func storageGuestBuildIsPortableAndContainsTheDigestImplementation() throws {
+  let root = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()  // QemuMatrixTests
+    .deletingLastPathComponent()  // tests
+    .deletingLastPathComponent()  // conformance
+    .deletingLastPathComponent()  // tarwin
+  let script = root.appendingPathComponent("tarwin-hv/tests/DebugGuest/build.sh")
+  let text = try String(contentsOf: script, encoding: .utf8)
+  let early = try #require(
+    text.components(separatedBy: .newlines).first { $0.contains("emit EarlyVolume") })
+  #expect(early.contains("SnapshotVolume.swift"))
+  #expect(early.contains("ScopedLookup.swift"))
+  #expect(early.contains("SHA256.swift"))
+  #expect(!text.contains("xcrun --sdk macosx"))
+  #expect(text.contains("HOST_SWIFTC"))
+}

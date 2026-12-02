@@ -32,11 +32,16 @@ if [ "$profile" = storage ]; then
     module=$1; shift
     "$tc/swiftc" "$@" -module-name "$module" -emit-module -emit-module-path "$dir/$module.swiftmodule"
   }
-  emit EarlyVolume "$@" "$vol/SnapshotVolume.swift" "$vol/ScopedLookup.swift"
+  emit EarlyVolume "$@" "$vol/SnapshotVolume.swift" "$vol/ScopedLookup.swift" "$vol/SHA256.swift"
   emit TarwinIPC "$@" "$ipc/Ring.swift" "$ipc/RingEndpoint.swift"
   emit TarwinBlockWire "$@" "$t/tarwin-block/Sources/TarwinBlockWire/Records.swift"
   set -- "$@" -D STORAGE_GUEST "$t/trfs/tests/GuestIO/Storage.swift" "$verify/SHA512.swift" "$verify/MeasurementDigest.swift"
-  xcrun --sdk macosx swiftc -framework CryptoKit "$t/trfs/tests/fixtures/make-system-image.swift" -o "$dir/make-image"
+  # The fixture generator is self-contained Foundation Swift (including its
+  # own FIPS 180-4 implementation), so use the host compiler rather than a
+  # macOS-only xcrun/CryptoKit invocation. HOST_SWIFTC remains an explicit
+  # override for machines whose host compiler is not the Embedded toolchain.
+  host_swiftc=${HOST_SWIFTC:-"$tc/swiftc"}
+  "$host_swiftc" "$t/trfs/tests/fixtures/make-system-image.swift" -o "$dir/make-image"
   "$dir/make-image" "$dir"
   mv "$dir/system.trfs" "$dir/storage.img"
   [ "$(wc -c < "$dir/storage.img" | tr -d ' ')" = 1048576 ]

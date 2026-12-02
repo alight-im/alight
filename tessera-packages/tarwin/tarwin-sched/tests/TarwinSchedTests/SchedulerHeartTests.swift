@@ -66,6 +66,35 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.runningEffectiveClass(now: 100), SchedClass.deadline)
   }
 
+  func testUtilizationSampleCountsExecutionAcrossIdleAndRemoval() throws {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: Machine())
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(7, now: 10), .leftIdle(to: 7))
+
+    let first = try XCTUnwrap(heart.utilizationSample(now: 110))
+    XCTAssertEqual(first, SchedulerCPUUtilizationSample(at: 110, executionNS: 100))
+    XCTAssertEqual(heart.blockRunning(now: 110), .enteredIdle(from: 7))
+
+    let idle = try XCTUnwrap(heart.utilizationSample(now: 500))
+    XCTAssertEqual(idle.executionNS, 100)
+    XCTAssertEqual(idle.windowSince(first)?.busyNS, 0)
+    XCTAssertEqual(idle.windowSince(first)?.elapsedNS, 390)
+
+    XCTAssertEqual(heart.wake(7, now: 500), .leftIdle(to: 7))
+    let second = try XCTUnwrap(heart.utilizationSample(now: 550))
+    XCTAssertEqual(second.executionNS, 150)
+    XCTAssertEqual(second.windowSince(first)?.busyNS, 50)
+    XCTAssertEqual(second.windowSince(first)?.elapsedNS, 440)
+    XCTAssertNil(first.windowSince(second))
+
+    XCTAssertEqual(heart.blockRunning(now: 550), .enteredIdle(from: 7))
+    XCTAssertEqual(heart.remove(7, now: 550), .remainedIdle)
+    let afterRemoval = try XCTUnwrap(heart.utilizationSample(now: 700))
+    XCTAssertEqual(afterRemoval.executionNS, 150)
+    XCTAssertEqual(afterRemoval.windowSince(second)?.busyNS, 0)
+    XCTAssertNil(heart.utilizationSample(now: 699))
+  }
+
   func testCPUAccountingHooksEncloseMachineSwitchInOrder() throws {
     let machine = AccountingMachine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
@@ -388,6 +417,26 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertTrue(heart.reply(loan, now: 200) { true })
     XCTAssertEqual(heart.nextSliceEnd(now: 200), 200)
     XCTAssertEqual(heart.dispatch(now: 200), .switched(from: 1, to: 2))
+  }
+
+  func testIneligibleEarlierVirtualDeadlinePreemptsAtEligibilityBoundary() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal, priority: -16, slice: 20_000_000))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal, priority: 15, slice: 1_000_000))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 0), .switched(from: 1, to: 2))
+
+    XCTAssertEqual(heart.dispatch(now: 1_000_000), .switched(from: 2, to: 1))
+    // Thread 2 finished a one-millisecond, weight-32 request 531,250/33
+    // virtual nanoseconds ahead of the class clock's exact rational position.
+    // With both runnable weights in the class clock denominator, eligibility
+    // returns after exactly 31,250 real nanoseconds; its 1,062,500 ns virtual
+    // deadline then beats thread 1's. Carried fractions make probing one
+    // nanosecond early cost no virtual time.
+    XCTAssertEqual(heart.nextSliceEnd(now: 1_000_000), 1_031_250)
+    XCTAssertEqual(heart.dispatch(now: 1_031_249), .unchanged(thread: 1))
+    XCTAssertEqual(heart.dispatch(now: 1_031_250), .switched(from: 1, to: 2))
   }
 
   func testRevokingPreemptedServiceDoesNotSwitchCurrentThread() throws {

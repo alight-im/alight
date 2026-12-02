@@ -24,11 +24,14 @@ public func monotonicCheckpointForCPUAccounting(
 /// `consumedCPU` and `checkpoint` use the single clock identity (one thread
 /// or one process) whose timer queue supplied the checkpoint. A nil checkpoint
 /// leaves the existing scheduler and system-clock timer composition unchanged.
-/// Zero current consumers also leaves it unchanged: the CPU clock cannot
-/// advance while no lane executes, and the scheduling transition that starts
-/// a consumer recomputes this composition before the clock can move. Missing
-/// consumption evidence or an unrepresentable conversion is unavailable
-/// rather than dropped.
+/// Zero current consumers also leaves a future checkpoint unchanged: the CPU
+/// clock cannot advance while no lane executes, and the scheduling transition
+/// that starts a consumer recomputes this composition before the clock can
+/// move. A checkpoint at or behind the measured clock is already due even in
+/// that stopped state, so it programs an immediate wake rather than relying
+/// on another thread transition that may never come. Missing consumption
+/// evidence or an unrepresentable conversion is unavailable rather than
+/// dropped.
 public func combinedWakeProgramming(
   schedulerSliceEnd: UInt64?, timerWake: TimerWakePlan, at time: SystemTime,
   cpuTimeConsumed: UInt64?, cpuAccountingCheckpoint: UInt64?, concurrentCPUTimeConsumers: UInt64 = 1
@@ -36,7 +39,7 @@ public func combinedWakeProgramming(
   var schedulerEnd = schedulerSliceEnd
   if let cpuAccountingCheckpoint {
     guard let cpuTimeConsumed else { return .unavailable }
-    if concurrentCPUTimeConsumers != 0 {
+    if cpuAccountingCheckpoint <= cpuTimeConsumed || concurrentCPUTimeConsumers != 0 {
       guard let converted = monotonicCheckpointForCPUAccounting(
         now: time.monotonic, consumedCPU: cpuTimeConsumed,
         checkpoint: cpuAccountingCheckpoint, concurrentConsumers: concurrentCPUTimeConsumers)

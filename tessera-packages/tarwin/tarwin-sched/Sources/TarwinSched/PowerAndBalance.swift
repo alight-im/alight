@@ -29,9 +29,18 @@ public struct ClusterUtilization: Equatable, Sendable {
   @discardableResult
   public mutating func charge(busyNS: UInt64, elapsedNS: UInt64) -> UInt32? {
     guard elapsedNS != 0, busyNS <= elapsedNS else { return nil }
-    let product = busyNS.multipliedFullWidth(by: 1_000_000_000)
-    let sample = UInt32(min(
-      elapsedNS.dividingFullWidth(product).quotient, 1_000_000_000))
+    let sample = UInt32(fractionPpb(
+      numerator: busyNS, denominator: elapsedNS, roundingUp: false))
+    return chargeSamplePpb(sample)
+  }
+
+  /// Blend a caller-measured utilization fraction into the decaying history.
+  /// This entry point is used when a multi-CPU aggregate was calculated
+  /// exactly in wide arithmetic; it validates only the ppb domain, never
+  /// reinterpreted raw nanosecond totals.
+  @discardableResult
+  public mutating func chargeSamplePpb(_ sample: UInt32) -> UInt32? {
+    guard sample <= 1_000_000_000 else { return nil }
     guard hasSample else {
       ppb = sample
       hasSample = true
@@ -154,12 +163,42 @@ public struct ClusterFrequencyGovernor: Equatable, Sendable {
     busyNS: UInt64, elapsedNS: UInt64, qosBoostPpb: UInt32, workIntervalPpb: UInt32,
     points: UnsafeBufferPointer<FrequencyPoint>, thermalCeilingHz: UInt64
   ) -> Int? {
-    guard utilization.charge(busyNS: busyNS, elapsedNS: elapsedNS) != nil else { return nil }
+    var nextUtilization = utilization
+    guard nextUtilization.charge(busyNS: busyNS, elapsedNS: elapsedNS) != nil else { return nil }
+    return commitIfPointSurvives(
+      nextUtilization, qosBoostPpb: qosBoostPpb, workIntervalPpb: workIntervalPpb,
+      points: points, thermalCeilingHz: thermalCeilingHz)
+  }
+
+  /// Update from an exactly pre-aggregated utilization sample. Multi-CPU
+  /// measurement uses this path so no cluster-wide nanosecond total has to
+  /// fit in UInt64 before division.
+  @discardableResult
+  public mutating func updateMeasured(
+    utilizationSamplePpb: UInt32, qosBoostPpb: UInt32, workIntervalPpb: UInt32,
+    points: UnsafeBufferPointer<FrequencyPoint>, thermalCeilingHz: UInt64
+  ) -> Int? {
+    var nextUtilization = utilization
+    guard nextUtilization.chargeSamplePpb(utilizationSamplePpb) != nil else { return nil }
+    return commitIfPointSurvives(
+      nextUtilization, qosBoostPpb: qosBoostPpb, workIntervalPpb: workIntervalPpb,
+      points: points, thermalCeilingHz: thermalCeilingHz)
+  }
+
+  /// Selection is validated against the would-be decayed utilization before
+  /// either state is committed. This keeps a ceiling or malformed table
+  /// failure from erasing load history exactly as an invalid window does.
+  private mutating func commitIfPointSurvives(
+    _ nextUtilization: ClusterUtilization,
+    qosBoostPpb: UInt32, workIntervalPpb: UInt32,
+    points: UnsafeBufferPointer<FrequencyPoint>, thermalCeilingHz: UInt64
+  ) -> Int? {
     let demand = frequencyDemandPpb(
-      decayedUtilizationPpb: utilization.ppb, qosBoostPpb: qosBoostPpb,
+      decayedUtilizationPpb: nextUtilization.ppb, qosBoostPpb: qosBoostPpb,
       workIntervalPpb: workIntervalPpb)
     guard let pick = selectFrequency(points, demandPpb: demand, thermalCeilingHz: thermalCeilingHz)
     else { return nil }
+    utilization = nextUtilization
     selectedPoint = pick
     return pick
   }
@@ -207,7 +246,8 @@ public struct ThermalThrottlePolicy: Equatable, Sendable {
 func thermalRuntimeLimit(windowNS: UInt64, capPpb: UInt32) -> UInt64? {
   guard windowNS != 0, capPpb < 1_000_000_000 else { return nil }
   let product = windowNS.multipliedFullWidth(by: UInt64(capPpb))
-  return UInt64(1_000_000_000).dividingFullWidth(product).quotient
+  return divideFullWidthBySmall(
+    high: product.high, low: product.low, divisor: 1_000_000_000).quotient
 }
 
 /// A platform idle state. Power is model-relative, latency and residency are

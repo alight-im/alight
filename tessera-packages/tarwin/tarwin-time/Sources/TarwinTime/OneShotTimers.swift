@@ -52,9 +52,8 @@ public struct TimerSlot {
 }
 
 /// One clock domain per queue. `wakesSystem` is the queue's wake-source
-/// capability: when it is true, each timer carries its own mark (defaulting
-/// to true for source compatibility with the original queue-wide form); when
-/// it is false no timer in the queue is a wake source. Keep the initialized
+/// capability: when it is true, each timer carries its own explicit mark;
+/// when it is false no timer in the queue is a wake source. Keep the initialized
 /// backing pinned and exclusive, with timer creation, cancellation, clock
 /// updates, IRQ dispatch and hardware rearming serialized by the owning
 /// kernel context. The process object owner enforces its aggregate quota
@@ -169,10 +168,10 @@ public struct OneShotTimers: ~Copyable {
   /// Supply the kernel object's cookie, not an address from the caller.
   /// Explicit slack tightens the class cap. Unclassified hard deadlines use
   /// zero slack. A wall-clock timer cannot be armed before UTC is available.
-  /// `wakeSource` marks this individual timer for system wake-up; nil keeps
-  /// the queue-compatible default of marked when the queue has wake-source
-  /// capability. A queue initialized without that capability never arms a
-  /// wake source.
+  /// `wakeSource` marks this individual timer for system wake-up. Because
+  /// section 17.2 wakes only marked timers, a newly armed timer is unmarked
+  /// unless the caller explicitly passes true; a queue initialized without
+  /// wake-source capability never arms a wake source.
   public mutating func arm(
     deadline: UInt64, at now: SystemTime, tolerance: TimerTolerance, slack: UInt64? = nil,
     cookie: UInt64, wakeSource: Bool? = nil
@@ -186,7 +185,7 @@ public struct OneShotTimers: ~Copyable {
     slots[i].latest = Self.windowEnd(deadline, now: current, tolerance: tolerance, slack: slack)
     slots[i].cookie = cookie
     slots[i].generation = nextGeneration
-    slots[i].wakeSource = wakesSystem && (wakeSource ?? true)
+    slots[i].wakeSource = wakesSystem && (wakeSource ?? false)
     let key = TimerKey(owner: owner, generation: nextGeneration, index: i)
     nextGeneration &+= 1 // zero permanently closes this queue to new timers
     repair(i, from: count, size: count + 1, end: false)
@@ -278,11 +277,12 @@ public struct OneShotTimers: ~Copyable {
   }
 
   /// Visit the kernel-object cookie of every occupied slot exactly once.
-  /// Heap positions permute the backing store, so occupancy — not index order
-  /// — defines this audit view. It carries no firing-order meaning.
+  /// The first `count` entries of the deadline heap are exactly the active
+  /// timers in heap order, so this audit touches no empty backing capacity.
+  /// It carries no firing-order meaning beyond that heap permutation.
   public func forEachActiveCookie(_ body: (UInt64) -> Void) {
-    for i in slots.indices where slots[i].generation != 0 {
-      body(slots[i].cookie)
+    for position in 0..<count {
+      body(slots[at(position, false)].cookie)
     }
   }
 

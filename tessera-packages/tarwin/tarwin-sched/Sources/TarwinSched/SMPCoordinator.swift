@@ -140,19 +140,47 @@ public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
 /// sleeping thread changes CPU; false must mean the frame ownership was left
 /// unchanged. Suspended threads have no machine frame to migrate.
 public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @unchecked Sendable {
+  /// Section 32's machine-wide logical CPU ceiling. Cluster identifiers are
+  /// normalized compactly as `0..<c` for the machine's `c` non-empty clusters
+  /// (never more than its logical CPUs or the same ceiling). Fixed chain heads
+  /// then make every per-cluster frequency operation proportional to that
+  /// cluster's own membership rather than to unrelated CPUs elsewhere in the
+  /// machine.
+  public static var maximumCPUs: Int { 4_096 }
+
   private let cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>
+  private var clusterHeads = InlineArray<4096, UInt16>(repeating: .max)
+  private var nextInCluster = InlineArray<4096, UInt16>(repeating: .max)
   public let hasEfficiencyCores: Bool
 
   public init?(cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>) {
-    guard !cpus.isEmpty else { return nil }
+    guard !cpus.isEmpty, cpus.count <= Self.maximumCPUs else { return nil }
     var efficiency = false
+    var distinctClusters = 0
     for i in cpus.indices {
-      guard cpus[i].capacity != 0, cpus[i].cluster != .max else { return nil }
+      guard cpus[i].capacity != 0, cpus[i].cluster < UInt32(cpus.count)
+      else { return nil }
       efficiency = efficiency || cpus[i].efficiency
       for j in (i + 1)..<cpus.count where cpus[i].heart == cpus[j].heart { return nil }
+      let cluster = Int(cpus[i].cluster)
+      if clusterHeads[cluster] == .max { distinctClusters += 1 }
+      nextInCluster[i] = clusterHeads[cluster]
+      clusterHeads[cluster] = UInt16(i)
     }
+    for i in cpus.indices where cpus[i].cluster >= UInt32(distinctClusters) { return nil }
     self.cpus = cpus
     hasEfficiencyCores = efficiency
+  }
+
+  private func firstCPU(inCluster cluster: UInt32) -> Int? {
+    guard cluster < UInt32(Self.maximumCPUs) else { return nil }
+    let first = clusterHeads[Int(cluster)]
+    return first == .max ? nil : Int(first)
+  }
+
+  private func cpuAfterInCluster(_ index: Int) -> Int? {
+    let next = nextInCluster[index]
+    return next == .max ? nil : Int(next)
   }
 
   public var count: Int { cpus.count }
@@ -217,10 +245,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   public borrowing func workIntervalFrequencyDemand(
     cluster: UInt32, interval: borrowing WorkInterval, now: UInt64
   ) -> UInt32? {
-    guard cluster != .max else { return nil }
-    var sawCluster = false
-    for i in cpus.indices where cpus[i].cluster == cluster { sawCluster = true }
-    guard sawCluster else { return nil }
+    guard firstCPU(inCluster: cluster) != nil else { return nil }
 
     var representative = UInt64(0)
     interval.forEachMember { thread in
@@ -231,7 +256,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard demand != 0 else { return 0 }
 
     var found = false
-    for i in cpus.indices where cpus[i].cluster == cluster && !found {
+    var cpuIndex = firstCPU(inCluster: cluster)
+    while let i = cpuIndex, !found {
       // Scan each fixed CPU slot table once. Only occupied resident IDs cost
       // an interval membership lookup; asking every member against every CPU
       // would multiply the scan by empty or unrelated slots.
@@ -240,6 +266,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
           found = true
         }
       }
+      cpuIndex = cpuAfterInCluster(i)
     }
     return found ? demand : 0
   }
@@ -254,16 +281,91 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   public borrowing func runningFrequencyBoost(
     cluster: UInt32, now: UInt64, policy: FrequencyBoostPolicy
   ) -> UInt32? {
-    guard cluster != .max else { return nil }
-    var sawCluster = false
+    guard var cpuIndex = firstCPU(inCluster: cluster) else { return nil }
     var result = UInt32(0)
-    for i in cpus.indices where cpus[i].cluster == cluster {
-      sawCluster = true
-      guard let qos = cpus[i].heart.pointee.runningEffectiveClass(now: now) else { continue }
-      guard let boost = policy.boost(for: qos) else { return nil }
-      result = max(result, boost)
+    while true {
+      if let qos = cpus[cpuIndex].heart.pointee.runningEffectiveClass(now: now) {
+        guard let boost = policy.boost(for: qos) else { return nil }
+        result = max(result, boost)
+      }
+      guard let next = cpuAfterInCluster(cpuIndex) else { break }
+      cpuIndex = next
     }
-    return sawCluster ? result : nil
+    return result
+  }
+
+  /// Measure aggregate utilization of every CPU in one cluster from their
+  /// cumulative scheduler execution counters. `samples` is caller-owned
+  /// storage indexed exactly like `cpus`; a nil entry starts at that queue's
+  /// zero-execution initialization sample. Each CPU contributes its own
+  /// elapsed window, so idle CPUs widen the denominator just as busy CPUs
+  /// widen the numerator. The sums are accumulated and divided in 128-bit
+  /// arithmetic: thousands of CPUs and full-resolution nanosecond windows
+  /// cannot overflow or be clamped into a false frequency decision. Every
+  /// input is validated before the first caller sample is replaced; failure
+  /// leaves the complete window intact for a later retry.
+  public borrowing func measureClusterUtilizationPpb(
+    cluster: UInt32, now: UInt64,
+    samples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>
+  ) -> UInt32? {
+    guard samples.count == cpus.count, var cpuIndex = firstCPU(inCluster: cluster)
+    else { return nil }
+    var numeratorHigh = UInt64(0), numeratorLow = UInt64(0)
+    var denominatorHigh = UInt64(0), denominatorLow = UInt64(0)
+    while true {
+      guard let current = cpus[cpuIndex].heart.pointee.utilizationSample(now: now)
+      else { return nil }
+      let earlier = samples[cpuIndex] ?? cpus[cpuIndex].heart.pointee.initialUtilizationSample()
+      guard let window = current.windowSince(earlier), window.busyNS <= window.elapsedNS,
+        addUInt64ToFullWidth(
+          high: &numeratorHigh, low: &numeratorLow, value: window.busyNS),
+        addUInt64ToFullWidth(
+          high: &denominatorHigh, low: &denominatorLow, value: window.elapsedNS)
+      else { return nil }
+      guard let next = cpuAfterInCluster(cpuIndex) else { break }
+      cpuIndex = next
+    }
+    guard let ppb = utilizationPpbFullWidth(
+      numeratorHigh: numeratorHigh, numeratorLow: numeratorLow,
+      denominatorHigh: denominatorHigh, denominatorLow: denominatorLow),
+      let first = firstCPU(inCluster: cluster)
+    else { return nil }
+    cpuIndex = first
+    while true {
+      // Validation used this same monotonic instant and no queue mutation can
+      // interpose under the composition lock; a repeated sample is the same
+      // value and avoids a second parallel validation array.
+      guard let current = cpus[cpuIndex].heart.pointee.utilizationSample(now: now)
+      else { return nil }
+      samples[cpuIndex] = current
+      guard let next = cpuAfterInCluster(cpuIndex) else { break }
+      cpuIndex = next
+    }
+    return ppb
+  }
+
+  /// Compose scheduler-measured cluster utilization directly into the
+  /// frequency governor. This is the intrinsic section 12.7 path: no
+  /// architecture-specific profiler or resident-thread scan supplies busy
+  /// time. The caller applies the returned operating point to frequency
+  /// hardware. Measurement failure leaves caller snapshots unchanged, while
+  /// the governor itself commits utilization and selection transactionally.
+  @discardableResult
+  public borrowing func updateClusterFrequencyGovernor(
+    cluster: UInt32, now: UInt64,
+    utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
+    workIntervalPpb: UInt32, points: UnsafeBufferPointer<FrequencyPoint>,
+    thermalCeilingHz: UInt64, boostPolicy: FrequencyBoostPolicy,
+    governor: inout ClusterFrequencyGovernor
+  ) -> Int? {
+    guard let boost = runningFrequencyBoost(cluster: cluster, now: now, policy: boostPolicy),
+      let utilization = measureClusterUtilizationPpb(
+        cluster: cluster, now: now, samples: utilizationSamples)
+    else { return nil }
+    return governor.updateMeasured(
+      utilizationSamplePpb: utilization, qosBoostPpb: boost,
+      workIntervalPpb: workIntervalPpb, points: points,
+      thermalCeilingHz: thermalCeilingHz)
   }
 
   /// Compose the cluster frequency governor's utilization input with the
@@ -558,6 +660,105 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     .rejected(reason)
   }
 
+  /// Busiest online CPU in one exact cluster chain. Unlike the generic
+  /// system-wide helper, periodic balancing never inspects the scratch slots
+  /// of CPUs outside the cluster being balanced.
+  private func busiestCPUInCluster(
+    _ cluster: UInt32, queues: UnsafeBufferPointer<CpuRunQueue>, excluding: Int
+  ) -> Int? {
+    var best: Int?
+    var cpuIndex = firstCPU(inCluster: cluster)
+    while let i = cpuIndex {
+      if i != excluding, queues[i].online, queues[i].load != 0,
+        best == nil || queues[i].load > queues[best!].load
+          || (queues[i].load == queues[best!].load && i < best!)
+      {
+        best = i
+      }
+      cpuIndex = cpuAfterInCluster(i)
+    }
+    return best
+  }
+
+  /// Cluster-chain form of `periodicClusterMigrationPlan`. Scratch entries
+  /// are meaningful only on the chain; entries for unrelated CPUs may be
+  /// stale and are never read.
+  private func periodicMigrationPlanInCluster(
+    _ cluster: UInt32, queues: UnsafeBufferPointer<CpuRunQueue>,
+    offers: UnsafeBufferPointer<CpuOffer>, required: UInt64, job: UInt64,
+    qos: UInt8, demand: UInt32
+  ) -> PullMigrationPlan? {
+    guard job != 0, (SchedClass.background...SchedClass.deadline).contains(qos),
+      let busy = busiestCPUInCluster(cluster, queues: queues, excluding: -1)
+    else { return nil }
+    var destination: Int?
+    var cpuIndex = firstCPU(inCluster: cluster)
+    while let i = cpuIndex {
+      if i != busy, queues[i].online,
+        cpuEligible(offers[i], required, job, qos, 0, hasEfficiencyCores)
+      {
+        if let oldIndex = destination {
+          let cpu = offers[i], old = offers[oldIndex]
+          let meets = cpu.capacity >= demand
+          let oldMeets = old.capacity >= demand
+          if meets != oldMeets {
+            if meets { destination = i }
+          } else if !meets && cpu.capacity != old.capacity {
+            if cpu.capacity > old.capacity { destination = i }
+          } else if cpuBefore(cpu, old, qos)
+            || (!cpuBefore(old, cpu, qos) && i < oldIndex)
+          {
+            destination = i
+          }
+        } else {
+          destination = i
+        }
+      }
+      cpuIndex = cpuAfterInCluster(i)
+    }
+    guard let target = destination, queues[busy].load > queues[target].load else { return nil }
+    return PullMigrationPlan(source: busy, destination: target)
+  }
+
+  /// Commit one preflighted ready migration. Machine-frame ownership moves
+  /// before queue state; export or import failure rolls ownership back in the
+  /// opposite order when the frame move happened. Ledger movement remains
+  /// after the destination owns the reservation, as preflight makes it exact.
+  private borrowing func migrateReadyThread(
+    _ thread: UInt64, migration: BootstrapCPU.Migration,
+    from source: Int, to destination: Int, now: UInt64,
+    placement: SchedulerThreadPlacement,
+    ledger: inout DeadlineClusterLedger,
+    migrateMachineFrame: (UInt64, Int, Int) -> Bool
+  ) -> SchedulerBalanceOutcome {
+    let reservation = migration.realtimeReservationPpb
+    let destinationCapacity = ledger.capacityPpb(of: cpus[destination].cluster) ?? 0
+    let sourceCapacity = ledger.capacityPpb(of: cpus[source].cluster) ?? 0
+    guard migrateMachineFrame(thread, source, destination) else {
+      return balanceRejection(.machineFrameMigrationFailed(from: source, to: destination))
+    }
+    guard cpus[source].heart.pointee.exportMigration(migration, now: now) else {
+      _ = migrateMachineFrame(thread, destination, source)
+      return balanceRejection(.queueMigrationFailed(from: source, to: destination))
+    }
+    guard let transition = cpus[destination].heart.pointee.importMigration(
+      migration, now: now, jobUsedPpb: placement.jobUsedPpb,
+      jobLimitPpb: placement.jobLimitPpb, entitled: placement.entitled,
+      clusterCapacityPpb: destinationCapacity)
+    else {
+      _ = cpus[source].heart.pointee.importMigration(
+        migration, now: now, jobUsedPpb: placement.jobUsedPpb,
+        jobLimitPpb: placement.jobLimitPpb, entitled: placement.entitled,
+        clusterCapacityPpb: sourceCapacity)
+      _ = migrateMachineFrame(thread, destination, source)
+      return balanceRejection(.queueMigrationFailed(from: source, to: destination))
+    }
+    if reservation != 0 {
+      _ = ledger.move(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
+    }
+    return .migrated(thread: thread, from: source, to: destination, transition: transition)
+  }
+
   /// Pull one dispatcher-selected ready thread into an idle CPU. Donor order
   /// is section 12.8's cluster-first then system-wide order, skipping empty
   /// queues. The destination's hard placement, run-queue import capacity and
@@ -590,18 +791,6 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         online: environments[i].online)
     }
     let queues = UnsafeBufferPointer(rebasing: queueScratch[..<cpus.count])
-    guard let source = pullCandidateForIdleCPU(queues, idleCPU: idleCPU) else {
-      return balanceRejection(.noBalancingCandidate)
-    }
-    guard let thread = cpus[source].heart.pointee.readyMigrationCandidate(now: now) else {
-      return balanceRejection(.noMigratableThread(cpu: source))
-    }
-    guard let migration = cpus[source].heart.pointee.migrationSnapshot(thread, now: now),
-      migration.isReady
-    else { return balanceRejection(.snapshotFailed(cpu: source)) }
-
-    let threadPlacement = placement(thread, migration)
-    guard threadPlacement.job != 0 else { return balanceRejection(.invalidPlacement) }
     let environment = environments[idleCPU]
     let destinationOffer = CpuOffer(
       online: environment.online,
@@ -614,43 +803,67 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       thermalHeadroom: environment.thermalHeadroom,
       runningSiblingJob: environment.runningSiblingJob,
       isolatedSiblings: cpus[idleCPU].isolatedSiblings)
-    guard cpuEligible(
-      destinationOffer, threadPlacement.requiredFeatures, threadPlacement.job,
-      migration.effectiveSchedulingClass, 0, hasEfficiencyCores)
-    else { return balanceRejection(.destinationRejected(cpu: idleCPU)) }
 
-    let reservation = migration.realtimeReservationPpb
-    guard cpus[idleCPU].heart.pointee.canImportMigration(
-      migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-      clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0),
-      reservation == 0
-        || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[idleCPU].cluster)
-    else { return balanceRejection(.destinationRejected(cpu: idleCPU)) }
-
-    guard migrateMachineFrame(thread, source, idleCPU) else {
-      return balanceRejection(.machineFrameMigrationFailed(from: source, to: idleCPU))
+    // A placement-ineligible best thread must not strand runnable work behind
+    // it. Walk the donor's candidates in dispatch order. Demand is a
+    // preference here, not a hard placement rule: the first demand-fitting
+    // candidate wins, while the first otherwise legal candidate remains the
+    // fallback when no candidate fits this idle CPU. When the donor has no
+    // candidate this idle CPU can legally import, retire only that scratch
+    // donor and reconsider the next busiest CPU in the same cluster-first,
+    // then system-wide order. queueScratch is private to this composition, so
+    // zeroing its load is visit state rather than scheduler state.
+    var firstDonor: Int?
+    var deferredRejection: SchedulerBalanceRejection?
+    while let source = pullCandidateForIdleCPU(queues, idleCPU: idleCPU) {
+      if firstDonor == nil { firstDonor = source }
+      var chosen: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
+      var fallback: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
+      let iterationValid = cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
+        thread, migration in
+        guard migration.isReady else { return true }
+        let threadPlacement = placement(thread, migration)
+        guard threadPlacement.job != 0 else {
+          if deferredRejection == nil { deferredRejection = .invalidPlacement }
+          return true
+        }
+        guard cpuEligible(
+          destinationOffer, threadPlacement.requiredFeatures, threadPlacement.job,
+          migration.effectiveSchedulingClass, 0, hasEfficiencyCores)
+        else {
+          if deferredRejection == nil { deferredRejection = .destinationRejected(cpu: idleCPU) }
+          return true
+        }
+        let reservation = migration.realtimeReservationPpb
+        guard cpus[idleCPU].heart.pointee.canImportMigration(
+          migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
+          jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+          clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0),
+          reservation == 0
+            || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[idleCPU].cluster)
+        else {
+          if deferredRejection == nil { deferredRejection = .destinationRejected(cpu: idleCPU) }
+          return true
+        }
+        let candidate = (thread, migration, threadPlacement)
+        if fallback == nil { fallback = candidate }
+        guard threadPlacement.demand <= cpus[idleCPU].capacity else { return true }
+        chosen = candidate
+        return false
+      }
+      guard iterationValid else { return balanceRejection(.snapshotFailed(cpu: source)) }
+      if let selected = chosen ?? fallback {
+        return migrateReadyThread(
+          selected.thread, migration: selected.migration, from: source, to: idleCPU, now: now,
+          placement: selected.placement, ledger: &ledger,
+          migrateMachineFrame: migrateMachineFrame)
+      }
+      queueScratch[source] = CpuRunQueue(
+        cluster: queueScratch[source].cluster, load: 0, online: queueScratch[source].online)
     }
-    guard cpus[source].heart.pointee.exportMigration(migration, now: now) else {
-      _ = migrateMachineFrame(thread, idleCPU, source)
-      return balanceRejection(.queueMigrationFailed(from: source, to: idleCPU))
-    }
-    guard let transition = cpus[idleCPU].heart.pointee.importMigration(
-      migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-      clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0)
-    else {
-      _ = cpus[source].heart.pointee.importMigration(
-        migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-        jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-        clusterCapacityPpb: ledger.capacityPpb(of: cpus[source].cluster) ?? 0)
-      _ = migrateMachineFrame(thread, idleCPU, source)
-      return balanceRejection(.queueMigrationFailed(from: source, to: idleCPU))
-    }
-    if reservation != 0 {
-      _ = ledger.move(reservation, from: cpus[source].cluster, to: cpus[idleCPU].cluster)
-    }
-    return .migrated(thread: thread, from: source, to: idleCPU, transition: transition)
+    if let deferredRejection { return balanceRejection(deferredRejection) }
+    if let firstDonor { return balanceRejection(.noMigratableThread(cpu: firstDonor)) }
+    return balanceRejection(.noBalancingCandidate)
   }
 
   /// Move one dispatcher-selected ready thread from the busiest CPU in a
@@ -674,90 +887,101 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       queueScratch.count >= cpus.count, offerScratch.count >= cpus.count
     else { return balanceRejection(.invalidConfiguration) }
 
-    for i in cpus.indices {
+    var clusterCPU = firstCPU(inCluster: cluster)
+    while let i = clusterCPU {
       queueScratch[i] = CpuRunQueue(
         cluster: cpus[i].cluster, load: cpus[i].heart.pointee.runnableLoad,
         online: environments[i].online)
+      clusterCPU = cpuAfterInCluster(i)
     }
     let queues = UnsafeBufferPointer(rebasing: queueScratch[..<cpus.count])
-    guard let source = busiestPullCandidate(queues, cluster: cluster, excluding: -1),
+    guard let source = busiestCPUInCluster(cluster, queues: queues, excluding: -1),
       queues[source].load != 0
     else { return balanceRejection(.noBalancingCandidate) }
-    guard let thread = cpus[source].heart.pointee.readyMigrationCandidate(now: now) else {
-      return balanceRejection(.noMigratableThread(cpu: source))
-    }
-    guard let migration = cpus[source].heart.pointee.migrationSnapshot(thread, now: now) else {
-      return balanceRejection(.snapshotFailed(cpu: source))
-    }
 
-    let threadPlacement = placement(thread, migration)
-    guard threadPlacement.job != 0 else { return balanceRejection(.invalidPlacement) }
-    let reservation = migration.realtimeReservationPpb
-    for i in cpus.indices {
-      let environment = environments[i]
-      var available = environment.online
-      if available, i != source {
-        available = cpus[i].heart.pointee.canImportMigration(
-          migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-          jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-          clusterCapacityPpb: ledger.capacityPpb(of: cpus[i].cluster) ?? 0)
-        if available, reservation != 0 {
-          available = ledger.canMove(
-            reservation, from: cpus[source].cluster, to: cpus[i].cluster)
-        }
+    // Dispatcher order chooses among ready migrations, but placement can make
+    // the best thread immovable while a lower-priority thread is movable. Try
+    // the exact ready sequence until one produces a useful in-cluster plan.
+    var sawCandidate = false
+    var chosen: (
+      thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement,
+      destination: Int
+    )?
+    var deferredRejection: SchedulerBalanceRejection?
+    let iterationValid = cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
+      thread, migration in
+      sawCandidate = true
+      let threadPlacement = placement(thread, migration)
+      guard threadPlacement.job != 0 else {
+        if deferredRejection == nil { deferredRejection = .invalidPlacement }
+        return true
       }
-      offerScratch[i] = CpuOffer(
-        online: available,
-        features: cpus[i].features,
-        capacity: cpus[i].capacity,
-        energy: cpus[i].energy,
-        load: cpus[i].heart.pointee.runnableLoad,
-        efficiency: cpus[i].efficiency,
-        idle: cpus[i].heart.pointee.running == 0,
-        thermalHeadroom: environment.thermalHeadroom,
-        runningSiblingJob: environment.runningSiblingJob,
-        isolatedSiblings: cpus[i].isolatedSiblings)
-    }
+      let reservation = migration.realtimeReservationPpb
+      var offerCPU = firstCPU(inCluster: cluster)
+      while let i = offerCPU {
+        let environment = environments[i]
+        var available = environment.online
+        if available, i != source {
+          available = cpus[i].heart.pointee.canImportMigration(
+            migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
+            jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+            clusterCapacityPpb: ledger.capacityPpb(of: cpus[i].cluster) ?? 0)
+          if available, reservation != 0 {
+            available = ledger.canMove(
+              reservation, from: cpus[source].cluster, to: cpus[i].cluster)
+          }
+        }
+        offerScratch[i] = CpuOffer(
+          online: available,
+          features: cpus[i].features,
+          capacity: cpus[i].capacity,
+          energy: cpus[i].energy,
+          load: cpus[i].heart.pointee.runnableLoad,
+          efficiency: cpus[i].efficiency,
+          idle: cpus[i].heart.pointee.running == 0,
+          thermalHeadroom: environment.thermalHeadroom,
+          runningSiblingJob: environment.runningSiblingJob,
+          isolatedSiblings: cpus[i].isolatedSiblings)
+        offerCPU = cpuAfterInCluster(i)
+      }
 
-    let offers = UnsafeBufferPointer(rebasing: offerScratch[..<cpus.count])
-    guard let plan = periodicClusterMigrationPlan(
-      queues, cpus: offers, cluster: cluster, required: threadPlacement.requiredFeatures,
-      job: threadPlacement.job, qos: migration.effectiveSchedulingClass,
-      demand: threadPlacement.demand, haveEfficiency: hasEfficiencyCores),
-      plan.source == source
-    else { return balanceRejection(.noUsefulMigration) }
-    let destination = plan.destination
-
-    guard cpus[destination].heart.pointee.canImportMigration(
-      migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-      clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0),
-      reservation == 0
-        || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
-    else { return balanceRejection(.destinationRejected(cpu: destination)) }
-    guard migrateMachineFrame(thread, source, destination) else {
-      return balanceRejection(.machineFrameMigrationFailed(from: source, to: destination))
-    }
-    guard cpus[source].heart.pointee.exportMigration(migration, now: now) else {
-      _ = migrateMachineFrame(thread, destination, source)
-      return balanceRejection(.queueMigrationFailed(from: source, to: destination))
-    }
-    guard let transition = cpus[destination].heart.pointee.importMigration(
-      migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-      clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0)
-    else {
-      _ = cpus[source].heart.pointee.importMigration(
+      let offers = UnsafeBufferPointer(rebasing: offerScratch[..<cpus.count])
+      guard let plan = periodicMigrationPlanInCluster(
+        cluster, queues: queues, offers: offers, required: threadPlacement.requiredFeatures,
+        job: threadPlacement.job, qos: migration.effectiveSchedulingClass,
+        demand: threadPlacement.demand),
+        plan.source == source
+      else {
+        if deferredRejection == nil { deferredRejection = .noUsefulMigration }
+        return true
+      }
+      let destination = plan.destination
+      guard cpus[destination].heart.pointee.canImportMigration(
         migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
         jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-        clusterCapacityPpb: ledger.capacityPpb(of: cpus[source].cluster) ?? 0)
-      _ = migrateMachineFrame(thread, destination, source)
-      return balanceRejection(.queueMigrationFailed(from: source, to: destination))
+        clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0),
+        reservation == 0
+          || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
+      else {
+        if deferredRejection == nil {
+          deferredRejection = .destinationRejected(cpu: destination)
+        }
+        return true
+      }
+      chosen = (thread, migration, threadPlacement, destination)
+      return false
     }
-    if reservation != 0 {
-      _ = ledger.move(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
+    guard iterationValid else { return balanceRejection(.snapshotFailed(cpu: source)) }
+    if let chosen {
+      return migrateReadyThread(
+        chosen.thread, migration: chosen.migration, from: source, to: chosen.destination, now: now,
+        placement: chosen.placement, ledger: &ledger,
+        migrateMachineFrame: migrateMachineFrame)
     }
-    return .migrated(thread: thread, from: source, to: destination, transition: transition)
+    if sawCandidate {
+      return balanceRejection(deferredRejection ?? .noUsefulMigration)
+    }
+    return balanceRejection(.noMigratableThread(cpu: source))
   }
 
 }
