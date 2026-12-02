@@ -38,7 +38,7 @@ extension Store {
     for record in records {
       guard let table = tables.first(where: { $0.record.number == record.number }) else { continue }
       do {
-        _ = try table.allEntries(cache: scratch)
+        try table.validateBlocks(cache: scratch)
       } catch {
         let kind: StorageDamage.Kind = table.unavailable == nil ? .blocks : .unavailable
         let damaged = StorageDamage(record, kind: kind, reason: "\(error)")
@@ -64,7 +64,7 @@ extension Store {
     let scratch = KeptBlocks()
     var found: StorageDamage?
     do {
-      _ = try next.allEntries(cache: scratch)
+      try next.validateBlocks(cache: scratch)
     } catch {
       let damaged = StorageDamage(next.record, kind: next.unavailable == nil ? .blocks : .unavailable, reason: "\(error)")
       recordDamage(damaged)
