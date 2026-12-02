@@ -130,3 +130,33 @@ private func x64InitialTestTranslation(paBits: UInt8 = 48) -> X64UserTranslation
     bootstrapChannel: 1, stack: stackLower..<(stackLower + 8192),
     tcb: 0x1_0060_0040) == nil)
 }
+
+@Test func initialControlStackRejectsLargeLeafAtUpperGuard() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
+  // The translation consumes this backing for its lifetime; the test leaks it
+  // deliberately rather than risking deallocation while the walk view exists.
+  guard var tables = X64UserTranslation(backing: storage, physical: 0x100000, paBits: 48)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+
+  let shadowUpper = UInt64(0x1_0020_0000)
+  let shadowLower = shadowUpper - 16 * 4096
+  let insertedLarge = tables.insertLarge(
+    virtual: shadowUpper, physical: 0x600000, write: true, execute: false,
+    level: .page2MiB)
+  #expect(insertedLarge)
+  for page in 0..<4 {
+    let inserted = tables.insertShadow(
+      virtual: shadowLower + UInt64(page) * 4096,
+      physical: 0x300000 + UInt64(page) * 4096)
+    #expect(inserted)
+  }
+
+  // The large leaf starts exactly at the first guard page above the shadow
+  // stack; it does not overlap the four exact shadow leaves themselves.
+  #expect(X64InitialControlStack(
+    tables: tables, shadow: shadowLower..<shadowUpper, physical: 0x300000,
+    stackBytes: 128 * 1024) == nil)
+}

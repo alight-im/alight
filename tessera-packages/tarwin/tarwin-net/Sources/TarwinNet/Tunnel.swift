@@ -403,7 +403,8 @@ public struct NetworkTunnel {
     {
       selected = NetEgress(
         connection: packet.connection, bytes: wireBytes, notBefore: packet.notBefore,
-        flow: packet.flow, background: packet.background, tcpSegmentSize: packet.tcpSegmentSize)
+        flow: packet.flow, background: packet.background, tcpSegmentSize: packet.tcpSegmentSize,
+        packetMark: packet.packetMark)
     }
     packets.append(selected)
     queuedBytes += packet.bytes.count

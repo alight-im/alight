@@ -128,6 +128,28 @@ public enum FirmwareExit {
       UInt64(UInt(bitPattern: system))
     }
 
+    /// Print a section 35 boot diagnostic on the firmware text console.
+    ///
+    /// Valid only while boot services are live. A machine without a text
+    /// console (ConOut absent, as headless firmware may leave it) still takes
+    /// the diagnostic's mandated action; the result reports only whether the
+    /// line reached firmware. No other text is ever printed and no input is
+    /// read: tarboot offers no shell.
+    @unsafe @discardableResult
+    public func report(_ diagnostic: BootDiagnostic) -> Bool {
+      typealias OutputString = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt16>) -> UInt
+      guard let console = system.load(fromByteOffset: 64, as: UnsafeRawPointer?.self),
+        let output = console.load(fromByteOffset: 8, as: OutputString?.self)
+      else { return false }
+      var line = InlineArray<16, UInt16>(repeating: 0)
+      return withUnsafeMutableBytes(of: &line) { raw in
+        let units = raw.bindMemory(to: UInt16.self)
+        guard writeBootDiagnostic(diagnostic, into: units) != nil, let text = units.baseAddress
+        else { return false }
+        return output(console, UnsafePointer(text)) == 0
+      }
+    }
+
     /// Poll already queued console input for tarboot's recovery combination.
     /// This never waits and treats input-procedure absence as no request.
     @unsafe public func recoveryKeyRequested() -> Bool {

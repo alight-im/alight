@@ -1,0 +1,19 @@
+# tarwin-image
+
+The kernel image (Tarwin §7.5) and kernel address randomization (§7.6).
+
+| Target | What it holds |
+| --- | --- |
+| `TarwinImage` | Kernel-linkable, non-allocating. The kernel code model: per-architecture image region and its exactly 2^18 aligned positions; admission of a handed-off virtual and physical base; the image's own protection map (code R-X, read-only, relocated read-only, data RW, nothing W+X); and the separately randomized startup ranges (direct map, allocator regions, per-CPU areas, kernel stacks) with unbiased draws. |
+| `TarwinImageLink` | Hosted. `linkKernelImage` converts the kernel's static position-independent link into the unsigned Tessera-profile image of profile `kernel`: refuses every relocation that is not relative, removes the dynamic-loader apparatus, emits page-separated segments, a RELR `.tirload` relative table, the Tessera notes and the BLAKE3 build identifier, and proves the result against `TarwinLoader`. |
+| `tarwin-image-link` | Command-line front end used by the kernel composition (`tessera/build/tarwin-kernel`). |
+
+The producer is checked against both consumers: tarboot's `inspectUnsignedELF` / `installKernelImage` and the kernel loader's `inspectUnsignedArtifact`.
+
+```
+nice -n 10 swift test -j 2 --filter TarwinImageTests
+nice -n 10 swift test -j 2 --filter TarwinImageLinkTests
+```
+
+The suites print their benchmarks (startup draws, half-million-slot link).
+Decisions: IM-001 onward in `../docs/decisions.md`.

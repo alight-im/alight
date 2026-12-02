@@ -10,6 +10,8 @@ services, drivers, tools and apps.
 | --- | --- |
 | `tessera/` | The OS build: `kernel/`, `patches/`, `sysroot/`, `scripts/`, `build/`, `roadmap/` and `ROADMAP.md`. `HANDOFF.md` tracks work in progress |
 | `tarwin/` | Native Swift Tarwin kernel and boot loader under development, separate from the Linux build. Platform packages: `kcore`, `tarboot`, `tarwin-block`, `tarwin-boot`, `tarwin-device`, `tarwin-gpu`, `tarwin-ipc`, `tarwin-loader`, `tarwin-mm`, `tarwin-power`, `tarwin-security`, `tarwin-sched`, `tarwin-time`, `trfs`, and `tarwin-arch-{aarch64,x64,rv64}`. `tarwin-probe` holds verified probe runtime, maps, signing and its `compiler` verification/ELF pipeline; `tarwin-trace` holds kernel observability, diagnostics and its `export` Perfetto and `debug-image` packages. `tarwin/tvmm/` is the virtual machine monitor — virtio device models, the `tvmm run` binary (Virtualization.framework on macOS hosts) and the Android window bridge. `tarwin/conformance/fuzz/` holds the coverage-guided malformed-input harnesses (`tarwin-fuzz`) for image loading, system-call entry, rings, file systems, packets and hypervisor calls |
+| `tarwin/tarwin-image/` | The kernel image and kernel address randomization (Tarwin §7.5, §7.6): the kernel code model and its 2^18 positions, the image protection map, separately randomized startup ranges, and `tarwin-image-link`, which turns the kernel's static position-independent link into the unsigned Tessera-profile kernel image |
+| `tarwin/tarwin-panic/` | Kernel panics, watchdogs and recovery (Tarwin §30): panic causes and their encoding, per-CPU capture and backtraces, the stop/record/reset sequence, soft- and hard-lockup detectors, hardware watchdog servicing, system-critical service supervision and the recovery boot set's repair, reinstall, erase and diagnostics rules |
 | `tessera/build/tarwin/` | Tarwin bootstrap composition: boot CPU run queue and deadlines, image preflight, W1 authorized-init PCR 10 measurement and paired process/library address reservations |
 | `tessera/build/tarwin-profile/` | Hosted KLF Swift kernel-profile preflight; rejects app-profile output instead of relabeling it |
 | `tessera/build/tarwin-stage0/` | Non-allocating Embedded Swift W0 kernel and hosted A12 image packaging; unsigned signing input, not a release |
@@ -64,6 +66,7 @@ services, drivers, tools and apps.
 | `tablet-driver/` | A sample user-space driver for QEMU's tablet |
 | `tarwin/drivers/virtio/` | Virtio guest drivers and their QEMU protocol fixtures: block, network, console/entropy byte streams, input, 2D GPU scanout and balloon ownership |
 | `tarwin/drivers/tvgpu/` | The paravirtual GPU guest driver and hosted/portable MosaicDisplay presentation providers |
+| `tarwin/drivers/input/` | The bus-independent HID input driver: report descriptor parsing, report checking, and the Input family's ring records |
 
 ## Command-line tools
 
