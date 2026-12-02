@@ -1,3 +1,4 @@
+import TarwinSecurity
 import TarwinSyscall
 import Testing
 
@@ -10,7 +11,7 @@ private func put64(_ bytes: inout [UInt8], _ at: Int, _ value: UInt64) {
 private func manifestBytes(
   hook: ProbeHook = .audit, architecture: ProbeArchitecture = .x64,
   train: ProbeTrainVersion = ProbeTrainVersion(year: 26, month: 11, week: 1),
-  hardening: UInt64 = 0x33, cost: UInt64 = 1000, hookIdentifier: UInt64 = 5,
+  hardening: UInt64 = x64ProbeHardening, cost: UInt64 = 1000, hookIdentifier: UInt64 = 5,
   maps: [ProbeMapShape] = [ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)]
 ) -> [UInt8] {
   var bytes = [UInt8](repeating: 0, count: 40 + maps.count * 24)
@@ -38,10 +39,11 @@ private func manifestBytes(
 }
 
 private let artifactTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
+private let x64ProbeHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
 
 private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
   parseProbeManifest(
-    UInt64(bytes.count), { bytes[Int($0)] }, architecture: .x64, hardening: 0x33,
+    UInt64(bytes.count), { bytes[Int($0)] }, architecture: .x64, hardening: x64ProbeHardening,
     train: artifactTrain)
 }
 
@@ -49,7 +51,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
   let shape = ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)
   var output = [UInt8](repeating: 0xaa, count: 64)
   let written = encodeProbeManifest(
-    hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: 0x33,
+    hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: x64ProbeHardening,
     worstCaseCost: 1000, mapCount: 1, map: { $0 == 0 ? shape : nil },
     write: { at, byte in
       output[Int(at)] = byte
@@ -62,7 +64,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
   var failing = [UInt8](repeating: 0xaa, count: 64)
   #expect(
     !encodeProbeManifest(
-      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: 0x33,
+      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: x64ProbeHardening,
       worstCaseCost: 1000, mapCount: 1, map: { $0 == 0 ? shape : nil },
       write: { at, byte in
         failing[Int(at)] = byte
@@ -70,12 +72,12 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
       }))
   #expect(
     !encodeProbeManifest(
-      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: 0x33,
+      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: x64ProbeHardening,
       worstCaseCost: ProbeLimit.instructions + 1, mapCount: 1, map: { _ in shape },
       write: { _, _ in true }))
   #expect(
     !encodeProbeManifest(
-      hook: .audit, hookIdentifier: 0, architecture: .x64, train: artifactTrain, hardening: 0x33,
+      hook: .audit, hookIdentifier: 0, architecture: .x64, train: artifactTrain, hardening: x64ProbeHardening,
       worstCaseCost: 1000, mapCount: 1, map: { _ in shape },
       write: { _, _ in true }))
 }
@@ -87,7 +89,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
     return
   }
   #expect(manifest.hook == .audit && manifest.architecture == .x64)
-  #expect(manifest.train == artifactTrain && manifest.hardening == 0x33)
+  #expect(manifest.train == artifactTrain && manifest.hardening == x64ProbeHardening)
   #expect(manifest.hookIdentifier == 5)
   #expect(manifest.worstCaseCost == 1000 && manifest.mapCount == 1 && manifest.byteCount == 64)
   let map = manifest.map(0, read: { bytes[Int($0)] })
@@ -138,7 +140,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
   var output = [UInt8](repeating: 0, count: 64)
   #expect(
     encodeProbeManifest(
-      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: 0x33,
+      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: x64ProbeHardening,
       worstCaseCost: 10, mapCount: 1, map: { $0 == 0 ? hash : nil },
       write: { at, byte in
         output[Int(at)] = byte
@@ -146,7 +148,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
       }))
   #expect(
     !encodeProbeManifest(
-      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: 0x33,
+      hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: x64ProbeHardening,
       worstCaseCost: 10, mapCount: 1,
       map: { $0 == 0 ? ProbeMapShape(kind: .hashTable, capacity: 4, elementSize: 8) : nil },
       write: { _, _ in true }))
@@ -167,7 +169,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
     TarwinCall.probeAttach, &attachment, true,
     module: 4, hookToken: 5, hook: .audit,
     manifestLength: UInt64(bytes.count), manifestRead: { bytes[Int($0)] },
-    architecture: .x64, hardening: 0x33, train: artifactTrain,
+    architecture: .x64, hardening: x64ProbeHardening, train: artifactTrain,
     cpus: 1, byteQuota: 32,
     attachmentMap: objectMap,
     pinMap: { object in
@@ -190,7 +192,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
     TarwinCall.probeAttach, &wrongToken, true,
     module: 4, hookToken: 6, hook: .audit,
     manifestLength: UInt64(bytes.count), manifestRead: { bytes[Int($0)] },
-    architecture: .x64, hardening: 0x33, train: artifactTrain,
+    architecture: .x64, hardening: x64ProbeHardening, train: artifactTrain,
     cpus: 1, byteQuota: 32,
     attachmentMap: objectMap,
     pinMap: { _ in 19 }, unpinMap: { _ in },
@@ -208,7 +210,7 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
     TarwinCall.probeAttach, &second, true,
     module: 4, hookToken: 5, hook: .packet,
     manifestLength: UInt64(bytes.count), manifestRead: { bytes[Int($0)] },
-    architecture: .x64, hardening: 0x33, train: artifactTrain,
+    architecture: .x64, hardening: x64ProbeHardening, train: artifactTrain,
     cpus: 1, byteQuota: 32,
     attachmentMap: objectMap,
     pinMap: { _ in 19 }, unpinMap: { _ in },
@@ -219,4 +221,50 @@ private func parseBytes(_ bytes: [UInt8]) -> ProbeManifest? {
     publish: { _, _ in true }, unpin: { _ in })
   #expect(!packetAttached)
   #expect(verifies == 0 && second.image == 0)
+}
+
+@Test func probeHardeningPolicyRequiresTheKernelWordAndExactTargetFeatures() {
+  let x64 = ProbeHardeningPolicy.minimumWord(for: .x64)
+  #expect(ProbeHardeningPolicy.validWord(x64, architecture: .x64))
+  #expect(
+    !ProbeHardeningPolicy.validWord(
+      x64 & ~TarwinSecurity.KernelHardening.stackProtector.rawValue, architecture: .x64))
+  #expect(
+    !ProbeHardeningPolicy.validWord(
+      x64 | TarwinSecurity.KernelHardening.codePointerAuthentication.rawValue,
+      architecture: .x64))
+  #expect(!ProbeHardeningPolicy.validWord(x64 | (UInt64(1) << 32), architecture: .x64))
+
+  let aarch64 = ProbeHardeningPolicy.minimumWord(for: .aarch64)
+  #expect(ProbeHardeningPolicy.validWord(aarch64, architecture: .aarch64))
+  #expect(
+    ProbeHardeningPolicy.validWord(
+      aarch64 | TarwinSecurity.KernelHardening.memoryTagging.rawValue
+        | TarwinSecurity.KernelHardening.heapQuarantine.rawValue,
+      architecture: .aarch64))
+
+  let x64Features: TarwinSecurity.CpuFeatures = [
+    .x64v3, .cetUser, .cetSupervisor, .smep, .smap, .umip, .x2apic,
+    .invariantTsc, .tscDeadline, .vmxEptUnrestrictedPosted,
+  ]
+  #expect(ProbeHardeningPolicy.requiredWord(for: .x64, features: x64Features) == x64)
+  #expect(ProbeHardeningPolicy.word(x64, matches: .x64, features: x64Features))
+  #expect(
+    !ProbeHardeningPolicy.word(
+      x64, matches: .x64, features: x64Features.subtracting(.tscDeadline)))
+
+  let aarch64Features: TarwinSecurity.CpuFeatures = [
+    .aarch64Base, .aarch64VHE, .aarch64PAN, .aarch64PAN2, .aarch64TGran16,
+    .gicv3, .genericTimer, .psci11,
+  ]
+  #expect(ProbeHardeningPolicy.requiredWord(for: .aarch64, features: aarch64Features) == aarch64)
+  let tagged = aarch64
+    | TarwinSecurity.KernelHardening.memoryTagging.rawValue
+  #expect(
+    ProbeHardeningPolicy.requiredWord(
+      for: .aarch64, features: aarch64Features.union(.mte)) == tagged)
+  #expect(!ProbeHardeningPolicy.word(tagged, matches: .aarch64, features: aarch64Features))
+  #expect(!encodeProbeManifest(
+    hook: .audit, hookIdentifier: 5, architecture: .x64, train: artifactTrain, hardening: 0,
+    worstCaseCost: 10, mapCount: 0, map: { _ in nil }, write: { _, _ in true }))
 }

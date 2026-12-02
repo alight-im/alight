@@ -5,19 +5,35 @@ let qemuMilestones = [
 ]
 let roleKey = "platform.form-factor"
 
-// Full section 34 functional cases for an emulator rehearsal. Conditional
-// virtualization cases stay in both execution and refusal forms because the
-// four-field QEMU-suite inventory carries no hardware-discovery claim.
-func qemuSuiteCases(_ arch: String) -> [String] {
-  cases() + platformCases(arch, backend: nil) + nativeStorageCases(nil)
-    + ["hv.nested", "hv.reject-nested", "hv.confidential-attestation", "hv.reject-confidential"]
+// Full section 34 functional cases for an emulator rehearsal. Nested and
+// confidential virtualization are optional hardware features (§23.6): a
+// declared emulator machine runs the execution form when present and the
+// refusal form when absent. Only an inventory-less backlog carries both
+// unknown branches.
+func qemuSuiteCases(
+  _ arch: String, backend: String? = nil, nested: Bool? = nil, confidential: Bool? = nil
+) -> [String] {
+  var required = cases() + platformCases(arch, backend: backend) + nativeStorageCases(nil)
+  if let nested {
+    required.append(nested ? "hv.nested" : "hv.reject-nested")
+  } else {
+    required += ["hv.nested", "hv.reject-nested"]
+  }
+  if let confidential {
+    required.append(confidential ? "hv.confidential-attestation" : "hv.reject-confidential")
+  } else {
+    required += ["hv.confidential-attestation", "hv.reject-confidential"]
+  }
+  return required
 }
 
 func requiredCases(_ ref: Reference) -> [String] {
   switch ref.target {
   case .physical: deviceCases(ref)
   case .qemu: qemuMilestones
-  case .qemuSuite: qemuSuiteCases(ref.arch)
+  case .qemuSuite:
+    qemuSuiteCases(
+      ref.arch, backend: ref.backend, nested: ref.nested, confidential: ref.confidential)
   }
 }
 
@@ -58,13 +74,55 @@ func samples(_ ref: Reference) -> [Sample] {
 // The adapter receives machine-readable test definitions next to its plan.
 // They are data input, not evidence: collection seals their exact bytes so a
 // definition cannot be weakened before, during or after the run.
-func requiredDefinitions(_ ref: Reference) -> String {
-  var lines = ["tarwin-conformance-definitions\tv3\t26.11.1"]
+func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
+  var lines = ["tarwin-conformance-definitions\tv5\t26.11.1\t" + run.uuidString]
   let keys = ref.target == .physical ? requiredCases(ref) + [roleKey] : requiredCases(ref)
   for key in keys { lines.append("case\t" + key) }
   let required = Set(keys)
+  if required.contains("objects.types-rights-signals") {
+    lines.append(
+      "coverage\tobjects.types-rights-signals\ttarwin-object-coverage\tv1\tobject-type:defined-pass|reserved-rejected,object-right:enforced,object-signal:observed")
+    for type in objectTypeDefinitions {
+      lines.append(
+        ["object-type", String(type.code), type.name, type.disposition].joined(separator: "\t"))
+    }
+    for right in objectRightDefinitions {
+      lines.append(["object-right", String(right.bit), right.name, "enforce"].joined(separator: "\t"))
+    }
+    for signal in objectSignalDefinitions {
+      lines.append(["object-signal", String(signal.bit), signal.name, "enforce"].joined(separator: "\t"))
+    }
+  }
+  if required.contains("syscall.valid-index") || required.contains("syscall.invalid-index") {
+    if required.contains("syscall.valid-index") {
+      lines.append("coverage\tsyscall.valid-index\ttarwin-syscall-coverage\tv1\tcall:valid-executed")
+    }
+    if required.contains("syscall.invalid-index") {
+      lines.append("coverage\tsyscall.invalid-index\ttarwin-syscall-coverage\tv1\tcall:invalid-rejected")
+    }
+    for call in syscallCallDefinitions {
+      lines.append(
+        ["syscall", String(call.number), call.symbol, "valid-and-invalid-arguments"]
+          .joined(separator: "\t"))
+    }
+  }
+  if required.contains("loader.relocations") {
+    lines.append(
+      "coverage\tloader.relocations\ttarwin-loader-relocation-coverage\tv1\tloader-relocation:executed")
+    for relocation in loaderRelocationDefinitions {
+      lines.append(relocation.row(arch: ref.arch))
+    }
+  }
+  for diagnostic in diagnosticDefinitions where required.contains(diagnostic.key) {
+    lines.append(
+      "coverage\t\(diagnostic.key)\ttarwin-diagnostic-health\tv1\tdiagnostic:required-response")
+    lines.append(diagnostic.row)
+  }
   for limit in limitRequirements where required.contains(limit.key) {
     lines.append("limit\t" + limit.row)
+  }
+  for fuzz in fuzzRequirements where required.contains(fuzz.key) {
+    lines.append(fuzz.row)
   }
   if ref.target == .physical {
     for budget in budgets(ref.battery) {
@@ -83,12 +141,12 @@ private func definitionsURL(_ root: String, _ ref: Reference) -> URL {
     .appendingPathComponent(ref.serial + ".definitions.tsv")
 }
 
-private func readExactDefinitions(_ root: String, _ ref: Reference) -> Data? {
+private func readExactDefinitions(_ root: String, _ ref: Reference, run: UUID) -> Data? {
   let url = definitionsURL(root, ref)
   guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
     let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
     info.isRegularFile == true, let size = info.fileSize, size <= 1 << 20,
-    let data = try? Data(contentsOf: url), data == Data(requiredDefinitions(ref).utf8)
+    let data = try? Data(contentsOf: url), data == Data(requiredDefinitions(ref, run: run).utf8)
   else { return nil }
   return data
 }
@@ -103,10 +161,10 @@ private func receiptURL(_ root: String, _ ref: Reference) -> URL {
 
 private func receipt(_ root: String, _ ref: Reference, _ run: UUID) -> Data? {
   let plan = samples(ref)
-  guard let definitions = readExactDefinitions(root, ref),
+  guard let definitions = readExactDefinitions(root, ref, run: run),
     let hashes = captureHashes(root, ref, plan)
   else { return nil }
-  var data = Data(("v3\t26.11.1\t" + run.uuidString + "\n" + ref.row + "\n").utf8)
+  var data = Data(("v5\t26.11.1\t" + run.uuidString + "\n" + ref.row + "\n").utf8)
   data.append(definitions)
   data.append(hashes)
   return data
@@ -125,7 +183,7 @@ func completedCollection(_ root: String, _ ref: Reference, _ run: UUID) -> Bool 
 func collect(_ program: String, _ root: String, _ ref: Reference, _ run: UUID) -> Bool {
   let plan = URL(fileURLWithPath: root).appendingPathComponent(ref.serial + ".plan.tsv")
   do {
-    try requiredDefinitions(ref).write(
+    try requiredDefinitions(ref, run: run).write(
       to: definitionsURL(root, ref), atomically: true, encoding: .utf8)
     try samples(ref).map(\.row).joined().write(to: plan, atomically: true, encoding: .utf8)
     let child = Process()

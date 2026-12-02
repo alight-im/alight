@@ -46,10 +46,95 @@ import Testing
   #expect(!keys.contains("decision.TW-024"))
 }
 
+@Test func section34PerformanceGateDefinitionsAreSpecExact() {
+  #expect(budgets(true).map(\.name) == [
+    "switch", "wake", "ipc.pipe", "ipc.unix-socket", "ipc.futex",
+    "fault.anon", "fault.file", "launch.main",
+    "fio.read4k.q1", "fio.write4k.q1", "fio.read4k.q32", "fio.write4k.q32",
+    "fio.read1m.seq", "fio.write1m.seq",
+    "metadata.create", "metadata.lookup", "metadata.rename", "metadata.delete",
+    "iperf3.tcp", "netperf.tcp_rr", "udp.pps",
+    "spec2017.rate", "spec2017.speed", "tirc.corpus", "guest.kernel-build.rate",
+    "power.idle", "power.video",
+    "interactive.wake-p99-us", "deadline.release-p999-us",
+    "switch.same-process-us", "switch.cross-process-us",
+    "hv.mmio-us", "hv.hypercall-us", "hv.cpu-bound", "probe.trivial-ns",
+  ])
+  #expect(budgets(true).count == 35)
+  #expect(budgets(false).count == 33)
+  let rows = Dictionary(uniqueKeysWithValues: budgets(true).map { ($0.name, $0) })
+  func require(
+    _ key: String, baseline: String, limit: Double, lower: Bool, unit: String
+  ) -> Bool {
+    guard let budget = rows[key] else { return false }
+    return budget.baseline == baseline && budget.limit == limit && budget.lower == lower
+      && budget.unit == unit
+  }
+
+  for key in ["switch", "wake", "ipc.pipe", "ipc.unix-socket", "ipc.futex"] {
+    #expect(require(key, baseline: "linux", limit: 1, lower: true, unit: "microseconds"))
+  }
+  for key in ["fault.anon", "fault.file", "launch.main"] {
+    #expect(require(key, baseline: "linux", limit: 1.05, lower: true, unit: "microseconds"))
+  }
+  for key in ["fio.read4k.q1", "fio.write4k.q1", "fio.read4k.q32", "fio.write4k.q32"] {
+    #expect(require(key, baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "operations-per-second"))
+  }
+  for key in ["fio.read1m.seq", "fio.write1m.seq"] {
+    #expect(require(key, baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "bytes-per-second"))
+  }
+  for key in ["metadata.create", "metadata.lookup", "metadata.rename", "metadata.delete"] {
+    #expect(require(key, baseline: "best-fs", limit: 0.95, lower: false, unit: "operations-per-second"))
+  }
+  #expect(require("iperf3.tcp", baseline: "linux", limit: 0.95, lower: false, unit: "bits-per-second"))
+  #expect(require("netperf.tcp_rr", baseline: "linux", limit: 0.95, lower: false, unit: "transactions-per-second"))
+  #expect(require("udp.pps", baseline: "linux", limit: 0.95, lower: false, unit: "packets-per-second"))
+  for key in ["spec2017.rate", "spec2017.speed"] {
+    #expect(require(key, baseline: "linux", limit: 0.99, lower: false, unit: "spec-score"))
+  }
+  #expect(require("tirc.corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
+  #expect(require("guest.kernel-build.rate", baseline: "kvm", limit: 0.95, lower: false, unit: "builds-per-second"))
+  #expect(require("power.idle", baseline: "linux", limit: 1, lower: true, unit: "watts"))
+  #expect(require("power.video", baseline: "linux", limit: 1, lower: true, unit: "watts"))
+  #expect(budgets(false).contains { $0.name == "power.idle" } == false)
+  #expect(budgets(false).contains { $0.name == "power.video" } == false)
+
+  #expect(require("interactive.wake-p99-us", baseline: "absolute", limit: 50, lower: true, unit: "microseconds"))
+  #expect(require("deadline.release-p999-us", baseline: "absolute", limit: 20, lower: true, unit: "microseconds"))
+  #expect(require("switch.same-process-us", baseline: "absolute", limit: 0.8, lower: true, unit: "microseconds"))
+  #expect(require("switch.cross-process-us", baseline: "absolute", limit: 1.2, lower: true, unit: "microseconds"))
+  #expect(require("hv.mmio-us", baseline: "absolute", limit: 2, lower: true, unit: "microseconds"))
+  #expect(require("hv.hypercall-us", baseline: "absolute", limit: 0.5, lower: true, unit: "microseconds"))
+  #expect(require("hv.cpu-bound", baseline: "bare-metal", limit: 0.98, lower: false, unit: "work-per-second"))
+  #expect(require("probe.trivial-ns", baseline: "absolute", limit: 50, lower: true, unit: "nanoseconds"))
+}
+
+@Test func continuousFuzzDefinitionsBindTheSpecExactSurfacesAndEvidence() throws {
+  #expect(fuzzRequirements.map(\.key) == ["syscall.continuous-fuzz", "ring.continuous-fuzz"])
+  let rows = Dictionary(uniqueKeysWithValues: fuzzRequirements.map { ($0.key, $0.row) })
+  #expect(
+    rows["syscall.continuous-fuzz"]
+      == "fuzz\tsyscall.continuous-fuzz\tcoverage-guided\tsystem-call-entry\tcall-numbers,argument-registers,argument-blocks,user-memory\tvalid-and-invalid\tactive-run,coverage,corpus,executions,counterexamples\tkernel-fault,panic,hang,register-or-memory-corruption")
+  #expect(
+    rows["ring.continuous-fuzz"]
+      == "fuzz\tring.continuous-fuzz\tcoverage-guided\tport-ring-protocol\tring-geometries,cursors,operation-records,completion-capacity\tvalid-and-invalid\tactive-run,coverage,corpus,executions,counterexamples\tkernel-fault,panic,hang,lost-duplicated-or-misordered-completion")
+  let ref = try #require(qemuSuiteReference("qemu-suite\trv64\tvirt\ttrain\tyes\tno"))
+  let id = UUID()
+  let text = requiredDefinitions(ref, run: id)
+  for row in rows.values {
+    #expect(text.contains(row + "\n"))
+  }
+  #expect(text.contains("coverage\tobjects.types-rights-signals\ttarwin-object-coverage\tv1\tobject-type:defined-pass|reserved-rejected,object-right:enforced,object-signal:observed\n"))
+  #expect(text.contains("coverage\tsyscall.valid-index\ttarwin-syscall-coverage\tv1\tcall:valid-executed\n"))
+  #expect(text.contains("coverage\tsyscall.invalid-index\ttarwin-syscall-coverage\tv1\tcall:invalid-rejected\n"))
+  #expect(!text.contains("budget\t"))
+}
+
 @Test func physicalDefinitionsBindLimitsBudgetsAndUnits() throws {
   let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tyes\tno\tno\tvmx"))
-  let text = requiredDefinitions(ref)
-  #expect(text.hasPrefix("tarwin-conformance-definitions\tv3\t26.11.1\n"))
+  let id = UUID()
+  let text = requiredDefinitions(ref, run: id)
+  #expect(text.hasPrefix("tarwin-conformance-definitions\tv5\t26.11.1\t" + id.uuidString + "\n"))
   #expect(text.contains("case\tdecision.TW-023\n"))
   #expect(text.contains("limit\tlimits.vcpus\tmaximum\t512\t-\tvirtual-cpus-per-machine\n"))
   #expect(text.contains("budget\tfault.anon\tlinux\t1.05\tlower-is-better\tmicroseconds\t10\n"))
@@ -70,11 +155,11 @@ import Testing
     try Data("x".utf8).write(to: url.appendingPathExtension("log"))
     try Data("x".utf8).write(to: url.appendingPathExtension("tsv"))
   }
-  #expect(collect("/usr/bin/true", root.path, ref, id))
+  #expect(collect(try acceptanceTool("true"), root.path, ref, id))
   #expect(completedCollection(root.path, ref, id))
   let definitions = root.appendingPathComponent("board.definitions.tsv")
   let exact = try Data(contentsOf: definitions)
-  try Data(requiredDefinitions(ref).replacingOccurrences(of: "1000000", with: "999999").utf8)
+  try Data(requiredDefinitions(ref, run: id).replacingOccurrences(of: "1000000", with: "999999").utf8)
     .write(to: definitions)
   #expect(!completedCollection(root.path, ref, id))
   try exact.write(to: definitions)

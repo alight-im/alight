@@ -3,6 +3,10 @@ import Testing
 
 @testable import TarwinProbe
 
+private func probeHardening(for architecture: ProbeArchitecture) -> UInt64 {
+  ProbeHardeningPolicy.minimumWord(for: architecture)
+}
+
 private func put16(_ bytes: inout [UInt8], _ at: Int, _ value: UInt64) {
   bytes[at] = UInt8(value & 255)
   bytes[at + 1] = UInt8((value >> 8) & 255)
@@ -64,7 +68,7 @@ private func makeProbeELF(architecture: ProbeArchitecture = .aarch64) -> [UInt8]
   for i in 0..<16 { bytes[0x1000 + i] = UInt8(i + 1) }
   let encoded = encodeProbeManifest(
     hook: .tracepoint, hookIdentifier: 44, architecture: architecture,
-    train: ProbeTrainVersion(year: 26, month: 11, week: 1), hardening: 0x99,
+    train: ProbeTrainVersion(year: 26, month: 11, week: 1), hardening: probeHardening(for: architecture),
     worstCaseCost: 19, mapCount: 0, map: { _ in nil },
     write: { at, byte in
       bytes[0x1010 + Int(at)] = byte
@@ -110,7 +114,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
     #expect(image.manifestLength == ProbeManifestLayout.headerBytes)
 
     let manifest = parseProbeImageManifest(
-      length: UInt64(bytes.count), architecture: architecture, hardening: 0x99,
+      length: UInt64(bytes.count), architecture: architecture, hardening: probeHardening(for: architecture),
       train: ProbeTrainVersion(year: 26, month: 11, week: 1)) { bytes[Int($0)] }
     #expect(manifest?.hook == .tracepoint)
     #expect(manifest?.hookIdentifier == 44)
@@ -238,7 +242,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
   #expect(parse(bytes) != nil)
   #expect(
     parseProbeImageManifest(
-      length: UInt64(bytes.count), architecture: .aarch64, hardening: 0x99,
+      length: UInt64(bytes.count), architecture: .aarch64, hardening: probeHardening(for: .aarch64),
       train: ProbeTrainVersion(year: 26, month: 11, week: 1)) { bytes[Int($0)] } == nil)
 }
 
@@ -250,7 +254,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
     TarwinCall.probeAttach, &attachment, true,
     module: 8, hookToken: 44, hook: .tracepoint,
     imageLength: UInt64(bytes.count), imageRead: { bytes[Int($0)] },
-    architecture: .aarch64, hardening: 0x99,
+    architecture: .aarch64, hardening: probeHardening(for: .aarch64),
     train: ProbeTrainVersion(year: 26, month: 11, week: 1),
     cpus: 1, byteQuota: 0,
     attachmentMap: { _ in nil },
@@ -271,7 +275,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
     TarwinCall.probeAttach, &rejected, true,
     module: 8, hookToken: 44, hook: .tracepoint,
     imageLength: UInt64(malformed.count), imageRead: { malformed[Int($0)] },
-    architecture: .aarch64, hardening: 0x99,
+    architecture: .aarch64, hardening: probeHardening(for: .aarch64),
     train: ProbeTrainVersion(year: 26, month: 11, week: 1),
     cpus: 1, byteQuota: 0,
     attachmentMap: { _ in nil },
@@ -290,7 +294,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
     TarwinCall.probeAttach, &rejected, true,
     module: 8, hookToken: 44, hook: .tracepoint,
     imageLength: UInt64(wrongManifest.count), imageRead: { wrongManifest[Int($0)] },
-    architecture: .aarch64, hardening: 0x99,
+    architecture: .aarch64, hardening: probeHardening(for: .aarch64),
     train: ProbeTrainVersion(year: 26, month: 11, week: 1),
     cpus: 1, byteQuota: 0,
     attachmentMap: { _ in nil },

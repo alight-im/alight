@@ -1,0 +1,87 @@
+/// First user-thread state only, never a frame for resuming a trapped thread.
+/// The zeroed XSAVE image makes XRSTOR initialize the architectural x87/SSE/
+/// AVX components because XSTATE_BV is zero; user entry therefore starts in
+/// the architecture's reset floating-point state rather than inheriting kernel
+/// or image-loader state.
+@available(macOS 26, *)
+public struct X64InitialState {
+  public private(set) var gpr = InlineArray<16, UInt64>(repeating: 0)
+  public let xsaveWords = InlineArray<128, UInt64>(repeating: 0)
+  public let rip: UInt64, rsp: UInt64
+  public let rflags: UInt64 = 0x202
+  public let cs: UInt64 = X64SegmentLayout.userCode
+  public let ss: UInt64 = X64SegmentLayout.userData
+
+  private static func executableLeaf(_ leaf: UInt64?) -> Bool {
+    guard let leaf else { return false }
+    return leaf & 1 != 0 && leaf & 4 != 0 && leaf & 2 == 0 && leaf & (1 << 63) == 0
+  }
+
+  private static func writableDataLeaf(_ leaf: UInt64?) -> Bool {
+    guard let leaf else { return false }
+    return leaf & 1 != 0 && leaf & 4 != 0 && leaf & 2 != 0 && leaf & (1 << 63) != 0
+  }
+
+  /// Supply the verified process entry/RX, installed bootstrap channel name,
+  /// initialized TCB and committed usable stack from the same process under
+  /// exclusive map ownership.  This checks descriptors and minimum guard
+  /// shape, not image signatures, handle rights, TCB contents or CET policy.
+  public init?(
+    tables: borrowing X64UserTranslation, entry: UInt64, imageRX: Range<UInt64>,
+    bootstrapChannel: UInt64, stack: Range<UInt64>, tcb: UInt64
+  ) {
+    let page: UInt64 = 4096, guardBytes: UInt64 = 65536
+    let ordinary: UInt64 = 1 << 32
+    let limit: UInt64 = UInt64(1) << (tables.la57 ? 56 : 47)
+    guard bootstrapChannel != 0,
+      x64CanonicalUserAddress(entry, la57: tables.la57), imageRX.contains(entry),
+      imageRX.lowerBound >= ordinary, imageRX.upperBound <= limit,
+      Self.executableLeaf(tables.leaf(entry & ~(page - 1))),
+      !stack.isEmpty, (stack.lowerBound | stack.upperBound) & (page - 1) == 0,
+      stack.lowerBound >= ordinary + guardBytes, stack.upperBound <= limit,
+      x64CanonicalUserAddress(tcb, la57: tables.la57), tcb & 63 == 0,
+      tcb <= limit - 64,
+      tcb + 64 <= stack.lowerBound - guardBytes || tcb >= stack.upperBound,
+      Self.writableDataLeaf(tables.leaf(tcb & ~(page - 1)))
+    else { return nil }
+    var guardVA = stack.lowerBound - guardBytes
+    while guardVA < stack.lowerBound {
+      guard tables.leaf(guardVA) == nil else { return nil }
+      guardVA += page
+    }
+    var va = stack.lowerBound
+    while va < stack.upperBound {
+      guard Self.writableDataLeaf(tables.leaf(va)) else { return nil }
+      va += page
+    }
+    rip = entry
+    rsp = stack.upperBound
+    gpr[5] = bootstrapChannel  // rdi is the native first-argument register.
+    gpr[7] = rsp
+  }
+
+  /// Serialize this validated first-entry state in the exact trap-frame
+  /// layout consumed by `tarwin_x64_iret_frame`.  The caller owns pinned,
+  /// private, 64-byte-aligned kernel storage and excludes user access, DMA
+  /// and every other CPU until the IRET transition has consumed the frame.
+  @unsafe public func writeTrapFrame(into frame: UnsafeMutableRawBufferPointer) -> Bool {
+    guard frame.count >= X64TrapLayout.allocationSize, let base = frame.baseAddress,
+      UInt(bitPattern: base) & UInt(X64TrapLayout.alignment - 1) == 0
+    else { return false }
+    for index in 0..<X64TrapLayout.allocationSize { frame[index] = 0 }
+    for index in 0..<16 {
+      base.storeBytes(of: gpr[index], toByteOffset: index * 8, as: UInt64.self)
+    }
+    base.storeBytes(of: rip, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
+    base.storeBytes(of: rflags, toByteOffset: X64TrapLayout.rflags, as: UInt64.self)
+    base.storeBytes(of: cs, toByteOffset: X64TrapLayout.cs, as: UInt64.self)
+    base.storeBytes(of: ss, toByteOffset: X64TrapLayout.ss, as: UInt64.self)
+    base.storeBytes(of: X64TrapLayout.syscallVector, toByteOffset: X64TrapLayout.vector, as: UInt64.self)
+    base.storeBytes(of: 1, toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
+    for index in 0..<128 {
+      base.storeBytes(
+        of: xsaveWords[index], toByteOffset: X64TrapLayout.xsave + index * 8, as: UInt64.self)
+    }
+    return true
+  }
+}

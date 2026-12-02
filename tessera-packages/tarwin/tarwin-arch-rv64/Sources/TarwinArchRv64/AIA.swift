@@ -1,0 +1,263 @@
+/// RISC-V Advanced Interrupt Architecture encodings used by Tarwin. These
+/// are exact register and message constructors; firmware discovery, MMIO
+/// serialization, interrupt-object ownership and hart routing policy remain
+/// composition work.
+public enum RvIMSIC {
+  public static let minimumArchitecturalIdentities: UInt32 = 63
+  public static let maximumIdentity: UInt32 = 2047
+
+  public static let deliverySelect: UInt32 = 0x70
+  public static let thresholdSelect: UInt32 = 0x72
+  public static let pendingSelectBase: UInt32 = 0x80
+  public static let enableSelectBase: UInt32 = 0xc0
+
+  public static let deliveryDisable: UInt32 = 0
+  public static let deliveryEnable: UInt32 = 1
+  public static let thresholdDisable: UInt32 = 1
+  public static let thresholdEnable: UInt32 = 0
+
+  public static func identityValid(_ identity: UInt32) -> Bool {
+    identity > 0 && identity <= maximumIdentity
+  }
+
+  /// EIP/EIE indirect registers are 32 bits wide. Adjacent select numbers are
+  /// adjacent 32-bit words, not 64-bit lanes.
+  public static func pendingSelect(for identity: UInt32) -> UInt32? {
+    guard identityValid(identity) else { return nil }
+    return pendingSelectBase + identity / 32
+  }
+
+  public static func enableSelect(for identity: UInt32) -> UInt32? {
+    guard identityValid(identity) else { return nil }
+    return enableSelectBase + identity / 32
+  }
+
+  public static func bit(for identity: UInt32) -> UInt32? {
+    guard identityValid(identity) else { return nil }
+    return UInt32(1) << (identity & 31)
+  }
+
+  /// Whether a number names an architecturally defined indirect register in
+  /// the maximum 2,047-identity file. Implemented-file limits are firmware
+  /// facts supplied by the composition; unimplemented bits read as zero.
+  public static func indirectSelectValid(_ select: UInt32) -> Bool {
+    select == deliverySelect || select == thresholdSelect
+      || (pendingSelectBase...pendingSelectBase + 63).contains(select)
+      || (enableSelectBase...enableSelectBase + 63).contains(select)
+  }
+
+  /// Write-data for an MSI produced by a device or by software retriggering a
+  /// vector. Identity zero is architecturally absent and never a valid MSI.
+  public static func message(identity: UInt32) -> UInt32? {
+    identityValid(identity) ? identity : nil
+  }
+
+  /// Decode the supervisor TOPEI CSR. A zero value means no interrupt; a
+  /// nonzero value carries the external interrupt identity in bits 26:16.
+  public static func topeiIdentity(_ rawValue: UInt64) -> UInt32? {
+    guard rawValue != 0 else { return nil }
+    let identity = UInt32((rawValue >> 16) & 0x7ff)
+    return identityValid(identity) ? identity : nil
+  }
+
+  /// Construct an IMSIC interrupt-file target address from the platform's
+  /// address-layout facts. The layout is the AIA MSI target scheme: guest
+  /// index at bit 12, hart index above it, and group index at the supplied
+  /// absolute group shift. `base` must already have every index field zero;
+  /// this function never masks away overlapping platform facts.
+  public static func interruptFileAddress(
+    base: UInt64,
+    guestIndexBits: UInt8,
+    hartIndexBits: UInt8,
+    groupIndexBits: UInt8,
+    groupIndexShift: UInt8,
+    hartIndex: UInt32,
+    guestIndex: UInt32 = 0,
+    groupIndex: UInt32 = 0
+  ) -> UInt64? {
+    guard base != 0, base & 4095 == 0,
+      guestIndexBits <= 12, hartIndexBits <= 16, groupIndexBits <= 16,
+      groupIndexShift >= 12 + guestIndexBits + hartIndexBits,
+      groupIndexShift + groupIndexBits <= 56,
+      hartIndexBits == 0 || hartIndex < UInt32(1) << hartIndexBits,
+      guestIndexBits == 0 || guestIndex < UInt32(1) << guestIndexBits,
+      groupIndexBits == 0 || groupIndex < UInt32(1) << groupIndexBits,
+      guestIndexBits != 0 || guestIndex == 0,
+      hartIndexBits != 0 || hartIndex == 0,
+      groupIndexBits != 0 || groupIndex == 0
+    else { return nil }
+    let guestMask = ((UInt64(1) << guestIndexBits) - 1) << 12
+    let hartShift = 12 + UInt64(guestIndexBits)
+    let hartMask = ((UInt64(1) << hartIndexBits) - 1) << hartShift
+    let groupMask = ((UInt64(1) << groupIndexBits) - 1) << groupIndexShift
+    guard base & (guestMask | hartMask | groupMask) == 0 else { return nil }
+    return base
+      | (UInt64(guestIndex) << 12)
+      | (UInt64(hartIndex) << hartShift)
+      | (UInt64(groupIndex) << groupIndexShift)
+  }
+}
+
+public enum RvAPLICRegister {
+  public static let domainConfig: UInt32 = 0x0000
+  public static let sourceConfigBase: UInt32 = 0x0004
+  public static let supervisorMSIConfig: UInt32 = 0x1bc8
+  public static let supervisorMSIConfigHigh: UInt32 = 0x1bcc
+  public static let setIPBase: UInt32 = 0x1c00
+  public static let setIPNumber: UInt32 = 0x1cdc
+  public static let clearIPBase: UInt32 = 0x1d00
+  public static let clearIPNumber: UInt32 = 0x1ddc
+  public static let setIEBase: UInt32 = 0x1e00
+  public static let setIENumber: UInt32 = 0x1edc
+  public static let clearIEBase: UInt32 = 0x1f00
+  public static let clearIENumber: UInt32 = 0x1fdc
+  public static let setIPNumberLE: UInt32 = 0x2000
+  public static let setIPNumberBE: UInt32 = 0x2004
+  public static let generateMSI: UInt32 = 0x3000
+  public static let targetBase: UInt32 = 0x3004
+  public static let interruptControlBase: UInt32 = 0x4000
+  public static let interruptControlSize: UInt32 = 32
+
+  public static func sourceConfigOffset(source: UInt32, sources: UInt32) -> UInt32? {
+    guard source > 0, source <= sources, sources <= 1023 else { return nil }
+    return sourceConfigBase + (source - 1) * 4
+  }
+
+  public static func targetOffset(source: UInt32, sources: UInt32) -> UInt32? {
+    guard source > 0, source <= sources, sources <= 1023 else { return nil }
+    return targetBase + (source - 1) * 4
+  }
+
+  public static func indexedOffset(base: UInt32, source: UInt32, sources: UInt32) -> (offset: UInt32, mask: UInt32)? {
+    guard source > 0, source <= sources, sources <= 1023 else { return nil }
+    return (base + (source / 32) * 4, UInt32(1) << (source & 31))
+  }
+}
+
+public enum RvAPLICSourceMode: UInt32, Sendable {
+  case inactive = 0
+  case detached = 1
+  case edgeRising = 4
+  case edgeFalling = 5
+  case levelHigh = 6
+  case levelLow = 7
+}
+
+public enum RvAPLICDomainConfig {
+  public static let readOnly: UInt32 = 0x8000_0000
+  public static let interruptEnable: UInt32 = 1 << 8
+  public static let msiDelivery: UInt32 = 1 << 2
+  public static let bigEndian: UInt32 = 1
+
+  public static func value(enable: Bool, msiDelivery: Bool, bigEndian: Bool = false) -> UInt32 {
+    (enable ? interruptEnable : 0)
+      | (msiDelivery ? self.msiDelivery : 0)
+      | (bigEndian ? self.bigEndian : 0)
+  }
+}
+
+/// Encode one sourcecfg word. The delegation bit and child index participate
+/// only when the source is delegated to a child domain; Tarwin-owned device
+/// sources are configured in exactly one supervisor domain.
+public func rvAPLICSourceConfig(
+  mode: RvAPLICSourceMode,
+  delegatedChildIndex: UInt16? = nil
+) -> UInt32? {
+  if let child = delegatedChildIndex {
+    guard child < 1023 else { return nil }
+    return (1 << 10) | UInt32(child) | mode.rawValue
+  }
+  return mode.rawValue
+}
+
+/// MSI-mode target: hart index in bits 31:18, guest index in bits 17:12 and
+/// the external interrupt identity in bits 10:0. Guest file zero is the
+/// supervisor file, which is the only file Tarwin uses for host drivers.
+public func rvAPLICMSITarget(hartIndex: UInt32, guestIndex: UInt32 = 0, identity: UInt32) -> UInt32? {
+  guard hartIndex < 1 << 14, guestIndex < 1 << 6, RvIMSIC.identityValid(identity)
+  else { return nil }
+  return (hartIndex << 18) | (guestIndex << 12) | identity
+}
+
+/// Direct-mode target: hart index in bits 31:18 and a nonzero 8-bit priority
+/// in bits 7:0. Direct mode is useful only in early diagnostics; device MSI
+/// delivery through IMSIC is Tarwin's production form.
+public func rvAPLICDirectTarget(hartIndex: UInt32, priority: UInt8) -> UInt32? {
+  guard hartIndex < 1 << 14, priority != 0 else { return nil }
+  return (hartIndex << 18) | UInt32(priority)
+}
+
+/// APLIC MSI-address configuration written to smsiaddrcfg/smsiaddrcfgh. The
+/// input is the base page-number of the supervisor MSI target region plus the
+/// platform's hart/group index widths and shifts exactly as firmware reports
+/// them. The lock bit is never set by construction.
+public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
+  public let low: UInt32
+  public let high: UInt32
+
+  public init?(
+    basePPN: UInt64,
+    lowHartIndexWidth: UInt8,
+    lowHartIndexShift: UInt8,
+    highHartIndexWidth: UInt8,
+    highHartIndexShift: UInt8
+  ) {
+    guard basePPN < 1 << 44,
+      lowHartIndexWidth <= 15, lowHartIndexShift <= 7,
+      highHartIndexWidth <= 7, highHartIndexShift <= 31
+    else { return nil }
+    low = UInt32(truncatingIfNeeded: basePPN)
+    high = UInt32(truncatingIfNeeded: basePPN >> 32) & 0xfff
+      | UInt32(highHartIndexShift) << 24
+      | UInt32(lowHartIndexShift) << 20
+      | UInt32(highHartIndexWidth) << 16
+      | UInt32(lowHartIndexWidth) << 12
+  }
+}
+
+#if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_extern(c, "tarwin_imsic_read") private func imsicIndirectRead(_ select: UInt64) -> UInt64
+  @_extern(c, "tarwin_imsic_write") private func imsicIndirectWrite(_ select: UInt64, _ value: UInt64)
+
+  /// Read one IMSIC indirect register on the current hart. The caller owns
+  /// local interrupt exclusion because `siselect`/`sireg` are a per-hart
+  /// two-register window, not one atomic indirect access.
+  public func rvIMSICReadIndirect(select: UInt32) -> UInt32? {
+    guard RvIMSIC.indirectSelectValid(select) else { return nil }
+    return UInt32(truncatingIfNeeded: imsicIndirectRead(UInt64(select)))
+  }
+
+  /// Write one IMSIC indirect register on the current hart, preserving the
+  /// caller's original `siselect` value through the assembly primitive.
+  public func rvIMSICWriteIndirect(select: UInt32, value: UInt32) -> Bool {
+    guard RvIMSIC.indirectSelectValid(select) else { return false }
+    imsicIndirectWrite(UInt64(select), UInt64(value))
+    return true
+  }
+
+  /// Enable or disable delivery from the current supervisor interrupt file.
+  public func rvIMSICSetDeliveryEnabled(_ enabled: Bool) {
+    _ = rvIMSICWriteIndirect(
+      select: RvIMSIC.deliverySelect,
+      value: enabled ? RvIMSIC.deliveryEnable : RvIMSIC.deliveryDisable)
+  }
+
+  /// Enable or disable the current file's interrupt-priority threshold.
+  public func rvIMSICSetThresholdEnabled(_ enabled: Bool) {
+    _ = rvIMSICWriteIndirect(
+      select: RvIMSIC.thresholdSelect,
+      value: enabled ? RvIMSIC.thresholdEnable : RvIMSIC.thresholdDisable)
+  }
+
+  /// Set or clear one implemented enable bit. This helper deliberately does
+  /// not hide the read-modify-write race discipline: composition must already
+  /// exclude interrupt handlers and other indirect-window users on this hart.
+  public func rvIMSICSetIdentityEnabled(_ identity: UInt32, enabled: Bool) -> Bool {
+    guard let select = RvIMSIC.enableSelect(for: identity),
+      let bit = RvIMSIC.bit(for: identity),
+      let old = rvIMSICReadIndirect(select: select)
+    else { return false }
+    let new = enabled ? old | bit : old & ~bit
+    return rvIMSICWriteIndirect(select: select, value: new)
+  }
+#endif

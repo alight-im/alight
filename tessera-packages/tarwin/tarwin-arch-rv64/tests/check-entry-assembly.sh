@@ -1,0 +1,152 @@
+#!/bin/sh
+# Cross-assemble the rv64 entry primitives and check their link boundary.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+clang --target=riscv64-unknown-elf -march=rv64imafdc \
+  -menable-experimental-extensions -c \
+  "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
+
+defined="$out/defined"
+llvm-nm --defined-only "$out/Entry.o" >"$defined"
+for symbol in \
+  tarwin_rv64_kernel_entry \
+  tarwin_rv64_context_init \
+  tarwin_rv64_context_switch \
+  tarwin_rv64_trap_entry \
+  tarwin_rv64_sret_frame \
+  tarwin_rv64_user_load8 \
+  tarwin_rv64_user_load8_access \
+  tarwin_rv64_user_load8_fixup \
+  tarwin_rv64_user_store8 \
+  tarwin_rv64_user_store8_access \
+  tarwin_rv64_user_store8_fixup \
+  tarwin_rv64_sfence_vma \
+  tarwin_rv64_sinval_vma \
+  tarwin_rv64_hfence_gvma \
+  tarwin_rv64_write_satp \
+  tarwin_rv64_write_stvec \
+  tarwin_rv64_install_percpu_base \
+  tarwin_rv64_read_tp \
+  tarwin_rv64_write_stimecmp \
+  tarwin_sbi_hsm_present \
+  tarwin_sbi_hsm_status \
+  tarwin_sbi_hsm_start \
+  tarwin_sbi_hsm_stop \
+  tarwin_imsic_read \
+  tarwin_imsic_write \
+  tarwin_rv64_read_time \
+  tarwin_rv64_read_vlenb \
+  tarwin_rv64_write_ssp \
+  tarwin_rv64_ssrdp \
+  tarwin_rv64_sspush \
+  tarwin_rv64_sspopchk \
+  tarwin_rv64_ssamoswapd \
+  tarwin_rv64_mmio_load8 \
+  tarwin_rv64_mmio_load16 \
+  tarwin_rv64_mmio_load32 \
+  tarwin_rv64_mmio_load64 \
+  tarwin_rv64_mmio_store8 \
+  tarwin_rv64_mmio_store16 \
+  tarwin_rv64_mmio_store32 \
+  tarwin_rv64_mmio_store64 \
+  tarwin_rv64_mmio_order; do
+  grep -q " $symbol\$" "$defined"
+done
+
+llvm-nm -u "$out/Entry.o" | awk '{print $2}' | sort >"$out/undefined"
+cat >"$out/expected" <<'EOT'
+tarwin_kernel_bootstrap
+tarwin_rv64_exception_dispatch
+EOT
+cmp "$out/expected" "$out/undefined"
+
+# The assembly target must satisfy every privileged symbol the Swift port
+# imports. A host build compiles the extern declarations out, so this cross
+# object check is the link-boundary conformance evidence for freestanding rv64.
+python3 - "$root/Sources/TarwinArchRv64" "$defined" <<'PY'
+import pathlib, re, sys
+externs = set()
+for path in pathlib.Path(sys.argv[1]).glob('*.swift'):
+    externs.update(re.findall(r'@_extern\(c,\s*"([^"]+)"\)', path.read_text()))
+defined = {line.split()[-1] for line in open(sys.argv[2]) if line.split()}
+missing = sorted(externs - defined)
+if missing:
+    print('missing rv64 assembly exports: ' + ', '.join(missing), file=sys.stderr)
+    raise SystemExit(1)
+PY
+
+llvm-objdump -d "$out/Entry.o" >"$out/disassembly"
+grep -q sfence.vma "$out/disassembly"
+# SATP activation itself must not carry a hidden whole-context flush: ASIDs
+# avoid flushes on switches, and the memory composition chooses SFENCE.VMA
+# only when ASID/mode evidence requires it.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+lines = [line.strip() for line in open(sys.argv[1])]
+index = lines.index('csrw satp, a0')
+following = [line for line in lines[index + 1:] if line and not line.startswith('/*')]
+if not following or following[0] != 'ret':
+    raise SystemExit('csrw satp is not followed immediately by ret')
+if index + 1 < len(lines) and 'sfence.vma' in lines[index + 1]:
+    raise SystemExit('hidden SFENCE.VMA after SATP write')
+PY
+# LLVM's rv64 disassembler does not always render the Svinval mnemonic yet;
+# accept either it or the architectural encoding word for sinval.vma a0,a1.
+(grep -q sinval.vma "$out/disassembly" || grep -Eq '^[[:space:]]*[0-9a-f]+:[[:space:]]+16b50073' "$out/disassembly")
+grep -q hfence.gvma "$out/disassembly"
+grep -q amoadd.d "$out/disassembly"
+grep -q sret "$out/disassembly"
+grep -q sspush "$out/disassembly"
+grep -q sspopchk "$out/disassembly"
+grep -q ssrdp "$out/disassembly"
+grep -q "csrr.*ssp" "$out/disassembly"
+grep -q "csrw.*ssp" "$out/disassembly"
+grep -q "csrw.*stimecmp" "$out/disassembly"
+# Kernel per-CPU installation publishes tp and clears sscratch as one
+# transition; no standalone write-ssscratch primitive may remain.
+grep -Eq 'mv[[:space:]]+tp,[[:space:]]*a0' "$out/disassembly"
+! grep -q tarwin_rv64_write_sscratch "$defined"
+grep -q "csrrw.*siselect" "$out/disassembly"
+grep -q "csrr.*sireg" "$out/disassembly"
+# Both IMSIC indirect-window accesses mask SIE while borrowing siselect and
+# restore the caller's original sstatus rather than enabling interrupts blindly.
+test "$(grep -c 'csrrci t1, sstatus, 2' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'andi t1, t1, 2' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'csrs sstatus, t1' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'auipc[[:space:]]*zero' "$out/disassembly")" -ge 4
+# A machine-context switch returns into a saved continuation when that thread
+# is scheduled again; it is not a one-way transition.
+! grep -q 'preconditionFailure("tarwin_rv64_context_switch returned' "$root/Sources/TarwinArchRv64/ArchitecturalPrimitives.swift"
+# Initial SRET and trap return both enforce the non-restartable interrupt-
+# masked boundary before publishing user-transition control state.
+test "$(grep -c 'csrci sstatus, 2' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+# Trap save/restore uses the complete double-precision FP register file.
+test "$(grep -c '^[^:]*:.*fsd' "$out/disassembly")" -ge 64
+test "$(grep -c '^[^:]*:.*fld' "$out/disassembly")" -ge 64
+# rv64.base makes RVV mandatory ordinary vector state. Context switch saves
+# and restores all four architectural eight-register groups, the vector CSRs,
+# and carries vlenb as heterogeneous-migration evidence. LLVM's disassembler
+# does not render every vector mnemonic in this toolchain, so cross-assembly
+# is the encoding check and these are exact source-boundary checks.
+test "$(grep -c 'vs8r[.]v' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 4
+test "$(grep -c 'vl8re8[.]v' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 4
+test "$(grep -c 'csrr t0, vtype' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
+test "$(grep -c 'csrr t0, vl' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
+test "$(grep -c 'csrr t0, vstart' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
+test "$(grep -c 'csrr t0, vcsr' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
+test "$(grep -c 'vsetvl x0, t1, t0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
+test "$(grep -c 'csrw vstart' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
+test "$(grep -c 'csrw vcsr' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 1
+test "$(grep -c 'csrr a0, vlenb' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
+test "$(grep -c 'vmv[.]v[.]i v0, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
+test "$(grep -c 'vmv[.]v[.]i v8, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
+test "$(grep -c 'vmv[.]v[.]i v16, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
+test "$(grep -c 'vmv[.]v[.]i v24, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 1
+# Kernel entry and both trap-return paths explicitly enable supervisor FS/VS
+# before eager state access; user enablement remains the frame's sstatus.
+test "$(grep -c 'li t5, 0x6600' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+
+echo "rv64 entry assembly: cross-assembled and link boundary checked"

@@ -1,0 +1,150 @@
+#!/bin/sh
+# Cross-assemble the x64 entry primitives and check their link boundary.
+# Host SwiftPM builds compile this file empty because host OS macros are set,
+# so this is the smallest conformance check that exercises the real assembly.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+clang --target=x86_64-none-elf -c \
+  "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
+
+defined="$out/defined"
+llvm-nm --defined-only "$out/Entry.o" >"$defined"
+for symbol in \
+  tarwin_x64_kernel_entry \
+  tarwin_x64_context_init \
+  tarwin_x64_context_switch \
+  tarwin_x64_syscall_entry \
+  tarwin_x64_iret_frame \
+  tarwin_x64_vector_stub_base \
+  tarwin_x64_user_load8 \
+  tarwin_x64_user_load8_access \
+  tarwin_x64_user_load8_fixup \
+  tarwin_x64_user_store8 \
+  tarwin_x64_user_store8_access \
+  tarwin_x64_user_store8_fixup \
+  tarwin_x64_invlpg \
+  tarwin_x64_invpcid \
+  tarwin_x64_invlpgb \
+  tarwin_x64_tlbsync \
+  tarwin_local_irq_masked \
+  tarwin_local_apic_base \
+  tarwin_local_svr \
+  tarwin_local_lvt \
+  tarwin_local_tsc_compare \
+  tarwin_x64_lgdt \
+  tarwin_x64_lidt \
+  tarwin_x64_ltr \
+  tarwin_x64_reload_kernel_segments \
+  tarwin_x64_cpuid \
+  tarwin_x64_read_msr \
+  tarwin_x64_write_msr \
+  tarwin_x64_read_gs_base \
+  tarwin_x64_write_gs_base \
+  tarwin_x64_read_cr0 \
+  tarwin_x64_read_cr2 \
+  tarwin_x64_read_cr3 \
+  tarwin_x64_read_cr4 \
+  tarwin_x64_write_cr3 \
+  tarwin_x64_write_cr4 \
+  tarwin_x64_rdssp \
+  tarwin_x64_wrss \
+  tarwin_x64_setssbsy \
+  tarwin_x64_clrssbsy \
+  tarwin_x64_rstorssp \
+  tarwin_x64_saveprevssp \
+  tarwin_x64_incssp \
+  tarwin_x64_mmio_load8 \
+  tarwin_x64_mmio_load16 \
+  tarwin_x64_mmio_load32 \
+  tarwin_x64_mmio_load64 \
+  tarwin_x64_mmio_store8 \
+  tarwin_x64_mmio_store16 \
+  tarwin_x64_mmio_store32 \
+  tarwin_x64_mmio_store64 \
+  tarwin_x64_mmio_order; do
+  grep -q " $symbol\$" "$defined"
+done
+
+undefined="$out/undefined"
+llvm-nm -u "$out/Entry.o" | awk '{print $2}' | sort >"$undefined"
+cat >"$out/expected-undefined" <<'EOT'
+tarwin_kernel_bootstrap
+tarwin_kernel_thread_exit
+tarwin_x64_exception_dispatch
+EOT
+cmp "$out/expected-undefined" "$undefined"
+
+# The assembly target must satisfy every privileged symbol the Swift port
+# imports. A host build compiles the extern declarations out, so this cross
+# object check is the link-boundary conformance evidence for freestanding x64.
+python3 - "$root/Sources/TarwinArchX64" "$defined" <<'PY'
+import pathlib, re, sys
+externs = set()
+for path in pathlib.Path(sys.argv[1]).glob('*.swift'):
+    externs.update(re.findall(r'@_extern\(c,\s*"([^"]+)"\)', path.read_text()))
+defined = {line.split()[-1] for line in open(sys.argv[2]) if line.split()}
+missing = sorted(externs - defined)
+if missing:
+    print('missing x64 assembly exports: ' + ', '.join(missing), file=sys.stderr)
+    raise SystemExit(1)
+PY
+
+# Every fixed-stride trampoline is exactly sixteen bytes: base+0x10 lands on
+# the second trampoline, and the first private stub is after all 256 entries.
+llvm-objdump -d "$out/Entry.o" >"$out/disassembly"
+llvm-nm --defined-only "$out/Entry.o" | awk '
+  / tarwin_x64_vector_stub_base$/ { base=strtonum("0x" $1) }
+  / tarwin_x64_isr0$/ { isr=strtonum("0x" $1) }
+  END { if (base + 4096 != isr) exit 1 }'
+
+# IBT landing pads cover every trampoline target and exported indirect entry.
+test "$(grep -c endbr64 "$out/disassembly")" -ge 258
+# User-to-kernel entries serialize before interpretation, GS is swapped on
+# entry and return, and the exception nesting count is atomic.
+grep -q lfence "$out/disassembly"
+# Kernel entry and common exception entry both establish the kernel DF ABI.
+test "$(grep -c '^[[:space:]]*[0-9a-f]*:.*cld' "$out/disassembly")" -ge 2
+test "$(grep -c swapgs "$out/disassembly")" -ge 3
+grep -Eq 'lock[[:space:]]+xaddq' "$out/disassembly"
+# Context switch eagerly saves/restores ordinary vector state and performs
+# the architected supervisor-shadow-stack token handoff with RSTORSSP and
+# SAVEPREVSSP adjacent. It resumes through RET; NOTRACK would be an IBT bypass
+# and is forbidden in all Tarwin kernel text.
+if grep -q notrack "$out/disassembly"; then
+  echo 'NOTRACK indirect branch found in kernel text' >&2
+  exit 1
+fi
+grep -q xsave64 "$out/disassembly"
+grep -q xrstor64 "$out/disassembly"
+grep -q invlpgb "$out/disassembly"
+grep -q tlbsync "$out/disassembly"
+python3 - "$out/disassembly" <<'PY'
+import sys
+lines=[x.strip() for x in open(sys.argv[1]) if x.strip()]
+for i,line in enumerate(lines):
+    if 'rstorssp' in line:
+        if 'saveprevssp' not in lines[i+1]:
+            raise SystemExit('RSTORSSP and SAVEPREVSSP are not adjacent')
+        break
+else:
+    raise SystemExit('missing RSTORSSP')
+PY
+# Long-mode exception frames always carry the interrupted SS/RSP.  The entry
+# must load those architectural words, not synthesize a legacy protected-mode
+# three-word kernel frame from the temporary capture block.
+grep -q 'mov 80(%r12), %rax' "$root/Sources/TarwinArchX64Asm/Entry.S"
+grep -q 'mov 88(%r12), %rax' "$root/Sources/TarwinArchX64Asm/Entry.S"
+! grep -q 'lea 80(%r12)' "$root/Sources/TarwinArchX64Asm/Entry.S"
+# User copy primitives have exact STAC/CLAC brackets and IRET is the only
+# architectural exit used by the frame path.
+test "$(grep -c '^[^:]*:.*stac' "$out/disassembly")" -ge 2
+test "$(grep -c '^[^:]*:.*clac' "$out/disassembly")" -ge 4
+grep -q iretq "$out/disassembly"
+grep -q lgdt "$out/disassembly"
+grep -q lidt "$out/disassembly"
+grep -Eq "ltr" "$out/disassembly"
+
+echo "x64 entry assembly: cross-assembled and link boundary checked"

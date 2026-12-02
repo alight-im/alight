@@ -1,4 +1,5 @@
 import Foundation
+import ProcessControl
 
 struct MatrixCase: Equatable {
   let arch, key, profile: String
@@ -40,23 +41,22 @@ func scriptISA(_ arch: String) -> String? {
 }
 
 func executableInPath(_ name: String, path: String) -> String? {
-  for directory in path.split(separator: ":", omittingEmptySubsequences: true) {
-    let file = URL(fileURLWithPath: String(directory)).appendingPathComponent(name).path
-    if FileManager.default.isExecutableFile(atPath: file) { return file }
-  }
-  return nil
+  executableInSearchPath(name, path: path)
 }
 
 func validToolchain(_ directory: String) -> Bool {
-  ["swift", "swiftc", "clang", "ld.lld"].allSatisfy { name in
+  ["swift", "swiftc", "clang", "ld.lld", "llvm-objcopy"].allSatisfy { name in
     FileManager.default.isExecutableFile(
       atPath: URL(fileURLWithPath: directory).appendingPathComponent(name).path)
   }
 }
 
 func findToolchain(_ environment: [String: String]) -> String? {
-  if let configured = environment["SWIFT_TOOLCHAIN"], validToolchain(configured) {
-    return configured
+  // An explicit toolchain is authoritative. Falling back to PATH after the
+  // operator named an incomplete one would measure a different compiler than
+  // the requested run and make the matrix report false evidence.
+  if let configured = environment["SWIFT_TOOLCHAIN"] {
+    return validToolchain(configured) ? configured : nil
   }
   guard let path = environment["PATH"] else { return nil }
   for directory in path.split(separator: ":", omittingEmptySubsequences: true) {
@@ -78,7 +78,7 @@ struct ProfileOutcome {
 
 private func runProfile(
   tarwinRoot: String, output: String, arch: String, profile: String, toolchain: String,
-  environment: [String: String]
+  nice: String, shell: String, environment: [String: String]
 ) -> ProfileOutcome {
   guard let isa = scriptISA(arch) else {
     return ProfileOutcome(passed: false, capture: "-", log: "-")
@@ -94,36 +94,23 @@ private func runProfile(
   }
   defer { try? log.close() }
 
-  let child = Process()
-  child.executableURL = URL(fileURLWithPath: "/bin/sh")
-  child.arguments = [script, isa, profile]
   var childEnvironment = environment
   childEnvironment["SWIFT_TOOLCHAIN"] = toolchain
   childEnvironment["CAPTURE_DIR"] = captureDirectory.path
-  child.environment = childEnvironment
-  child.standardInput = FileHandle.nullDevice
-  child.standardOutput = log
-  child.standardError = log
-  do { try child.run() } catch {
-    return ProfileOutcome(passed: false, capture: "-", log: logURL.path)
-  }
-
   let timeout = environment["TARWIN_QEMU_TIMEOUT_SECONDS"].flatMap(TimeInterval.init) ?? 600
-  let deadline = Date().addingTimeInterval(timeout > 0 ? timeout : 600)
-  var expired = false
-  while child.isRunning {
-    if Date() >= deadline {
-      expired = true
-      child.terminate()
-      break
-    }
-    Thread.sleep(forTimeInterval: 0.05)
-  }
-  child.waitUntilExit()
+  let run = runControlledProcess(
+    executable: nice,
+    arguments: ["-n", "10", shell, script, isa, profile],
+    environment: childEnvironment,
+    nullInput: FileHandle.nullDevice,
+    output: log,
+    timeout: timeout > 0 ? timeout : 600)
   let capture = captureDirectory.appendingPathComponent("\(isa)-\(profile).uart")
   let capturePath = FileManager.default.fileExists(atPath: capture.path) ? capture.path : "-"
+  var exitedZero = false
+  if case .exit(0) = run.termination { exitedZero = true }
   return ProfileOutcome(
-    passed: !expired && child.terminationReason == .exit && child.terminationStatus == 0,
+    passed: !run.expired && exitedZero,
     capture: capturePath, log: logURL.path)
 }
 
@@ -158,6 +145,8 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
 
   let environment = ProcessInfo.processInfo.environment
   let toolchain = findToolchain(environment)
+  let nice = executableInPath("nice", path: environment["PATH"] ?? "")
+  let shell = executableInPath("sh", path: environment["PATH"] ?? "")
   var qemus: [String: String] = [:]
   for arch in Set(matrixCases().map(\.arch)) {
     if let name = qemuExecutable(arch), let path = executableInPath(name, path: environment["PATH"] ?? "") {
@@ -168,13 +157,13 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
   var outcomes: [ProfileNeed: ProfileOutcome] = [:]
   let profiles = Set(matrixCases().map { ProfileNeed(arch: $0.arch, profile: $0.profile) })
   for need in profiles {
-    guard toolchain != nil, qemus[need.arch] != nil else {
+    guard toolchain != nil, nice != nil, shell != nil, qemus[need.arch] != nil else {
       outcomes[need] = ProfileOutcome(passed: false, capture: "-", log: "-")
       continue
     }
     outcomes[need] = runProfile(
       tarwinRoot: tarwinRoot, output: output, arch: need.arch, profile: need.profile,
-      toolchain: toolchain!, environment: environment)
+      toolchain: toolchain!, nice: nice!, shell: shell!, environment: environment)
   }
 
   let rows = matrixCases().map { row in
@@ -191,8 +180,11 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
     print("\(passed ? "PASS" : "NOT VERIFIED")\t\(row.arch)\t\(row.key)")
   }
   if toolchain == nil { print("NOT VERIFIED\tall\tcomplete Swift Embedded toolchain discovery") }
+  if nice == nil { print("NOT VERIFIED\tall\tnice discovery") }
+  if shell == nil { print("NOT VERIFIED\tall\tsh discovery") }
   for arch in Set(matrixCases().map(\.arch)).sorted() where qemus[arch] == nil {
     print("NOT VERIFIED\t\(arch)\t\(qemuExecutable(arch) ?? "qemu") discovery")
   }
-  return rows.allSatisfy { $0.1 } && toolchain != nil && qemus.count == 3 ? 0 : 1
+  return rows.allSatisfy { $0.1 } && toolchain != nil && nice != nil && shell != nil
+    && qemus.count == 3 ? 0 : 1
 }

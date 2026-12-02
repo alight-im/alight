@@ -9,7 +9,7 @@ import Testing
   defer { try? FileManager.default.removeItem(at: root) }
   let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tyes\tno"))
   let id = try #require(archiveID(root.path, [ref], create: true))
-  #expect(!collect("/usr/bin/true", root.path, ref, id))
+  #expect(!collect(try acceptanceTool("true"), root.path, ref, id))
   for sample in samples(ref) {
     let url = root.appendingPathComponent(ref.serial).appendingPathComponent(sample.stem)
     try FileManager.default.createDirectory(
@@ -19,9 +19,9 @@ import Testing
         to: url.appendingPathExtension(ext))
     }
   }
-  #expect(!collect("/usr/bin/false", root.path, ref, id))
+  #expect(!collect(try acceptanceTool("false"), root.path, ref, id))
   #expect(!completedCollection(root.path, ref, id))
-  try #require(collect("/usr/bin/true", root.path, ref, id))
+  try #require(collect(try acceptanceTool("true"), root.path, ref, id))
   #expect(completedCollection(root.path, ref, id))
   #expect(!completedCollection(root.path, ref, UUID()))
   let sample = root.appendingPathComponent("board/hv.guest-linux/tarwin-1")
@@ -39,6 +39,34 @@ import Testing
   try FileManager.default.moveItem(at: url, to: alt)
   try FileManager.default.createSymbolicLink(at: url, withDestinationURL: alt)
   #expect(!completedCollection(root.path, ref, id))
+}
+
+@Test func digestToolIsDiscoveredThroughPathRatherThanAFixedHostLayout() throws {
+  #if os(macOS)
+    let toolName = "shasum"
+  #else
+    let toolName = "sha256sum"
+  #endif
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let bin = root.appendingPathComponent("bin")
+  try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let tool = bin.appendingPathComponent(toolName)
+  try Data("#!/bin/sh\nexit 0\n".utf8).write(to: tool)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+  #expect(sha256Executable(environment: ["PATH": bin.path]) == tool.path)
+  #expect(sha256Executable(environment: ["PATH": root.path]) == nil)
+  #expect(sha256Executable(environment: [:]) == nil)
+
+  let source = try String(
+    contentsOf: URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Sources/Acceptance/Archive.swift"), encoding: .utf8)
+  #expect(!source.contains("/usr/bin/"))
+  #expect(!source.contains("/bin/sha256sum"))
+  #expect(!source.contains("/bin/shasum"))
 }
 
 @Test func inventoryIsBoundAcrossAllDevicesIndependentOfRowOrder() throws {
@@ -65,7 +93,7 @@ import Testing
     let stem = dir.appendingPathComponent("\(system)-\(i)")
     let row = [
       "26.11.1", "physical", "x64", "board", b.name, system,
-      system == "tarwin" ? "t1" : "l1", String(i), String(n),
+      system == "tarwin" ? "t1" : "l1", String(i), String(n), b.unit,
     ]
     try Data(row.joined(separator: "\t").utf8).write(to: stem.appendingPathExtension("tsv"))
     try Data("fixture only".utf8).write(to: stem.appendingPathExtension("log"))
@@ -79,5 +107,16 @@ import Testing
   try write("linux-btrfs", 10, 101)
   #expect(budgetVerdict(root.path, ref, b) == .missed)
   for i in 1...10 { try write("tarwin", i, 96) }
+  #expect(budgetVerdict(root.path, ref, b) == .passed)
+
+  let first = dir.appendingPathComponent("tarwin-1.tsv")
+  let correct = try Data(contentsOf: first)
+  let withoutUnit = correct.dropLast(b.unit.utf8.count + 1)
+  try withoutUnit.write(to: first)
+  #expect(budgetVerdict(root.path, ref, b) == .missing)
+  try Data(String(data: correct, encoding: .utf8)!.replacingOccurrences(
+    of: b.unit, with: "seconds-per-operation").utf8).write(to: first)
+  #expect(budgetVerdict(root.path, ref, b) == .missing)
+  try correct.write(to: first)
   #expect(budgetVerdict(root.path, ref, b) == .passed)
 }

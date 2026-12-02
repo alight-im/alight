@@ -40,6 +40,12 @@ import Testing
   let row = "26.11.1\tphysical\tx64\tboard\ttest\ttarwin\tbuild\t1\tpass"
   try row.write(to: result, atomically: true, encoding: .utf8)
   #expect(evidence(root.path, ref, "test", "tarwin", 1) == "pass")
+  try (row + "\n").write(to: result, atomically: true, encoding: .utf8)
+  #expect(evidence(root.path, ref, "test", "tarwin", 1) == "pass")
+  for malformed in ["\n" + row, row + "\n\n", row + "\r\n"] {
+    try malformed.write(to: result, atomically: true, encoding: .utf8)
+    #expect(evidence(root.path, ref, "test", "tarwin", 1) == nil)
+  }
   try row.replacingOccurrences(of: "build", with: "other").write(
     to: result, atomically: true, encoding: .utf8)
   #expect(evidence(root.path, ref, "test", "tarwin", 1) == nil)
@@ -47,4 +53,31 @@ import Testing
   try FileManager.default.createSymbolicLink(at: log, withDestinationURL: result)
   try row.write(to: result, atomically: true, encoding: .utf8)
   #expect(evidence(root.path, ref, "test", "tarwin", 1) == nil)
+}
+
+@Test func bareMetalHypervisorBaselineIsBoundToTheLinuxBuild() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(reference("physical\taarch64\tboard\ttarwin-build\tlinux-build\tno\tno\tno"))
+  let budget = try #require(budgets(false).first { $0.name == "hv.cpu-bound" })
+  let dir = root.appendingPathComponent("board/hv.cpu-bound")
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  let log = dir.appendingPathComponent("bare-metal-1.log")
+  try Data("fixture only".utf8).write(to: log)
+  let result = dir.appendingPathComponent("bare-metal-1.tsv")
+  func write(build: String) throws {
+    let row = [
+      "26.11.1", "physical", "aarch64", "board", budget.name, "bare-metal", build, "1",
+      "100", budget.unit,
+    ].joined(separator: "\t")
+    try row.write(to: result, atomically: true, encoding: .utf8)
+  }
+  try write(build: "tarwin-build")
+  #expect(measurementEvidence(root.path, ref, budget.name, "bare-metal", 1, unit: budget.unit) == nil)
+  try write(build: "linux-build")
+  #expect(measurementEvidence(root.path, ref, budget.name, "bare-metal", 1, unit: budget.unit) == "100")
+  #expect(evidenceBuild(ref, system: "tarwin") == "tarwin-build")
+  for linuxComparator in ["linux", "linux-io_uring", "linux-ext4", "linux-btrfs", "kvm", "bare-metal"] {
+    #expect(evidenceBuild(ref, system: linuxComparator) == "linux-build")
+  }
 }
