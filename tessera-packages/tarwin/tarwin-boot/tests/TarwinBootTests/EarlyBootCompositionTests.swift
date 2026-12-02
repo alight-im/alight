@@ -296,15 +296,19 @@ private final class CompositionACPIInventoryScratch {
 }
 
 private func admitCompositionACPIInventory(
+  fixture: CompositionFixture,
   into composition: inout EarlyBootComposition,
   scratch: CompositionACPIInventoryScratch,
   memory: HostBytes? = nil
 ) -> EarlyBootCompositionFailure? {
   let memory = memory ?? compositionACPIMemory()
-  if case .failure(let failure) = composition.admitACPIProcessorInventory(
-    memory, family: .x64, into: scratch.storage)
-  { return failure }
-  return nil
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+      memory, family: .x64, into: scratch.storage, map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  return failure
 }
 
 private func startupController(
@@ -369,7 +373,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(usable == nil && composition.usableMemoryBytes == fixture.usableBytes)
 
   let acpiScratch = CompositionACPIInventoryScratch()
-  #expect(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  #expect(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
@@ -514,7 +518,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
@@ -539,7 +543,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
@@ -574,7 +578,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
@@ -604,7 +608,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
@@ -651,7 +655,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
@@ -702,7 +706,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
@@ -974,7 +978,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
 
   let wrongInventory = [FirmwareProcessor(hardwareID: 11, acpiUID: 11)]
   var states = [UInt8](repeating: 0, count: wrongInventory.count)
@@ -998,7 +1002,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
 
   let wrongInventory = [
     FirmwareProcessor(hardwareID: 11, acpiUID: 11),
@@ -1022,7 +1026,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   try #require(admitComposition(fixture, into: &composition) == nil)
   let scratch = CompositionACPIInventoryScratch(capacity: 1)
   #expect(
-    admitCompositionACPIInventory(into: &composition, scratch: scratch)
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch)
       == .processorInventoryAdmission(
         .inventory(.processorScratchTooSmall(processorIndex: 1, provided: 1))))
 }
@@ -1032,9 +1036,9 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
   let scratch = CompositionACPIInventoryScratch()
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   #expect(
-    admitCompositionACPIInventory(into: &composition, scratch: scratch)
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch)
       == .processorInventoryAlreadyAdmitted)
 }
 
@@ -1175,10 +1179,14 @@ private func publishARMCompositionPopulation(
     records: compositionGICC(mpidr: 0, uid: 0) + compositionGICC(mpidr: 1, uid: 1),
     includeFADT: true)
   let scratch = CompositionACPIInventoryScratch()
-  if case .failure(let failure) = composition.admitACPIProcessorInventory(
-    acpiMemory, family: .arm64, into: scratch.storage)
-  {
-    Issue.record("valid arm64 ACPI inventory refused: \(failure)")
+  var acpiAdmissionFailure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPIProcessorInventory(
+      acpiMemory, family: .arm64, into: scratch.storage, map: map, at: fixture.mapAddress)
+    { acpiAdmissionFailure = failure }
+  }
+  if let acpiAdmissionFailure {
+    Issue.record("valid arm64 ACPI inventory refused: \(acpiAdmissionFailure)")
     return
   }
   try #require(admitCompositionPSCI(into: &composition, memory: acpiMemory) == nil)
@@ -1270,6 +1278,121 @@ private func publishARMCompositionPopulation(
   #expect(composition.admittedDeviceTreeProcessorCount == nil)
 }
 
+@Test func acpiInventoryInUsableMemoryIsRefusedBeforeAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var map = fixture.map
+  map[6 * 32 + 16] = 0
+  let scratch = CompositionACPIInventoryScratch()
+  var failure: EarlyBootCompositionFailure?
+  map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+      compositionACPIMemory(), family: .x64, into: scratch.storage,
+      map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .acpiInventoryOwnership(.rsdpInUsableMemory))
+  #expect(composition.admittedACPIProcessorCount == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
+}
+
+@Test func uncoveredACPIInventoryMemoryIsRefusedBeforeAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var map = fixture.map
+  map[6 * 32 + 16] = 2
+  let scratch = CompositionACPIInventoryScratch()
+  var failure: EarlyBootCompositionFailure?
+  map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+      compositionACPIMemory(), family: .x64, into: scratch.storage,
+      map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .acpiInventoryOwnership(.uncoveredRSDP))
+  #expect(composition.admittedACPIProcessorCount == nil)
+}
+
+@Test func acpiInventoryRejectsASubstitutedMemoryMapBeforeParsing() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionACPIInventoryScratch()
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+      compositionACPIMemory(), family: .x64, into: scratch.storage,
+      map: bytes, at: fixture.mapAddress + 32)
+    { failure = exact }
+  }
+  #expect(
+    failure == .memoryMapAddressMismatch(
+      admitted: fixture.mapAddress, presented: fixture.mapAddress + 32))
+  #expect(composition.admittedACPIProcessorCount == nil)
+}
+
+private func splitACPIOwnershipFixture() -> CompositionFixture {
+  // The RSDP and XSDT end below 0x50880 while the MADT begins exactly there,
+  // so a split map can hand only the MADT extent to the allocator.
+  var regions = [
+    PhysicalRegion(base: 0x10000, length: 0x1000, kind: 8, attributes: 0),
+    PhysicalRegion(base: 0x12000, length: 0x1000, kind: 8, attributes: 0),
+    PhysicalRegion(base: 0x20000, length: 0x1800, kind: 7, attributes: 0),
+    PhysicalRegion(base: 0x30000, length: 0x800, kind: 1, attributes: 0),
+    PhysicalRegion(base: 0x40000, length: 0x1000, kind: 1, attributes: 0),
+    PhysicalRegion(base: 0x50000, length: 0x880, kind: 1, attributes: 0),
+    PhysicalRegion(base: 0x50880, length: 0x780, kind: 0, attributes: 0),
+    PhysicalRegion(base: 0x100000, length: 0x800000, kind: 0, attributes: 0),
+  ]
+  regions.sort { $0.base < $1.base }
+  let log = verificationLog()
+  var info = emptyBootInfo()
+  info.year = 26
+  info.month = 11
+  info.week = 1
+  info.mapAddress = 0x12000
+  info.deviceTree = 0
+  info.rsdp = 0x50800
+  info.mapCount = UInt64(regions.count)
+  info.bootSet = 0x20000
+  info.bootSetSize = UInt64(verificationBootSet.count)
+  info.logAddress = 0x30000
+  info.logSize = UInt64(log.count)
+  info.kernelVirtual = 0xffff_8000_0000_4000
+  info.kernelPhysical = 0x40000
+  info.slot = 1
+  info.security = 1
+  info.entropy0 = 0x9e37_79b9_7f4a_7c15
+  info.entropy3 = 0x243f_6a88_85a3_08d3
+  var map: [UInt8] = []
+  for region in regions {
+    for offset in 0..<32 { map.append(regionByte(region, offset: UInt64(offset))) }
+  }
+  return CompositionFixture(
+    info: info, block: (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) },
+    map: map, log: log, bootSet: verificationBootSet,
+    blockAddress: 0x10000, mapAddress: 0x12000, usableBytes: 0x800780,
+    inventoryScratch: CompositionMemoryInventoryScratch(count: regions.count))
+}
+
+@Test func acpiInventoryMADTAloneInUsableMemoryIsNamedPerTable() throws {
+  let fixture = splitACPIOwnershipFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionACPIInventoryScratch()
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+      compositionACPIMemory(), family: .x64, into: scratch.storage,
+      map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .acpiInventoryOwnership(.madtInUsableMemory))
+  #expect(composition.admittedACPIProcessorCount == nil)
+}
+
 @Test func publicationRejectsAnInventoryParsedForAnotherProcessorFamily() throws {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()
@@ -1348,7 +1471,7 @@ private func admitCompositionWakeupMailbox(
   let memory = compositionWakeupMemory()
   let acpiScratch = CompositionACPIInventoryScratch()
   try #require(
-    admitCompositionACPIInventory(into: &composition, scratch: acpiScratch, memory: memory) == nil)
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch, memory: memory) == nil)
   try #require(
     admitCompositionWakeupMailbox(into: &composition, fixture: fixture, memory: memory) == nil)
   #expect(composition.x64WakeupMailbox?.mailbox.mailboxAddress == compositionMailboxPage)
@@ -1375,7 +1498,7 @@ private func admitCompositionWakeupMailbox(
   let memory = compositionWakeupMemory()
   let acpiScratch = CompositionACPIInventoryScratch()
   try #require(
-    admitCompositionACPIInventory(into: &composition, scratch: acpiScratch, memory: memory) == nil)
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch, memory: memory) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
@@ -1465,7 +1588,7 @@ private func admitCompositionWakeupMailbox(
   let memory = compositionWakeupMemory()
   let acpiScratch = CompositionACPIInventoryScratch()
   try #require(
-    admitCompositionACPIInventory(into: &composition, scratch: acpiScratch, memory: memory) == nil)
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch, memory: memory) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
@@ -1489,7 +1612,7 @@ private func establishedComposition(
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
-  try #require(admitCompositionACPIInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   return composition
 }
 
@@ -1613,7 +1736,7 @@ private func compositionDrive(
   let memory = compositionWakeupMemory()
   let scratch = CompositionACPIInventoryScratch()
   try #require(
-    admitCompositionACPIInventory(into: &composition, scratch: scratch, memory: memory) == nil)
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch, memory: memory) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var doorbells = 0

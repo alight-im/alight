@@ -48,16 +48,28 @@ public enum ACPIFirmwareDiscoveryFailure: Error, Equatable {
 
 /// The checksum-valid MADT found through the checksum-valid RSDP and XSDT
 /// chain. `byteCount` is the length carried by the MADT header; the table's
-/// internal record and inventory validation remain the parser's proof.
+/// internal record and inventory validation remain the parser's proof. The
+/// root and XSDT extents are the exact checksum-covered chain bytes the
+/// location proof consumed, so memory-ownership binding never has to
+/// re-read mutable table memory to learn how long the chain was.
 public struct ACPIMADTLocation: Equatable, Sendable {
   public let physicalAddress: UInt64
   public let byteCount: UInt64
   public let xsdtEntryIndex: Int
+  public let rsdpAddress: UInt64
+  public let xsdtAddress: UInt64
+  public let xsdtBytes: UInt64
 
-  init(physicalAddress: UInt64, byteCount: UInt64, xsdtEntryIndex: Int) {
+  init(
+    physicalAddress: UInt64, byteCount: UInt64, xsdtEntryIndex: Int,
+    rsdpAddress: UInt64, xsdtAddress: UInt64, xsdtBytes: UInt64
+  ) {
     self.physicalAddress = physicalAddress
     self.byteCount = byteCount
     self.xsdtEntryIndex = xsdtEntryIndex
+    self.rsdpAddress = rsdpAddress
+    self.xsdtAddress = xsdtAddress
+    self.xsdtBytes = xsdtBytes
   }
 }
 
@@ -180,7 +192,8 @@ public func locateACPIMADT<S: ByteSource>(
         return .failure(.madtChecksumMismatch)
       }
       location = ACPIMADTLocation(
-        physicalAddress: entry, byteCount: UInt64(length), xsdtEntryIndex: entryIndex)
+        physicalAddress: entry, byteCount: UInt64(length), xsdtEntryIndex: entryIndex,
+        rsdpAddress: rsdp, xsdtAddress: xsdtPointer, xsdtBytes: UInt64(xsdtLength))
     }
     position += 8
     entryIndex += 1
@@ -355,6 +368,19 @@ public enum ACPIProcessorDiscoveryFailure: Error, Equatable {
   case inventory(MADTProcessorInventoryFailure)
 }
 
+/// The processor inventory admitted through the checksum-valid ACPI root
+/// chain, carrying the exact chain extents so the composition can bind the
+/// complete evidence to immutable memory ownership without a second parse.
+public struct ACPIProcessorInventoryEvidence: Equatable, Sendable {
+  public let processorCount: Int
+  public let madt: ACPIMADTLocation
+
+  init(processorCount: Int, madt: ACPIMADTLocation) {
+    self.processorCount = processorCount
+    self.madt = madt
+  }
+}
+
 /// Admit the complete firmware processor inventory named by the ACPI root
 /// chain. `source` is indexed by physical address and must pin every byte
 /// the root chain can name. Inventory scratch is caller-owned, private and
@@ -365,7 +391,7 @@ public enum ACPIProcessorDiscoveryFailure: Error, Equatable {
 public func admitACPIProcessors<S: ByteSource>(
   _ source: S, rsdp: UInt64, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
-) -> Result<Int, ACPIProcessorDiscoveryFailure> {
+) -> Result<ACPIProcessorInventoryEvidence, ACPIProcessorDiscoveryFailure> {
   let location: ACPIMADTLocation
   switch locateACPIMADT(source, rsdp: rsdp) {
   case .success(let found): location = found
@@ -375,7 +401,8 @@ public func admitACPIProcessors<S: ByteSource>(
     WindowedSource(source: source, base: location.physicalAddress),
     family: family, into: storage)
   {
-  case .success(let count): return .success(count)
+  case .success(let count):
+    return .success(ACPIProcessorInventoryEvidence(processorCount: count, madt: location))
   case .failure(let failure): return .failure(.inventory(failure))
   }
 }
