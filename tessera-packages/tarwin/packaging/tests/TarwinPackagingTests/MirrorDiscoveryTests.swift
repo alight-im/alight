@@ -1,6 +1,7 @@
 import Foundation
 import TarbootSet
 import TarwinBoot
+import TarwinImage
 import TarwinUpdate
 import TarwinUpdateAuthority
 import XCTest
@@ -20,8 +21,76 @@ private enum DiscoveryFixtureFailure: Error {
   case invalid
 }
 
+private struct DiscoveryPackage {
+  var publication: URL
+  var archive: String
+  var authority: MirrorFixtureAuthority
+}
+
+private func removeDiscoveryPackage(_ package: DiscoveryPackage) {
+  try? FileManager.default.removeItem(at: package.publication)
+  try? FileManager.default.removeItem(atPath: package.archive)
+}
+
+// One authenticated whole-image train package whose boot sets carry real
+// linked kernel images: metadata derivation reads the kernel architecture
+// from the kernel members, so the discovery chain cannot be exercised with
+// placeholder bytes.
+private func prepareDiscoveryPackage(
+  architecture: KernelImageArchitecture = .aarch64
+) throws -> DiscoveryPackage {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+  let zeroSector = [UInt8](repeating: 0, count: systemSectorBytes)
+  var head = [UInt8](repeating: 0, count: systemSectorBytes)
+  for index in 0..<systemSectorBytes { head[index] = UInt8(truncatingIfNeeded: index * 31 + 7) }
+  let targetRoot = mirrorSha256(head)
+  let baseTail: UInt64 = 2
+  let targetTail = baseTail + 2
+  let targetHead = targetTail - 1
+  let wholeDelta = try mirrorMakeDelta(
+    baseRoot: .zero, baseTail: baseTail, targetRoot: targetRoot,
+    targetHead: targetHead, targetTail: targetTail,
+    sectors: [targetHead: head, baseTail: zeroSector])
+  let bootA = try packagingCompleteBootSet(
+    slot: "A", targetRoot: targetRoot, architecture: architecture)
+  let bootB = try packagingCompleteBootSet(
+    slot: "B", targetRoot: targetRoot, architecture: architecture)
+  let bootSignature = [UInt8]([11, 12, 13, 14])
+  let manifestSignature = [UInt8]([21, 22, 23, 24])
+  let kernelDigest = try XCTUnwrap(bootA.withUnsafeBytes { kernelImageDigest(ofBootSet: $0) })
+  let systemCallTable = mirrorSha256([9])
+
+  try mirrorWrite(root, "BOOT-A.TIR", bootA)
+  try mirrorWrite(root, "BOOT-B.TIR", bootB)
+  try mirrorWrite(root, "BOOT-A.SIG", bootSignature)
+  try mirrorWrite(root, "BOOT-B.SIG", bootSignature)
+  try mirrorWrite(root, "IMAGE-A.TDL", wholeDelta)
+  try mirrorWrite(root, "IMAGE-B.TDL", wholeDelta)
+  for slot in [BootSlot.a, BootSlot.b] {
+    let letter = slot == .a ? "A" : "B"
+    let bootSet = slot == .a ? bootA : bootB
+    let manifest = try mirrorMakeManifest(
+      train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
+      kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: .zero,
+      targetRoot: targetRoot, deltaSize: UInt64(wholeDelta.count),
+      deltaDigest: mirrorSha256(wholeDelta))
+    try mirrorWrite(root, "TRAIN-\(letter).MAN", manifest)
+    try mirrorWrite(root, "TRAIN-\(letter).SIG", manifestSignature)
+  }
+
+  let archive = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString).path
+  try packTrainPublication(directory: root.path, output: archive)
+  return DiscoveryPackage(
+    publication: root, archive: archive,
+    authority: MirrorFixtureAuthority(
+      targetRoot: targetRoot, kernelDigest: kernelDigest, securityVersion: 7))
+}
+
 private struct DiscoveryFixture {
-  var package: MirrorPackageFixture
+  var package: DiscoveryPackage
   var metadata: TrainReleaseMetadata
   var encodedMetadata: [UInt8]
   var catalog: TrainReleaseCatalog
@@ -32,7 +101,7 @@ private struct DiscoveryFixture {
 private func prepareDiscoveryFixture(releasePrefix: String = "/release/") throws
   -> DiscoveryFixture
 {
-  let package = try prepareMirrorPackage()
+  let package = try prepareDiscoveryPackage()
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
@@ -83,7 +152,7 @@ private func validateDiscovery(
 final class MirrorDiscoveryTests: XCTestCase {
   func testServedDiscoveryChainValidates() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     let server = try serveDiscovery(fixture)
     defer { server.stop() }
     let report = try validateDiscovery(fixture, server: server)
@@ -96,7 +165,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testCatalogWithUnrelatedReleasesStillValidates() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     // A mirror normally carries several trains: entries validation does
     // not consult must not disturb the chain of this release. The other
     // entry is structurally valid for a newer train the fixture does not
@@ -122,7 +191,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testTamperedMetadataDocumentFails() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     let server = try serveDiscovery(fixture, metadataBehavior: .tamper)
     defer { server.stop() }
     XCTAssertThrowsError(try validateDiscovery(fixture, server: server)) { error in
@@ -134,7 +203,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testMissingCatalogDocumentFails() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     let server = try serveDiscovery(fixture, catalogBehavior: .missing)
     defer { server.stop() }
     XCTAssertThrowsError(try validateDiscovery(fixture, server: server)) { error in
@@ -146,7 +215,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testMalformedCatalogDocumentFails() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     let server = try serveDiscovery(
       fixture, catalogBytes: [UInt8]("not a catalog at all".utf8))
     defer { server.stop() }
@@ -159,7 +228,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testCatalogWithoutTheReleasePrefixFails() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     // A structurally valid catalog of one other release carries no entry
     // for this prefix.
     let other = try makeTrainReleaseCatalog(inputs: [
@@ -177,7 +246,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testCatalogEntryMetadataBindingIsChecked() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     // A catalog entry for the right prefix whose metadata digest is not
     // the served document's digest decodes fine but must fail validation.
     let entry = fixture.catalog.entries[0]
@@ -202,7 +271,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testCatalogEntryTrainFactsAreChecked() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     let entry = fixture.catalog.entries[0]
     let other = try XCTUnwrap(
       TarwinTrainVersion(year: entry.train.year, month: entry.train.month, week: 2))
@@ -228,7 +297,7 @@ final class MirrorDiscoveryTests: XCTestCase {
 
   func testDocumentRootIsCheckedAsUrlPath() throws {
     let fixture = try prepareDiscoveryFixture()
-    defer { removeMirrorFixture(fixture.package) }
+    defer { removeDiscoveryPackage(fixture.package) }
     let server = try serveDiscovery(fixture)
     defer { server.stop() }
     XCTAssertThrowsError(try validateDiscovery(fixture, server: server, root: "mirror")) {
