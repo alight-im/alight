@@ -33,6 +33,7 @@ let package = Package(
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerKernel", package: "TarwinPowerKernel"),
         .product(name: "TarwinPowerNetWake", package: "TarwinPowerNetWake"),
-      ]),
+      ],
+      path: "tests/TarwinPowerKernelNetWakeTests"),
   ]
 )
