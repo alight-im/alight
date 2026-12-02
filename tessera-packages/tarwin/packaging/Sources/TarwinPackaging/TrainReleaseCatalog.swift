@@ -40,9 +40,10 @@ import TarwinUpdate
 //
 // Entries are ordered by kernel architecture byte ascending, then train
 // version descending, then release-prefix bytes ascending. One catalog is one
-// linear release channel: the same architecture and train may appear once,
-// every architecture's security version is nonincreasing as entries get
-// older, and one train carries the same security version on every
+// linear release channel: a release prefix may appear once, the same
+// architecture and train may appear once, every architecture's security
+// version is nonincreasing as entries get older, and one train carries the
+// same security version on every
 // architecture. Input order is therefore irrelevant to emission, while the
 // resulting bytes are reproducible on every host. The catalog ends with a
 // 32-byte SHA-256 trailer over every preceding byte.
@@ -65,6 +66,7 @@ public enum TrainReleaseCatalogError: Error, Equatable, CustomStringConvertible 
   case catalogMismatch
   case invalidReleasePrefix(String)
   case duplicateRelease(String)
+  case duplicateReleasePrefix(String)
   case securityRegression(String)
   case trainInconsistent(String)
   case unreadable(String)
@@ -78,6 +80,7 @@ public enum TrainReleaseCatalogError: Error, Equatable, CustomStringConvertible 
     case .catalogMismatch: return "train release catalog does not reproduce from its metadata"
     case .invalidReleasePrefix(let prefix): return "invalid train release prefix: \(prefix)"
     case .duplicateRelease(let detail): return "duplicate train release catalog entry: \(detail)"
+    case .duplicateReleasePrefix(let prefix): return "duplicate train release prefix: \(prefix)"
     case .securityRegression(let detail): return "train release catalog security regression: \(detail)"
     case .trainInconsistent(let detail): return "train release catalog train inconsistency: \(detail)"
     case .unreadable(let path): return "cannot read \(path)"
@@ -129,21 +132,17 @@ public struct TrainReleaseCatalog: Equatable {
   }
 }
 
-/// A metadata object plus the mirror prefix whose release it describes.
+/// The canonical bytes of one metadata object plus the mirror prefix whose
+/// release it describes. Keeping the bytes here makes the catalog input
+/// self-authenticating: the decoded fields and the object binding cannot be
+/// supplied as separate, disagreeing facts.
 public struct TrainReleaseCatalogInput: Equatable {
   public var releasePrefix: String
-  public var metadata: TrainReleaseMetadata
-  public var metadataBytes: UInt64
-  public var metadataDigest: Digest256
+  public var encodedMetadata: [UInt8]
 
-  public init(
-    releasePrefix: String, metadata: TrainReleaseMetadata,
-    metadataBytes: UInt64, metadataDigest: Digest256
-  ) {
+  public init(releasePrefix: String, encodedMetadata: [UInt8]) {
     self.releasePrefix = releasePrefix
-    self.metadata = metadata
-    self.metadataBytes = metadataBytes
-    self.metadataDigest = metadataDigest
+    self.encodedMetadata = encodedMetadata
   }
 }
 
@@ -264,7 +263,11 @@ private func validateCatalogEntries(_ entries: [TrainReleaseCatalogEntry]) throw
     trainSecurity[trainName] = entry.securityVersion
   }
   var seen = Set<String>()
+  var seenPrefixes = Set<String>()
   for entry in entries {
+    guard seenPrefixes.insert(entry.releasePrefix).inserted else {
+      throw TrainReleaseCatalogError.duplicateReleasePrefix(entry.releasePrefix)
+    }
     let trainName = "\(entry.train.year).\(entry.train.month).\(entry.train.week)"
     let key = "\(catalogArchitectureByte(entry.kernelArchitecture)):\(trainName)"
     guard seen.insert(key).inserted else {
@@ -285,7 +288,7 @@ private func validateCatalogEntries(_ entries: [TrainReleaseCatalogEntry]) throw
       newestSecurity = entry.securityVersion
       continue
     }
-    if let newest, entry.securityVersion > newest {
+    if let newest = newestSecurity, entry.securityVersion > newest {
       throw TrainReleaseCatalogError.securityRegression(catalogReleaseName(entry))
     }
     newestSecurity = entry.securityVersion
@@ -297,17 +300,23 @@ private func validateCatalogEntries(_ entries: [TrainReleaseCatalogEntry]) throw
 public func makeTrainReleaseCatalog(
   inputs: [TrainReleaseCatalogInput]
 ) throws -> TrainReleaseCatalog {
-  let entries = inputs.map { input in
-    TrainReleaseCatalogEntry(
-      releasePrefix: input.releasePrefix,
-      train: input.metadata.train,
-      securityVersion: input.metadata.securityVersion,
-      kernelArchitecture: input.metadata.kernelArchitecture,
-      systemRoot: input.metadata.systemRoot,
-      packageDigest: input.metadata.packageDigest,
-      packageBytes: input.metadata.packageBytes,
-      metadataBytes: input.metadataBytes,
-      metadataDigest: input.metadataDigest)
+  var entries: [TrainReleaseCatalogEntry] = []
+  entries.reserveCapacity(inputs.count)
+  for input in inputs {
+    let metadata = try decodeTrainReleaseMetadata(input.encodedMetadata)
+    var hash = SHA256()
+    input.encodedMetadata.withUnsafeBytes { hash.update($0) }
+    entries.append(
+      TrainReleaseCatalogEntry(
+        releasePrefix: input.releasePrefix,
+        train: metadata.train,
+        securityVersion: metadata.securityVersion,
+        kernelArchitecture: metadata.kernelArchitecture,
+        systemRoot: metadata.systemRoot,
+        packageDigest: metadata.packageDigest,
+        packageBytes: metadata.packageBytes,
+        metadataBytes: UInt64(input.encodedMetadata.count),
+        metadataDigest: hash.finish()))
   }
   let ordered = entries.sorted { catalogEntryOrdered($0, $1) }
   try validateCatalogEntries(ordered)
@@ -424,15 +433,8 @@ private func readCatalogMetadataInput(
   guard let data = FileManager.default.contents(atPath: source.metadataPath) else {
     throw TrainReleaseCatalogError.unreadable(source.metadataPath)
   }
-  let bytes = [UInt8](data)
-  let metadata = try decodeTrainReleaseMetadata(bytes)
-  var hash = SHA256()
-  bytes.withUnsafeBytes { hash.update($0) }
   return TrainReleaseCatalogInput(
-    releasePrefix: source.releasePrefix,
-    metadata: metadata,
-    metadataBytes: UInt64(bytes.count),
-    metadataDigest: hash.finish())
+    releasePrefix: source.releasePrefix, encodedMetadata: [UInt8](data))
 }
 
 private func makeCatalogFromSources(
