@@ -379,33 +379,47 @@ public actor RecordedRun: DatabaseSession {
   /// keep that prefix current. A following insertion or deletion invalidates
   /// the page, but rows after the first `count` keys are not replicated.
   ///
-  /// The storage scan stops after the page plus enough extra rows for pending
-  /// writes to shadow, so unrequested rows after the page are never read.
+  /// The storage scan is merged with the pending writes as it streams and
+  /// stops as soon as the page is full, so pending writes later in the range
+  /// never make the page read unrequested committed rows.
   public func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
     try ensureActive()
     guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
     let range = KeyRange(start: start, end: end)
     let storageRange = isolateCatalog ? CatalogKeySpace.remoteRange(range) : range
     let overlapping = held.operations.filter {
-      $0.key.lexicographicallyPrecedes(storageRange.end) && !$0.key.lexicographicallyPrecedes(storageRange.start)
-    }
+      KeyOrder.precedes($0.key, storageRange.end) && !KeyOrder.precedes($0.key, storageRange.start)
+    }.sorted { KeyOrder.precedes($0.key, $1.key) }
     let snapshot = try await store.readSnapshot()
-    var committed: [KeyValue] = []
+    var page: [KeyValue] = []
+    var pendingIndex = 0
     try snapshot.scan(from: storageRange.start, to: storageRange.end) { pair in
-      committed.append(pair)
-      return committed.count < count + overlapping.count
-    }
-    var values = Dictionary(uniqueKeysWithValues: committed.map { (Data($0.key), $0.value) })
-    for operation in overlapping {
-      switch operation {
-      case .put(let key, let value): values[Data(key)] = value
-      case .delete(let key): values.removeValue(forKey: Data(key))
+      while pendingIndex < overlapping.count,
+            KeyOrder.precedes(overlapping[pendingIndex].key, pair.key) {
+        if case .put(let key, let value) = overlapping[pendingIndex] {
+          page.append(KeyValue(key: key, value: value))
+          guard page.count < count else { return false }
+        }
+        pendingIndex += 1
       }
+      if pendingIndex < overlapping.count, overlapping[pendingIndex].key == pair.key {
+        if case .put(_, let value) = overlapping[pendingIndex] {
+          page.append(KeyValue(key: pair.key, value: value))
+        }
+        pendingIndex += 1
+      } else {
+        page.append(pair)
+      }
+      return page.count < count
     }
-    let ordered = values.map { KeyValue(key: Array($0.key), value: $0.value) }
-      .sorted { $0.key.lexicographicallyPrecedes($1.key) }
-    let page = Array(ordered.prefix(count))
-    let scannedEnd = ordered.count >= count ? page[page.count - 1].key + [0] : storageRange.end
+    while page.count < count, pendingIndex < overlapping.count {
+      if case .put(let key, let value) = overlapping[pendingIndex] {
+        page.append(KeyValue(key: key, value: value))
+      }
+      pendingIndex += 1
+    }
+    var scannedEnd = storageRange.end
+    if page.count == count, let last = page.last { scannedEnd = last.key + [0] }
     ranges.append(KeyRange(start: storageRange.start, end: scannedEnd))
     return page.map { KeyValue(
       key: isolateCatalog ? CatalogKeySpace.localKey($0.key) : $0.key,
