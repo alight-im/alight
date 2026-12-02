@@ -1,0 +1,83 @@
+import Foundation
+
+/// Where a build is headed, as an xcodebuild `-destination` specifier
+/// describes it: `platform=…` plus optional `name=…`, `OS=…`, `arch=…`
+/// and `id=…` keys, or `generic/platform=…`.
+public struct Destination: Sendable, Equatable {
+  /// The target platform.
+  public var platform: Platform
+  /// The OS version from `OS=…`, or the platform's default when omitted or
+  /// `latest`.
+  public var osVersion: String
+  /// `name=…` (a device or simulator name), when given.
+  public var name: String?
+  /// `id=…` (a device UDID), when given.
+  public var id: String?
+  /// `arch=…`, when given.
+  public var arch: String?
+  /// Whether the specifier was `generic/…` (any matching device rather
+  /// than a specific one).
+  public var generic: Bool
+
+  /// Creates a destination for `platform` on its default OS version.
+  public init(platform: Platform, osVersion: String? = nil) {
+    self.platform = platform
+    self.osVersion = osVersion ?? platform.defaultOSVersion
+    name = nil
+    id = nil
+    arch = nil
+    generic = false
+  }
+
+  /// Parses an xcodebuild `-destination` value.
+  ///
+  /// Accepted forms: `platform=macOS`,
+  /// `platform=iOS Simulator,name=iPhone 17,OS=26.2`,
+  /// `generic/platform=iOS`. Unknown keys are kept out of the result but do
+  /// not fail parsing; a specifier without `platform=` is an error.
+  public init(specifier: String) throws {
+    var specifier = specifier.trimmingCharacters(in: .whitespaces)
+    generic = false
+    if specifier.hasPrefix("generic/") {
+      generic = true
+      specifier.removeFirst("generic/".count)
+    }
+    var keys: [String: String] = [:]
+    for pair in specifier.components(separatedBy: ",") {
+      let parts = pair.components(separatedBy: "=")
+      guard parts.count == 2 else {
+        throw KCodeError.invalidArgument("malformed destination `\(specifier)`")
+      }
+      keys[parts[0].trimmingCharacters(in: .whitespaces).lowercased()] =
+        parts[1].trimmingCharacters(in: .whitespaces)
+    }
+    guard let platformName = keys["platform"] else {
+      throw KCodeError.invalidArgument(
+        "destination `\(specifier)` has no platform; expected `platform=…`"
+      )
+    }
+    platform = try Platform(argument: platformName)
+    if let os = keys["os"], os != "latest" {
+      osVersion = os
+    } else {
+      osVersion = platform.defaultOSVersion
+    }
+    name = keys["name"]
+    id = keys["id"]
+    arch = keys["arch"]
+  }
+
+  /// `-Xswiftc` arguments that steer the compile toward this destination:
+  /// a `-target` triple plus `-arch` when the specifier names one. The
+  /// host platform (`macOS` with no explicit arch) adds nothing.
+  public var swiftPMFlags: [String] {
+    var flags: [String] = []
+    if let triple = platform.triple(osVersion: osVersion) {
+      flags += ["-Xswiftc", "-target", "-Xswiftc", triple]
+    }
+    if let arch {
+      flags += ["-Xswiftc", "-arch", "-Xswiftc", arch]
+    }
+    return flags
+  }
+}

@@ -20,9 +20,18 @@ public func loopCost(_ body: UInt64, _ provenBound: UInt64) -> UInt64 {
   }
   return 1 + iteration * provenBound
 }
-public enum ProbeHook: Sendable {
-  case tracepoint, entry, exit, scheduler, sysEnter, sysExit, block, fileEvent, packet, endpoint,
-    audit
+public enum ProbeHook: UInt8, Sendable {
+  case tracepoint = 1
+  case entry = 2
+  case exit = 3
+  case scheduler = 4
+  case sysEnter = 5
+  case sysExit = 6
+  case block = 7
+  case fileEvent = 8
+  case packet = 9
+  case endpoint = 10
+  case audit = 11
 }
 public enum ProbeEffect: Sendable { case readContext, mapAccess, ringWrite, pass, drop, redirect, mark }
 public func effectAllowed(_ hook: ProbeHook, _ action: ProbeEffect) -> Bool {
@@ -33,8 +42,13 @@ public func effectAllowed(_ hook: ProbeHook, _ action: ProbeEffect) -> Bool {
   if hook == .endpoint { return action == .pass || action == .drop }
   return action == .mapAccess || action == .ringWrite
 }
-public enum ProbeMapKind: Sendable { case arrayMap, hashTable, perCpu, ring }
-public struct ProbeMapShape: Sendable {
+public enum ProbeMapKind: UInt8, Sendable {
+  case arrayMap = 1
+  case hashTable = 2
+  case perCpu = 3
+  case ring = 4
+}
+public struct ProbeMapShape: Equatable, Sendable {
   public let kind: ProbeMapKind
   public let capacity: UInt64
   public let elementSize: UInt64
@@ -45,16 +59,22 @@ public struct ProbeMapShape: Sendable {
     self.elementSize = elementSize
   }
 }
-public func validMap(_ shape: ProbeMapShape, _ cpus: UInt64, _ byteQuota: UInt64) -> Bool {
+public func validProbeMapShape(_ shape: ProbeMapShape) -> Bool {
   if shape.capacity == 0 || shape.capacity > ProbeLimit.entries || shape.elementSize == 0 {
     return false
   }
+  if shape.kind == .hashTable && shape.elementSize != ProbeHashMap.entryBytes { return false }
   if shape.kind == .ring
     && (shape.capacity < 64 || shape.capacity > 65_536
       || (shape.capacity & (shape.capacity - 1)) != 0 || shape.elementSize > 256)
   {
     return false
   }
+  return true
+}
+
+public func validMap(_ shape: ProbeMapShape, _ cpus: UInt64, _ byteQuota: UInt64) -> Bool {
+  if !validProbeMapShape(shape) { return false }
   let copies = shape.kind == .perCpu ? cpus : UInt64(1)
   return copies != 0 && copies <= 4096 && shape.elementSize <= byteQuota / copies / shape.capacity
 }
@@ -70,6 +90,19 @@ public func mapOffset(
     return 0xffff_ffff_ffff_ffff
   }
   return (cpu * shape.capacity + index) * shape.elementSize
+}
+
+/// A resolved probe-map kernel object presented for attachment. `object` is
+/// the nonzero kernel-object identity or handle already resolved by the
+/// attaching service; probe source never supplies a memory address.
+public struct ProbeMapObject: Equatable, Sendable {
+  public let object: UInt64
+  public let shape: ProbeMapShape
+
+  public init(object: UInt64, shape: ProbeMapShape) {
+    self.object = object
+    self.shape = shape
+  }
 }
 
 public struct ProbeAttachmentRequest: Sendable {
@@ -97,51 +130,133 @@ public struct ProbeAttachmentRequest: Sendable {
   }
 }
 
-public struct ProbeAttachment {
+public struct ProbeAttachment: ~Copyable {
   public internal(set) var image: UInt64 = 0
   public internal(set) var hookToken: UInt64 = 0
   public internal(set) var hook = ProbeHook.tracepoint
   public internal(set) var verifiedCost: UInt64 = 0
+  public internal(set) var mapPinCount: UInt64 = 0
+  private var mapPins: InlineArray<64, UInt64> = .init(repeating: 0)
 
   public init() {}
+
+  public func pinnedMap(_ index: UInt64) -> UInt64 {
+    return index < mapPinCount ? mapPins[Int(index)] : 0
+  }
 
   // The verifier callback authenticates the immutable image, device key/probe role,
   // train, architecture, signed manifest, hook schema, map handles and hardening
   // before returning a pin. This type itself checks the manifest facts attachment
-  // can compare: hook kind, worst-case budget and exact map declaration.
+  // can compare: hook kind, worst-case budget and exact map declaration. Every
+  // resolved map object is pinned before the hook is published and remains pinned
+  // until after hook drainage; a probe can therefore never execute against a
+  // destroyed or reused map object.
   public mutating func attach(
     _ hasProbeResource: Bool, _ request: ProbeAttachmentRequest,
     _ declaredMap: (UInt64) -> ProbeMapShape?,
-    _ attachmentMap: (UInt64) -> ProbeMapShape?,
+    _ attachmentMap: (UInt64) -> ProbeMapObject?,
+    _ pinMap: (UInt64) -> UInt64, _ unpinMap: (UInt64) -> Void,
     _ verifyAndPin: (UInt64, UInt64) -> UInt64,
     _ publish: (UInt64, UInt64) -> Bool, _ unpin: (UInt64) -> Void
   ) -> Bool {
     if !hasProbeResource || image != 0 || request.module == 0 || request.hookToken == 0
       || request.hook != request.declaredHook || request.worstCaseCost == 0
-      || request.worstCaseCost > ProbeLimit.instructions
-      || !probeMapsMatch(
-        request.mapCount, declaredMap, attachmentMap, request.cpus, request.byteQuota)
+      || request.worstCaseCost > ProbeLimit.instructions || request.mapCount > 64
+      || request.cpus == 0 || request.cpus > 4096
     {
       return false
     }
+
+    var pins: InlineArray<64, UInt64> = .init(repeating: 0)
+    var objects: InlineArray<64, UInt64> = .init(repeating: 0)
+    var pinCount: UInt64 = 0
+    var total: UInt64 = 0
+    var invalid = false
+    while pinCount < request.mapCount {
+      guard let declared = declaredMap(pinCount), let object = attachmentMap(pinCount),
+        object.object != 0 && sameProbeMap(declared, object.shape)
+      else {
+        invalid = true
+        break
+      }
+      var prior: UInt64 = 0
+      while prior < pinCount {
+        if objects[Int(prior)] == object.object { invalid = true }
+        prior += 1
+      }
+      if invalid { break }
+      objects[Int(pinCount)] = object.object
+      guard let backing = ProbeMapBackingPlan(
+        shape: declared, cpus: request.cpus, byteQuota: request.byteQuota)
+      else {
+        invalid = true
+        break
+      }
+      if backing.bytes > 0xffff_ffff_ffff_ffff - total {
+        invalid = true
+        break
+      }
+      total += backing.bytes
+      if total > request.byteQuota {
+        invalid = true
+        break
+      }
+      let pin = pinMap(object.object)
+      if pin == 0 {
+        invalid = true
+        break
+      }
+      pins[Int(pinCount)] = pin
+      pinCount += 1
+    }
+    if invalid {
+      var rollback: UInt64 = 0
+      while rollback < pinCount {
+        unpinMap(pins[Int(rollback)])
+        rollback += 1
+      }
+      return false
+    }
+
     let verified = verifyAndPin(request.module, request.hookToken)
-    if verified == 0 { return false }
+    if verified == 0 {
+      var rollback: UInt64 = 0
+      while rollback < pinCount {
+        unpinMap(pins[Int(rollback)])
+        rollback += 1
+      }
+      return false
+    }
     if !publish(request.hookToken, verified) {
       unpin(verified)
+      var rollback: UInt64 = 0
+      while rollback < pinCount {
+        unpinMap(pins[Int(rollback)])
+        rollback += 1
+      }
       return false
     }
     image = verified
     hookToken = request.hookToken
     hook = request.hook
     verifiedCost = request.worstCaseCost
+    mapPins = pins
+    mapPinCount = pinCount
     return true
   }
   public mutating func detach(
     _ unpublishAndDrain: (UInt64, UInt64) -> Bool,
-    _ unpin: (UInt64) -> Void
+    _ unpin: (UInt64) -> Void, _ unpinMap: (UInt64) -> Void
   ) -> Bool {
     if image == 0 || !unpublishAndDrain(hookToken, image) { return false }
     unpin(image)
+    var index: UInt64 = 0
+    while index < mapPinCount {
+      unpinMap(mapPins[Int(index)])
+      mapPins[Int(index)] = 0
+      index += 1
+    }
+    mapPinCount = 0
     image = 0
     hookToken = 0
     hook = .tracepoint

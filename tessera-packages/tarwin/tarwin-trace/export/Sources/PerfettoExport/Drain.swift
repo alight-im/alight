@@ -6,7 +6,7 @@ public enum DrainResult: Equatable { case empty, progress, backpressure, invalid
 /// One service-owned cursor per mapped ring. The caller creates the regular
 /// track before draining; counterTrack resolves a declared, distinct counter
 /// track within this source (never treats a user subject as a track UUID).
-public struct TraceDrain {
+public struct TraceDrain: ~Copyable {
   public let source: TraceSource
   public let capacity, track: UInt64
   public private(set) var consumed: UInt64 = 0
@@ -21,18 +21,9 @@ public struct TraceDrain {
     self.track = track
   }
 
-  // head was acquired; copy returns a by-value snapshot, or nil on invalid
-  // shared bytes. sink accepts a complete packet or none before releaseTail.
-  public mutating func step(
-    head: UInt64, copy: (UInt64) -> TraceRecord?,
-    counterTrack: (UInt64) -> UInt64?, sink: ([UInt8]) -> Bool,
-    releaseTail: (UInt64) -> Void
-  ) -> DrainResult {
-    guard head >= consumed, head - consumed <= capacity else { return .invalid }
-    guard head != consumed else { return .empty }
-    guard let record = copy(consumed & (capacity - 1)), record.monotonicNanos >= lastTime else {
-      return .invalid
-    }
+  private func packet(
+    for record: TraceRecord, counterTrack: (UInt64) -> UInt64?
+  ) -> [UInt8]? {
     let user: Bool
     let name: String
     var kind: TrackType = .instant
@@ -44,7 +35,7 @@ public struct TraceDrain {
     case .userCounter:
       guard source == .userThread, let counter = counterTrack(record.subject), counter != 0,
         counter != track
-      else { return .invalid }
+      else { return nil }
       (user, name, kind, id) = (true, "counter", .counter, counter)
     case .contextSwitch: (user, name) = (false, "context switch")
     case .wake: (user, name) = (false, "wake")
@@ -56,10 +47,52 @@ public struct TraceDrain {
     case .fence: (user, name) = (false, "fence")
     case .power: (user, name) = (false, "power")
     }
-    guard user == (source == .userThread) else { return .invalid }
-    let packet = perfettoEvent(
+    guard user == (source == .userThread) else { return nil }
+    return perfettoEvent(
       id, record.monotonicNanos, kind, user ? "user" : "kernel", name,
       record.value, subject: record.subject, value: record.value)
+  }
+
+  // head was acquired; copy returns a by-value snapshot, or nil on invalid
+  // shared bytes. sink accepts a complete packet or none before releaseTail.
+  public mutating func step(
+    head: UInt64, copy: (UInt64) -> TraceRecord?,
+    counterTrack: (UInt64) -> UInt64?, sink: ([UInt8]) -> Bool,
+    releaseTail: (UInt64) -> Void
+  ) -> DrainResult {
+    guard head >= consumed, head - consumed <= capacity else { return .invalid }
+    guard head != consumed else { return .empty }
+    guard let record = copy(consumed & (capacity - 1)), record.monotonicNanos >= lastTime,
+      let packet = packet(for: record, counterTrack: counterTrack)
+    else { return .invalid }
+    guard sink(packet) else { return .backpressure }
+    lastTime = record.monotonicNanos
+    consumed += 1
+    releaseTail(consumed)
+    return .progress
+  }
+
+  /// Drain one canonical 32-byte kernel trace record. `copyByte` reads a
+  /// snapshot of the shared slot after the service acquired head; malformed or
+  /// noncanonical bytes never advance the consumer tail.
+  public mutating func stepKernel(
+    head: UInt64, copyByte: (UInt64, UInt64) -> UInt8?, sink: ([UInt8]) -> Bool,
+    releaseTail: (UInt64) -> Void
+  ) -> DrainResult {
+    guard source == .kernelCPU, head >= consumed, head - consumed <= capacity else {
+      return .invalid
+    }
+    guard head != consumed else { return .empty }
+    let slot = consumed & (capacity - 1)
+    var bytes = [UInt8](repeating: 0, count: Int(KernelTraceWireLayout.recordBytes))
+    for index in 0..<bytes.count {
+      guard let byte = copyByte(slot, UInt64(index)) else { return .invalid }
+      bytes[index] = byte
+    }
+    guard let record = parseKernelTraceRecord({ bytes[Int($0)] }),
+      record.monotonicNanos >= lastTime,
+      let packet = packet(for: record, counterTrack: { _ in nil })
+    else { return .invalid }
     guard sink(packet) else { return .backpressure }
     lastTime = record.monotonicNanos
     consumed += 1

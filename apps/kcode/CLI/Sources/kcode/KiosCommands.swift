@@ -1,0 +1,122 @@
+import ArgumentParser
+import Foundation
+import KCodeCore
+
+/// `kcode kios`: the KiOS framework tree — where it is, what it holds,
+/// and building it into a real `.sdk` whose `usr/lib/kios` every build
+/// can alias against.
+struct Kios: ParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "kios",
+    abstract: "Locate and build the KiOS framework tree.",
+    subcommands: [KiosPath.self, KiosList.self, KiosBuild.self],
+    defaultSubcommand: KiosPath.self
+  )
+
+  /// The tree for a `--tree`/`KCODE_KIOS`/`kcode.klist`/ancestor lookup,
+  /// or a thrown error when none is found.
+  static func tree(_ option: String?) throws -> KiosTree {
+    if let option { return try locate(at: option) }
+    let package = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let config = try ProjectConfig.load(for: package)
+    if let tree = KiosTree.locate(from: package, config: config) { return tree }
+    throw KCodeError.invalidArgument(
+      "no KiOS tree found; pass --tree, set KCODE_KIOS, or run inside a workspace that has one"
+    )
+  }
+
+  /// A tree at an explicit path, or a thrown error.
+  static func locate(at path: String) throws -> KiosTree {
+    guard let tree = KiosTree(at: URL(fileURLWithPath: path)) else {
+      throw KCodeError.invalidArgument(
+        "\(path) is not a KiOS tree: it holds no K* packages"
+      )
+    }
+    return tree
+  }
+}
+
+/// `kcode kios path`: where the located KiOS tree is.
+struct KiosPath: ParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "path",
+    abstract: "Print the KiOS tree's location."
+  )
+
+  @Option(help: "An explicit tree location.")
+  var tree: String?
+
+  func run() throws {
+    print(try Kios.tree(tree).url.path)
+  }
+}
+
+/// `kcode kios list`: the framework packages in the tree.
+struct KiosList: ParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "list",
+    abstract: "List the framework packages in the KiOS tree."
+  )
+
+  @Option(help: "An explicit tree location.")
+  var tree: String?
+
+  @Flag(help: "Print the list as JSON.")
+  var json = false
+
+  func run() throws {
+    let packages = try Kios.tree(tree).packages.map(\.lastPathComponent)
+    if json {
+      try JSON.write(packages, to: Console { print($0) })
+      return
+    }
+    for package in packages {
+      print("  \(package)")
+    }
+    print("\(packages.count) packages")
+  }
+}
+
+/// `kcode kios build`: builds every framework package and collects its
+/// modules into an SDK — `~/.kcode/SDKs/KiOS.sdk` by default, which
+/// `kcode sdk list` and `--sdk kios` pick up immediately.
+struct KiosBuild: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "build",
+    abstract: "Build the KiOS tree into a .sdk."
+  )
+
+  @Option(help: "An explicit tree location.")
+  var tree: String?
+
+  @Option(help: "Where the SDK goes (default: ~/.kcode/SDKs/KiOS.sdk).")
+  var out: String?
+
+  @Option(help: "Toolchain to build with.")
+  var toolchain: String?
+
+  @Option(name: .shortAndLong, help: "Debug or Release (default: Debug).")
+  var configuration: String?
+
+  @Option(
+    name: .customLong("Xswiftc"), parsing: .unconditionalSingleValue,
+    help: "A flag for the Swift compiler, for every package (repeat for more).")
+  var swiftFlags: [String] = []
+
+  @Option(
+    name: .customLong("Xcc"), parsing: .unconditionalSingleValue,
+    help: "A flag for the C compiler, for every package (repeat for more).")
+  var cFlags: [String] = []
+
+  func run() async throws {
+    let tree = try Kios.tree(tree)
+    let sdk = out.map(URL.init(fileURLWithPath:))
+      ?? SDKStore().directory.appending(path: "KiOS.sdk", directoryHint: .isDirectory)
+    let driver = SwiftPMDriver()
+    let configuration = try BuildConfiguration(argument: configuration ?? "Debug")
+    let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
+    print("Building \(tree.packages.count) packages (\(configuration.rawValue)) from \(tree.url.path) into \(sdk.path)")
+    let built = try await tree.build(into: sdk, using: driver, configuration: configuration, extraSwiftFlags: flags)
+    print("Built \(built.count) packages; SDK at \(sdk.path)")
+  }
+}

@@ -1,0 +1,147 @@
+# KCode
+
+KCode is the KiOS Xcode: a build tool that compiles SwiftPM packages
+against the K frameworks (`kios/`) instead of Apple's SDK. It speaks its
+own API by default and xcodebuild's API for tools that need a drop-in
+Xcode replacement.
+
+- `Core/` — `KCodeCore`, the build engine: a SwiftPM driver, the
+  Apple→KiOS framework alias table, destination parsing, the `.klist`
+  decoder, the toolchain/SDK stores, and the xcodebuild/xcrun/xcode-select
+  argument parsers and runners. Builds with plain SwiftPM.
+- `CLI/` — `kcode`, the command line over `KCodeCore`. Run under the name
+  `xcodebuild`, `xcrun` or `xcode-select` and it speaks that tool's API.
+- `App/` — the app shell. Empty for now.
+- `shims/` — `xcodebuild`, `xcrun` and `xcode-select` shims; put the
+  directory on `PATH` ahead of `/usr/bin` so tools that shell out to them
+  get KCode.
+
+## The kcode API (default)
+
+```sh
+kcode build                          # swift build, with KiOS aliases
+kcode build --scheme App -c Release  # resolve a scheme through the manifest
+kcode build --destination 'platform=iOS Simulator,name=iPhone 17'
+kcode run [-- args…]                 # build and run the executable
+kcode test [--filter Regex] [--skip Regex] [--coverage] [--result-bundle path]
+kcode list [--json]                  # the package's products and targets
+kcode clean
+kcode build --dry-run                # print the swift command, don't run it
+kcode new <name> [--type app]        # package init; app type ships Info.klist
+kcode bundle                         # build + assemble <product>.app (Contents/MacOS + Info.klist)
+kcode deps|resolve|update            # swift package dependency passthroughs
+kcode doctor                         # report toolchain/SDK/kios/PATH resolution
+```
+
+## Project config — kcode.klist
+
+A `kcode.klist` beside `Package.swift` sets project defaults a command
+line can still override: `Toolchain`, `SDK`, `Scheme`, `Configuration`,
+`KiOSTree`, `Aliases` (extra Apple→K pairs), `SwiftFlags`/`CFlags`/`LDFlags`,
+`Kios` (`<false/>` disables aliasing) and `ResultBundle`.
+
+## The KiOS tree
+
+`kcode kios` locates the `kios/` framework tree — `KCODE_KIOS`, the
+config's `KiOSTree`, or a `kios/` beside the package or any ancestor —
+and `kcode kios build --sdk <path-or-name>` builds every `K*` package and
+collects its `.swiftmodule`s into `<sdk>/usr/lib/kios` (writing an
+`SDKSettings.klist` when the SDK has none). The output is an SDK
+`--sdk`/`-sdk` compiles against immediately, modules and aliases
+included.
+
+```sh
+kcode kios path                      # where the tree resolves from here
+kcode kios list                      # its framework packages
+kcode kios build --sdk KiOS.sdk      # build it into an SDK
+```
+
+## Toolchains
+
+Like Xcode, KCode owns its Swift installations. Every toolchain is an
+`.xctoolchain`-style bundle (`<name>.xctoolchain/usr/bin/swift`); each
+KCode release bundles one under `Toolchains/` next to the binary, and any
+number more live side by side in the toolchains directory
+(`~/.kcode/toolchains`, or `$KCODE_HOME/toolchains`, or
+`$KCODE_TOOLCHAINS`).
+
+```sh
+kcode toolchain list [--json]        # bundled + installed toolchains
+kcode toolchain install <path>       # copy a toolchain into the directory
+kcode toolchain use <id>             # the default (xcode-select -s)
+kcode toolchain path [id]            # where one lives / what a build uses
+kcode build --toolchain <id-or-path> # build with a specific one
+```
+
+A build resolves its `swift` in this order: `--toolchain`
+(`-toolchain` in compat mode) → `KCODE_TOOLCHAIN` → `KCODE_SWIFT` → the
+selected toolchain → the bundled toolchain → `swift` on `PATH`.
+
+## SDKs
+
+An SDK is a `<name>.sdk` directory with an `SDKSettings.klist`
+(`SDKSettings.plist` works too, for Xcode-format SDKs) and a sysroot
+layout underneath — `usr/lib/kios` holds the K modules it ships. SDKs
+live in three places: inside a toolchain at `usr/lib/kios/SDKs`, in
+KCode's bundled `SDKs` directory, and in the SDKs directory
+(`~/.kcode/SDKs`, or `$KCODE_HOME/SDKs`, or `$KCODE_SDKS`).
+
+```sh
+kcode sdk list [--json]              # every SDK a build can use
+kcode sdk install <path>             # copy an SDK into the directory
+kcode sdk path <id>                  # where one lives
+kcode build --sdk <name-or-path>     # compile against it
+```
+
+A build picks its SDK from `--sdk` (`-sdk` in compat mode) or
+`KCODE_SDK`: a canonical name matched against the resolved toolchain's
+SDKs first, then installed, then bundled; or a path to a `.sdk`
+directory. The SDK's `usr/lib/kios` joins the K-module search paths.
+KCode reads its settings — and toolchain `Info.klist` files — with its
+own `.klist` decoder.
+
+Apple framework imports are aliased to KiOS by default
+(`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). An alias is emitted
+only when its K module is resolvable: declared in the package's
+dependency graph, found under `--kios-modules <dir>` (added to the
+compiler's and linker's search path), or shipped inside the resolved
+SDK or toolchain at `usr/lib/kios` — the directory KiOS carries its
+modules in, mirroring `usr/lib/swift`. `--no-kios` or
+`KCODE_NO_KIOS=1` builds against the real SDK. `KCODE_SWIFT` overrides
+the `swift` executable.
+
+## The xcodebuild API (older, behind a flag)
+
+For tools that call `xcodebuild`:
+
+```sh
+kcode --xcodebuild -project App.xcodeproj -scheme App build
+kcode xcodebuild test -scheme App -destination 'platform=macOS'
+PATH="…/kcode/shims:$PATH" xcodebuild -list
+```
+
+Supported: `build`, `test`, `clean`, `-list`, `-showBuildSettings`
+(`-json` for machine output), `-version`,
+`-project`/`-workspace` (resolves to the containing package),
+`-package`, `-scheme`, `-target`, `-configuration`, `-destination`,
+`-sdk`, `-toolchain`, `-derivedDataPath`, `-only-testing:`,
+`-skip-testing:`, `-enableCodeCoverage`, `-resultBundlePath` (writes an
+xcresult-shaped bundle with `Info.plist` + `test-results.json`),
+`-resolvePackageDependencies` and `SETTING=value` pairs
+(recorded, passed through to `-showBuildSettings`; `ENABLE_KIOS_ALIASING=NO`
+disables the aliases). `archive`, `analyze` and friends report a clear
+unsupported-option error.
+
+## xcrun and xcode-select
+
+Running under those names (a shim or a renamed binary) makes KCode speak
+their APIs too — this is how tools that probe the toolchain before
+building get KCode unmodified:
+
+```sh
+xcrun --find swift                   # resolves through the toolchain store
+xcrun swift build                    # runs it with the resolved toolchain
+xcrun --toolchain pinned clang -v    # -n/--dry-run, --sdk and --toolchain work
+xcode-select -p                      # the selected toolchain's path
+xcode-select -s <id-or-path>         # select one (kcode toolchain use)
+```

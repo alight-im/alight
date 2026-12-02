@@ -1,7 +1,21 @@
 #!/bin/sh
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-tc=${SWIFT_TOOLCHAIN:-/Library/Developer/Toolchains/swift-latest.xctoolchain/usr/bin}
+if [ -n "${SWIFT_TOOLCHAIN:-}" ]; then
+  tc=$SWIFT_TOOLCHAIN
+else
+  swiftc_path=$(command -v swiftc) || {
+    echo 'swiftc is not on PATH; set SWIFT_TOOLCHAIN to a toolchain bin directory' >&2
+    exit 2
+  }
+  tc=$(CDPATH= cd -- "$(dirname -- "$swiftc_path")" && pwd)
+fi
+for tool in swift swiftc clang ld.lld llvm-nm llvm-objcopy; do
+  if [ ! -x "$tc/$tool" ]; then
+    echo "$tc/$tool is not executable; set SWIFT_TOOLCHAIN to a complete toolchain bin directory" >&2
+    exit 2
+  fi
+done
 share=${BOCHS_SHARE:-$(brew --prefix bochs)/share/bochs}
 out=$(mktemp -d)
 pid=

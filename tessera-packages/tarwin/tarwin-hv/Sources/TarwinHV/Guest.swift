@@ -3,6 +3,50 @@ public enum HvError: Error {
   case ok, accessDenied, featureUnavailable, invalid, limit, busy, wrongThread
 }
 
+public enum GuestArchitecture {
+  case aarch64, x64, rv64
+}
+
+public enum GuestInterruptControllerKind {
+  case vGicv3Its, localApic, aiaImsic
+}
+
+/// The public shape of §23.3's create configuration. CPU-feature bits remain
+/// an architecture-specific host intersection; this type validates only facts
+/// that are independent of one CPU model. Admission compares the result with
+/// kernel-discovered capabilities, never with a VMM's claim.
+public struct VirtualMachineConfiguration {
+  public let architecture: GuestArchitecture
+  public let interruptController: GuestInterruptControllerKind
+  public let addressBits: UInt64
+  public let cpuFeatures: UInt64
+  public let nested: Bool
+  public let confidential: Bool
+
+  public init?(
+    architecture: GuestArchitecture,
+    interruptController: GuestInterruptControllerKind,
+    addressBits: UInt64,
+    cpuFeatures: UInt64,
+    nested: Bool,
+    confidential: Bool
+  ) {
+    guard addressBits != 0 && addressBits <= 63 else { return nil }
+    switch (architecture, interruptController) {
+    case (.aarch64, .vGicv3Its), (.x64, .localApic), (.rv64, .aiaImsic):
+      break
+    default:
+      return nil
+    }
+    self.architecture = architecture
+    self.interruptController = interruptController
+    self.addressBits = addressBits
+    self.cpuFeatures = cpuFeatures
+    self.nested = nested
+    self.confidential = confidential
+  }
+}
+
 public struct GuestCapabilities {
   public let stageTwo: Bool
   public let interruptController: Bool
@@ -47,6 +91,15 @@ public func admitGuest(
     return .featureUnavailable
   }
   return .ok
+}
+
+public func admitGuest(
+  _ host: GuestCapabilities, _ configuration: VirtualMachineConfiguration,
+  _ hasEntitlement: Bool, _ hasResource: Bool, _ liveMachines: UInt64
+) -> HvError {
+  admitGuest(
+    host, configuration.addressBits, configuration.cpuFeatures, configuration.nested,
+    configuration.confidential, hasEntitlement, hasResource, liveMachines)
 }
 
 public func admitAssignment(

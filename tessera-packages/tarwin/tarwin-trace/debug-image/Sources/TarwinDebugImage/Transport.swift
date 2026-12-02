@@ -1,0 +1,85 @@
+// §28.5 transport-independent debug-stub byte pump. The same framed RSP byte
+// stream is carried by the composition's polled serial or network endpoint;
+// this object owns the connection's parser and stop session while the endpoint
+// and architecture own transport, scratch storage, registers and memory.
+public struct DebugTransport: ~Copyable {
+  public private(set) var reader = PacketReader()
+  public private(set) var stop = RemoteStop()
+  public private(set) var connected = false
+
+  public init() {}
+
+  /// Accept an exclusive verified-debug transport connection. CPUs are frozen
+  /// before the connection becomes visible to the byte pump; a partial stop is
+  /// no connection at all.
+  public mutating func connect(
+    verifiedDebug: Bool, exclusiveTransport: Bool, stopAll: () -> Bool
+  ) -> Bool {
+    if connected { return false }
+    if !stop.connect(verifiedDebug, exclusiveTransport, stopAll) { return false }
+    connected = true
+    reader = PacketReader()
+    return true
+  }
+
+  /// Close the transport. A machine left stopped only because of this debugger
+  /// is resumed exactly once; repeated closes are inert.
+  public mutating func disconnect(resumeAll: () -> Void) {
+    if !connected { return }
+    connected = false
+    stop.disconnect(resumeAll)
+    reader = PacketReader()
+  }
+
+  /// Consume one byte from the serial or network stream. The scratch callbacks
+  /// must denote the same composition-owned 4,096-byte packet buffer for the
+  /// whole connection; nothing is allocated or copied outside that buffer.
+  /// A well-formed packet is acknowledged before dispatch, a malformed one is
+  /// negatively acknowledged without touching machine state, and a detach
+  /// closes the transport after its protocol reply has been emitted.
+  public mutating func receive(
+    _ byte: UInt8,
+    savePacketByte: (UInt64, UInt8) -> Void,
+    packetByte: (UInt64) -> UInt8,
+    registerBytes: UInt64,
+    getRegisterByte: (UInt64) -> UInt8,
+    setRegisterByte: (UInt64, UInt8) -> Bool,
+    readMemory: (UInt64) -> UInt8?,
+    writeMemory: (UInt64, UInt8) -> Bool,
+    continueAll: () -> Bool,
+    stepAll: () -> Bool,
+    setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+    clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+    targetXmlBytes: UInt64 = 0,
+    targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+    resumeAll: () -> Void,
+    send: (UInt8) -> Void
+  ) -> DebugPacketResult? {
+    if !connected { return nil }
+    switch reader.receive(byte, savePacketByte) {
+    case .more, .ack:
+      return nil
+    case .reject:
+      send(45)  // '-'
+      return nil
+    case .packet:
+      send(43)  // '+'
+      let result = handleDebugPacket(
+        stop, reader.length, packetByte,
+        registerBytes: registerBytes,
+        getRegisterByte: getRegisterByte,
+        setRegisterByte: setRegisterByte,
+        readMemory: readMemory,
+        writeMemory: writeMemory,
+        continueAll: continueAll,
+        stepAll: stepAll,
+        setBreakpoint: setBreakpoint,
+        clearBreakpoint: clearBreakpoint,
+        targetXmlBytes: targetXmlBytes,
+        targetXmlByte: targetXmlByte,
+        send: send)
+      if case .detached = result { disconnect(resumeAll: resumeAll) }
+      return result
+    }
+  }
+}

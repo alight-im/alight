@@ -1,0 +1,656 @@
+import Foundation
+import KwiftLog
+import MeshScaleCore
+import MeshScaleDNS
+import MeshScaleKit
+import MeshScaleRelay
+import MeshScaleSignal
+import MeshScaleWireGuard
+import NIOPosix
+
+/// Everything `meshscaled` needs to boot a device onto a mesh.
+public struct AgentConfiguration: Sendable {
+  /// Where identity and enrollment persist.
+  public var stateDir: URL
+  public var managementURL: URL
+  /// When present, the agent enrolls itself on first run.
+  public var setupKey: String?
+  /// Alternative to a setup key: enroll through the TCS bridge.
+  public var tcsToken: String?
+  /// The device name — becomes the Magic DNS label.
+  public var deviceName: String
+  /// WireGuard UDP listen port; `0` lets the kernel choose.
+  public var listenPort: Int
+  /// Magic DNS bind — the resolver integration points the zone here.
+  public var dnsListen: Endpoint
+  /// Daemon IPC socket path.
+  public var socketPath: String
+  /// A group whose members may use the socket (mode `0660`), so a root
+  /// daemon serves the `meshscale` CLI of an unprivileged user. Nil keeps
+  /// it `0600`: owner only.
+  public var socketGroup: String?
+  /// A full Magic DNS name to enroll under instead of `deviceName.zone`:
+  /// `tcs.us-east-1.control-plane.ab3k9`.
+  public var dnsName: String?
+  /// Endpoints peers elsewhere reach this device's WireGuard port at — a
+  /// public address the device can't see on its own interfaces, such as
+  /// an EC2 Elastic IP. Local interface addresses are added automatically.
+  public var publicEndpoints: [Endpoint]
+
+  public init(
+    stateDir: URL, managementURL: URL, setupKey: String? = nil,
+    tcsToken: String? = nil, deviceName: String, listenPort: Int = 0,
+    dnsListen: Endpoint = Endpoint(host: "::1", port: 5354),
+    socketPath: String = DaemonProtocol.defaultSocketPath,
+    socketGroup: String? = nil,
+    dnsName: String? = nil, publicEndpoints: [Endpoint] = []
+  ) {
+    self.socketGroup = socketGroup
+    self.dnsName = dnsName
+    self.publicEndpoints = publicEndpoints
+    self.stateDir = stateDir
+    self.managementURL = managementURL
+    self.setupKey = setupKey
+    self.tcsToken = tcsToken
+    self.deviceName = deviceName
+    self.listenPort = listenPort
+    self.dnsListen = dnsListen
+    self.socketPath = socketPath
+  }
+}
+
+/// The device identity — generated once and reused across enrollments.
+struct Identity: Codable {
+  var privateKeyBase64: String
+  var deviceName: String
+}
+
+/// A completed enrollment, persisted so restarts don't re-enroll.
+struct Enrollment: Codable {
+  var peerID: PeerID
+  var peerToken: String
+  var config: ManagementAPI.MeshConfig
+}
+
+/// The MeshScale agent: enrolls the device, holds the signal stream,
+/// follows the network map, drives the WireGuard engine and runs Magic
+/// DNS. One instance per device; the CLI talks to it over the IPC socket.
+public actor MeshAgent {
+  private let configuration: AgentConfiguration
+  private let group: MultiThreadedEventLoopGroup
+  private let tunnel: any TunnelDevice
+  private let resolver: (any ResolverIntegration)?
+
+  private var identity: Identity?
+  private var enrollment: Enrollment?
+  /// Our record as the control plane sees it — updated with every map.
+  private var selfPeer: Peer?
+  /// The peers from the last applied map, for status rendering.
+  private var lastPeerList: [Peer] = []
+  private var engine: UserspaceWireGuardEngine?
+  private var dnsServer: MagicDNSServer?
+  private var nameRegistry: NameRegistry?
+  /// The names the system resolver was last checked for.
+  private var checkedNames: [String] = []
+  private var checkedResolution = false
+  private var resolutionHealthy = false
+  private var signal: SignalClient?
+  private var relay: RelayClient?
+  private var mapSerial: UInt64 = 0
+  private var up = false
+  /// Hello nonces already answered — bounds rendezvous chatter.
+  private var seenSignalNonces: [Data] = []
+  private var loopTasks: [Task<Void, Never>] = []
+  /// The tunnel's packet stream can be iterated once, so one pump runs for
+  /// the agent's lifetime and feeds whichever engine is up.
+  private var tunnelPump: Task<Void, Never>?
+  /// The address and routes the tunnel was last configured with.
+  private var tunnelConfiguration: (address: MeshAddress, routes: [IPPrefix])?
+  /// The endpoints last reported to the control plane.
+  private var reportedEndpoints: [Endpoint] = []
+
+  public init(
+    configuration: AgentConfiguration, tunnel: any TunnelDevice,
+    resolver: (any ResolverIntegration)? = nil
+  ) {
+    self.configuration = configuration
+    self.tunnel = tunnel
+    self.resolver = resolver
+    group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+  }
+
+  /// Daemon entry point: loads state, enrolls if a credential is
+  /// configured, brings the mesh up, then serves IPC until the socket
+  /// closes or the process ends.
+  public func run() async throws {
+    try loadState()
+    // Devices boot alongside their control plane, so a first enrollment
+    // that can't reach it yet keeps trying instead of giving up.
+    var backoff = 1.0
+    while enrollment == nil, configuration.setupKey != nil || configuration.tcsToken != nil {
+      do {
+        try await enroll(
+          setupKey: configuration.setupKey, tcsToken: configuration.tcsToken)
+      } catch {
+        #log(.error, "enrollment failed; retrying", in: "meshscale.agent") {
+          "error" => "\(error)"
+          "retryInSeconds" => "\(Int(backoff))"
+        }
+        try await Task.sleep(for: .seconds(backoff))
+        backoff = min(backoff * 2, 30)
+      }
+    }
+    if enrollment != nil {
+      do {
+        try await bringUp()
+      } catch {
+        // Keep the daemon alive — the IPC surface can still fix it.
+        #log(.error, "initial bring-up failed", in: "meshscale.agent") {
+          "error" => "\(error)"
+        }
+      }
+    }
+    let ipc = IPCServer(path: configuration.socketPath, group: configuration.socketGroup) { [weak self] request in
+      guard let self else { return .failure("agent stopped") }
+      return await self.handle(request)
+    }
+    try await ipc.run(on: group)
+  }
+
+  /// Graceful stop — the daemon calls this on SIGTERM.
+  public func stop() async {
+    await bringDown()
+  }
+
+  // MARK: - Lifecycle
+
+  /// Connects everything: engine, signal, Magic DNS, the map loop.
+  private func bringUp() async throws {
+    guard !up else { return }
+    guard let enrollment, let identity else {
+      throw MeshScaleError.notEnrolled
+    }
+    let privateKey = try WireGuardPrivateKey(base64: identity.privateKeyBase64)
+    let engine = UserspaceWireGuardEngine(
+      privateKey: privateKey, tunnel: tunnel,
+      eventLoopGroup: group, listenPort: configuration.listenPort)
+    self.engine = engine
+
+    let registry = NameRegistry()
+    let upstreams = enrollment.config.dns.upstreams.map {
+      Endpoint(host: $0, port: 53)
+    }
+    let dns = MagicDNSServer(registry: registry, upstreams: upstreams)
+    try await dns.bind(
+      on: group, host: configuration.dnsListen.host,
+      port: configuration.dnsListen.port)
+    dnsServer = dns
+    nameRegistry = registry
+
+    let signal = SignalClient(
+      endpoint: try Self.parseEndpoint(enrollment.config.signalURL, what: "signal url"))
+    try await signal.connect(
+      on: group, peerID: enrollment.peerID, publicKey: privateKey.publicKey)
+    self.signal = signal
+
+    if let relayURL = enrollment.config.relayURL {
+      let relay = RelayClient(
+        endpoint: try Self.parseEndpoint(relayURL, what: "relay url"))
+      try await relay.connect(
+        on: group, peerID: enrollment.peerID, publicKey: privateKey.publicKey)
+      self.relay = relay
+    }
+
+    up = true
+    if tunnelPump == nil {
+      let tunnel = self.tunnel
+      tunnelPump = Task {
+        for await packet in tunnel.packets {
+          await self.forwardOutbound(packet)
+        }
+      }
+    }
+    loopTasks = [
+      Task { await self.superviseEngine(engine) },
+      Task { await self.mapLoop() },
+      Task { await self.envelopeLoop(signal: signal, privateKey: privateKey) },
+      Task { await self.relayLoop() },
+      Task { await self.endpointLoop() },
+    ]
+  }
+
+  /// One outbound packet from the tunnel into the mesh, while it is up.
+  private func forwardOutbound(_ packet: Data) async {
+    guard up, let engine else { return }
+    do {
+      try await engine.handleOutbound(packet)
+    } catch {
+      #log(.debug, "outbound packet dropped", in: "meshscale.agent") { "error" => "\(error)" }
+    }
+  }
+
+  /// Stops the data plane — `meshscale down`.
+  private func bringDown() async {
+    for task in loopTasks { task.cancel() }
+    loopTasks = []
+    if let signal {
+      do { try await signal.close() } catch {
+        #log(.notice, "signal close failed", in: "meshscale.agent") { "error" => "\(error)" }
+      }
+    }
+    signal = nil
+    if let relay {
+      do { try await relay.close() } catch {
+        #log(.notice, "relay close failed", in: "meshscale.agent") { "error" => "\(error)" }
+      }
+    }
+    relay = nil
+    if let engine { await engine.close() }
+    engine = nil
+    if let dnsServer {
+      do { try await dnsServer.close() } catch {
+        #log(.notice, "dns close failed", in: "meshscale.agent") { "error" => "\(error)" }
+      }
+    }
+    dnsServer = nil
+    if let resolver { await resolver.release() }
+    tunnelConfiguration = nil
+    up = false
+  }
+
+  /// Engine lifetime — `run` returns when the engine is closed.
+  private func superviseEngine(_ engine: UserspaceWireGuardEngine) async {
+    do {
+      try await engine.run()
+    } catch {
+      #log(.error, "wireguard engine stopped", in: "meshscale.agent") {
+        "error" => "\(error)"
+      }
+    }
+  }
+
+  // MARK: - Loops
+
+  /// Follows the network map forever — long-polls the control plane and
+  /// applies each revision to the engine and the DNS registry.
+  private func mapLoop() async {
+    var backoff = 1.0
+    while !Task.isCancelled {
+      do {
+        let client = try managementClient()
+        let response = try await client.networkMap(serial: mapSerial, wait: 30)
+        mapSerial = response.serial
+        selfPeer = response.`self`
+        try await apply(response.map)
+        backoff = 1
+      } catch is CancellationError {
+        return
+      } catch MeshScaleError.unauthorized(let reason) {
+        if await reenroll(after: reason) {
+          // The new peer id and token need a fresh signal and relay session:
+          // bring the mesh up again, from a task of its own, as bringing
+          // it down cancels this loop.
+          Task { await self.restartAfterEnrollment() }
+          return
+        }
+        do {
+          try await Task.sleep(for: .seconds(backoff))
+        } catch {
+          return
+        }
+        backoff = min(backoff * 2, 60)
+      } catch {
+        #log(.notice, "map update failed; retrying", in: "meshscale.agent") {
+          "error" => "\(error)"
+        }
+        do {
+          try await Task.sleep(for: .seconds(backoff))
+        } catch is CancellationError {
+          return
+        } catch {
+          #log(.notice, "map loop sleep failed", in: "meshscale.agent") {
+            "error" => "\(error)"
+          }
+          return
+        }
+        backoff = min(backoff * 2, 60)
+      }
+    }
+  }
+
+  /// Applies a network map: peers, ACLs, DNS names.
+  private func apply(_ map: NetworkMap) async throws {
+    defer { checkedResolution = true }
+    guard let engine, let enrollment else { return }
+    lastPeerList = map.peers
+    let peers = map.remotePeers(for: enrollment.peerID).map { peer in
+      PeerConfig(
+        publicKey: peer.publicKey, address: peer.address,
+        extraAllowedIPs: peer.advertisedRoutes, endpoints: peer.endpoints,
+        persistentKeepalive: 25)
+    }
+    try await engine.updatePeers(peers)
+    await engine.updateACLs(map.acls)
+    await nameRegistry?.apply(map)
+    try await configureTunnel(map)
+    if let resolver, let nameRegistry {
+      do {
+        try await resolver.route(
+          zone: map.dns.zone, names: await nameRegistry.allNames, to: configuration.dnsListen)
+      } catch {
+        #log(.notice, "resolver routing failed; magic dns still answers directly", in: "meshscale.agent") {
+          "error" => "\(error)"
+        }
+      }
+    }
+    // Whether the machine's programs reach mesh names: checked whenever
+    // the names change, the first time with the resolver configuration.
+    if let nameRegistry {
+      let names = await nameRegistry.allNames
+      // A failed check runs again with the next map until every name resolves.
+      if names != checkedNames || !resolutionHealthy {
+        checkedNames = names
+        if !checkedResolution { SystemResolverCheck.logConfiguration() }
+        resolutionHealthy = await SystemResolverCheck.check(names)
+      }
+    }
+  }
+
+  /// Gives the tunnel our mesh address and routes the pool plus every
+  /// other peer's advertised prefixes into it, when either changed.
+  private func configureTunnel(_ map: NetworkMap) async throws {
+    guard let enrollment, let selfPeer else { return }
+    var routes = [enrollment.config.pool]
+    for peer in map.remotePeers(for: enrollment.peerID) {
+      routes.append(contentsOf: peer.advertisedRoutes)
+    }
+    if let current = tunnelConfiguration, current.address == selfPeer.address, current.routes == routes {
+      return
+    }
+    try await tunnel.configure(address: selfPeer.address, routes: routes)
+    tunnelConfiguration = (selfPeer.address, routes)
+  }
+
+  /// Reports our endpoint candidates to the control plane whenever they
+  /// change: interfaces come and go, and the listen port is only known
+  /// once the engine has bound.
+  private func endpointLoop() async {
+    while !Task.isCancelled {
+      let endpoints = await currentEndpoints()
+      if !endpoints.isEmpty, endpoints != reportedEndpoints {
+        do {
+          try await managementClient().updateEndpoints(endpoints)
+          reportedEndpoints = endpoints
+          #log(.info, "reported endpoints", in: "meshscale.agent") {
+            "endpoints" => endpoints.map(\.description).joined(separator: ",")
+          }
+        } catch {
+          #log(.notice, "endpoint report failed; retrying", in: "meshscale.agent") { "error" => "\(error)" }
+        }
+      }
+      do {
+        try await Task.sleep(for: .seconds(endpoints == reportedEndpoints ? 30 : 2))
+      } catch {
+        return
+      }
+    }
+  }
+
+  /// Configured public endpoints, then every local IPv6 address, all on
+  /// the WireGuard listen port.
+  private func currentEndpoints() async -> [Endpoint] {
+    var port = configuration.listenPort
+    if port == 0, let engine { port = await engine.localPort }
+    guard port != 0 else { return configuration.publicEndpoints }
+    let local = LocalAddresses.ipv6(pool: enrollment?.config.pool)
+      .map { Endpoint(host: $0, port: port) }
+    var endpoints = configuration.publicEndpoints
+    for endpoint in local where !endpoints.contains(endpoint) { endpoints.append(endpoint) }
+    return endpoints
+  }
+
+  /// Sealed rendezvous envelopes → endpoint updates + a hello back.
+  private func envelopeLoop(signal: SignalClient, privateKey: WireGuardPrivateKey) async {
+    for await envelope in signal.envelopes {
+      guard !Task.isCancelled, let enrollment else { return }
+      do {
+        let payload = try SignalEnvelope.open(envelope, recipient: privateKey)
+        try await engine?.updateEndpoints(envelope.from, endpoints: payload.endpoints)
+        guard !seenSignalNonces.contains(payload.nonce) else { continue }
+        seenSignalNonces.append(payload.nonce)
+        if seenSignalNonces.count > 512 { seenSignalNonces.removeFirst(256) }
+        let reply = SignalPayload(
+          peerID: enrollment.peerID, endpoints: ownEndpoints(),
+          nonce: payload.nonce)
+        let sealed = try SignalEnvelope.seal(reply, from: privateKey, to: envelope.from)
+        try await signal.send(sealed)
+      } catch {
+        #log(.notice, "signal envelope dropped", in: "meshscale.agent") {
+          "error" => "\(error)"
+        }
+      }
+    }
+  }
+
+  /// Relayed WireGuard datagrams — the fallback path — feed the engine
+  /// with the relay's address as the learned endpoint.
+  private func relayLoop() async {
+    guard let relay else { return }
+    let relayEndpoint = relay.endpointValue
+    for await delivery in relay.delivered {
+      guard !Task.isCancelled else { return }
+      await engine?.receiveDatagram(delivery.data, from: relayEndpoint)
+    }
+  }
+
+  /// Our endpoint candidates, as last reported to the control plane.
+  private func ownEndpoints() -> [Endpoint] {
+    reportedEndpoints.isEmpty ? (selfPeer?.endpoints ?? []) : reportedEndpoints
+  }
+
+  // MARK: - IPC
+
+  /// The CLI's request surface.
+  func handle(_ request: DaemonProtocol.DaemonRequest) async -> DaemonProtocol.DaemonResponse {
+    switch request.method {
+    case .status:
+      return .success(await status())
+    case .peers:
+      return .success(await peerStatuses())
+    case .enroll:
+      do {
+        try await enroll(
+          setupKey: request.params["setupKey"], tcsToken: request.params["tcsToken"],
+          name: request.params["name"], force: request.params["force"] == "true")
+        try await bringUp()
+        return .success(await status())
+      } catch {
+        return .failure("enroll failed: \(error)")
+      }
+    case .up:
+      do {
+        try await bringUp()
+        return .success(await status())
+      } catch {
+        return .failure("up failed: \(error)")
+      }
+    case .down:
+      await bringDown()
+      return .success(await status())
+    }
+  }
+
+  // MARK: - Enrollment
+
+  /// Trades a setup key or TCS token for peer credentials and persists
+  /// them. A device belongs to exactly one control plane at a time —
+  /// re-enrollment needs `force`, which abandons the previous mesh.
+  public func enroll(
+    setupKey: String? = nil, tcsToken: String? = nil, name: String? = nil,
+    force: Bool = false
+  ) async throws {
+    guard let identity else { throw MeshScaleError.notEnrolled }
+    if enrollment != nil, !force {
+      throw MeshScaleError.alreadyEnrolled
+    }
+    let client = ManagementClient(baseURL: configuration.managementURL)
+    let privateKey = try WireGuardPrivateKey(base64: identity.privateKeyBase64)
+    let metadata = PeerMetadata(
+      platform: Self.platform,
+      osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+      hostname: ProcessInfo.processInfo.hostName)
+    let response = try await client.enroll(
+      setupKey: setupKey, tcsToken: tcsToken,
+      name: name ?? identity.deviceName, publicKey: privateKey.publicKey,
+      endpoints: configuration.publicEndpoints, metadata: metadata,
+      dnsName: configuration.dnsName)
+    enrollment = Enrollment(
+      peerID: response.peer.id, peerToken: response.peerToken,
+      config: response.config)
+    selfPeer = response.peer
+    try persistState()
+    #log(.info, "enrolled", in: "meshscale.agent") {
+      "name" => response.peer.meshName(zone: response.config.dns.zone).fqdn
+      "address" => response.peer.address.description
+    }
+  }
+
+  /// The control plane no longer knows this peer's token: its registry
+  /// was lost or the peer was removed. Retrying the same token can never
+  /// succeed, so the agent enrolls again with the credential it was
+  /// configured with, when it has one; the next map brings the mesh back.
+  private func reenroll(after reason: String) async -> Bool {
+    guard configuration.setupKey != nil || configuration.tcsToken != nil else {
+      #log(.error, "the control plane refuses this peer and no enrollment credential is configured", in: "meshscale.agent") {
+        "reason" => reason
+        "peer" => enrollment?.peerID.description
+      }
+      return false
+    }
+    #log(.warning, "the control plane refuses this peer's token; enrolling again", in: "meshscale.agent") {
+      "reason" => reason
+      "peer" => enrollment?.peerID.description
+    }
+    do {
+      try await enroll(setupKey: configuration.setupKey, tcsToken: configuration.tcsToken, force: true)
+      mapSerial = 0
+      reportedEndpoints = []
+      return true
+    } catch {
+      #log(.error, "enrolling again failed; retrying", in: "meshscale.agent") { "error" => "\(error)" }
+      return false
+    }
+  }
+
+  /// Brings the mesh down and up again under a new enrollment.
+  private func restartAfterEnrollment() async {
+    await bringDown()
+    do {
+      try await bringUp()
+      #log(.info, "the mesh is up again under the new enrollment", in: "meshscale.agent") {
+        "peer" => enrollment?.peerID.description
+      }
+    } catch {
+      #log(.error, "bringing the mesh up after enrolling again failed", in: "meshscale.agent") { "error" => "\(error)" }
+    }
+  }
+
+  private func managementClient() throws -> ManagementClient {
+    guard let enrollment else { throw MeshScaleError.notEnrolled }
+    return ManagementClient(
+      baseURL: configuration.managementURL, peerToken: enrollment.peerToken)
+  }
+
+  // MARK: - Status
+
+  private func status() async -> AgentStatus {
+    AgentStatus(
+      up: up, peer: selfPeer,
+      meshName: enrolledMeshName(),
+      managementURL: configuration.managementURL.absoluteString,
+      dnsZone: enrollment?.config.dns.zone ?? "mesh",
+      peers: await peerStatuses())
+  }
+
+  private func peerStatuses() async -> [PeerStatus] {
+    guard let engine, let enrollment else { return [] }
+    var statuses: [PeerStatus] = []
+    for peer in lastPeerList where peer.id != enrollment.peerID {
+      let snapshot = await engine.peerSnapshot(peer.publicKey)
+      statuses.append(
+        PeerStatus(
+          name: peer.name,
+          meshName: peer.meshName(zone: enrollment.config.dns.zone).fqdn,
+          address: peer.address,
+          endpoint: snapshot?.endpoint?.description,
+          viaRelay: snapshot?.viaRelay ?? false,
+          lastHandshakeAt: snapshot?.lastHandshakeAt,
+          bytesSent: snapshot?.bytesSent ?? 0,
+          bytesReceived: snapshot?.bytesReceived ?? 0))
+    }
+    return statuses
+  }
+
+  private func enrolledMeshName() -> String? {
+    guard let selfPeer, let enrollment else { return nil }
+    return selfPeer.meshName(zone: enrollment.config.dns.zone).fqdn
+  }
+
+  // MARK: - State
+
+  private var identityPath: URL {
+    configuration.stateDir.appending(path: "identity.json")
+  }
+  private var enrollmentPath: URL {
+    configuration.stateDir.appending(path: "enrollment.json")
+  }
+
+  private func loadState() throws {
+    try FileManager.default.createDirectory(
+      at: configuration.stateDir.resolvingSymlinksInPath(), withIntermediateDirectories: true)
+    let fm = FileManager.default
+    if fm.fileExists(atPath: identityPath.path()) {
+      identity = try JSONDecoder().decode(
+        Identity.self, from: Data(contentsOf: identityPath))
+    } else {
+      let fresh = Identity(
+        privateKeyBase64: WireGuardPrivateKey().base64,
+        deviceName: configuration.deviceName)
+      identity = fresh
+      try JSONEncoder().encode(fresh).write(to: identityPath)
+    }
+    if fm.fileExists(atPath: enrollmentPath.path()) {
+      enrollment = try JSONDecoder().decode(
+        Enrollment.self, from: Data(contentsOf: enrollmentPath))
+    }
+  }
+
+  private func persistState() throws {
+    guard let enrollment else { return }
+    try JSONEncoder().encode(enrollment).write(to: enrollmentPath)
+  }
+
+  /// Parses `host:port` or `[ipv6]:port`.
+  private static func parseEndpoint(_ text: String, what: String) throws -> Endpoint {
+    guard let endpoint = Endpoint(parsing: text) else {
+      throw MeshScaleError.malformed("\(what) needs host:port or [ipv6]:port, got \(text)")
+    }
+    return endpoint
+  }
+
+  static let platform: String = {
+    #if os(macOS)
+    return "macos"
+    #elseif os(iOS)
+    return "ios"
+    #elseif os(tvOS)
+    return "tvos"
+    #elseif os(Windows)
+    return "windows"
+    #elseif os(Linux)
+    return "linux"
+    #else
+    return "unknown"
+    #endif
+  }()
+}

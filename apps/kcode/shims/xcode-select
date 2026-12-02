@@ -1,0 +1,4 @@
+#!/bin/sh
+# xcode-select → kcode shim. Put this directory on PATH before /usr/bin
+# and tools that shell out to `xcode-select` get KCode instead.
+exec kcode --xcode-select "$@"

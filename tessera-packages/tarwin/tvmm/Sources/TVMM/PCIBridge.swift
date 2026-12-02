@@ -3,6 +3,7 @@
 public final class VirtioPCIBridge {
   public let aperture: GuestAperture
   private var slots: [Int: VirtioPCIFunction] = [:]
+  private var removing: Set<Int> = []
 
   public init?(aperture: GuestAperture) {
     let limit: UInt64 = 1 << 32
@@ -12,24 +13,70 @@ public final class VirtioPCIBridge {
     self.aperture = aperture
   }
   public func install(_ function: VirtioPCIFunction, slot: Int) -> Bool {
+    install(function, slot: slot) { _ in true }
+  }
+
+  /// Hot-plug one function. Firmware publication is definite and happens
+  /// before visibility: when the publication log is full the slot remains
+  /// empty, and once publication is accepted insertion cannot fail because
+  /// slot and function ownership were validated first.
+  public func install(
+    _ function: VirtioPCIFunction, slot: Int, publish: (Int) -> Bool
+  ) -> Bool {
     guard (0..<32).contains(slot), slots[slot] == nil,
       !slots.values.contains(where: { $0 === function })
     else { return false }
+    guard publish(slot) else { return false }
     slots[slot] = function
     return true
   }
+
+  /// Hot-remove or surprise-remove one function. Once removal starts the slot
+  /// is invisible to ECAM and BAR decode. A cleanup failure keeps the function
+  /// quarantined in that invisible state so its pins and host resources cannot
+  /// be leaked or reused early; call again to retry cleanup. Only complete
+  /// cleanup releases the slot for a later hot-plug.
+  public func remove(slot: Int) -> Bool {
+    remove(slot: slot) { _ in true }
+  }
+
+  /// Removal publication is part of the first visible-state transition. If
+  /// the log is full the device remains untouched and visible; after the
+  /// event is accepted cleanup retries do not publish a duplicate withdrawal.
+  public func remove(slot: Int, publish: (Int) -> Bool) -> Bool {
+    guard (0..<32).contains(slot), let function = slots[slot] else { return false }
+    if !removing.contains(slot) {
+      guard publish(slot) else { return false }
+      removing.insert(slot)
+    }
+    guard function.prepareForRemoval() else { return false }
+    slots.removeValue(forKey: slot)
+    removing.remove(slot)
+    return true
+  }
+
+  /// Whether a removal has started but its backend cleanup has not completed.
+  /// The slot is absent to the guest in either case; this is host diagnostics
+  /// and governs when a new function may occupy the slot.
+  public func isQuarantined(slot: Int) -> Bool {
+    removing.contains(slot)
+  }
+
   private func ecam(_ at: UInt64, _ width: Int) -> Bool {
     [1, 2, 4].contains(width) && at < 1 << 20 && at % UInt64(width) == 0
   }
   public func configRead(offset: UInt64, width: Int) -> UInt64? {
     guard ecam(offset, width) else { return nil }
-    guard offset & 0x7000 == 0, let device = slots[Int(offset >> 15)]
+    let slot = Int(offset >> 15)
+    guard offset & 0x7000 == 0, !removing.contains(slot), let device = slots[slot]
     else { return UInt64.max >> (64 - width * 8) }
     return device.configRead(Int(offset & 4095), width)
   }
   public func configWrite(offset: UInt64, width: Int, value: UInt64) -> Bool {
     guard ecam(offset, width), value >> (width * 8) == 0 else { return false }
-    guard offset & 0x7000 == 0, let device = slots[Int(offset >> 15)] else { return true }
+    let slot = Int(offset >> 15)
+    guard offset & 0x7000 == 0, !removing.contains(slot), let device = slots[slot]
+    else { return true }
     return device.configWrite(Int(offset & 4095), width, value)
   }
 
@@ -38,7 +85,7 @@ public final class VirtioPCIBridge {
       containsSpan(aperture, address, UInt64(width))
     else { return nil }
     var match: (VirtioPCIFunction, Int)?
-    for device in slots.values where device.decodes {
+    for (slot, device) in slots where device.decodes && !removing.contains(slot) {
       let base = UInt64(device.base)
       let size = UInt64(device.barSize)
       guard containsSpan(aperture, base, size), address >= base, address - base < size else {

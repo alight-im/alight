@@ -23,16 +23,32 @@ public func verdictAllowed(_ hook: ProbeHook, _ verdict: ProbeVerdict) -> Bool {
   }
 }
 
+/// Shape validation is not enough for a redirect: the verdict is authority only
+/// when its identifier names a resolved endpoint object in the network
+/// composition. The callback is intentionally outside the probe entry so probe
+/// code cannot influence what counts as an endpoint.
+public func verdictAccepted(
+  _ hook: ProbeHook, _ verdict: ProbeVerdict,
+  redirectEndpointValid: (UInt64) -> Bool
+) -> Bool {
+  if !verdictAllowed(hook, verdict) { return false }
+  if case .redirect(let endpoint) = verdict {
+    return hook == .packet && endpoint != 0 && redirectEndpointValid(endpoint)
+  }
+  return true
+}
+
 // enter is the pinned native image's entry point. The instruction meter is the
 // architecture's closest exact retired-instruction counter; composition brackets
 // only the probe entry, not dispatcher validation. A wrapped or decreasing meter
 // fails closed. The static bound is part of the signed manifest recorded at attach.
 public func runProbe(
-  _ attachment: ProbeAttachment,
+  _ attachment: borrowing ProbeAttachment,
   _ hook: ProbeHook,
   _ hookToken: UInt64,
   _ meter: () -> UInt64,
-  _ enter: () -> ProbeVerdict
+  _ enter: () -> ProbeVerdict,
+  redirectEndpointValid: (UInt64) -> Bool = { _ in false }
 ) -> ProbeHitResult {
   if attachment.image == 0 { return .inactive }
   if attachment.hook != hook || attachment.hookToken != hookToken { return .wrongHook }
@@ -44,6 +60,8 @@ public func runProbe(
   {
     return .budgetExceeded
   }
-  if !verdictAllowed(hook, verdict) { return .invalidVerdict }
+  if !verdictAccepted(hook, verdict, redirectEndpointValid: redirectEndpointValid) {
+    return .invalidVerdict
+  }
   return .completed(verdict)
 }

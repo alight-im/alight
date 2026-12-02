@@ -1,0 +1,64 @@
+/// A platform KCode can target, as xcodebuild's `-destination` names them.
+public enum Platform: String, Sendable, CaseIterable {
+  case macOS = "macOS"
+  case iOS = "iOS"
+  case iOSSimulator = "iOS Simulator"
+  case tvOS = "tvOS"
+  case tvOSSimulator = "tvOS Simulator"
+  case watchOS = "watchOS"
+  case watchOSSimulator = "watchOS Simulator"
+  case visionOS = "visionOS"
+  case visionOSSimulator = "visionOS Simulator"
+
+  /// Parses the platform spelling used in destination specifiers
+  /// (`platform=iOS Simulator`) and common shorthand (`ios`, `iossimulator`).
+  public init(argument: String) throws {
+    switch argument.lowercased() {
+    case "macos", "osx": self = .macOS
+    case "ios": self = .iOS
+    case "ios simulator", "iossimulator", "iphonesimulator": self = .iOSSimulator
+    case "tvos": self = .tvOS
+    case "tvos simulator", "tvossimulator": self = .tvOSSimulator
+    case "watchos": self = .watchOS
+    case "watchos simulator", "watchossimulator": self = .watchOSSimulator
+    case "visionos", "xros": self = .visionOS
+    case "visionos simulator", "visionossimulator": self = .visionOSSimulator
+    default:
+      throw KCodeError.invalidArgument(
+        "unknown platform `\(argument)`; expected one of: "
+          + Platform.allCases.map(\.rawValue).joined(separator: ", ")
+      )
+    }
+  }
+
+  /// The Swift target triple for `osVersion` (a dotted version such as
+  /// `"26.0"`), or nil for the host.
+  ///
+  /// Simulator triples end in `-simulator`, the spelling LLVM and the SDK
+  /// layout both use.
+  public func triple(osVersion: String) -> String? {
+    switch self {
+    case .macOS: nil
+    case .iOS: "arm64-apple-ios\(osVersion)"
+    case .iOSSimulator: "arm64-apple-ios\(osVersion)-simulator"
+    case .tvOS: "arm64-apple-tvos\(osVersion)"
+    case .tvOSSimulator: "arm64-apple-tvos\(osVersion)-simulator"
+    case .watchOS: "arm64-apple-watchos\(osVersion)"
+    case .watchOSSimulator: "arm64-apple-watchos\(osVersion)-simulator"
+    case .visionOS: "arm64-apple-xros\(osVersion)"
+    case .visionOSSimulator: "arm64-apple-xros\(osVersion)-simulator"
+    }
+  }
+
+  /// The default OS version used when a destination says `OS=latest` or
+  /// gives none. KCode ships against the iOS 27-era SDKs.
+  public var defaultOSVersion: String {
+    switch self {
+    case .macOS: "27.0"
+    case .iOS, .iOSSimulator: "27.0"
+    case .tvOS, .tvOSSimulator: "27.0"
+    case .watchOS, .watchOSSimulator: "27.0"
+    case .visionOS, .visionOSSimulator: "27.0"
+    }
+  }
+}

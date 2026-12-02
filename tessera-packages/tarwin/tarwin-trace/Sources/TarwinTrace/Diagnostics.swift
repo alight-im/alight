@@ -145,20 +145,32 @@ public enum TarwinDiagnostic: Sendable {
     }
   }
 
-  public func writeCode(_ emit: (UInt8) -> Void) {
-    emit(84)  // T
-    emit(65)  // A
-    emit(82)  // R
-    emit(87)  // W
-    emit(73)  // I
-    emit(78)  // N
-    emit(45)  // -
-    emit(area.rawValue)
+  /// Byte `index` of the canonical twelve-byte `TARWIN-<AREA><NNNN>`
+  /// spelling. Keeping the spelling indexed (rather than building a string)
+  /// lets panic and logging paths serialize it without allocation.
+  public func codeByte(_ index: UInt64) -> UInt8 {
+    if index == 0 { return 84 }  // T
+    if index == 1 { return 65 }  // A
+    if index == 2 { return 82 }  // R
+    if index == 3 { return 87 }  // W
+    if index == 4 { return 73 }  // I
+    if index == 5 { return 78 }  // N
+    if index == 6 { return 45 }  // -
+    if index == 7 { return area.rawValue }
     let n = number
-    emit(UInt8(48 + n / 1000))
-    emit(UInt8(48 + (n / 100) % 10))
-    emit(UInt8(48 + (n / 10) % 10))
-    emit(UInt8(48 + n % 10))
+    if index == 8 { return UInt8(48 + n / 1000) }
+    if index == 9 { return UInt8(48 + (n / 100) % 10) }
+    if index == 10 { return UInt8(48 + (n / 10) % 10) }
+    if index == 11 { return UInt8(48 + n % 10) }
+    return 0
+  }
+
+  public func writeCode(_ emit: (UInt8) -> Void) {
+    var index: UInt64 = 0
+    while index < 12 {
+      emit(codeByte(index))
+      index += 1
+    }
   }
 }
 

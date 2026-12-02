@@ -1,0 +1,4 @@
+#!/bin/sh
+# xcrun → kcode shim. Put this directory on PATH before /usr/bin and
+# tools that shell out to `xcrun` get KCode instead.
+exec kcode --xcrun "$@"

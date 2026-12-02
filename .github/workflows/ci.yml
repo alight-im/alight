@@ -1,0 +1,214 @@
+name: CI
+
+# Monorepo CI, Swift only. The `detect` job diffs the push and works out
+# which Swift packages are dirty — packages that changed plus everything that
+# depends on them through local `.package(path:)` edges — and the matrix jobs
+# build and test only those, each against its own restored SwiftPM cache.
+# A push that touches no Swift package starts no build job.
+#
+# Binaries: packages listed in detect_dirty.swift's releaseProducts also get
+# their executable products built release-mode and uploaded as Actions
+# artifacts (`<product>-<platform>`), so the latest binaries are always on
+# the newest main run — no tagged release is made. Tagged releases are
+# release.yml's job, triggered by hand.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: What's dirty
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-noble
+    outputs:
+      macos: ${{ steps.dirty.outputs.macos }}
+      ios: ${{ steps.dirty.outputs.ios }}
+      linux: ${{ steps.dirty.outputs.linux }}
+      binaries-macos: ${{ steps.dirty.outputs.binaries-macos }}
+      binaries-linux: ${{ steps.dirty.outputs.binaries-linux }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the base of the push
+        env:
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+        run: |
+          case "$BEFORE" in \
+            ''|0000000000000000000000000000000000000000) exit 0 ;; \
+          esac
+          git fetch --depth 1 origin "$BEFORE" || true
+      - id: dirty
+        env:
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+          AFTER: ${{ github.sha }}
+        run: swift .github/scripts/detect_dirty.swift --before "$BEFORE" --after "$AFTER"
+
+  macos:
+    name: macOS ${{ matrix.pkg.name }}
+    needs: detect
+    if: needs.detect.outputs.macos != '[]'
+    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJSON(needs.detect.outputs.macos) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the newest Xcode 27
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.pkg.path }}/.build
+          key: v1-macos-${{ matrix.pkg.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
+          restore-keys: v1-macos-${{ matrix.pkg.slug }}-
+      - name: Build
+        working-directory: ${{ matrix.pkg.path }}
+        run: swift build
+      - name: Test
+        if: matrix.pkg.tests
+        working-directory: ${{ matrix.pkg.path }}
+        run: swift test
+
+  ios:
+    name: iOS ${{ matrix.pkg.name }}
+    needs: detect
+    if: needs.detect.outputs.ios != '[]'
+    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJSON(needs.detect.outputs.ios) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the newest Xcode 27
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.pkg.path }}/.build
+          key: v1-ios-${{ matrix.pkg.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
+          restore-keys: v1-ios-${{ matrix.pkg.slug }}-
+      - name: Build for the iOS simulator
+        working-directory: ${{ matrix.pkg.path }}
+        run: swift build --build-tests --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" --triple arm64-apple-ios27.0-simulator
+      - name: Test on the iOS simulator
+        if: matrix.pkg.tests
+        working-directory: ${{ matrix.pkg.path }}
+        # SwiftPM only, no xcodebuild: run each test bundle on a booted
+        # iPhone with xctest.
+        run: |
+          set -euo pipefail
+          platform=$(xcrun --sdk iphonesimulator --show-sdk-platform-path)
+          device=$(xcrun simctl list devices available -j \
+            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device"
+          export SIMCTL_CHILD_DYLD_FRAMEWORK_PATH="$platform/Developer/Library/Frameworks"
+          export SIMCTL_CHILD_DYLD_LIBRARY_PATH="$platform/Developer/usr/lib"
+          find .build -maxdepth 5 -name '*.xctest' -path '*iphonesimulator*' -print0 \
+            | while IFS= read -r -d '' bundle; do
+                echo "Running $bundle on simulator $device"
+                xcrun simctl spawn "$device" "$platform/Developer/Library/Xcode/Agents/xctest" "$PWD/$bundle"
+              done
+
+  linux:
+    name: Linux ${{ matrix.pkg.name }} (${{ matrix.pkg.arch }})
+    needs: detect
+    if: needs.detect.outputs.linux != '[]'
+    runs-on: ${{ matrix.pkg.runner }}
+    container: swift:6.4.2-noble
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJSON(needs.detect.outputs.linux) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.pkg.path }}/.build
+          key: v1-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
+          restore-keys: v1-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-
+      - name: Build
+        working-directory: ${{ matrix.pkg.path }}
+        run: swift build
+      - name: Test
+        if: matrix.pkg.tests
+        working-directory: ${{ matrix.pkg.path }}
+        run: swift test
+
+  binaries-macos:
+    name: ${{ matrix.bin.product }} (macOS)
+    needs: detect
+    if: needs.detect.outputs.binaries-macos != '[]'
+    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: ${{ fromJSON(needs.detect.outputs.binaries-macos) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the newest Xcode 27
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.bin.path }}/.build
+          key: v1-macos-${{ matrix.bin.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}
+          restore-keys: v1-macos-${{ matrix.bin.slug }}-
+      - name: Build ${{ matrix.bin.product }}
+        working-directory: ${{ matrix.bin.path }}
+        run: swift build -c release --product "${{ matrix.bin.product }}"
+      - name: Stage the binary
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
+            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
+          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
+          cp "$bin" "out/${{ matrix.bin.product }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.bin.product }}-macos-arm64
+          path: out/
+          retention-days: 30
+
+  binaries-linux:
+    name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
+    needs: detect
+    if: needs.detect.outputs.binaries-linux != '[]'
+    runs-on: ${{ matrix.bin.runner }}
+    container: swift:6.4.2-noble
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: ${{ fromJSON(needs.detect.outputs.binaries-linux) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.bin.path }}/.build
+          key: v1-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}
+          restore-keys: v1-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-
+      - name: Build ${{ matrix.bin.product }}
+        working-directory: ${{ matrix.bin.path }}
+        run: swift build -c release --product "${{ matrix.bin.product }}"
+      - name: Stage the binary
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
+            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
+          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
+          cp "$bin" "out/${{ matrix.bin.product }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
+          path: out/
+          retention-days: 30

@@ -1,0 +1,139 @@
+import Foundation
+import Testing
+@testable import KCodeCore
+
+@Suite("SDK store")
+struct SDKStoreTests {
+  /// A throwaway SDKs directory.
+  struct Fixture {
+    let root: URL
+    let store: SDKStore
+
+    init() throws {
+      root = FileManager.default.temporaryDirectory
+        .appending(path: "kcode-sdk-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      store = SDKStore(directory: root, console: .quiet)
+    }
+
+    /// Creates an SDK directory with `SDKSettings.klist` and optional
+    /// `usr/lib/kios` modules.
+    @discardableResult
+    func addSDK(
+      _ directory: String,
+      canonicalName: String? = nil,
+      kiosModules: [String] = []
+    ) throws -> URL {
+      let url = root.appending(path: directory, directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+      var settings = ""
+      if let canonicalName {
+        settings += "    <string key=\"CanonicalName\">\(canonicalName)</string>\n"
+      }
+      settings += """
+            <string key="DisplayName">\(directory)</string>
+            <string key="ProductVersion">1.0</string>
+            <string key="PlatformName">kios</string>
+        """
+      try Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <klist version="1">
+        <dict>
+        \(settings)
+        </dict>
+        </klist>
+        """.utf8).write(to: url.appending(path: "SDKSettings.klist"))
+      if !kiosModules.isEmpty {
+        let modules = url.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
+        for module in kiosModules {
+          FileManager.default.createFile(
+            atPath: modules.appending(path: "\(module).swiftmodule").path, contents: nil)
+        }
+      }
+      return url
+    }
+  }
+
+  @Test func findsInstalledSDKs() throws {
+    let fixture = try Fixture()
+    let url = try fixture.addSDK("KiOS.sdk", canonicalName: "kios")
+    try fixture.addSDK("bare.sdk")
+
+    let sdks = fixture.store.sdks()
+    #expect(sdks.map(\.name) == ["kios", "bare"])
+    #expect(sdks.first?.displayName == "KiOS.sdk")
+    #expect(sdks.first?.version == "1.0")
+    #expect(sdks.first?.platformName == "kios")
+
+    #expect(fixture.store.find("kios")?.url == url)
+    #expect(fixture.store.find(url.path)?.url == url)
+    #expect(fixture.store.find("nonexistent") == nil)
+  }
+
+  @Test func toolchainSDKsComeFirst() throws {
+    let fixture = try Fixture()
+    // A toolchain carrying an SDK with the same canonical name as an
+    // installed one resolves to the toolchain's copy.
+    let toolchainURL = fixture.root.appending(path: "tc.xctoolchain", directoryHint: .isDirectory)
+    let bin = toolchainURL.appending(path: "usr/bin", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    let swift = bin.appending(path: "swift")
+    FileManager.default.createFile(atPath: swift.path, contents: Data("#!/bin/sh\n".utf8))
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swift.path)
+    let toolchain = Toolchain(url: toolchainURL, origin: .bundled)
+
+    let carried = toolchainURL.appending(path: "usr/lib/kios/SDKs/KiOS.sdk", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: carried, withIntermediateDirectories: true)
+
+    try fixture.addSDK("KiOS.sdk", canonicalName: "kios")
+    let resolved = fixture.store.find("KiOS", in: toolchain)
+    #expect(resolved?.url == carried)
+    #expect(resolved?.origin == .toolchain)
+  }
+
+  @Test func sdkJoinsTheModuleSearchAndFlags() throws {
+    let fixture = try Fixture()
+    let url = try fixture.addSDK("KiOS.sdk", canonicalName: "kios", kiosModules: ["KIOKit"])
+    let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
+
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.sdk = "kios"
+
+    #expect(try driver.sdk(for: request)?.url == url)
+    let directories = try driver.kiosModuleDirectories(for: request)
+    #expect(directories.map(\.path).contains(url.appending(path: "usr/lib/kios").path))
+
+    let command = try driver.buildCommand(for: request, kiosModules: .none)
+    #expect(command.arguments.contains("-sdk"))
+    #expect(command.arguments.contains(url.path))
+    #expect(command.arguments.contains("-isysroot"))
+  }
+
+  @Test func unknownSDKIsAnError() throws {
+    let fixture = try Fixture()
+    let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.sdk = "nosuch"
+    #expect(throws: KCodeError.self) {
+      try driver.sdk(for: request)
+    }
+  }
+
+  @Test func directoriesCompareByIdentity() throws {
+    let fixture = try Fixture()
+    let other = fixture.root.appending(path: "other", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+
+    #expect(Directories.same(fixture.root, fixture.root))
+    // A case-variant spelling is the same directory on the default
+    // (case-insensitive) filesystem.
+    #expect(Directories.same(
+      fixture.root,
+      URL(fileURLWithPath: fixture.root.path.lowercased())))
+    #expect(!Directories.same(fixture.root, other))
+    #expect(!Directories.same(
+      fixture.root,
+      URL(fileURLWithPath: "/definitely/missing-\(UUID().uuidString)")))
+  }
+}

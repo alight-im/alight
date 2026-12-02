@@ -1,0 +1,439 @@
+import Foundation
+
+// Detect which Swift packages are dirty for the monorepo CI.
+//
+// Walks the tree for Package.swift roots, reads each manifest's local
+// `.package(path:)` dependencies into a graph, maps the push's changed files
+// to package roots, and closes over dependents: a package is dirty when its
+// own files changed or a package it (transitively) depends on changed.
+//
+// Emits GitHub Actions outputs (JSON matrices) on $GITHUB_OUTPUT:
+//
+//   macos           [{name, path, slug, tests}]         jobs on xcode-27
+//   ios             [{name, path, slug, tests}]         iOS simulator jobs
+//   linux           [{name, path, slug, tests, runner, arch}]
+//   binaries-macos  [{name, path, slug, product}]       release binaries
+//   binaries-linux  [{name, path, slug, product, runner, arch}]
+//
+// Usage:
+//   swift detect_dirty.swift --before <sha> --after <sha>   diff two commits
+//   swift detect_dirty.swift --changed-files <file>         take a file list
+//   swift detect_dirty.swift --release-info <package-path>  release matrix
+//
+// With no usable base (first push, deleted branch, unfetchable history) every
+// covered package is dirty — the safe side of "careful".
+
+let macos: Set<String> = ["macos"]
+let macosIos: Set<String> = ["macos", "ios"]
+let macosLinux: Set<String> = ["macos", "linux"]
+let all: Set<String> = ["macos", "ios", "linux"]
+
+// Directory segments that keep a package out of the build matrices. Vendored
+// trees (ThirdParty, third-party) stay graph nodes — changes under them dirty
+// dependents — but never get jobs of their own. Packages under a Tests/ or
+// Apps/ directory are fixtures and samples; their change dirties the package
+// they live in instead.
+let excludedSegments: Set<String> = [".build", "checkouts", "ThirdParty",
+                                     "third-party", "xtool", ".xtool-tmp"]
+let fixtureSegments: Set<String> = ["Tests", "Apps", "Fixtures"]
+
+// Harmony keeps the platform split its own CI had.
+let harmonyPlatforms: [String: Set<String>] = [
+    "apps/harmony-swift/Core": all,
+    "apps/harmony-swift/Server": macosLinux,
+    "apps/harmony-swift/App": macosIos,
+    "apps/harmony-swift/Plugins/Wire": macosIos,
+]
+
+let linuxInfra: Set<String> = [
+    "infrastructure/cairn-swift",
+    "infrastructure/meshscale",
+    "infrastructure/tessera-cloud-services",
+]
+
+// Packages whose executable products are worth keeping as binaries: built
+// release-mode on every push that dirties them (Actions artifacts from the
+// `binaries-*` jobs), and buildable by release.yml for a tagged release.
+// `macos` products build on xcode-27; `linux` products in the Swift container.
+let releaseProducts: [String: [String: [String]]] = [
+    "apps/harmony-swift/Server": [
+        "macos": ["harmonyd", "harmony-keyscan"],
+        "linux": ["harmonyd"],
+    ],
+    "apps/harmony-swift/Tools": ["macos": ["harmony", "harmony-migrate"]],
+    "apps/harmony-swift/App": ["macos": ["harmony-tunnel"]],
+    "apps/kcode/CLI": ["macos": ["kcode"]],
+    "apps/project-matter-swift": ["macos": ["Matter"]],
+    "infrastructure/cairn-swift": [
+        "macos": ["cairnd", "cairn", "cairn-bench", "cairn-file-provider"],
+        "linux": ["cairn", "cairnd", "cairn-bench"],
+    ],
+    "infrastructure/meshscale": [
+        "macos": ["meshscaled", "meshscale", "meshscale-management",
+                  "meshscale-signal", "meshscale-relay"],
+        "linux": ["meshscaled", "meshscale", "meshscale-management",
+                  "meshscale-signal", "meshscale-relay"],
+    ],
+    "infrastructure/tessera-cloud-services": [
+        "macos": ["tcsd", "tcshostd", "tcs-console", "tcs", "tcsdnsd"],
+        "linux": ["tcsd", "tcshostd", "tcs", "tcsdnsd"],
+    ],
+    "languages/klf-swift": ["macos": ["tirc", "klf"], "linux": ["tirc", "klf"]],
+    "languages/kwift": ["macos": ["swift-klf"], "linux": ["swift-klf"]],
+    "languages/swift": ["macos": ["swift-klf"], "linux": ["swift-klf"]],
+]
+
+let linuxRunners: [[String: String]] = [
+    ["runner": "ubuntu-24.04", "arch": "x86_64"],
+    ["runner": "ubuntu-24.04-arm", "arch": "aarch64"],
+]
+
+let pruneDirs: Set<String> = [".git", ".build", "checkouts", "node_modules",
+                              "DerivedData", ".harmony-build", "xtool",
+                              ".xtool-tmp", "xcuserdata"]
+
+func groups(_ pattern: String, in text: String) -> [String] {
+    guard let expression = try? NSRegularExpression(pattern: pattern) else {
+        return []
+    }
+    let range = NSRange(text.startIndex..., in: text)
+    return expression.matches(in: text, range: range).compactMap { match in
+        let group = match.numberOfRanges > 1 ? 1 : 0
+        return Range(match.range(at: group), in: text)
+            .map { String(text[$0]) }
+    }
+}
+
+func findPackages(root: String) -> [String] {
+    var packages: [String] = []
+    guard let enumerator = FileManager.default.enumerator(atPath: root) else {
+        return []
+    }
+    while let item = enumerator.nextObject() as? String {
+        let last = (item as NSString).lastPathComponent
+        var isDirectory: ObjCBool = false
+        FileManager.default.fileExists(atPath: (root as NSString)
+            .appendingPathComponent(item), isDirectory: &isDirectory)
+        if isDirectory.boolValue {
+            if pruneDirs.contains(last) || last.hasSuffix(".xcodeproj") {
+                enumerator.skipDescendants()
+            }
+        } else if last == "Package.swift" {
+            packages.append((item as NSString).deletingLastPathComponent)
+        }
+    }
+    return packages.sorted()
+}
+
+func coveredPlatforms(_ path: String) -> Set<String>? {
+    let parts = path.split(separator: "/").map(String.init)
+    if parts.contains(where: { excludedSegments.contains($0) }) { return nil }
+    if parts.dropFirst().contains(where: { fixtureSegments.contains($0) }) {
+        return nil
+    }
+    switch parts[0] {
+    case "kios": return macos
+    case "swift-packages": return all
+    case "apps": return harmonyPlatforms[path] ?? macos
+    case "infrastructure": return linuxInfra.contains(path) ? macosLinux : macos
+    case "languages": return macosLinux
+    case "tessera-packages": return macos
+    default: return nil
+    }
+}
+
+func ownerPackage(_ filePath: String, _ packageDirs: [String]) -> String? {
+    var best: String? = nil
+    for package in packageDirs {
+        if filePath == package || filePath.hasPrefix(package + "/") {
+            if best == nil || package.count > best!.count { best = package }
+        }
+    }
+    return best
+}
+
+// The covered package a changed file belongs to. Files under an uncovered
+// nested package (a fixture, a vendored tree) belong to the nearest covered
+// package above them; files outside every package belong to nothing.
+func coveredOwner(_ filePath: String, _ packageDirs: [String],
+                  _ platforms: [String: Set<String>]) -> String? {
+    var candidate: String? = filePath
+    while let path = candidate {
+        guard let package = ownerPackage(path, packageDirs) else { return nil }
+        if platforms[package] != nil { return package }
+        candidate = (package as NSString).deletingLastPathComponent
+        if candidate!.isEmpty { return nil }
+    }
+    return nil
+}
+
+func dependentsClosure(_ changed: Set<String>,
+                       _ deps: [String: Set<String>]) -> Set<String> {
+    var dirty = changed
+    var queue = Array(changed)
+    while let dep = queue.popLast() {
+        for (package, packageDeps) in deps
+        where packageDeps.contains(dep) && !dirty.contains(package) {
+            dirty.insert(package)
+            queue.append(package)
+        }
+    }
+    return dirty
+}
+
+func resolvePath(_ package: String, _ relative: String) -> String {
+    var parts: [String] = []
+    for component in (package + "/" + relative).split(separator: "/") {
+        switch component {
+        case ".": break
+        case "..": if !parts.isEmpty { parts.removeLast() }
+        default: parts.append(String(component))
+        }
+    }
+    return parts.joined(separator: "/")
+}
+
+func slug(_ path: String) -> String {
+    path.replacingOccurrences(of: "/", with: "-")
+}
+
+func changedFilesGit(before: String, after: String) throws -> [String] {
+    let process = Process()
+    let pipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = ["git", "diff", "--name-only",
+                         "--diff-filter=ACMRD", before, after]
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        throw NSError(domain: "git", code: Int(process.terminationStatus))
+    }
+    return String(decoding: data, as: UTF8.self)
+        .split(separator: "\n").map(String.init)
+}
+
+func emit(_ name: String, _ value: Any) {
+    let text: String
+    if let data = try? JSONSerialization.data(
+        withJSONObject: value, options: [.withoutEscapingSlashes]),
+       let encoded = String(data: data, encoding: .utf8) {
+        text = encoded
+    } else {
+        text = "\(value)"
+    }
+    if let output = ProcessInfo.processInfo.environment["GITHUB_OUTPUT"] {
+        if let handle = FileHandle(forWritingAtPath: output) {
+            handle.seekToEndOfFile()
+            handle.write(Data("\(name)=\(text)\n".utf8))
+            handle.closeFile()
+        }
+    }
+    print("\(name)=\(text)")
+}
+
+// --- main -------------------------------------------------------------------
+
+var arguments = ProcessInfo.processInfo.arguments
+arguments.removeFirst()
+func option(_ flag: String) -> String? {
+    guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count
+    else { return nil }
+    return arguments[index + 1]
+}
+let before = option("--before")
+let after = option("--after")
+let changedFilesPath = option("--changed-files")
+let releaseInfoPath = option("--release-info")
+
+let root = FileManager.default.currentDirectoryPath
+let packageDirs = findPackages(root: root).filter { !$0.isEmpty }
+let known = Set(packageDirs)
+
+var manifests: [String: String] = [:]
+var names: [String: String] = [:]
+for package in packageDirs {
+    let manifestPath = (root as NSString)
+        .appendingPathComponent("\(package)/Package.swift")
+    guard let manifest = try? String(contentsOfFile: manifestPath,
+                                     encoding: .utf8) else { continue }
+    manifests[package] = manifest
+    names[package] = groups("Package\\s*\\(\\s*name:\\s*\"([^\"]+)\"",
+                            in: manifest).first
+        ?? (package as NSString).lastPathComponent
+}
+
+var deps: [String: Set<String>] = [:]
+for (package, manifest) in manifests {
+    var packageDeps: Set<String> = []
+    for relative in groups(
+        "\\.package\\s*\\(\\s*(?:name:\\s*\"[^\"]*\"\\s*,\\s*)?path:\\s*\"([^\"]+)\"",
+        in: manifest) {
+        let resolved = resolvePath(package, relative)
+        if known.contains(resolved) { packageDeps.insert(resolved) }
+    }
+    deps[package] = packageDeps
+}
+
+if let releaseInfo = releaseInfoPath {
+    guard let products = releaseProducts[releaseInfo] else {
+        FileHandle.standardError.write(Data(
+            "\(releaseInfo) has no release products (not in releaseProducts)\n"
+                .utf8))
+        exit(1)
+    }
+    let base: [String: Any] = [
+        "name": names[releaseInfo] ?? releaseInfo,
+        "path": releaseInfo,
+        "slug": slug(releaseInfo),
+    ]
+    emit("macos", (products["macos"] ?? []).map { product -> [String: Any] in
+        var entry = base
+        entry["product"] = product
+        return entry
+    })
+    emit("linux", (products["linux"] ?? []).flatMap { product in
+        linuxRunners.map { runner -> [String: Any] in
+            var entry = base
+            entry["product"] = product
+            entry["runner"] = runner["runner"]
+            entry["arch"] = runner["arch"]
+            return entry
+        }
+    })
+    exit(0)
+}
+
+var platforms: [String: Set<String>] = [:]
+for package in packageDirs {
+    if let plats = coveredPlatforms(package) { platforms[package] = plats }
+}
+let covered = packageDirs.filter { platforms[$0] != nil }.sorted()
+
+var note = ""
+var haveFiles = false
+var files: [String] = []
+if let listPath = changedFilesPath {
+    files = (try? String(contentsOfFile: listPath, encoding: .utf8))?
+        .split(separator: "\n").map(String.init) ?? []
+    haveFiles = true
+} else if let before, let after,
+          before != String(repeating: "0", count: 40),
+          after != String(repeating: "0", count: 40) {
+    do {
+        files = try changedFilesGit(before: before, after: after)
+        haveFiles = true
+    } catch {
+        note = "diff \(before)..\(after) failed; " +
+            "every covered package counts as dirty"
+    }
+} else {
+    note = "no usable base; every covered package counts as dirty"
+}
+
+let dirty: Set<String>
+if haveFiles {
+    var changed: Set<String> = []
+    var outside = 0
+    var ciTouched = false
+    for file in files {
+        if file.hasPrefix(".github/") { ciTouched = true; continue }
+        guard let node = ownerPackage(file, packageDirs) else {
+            outside += 1
+            continue
+        }
+        // The node itself, so vendored and fixture packages dirty their
+        // dependents, plus its covered ancestor when it has one (a fixture
+        // belongs to the package it lives in).
+        changed.insert(node)
+        if let owner = coveredOwner(file, packageDirs, platforms) {
+            changed.insert(owner)
+        }
+    }
+    var dirtySet = dependentsClosure(changed, deps)
+    if ciTouched {
+        dirtySet.formUnion(covered)
+        note = "CI itself changed; every covered package counts as dirty"
+    }
+    dirty = dirtySet
+    if note.isEmpty {
+        note = "\(files.count) changed files, \(outside) outside packages; " +
+            "\(changed.count) directly touched, \(dirty.count) dirty after " +
+            "dependent closure"
+    }
+} else {
+    dirty = Set(covered)
+}
+
+func pkgEntry(_ path: String) -> [String: Any] {
+    [
+        "name": names[path] ?? (path as NSString).lastPathComponent,
+        "path": path,
+        "slug": slug(path),
+        "tests": groups("\\.testTarget\\s*\\(", in: manifests[path] ?? "")
+            .count > 0,
+    ]
+}
+
+var macosJobs: [[String: Any]] = []
+var iosJobs: [[String: Any]] = []
+var linuxJobs: [[String: Any]] = []
+var binMacos: [[String: Any]] = []
+var binLinux: [[String: Any]] = []
+for path in dirty.sorted() {
+    guard let plats = platforms[path] else { continue }
+    let entry = pkgEntry(path)
+    if plats.contains("macos") { macosJobs.append(entry) }
+    if plats.contains("ios") { iosJobs.append(entry) }
+    if plats.contains("linux") {
+        for runner in linuxRunners {
+            var job = entry
+            job["runner"] = runner["runner"]
+            job["arch"] = runner["arch"]
+            linuxJobs.append(job)
+        }
+    }
+    let products = releaseProducts[path] ?? [:]
+    for product in products["macos"] ?? [] {
+        var job = entry
+        job["product"] = product
+        binMacos.append(job)
+    }
+    for product in products["linux"] ?? [] {
+        for runner in linuxRunners {
+            var job = entry
+            job["product"] = product
+            job["runner"] = runner["runner"]
+            job["arch"] = runner["arch"]
+            binLinux.append(job)
+        }
+    }
+}
+
+emit("macos", macosJobs)
+emit("ios", iosJobs)
+emit("linux", linuxJobs)
+emit("binaries-macos", binMacos)
+emit("binaries-linux", binLinux)
+
+let uncovered = dirty.filter { platforms[$0] == nil }.sorted()
+var lines = [note, "",
+             "macOS jobs: \(macosJobs.count), iOS jobs: \(iosJobs.count), " +
+             "Linux jobs: \(linuxJobs.count), " +
+             "binary jobs: \(binMacos.count + binLinux.count)", ""]
+if !uncovered.isEmpty {
+    lines.append("Dirty but not CI-covered (dependency inputs only):")
+    lines += uncovered.map { "  \($0)" }
+}
+let summary = lines.joined(separator: "\n")
+if let summaryPath = ProcessInfo.processInfo
+    .environment["GITHUB_STEP_SUMMARY"],
+   let handle = FileHandle(forWritingAtPath: summaryPath) {
+    handle.seekToEndOfFile()
+    handle.write(Data(("## Dirty packages\n\n" + summary + "\n\n```\n"
+        + dirty.sorted().joined(separator: "\n") + "\n```\n").utf8))
+    handle.closeFile()
+}
+print(summary)

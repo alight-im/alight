@@ -14,29 +14,29 @@ func resultValue(_ value: UInt64?) -> UInt64 {
 @Test
 func counterReadDoesNotDoubleCountAndOwnersCannotCrossTargets() {
   #expect(!counterAccess(.thread, 9, 8, true))
-  guard var session = createCounters(TarwinCall.performanceSessionCreate, .process, 99, 7, 7, false)
+  guard var session = createPerformanceSession(TarwinCall.performanceSessionCreate, .process, 99, 7, 7, false)
   else {
     Issue.record("counter creation failed")
     return
   }
   #expect(
     resultValue(
-      useCounters(
-        TarwinCall.performanceSessionStart, &session, programHardware, counterValue, counterValue))
+      usePerformanceSession(
+        TarwinCall.performanceSessionStart, &session, caller: 7, programHardware, counterValue, counterValue))
       == 0)
   #expect(
     resultValue(
-      useCounters(
-        TarwinCall.performanceSessionRead, &session, programHardware, counterValue, counterValue))
+      usePerformanceSession(
+        TarwinCall.performanceSessionRead, &session, caller: 7, programHardware, counterValue, counterValue))
       == 12)
   #expect(
     resultValue(
-      useCounters(
-        TarwinCall.performanceSessionStop, &session, programHardware, counterValue, counterValue))
+      usePerformanceSession(
+        TarwinCall.performanceSessionStop, &session, caller: 7, programHardware, counterValue, counterValue))
       == 0)
   #expect(
     resultValue(
-      useCounters(
-        TarwinCall.performanceSessionRead, &session, programHardware, counterValue, counterValue))
+      usePerformanceSession(
+        TarwinCall.performanceSessionRead, &session, caller: 7, programHardware, counterValue, counterValue))
       == 12)
 }

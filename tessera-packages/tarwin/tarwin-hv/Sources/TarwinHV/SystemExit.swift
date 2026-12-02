@@ -1,9 +1,11 @@
 /// Called only for synchronous traps from the stopped AArch64 guest, never
-/// EL2 exceptions. Register selectors use op0:op1:CRn:CRm:op2 bit order.
+/// EL2 exceptions. HVC is classified before WFI/system-register decode.
+/// Register selectors use op0:op1:CRn:CRm:op2 bit order.
 public func armSystemExit(
   esr: UInt64, interruptPending: Bool,
   allow: (UInt64, Bool) -> Bool, readGPR: (UInt64) -> UInt64
 ) -> ExitRecord? {
+  if let hypercall = armHypercallExit(esr: esr) { return hypercall }
   guard esr & (1 << 25) != 0 else { return nil }
   let ec = (esr >> 26) & 63
   if ec == 1 && esr & 3 == 0 && !interruptPending { return idleExit() }
@@ -19,14 +21,16 @@ public func armSystemExit(
     data: write && reg != 31 ? readGPR(reg) : 0, registerIndex: reg)
 }
 
-/// VS virtual-instruction exception (not illegal instruction). Handle only
-/// WFI and CSR reads with suppressed writes. RMW, write-only, privileged and
-/// unknown operations remain in the kernel's architecture exception path.
+/// VS synchronous traps. A virtual-supervisor environment call is classified
+/// before the virtual-instruction decoder; otherwise handle only WFI and CSR
+/// reads with suppressed writes. RMW, write-only, privileged and unknown
+/// operations remain in the kernel's architecture exception path.
 public func rvSystemExit(
   cause: UInt64, hstatus: UInt64, pc: UInt64, stval: UInt64,
   interruptPending: Bool, fetch: (UInt64) -> UInt16?,
   allowRead: (UInt64) -> Bool
 ) -> ExitRecord? {
+  if let hypercall = rvHypercallExit(cause: cause) { return hypercall }
   guard cause == 22, hstatus & 0x180 == 0x180, pc & 1 == 0, pc <= UInt64.max - 4 else { return nil }
   let inst: UInt64
   if stval == 0 {

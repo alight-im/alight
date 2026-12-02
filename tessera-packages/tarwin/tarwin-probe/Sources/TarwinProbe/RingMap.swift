@@ -9,10 +9,9 @@ public struct ProbeRingMap: ~Copyable {
   public private(set) var dropped: UInt64 = 0
 
   public init?(shape: ProbeMapShape, byteQuota: UInt64, slots: UnsafeMutableRawBufferPointer) {
-    guard shape.kind == .ring, shape.elementSize <= 256,
-      validMap(shape, 1, byteQuota), slots.baseAddress != nil,
-      UInt64(slots.count) / shape.capacity == shape.elementSize,
-      UInt64(slots.count) % shape.capacity == 0
+    guard shape.kind == .ring,
+      let plan = ProbeMapBackingPlan(shape: shape, cpus: 1, byteQuota: byteQuota),
+      slots.baseAddress != nil, UInt64(slots.count) == plan.bytes
     else { return nil }
     self.capacity = shape.capacity
     self.recordBytes = Int(shape.elementSize)

@@ -40,7 +40,7 @@ public func userTraceShape(
   }
   if kind == .end && (nameBytes != 0 || argsBytes != 0) { return false }
   if kind != .flow && phase != 0 { return false }
-  if kind == .flow && phase > 2 { return false }
+  if kind == .flow && (phase > 2 || argsBytes != 0) { return false }
   if kind != .end && nameBytes == 0 { return false }
   return argsBytes
     <= UserTraceLayout.recordBytes - UserTraceLayout.payloadBase - categoryBytes - nameBytes
@@ -67,7 +67,10 @@ func userTraceByte(
   let payload = index - UserTraceLayout.payloadBase
   if payload < categoryBytes { return categoryByte(payload) }
   if payload < categoryBytes + nameBytes { return nameByte(payload - categoryBytes) }
-  return argsByte(payload - categoryBytes - nameBytes)
+  if payload < categoryBytes + nameBytes + argsBytes {
+    return argsByte(payload - categoryBytes - nameBytes)
+  }
+  return 0
 }
 
 public func encodeUserTraceRecord(
@@ -79,9 +82,8 @@ public func encodeUserTraceRecord(
   _ put: (UInt64, UInt8) -> Void
 ) -> Bool {
   if !userTraceShape(kind, categoryBytes, nameBytes, argsBytes, phase) { return false }
-  let used = UserTraceLayout.payloadBase + categoryBytes + nameBytes + argsBytes
   var index: UInt64 = 0
-  while index < used {
+  while index < UserTraceLayout.recordBytes {
     put(
       index,
       userTraceByte(
@@ -115,6 +117,12 @@ public func parseUserTraceRecord(
     value |= UInt64(get(16 + index)) << (index * 8)
     index += 1
   }
+  let paddingStart = UserTraceLayout.payloadBase + categoryBytes + nameBytes + argsBytes
+  index = paddingStart
+  while index < UserTraceLayout.recordBytes {
+    if get(index) != 0 { return nil }
+    index += 1
+  }
   let categoryOffset = UserTraceLayout.payloadBase
   let nameOffset = categoryOffset + categoryBytes
   let argsOffset = nameOffset + nameBytes
@@ -126,21 +134,31 @@ public func parseUserTraceRecord(
 }
 
 public enum UserTraceWriteResult {
-  case disabled, invalid, full, stored
+  case disabled, wrongThread, invalid, full, stored
 }
 
 // A disabled category costs exactly this boolean test: no timestamp, content
-// evaluation, ring validation or slot reservation. The writer is the only
-// producer on its thread; tail is shared and untrusted.
-public struct UserTraceProducer {
+// evaluation, ring validation, thread comparison or slot reservation. The
+// producer is bound to exactly one thread; an enabled wrong-thread write is
+// rejected before timestamp or content evaluation. Tail is shared and
+// untrusted. Every fixed slot is written in full so reused padding cannot
+// carry bytes from an older record.
+public struct UserTraceProducer: ~Copyable {
+  public let thread: UInt64
   private var cursor: RingCursor
   public var dropped: UInt64 { cursor.dropped }
   public var produced: UInt64 { cursor.produced }
 
-  public init(capacity: UInt64) { cursor = RingCursor(capacity: capacity) }
+  public init?(thread: UInt64, capacity: UInt64) {
+    guard capacity >= 64, capacity <= 65_536,
+      (capacity & (capacity - 1)) == 0
+    else { return nil }
+    self.thread = thread
+    cursor = RingCursor(capacity: capacity)
+  }
 
   public mutating func write(
-    enabled: Bool, _ monotonic: () -> UInt64, _ kind: UserTraceKind,
+    enabled: Bool, currentThread: UInt64, _ monotonic: () -> UInt64, _ kind: UserTraceKind,
     _ value: UInt64, _ phase: UInt8,
     _ categoryBytes: UInt64, _ categoryByte: (UInt64) -> UInt8,
     _ nameBytes: UInt64, _ nameByte: (UInt64) -> UInt8,
@@ -150,12 +168,12 @@ public struct UserTraceProducer {
     publish: (UInt64) -> Void
   ) -> UserTraceWriteResult {
     if !enabled { return .disabled }
+    if currentThread != thread { return .wrongThread }
     if !userTraceShape(kind, categoryBytes, nameBytes, argsBytes, phase) { return .invalid }
     guard let slot = cursor.reserve(tail()) else { return .full }
     let time = monotonic()
-    let used = UserTraceLayout.payloadBase + categoryBytes + nameBytes + argsBytes
     var index: UInt64 = 0
-    while index < used {
+    while index < UserTraceLayout.recordBytes {
       writeByte(
         slot, index,
         userTraceByte(
