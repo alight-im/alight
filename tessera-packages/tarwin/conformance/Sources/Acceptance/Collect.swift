@@ -120,6 +120,7 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
   }
   for limit in limitRequirements where required.contains(limit.key) {
     lines.append("limit\t" + limit.row)
+    lines.append(limitEvidenceRow(limit))
   }
   for fuzz in fuzzRequirements where required.contains(fuzz.key) {
     lines.append(fuzz.row)

@@ -8,14 +8,17 @@ func makeLimitCapture(
   collectionField: String? = nil, boundary: String? = nil, beyond: String? = nil,
   lower: String = "64", upper: String = "65536", below: String = "63",
   above: String = "65537", nonPower: String = "96", cleanup: String = "complete",
-  partial: String = "none", overrideState: String? = nil, terminator: Bool = true
+  partial: String = "none", overrideState: String? = nil,
+  concurrentActors: String = "2", concurrentUse: String = "exercised",
+  concurrentOvercommit: String = "none", concurrentCleanup: String = "complete",
+  terminator: Bool = true
 ) throws {
   let requirement = try #require(limitRequirements.first { $0.key == key })
   let needsOverride =
     key == "limits.threads-policy" || key == "limits.handles-policy"
     || key == "limits.queue-option"
   var lines = [
-    "tarwin-limit-health\tv1\t26.11.1",
+    "tarwin-limit-health\tv2\t26.11.1",
     "collection\t" + (collectionField ?? collection.uuidString),
     "key\t" + key,
     "arch\t" + ref.arch,
@@ -40,6 +43,10 @@ func makeLimitCapture(
     "override\t" + (overrideState ?? (needsOverride ? "exercised" : "not-applicable")),
     "cleanup\t" + cleanup,
     "partial-success\t" + partial,
+    "concurrent-actors\t" + concurrentActors,
+    "concurrent-use\t" + concurrentUse,
+    "concurrent-overcommit\t" + concurrentOvercommit,
+    "concurrent-cleanup\t" + concurrentCleanup,
   ]
   if terminator { lines.append("end\ttarwin-limit-health") }
   lines.append("raw target counter output follows")
@@ -88,6 +95,25 @@ private func limitFixture() throws -> (URL, Reference, UUID) {
     root: root, ref: ref, key: "limits.handles-policy", collection: id,
     overrideState: "not-applicable")
   #expect(suiteVerdict(root: root.path, ref: ref, key: "limits.handles-policy", collection: id) == .missed)
+}
+
+@Test func limitPassRequiresConcurrentUseWithoutOvercommitOrLeak() throws {
+  let (root, ref, id) = try limitFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let key = "limits.timers"
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .passed)
+
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, concurrentActors: "1")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, concurrentUse: "not-exercised")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, concurrentOvercommit: "present")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, concurrentCleanup: "incomplete")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, concurrentActors: "many")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
 }
 
 @Test func ringRangePassRequiresBothEndsRejectionOutsideAndANonPower() throws {

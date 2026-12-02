@@ -1,4 +1,5 @@
 import TarwinPower
+import TarwinTime
 import Testing
 
 // §34.1 power suite: wake locks/sources and thermal policy mechanism pins.
@@ -617,6 +618,57 @@ private func withThermalZones<Result>(
       guard case .admitted = drainedAdmission else {
         Issue.record("a drained wake timer still blocked suspend-to-idle")
         return
+      }
+    }
+  }
+}
+
+@Test func ordinaryWakeMarkedTimerPlanIsPartOfSuspendAdmission() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  var timerSlots = [TimerSlot](repeating: TimerSlot(), count: 1)
+  try timerSlots.withUnsafeMutableBufferPointer { storage in
+    guard var timers = OneShotTimers(
+      storage: storage, identity: 71, domain: .boot, wakesSystem: true)
+    else {
+      Issue.record("wake-capable timer queue rejected fixed storage")
+      return
+    }
+    let start = try #require(clock.read(counter: 0))
+    #expect(
+      timers.arm(
+        deadline: 100, at: start, tolerance: .strict, cookie: 55, wakeSource: true) != nil)
+    let dueTime = try #require(clock.read(counter: 100))
+    let duePlan = timers.nextWake(clock: clock, counter: 100, preparingSleep: true)
+    #expect(duePlan == .atBoot(100))
+
+    let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+    gate.initialize(to: WakeGate())
+    defer {
+      gate.deinitialize(count: 1)
+      gate.deallocate()
+    }
+    withWakeLocks(0) { locks in
+      withSystemSleepHarness(nodes: 0, dependencies: [], gate: UnsafePointer(gate)) {
+        controller, alarms in
+        // A wake-marked ordinary timer whose latest wake instant has arrived
+        // is already a wake source. System sleep must drain it before entry,
+        // exactly as for a Power.scheduleWake alarm.
+        #expect(
+          controller.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: duePlan,
+            now: dueTime.boot,
+            expired: { _ in Issue.record("unexpected wake-lock expiry") }) == .blocked)
+        #expect(timers.takeDue(at: dueTime) == 55)
+        let drainedPlan = timers.nextWake(clock: clock, counter: 100, preparingSleep: true)
+        #expect(drainedPlan == .none)
+        guard case .admitted = controller.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: drainedPlan,
+          now: dueTime.boot,
+          expired: { _ in Issue.record("unexpected wake-lock expiry") })
+        else {
+          Issue.record("a drained ordinary wake timer still blocked suspend-to-idle")
+          return
+        }
       }
     }
   }

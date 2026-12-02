@@ -38,6 +38,37 @@ import Testing
   #expect(rows["limits.probe-map-entries"] == "limits.probe-map-entries\tmaximum\t16777216\t-\tentries-per-map")
 }
 
+@Test func limitDefinitionsSealTheHealthV2EvidencePopulation() throws {
+  let ref = try #require(qemuSuiteReference("qemu-suite\taarch64\tvirt\ttrain\tno\tno"))
+  let text = requiredDefinitions(ref, run: UUID())
+  let rows = text.components(separatedBy: "\n").filter { $0.hasPrefix("limit-evidence\t") }
+  #expect(rows.count == limitRequirements.count)
+  #expect(Set(rows).count == rows.count)
+  for requirement in limitRequirements {
+    let row = try #require(rows.first { $0.hasPrefix("limit-evidence\t" + requirement.key + "\t") })
+    let fields = row.components(separatedBy: "\t")
+    #expect(fields.count == 5)
+    #expect(fields[2] == "tarwin-limit-health" && fields[3] == "v2")
+    let names = fields[4].components(separatedBy: ",")
+    #expect(Array(names.prefix(6)) == ["collection", "key", "arch", "build", "rule", "unit"])
+    if requirement.rule == "maximum" {
+      #expect(names.contains("boundary-accepted") && names.contains("beyond-rejected"))
+      #expect(!names.contains("non-power-rejected"))
+    } else {
+      #expect(names.contains("lower-boundary-accepted") && names.contains("upper-boundary-accepted"))
+      #expect(names.contains("below-range-rejected") && names.contains("above-range-rejected"))
+      #expect(names.contains("non-power-rejected"))
+    }
+    for required in [
+      "override", "cleanup", "partial-success", "concurrent-actors", "concurrent-use",
+      "concurrent-overcommit", "concurrent-cleanup",
+    ] {
+      #expect(names.contains(required), Comment(rawValue: requirement.key + ": " + required))
+    }
+    #expect(Set(names).count == names.count)
+  }
+}
+
 @Test func suiteCatalogCoversSchedulingMechanismsAndEveryTrainDecision() {
   let keys = cases()
   #expect(keys.contains("sched.kernel-floating-point"))

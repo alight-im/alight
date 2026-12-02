@@ -46,9 +46,11 @@ quiet-time policy across worker generations remains a composition concern.
 5. Neighbor discovery now has RFC 4861-style unreachability detection:
    stale mappings remain usable through delay, unicast probes are bounded,
    failures remove the entry and upper-layer forward progress refreshes an
-   existing mapping. Remaining boundaries are no RFC 7217 identifiers, no
-   temporary addresses, and deliberately restrictive unsolicited-cache
-   update policy.
+   existing mapping. Router solicitation scheduling is runtime-owned:
+   activation starts a bounded three-transmission exchange, wire
+   backpressure cannot spin it, and a valid advertisement ends it.
+   Remaining boundaries are no RFC 7217 identifiers, no temporary
+   addresses, and deliberately restrictive unsolicited-cache update policy.
 6. IGMPv2/MLDv1 only: no v3/v2 source filtering, no querier election, no
    multicast routing.
 7. UDP GSO/GRO is integrated at the worker and ring metadata level:

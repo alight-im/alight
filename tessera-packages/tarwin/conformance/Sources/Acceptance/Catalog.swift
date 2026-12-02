@@ -148,6 +148,35 @@ let limitRequirements = [
 
 private let limitCases = limitRequirements.map(\.key)
 
+// The adapter must not transcribe the health-prefix contract from prose. The
+// sealed definitions therefore carry the exact header/version and field
+// population for every limit. The numeric field names differ between a plain
+// maximum and the ring's inclusive power-of-two range; the strict parser still
+// binds their values to the decimal boundaries in the corresponding `limit`
+// row rather than trusting the capture.
+func limitEvidenceFields(_ rule: String) -> String {
+  let identity = ["collection", "key", "arch", "build", "rule", "unit"]
+  let numeric =
+    rule == "maximum"
+    ? ["boundary-accepted", "beyond-rejected"]
+    : [
+      "lower-boundary-accepted", "upper-boundary-accepted", "below-range-rejected",
+      "above-range-rejected", "non-power-rejected",
+    ]
+  let health = [
+    "override", "cleanup", "partial-success", "concurrent-actors", "concurrent-use",
+    "concurrent-overcommit", "concurrent-cleanup",
+  ]
+  return (identity + numeric + health).joined(separator: ",")
+}
+
+func limitEvidenceRow(_ requirement: LimitRequirement) -> String {
+  [
+    "limit-evidence", requirement.key, "tarwin-limit-health", "v2",
+    limitEvidenceFields(requirement.rule),
+  ].joined(separator: "\t")
+}
+
 struct FuzzRequirement {
   let key, method, surface, mutations, inputs, evidence, failure: String
 

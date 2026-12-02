@@ -87,7 +87,10 @@ let package = Package(
       path: "tests/HypervisorConformanceTests"),
     .testTarget(
       name: "PowerConformanceTests",
-      dependencies: [.product(name: "TarwinPower", package: "tarwin-power")],
+      dependencies: [
+        .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
+      ],
       path: "tests/PowerConformanceTests"),
     .testTarget(
       name: "BootConformanceTests",

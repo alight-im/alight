@@ -67,6 +67,69 @@ final class NdRuntimeTests: XCTestCase {
     XCTAssertNotNil(v6Runtime().routerSolicitation())
   }
 
+
+  func testRouterSolicitationsFollowActivationSchedule() {
+    let rt = v6Runtime()
+    var frames: [[UInt8]] = []
+    XCTAssertEqual(rt.startRouterSolicitations(at: 1_000_000_000), 1_000_000_000)
+    _ = rt.service(at: 1_000_000_000) { frames.append($0); return true }
+    XCTAssertEqual(frames.count, 1)
+    XCTAssertEqual(frames[0][54], 133)
+    XCTAssertEqual(Array(frames[0][38..<54]), [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+
+    let beforeDeadline = rt.service(at: 4_999_999_999) { frames.append($0); return true }
+    XCTAssertEqual(beforeDeadline, 5_000_000_000)
+    XCTAssertEqual(frames.count, 1)
+
+    let secondDeadline = rt.service(at: 5_000_000_000) { frames.append($0); return true }
+    XCTAssertEqual(frames.count, 2)
+    XCTAssertEqual(secondDeadline, 9_000_000_000)
+
+    XCTAssertNil(rt.service(at: 9_000_000_000) { frames.append($0); return true })
+    XCTAssertEqual(frames.count, 3)
+    XCTAssertNil(rt.service(at: 13_000_000_000) { frames.append($0); return true })
+    XCTAssertEqual(frames.count, 3)
+  }
+
+  func testRouterSolicitationInitialDelayAndPublicationBackpressure() {
+    let rt = v6Runtime()
+    var accepted = 0
+    XCTAssertNil(rt.startRouterSolicitations(at: 10, delayNs: 1_000_000_001))
+    XCTAssertEqual(rt.startRouterSolicitations(at: 10, delayNs: 900_000_000), 900_000_010)
+    XCTAssertEqual(accepted, 0)
+    XCTAssertEqual(rt.service(at: 900_000_009) { _ in accepted += 1; return false }, 900_000_010)
+    XCTAssertEqual(accepted, 0)
+    XCTAssertEqual(rt.service(at: 900_000_010) { _ in accepted += 1; return false }, 4_900_000_010)
+    XCTAssertEqual(accepted, 1)
+    // Interface backpressure is not a transmission: the three-send budget is
+    // not consumed, but the retry waits instead of spinning the network task.
+    XCTAssertEqual(rt.service(at: 900_000_011) { _ in accepted += 1; return false }, 4_900_000_010)
+    XCTAssertEqual(accepted, 1)
+    XCTAssertEqual(rt.service(at: 4_900_000_010) { _ in accepted += 1; return true }, 8_900_000_010)
+    XCTAssertEqual(accepted, 2)
+  }
+
+  func testValidRouterAdvertisementStopsSolicitationExchange() {
+    let rt = v6Runtime()
+    var solicitations = 0
+    XCTAssertEqual(rt.startRouterSolicitations(at: 0), 0)
+    _ = rt.service(at: 0) { frame in
+      if frame[54] == 133 { solicitations += 1 }
+      return true
+    }
+    XCTAssertEqual(solicitations, 1)
+    let routerIp: [UInt8] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]
+    XCTAssertTrue(rt.inputFrame(raFrame(routerMac: [2, 0, 0, 0, 0, 9], routerIp: routerIp), at: 1) {
+      _ in true
+    })
+    _ = rt.service(at: 4_000_000_000) { frame in
+      if frame[54] == 133 { solicitations += 1 }
+      return true
+    }
+    XCTAssertEqual(solicitations, 1)
+    XCTAssertNil(rt.startRouterSolicitations(at: 4_000_000_000))
+  }
+
   private func raFrame(routerMac: [UInt8], routerIp: [UInt8]) -> [UInt8] {
     var body: [UInt8] = [134, 0, 0, 0, 64, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0]
     body += [1, 1] + routerMac
