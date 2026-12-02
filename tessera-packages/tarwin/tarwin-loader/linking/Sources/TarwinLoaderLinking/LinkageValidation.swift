@@ -104,6 +104,33 @@ private func writableFileBacked(
   writableFileBackedOffset(image, file: file, start: start, bytes: bytes) != nil
 }
 
+/// The file offset of an image extent in the file-backed part of the image's
+/// RELRO header, at the same image displacement. A load-time TLS slot is
+/// read-only after relocation sealing, so being writable during staging is
+/// only half of its placement proof: the same bytes must also be RELRO.
+private func relroFileBackedOffset(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, start: UInt64, bytes: UInt64
+) -> Int? {
+  let headers = image.programHeaders
+  guard headers.lowerBound >= 0, headers.upperBound <= file.count, headers.count % 56 == 0
+  else { return nil }
+  for header in stride(from: headers.lowerBound, to: headers.upperBound, by: 56) {
+    guard little32(file, header) == 0x6474_e552 else { continue }
+    let virtualAddress = little64(file, header + 16)
+    let fileOffset = little64(file, header + 8)
+    let fileBytes = little64(file, header + 32)
+    guard start >= virtualAddress else { continue }
+    let offset = start - virtualAddress
+    guard imageContains(fileBytes, offset, bytes), fileOffset <= UInt64.max - offset
+    else { continue }
+    let at = fileOffset + offset
+    guard at <= UInt64(Int.max), imageContains(UInt64(file.count), at, bytes)
+    else { return nil }
+    return Int(at)
+  }
+  return nil
+}
+
 // The type-tag rules of the loader-record wire format. These values are
 // reserved because their encodings would be ambiguous with the architecture's
 // landing-pad instructions rather than because one machine happens not to use
@@ -192,10 +219,13 @@ private func authenticatedRelocationTargetsValid(
   return true
 }
 
-/// Validate the symbol operand of every TLS-offset relocation. The wire
-/// measures the operand from the start of this image's PT_TLS block, so an
-/// image without a template can have no TLS relocation and an offset at or
-/// beyond the template's memory size names no byte of the block. Only the
+/// Validate the destination and symbol operand of every TLS-offset
+/// relocation. The wire measures the operand from the start of this image's
+/// PT_TLS block, so an image without a template can have no TLS relocation and
+/// an offset at or beyond the template's memory size names no byte of the
+/// block. The destination is the load-time resolution slot IMAGE-WIRE
+/// requires: file-backed writable data before staging and RELRO at the same
+/// displacement after sealing, never merely ordinary writable data. Only the
 /// process layout can turn a valid symbol offset into the signed TP-relative
 /// value the applier writes.
 private func tlsRelocationSymbolsValid(
@@ -213,7 +243,13 @@ private func tlsRelocationSymbolsValid(
   case .template(let template):
     for index in 0..<Int(table.count) {
       let record = table.bytes.lowerBound + index * 16
-      guard little64(section, record + 8) < template.memoryBytes else { return false }
+      let slot = little64(section, record)
+      guard slot & 7 == 0,
+        let writableAt = writableFileBackedOffset(image, file: file, start: slot, bytes: 8),
+        let relroAt = relroFileBackedOffset(image, file: file, start: slot, bytes: 8),
+        writableAt == relroAt,
+        little64(section, record + 8) < template.memoryBytes
+      else { return false }
     }
     return true
   }
