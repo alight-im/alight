@@ -703,6 +703,13 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/Firmware
 # shape as the architecture probes beside them, but enter idle through the
 # production power ports the kernel composition uses.
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/Tests/Aarch64IdleProbe/run.sh" aarch64-none-none-elf
+# The aarch64 performance port is the memory-mapped analogue of the rv64
+# probe below: mapping admission, every access width, read-merge-write field
+# preservation, refusal before partial writes and maximum-before-desired
+# write order all execute through the production embedded port on QEMU's
+# virt machine, with ordinary RAM standing in for the channel registers the
+# machine does not implement.
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/Tests/Aarch64PerformanceProbe/run.sh" aarch64-none-none-elf
 # The terminal power transitions are boot-chain integration evidence of the
 # same machine boundary: PSCI SYSTEM_RESET, and SYSTEM_RESET2 where the
 # firmware plane implements it, re-enter the real aarch64 entry object with
