@@ -135,7 +135,25 @@ required before deflation. With MUST_TELL_HOST a deflating page remains
 unusable until its exact deflate acknowledgement; without it the page becomes
 usable at publication as the virtio specification permits. `actual` changes
 only on acknowledgement and outstanding inflates count against the UInt32 wire
-ceiling before submission. The split-ring publication, DMA pinning, config
-`num_pages` policy, page poisoning, statistics, free-page hinting/reporting and
-the memory manager's page selection remain integration obligations; no QTest
-or reset-interaction evidence is claimed for this ledger yet.
+ceiling before submission.
+
+The same ledger implements the ownership half of free-page reporting
+(VIRTIO_BALLOON_F_PAGE_REPORTING, DV-073). Reporting is admitted only when the
+feature was negotiated; reports carry full guest physical page addresses rather
+than the traditional queue's UInt32 PFN wire form, never overlap ballooned or
+otherwise busy pages, and remain unusable until the exact report operation is
+acknowledged. A failed atomic publication rolls every page back.
+
+Page-poison ownership is explicit as well. A poisoned report is admitted only
+with a caller-supplied preparation callback for every page before the report
+reaches the queue; without the feature, reported pages are treated as
+uninitialized memory after acknowledgement. An acknowledged deflated page is
+not reusable until its exact poison write succeeds, while a
+no-MUST_TELL_HOST deflate accepts that write in its exact outstanding
+operation because virtio permits early reuse. Validation is indexed by page
+and benchmarked flat beside a 4,096-page unrelated balloon population. The
+split-ring publication and DMA pinning of the report pages, the poison memory
+writes themselves, configuration `num_pages` policy, statistics, free-page
+hinting and the memory manager's page selection remain integration
+obligations; no QTest or reset-interaction evidence is claimed for this
+ledger yet.

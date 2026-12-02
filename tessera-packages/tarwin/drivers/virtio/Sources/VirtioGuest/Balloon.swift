@@ -21,15 +21,40 @@ public struct VirtioBalloonSubmission: Equatable {
   }
 }
 
+/// One atomic free-page-reporting publication. Unlike inflate/deflate, the
+/// reporting queue does not carry a little-endian PFN array: every page is
+/// itself one scatter-gather element whose guest physical address the device
+/// already knows. The transport may coalesce adjacent elements into larger
+/// extents; ownership accounting remains exact at the virtio 4 KiB page
+/// granularity.
+public struct VirtioBalloonPageReportSubmission: Equatable {
+  public let operation: VirtioBalloonOperation
+  public let physicalAddresses: [UInt64]
+  public var byteCount: UInt64 { UInt64(physicalAddresses.count) * 4096 }
+
+  init(operation: VirtioBalloonOperation, physicalAddresses: [UInt64]) {
+    self.operation = operation
+    self.physicalAddresses = physicalAddresses
+  }
+}
+
 private enum BalloonPageState: Equatable {
   case inflating(VirtioBalloonOperation)
   case ballooned
   case deflating(VirtioBalloonOperation)
+  /// A page whose poison was written while its no-MUST_TELL_HOST deflate was
+  /// outstanding. It remains tied to the exact operation until acknowledgement.
+  case deflatingPoisoned(VirtioBalloonOperation)
+  /// A deflate the device has acknowledged whose poison still has to be
+  /// written before the memory manager may reuse the page.
+  case deflatedRequiringPoison
+  case reporting(VirtioBalloonOperation)
 }
 
 private enum BalloonOperationKind: Equatable {
   case inflate
   case deflate
+  case report
 }
 
 public struct VirtioBalloonLedger {
@@ -37,12 +62,24 @@ public struct VirtioBalloonLedger {
   public private(set) var actual: UInt32 = 0
   private var nextOperation: UInt64 = 0
   private var pendingInflateCount: UInt32 = 0
-  private var pages: [UInt32: BalloonPageState] = [:]
-  private var operations: [VirtioBalloonOperation: (kind: BalloonOperationKind, pages: [UInt32])] =
+  private var pages: [UInt64: BalloonPageState] = [:]
+  private var operations: [VirtioBalloonOperation: (kind: BalloonOperationKind, pages: [UInt64])] =
     [:]
+  /// Whether VIRTIO_BALLOON_F_PAGE_REPORTING was negotiated. The reporting
+  /// methods fail closed when it was not; a queue that does not exist cannot
+  /// become a covert ownership-transfer path.
+  public let pageReporting: Bool
+  /// Whether VIRTIO_BALLOON_F_PAGE_POISON was negotiated. When it was, a
+  /// report is admitted only with an explicit preparation callback and a
+  /// deflated page becomes reusable only through `prepareDeflatedPageForReuse`;
+  /// those callbacks are where the compositor writes the negotiated poison
+  /// value before memory reuse or publication.
+  public let pagePoison: Bool
 
-  public init(mustTellHost: Bool) {
+  public init(mustTellHost: Bool, pageReporting: Bool = false, pagePoison: Bool = false) {
     self.mustTellHost = mustTellHost
+    self.pageReporting = pageReporting
+    self.pagePoison = pagePoison
   }
 
   /// Validate physical addresses and encode their virtio PFN array as little
@@ -71,14 +108,15 @@ public struct VirtioBalloonLedger {
   public func mayUse(physicalAddress: UInt64) -> Bool {
     guard physicalAddress & 0xfff == 0 else { return false }
     let shifted = physicalAddress >> 12
-    guard shifted <= UInt64(UInt32.max) else { return false }
-    switch pages[UInt32(shifted)] {
+    switch pages[shifted] {
     case nil:
       return true
-    case .inflating, .ballooned:
+    case .inflating, .ballooned, .reporting, .deflatedRequiringPoison:
       return false
     case .deflating:
-      return !mustTellHost
+      return !mustTellHost && !pagePoison
+    case .deflatingPoisoned:
+      return true
     }
   }
 
@@ -92,7 +130,7 @@ public struct VirtioBalloonLedger {
     guard let pfns = Self.validateNewInflate(physicalAddresses: physicalAddresses, pages: pages),
       UInt64(actual) + UInt64(pendingInflateCount) + UInt64(pfns.count) <= UInt64(UInt32.max)
     else { return nil }
-    return submit(kind: .inflate, pfns: pfns, publish: publish)
+    return submit(kind: .inflate, pfns: pfns.map(UInt64.init), publish: publish)
   }
 
   /// Mark already inflated pages for withdrawal and publish their PFN array.
@@ -106,9 +144,9 @@ public struct VirtioBalloonLedger {
     else { return nil }
     var seen = Set<UInt32>()
     for pfn in pfns {
-      guard seen.insert(pfn).inserted, pages[pfn] == .ballooned else { return nil }
+      guard seen.insert(pfn).inserted, pages[UInt64(pfn)] == .ballooned else { return nil }
     }
-    return submit(kind: .deflate, pfns: pfns, publish: publish)
+    return submit(kind: .deflate, pfns: pfns.map(UInt64.init), publish: publish)
   }
 
   /// Apply the device acknowledgement for the exact inflate operation. A stale
@@ -128,15 +166,117 @@ public struct VirtioBalloonLedger {
 
   /// Apply the device acknowledgement for the exact deflate operation. The
   /// pages return to ordinary guest memory only here when MUST_TELL_HOST was
-  /// negotiated; without it `mayUse` already became true at publication.
+  /// negotiated; without it `mayUse` can become true at publication. When
+  /// page poison was negotiated, acknowledgement alone is still not reuse
+  /// authority: the page first enters `deflatedRequiringPoison` unless its
+  /// poison was already written for a no-MUST_TELL_HOST early reuse.
   @discardableResult
   public mutating func acknowledgeDeflate(_ operation: VirtioBalloonOperation) -> Bool {
     guard let record = operations[operation], record.kind == .deflate,
-      record.pages.allSatisfy({ pages[$0] == .deflating(operation) }),
+      record.pages.allSatisfy({
+        pages[$0] == .deflating(operation) || pages[$0] == .deflatingPoisoned(operation)
+      }),
       actual >= UInt32(record.pages.count)
     else { return false }
-    for pfn in record.pages { pages.removeValue(forKey: pfn) }
+    for pfn in record.pages {
+      if pagePoison, pages[pfn] == .deflating(operation) {
+        pages[pfn] = .deflatedRequiringPoison
+      } else {
+        pages.removeValue(forKey: pfn)
+      }
+    }
     actual -= UInt32(record.pages.count)
+    operations.removeValue(forKey: operation)
+    return true
+  }
+
+  /// Write the negotiated poison value before reusing a deflated page. With
+  /// MUST_TELL_HOST the page must already have been acknowledged; without it
+  /// the virtio specification permits reuse while the deflate is outstanding,
+  /// so preparation is accepted in that exact operation state and retained
+  /// until acknowledgement. The callback is the memory owner's actual write;
+  /// this ledger never treats the call itself as evidence of success.
+  @discardableResult
+  public mutating func prepareDeflatedPageForReuse(
+    physicalAddress: UInt64, writePoison: (UInt64) -> Bool
+  ) -> Bool {
+    guard pagePoison, physicalAddress & 0xfff == 0 else { return false }
+    let pfn = physicalAddress >> 12
+    switch pages[pfn] {
+    case .deflatedRequiringPoison:
+      guard writePoison(physicalAddress) else { return false }
+      pages.removeValue(forKey: pfn)
+      return true
+    case .deflating(let operation) where !mustTellHost:
+      guard writePoison(physicalAddress) else { return false }
+      pages[pfn] = .deflatingPoisoned(operation)
+      return true
+    default:
+      return false
+    }
+  }
+
+  /// Publish one batch of free pages on the reporting queue. Reported pages
+  /// are not balloon pages and do not change `actual`, but they are equally
+  /// unusable until the exact report is acknowledged: the device may discard
+  /// their contents while the report is outstanding. Validation and rollback
+  /// are atomic in the same way as inflate/deflate publication. With page
+  /// poison negotiated, `prepareForReport` is mandatory and must write the
+  /// poison value to the page; without poison the caller must treat every
+  /// reported page as uninitialized memory after acknowledgement.
+  public mutating func submitPageReport(
+    physicalAddresses: [UInt64], prepareForReport: ((UInt64) -> Bool)? = nil,
+    publish: (VirtioBalloonPageReportSubmission) -> Bool
+  ) -> VirtioBalloonOperation? {
+    guard pageReporting, !physicalAddresses.isEmpty,
+      UInt64(physicalAddresses.count) <= UInt64.max / 4096, nextOperation != UInt64.max,
+      !pagePoison || prepareForReport != nil
+    else { return nil }
+    var seen = Set<UInt64>()
+    seen.reserveCapacity(physicalAddresses.count)
+    for address in physicalAddresses {
+      guard address & 0xfff == 0, address <= UInt64.max - 4095,
+        seen.insert(address).inserted, pages[address >> 12] == nil
+      else { return nil }
+    }
+
+    nextOperation += 1
+    let operation = VirtioBalloonOperation(rawValue: nextOperation)
+    let submission = VirtioBalloonPageReportSubmission(
+      operation: operation, physicalAddresses: physicalAddresses)
+    let pfns = physicalAddresses.map { $0 >> 12 }
+    for pfn in pfns { pages[pfn] = .reporting(operation) }
+    operations[operation] = (.report, pfns)
+
+    func rollBack() {
+      for pfn in pfns { pages.removeValue(forKey: pfn) }
+      operations.removeValue(forKey: operation)
+    }
+    if let prepareForReport {
+      for address in physicalAddresses {
+        guard prepareForReport(address) else {
+          rollBack()
+          return nil
+        }
+      }
+    }
+    guard publish(submission) else {
+      rollBack()
+      return nil
+    }
+    return operation
+  }
+
+  /// Apply the device acknowledgement for the exact free-page report. Only
+  /// acknowledgement returns reported pages to ordinary guest memory; no
+  /// deflate-style device notification is needed because page reporting has
+  /// no inverse queue.
+  @discardableResult
+  public mutating func acknowledgePageReport(_ operation: VirtioBalloonOperation) -> Bool {
+    guard let record = operations[operation], record.kind == .report,
+      record.pages.allSatisfy({ pages[$0] == .reporting(operation) })
+    else { return false }
+    for pfn in record.pages { pages.removeValue(forKey: pfn) }
     operations.removeValue(forKey: operation)
     return true
   }
@@ -156,24 +296,25 @@ public struct VirtioBalloonLedger {
   }
 
   private static func validateNewInflate(
-    physicalAddresses: [UInt64], pages: [UInt32: BalloonPageState]
+    physicalAddresses: [UInt64], pages: [UInt64: BalloonPageState]
   ) -> [UInt32]? {
     guard let pfns = pageFrameNumbers(physicalAddresses: physicalAddresses) else { return nil }
     var seen = Set<UInt32>()
     for pfn in pfns {
-      guard seen.insert(pfn).inserted, pages[pfn] == nil else { return nil }
+      guard seen.insert(pfn).inserted, pages[UInt64(pfn)] == nil else { return nil }
     }
     return pfns
   }
 
   private mutating func submit(
-    kind: BalloonOperationKind, pfns: [UInt32],
+    kind: BalloonOperationKind, pfns: [UInt64],
     publish: (VirtioBalloonSubmission) -> Bool
   ) -> VirtioBalloonOperation? {
     guard nextOperation != UInt64.max else { return nil }
     nextOperation += 1
     let operation = VirtioBalloonOperation(rawValue: nextOperation)
-    let submission = VirtioBalloonSubmission(operation: operation, pageFrameNumbers: pfns)
+    let submission = VirtioBalloonSubmission(
+      operation: operation, pageFrameNumbers: pfns.map { UInt32($0) })
 
     for pfn in pfns {
       pages[pfn] = kind == .inflate ? .inflating(operation) : .deflating(operation)
@@ -182,10 +323,10 @@ public struct VirtioBalloonLedger {
 
     guard publish(submission) else {
       for pfn in pfns {
-        if kind == .inflate {
-          pages.removeValue(forKey: pfn)
-        } else {
+        if kind == .deflate {
           pages[pfn] = .ballooned
+        } else {
+          pages.removeValue(forKey: pfn)
         }
       }
       operations.removeValue(forKey: operation)

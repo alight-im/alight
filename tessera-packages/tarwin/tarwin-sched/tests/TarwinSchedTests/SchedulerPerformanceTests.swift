@@ -33,6 +33,35 @@ final class SchedulerPerformanceTests: XCTestCase {
     }
   }
 
+  /// Mixed-class probes must not enumerate every lower-class resident on
+  /// every dispatch merely to prove that no starvation bound is close. The
+  /// synthetic time span stays far below the 100 ms Default bound while the
+  /// resident set contains all three starvation-sensitive classes.
+  func testMixedClassStarvationProbeBenchmarkAtFullResidentSet() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertNotNil(heart.wake(1, now: 0))
+    for id in UInt64(2)...UInt64(64) {
+      let qos = switch id % 3 {
+      case 0: SchedClass.normal
+      case 1: SchedClass.utility
+      default: SchedClass.background
+      }
+      XCTAssertTrue(heart.create(id: id, qos: qos))
+      XCTAssertNotNil(heart.wake(id, now: 0))
+    }
+    XCTAssertEqual(heart.running, 1)
+
+    var now = UInt64(1_000)
+    measure {
+      for _ in 0..<1_024 {
+        now += 100
+        _ = heart.dispatch(now: now)
+      }
+    }
+    XCTAssertEqual(heart.running, 1)
+  }
+
   /// Frequency utilization sampling is on the same timer path as frequency
   /// selection. It must stay constant at the full per-CPU resident-set limit:
   /// the cumulative counter makes thread history, migration and teardown

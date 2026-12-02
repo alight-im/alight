@@ -1,0 +1,292 @@
+import Testing
+@testable import TarwinArchAarch64
+
+private func itsTyper(
+  physicalLPIs: Bool = true, pta: Bool = true,
+  deviceIDBits: UInt8 = 20, interruptIDBits: UInt8 = 16,
+  cil: Bool = true, cidBitsMinus1: UInt64 = 3
+) -> ArmGICITSTyper {
+  var raw: UInt64 = 0
+  if physicalLPIs { raw |= 1 }
+  raw |= UInt64(7) << 4 // ITT entry size 8
+  raw |= UInt64(interruptIDBits - 1) << 8
+  raw |= UInt64(deviceIDBits - 1) << 13
+  if pta { raw |= 1 << 19 }
+  if cil { raw |= UInt64(1) << 36 } else { raw |= cidBitsMinus1 << 32 }
+  return ArmGICITSTyper(rawValue: raw)
+}
+
+@Test func itsTyperDecodesExactWidthsAndForms() {
+  let typer = itsTyper()
+  #expect(typer.supportsPhysicalLPIs)
+  #expect(typer.ittEntrySize == 8)
+  #expect(typer.deviceIDBits == 20)
+  #expect(typer.interruptIDBits == 16)
+  #expect(typer.targetsArePhysicalAddresses)
+  #expect(typer.collectionIDLimit16)
+  #expect(typer.collectionIDBits == 16)
+
+  let narrow = itsTyper(cil: false, cidBitsMinus1: 3)
+  #expect(!narrow.collectionIDLimit16)
+  #expect(narrow.collectionIDBits == 4)
+
+  #expect(ArmGICITSCapabilities(typer: typer) != nil)
+  let noLPIs = itsTyper(physicalLPIs: false)
+  #expect(ArmGICITSCapabilities(typer: noLPIs) == nil)
+}
+
+@Test func itsCapabilityWidthChecksAreExact() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper())!
+  #expect(caps.deviceIDFits((1 << 20) - 1))
+  #expect(!caps.deviceIDFits(1 << 20))
+  #expect(caps.eventIDFits((1 << 16) - 1))
+  #expect(!caps.eventIDFits(1 << 16))
+  #expect(caps.collectionFits(0xffff))
+  let narrowCaps = ArmGICITSCapabilities(typer: itsTyper(cil: false, cidBitsMinus1: 3))!
+  #expect(narrowCaps.collectionFits(15))
+  #expect(!narrowCaps.collectionFits(16))
+}
+
+@Test func itsMapCollectionEncodesExactPhysicalTarget() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper())!
+  let command = ArmITSCommand.validatedMapCollection(
+    collection: 5, target: .physical(0x0802_0000), valid: true, capabilities: caps)
+  #expect(command != nil)
+  #expect(command?.word0 == 0x09)
+  #expect(command?.word1 == 0)
+  #expect(command?.word2 == 0x8000_0000_0802_0005)
+  #expect(command?.word3 == 0)
+
+  let invalid = ArmITSCommand.validatedMapCollection(
+    collection: 5, target: .physical(0x0802_0000), valid: false, capabilities: caps)
+  #expect(invalid?.word2 == 0x0000_0000_0802_0005)
+}
+
+@Test func itsMapCollectionEncodesExactProcessorNumberTarget() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper(pta: false))!
+  let command = ArmITSCommand.validatedMapCollection(
+    collection: 5, target: .processorNumber(3), valid: true, capabilities: caps)
+  #expect(command?.word0 == 0x09)
+  #expect(command?.word2 == 0x8000_0000_0003_0005)
+
+  // The wrong form for the machine is unrepresentable in both directions.
+  #expect(ArmITSCommand.validatedMapCollection(
+    collection: 5, target: .physical(0x0802_0000), valid: true, capabilities: caps) == nil)
+  let ptaCaps = ArmGICITSCapabilities(typer: itsTyper())!
+  #expect(ArmITSCommand.validatedMapCollection(
+    collection: 5, target: .processorNumber(3), valid: true, capabilities: ptaCaps) == nil)
+
+  // Misaligned or zero redistributor bases never produce bytes.
+  #expect(armGICITSTargetField(.physical(0)) == nil)
+  #expect(armGICITSTargetField(.physical(0x0802_8000)) == nil)
+  #expect(armGICITSTargetField(.physical(UInt64(1) << 52)) == nil)
+}
+
+@Test func itsGICRProcessorNumberFieldIsExact() {
+  // GICR_TYPER bits [23:8] carry the processor number.
+  #expect(armGICRedistributorProcessorNumber(UInt64(0x2a) << 8) == 0x2a)
+  #expect(armGICRedistributorProcessorNumber(UInt64(0xffff) << 8) == 0xffff)
+  #expect(armGICRedistributorProcessorNumber(UInt64(0x1_0000) << 8) == 0)
+}
+
+@Test func itsValidatedCommandsEncodeExactBytes() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper())!
+
+  let mapti = ArmITSCommand.validatedMapEvent(
+    device: 0x42, event: 7, physicalInterrupt: 8192, collection: 3, capabilities: caps)
+  #expect(mapti != nil)
+  #expect(mapti?.word0 == 0x0a | UInt64(0x42) << 32)
+  #expect(mapti?.word1 == 7 | UInt64(8192) << 32)
+  #expect(mapti?.word2 == 3)
+  #expect(mapti?.word3 == 0)
+
+  let movi = ArmITSCommand.validatedMoveInterrupt(
+    device: 0x42, event: 7, collection: 9, capabilities: caps)
+  #expect(movi?.word0 == 0x01 | UInt64(0x42) << 32)
+  #expect(movi?.word1 == 7)
+  #expect(movi?.word2 == 9)
+
+  let int = ArmITSCommand.validatedInterrupt(device: 0x42, event: 7, capabilities: caps)
+  #expect(int?.word0 == 0x03 | UInt64(0x42) << 32)
+  #expect(int?.word1 == 7)
+  #expect(int?.word2 == 0)
+
+  let clear = ArmITSCommand.validatedClear(device: 0x42, event: 7, capabilities: caps)
+  #expect(clear?.word0 == 0x04 | UInt64(0x42) << 32)
+
+  let discard = ArmITSCommand.validatedDiscard(device: 0x42, event: 7, capabilities: caps)
+  #expect(discard?.word0 == 0x0f | UInt64(0x42) << 32)
+
+  // INV carries only device and event; the collection is whatever the
+  // mapping itself names, so word2 stays zero.
+  let inv = ArmITSCommand.validatedInvalidate(device: 0x42, event: 7, capabilities: caps)
+  #expect(inv?.word0 == 0x0c | UInt64(0x42) << 32)
+  #expect(inv?.word1 == 7)
+  #expect(inv?.word2 == 0)
+
+  let invall = ArmITSCommand.validatedInvalidateAll(collection: 11, capabilities: caps)
+  #expect(invall?.word0 == 0x0d)
+  #expect(invall?.word2 == 11)
+}
+
+@Test func itsValidatedCommandsRejectWidthsTheMachineCannotRepresent() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper(deviceIDBits: 8, interruptIDBits: 8))!
+  #expect(ArmITSCommand.validatedInterrupt(device: 255, event: 255, capabilities: caps) != nil)
+  #expect(ArmITSCommand.validatedInterrupt(device: 256, event: 0, capabilities: caps) == nil)
+  #expect(ArmITSCommand.validatedInterrupt(device: 0, event: 256, capabilities: caps) == nil)
+  #expect(ArmITSCommand.validatedDiscard(device: 256, event: 0, capabilities: caps) == nil)
+  #expect(ArmITSCommand.validatedInvalidate(device: 0, event: 256, capabilities: caps) == nil)
+  #expect(ArmITSCommand.validatedMoveInterrupt(
+    device: 0, event: 0, collection: 3, capabilities: caps) != nil)
+
+  // A non-LPI physical ID is never a translation target.
+  #expect(ArmITSCommand.validatedMapEvent(
+    device: 0, event: 0, physicalInterrupt: 1023, collection: 0, capabilities: caps) == nil)
+  #expect(ArmITSCommand.validatedMapEvent(
+    device: 0, event: 0, physicalInterrupt: 33, collection: 0, capabilities: caps) == nil)
+}
+
+@Test func itsSynchronizeAndMoveAllEncodeExactTargets() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper())!
+  let sync = ArmITSCommand.validatedSynchronize(target: .physical(0x0802_0000), capabilities: caps)
+  #expect(sync?.word0 == 0x05)
+  #expect(sync?.word1 == 0)
+  #expect(sync?.word2 == 0x0000_0000_0802_0000)
+  #expect(sync?.word3 == 0)
+
+  let movall = ArmITSCommand.validatedMoveAll(
+    from: .physical(0x0802_0000), to: .physical(0x0804_0000), capabilities: caps)
+  #expect(movall?.word0 == 0x0e)
+  #expect(movall?.word2 == 0x0000_0000_0802_0000)
+  #expect(movall?.word3 == 0x0000_0000_0804_0000)
+
+  // MOVALL is undefined on a PTA=0 machine.
+  let processorCaps = ArmGICITSCapabilities(typer: itsTyper(pta: false))!
+  #expect(ArmITSCommand.validatedMoveAll(
+    from: .physical(0x0802_0000), to: .physical(0x0804_0000),
+    capabilities: processorCaps) == nil)
+  let processorSync = ArmITSCommand.validatedSynchronize(
+    target: .processorNumber(2), capabilities: processorCaps)
+  #expect(processorSync?.word2 == 0x0000_0000_0002_0000)
+}
+
+@Test func itsValidatedMapDeviceAndMapInterruptAreExact() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper())!
+  let mapd = ArmITSCommand.validatedMapDevice(
+    device: 0x42, interruptTranslationTablePhysical: 0x0200_0000, entriesLog2: 12,
+    valid: true, capabilities: caps)
+  #expect(mapd != nil)
+  #expect(mapd?.word0 == 0x08 | UInt64(0x42) << 32)
+  #expect(mapd?.word1 == 11)
+  #expect(mapd?.word2 == (UInt64(1) << 63) | 0x0200_0000)
+  #expect(mapd?.word3 == 0)
+
+  // Event width beyond the machine's input width is unrepresentable.
+  #expect(ArmITSCommand.validatedMapDevice(
+    device: 0x42, interruptTranslationTablePhysical: 0x0200_0000, entriesLog2: 17,
+    valid: true, capabilities: caps) == nil)
+  let narrowCaps = ArmGICITSCapabilities(typer: itsTyper(deviceIDBits: 8))!
+  #expect(ArmITSCommand.validatedMapDevice(
+    device: 256, interruptTranslationTablePhysical: 0x0200_0000, entriesLog2: 4,
+    valid: true, capabilities: narrowCaps) == nil)
+  // Misaligned ITT memory never produces bytes.
+  #expect(ArmITSCommand.validatedMapDevice(
+    device: 0x42, interruptTranslationTablePhysical: 0x0200_0080, entriesLog2: 4,
+    valid: true, capabilities: caps) == nil)
+
+  let mapi = ArmITSCommand.validatedMapInterrupt(
+    device: 0x42, event: 7, collection: 3, capabilities: caps)
+  #expect(mapi != nil)
+  #expect(mapi?.word0 == 0x0b | UInt64(0x42) << 32)
+  #expect(mapi?.word1 == 7)
+  #expect(mapi?.word2 == 3)
+  #expect(mapi?.word3 == 0)
+  // Device 0x42 fits eight bits, so the narrow machine accepts it; 256 does not.
+  #expect(ArmITSCommand.validatedMapInterrupt(
+    device: 0x42, event: 7, collection: 3, capabilities: narrowCaps) != nil)
+  #expect(ArmITSCommand.validatedMapInterrupt(
+    device: 256, event: 7, collection: 3, capabilities: narrowCaps) == nil)
+}
+
+@Test func itsCommandWriterAndReaderArithmeticIsExact() {
+  #expect(armGICITSCommandWriterValue(byteOffset: 0, queueBytes: 4096) == 0)
+  #expect(armGICITSCommandWriterValue(byteOffset: 64, queueBytes: 4096) == 64)
+  #expect(armGICITSCommandWriterValue(byteOffset: 4064, queueBytes: 4096) == 4064)
+  #expect(armGICITSCommandWriterValue(byteOffset: 4096, queueBytes: 4096) == nil)
+  #expect(armGICITSCommandWriterValue(byteOffset: 33, queueBytes: 4096) == nil)
+  #expect(armGICITSCommandWriterValue(byteOffset: 32, queueBytes: 0) == nil)
+
+  let stalled = armGICITSCommandReaderValue(0x61)
+  #expect(stalled?.byteOffset == 0x60)
+  #expect(stalled?.stalled == true)
+  let clean = armGICITSCommandReaderValue(0x1fc0)
+  #expect(clean?.byteOffset == 0x1fc0)
+  #expect(clean?.stalled == false)
+  // Reserved upper bits or non-command low bits are never progress.
+  #expect(armGICITSCommandReaderValue(0x10_0000) == nil)
+  #expect(armGICITSCommandReaderValue(0x62) == nil)
+  #expect(armGICITSCommandReaderValue(UInt64(1) << 40) == nil)
+}
+
+@Test func itsCommandQueueRingArithmeticWrapsAndAccountsExactly() {
+  #expect(armGICITSCommandQueueAdvance(byteOffset: 0, queueBytes: 4096) == 32)
+  #expect(armGICITSCommandQueueAdvance(byteOffset: 4064, queueBytes: 4096) == 0)
+  #expect(armGICITSCommandQueueAdvance(byteOffset: 4096 - 64, queueBytes: 4096) == 4064)
+  #expect(armGICITSCommandQueueAdvance(byteOffset: 4096, queueBytes: 4096) == nil)
+  #expect(armGICITSCommandQueueAdvance(byteOffset: 16, queueBytes: 4096) == nil)
+
+  // Empty queue: writer == reader, one entry always reserved.
+  #expect(armGICITSCommandQueueFreeBytes(writer: 0, reader: 0, queueBytes: 4096) == 4064)
+  // One command written, none consumed: free drops by one entry.
+  #expect(armGICITSCommandQueueFreeBytes(writer: 32, reader: 0, queueBytes: 4096) == 4032)
+  // Full-but-one: writer one entry behind reader.
+  #expect(armGICITSCommandQueueFreeBytes(writer: 0, reader: 32, queueBytes: 4096) == 0)
+  #expect(armGICITSCommandQueueFreeBytes(writer: 64, reader: 96, queueBytes: 4096) == 0)
+  // Wrap-around accounting.
+  #expect(armGICITSCommandQueueFreeBytes(writer: 4064, reader: 32, queueBytes: 4096) == 32)
+  #expect(armGICITSCommandQueueFreeBytes(writer: 96, reader: 64, queueBytes: 4096) == 4032)
+  #expect(armGICITSCommandQueueFreeBytes(writer: 16, reader: 0, queueBytes: 4096) == nil)
+}
+
+@Test func itsTableBaseReadbackRoundtripsTheExactEncoding() {
+  let encoded4K = armGICITSTableBase(
+    type: .device, physical: 0x0800_0000, entrySize: 8, pages: 2, pageSize: .page4K)
+  #expect(encoded4K != nil)
+  let readback4K = encoded4K.flatMap { ArmGICITSTableBaseReadback(rawValue: $0) }
+  #expect(readback4K != nil)
+  #expect(readback4K?.valid == true)
+  #expect(readback4K?.indirect == false)
+  #expect(readback4K?.type == ArmGICITSTableType.device.rawValue)
+  #expect(readback4K?.entrySize == 8)
+  #expect(readback4K?.pageSize == .page4K)
+  #expect(readback4K?.pages == 2)
+  #expect(readback4K?.physical == 0x0800_0000)
+  #expect(readback4K?.tableBytes == 8192)
+  #expect(readback4K?.entryCount == 1024)
+
+  // 64 KiB pages carry physical bits [51:48] in register bits [15:12].
+  let encoded64K = armGICITSTableBase(
+    type: .collection, physical: 0x0001_0000_0000_0000, entrySize: 8, pages: 1,
+    pageSize: .page64K)
+  #expect(encoded64K != nil)
+  let readback64K = encoded64K.flatMap { ArmGICITSTableBaseReadback(rawValue: $0) }
+  #expect(readback64K?.physical == 0x0001_0000_0000_0000)
+  #expect(readback64K?.pageSize == .page64K)
+  #expect(readback64K?.tableBytes == 65536)
+
+  // An entry size larger than the whole table has no entries.
+  let tiny = armGICITSTableBase(
+    type: .collection, physical: 0x0800_0000, entrySize: 8, pages: 1, pageSize: .page4K)
+  #expect(tiny.flatMap { ArmGICITSTableBaseReadback(rawValue: $0) }?.entryCount == 512)
+  var hostile = tiny!
+  hostile = (hostile & ~(UInt64(0x1f) << 48)) | UInt64(31) << 48
+  let hostileReadback = ArmGICITSTableBaseReadback(rawValue: hostile)
+  #expect(hostileReadback?.entrySize == 32)
+  #expect(hostileReadback?.entryCount == 128)
+}
+
+@Test func itsDeviceTableCoverageIsExact() {
+  #expect(armGICITSDeviceTableEntries(deviceIDBits: 8) == 256)
+  #expect(armGICITSDeviceTableEntries(deviceIDBits: 20) == 1 << 20)
+  #expect(armGICITSDeviceTableEntries(deviceIDBits: 32) == UInt64(1) << 32)
+}
