@@ -41,6 +41,10 @@ plus an HMAC-SHA256 tuple offset keyed from the worker's injected entropy,
 replacing predictable koid-derived active sequence numbers. Lower-level
 connection and join APIs still require their callers to supply an ISS;
 quiet-time policy across worker generations remains a composition concern.
+Receiver silly-window-syndrome avoidance is now wire-visible: small reads
+withhold right-edge growth until the RFC 9293 MSS-or-half-buffer increment.
+Sender SWS avoidance, the Nagle algorithm and delayed acknowledgments remain
+open conformance work.
 
 ### Boundaries that stand (documented, deliberate)
 

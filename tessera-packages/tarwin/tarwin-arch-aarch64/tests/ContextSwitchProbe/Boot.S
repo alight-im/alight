@@ -373,8 +373,8 @@ exit_failure_block: .quad 0x20026, 1
 
 .section .bss,"aw",%nobits
 .balign 16
-context_a: .space 640
-context_b: .space 640
+context_a: .space 656
+context_b: .space 656
 thread_shadow_initial: .space 16
 thread_phase: .space 8
 vector_scratch: .space 16

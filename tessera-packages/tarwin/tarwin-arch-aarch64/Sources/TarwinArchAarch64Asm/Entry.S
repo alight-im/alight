@@ -344,7 +344,7 @@ tarwin_aarch64_thread_entry:
     /* Thread entry functions are noreturn and the exit call is noreturn. */
     brk #0x5457
 
-/* Initialize one 640-byte machine context.  Arguments:
+/* Initialize one 656-byte machine context.  Arguments:
  *   x0 = 16-byte-aligned context storage
  *   x1 = 16-byte-aligned kernel stack top
  *   x2 = thread entry, x3 = thread argument

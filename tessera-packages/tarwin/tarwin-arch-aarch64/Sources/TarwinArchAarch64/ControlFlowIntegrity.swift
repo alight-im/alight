@@ -116,19 +116,45 @@ public enum ArmEnhancedPrivilegedAccessControl {
 /// bits. Key separation rests on the constants because the seed itself is
 /// single-purpose kernel-entropy input.
 public enum ArmKernelPACKeyDerivation {
-  public static let separationConstants: [UInt64] = [
-    0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344,
-    0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89,
-    0x4528_21E6_38D0_1377, 0xBE54_66CF_34E9_0C6C,
-    0xC0AC_29B7_C97C_50DD, 0x3F84_D5B5_B547_0917,
-    0x9216_D5D9_8979_FB1B, 0xD131_0BA6_98DF_B5AC,
-  ]
+  /// APIA low through APGA high in storage order. Keeping this as a scalar
+  /// rather than an Array is part of the kernel-profile contract: the table
+  /// itself must exist in read-only embedded data, never in allocated storage.
+  public static let outputWordCount = 10
 
-  /// Seed word index pairs (a, b) per output word, matching the assembly.
-  public static let inputPairs: [(Int, Int)] = [
-    (0, 3), (1, 4), (2, 5), (3, 6), (4, 7),
-    (5, 0), (6, 1), (7, 2), (0, 3), (1, 4),
-  ]
+  /// Per-output nonzero separation constant (hexadecimal digits of pi),
+  /// matching the assembly macro invocations exactly.
+  public static func separationConstant(at index: Int) -> UInt64? {
+    switch index {
+    case 0: 0x243F_6A88_85A3_08D3
+    case 1: 0x1319_8A2E_0370_7344
+    case 2: 0xA409_3822_299F_31D0
+    case 3: 0x082E_FA98_EC4E_6C89
+    case 4: 0x4528_21E6_38D0_1377
+    case 5: 0xBE54_66CF_34E9_0C6C
+    case 6: 0xC0AC_29B7_C97C_50DD
+    case 7: 0x3F84_D5B5_B547_0917
+    case 8: 0x9216_D5D9_8979_FB1B
+    case 9: 0xD131_0BA6_98DF_B5AC
+    default: nil
+    }
+  }
+
+  /// Seed word index pair (a, b) for one output word, matching the assembly.
+  public static func inputPair(at index: Int) -> (Int, Int)? {
+    switch index {
+    case 0: (0, 3)
+    case 1: (1, 4)
+    case 2: (2, 5)
+    case 3: (3, 6)
+    case 4: (4, 7)
+    case 5: (5, 0)
+    case 6: (6, 1)
+    case 7: (7, 2)
+    case 8: (0, 3)
+    case 9: (1, 4)
+    default: nil
+    }
+  }
 
   @inline(never)
   private static func splitmix64Finalizer(_ input: UInt64) -> UInt64 {
@@ -141,9 +167,11 @@ public enum ArmKernelPACKeyDerivation {
   /// Derive one output word. `seed` is the eight-word TBIB entropy seed and
   /// `outputIndex` selects APIA low through APGA high in storage order.
   public static func deriveWord(seed: UnsafeBufferPointer<UInt64>, outputIndex: Int) -> UInt64? {
-    guard seed.count >= 8, outputIndex >= 0, outputIndex < 10 else { return nil }
-    let (a, b) = inputPairs[outputIndex]
-    let input = seed[a] ^ seed[b] ^ separationConstants[outputIndex]
+    guard seed.count >= 8, outputIndex >= 0, outputIndex < outputWordCount,
+      let (a, b) = inputPair(at: outputIndex),
+      let separationConstant = separationConstant(at: outputIndex)
+    else { return nil }
+    let input = seed[a] ^ seed[b] ^ separationConstant
     return splitmix64Finalizer(input)
   }
 

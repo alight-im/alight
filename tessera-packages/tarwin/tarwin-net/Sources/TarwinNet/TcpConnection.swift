@@ -534,7 +534,8 @@ public struct TcpConnection: ~Copyable {
     guard
       let window = TcpReceiveWindow(
         next: peer.sequence &+ 1,
-        capacity: peer.scale == nil ? min(65535, capacity) : capacity, sackNegotiated: peer.sack)
+        capacity: peer.scale == nil ? min(65535, capacity) : capacity, sackNegotiated: peer.sack,
+        swsMss: min(Int(peer.mss ?? UInt16(path.ip == 20 ? 536 : 1220)), path.mss))
     else { return nil }
     self.path = path
     self.capacity = capacity
@@ -2071,7 +2072,8 @@ public struct TcpConnection: ~Copyable {
       guard p.flags & 0x3f == (ack ? 18 : 2), p.payload.isEmpty, let f = flights.first,
         let w = TcpReceiveWindow(
           next: p.sequence &+ 1, capacity: p.options.scale == nil ? min(capacity, 65535) : capacity,
-          sackNegotiated: p.options.sackPermitted)
+          sackNegotiated: p.options.sackPermitted,
+          swsMss: min(Int(p.options.mss ?? UInt16(path.ip == 20 ? 536 : 1220)), path.mss))
       else { return false }
       rx = w
       mpRecvBase = p.sequence &+ 1
