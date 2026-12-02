@@ -106,7 +106,7 @@ fixture recursion -DRECURSION
 refused recursion TARWIN-K0002 "'unbounded(_:)' is recursive without a stated depth bound"
 
 fixture recursionone -DRECURSION_LIMIT_ONE
-refused recursionone TARWIN-K0002 "'limitedToOne(_:)' is recursive without a stated depth bound"
+refused recursionone TARWIN-K0002 "'limitedToOne(_:)' is directly recursive with a stated depth bound of one; direct recursion needs a bound above one"
 
 # A cycle through several functions is valid when every member states a
 # bound, including a stated bound of one (KC-026).

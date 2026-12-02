@@ -457,6 +457,7 @@ public struct KernelContextChecker {
     var low: [String: Int] = [:]
     var onStack: Set<String> = []
     var stack: [String] = []
+    var selfRecursive: Set<String> = []
     var next = 0
     var result: [KernelDiagnostic] = []
 
@@ -501,7 +502,9 @@ public struct KernelContextChecker {
         next += 1
         stack.append(symbol)
         onStack.insert(symbol)
-        frames.append((symbol, edges(symbol), 0))
+        let adjacent = edges(symbol)
+        if adjacent.contains(symbol) { selfRecursive.insert(symbol) }
+        frames.append((symbol, adjacent, 0))
       }
       open(root)
       while !frames.isEmpty {
@@ -526,25 +529,32 @@ public struct KernelContextChecker {
           component.append(member)
           if member == symbol { break }
         }
-        let recursive = component.count > 1 || edges(symbol).contains(symbol)
+        let recursive = component.count > 1 || selfRecursive.contains(symbol)
         guard recursive else { continue }
         for member in component.reversed() {
           guard let function = program.functions[member] else { continue }
           let bound = KernelContextChecker.statedActivationLimit(of: function)
-          if component.count > 1 {
+          if selfRecursive.contains(member) {
             if bound == nil {
               result.append(
                 KernelDiagnostic(
                   code: "TARWIN-K0002", position: function.position,
+                  message: "'\(function.name)' is recursive without a stated depth bound"))
+            } else if bound == 1 {
+              result.append(
+                KernelDiagnostic(
+                  code: "TARWIN-K0002", position: function.position,
                   message:
-                    "'\(function.name)' is on a call cycle through \(component.count) functions without a stated depth bound"
+                    "'\(function.name)' is directly recursive with a stated depth bound of one; direct recursion needs a bound above one"
                 ))
             }
-          } else if (bound ?? 0) <= 1 {
+          } else if component.count > 1, bound == nil {
             result.append(
               KernelDiagnostic(
                 code: "TARWIN-K0002", position: function.position,
-                message: "'\(function.name)' is recursive without a stated depth bound"))
+                message:
+                  "'\(function.name)' is on a call cycle through \(component.count) functions without a stated depth bound"
+              ))
           }
         }
       }
