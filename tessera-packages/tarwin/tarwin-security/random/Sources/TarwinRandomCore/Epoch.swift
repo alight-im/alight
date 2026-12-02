@@ -26,6 +26,7 @@ public struct ThreadRandomState: ~Copyable {
   public init() {}
   public mutating func discard() {
     epoch = nil
+    stream?.erase()
     stream = nil
   }
   public mutating func replace(seed: UnsafeRawBufferPointer, at generation: RandomEpoch?) -> Bool {
