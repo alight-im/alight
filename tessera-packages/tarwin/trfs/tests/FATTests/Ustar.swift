@@ -315,7 +315,7 @@ final class UstarTests: XCTestCase {
     for name in ["/a", "../b", "a/../b", "a//b", "a/./b", "a/", "", "./", "line\nbreak"] {
       XCTAssertThrowsError(try UstarVolume(Media(data: archiveRecord(name) + endOfArchive)), name)
     }
-    for type: UInt8 in [51, 52, 54, 55, 120, 103] {
+    for type: UInt8 in [51, 52, 54, 55] {
       XCTAssertThrowsError(try UstarVolume(Media(data: archiveRecord("x", type: type) + endOfArchive)))
     }
     for bytes in [
@@ -358,11 +358,172 @@ final class UstarTests: XCTestCase {
       corrupt + endOfArchive, good + Array(endOfArchive.prefix(512)),
       good + endOfArchive + good, Array(good.prefix(512)) + endOfArchive,
       archiveRecord("d", type: 53, data: [42]) + endOfArchive,
-      archiveRecord("x", adjust: { $0[124] = 0x80 }) + endOfArchive,
+      archiveRecord("x", adjust: { $0[124] = 0xff }) + endOfArchive,
       archiveRecord("x", adjust: { $0[134] = 57 }) + endOfArchive,
       archiveRecord("x", adjust: { $0[157] = 97 }) + endOfArchive,
     ]
     for bytes in cases { XCTAssertThrowsError(try UstarVolume(Media(data: bytes))) }
     XCTAssertNoThrow(try UstarVolume(Media(data: endOfArchive)))
   }
+
+  func testPaxPathOverridesTheHeaderNameForLongPaths() throws {
+    let first = String(repeating: "a", count: 120)
+    let second = String(repeating: "b", count: 120)
+    let long = first + "/" + second
+    let bytes = (0..<980).map { UInt8(truncatingIfNeeded: $0 * 17) }
+    let image =
+      archiveRecord("PaxHeader", type: 120, data: paxEntry("path", long))
+      + archiveRecord("truncated", data: bytes) + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let directory = try volume.lookup(parent: volume.root, name: Array(first.utf8))
+    let file = try volume.lookup(parent: directory, name: Array(second.utf8))
+    XCTAssertEqual(try volume.node(file).size, bytes.count)
+    XCTAssertEqual(try volume.bytes(node: file, offset: 300, count: 100), Array(bytes[300..<400]))
+    XCTAssertThrowsError(try volume.lookup(parent: volume.root, name: Array("truncated".utf8)))
+  }
+
+  func testPaxSizeOverrideGovernsFileLengthAndPayload() throws {
+    let bytes = (0..<700).map { UInt8(truncatingIfNeeded: $0 * 13) }
+    let image =
+      archiveRecord("PaxHeader", type: 120, data: paxEntry("size", "700"))
+      + archiveRecord(
+        "f", data: bytes,
+        adjust: { header in
+          // The header field carries a wrong small length; the override wins.
+          header.replaceSubrange(124..<135, with: String(format: "%011llo", 0).utf8)
+        }) + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let file = try volume.lookup(parent: volume.root, name: Array("f".utf8))
+    XCTAssertEqual(try volume.node(file).size, 700)
+    XCTAssertEqual(try volume.bytes(node: file, offset: 699, count: 2), Array(bytes[699...]))
+    XCTAssertEqual(try volume.bytes(node: file, offset: 0, count: 700), bytes)
+  }
+
+  func testPaxLinkpathAndGnuLongLinkSupplyExactSymlinkTargets() throws {
+    let longTarget = Array((1...9).map { String(repeating: "piece\($0)-", count: 12) }.joined().utf8)
+    let paxImage =
+      archiveRecord("PaxHeader", type: 120, data: paxEntry("linkpath", String(decoding: longTarget, as: UTF8.self)))
+      + symlinkRecord("link", target: Array("short".utf8)) + endOfArchive
+    let paxVolume = try UstarVolume(Media(data: paxImage))
+    let paxLink = try paxVolume.lookup(parent: paxVolume.root, name: Array("link".utf8))
+    XCTAssertEqual(try paxVolume.linkTarget(node: paxLink), longTarget)
+    let gnuImage =
+      archiveRecord("LongLink", type: 75, data: longTarget + [0])
+      + symlinkRecord("link", target: Array("short".utf8)) + endOfArchive
+    let gnuVolume = try UstarVolume(Media(data: gnuImage))
+    let gnuLink = try gnuVolume.lookup(parent: gnuVolume.root, name: Array("link".utf8))
+    XCTAssertEqual(try gnuVolume.linkTarget(node: gnuLink), longTarget)
+  }
+
+  func testGnuLongNameSuppliesTheEntryName() throws {
+    let long = String(repeating: "long-component-", count: 9)
+    let bytes = (0..<513).map { UInt8(truncatingIfNeeded: $0 * 7) }
+    let image =
+      archiveRecord("LongLink", type: 76, data: Array(long.utf8) + [0])
+      + archiveRecord("short", data: bytes) + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let file = try volume.lookup(parent: volume.root, name: Array(long.utf8))
+    XCTAssertEqual(try volume.bytes(node: file, offset: 0, count: 513), bytes)
+    XCTAssertThrowsError(try volume.lookup(parent: volume.root, name: Array("short".utf8)))
+  }
+
+  func testPaxGlobalHeaderIsConsumedAndIgnored() throws {
+    let bytes: [UInt8] = [1, 2, 3]
+    let image =
+      archiveRecord("Global", type: 103, data: paxEntry("comment", "nothing the volume models"))
+      + archiveRecord("f", data: bytes) + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let file = try volume.lookup(parent: volume.root, name: Array("f".utf8))
+    XCTAssertEqual(try volume.bytes(node: file, offset: 0, count: 3), bytes)
+  }
+
+  func testBase256SizeFieldCarriesTheFileLength() throws {
+    let bytes = (0..<700).map { UInt8(truncatingIfNeeded: $0 * 11) }
+    let image =
+      archiveRecord(
+        "f", data: bytes,
+        adjust: { header in
+          for index in 124..<136 { header[index] = 0 }
+          header[124] = 0x80
+          header[134] = 2
+          header[135] = 0xbc
+        }) + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let file = try volume.lookup(parent: volume.root, name: Array("f".utf8))
+    XCTAssertEqual(try volume.node(file).size, 700)
+    XCTAssertEqual(try volume.bytes(node: file, offset: 600, count: 100), Array(bytes[600...]))
+  }
+
+  func testMalformedPaxRecordsAndSparseExtensionsFailMount() {
+    let valid = paxEntry("path", "f")
+    var badLength = valid
+    badLength[0] = UInt8(ascii: "8")
+    let cases: [[UInt8]] = [
+      badLength,
+      Array("10 path=f".utf8),
+      Array("9 pathf\n".utf8).map { $0 },
+      paxEntry("path", "f") + paxEntry("path", "g"),
+      paxEntry("size", "12x"),
+      paxEntry("size", ""),
+      paxEntry("GNU.sparse.major", "1"),
+      paxEntry("GNU.sparse.size", "100"),
+    ]
+    for payload in cases {
+      let image = archiveRecord("PaxHeader", type: 120, data: payload)
+        + archiveRecord("f", data: [1]) + endOfArchive
+      XCTAssertThrowsError(try UstarVolume(Media(data: image)), "payload \(payload)")
+    }
+    // An empty override value names nothing.
+    let emptyPath = archiveRecord("PaxHeader", type: 120, data: paxEntry("path", ""))
+      + archiveRecord("f", data: [1]) + endOfArchive
+    XCTAssertThrowsError(try UstarVolume(Media(data: emptyPath)))
+  }
+
+  func testIndependentDefaultTarArchiveWithLongNamesMounts() throws {
+    let fm = FileManager.default
+    guard let exe = executableOnPath("tar", fileManager: fm) else {
+      throw XCTSkip("tar required for independent archive fixture")
+    }
+    let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let source = tmp.appendingPathComponent("src")
+    let first = String(repeating: "long-", count: 30)
+    let nested = source.appendingPathComponent(first)
+    try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    let bytes = (0..<2049).map { UInt8(truncatingIfNeeded: $0 * 29) }
+    let file = String(repeating: "deep-", count: 30) + ".bin"
+    try Data(bytes).write(to: nested.appendingPathComponent(file))
+    let linkTarget = String(repeating: "../up-", count: 30) + file
+    try fm.createSymbolicLink(
+      atPath: nested.appendingPathComponent("link").path, withDestinationPath: linkTarget)
+    let archive = tmp.appendingPathComponent("archive")
+    let tar = Process()
+    tar.executableURL = URL(fileURLWithPath: exe)
+    // No --format: the writer's default, which emits extended entries for
+    // what the fixed ustar fields cannot carry.
+    tar.arguments = ["-cf", archive.path, "-C", source.path, "."]
+    tar.environment = ProcessInfo.processInfo.environment.merging(["COPYFILE_DISABLE": "1"]) {
+      _, n in n
+    }
+    try tar.run()
+    tar.waitUntilExit()
+    XCTAssertEqual(tar.terminationStatus, 0)
+    let volume = try UstarVolume(Media(data: Array(try Data(contentsOf: archive))))
+    let directory = try volume.lookup(parent: volume.root, name: Array(first.utf8))
+    let id = try volume.lookup(parent: directory, name: Array(file.utf8))
+    XCTAssertEqual(try volume.bytes(node: id, offset: 1024, count: 100), Array(bytes[1024..<1124]))
+    let link = try volume.lookup(parent: directory, name: Array("link".utf8))
+    XCTAssertEqual(try volume.linkTarget(node: link), Array(linkTarget.utf8))
+  }
+}
+
+/// One `<len> <key>=<value>\n` PAX record, with the length field counting
+/// its own digits exactly as the format requires.
+func paxEntry(_ key: String, _ value: String) -> [UInt8] {
+  let body = Array("\(key)=\(value)\n".utf8)
+  var length = body.count + 2
+  while String(length).utf8.count + 1 + body.count != length {
+    length = String(length).utf8.count + 1 + body.count
+  }
+  return Array("\(length) ".utf8) + body
 }
