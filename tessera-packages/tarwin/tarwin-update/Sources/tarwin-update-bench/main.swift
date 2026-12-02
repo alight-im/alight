@@ -2146,12 +2146,13 @@ final class BenchFileGate: NativeGate {
   let isa: CallISA = .x64
   private var nextHandle: UInt64 = 100
   private var completions: [Completion] = []
-  private var bytes = [UInt8](repeating: 0, count: 1 << 20)
+  private var bytes = [UInt8](repeating: 0, count: (1 << 20) + 8192)
+  private var fileSize: UInt64 = 1 << 20
 
-  private func complete(key: UInt64, result0: UInt64 = 0) {
+  private func complete(key: UInt64, result0: UInt64 = 0, kind: CompletionKind = .io) {
     var completion = Completion(key: key)
     completion.result0 = result0
-    completion.words.3 = UInt64(CompletionKind.io.rawValue).littleEndian
+    completion.words.3 = UInt64(kind.rawValue).littleEndian
     completions.append(completion)
   }
 
@@ -2165,13 +2166,41 @@ final class BenchFileGate: NativeGate {
     case TarwinSyscall.TarwinCall.portCreate:
       nextHandle += 1
       return CallResult(first: nextHandle)
+    case TarwinSyscall.TarwinCall.fileOpen:
+      complete(key: r.a3, result0: 77, kind: .namespace)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.fileResize:
+      fileSize = max(fileSize, r.a1)
+      complete(key: r.a3)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.fileLock:
+      complete(key: r.a5)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.fileUnlock:
+      return CallResult()
+    case TarwinSyscall.TarwinCall.fileInfo:
+      guard r.a1 != 0, let output = UnsafeMutableRawPointer(bitPattern: UInt(r.a1))
+      else { return CallResult(status: TesseraError(.invalidArgument).status) }
+      var info = [UInt8](repeating: 0, count: 48)
+      for index in 0..<8 {
+        info[index] = UInt8((fileSize >> UInt64(index * 8)) & 0xff)
+        info[8 + index] = info[index]
+      }
+      for index in 0..<4 {
+        info[24 + index] = UInt8((UInt64(4096) >> UInt64(index * 8)) & 0xff)
+        info[28 + index] = UInt8((UInt64(3) >> UInt64(index * 8)) & 0xff)
+      }
+      info.withUnsafeBytes { wire in
+        output.copyMemory(from: wire.baseAddress!, byteCount: wire.count)
+      }
+      return CallResult()
     case TarwinSyscall.TarwinCall.fileRead:
       guard r.a0 == 77, r.a3 == 1, let first = buffer(r.a2), first.length != 0,
         let output = UnsafeMutableRawPointer(bitPattern: UInt(first.address))
       else { return CallResult(status: TesseraError(.invalidArgument).status) }
       let offset = Int(r.a1)
       let count = Int(first.length)
-      guard offset >= 0, offset + count <= bytes.count else {
+      guard offset >= 0, UInt64(offset + count) <= fileSize else {
         return CallResult(status: TesseraError(.outOfRange).status)
       }
       bytes.withUnsafeBytes { input in
@@ -2185,7 +2214,7 @@ final class BenchFileGate: NativeGate {
       else { return CallResult(status: TesseraError(.invalidArgument).status) }
       let offset = Int(r.a1)
       let count = Int(first.length)
-      guard offset >= 0, offset + count <= bytes.count else {
+      guard offset >= 0, UInt64(offset + count) <= fileSize else {
         return CallResult(status: TesseraError(.outOfRange).status)
       }
       for i in 0..<count { bytes[offset + i] = input.load(fromByteOffset: i, as: UInt8.self) }
@@ -2240,5 +2269,27 @@ do {
       return total
     }
     backing.close()
+  }
+}
+
+// Preparing a node is a constant-size sequence of open, lock, resize, sync
+// and size checks before the first byte of train traffic. It is measured
+// apart from the steady-state transfer loop because a service pays it once
+// for a download file, not once per chunk.
+do {
+  let operations = 200
+  measure(
+    "file train download backing preparation", units: operations * 6, unit: "file operation"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<operations {
+      let gate = BenchFileGate()
+      guard let backing = FileTrainDownloadBacking(
+        tessera: LibTessera(gate: gate), node: Handle(raw: 55), stagingBytes: 1 << 20)
+      else { preconditionFailure() }
+      total &+= backing.lockedBytes
+      backing.close()
+    }
+    return total
   }
 }
