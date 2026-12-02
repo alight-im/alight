@@ -5,10 +5,11 @@ import Testing
 
 private func producedOwnershipValid(
   info: BootInfo,
+  banks inputBanks: [SoCMemorySpan] = [SoCMemorySpan(base: 0x1000, length: 0x37000)],
   reservations inputReservations: [SoCMemorySpan] = [],
   panicRecord: SoCMemorySpan? = nil
 ) -> Bool {
-  var banks = [SoCMemorySpan(base: 0x1000, length: 0x37000)]
+  var banks = inputBanks
   var reservations = inputReservations
   var pinned = [
     SoCMemorySpan(base: 0x1000, length: 0x20000),
@@ -69,6 +70,20 @@ private func ownershipInfo() -> BootInfo {
   #expect(!producedOwnershipValid(info: info))
   #expect(producedOwnershipValid(
     info: info, reservations: [SoCMemorySpan(base: 0x27000, length: 0x1000)]))
+}
+
+@Test func producedSoCHandoffTreatsUnalignedAdjacentMemoryAsContiguousBacking() {
+  var info = ownershipInfo()
+  info.logAddress = 0x27400
+  info.logSize = 0x100
+  let banks = [
+    SoCMemorySpan(base: 0x1000, length: 0x26480),
+    SoCMemorySpan(base: 0x27480, length: 0x10b80),
+  ]
+  #expect(producedOwnershipValid(
+    info: info,
+    banks: banks,
+    reservations: [SoCMemorySpan(base: 0x27000, length: 0x1000)]))
 }
 
 @Test func producedSoCHandoffRefusesObjectsSharingAnotherPinnedPage() {

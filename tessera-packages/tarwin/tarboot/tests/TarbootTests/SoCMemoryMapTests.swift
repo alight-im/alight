@@ -447,11 +447,10 @@ private func composeFixture(
     }
   }
 
-  #expect(compose(banks: contiguousBanks, kernel: kernel) == 7)
+  #expect(compose(banks: contiguousBanks, kernel: kernel) == 6)
   let expected: [(UInt64, UInt64, UInt32)] = [
     (0, 1, 0),
-    (1, 1, 1),
-    (2, 2, 1),
+    (1, 3, 1),
     (4, 1, 0),
     (5, 1, 7),
     (6, 1, 8),
@@ -471,6 +470,57 @@ private func composeFixture(
   ]
   #expect(compose(banks: separatedBanks, kernel: kernel) == nil)
   #expect(output.allSatisfy { $0 == 0xaa })
+}
+
+@Test func soCMemoryMapKeepsThePageJoiningUnalignedAdjacentBanksOwned() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let banks = [
+    SoCMemorySpan(base: base, length: p + p / 2),
+    SoCMemorySpan(base: base + p + p / 2, length: 6 * p + p / 2),
+  ]
+  // The joint second page straddles the unaligned node edge. It is contiguous
+  // usable memory, so the whole pinned boot-set page may own it.
+  let bootSet = SoCMemorySpan(base: base + p, length: p)
+  let handoff = SoCMemorySpan(base: base + 4 * p, length: p)
+  let tree = SoCMemorySpan(base: base + 5 * p + 0x10, length: 0x20)
+  let noReservations = [SoCMemorySpan]()
+  var cuts = [UInt64](repeating: 0, count: 12)
+  var output = [UInt8](repeating: 0xaa, count: 8 * 32)
+
+  let count = banks.withUnsafeBufferPointer { bankBuffer in
+    noReservations.withUnsafeBufferPointer { reservationBuffer in
+      cuts.withUnsafeMutableBufferPointer { cutBuffer in
+        output.withUnsafeMutableBytes { outputBuffer in
+          writeSoCMemoryMap(
+            memoryBanks: bankBuffer,
+            reservations: reservationBuffer,
+            deviceTree: tree,
+            bootSet: bootSet,
+            bootInformation: handoff,
+            pageSize: p,
+            cuts: cutBuffer,
+            output: outputBuffer)
+        }
+      }
+    }
+  }
+
+  #expect(count == 6)
+  let expected: [(UInt64, UInt64, UInt32)] = [
+    (0, 1, 0),
+    (1, 1, 7),
+    (2, 2, 0),
+    (4, 1, 8),
+    (5, 1, 1),
+    (6, 2, 0),
+  ]
+  for (index, want) in expected.enumerated() {
+    let got = entry(output, at: index)
+    #expect(got.base == base + want.0 * p)
+    #expect(got.length == want.1 * p)
+    #expect(got.kind == want.2)
+  }
 }
 
 @Test func soCMemoryInventoryIsNormalizedForPlacementAndMapComposition() {
