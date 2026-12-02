@@ -124,6 +124,7 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                                 let registration = installArmImageWithBindings(
                                   image, directory: directory, file: fileBytes, section: sectionBytes,
                                   memory: memoryBytes, placement: placement,
+                                  imageRole: .ordinary,
                                   importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                                   trustedFeatures: trustedBytes, tls: reservation,
                                   initializerContext: .processMainThread,
@@ -134,6 +135,7 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                               XCTAssertEqual(Array(outputBuffer), [11, 9])
                               return registration.exceptionTables.trap?.count == 0
                                 && registration.exceptionTables.unwindIndex != nil
+                                && registration.systemCallRange == nil
                                 && registration.initializers.count == 0
                                 && registration.initializers.context == .processMainThread
                             }

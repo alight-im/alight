@@ -391,3 +391,57 @@ private func performanceBaseline(_ requirement: String) -> String? {
   #expect(probe.limit == nanoseconds && probe.lower && probe.baseline == "absolute")
   #expect(probe.unit == "nanoseconds")
 }
+
+// Several subsystem chapters state numeric reference-device targets outside
+// the summary table in §34.2. They are still train gates: represent each one
+// as an absolute geometric-mean budget in the same units as the archive.
+@Test func subsystemLatencyTargetsTrackTheirNormativeCeilings() throws {
+  let text = try normativeSpecification()
+  let ipcMicroseconds = try #require(
+    decimalScalar(
+      in: text,
+      pattern: #"Round trip of a 64-byte call and reply between two processes on one CPU: ≤ ([0-9]+(?:\.[0-9]+)?) µs"#),
+    Comment(rawValue: "missing §16.4 synchronous-call target"))
+  let interruptMicroseconds = try #require(
+    decimalScalar(
+      in: text,
+      pattern: #"Interrupt-to-driver-thread wake-up latency: ≤ ([0-9]+(?:\.[0-9]+)?) µs"#),
+    Comment(rawValue: "missing §18.2 interrupt wake target"))
+  let rebootSeconds = try #require(
+    decimalScalar(
+      in: text,
+      pattern: #"system services running again in ≤ ([0-9]+(?:\.[0-9]+)?) s on reference devices"#),
+    Comment(rawValue: "missing §29.3 soft-reboot target"))
+
+  let ipc = try #require(budget(named: "ipc.service-call-64b-us"), Comment(rawValue: "ipc budget"))
+  #expect(ipc.limit == ipcMicroseconds && ipc.lower && ipc.baseline == "absolute")
+  #expect(ipc.unit == "microseconds")
+  let interrupt = try #require(budget(named: "device.interrupt-wake-us"), Comment(rawValue: "interrupt budget"))
+  #expect(interrupt.limit == interruptMicroseconds && interrupt.lower && interrupt.baseline == "absolute")
+  #expect(interrupt.unit == "microseconds")
+  let reboot = try #require(budget(named: "boot.soft-reboot-services-us"), Comment(rawValue: "soft-reboot budget"))
+  #expect(reboot.limit == rebootSeconds * 1_000_000 && reboot.lower && reboot.baseline == "absolute")
+  #expect(reboot.unit == "microseconds")
+}
+
+// §21.6 gives one loopback latency ceiling and one per-core comparative UDP
+// rate. Both are archive budgets; neither is a substitute for the separate
+// one-flow line-rate target in the same table.
+@Test func networkLoopbackAndPerCoreUdpTargetsTrackSection216() throws {
+  let rows = try markdownTable("###", "21.6 Targets")
+  let loopbackTarget = try #require(
+    rows["TCP request-response round trip over loopback"], Comment(rawValue: "missing loopback row"))
+  let loopbackCeiling = try #require(microsecondCeiling(loopbackTarget), Comment(rawValue: loopbackTarget))
+  let loopback = try #require(budget(named: "net.loopback-tcp-rr-us"), Comment(rawValue: "loopback budget"))
+  #expect(loopback.limit == loopbackCeiling && loopback.lower && loopback.baseline == "absolute")
+  #expect(loopback.unit == "microseconds")
+
+  let udpTarget = try #require(
+    rows["UDP small-packet rate per core"], Comment(rawValue: "missing UDP row"))
+  let percent = try #require(
+    decimalScalar(in: udpTarget, pattern: #"Within ([0-9]+(?:\.[0-9]+)?)% of Linux with io_uring"#),
+    Comment(rawValue: udpTarget))
+  let udp = try #require(budget(named: "net.udp-small-packet-per-core"), Comment(rawValue: "UDP budget"))
+  #expect(udp.limit == (100 - percent) / 100 && !udp.lower)
+  #expect(udp.baseline == "linux-io_uring" && udp.unit == "packets-per-second-per-core")
+}

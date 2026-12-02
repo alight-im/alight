@@ -88,12 +88,14 @@ import Testing
     "iperf3.tcp", "netperf.tcp_rr", "udp.pps",
     "spec2017.rate", "spec2017.speed", "tirc.corpus", "guest.kernel-build.rate",
     "power.idle", "power.video",
+    "ipc.service-call-64b-us", "device.interrupt-wake-us", "net.loopback-tcp-rr-us",
+    "net.udp-small-packet-per-core", "boot.soft-reboot-services-us",
     "interactive.wake-p99-us", "deadline.release-p999-us",
     "switch.same-process-us", "switch.cross-process-us",
     "hv.mmio-us", "hv.hypercall-us", "hv.cpu-bound", "probe.trivial-ns",
   ])
-  #expect(budgets(true).count == 35)
-  #expect(budgets(false).count == 33)
+  #expect(budgets(true).count == 40)
+  #expect(budgets(false).count == 38)
   let rows = Dictionary(uniqueKeysWithValues: budgets(true).map { ($0.name, $0) })
   func require(
     _ key: String, baseline: String, limit: Double, lower: Bool, unit: String
@@ -131,6 +133,11 @@ import Testing
   #expect(budgets(false).contains { $0.name == "power.idle" } == false)
   #expect(budgets(false).contains { $0.name == "power.video" } == false)
 
+  #expect(require("ipc.service-call-64b-us", baseline: "absolute", limit: 0.6, lower: true, unit: "microseconds"))
+  #expect(require("device.interrupt-wake-us", baseline: "absolute", limit: 5, lower: true, unit: "microseconds"))
+  #expect(require("net.loopback-tcp-rr-us", baseline: "absolute", limit: 8, lower: true, unit: "microseconds"))
+  #expect(require("net.udp-small-packet-per-core", baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "packets-per-second-per-core"))
+  #expect(require("boot.soft-reboot-services-us", baseline: "absolute", limit: 3_000_000, lower: true, unit: "microseconds"))
   #expect(require("interactive.wake-p99-us", baseline: "absolute", limit: 50, lower: true, unit: "microseconds"))
   #expect(require("deadline.release-p999-us", baseline: "absolute", limit: 20, lower: true, unit: "microseconds"))
   #expect(require("switch.same-process-us", baseline: "absolute", limit: 0.8, lower: true, unit: "microseconds"))

@@ -279,6 +279,7 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   _ image: InspectedImage, directory: LoaderDirectory,
   file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
   memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation, machine: UInt16,
+  imageRole: ImageLoadRole,
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
@@ -291,6 +292,18 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   provider: inout P
 ) -> ImageLoadRegistration? {
   let imageBase = placement.range.lowerBound
+  let systemCallRange: Range<UInt64>?
+  switch imageRole {
+  case .ordinary:
+    systemCallRange = nil
+  case .libTessera:
+    guard
+      let range = libTesseraSystemCallRange(
+        image, file: file, machine: machine, imageBase: imageBase,
+        reservationBytes: memory.count)
+    else { return nil }
+    systemCallRange = range
+  }
   guard imagePlacementReservationMatches(
     placement, image: image, file: file, machine: machine, reservationBytes: memory.count),
     plainBindingStorageIsValid(
@@ -322,5 +335,6 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
       tlsBlockOffset: tls.blockOffset, dispatchScratch: dispatchScratch,
       featureScratch: featureScratch, rollback: rollback, provider: &provider)
   else { return nil }
-  return ImageLoadRegistration(exceptionTables: tables, initializers: initializers)
+  return ImageLoadRegistration(
+    exceptionTables: tables, initializers: initializers, systemCallRange: systemCallRange)
 }

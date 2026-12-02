@@ -166,6 +166,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                   let registration = installPlainImageWithBindings(
                                     image, directory: directory, file: fileBytes, section: sectionBytes,
                                     memory: memoryBytes, placement: placement, machine: machine,
+                                    imageRole: .ordinary,
                                     importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                                     trustedFeatures: trustedBytes, tls: reservation,
                                     initializerContext: .loadingThread,
@@ -176,6 +177,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                 XCTAssertEqual(Array(outputBuffer), [11, 9])
                                 return registration.exceptionTables.trap?.count == 0
                                   && registration.exceptionTables.unwindIndex != nil
+                                  && registration.systemCallRange == nil
                                   && registration.initializers.count == 0
                                   && registration.initializers.context == .loadingThread
                               }
