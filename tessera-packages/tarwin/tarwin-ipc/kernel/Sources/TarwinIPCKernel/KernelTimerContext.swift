@@ -99,23 +99,27 @@ public struct KernelTimerContext<M: TimerCallMachine> {
     return unsafe timers.pointee.fire(shard: shard, now: machine.monotonic(), ports: &reach)
   }
 
-  /// Take a timer from the pool for the caller's job, giving an empty pool
-  /// the chance to take back the timers already destroyed.
+  /// Take a timer from the pool for the caller's job and process, giving an
+  /// empty pool the chance to take back the timers already destroyed. The
+  /// process charge itself is released by `settle`, so a quota answer after
+  /// that first settle is final for this call.
   // Invariant: `timers` and the process state are the pinned storage the
   // initializers were promised.
   @_semantics("tarwin.context.any")
-  private func take() -> Int? {
+  private func take() -> TimerObjectCreation {
     let timers = unsafe self.timers
     let cpu = calls.machine.cpuSlot
+    let job = unsafe calls.process.pointee.job
+    let owner = unsafe calls.process.pointee.member
     settle()
-    if let slot = unsafe timers.pointee.create(ownerJob: calls.process.pointee.job, cpu: cpu) {
-      return slot
-    }
+    let first = unsafe timers.pointee.create(ownerJob: job, owner: owner, cpu: cpu)
+    if case .quotaExceeded = first { return first }
+    if case .created = first { return first }
     // The pool may only be waiting for readers to leave: one call starts
     // a grace period, the next ends it.
     unsafe timers.pointee.reclaim()
     unsafe timers.pointee.reclaim()
-    return unsafe timers.pointee.create(ownerJob: calls.process.pointee.job, cpu: cpu)
+    return unsafe timers.pointee.create(ownerJob: job, owner: owner, cpu: cpu)
   }
 }
 
@@ -126,18 +130,25 @@ extension KernelTimerContext: TimerCaller {
 
   public var callerSchedulingClass: UInt8? { calls.machine.callerSchedulingClass }
 
-  /// Timer.create: a pooled timer charged to the caller's job. The table
-  /// lock and the lock of the timer's shard are held across `body`, which
-  /// registers the object and installs the handle; the creator's reference
-  /// ends after it, so the handle then keeps the timer alive and a timer
-  /// `body` did not install is destroyed. An empty pool is the limit error.
+  /// Timer.create: a pooled timer charged to the caller's job and counted
+  /// against the calling process's §32 quota of live timers it created. The
+  /// table lock and the lock of the timer's shard are held across `body`,
+  /// which registers the object and installs the handle; the creator's
+  /// reference ends after it, so the handle then keeps the timer alive and a
+  /// timer `body` did not install is destroyed. An empty pool is the limit
+  /// error and a full per-process count is QuotaExceeded.
   // Invariant: `timers` is the pinned space the initializer was promised; a
   // fresh slot is the caller's alone until its handle is installed.
   public mutating func withNewTimer(
     clock: UInt64,
     _ body: (UnsafePointer<ObjectHeader>, inout TimerTable, inout HandleTable) -> CallResult
   ) -> CallResult {
-    guard let slot = take() else { return CallResult(status: syscallStatus(33, 1)) }
+    let slot: Int
+    switch take() {
+    case .created(let created): slot = created
+    case .exhausted: return CallResult(status: syscallStatus(33, 1))
+    case .quotaExceeded: return CallResult(status: syscallStatus(32, 1))
+    }
     let timers = unsafe self.timers
     let machine = calls.machine
     let header = unsafe timers.pointee.header(of: slot)

@@ -6,12 +6,36 @@ import TarwinIPCObservers
 import TarwinObject
 import TarwinSync
 
+/// The result of taking a timer object from the space.
+public enum TimerObjectCreation: Equatable {
+  case created(Int)
+  /// The object pool itself is spent.
+  case exhausted
+  /// The creating process already has `KernelTimerSpace.maximumPerProcess`
+  /// live timer objects (Tarwin §32).
+  case quotaExceeded
+}
+
+/// The live timer objects one process member slot created and has not yet
+/// lost. The key distinguishes uses of the slot, so a process member slot
+/// reused after teardown never inherits a charge its predecessor's outbound
+/// timers still have to release.
+public struct TimerProcessAccount: ~Copyable {
+  fileprivate var owner: ProcessKey? = nil
+  fileprivate var count = 0
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
 /// The space's bookkeeping for one timer object. Its header is in the
 /// space's parallel slab at the same index; its deadline state is in the
 /// timer table of its shard.
 public struct TimerRecord: ~Copyable {
   // Written while the slot is its creator's alone, then only read.
   fileprivate var shard = 0
+  // Under the space's gate: the process member that created the timer and
+  // carries its §32 count until the object is destroyed.
+  fileprivate var owner: ProcessKey? = nil
   // Under the space's gate: the free or retired chain, the koid index chain,
   // the timer's place in the chain of pending work and what is pending.
   fileprivate var next = -1
@@ -84,6 +108,7 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
   private let records: ChannelSlab<TimerRecord>
   private let headers: ChannelSlab<ObjectHeader>
   private let index: ChannelSlab<Int>
+  private let accounts: ChannelSlab<TimerProcessAccount>
   private let shards: ChannelSlab<TimerShard>
   private let tables: ChannelSlab<TimerTable>
 
@@ -108,9 +133,10 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
   /// reached only through it. For `n` timer objects in `s` shards of
   /// `perShard` each (`n <= s * perShard`): `timerRecords` and
   /// `timerHeaders` hold `n` each, `timerIndex` has a power-of-two count,
-  /// `timerShards` and `timerTables` hold `s` each and `timerSlots` holds
-  /// `s * perShard`. All of it may be uninitialized. The koid source and the
-  /// object space outlive this space.
+  /// `timerAccounts` has one slot for every process member slot of the task
+  /// space, `timerShards` and `timerTables` hold `s` each and `timerSlots`
+  /// holds `s * perShard`. All of it may be uninitialized. The koid source
+  /// and the object space outlive this space.
   // Invariant: The caller's promise above, taken once. Every slab index
   // written below is inside the count just checked.
   @_semantics("tarwin.context.any")
@@ -119,12 +145,14 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
     timerRecords: UnsafeMutableBufferPointer<TimerRecord>,
     timerHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
     timerIndex: UnsafeMutableBufferPointer<Int>,
+    timerAccounts: UnsafeMutableBufferPointer<TimerProcessAccount>,
     timerShards: UnsafeMutableBufferPointer<TimerShard>,
     timerTables: UnsafeMutableBufferPointer<TimerTable>,
     perShard: Int, timerSlots: UnsafeMutableBufferPointer<TimerSlot>
   ) {
     guard let records = unsafe ChannelSlab(timerRecords),
       let headers = unsafe ChannelSlab(timerHeaders), let index = unsafe ChannelSlab(timerIndex),
+      let accounts = unsafe ChannelSlab(timerAccounts),
       let shards = unsafe ChannelSlab(timerShards), let tables = unsafe ChannelSlab(timerTables),
       let slots = unsafe ChannelSlab(timerSlots),
       perShard > 0, shards.count <= Int.max / perShard,
@@ -138,6 +166,7 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
     self.records = records
     self.headers = headers
     self.index = index
+    self.accounts = accounts
     self.shards = shards
     self.tables = tables
     for slot in 0..<records.count {
@@ -146,6 +175,7 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
     }
     freeHead.store(0, ordering: .relaxed)
     for bucket in 0..<index.count { index.initialize(bucket, to: -1) }
+    for slot in 0..<accounts.count { accounts.initialize(slot, to: TimerProcessAccount()) }
     for shard in 0..<shards.count {
       shards.initialize(shard, to: TimerShard())
       tables.initialize(
@@ -165,6 +195,9 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
   public var retiredCount: Int {
     @_semantics("tarwin.context.any") get { retired.load(ordering: .acquiring) }
   }
+  /// The most live timer objects one process may create (Tarwin §32).
+  public static var maximumPerProcess: Int { 65_536 }
+
   /// Shards: the CPUs that program a timer for this space.
   public var shardCount: Int {
     @_semantics("tarwin.context.any") get { shards.count }
@@ -338,43 +371,75 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
 
   // MARK: Creation
 
+  // Caller holds the gate. A member slot that names another process starts
+  // empty: the earlier process can never create again, and releases of its
+  // outbound timers name its old key and so cannot consume the new account.
   @_semantics("tarwin.context.any")
-  private func takeFree() -> Int {
-    gate.lock()
-    let slot = freeHead.load(ordering: .relaxed)
-    if slot != -1 { freeHead.store(records[slot].next, ordering: .relaxed) }
-    gate.unlock()
-    return slot
+  private func charge(_ owner: ProcessKey) -> Bool {
+    let slot = owner.index
+    if accounts[slot].owner != owner {
+      accounts[slot].owner = owner
+      accounts[slot].count = 0
+    }
+    guard accounts[slot].count < Self.maximumPerProcess else { return false }
+    accounts[slot].count += 1
+    return true
   }
 
+  // Caller holds the gate. A release after the member slot was reused names
+  // the dead process's key and is rightly ignored.
   @_semantics("tarwin.context.any")
-  private func free(_ slot: Int) {
+  private func uncharge(_ owner: ProcessKey) {
+    let slot = owner.index
+    guard accounts[slot].owner == owner, accounts[slot].count != 0 else { return }
+    accounts[slot].count -= 1
+  }
+
+  // A creation that failed before its header was indexed has no destruction
+  // path; return its object slot and process charge directly.
+  @_semantics("tarwin.context.any")
+  private func releaseUnpublished(_ slot: Int) {
     gate.lock()
+    if let owner = records[slot].owner { uncharge(owner) }
+    records[slot].owner = nil
     records[slot].next = freeHead.load(ordering: .relaxed)
     freeHead.store(slot, ordering: .relaxed)
     gate.unlock()
   }
 
-  /// Take a slot and build its header, or nil when the pool is exhausted or
-  /// koids ran out. The timer joins the shard of `cpu`, or the next shard
-  /// after it whose table has room; `register` then runs on that table under
-  /// its lock and enters the object in it (`TimerTable.register`). The
-  /// creator owns one reference to the header, released by `publish`. A
-  /// caller that finds the pool empty may `settle` and `reclaim` and try
-  /// again.
+  /// Take a slot and build its header. The timer joins the shard of `cpu`,
+  /// or the next shard after it whose table has room; `register` then runs
+  /// on that table under its lock and enters the object in it
+  /// (`TimerTable.register`). The creator owns one reference to the header,
+  /// released by `publish`. A caller that finds the pool empty may `settle`
+  /// and `reclaim` and try again. Creation counts against the process member
+  /// `owner` whether its handle later moves: the quota is of timers a
+  /// process created that still exist, not of handle names.
   // Invariant: The slot was taken from the free chain, so its header is this
-  // caller's alone until the slot is indexed.
+  // caller's alone until the slot is indexed. `owner.index` is a member slot
+  // covered by `timerAccounts`, as the initializer's contract requires.
   @_semantics("tarwin.context.any")
-  public func create(ownerJob: UInt64, cpu: Int) -> Int? {
-    let slot = takeFree()
-    guard slot != -1 else { return nil }
+  public func create(ownerJob: UInt64, owner: ProcessKey, cpu: Int) -> TimerObjectCreation {
+    gate.lock()
+    let slot = freeHead.load(ordering: .relaxed)
+    guard slot != -1 else {
+      gate.unlock()
+      return .exhausted
+    }
+    guard charge(owner) else {
+      gate.unlock()
+      return .quotaExceeded
+    }
+    freeHead.store(records[slot].next, ordering: .relaxed)
+    records[slot].owner = owner
+    gate.unlock()
     guard
       let header = unsafe ObjectHeader(
         source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.timer,
         maximumRights: TarwinRights.defaultCreated)
     else {
-      free(slot)
-      return nil
+      releaseUnpublished(slot)
+      return .exhausted
     }
     // A shard is full only when the pool is nearly spent or one CPU made
     // most of the timers; the walk is over CPUs, never over timers. The
@@ -390,8 +455,8 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
       shard = shard + 1 == shards.count ? 0 : shard + 1
     }
     guard joined else {
-      free(slot)
-      return nil
+      releaseUnpublished(slot)
+      return .exhausted
     }
     headers.initialize(slot, to: header)
     records[slot].shard = shard
@@ -405,7 +470,7 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
     index[b] = slot
     gate.unlock()
     live.wrappingAdd(1, ordering: .relaxed)
-    return slot
+    return .created(slot)
   }
 
   /// The header of a slot `create` returned.
@@ -553,6 +618,8 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
       }
       guard dead else { continue }
       gate.lock()
+      if let owner = records[slot].owner { uncharge(owner) }
+      records[slot].owner = nil
       unlink(slot)
       records[slot].next = -1
       let tail = retiredTail.load(ordering: .relaxed)
