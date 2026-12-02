@@ -118,7 +118,8 @@ public struct VirtioBalloon {
   /// array of little-endian 32-bit PFNs. Duplicates are protocol violations:
   /// ownership of one anonymous page cannot be transferred or restored twice.
   static func memoryTransfer(
-    segments: [Segment], queue: BalloonQueue, host: any BalloonHost
+    segments: [Segment], queue: BalloonQueue, host: any BalloonHost,
+    commandOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     guard queue == .inflate || queue == .deflate else { return .invalid }
     var inputSize: UInt64 = 0
@@ -130,9 +131,17 @@ public struct VirtioBalloon {
     }
     guard inputSize != 0, inputSize <= 16_384, inputSize % 4 == 0 else { return .invalid }
     return host.withPinnedPayload(segments) {
-      guard let command = gatherDeviceRequest(segments, host.readByte),
-        UInt64(command.count) == inputSize
-      else { return .invalid }
+      let command: [UInt8]
+      if let override = commandOverride {
+        guard UInt64(override.count) == inputSize else { return .invalid }
+        command = override
+      } else {
+        guard let gathered = gatherDeviceRequest(segments, host.readByte),
+          UInt64(gathered.count) == inputSize
+        else { return .invalid }
+        command = gathered
+        snapshot?(gathered)
+      }
       var pages: [UInt64] = []
       pages.reserveCapacity(command.count / 4)
       var seen = Set<UInt64>()
@@ -176,6 +185,11 @@ private final class BalloonBackend: VirtioPCIBackend {
   let host: any BalloonHost
   weak var function: VirtioPCIFunction?
   var pumps: [Int: QueuePump] = [:]
+  /// The exact guest input bytes of each inflate/deflate queue's retained
+  /// head. Memory-service backpressure is pre-ownership backpressure, so a
+  /// retry must not reinterpret bytes the still-uncompleted driver could
+  /// have overwritten.
+  var retainedCommands: [Int: [UInt8]] = [:]
   var master = false
   var targetPages: UInt32 = 0
   var actualPages: UInt32 = 0
@@ -209,6 +223,11 @@ private final class BalloonBackend: VirtioPCIBackend {
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps.removeAll()
+    // Reset is the cancellation point of pre-ownership backpressure. No
+    // memory-owner transition was started for these commands, so their
+    // snapshots are dropped with the queue pumps rather than replayed into
+    // a new device.
+    retainedCommands.removeAll()
     reporting = nil
     // The target is the host's and outlives the driver; what the driver
     // held it gave back by resetting.
@@ -236,11 +255,20 @@ private final class BalloonBackend: VirtioPCIBackend {
     let balloonQueue: BalloonQueue? = queue == 0 ? .inflate : queue == 1 ? .deflate : nil
     let result = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: {
+      attempt: { segments in
         if let balloonQueue {
-          return VirtioBalloon.memoryTransfer(segments: $0, queue: balloonQueue, host: host)
+          var gathered: [UInt8]?
+          let transfer = VirtioBalloon.memoryTransfer(
+            segments: segments, queue: balloonQueue, host: host,
+            commandOverride: retainedCommands[queue], snapshot: { gathered = $0 })
+          if transfer == .waitForHost {
+            if retainedCommands[queue] == nil { retainedCommands[queue] = gathered }
+          } else {
+            retainedCommands[queue] = nil
+          }
+          return transfer
         }
-        return VirtioBalloon.reportingTransfer(segments: $0, host: host)
+        return VirtioBalloon.reportingTransfer(segments: segments, host: host)
       },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump
