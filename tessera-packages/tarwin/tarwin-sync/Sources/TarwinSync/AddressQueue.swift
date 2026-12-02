@@ -25,6 +25,11 @@ public struct AddressSleeper: ~Copyable {
   fileprivate var key = WaitAddress(frame: 0, offset: 0)
   fileprivate var owner: UInt64 = 0
   fileprivate var objectMask: UInt32 = 0
+  // Signal word at the publication that satisfied an object wait. It is
+  // snapshot state, not a sample at the later thread-resumption time: a
+  // concurrent clear must not erase the evidence that made the wait complete.
+  fileprivate let objectWakeSignals = Atomic<UInt32>(0)
+  fileprivate var width: UInt8 = 0
   fileprivate var prev = -1, next = -1
   public init() {}
 }
@@ -126,6 +131,8 @@ public struct AddressQueue: ~Copyable {
     sleepers[slot].key = key
     sleepers[slot].owner = owner
     sleepers[slot].objectMask = 0
+    sleepers[slot].objectWakeSignals.store(0, ordering: .releasing)
+    sleepers[slot].width = UInt8(width)
     append(slot, b)
     change(.block(ticket, key: key, owner: owner))
     return .blocked(ticket)
@@ -164,6 +171,8 @@ public struct AddressQueue: ~Copyable {
     sleepers[slot].key = key
     sleepers[slot].owner = 0
     sleepers[slot].objectMask = objectMask
+    sleepers[slot].objectWakeSignals.store(0, ordering: .releasing)
+    sleepers[slot].width = 4
     append(slot, b)
     change(.block(ticket, key: key, owner: 0))
     return .blocked(ticket)
@@ -173,8 +182,20 @@ public struct AddressQueue: ~Copyable {
     let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
     unlink(slot, b)
     change(.ready(ticket, from: sleepers[slot].key, owner: sleepers[slot].owner, reason: reason))
+    if reason != .woken { sleepers[slot].objectWakeSignals.store(0, ordering: .releasing) }
     sleepers[slot].objectMask = 0
+    sleepers[slot].width = 0
     sleepers[slot].bucket.store(-1, ordering: .releasing)
+  }
+
+  /// Signal word frozen when `wakeObject` satisfied this exact ticket. A nil
+  /// result means the ticket is stale or did not complete through object-signal
+  /// publication; callers must not substitute a later, racier object sample.
+  public func objectWakeSnapshot(_ ticket: SleepTicket) -> UInt32? {
+    guard sleepers.indices.contains(ticket.slot) else { return nil }
+    let snapshot = sleepers[ticket.slot].objectWakeSignals.load(ordering: .acquiring)
+    guard sleepers[ticket.slot].serial == ticket.serial, snapshot != 0 else { return nil }
+    return snapshot
   }
 
   /// A stale timeout can neither remove a successor nor lose a requeued waiter.
@@ -222,6 +243,7 @@ public struct AddressQueue: ~Copyable {
     while i >= 0 {
       let next = sleepers[i].next
       if sleepers[i].key.same(key), sleepers[i].objectMask & signals != 0 {
+        sleepers[i].objectWakeSignals.store(signals, ordering: .releasing)
         ready(i, b, .woken, change)
         woken += 1
       }
@@ -265,6 +287,26 @@ public struct AddressQueue: ~Copyable {
       if hi != lo { buckets[hi].release() }
       buckets[lo].release()
     }
+    // Sync.requeue has no width argument. A 64-bit waiter can share an
+    // aligned source word with 32-bit waiters, but it may move only to a
+    // naturally aligned 64-bit target. Validate exactly the waiters the FIFO
+    // operation would move: width is irrelevant to waiters consumed by
+    // wakeCount and to waiters beyond requeueCount. Detect incompatibility
+    // before waking anyone, so a failed requeue is atomic.
+    var scan = buckets[a].first
+    var wakePreview: UInt32 = 0
+    var movePreview: UInt32 = 0
+    while scan >= 0, movePreview < move {
+      if sleepers[scan].key.same(from) {
+        if wakePreview < wake {
+          wakePreview += 1
+        } else {
+          if sleepers[scan].width == 8, !to.valid(pageBytes, 8) { return nil }
+          movePreview += 1
+        }
+      }
+      scan = sleepers[scan].next
+    }
     let woken = wakeLocked(from, a, wake, change)
     var i = buckets[a].first
     var moved: UInt32 = 0
@@ -274,8 +316,16 @@ public struct AddressQueue: ~Copyable {
       let next = sleepers[i].next
       if sleepers[i].key.same(from) {
         let old = sleepers[i].owner
-        let owner = resolvedOwner ?? newOwner()
-        resolvedOwner = owner
+        // Priority inheritance through owner identifiers is defined only for
+        // the 32-bit PI word. Requeueing must not manufacture a donation for
+        // a 64-bit waiter, whose arm path requires owner zero.
+        let owner: UInt64
+        if sleepers[i].width == 4 {
+          owner = resolvedOwner ?? newOwner()
+          resolvedOwner = owner
+        } else {
+          owner = 0
+        }
         unlink(i, a)
         append(i, b)
         sleepers[i].key = to

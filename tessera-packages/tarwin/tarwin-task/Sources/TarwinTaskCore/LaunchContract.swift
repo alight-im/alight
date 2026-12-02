@@ -34,13 +34,27 @@ public struct ProcessIdentity: Equatable, Sendable {
   }
 }
 
+/// The inclusive-start, exclusive-end virtual-address span of LibTessera's
+/// executable code in one process. User addresses are architectural 64-bit
+/// values; truncating them would let a high LibTessera mapping share a control
+/// range with unrelated low memory. Zero remains invalid because the null page
+/// is never executable on Tarwin.
 public struct SyscallRange: Equatable, Sendable {
-  public let first, last: UInt32
+  public let lowerBound, upperBound: UInt64
 
-  public init?(first: UInt32, last: UInt32) {
-    guard first != 0, first <= last else { return nil }
-    self.first = first
-    self.last = last
+  public init?(lowerBound: UInt64, upperBound: UInt64) {
+    guard lowerBound != 0, lowerBound < upperBound else { return nil }
+    self.lowerBound = lowerBound
+    self.upperBound = upperBound
+  }
+
+  /// Match the trap entry's architectural rule: the whole system-call
+  /// instruction, not merely its first byte, must be inside LibTessera code.
+  public func containsInstruction(at address: UInt64, width: UInt64) -> Bool {
+    guard width == 2 || width == 4, address >= lowerBound, address < upperBound else {
+      return false
+    }
+    return width <= upperBound - address
   }
 }
 
@@ -51,6 +65,8 @@ public struct ProcessKey128: Equatable, Sendable {
     self.low = low
     self.high = high
   }
+
+  fileprivate var nonzero: Bool { low != 0 || high != 0 }
 }
 
 public struct ProcessKeySet: Equatable, Sendable {
@@ -62,6 +78,36 @@ public struct ProcessKeySet: Equatable, Sendable {
     self.da = da
     self.db = db
     self.ga = ga
+  }
+
+  /// Generate one process's five architecturally independent 128-bit keys
+  /// from kernel randomness. Generation is fail-closed: a randomness failure,
+  /// an all-zero key, or a duplicated key refuses process creation rather
+  /// than installing predictable control-flow authority. The caller invokes
+  /// this once per process creation; keys are process state shared by its
+  /// threads and are never inherited or supplied by userspace.
+  public static func generate(randomWord: () -> UInt64?) -> ProcessKeySet? {
+    func key() -> ProcessKey128? {
+      guard let low = randomWord(), let high = randomWord() else { return nil }
+      let value = ProcessKey128(low: low, high: high)
+      return value.nonzero ? value : nil
+    }
+    guard let ia = key(), let ib = key(), let da = key(), let db = key(), let ga = key()
+    else { return nil }
+    let keys = ProcessKeySet(ia: ia, ib: ib, da: da, db: db, ga: ga)
+    return keys.independent ? keys : nil
+  }
+
+  /// Distinctness is a fail-closed entropy sanity check, not a claim that
+  /// random collisions are architecturally forbidden. Rejecting the negligible
+  /// collision case also rejects broken constant entropy before it reaches a
+  /// live process.
+  fileprivate var independent: Bool {
+    guard ia.nonzero, ib.nonzero, da.nonzero, db.nonzero, ga.nonzero else { return false }
+    return ia != ib && ia != da && ia != db && ia != ga
+      && ib != da && ib != db && ib != ga
+      && da != db && da != ga
+      && db != ga
   }
 }
 
@@ -106,7 +152,7 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     requiredIsaFeatures: UInt64 = 0
   ) {
     guard identity.process != 0, bootstrapChannel != 0, launchResource != 0, addressSpace != 0, handleTable != 0, processHandle != 0, launcherChannel != 0,
-      entitlements & ~entitlementCeiling == 0
+      keys.independent, entitlements & ~entitlementCeiling == 0
     else { return nil }
     if memoryTagging != .disabled {
       guard isa == .aarch64 else { return nil }

@@ -282,4 +282,174 @@ final class HandleTableTests: XCTestCase {
     storage.deallocate()
   }
 
+  func testCloseInvalidatesBeforeDroppingFinalObjectReference() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: storage, salt: 23)!
+    let port = object(KoidSource(), kind: TarwinKind.port, rights: 0xff)
+    defer {
+      port.deinitialize(count: 1)
+      port.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+
+    let name = installed(table.install(port, rights: 0xff))
+    XCTAssertEqual(port.pointee.release(), .stillLive, "the table holds the final reference")
+    var invalidated: [UInt64] = []
+    var retireSawInvalidation = false
+    let outcome = table.closeDetailed(
+      name,
+      invalidate: { invalidated.append($0) },
+      retire: { header in
+        XCTAssertEqual(header, UnsafePointer(port))
+        retireSawInvalidation = invalidated == [name]
+      })
+    XCTAssertTrue(outcome.closed)
+    XCTAssertTrue(outcome.lastHandle)
+    XCTAssertEqual(invalidated, [name])
+    XCTAssertTrue(
+      retireSawInvalidation,
+      "cancellation of in-flight operations must be visible before final object retirement")
+  }
+
+  func testHandleCapabilityCountSurvivesTransferAndEndsOnlyOnFinalClose() {
+    let sourceStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    let targetStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var source = HandleTable(storage: sourceStorage, salt: 21)!
+    var target = HandleTable(storage: targetStorage, salt: 22)!
+    let port = object(KoidSource(), kind: TarwinKind.port, rights: 0xff)
+    defer {
+      source.drain { _ in XCTFail("creator reference remains") }
+      target.drain { _ in XCTFail("creator reference remains") }
+      XCTAssertEqual(port.pointee.handleReferenceCount, 0)
+      XCTAssertTrue(port.pointee.release() == .destroy)
+      port.deinitialize(count: 1)
+      port.deallocate()
+      sourceStorage.deinitialize()
+      sourceStorage.deallocate()
+      targetStorage.deinitialize()
+      targetStorage.deallocate()
+    }
+    func noRetire(_: UnsafePointer<ObjectHeader>) { XCTFail("creator reference remains") }
+
+    let original = installed(source.install(port, rights: 0xff))
+    XCTAssertEqual(port.pointee.handleReferenceCount, 1)
+    let duplicate = installed(source.derive(original, rights: .max, duplicate: true))
+    XCTAssertEqual(port.pointee.handleReferenceCount, 2)
+    let firstClose = source.closeDetailed(original, retire: noRetire)
+    XCTAssertTrue(firstClose.closed)
+    XCTAssertFalse(firstClose.lastHandle)
+    XCTAssertEqual(port.pointee.handleReferenceCount, 1)
+
+    var movedName: UInt64 = 0
+    [duplicate].withUnsafeBufferPointer { batch in
+      XCTAssertEqual(
+        source.moveForChannel(batch) { (grant: consuming ObjectGrant) in
+          XCTAssertEqual(port.pointee.handleReferenceCount, 1, "an in-transit handle still counts")
+          guard case .installed(let name) = target.installMoved(grant) else {
+            return XCTFail("target had reserved capacity")
+          }
+          movedName = name
+        }, .allowed)
+    }
+    XCTAssertNotEqual(movedName, 0)
+    XCTAssertEqual(port.pointee.handleReferenceCount, 1)
+    let finalClose = target.closeDetailed(movedName, retire: noRetire)
+    XCTAssertTrue(finalClose.closed)
+    XCTAssertTrue(finalClose.lastHandle)
+    XCTAssertEqual(finalClose.koid, port.pointee.koid)
+    XCTAssertEqual(finalClose.kind, TarwinKind.port)
+    XCTAssertEqual(port.pointee.handleReferenceCount, 0)
+
+    let replaceable = installed(source.install(port, rights: 0xfe))
+    XCTAssertEqual(port.pointee.handleReferenceCount, 1)
+    let replacement = installed(source.derive(replaceable, rights: 2, duplicate: false))
+    XCTAssertEqual(port.pointee.handleReferenceCount, 1, "replacement is one capability, not close plus create")
+    var droppedInTransit = false
+    [replacement].withUnsafeBufferPointer { batch in
+      XCTAssertEqual(
+        source.moveForChannel(batch) { (grant: consuming ObjectGrant) in
+          droppedInTransit = grant.drop(retire: noRetire)
+        }, .allowed)
+    }
+    XCTAssertTrue(droppedInTransit, "dropping an in-transit capability is its final close")
+    XCTAssertEqual(port.pointee.handleReferenceCount, 0)
+  }
+
+  func testDrainVisitsExactlyLiveHandlesAfterSparseChurn() {
+    let capacity = 256
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
+    var table = HandleTable(storage: storage, salt: 0x44)!
+    let port = object(KoidSource(), kind: TarwinKind.port, rights: 0xff)
+    defer {
+      XCTAssertEqual(port.pointee.release(), .destroy)
+      port.deinitialize(count: 1)
+      port.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+
+    var live: [UInt64] = []
+    for _ in 0..<37 {
+      live.append(installed(table.install(port, rights: 0xff)))
+    }
+    // Remove heads, tails and interior live-list nodes in an order that would
+    // corrupt a one-sided or stale link. Replacements additionally exercise
+    // remove+publish of the same slot while the table still has free slots.
+    for victim in [live[0], live[10], live[36], live[11], live[1]] {
+      XCTAssertTrue(table.close(victim) { _ in XCTFail("creator reference remains") })
+      live.removeAll { $0 == victim }
+    }
+    for index in [0, 7, live.count - 1] {
+      let replacement = installed(table.derive(live[index], rights: 0xfe, duplicate: false))
+      XCTAssertNotEqual(replacement, live[index])
+      live[index] = replacement
+    }
+
+    var invalidated: [UInt64] = []
+    var lastHandleReports = 0
+    table.drainDetailed(
+      invalidate: { invalidated.append($0) },
+      retire: { _ in XCTFail("creator reference remains") },
+      lastHandle: { koid, kind in
+        XCTAssertEqual(koid, port.pointee.koid)
+        XCTAssertEqual(kind, TarwinKind.port)
+        lastHandleReports += 1
+      })
+    XCTAssertEqual(Set(invalidated), Set(live))
+    XCTAssertEqual(invalidated.count, live.count)
+    XCTAssertEqual(lastHandleReports, 1)
+    XCTAssertEqual(table.count, 0)
+    XCTAssertEqual(table.freeCount, capacity)
+    XCTAssertEqual(port.pointee.handleReferenceCount, 0)
+  }
+
+
+  func testDuplicateOfBorrowedHandlePreservesBorrowingAndPermanence() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var table = HandleTable(storage: storage, salt: 0x61)!
+    let port = object(KoidSource(), kind: TarwinKind.port, rights: 0xff)
+    defer {
+      XCTAssertEqual(port.pointee.release(), .destroy)
+      port.deinitialize(count: 1)
+      port.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+
+    let original = installed(table.installBorrowed(port, rights: 0xff))
+    let duplicate = installed(table.derive(original, rights: .max, duplicate: true))
+    XCTAssertNotEqual(original, duplicate)
+    XCTAssertEqual(port.pointee.handleReferenceCount, 0)
+    XCTAssertFalse(table.close(original) { _ in XCTFail("creator reference remains") })
+    XCTAssertFalse(table.close(duplicate) { _ in XCTFail("creator reference remains") })
+    var invalidated: [UInt64] = []
+    table.drainDetailed(
+      invalidate: { invalidated.append($0) },
+      retire: { _ in XCTFail("creator reference remains") },
+      lastHandle: { _, _ in XCTFail("borrowed handles are not closeable capabilities") })
+    XCTAssertEqual(Set(invalidated), [original, duplicate])
+    XCTAssertEqual(port.pointee.handleReferenceCount, 0)
+  }
+
 }

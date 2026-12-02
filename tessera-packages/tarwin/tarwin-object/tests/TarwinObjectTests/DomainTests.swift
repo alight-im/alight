@@ -14,8 +14,8 @@ final class TarwinObjectTests: XCTestCase {
     XCTAssertEqual(slot.check(value, 254, 1_048_575, 2, 2), .accessDenied)
     XCTAssertEqual(slot.revoke(), 77)
     XCTAssertEqual(slot.revoke(), 0)
-    XCTAssertFalse(slot.install(78, 16, 1, 7))
-    XCTAssertTrue(slot.install(78, 16, 4, 7))
+    XCTAssertFalse(slot.install(78, TarwinKind.presence, 1, 7))
+    XCTAssertTrue(slot.install(78, TarwinKind.presence, 4, 7))
     XCTAssertEqual(slot.check(value, 254, 1_048_575, 0, 0), .invalidHandle)
     XCTAssertEqual(slot.name(0, 1_048_576), 0)
     XCTAssertFalse(handleMayDerive(4, 4, true))
@@ -31,8 +31,19 @@ final class TarwinObjectTests: XCTestCase {
     let timeline = fence.name(9, 2)
     XCTAssertEqual(fence.check(timeline, 9, 2, TarwinKind.presence, 0), .wrongType)
     XCTAssertEqual(fence.check(timeline, 9, 2, TarwinKind.fence, 2), .allowed)
-    XCTAssertFalse(objectKindAllocated(17))
-    XCTAssertFalse(objectKindAllocated(18))
-    XCTAssertFalse(objectKindAllocated(33))
+    // LibTessera §3.2's type numbering is ABI-visible through Handle.info.
+    // Tarwin §9.2 then continues without a gap at 19.
+    XCTAssertEqual(TarwinKind.gpuDevice, 15)
+    XCTAssertEqual(TarwinKind.fence, 16)
+    XCTAssertEqual(TarwinKind.wakeLock, 17)
+    XCTAssertEqual(TarwinKind.presence, 18)
+    XCTAssertEqual(TarwinKind.interrupt, 19)
+    XCTAssertEqual(TarwinKind.performanceSession, 31)
+    XCTAssertTrue(objectKindAllocated(TarwinKind.gpuDevice))
+    XCTAssertTrue(objectKindAllocated(TarwinKind.fence))
+    XCTAssertTrue(objectKindAllocated(TarwinKind.wakeLock))
+    XCTAssertTrue(objectKindAllocated(TarwinKind.presence))
+    XCTAssertTrue(objectKindAllocated(TarwinKind.performanceSession))
+    XCTAssertFalse(objectKindAllocated(32))
   }
 }

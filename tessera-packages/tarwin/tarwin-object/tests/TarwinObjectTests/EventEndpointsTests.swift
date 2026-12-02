@@ -120,6 +120,58 @@ final class EventEndpointsTests: XCTestCase {
     XCTAssertEqual(notifications, 3)
   }
 
+  func testPeerCloseFollowsLastHandleRatherThanObjectDestruction() {
+    let ids = KoidSource()
+    let first = eventObject(ids, kind: TarwinKind.eventPair)
+    let second = eventObject(ids, kind: TarwinKind.eventPair)
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var table = HandleTable(storage: cells, salt: 17)!
+    var notifications = 0
+    defer {
+      table.drain { _ in }
+      cells.deinitialize()
+      cells.deallocate()
+      destroyEventObject(first)
+      destroyEventObject(second)
+    }
+    guard var record = EventEndpoints(first: .init(first), second: .init(second)) else {
+      return XCTFail("valid pair rejected")
+    }
+    let names = record.publish(initial: 0, in: &table)
+    guard names.status == .ok else { return XCTFail("pair publication failed") }
+    XCTAssertEqual(first.pointee.release(), .stillLive)
+    XCTAssertEqual(second.pointee.release(), .stillLive)
+
+    // An in-flight operation or kernel reference may outlive the endpoint's
+    // last closeable handle. That reference must not postpone PEER_CLOSED:
+    // the endpoint lifecycle is capability ownership, not object storage reuse.
+    XCTAssertTrue(first.pointee.retainIfLive())
+    let close = table.closeDetailed(names.first, retire: { _ in
+      XCTFail("the kernel reference keeps the object live")
+    })
+    XCTAssertTrue(close.closed)
+    XCTAssertTrue(close.lastHandle)
+    XCTAssertEqual(close.koid, first.pointee.koid)
+    XCTAssertFalse(first.pointee.released)
+    XCTAssertEqual(second.pointee.signals, 0)
+
+    func notify(_: UnsafePointer<ObjectHeader>) { notifications += 1 }
+    XCTAssertTrue(record.lastHandleClosed(koid: close.koid, notify: notify))
+    XCTAssertEqual(second.pointee.signals, TarwinSignal.peerClosed)
+    XCTAssertEqual(notifications, 1)
+    XCTAssertTrue(record.lastHandleClosed(koid: first.pointee.koid, notify: notify))
+    XCTAssertEqual(notifications, 1)
+    XCTAssertFalse(record.lastHandleClosed(koid: UInt64.max, notify: notify))
+    XCTAssertEqual(
+      record.signal(
+        name: names.second, set: 1 << 24, clear: 0, in: table, notify: notify), .peerClosed)
+
+    XCTAssertEqual(first.pointee.release(), .destroy)
+    record.destroy(.init(first), notify: notify)
+    XCTAssertEqual(notifications, 1)
+    XCTAssertTrue(table.close(names.second) { _ in })
+  }
+
   func testStandaloneEventPublishesInitialMaskAndRights() {
     let ids = KoidSource()
     let event = eventObject(ids, kind: TarwinKind.event)

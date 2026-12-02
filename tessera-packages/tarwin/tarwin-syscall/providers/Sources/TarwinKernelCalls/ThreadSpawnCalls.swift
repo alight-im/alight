@@ -1,3 +1,4 @@
+import KCore
 import TarwinABI
 import TarwinSyscall
 
@@ -48,26 +49,34 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
     guard userBufferInRange(
       optionsAddress, 40, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
-    var storage: (UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0)
+    var storage = InlineArray<40, UInt8>(repeating: 0)
     let copied = withUnsafeMutableBytes(of: &storage) { raw in
       context.readBytes(from: optionsAddress, into: raw)
     }
     guard copied else { return Self.error(1) }
-    let qos = UInt32(truncatingIfNeeded: storage.2)
-    let flags = UInt32(truncatingIfNeeded: storage.2 >> 32)
+    let fields = withUnsafeBytes(of: &storage) { raw in
+      (
+        stackSize: wireUInt64(raw, at: 0), guardSize: wireUInt64(raw, at: 8),
+        qos: wireUInt32(raw, at: 16), flags: wireUInt32(raw, at: 20),
+        nameAddress: wireUInt64(raw, at: 24), nameCount: wireUInt64(raw, at: 32)
+      )
+    }
+    let qos = fields.qos
+    let flags = fields.flags
     guard qos <= 5, flags & ~1 == 0 else { return Self.error(1) }
-    let nameAddress = storage.3
-    let nameCount = storage.4
+    let nameAddress = fields.nameAddress
+    let nameCount = fields.nameCount
     guard nameCount <= 64,
       userBufferInRange(nameAddress, nameCount, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
-    var nameStorage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
-      (0, 0, 0, 0, 0, 0, 0, 0)
+    var nameStorage = InlineArray<64, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &nameStorage) { raw in
       let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
-      guard context.readBytes(from: nameAddress, into: scratch) else { return Self.error(1) }
+      guard context.readBytes(from: nameAddress, into: scratch),
+        validUTF8(UnsafeRawBufferPointer(scratch))
+      else { return Self.error(1) }
       switch context.spawn(
-        entry: words[0], argument: words[1], stackSize: storage.0, guardSize: storage.1,
+        entry: words[0], argument: words[1], stackSize: fields.stackSize, guardSize: fields.guardSize,
         qos: qos, detached: flags & 1 != 0, name: UnsafeRawBufferPointer(scratch)
       ) {
       case .spawned(let handle): return CallResult(first: handle)

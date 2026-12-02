@@ -59,7 +59,11 @@ private struct JobPolicyWire {
       words[5] == 0, words[6] == 0, words[7] == 0
     else { return nil }
     denials = flags
-    guard maxQos <= 5, handlesPerProcess <= HandleLayout.maximumSlots else { return nil }
+    // Values beyond Tarwin §32 cannot be represented by the kernel and are
+    // malformed policy input, not quota exhaustion at creation time.
+    guard processes <= 1_048_576, threadsPerProcess <= 65_536,
+      maxQos <= 5, handlesPerProcess <= HandleLayout.maximumSlots
+    else { return nil }
   }
 
   /// Resolve the two "0 = inherit" fields against the effective ceiling and
@@ -110,8 +114,9 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     guard address & 7 == 0, context.userRange.contains(address),
       64 <= context.userRange.upperBound - address
     else { return nil }
-    var storage = [UInt64](repeating: 0, count: 8)
-    return storage.withUnsafeMutableBufferPointer { buffer in
+    var storage = InlineArray<8, UInt64>(repeating: 0)
+    return withUnsafeMutableBytes(of: &storage) { raw in
+      let buffer = raw.bindMemory(to: UInt64.self)
       guard context.readWords(from: address, into: buffer) else { return nil }
       return JobPolicyWire(words: buffer)
     }

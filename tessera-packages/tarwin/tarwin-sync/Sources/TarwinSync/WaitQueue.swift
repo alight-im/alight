@@ -41,6 +41,10 @@ public struct KernelWaitQueue: ~Copyable {
   // array. The queued list is doubly linked, which makes timeout cancellation
   // slot surgery rather than another scan.
   private let freeHead = Atomic<Int>(-1)
+  // The FIFO chain's cardinality is metadata rather than a derived scan.
+  // It changes only while `gate` is held; atomic storage makes the value
+  // readable from this noncopyable queue's nonmutating public operation.
+  private let queuedTotal = Atomic<Int>(0)
 
   public init?(
     sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>,
@@ -82,6 +86,7 @@ public struct KernelWaitQueue: ~Copyable {
       sleepers[tail.pointee].next = i
     }
     tail.pointee = i
+    queuedTotal.store(queuedTotal.load(ordering: .relaxed) + 1, ordering: .relaxed)
     return WaitTicket(slot: i, serial: sleepers[i].serial)
   }
 
@@ -117,6 +122,7 @@ public struct KernelWaitQueue: ~Copyable {
     if previous == -1 { head.pointee = next } else { sleepers[previous].next = next }
     if next == -1 { tail.pointee = previous } else { sleepers[next].previous = previous }
     let found = (sleepers[slot].thread, sleepers[slot].context, sleepers[slot].serial)
+    queuedTotal.store(queuedTotal.load(ordering: .relaxed) - 1, ordering: .relaxed)
     sleepers[slot].thread = 0
     sleepers[slot].context = 0
     sleepers[slot].queued = false
@@ -160,13 +166,7 @@ public struct KernelWaitQueue: ~Copyable {
   public borrowing func queuedCount() -> Int {
     gate.lock()
     defer { gate.unlock() }
-    var count = 0
-    var current = head.pointee
-    while current != -1 {
-      count += 1
-      current = sleepers[current].next
-    }
-    return count
+    return queuedTotal.load(ordering: .relaxed)
   }
 }
 

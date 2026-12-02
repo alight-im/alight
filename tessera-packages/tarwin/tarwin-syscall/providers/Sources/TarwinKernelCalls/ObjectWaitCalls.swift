@@ -11,7 +11,6 @@ public protocol ObjectWaitContext: WaitQueueContext {
   /// Transfer a pin to the wait only when body returns blocked; release on ready.
   func withWaitObject(name: UInt64, mask: UInt32,
     _ body: (UnsafePointer<ObjectHeader>) -> SplitWaitResult) -> SplitWaitResult
-  func observed(_ ticket: SleepTicket) -> UInt32
 }
 
 /// Native callers can keep the stack parked until the ticket completes.
@@ -66,7 +65,14 @@ public struct ObjectWaitCalls<C: ObjectWaitContext> {
   }
   public func complete(_ ticket: SleepTicket, reason: WaitEnd) -> CallResult {
     let result = waitCallCompletion(reason)
-    return CallResult(status: result.status, first: UInt64(context.observed(ticket)))
+    guard reason == .woken else { return CallResult(status: result.status) }
+    // The result is the publication that satisfied the wait. Sampling the
+    // object again here would race a clear before resumption and could make a
+    // successful wait report no signals at all.
+    guard let signals = context.objectWaits.pointee.objectWakeSnapshot(ticket) else {
+      return CallResult(status: syscallStatus(23, 1))
+    }
+    return CallResult(first: UInt64(signals))
   }
 }
 

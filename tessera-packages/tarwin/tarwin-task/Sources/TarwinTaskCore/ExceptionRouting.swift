@@ -12,7 +12,7 @@ public enum SynchronousFaultKind: Equatable, Sendable {
   case alignment
   case undefinedInstruction
   case breakpoint
-  case tirTrap(code: UInt32)
+  case tirTrap(code: UInt16)
   case pointerAuthentication
   case controlFlow
   case forwardEdgeIntegrity
@@ -24,7 +24,7 @@ public enum SynchronousFaultKind: Equatable, Sendable {
 
   public var runtimeCode: UInt32? {
     switch self {
-    case .tirTrap(let code): code
+    case .tirTrap(let code): UInt32(code)
     case .forwardEdgeIntegrity: TIRRuntimeFault.forwardEdgeIntegrity
     case .returnAddressIntegrity: TIRRuntimeFault.returnAddressIntegrity
     case .stackProtector: TIRRuntimeFault.stackProtector

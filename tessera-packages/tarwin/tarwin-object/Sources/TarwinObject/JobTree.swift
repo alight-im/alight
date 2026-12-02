@@ -31,7 +31,12 @@ public struct JobLimits: Equatable, Sendable {
     self.killOnClose = killOnClose
   }
   fileprivate var valid: Bool {
-    handlesPerProcess <= HandleLayout.maximumSlots && maxQos <= 5 && jetsamBand <= 6
+    // Tarwin §32's architectural ceilings are not merely implementation
+    // capacity: wider policy values cannot be represented by the kernel's
+    // 20-bit handle index or per-process thread table contract. Reject them
+    // rather than letting a job believe it granted impossible width.
+    processes <= 1_048_576 && threadsPerProcess <= 65_536
+      && handlesPerProcess <= HandleLayout.maximumSlots && maxQos <= 5 && jetsamBand <= 6
       && denials & ~7 == 0
   }
   fileprivate func bounded(by other: Self) -> Self {
@@ -400,6 +405,22 @@ public struct JobTree: ~Copyable {
   }
   public func usage(_ job: JobKey) -> JobUsage? { valid(job) ? jobs[job.slot].usage : nil }
 
+  /// The live job directly containing a live process. Exception escalation and
+  /// diagnostics use this instead of caching a job key that teardown may invalidate.
+  public func enclosingJob(of process: ProcessKey) -> JobKey? {
+    guard valid(process) else { return nil }
+    let slot = members[process.slot].job
+    return JobKey(slot: slot, generation: jobs[slot].generation, id: jobs[slot].id)
+  }
+
+  /// The live parent of a live job, nearest first. Root has no parent. A child
+  /// job cannot be removed while this key is valid because removal requires an
+  /// empty child list, so following these keys cannot skip a live ancestor.
+  public func parent(of job: JobKey) -> JobKey? {
+    guard valid(job), let slot = jobs[job.slot].parent else { return nil }
+    return JobKey(slot: slot, generation: jobs[slot].generation, id: jobs[slot].id)
+  }
+
   public func create(
     _ header: borrowing ObjectHeader, under parent: JobKey, policy limits: JobLimits
   ) -> JobKey? {
@@ -529,9 +550,17 @@ public struct JobTree: ~Copyable {
     jobs[job.slot].killed = true
     return true
   }
-  /// Notify after the last *handle* closes, not after the last kernel reference.
-  public func lastHandleClosed(_ job: JobKey) {
-    if policy(job)?.killOnClose == true { _ = kill(job) }
+  /// Notify after the last *handle* closes, not after the last kernel
+  /// reference. Kill-on-close is a state transition plus scheduler evidence:
+  /// the first transition kicks every member process beneath the job so a
+  /// running thread cannot continue merely because it has no voluntary
+  /// blocking point. The callback runs under the tree lock and must not
+  /// re-enter it; it queues the scheduler interrupt/wake work.
+  public func lastHandleClosed(_ job: JobKey, kick: (ProcessKey) -> Void) {
+    guard policy(job)?.killOnClose == true, valid(job) else { return }
+    let alreadyKilled = jobs[job.slot].killed
+    guard kill(job), !alreadyKilled else { return }
+    visitMembers(of: job, kick)
   }
   /// Scheduler rechecks at the safe point before returning to user mode.
   public func returnGate(_ process: ProcessKey) -> ReturnGate {

@@ -22,6 +22,7 @@ let package = Package(
       .product(name: "TarwinSync", package: "tarwin-sync"),
       .product(name: "TarwinABI", package: "TarwinSyscall"),
       .product(name: "TarwinSyscall", package: "TarwinSyscall"),
+      .product(name: "KCore", package: "kcore"),
     ]),
     .testTarget(name: "TarwinProviderTests", dependencies: ["TarwinKernelCalls", "TarwinSyncCalls"]),
     .target(

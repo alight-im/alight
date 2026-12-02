@@ -79,16 +79,18 @@ public struct TimeDetailsCalls<C: TimeDetailsSource>: CallProvider {
       guard words.count == 1 else { return Self.error(1) }
       let address = words[0]
       guard userBufferInRange(
-        address, 32, context.userRange.lowerBound, context.userRange.upperBound),
-        address % 8 == 0
+        address, 32, context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
       guard let state = context.realtimeDetails() else { return Self.error(23) }
-      var storage: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
-      storage.0 = UInt64(bitPattern: state.monotonicOffset)
-      storage.1 = state.synchronised ? 1 : 0
-      storage.2 = state.lastSet
-      storage.3 = state.errorBound
-      let copied = withUnsafeBytes(of: &storage) { raw in
+      var wire = InlineArray<32, UInt8>(repeating: 0)
+      func put64(_ offset: Int, _ value: UInt64) {
+        for i in 0..<8 { wire[offset + i] = UInt8(truncatingIfNeeded: value >> UInt64(i * 8)) }
+      }
+      put64(0, UInt64(bitPattern: state.monotonicOffset))
+      wire[8] = state.synchronised ? 1 : 0
+      put64(16, state.lastSet)
+      put64(24, state.errorBound)
+      let copied = withUnsafeBytes(of: &wire) { raw in
         context.writeBytes(to: address, from: raw)
       }
       guard copied else { return Self.error(1) }

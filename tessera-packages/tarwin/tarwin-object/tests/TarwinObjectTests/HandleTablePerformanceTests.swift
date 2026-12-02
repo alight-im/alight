@@ -72,4 +72,97 @@ final class HandleTablePerformanceTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(accepted, UInt64(lookupCount))
     XCTAssertEqual(accepted % UInt64(lookupCount), 0)
   }
+
+  /// Mutation is the path that carries exact closeable-handle accounting. At
+  /// a nearly full table it must remain direct-index work: close and recreate
+  /// one slot without scanning the unrelated live population.
+  func testCloseAndMintBenchmarkAtScale() {
+    let capacity = 4096
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
+    var table = HandleTable(storage: storage, salt: 0x72)!
+    let object = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    object.initialize(
+      to: ObjectHeader(
+        source: KoidSource(), ownerJob: 1, kind: TarwinKind.port,
+        maximumRights: TarwinRights.defaultCreated)!)
+    defer {
+      table.drain { _ in }
+      XCTAssertEqual(object.pointee.handleReferenceCount, 0)
+      XCTAssertTrue(object.pointee.release() == .destroy)
+      object.deinitialize(count: 1)
+      object.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+
+    var names: [UInt64] = []
+    names.reserveCapacity(capacity)
+    for i in 0..<capacity {
+      guard case .installed(let name) = table.install(
+        UnsafePointer(object), rights: TarwinRights.defaultCreated)
+      else { return XCTFail("benchmark table filled early at \(i)") }
+      names.append(name)
+    }
+    XCTAssertEqual(table.freeCount, 0)
+    // Keep one reusable name outside the table. The benchmark measures close
+    // plus mint in a table with 4,095 unrelated live handles present.
+    var moving = names.removeLast()
+    XCTAssertTrue(table.close(moving) { _ in })
+    guard case .installed(let initial) = table.install(
+      UnsafePointer(object), rights: TarwinRights.defaultCreated)
+    else { return XCTFail("benchmark setup mint failed") }
+    moving = initial
+
+    measure {
+      for _ in 0..<2048 {
+        let outcome = table.closeDetailed(moving) { _ in }
+        XCTAssertTrue(outcome.closed)
+        guard case .installed(let next) = table.install(
+          UnsafePointer(object), rights: TarwinRights.defaultCreated)
+        else { return XCTFail("benchmark mint failed") }
+        moving = next
+      }
+    }
+  }
+
+  /// Process termination drains exactly the live handles, never the reserved
+  /// capacity. Repeating install+drain in one default-limit table measures the
+  /// mutation chain as it is reused; a capacity scan would dominate this loop.
+  func testSparseDrainBenchmarkAtDefaultLimit() {
+    let capacity = Int(HandleLayout.defaultSlots)
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
+    var table = HandleTable(storage: storage, salt: 0x73)!
+    let object = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    object.initialize(
+      to: ObjectHeader(
+        source: KoidSource(), ownerJob: 1, kind: TarwinKind.port,
+        maximumRights: TarwinRights.defaultCreated)!)
+    defer {
+      table.drain { _ in }
+      XCTAssertEqual(object.pointee.handleReferenceCount, 0)
+      XCTAssertEqual(object.pointee.release(), .destroy)
+      object.deinitialize(count: 1)
+      object.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+
+    measure {
+      for _ in 0..<256 {
+        for _ in 0..<3 {
+          guard case .installed = table.install(
+            UnsafePointer(object), rights: TarwinRights.defaultCreated)
+          else { return XCTFail("sparse benchmark install failed") }
+        }
+        var invalidated = 0
+        table.drainDetailed(
+          invalidate: { _ in invalidated += 1 },
+          retire: { _ in },
+          lastHandle: { _, _ in })
+        XCTAssertEqual(invalidated, 3)
+        XCTAssertEqual(table.count, 0)
+      }
+    }
+  }
+
 }

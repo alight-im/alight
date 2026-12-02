@@ -38,9 +38,10 @@ private struct Arena {
 }
 
 private struct Lifecycle: HandleRetirement {
-  var retired: UInt64 = 0, removed: UInt64 = 0
+  var retired: UInt64 = 0, removed: UInt64 = 0, lastClosed: UInt64 = 0
   mutating func retire(_ p: UnsafePointer<ObjectHeader>) { retired = p.pointee.koid }
   mutating func invalidate(_ name: UInt64) { removed = name }
+  mutating func lastHandleClosed(koid: UInt64, kind: UInt32) { lastClosed = koid }
 }
 private struct LocalContext: HandleCallContext {
   let table: UnsafeMutablePointer<HandleTable>
@@ -49,7 +50,7 @@ private struct LocalContext: HandleCallContext {
   var userRange: Range<UInt64> { 0..<0 }
   // No user mapping in this firmware test. Only register-only calls can work.
   func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
-  func writeWords(to: UInt64, from: UnsafeBufferPointer<UInt64>) -> Bool { false }
+  func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool { false }
   mutating func withWriter<R>(_ body: (inout HandleTable, inout Lifecycle) -> R) -> R {
     body(&table.pointee, &life)
   }

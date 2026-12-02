@@ -4,10 +4,10 @@ import XCTest
 
 final class TarwinSyscallTests: XCTestCase {
   func testOnlyAssignedNumbersCanDispatch() {
-    for ordinal in [0, 136, 65535, 65791, 65807, UInt64.max] {
+    for ordinal in [0, 144, 65535, 65791, 65806, UInt64.max] {
       XCTAssertFalse(TarwinCall.isAssigned(ordinal))
     }
-    for ordinal in [1, 135, 65536, 65792, 65806] {
+    for ordinal in [1, 143, 65536, 65792, 65805] {
       XCTAssertTrue(TarwinCall.isAssigned(UInt64(ordinal)))
     }
   }
