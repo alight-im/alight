@@ -52,8 +52,8 @@ for symbol in \
   tarwin_aarch64_read_cnthp_cval \
   tarwin_aarch64_write_cnthp_cval \
   tarwin_aarch64_write_cnthp_tval \
-  tarwin_aarch64_rndr \
-  tarwin_aarch64_rndrrs \
+  tarwin_aarch64_rndr_checked \
+  tarwin_aarch64_rndrrs_checked \
   tarwin_aarch64_cache_clean_poc \
   tarwin_aarch64_read_cpacr \
   tarwin_aarch64_write_cpacr \
@@ -372,5 +372,24 @@ if [ -s "$missing_bti" ]; then
   echo "exported callable aarch64 primitive lacks bti c" >&2
   exit 1
 fi
+
+
+# RNDR/RNDRRS carry success in NZCV, not in a reserved output value. The
+# primitives must consume the flags before any flag-changing instruction and
+# publish the random word only on success.
+rndr=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_rndr_checked>:/,/^$/p')
+printf '%s
+' "$rndr" | grep -Eiq 'mrs[[:space:]]+x2,[[:space:]]*rndr'
+printf '%s
+' "$rndr" | grep -Eq 'cset[[:space:]]+x1,[[:space:]]*ne'
+printf '%s
+' "$rndr" | grep -Eq 'str[[:space:]]+x2,[[:space:]]*\[x0\]'
+printf '%s
+' "$rndr" | grep -Eq 'mov[[:space:]]+x0,[[:space:]]*x1'
+rndrrs=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_rndrrs_checked>:/,/^$/p')
+printf '%s
+' "$rndrrs" | grep -Eiq 'mrs[[:space:]]+x2,[[:space:]]*rndrrs'
+printf '%s
+' "$rndrrs" | grep -Eq 'cset[[:space:]]+x1,[[:space:]]*ne'
 
 echo "aarch64 entry assembly: cross-assembled and link boundary checked"
