@@ -34,6 +34,7 @@ public enum ProbeHook: UInt8, Sendable {
   case audit = 11
 }
 public enum ProbeEffect: Sendable { case readContext, mapAccess, ringWrite, pass, drop, redirect, mark }
+@inlinable @inline(__always)
 public func effectAllowed(_ hook: ProbeHook, _ action: ProbeEffect) -> Bool {
   if action == .readContext { return true }
   if hook == .packet {

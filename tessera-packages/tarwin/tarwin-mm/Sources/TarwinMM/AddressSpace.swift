@@ -1510,6 +1510,10 @@ public func canPromoteLargePage(
   architecture: MemoryArchitecture, kind: LargePageKind, mappingBase: UInt64,
   mappingSize: UInt64, largeBase: UInt64, populatedBytes: UInt64, uniformPermissions: Bool
 ) -> Bool {
+  // §13.2 reserves aarch64's 64 GiB block form for the kernel direct map.
+  // Transparent user/file-cache promotion may use the contiguous 2 MiB and
+  // block 32 MiB forms, but never the direct-map-only extent.
+  guard kind != .aarch64Direct64GiB else { return false }
   let size = largePageSize(architecture, kind: kind)
   guard size != 0, uniformPermissions, alignedTo(largeBase, alignment: size),
     validExtent(largeBase, length: size), populatedBytes == size,

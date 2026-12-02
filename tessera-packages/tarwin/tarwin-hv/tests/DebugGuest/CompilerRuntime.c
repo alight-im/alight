@@ -19,11 +19,14 @@ static u128 divide128(u128 numerator, u128 denominator, u128 *remainder) {
   return quotient;
 }
 
-u128 __udivti3(u128 numerator, u128 denominator) {
+// Keep these fallbacks weak: some Embedded Swift targets now emit the same
+// compiler-runtime routines into the Swift object when 128-bit division is
+// used, while others still expect the freestanding guest to provide them.
+__attribute__((weak)) u128 __udivti3(u128 numerator, u128 denominator) {
   return divide128(numerator, denominator, 0);
 }
 
-u128 __umodti3(u128 numerator, u128 denominator) {
+__attribute__((weak)) u128 __umodti3(u128 numerator, u128 denominator) {
   u128 remainder = 0;
   (void)divide128(numerator, denominator, &remainder);
   return remainder;

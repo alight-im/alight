@@ -7,16 +7,20 @@ let package = Package(
   products: [.library(name: "Tarboot", targets: ["Tarboot"])],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"),
+    .package(path: "../tarwin-security"),
   ],
   targets: [
     .target(name: "Tarboot", dependencies: [
       .product(name: "KCore", package: "kcore"), .product(name: "TarwinBoot", package: "tarwin-boot"),
+      .product(name: "TarwinSecurity", package: "tarwin-security"),
     ]),
     .testTarget(
       name: "TarbootTests",
       dependencies: [
         "Tarboot", .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
-      path: "tests/TarbootTests"),
+      path: "tests/TarbootTests",
+      resources: [.copy("SignedBootSet")]),
   ]
 )

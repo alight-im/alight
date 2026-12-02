@@ -407,6 +407,24 @@ final class ImageExceptionTablesTests: XCTestCase {
     XCTAssertNil(inspect(bigStep))
   }
 
+  func testValidatesCFASetLocWithinFunctionExtent() {
+    var within = loaderExceptionFixture()
+    within[0x2095] = 0x10
+    within[0x209d] = 0x40
+    within[0x208d] = 30
+    within[0x20a5] = 0x01
+    within[0x20a6] = 0x30
+    within[0x20ae] = 0x60
+    within[0x3120] = 47
+    XCTAssertNotNil(inspect(within))
+    var beyond = within
+    beyond[0x20a6] = 0x51
+    XCTAssertNil(inspect(beyond))
+    var advancedBeyond = within
+    advancedBeyond[0x20ae] = 0x61
+    XCTAssertNil(inspect(advancedBeyond))
+  }
+
   func testRejectsTableTargetNotAtFDEStart() {
     var bad = indexTableFixture(0x10, 0x20)
     bad[0x204d] = 0x8e
