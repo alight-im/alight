@@ -30,7 +30,7 @@ it is cut, not rotated weekly; until a train is certified the file says so in
 its heading. Keep every claim there tied to source changes and validation
 actually performed, the same standard as the weekly notes.
 
-### Train release layout, metadata and mirror validation
+### Train release layout, metadata, discovery and mirror validation
 
 Release automation ships a train as the self-contained layout produced by
 `tarwin-package-pack release`: the reproducible `TPK1` package archive
@@ -93,8 +93,40 @@ release validation. `TRM1` is evidence about the archived bytes and
 architecture, not signer authentication; authenticating the train's signers
 against enrolled roots remains `tarwin-package-check`'s contract.
 `TARWIN-CHANGES.md` stays the human-readable release record, `TRM1` the
-machine-read update record and `TRL1` the machine-read layout inventory;
-each serves a distinct contract.
+machine-read update record, `TRC1` the machine-read mirror discovery record
+and `TRL1` the machine-read layout inventory; each serves a distinct
+contract.
+
+`tarwin-package-pack catalog` writes the canonical `TRC1` format-version-1
+discovery record for a mirror root when a channel offers more than one train
+or one train for several kernel architectures. Each entry names a release
+prefix and copies the train, security version, kernel architecture, target
+system root and package size and digest needed for first selection. It also
+binds the exact byte count and SHA-256 of the `TRM1` object at
+`<prefix>train.trm`; the train object tree staged with `mirrorstage` is
+published at `<prefix>objects/`, and that object-tree prefix is what a
+device gives `HttpTrainSource`. A client can therefore select an
+architecture-compatible train and apply the channel's anti-rollback ordering
+before downloading train objects.
+
+Release prefixes are URL paths, never host paths: they start and end with
+`/`, use only ASCII letters, digits, `-`, `.`, `_` or `~` inside non-empty
+components and reject empty, `.` and `..` components. Entries are emitted in
+one canonical order independent of input order: kernel architecture
+ascending, then train version descending, then prefix bytes. One catalog is
+one linear channel, so a prefix or an architecture/train pair may appear
+once, one train must carry the same security version on every architecture
+and an older entry may not carry a higher security version than a newer
+entry for that architecture. The trailing SHA-256 covers every preceding
+catalog byte. Emission never replaces an existing output and publishes by
+rename only after its complete bytes are synchronized.
+`tarwin-package-pack catalogcheck` parses those invariants rather than
+trusting the file shape, derives the catalog from the same metadata objects
+again and requires the complete bytes to reproduce.
+
+`TRC1` is discovery evidence, not installation authentication: its metadata
+digests bind the exact `TRM1` bytes and `TRM1` binds package bytes, while
+signer authentication remains the end-to-end package validation gate.
 
 Before upload, release automation stages the mirror's exact document tree
 with `tarwin-package-pack mirrorstage`. Staging extracts the package only
