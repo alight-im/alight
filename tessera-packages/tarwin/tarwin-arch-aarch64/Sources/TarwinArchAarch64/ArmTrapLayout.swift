@@ -20,12 +20,15 @@ public enum ArmTrapLayout {
 /// machine-wide and enabled user GCS execution; only then may it publish
 /// `userGCSActive`. Offset twenty-four remains zero until machine-wide MTE
 /// admission and exact checking-mode programming permit its controlled bits.
+/// Offset thirty-two is this CPU's `ArmEntrySpeculationControl` word, resolved
+/// from the CPU-model mitigation table before vector installation (§25.8).
 public enum ArmPerCPUExceptionLayout {
   public static let exceptionStackTop = 0
   public static let exceptionNesting = 8
   public static let userGCS = 16
   public static let memoryTagging = 24
-  public static let minimumSize = 32
+  public static let speculation = 32
+  public static let minimumSize = 40
   public static let userGCSActive: UInt64 = 1
 }
 

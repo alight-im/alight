@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2173.** Method: every section of the specification
+**Audited at main sequence 2180.** Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
 of what it does not yet prove ([coverage](coverage.md),
@@ -188,9 +188,9 @@ The goals are measured by section 34.2; see §34.
   `tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:7`.
 - §11.3: guard size `tarwin-task/Sources/TarwinTaskCore/ThreadSpawnLayout.swift:27`.
 - §11.4: handler chain `tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:80`;
-  backtrace `ExceptionBacktrace.swift:22`. To verify: rule 2's runtime codes
-  (`TIR-RT-0012`, `-0013`, `-0014`, `-0021`, `-0032`) do not appear by name in
-  `tarwin-object` or `tarwin-task`.
+  backtrace `ExceptionBacktrace.swift:22`. Gap: rule 2 ("Each message carries the TIR runtime
+  code when the fault maps to one") has no mapping from fault kind to
+  `TIR-RT-0012`, `-0013`, `-0014`, `-0021` or `-0032` in any package.
 
 ### §12 Scheduling — Mechanism
 
@@ -216,8 +216,7 @@ The goals are measured by section 34.2; see §34.
   `:93`. §13.11: `AllocatorStructure.swift:159`. §13.12:
   `SharedVirtualMemory.swift:4`. §13.13: `Footprint.swift`. §13.14:
   `KernelAddressSpace.swift:4`.
-- To verify: §13.9's entropy table (28, 30 and 24 bits by region) has no
-  matching constants in `tarwin-mm` or the loader's placement.
+  §13.9: entropy by region `AddressSpace.swift:1534`, slide `:1474`.
 - Gap: no page-fault entry from an architecture trap into §13.5's handling
   in a running kernel.
 
@@ -444,8 +443,7 @@ The goals are measured by section 34.2; see §34.
 - Rule 3: Driver API window check
   `tarwin-device/Sources/TarwinDeviceKit/Launch.swift:61`. Rule 6:
   [`TARWIN-CHANGES.md`](../TARWIN-CHANGES.md).
-- To verify: rule 4, acceptance of boot information blocks from "the 52
-  trains ending at T".
+  Rule 4: the 52-train window `tarwin-boot/Sources/TarwinBoot/TrainWindow.swift:39`.
 
 ### §34 Conformance and performance — Gap
 

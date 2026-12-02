@@ -265,21 +265,54 @@ public func authenticateNativeImageSignature(
     workspace: workspace, trustStore: trustStore)
 }
 
+/// Authentication outcome with its cause. `signatureInvalid` is the exact
+/// `TIR-RT-0401` admission cause: the image's own signature evidence does not
+/// verify against the installation's trust store. Caller evidence that cannot
+/// support a decision (overlapping or undersized workspace) has no assigned
+/// runtime cause and is `invalid`.
+enum NativeImageAuthenticationResult {
+  case authenticated(LoaderSignerClass)
+  case invalid
+  case signatureInvalid
+}
+
+private func authenticationWorkspaceSufficient(
+  _ workspace: NativeImageAuthenticationWorkspace, _ sizes: NativeImageAuthenticationBufferSizes
+) -> Bool {
+  workspace.signingMessage.count >= sizes.signingMessageBytes
+    && workspace.ed25519LeafCertificate.count >= sizes.ed25519LeafCertificateBytes
+    && workspace.mldsa65LeafCertificate.count >= sizes.mldsa65LeafCertificateBytes
+    && workspace.rootCertificate.count >= sizes.rootCertificateBytes
+    && workspace.ed25519LeafSubject.count >= sizes.ed25519LeafSubjectBytes
+    && workspace.mldsa65LeafSubject.count >= sizes.mldsa65LeafSubjectBytes
+    && workspace.chainWorkA.count >= sizes.chainWorkBytes
+    && workspace.chainWorkB.count >= sizes.chainWorkBytes
+}
+
 /// Authentication after the exact canonical signing root for these immutable
 /// bytes has already been computed by structural validation. This module-local
 /// entry point avoids a second whole-image hash in complete execution admission;
 /// it still compares note 1 with that root and performs every cryptographic
 /// and revocation check itself.
-func authenticateNativeImageSignatureWithValidatedRoot(
+///
+/// Workspace sufficiency is decided before any image evidence is judged, from
+/// the exact sizes the image's chain requires, so a short caller buffer is
+/// never reported as a bad signature.
+func nativeImageAuthentication(
   _ bytes: UnsafeRawBufferPointer, image: InspectedImage, signingRoot: BlakeCv,
   revocations: RevocationWireList, at: Int64,
   workspace: NativeImageAuthenticationWorkspace,
   trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass?
-) -> LoaderSignerClass? {
+) -> NativeImageAuthenticationResult {
   guard authenticationScratchDisjoint(workspace),
     authenticationInputDisjoint(bytes, workspace),
     workspace.mldsaWork.count >= 2048,
-    workspace.identityScratch.count >= 54,
+    workspace.identityScratch.count >= 54
+  else { return .invalid }
+  guard let sizes = nativeImageAuthenticationBufferSizes(bytes, image: image)
+  else { return .signatureInvalid }
+  guard authenticationWorkspaceSufficient(workspace, sizes) else { return .invalid }
+  guard
     let buildID = image.notes.buildID,
     DigestView(bytes: bytes, zeros: 0..<0, omit: 0..<0).cv(
       buildID.lowerBound, buildID.upperBound).matches(signingRoot),
@@ -287,13 +320,13 @@ func authenticateNativeImageSignatureWithValidatedRoot(
     let signatureRange = image.notes.signature,
     let envelope = HybridEnvelope(bytes, descriptor: signatureRange),
     envelope.chain.lowerBound >= 0, envelope.chain.upperBound <= bytes.count
-  else { return nil }
+  else { return .signatureInvalid }
   let chainBytes = UnsafeRawBufferPointer(rebasing: bytes[envelope.chain])
   guard let chain = CertificateChainJSON(chainBytes),
     let root = decodedCertificate(
       chainBytes: chainBytes, encoded: chain.ed25519Root, into: workspace.rootCertificate),
     let signerClass = trustStore(root.bytes)
-  else { return nil }
+  else { return .signatureInvalid }
 
   guard
     validateCertificateChainSignaturesWithRevocations(
@@ -308,7 +341,7 @@ func authenticateNativeImageSignatureWithValidatedRoot(
       verify: { obligation in
         verifyCertificateSignature(obligation, mldsaWork: workspace.mldsaWork)
       })
-  else { return nil }
+  else { return .signatureInvalid }
 
   guard
     let edLeaf = decodedCertificate(
@@ -323,7 +356,7 @@ func authenticateNativeImageSignatureWithValidatedRoot(
     mlKeyRange.lowerBound >= 0, mlKeyRange.upperBound <= mlLeaf.bytes.count,
     let messageCount = nativeSigningMessage(
       bytes, notes: image.notes, into: workspace.signingMessage)
-  else { return nil }
+  else { return .signatureInvalid }
 
   let message = UnsafeRawBufferPointer(
     start: workspace.signingMessage.baseAddress, count: messageCount)
@@ -335,6 +368,20 @@ func authenticateNativeImageSignatureWithValidatedRoot(
       message: message, envelope: envelopeBytes,
       ed25519Key: edKey, mldsa65Key: mlKey,
       work: workspace.mldsaWork) == .valid
+  else { return .signatureInvalid }
+  return .authenticated(signerClass)
+}
+
+func authenticateNativeImageSignatureWithValidatedRoot(
+  _ bytes: UnsafeRawBufferPointer, image: InspectedImage, signingRoot: BlakeCv,
+  revocations: RevocationWireList, at: Int64,
+  workspace: NativeImageAuthenticationWorkspace,
+  trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass?
+) -> LoaderSignerClass? {
+  guard
+    case .authenticated(let signerClass) = nativeImageAuthentication(
+      bytes, image: image, signingRoot: signingRoot, revocations: revocations, at: at,
+      workspace: workspace, trustStore: trustStore)
   else { return nil }
   return signerClass
 }
@@ -363,25 +410,15 @@ public func inspectAuthenticatedSigningCandidateForExecution(
   trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass?
 ) -> InspectedImage? {
   guard
-    let (image, signingRoot) = inspectSigningCandidateForCPUWithRoot(
+    case .admitted(let image) = nativeImageExecutionAdmission(
       bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
       requiresEntry: requiresEntry, architectureBaselineSupported: architectureBaselineSupported,
       trustedFeatures: trustedFeatures, processVScale: processVScale,
       authorizedEntitlements: authorizedEntitlements,
-      currentTrain: currentTrain, scratch: scratch),
-    let profile = image.notes.profile, profile.lowerBound >= 0,
-    profile.upperBound <= bytes.count, profile.count == 2,
-    let signerClass = authenticateNativeImageSignatureWithValidatedRoot(
-      bytes, image: image, signingRoot: signingRoot, revocations: revocations, at: at,
-      workspace: authenticationWorkspace, trustStore: trustStore)
-  else { return nil }
-  var validatedFinalization = false
-  if let note = image.notes.finalizer, let evidence = finalizationEvidence {
-    validatedFinalization = loaderFinalizationEvidenceMatches(bytes, note: note, evidence: evidence)
-  }
-  guard nativeImageSignerAdmission(
-    profile: bytes[profile.lowerBound], validatedFinalization: validatedFinalization,
-    signerClass: signerClass, context: signerContext)
+      currentTrain: currentTrain, revocations: revocations, at: at,
+      signerContext: signerContext, finalizationEvidence: finalizationEvidence,
+      scratch: scratch, authenticationWorkspace: authenticationWorkspace,
+      trustStore: trustStore)
   else { return nil }
   return image
 }

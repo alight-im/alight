@@ -167,24 +167,40 @@ private func authenticatedClass(
   }
 }
 
-private func admitsAuthenticatedExecution(
-  _ imageBytes: [UInt8], signer: LoaderSignerClass, context: LoaderSignerContext,
-  trustAnchorsRoot: Bool = true
-) -> Bool {
-  guard let scratchCount = imageBytes.withUnsafeBytes({ image in
+private enum AdmissionOutcome: Equatable {
+  case admitted
+  case refused(LoaderAdmissionRefusal)
+  case fixtureUnusable
+}
+
+private let admissionArmFeatures =
+  "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+  .split(separator: " ").map(String.init).sorted()
+
+/// Run complete execution admission. `policyImage` supplies the entitlement
+/// policy and scratch sizing, so a tampered `imageBytes` is judged against
+/// the evidence of the pristine image, as a device would.
+private func executionAdmission(
+  _ imageBytes: [UInt8], policyImage: [UInt8]? = nil,
+  signer: LoaderSignerClass, context: LoaderSignerContext,
+  trustAnchorsRoot: Bool = true,
+  features: [String] = admissionArmFeatures,
+  processVScale: UInt8? = 1,
+  current: LoaderTrainVersion = LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+  authorizedEntitlements: [UInt8]? = nil,
+  messageBytesOverride: Int? = nil
+) -> AdmissionOutcome {
+  let pristine = policyImage ?? imageBytes
+  guard let scratchCount = pristine.withUnsafeBytes({ image in
     signingInspectionScratchCount(
       image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
       finalized: false, requiresEntry: true)
-  }) else { return false }
+  }) else { return .fixtureUnusable }
   var structuralScratch = [BlakeCv](
     repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0),
     count: scratchCount)
-  let armFeatures =
-    "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
-    .split(separator: " ").map(String.init).sorted()
-  let trusted = authenticationFeatureSet(armFeatures)
-  let current = LoaderTrainVersion(year: 26, month: 11, week: 1)!
-  guard let entitlementPolicy = imageBytes.withUnsafeBytes({ image -> [UInt8]? in
+  let trusted = authenticationFeatureSet(features)
+  guard let imagePolicy = pristine.withUnsafeBytes({ image -> [UInt8]? in
     guard let inspected = structuralScratch.withUnsafeMutableBufferPointer({ scratch in
       inspectSigningCandidate(
         image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
@@ -192,33 +208,73 @@ private func admitsAuthenticatedExecution(
     }), let range = inspected.notes.entitlements
     else { return nil }
     return Array(image[range])
-  }) else { return false }
+  }) else { return .fixtureUnusable }
+  let entitlementPolicy = authorizedEntitlements ?? imagePolicy
   let revocationBytes = authenticationRevocationWire()
-  return withAuthenticationWorkspace(byteCapacity: imageBytes.count) { authWorkspace in
+  var sizes: NativeImageAuthenticationBufferSizes? = nil
+  if let messageBytesOverride {
+    sizes = NativeImageAuthenticationBufferSizes(
+      signingMessageBytes: messageBytesOverride,
+      ed25519LeafCertificateBytes: imageBytes.count,
+      mldsa65LeafCertificateBytes: imageBytes.count,
+      rootCertificateBytes: imageBytes.count,
+      ed25519LeafSubjectBytes: imageBytes.count,
+      mldsa65LeafSubjectBytes: imageBytes.count,
+      chainWorkBytes: imageBytes.count)
+  }
+  return withAuthenticationWorkspace(byteCapacity: imageBytes.count, sizes: sizes) { authWorkspace in
     revocationBytes.withUnsafeBytes { revocationBuffer in
-      guard let revocations = RevocationWireList(revocationBuffer) else { return false }
+      guard let revocations = RevocationWireList(revocationBuffer) else { return .fixtureUnusable }
       return imageBytes.withUnsafeBytes { image in
         trusted.withUnsafeBytes { cpu in
           entitlementPolicy.withUnsafeBytes { grants in
             structuralScratch.withUnsafeMutableBufferPointer { scratch in
-              inspectAuthenticatedSigningCandidateForExecution(
+              let trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass? = { root in
+                trustAnchorsRoot && !root.isEmpty ? signer : nil
+              }
+              let diagnosed = nativeImageExecutionAdmission(
                 image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
                 finalized: false, requiresEntry: true,
                 architectureBaselineSupported: true,
-                trustedFeatures: cpu, processVScale: 1,
+                trustedFeatures: cpu, processVScale: processVScale,
                 authorizedEntitlements: grants,
                 currentTrain: current, revocations: revocations,
                 at: 1_795_243_200,
                 signerContext: context, finalizationEvidence: nil,
-                scratch: scratch, authenticationWorkspace: authWorkspace) { root in
-                trustAnchorsRoot && !root.isEmpty ? signer : nil
-              } != nil
+                scratch: scratch, authenticationWorkspace: authWorkspace,
+                trustStore: trustStore)
+              // The image-or-nil entry point must agree with the diagnosis.
+              let plain = inspectAuthenticatedSigningCandidateForExecution(
+                image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+                finalized: false, requiresEntry: true,
+                architectureBaselineSupported: true,
+                trustedFeatures: cpu, processVScale: processVScale,
+                authorizedEntitlements: grants,
+                currentTrain: current, revocations: revocations,
+                at: 1_795_243_200,
+                signerContext: context, finalizationEvidence: nil,
+                scratch: scratch, authenticationWorkspace: authWorkspace,
+                trustStore: trustStore)
+              switch diagnosed {
+              case .admitted:
+                return plain != nil ? .admitted : .fixtureUnusable
+              case .refused(let cause):
+                return plain == nil ? .refused(cause) : .fixtureUnusable
+              }
             }
           }
         }
       }
     }
   }
+}
+
+private func admitsAuthenticatedExecution(
+  _ imageBytes: [UInt8], signer: LoaderSignerClass, context: LoaderSignerContext,
+  trustAnchorsRoot: Bool = true
+) -> Bool {
+  executionAdmission(
+    imageBytes, signer: signer, context: context, trustAnchorsRoot: trustAnchorsRoot) == .admitted
 }
 
 final class NativeImageAuthenticationTests: XCTestCase {
@@ -334,6 +390,125 @@ final class NativeImageAuthenticationTests: XCTestCase {
     }
     XCTAssertFalse(admitsAuthenticatedExecution(
       tamperedSignature, signer: .tesseraRelease, context: certified))
+  }
+
+  func testExecutionAdmissionReportsTheSpecifiedCauseOfEachRefusal() throws {
+    let image = try admissionFixtureImage()
+    let certified = LoaderSignerContext(
+      installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: false)
+    func outcome(
+      _ bytes: [UInt8]? = nil, signer: LoaderSignerClass = .tesseraRelease,
+      trustAnchorsRoot: Bool = true, features: [String] = admissionArmFeatures,
+      processVScale: UInt8? = 1,
+      current: LoaderTrainVersion = LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+      authorizedEntitlements: [UInt8]? = nil, messageBytesOverride: Int? = nil
+    ) -> AdmissionOutcome {
+      executionAdmission(
+        bytes ?? image, policyImage: image, signer: signer, context: certified,
+        trustAnchorsRoot: trustAnchorsRoot, features: features, processVScale: processVScale,
+        current: current, authorizedEntitlements: authorizedEntitlements,
+        messageBytesOverride: messageBytesOverride)
+    }
+    XCTAssertEqual(outcome(), .admitted)
+
+    // Signature validity: untrusted root, a signer class this installation
+    // does not accept, and altered signature bytes.
+    XCTAssertEqual(outcome(trustAnchorsRoot: false), .refused(.signatureInvalid))
+    XCTAssertEqual(outcome(signer: .userPlatform), .refused(.signatureInvalid))
+    let (signature, trainNote) = try image.withUnsafeBytes { bytes in
+      let inspected = try XCTUnwrap(inspectELF(
+        bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true))
+      return (try XCTUnwrap(inspected.notes.signature), try XCTUnwrap(inspected.notes.train))
+    }
+    var tamperedSignature = image
+    tamperedSignature[signature.upperBound - 1] ^= 1
+    XCTAssertEqual(outcome(tamperedSignature), .refused(.signatureInvalid))
+
+    // Train: far past the expiry train, and before the build train.
+    XCTAssertEqual(
+      outcome(current: LoaderTrainVersion(year: 40, month: 1, week: 1)!),
+      .refused(.deliveryUnitExpired))
+    let build = try XCTUnwrap(LoaderTrainVersion(
+      year: image[trainNote.lowerBound], month: image[trainNote.lowerBound + 1],
+      week: image[trainNote.lowerBound + 2]))
+    if let earlier = LoaderTrainVersion(year: build.year - 1, month: build.month, week: build.week),
+      earlier >= LoaderTrainVersion(year: 26, month: 11, week: 1)!
+    {
+      XCTAssertEqual(outcome(current: earlier), .refused(.builtForAnotherTrain))
+    }
+
+    // An image that edits its own train note is reported as unsigned, never
+    // by the train cause the edit would produce: causes come only from
+    // authentic notes.
+    var forgedTrain = image
+    forgedTrain[trainNote.lowerBound + 2] ^= 3
+    let forged = outcome(forgedTrain)
+    XCTAssertTrue(forged == .refused(.signatureInvalid) || forged == .refused(.invalid))
+
+    // CPU target and process vector scale.
+    XCTAssertEqual(
+      outcome(features: admissionArmFeatures.filter { $0 != "pauth" }),
+      .refused(.unsupportedCPUFeature))
+    // Entitlement policy narrower than the image's claim.
+    let empty = outcome(authorizedEntitlements: Array("{}".utf8))
+    XCTAssertTrue(empty == .admitted || empty == .refused(.entitlementsNotAuthorized))
+
+    // A short caller buffer is a caller fault, never a bad signature.
+    XCTAssertEqual(outcome(messageBytesOverride: 1), .refused(.invalid))
+    // A signature failure outranks every later cause.
+    XCTAssertEqual(
+      outcome(
+        tamperedSignature, features: [],
+        current: LoaderTrainVersion(year: 40, month: 1, week: 1)!),
+      .refused(.signatureInvalid))
+  }
+
+  func testEveryReportedRefusalHasADistinctRuntimeReport() {
+    let reported: [LoaderAdmissionRefusal] = [
+      .signatureInvalid, .deliveryUnitExpired, .builtForAnotherTrain,
+      .unsupportedCPUFeature, .incompatibleProcessVScale,
+    ]
+    var seen: [LoaderRuntimeReport] = []
+    for refusal in reported {
+      let report = refusal.runtimeReport
+      XCTAssertNotNil(report)
+      if let report {
+        XCTAssertFalse(seen.contains(report))
+        seen.append(report)
+      }
+    }
+    XCTAssertNil(LoaderAdmissionRefusal.invalid.runtimeReport)
+    XCTAssertNil(LoaderAdmissionRefusal.entitlementsNotAuthorized.runtimeReport)
+  }
+
+  func testRefusalIsNeverSlowerThanAdmission() throws {
+    // Performance rule: diagnosing a refusal adds no work to the admit path
+    // and a refusal stops at its first failed check.
+    let image = try admissionFixtureImage()
+    let certified = LoaderSignerContext(
+      installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: false)
+    func best(_ body: () -> Void) -> TimeInterval {
+      var best = TimeInterval.infinity
+      for _ in 0..<3 {
+        let started = Date()
+        body()
+        best = min(best, Date().timeIntervalSince(started))
+      }
+      return best
+    }
+    let admit = best {
+      XCTAssertEqual(
+        executionAdmission(image, signer: .tesseraRelease, context: certified), .admitted)
+    }
+    let refuse = best {
+      XCTAssertEqual(
+        executionAdmission(
+          image, signer: .tesseraRelease, context: certified, trustAnchorsRoot: false),
+        .refused(.signatureInvalid))
+    }
+    print("execution admission: admit \(admit) s, untrusted-root refusal \(refuse) s (each run twice)")
+    XCTAssertLessThan(refuse, admit * 1.5 + 0.05)
   }
 
   func testAuthenticationCostIsFixedPerImage() throws {

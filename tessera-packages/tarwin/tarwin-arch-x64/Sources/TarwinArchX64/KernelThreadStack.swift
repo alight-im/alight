@@ -49,7 +49,12 @@ public struct X64KernelThreadStack: Sendable {
     let shadowPhysical = shadowPA..<(shadowPA + shadowBytes)
     let guardedReservation = (stackVA - page)..<stackRange.upperBound
 
-    guard tables.leaf(stackVA - page) == nil,
+    let guardVA = stackVA - page
+    let guard2MiB = guardVA & ~(X64LargePageLevel.page2MiB.bytes - 1)
+    let guard1GiB = guardVA & ~(X64LargePageLevel.page1GiB.bytes - 1)
+    guard tables.leaf(guardVA) == nil,
+      tables.largeLeaf(guard2MiB, level: .page2MiB) == nil,
+      tables.largeLeaf(guard1GiB, level: .page1GiB) == nil,
       !shadowRange.overlaps(guardedReservation),
       !shadowPhysical.overlaps(stackPhysical)
     else { return nil }

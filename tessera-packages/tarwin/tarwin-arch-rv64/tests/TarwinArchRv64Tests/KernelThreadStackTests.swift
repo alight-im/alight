@@ -75,3 +75,41 @@ import Testing
     tables: kernel, stackVA: stackVA, stackPA: stackPA,
     shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 8192) == nil)
 }
+
+@Test func rvKernelThreadStackRejectsLargeLeafAtGuard() {
+  let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 24 * 4096, alignment: 16)
+  defer { backing.deallocate() }
+  guard var kernel = RvKernelTranslation(backing: backing, physical: 0x100000)
+  else {
+    Issue.record("missing kernel translation")
+    return
+  }
+
+  let kernelBase = rvKernelHalfBase(sv57: false)
+  let guardVA = kernelBase + (UInt64(1) << 32) - 4096
+  let stackVA = guardVA + 4096
+  let shadowVA = kernelBase + (UInt64(1) << 34)
+  let largePA: UInt64 = 0x200000
+  let stackPA: UInt64 = 0x400000
+  let shadowPA: UInt64 = 0x500000
+
+  // The guard is the final 4 KiB page of this transparent 2 MiB leaf, while
+  // the thread stack starts in the following 2 MiB region.
+  let insertedLarge = kernel.insertLarge(
+    virtual: guardVA - (2 * 1024 * 1024 - 4096), physical: largePA,
+    write: true, execute: false, level: .page2MiB)
+  #expect(insertedLarge)
+  for page in 0..<6 {
+    let inserted = kernel.insert(
+      virtual: stackVA + UInt64(page) * 4096,
+      physical: stackPA + UInt64(page) * 4096,
+      write: true, execute: false)
+    #expect(inserted)
+  }
+  let insertedShadow = kernel.insertShadow(virtual: shadowVA, physical: shadowPA)
+  #expect(insertedShadow)
+
+  #expect(RvKernelThreadStack(
+    tables: kernel, stackVA: stackVA, stackPA: stackPA,
+    shadowVA: shadowVA, shadowPA: shadowPA, shadowBytes: 4096) == nil)
+}

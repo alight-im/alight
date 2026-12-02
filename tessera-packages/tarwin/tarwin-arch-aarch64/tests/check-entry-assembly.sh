@@ -196,10 +196,32 @@ printf '%s\n' "$fprestore" | grep -Eq 'ldp[[:space:]]+q30,[[:space:]]*q31,[[:spa
 # One additional SB is the process-boundary context-switch transition. Slot
 # zero is representative of the macro-generated stubs: masking must close the
 # exception-stack nesting window before the first entry-store to memory.
-test "$(llvm-objdump -d "$out/Entry.o" | grep -cE '[[:space:]]sb$')" -ge 17
+# The shared entry adds one more: the join point of the §25.8 branch-history
+# mitigation, which every form and the same-EL bypass reach.
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE '[[:space:]]sb$')" -ge 18
 vector0=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_vector_stub_0>:/,/^$/p')
 printf '%s\n' "$vector0" | grep -Eiq 'msr[[:space:]]+daifset,[[:space:]]*#0xf'
 printf '%s\n' "$vector0" | grep -Eiq 'msr[[:space:]]+ssbs,[[:space:]]*#0x1'
+
+# §18.4/§25.8: the shared entry selects the per-CPU branch-history mitigation
+# from the control word at offset 32 for lower-EL slots only. The clearing
+# instruction is followed by ISB, the loop is a taken branch per iteration,
+# the firmware form loads SMCCC_ARCH_WORKAROUND_3 into w0 and issues SMC, and
+# the selection happens before the entry's first BL.
+common=$(llvm-objdump -d "$out/Entry.o" \
+  | sed -n '/<tarwin_vector_common>:/,/<tarwin_vector_no_percpu>:/p')
+mitigation=$(printf '%s\n' "$common" | sed -n '/ldr[[:space:]]*x13, \[x9, #0x20\]/,/[[:space:]]sb$/p')
+test -n "$mitigation"
+printf '%s\n' "$mitigation" | grep -Eq 'and[[:space:]]+x14,[[:space:]]*x13,[[:space:]]*#0xff'
+printf '%s\n' "$mitigation" | grep -Eq 'clrbhb|hint[[:space:]]+#0x16'
+printf '%s\n' "$mitigation" | grep -Eq '[[:space:]]isb$'
+printf '%s\n' "$mitigation" | grep -Eq 'ubfx[[:space:]]+x14,[[:space:]]*x13,[[:space:]]*#(0x)?8,[[:space:]]*#(16|0x10)'
+printf '%s\n' "$mitigation" | grep -Eq 'subs[[:space:]]+x14,[[:space:]]*x14,[[:space:]]*#0x1'
+printf '%s\n' "$mitigation" | grep -Eq 'movk[[:space:]]+w0,[[:space:]]*#0x8000,[[:space:]]*lsl[[:space:]]*#16'
+printf '%s\n' "$mitigation" | grep -Eq 'smc[[:space:]]+#0'
+if printf '%s\n' "$mitigation" | grep -Eq '[[:space:]](bl|blr|br|ret)([[:space:]]|$)'; then exit 1; fi
+before=$(printf '%s\n' "$common" | sed -n '1,/ldr[[:space:]]*x13, \[x9, #0x20\]/p')
+if printf '%s\n' "$before" | grep -Eq '[[:space:]](bl|blr|br|ret)([[:space:]]|$)'; then exit 1; fi
 
 # Bulk user copies must use unprivileged accesses on the user side in every
 # byte, head, chunk and tail shape. Their fixup symbols are exact branches out

@@ -22,6 +22,14 @@ public struct X64InitialState {
     return leaf & 1 != 0 && leaf & 4 != 0 && leaf & 2 != 0 && leaf & (1 << 63) != 0
   }
 
+  private static func unmappedUserPage(tables: borrowing X64UserTranslation, _ va: UInt64) -> Bool {
+    let base2MiB = va & ~(X64LargePageLevel.page2MiB.bytes - 1)
+    let base1GiB = va & ~(X64LargePageLevel.page1GiB.bytes - 1)
+    return tables.leaf(va) == nil
+      && tables.largeLeaf(base2MiB, level: .page2MiB) == nil
+      && tables.largeLeaf(base1GiB, level: .page1GiB) == nil
+  }
+
   /// Supply the verified process entry/RX, installed bootstrap channel name,
   /// initialized TCB and committed usable stack from the same process under
   /// exclusive map ownership.  This checks descriptors and minimum guard
@@ -46,7 +54,7 @@ public struct X64InitialState {
     else { return nil }
     var guardVA = stack.lowerBound - guardBytes
     while guardVA < stack.lowerBound {
-      guard tables.leaf(guardVA) == nil else { return nil }
+      guard Self.unmappedUserPage(tables: tables, guardVA) else { return nil }
       guardVA += page
     }
     var va = stack.lowerBound

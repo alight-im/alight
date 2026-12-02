@@ -37,6 +37,7 @@ _start:
     str xzr, [x9, #TARWIN_PERCPU_EXCEPTION_NESTING]
     str xzr, [x9, #TARWIN_PERCPU_USER_GCS]
     str xzr, [x9, #TARWIN_PERCPU_MTE]
+    str xzr, [x9, #TARWIN_PERCPU_SPECULATION]
     msr tpidr_el1, x9
 
     adr x0, tarwin_aarch64_vectors
