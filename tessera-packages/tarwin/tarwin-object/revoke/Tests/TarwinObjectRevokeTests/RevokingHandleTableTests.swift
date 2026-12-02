@@ -259,6 +259,70 @@ final class RevokingHandleTableTests: XCTestCase {
     XCTAssertEqual(lifecycle.events, [.transferred(process: 98, name: name)])
   }
 
+  func testKernelTakeRevalidatesTheExactObjectAndUsesTransferWithdrawal() {
+    let sourceStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    let receiverStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var source = RevokingHandleTable(storage: sourceStorage, salt: 0x64, process: 100)!
+    var receiver = RevokingHandleTable(storage: receiverStorage, salt: 0x65, process: 101)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    let other = testObject(ids)
+    var lifecycle = RecordingLifecycle()
+    defer {
+      receiver.drain(lifecycle: &lifecycle)
+      source.drain(lifecycle: &lifecycle)
+      sourceStorage.deinitialize()
+      sourceStorage.deallocate()
+      receiverStorage.deinitialize()
+      receiverStorage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+      other.deinitialize(count: 1)
+      other.deallocate()
+    }
+
+    // Kernel authority rather than the Transfer right authorizes this move:
+    // the exact object and needed rights are what the single-name edge proves.
+    guard let name = installedName(source.install(object, rights: TarwinRights.read))
+    else { return XCTFail("install") }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+
+    if let unexpected = source.takeForKernel(
+      name, object: other, need: TarwinRights.read, lifecycle: &lifecycle)
+    {
+      unexpected.drop { _ in XCTFail("wrong-object take retired the object") }
+      XCTFail("take accepted a different object")
+    }
+    if let unexpected = source.takeForKernel(
+      name, object: object, need: TarwinRights.write, lifecycle: &lifecycle)
+    {
+      unexpected.drop { _ in XCTFail("weak-rights take retired the object") }
+      XCTFail("take accepted missing rights")
+    }
+    XCTAssertTrue(lifecycle.events.isEmpty)
+    if case .found(let pin) = source.reader.pinWithinEpoch(name, kind: 0, need: 0) {
+      pin.drop { _ in XCTFail("source table still owns the object") }
+    } else {
+      XCTFail("refused kernel take consumed the handle")
+    }
+
+    guard let grant = source.takeForKernel(
+      name, object: object, need: TarwinRights.read, lifecycle: &lifecycle)
+    else { return XCTFail("kernel take") }
+    XCTAssertEqual(lifecycle.events, [.transferred(process: 100, name: name)])
+    if case .invalidHandle = source.reader.pinWithinEpoch(name, kind: 0, need: 0) {
+    } else {
+      XCTFail("kernel-taken name remained live in the source")
+    }
+    switch receiver.installMoved(grant) {
+    case .installed:
+      break
+    case .limit(let returned):
+      returned.drop { _ in XCTFail("receiver unexpectedly owns the final reference") }
+      XCTFail("receiver refused moved grant")
+    }
+  }
+
   func testProcessDrainUsesCloseRevocationForEveryLiveNameAndReportsLastHandleOnce() {
     let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 3)
     var table = RevokingHandleTable(storage: storage, salt: 0x51, process: 91)!
