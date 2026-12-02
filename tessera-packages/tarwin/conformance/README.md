@@ -115,8 +115,8 @@ emulators from `PATH` (`SWIFT_TOOLCHAIN` may name the toolchain directory; a
 named but incomplete toolchain blocks the run rather than falling back to a
 different compiler), then sequentially executes the existing freestanding
 stage-two, debug-kernel
-allocator/scheduler/console and available IRQ/timer diagnostics for aarch64,
-x64 and rv64 under `nice -n 10`. It writes `matrix.tsv` with one machine-readable row per
+allocator/scheduler/console, available IRQ/timer, and intact/payload-fault
+read-only TRFS storage diagnostics for aarch64, x64 and rv64 under `nice -n 10`. It writes `matrix.tsv` with one machine-readable row per
 development case, preserves UART and runner logs, never runs matrix rows in
 parallel on shared build machines, and exits nonzero with `not-verified` rows
 when an emulator, shell, priority tool or diagnostic is absent. Each diagnostic runs in its own process group so timeout termination reaches both the monitor shell and its emulator. Each emulator run has a 600-second

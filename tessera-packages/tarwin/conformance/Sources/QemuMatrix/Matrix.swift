@@ -3,6 +3,14 @@ import ProcessControl
 
 struct MatrixCase: Equatable {
   let arch, key, profile: String
+  let fault: String?
+
+  init(arch: String, key: String, profile: String, fault: String? = nil) {
+    self.arch = arch
+    self.key = key
+    self.profile = profile
+    self.fault = fault
+  }
 }
 
 // These are emulator-development rows, not §34 acceptance keys. A row passes
@@ -18,6 +26,13 @@ func matrixCases() -> [MatrixCase] {
     if irq {
       rows.append(MatrixCase(arch: arch, key: "development.hv.interrupt-timer", profile: "irq"))
     }
+    rows.append(
+      MatrixCase(
+        arch: arch, key: "development.storage.trfs-intact-page", profile: "storage", fault: "none"))
+    rows.append(
+      MatrixCase(
+        arch: arch, key: "development.storage.trfs-payload-fault-rejection", profile: "storage",
+        fault: "payload"))
   }
   return rows
 }
@@ -68,6 +83,7 @@ func findToolchain(_ environment: [String: String]) -> String? {
 
 struct ProfileNeed: Hashable {
   let arch, profile: String
+  let fault: String?
 }
 
 struct ProfileOutcome {
@@ -77,7 +93,7 @@ struct ProfileOutcome {
 }
 
 private func runProfile(
-  tarwinRoot: String, output: String, arch: String, profile: String, toolchain: String,
+  tarwinRoot: String, output: String, arch: String, profile: String, fault: String?, toolchain: String,
   nice: String, shell: String, environment: [String: String]
 ) -> ProfileOutcome {
   guard let isa = scriptISA(arch) else {
@@ -86,7 +102,9 @@ private func runProfile(
   let script = URL(fileURLWithPath: tarwinRoot)
     .appendingPathComponent("tarwin-hv/tests/StageTwoHarness/run.sh").path
   let captureDirectory = URL(fileURLWithPath: output).appendingPathComponent("captures")
-  let logURL = URL(fileURLWithPath: output).appendingPathComponent("\(arch)-\(profile).runner.log")
+  let faultSuffix = fault.map { "-" + $0 } ?? ""
+  let logURL = URL(fileURLWithPath: output)
+    .appendingPathComponent("\(arch)-\(profile)\(faultSuffix).runner.log")
   guard FileManager.default.createFile(atPath: logURL.path, contents: nil),
     let log = try? FileHandle(forWritingTo: logURL)
   else {
@@ -97,6 +115,7 @@ private func runProfile(
   var childEnvironment = environment
   childEnvironment["SWIFT_TOOLCHAIN"] = toolchain
   childEnvironment["CAPTURE_DIR"] = captureDirectory.path
+  if let fault { childEnvironment["STORAGE_FAULT"] = fault }
   let timeout = environment["TARWIN_QEMU_TIMEOUT_SECONDS"].flatMap(TimeInterval.init) ?? 600
   let run = runControlledProcess(
     executable: nice,
@@ -105,7 +124,9 @@ private func runProfile(
     nullInput: FileHandle.nullDevice,
     output: log,
     timeout: timeout > 0 ? timeout : 600)
-  let capture = captureDirectory.appendingPathComponent("\(isa)-\(profile).uart")
+  let captureName = fault == "payload"
+    ? "\(isa)-\(profile)-payload-fault.uart" : "\(isa)-\(profile).uart"
+  let capture = captureDirectory.appendingPathComponent(captureName)
   let capturePath = FileManager.default.fileExists(atPath: capture.path) ? capture.path : "-"
   var exitedZero = false
   if case .exit(0) = run.termination { exitedZero = true }
@@ -155,7 +176,9 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
   }
 
   var outcomes: [ProfileNeed: ProfileOutcome] = [:]
-  let profiles = Set(matrixCases().map { ProfileNeed(arch: $0.arch, profile: $0.profile) })
+  let profiles = Set(matrixCases().map {
+    ProfileNeed(arch: $0.arch, profile: $0.profile, fault: $0.fault)
+  })
   for need in profiles {
     guard toolchain != nil, nice != nil, shell != nil, qemus[need.arch] != nil else {
       outcomes[need] = ProfileOutcome(passed: false, capture: "-", log: "-")
@@ -163,11 +186,11 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
     }
     outcomes[need] = runProfile(
       tarwinRoot: tarwinRoot, output: output, arch: need.arch, profile: need.profile,
-      toolchain: toolchain!, nice: nice!, shell: shell!, environment: environment)
+      fault: need.fault, toolchain: toolchain!, nice: nice!, shell: shell!, environment: environment)
   }
 
   let rows = matrixCases().map { row in
-    let outcome = outcomes[ProfileNeed(arch: row.arch, profile: row.profile)]
+    let outcome = outcomes[ProfileNeed(arch: row.arch, profile: row.profile, fault: row.fault)]
     return (row, outcome?.passed ?? false, outcome?.capture ?? "-", outcome?.log ?? "-")
   }
   do {
