@@ -130,10 +130,13 @@ public func pollDebugNetworkTransport(
 }
 
 /// Publish a synchronous all-CPU stop reply into the network stream and pump
-/// retransmission/output state. False means no running debugger session owned
-/// the event; no bytes are published then.
+/// retransmission/output state. `cause` is the architecture's exact stop
+/// evidence when it has one; nil leaves the byte pump to its own interrupt
+/// evidence. False means no running debugger session owned the event; no bytes
+/// are published then.
 public func machineStoppedDebugNetworkTransport(
   thread: UInt64,
+  cause: DebugStopCause? = nil,
   now: UInt64,
   endpoint: inout DebugNetworkEndpoint,
   transport: inout DebugTransport,
@@ -141,7 +144,7 @@ public func machineStoppedDebugNetworkTransport(
   resumeAll: () -> Void,
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
 ) -> Bool {
-  let published = transport.machineStopped(thread: thread) { stream.write($0) }
+  let published = transport.machineStopped(thread: thread, cause: cause) { stream.write($0) }
   endpoint.poll(
     now: now, stream: &stream,
     disconnect: { transport.disconnect(resumeAll: resumeAll) },

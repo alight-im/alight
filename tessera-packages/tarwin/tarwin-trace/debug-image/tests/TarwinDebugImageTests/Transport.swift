@@ -182,6 +182,42 @@ private func feed(
   #expect(machine.registerReads == 2)
 }
 
+@Test func transportPublishesInterruptAndExactWatchpointStopCauses() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [0xab], memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+
+  var result = feed(rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .resumed)
+  result = feed([3], &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .interrupted)
+  let interruptStart = output.count
+  let interruptPublished = transport.machineStopped(send: { output.append($0) })
+  #expect(interruptPublished)
+  #expect(Array(output[interruptStart...]) == rspPacket("S02"))
+
+  let queryStart = output.count
+  result = feed(rspPacket("qThreadStopInfo1"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(unpackTransportReply(Array(output[queryStart...])) == "S02")
+
+  result = feed(rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .resumed)
+  let watchStart = output.count
+  let watchPublished = transport.machineStopped(
+    cause: .writeWatchpoint(0x2000), send: { output.append($0) })
+  #expect(watchPublished)
+  #expect(Array(output[watchStart...]) == rspPacket("T05watch:2000;"))
+
+  let watchQueryStart = output.count
+  result = feed(rspPacket("qThreadStopInfo1"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(unpackTransportReply(Array(output[watchQueryStart...])) == "T05watch:2000;")
+}
+
 @Test func detachWhileRunningClosesAndPerformsExactlyOneCloseoutResume() {
   var transport = DebugTransport()
   var machine = TransportMachine(registers: [0xab], memory: .init(repeating: 0, count: 16))
