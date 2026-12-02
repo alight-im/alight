@@ -738,7 +738,8 @@ public final class I8042Controller {
       ([0x73, 0x02, 0x14], 2, 0xf8, 0xf8, frontBack2),
       ([0x73, 0x02, 0x50], 2, 0xcf, 0xcf, fourButtons),
     ]
-    guard let model = models.first(where: { $0.0 == e7 }), model.version == 1 || model.version == 2,
+    guard let model = models.first(where: { $0.0 == e7 }),
+      model.version == 1 || model.version == 2 || model.version == 6,
       model.flags & interleaved == 0
     else { return nil }
 
@@ -761,7 +762,9 @@ public final class I8042Controller {
       hasWheel: model.flags & wheel != 0,
       frontBackButtons: frontBack,
       hasFourButtons: model.flags & fourButtons != 0,
-      usesInterleavedPackets: model.flags & interleaved != 0)
+      usesInterleavedPackets: model.flags & interleaved != 0,
+      xMaximum: model.version == 6 ? 2047 : 1023,
+      yMaximum: model.version == 6 ? 1535 : 767)
   }
 
   /// Selects whether commands pass through a DualPoint device to its
@@ -785,10 +788,76 @@ public final class I8042Controller {
     _ = try send(port, [0xe9], expecting: 3)
   }
 
-  /// Puts a version 1 or 2 touchpad in absolute mode. The four-disable
-  /// knock followed by enable is the mode selection; poll mode keeps motion
-  /// out of the rest of bring-up, and stream mode is restored afterwards.
+  /// One nibble of a version 6 command-mode word. The generation carries
+  /// the nibble in the low bits of ordinary rate and resolution commands,
+  /// with a small set of mode commands standing for the values they cannot.
+  private func alpsV6Nibble(_ port: PS2Port, _ nibble: UInt8) throws(DriverError) {
+    switch nibble {
+    case 0: try send(port, [0xf4])
+    case 1...7:
+      let rates: [UInt8] = [0x0a, 0x14, 0x28, 0x3c, 0x50, 0x64, 0xc8]
+      try send(port, [0xf3, rates[Int(nibble - 1)]])
+    case 8: try send(port, [0xf2])
+    case 9: try send(port, [0xe9])
+    case 0x0a...0x0d: try send(port, [0xe8, nibble - 0x0a])
+    case 0x0e: try send(port, [0xe7])
+    default: try send(port, [0xe6])
+    }
+  }
+
+  /// Sends one twelve-bit word, least significant nibble first as the
+  /// monitor-mode register protocol expects.
+  private func alpsV6MonitorWord(_ port: PS2Port, _ word: UInt16) throws(DriverError) {
+    for shift in stride(from: 0, through: 8, by: 4) {
+      try alpsV6Nibble(port, UInt8(word >> UInt16(shift) & 0x0f))
+    }
+  }
+
+  /// Enters or leaves monitor mode. The two status answers in the entry
+  /// sequence are read rather than left to masquerade as input.
+  private func alpsV6MonitorMode(_ port: PS2Port, enable: Bool) throws(DriverError) {
+    guard enable else {
+      try send(port, [0xec])
+      return
+    }
+    try send(port, [0xec])
+    _ = try send(port, [0xe9], expecting: 3)
+    try send(port, [0xf5, 0xf5, 0xe7, 0xe6, 0xe7])
+    _ = try send(port, [0xe9], expecting: 3)
+  }
+
+  /// Writes the mode register through monitor mode: command 0x0a0, then
+  /// the address, then the value. 0x181 selects absolute packets.
+  private func alpsV6Start(_ port: PS2Port) throws(DriverError) {
+    // A DualPoint stick is put in its extended six-byte form through the
+    // pass-through port before the pad's own mode is selected.
+    try alpsPassthrough(port, enable: true)
+    try send(port, [0xe6, 0xe6, 0xe6, 0xf3, 0xc8, 0xf3, 0x14])
+    try alpsPassthrough(port, enable: false)
+
+    try alpsV6MonitorMode(port, enable: true)
+    do throws(DriverError) {
+      try send(port, [0xf4])
+      try alpsV6MonitorWord(port, 0x0a0)
+      try alpsV6MonitorWord(port, 0x000)
+      try alpsV6MonitorWord(port, 0x181)
+      try send(port, [0xf5])
+    } catch {
+      _ = try? alpsV6MonitorMode(port, enable: false)
+      throw error
+    }
+    try alpsV6MonitorMode(port, enable: false)
+  }
+
+  /// Puts a touchpad in absolute mode. Versions 1 and 2 use the
+  /// four-disable knock followed by enable; poll mode keeps motion out of
+  /// the rest of bring-up, and stream mode is restored afterwards. Version
+  /// 6 uses its monitor-mode register write instead.
   private func alpsStart(_ port: PS2Port, _ info: PS2ALPSTouchpadInfo) throws(DriverError) {
+    if info.protocolVersion == 6 {
+      try alpsV6Start(port)
+      return
+    }
     if info.hasPassThrough { try alpsPassthrough(port, enable: true) }
     try alpsTapMode(port)
     try send(port, [0xf5, 0xf5, 0xf5, 0xf5, 0xf4, 0xf0])

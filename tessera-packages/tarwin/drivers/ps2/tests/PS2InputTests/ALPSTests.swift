@@ -172,6 +172,24 @@ final class ALPSTests: XCTestCase {
     ]
   }
 
+  private func packetV6(x: Int, y: Int, z: Int, buttons: UInt8 = 0) -> [UInt8] {
+    [
+      0xff,
+      UInt8(truncatingIfNeeded: x & 0x7f),
+      UInt8(truncatingIfNeeded: y & 0x7f),
+      UInt8((x >> 4) & 0x78) | buttons,
+      UInt8((y >> 4) & 0x78),
+      UInt8(truncatingIfNeeded: z),
+    ]
+  }
+
+  private func infoV6() -> PS2ALPSTouchpadInfo {
+    PS2ALPSTouchpadInfo(
+      protocolVersion: 6, deviceID: 0x730014, firmwareVersion: 0x880790,
+      byte0: 0xff, mask0: 0xff, hasDualPoint: true,
+      xMaximum: 2047, yMaximum: 1535)
+  }
+
   private func feed(_ decoder: inout PS2ALPSDecoder, _ bytes: [UInt8]) -> PS2DecoderEvent? {
     var event: PS2DecoderEvent?
     for byte in bytes { event = decoder.accept(byte) ?? event }
@@ -181,6 +199,14 @@ final class ALPSTests: XCTestCase {
   private func report(_ event: PS2DecoderEvent?) -> [UInt8] {
     guard case .report(let bytes)? = event else { return [] }
     return bytes
+  }
+
+  private func firstOccurrence(_ needle: [UInt8], in haystack: [UInt8]) -> Int? {
+    guard needle.count <= haystack.count else { return nil }
+    for index in 0...(haystack.count - needle.count) {
+      if Array(haystack[index..<(index + needle.count)]) == needle { return index }
+    }
+    return nil
   }
 
   func testTheControllerFindsTheTouchpadAndSelectsAbsoluteMode() throws {
@@ -314,5 +340,70 @@ final class ALPSTests: XCTestCase {
     XCTAssertEqual(lifted[7], 0)
     XCTAssertEqual(lifted[8], 0)
     XCTAssertNil(decoder.releaseAll())
+  }
+
+  func testTheControllerFindsAVersionSixTouchpadAndWritesItsModeRegister() throws {
+    let chip = ALPSChip(e7: [0x73, 0x00, 0x14])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 6)
+    XCTAssertEqual(information.xMaximum, 2047)
+    XCTAssertEqual(information.yMaximum, 1535)
+
+    let entry: [UInt8] = [0xec, 0xe9, 0xf5, 0xf5, 0xe7, 0xe6, 0xe7, 0xe9]
+    guard let entryStart = firstOccurrence(entry, in: chip.commands)
+    else { return XCTFail("monitor mode was not entered") }
+    let write = Array(chip.commands.dropFirst(entryStart + entry.count))
+    let expectedWrite: [UInt8] = [
+      0xf4,
+      0xf4, 0xe8, 0x00, 0xf4,
+      0xf4, 0xf4, 0xf4,
+      0xf3, 0x0a, 0xf2, 0xf3, 0x0a,
+      0xf5, 0xec,
+    ]
+    XCTAssertEqual(Array(write.prefix(expectedWrite.count)), expectedWrite)
+  }
+
+  func testAVersionSixPacketUsesItsOwnCoordinateLayout() throws {
+    let information = infoV6()
+    var decoder = PS2ALPSDecoder(info: information)
+    let layout = try HIDReportDescriptor(bytes: PS2ALPSFormat.descriptor(information))
+    let down = report(feed(&decoder, packetV6(x: 1500, y: 1200, z: 45, buttons: 7)))
+    XCTAssertEqual(down.count, PS2ALPSFormat.reportBytes(information))
+    XCTAssertEqual(layout.shape(.input, reportID: 1)?.byteLength, down.count - 1)
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 1500)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 1200)
+    XCTAssertEqual(down[6], 45)
+    XCTAssertEqual(down[7], 1)
+    XCTAssertEqual(down[8], 3, "version 6 has left and right buttons but no middle button")
+  }
+
+  func testAVersionSixTrackstickPacketMovesNoContactButReportsItsButtons() throws {
+    var decoder = PS2ALPSDecoder(info: infoV6())
+    _ = feed(&decoder, packetV6(x: 500, y: 600, z: 45))
+    let stick = report(feed(&decoder, [0xff, 0x20, 0x20, 0x01, 0x30, 0x7f]))
+    XCTAssertEqual(Int(stick[2]) | Int(stick[3]) << 8, 500)
+    XCTAssertEqual(Int(stick[4]) | Int(stick[5]) << 8, 600)
+    XCTAssertEqual(stick[6], 45)
+    XCTAssertEqual(stick[8], 1)
+    XCTAssertNil(feed(&decoder, [0xff, 0x7f, 0x7f, 0x00, 0x7f, 0x7f]))
+  }
+
+  func testResumeRewritesVersionSixAbsoluteMode() throws {
+    let chip = ALPSChip(e7: [0x73, 0x00, 0x14])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let before)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    try controller.suspend(wake: []).get()
+    let commandsBeforeSleep = chip.commands.count
+    XCTAssertEqual(try controller.resume().get(), [])
+    XCTAssertEqual(controller.devices[.second], .alpsTouchpad(before))
+    let resumed = Array(chip.commands.dropFirst(commandsBeforeSleep))
+    let entry: [UInt8] = [0xec, 0xe9, 0xf5, 0xf5, 0xe7, 0xe6, 0xe7, 0xe9]
+    XCTAssertNotNil(firstOccurrence(entry, in: resumed), "resume did not rewrite monitor mode")
   }
 }
