@@ -158,6 +158,46 @@ public func targetFeatureSetIsSupported(
   targetFeatureSetAdmission(target, machine: machine, trustedFeatures: trustedFeatures) == .admitted
 }
 
+/// Module-internal CPU-target validation that also returns the canonical
+/// signing root already computed during structural validation. Returning it
+/// lets authenticated admission avoid a second whole-image hash while keeping
+/// the root bound to exactly these immutable bytes.
+func inspectSigningCandidateForCPUWithRoot(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
+  requiresEntry: Bool, architectureBaselineSupported: Bool,
+  trustedFeatures: UnsafeRawBufferPointer, processVScale: UInt8?,
+  authorizedEntitlements: UnsafeRawBufferPointer,
+  currentTrain: LoaderTrainVersion, scratch: UnsafeMutableBufferPointer<BlakeCv>
+) -> (InspectedImage, BlakeCv)? {
+  guard architectureBaselineSupported,
+    let imageMemory = relocationExtent(bytes.baseAddress, bytes.count),
+    let trustedMemory = relocationExtent(trustedFeatures.baseAddress, trustedFeatures.count),
+    let policyMemory = relocationExtent(
+      authorizedEntitlements.baseAddress, authorizedEntitlements.count),
+    !imageMemory.overlaps(trustedMemory), !imageMemory.overlaps(policyMemory),
+    let (image, _, _, signingRoot) = parsedSigningCandidateWithRoot(
+      bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+      requiresEntry: requiresEntry, scratch: scratch),
+    let target = image.notes.target, let train = image.notes.train,
+    let profile = image.notes.profile, let entitlements = image.notes.entitlements,
+    train.lowerBound >= 0, train.upperBound <= bytes.count,
+    profile.lowerBound >= 0, profile.upperBound <= bytes.count, profile.count == 2,
+    trainNoteIsAdmitted(
+      UnsafeRawBufferPointer(rebasing: bytes[train]), profile: bytes[profile.lowerBound],
+      current: currentTrain),
+    targetFeatureSetIsSupported(
+      UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
+      trustedFeatures: trustedFeatures),
+    targetSVecIsAdmitted(
+      UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
+      processVScale: processVScale),
+    entitlementGrantsWithinPolicy(
+      UnsafeRawBufferPointer(rebasing: bytes[entitlements]),
+      authorizedEntitlements: authorizedEntitlements)
+  else { return nil }
+  return (image, signingRoot)
+}
+
 /// Validate a signing candidate and its complete CPU-target feature closure.
 ///
 /// This is still structural admission, not signature verification or authority
@@ -178,31 +218,11 @@ public func inspectSigningCandidateForCPU(
   authorizedEntitlements: UnsafeRawBufferPointer,
   currentTrain: LoaderTrainVersion, scratch: UnsafeMutableBufferPointer<BlakeCv>
 ) -> InspectedImage? {
-  guard architectureBaselineSupported,
-    let imageMemory = relocationExtent(bytes.baseAddress, bytes.count),
-    let trustedMemory = relocationExtent(trustedFeatures.baseAddress, trustedFeatures.count),
-    let policyMemory = relocationExtent(
-      authorizedEntitlements.baseAddress, authorizedEntitlements.count),
-    !imageMemory.overlaps(trustedMemory), !imageMemory.overlaps(policyMemory),
-    let (image, _, _) = parsedSigningCandidate(
-      bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
-      requiresEntry: requiresEntry, scratch: scratch),
-    let target = image.notes.target, let train = image.notes.train,
-    let profile = image.notes.profile, let entitlements = image.notes.entitlements,
-    train.lowerBound >= 0, train.upperBound <= bytes.count,
-    profile.lowerBound >= 0, profile.upperBound <= bytes.count, profile.count == 2,
-    trainNoteIsAdmitted(
-      UnsafeRawBufferPointer(rebasing: bytes[train]), profile: bytes[profile.lowerBound],
-      current: currentTrain),
-    targetFeatureSetIsSupported(
-      UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
-      trustedFeatures: trustedFeatures),
-    targetSVecIsAdmitted(
-      UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
-      processVScale: processVScale),
-    entitlementGrantsWithinPolicy(
-      UnsafeRawBufferPointer(rebasing: bytes[entitlements]),
-      authorizedEntitlements: authorizedEntitlements)
-  else { return nil }
-  return image
+  inspectSigningCandidateForCPUWithRoot(
+    bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+    requiresEntry: requiresEntry, architectureBaselineSupported: architectureBaselineSupported,
+    trustedFeatures: trustedFeatures, processVScale: processVScale,
+    authorizedEntitlements: authorizedEntitlements,
+    currentTrain: currentTrain, scratch: scratch)?.0
 }
+
