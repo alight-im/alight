@@ -17,41 +17,165 @@ public struct KernelRegion {
   fileprivate var writable = false
   fileprivate var executable = false
   fileprivate var randomSlide: UInt64 = 0
+  /// Intrusive base-address AVL links while active and the fixed free-list
+  /// link while inactive. Kernel layout operations must not scan capacity
+  /// merely because a larger boot table was provisioned.
+  fileprivate var treeLeft = -1
+  fileprivate var treeRight = -1
+  fileprivate var treeHeight: UInt8 = 0
+  fileprivate var freeNext = -1
+  public init() {}
+}
+
+/// Caller-owned index state for the fixed kernel-region table. Keeping the
+/// state outside the payload records lets every operation be exact even
+/// though `install` itself is borrowing for the architecture boot code.
+/// Every recursive AVL helper has the static bound §8.3 requires: a 64-bit
+/// `Int`-indexed AVL cannot exceed height 90, so 96 frames bound every
+/// mutation or boot-sealing traversal call chain for the kernel stack checker.
+public struct KernelAddressLayoutIndex {
+  public fileprivate(set) var freeHead = -1
+  public fileprivate(set) var treeRoot = -1
+  public fileprivate(set) var activeCount = 0
+  public fileprivate(set) var lastLookupProbes = 0
+  public fileprivate(set) var lastMutationProbes = 0
+  /// Live writable page-table regions. Boot sealing changes this summary in
+  /// constant time rather than walking the tree for every permission query.
+  public fileprivate(set) var writablePageTableRegions = 0
   public init() {}
 }
 
 /// Kernel-address-space layout policy. Architecture code programs the MMU;
 /// this fixed table is the authority that rejects executable writable memory
 /// and executable direct-map aliases before any page-table write exists.
+/// Active regions are a base-address AVL tree: permission checks and overlap
+/// proofs follow tree depth, never the table's provisioned capacity.
 public struct KernelAddressLayout: ~Copyable {
   private let regions: UnsafeMutableBufferPointer<KernelRegion>
+  private let index: UnsafeMutablePointer<KernelAddressLayoutIndex>
   public let architecture: MemoryArchitecture
   public let userBits: UInt8
+  public let aarch64LPA2: Bool
   private var bootFinished = false
 
   public init?(
-    regions: UnsafeMutableBufferPointer<KernelRegion>, architecture: MemoryArchitecture,
-    userBits: UInt8
+    regions: UnsafeMutableBufferPointer<KernelRegion>,
+    index: UnsafeMutablePointer<KernelAddressLayoutIndex>,
+    architecture: MemoryArchitecture,
+    userBits: UInt8, aarch64LPA2: Bool = false
   ) {
-    guard validUserAddressWidth(architecture, userBits: userBits) else { return nil }
-    for i in regions.indices { regions[i] = KernelRegion() }
+    guard kernelAddressWidth(architecture, userBits: userBits, aarch64LPA2: aarch64LPA2) != nil
+    else { return nil }
+    for i in regions.indices {
+      regions[i] = KernelRegion()
+      regions[i].freeNext = i + 1 == regions.count ? -1 : i + 1
+    }
+    index.pointee = KernelAddressLayoutIndex()
+    index.pointee.freeHead = regions.isEmpty ? -1 : 0
     self.regions = regions
+    self.index = index
     self.architecture = architecture
     self.userBits = userBits
+    self.aarch64LPA2 = aarch64LPA2
+  }
+
+  private func end(_ slot: Int) -> UInt64 { regions[slot].base + regions[slot].size }
+
+  private func height(_ slot: Int) -> Int {
+    slot >= 0 ? Int(regions[slot].treeHeight) : 0
+  }
+
+  private func updateHeight(_ slot: Int) {
+    regions[slot].treeHeight = UInt8(
+      1 + max(height(regions[slot].treeLeft), height(regions[slot].treeRight)))
+  }
+
+  private func rotateLeft(_ root: Int) -> Int {
+    let right = regions[root].treeRight
+    let moved = regions[right].treeLeft
+    regions[root].treeRight = moved
+    regions[right].treeLeft = root
+    updateHeight(root)
+    updateHeight(right)
+    return right
+  }
+
+  private func rotateRight(_ root: Int) -> Int {
+    let left = regions[root].treeLeft
+    let moved = regions[left].treeRight
+    regions[root].treeLeft = moved
+    regions[left].treeRight = root
+    updateHeight(root)
+    updateHeight(left)
+    return left
+  }
+
+  private func rebalanced(_ root: Int) -> Int {
+    updateHeight(root)
+    let balance = height(regions[root].treeLeft) - height(regions[root].treeRight)
+    if balance > 1 {
+      let left = regions[root].treeLeft
+      if height(regions[left].treeLeft) < height(regions[left].treeRight) {
+        regions[root].treeLeft = rotateLeft(left)
+      }
+      return rotateRight(root)
+    }
+    if balance < -1 {
+      let right = regions[root].treeRight
+      if height(regions[right].treeRight) < height(regions[right].treeLeft) {
+        regions[root].treeRight = rotateRight(right)
+      }
+      return rotateLeft(root)
+    }
+    return root
+  }
+
+  private func insertNode(_ root: Int, slot: Int, probes: inout Int) -> Int {
+    guard root >= 0 else { return slot }
+    probes += 1
+    if regions[slot].base < regions[root].base {
+      regions[root].treeLeft = insertNode(regions[root].treeLeft, slot: slot, probes: &probes)
+    } else {
+      regions[root].treeRight = insertNode(regions[root].treeRight, slot: slot, probes: &probes)
+    }
+    return rebalanced(root)
+  }
+
+  /// Greatest active region base at or below `base`. Since active regions are
+  /// disjoint and sorted, this single predecessor is also the only region
+  /// that can contain an address or overlap a new extent.
+  private func floorNode(_ base: UInt64, probes: inout Int) -> Int? {
+    var cursor = index.pointee.treeRoot
+    var result = -1
+    while cursor >= 0 {
+      probes += 1
+      if regions[cursor].base == base { return cursor }
+      if regions[cursor].base < base {
+        result = cursor
+        cursor = regions[cursor].treeRight
+      } else {
+        cursor = regions[cursor].treeLeft
+      }
+    }
+    return result >= 0 ? result : nil
+  }
+
+  private func overlap(base: UInt64, size: UInt64, probes: inout Int) -> Int? {
+    let end = base + size
+    guard let slot = floorNode(end - 1, probes: &probes) else { return nil }
+    return regions[slot].base < end && base < self.end(slot) ? slot : nil
   }
 
   public borrowing func install(
     kind: KernelRegionKind, base: UInt64, size: UInt64, randomSlide: UInt64?
   ) -> Bool {
+    index.pointee.lastMutationProbes = 0
     guard size != 0, validExtent(base, length: size),
-      kernelAddressRangeContains(architecture, userBits: userBits, address: base, length: size),
-      let slot = regions.indices.first(where: { !regions[$0].active })
+      kernelAddressRangeContains(
+        architecture, userBits: userBits, address: base, length: size,
+        aarch64LPA2: aarch64LPA2)
     else { return false }
-    for i in regions.indices where regions[i].active {
-      if base < regions[i].base + regions[i].size && regions[i].base < base + size {
-        return false
-      }
-    }
+
     var writable = true
     var executable = false
     switch kind {
@@ -67,6 +191,21 @@ public struct KernelAddressLayout: ~Copyable {
       writable = !bootFinished
       executable = false
     }
+
+    var probes = 0
+    guard overlap(base: base, size: size, probes: &probes) == nil
+    else {
+      index.pointee.lastMutationProbes = probes
+      return false
+    }
+    let slot = index.pointee.freeHead
+    guard slot >= 0, regions.indices.contains(slot), !regions[slot].active
+    else {
+      index.pointee.lastMutationProbes = probes
+      return false
+    }
+    index.pointee.freeHead = regions[slot].freeNext
+    regions[slot].freeNext = -1
     regions[slot].active = true
     regions[slot].kind = kind
     regions[slot].base = base
@@ -74,49 +213,200 @@ public struct KernelAddressLayout: ~Copyable {
     regions[slot].writable = writable
     regions[slot].executable = executable
     regions[slot].randomSlide = randomSlide ?? 0
+    regions[slot].treeLeft = -1
+    regions[slot].treeRight = -1
+    regions[slot].treeHeight = 1
+    var insertProbes = 0
+    index.pointee.treeRoot = insertNode(index.pointee.treeRoot, slot: slot, probes: &insertProbes)
+    index.pointee.activeCount += 1
+    if kind == .pageTables && writable { index.pointee.writablePageTableRegions += 1 }
+    index.pointee.lastMutationProbes = probes + insertProbes
     return true
   }
 
   /// A kernel access may never execute through a writable or direct-map
   /// region. Reads and writes remain subject to the region's own permission.
+  /// The lookup examines only the AVL path to the containing predecessor.
   public borrowing func permits(
     _ address: UInt64, length: UInt64, write: Bool, execute: Bool
   ) -> Bool {
-    for i in regions.indices where regions[i].active {
-      if withinRange(address, length: length, lower: regions[i].base, upper: regions[i].base + regions[i].size) {
-        if execute {
-          return regions[i].executable && !regions[i].writable && regions[i].kind == .code
-        }
-        return !write || regions[i].writable
-      }
+    guard validExtent(address, length: length) else {
+      index.pointee.lastLookupProbes = 0
+      return false
     }
-    return false
+    var probes = 0
+    defer { index.pointee.lastLookupProbes = probes }
+    guard let slot = floorNode(address, probes: &probes),
+      withinRange(
+        address, length: length, lower: regions[slot].base, upper: regions[slot].base + regions[slot].size)
+    else { return false }
+    if execute {
+      return regions[slot].executable && !regions[slot].writable && regions[slot].kind == .code
+    }
+    return !write || regions[slot].writable
   }
 
-  /// After boot the code page tables become read-only. No later install or
-  /// permission change can reopen them without a reset.
+  private func sealPageTables(in subtree: Int) {
+    guard subtree >= 0 else { return }
+    let left = regions[subtree].treeLeft
+    let right = regions[subtree].treeRight
+    sealPageTables(in: left)
+    if regions[subtree].active && regions[subtree].kind == .pageTables {
+      regions[subtree].writable = false
+    }
+    sealPageTables(in: right)
+  }
+
+  /// After boot the code page tables become read-only. The one-time sealing
+  /// walk visits active regions only; the later permission query is constant
+  /// time through the maintained writable-region count. No later install can
+  /// reopen them because `bootFinished` is part of the permission input.
   public mutating func finishBoot() {
     bootFinished = true
-    for i in regions.indices where regions[i].active && regions[i].kind == .pageTables {
-      regions[i].writable = false
+    if index.pointee.writablePageTableRegions != 0 {
+      sealPageTables(in: index.pointee.treeRoot)
     }
+    index.pointee.writablePageTableRegions = 0
   }
 
   public borrowing func pageTablesWritable() -> Bool {
-    for i in regions.indices where regions[i].active && regions[i].kind == .pageTables {
-      if regions[i].writable { return true }
-    }
+    index.pointee.writablePageTableRegions != 0
+  }
+
+  public borrowing func activeRegionCount() -> Int { index.pointee.activeCount }
+  public borrowing func lastLookupProbeCount() -> Int { index.pointee.lastLookupProbes }
+  public borrowing func lastMutationProbeCount() -> Int { index.pointee.lastMutationProbes }
+}
+
+
+/// Architecture block size used for the kernel's non-executable direct map.
+/// §13.2 names 64 GiB direct-map blocks on aarch64 and 1 GiB blocks on x64
+/// and rv64. The direct map does not use smaller or mixed translations:
+/// fragmentation of physical memory is represented by skipping empty aligned
+/// blocks, never by weakening the block size.
+public func kernelDirectMapBlockLength(_ architecture: MemoryArchitecture) -> UInt64 {
+  switch architecture {
+  case .aarch64: return UInt64(1) << 36
+  case .x64, .rv64: return UInt64(1) << 30
+  }
+}
+
+public struct KernelDirectMapBlock: Equatable, Sendable {
+  public let physicalBase: UInt64
+  public let length: UInt64
+
+  public init(physicalBase: UInt64, length: UInt64) {
+    self.physicalBase = physicalBase
+    self.length = length
+  }
+}
+
+/// Memory-map kinds whose bytes are physical memory the kernel may own now,
+/// consume during boot, or later reclaim. `reserved` is deliberately outside
+/// the direct-map requirement because firmware memory maps use it for both
+/// kernel-inaccessible RAM and MMIO holes; device memory receives explicit
+/// physical-object mappings instead. `unusable` is never memory.
+private func directMapRequiredKind(_ kind: PhysicalMemoryMapKind) -> Bool {
+  switch kind {
+  case .usable, .firmwareRuntimeCode, .firmwareRuntimeData, .acpiReclaimable, .acpiNVS,
+    .persistent, .bootSet, .bootInformation, .panicRecord:
+    return true
+  case .reserved, .unusable:
     return false
   }
+}
+
+/// Validate the physical half of the §13.14 direct map before architecture
+/// code publishes it. Every memory-map byte the kernel may own or consume is
+/// covered by an aligned whole direct-map block. Blocks are sorted, disjoint,
+/// exactly the architecture's large-block size and inside the §32 physical
+/// limit. Empty aligned blocks may be absent, but a block that contributes no
+/// required byte is rejected: the direct map is complete for physical memory,
+/// not an executable or speculative alias of unrelated address space.
+///
+/// Validation is linear in the input descriptors because checking every input
+/// byte is the operation itself. It allocates nothing and runs once at boot.
+public func validKernelDirectMapBlocks(
+  entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>,
+  blocks: UnsafeBufferPointer<KernelDirectMapBlock>,
+  architecture: MemoryArchitecture
+) -> Bool {
+  guard validPhysicalMemoryMap(entries) else { return false }
+  let blockLength = kernelDirectMapBlockLength(architecture)
+  var previousEnd: UInt64 = 0
+  for index in blocks.indices {
+    let block = blocks[index]
+    guard block.length == blockLength,
+      alignedTo(block.physicalBase, alignment: blockLength),
+      validExtent(block.physicalBase, length: block.length),
+      block.physicalBase + block.length <= physicalMemoryAddressLimit
+    else { return false }
+    if index != 0 && block.physicalBase < previousEnd { return false }
+    previousEnd = block.physicalBase + block.length
+  }
+
+  var currentBlock = -1
+  var requiredAny = false
+  for entry in entries {
+    guard let kind = entry.kind(), directMapRequiredKind(kind) else { continue }
+    requiredAny = true
+    let entryEnd = entry.base + entry.length
+    var position = entry.base
+    while position < entryEnd {
+      if currentBlock < 0
+        || position >= blocks[currentBlock].physicalBase + blocks[currentBlock].length
+      {
+        currentBlock += 1
+        guard currentBlock < blocks.count else { return false }
+      }
+      let block = blocks[currentBlock]
+      let blockEnd = block.physicalBase + block.length
+      // Sorted disjoint blocks make this a complete coverage proof: if this
+      // block does not contain the required position, it was either an
+      // unrelated extra block or coverage has a gap no later block can fill.
+      guard block.physicalBase <= position, position < blockEnd else { return false }
+      position = min(entryEnd, blockEnd)
+    }
+  }
+  // Every supplied block must have contributed. A trailing block that covers
+  // no memory-map byte is not part of the physical-memory direct map.
+  return requiredAny && currentBlock == blocks.count - 1
+}
+
+/// Boot-time validation of the landing-pad index. The ISA/build composition
+/// emits this table once; sortedness and uniqueness are the exact contract
+/// that makes every later branch-target query a binary-search membership
+/// proof rather than a scan of unrelated kernel code.
+public func kernelLandingPadIndexValid(_ landingPads: UnsafeBufferPointer<UInt64>) -> Bool {
+  for index in landingPads.indices.dropFirst() {
+    guard landingPads[index - 1] < landingPads[index] else { return false }
+  }
+  return true
 }
 
 /// Indirect-branch landing-pad placement for kernel code: every valid target
 /// is either a function entry or a return-adjacent architected landing pad.
 /// The exact instruction belongs to the ISA package; this predicate enforces
-/// the Tarwin invariant that writable kernel memory never supplies one.
+/// the Tarwin invariant that writable kernel memory never supplies one. The
+/// caller must have proved the table with `kernelLandingPadIndexValid` before
+/// publishing it as kernel code metadata.
 public func validKernelBranchTarget(
-  target: UInt64, landingPads: UnsafeBufferPointer<UInt64>, writable: Bool
+  target: UInt64, landingPads: UnsafeBufferPointer<UInt64>, writable: Bool,
+  probes: UnsafeMutablePointer<Int>? = nil
 ) -> Bool {
   guard !writable else { return false }
-  return landingPads.contains(target)
+  var lower = 0
+  var upper = landingPads.count
+  while lower < upper {
+    probes?.pointee += 1
+    let middle = lower + (upper - lower) / 2
+    let value = landingPads[middle]
+    if value == target { return true }
+    if value < target {
+      lower = middle + 1
+    } else {
+      upper = middle
+    }
+  }
+  return false
 }

@@ -271,6 +271,26 @@ public struct LargeAllocationSlot {
   fileprivate var draining = false
   fileprivate var tagged = false
   fileprivate var tag: UInt8 = 0
+  /// Exact-key reuse chain membership. A slot joins only after its free or
+  /// quarantine completion makes it reusable and leaves before publication of
+  /// the next allocation, so the chain never contains active or quarantined
+  /// slots in the allocator's serialized state.
+  fileprivate var reuseLinked = false
+  fileprivate var reusePrevious = -1
+  fileprivate var reuseNext = -1
+  /// Active payload-displacement chain membership. Exact ownership checks use
+  /// this index instead of scanning unrelated large allocation slots.
+  fileprivate var activeLinked = false
+  fileprivate var activePrevious = -1
+  fileprivate var activeNext = -1
+  /// Singly linked quarantine batch membership and never-used slot chain.
+  fileprivate var quarantineNext = -1
+  fileprivate var emptyNext = -1
+  /// Bucket-head storage for the fixed reuse and active indexes. Every slot
+  /// carries one bucket of each table whether or not its allocation payload
+  /// is active; these fields survive state transitions and reuse.
+  fileprivate var reuseBucketHead = -1
+  fileprivate var activeBucketHead = -1
   public init() {}
 }
 
@@ -292,6 +312,13 @@ public struct LargeObjectAllocator: ~Copyable {
   private let randomTag: (() -> UInt8)?
   private var epoch: UInt64 = 0
   private var inFlight = false
+  private var emptyHead = -1
+  private var pendingHead = -1
+  private var drainingHead = -1
+  /// Exact-key reuse probes from the last allocation attempt. Successful
+  /// reuse normally inspects one slot; other results are fixed hash-chain
+  /// collisions rather than unrelated-slot scans.
+  public private(set) var lastReuseLookupProbes = 0
 
   public init?(memory: UnsafeMutableRawBufferPointer,
     slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
@@ -301,12 +328,171 @@ public struct LargeObjectAllocator: ~Copyable {
       let base = memory.baseAddress, UInt(bitPattern: base) % UInt(pageSize) == 0
     else { return nil }
     if policy == .synchronousMTE && randomTag == nil { return nil }
-    for i in slots.indices { slots[i] = LargeAllocationSlot() }
+    for i in slots.indices {
+      slots[i] = LargeAllocationSlot()
+      slots[i].emptyNext = i + 1 == slots.count ? -1 : i + 1
+    }
     self.memory = memory
     self.slots = slots
     self.pageSize = pageSize
     self.policy = policy
     self.randomTag = randomTag
+    self.emptyHead = 0
+  }
+
+  private static func avalanche(_ input: UInt64) -> UInt64 {
+    var value = input
+    value ^= value >> 30
+    value = value &* 0xbf58_476d_1ce4_e5b9
+    value ^= value >> 27
+    value = value &* 0x94d0_49bb_1331_11eb
+    value ^= value >> 31
+    return value
+  }
+
+  private func reuseBucket(typeID: UInt64, totalBytes: Int, alignedBytes: Int, alignment: Int) -> Int {
+    let mixed = typeID ^ (UInt64(UInt(totalBytes)) &* 0x9e37_79b9_7f4a_7c15)
+      ^ (UInt64(UInt(alignedBytes)) << 21) ^ (UInt64(UInt(alignment)) << 42)
+    return Int(Self.avalanche(mixed) % UInt64(slots.count))
+  }
+
+  private func activeBucket(displacement: Int) -> Int {
+    Int(Self.avalanche(UInt64(UInt(displacement))) % UInt64(slots.count))
+  }
+
+  private func payloadDisplacement(_ slot: Int) -> Int {
+    slots[slot].offset + slots[slot].paddingBytes + pageSize
+  }
+
+  private mutating func linkReusable(_ slot: Int) {
+    guard slots.indices.contains(slot), slots[slot].everUsed, !slots[slot].active,
+      !slots[slot].pending, !slots[slot].draining, !slots[slot].reuseLinked
+    else { return }
+    let bucket = reuseBucket(
+      typeID: slots[slot].typeID, totalBytes: slots[slot].totalBytes,
+      alignedBytes: slots[slot].alignedBytes, alignment: slots[slot].alignment)
+    let old = slots[bucket].reuseBucketHead
+    slots[slot].reusePrevious = -1
+    slots[slot].reuseNext = old
+    if old >= 0 {
+      guard slots.indices.contains(old) else { return }
+      slots[old].reusePrevious = slot
+    }
+    slots[bucket].reuseBucketHead = slot
+    slots[slot].reuseLinked = true
+  }
+
+  private mutating func unlinkReusable(_ slot: Int) {
+    guard slots.indices.contains(slot), slots[slot].reuseLinked else { return }
+    let bucket = reuseBucket(
+      typeID: slots[slot].typeID, totalBytes: slots[slot].totalBytes,
+      alignedBytes: slots[slot].alignedBytes, alignment: slots[slot].alignment)
+    let previous = slots[slot].reusePrevious
+    let next = slots[slot].reuseNext
+    if previous >= 0 {
+      guard slots.indices.contains(previous) else { return }
+      slots[previous].reuseNext = next
+    } else {
+      slots[bucket].reuseBucketHead = next
+    }
+    if next >= 0 {
+      guard slots.indices.contains(next) else { return }
+      slots[next].reusePrevious = previous
+    }
+    slots[slot].reusePrevious = -1
+    slots[slot].reuseNext = -1
+    slots[slot].reuseLinked = false
+  }
+
+  private mutating func linkActive(_ slot: Int) {
+    guard slots.indices.contains(slot), slots[slot].active, !slots[slot].activeLinked else { return }
+    let bucket = activeBucket(displacement: payloadDisplacement(slot))
+    let old = slots[bucket].activeBucketHead
+    slots[slot].activePrevious = -1
+    slots[slot].activeNext = old
+    if old >= 0 {
+      guard slots.indices.contains(old) else { return }
+      slots[old].activePrevious = slot
+    }
+    slots[bucket].activeBucketHead = slot
+    slots[slot].activeLinked = true
+  }
+
+  private mutating func unlinkActive(_ slot: Int) {
+    guard slots.indices.contains(slot), slots[slot].activeLinked else { return }
+    let bucket = activeBucket(displacement: payloadDisplacement(slot))
+    let previous = slots[slot].activePrevious
+    let next = slots[slot].activeNext
+    if previous >= 0 {
+      guard slots.indices.contains(previous) else { return }
+      slots[previous].activeNext = next
+    } else {
+      slots[bucket].activeBucketHead = next
+    }
+    if next >= 0 {
+      guard slots.indices.contains(next) else { return }
+      slots[next].activePrevious = previous
+    }
+    slots[slot].activePrevious = -1
+    slots[slot].activeNext = -1
+    slots[slot].activeLinked = false
+  }
+
+  private mutating func takeReusable(
+    typeID: UInt64, totalBytes: Int, alignedBytes: Int, alignment: Int
+  ) -> Int {
+    let bucket = reuseBucket(
+      typeID: typeID, totalBytes: totalBytes, alignedBytes: alignedBytes, alignment: alignment)
+    var cursor = slots[bucket].reuseBucketHead
+    var probes = 0
+    while cursor >= 0, probes < slots.count {
+      probes += 1
+      let next = slots[cursor].reuseNext
+      if slots[cursor].typeID == typeID && slots[cursor].totalBytes == totalBytes
+        && slots[cursor].alignedBytes == alignedBytes && slots[cursor].alignment == alignment
+      {
+        unlinkReusable(cursor)
+        lastReuseLookupProbes = probes
+        return cursor
+      }
+      cursor = next
+    }
+    lastReuseLookupProbes = probes
+    return -1
+  }
+
+  private func activeSlot(displacement: Int, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+    var cursor = slots[activeBucket(displacement: displacement)].activeBucketHead
+    var seen = 0
+    while cursor >= 0, seen < slots.count {
+      seen += 1
+      probes?.pointee += 1
+      if slots[cursor].active && payloadDisplacement(cursor) == displacement { return cursor }
+      cursor = slots[cursor].activeNext
+    }
+    return nil
+  }
+
+  private func lookupActive(_ ptr: UnsafeMutableRawPointer, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+    let base = UInt(bitPattern: memory.baseAddress!)
+    let presented = UInt(bitPattern: ptr)
+    let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
+    guard value >= base else { return nil }
+    let distance = value - base
+    // Every legitimate payload displacement lies inside the caller-owned
+    // backing extent. Rejecting wider distances before conversion keeps a
+    // malformed kernel pointer from trapping Int conversion instead of
+    // failing ownership validation closed.
+    guard distance < UInt(memory.count) else { return nil }
+    return activeSlot(displacement: Int(distance), probes: probes)
+  }
+
+  /// Diagnostic evidence for the fixed active-address index: the number of
+  /// exact-hash chain nodes inspected to prove ownership of this pointer.
+  borrowing func addressLookupProbeCount(_ ptr: UnsafeMutableRawPointer) -> Int {
+    var probes = 0
+    _ = lookupActive(ptr, probes: &probes)
+    return probes
   }
 
   public mutating func allocate(size: Int, alignment: Int, typeID: UInt64) -> UnsafeMutableRawPointer? {
@@ -314,21 +500,13 @@ public struct LargeObjectAllocator: ~Copyable {
       size: UInt64(size), alignment: UInt64(alignment), pageSize: UInt64(pageSize))
     else { return nil }
     let needed = Int(layout.totalBytes)
-    var selected = -1
-    for i in slots.indices {
-      if slots[i].everUsed && !slots[i].active && !slots[i].pending && !slots[i].draining
-        && slots[i].typeID == typeID && slots[i].totalBytes == needed
-        && slots[i].alignedBytes == Int(layout.alignedBytes) && slots[i].alignment == alignment
-      {
-        selected = i
-        break
-      }
-    }
+    var selected = takeReusable(
+      typeID: typeID, totalBytes: needed, alignedBytes: Int(layout.alignedBytes), alignment: alignment)
     if selected == -1 {
-      guard let empty = slots.indices.first(where: { !slots[$0].everUsed }),
-        needed <= memory.count - tail
-      else { return nil }
-      selected = empty
+      guard emptyHead >= 0, needed <= memory.count - tail else { return nil }
+      selected = emptyHead
+      emptyHead = slots[selected].emptyNext
+      slots[selected].emptyNext = -1
       slots[selected].everUsed = true
       slots[selected].typeID = typeID
       slots[selected].offset = tail
@@ -349,6 +527,7 @@ public struct LargeObjectAllocator: ~Copyable {
     slots[selected].alignment = alignment
     slots[selected].paddingBytes = padding
     slots[selected].generation += 1
+    linkActive(selected)
     let payload = memory.baseAddress! + slots[selected].offset + padding + pageSize
     payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
     // Every non-payload byte is guard space in this logical model: alignment
@@ -378,61 +557,56 @@ public struct LargeObjectAllocator: ~Copyable {
   /// Validate exact ownership of an active large allocation before the
   /// caller runs type destruction. This performs no mutation.
   public borrowing func canFree(_ ptr: UnsafeMutableRawPointer) -> Bool {
-    let base = UInt(bitPattern: memory.baseAddress!)
     let presented = UInt(bitPattern: ptr)
-    let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
-    guard value >= base else { return false }
-    let displacement = Int(value - base)
-    for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + slots[i].paddingBytes + pageSize {
-        if policy == .synchronousMTE,
-          !HeapTags.check(presented, expected: slots[i].tag, mode: .synchronousMTE)
-        {
-          return false
-        }
-        return true
-      }
+    guard let slot = lookupActive(ptr) else { return false }
+    if policy == .synchronousMTE,
+      !HeapTags.check(presented, expected: slots[slot].tag, mode: .synchronousMTE)
+    {
+      return false
     }
-    return false
+    return true
   }
 
-  public borrowing func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
-    let base = UInt(bitPattern: memory.baseAddress!)
+  public mutating func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let presented = UInt(bitPattern: ptr)
     let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
-    guard value >= base else { return false }
-    let displacement = Int(value - base)
-    for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + slots[i].paddingBytes + pageSize {
-        guard let payload = UnsafeMutableRawPointer(bitPattern: value) else { return false }
-        if policy == .synchronousMTE {
-          guard let randomTag,
-            HeapTags.check(presented, expected: slots[i].tag, mode: .synchronousMTE)
-          else { return false }
-          slots[i].tag = HeapTags.retagged(slots[i].tag, random: randomTag())
-        } else {
-          slots[i].pending = true
-        }
-        slots[i].active = false
-        let extent = payload - pageSize - slots[i].paddingBytes
-        extent.initializeMemory(as: UInt8.self, repeating: 0, count: slots[i].totalBytes)
-        return true
-      }
+    guard let slot = lookupActive(ptr),
+      let payload = UnsafeMutableRawPointer(bitPattern: value)
+    else { return false }
+    if policy == .synchronousMTE {
+      guard let randomTag,
+        HeapTags.check(presented, expected: slots[slot].tag, mode: .synchronousMTE)
+      else { return false }
+      slots[slot].tag = HeapTags.retagged(slots[slot].tag, random: randomTag())
     }
-    return false
+    unlinkActive(slot)
+    slots[slot].active = false
+    let extent = payload - pageSize - slots[slot].paddingBytes
+    extent.initializeMemory(as: UInt8.self, repeating: 0, count: slots[slot].totalBytes)
+    if policy == .synchronousMTE {
+      linkReusable(slot)
+    } else {
+      slots[slot].pending = true
+      slots[slot].quarantineNext = pendingHead
+      pendingHead = slot
+    }
+    return true
   }
 
   /// Freeze the current non-MTE large-free batch. Later frees join the next
   /// batch and can never be released early by this ticket.
   public mutating func beginQuarantine() -> LargeQuarantineBatch? {
-    guard policy == .noHardwareTags, !inFlight, epoch < .max else { return nil }
-    var any = false
-    for i in slots.indices where slots[i].pending {
-      slots[i].pending = false
-      slots[i].draining = true
-      any = true
+    guard policy == .noHardwareTags, !inFlight, epoch < .max, pendingHead >= 0,
+      drainingHead == -1
+    else { return nil }
+    var cursor = pendingHead
+    while cursor >= 0 {
+      slots[cursor].pending = false
+      slots[cursor].draining = true
+      cursor = slots[cursor].quarantineNext
     }
-    guard any else { return nil }
+    drainingHead = pendingHead
+    pendingHead = -1
     inFlight = true
     epoch += 1
     return LargeQuarantineBatch(owner: UInt(bitPattern: slots.baseAddress!), serial: epoch)
@@ -441,38 +615,37 @@ public struct LargeObjectAllocator: ~Copyable {
   public mutating func completeQuarantine(_ ticket: LargeQuarantineBatch) -> Bool {
     guard inFlight, epoch == ticket.serial, ticket.owner == UInt(bitPattern: slots.baseAddress!)
     else { return false }
-    for i in slots.indices where slots[i].draining {
-      slots[i].draining = false
+    var cursor = drainingHead
+    while cursor >= 0 {
+      let next = slots[cursor].quarantineNext
+      slots[cursor].draining = false
+      slots[cursor].quarantineNext = -1
+      linkReusable(cursor)
+      cursor = next
     }
+    drainingHead = -1
     inFlight = false
     return true
   }
 
   public borrowing func guardsValidate(_ ptr: UnsafeMutableRawPointer) -> Bool {
-    let base = UInt(bitPattern: memory.baseAddress!)
-    let presented = UInt(bitPattern: ptr)
-    let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
-    guard value >= base else { return false }
-    let displacement = Int(value - base)
-    for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + slots[i].paddingBytes + pageSize {
-        let padding = slots[i].paddingBytes
-        let leadingBytes = padding + pageSize
-        let trailingBytes = slots[i].totalBytes - padding - pageSize - slots[i].alignedBytes
-        guard displacement >= leadingBytes, trailingBytes >= pageSize,
-          let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(leadingBytes)),
-          let trailing = UnsafeMutableRawPointer(
-            bitPattern: value + UInt(slots[i].alignedBytes))
-        else { return false }
-        for byte in 0..<leadingBytes {
-          if leading.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
-        }
-        for byte in 0..<trailingBytes {
-          if trailing.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
-        }
-        return true
-      }
+    let value = policy == .synchronousMTE ? HeapTags.untag(UInt(bitPattern: ptr)) : UInt(bitPattern: ptr)
+    guard let slot = lookupActive(ptr) else { return false }
+    let padding = slots[slot].paddingBytes
+    let leadingBytes = padding + pageSize
+    let trailingBytes = slots[slot].totalBytes - padding - pageSize - slots[slot].alignedBytes
+    let displacement = Int(value - UInt(bitPattern: memory.baseAddress!))
+    guard displacement >= leadingBytes, trailingBytes >= pageSize,
+      let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(leadingBytes)),
+      let trailing = UnsafeMutableRawPointer(
+        bitPattern: value + UInt(slots[slot].alignedBytes))
+    else { return false }
+    for byte in 0..<leadingBytes {
+      if leading.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
     }
-    return false
+    for byte in 0..<trailingBytes {
+      if trailing.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
+    }
+    return true
   }
 }

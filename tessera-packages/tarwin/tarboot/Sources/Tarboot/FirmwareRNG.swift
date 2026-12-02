@@ -5,7 +5,8 @@
   ) -> UInt
 
   // Only live EFI RNG_PROTOCOL tables in the identity mapping. Seeds request
-  // RAW entropy; placement requests a named DRBG, never an unspecified default.
+  // RAW entropy. Placement uses a separate RAW sample conditioned in tarboot,
+  // never a raw word or an unspecified firmware default.
   struct FirmwareRNG {
     let table: UnsafeRawPointer
     let generate: RandomBytes
@@ -27,21 +28,6 @@
       return read(
         (0x4827_b6e8_e431_76d7, 0x6185_b6c4_fd7f_84b7),
         locate: locate, handles: handles, protocolFor: protocolFor, scratch: scratch, into: bytes)
-    }
-
-    static func readWord(_ locate: LocateProtocol?, handles: LocateHandles? = nil,
-      protocolFor: HandleProtocol? = nil, scratch: UnsafeMutableRawBufferPointer) -> UInt64? {
-      var word: UInt64 = 0
-      let ok = withUnsafeMutableBytes(of: &word) {
-        // UEFI GUIDs for SP 800-90 CTR-256, HMAC-256 and HASH-256, respectively.
-        read((0x4045_4d8c_44f0_de6e, 0x9e6b_8568_d14d_c7a8),
-          locate: locate, handles: handles, protocolFor: protocolFor, scratch: scratch, into: $0)
-          || read((0x4f53_ae85_c514_9b43, 0xe7a9_d335_43b9_8299),
-            locate: locate, handles: handles, protocolFor: protocolFor, scratch: scratch, into: $0)
-          || read((0x4d42_603b_a7af_67cb, 0x963f_29b6_bf70_21ba),
-            locate: locate, handles: handles, protocolFor: protocolFor, scratch: scratch, into: $0)
-      }
-      return ok ? word : nil
     }
 
     private static func read(_ requested: (UInt64, UInt64), locate: LocateProtocol?,

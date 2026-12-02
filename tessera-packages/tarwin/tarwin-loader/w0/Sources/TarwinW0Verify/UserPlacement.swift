@@ -7,9 +7,9 @@ public enum W1SlotFormat: Equatable {
 
   static func select(machine: UInt16, slot: UInt64, tag: UInt32) -> Self? {
     switch machine {
-    case ElfMachine.aarch64: return .armProcessIA(modifier: W1AddressPlan.importModifier(slot: slot, tag: tag))
-    case ElfMachine.x64: return .x64IBT(tag: tag)
-    case ElfMachine.rv64: return .rv64LPAD(tag: tag, label: tag & 0xfffff)
+    case TarwinLoader.ElfMachine.aarch64: return .armProcessIA(modifier: W1AddressPlan.importModifier(slot: slot, tag: tag))
+    case TarwinLoader.ElfMachine.x64: return .x64IBT(tag: tag)
+    case TarwinLoader.ElfMachine.rv64: return .rv64LPAD(tag: tag, label: tag & 0xfffff)
     default: return nil
     }
   }
@@ -46,13 +46,13 @@ extension W1BootSet {
     -> W1AddressPlan?
   {
     // Legacy PAC bootstrap is AArch64-only.
-    addressPlan(for: ElfMachine.aarch64, occupied: occupied, nextRandom: nextRandom)
+    addressPlan(for: TarwinLoader.ElfMachine.aarch64, occupied: occupied, nextRandom: nextRandom)
   }
 
   public func addressPlan(for target: UInt16, occupied: UnsafeBufferPointer<Range<UInt64>>,
     nextRandom: () -> UInt64?) -> W1AddressPlan?
   {
-    let page = imagePage(machine)
+    let page = TarwinLoader.imagePage(machine)
     guard machine == target, page != 0 else { return nil }
     func space(_ m: W1UserMember, _ extra: Range<UInt64>?) -> ImagePlacementSpace? {
       ImagePlacementSpace(

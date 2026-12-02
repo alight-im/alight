@@ -7,24 +7,22 @@
     @_extern(c, "tarboot_affinity_id") private func mpidr() -> UInt64
 
     func bootCPUOnly(_ ids: UnsafeBufferPointer<FirmwareProcessor>) -> Bool {
-      let v = UInt32(truncatingIfNeeded: version())
-      guard v >= 0x10000, v & 0x80000000 == 0 else { return false }
+      let packed = version()
+      guard packed <= UInt64(UInt32.max) else { return false }
       let bootID = mpidr() & 0xff00_ffffff
-      var sawBoot = false
-      for cpu in ids {
-        let current = cpu.hardwareID == bootID
-        guard affinity(cpu.hardwareID) == (current ? 0 : 1) else { return false }
-        if current {
-          guard !sawBoot else { return false }
-          sawBoot = true
+      return admitAArch64SecondaryCPUHold(
+        inventory: ids, bootHardwareID: bootID,
+        packedPSCIVersion: UInt32(truncatingIfNeeded: packed)
+      ) { id in
+        switch affinity(id) {
+        case 0: return .on
+        case 1: return .off
+        default: return nil
         }
-      }
-      return sawBoot
+      } != nil
     }
   #endif
-  #if arch(arm64)
-    import TarwinArchAarch64
-  #elseif arch(x86_64)
+  #if arch(x86_64)
     import TarwinArchX64
   #endif
 
@@ -32,18 +30,19 @@
   private func snapshot(_ out: UnsafeMutablePointer<UInt64>)
 
   func processorEvidence(console: UnsafeRawPointer, output: Output) -> Bool {
-    var words = InlineArray<32, UInt64>(repeating: 0)
+    var words = InlineArray<36, UInt64>(repeating: 0)
     return withUnsafeMutableBytes(of: &words) { raw in
       let v = raw.bindMemory(to: UInt64.self)
       snapshot(v.baseAddress!)
       #if arch(arm64)
-        guard let features = ArmProcessorFeatures(UnsafeBufferPointer(v)) else { return false }
-        if features.w0Registers {
+        guard let features = admitAArch64ProcessorEvidence(UnsafeBufferPointer(v)) else { return false }
+        if features.mandatory {
           writeDiagnostic("TARWIN-CPU-AARCH64-BASE-EL2\r\n", console: console, output: output)
         } else {
           writeDiagnostic("TARWIN-CPU-AARCH64-INSUFFICIENT\r\n", console: console, output: output)
+          writeDiagnostic("TARWIN-B0004\r\n", console: console, output: output)
         }
-        return features.w0Registers
+        return features.mandatory
       #elseif arch(x86_64)
         guard v[0] >= 7, v[4] >= 0x8000_0001 else { return false }
         writeDiagnostic("TARWIN-CPU-CPUID-SNAPSHOT\r\n", console: console, output: output)
@@ -55,16 +54,20 @@
           guard !applyX64Deadline(123, features: f, vector: 64, registers: &port) else { return false }
           writeDiagnostic("TARWIN-X64-DEADLINE-REFUSED\r\n", console: console, output: output)
         #endif
+        guard let admission = admitX64ProcessorEvidence(UnsafeBufferPointer(v)) else { return false }
         #if TARBOOT_TEST_X64_REFUSAL
-          guard let f = X64TargetFeatures(UnsafeBufferPointer(v)) else { return false }
-          if !f.shadowStack { writeDiagnostic("TARWIN-X64-MISSING-SHSTK\r\n",console:console,output:output) }
-          if !f.indirectBranchTracking { writeDiagnostic("TARWIN-X64-MISSING-IBT\r\n",console:console,output:output) }
-          if !f.vectorCarrylessMultiply { writeDiagnostic("TARWIN-X64-MISSING-VPCLMULQDQ\r\n",console:console,output:output) }
-          if !f.invariantCounter { writeDiagnostic("TARWIN-X64-MISSING-INVTSC\r\n",console:console,output:output) }
-          if !f.deadlineTimer { writeDiagnostic("TARWIN-X64-MISSING-TSC-DEADLINE\r\n",console:console,output:output) }
-          return f.namedBaseline
+          if !admission.shadowStack { writeDiagnostic("TARWIN-X64-MISSING-SHSTK\r\n",console:console,output:output) }
+          if !admission.indirectBranchTracking { writeDiagnostic("TARWIN-X64-MISSING-IBT\r\n",console:console,output:output) }
+          if !admission.vectorCarrylessMultiply { writeDiagnostic("TARWIN-X64-MISSING-VPCLMULQDQ\r\n",console:console,output:output) }
+          if !admission.invariantCounter { writeDiagnostic("TARWIN-X64-MISSING-INVTSC\r\n",console:console,output:output) }
+          if !admission.deadlineTimer { writeDiagnostic("TARWIN-X64-MISSING-TSC-DEADLINE\r\n",console:console,output:output) }
+          if !admission.supervisorMemoryProtections { writeDiagnostic("TARWIN-X64-MISSING-SUPERVISOR-PROTECTIONS\r\n",console:console,output:output) }
+          if !admission.virtualization { writeDiagnostic("TARWIN-X64-MISSING-VIRTUALIZATION\r\n",console:console,output:output) }
+          if !admission.mandatory { writeDiagnostic("TARWIN-B0004\r\n",console:console,output:output) }
+          return admission.mandatory
         #else
-        return true  // snapshot only; not x64.v3 admission
+        if !admission.mandatory { writeDiagnostic("TARWIN-B0004\r\n",console:console,output:output) }
+        return admission.mandatory
         #endif
       #else
         guard v[0] == 0, v[1] >= 2, v[8] == 0, v[9] != 0 else { return false }

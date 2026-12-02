@@ -26,7 +26,9 @@ public typealias MemoryCachePolicy = KCore.MemoryCachePolicy
 
 public struct MemoryObjectHandle: Equatable, Sendable {
   public let slot: Int
-  fileprivate let generation: UInt64
+  /// Generation is module-internal composition metadata: exact reverse-index
+  /// keys need it, but it is not part of the public handle interface.
+  let generation: UInt64
 
   init(slot: Int, generation: UInt64) {
     self.slot = slot
@@ -65,6 +67,22 @@ public struct MemoryObjectRecord {
   /// is an ownership reference: the object cannot be finalized while any
   /// window still aliases its entries.
   fileprivate var sliceReferences: UInt64 = 0
+  /// Intrusive membership in the volatile-object reclamation list. The list
+  /// is doubly linked because marking nonvolatile, sealing and finalization
+  /// remove arbitrary members without scanning unrelated objects.
+  fileprivate var volatileLinked = false
+  fileprivate var volatilePrevious = -1
+  fileprivate var volatileNext = -1
+  /// Shared-view membership for one cache-policy domain. The head is used only
+  /// on the backing owner; the remaining links and owner identity are used on
+  /// each shared view. Keeping membership in the fixed object records makes
+  /// policy updates proportional to live views of that backing, never to
+  /// unrelated objects in the space.
+  fileprivate var cachePolicySharedHead = -1
+  fileprivate var cachePolicySharedLinked = false
+  fileprivate var cachePolicySharedPrevious = -1
+  fileprivate var cachePolicySharedNext = -1
+  fileprivate var cachePolicySharedOwner = -1
   public init() {}
 }
 
@@ -101,6 +119,30 @@ public struct MemoryObjectPage {
   /// owns no backing fields itself; every access resolves the target entry.
   fileprivate var aliasObject = -1
   fileprivate var aliasPage = -1
+  /// Intrusive membership in the reverse share list of the resident frame
+  /// named by `page`. Only backing entries join a list; write-through aliases
+  /// never own the frame they resolve to. Entry indexes are global into the
+  /// caller-owned entry storage, so a frame can enumerate exactly its sharers
+  /// without scanning unrelated objects or pages.
+  fileprivate var frameShareLinked = false
+  fileprivate var frameSharePrevious = -1
+  fileprivate var frameShareNext = -1
+  /// Intrusive exact-block hash chain for one compressed reference. Every
+  /// entry slot also carries one bucket head whether active or not; that head
+  /// is index storage, not payload, and survives payload replacement so live
+  /// chains can pass through inactive or reused slots safely.
+  fileprivate var compressedLinked = false
+  fileprivate var compressedPrevious = -1
+  fileprivate var compressedNext = -1
+  fileprivate var compressedBucketHead = -1
+  /// Intrusive membership in the access-age list of resident compression
+  /// candidates. Only backing entries join; write-through aliases neither own
+  /// a frame nor consume index membership. The age is duplicated in the node
+  /// so unlinking is constant-time even while the frame is being dismantled.
+  fileprivate var compressionCandidateLinked = false
+  fileprivate var compressionCandidateAge: UInt8 = 0
+  fileprivate var compressionCandidatePrevious = -1
+  fileprivate var compressionCandidateNext = -1
   /// Transient mark for one serialized footprint pass. It is not backing
   /// state: a pass clears every mark it can set before returning, so no
   /// allocation or per-pass generation is needed.
@@ -151,6 +193,16 @@ public struct MemoryPageSlot {
   fileprivate var contiguousLeft = -1
   fileprivate var contiguousRight = -1
   fileprivate var contiguousHeight: UInt8 = 0
+  /// Head entry index of the reverse share list for this resident frame.
+  /// The list length is exactly `references` while entries own the frame.
+  fileprivate var frameShareHead = -1
+  /// Intrusive links in this frame's fixed access-age list. They are live
+  /// exactly while `references` is nonzero, so aging walks resident frames
+  /// rather than provisioned physical-memory capacity.
+  fileprivate var residentAgeLinked = false
+  fileprivate var residentAgeBucket: UInt8 = 0
+  fileprivate var residentAgePrevious = -1
+  fileprivate var residentAgeNext = -1
   fileprivate var tags = InlineArray<512, UInt8>(repeating: 0)
   public init() {}
 }
@@ -167,6 +219,47 @@ public struct MemoryObjectSpaceIndex {
   /// Root of the contiguous-reserve free-run AVL; nodes are run-head page
   /// slots. -1 means no reserve run is free.
   public fileprivate(set) var contiguousFreeRoot = -1
+  /// Head and cardinality of live unsealed volatile objects. Reclaim scans
+  /// this exact class rather than every object in the space.
+  public fileprivate(set) var volatileObjectHead = -1
+  public fileprivate(set) var volatileObjectCount = 0
+  /// Number of volatile-list objects inspected by the last candidate or
+  /// reclaim-step scan. This is conformance evidence, not reclaimed state.
+  public fileprivate(set) var lastVolatileObjectVisits = 0
+  /// Owner plus live shared views inspected by the last cache-policy domain
+  /// update. Because membership is intrusive, this count is independent of
+  /// unrelated objects and views in the space.
+  public fileprivate(set) var lastCachePolicyObjectVisits = 0
+  /// Reverse-share entries inspected by the last contiguous copy-on-write
+  /// retargeting operation. This is conformance evidence that the operation
+  /// is proportional to sharers of the written frame, not object history.
+  public fileprivate(set) var lastContiguousCowShareVisits = 0
+  /// Cardinality of entries that own compressed-block references. Exact
+  /// compressed-block hash bucket heads are distributed through the fixed
+  /// entry records themselves, so lookup needs no side allocation.
+  public fileprivate(set) var compressedEntryCount = 0
+  /// Hash-chain entries inspected by the most recent candidate owner lookup.
+  /// Pool cold-block selection is bounded separately by the fixed 64-slot
+  /// compressed segment.
+  public fileprivate(set) var lastCompressedCandidateVisits = 0
+  /// Heads of the 256 fixed access-age lists for resident compression
+  /// candidates. Age is architecturally a UInt8 in this memory manager, so
+  /// candidate selection is bounded by the age domain rather than memory or
+  /// object cardinality.
+  public fileprivate(set) var compressionAgeHeads = InlineArray<256, Int>(repeating: -1)
+  /// Cardinality of entries currently linked in `compressionAgeHeads`.
+  public fileprivate(set) var compressionCandidateCount = 0
+  /// Indexed entries inspected by the most recent resident compression
+  /// candidate search. This is conformance evidence, not backing state.
+  public fileprivate(set) var lastCompressionCandidateVisits = 0
+  /// Heads and cardinality of the 256 fixed access-age lists for resident
+  /// frames. Aging therefore costs in live frames, never in provisioned but
+  /// free physical-memory slots.
+  public fileprivate(set) var residentAgeHeads = InlineArray<256, Int>(repeating: -1)
+  public fileprivate(set) var residentAgeCount = 0
+  /// Frames inspected by the most recent aging epoch. This is conformance
+  /// evidence, not backing state.
+  public fileprivate(set) var lastResidentAgeVisits = 0
   public init() {}
 }
 
@@ -241,6 +334,19 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     index.pointee.objectFreeHead = objectFreeHead
     index.pointee.objectFreeCount = objects.count
+    index.pointee.volatileObjectHead = -1
+    index.pointee.volatileObjectCount = 0
+    index.pointee.lastVolatileObjectVisits = 0
+    index.pointee.lastCachePolicyObjectVisits = 0
+    index.pointee.lastContiguousCowShareVisits = 0
+    index.pointee.compressedEntryCount = 0
+    index.pointee.lastCompressedCandidateVisits = 0
+    index.pointee.residentAgeHeads = InlineArray<256, Int>(repeating: -1)
+    index.pointee.residentAgeCount = 0
+    index.pointee.lastResidentAgeVisits = 0
+    for age in 0..<256 { index.pointee.compressionAgeHeads[age] = -1 }
+    index.pointee.compressionCandidateCount = 0
+    index.pointee.lastCompressionCandidateVisits = 0
     for page in pages.indices {
       let physical = physicalMemory.map {
         $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
@@ -313,6 +419,80 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].freeNext = -1
   }
 
+  private func volatileKindEligible(_ object: Int) -> Bool {
+    objects[object].kind == .anonymous || objects[object].kind == .clone
+      || objects[object].kind == .file || objects[object].kind == .contiguous
+  }
+
+  /// Link one marked object into the exact volatile reclaim class. Membership
+  /// is a state transition, so pressure reclamation never scans nonvolatile
+  /// object history. The links live in the caller-owned object record.
+  private func linkVolatileObject(_ object: Int) {
+    guard objects.indices.contains(object), !objects[object].volatileLinked,
+      volatileKindEligible(object), objects[object].purge.isVolatile, !objects[object].sealed
+    else { return }
+    let old = index.pointee.volatileObjectHead
+    objects[object].volatilePrevious = -1
+    objects[object].volatileNext = old
+    if old >= 0 { objects[old].volatilePrevious = object }
+    index.pointee.volatileObjectHead = object
+    index.pointee.volatileObjectCount += 1
+    objects[object].volatileLinked = true
+  }
+
+  private func unlinkVolatileObject(_ object: Int) {
+    guard objects.indices.contains(object), objects[object].volatileLinked else { return }
+    let previous = objects[object].volatilePrevious
+    let next = objects[object].volatileNext
+    if previous >= 0 {
+      objects[previous].volatileNext = next
+    } else {
+      index.pointee.volatileObjectHead = next
+    }
+    if next >= 0 { objects[next].volatilePrevious = previous }
+    objects[object].volatilePrevious = -1
+    objects[object].volatileNext = -1
+    objects[object].volatileLinked = false
+    index.pointee.volatileObjectCount -= 1
+  }
+
+  /// Link one flattened shared window into its backing owner's cache-policy
+  /// domain. Creation is the only entrance and destruction the only exit, so
+  /// policy updates never rediscover views by scanning the object table.
+  private func linkCachePolicySharedView(owner: Int, view: Int) {
+    guard objects.indices.contains(owner), objects.indices.contains(view), owner != view,
+      objects[view].kind == .shared, !objects[view].cachePolicySharedLinked
+    else { return }
+    let old = objects[owner].cachePolicySharedHead
+    objects[view].cachePolicySharedOwner = owner
+    objects[view].cachePolicySharedPrevious = -1
+    objects[view].cachePolicySharedNext = old
+    if old >= 0 { objects[old].cachePolicySharedPrevious = view }
+    objects[owner].cachePolicySharedHead = view
+    objects[view].cachePolicySharedLinked = true
+  }
+
+  /// Remove one shared window from its cache-policy domain before its record
+  /// can be reused. The stored owner is immutable while the window lives:
+  /// slices are flattened at creation and the owner cannot be finalized while
+  /// any slice reference remains.
+  private func unlinkCachePolicySharedView(_ view: Int) {
+    guard objects.indices.contains(view), objects[view].cachePolicySharedLinked else { return }
+    let owner = objects[view].cachePolicySharedOwner
+    precondition(objects.indices.contains(owner), "shared cache-policy view owner missing")
+    let previous = objects[view].cachePolicySharedPrevious
+    let next = objects[view].cachePolicySharedNext
+    if previous >= 0 {
+      objects[previous].cachePolicySharedNext = next
+    } else {
+      objects[owner].cachePolicySharedHead = next
+    }
+    if next >= 0 { objects[next].cachePolicySharedPrevious = previous }
+    objects[view].cachePolicySharedOwner = -1
+    objects[view].cachePolicySharedPrevious = -1
+    objects[view].cachePolicySharedNext = -1
+    objects[view].cachePolicySharedLinked = false
+  }
 
   /// Resolve a possibly aliased object page to the object entry that owns its
   /// backing state. Shared slices are flattened at creation, so the loop is
@@ -373,14 +553,249 @@ public struct MemoryObjectSpace: ~Copyable {
     return false
   }
 
+  /// SplitMix-style finalizer. Segment serials are monotonic, so avalanche
+  /// mixing keeps sequential compressed blocks from collecting in one fixed
+  /// bucket. There is one bucket per entry slot, making collisions independent
+  /// of fixed table capacity rather than proportional to object history.
+  private static func avalanche(_ input: UInt64) -> UInt64 {
+    var value = input
+    value ^= value >> 30
+    value = value &* 0xbf58_476d_1ce4_e5b9
+    value ^= value >> 27
+    value = value &* 0x94d0_49bb_1331_11eb
+    value ^= value >> 31
+    return value
+  }
+
+  private func compressedBucket(_ compressed: CompressedPage) -> Int {
+    let mixed = compressed.segment ^ (compressed.serial &* 0x9e37_79b9_7f4a_7c15)
+      ^ UInt64(UInt(bitPattern: compressed.slot))
+    return Int(Self.avalanche(mixed) % UInt64(entries.count))
+  }
+
+  /// Remove one entry from its exact compressed-block hash chain. Entry
+  /// indexes are global into caller-owned entry storage, so both neighbours
+  /// are direct memory references and unlinking never scans the chain.
+  private func unlinkCompressedEntry(_ index: Int) {
+    guard entries[index].compressedLinked else { return }
+    precondition(entries[index].compressed != nil, "linked compressed entry has no block")
+    let bucket = compressedBucket(entries[index].compressed!)
+    let previous = entries[index].compressedPrevious
+    let next = entries[index].compressedNext
+    if previous >= 0 {
+      entries[previous].compressedNext = next
+    } else {
+      entries[bucket].compressedBucketHead = next
+    }
+    if next >= 0 { entries[next].compressedPrevious = previous }
+    entries[index].compressedLinked = false
+    entries[index].compressedPrevious = -1
+    entries[index].compressedNext = -1
+    self.index.pointee.compressedEntryCount -= 1
+  }
+
+  /// Publish one entry as an owner of its exact compressed block. Clone
+  /// entries join the same block chain independently because each object
+  /// entry holds one explicit pool reference; write-through aliases never
+  /// join because they resolve to that backing entry instead.
+  private func linkCompressedEntry(_ index: Int) {
+    guard let compressed = entries[index].compressed, entries[index].aliasObject < 0,
+      !entries[index].compressedLinked
+    else { return }
+    let bucket = compressedBucket(compressed)
+    let old = entries[bucket].compressedBucketHead
+    entries[index].compressedPrevious = -1
+    entries[index].compressedNext = old
+    if old >= 0 { entries[old].compressedPrevious = index }
+    entries[bucket].compressedBucketHead = index
+    self.index.pointee.compressedEntryCount += 1
+    entries[index].compressedLinked = true
+  }
+
+  /// Resolve one compressed block to a live owning object page. Duplicate
+  /// entries are exact clone references to the same block; the first live one
+  /// is sufficient because recompression converts one reference at a time and
+  /// swap candidates are privately held (therefore have exactly one owner).
+  private func compressedOwner(
+    _ compressed: CompressedPage, probes: UnsafeMutablePointer<Int>
+  ) -> (object: Int, page: Int)? {
+    var entry = entries[compressedBucket(compressed)].compressedBucketHead
+    while entry >= 0 {
+      probes.pointee += 1
+      let next = entries[entry].compressedNext
+      if entries[entry].compressed == compressed {
+        let object = entry / pageCapacity
+        let page = entry % pageCapacity
+        if objects.indices.contains(object), objects[object].kind != .empty,
+          page >= 0, page < objects[object].pages
+        {
+          return (object, page)
+        }
+      }
+      entry = next
+    }
+    return nil
+  }
+
+  /// Whether one backing entry is currently in the resident-compression
+  /// candidate class. This is exactly the predicate used by `compressPage`:
+  /// anonymous/clone backing, exclusive unpinned resident frame ownership,
+  /// and no compressed or swap representation. It deliberately does not scan
+  /// the object; the entry index encodes its fixed owner position.
+  private func compressionCandidateEligible(_ index: Int) -> Bool {
+    guard entries.indices.contains(index), entries[index].aliasObject < 0 else { return false }
+    let frame = entries[index].page
+    guard frame >= 0, pages.indices.contains(frame), entries[index].compressed == nil,
+      entries[index].swapSlot < 0, pages[frame].references == 1, pages[frame].pins == 0
+    else { return false }
+    let object = index / pageCapacity
+    let page = index % pageCapacity
+    guard objects.indices.contains(object), objects[object].kind == .anonymous
+      || objects[object].kind == .clone,
+      page >= 0, page < objects[object].pages,
+      entryIndex(object, page: page) == index
+    else { return false }
+    return true
+  }
+
+  /// Remove one entry from its access-age candidate list in constant time.
+  private func unlinkCompressionCandidate(_ index: Int) {
+    guard entries.indices.contains(index), entries[index].compressionCandidateLinked else { return }
+    let age = Int(entries[index].compressionCandidateAge)
+    let previous = entries[index].compressionCandidatePrevious
+    let next = entries[index].compressionCandidateNext
+    if previous >= 0 {
+      entries[previous].compressionCandidateNext = next
+    } else {
+      self.index.pointee.compressionAgeHeads[age] = next
+    }
+    if next >= 0 { entries[next].compressionCandidatePrevious = previous }
+    entries[index].compressionCandidateLinked = false
+    entries[index].compressionCandidateAge = 0
+    entries[index].compressionCandidatePrevious = -1
+    entries[index].compressionCandidateNext = -1
+    if self.index.pointee.compressionCandidateCount > 0 {
+      self.index.pointee.compressionCandidateCount -= 1
+    }
+  }
+
+  /// Link one eligible backing entry at its frame's current access age. The
+  /// age domain is fixed at 256 buckets, so both insertion and later ordered
+  /// selection are independent of memory size and object history.
+  private func linkCompressionCandidate(_ index: Int) {
+    unlinkCompressionCandidate(index)
+    guard compressionCandidateEligible(index) else { return }
+    let frame = entries[index].page
+    let age = pages[frame].accessAge
+    let bucket = Int(age)
+    let old = self.index.pointee.compressionAgeHeads[bucket]
+    entries[index].compressionCandidateAge = age
+    entries[index].compressionCandidatePrevious = -1
+    entries[index].compressionCandidateNext = old
+    if old >= 0 { entries[old].compressionCandidatePrevious = index }
+    self.index.pointee.compressionAgeHeads[bucket] = index
+    entries[index].compressionCandidateLinked = true
+    self.index.pointee.compressionCandidateCount += 1
+  }
+
+  /// Recompute candidate membership for one frame in constant time. The
+  /// reverse-share list's head is the only possible candidate when the frame
+  /// has exactly one owner; shared frames have no candidate at all. Because
+  /// every mutation maintains that invariant eagerly, independent frames,
+  /// objects, pages and even unrelated sharers are never inspected.
+  private func refreshCompressionCandidatesForFrame(_ frame: Int) {
+    guard pages.indices.contains(frame) else { return }
+    let head = pages[frame].frameShareHead
+    guard head >= 0 else { return }
+    if pages[frame].references == 1 && entries[head].frameShareNext < 0 {
+      linkCompressionCandidate(head)
+    } else {
+      unlinkCompressionCandidate(head)
+    }
+  }
+
+  /// Remove one backing entry from its resident frame's reverse share list.
+  /// The entry index is global, so both neighbours are reached directly and
+  /// unlinking never scans the list.
+  private func unlinkFrameShare(_ index: Int) {
+    guard entries[index].frameShareLinked else { return }
+    let frame = entries[index].page
+    precondition(pages.indices.contains(frame), "frame-share entry names no frame")
+    // A resident compression candidate cannot outlive its membership in the
+    // frame's ownership class, even transiently.
+    unlinkCompressionCandidate(index)
+    let previous = entries[index].frameSharePrevious
+    let next = entries[index].frameShareNext
+    if previous >= 0 {
+      entries[previous].frameShareNext = next
+    } else {
+      pages[frame].frameShareHead = next
+    }
+    if next >= 0 { entries[next].frameSharePrevious = previous }
+    entries[index].frameShareLinked = false
+    entries[index].frameSharePrevious = -1
+    entries[index].frameShareNext = -1
+    refreshCompressionCandidatesForFrame(frame)
+  }
+
+  /// Publish one backing entry as an owner of its resident frame. Aliased
+  /// shared-window entries deliberately never join: they resolve to the
+  /// backing entry, and counting them here would confuse them with COW
+  /// sharers whose references must be retargeted independently.
+  private func linkFrameShare(_ index: Int) {
+    guard entries[index].aliasObject < 0, entries[index].page >= 0,
+      !entries[index].frameShareLinked
+    else { return }
+    let frame = entries[index].page
+    precondition(pages.indices.contains(frame), "resident entry names no frame")
+    let old = pages[frame].frameShareHead
+    entries[index].frameSharePrevious = -1
+    entries[index].frameShareNext = old
+    if old >= 0 { entries[old].frameSharePrevious = index }
+    pages[frame].frameShareHead = index
+    entries[index].frameShareLinked = true
+    refreshCompressionCandidatesForFrame(frame)
+  }
+
+  /// Change the resident frame owned by one backing entry while keeping the
+  /// reverse share list exact.
+  private func setEntryFrame(_ index: Int, _ frame: Int) {
+    unlinkFrameShare(index)
+    entries[index].page = frame
+    if frame >= 0 { linkFrameShare(index) }
+  }
+
   /// Replace backing state while preserving shape ownership. Shared-slice
   /// reverse references are not data backing: decommit, volatile discard and
   /// file-lease release may empty the page, but they must not make a live
-  /// window invisible to resize.
+  /// window invisible to resize. The replacement's share links are always
+  /// derived from its installed frame; copied source metadata is never
+  /// allowed to alias list nodes.
   private func replaceBackingEntry(_ index: Int, with replacement: MemoryObjectPage) {
+    unlinkFrameShare(index)
+    unlinkCompressedEntry(index)
+    unlinkCompressionCandidate(index)
+    // The slot's compressed bucket head is index storage rather than payload.
+    // Preserve it after unlinking: if this slot was itself the bucket head,
+    // unlinking may just have advanced that head to the next live chain entry.
+    let compressedBucketHead = entries[index].compressedBucketHead
     var entry = replacement
     entry.aliasReferences = entries[index].aliasReferences
+    entry.frameShareLinked = false
+    entry.frameSharePrevious = -1
+    entry.frameShareNext = -1
+    entry.compressedLinked = false
+    entry.compressedPrevious = -1
+    entry.compressedNext = -1
+    entry.compressedBucketHead = -1
+    entry.compressionCandidateLinked = false
+    entry.compressionCandidateAge = 0
+    entry.compressionCandidatePrevious = -1
+    entry.compressionCandidateNext = -1
     entries[index] = entry
+    entries[index].compressedBucketHead = compressedBucketHead
+    if entry.page >= 0 { linkFrameShare(index) }
+    if entry.compressed != nil { linkCompressedEntry(index) }
   }
 
   /// Whether shrinking the object would cut off pages used by shared slices.
@@ -438,6 +853,42 @@ public struct MemoryObjectSpace: ~Copyable {
     index.pointee.ordinaryFreeCount
   }
 
+  /// Remove one frame from its resident access-age list in constant time.
+  private func unlinkResidentAge(_ page: Int) {
+    guard pages.indices.contains(page), pages[page].residentAgeLinked else { return }
+    let bucket = Int(pages[page].residentAgeBucket)
+    let previous = pages[page].residentAgePrevious
+    let next = pages[page].residentAgeNext
+    if previous >= 0 {
+      pages[previous].residentAgeNext = next
+    } else {
+      index.pointee.residentAgeHeads[bucket] = next
+    }
+    if next >= 0 { pages[next].residentAgePrevious = previous }
+    pages[page].residentAgeLinked = false
+    pages[page].residentAgeBucket = 0
+    pages[page].residentAgePrevious = -1
+    pages[page].residentAgeNext = -1
+    if index.pointee.residentAgeCount > 0 { index.pointee.residentAgeCount -= 1 }
+  }
+
+  /// Link one resident frame at its current age bucket. The age domain is
+  /// fixed at 256 buckets, so membership maintenance is constant time.
+  private func linkResidentAge(_ page: Int) {
+    guard pages.indices.contains(page) else { return }
+    unlinkResidentAge(page)
+    guard pages[page].references != 0 else { return }
+    let bucket = Int(pages[page].accessAge)
+    let old = index.pointee.residentAgeHeads[bucket]
+    pages[page].residentAgePrevious = -1
+    pages[page].residentAgeNext = old
+    if old >= 0 { pages[old].residentAgePrevious = page }
+    index.pointee.residentAgeHeads[bucket] = page
+    pages[page].residentAgeLinked = true
+    pages[page].residentAgeBucket = UInt8(bucket)
+    index.pointee.residentAgeCount += 1
+  }
+
   /// Allocate one ordinary frame in constant time. The free list is built
   /// once at initialization and threaded through otherwise unused metadata in
   /// free page slots; it never scans memory that is already in use.
@@ -453,6 +904,7 @@ public struct MemoryObjectSpace: ~Copyable {
     pages[page].pins = 0
     pages[page].dirty = false
     pages[page].accessAge = 255
+    linkResidentAge(page)
     clearTags(page)
     zeroPage(page)
     return page
@@ -521,9 +973,10 @@ public struct MemoryObjectSpace: ~Copyable {
     return root
   }
 
-  /// Insert one free-run head ordered by length and then address. Physical
-  /// memory is bounded well below 2^64 frames, so even a hugely fragmented
-  /// reserve keeps this recursion inside the fixed kernel stack bound.
+  /// Insert one free-run head ordered by length and then address. A 64-bit
+  /// `Int`-indexed AVL cannot exceed height 90, so insertion, removal and
+  /// allocation-split recursion have the static 96-frame call-chain bound
+  /// §8.3 requires, even for a maximally fragmented contiguous reserve.
   private func insertContiguousNode(_ root: Int, node: Int) -> Int {
     guard root >= 0 else { return node }
     if contiguousBefore(node, root) {
@@ -681,6 +1134,8 @@ public struct MemoryObjectSpace: ~Copyable {
 
   private func claimContiguousPage(_ page: Int) {
     pages[page].references = 1
+    pages[page].accessAge = 255
+    linkResidentAge(page)
     pages[page].pins = 0
     pages[page].dirty = false
     clearTags(page)
@@ -699,12 +1154,12 @@ public struct MemoryObjectSpace: ~Copyable {
       (0..<oldCount).allSatisfy({ entries[entryIndex(object, page: $0)].page < 0 })
     {
       if count < oldCount {
-        for page in count..<oldCount { entries[entryIndex(object, page: page)] = MemoryObjectPage() }
+        for page in count..<oldCount { replaceBackingEntry(entryIndex(object, page: page), with: MemoryObjectPage()) }
         objects[object].pages = count
         return true
       }
       guard let start = allocateContiguousPages(count) else { return false }
-      for page in 0..<count { entries[entryIndex(object, page: page)].page = start + page }
+      for page in 0..<count { setEntryFrame(entryIndex(object, page: page), start + page) }
       objects[object].physicalBase = UInt64(start) * UInt64(pageSize)
       objects[object].pages = count
       return true
@@ -720,7 +1175,7 @@ public struct MemoryObjectSpace: ~Copyable {
       for page in count..<oldCount {
         let index = entryIndex(object, page: page)
         releasePage(entries[index].page)
-        entries[index] = MemoryObjectPage()
+        replaceBackingEntry(index, with: MemoryObjectPage())
       }
       objects[object].pages = count
       if count == 0 { objects[object].physicalBase = 0 }
@@ -731,7 +1186,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if oldCount == 0 {
       guard let start = allocateContiguousPages(count) else { return false }
       for page in 0..<count {
-        entries[entryIndex(object, page: page)].page = start + page
+        setEntryFrame(entryIndex(object, page: page), start + page)
       }
       objects[object].physicalBase = UInt64(start * pageSize)
       objects[object].pages = count
@@ -749,7 +1204,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard extensionStart <= pages.count - additional else { return false }
     guard claimContiguousRunAt(extensionStart, count: additional) else { return false }
     for page in oldCount..<count {
-      entries[entryIndex(object, page: page)].page = first + page
+      setEntryFrame(entryIndex(object, page: page), first + page)
     }
     objects[object].pages = count
     return true
@@ -758,7 +1213,9 @@ public struct MemoryObjectSpace: ~Copyable {
   private func releasePage(_ page: Int) {
     guard pages.indices.contains(page), pages[page].references != 0 else { return }
     pages[page].references -= 1
+    refreshCompressionCandidatesForFrame(page)
     if pages[page].references == 0 {
+      unlinkResidentAge(page)
       pages[page].pins = 0
       pages[page].dirty = false
       if !pagePhysical(page) {
@@ -824,7 +1281,7 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].physicalBase = kind == .contiguous
       ? UInt64(contiguousFirstPage) * UInt64(pageSize) : physicalBase ?? 0
     objects[slot].physicalUse = physicalUse
-    objects[slot].cachePolicy = kind == .physical ? .device : .writeBack
+    objects[slot].cachePolicy = kind == .physical && physicalUse == .mmioRange ? .device : .writeBack
     objects[slot].everMapped = false
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
@@ -836,15 +1293,17 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].fileAccessPattern = .random
     if kind == .contiguous {
       for page in 0..<count {
-        entries[entryIndex(slot, page: page)].page = contiguousFirstPage + page
+        setEntryFrame(entryIndex(slot, page: page), contiguousFirstPage + page)
       }
     } else if kind == .physical {
       for page in 0..<count {
         let backing = physicalFirstPage + page
         pages[backing].references = 1
+        pages[backing].accessAge = 255
+        linkResidentAge(backing)
         pages[backing].pins = 0
         pages[backing].dirty = false
-        entries[entryIndex(slot, page: page)].page = backing
+        setEntryFrame(entryIndex(slot, page: page), backing)
       }
     }
     return MemoryObjectHandle(slot: slot, generation: objects[slot].generation)
@@ -888,6 +1347,7 @@ public struct MemoryObjectSpace: ~Copyable {
         releaseLeases(object, pageRange: 0..<objects[object].pages, unpinFilePage: unpinFilePage)
       }
     }
+    if objects[object].kind == .shared { unlinkCachePolicySharedView(object) }
     for page in 0..<objects[object].pages {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
@@ -903,8 +1363,9 @@ public struct MemoryObjectSpace: ~Copyable {
         if let compressed = entry.compressed { _ = dropCompressed(compressed) }
         if entry.swapSlot >= 0 { _ = dropSwap(entry.swapSlot) }
       }
-      entries[index] = MemoryObjectPage()
+      replaceBackingEntry(index, with: MemoryObjectPage())
     }
+    unlinkVolatileObject(object)
     objects[object].kind = .empty
     objects[object].pages = 0
     objects[object].physicalBase = 0
@@ -986,7 +1447,7 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.page >= 0 { releasePage(entry.page) }
       if let compressed = entry.compressed { _ = dropCompressed(compressed) }
       if entry.swapSlot >= 0 { _ = dropSwap(entry.swapSlot) }
-      entries[index] = MemoryObjectPage()
+      replaceBackingEntry(index, with: MemoryObjectPage())
     }
   }
 
@@ -1057,7 +1518,7 @@ public struct MemoryObjectSpace: ~Copyable {
       }
       var sourceEntry = entries[location.index]
       let destination = entryIndex(slot, page: page)
-      entries[destination] = MemoryObjectPage()
+      replaceBackingEntry(destination, with: MemoryObjectPage())
       if sourceEntry.filePins != 0
         || (sourceEntry.fileLease != 0 && fileLeaseIsPinned(location.object, page: location.page))
       {
@@ -1095,6 +1556,7 @@ public struct MemoryObjectSpace: ~Copyable {
           return nil
         }
         pages[sourceEntry.page].references += 1
+        refreshCompressionCandidatesForFrame(sourceEntry.page)
       }
       sourceEntry.fileLease = 0
       sourceEntry.leasePhysical = 0
@@ -1105,7 +1567,7 @@ public struct MemoryObjectSpace: ~Copyable {
       sourceEntry.writeSealReferences = 0
       sourceEntry.aliasFilePins = 0
       sourceEntry.aliasReferences = 0
-      entries[destination] = sourceEntry
+      replaceBackingEntry(destination, with: sourceEntry)
     }
     claimEmptyObject(slot)
     objects[slot].kind = .clone
@@ -1200,8 +1662,10 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let source = objectIndex(parent), count > 0,
       offset >= 0, offset <= objects[source].pages,
       count <= objects[source].pages - offset, count <= pageCapacity,
-      let slot = emptyObjectSlot()
+      let slot = emptyObjectSlot(),
+      let firstBacking = backingLocation(source, page: offset)
     else { return nil }
+    let cachePolicyOwner = firstBacking.object
     var physicalBase = objects[source].physicalBase
     if physicalBase != 0 {
       let byteOffset = UInt64(offset) * UInt64(pageSize)
@@ -1211,6 +1675,7 @@ public struct MemoryObjectSpace: ~Copyable {
     var created = 0
     for page in 0..<count {
       guard let location = backingLocation(source, page: offset + page),
+        location.object == cachePolicyOwner,
         objects[location.object].sliceReferences != .max
       else {
         for prior in 0..<created {
@@ -1221,7 +1686,7 @@ public struct MemoryObjectSpace: ~Copyable {
             let backing = entryIndex(target, page: entries[index].aliasPage)
             entries[backing].aliasReferences -= 1
           }
-          entries[index] = MemoryObjectPage()
+          replaceBackingEntry(index, with: MemoryObjectPage())
         }
         return nil
       }
@@ -1237,13 +1702,13 @@ public struct MemoryObjectSpace: ~Copyable {
             let backing = entryIndex(target, page: entries[index].aliasPage)
             entries[backing].aliasReferences -= 1
           }
-          entries[index] = MemoryObjectPage()
+          replaceBackingEntry(index, with: MemoryObjectPage())
         }
         return nil
       }
       objects[location.object].sliceReferences += 1
       entries[location.index].aliasReferences += 1
-      entries[entryIndex(slot, page: page)] = entry
+      replaceBackingEntry(entryIndex(slot, page: page), with: entry)
       created += 1
     }
     claimEmptyObject(slot)
@@ -1263,11 +1728,15 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].fileAccessStride = 0
     objects[slot].fileAccessPattern = .random
     objects[slot].sliceReferences = 0
+    linkCachePolicySharedView(owner: cachePolicyOwner, view: slot)
     return MemoryObjectHandle(slot: slot, generation: objects[slot].generation)
   }
 
   private func touch(_ page: Int) {
-    if page >= 0 { pages[page].accessAge = 255 }
+    guard page >= 0 else { return }
+    pages[page].accessAge = 255
+    linkResidentAge(page)
+    refreshCompressionCandidatesForFrame(page)
   }
 
   private func materialize(_ object: Int, page: Int) -> Int? {
@@ -1294,17 +1763,20 @@ public struct MemoryObjectSpace: ~Copyable {
         }
         guard let start = allocateContiguousPages(objects[backingObject].pages) else { return nil }
         for residentPage in 0..<objects[backingObject].pages {
-          entries[entryIndex(backingObject, page: residentPage)].page = start + residentPage
+          setEntryFrame(entryIndex(backingObject, page: residentPage), start + residentPage)
         }
         objects[backingObject].physicalBase = UInt64(start) * UInt64(pageSize)
+        linkVolatileObject(backingObject)
         return entries[entry].page
       }
       guard let allocated = allocatePage() else { return nil }
-      entries[entry].page = allocated
+      setEntryFrame(entry, allocated)
+      linkVolatileObject(backingObject)
       return allocated
     }
     if pages[old].references == 1 {
       touch(old)
+      linkVolatileObject(backingObject)
       return old
     }
     if objects[backingObject].kind == .contiguous {
@@ -1312,33 +1784,41 @@ public struct MemoryObjectSpace: ~Copyable {
       // ordinary copy: every frame in the object must preserve its externally
       // meaningful contiguous placement. Preserve the snapshot instead by
       // retargeting every clone entry sharing this frame to one ordinary copy.
-      var sharers = 0
-      for owner in objects.indices where objects[owner].kind != .empty {
-        for ownerPage in 0..<objects[owner].pages {
-          if owner == backingObject && ownerPage == page { continue }
-          let index = entryIndex(owner, page: ownerPage)
-          if entries[index].aliasObject < 0 && entries[index].page == old { sharers += 1 }
+      var shareEntries = 0
+      var ownerSeen = false
+      var malformedShareList = false
+      var share = pages[old].frameShareHead
+      while share >= 0 {
+        shareEntries += 1
+        if share == entry { ownerSeen = true }
+        guard entries.indices.contains(share), entries[share].frameShareLinked,
+          entries[share].aliasObject < 0, entries[share].page == old
+        else {
+          malformedShareList = true
+          break
         }
+        share = entries[share].frameShareNext
       }
-      guard sharers != 0, pages[old].references == sharers + 1,
+      index.pointee.lastContiguousCowShareVisits = shareEntries
+      guard !malformedShareList, ownerSeen, shareEntries > 1,
+        pages[old].references == shareEntries,
         let copy = allocatePage()
       else { return nil }
       pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
       pages[copy].tags = pages[old].tags
       pages[copy].pins = 0
       pages[copy].dirty = false
-      pages[copy].references = sharers
-      for owner in objects.indices where objects[owner].kind != .empty {
-        for ownerPage in 0..<objects[owner].pages {
-          if owner == backingObject && ownerPage == page { continue }
-          let index = entryIndex(owner, page: ownerPage)
-          if entries[index].aliasObject < 0 && entries[index].page == old {
-            entries[index].page = copy
-          }
-        }
+      pages[copy].references = shareEntries - 1
+      share = pages[old].frameShareHead
+      while share >= 0 {
+        let next = entries[share].frameShareNext
+        if share != entry { setEntryFrame(share, copy) }
+        share = next
       }
       pages[old].references = 1
+      refreshCompressionCandidatesForFrame(old)
       touch(old)
+      linkVolatileObject(backingObject)
       return old
     }
     guard let copy = allocatePage() else { return nil }
@@ -1347,7 +1827,8 @@ public struct MemoryObjectSpace: ~Copyable {
     pages[copy].pins = 0
     pages[copy].dirty = false
     pages[old].references -= 1
-    entries[entry].page = copy
+    setEntryFrame(entry, copy)
+    linkVolatileObject(backingObject)
     return copy
   }
 
@@ -1450,6 +1931,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].leasePhysical = lease.physical
     entries[index].leaseDirty = false
     entries[index].leaseWritable = write
+    linkVolatileObject(object)
     return true
   }
 
@@ -1479,7 +1961,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].leasePhysical = 0
     entries[index].leaseDirty = false
     entries[index].leaseWritable = false
-    entries[index].page = copy
+    setEntryFrame(index, copy)
     return true
   }
 
@@ -1731,7 +2213,8 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let compressed = pool.store(frame, tagged: tagged, table: &table) else { return false }
     entries[entry].compressed = compressed
     entries[entry].compressedTagged = tagged
-    entries[entry].page = -1
+    linkCompressedEntry(entry)
+    setEntryFrame(entry, -1)
     releasePage(resident)
     return true
   }
@@ -1763,9 +2246,12 @@ public struct MemoryObjectSpace: ~Copyable {
       releasePage(resident)
       return false
     }
-    entries[entry].page = resident
+    setEntryFrame(entry, resident)
+    unlinkCompressedEntry(entry)
     entries[entry].compressed = nil
     entries[entry].compressedTagged = false
+    refreshCompressionCandidatesForFrame(resident)
+    linkVolatileObject(object)
     return true
   }
 
@@ -1806,6 +2292,7 @@ public struct MemoryObjectSpace: ~Copyable {
       _ = ledger.retire(slot)
       return false
     }
+    unlinkCompressedEntry(entry)
     entries[entry].compressed = nil
     entries[entry].compressedTagged = false
     entries[entry].swapSlot = slot
@@ -1870,9 +2357,11 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     pagePointer(resident).copyMemory(from: UnsafeRawPointer(frameScratch.baseAddress!), byteCount: pageSize)
     if tagged { copyTagsFromScratch(resident, scratch: frame) }
-    entries[entry].page = resident
+    setEntryFrame(entry, resident)
     entries[entry].swapSlot = -1
     entries[entry].swapNonce = 0
+    refreshCompressionCandidatesForFrame(resident)
+    linkVolatileObject(object)
     _ = ledger.retire(slot)
     return true
   }
@@ -1897,10 +2386,22 @@ public struct MemoryObjectSpace: ~Copyable {
   /// epoch; every access saturates a frame's age to 255 and each scan halves
   /// it, so a frame turns cold after a bounded number of epochs without
   /// access. Physical frames are never aged out of their fixed backing.
+  /// Intrusive age lists make the epoch proportional to live resident frames,
+  /// never to provisioned free physical-memory capacity.
   public borrowing func ageResidentPages() {
-    for i in pages.indices where pages[i].references != 0 {
-      pages[i].accessAge >>= 1
+    var visits = 0
+    for bucket in 0..<256 {
+      var frame = index.pointee.residentAgeHeads[bucket]
+      while frame >= 0 {
+        let next = pages[frame].residentAgeNext
+        visits += 1
+        pages[frame].accessAge >>= 1
+        linkResidentAge(frame)
+        refreshCompressionCandidatesForFrame(frame)
+        frame = next
+      }
     }
+    index.pointee.lastResidentAgeVisits = visits
   }
 
   /// The fault handler and mapping installation paths report accesses the
@@ -1918,35 +2419,34 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// First object with volatile pages eligible for reclamation. The purge
   /// step of §13.10 runs before compression, so the reclaim scan finds any
-  /// volatile object that still holds memory in any backing state.
+  /// volatile object that still holds memory in any backing state. Only the
+  /// intrusive volatile class is enumerated; nonvolatile object history is
+  /// never part of the scan.
   public borrowing func volatileReclaimCandidate() -> MemoryObjectHandle? {
-    for object in objects.indices {
-      if objects[object].kind == .empty || objects[object].sealed
-        || !objects[object].purge.isVolatile
-      { continue }
-      if !fileBacked(object) && !canDiscardWholeObject(object) { continue }
-      for page in 0..<objects[object].pages {
-        let entry = entries[entryIndex(object, page: page)]
-        if entry.writeSealReferences != 0 { continue }
-        if entry.page >= 0 && pages[entry.page].pins != 0 { continue }
-        if entry.fileLease != 0 && fileLeaseIsPinned(object, page: page) { continue }
-        if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 || entry.fileLease != 0 {
-          return MemoryObjectHandle(slot: object, generation: objects[object].generation)
+    var object = index.pointee.volatileObjectHead
+    var visits = 0
+    while object >= 0 {
+      visits += 1
+      let next = objects[object].volatileNext
+      if objects[object].kind != .empty && !objects[object].sealed
+        && objects[object].purge.isVolatile
+        && (fileBacked(object) || canDiscardWholeObject(object))
+      {
+        for page in 0..<objects[object].pages {
+          let entry = entries[entryIndex(object, page: page)]
+          if entry.writeSealReferences != 0 { continue }
+          if entry.page >= 0 && pages[entry.page].pins != 0 { continue }
+          if entry.fileLease != 0 && fileLeaseIsPinned(object, page: page) { continue }
+          if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 || entry.fileLease != 0 {
+            index.pointee.lastVolatileObjectVisits = visits
+            return MemoryObjectHandle(slot: object, generation: objects[object].generation)
+          }
         }
       }
+      object = next
     }
+    index.pointee.lastVolatileObjectVisits = visits
     return nil
-  }
-
-  private func swapAge(
-    _ object: Int, page: Int, pool: borrowing CompressedSegment, threshold: UInt8
-  ) -> UInt8? {
-    guard objects[object].kind == .anonymous || objects[object].kind == .clone else { return nil }
-    let entry = entries[entryIndex(object, page: page)]
-    guard let compressed = entry.compressed, pool.references(compressed) == 1,
-      let age = pool.accessAge(compressed), age <= threshold
-    else { return nil }
-    return age
   }
 
   /// Coldest compressed page eligible for swap-out: privately held compressed
@@ -1956,17 +2456,22 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func swapCandidate(
     pool: borrowing CompressedSegment, coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
-    var best: (object: Int, page: Int, age: UInt8)? = nil
-    for object in objects.indices {
-      if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
-      for page in 0..<objects[object].pages {
-        guard let age = swapAge(object, page: page, pool: pool, threshold: coldThreshold) else { continue }
-        if best == nil || age < best!.age { best = (object, page, age) }
-      }
+    var visited: UInt64 = 0
+    var ownerProbes = 0
+    while let compressed = pool.swapCandidate(coldThreshold: coldThreshold, excluding: visited) {
+      visited |= UInt64(1) << UInt64(UInt(bitPattern: compressed.slot))
+      var probes = 0
+      let owner = compressedOwner(compressed, probes: &probes)
+      ownerProbes += probes
+      guard let owner,
+        objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
+      else { continue }
+      index.pointee.lastCompressedCandidateVisits = ownerProbes
+      return (MemoryObjectHandle(
+        slot: owner.object, generation: objects[owner.object].generation), owner.page)
     }
-    guard let found = best else { return nil }
-    return (MemoryObjectHandle(slot: found.object, generation: objects[found.object].generation),
-      found.page)
+    index.pointee.lastCompressedCandidateVisits = ownerProbes
+    return nil
   }
 
   /// Recompress one compressed page's block with the background zstd codec.
@@ -1991,7 +2496,9 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let compressed = entries[entry].compressed,
       let replacement = pool.recompressZstd(compressed, scratch: &frame, table: &table)
     else { return false }
+    unlinkCompressedEntry(entry)
     entries[entry].compressed = replacement
+    linkCompressedEntry(entry)
     return true
   }
 
@@ -2002,54 +2509,62 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func zstdRecompressionCandidate(
     pool: borrowing CompressedSegment, coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
-    var best: (object: Int, page: Int, age: UInt8)? = nil
-    for object in objects.indices {
-      if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
-      for page in 0..<objects[object].pages {
-        let entry = entries[entryIndex(object, page: page)]
-        guard let compressed = entry.compressed,
-          pool.isZstdRecompressCandidate(compressed, coldThreshold: coldThreshold),
-          let age = pool.accessAge(compressed)
-        else { continue }
-        if best == nil || age < best!.age { best = (object, page, age) }
-      }
+    var visited: UInt64 = 0
+    var ownerProbes = 0
+    while let compressed = pool.recompressCandidate(coldThreshold: coldThreshold, excluding: visited)
+    {
+      visited |= UInt64(1) << UInt64(UInt(bitPattern: compressed.slot))
+      var probes = 0
+      let owner = compressedOwner(compressed, probes: &probes)
+      ownerProbes += probes
+      guard let owner,
+        objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
+      else { continue }
+      index.pointee.lastCompressedCandidateVisits = ownerProbes
+      return (MemoryObjectHandle(
+        slot: owner.object, generation: objects[owner.object].generation), owner.page)
     }
-    guard let found = best else { return nil }
-    return (MemoryObjectHandle(slot: found.object, generation: objects[found.object].generation),
-      found.page)
-  }
-
-  private func compressionAge(_ object: Int, page: Int, threshold: UInt8) -> UInt8? {
-    guard objects[object].kind == .anonymous || objects[object].kind == .clone else { return nil }
-    let entry = entries[entryIndex(object, page: page)]
-    guard entry.page >= 0, entry.compressed == nil, entry.swapSlot < 0,
-      pages[entry.page].references == 1, pages[entry.page].pins == 0,
-      pages[entry.page].accessAge <= threshold
-    else { return nil }
-    return pages[entry.page].accessAge
+    index.pointee.lastCompressedCandidateVisits = ownerProbes
+    return nil
   }
 
   /// Coldest compression candidate across the space: an exclusively owned,
   /// unpinned resident page of an anonymous or clone object whose access age
-  /// is at most `coldThreshold`. Shared, pinned, compressed, swapped,
-  /// contiguous and physical pages are never candidates. Returns the object
-  /// handle and page index so the reclaim path can call `compressPage`.
+  /// is at most `coldThreshold`. The 256 age lists contain exactly that
+  /// candidate class, so selection never scans unrelated objects, holes,
+  /// shared frames or noncandidate memory. Returns the object handle and page
+  /// index so the reclaim path can call `compressPage`.
   public borrowing func compressionCandidate(coldThreshold: UInt8) -> (
     handle: MemoryObjectHandle, page: Int
   )? {
-    var best: (object: Int, page: Int, age: UInt8)? = nil
-    for object in objects.indices {
-      if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
-      for page in 0..<objects[object].pages {
-        guard let age = compressionAge(object, page: page, threshold: coldThreshold) else { continue }
-        if best == nil || age < best!.age {
-          best = (object, page, age)
+    var visits = 0
+    var age = 0
+    while age <= Int(coldThreshold) {
+      var entry = index.pointee.compressionAgeHeads[age]
+      while entry >= 0 {
+        visits += 1
+        let next = entries[entry].compressionCandidateNext
+        let exact = entries[entry].compressionCandidateLinked
+          && Int(entries[entry].compressionCandidateAge) == age
+          && compressionCandidateEligible(entry)
+        if exact {
+          let object = entry / pageCapacity
+          let page = entry % pageCapacity
+          index.pointee.lastCompressionCandidateVisits = visits
+          return (MemoryObjectHandle(slot: object, generation: objects[object].generation), page)
         }
+        if entries[entry].compressionCandidateLinked {
+          // Membership is maintained at every state transition; removing a
+          // stale node here is fail-closed index repair rather than a scan of
+          // memory outside the candidate class.
+          unlinkCompressionCandidate(entry)
+        }
+        entry = next
       }
+      age += 1
     }
-    guard let found = best else { return nil }
-    return (MemoryObjectHandle(slot: found.object, generation: objects[found.object].generation),
-      found.page)
+    index.pointee.lastCompressionCandidateVisits = visits
+    return nil
   }
 
   private func faultTranslation(_ object: Int, writable: Bool) -> ObjectFaultResolution {
@@ -2198,73 +2713,88 @@ public struct MemoryObjectSpace: ~Copyable {
     table: inout H,
     unpinFilePage: FilePageUnpin? = nil
   ) -> ReclaimMechanism {
-    for object in objects.indices
-    where objects[object].kind != .empty && !objects[object].sealed && objects[object].purge.isVolatile {
+    var volatileObject = index.pointee.volatileObjectHead
+    var volatileVisits = 0
+    while volatileObject >= 0 {
+      volatileVisits += 1
+      let object = volatileObject
+      volatileObject = objects[object].volatileNext
       let victim = MemoryObjectHandle(slot: object, generation: objects[object].generation)
       if discardVolatile(
         victim, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpinFilePage) > 0
       {
+        index.pointee.lastVolatileObjectVisits = volatileVisits
         return .purgeVolatile
       }
     }
-    // Try each eligible age from coldest to warmest without allocating
-    // scratch metadata; a failed page must not hide another candidate.
+    index.pointee.lastVolatileObjectVisits = volatileVisits
+    // Try indexed resident candidates from coldest to warmest. The scan cost
+    // is the number of candidates actually tested (plus the fixed 256 age
+    // domain), never the number of unrelated objects, holes or noncandidate
+    // pages. A failed compression attempt must not hide another candidate, so
+    // the next node is captured before `compressPage` unlinks a success.
+    var compressionVisits = 0
     var age = 0
     while age <= Int(coldThreshold) {
-      var nextAge = 256
-      for object in objects.indices {
-        if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
-        for page in 0..<objects[object].pages {
-          guard let candidateAge = compressionAge(object, page: page, threshold: coldThreshold) else {
-            continue
+      var candidate = index.pointee.compressionAgeHeads[age]
+      while candidate >= 0 {
+        compressionVisits += 1
+        let next = entries[candidate].compressionCandidateNext
+        let exact = entries[candidate].compressionCandidateLinked
+          && Int(entries[candidate].compressionCandidateAge) == age
+          && compressionCandidateEligible(candidate)
+        if !exact {
+          if entries[candidate].compressionCandidateLinked {
+            unlinkCompressionCandidate(candidate)
           }
-          let value = Int(candidateAge)
-          if value > age {
-            nextAge = min(nextAge, value)
-            continue
-          }
-          if value != age { continue }
-          let resident = entries[entryIndex(object, page: page)].page
-          let tagged = !tagsZero(resident)
-          let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
-          guard frameScratch.count >= logical else { continue }
+          candidate = next
+          continue
+        }
+        let object = candidate / pageCapacity
+        let page = candidate % pageCapacity
+        let resident = entries[candidate].page
+        let tagged = !tagsZero(resident)
+        let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
+        if frameScratch.count >= logical {
           let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
           let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
           if compressPage(handle, page: page, tagged: tagged, scratch: frame, pool: &pool, table: &table) {
+            index.pointee.lastCompressionCandidateVisits = compressionVisits
             return .compress
           }
         }
+        candidate = next
       }
-      age = nextAge
+      age += 1
     }
+    index.pointee.lastCompressionCandidateVisits = compressionVisits
     if swapAllowed(device) {
-      age = 0
-      while age <= Int(coldThreshold) {
-        var nextAge = 256
-        for object in objects.indices {
-          if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
-          for page in 0..<objects[object].pages {
-            guard let candidateAge = swapAge(object, page: page, pool: pool, threshold: coldThreshold) else {
-              continue
-            }
-            let value = Int(candidateAge)
-            if value > age {
-              nextAge = min(nextAge, value)
-              continue
-            }
-            if value != age { continue }
-            let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
-            if swapOutCompressedPage(
-              handle, page: page, ledger: &ledger, key: key, pool: &pool,
-              compressedScratch: compressedScratch, swapOutput: swapOutput,
-              nonceScratch: nonceScratch)
-            {
-              return .swap
-            }
-          }
+      // The compressed segment itself orders its fixed slots coldest-first;
+      // object memory contributes only exact owner-hash probes. A failed swap
+      // write therefore hides neither warmer candidates nor independent
+      // objects, and never scans uncompressed object history.
+      var visited: UInt64 = 0
+      var ownerProbes = 0
+      while let compressed = pool.swapCandidate(coldThreshold: coldThreshold, excluding: visited) {
+        visited |= UInt64(1) << UInt64(UInt(bitPattern: compressed.slot))
+        var probes = 0
+        let owner = compressedOwner(compressed, probes: &probes)
+        ownerProbes += probes
+        guard let owner,
+          objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
+        else { continue }
+        let handle = MemoryObjectHandle(
+          slot: owner.object, generation: objects[owner.object].generation)
+        if swapOutCompressedPage(
+          handle, page: owner.page, ledger: &ledger, key: key, pool: &pool,
+          compressedScratch: compressedScratch, swapOutput: swapOutput,
+          nonceScratch: nonceScratch)
+        {
+          index.pointee.lastCompressedCandidateVisits = ownerProbes
+          return .swap
         }
-        age = nextAge
       }
+      index.pointee.lastCompressedCandidateVisits = ownerProbes
     }
     return .exhausted
   }
@@ -2393,11 +2923,13 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// Whether every page in the range is resident in one aligned, consecutive
   /// physical frame extent. Copy-on-write frames count because they are
-  /// resident now; file leases do not because their physical identities belong
-  /// to the pager and cannot be ordered here. Shared slices resolve to the
-  /// backing entries that own their frames. Large-page extents are powers of
-  /// two on every Tarwin architecture, so the frame-slot index modulo the
-  /// page count exactly models the architected physical-address alignment.
+  /// resident now. A pinned file-cache lease also counts through the exact
+  /// physical address supplied when the pager pinned it: that lease is the
+  /// pager's stability proof, so the frame cannot move or be reused while the
+  /// entry holds it. Shared slices resolve to the backing entries that own
+  /// their frames or leases. Large-page extents are powers of two on every
+  /// Tarwin architecture, so the physical frame number modulo the page count
+  /// exactly models the architected physical-address alignment.
   public borrowing func residentPhysicallyContiguous(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>
   ) -> Bool {
@@ -2411,14 +2943,23 @@ public struct MemoryObjectSpace: ~Copyable {
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
       let entry = entries[location.index]
-      guard entry.compressed == nil, entry.swapSlot < 0, entry.fileLease == 0,
-        entry.page >= 0
-      else { return false }
-      if expected < 0 {
-        guard entry.page % count == 0 else { return false }
-        expected = entry.page
+      guard entry.compressed == nil, entry.swapSlot < 0 else { return false }
+      let frame: Int
+      if entry.fileLease != 0 {
+        let lease = entry.leasePhysical
+        guard alignedTo(lease, alignment: UInt64(pageSize)) else { return false }
+        let frameNumber = lease / UInt64(pageSize)
+        guard frameNumber <= UInt64(Int.max) else { return false }
+        frame = Int(frameNumber)
       } else {
-        guard entry.page == expected else { return false }
+        guard entry.page >= 0 else { return false }
+        frame = entry.page
+      }
+      if expected < 0 {
+        guard frame % count == 0 else { return false }
+        expected = frame
+      } else {
+        guard frame == expected else { return false }
       }
       expected += 1
     }
@@ -2660,7 +3201,11 @@ public struct MemoryObjectSpace: ~Copyable {
       objects[object].kind != .shared,
       count >= objects[object].pages || !aliasBlocksResize(object, newCount: count)
     else { return false }
-    if objects[object].kind == .contiguous { return resizeContiguous(object, pages: count) }
+    if objects[object].kind == .contiguous {
+      let resized = resizeContiguous(object, pages: count)
+      if resized { reconcileVolatileMembership(object) }
+      return resized
+    }
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entryIndex(object, page: page)
@@ -2678,10 +3223,11 @@ public struct MemoryObjectSpace: ~Copyable {
       for page in count..<objects[object].pages {
         let entry = entryIndex(object, page: page)
         if entries[entry].page >= 0 { releasePage(entries[entry].page) }
-        entries[entry] = MemoryObjectPage()
+        replaceBackingEntry(entry, with: MemoryObjectPage())
       }
     }
     objects[object].pages = count
+    reconcileVolatileMembership(object)
     return true
   }
 
@@ -2698,7 +3244,11 @@ public struct MemoryObjectSpace: ~Copyable {
       objects[object].kind != .shared,
       count >= objects[object].pages || !aliasBlocksResize(object, newCount: count)
     else { return false }
-    if objects[object].kind == .contiguous { return resizeContiguous(object, pages: count) }
+    if objects[object].kind == .contiguous {
+      let resized = resizeContiguous(object, pages: count)
+      if resized { reconcileVolatileMembership(object) }
+      return resized
+    }
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
@@ -2717,10 +3267,11 @@ public struct MemoryObjectSpace: ~Copyable {
         let entry = entries[index]
         if entry.page >= 0 { releasePage(entry.page) }
         if let compressed = entry.compressed { _ = pool.discard(compressed) }
-        entries[index] = MemoryObjectPage()
+        replaceBackingEntry(index, with: MemoryObjectPage())
       }
     }
     objects[object].pages = count
+    reconcileVolatileMembership(object)
     return true
   }
 
@@ -2737,7 +3288,11 @@ public struct MemoryObjectSpace: ~Copyable {
       objects[object].kind != .shared,
       count >= objects[object].pages || !aliasBlocksResize(object, newCount: count)
     else { return false }
-    if objects[object].kind == .contiguous { return resizeContiguous(object, pages: count) }
+    if objects[object].kind == .contiguous {
+      let resized = resizeContiguous(object, pages: count)
+      if resized { reconcileVolatileMembership(object) }
+      return resized
+    }
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
@@ -2759,10 +3314,11 @@ public struct MemoryObjectSpace: ~Copyable {
         if entry.page >= 0 { releasePage(entry.page) }
         if let compressed = entry.compressed { _ = pool.discard(compressed) }
         if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
-        entries[index] = MemoryObjectPage()
+        replaceBackingEntry(index, with: MemoryObjectPage())
       }
     }
     objects[object].pages = count
+    reconcileVolatileMembership(object)
     return true
   }
 
@@ -2812,7 +3368,8 @@ public struct MemoryObjectSpace: ~Copyable {
           guard materialize(location.object, page: location.page) != nil else { return false }
         } else {
           guard let allocated = allocatePage() else { return false }
-          entries[location.index].page = allocated
+          setEntryFrame(location.index, allocated)
+          linkVolatileObject(location.object)
         }
       }
     }
@@ -2877,6 +3434,9 @@ public struct MemoryObjectSpace: ~Copyable {
       if entries[entry].page >= 0 { releasePage(entries[entry].page) }
       replaceBackingEntry(entry, with: decommittedPage(location.object))
     }
+    if let backing = backingLocation(object, page: pageRange.lowerBound) {
+      reconcileVolatileMembership(backing.object)
+    }
     return true
   }
 
@@ -2930,6 +3490,9 @@ public struct MemoryObjectSpace: ~Copyable {
       if entries[index].page >= 0 { releasePage(entries[index].page) }
       replaceBackingEntry(index, with: decommittedPage(location.object))
     }
+    if let backing = backingLocation(object, page: pageRange.lowerBound) {
+      reconcileVolatileMembership(backing.object)
+    }
     return true
   }
 
@@ -2964,6 +3527,9 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.page >= 0 { releasePage(entry.page) }
       if let compressed = entry.compressed { _ = pool.discard(compressed) }
       replaceBackingEntry(index, with: decommittedPage(location.object))
+    }
+    if let backing = backingLocation(object, page: pageRange.lowerBound) {
+      reconcileVolatileMembership(backing.object)
     }
     return true
   }
@@ -3003,6 +3569,9 @@ public struct MemoryObjectSpace: ~Copyable {
       if let compressed = entry.compressed { _ = pool.discard(compressed) }
       if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
       replaceBackingEntry(index, with: decommittedPage(location.object))
+    }
+    if let backing = backingLocation(object, page: pageRange.lowerBound) {
+      reconcileVolatileMembership(backing.object)
     }
     return true
   }
@@ -3066,6 +3635,9 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
       replaceBackingEntry(index, with: decommittedPage(location.object))
     }
+    if let backing = backingLocation(object, page: pageRange.lowerBound) {
+      reconcileVolatileMembership(backing.object)
+    }
     return true
   }
 
@@ -3116,6 +3688,7 @@ public struct MemoryObjectSpace: ~Copyable {
           entries[ownerIndex].framePins != .max
         else { return false }
         pages[slot].pins += 1
+        refreshCompressionCandidatesForFrame(slot)
         entries[ownerIndex].framePins += 1
       }
     }
@@ -3163,6 +3736,7 @@ public struct MemoryObjectSpace: ~Copyable {
       } else {
         entries[ownerIndex].framePins -= 1
         pages[entry.page].pins -= 1
+        refreshCompressionCandidatesForFrame(entry.page)
       }
     }
     return true
@@ -3197,16 +3771,36 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func setCachePolicy(
     _ handle: MemoryObjectHandle, policy: MemoryCachePolicy
   ) -> Bool {
-    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object),
-      !objects[owner].sealed
+    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object)
     else { return false }
-    if objects[owner].kind == .physical && policy == .writeBack { return false }
-    for candidate in objects.indices where objects[candidate].kind != .empty {
-      guard cachePolicyOwner(candidate) == owner else { continue }
-      guard !objects[candidate].sealed, objects[candidate].cachePolicyGeneration != .max else {
+    var domainVisits = 1
+    guard !objects[owner].sealed, objects[owner].cachePolicyGeneration != .max else {
+      index.pointee.lastCachePolicyObjectVisits = domainVisits
+      return false
+    }
+    if objects[owner].kind == .physical && objects[owner].physicalUse == .mmioRange
+      && policy == .writeBack
+    {
+      index.pointee.lastCachePolicyObjectVisits = domainVisits
+      return false
+    }
+    var sharedView = objects[owner].cachePolicySharedHead
+    while sharedView >= 0 {
+      domainVisits += 1
+      guard objects.indices.contains(sharedView), objects[sharedView].cachePolicySharedLinked,
+        objects[sharedView].cachePolicySharedOwner == owner,
+        objects[sharedView].kind == .shared
+      else {
+        index.pointee.lastCachePolicyObjectVisits = domainVisits
         return false
       }
+      guard !objects[sharedView].sealed, objects[sharedView].cachePolicyGeneration != .max else {
+        index.pointee.lastCachePolicyObjectVisits = domainVisits
+        return false
+      }
+      sharedView = objects[sharedView].cachePolicySharedNext
     }
+    index.pointee.lastCachePolicyObjectVisits = domainVisits
     if objects[owner].cachePolicy != policy {
       // Independent COW snapshots must not map one frame with different
       // attributes. The caller excludes published mappings of this domain.
@@ -3230,14 +3824,18 @@ public struct MemoryObjectSpace: ~Copyable {
         pages[copy].tags = pages[old].tags
         pages[copy].dirty = pages[old].dirty
         pages[copy].accessAge = pages[old].accessAge
-        entries[index].page = copy
+        setEntryFrame(index, copy)
         releasePage(old)
       }
     }
-    for candidate in objects.indices where objects[candidate].kind != .empty {
-      guard cachePolicyOwner(candidate) == owner else { continue }
-      objects[candidate].cachePolicy = policy
-      objects[candidate].cachePolicyGeneration += 1
+    objects[owner].cachePolicy = policy
+    objects[owner].cachePolicyGeneration += 1
+    sharedView = objects[owner].cachePolicySharedHead
+    while sharedView >= 0 {
+      let next = objects[sharedView].cachePolicySharedNext
+      objects[sharedView].cachePolicy = policy
+      objects[sharedView].cachePolicyGeneration += 1
+      sharedView = next
     }
     return true
   }
@@ -3257,9 +3855,40 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return nil }
     if volatile {
       objects[object].purge.isVolatile = true
+      if hasAnyBacking(object) { linkVolatileObject(object) }
       return true
     }
+    unlinkVolatileObject(object)
     return makeNonvolatile(&objects[object].purge)
+  }
+
+  /// Whether any entry still owns memory in resident, compressed, swapped or
+  /// file-cache backing. Shape ownership through shared-slice aliases is not
+  /// memory backing and does not keep an empty volatile object in the reclaim
+  /// class.
+  private func hasAnyBacking(_ object: Int) -> Bool {
+    for page in 0..<objects[object].pages {
+      let entry = entries[entryIndex(object, page: page)]
+      if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 || entry.fileLease != 0 {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Resynchronize membership after an operation that may have removed the
+  /// last backing page. Backing addition uses the cheaper direct link at the
+  /// materialization point; this scan is only for removal paths, where the
+  /// object is already being mutated under pressure or shape changes.
+  private func reconcileVolatileMembership(_ object: Int) {
+    guard objects.indices.contains(object), objects[object].kind != .empty else { return }
+    if objects[object].purge.isVolatile && volatileKindEligible(object)
+      && !objects[object].sealed && hasAnyBacking(object)
+    {
+      linkVolatileObject(object)
+    } else {
+      unlinkVolatileObject(object)
+    }
   }
 
   private func canDiscardWholeObject(_ object: Int) -> Bool {
@@ -3309,6 +3938,7 @@ public struct MemoryObjectSpace: ~Copyable {
       }
       objects[object].physicalBase = 0
       if discarded != 0 { noteDiscard(&objects[object].purge) }
+      if !hasAnyBacking(object) { unlinkVolatileObject(object) }
       return discarded
     }
     if objects[object].kind == .clone && fileBacked(object)
@@ -3350,6 +3980,7 @@ public struct MemoryObjectSpace: ~Copyable {
         replaceBackingEntry(index, with: decommittedPage(object))
       }
       noteDiscard(&objects[object].purge)
+      if !hasAnyBacking(object) { unlinkVolatileObject(object) }
       return discarded
     }
     // Discardable anonymous contents have one survival result: a loss must
@@ -3392,6 +4023,7 @@ public struct MemoryObjectSpace: ~Copyable {
       }
     }
     if dataLost { noteDiscard(&objects[object].purge) }
+    if !hasAnyBacking(object) { unlinkVolatileObject(object) }
     return discarded
   }
 
@@ -3502,6 +4134,7 @@ public struct MemoryObjectSpace: ~Copyable {
         entries[location.index].writeSealReferences += 1
       }
     }
+    unlinkVolatileObject(object)
     objects[object].sealed = true
     return true
   }

@@ -214,6 +214,43 @@ final class OperationScaleBenchmarkTests: XCTestCase {
       "cancellation cost \(perOperation) ns exceeds the constant-time bound for the state machine")
   }
 
+  /// One operation is a 64-byte ring record published by the producer and
+  /// consumed by its peer. The shared cursors must wrap by mask in constant
+  /// time; scanning records or revalidating the header on every operation
+  /// would diverge as the logical indices grow.
+  func testRingPublicationCostDoesNotGrowAtScale() {
+    let memory = SharedMemory(stride: 64)
+    defer { withExtendedLifetime(memory) {} }
+    var producer = RingEndpoint(fresh: memory.view, completion: true, producer: true)!
+    var consumer = RingEndpoint(fresh: memory.view, completion: true, producer: false)!
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    var outgoing = RingRecord()
+    var incoming = RingRecord()
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      outgoing.words[0] = UInt32(truncatingIfNeeded: iteration)
+      guard case .transferred = producer.push(outgoing) else {
+        failures &+= 1
+        continue
+      }
+      guard case .transferred = consumer.pop(into: &incoming) else {
+        failures &+= 1
+        continue
+      }
+      if incoming.words[0] != UInt32(truncatingIfNeeded: iteration) { failures &+= 1 }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    Self.checkScale(batchTimes, batch: batch, iterations: iterations, "ring push+pop")
+  }
+
   /// One operation is copying no additional state while validating one fixed
   /// submission record. Parsing must remain a constant-size decode even after
   /// millions of logical submissions; the ring never scans entries backward.

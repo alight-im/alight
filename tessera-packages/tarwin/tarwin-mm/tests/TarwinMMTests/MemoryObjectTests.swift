@@ -366,6 +366,22 @@ private func withMemorySpace(
     #expect(contiguousDestroyed)
     let physicalDestroyed = space.destroy(physical)
     #expect(physicalDestroyed)
+    // Firmware tables are reserved RAM, not device MMIO: their physical
+    // objects default to write-back and may use that cache policy. The MMIO
+    // exclusion above remains specific to device memory.
+    guard let firmwareTable = space.create(
+      kind: .physical, pages: 1, physicalBase: physicalBase, physicalUse: .firmwareTable)
+    else {
+      Issue.record("firmware-table physical object")
+      return
+    }
+    #expect(space.info(firmwareTable)?.cachePolicy == .writeBack)
+    let firmwareIsDeviceMemory = space.isDeviceMemory(firmwareTable)
+    #expect(!firmwareIsDeviceMemory)
+    let firmwareWriteBack = space.setCachePolicy(firmwareTable, policy: .writeBack)
+    #expect(firmwareWriteBack)
+    let firmwareDestroyed = space.destroy(firmwareTable)
+    #expect(firmwareDestroyed)
     guard let recreatedPhysical = space.create(
       kind: .physical, pages: 1, physicalBase: physicalBase, physicalUse: .mmioRange)
     else {
@@ -449,6 +465,107 @@ private func withMemorySpace(
     let cloneDestroyed = space.destroy(clone)
     let secondCloneDestroyed = space.destroy(secondClone)
     #expect(cloneDestroyed && secondCloneDestroyed)
+  }
+}
+
+
+@Test func contiguousCowReverseSharesSkipUnrelatedObjectsAtScale() {
+  let objectCount = 128
+  let pageCapacity = 2
+  let pageSlots = 160
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
+  var entrySlots = [MemoryObjectPage](
+    repeating: MemoryObjectPage(), count: objectCount * pageCapacity)
+  var pageRecords = [MemoryPageSlot](repeating: MemoryPageSlot(), count: pageSlots)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  var reserveWords = [UInt64](repeating: 0, count: (pageSlots + 63) / 64)
+  for page in (pageSlots - 8)..<pageSlots {
+    reserveWords[page / 64] |= UInt64(1) << UInt64(page % 64)
+  }
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSlots * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageRecords.withUnsafeMutableBufferPointer { pages in
+        reserveWords.withUnsafeBufferPointer { reserve in
+          let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
+          guard let space = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pages, bytes: bytes,
+            index: &memoryIndex, pageCapacity: pageCapacity, pageSize: 4096,
+            contiguousReserve: reserve)
+          else {
+            Issue.record("contiguous reverse-share space")
+            return
+          }
+
+          // History in unrelated objects used to be scanned twice by every
+          // contiguous COW write. The reverse share list must visit only the
+          // contiguous owner and the clone entries sharing the written frame.
+          var noise: [MemoryObjectHandle] = []
+          for _ in 0..<96 {
+            guard let object = space.create(kind: .anonymous, pages: 1) else {
+              Issue.record("noise object")
+              return
+            }
+            noise.append(object)
+          }
+          guard let parent = space.create(kind: .contiguous, pages: 2) else {
+            Issue.record("contiguous parent")
+            return
+          }
+          var byte: UInt8 = 11
+          let initialWritten = withUnsafeBytes(of: &byte) {
+            space.write(parent, offset: 0, from: $0)
+          }
+          #expect(initialWritten)
+          guard let firstClone = space.clone(parent), let secondClone = space.clone(parent) else {
+            Issue.record("contiguous clones")
+            return
+          }
+
+          byte = 22
+          let parentWritten = withUnsafeBytes(of: &byte) {
+            space.write(parent, offset: 0, from: $0)
+          }
+          #expect(parentWritten)
+          #expect(memoryIndex.lastContiguousCowShareVisits == 3)
+
+          let firstDestroyed = space.destroy(firstClone)
+          #expect(firstDestroyed)
+          byte = 33
+          let secondPageWritten = withUnsafeBytes(of: &byte) {
+            space.write(parent, offset: 4096, from: $0)
+          }
+          #expect(secondPageWritten)
+          #expect(memoryIndex.lastContiguousCowShareVisits == 2)
+
+          var readByte: UInt8 = 0
+          let cloneFirstRead = withUnsafeMutableBytes(of: &readByte) {
+            space.read(firstClone, offset: 0, into: $0)
+          }
+          // The destroyed handle is generation-checked rather than read. The
+          // surviving clone still has both original snapshots.
+          #expect(!cloneFirstRead)
+          let snapshotFirst = withUnsafeMutableBytes(of: &readByte) {
+            space.read(secondClone, offset: 0, into: $0)
+          }
+          #expect(snapshotFirst && readByte == 11)
+          readByte = 0
+          let snapshotSecond = withUnsafeMutableBytes(of: &readByte) {
+            space.read(secondClone, offset: 4096, into: $0)
+          }
+          #expect(snapshotSecond && readByte == 0)
+
+          var cleanup = space.destroy(secondClone)
+          cleanup = space.destroy(parent) && cleanup
+          for object in noise {
+            cleanup = space.destroy(object) && cleanup
+          }
+          #expect(cleanup)
+        }
+      }
+    }
   }
 }
 
@@ -743,6 +860,120 @@ private func withMemorySpace(
     let destroyed = space.destroy(clone)
     let changed = space.setCachePolicy(parent, policy: .writeCombining)
     #expect(destroyed && changed)
+  }
+}
+
+@Test func cachePolicySharedViewListSkipsUnrelatedObjectsAtScale() {
+  let objectCount = 128
+  let pageSlots = 160
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount)
+  var pageRecords = [MemoryPageSlot](repeating: MemoryPageSlot(), count: pageSlots)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSlots * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageRecords.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
+        guard let space = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+        else {
+          Issue.record("cache-policy scale space")
+          return
+        }
+
+        // Unrelated live objects and shared windows are history in the same
+        // space. They must not participate in one backing's cache-policy
+        // domain update.
+        var noise: [MemoryObjectHandle] = []
+        for _ in 0..<96 {
+          guard let object = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("noise object")
+            return
+          }
+          noise.append(object)
+        }
+        guard let noiseParent = space.create(kind: .anonymous, pages: 1),
+          let parent = space.create(kind: .anonymous, pages: 1)
+        else {
+          Issue.record("cache-policy parents")
+          return
+        }
+        var byte: UInt8 = 0x5a
+        let noiseWritten = withUnsafeBytes(of: &byte) {
+          space.write(noiseParent, offset: 0, from: $0)
+        }
+        let parentWritten = withUnsafeBytes(of: &byte) {
+          space.write(parent, offset: 0, from: $0)
+        }
+        #expect(noiseWritten && parentWritten)
+
+        var noiseViews: [MemoryObjectHandle] = []
+        for _ in 0..<8 {
+          guard let view = space.sliceShared(noiseParent, offset: 0, count: 1) else {
+            Issue.record("noise shared view")
+            return
+          }
+          noiseViews.append(view)
+        }
+        var views: [MemoryObjectHandle] = []
+        for _ in 0..<5 {
+          guard let view = space.sliceShared(parent, offset: 0, count: 1) else {
+            Issue.record("shared view")
+            return
+          }
+          views.append(view)
+        }
+
+        let combiningChanged = space.setCachePolicy(views[2], policy: .writeCombining)
+        #expect(combiningChanged)
+        #expect(memoryIndex.lastCachePolicyObjectVisits == 6)
+        #expect(space.info(parent)?.cachePolicy == .writeCombining)
+        for view in views {
+          #expect(space.info(view)?.cachePolicy == .writeCombining)
+        }
+        #expect(space.info(noiseParent)?.cachePolicy == .writeBack)
+        for view in noiseViews {
+          #expect(space.info(view)?.cachePolicy == .writeBack)
+        }
+
+        // Arbitrary member destruction is constant-time list removal. A later
+        // update visits only the owner and the three surviving members.
+        let firstViewDestroyed = space.destroy(views[0])
+        let secondViewDestroyed = space.destroy(views[1])
+        #expect(firstViewDestroyed && secondViewDestroyed)
+        let uncachedChanged = space.setCachePolicy(parent, policy: .uncached)
+        #expect(uncachedChanged)
+        #expect(memoryIndex.lastCachePolicyObjectVisits == 4)
+        #expect(space.info(parent)?.cachePolicy == .uncached)
+        for view in views.dropFirst(2) {
+          #expect(space.info(view)?.cachePolicy == .uncached)
+        }
+        #expect(space.info(noiseParent)?.cachePolicy == .writeBack)
+
+        var cleanup = true
+        for view in views.dropFirst(2) {
+          let destroyed = space.destroy(view)
+          cleanup = destroyed && cleanup
+        }
+        let parentDestroyed = space.destroy(parent)
+        cleanup = parentDestroyed && cleanup
+        for view in noiseViews {
+          let destroyed = space.destroy(view)
+          cleanup = destroyed && cleanup
+        }
+        let noiseParentDestroyed = space.destroy(noiseParent)
+        cleanup = noiseParentDestroyed && cleanup
+        for object in noise {
+          let destroyed = space.destroy(object)
+          cleanup = destroyed && cleanup
+        }
+        #expect(cleanup)
+      }
+    }
   }
 }
 

@@ -31,7 +31,7 @@ public struct W0Policy {
 public struct W0Kernel {
   public let bytes: UnsafeRawBufferPointer
   public let range: Range<Int>
-  public let image: InspectedImage
+  public let image: TarwinLoader.InspectedImage
   public let securityVersion: UInt64
   /// Slot authenticated in this boot set's configuration.
   public let slot: UInt8
@@ -118,7 +118,7 @@ func validPin(_ enrollment: UnsafeRawBufferPointer, utc: UInt64) -> Bool {
 }
 
 func authenticatedImage(
-  _ file: UnsafeRawBufferPointer, _ image: InspectedImage,
+  _ file: UnsafeRawBufferPointer, _ image: TarwinLoader.InspectedImage,
   enrollment: UnsafeRawBufferPointer, hashes: UnsafeMutableBufferPointer<BlakeCv>,
   polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer,
   chainWork: UnsafeMutableRawBufferPointer, at: Int64

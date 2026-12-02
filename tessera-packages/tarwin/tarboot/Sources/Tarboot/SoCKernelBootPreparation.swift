@@ -1,0 +1,354 @@
+import KCore
+import TarwinBoot
+
+/// Normalized physical-memory evidence used by the raw-SoC boot composition.
+///
+/// The span values are physical evidence, not ownership. `memoryBanks`,
+/// `reservations` and `pinned` must each be valid, sorted by base and
+/// non-overlapping inside each list. `bootSet` is the whole-page pinned extent
+/// whose base contains exactly the immutable archive bytes passed to the
+/// composition; `bootInformation` is the whole-page pinned extent that will
+/// hold one TBIB page followed by its serialized memory map. `deviceTree` is
+/// the exact supplied tree extent. The pinned inventory must cover those three
+/// objects (the tree may be covered by its outward-rounded page extent) and
+/// every other firmware or tarboot allocation before placement begins.
+public struct SoCBootMemoryLayout {
+  public let memoryBanks: UnsafeBufferPointer<SoCMemorySpan>
+  public let reservations: UnsafeBufferPointer<SoCMemorySpan>
+  public let pinned: UnsafeBufferPointer<SoCMemorySpan>
+  public let deviceTree: SoCMemorySpan
+  public let bootSet: SoCMemorySpan
+  public let bootInformation: SoCMemorySpan
+  public let pageSize: UInt64
+  public let virtualRegion: Range<UInt64>
+
+  @unsafe public init(
+    memoryBanks: UnsafeBufferPointer<SoCMemorySpan>,
+    reservations: UnsafeBufferPointer<SoCMemorySpan>,
+    pinned: UnsafeBufferPointer<SoCMemorySpan>,
+    deviceTree: SoCMemorySpan,
+    bootSet: SoCMemorySpan,
+    bootInformation: SoCMemorySpan,
+    pageSize: UInt64,
+    virtualRegion: Range<UInt64>
+  ) {
+    self.memoryBanks = memoryBanks
+    self.reservations = reservations
+    self.pinned = pinned
+    self.deviceTree = deviceTree
+    self.bootSet = bootSet
+    self.bootInformation = bootInformation
+    self.pageSize = pageSize
+    self.virtualRegion = virtualRegion
+  }
+}
+
+/// Proof-carrying result of the raw-payload measured-kernel boot composition.
+/// The handoff bytes and memory-map descriptors have already been written in
+/// the pinned boot-information extent, and the kernel image has been staged
+/// and relocated at the same randomized bases encoded in `bootInfo`.
+public struct PreparedSoCKernelBoot {
+  public let installed: InstalledMeasuredKernel
+  public let bootInfo: BootInfo
+  public let bootInformation: SoCMemorySpan
+  public let memoryMapCount: Int
+
+  init(
+    installed: InstalledMeasuredKernel, bootInfo: BootInfo,
+    bootInformation: SoCMemorySpan, memoryMapCount: Int
+  ) {
+    self.installed = installed
+    self.bootInfo = bootInfo
+    self.bootInformation = bootInformation
+    self.memoryMapCount = memoryMapCount
+  }
+}
+
+public enum SoCKernelBootPreparation {
+  case prepared(PreparedSoCKernelBoot)
+  /// The physical inventory, pinned-extent evidence or fixed TBIB layout is
+  /// inconsistent before authentication. Nothing was measured or written.
+  case invalidMemoryLayout
+  /// Fresh secondary-processor hold evidence is absent or belongs to another
+  /// architecture. Nothing was measured or written.
+  case processorHoldUnavailable
+  case selectionUnavailable
+  case authenticationRefused(BootSetAuthenticationRefusal)
+  case rollback
+  case slotMismatch
+  case securityFloorUnavailable
+  /// An authenticated early image failed the section 6.3 native-code,
+  /// target, profile, kind or entry-shape contract before measurement.
+  case nativeImageRefused(BootSetMemberRole)
+  case measurementFailed
+  case kernelGeometryRefused
+  /// Entropy, suitable physical memory, or the platform's exact writable view
+  /// of the selected physical extent was unavailable after measurement.
+  case kernelPlacementUnavailable
+  /// The kernel extent, memory map or complete TBIB could not be published
+  /// before installation. No image byte was written.
+  case handoffPreparationRefused
+  case kernelInstallationRefused
+}
+
+private func spanEnd(_ span: SoCMemorySpan) -> UInt64 {
+  span.base + span.length
+}
+
+private func validSoCSpan(_ span: SoCMemorySpan) -> Bool {
+  validExtent(span.base, length: span.length)
+}
+
+private func normalizedSoCSpans(_ spans: UnsafeBufferPointer<SoCMemorySpan>) -> Bool {
+  var first = true
+  var end: UInt64 = 0
+  for span in spans {
+    guard validSoCSpan(span) else { return false }
+    if !first { guard span.base >= end else { return false } }
+    end = spanEnd(span)
+    first = false
+  }
+  return true
+}
+
+private func exclusionCovers(
+  _ exclusions: UnsafeBufferPointer<SoCMemorySpan>, _ span: SoCMemorySpan
+) -> Bool {
+  guard validSoCSpan(span) else { return false }
+  let end = spanEnd(span)
+  for exclusion in exclusions {
+    if spanEnd(exclusion) <= span.base { continue }
+    return exclusion.base <= span.base && end <= spanEnd(exclusion)
+  }
+  return false
+}
+
+private func spansIntersect(_ a: SoCMemorySpan, _ b: SoCMemorySpan) -> Bool {
+  a.base < spanEnd(b) && b.base < spanEnd(a)
+}
+
+private func roundedOutward(
+  _ span: SoCMemorySpan, alignment: UInt64
+) -> SoCMemorySpan? {
+  guard isPowerOfTwo(alignment), alignment > 0 else { return nil }
+  let mask = alignment - 1
+  let base = span.base & ~mask
+  guard spanEnd(span) <= UInt64.max - mask else { return nil }
+  let end = (spanEnd(span) + mask) & ~mask
+  return SoCMemorySpan(base: base, length: end - base)
+}
+
+private func validSoCBootLayout(
+  _ layout: SoCBootMemoryLayout, archiveBytes: UInt64
+) -> Bool {
+  guard archiveBytes > 0, archiveBytes <= layout.bootSet.length,
+    isPowerOfTwo(layout.pageSize), layout.pageSize >= 4096,
+    normalizedSoCSpans(layout.memoryBanks), normalizedSoCSpans(layout.reservations),
+    normalizedSoCSpans(layout.pinned),
+    validSoCSpan(layout.deviceTree), validSoCSpan(layout.bootSet),
+    validSoCSpan(layout.bootInformation),
+    alignedTo(layout.deviceTree.base, alignment: 8),
+    alignedTo(layout.bootSet.base, alignment: layout.pageSize),
+    alignedTo(layout.bootSet.length, alignment: layout.pageSize),
+    alignedTo(layout.bootInformation.base, alignment: layout.pageSize),
+    alignedTo(layout.bootInformation.length, alignment: layout.pageSize),
+    layout.bootInformation.length >= 8192,
+    !spansIntersect(layout.deviceTree, layout.bootSet),
+    !spansIntersect(layout.deviceTree, layout.bootInformation),
+    !spansIntersect(layout.bootSet, layout.bootInformation),
+    let pinnedTree = roundedOutward(layout.deviceTree, alignment: layout.pageSize),
+    !spansIntersect(pinnedTree, layout.bootSet),
+    !spansIntersect(pinnedTree, layout.bootInformation),
+    exclusionCovers(layout.pinned, pinnedTree),
+    exclusionCovers(layout.pinned, layout.bootSet),
+    exclusionCovers(layout.pinned, layout.bootInformation)
+  else { return false }
+  return true
+}
+
+/// Authenticate, measure, place, publish and install the kernel of a raw-SoC
+/// boot set in the order required by sections 6 and 7.6.
+///
+/// The security ordering is exact: section 5 platform admission is a required
+/// proof token, then protected selection and authentication; measurement comes
+/// before either random draw; one fresh entropy word chooses the virtual base
+/// among the 2^18 positions and separate fresh
+/// words drive unbiased physical rejection sampling; the resulting kernel
+/// extent is published as reserved memory in the Appendix A.1 map and the
+/// complete TBIB is written before one image byte is installed. Installation
+/// still performs the complete ELF, train, target, admission, loader-record
+/// and relative-relocation checks of `installMeasuredKernel`.
+///
+/// `memoryForPhysical` is the raw platform's exact writable memory boundary.
+/// On a boot CPU executing with physical memory directly addressable it is
+/// ordinarily the identity conversion, but it must return a buffer whose count
+/// is exactly the requested byte count and whose first byte is the requested
+/// physical base. It must never substitute another extent, allocate a copy or
+/// return memory outside the requested physical span. The composition is
+/// synchronous, so the returned buffer need only remain owned through it; the
+/// underlying physical extents are the pinned evidence in `layout`.
+///
+/// `platform` must represent the same machine whose firmware supplied the
+/// memory inventory and entropy. `processorHold` must be fresh evidence for
+/// the same ELF machine as `machine` that the boot CPU is the only running
+/// CPU/hart; a missing or wrong-architecture proof fails before any
+/// authentication, measurement, entropy draw or write. `cuts` is caller-owned
+/// scratch shared by
+/// placement and map composition. Its capacity must satisfy both
+/// `chooseSoCPhysicalPlacement` and `writeSoCMemoryMap` for the supplied
+/// inventories. Entropy words are never reused after `.drawAgain`; at most
+/// eight physical draws are consumed.
+@unsafe public func prepareMeasuredKernelBootOnSoC(
+  platform: PlatformAdmission,
+  processorHold: SecondaryProcessorHold,
+  selection: ProtectedBootSelection,
+  archive: UnsafeRawBufferPointer,
+  layout: SoCBootMemoryLayout,
+  cuts: UnsafeMutableBufferPointer<UInt64>,
+  entropyWord: () -> UInt64?,
+  memoryForPhysical: (_ physicalBase: UInt64, _ bytes: UInt64) -> UnsafeMutableRawBufferPointer?,
+  initialBootInfo: BootInfo,
+  securityFloor: UInt64?,
+  driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
+  scratch: UnsafeMutableRawBufferPointer,
+  digestScratch: inout BootBlake3Scratch,
+  allowedKernelOptions: UInt64,
+  flagBit: (UnsafeRawBufferPointer) -> UInt8?,
+  archiveSignature: (UnsafeRawBufferPointer) -> Bool,
+  measure: (_ bootSet: UnsafeRawBufferPointer, _ configuration: UnsafeRawBufferPointer) -> Bool,
+  machine: UInt16,
+  currentTrain: LoaderTrainVersion,
+  architectureBaselineSupported: Bool,
+  trustedFeatures: UnsafeRawBufferPointer,
+  processVScale: UInt8?,
+  kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool
+) -> SoCKernelBootPreparation {
+  guard processorHoldMatches(machine: machine, hold: processorHold)
+  else { return .processorHoldUnavailable }
+  guard archive.baseAddress != nil,
+    validSoCBootLayout(layout, archiveBytes: UInt64(archive.count))
+  else { return .invalidMemoryLayout }
+
+  var publishedInfo: BootInfo?
+  var publishedMapCount: Int?
+  let result = prepareMeasuredKernelBoot(
+    platform: platform,
+    selection: selection,
+    archive: archive,
+    securityFloor: securityFloor,
+    driverNames: driverNames,
+    scratch: scratch,
+    digestScratch: &digestScratch,
+    allowedKernelOptions: allowedKernelOptions,
+    flagBit: flagBit,
+    archiveSignature: archiveSignature,
+    measure: measure,
+    machine: machine,
+    currentTrain: currentTrain,
+    architectureBaselineSupported: architectureBaselineSupported,
+    trustedFeatures: trustedFeatures,
+    processVScale: processVScale,
+    kernelAdmission: kernelAdmission,
+    beforeKernelInstallation: { measured, geometry, reservation in
+      guard geometry.bytes > 0,
+        alignedTo(reservation.physicalBase, alignment: layout.pageSize),
+        alignedTo(geometry.bytes, alignment: layout.pageSize),
+        validExtent(reservation.physicalBase, length: geometry.bytes),
+        layout.bootInformation.length <= UInt64(Int.max),
+        let handoff = memoryForPhysical(
+          layout.bootInformation.base, layout.bootInformation.length),
+        handoff.count == Int(layout.bootInformation.length),
+        let handoffBase = handoff.baseAddress
+      else { return false }
+
+      let kernel = SoCMemorySpan(base: reservation.physicalBase, length: geometry.bytes)
+      let map = UnsafeMutableRawBufferPointer(
+        start: handoffBase.advanced(by: 4096), count: handoff.count - 4096)
+      guard let mapCount = writeSoCMemoryMap(
+        memoryBanks: layout.memoryBanks,
+        reservations: layout.reservations,
+        deviceTree: layout.deviceTree,
+        bootSet: layout.bootSet,
+        bootInformation: layout.bootInformation,
+        pageSize: layout.pageSize,
+        kernel: kernel,
+        cuts: cuts,
+        output: map)
+      else { return false }
+
+      var info = bootInfoForMeasuredKernel(
+        initialBootInfo, measured: measured,
+        virtualBase: reservation.virtualBase, physicalBase: reservation.physicalBase)
+      info.bootSet = layout.bootSet.base
+      info.bootSetSize = UInt64(archive.count)
+      info.mapAddress = layout.bootInformation.base + 4096
+      info.mapCount = UInt64(mapCount)
+      guard validBootInfo(info) else { return false }
+
+      let block = UnsafeMutableRawBufferPointer(start: handoffBase, count: 4096)
+      for offset in 0..<4096 {
+        block[offset] = bootInfoByte(info, offset: UInt64(offset))
+      }
+      publishedInfo = info
+      publishedMapCount = mapCount
+      return true
+    },
+    reserveKernel: { geometry in
+      guard let virtualWord = entropyWord(),
+        let virtual = virtualBase(
+          region: layout.virtualRegion, bytes: geometry.bytes,
+          alignment: geometry.alignment, word: virtualWord)
+      else { return nil }
+
+      var draws = 0
+      while draws < 8 {
+        draws += 1
+        guard let physicalWord = entropyWord() else { return nil }
+        switch chooseSoCPhysicalPlacement(
+          memoryBanks: layout.memoryBanks,
+          reservations: layout.reservations,
+          pinned: layout.pinned,
+          bytes: geometry.bytes,
+          alignment: geometry.alignment,
+          randomWord: physicalWord,
+          cuts: cuts)
+        {
+        case .placement(let physical)?:
+          guard geometry.bytes <= UInt64(Int.max),
+            validExtent(physical, length: geometry.bytes),
+            let memory = memoryForPhysical(physical, geometry.bytes),
+            memory.count == Int(geometry.bytes), memory.baseAddress != nil
+          else { return nil }
+          return KernelReservation(
+            memory: memory, virtualBase: virtual, physicalBase: physical)
+        case .drawAgain?:
+          continue
+        case .unavailable?, .none:
+          return nil
+        }
+      }
+      return nil
+    })
+
+  switch result {
+  case .prepared(let installed):
+    guard let info = publishedInfo, let mapCount = publishedMapCount,
+      info.kernelVirtual == installed.virtualBase,
+      info.kernelPhysical == installed.physicalBase
+    else { return .handoffPreparationRefused }
+    return .prepared(PreparedSoCKernelBoot(
+      installed: installed, bootInfo: info,
+      bootInformation: layout.bootInformation, memoryMapCount: mapCount))
+  case .selectionUnavailable: return .selectionUnavailable
+  case .authenticationRefused(let refusal): return .authenticationRefused(refusal)
+  case .rollback: return .rollback
+  case .slotMismatch: return .slotMismatch
+  case .securityFloorUnavailable: return .securityFloorUnavailable
+  case .nativeImageRefused(let role): return .nativeImageRefused(role)
+  case .measurementFailed: return .measurementFailed
+  case .kernelGeometryRefused: return .kernelGeometryRefused
+  case .kernelReservationUnavailable: return .kernelPlacementUnavailable
+  case .handoffPreparationRefused: return .handoffPreparationRefused
+  case .kernelInstallationRefused: return .kernelInstallationRefused
+  }
+}

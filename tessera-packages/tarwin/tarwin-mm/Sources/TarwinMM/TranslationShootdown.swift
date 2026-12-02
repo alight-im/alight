@@ -1,4 +1,4 @@
-import Synchronization
+import KCore
 
 /// Per-CPU mailbox for one translation shootdown generation. The coordinator
 /// publishes a ticket before signalling the CPU; the CPU acknowledges only
@@ -6,17 +6,17 @@ import Synchronization
 /// Tickets are odd, monotonically increasing coordinator states, so a stale
 /// acknowledgment can never satisfy a later shootdown.
 public struct TranslationShootdownCpuState: ~Copyable, Sendable {
-  private let requested = Atomic<UInt64>(0)
-  private let completed = Atomic<UInt64>(0)
+  private let requested = KernelAtomicUInt64(0)
+  private let completed = KernelAtomicUInt64(0)
 
   public init() {}
 
-  private static func publishMaximum(_ atomic: borrowing Atomic<UInt64>, _ value: UInt64) {
+  private static func publishMaximum(_ atomic: borrowing KernelAtomicUInt64, _ value: UInt64) {
     while true {
-      let old = atomic.load(ordering: .acquiring)
+      let old = atomic.loadAcquire()
       if old >= value { return }
-      if atomic.compareExchange(
-        expected: old, desired: value, ordering: .sequentiallyConsistent
+      if atomic.compareExchangeAcquire(
+        expected: old, desired: value
       ).exchanged {
         return
       }
@@ -24,23 +24,29 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
   }
 
   borrowing func request(_ ticket: UInt64) {
-    Self.publishMaximum(requested, ticket)
+    // The coordinator admits only one shootdown generation at a time, so
+    // requests to one mailbox are already serialized. A release store is the
+    // publication edge required before the platform's IPI mechanism runs.
+    requested.storeRelease(ticket)
   }
 
   borrowing func requestedTicket() -> UInt64 {
-    requested.load(ordering: .acquiring)
+    requested.loadAcquire()
   }
 
   borrowing func completedTicket() -> UInt64 {
-    completed.load(ordering: .acquiring)
+    completed.loadAcquire()
   }
 
   /// Record that this CPU invalidated through `ticket`. False means the
   /// ticket was never requested here (or is not a shootdown ticket), which
-  /// prevents a stray handler from fabricating completion evidence.
+  /// prevents a stray handler from fabricating completion evidence. The
+  /// invalidation closure already owns the architecture barrier that proves
+  /// the invalidation complete; this atomic records only that evidence and
+  /// publishes no backing-memory payload.
   @discardableResult
   public borrowing func acknowledge(_ ticket: UInt64) -> Bool {
-    guard ticket & 1 == 1, ticket <= requested.load(ordering: .acquiring) else { return false }
+    guard ticket & 1 == 1, ticket <= requested.loadAcquire() else { return false }
     Self.publishMaximum(completed, ticket)
     return true
   }
@@ -95,7 +101,7 @@ public enum TranslationShootdownCompletion: Equatable, Sendable {
 /// acknowledgment.
 public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   // Bit zero: shootdown in flight. The odd value itself is its ticket.
-  private let state = Atomic<UInt64>(0)
+  private let state = KernelAtomicUInt64(0)
   private let cpus: UnsafeBufferPointer<TranslationShootdownCpuReference>
 
   public init?(cpus: UnsafeBufferPointer<TranslationShootdownCpuReference>) {
@@ -117,14 +123,14 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
 
   private func reserveTicket() -> TicketReservation {
     while true {
-      let before = state.load(ordering: .sequentiallyConsistent)
+      let before = state.loadAcquire()
       if before & 1 != 0 { return .busy }
       // The finish transition adds one more; reserve enough headroom that the
       // odd ticket can always become the following even idle state.
       guard before <= UInt64.max - 3 else { return .exhausted }
       let ticket = before + 1
-      if state.compareExchange(
-        expected: before, desired: ticket, ordering: .sequentiallyConsistent
+      if state.compareExchangeAcquire(
+        expected: before, desired: ticket
       ).exchanged {
         return .reserved(ticket)
       }
@@ -133,8 +139,8 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
 
   @discardableResult
   private func finish(_ ticket: UInt64) -> Bool {
-    state.compareExchange(
-      expected: ticket, desired: ticket + 1, ordering: .sequentiallyConsistent
+    state.compareExchangeAcquire(
+      expected: ticket, desired: ticket + 1
     ).exchanged
   }
 
@@ -225,7 +231,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// admits the next generation. Callers reusing backing must wait for this
   /// result, not merely for IPI delivery.
   public borrowing func completion() -> TranslationShootdownCompletion {
-    let ticket = state.load(ordering: .sequentiallyConsistent)
+    let ticket = state.loadAcquire()
     guard ticket & 1 == 1 else { return .idle }
     for cpu in cpus.indices {
       if cpus[cpu].state.pointee.requestedTicket() == ticket

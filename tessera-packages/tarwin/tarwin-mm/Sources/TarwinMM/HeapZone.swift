@@ -25,6 +25,13 @@ public struct HeapSlab {
   fileprivate var zoneLeft = -1
   fileprivate var zoneRight = -1
   fileprivate var zoneHeight = 1
+  /// Intrusive membership in the next quarantine batch while `pending` is
+  /// nonzero. The arena never scans slabs that have no freed slots waiting.
+  fileprivate var pendingLinked = false
+  fileprivate var pendingNext = -1
+  /// Intrusive membership in the in-flight batch while `draining` is nonzero.
+  fileprivate var drainingLinked = false
+  fileprivate var drainingNext = -1
   public init() {}
 }
 
@@ -52,6 +59,13 @@ public struct HeapArena: ~Copyable {
   /// links live in the fixed slab records themselves, so lookup is logarithmic
   /// in provisioned zones without allocating a side index.
   private var zoneRoot = -1
+  /// Heads of the exact slab sets participating in the next and in-flight
+  /// quarantine batches. Membership is maintained at the free/batch state
+  /// transition, so batch work is proportional to batch members only.
+  private var pendingSlabHead = -1
+  private var drainingSlabHead = -1
+  var lastQuarantineBeginVisits = 0
+  var lastQuarantineCompleteVisits = 0
   private let policy: HeapTagPolicy
   private let randomTag: (() -> UInt8)?
 
@@ -352,7 +366,38 @@ public struct HeapArena: ~Copyable {
     slabs[i].live &= ~bit
     clear(untagged, count: Int(stride))
     slabs[i].pending |= bit
+    linkPendingSlab(i)
     return true
+  }
+
+  private mutating func linkPendingSlab(_ slab: Int) {
+    guard !slabs[slab].pendingLinked else { return }
+    slabs[slab].pendingNext = pendingSlabHead
+    pendingSlabHead = slab
+    slabs[slab].pendingLinked = true
+  }
+
+  private mutating func unlinkPendingSlabHead() {
+    let slab = pendingSlabHead
+    guard slab >= 0, slabs[slab].pendingLinked else { return }
+    pendingSlabHead = slabs[slab].pendingNext
+    slabs[slab].pendingNext = -1
+    slabs[slab].pendingLinked = false
+  }
+
+  private mutating func linkDrainingSlab(_ slab: Int) {
+    guard !slabs[slab].drainingLinked else { return }
+    slabs[slab].drainingNext = drainingSlabHead
+    drainingSlabHead = slab
+    slabs[slab].drainingLinked = true
+  }
+
+  private mutating func unlinkDrainingSlabHead() {
+    let slab = drainingSlabHead
+    guard slab >= 0, slabs[slab].drainingLinked else { return }
+    drainingSlabHead = slabs[slab].drainingNext
+    slabs[slab].drainingNext = -1
+    slabs[slab].drainingLinked = false
   }
 
   private func clear(_ p: UnsafeMutableRawPointer, count: Int) {
@@ -472,11 +517,20 @@ public struct HeapArena: ~Copyable {
   public mutating func beginQuarantine() -> HeapQuarantineBatch? {
     guard !inFlight, epoch < .max else { return nil }
     var any = false
-    for i in 0..<used {
-      slabs[i].draining = slabs[i].pending
-      any = any || slabs[i].draining != 0
-      slabs[i].pending = 0
+    var visits = 0
+    // Every iteration unlinks the current pending head, so the walk costs the
+    // number of slabs in this batch rather than every provisioned slab.
+    while pendingSlabHead >= 0 {
+      let slab = pendingSlabHead
+      visits += 1
+      unlinkPendingSlabHead()
+      guard slabs[slab].pending != 0 else { continue }
+      slabs[slab].draining = slabs[slab].pending
+      slabs[slab].pending = 0
+      linkDrainingSlab(slab)
+      any = true
     }
+    lastQuarantineBeginVisits = visits
     guard any else { return nil }
     inFlight = true
     epoch += 1
@@ -488,10 +542,15 @@ public struct HeapArena: ~Copyable {
   public mutating func completeQuarantine(_ ticket: HeapQuarantineBatch) -> Bool {
     guard inFlight, epoch == ticket.serial, ticket.owner == UInt(bitPattern: slabs.baseAddress!)
     else { return false }
-    for i in 0..<used {
-      slabs[i].ready |= slabs[i].draining
-      slabs[i].draining = 0
+    var visits = 0
+    while drainingSlabHead >= 0 {
+      let slab = drainingSlabHead
+      visits += 1
+      unlinkDrainingSlabHead()
+      slabs[slab].ready |= slabs[slab].draining
+      slabs[slab].draining = 0
     }
+    lastQuarantineCompleteVisits = visits
     inFlight = false
     return true
   }

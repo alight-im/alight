@@ -140,7 +140,10 @@ public func largeAllocationLayout(size: UInt64, alignment: UInt64, pageSize: UIn
 /// Smallest buddy order covering a physically contiguous DMA allocation.
 public func contiguousOrder(bytes: UInt64, pageSize: UInt64) -> UInt8? {
   guard bytes != 0, pageSize == 4096 || pageSize == 16384 else { return nil }
-  let pages = (bytes + pageSize - 1) / pageSize
+  // Subtract-before-divide instead of adding the rounding bias: the bias
+  // addition overflows for byte counts near UInt64.max and would wrap the
+  // request back to a tiny contiguous order instead of failing closed.
+  let pages = (bytes - 1) / pageSize + 1
   guard pages <= 64 else { return nil }
   var order: UInt8 = 0
   var covered: UInt64 = 1
@@ -158,15 +161,28 @@ public enum HeapTagMode: Equatable, Sendable {
 
 /// Logical form of the hardware memory-tag operations. Bits 56...59 carry the
 /// tag in this model, matching the architecturally tagged top byte without
-/// requiring the host CPU to implement MTE.
+/// requiring the host CPU to implement MTE. Untagging sign-extends bit 55:
+/// the kernel high half must round-trip as a high-half address rather than
+/// being truncated into its low-half alias merely because the sign extension
+/// originally occupied the tag bits. Architecture code owns the corresponding
+/// tagged-address control bits when it materializes the pointer.
 public enum HeapTags {
+  private static var topByteMask: UInt { 0xff00_0000_0000_0000 }
+  private static var tagMask: UInt { 0x0f00_0000_0000_0000 }
+  private static var signBit: UInt { UInt(1) << 55 }
+
+  private static func canonicalUntagged(_ pointer: UInt) -> UInt {
+    let low = pointer & ~topByteMask
+    return low & signBit == 0 ? low : low | topByteMask
+  }
+
   public static func tag(_ pointer: UInt, tag: UInt8, mode: HeapTagMode) -> UInt {
-    guard mode == .synchronousMTE else { return pointer & 0x00ff_ffff_ffff_ffff }
-    return (pointer & 0x00ff_ffff_ffff_ffff) | (UInt(tag & 15) << 56)
+    guard mode == .synchronousMTE else { return pointer }
+    return (canonicalUntagged(pointer) & ~tagMask) | (UInt(tag & 15) << 56)
   }
 
   public static func untag(_ pointer: UInt) -> UInt {
-    pointer & 0x00ff_ffff_ffff_ffff
+    canonicalUntagged(pointer)
   }
 
   public static func tagOf(_ pointer: UInt) -> UInt8 {
@@ -184,21 +200,6 @@ public enum HeapTags {
   public static func check(_ pointer: UInt, expected: UInt8, mode: HeapTagMode) -> Bool {
     mode == .noHardwareTags || tagOf(pointer) == expected & 15
   }
-}
-
-public struct AllocatorFlags: OptionSet, Equatable, Sendable {
-  public let rawValue: UInt8
-  public init(rawValue: UInt8) { self.rawValue = rawValue }
-  public static let sleepable = AllocatorFlags(rawValue: 1)
-  public static let anyContext = AllocatorFlags(rawValue: 2)
-}
-
-/// Exactly one context bit must be selected. Any other combination is invalid
-/// rather than silently becoming sleepable.
-public func allocatorContext(_ flags: AllocatorFlags) -> AllocatorContext? {
-  if flags == .sleepable { return .sleepable }
-  if flags == .anyContext { return .anyContext }
-  return nil
 }
 
 fileprivate enum JobChargeSlotState: UInt8 {

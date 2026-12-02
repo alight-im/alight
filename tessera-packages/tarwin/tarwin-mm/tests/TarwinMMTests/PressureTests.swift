@@ -59,7 +59,7 @@ func pressureTests() -> Bool {
     return false
   }
   var events = [JetsamEvent](repeating: JetsamEvent(), count: 2)
-  return events.withUnsafeMutableBufferPointer { table in
+  let boundedLedgerValid = events.withUnsafeMutableBufferPointer { table in
     var ledger = JetsamEventLedger(entries: table)
     guard let first = ledger.record(koid: 9, band: 0, bytes: 100, reason: .memoryPressure),
       let second = ledger.record(koid: 4, band: 2, bytes: 200, reason: .footprintLimit)
@@ -74,5 +74,26 @@ func pressureTests() -> Bool {
     guard let a = ledger.event(first), let b = ledger.event(second) else { return false }
     return first == 1 && second == 2 && a.koid == 9 && a.reason == .memoryPressure
       && b.koid == 4 && b.reason == .footprintLimit && ledger.event(99) == nil
+  }
+  guard boundedLedgerValid else { return false }
+
+  // Lookup remains correct when the ledger carries substantial accumulated
+  // history. Because serials are contiguous append-only evidence, every one of
+  // these reads is a direct indexed lookup rather than a scan over prior events.
+  var scaledEvents = [JetsamEvent](repeating: JetsamEvent(), count: 512)
+  return scaledEvents.withUnsafeMutableBufferPointer { table in
+    var ledger = JetsamEventLedger(entries: table)
+    for i in 0..<512 {
+      guard ledger.record(
+        koid: UInt64(i + 1), band: UInt8(i % 6), bytes: UInt64(i * 4096),
+        reason: i % 2 == 0 ? .memoryPressure : .footprintLimit) == UInt64(i + 1)
+      else { return false }
+    }
+    for i in 0..<512 {
+      guard let event = ledger.event(UInt64(i + 1)), event.koid == UInt64(i + 1),
+        event.band == UInt8(i % 6), event.bytes == UInt64(i * 4096)
+      else { return false }
+    }
+    return ledger.event(0) == nil && ledger.event(513) == nil && ledger.count() == 512
   }
 }

@@ -206,7 +206,9 @@ public enum FirmwareExit {
       public consuming func takePages() -> LoaderPages { pages }
     }
 
-    /// Choose separate virtual/physical positions with fresh firmware DRBG words.
+    /// Choose separate virtual/physical positions with fresh conditioned
+    /// platform-entropy words. The entropy sample is separate from the TBIB
+    /// boot seed and raw output is never used directly as a placement word.
     /// Platform admission must independently establish that every firmware
     /// RNG provider this discovery can select is trustworthy and seeded from
     /// a hardware entropy source. RAW support alone does not prove that fact.
@@ -216,14 +218,32 @@ public enum FirmwareExit {
       map: UnsafeMutableRawBufferPointer, into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
     ) -> Placement? {
       guard count > 0, count <= UInt.max >> 12, let allocate, let release,
-        validMapBuffers(map: map, regions: UnsafeBufferPointer(regions)),
-        let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor, scratch: map),
-        let va = virtualBase(region: virtualRegion, bytes: UInt64(count) << 12, alignment: alignment, word: sample)
+        validMapBuffers(map: map, regions: UnsafeBufferPointer(regions))
       else { return nil }
+      var entropy = InlineArray<64, UInt8>(repeating: 0)
+      let seeded = withUnsafeMutableBytes(of: &entropy) {
+        FirmwareRNG.readSeed(
+          locate, handles: handles, protocolFor: protocolFor, scratch: map, into: $0)
+      }
+      guard seeded else {
+        for i in 0..<64 { entropy[i] = 0 }
+        return nil
+      }
+      guard var randomness = withUnsafeBytes(of: &entropy, {
+        BootPlacementRandomness(seed: $0)
+      }) else {
+        for i in 0..<64 { entropy[i] = 0 }
+        return nil
+      }
+      for i in 0..<64 { entropy[i] = 0 }
+      defer { randomness.erase() }
       let bytes = UInt64(count) << 12
+      guard let va = virtualBase(
+        region: virtualRegion, bytes: bytes, alignment: alignment, word: randomness.word())
+      else { return nil }
       for _ in 0..<8 {
-        guard let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor, scratch: map),
-          let (n, _) = snapshot(map: map, into: &regions) else { return nil }
+        let sample = randomness.word()
+        guard let (n, _) = snapshot(map: map, into: &regions) else { return nil }
         guard let base = physicalBase(UnsafeBufferPointer(rebasing: regions[..<n]), bytes: bytes,
           alignment: alignment, word: sample) else { continue }
         var actual = base
@@ -294,6 +314,46 @@ public enum FirmwareExit {
     ) -> Int? {
       guard let protocolFor else { return nil }
       return readImageFile(image, protocolFor: protocolFor, path: path, into: output)
+    }
+
+    /// Measure, reserve and read one boot object while its file handle remains
+    /// open. The reserve callback normally allocates page-rounded loader memory
+    /// through this same firmware instance; it owns cleanup if a later read
+    /// fails and it does not itself release that allocation.
+    @unsafe public func readMeasuredBootFile(
+      path: UnsafeBufferPointer<UInt16>,
+      reserve: (UInt64) -> UnsafeMutableRawBufferPointer?
+    ) -> FirmwareFileRead? {
+      guard let protocolFor else { return nil }
+      return readImageFileMeasured(
+        image, protocolFor: protocolFor, path: path, reserve: reserve)
+    }
+
+    /// Read exactly the boot-set object named by an already durable protected
+    /// selection. A and B come from the loaded image's volume. Recovery comes
+    /// from the one distinct recovery file system, found by an exhaustive
+    /// handle scan using `handleScratch`; zero, multiple or partial inventory
+    /// is a refusal. Both scratch buffers are caller-owned fixed storage whose
+    /// lifetime only needs to cover this call; the file bytes are in the
+    /// returned reservation, never in either scratch buffer.
+    @unsafe public func readSelectedBootFile(
+      selection: ProtectedBootSelection,
+      pathScratch: UnsafeMutableBufferPointer<UInt16>,
+      handleScratch: UnsafeMutableRawBufferPointer,
+      reserve: (UInt64) -> UnsafeMutableRawBufferPointer?
+    ) -> FirmwareFileRead? {
+      guard let count = writeBootSetPath(selection, into: pathScratch),
+        let base = pathScratch.baseAddress, let usesRecovery = bootSetUsesRecoveryVolume(selection),
+        let protocolFor
+      else { return nil }
+      let path = UnsafeBufferPointer(start: base, count: count)
+      if usesRecovery {
+        guard let handles else { return nil }
+        return readRecoveryFileMeasured(
+          image, protocolFor: protocolFor, handles: handles, path: path,
+          scratch: handleScratch, reserve: reserve)
+      }
+      return readMeasuredBootFile(path: path, reserve: reserve)
     }
 
     /// Reserve a private EfiLoaderData extent while boot services are live.
