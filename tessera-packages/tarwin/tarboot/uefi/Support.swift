@@ -32,6 +32,28 @@ struct Arena {
   }
 }
 
+// The panic record is the first loader allocation of the boot (decision
+// BO-081). Its fresh-placement scan needs a firmware memory map before that
+// allocation exists, so that scan uses fixed image storage rather than pages
+// allocated from firmware. The storage is private to the scan and no handoff
+// memory ever names it.
+nonisolated(unsafe) private var panicMapScratch = InlineArray<16384, UInt64>(repeating: 0)
+nonisolated(unsafe) private var panicRegionScratch = InlineArray<2048, FirmwareRegion>(
+  repeating: .empty)
+
+/// Reserve this machine's panic-record region before any loader page is
+/// allocated for tarboot's ordinary working memory.
+func reserveFirstPanicRecord(
+  firmware: borrowing FirmwareBootServices
+) -> FirmwareBootServices.PanicRecordPages? {
+  withUnsafeMutableBytes(of: &panicMapScratch) { map in
+    withUnsafeMutableBytes(of: &panicRegionScratch) { raw in
+      var regions = raw.bindMemory(to: FirmwareRegion.self)
+      return firmware.reservePanicRecord(map: map, into: &regions)
+    }
+  }
+}
+
 /// Loader memory read as bytes.
 struct MemoryBytes: ByteSource {
   let raw: UnsafeRawBufferPointer

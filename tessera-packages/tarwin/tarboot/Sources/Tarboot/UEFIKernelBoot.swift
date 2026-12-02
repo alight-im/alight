@@ -249,10 +249,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   ///
   /// `initialBootInfo` supplies the producing train, the soft-reboot bit
   /// and any platform fields the composition cannot discover. The panic
-  /// record region is the composition's (decision BO-081): claimed before
-  /// any other allocation of this boot, named in the memory map, and stated
-  /// at offset 208 when the previous kernel left a record in it; a machine
-  /// that cannot keep one boots without. The other security bits are the composition's: Secure Boot
+  /// record region is the boot's own region (decision BO-081): named in the
+  /// memory map and stated at offset 208 when the previous kernel left a
+  /// record in it; a machine that cannot keep one boots without.
+  /// `preclaimedPanicRecord` is the result of that claim and must have been
+  /// made before any other loader allocation of the boot, as BO-081 requires;
+  /// the composition never allocates a replacement region itself. The other security bits are the composition's: Secure Boot
   /// from firmware, developer mode from the protected slot object, debug
   /// image from the signed boot configuration and standard installation from
   /// `standardInstallation`, asked once after the boot set was admitted. This composition itself supplies or
@@ -297,6 +299,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     platform: PlatformAdmission,
     protectedStore: inout Store,
     initialBootInfo: BootInfo,
+    preclaimedPanicRecord: FirmwareBootServices.PanicRecordPages?,
     positions: KernelPositions,
     eventLogPages: UInt,
     map: UnsafeMutableRawBufferPointer,
@@ -346,8 +349,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     let firmwareTablesBeforeBoot = inspectFirmwareTables(tables, in: preflightRegions)
 
     var info = initialBootInfo
-    let panicRecord = firmware.reservePanicRecord(map: map, into: &regions)
-    info.panicRecord = panicRecord?.previousRecord ?? 0
+    info.panicRecord = preclaimedPanicRecord?.previousRecord ?? 0
     info.uefiTable = firmware.systemTablePhysicalAddress()
     info.security = (info.security & ~UInt8(1)) | 1
     var splash: (base: UInt64, mode: DisplayMode)?
@@ -610,7 +612,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
         storage: handoffPages,
         archive: bootPair.archivePages,
         kernel: kernelPages,
-        panicRecord: panicRecord?.region)
+        panicRecord: preclaimedPanicRecord?.region)
     else { return .handoffPublicationRefused }
 
     return enterKernel(handoff) ? .entered : .kernelEntryFailed
