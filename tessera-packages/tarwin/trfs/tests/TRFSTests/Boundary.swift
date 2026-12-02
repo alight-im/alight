@@ -33,6 +33,31 @@ final class BoundaryTests: XCTestCase {
     XCTAssertTrue(scopedLookup(5, [98, 47, 98], true, storage: walk, lookup: lookup) == Walk.notDirectory)
   }
 
+  func testSymlinkExpansionPreservesAnOverlappingRemainder() {
+    let linkName = [UInt8]("ln".utf8)
+    let shortTarget = [UInt8]("a".utf8)
+    let remainder = [UInt8]("abcdef".utf8)
+    var seenRemainders: [[UInt8]] = []
+    let lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry = {
+      dir, name, targetOut in
+      let bytes = Array(name)
+      if dir == 5 && bytes == linkName {
+        for index in shortTarget.indices { targetOut[index] = shortTarget[index] }
+        return .symlink(20, shortTarget.count)
+      }
+      if dir == 5 && bytes == shortTarget { return .directory(6) }
+      if dir == 6 {
+        seenRemainders.append(bytes)
+        return bytes == remainder ? .file(42) : .missing
+      }
+      return .missing
+    }
+    XCTAssertEqual(
+      scopedLookup(5, [UInt8]("ln/abcdef".utf8), true, storage: walk, lookup: lookup),
+      .found(42))
+    XCTAssertEqual(seenRemainders, [remainder])
+  }
+
   func testExactDeepestPublicPathFitsTheWalkStorage() {
     var path: [UInt8] = []
     for _ in 0..<2047 { path.append(contentsOf: [97, 47]) }

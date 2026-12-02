@@ -62,9 +62,10 @@ private func bootMemoryMapValid(_ regions: [PhysicalRegion]) -> Bool {
 /// One complete, validated TBIB plus its physical memory map. Validation is
 /// intentionally the producer-side mirror of TarwinBoot.readHandoff: entries
 /// are ordered and disjoint, the boot-information type covers both the block
-/// and the map backing, the boot-set type covers the archive extent, and a
-/// nonempty TCG log is inside reserved or firmware-reclaimable memory. No
-/// partial writer exists: a failure produces no guest-visible object.
+/// and the map backing, the boot-set type covers the archive extent, the
+/// kernel's physical entry page is inside reserved memory, and a nonempty TCG
+/// log is inside reserved or firmware-reclaimable memory. No partial writer
+/// exists: a failure produces no guest-visible object.
 public struct TarwinBootHandoff {
   public let address: UInt64
   public let info: BootInfo
@@ -79,10 +80,16 @@ public struct TarwinBootHandoff {
     var blockCovered = false
     var mapCovered = false
     var archiveCovered = false
+    var kernelCovered = false
     var logCovered = info.logAddress == 0 && info.logSize == 0
     for region in regions {
       switch region.kind {
-      case 1, 4, 5:
+      case 1:
+        kernelCovered = kernelCovered || bootCovers(region, info.kernelPhysical, 4096)
+        if info.logSize != 0 && bootCovers(region, info.logAddress, info.logSize) {
+          logCovered = true
+        }
+      case 4, 5:
         if info.logSize != 0 && bootCovers(region, info.logAddress, info.logSize) {
           logCovered = true
         }
@@ -95,7 +102,7 @@ public struct TarwinBootHandoff {
         break
       }
     }
-    guard blockCovered, mapCovered, archiveCovered, logCovered else { return nil }
+    guard blockCovered, mapCovered, archiveCovered, kernelCovered, logCovered else { return nil }
     self.address = address
     self.info = info
     self.regions = regions
