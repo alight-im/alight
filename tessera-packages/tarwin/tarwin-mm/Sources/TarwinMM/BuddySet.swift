@@ -309,7 +309,7 @@ public struct LargeObjectAllocator: ~Copyable {
   private var tail = 0
   public let pageSize: Int
   private let policy: HeapTagPolicy
-  private let randomTag: (() -> UInt8)?
+  private let randomTag: MemoryTagEntropy?
   private var epoch: UInt64 = 0
   private var inFlight = false
   private var emptyHead = -1
@@ -322,7 +322,7 @@ public struct LargeObjectAllocator: ~Copyable {
 
   public init?(memory: UnsafeMutableRawBufferPointer,
     slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
-    policy: HeapTagPolicy = .noHardwareTags, randomTag: (() -> UInt8)? = nil)
+    policy: HeapTagPolicy = .noHardwareTags, randomTag: MemoryTagEntropy? = nil)
   {
     guard !slots.isEmpty, pageSize == 4096 || pageSize == 16384,
       let base = memory.baseAddress, UInt(bitPattern: base) % UInt(pageSize) == 0
@@ -339,6 +339,20 @@ public struct LargeObjectAllocator: ~Copyable {
     self.randomTag = randomTag
     self.emptyHead = 0
   }
+
+  #if !hasFeature(Embedded)
+    /// Hosted-test convenience; kernel composition uses explicit
+    /// `MemoryTagEntropy` function-pointer binding.
+    public init?(memory: UnsafeMutableRawBufferPointer,
+      slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
+      policy: HeapTagPolicy = .noHardwareTags,
+      randomTag randomTagClosure: @escaping () -> UInt8)
+    {
+      self.init(
+        memory: memory, slots: slots, pageSize: pageSize, policy: policy,
+        randomTag: MemoryTagEntropy(closure: randomTagClosure))
+    }
+  #endif
 
   private static func avalanche(_ input: UInt64) -> UInt64 {
     var value = input
@@ -543,7 +557,7 @@ public struct LargeObjectAllocator: ~Copyable {
     if policy == .synchronousMTE {
       guard let randomTag else { return nil }
       if !slots[selected].tagged {
-        slots[selected].tag = randomTag() & 15
+        slots[selected].tag = randomTag.drawTag() & 15
         slots[selected].tagged = true
       }
       let taggedValue = HeapTags.tag(
@@ -577,7 +591,7 @@ public struct LargeObjectAllocator: ~Copyable {
       guard let randomTag,
         HeapTags.check(presented, expected: slots[slot].tag, mode: .synchronousMTE)
       else { return false }
-      slots[slot].tag = HeapTags.retagged(slots[slot].tag, random: randomTag())
+      slots[slot].tag = HeapTags.retagged(slots[slot].tag, random: randomTag.drawTag())
     }
     unlinkActive(slot)
     slots[slot].active = false

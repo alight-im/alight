@@ -1,6 +1,7 @@
 import KCore
 
-/// A required or installation-policy-selected member of a boot set.
+/// A required, fixed-overlay-namespace or installation-policy-selected member
+/// of a boot set.
 public enum BootSetMemberRole: Equatable, Sendable {
   case kernel
   case configuration
@@ -9,6 +10,7 @@ public enum BootSetMemberRole: Equatable, Sendable {
   case libTessera
   case systemImageRoot
   case bootDriver(Int)
+  case deviceTreeOverlay(Int)
 }
 
 /// Why boot-set inventory authentication stopped. The loader never falls
@@ -22,6 +24,10 @@ public enum BootSetAuthenticationRefusal: Equatable, Sendable {
   case compressed(BootSetMemberRole)
   case malformed(BootSetMemberRole)
   case digestInvalid(BootSetMemberRole)
+  /// More than the bounded boot inventory's sixteen deterministic overlay
+  /// positions are present. Nothing in the archive is interpreted as overlay
+  /// authority in this case.
+  case tooManyDeviceTreeOverlays
   case scratchUnavailable
 }
 
@@ -39,13 +45,16 @@ public struct BootSetInventory {
   public private(set) var systemImageRoot: BootMember
   public private(set) var systemImageRootHash: InlineArray<32, UInt8>
   public private(set) var driverCount: Int
+  public private(set) var deviceTreeOverlayCount: Int
   private var drivers: InlineArray<16, BootMember>
+  private var deviceTreeOverlays: InlineArray<16, BootMember>
 
   init(
     kernel: BootMember, configuration: BootMember, initProcess: BootMember,
     deviceKitManager: BootMember, libTessera: BootMember, systemImageRoot: BootMember,
     systemImageRootHash: InlineArray<32, UInt8>, drivers: InlineArray<16, BootMember>,
-    driverCount: Int
+    driverCount: Int, deviceTreeOverlays: InlineArray<16, BootMember>,
+    deviceTreeOverlayCount: Int
   ) {
     self.kernel = kernel
     self.configuration = configuration
@@ -56,12 +65,21 @@ public struct BootSetInventory {
     self.systemImageRootHash = systemImageRootHash
     self.drivers = drivers
     self.driverCount = driverCount
+    self.deviceTreeOverlays = deviceTreeOverlays
+    self.deviceTreeOverlayCount = deviceTreeOverlayCount
   }
 
   /// The installation-policy boot-device driver at load-order `index`.
   public func bootDriver(_ index: Int) -> BootMember? {
     guard index >= 0, index < driverCount else { return nil }
     return drivers[index]
+  }
+
+  /// The authenticated device-tree overlay at deterministic application-order
+  /// `index` (the boot set's bytewise-sorted `dtoverlays/` order).
+  public func deviceTreeOverlay(_ index: Int) -> BootMember? {
+    guard index >= 0, index < deviceTreeOverlayCount else { return nil }
+    return deviceTreeOverlays[index]
   }
 }
 
@@ -105,6 +123,12 @@ private func sameRawPath(_ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointe
   return true
 }
 
+private func rawPathHasPrefix(_ raw: UnsafeRawBufferPointer, _ prefix: StaticString) -> Bool {
+  guard raw.count > prefix.utf8CodeUnitCount else { return false }
+  for i in 0..<prefix.utf8CodeUnitCount where raw[i] != prefix.utf8Start[i] { return false }
+  return true
+}
+
 private func archivePathEquals<S: ByteSource>(
   _ archive: S, offset: UInt64, length: UInt64, literal: StaticString
 ) -> Bool {
@@ -121,6 +145,15 @@ private func archivePathEqualsRaw<S: ByteSource>(
   return true
 }
 
+private func archivePathHasPrefix<S: ByteSource>(
+  _ archive: S, offset: UInt64, length: UInt64, prefix: StaticString
+) -> Bool {
+  let count = UInt64(prefix.utf8CodeUnitCount)
+  guard length > count else { return false }
+  for i in 0..<count where archive.byteAt(offset + i) != prefix.utf8Start[Int(i)] { return false }
+  return true
+}
+
 private func validDriverPolicy(_ driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>) -> Bool {
   guard !driverNames.isEmpty, driverNames.count <= 16 else { return false }
   for index in 0..<driverNames.count {
@@ -131,6 +164,7 @@ private func validDriverPolicy(_ driverNames: UnsafeBufferPointer<UnsafeRawBuffe
     if rawPathEquals(raw, "kernel") || rawPathEquals(raw, "boot.json")
       || rawPathEquals(raw, "tessera.init") || rawPathEquals(raw, "devicekit.manager")
       || rawPathEquals(raw, "LibTessera") || rawPathEquals(raw, "system.trfs.root")
+      || rawPathHasPrefix(raw, "dtoverlays/")
     {
       return false
     }
@@ -184,11 +218,15 @@ private func validMember(_ member: BootMember) -> BootMember {
 ///
 /// `archiveSignature` must authorize the complete immutable archive under
 /// the platform key chain before any archive content is interpreted.
-/// `memberDigest` must compare the BLAKE3-256 of the exact uncompressed
-/// payload extent with all 32 directory bytes in constant time. Digests are
-/// requested in deterministic role order: kernel, configuration, init,
-/// DeviceKit manager, LibTessera, system root, then drivers in load order.
-/// `scratch` is private exclusive loader storage of at least 4,096 bytes,
+/// Members below the fixed `dtoverlays/` namespace are the platform's
+/// device-tree overlays in bytewise archive-path order; at most sixteen are
+/// supported by this bounded no-allocation inventory. They share no path with
+/// a policy-named boot driver. `memberDigest` must compare the BLAKE3-256 of
+/// the exact uncompressed payload extent with all 32 directory bytes in
+/// constant time. Digests are requested in deterministic role order: kernel,
+/// configuration, init, DeviceKit manager, LibTessera, system root, drivers
+/// in load order, then overlays in application order. `scratch` is private
+/// exclusive loader storage of at least 4,096 bytes,
 /// disjoint from the archive, used only to copy `boot.json` once before
 /// parsing.
 @unsafe public func authenticateBootSet<S: ByteSource>(
@@ -210,6 +248,8 @@ private func validMember(_ member: BootMember) -> BootMember {
   var libTessera = emptyMember()
   var systemImageRoot = emptyMember()
   var drivers = InlineArray<16, BootMember>(repeating: emptyMember())
+  var overlays = InlineArray<16, BootMember>(repeating: emptyMember())
+  var overlayMatches = 0
 
   guard scanBootArchive(archive, visit: { entry in
     if archivePathEquals(
@@ -237,6 +277,12 @@ private func validMember(_ member: BootMember) -> BootMember {
     {
       systemImageRoot = entry.member
     }
+    if archivePathHasPrefix(
+      archive, offset: entry.pathOffset, length: entry.pathLength, prefix: "dtoverlays/")
+    {
+      if overlayMatches < 16 { overlays[overlayMatches] = entry.member }
+      overlayMatches += 1
+    }
     for index in 0..<driverNames.count
     where archivePathEqualsRaw(
       archive, offset: entry.pathOffset, length: entry.pathLength, raw: driverNames[index])
@@ -244,6 +290,7 @@ private func validMember(_ member: BootMember) -> BootMember {
       drivers[index] = entry.member
     }
   }) else { return .refused(.invalidArchive) }
+  guard overlayMatches <= 16 else { return .refused(.tooManyDeviceTreeOverlays) }
 
   let archiveSize = archive.byteCount()
   func failure(
@@ -262,6 +309,9 @@ private func validMember(_ member: BootMember) -> BootMember {
   for index in 0..<driverNames.count {
     if let error = failure(drivers[index], .bootDriver(index)) { return .refused(error) }
   }
+  for index in 0..<overlayMatches {
+    if let error = failure(overlays[index], .deviceTreeOverlay(index)) { return .refused(error) }
+  }
   guard configurationMember.size <= 4096 else { return .refused(.malformed(.configuration)) }
   guard scratch.count >= 4096, scratch.baseAddress != nil else { return .refused(.scratchUnavailable) }
 
@@ -276,6 +326,9 @@ private func validMember(_ member: BootMember) -> BootMember {
   if let error = digestFailure(systemImageRoot, .systemImageRoot) { return .refused(error) }
   for index in 0..<driverNames.count {
     if let error = digestFailure(drivers[index], .bootDriver(index)) { return .refused(error) }
+  }
+  for index in 0..<overlayMatches {
+    if let error = digestFailure(overlays[index], .deviceTreeOverlay(index)) { return .refused(error) }
   }
 
   var rootHash = InlineArray<32, UInt8>(repeating: 0)
@@ -298,6 +351,8 @@ private func validMember(_ member: BootMember) -> BootMember {
 
   var validDrivers = InlineArray<16, BootMember>(repeating: emptyMember())
   for index in 0..<driverNames.count { validDrivers[index] = validMember(drivers[index]) }
+  var validOverlays = InlineArray<16, BootMember>(repeating: emptyMember())
+  for index in 0..<overlayMatches { validOverlays[index] = validMember(overlays[index]) }
   let inventory = BootSetInventory(
     kernel: validMember(kernel),
     configuration: validMember(configurationMember),
@@ -307,7 +362,9 @@ private func validMember(_ member: BootMember) -> BootMember {
     systemImageRoot: validMember(systemImageRoot),
     systemImageRootHash: rootHash,
     drivers: validDrivers,
-    driverCount: driverNames.count)
+    driverCount: driverNames.count,
+    deviceTreeOverlays: validOverlays,
+    deviceTreeOverlayCount: overlayMatches)
   return .authenticated(AuthenticatedBootSet(inventory: inventory, configuration: configuration))
 }
 

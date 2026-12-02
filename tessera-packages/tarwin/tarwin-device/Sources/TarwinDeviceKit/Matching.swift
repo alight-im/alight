@@ -6,7 +6,7 @@ public enum MatchForm: Equatable, Sendable {
   case scalar(PropertyValue)
   case anyOf([PropertyValue])
   case range(UInt64, UInt64)
-  case mask(value: UInt64, bits: UInt64)
+  case mask(mask: UInt64, bits: UInt64)
   case prefix(String)
   case present
 
@@ -25,9 +25,9 @@ public enum MatchForm: Equatable, Sendable {
     case .range(let low, let high):
       guard let v = property?.numeric, low <= high else { return false }
       return v >= low && v <= high
-    case .mask(let value, let bits):
+    case .mask(let mask, let bits):
       guard let v = property?.numeric else { return false }
-      return v & bits == value & bits
+      return v & mask == bits
     case .prefix(let prefix):
       guard case .string(let s) = property else { return false }
       return s.hasPrefix(prefix)
@@ -81,7 +81,12 @@ public struct MatchDictionary: Equatable, Sendable {
       switch form {
       case .anyOf(let values): guard !values.isEmpty, values.count <= 64 else { return nil }
       case .range(let low, let high): guard low <= high else { return nil }
-      case .mask(_, let bits): guard bits != 0 else { return nil }
+      case .mask(let mask, let bits):
+        // Appendix A.2 names `mask` as the bit-selection value and `bits` as
+        // the exact result expected after masking. A nonzero mask with
+        // expected bits outside it can never match and is malformed input,
+        // not a driver intentionally matching nothing (DV-068).
+        guard mask != 0, bits & ~mask == 0 else { return nil }
       case .prefix(let p): guard !p.isEmpty, p.count <= 256 else { return nil }
       case .scalar, .present: break
       }

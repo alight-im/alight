@@ -361,3 +361,125 @@ private final class HeaderCountingArchive: ByteSource {
   #expect(counting.firstByteReads == 1)
   #expect(digestCount == 8)
 }
+
+@Test func bootSetInventoryAuthenticatesDeviceTreeOverlaysInArchiveOrder() {
+  let fixture = validInventoryDrivers()
+  var driverA = fixture.nvme
+  var driverB = fixture.ufs
+  let members = fixture.members + [
+    InventoryMember(path: "dtoverlays/aa-final", payload: [35, 36, 37]),
+    InventoryMember(path: "dtoverlays/10-second", payload: [33, 34]),
+    InventoryMember(path: "dtoverlays/02-first", payload: [32]),
+    InventoryMember(path: "zz-not-an-overlay", payload: [99]),
+  ]
+  let archive = inventoryArchive(extraMembers: members)
+  var digestCount = 0
+  let result = authenticateInventory(
+    archive, driverA: &driverA, driverB: &driverB, digestCount: &digestCount)
+
+  guard case .authenticated(let bootSet) = result else {
+    Issue.record("expected device-tree overlays to authenticate")
+    return
+  }
+  #expect(bootSet.inventory.deviceTreeOverlayCount == 3)
+  #expect(bootSet.inventory.deviceTreeOverlay(3) == nil)
+  #expect(digestCount == 11)
+  archive.data.withUnsafeBytes { bytes in
+    func payload(_ index: Int) -> [UInt8] {
+      guard let member = bootSet.inventory.deviceTreeOverlay(index),
+        let view = authenticatedBootMemberBytes(member, in: bytes)
+      else { return [] }
+      return Array(view)
+    }
+    #expect(payload(0) == [32])
+    #expect(payload(1) == [33, 34])
+    #expect(payload(2) == [35, 36, 37])
+  }
+}
+
+@Test func bootSetInventoryRejectsMalformedOverlayInventoryBeforeDigests() {
+  let fixture = validInventoryDrivers()
+  var driverA = fixture.nvme
+  var driverB = fixture.ufs
+  var members = fixture.members + [
+    InventoryMember(path: "dtoverlays/00-first", payload: [32]),
+    InventoryMember(path: "dtoverlays/01-compressed", payload: [33], compressed: true),
+  ]
+  var archive = inventoryArchive(extraMembers: members)
+  var digestCount = 0
+  let compressedResult = authenticateInventory(
+    archive, driverA: &driverA, driverB: &driverB, digestCount: &digestCount)
+  guard case .refused(let compressedRefusal) = compressedResult else {
+    Issue.record("expected compressed overlay refusal")
+    return
+  }
+  #expect(compressedRefusal == .compressed(.deviceTreeOverlay(1)))
+  #expect(digestCount == 0)
+
+  members.append(InventoryMember(path: "dtoverlays/01-compressed", payload: [33]))
+  members.append(InventoryMember(path: "dtoverlays/02-empty", payload: []))
+  archive = inventoryArchive(extraMembers: members)
+  let emptyResult = authenticateInventory(
+    archive, driverA: &driverA, driverB: &driverB, digestCount: &digestCount)
+  guard case .refused(let emptyRefusal) = emptyResult else {
+    Issue.record("expected empty overlay refusal")
+    return
+  }
+  #expect(emptyRefusal == .malformed(.deviceTreeOverlay(2)))
+  #expect(digestCount == 0)
+}
+
+@Test func bootSetInventoryRejectsOverlayDigestDamageInApplicationOrder() {
+  let fixture = validInventoryDrivers()
+  var driverA = fixture.nvme
+  var driverB = fixture.ufs
+  let members = fixture.members + [
+    InventoryMember(path: "dtoverlays/00-first", payload: [32]),
+    InventoryMember(path: "dtoverlays/01-second", payload: [33]),
+  ]
+  var archive = inventoryArchive(extraMembers: members)
+  let overlayName = ArchiveBytes(data: Array("dtoverlays/01-second".utf8), size: 20)
+  let overlay = findBootMember(archive, name: overlayName)
+  #expect(overlay.found)
+  archive.set(overlay.offset, value: archive.byteAt(overlay.offset) ^ 1)
+  var digestCount = 0
+  let result = authenticateInventory(
+    archive, driverA: &driverA, driverB: &driverB, digestCount: &digestCount)
+  guard case .refused(let refusal) = result else {
+    Issue.record("expected overlay digest refusal")
+    return
+  }
+  #expect(refusal == .digestInvalid(.deviceTreeOverlay(1)))
+  #expect(digestCount == 10)
+}
+
+@Test func bootSetInventoryRejectsExcessOverlaysAndDriverNamespaceCollision() {
+  let fixture = validInventoryDrivers()
+  var driverA = fixture.nvme
+  var overlayCollision = Array("dtoverlays/not-a-driver".utf8)
+  let archive = inventoryArchive(extraMembers: fixture.members)
+  var digestCount = 0
+  let collision = authenticateInventory(
+    archive, driverA: &driverA, driverB: &overlayCollision, digestCount: &digestCount)
+  guard case .refused(let collisionRefusal) = collision else {
+    Issue.record("expected overlay namespace collision refusal")
+    return
+  }
+  #expect(collisionRefusal == .invalidDriverPolicy)
+
+  var members = fixture.members
+  for index in 0..<17 {
+    let name = "dtoverlays/\(index < 10 ? "0" : "")\(index)"
+    members.append(InventoryMember(path: name, payload: [UInt8(index)]))
+  }
+  let crowded = inventoryArchive(extraMembers: members)
+  var driverB = fixture.ufs
+  let result = authenticateInventory(
+    crowded, driverA: &driverA, driverB: &driverB, digestCount: &digestCount)
+  guard case .refused(let refusal) = result else {
+    Issue.record("expected excess overlay refusal")
+    return
+  }
+  #expect(refusal == .tooManyDeviceTreeOverlays)
+  #expect(digestCount == 0)
+}
