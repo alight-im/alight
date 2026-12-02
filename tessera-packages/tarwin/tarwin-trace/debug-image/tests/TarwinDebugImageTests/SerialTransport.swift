@@ -176,6 +176,26 @@ private final class SerialTransportRig {
     unpackSerialReply(rig.model.sent) == "Text=ffff800000000000;Data=ffff800000100000")
 }
 
+@Test func serialTransportKeepsAcknowledgementsAndRefusesNoAcknowledgeMode() throws {
+  let rig = try #require(SerialTransportRig())
+  _ = rig.feed(serialRSPPacket("qSupported"))
+  rig.pollIdle(64)
+  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;vContSupported+")
+
+  let beforeNegotiation = rig.model.sent.count
+  _ = rig.feed(serialRSPPacket("QStartNoAckMode"))
+  rig.pollIdle(32)
+  let noAcknowledgeRefused = rig.transport.noAcknowledge
+  #expect(!noAcknowledgeRefused)
+  #expect(unpackSerialReply(Array(rig.model.sent[beforeNegotiation...])) == "")
+
+  let beforeRead = rig.model.sent.count
+  _ = rig.feed(serialRSPPacket("g"))
+  rig.pollIdle(32)
+  #expect(rig.model.sent[beforeRead] == 43)
+  #expect(unpackSerialReply(Array(rig.model.sent[beforeRead...])) == "abcd")
+}
+
 @Test func serialTransportDropsTheFirstByteWhenTheImageOrStopCannotConnect() throws {
   let rig = try #require(SerialTransportRig())
   _ = rig.feed(serialRSPPacket("g"), verifiedDebug: false)

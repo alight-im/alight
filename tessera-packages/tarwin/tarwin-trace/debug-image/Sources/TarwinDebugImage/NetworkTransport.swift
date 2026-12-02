@@ -71,7 +71,7 @@ public func receiveDebugNetworkTransportFrame(
     connect: {
       transport.connect(
         verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport,
-        stopAll: stopAll)
+        reliableTransport: true, stopAll: stopAll)
     },
     disconnect: {
       transport.disconnect(resumeAll: resumeAll)

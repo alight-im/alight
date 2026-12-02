@@ -32,7 +32,8 @@ private func runBytes(
   xmlByte: ((UInt64) -> UInt8?)? = nil,
   readMemoryOverride: ((UInt64) -> UInt8?)? = nil,
   textOffset: UInt64? = nil,
-  dataOffset: UInt64? = nil
+  dataOffset: UInt64? = nil,
+  reliableTransport: Bool = false
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
   var session = session
@@ -82,6 +83,7 @@ private func runBytes(
     },
     textOffset: textOffset,
     dataOffset: dataOffset,
+    reliableTransport: reliableTransport,
     send: { output.append($0) })
   return (result, output)
 }
@@ -140,6 +142,26 @@ func remoteProtocolAnswersLoadOffsetsOnlyWhenTheCompositionKnowsThem() {
   result = runBytes(packetBytes("qOffsets"), &machine, session: session, textOffset: 0)
   #expect(unpack(result.1) == "Text=0")
   result = runBytes(packetBytes("qOffsetsX"), &machine, session: session, textOffset: 1)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func noAcknowledgeModeIsOfferedAndAcceptedOnlyOnAReliableTransport() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  var result = runBytes(
+    packetBytes("qSupported"), &machine, session: session, reliableTransport: true)
+  #expect(
+    result.0 == .replied
+      && unpack(result.1) == "PacketSize=1000;vContSupported+;QStartNoAckMode+")
+
+  result = runBytes(packetBytes("QStartNoAckMode"), &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = runBytes(
+    packetBytes("QStartNoAckMode"), &machine, session: session, reliableTransport: true)
+  #expect(result.0 == .startedNoAcknowledge && unpack(result.1) == "OK")
+  result = runBytes(
+    packetBytes("QStartNoAckModeX"), &machine, session: session, reliableTransport: true)
   #expect(result.0 == .replied && unpack(result.1) == "")
 }
 
