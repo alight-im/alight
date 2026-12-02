@@ -325,6 +325,78 @@ private func withThermalZones<Result>(
   }
 }
 
+@Test func armedWakeSourceSurvivesSuspendProcessTeardownUntilDisarm() {
+  let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+  gate.initialize(to: WakeGate())
+  defer {
+    gate.deinitialize(count: 1)
+    gate.deallocate()
+  }
+
+  withWakeSources(2) { registry in
+    let interrupt = registry.register(owner: 7, device: 3, kind: .interrupt, pattern: nil)
+    #expect(interrupt != 0)
+    var scratchStorage = [UInt64](repeating: 0, count: registry.count)
+    scratchStorage.withUnsafeMutableBufferPointer { wakeScratch in
+      withWakeLocks(0) { locks in
+        withSystemSleepHarness(
+          nodes: 1, dependencies: [], gate: UnsafePointer(gate)
+        ) { controller, alarms in
+          let admission = controller.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, now: 0,
+            expired: { _ in Issue.record("unexpected wake-lock expiry") })
+          guard case .admitted(let token) = admission else {
+            Issue.record("suspend-to-idle was not admitted")
+            return
+          }
+
+          var platformArmed: [UInt64] = []
+          var platformDisarmed: [UInt64] = []
+          let result = controller.suspendWithPlatform(
+            token,
+            arm: { _, armedToken in
+              registry.armForSleep(
+                token: armedToken, scratch: wakeScratch,
+                arm: { source, _ in
+                  platformArmed.append(source.id)
+                  return true
+                },
+                disarm: { source, _ in platformDisarmed.append(source.id) })
+            },
+            sleep: { _ in true },
+            resume: { _ in true },
+            disarmAndDrain: { drainedToken in
+              registry.disarmForSleep(token: drainedToken) { source, _ in
+                platformDisarmed.append(source.id)
+                return true
+              }
+            },
+            parkSecondaryCPUs: { _, _ in true },
+            prepareMemorySelfRefresh: { true },
+            parkBootCPU: { _, parkedToken in
+              // Teardown is mandatory even while the machine depends on this
+              // source for wake. The registration must remain validatable
+              // until the platform disarm completes after resume.
+              registry.dropProcess(7)
+              #expect(registry.activate(id: interrupt)?.cause == .interrupt)
+              #expect(gate.pointee.signal(parkedToken, cause: .interrupt) {})
+            },
+            finishMemorySelfRefresh: {},
+            resumeSecondaryCPUs: {})
+
+          #expect(result == .finished(.wake(.interrupt)))
+          #expect(platformArmed == [interrupt])
+          #expect(platformDisarmed == [interrupt])
+          // Successful disarm completes the deferred teardown; no stale source
+          // can produce a later wake and the slot generation can safely recycle.
+          #expect(registry.source(id: interrupt) == nil)
+          #expect(registry.activate(id: interrupt) == nil)
+        }
+      }
+    }
+  }
+}
+
 @Test func connectedStandbyRequiresPeriodicWakeAndResumesInReverseDependencyOrder() {
   let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
   gate.initialize(to: WakeGate())

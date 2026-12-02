@@ -155,4 +155,44 @@ final class TimerPerformanceTests: XCTestCase {
     }
   }
 
+  /// Periodic catch-up is one division plus the same indexed-heap repair as
+  /// any rearm, even when each delivery is roughly a billion periods late.
+  /// The queue remains full and wake-source indexed, so the measured drain is
+  /// the complete scheduler-visible operation rather than a best-case fast
+  /// path. A loop over missed periods would make this measurement at least
+  /// nine orders of magnitude slower.
+  func testFullTimerQueuePeriodicCatchupBenchmark() throws {
+    let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+    let now = try XCTUnwrap(clock.read(counter: 0))
+    var slots = Array(repeating: TimerSlot(), count: 4_096)
+    slots.withUnsafeMutableBufferPointer { storage in
+      guard var queue = OneShotTimers(
+        storage: storage, identity: 4, domain: .boot, wakesSystem: true)
+      else { XCTFail("queue refused"); return }
+      for i in 0..<4_096 {
+        XCTAssertNotNil(queue.armPeriodic(
+          first: 1_000_000_000 + UInt64(i) * 1_000, period: 1_000,
+          at: now, tolerance: .strict, cookie: UInt64(i + 1), wakeSource: i % 2 == 0))
+      }
+      XCTAssertEqual(queue.count, 4_096)
+
+      var counter = UInt64(0)
+      var expirations = UInt64(0)
+      measure {
+        for _ in 0..<1_024 {
+          counter += 1_000_000_000_000
+          guard let sample = clock.read(counter: counter) else {
+            XCTFail("clock sample overflowed")
+            return
+          }
+          if let expiry = queue.takeExpiration(at: sample) {
+            expirations += expiry.expirations
+          }
+        }
+      }
+      XCTAssertGreaterThan(expirations, 0)
+      XCTAssertEqual(queue.count, 4_096)
+    }
+  }
+
 }

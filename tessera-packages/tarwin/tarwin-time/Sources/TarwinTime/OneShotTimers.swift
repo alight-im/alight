@@ -39,20 +39,45 @@ public struct TimerKey {
   fileprivate let index: Int
 }
 
-/// Backing for three indexed binary heaps over the same one-shot timers:
-/// earliest deadline for delivery, earliest end of slack for programming,
-/// and earliest end of slack among the timers individually marked as wake
-/// sources for suspend admission.
+/// Backing for three indexed binary heaps over the same armed one-shot and
+/// multi-shot timers: earliest deadline for delivery, earliest end of slack
+/// for programming, and earliest end of slack among the timers individually
+/// marked as wake sources for suspend admission.
 public struct TimerSlot {
   fileprivate var deadline: UInt64 = 0, latest: UInt64 = 0, generation: UInt64 = 0, cookie: UInt64 = 0
+  fileprivate var period: UInt64 = 0
   fileprivate var byStart = 0, byEnd = 0, byWakeEnd = 0
   fileprivate var startPosition = 0, endPosition = 0, wakeEndPosition = -1, next = -1
   fileprivate var wakeSource = false
   public init() {}
 }
 
-/// One clock domain per queue. `wakesSystem` is the queue's wake-source
-/// capability: when it is true, each timer carries its own explicit mark;
+/// One drained timer completion at the kernel-object boundary. For a periodic
+/// timer, `expirations` is the number of periods since the previous drained
+/// packet for that arming; `firedAt` is the instant on the timer's own clock
+/// at which this packet was delivered.
+/// `more` is true exactly while the same multi-shot timer remains armed for
+/// further packets. Port composition maps these fields onto LibTessera's
+/// completion kind Timer, result0, result1 and flags.MORE.
+public struct TimerExpiration: Equatable, Sendable {
+  public let cookie: UInt64
+  public let expirations: UInt64
+  public let firedAt: UInt64
+  public let more: Bool
+
+  public init(cookie: UInt64, expirations: UInt64, firedAt: UInt64, more: Bool) {
+    self.cookie = cookie
+    self.expirations = expirations
+    self.firedAt = firedAt
+    self.more = more
+  }
+}
+
+/// One clock domain per queue, holding one-shot and multi-shot timers. The
+/// OneShotTimers name is retained as the established public type name from the
+/// original one-shot-only interface; periodic arming does not change storage,
+/// cancellation-key or wake-source ownership. `wakesSystem` is the queue's
+/// wake-source capability: when it is true, each timer carries its own explicit mark;
 /// when it is false no timer in the queue is a wake source. Keep the initialized
 /// backing pinned and exclusive, with timer creation, cancellation, clock
 /// updates, IRQ dispatch and hardware rearming serialized by the owning
@@ -185,6 +210,37 @@ public struct OneShotTimers: ~Copyable {
     slots[i].latest = Self.windowEnd(deadline, now: current, tolerance: tolerance, slack: slack)
     slots[i].cookie = cookie
     slots[i].generation = nextGeneration
+    slots[i].period = 0
+    slots[i].wakeSource = wakesSystem && (wakeSource ?? false)
+    let key = TimerKey(owner: owner, generation: nextGeneration, index: i)
+    nextGeneration &+= 1 // zero permanently closes this queue to new timers
+    repair(i, from: count, size: count + 1, end: false)
+    repair(i, from: count, size: count + 1, end: true)
+    count += 1
+    if slots[i].wakeSource { insertWake(i) }
+    return key
+  }
+
+  /// Arm a multi-shot timer whose deadlines keep the exact phase
+  /// `first + n * period`. Period is also the interval used for the class
+  /// slack cap, so a long lead time before the first shot cannot loosen the
+  /// steady-state coalescing contract. The cancellation key and queue storage
+  /// rules are exactly those of arm.
+  public mutating func armPeriodic(
+    first: UInt64, period: UInt64, at now: SystemTime, tolerance: TimerTolerance,
+    slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil
+  ) -> TimerKey? {
+    guard period != 0, cookie != 0, free >= 0, nextGeneration != 0,
+      let current = domain.value(in: now), wakeSource != true || wakesSystem
+    else { return nil }
+    let i = free
+    free = slots[i].next
+    slots[i].deadline = first
+    slots[i].latest = Self.windowEnd(
+      first, now: current, tolerance: tolerance, slack: slack, interval: period)
+    slots[i].cookie = cookie
+    slots[i].generation = nextGeneration
+    slots[i].period = period
     slots[i].wakeSource = wakesSystem && (wakeSource ?? false)
     let key = TimerKey(owner: owner, generation: nextGeneration, index: i)
     nextGeneration &+= 1 // zero permanently closes this queue to new timers
@@ -206,6 +262,7 @@ public struct OneShotTimers: ~Copyable {
     if last < count { repair(at(count, true), from: last, size: count, end: true) }
     slots[i].generation = 0
     slots[i].cookie = 0
+    slots[i].period = 0
     slots[i].next = free
     free = i
   }
@@ -226,6 +283,38 @@ public struct OneShotTimers: ~Copyable {
     let isWakeSource = wakesSystem && (wakeSource ?? wasWakeSource)
     slots[i].deadline = deadline
     slots[i].latest = Self.windowEnd(deadline, now: current, tolerance: tolerance, slack: slack)
+    slots[i].period = 0
+    slots[i].wakeSource = isWakeSource
+    repair(i, from: slots[i].startPosition, size: count, end: false)
+    repair(i, from: slots[i].endPosition, size: count, end: true)
+    if wasWakeSource, isWakeSource {
+      repairWake(i, from: slots[i].wakeEndPosition, size: wakeCount)
+    } else if wasWakeSource {
+      removeWake(i)
+    } else if isWakeSource {
+      insertWake(i)
+    }
+    return true
+  }
+
+  /// Replace any pending arming with a multi-shot phase. The cancellation key
+  /// and wake-source mark survive exactly as they do across rearm; switching
+  /// between one-shot and periodic modes replaces the pending arming without
+  /// changing timer object identity.
+  public mutating func rearmPeriodic(
+    _ key: TimerKey, first: UInt64, period: UInt64, at now: SystemTime,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> Bool {
+    guard period != 0, owns(key), let current = domain.value(in: now),
+      wakeSource != true || wakesSystem
+    else { return false }
+    let i = key.index
+    let wasWakeSource = slots[i].wakeSource
+    let isWakeSource = wakesSystem && (wakeSource ?? wasWakeSource)
+    slots[i].deadline = first
+    slots[i].latest = Self.windowEnd(
+      first, now: current, tolerance: tolerance, slack: slack, interval: period)
+    slots[i].period = period
     slots[i].wakeSource = isWakeSource
     repair(i, from: slots[i].startPosition, size: count, end: false)
     repair(i, from: slots[i].endPosition, size: count, end: true)
@@ -240,9 +329,11 @@ public struct OneShotTimers: ~Copyable {
   }
 
   private static func windowEnd(
-    _ deadline: UInt64, now: UInt64, tolerance: TimerTolerance, slack: UInt64?
+    _ deadline: UInt64, now: UInt64, tolerance: TimerTolerance, slack: UInt64?,
+    interval: UInt64? = nil
   ) -> UInt64 {
-    let cap = tolerance.limit(interval: deadline > now ? deadline - now : 0)
+    let measured = interval ?? (deadline > now ? deadline - now : 0)
+    let cap = tolerance.limit(interval: measured)
     return deadline + min(min(slack ?? cap, cap), UInt64.max - deadline)
   }
 
@@ -286,15 +377,68 @@ public struct OneShotTimers: ~Copyable {
     }
   }
 
-  /// Drain after resume or from an awake CPU only. Recheck the clock rather
-  /// than delivering on an old comparator or an early/spurious wakeup.
-  public mutating func takeDue(at now: SystemTime) -> UInt64? {
+  /// Advance a live periodic slot past every phase expiry at or before
+  /// `current`, keeping the exact phase rather than reanchoring at delivery.
+  /// The caller has already established `current >= deadline`, so the division
+  /// cannot wrap. If the next phase is not representable in the clock's UInt64
+  /// nanosecond range this is the final packet and the slot is removed by the
+  /// caller; no timer may become a zero-time infinite interrupt source.
+  private mutating func requeuePeriodic(_ i: Int, current: UInt64) -> (expirations: UInt64, more: Bool) {
+    let deadline = slots[i].deadline
+    let period = slots[i].period
+    var expirations = (current - deadline) / period
+    let countable = expirations != UInt64.max
+    if countable { expirations += 1 }
+
+    var more = false
+    if countable {
+      let advance = expirations.multipliedReportingOverflow(by: period)
+      if !advance.overflow {
+        let next = deadline.addingReportingOverflow(advance.partialValue)
+        if !next.overflow, next.partialValue > current {
+          let slackWidth = slots[i].latest - deadline
+          let nextDeadline = next.partialValue
+          slots[i].deadline = nextDeadline
+          slots[i].latest = nextDeadline + min(slackWidth, UInt64.max - nextDeadline)
+          repair(i, from: slots[i].startPosition, size: count, end: false)
+          repair(i, from: slots[i].endPosition, size: count, end: true)
+          if slots[i].wakeSource {
+            repairWake(i, from: slots[i].wakeEndPosition, size: wakeCount)
+          }
+          more = true
+        }
+      }
+    }
+    return (expirations, more)
+  }
+
+  /// Drain one due timer after resume or from an awake CPU only. Recheck the
+  /// clock rather than delivering on an old comparator or an early/spurious
+  /// wakeup. A one-shot timer is removed. A periodic timer instead advances
+  /// by the whole number of expired periods in constant time, so a long sleep
+  /// or an overloaded consumer cannot make interrupt cost proportional to
+  /// missed periods.
+  public mutating func takeExpiration(at now: SystemTime) -> TimerExpiration? {
     guard count > 0, let current = domain.value(in: now) else { return nil }
     let i = at(0, false)
     guard current >= slots[i].deadline else { return nil }
     let cookie = slots[i].cookie
-    remove(i)
-    return cookie
+    if slots[i].period == 0 {
+      remove(i)
+      return TimerExpiration(cookie: cookie, expirations: 1, firedAt: current, more: false)
+    }
+    let periodic = requeuePeriodic(i, current: current)
+    if !periodic.more { remove(i) }
+    return TimerExpiration(
+      cookie: cookie, expirations: periodic.expirations, firedAt: current,
+      more: periodic.more)
+  }
+
+  /// Compatibility view for one-shot-only composition: the cookie of the
+  /// next drained expiry. New timer-object composition uses takeExpiration so
+  /// periodic expiration counts and the multi-shot flag cannot be dropped.
+  public mutating func takeDue(at now: SystemTime) -> UInt64? {
+    takeExpiration(at: now)?.cookie
   }
 
   /// Drain due timers in deadline order into caller storage, bounded exactly
@@ -306,6 +450,20 @@ public struct OneShotTimers: ~Copyable {
     var written = 0
     while written < output.count, let cookie = takeDue(at: now) {
       output[written] = cookie
+      written += 1
+    }
+    return written
+  }
+
+  /// Drain complete expiry records in deadline order into caller storage.
+  /// This is the bounded form timer-object port composition uses when it can
+  /// post more than a bare cookie.
+  @unsafe public mutating func takeExpirationBatch(
+    at now: SystemTime, into output: UnsafeMutableBufferPointer<TimerExpiration>
+  ) -> Int {
+    var written = 0
+    while written < output.count, let expiry = takeExpiration(at: now) {
+      output[written] = expiry
       written += 1
     }
     return written

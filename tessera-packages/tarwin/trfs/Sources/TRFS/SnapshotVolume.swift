@@ -93,7 +93,12 @@ public enum TrfsNodeKind: UInt8 {
 }
 
 public enum TrfsRenameMode { case noReplace, replace, exchange }
-public enum TrfsResizeResult: Equatable { case ok, busy, outOfRange, failed }
+public enum TrfsResizeResult: Equatable { case ok, busy, outOfRange, noSpace, failed }
+/// Classifies the root cause of the most recent failed publication attempt.
+/// The distinction is observable at the capability boundary: running out of
+/// never-reused v1 sectors is NoSpace, while media and integrity failures are
+/// operation failures. Every attempted mutation starts a fresh diagnosis.
+public enum TrfsVolumeFailure: Equatable { case spaceExhausted, media }
 /// One live directory entry in a selected immutable snapshot. IDs remain
 /// volume-local facts, never capabilities; the namespace layer checks rights
 /// before exposing or resolving them.
@@ -112,6 +117,14 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   private let io: M, page: UnsafeMutableRawBufferPointer
   private var state: Anchor?, next: UInt64 = 0, readonly = false, incarnation: UInt64 = 0
   private var systemAttempted = false
+  /// Diagnosis of the most recent mutating publication attempt on this
+  /// serialized volume value. It is meaningful immediately after that attempt
+  /// fails; read-only operations do not consume or rearm it.
+  public private(set) var lastFailure: TrfsVolumeFailure?
+  mutating func beginMutation() { lastFailure = nil }
+  private mutating func noteFailure(_ failure: TrfsVolumeFailure) {
+    if lastFailure == nil { lastFailure = failure }
+  }
   private var p: UnsafeRawBufferPointer { .init(page) }
   private static var anchorMagic: UInt64 { 0x0001_0000_5346_5254 }  // TRFS, v1 at byte 6
   private static var nodeMagic: UInt64 { 0x0001_0000_4e46_5254 }  // TRFN
@@ -131,7 +144,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     for i in from..<to where page[i] != 0 { return false }
     return true
   }
-  private func publish(_ a: Anchor) -> Bool {
+  private mutating func publish(_ a: Anchor) -> Bool {
     clear()
     page.put(0, Self.anchorMagic)
     page.put(8, a.generation)
@@ -139,11 +152,20 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     page.put(24, io.blocks)
     a.head.put(page, 32)
     TrfsSHA256.hash(.init(rebasing: p[..<4064])).put(page, 4064)
-    return io.write(a.generation & 1, from: p) && io.flush()
+    if !io.write(a.generation & 1, from: p) {
+      noteFailure(.media)
+      return false
+    }
+    if !io.flush() {
+      noteFailure(.media)
+      return false
+    }
+    return true
   }
   /// Format only provisioned zero anchors. Ordinary mount never formats.
   public mutating func formatBlank() -> Bool {
     guard !systemAttempted, state == nil, incarnation < .max else { return false }
+    beginMutation()
     for slot in UInt64(0)...1 {
       guard io.read(slot, into: page), blank(0, 4096) else { return false }
     }
@@ -421,9 +443,19 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     }
   }
   private mutating func appendPage(_ bytes: UnsafeRawBufferPointer) -> TrfsSnapshot? {
-    guard next < io.blocks, bytes.count == 4096 else { return nil }
+    guard bytes.count == 4096 else { return nil }
+    guard next < io.blocks else {
+      noteFailure(.spaceExhausted)
+      return nil
+    }
     let r = TrfsSnapshot(next, TrfsSHA256.hash(bytes))
-    guard r.digest != .zero, io.write(next, from: bytes) else { return nil }
+    // A zero digest is reserved as the format's empty-reference sentinel; this
+    // rejection is a format invariant, not evidence of a media failure.
+    guard r.digest != .zero else { return nil }
+    guard io.write(next, from: bytes) else {
+      noteFailure(.media)
+      return nil
+    }
     next += 1
     return r
   }
@@ -454,11 +486,16 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     // An indeterminate anchor write/flush requires a fresh mount. In
     // particular don't reuse blocks on the basis of an old in-memory head.
     state = nil
-    guard io.flush(), publish(a) else { return false }
+    guard io.flush() else {
+      noteFailure(.media)
+      return false
+    }
+    guard publish(a) else { return false }
     state = a
     return true
   }
   public mutating func create(_ parent: UInt64, name: [UInt8], kind: TrfsNodeKind) -> UInt64? {
+    beginMutation()
     guard kind != .symlink, let a = writable, lookup(parent, name: name, in: a.head) == .absent
     else { return nil }
     let id = next
@@ -469,6 +506,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   }
   /// Publish target, inode and name together. Targets may be dangling.
   public mutating func createSymlink(_ parent: UInt64, name: [UInt8], target: [UInt8]) -> UInt64? {
+    beginMutation()
     guard let a = writable, Self.validTarget(target),
       lookup(parent, name: name, in: a.head) == .absent
     else { return nil }
@@ -494,6 +532,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8],
     mode: TrfsRenameMode = .noReplace
   ) -> Bool {
+    beginMutation()
     guard let a = writable, let id = nonDirectory(lookup(parent, name: name, in: a.head))
     else { return false }
     // Replacing or exchanging a name with itself is already in its only
@@ -528,6 +567,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   public mutating func moveDirectory(
     _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8]
   ) -> Bool {
+    beginMutation()
     guard let a = writable, case .directory(let id) = lookup(parent, name: name, in: a.head),
       id != 1, lookup(dir, name: dest, in: a.head) == .absent,
       inode(dir, a.head)?.0 == .directory
@@ -550,6 +590,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   }
 
   public mutating func unlinkFile(_ parent: UInt64, name: [UInt8]) -> Bool {
+    beginMutation()
     guard let a = writable, nonDirectory(lookup(parent, name: name, in: a.head)) != nil,
       let removed = append(a.head, tag: 1, id: parent, name: name)
     else { return false }
@@ -562,6 +603,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   public mutating func unlinkDirectory(
     _ parent: UInt64, name: [UInt8], recursive: Bool = false
   ) -> Bool {
+    beginMutation()
     guard let a = writable, case .directory(let root) = lookup(parent, name: name, in: a.head),
       root != 1
     else { return false }
@@ -625,6 +667,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// sectors. A leading barrier invalidates every older destination mapping;
   /// cloned references are newer than it and future writes copy-on-write.
   public mutating func cloneFile(_ destination: UInt64, from source: UInt64) -> Bool {
+    beginMutation()
     guard let a = writable, let size = length(source, in: a.head), length(destination, in: a.head) != nil
     else { return false }
     if destination == source { return true }
@@ -659,6 +702,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   public mutating func resize(
     _ file: UInt64, to size: UInt64, limit: UInt64, isUnmapped: (Range<UInt64>) -> Bool
   ) -> TrfsResizeResult {
+    beginMutation()
     guard size <= limit else { return .outOfRange }
     guard let a = writable, let old = length(file, in: a.head) else { return .failed }
     if old == size { return .ok }
@@ -674,16 +718,16 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
           for i in tail..<4096 { page[i] = 0 }
           guard let blob = appendPage(p),
             let map = append(head, tag: 3, id: file, key: index, blob: blob)
-          else { return .failed }
+          else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
           head = map
         }
       }
       guard let barrier = append(head, tag: 4, id: file, key: index + (tail == 0 ? 0 : 1))
-      else { return .failed }
+      else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
       head = barrier
     }
     guard let inode = append(head, tag: 2, id: file, value: size, kind: 1), commit(inode, a)
-    else { return .failed }
+    else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
     return .ok
   }
   /// True only when a live mapping exists. Absence and a hole suppressed by
@@ -699,6 +743,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Every page and mapping in the range is published under one anchor, so a
   /// crash or media failure cannot expose a prefix of the allocation.
   mutating func allocateZeroPages(_ file: UInt64, first index: UInt64, count: UInt64) -> Bool {
+    beginMutation()
     guard count != 0, count - 1 <= UInt64.max - index, let a = writable,
       length(file, in: a.head) != nil
     else { return false }
@@ -728,6 +773,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     _ file: UInt64, index: UInt64, bytes: UnsafeRawBufferPointer,
     expected: TrfsPublication
   ) -> Bool {
+    beginMutation()
     guard let a = writable, publication == expected, let size = length(file, in: a.head),
       bytes.count > 0, bytes.count <= 16384, index <= (.max - UInt64(bytes.count)) / 4096
     else { return false }
@@ -771,6 +817,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Clone an issued snapshot in O(1), retaining the allocation high-water
   /// mark. The caller binds roots to the same volume and authorizes rollback.
   public mutating func branch(from root: TrfsSnapshot) -> Bool {
+    beginMutation()
     guard let a = writable, root.valid(before: a.tail), root == .empty || record(root) else {
       return false
     }

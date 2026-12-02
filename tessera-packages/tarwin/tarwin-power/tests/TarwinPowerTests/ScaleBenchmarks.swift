@@ -374,25 +374,37 @@ final class PowerScaleBenchmarkTests: XCTestCase {
 
   /// Suspend arming and audit enumerate live wake sources. They must not scan
   /// the much larger fixed registration capacity for a single active source.
-  func testWakeSourceEnumerationCostDoesNotGrowWithTableCapacity() {
+  /// The measured operation programs and then disarms that source through the
+  /// registry's explicit sleep-armed state, using scratch pinned outside the
+  /// measurement just as the kernel does.
+  func testWakeSourceSleepProgramCostDoesNotGrowWithTableCapacity() {
     func measure(_ capacity: Int) -> UInt64 {
       withWakeSources(capacity) { registry in
         let id = registry.register(owner: 1, device: 2, kind: .interrupt, pattern: nil)
         XCTAssertNotEqual(id, 0)
         var seen = 0
-        let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
-          registry.forEachSource { _ in seen &+= 1 }
+        registry.forEachSource { _ in seen &+= 1 }
+        XCTAssertEqual(seen, 1)
+        var scratchStorage = [UInt64](repeating: 0, count: registry.count)
+        return scratchStorage.withUnsafeMutableBufferPointer { scratch in
+          var failures = 0
+          let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+            if !registry.armForSleep(
+              token: 1, scratch: scratch, arm: { _, _ in true }, disarm: { _, _ in })
+              || !registry.disarmForSleep(token: 1, disarm: { _, _ in true })
+            { failures &+= 1 }
+          }
+          XCTAssertEqual(failures, 0)
+          return measured.min()!
         }
-        XCTAssertEqual(seen, 4_000)
-        return measured.min()!
       }
     }
     let small = measure(64)
     let large = measure(1_024)
-    print("wake-source enumeration quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    print("wake-source sleep-program quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
     XCTAssertLessThanOrEqual(
       large, small * 3,
-      "wake-source enumeration cost grew from \(small) to \(large) ns per batch when capacity grew")
+      "wake-source sleep-program cost grew from \(small) to \(large) ns per batch when capacity grew")
   }
 
   /// Process teardown follows the victim owner's hash chain rather than all

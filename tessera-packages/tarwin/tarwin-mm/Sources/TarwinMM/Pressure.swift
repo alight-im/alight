@@ -156,6 +156,14 @@ public struct JetsamEventLedger: ~Copyable {
     return serial
   }
 
+  /// Whether one subsequent `record` for this exact candidate can succeed in
+  /// the caller's serialized jetsam operation. Jetsam enforcement uses this
+  /// before terminating a process: §13.10 admits no state in which the
+  /// process is gone but its required event could not even be represented.
+  public borrowing func canRecord(koid: UInt64, band: UInt8) -> Bool {
+    koid != 0 && band < 6 && used < entries.count && nextSerial != 0
+  }
+
   public borrowing func event(_ serial: UInt64) -> JetsamEvent? {
     // Serials are append-only and contiguous from one. The ledger never
     // rewrites entries, so lookup is direct evidence rather than a scan
@@ -244,6 +252,8 @@ public func enforceFootprintLimit(
 ) -> FootprintLimitOutcome {
   guard exceedsFootprint(candidate.band, bytes: candidate.bytes, limit: limit)
   else { return .withinLimit }
+  guard events.canRecord(koid: candidate.koid, band: candidate.band)
+  else { return .eventRecordingFailed(candidate.koid) }
   guard terminate(candidate) else { return .terminationDidNotApply(candidate.koid) }
   guard let serial = events.record(
     koid: candidate.koid, band: candidate.band, bytes: candidate.bytes,
@@ -274,7 +284,14 @@ public func criticalPressureAction(
   terminate: (PressureCandidate) -> Bool
 ) -> CriticalPressureOutcome {
   guard freeMemory <= criticalThreshold else { return .aboveCritical }
-  guard let victim = victims.removeVictim() else { return .panicMisconfigured }
+  guard let victim = victims.victim() else { return .panicMisconfigured }
+  guard events.canRecord(koid: victim.koid, band: victim.band)
+  else { return .eventRecordingFailed(victim.koid) }
+  // The victim query and consumption are inside the caller's one serialized
+  // step, so this cannot select a different process. Consumption still happens
+  // before termination, preventing a second pass from choosing the victim
+  // while the termination callback is in progress.
+  _ = victims.removeVictim()
   guard terminate(victim) else { return .terminationDidNotApply(victim.koid) }
   guard let serial = events.record(
     koid: victim.koid, band: victim.band, bytes: victim.bytes, reason: .memoryPressure)

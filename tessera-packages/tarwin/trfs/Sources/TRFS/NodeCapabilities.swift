@@ -48,6 +48,7 @@ public enum TrfsNamespaceError: Error, Equatable {
   case protectedNode
   case unsupported
   case busy
+  case noSpace
   case operationFailed
   case damaged
 }
@@ -123,6 +124,9 @@ public struct TrfsNamespace {
   }
   private func capability(object: UInt64, rights: UInt64) -> TrfsNodeCapability {
     TrfsNodeCapability(volume: volume, mount: mount, object: object, rights: rights)
+  }
+  private func mutationError<M: TrfsMedia>(_ volumeIO: borrowing TrfsVolume<M>) -> TrfsNamespaceError {
+    volumeIO.lastFailure == .spaceExhausted ? .noSpace : .operationFailed
   }
   private func component(_ name: [UInt8]) -> Bool {
     guard !name.isEmpty, name.count <= 255 else { return false }
@@ -243,7 +247,7 @@ public struct TrfsNamespace {
     case .directory, .symlink: return .failure(.alreadyExists)
     }
     guard let object = volumeIO.create(directory.object, name: name, kind: kind) else {
-      return .failure(.operationFailed)
+      return .failure(mutationError(volumeIO))
     }
     return .success(capability(object: object, rights: rights))
   }
@@ -267,7 +271,7 @@ public struct TrfsNamespace {
     case .file, .directory, .symlink: return .failure(.alreadyExists)
     }
     guard let object = volumeIO.createSymlink(directory.object, name: name, target: target)
-    else { return .failure(.operationFailed) }
+    else { return .failure(mutationError(volumeIO)) }
     return .success(capability(object: object, rights: rights))
   }
 
@@ -336,12 +340,12 @@ public struct TrfsNamespace {
     case .absent: return .notFound
     case .file(let object), .symlink(let object):
       guard !protectedObjects.contains(object) else { return .protectedNode }
-      return volumeIO.unlinkFile(directory.object, name: name) ? nil : .operationFailed
+      return volumeIO.unlinkFile(directory.object, name: name) ? nil : mutationError(volumeIO)
     case .directory(let object):
       guard !protectedObjects.contains(object) else { return .protectedNode }
       if recursive, directory.rights & TrfsRights.traverse == 0 { return .accessDenied }
       return volumeIO.unlinkDirectory(directory.object, name: name, recursive: recursive)
-        ? nil : .operationFailed
+        ? nil : mutationError(volumeIO)
     }
   }
 
@@ -403,11 +407,11 @@ public struct TrfsNamespace {
       guard mode != .exchange, case .absent = destination else { return .unsupported }
       return volumeIO.moveDirectory(
         fromDirectory.object, name: fromName, to: toDirectory.object, as: toName)
-        ? nil : .operationFailed
+        ? nil : mutationError(volumeIO)
     }
     return volumeIO.moveFile(
       fromDirectory.object, name: fromName, to: toDirectory.object, as: toName, mode: mode)
-      ? nil : .operationFailed
+      ? nil : mutationError(volumeIO)
   }
 
   /// Open a file Node into a nameless data capability. Truncation is committed
@@ -440,6 +444,7 @@ public struct TrfsNamespace {
       case .ok: break
       case .busy: return .failure(.busy)
       case .outOfRange: return .failure(.outOfRange)
+      case .noSpace: return .failure(.noSpace)
       case .failed: return .failure(.operationFailed)
       }
     }
@@ -501,7 +506,7 @@ public struct TrfsNamespace {
     guard let count = TrfsFileData.write(
       volume: &volumeIO, file: file.object, offset: offset, bytes: bytes, mergePage: mergePage),
       count == bytes.count
-    else { return .failure(.operationFailed) }
+    else { return .failure(mutationError(volumeIO)) }
     if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
     return .success(count)
   }
@@ -531,7 +536,7 @@ public struct TrfsNamespace {
     guard let count = TrfsFileData.write(
       volume: &volumeIO, file: file.object, offset: offset, buffers: buffers,
       mergePage: mergePage), UInt64(count) == total
-    else { return .failure(.operationFailed) }
+    else { return .failure(mutationError(volumeIO)) }
     if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
     return .success(count)
   }
@@ -557,7 +562,7 @@ public struct TrfsNamespace {
     return TrfsFileData.allocate(
       volume: &volumeIO, file: file.object, offset: offset, length: length,
       options: options, mergePage: mergePage)
-      ? nil : .operationFailed
+      ? nil : mutationError(volumeIO)
   }
 
   public func resizeFile<M: TrfsMedia>(
@@ -570,6 +575,7 @@ public struct TrfsNamespace {
     case .ok: return nil
     case .busy: return .busy
     case .outOfRange: return .outOfRange
+    case .noSpace: return .noSpace
     case .failed: return .operationFailed
     }
   }
@@ -586,7 +592,7 @@ public struct TrfsNamespace {
     guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(source.object, in: snapshot)
     else { return .damaged }
     guard size <= limit else { return .outOfRange }
-    return volumeIO.cloneFile(destination.object, from: source.object) ? nil : .operationFailed
+    return volumeIO.cloneFile(destination.object, from: source.object) ? nil : mutationError(volumeIO)
   }
 
   public func syncFile<M: TrfsMedia>(
