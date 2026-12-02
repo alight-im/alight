@@ -2,7 +2,7 @@ import Testing
 import TarwinArchX64
 
 @Test func namedFeaturesRequireEveryCpuidBit() {
-  var snapshot = [UInt64](repeating: 0, count: 28)
+  var snapshot = [UInt64](repeating: 0, count: 32)
   snapshot[0] = 13
   snapshot[4] = 0x80000007
   let required = [
@@ -37,7 +37,7 @@ import TarwinArchX64
 }
 
 @Test func mandatoryCompleteRequiresExactHypervisorEvidence() {
-  var snapshot = [UInt64](repeating: 0, count: 28)
+  var snapshot = [UInt64](repeating: 0, count: 32)
   snapshot[0] = 13
   snapshot[4] = 0x80000007
   let required = [
