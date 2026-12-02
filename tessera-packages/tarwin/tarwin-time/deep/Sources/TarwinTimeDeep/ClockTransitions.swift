@@ -59,6 +59,52 @@ public enum DeepMachineClockTransition: Equatable, Sendable {
   case pending(ticket: UInt64, local: DeepLaneClockRefresh)
 }
 
+/// A machine-wide suspend publication and comparator-disarm rendezvous.
+/// `localDisarmed` records whether the initiating lane had a comparator
+/// program to cancel; it is evidence about the prior program, never a success
+/// or failure bit. Completion means every captured target acknowledged that
+/// exact ticket after disarming its own architectural comparator.
+public enum DeepMachineClockSuspend: Equatable, Sendable {
+  /// Authorization failed or the clock rejected the suspend sample before any
+  /// CPU was asked to disarm.
+  case rejected
+  /// The initiating CPU, target list or rendezvous CPU table was malformed.
+  /// The initiating CPU must be a target because its comparator state is part
+  /// of the machine evidence.
+  case invalid
+  /// Another clock refresh has not completed or been abandoned.
+  case busy
+  /// The rendezvous ticket space is exhausted before a generation exists.
+  case exhausted
+  /// Every captured target disarmed and acknowledged `ticket`.
+  case complete(ticket: UInt64, localDisarmed: Bool)
+  /// The suspend publication and local disarm are visible; one or more remote
+  /// targets still owe the exact ticket.
+  case pending(ticket: UInt64, localDisarmed: Bool)
+  /// The publication and mailbox requests are visible, but delivery to `cpu`
+  /// could not be arranged. Because suspend publication cannot be republished
+  /// as the same transition, the generation remains active and
+  /// `DeepClockRefreshRendezvous.retryDelivery` is the repair path.
+  case deliveryRefused(ticket: UInt64, cpu: Int, localDisarmed: Bool)
+}
+
+/// The target-CPU half of one machine suspend generation. Disarming is done
+/// even when the ticket is superseded before acknowledgment: once a suspend
+/// generation has reached a CPU, rearming its comparator from the suspended
+/// clock would be wrong, and abandonment is uncertainty rather than permission
+/// to restore architectural timer state.
+public enum DeepClockSuspendOutcome: Equatable, Sendable {
+  /// The CPU has no outstanding unacknowledged suspend request.
+  case none
+  /// The comparator was disarmed and the exact ticket was accepted as complete
+  /// by the rendezvous.
+  case acknowledged(ticket: UInt64, comparatorDisarmed: Bool)
+  /// The comparator was disarmed, but abandonment or a newer generation
+  /// superseded the sampled ticket before acknowledgment. The disarm remains
+  /// correct machine state; it is not completion evidence for either ticket.
+  case superseded(ticket: UInt64, comparatorDisarmed: Bool)
+}
+
 /// The target-CPU half of one machine clock-refresh generation. The lane is
 /// always refreshed before acknowledgment is attempted; a generation that is
 /// superseded while the target runs is explicit uncertainty and is never
@@ -395,6 +441,75 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
     guard let local else { return .failed(local: nil) }
     return .pending(ticket: ticket, local: local)
   }
+}
+
+/// Publish system sleep and rendezvous every captured CPU behind exact
+/// comparator-disarm evidence. The machine owner invokes this only after due
+/// timers have been drained, `deepSleepClockPlan` has admitted the sleep and
+/// the power transition has reached the point where suspending the published
+/// clocks is committed. Publication comes first, then the initiating lane's
+/// comparator is disarmed, then remote delivery is accepted; a target service
+/// acknowledges only after its own architectural comparator is disarmed.
+///
+/// Suspend is irreversible as a single clock transition: once published it
+/// cannot be republished as the same transition merely to repair delivery.
+/// This function therefore uses the rendezvous's irreversible form. A refused
+/// kick leaves the exact generation active and retriable rather than skipping
+/// the only ticket that can ever prove the machine's comparators are off.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepSuspendClockAndDisarmMachine<Hardware: DeepDeadlineTimerHardware>(
+  clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
+  kick: (Int, UInt64) -> Bool
+) -> DeepMachineClockSuspend {
+  guard unsafe deepMachineTargetsIncludeInitiator(targets, initiatingCpu: initiatingCpu)
+  else { return .invalid }
+  let counter = hardware.readCounter()
+  var localDisarmed = false
+  let start = unsafe rendezvous.beginIrreversibleAfterPublication(
+    initiatingCpu: initiatingCpu, targets: targets,
+    publish: {
+      clock.suspend(counter: counter, authorizedBy: powerResource)
+    },
+    refreshLocal: { _ in
+      localDisarmed = lane.disarmComparator(hardware: &hardware)
+    },
+    kick: kick)
+  switch start {
+  case .rejected: return .rejected
+  case .invalid: return .invalid
+  case .busy: return .busy
+  case .exhausted: return .exhausted
+  case .deliveryRefused(ticket: let ticket, cpu: let cpu):
+    return .deliveryRefused(ticket: ticket, cpu: cpu, localDisarmed: localDisarmed)
+  case .complete(let ticket):
+    return .complete(ticket: ticket, localDisarmed: localDisarmed)
+  case .pending(let ticket):
+    return .pending(ticket: ticket, localDisarmed: localDisarmed)
+  }
+}
+
+/// Serve one target CPU's outstanding machine suspend request. The exact owed
+/// ticket is sampled first, the owning lane's comparator is disarmed second,
+/// and acknowledgment is attempted only after that hardware state exists. No
+/// clock snapshot is needed: suspend publication deliberately does not republish
+/// lane deadlines, whose source-clock instants do not move while the machine is
+/// asleep. Invoke only on the CPU that owns `lane` and `hardware`, under that
+/// lane's serialization.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepServeClockSuspend<Hardware: DeepDeadlineTimerHardware>(
+  on cpu: Int, lane: inout DeepTimerLane, hardware: inout Hardware,
+  rendezvous: borrowing DeepClockRefreshRendezvous
+) -> DeepClockSuspendOutcome {
+  guard let ticket = rendezvous.requestedRefresh(on: cpu) else { return .none }
+  let disarmed = lane.disarmComparator(hardware: &hardware)
+  guard rendezvous.acknowledgeRefresh(on: cpu, ticket: ticket)
+  else { return .superseded(ticket: ticket, comparatorDisarmed: disarmed) }
+  return .acknowledged(ticket: ticket, comparatorDisarmed: disarmed)
 }
 
 /// Serve one target CPU's outstanding sleep-resume refresh request. This is
@@ -735,6 +850,50 @@ public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
     authorizedBy: powerResource, rendezvous: rendezvous,
     initiatingCpu: initiatingCpu, targets: targets, kick: kick,
     republishExternal: republishExternal)
+}
+
+/// Interrupt-safe machine suspend composition. Masking covers the counter
+/// sample, suspend publication, local comparator disarm and delivery acceptance
+/// loop so a comparator interrupt on the initiating CPU cannot split the point
+/// of no return. Remote CPUs mask their own ticket/disarm/acknowledgment
+/// critical sections; their completion is asynchronous evidence outside this
+/// same-CPU section. The exact token is restored once on every outcome.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepSuspendClockAndDisarmMachineInterrupts<
+  Hardware: DeepDeadlineTimerHardware
+>(
+  clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
+  kick: (Int, UInt64) -> Bool,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockSuspend {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return unsafe deepSuspendClockAndDisarmMachine(
+    clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: powerResource, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, targets: targets, kick: kick)
+}
+
+/// Interrupt-safe target-CPU suspend service. Masking begins before the owed
+/// ticket is sampled and covers the comparator disarm and acknowledgment, so a
+/// comparator interrupt on the target cannot consume or reinterpret the
+/// one-shot state in the middle of the service. The exact token is restored
+/// once even when no request exists or the ticket was superseded.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepServeClockSuspendInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  on cpu: Int, lane: inout DeepTimerLane, hardware: inout Hardware,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepClockSuspendOutcome {
+  let interruptTicket = mask()
+  defer { restore(interruptTicket) }
+  return deepServeClockSuspend(
+    on: cpu, lane: &lane, hardware: &hardware, rendezvous: rendezvous)
 }
 
 /// Interrupt-safe suspend composition. The clock publication and comparator
