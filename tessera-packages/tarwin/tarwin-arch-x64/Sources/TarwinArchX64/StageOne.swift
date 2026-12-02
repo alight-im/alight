@@ -143,6 +143,20 @@ public func x64KernelPageCached(
   return pa | 1 | rw | nx | globalBit | x64CacheLeafBits(cachePolicy)
 }
 
+/// Final 4 KiB supervisor shadow-stack leaf. CET recognizes Write=0/Dirty=1
+/// as shadow-stack memory at every privilege level; User is clear and NX is
+/// set, so ordinary kernel reads may inspect the bytes while ordinary writes
+/// and instruction fetch cannot use the page. Only shadow-stack instructions
+/// may write it. The encoding is deliberately separate from read-only data.
+public func x64SupervisorShadowStackPage(_ pa: UInt64, paBits: UInt8) -> UInt64 {
+  if paBits < 32 || paBits > 52 || pa & 4095 != 0 || pa == 0
+    || pa >= UInt64(1) << UInt64(paBits)
+  {
+    return 0
+  }
+  return pa | 1 | (1 << 6) | (UInt64(1) << 63)
+}
+
 /// A kernel 2 MiB or 1 GiB leaf with the architectural PS bit and large-leaf
 /// PAT encoding. The global bit follows the same composition rule as the
 /// base-page encoder.

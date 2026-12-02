@@ -7,15 +7,15 @@ final class SharedMemory: @unchecked Sendable {
   let raw: UnsafeMutableRawPointer
   let cells: UnsafeMutableBufferPointer<Atomic<UInt32>>
   var view: UnsafeBufferPointer<Atomic<UInt32>> { UnsafeBufferPointer(cells) }
-  init(stride: Int) {
-    let bytes = 4096 + 128 * stride
+  init(stride: Int, count: UInt32 = 64) {
+    let bytes = 4096 + 2 * Int(count) * stride
     raw = .allocate(byteCount: bytes, alignment: 4096)
     cells = .init(
       start: raw.bindMemory(to: Atomic<UInt32>.self, capacity: bytes / 4), count: bytes / 4)
     for i in cells.indices { cells.initializeElement(at: i, to: Atomic(0)) }
     cells[0].store(RingFormat.magic, ordering: .relaxed)
     cells[1].store(1, ordering: .relaxed)
-    cells[2].store(64, ordering: .relaxed)
+    cells[2].store(count, ordering: .relaxed)
     cells[3].store(UInt32(stride), ordering: .relaxed)
   }
   deinit {
@@ -52,6 +52,24 @@ final class RingEndpointTests: XCTestCase {
       XCTAssertEqual(r.words[0], 64)
       XCTAssertEqual(m.cells[16].load(ordering: .relaxed), 0)  // submission ring untouched
     }
+  }
+
+  func testSingleEntryRingIsAValidPowerOfTwoGeometry() {
+    let m = SharedMemory(stride: 64, count: 1)
+    defer { withExtendedLifetime(m) {} }
+    var producer = RingEndpoint(fresh: m.view, completion: false, producer: true)!
+    var consumer = RingEndpoint(fresh: m.view, completion: false, producer: false)!
+    var record = RingRecord()
+    XCTAssertEqual(consumer.pop(into: &record), .wait)
+    record.words[0] = 77
+    XCTAssertEqual(producer.push(record), .transferred(notifyPeer: true))
+    XCTAssertEqual(producer.push(record), .wait)
+    XCTAssertEqual(consumer.pop(into: &record), .transferred(notifyPeer: true))
+    XCTAssertEqual(record.words[0], 77)
+    record.words[0] = 78
+    XCTAssertEqual(producer.push(record), .transferred(notifyPeer: false))
+    XCTAssertEqual(consumer.pop(into: &record), .transferred(notifyPeer: false))
+    XCTAssertEqual(record.words[0], 78)
   }
 
   func testJumpingPeerCursorPermanentlyFailsClosed() {

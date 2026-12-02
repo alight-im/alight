@@ -50,6 +50,38 @@ private struct ArmPrivateRoot: ~Copyable {
     return true
   }
 
+  /// Insert one aligned level-one block descriptor. Level zero must still be
+  /// a table: replacing or coalescing it would change a 128 TiB translation
+  /// grain, never a single direct-map block. Validate the complete path,
+  /// capacity and destination occupancy before publishing any table link so a
+  /// refusal leaves the private root byte-for-byte unchanged.
+  mutating func insertLevel1Block(virtual: UInt64, leaf: UInt64) -> Bool {
+    guard virtual & (armBlock64GiBSize - 1) == 0, leaf != 0, leaf & 3 == 1
+    else { return false }
+
+    let rootCell = Int(armWalkIndex(virtual, level: 0))
+    let link = words[rootCell]
+    var table: Int
+    if link == 0 {
+      guard usedPages < tablePageCapacity else { return false }
+      table = usedPages
+    } else {
+      guard link & 16383 == 3, link >= physicalRoot + 3 else { return false }
+      let child = (link - 3 - physicalRoot) >> 14
+      guard child > 0, child < UInt64(usedPages) else { return false }
+      table = Int(child)
+    }
+    let entry = table * 2048 + Int(armWalkIndex(virtual, level: 1))
+    guard words[entry] == 0 else { return false }
+
+    if link == 0 {
+      usedPages += 1
+      words[rootCell] = physicalRoot + UInt64(table * 16384) + 3
+    }
+    words[entry] = leaf
+    return true
+  }
+
   /// Insert one aligned level-two block descriptor. Levels zero and one must
   /// still be tables: a block occupying either of those wider positions is a
   /// completely different translation grain and is never silently replaced.
@@ -93,6 +125,18 @@ private struct ArmPrivateRoot: ~Copyable {
       table = Int(child)
     }
     return (table, 0, false)
+  }
+
+  /// Cell of the level-one entry covering `va`, using the same nil/-1
+  /// convention as leafCell. Block and table descriptors are both left for
+  /// the caller to interpret; table-shape corruption remains nil.
+  fileprivate func level1Cell(_ va: UInt64) -> Int? {
+    let link = words[Int(armWalkIndex(va, level: 0))]
+    if link == 0 { return -1 }
+    guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
+    let child = (link - 3 - physicalRoot) >> 14
+    guard child > 0, child < UInt64(usedPages) else { return nil }
+    return Int(child) * 2048 + Int(armWalkIndex(va, level: 1))
   }
 
   /// Cell of the level-two entry covering `va`, using the same nil/-1
@@ -427,6 +471,43 @@ public struct ArmKernelTranslation: ~Copyable {
     let fetch = UInt64(1) << (execute ? 50 : (!write && layout == .guarded ? 51 : 53))
     let leaf = physical | 0x703 | ap | fetch | (1 << 54)
     return root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
+  /// Insert one aligned 64 GiB level-one direct-map block. The direct map is
+  /// privileged read-write normal memory and never executable or user visible.
+  /// Insertion is into an unpublished root, so it performs no TLB maintenance;
+  /// activating or changing a live root remains gated-writer composition. The
+  /// complete physical extent must be representable in Tarwin's non-LPA2
+  /// 48-bit output width and disjoint from the private table reservation.
+  public mutating func insertDirectMapBlock64GiB(virtual: UInt64, physical: UInt64) -> Bool {
+    let size = armBlock64GiBSize
+    guard virtual >= 0xffff_8000_0000_0000,
+      virtual & (size - 1) == 0,
+      virtual <= UInt64.max - (size - 1),
+      physical & (size - 1) == 0,
+      physical <= (UInt64(1) << 48) - size
+    else { return false }
+    let tables = root.tableReservation
+    guard physical + size <= tables.lowerBound || physical >= tables.upperBound
+    else { return false }
+    let leaf = armKernelDirectMapBlock64GiB(physical)
+    guard leaf != 0 else { return false }
+    return root.insertLevel1Block(virtual: virtual, leaf: leaf)
+  }
+
+  /// Exact reader for one 64 GiB direct-map block. A missing, split,
+  /// small-page, writable-executable, user-accessible, execute-permission or
+  /// non-write-back translation is not the §13.14 direct-map block requested.
+  public func mapsDirectMapBlock64GiB(_ va: UInt64, physical: UInt64) -> Bool {
+    let size = armBlock64GiBSize
+    guard va >= 0xffff_8000_0000_0000, va & (size - 1) == 0,
+      va <= UInt64.max - (size - 1),
+      physical & (size - 1) == 0,
+      physical <= (UInt64(1) << 48) - size,
+      let cell = root.level1Cell(va), cell >= 0
+    else { return false }
+    let expected = armKernelDirectMapBlock64GiB(physical)
+    return expected != 0 && root.words[cell] == expected
   }
 
   /// One independently identified read-only MMIO page, never normal RAM.
