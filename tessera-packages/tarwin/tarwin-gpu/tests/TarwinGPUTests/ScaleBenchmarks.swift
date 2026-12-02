@@ -606,4 +606,70 @@ final class GpuScaleBenchmarkTests: XCTestCase {
     }
   }
 
+  func testPresentationAdmissionCompletionCostDoesNotGrowWithHistory() {
+    guard let render = TarwinEntitlement.ember(0) else {
+      XCTFail("render entitlement missing")
+      return
+    }
+    accounting(entitlements: render, executableEntitlements: render) { client, _, tree, _, _, _ in
+      let contextStorage = UnsafeMutableBufferPointer<GpuContextSlot>.allocate(capacity: 1)
+      contextStorage.initialize(repeating: GpuContextSlot())
+      defer {
+        contextStorage.deinitialize()
+        contextStorage.deallocate()
+      }
+      guard var registry = GpuContextRegistry(slots: contextStorage),
+        let adapter = GpuAdapterFacts(
+          adapter: 44, device: 55, slotEpoch: 8,
+          supportedOperations: GpuOperationClass.render, capabilities: 0, replacing: false),
+        let proof = registry.create(
+          client: client, tree: tree, adapter: adapter, operations: GpuOperationClass.render)
+      else {
+        XCTFail("presentation benchmark context rejected")
+        return
+      }
+      var memberStorage = [UInt64](repeating: 0, count: 1)
+      memberStorage.withUnsafeMutableBufferPointer { members in
+        guard var queue = PresentationQueue(
+          queue: 9, presenter: client.member.id, driver: 2, slotEpoch: 8,
+          context: proof.context, device: proof.device,
+          operations: GpuOperationClass.render,
+          registry: registry, client: client, tree: tree,
+          referenceCapacity: 100, members: members)
+        else {
+          XCTFail("presentation benchmark queue rejected")
+          return
+        }
+        XCTAssertTrue(queue.addWorker(10, owner: 2, epoch: 8))
+        let iterations = 4000
+        let batch = 500
+        var batchTimes: [UInt64] = []
+        var failures = 0
+        var start = Self.nanoseconds()
+        for iteration in 0..<iterations {
+          let now = UInt64(iteration) * 4 + 1
+          guard let frame = queue.present(
+            by: client.member.id, epoch: 8, now: now, deadline: now + 3,
+            registry: registry, client: client, tree: tree)
+          else {
+            failures &+= 1
+            continue
+          }
+          if !queue.charge(frame, worker: 10, from: now, to: now + 1, capacity: 100)
+            || !queue.complete(frame, by: 2, now: now + 2)
+          { failures &+= 1 }
+          if (iteration + 1) % batch == 0 {
+            let end = Self.nanoseconds()
+            batchTimes.append(end - start)
+            start = end
+          }
+        }
+        XCTAssertEqual(failures, 0)
+        Self.checkScale(
+          batchTimes, batch: batch, iterations: iterations,
+          "presentation admit+charge+complete")
+      }
+    }
+  }
+
 }

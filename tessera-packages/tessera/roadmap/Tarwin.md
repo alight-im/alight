@@ -171,7 +171,7 @@ Hardware and firmware
 
 1. The kernel trusts no user-space process, including drivers. A driver can only reach the device it was given, through handles, and its DMA is confined by the IOMMU.
 2. Services that hold system authority (Launcher, Namespace, Presence, DeviceKit manager, compile service) receive it as handles to privileged resources (section 9.4), never by identity.
-3. The kernel trusts firmware only as measured by verified boot (section 25.6).
+3. The kernel trusts firmware only as measured by verified boot (section 6.4), whose measurements attestation reports (section 25.6).
 
 ---
 
@@ -223,7 +223,7 @@ firmware (UEFI Secure Boot, or SoC verified boot)
 ### 6.2 tarboot
 
 1. `tarboot` is Tarwin's boot loader, written in Swift under the kernel profile, built for each architecture as a PE32+ UEFI application and as a raw payload for SoC boot chains.
-2. It reads the boot configuration, selects a slot (section 6.5), loads the slot's boot set into memory, verifies its signature against the platform key chain (section 25.5), measures it (section 6.4), applies kernel address randomization (section 7.6), exits boot services, and jumps to the kernel entry with the boot information block.
+2. It reads the boot configuration, selects a slot (section 6.5), loads the slot's boot set into memory, verifies its signature against the platform key chain (sections 25.3 and 25.5), measures it (section 6.4), applies kernel address randomization (section 7.6), exits boot services, and jumps to the kernel entry with the boot information block.
 3. It offers recovery when a key combination, a failed-boot counter or a recovery request selects it; it never offers a shell.
 
 ### 6.3 Boot set
@@ -286,7 +286,7 @@ Tessera notes (`PT_NOTE`, owner `Tessera`):
 
 The loader is part of the kernel. To load an image into a process, it:
 
-1. Verifies the signature against the trust store for the image's profile (section 25.5); checks expiry (`TIR-RT-0400`), train (`TIR-RT-0402`) and signature validity (`TIR-RT-0401`).
+1. Verifies the signature against the trust store for the image's profile (section 25.3); checks expiry (`TIR-RT-0400`), train (`TIR-RT-0402`) and signature validity (`TIR-RT-0401`).
 2. Checks the CPU target's features against the CPU (`TVISA-RT-0004`) and the `svec` mode against the process (`TVISA-RT-0002`).
 3. Maps segments with randomized placement (section 13.9), applies the loader records, binds imports eagerly against the images already loaded or the frameworks it loads in turn (RIDL link check, `TIR-RT-0200`), fills runtime and dispatch slots and the feature table, signs code pointers in storage form with the process's keys (aarch64), lays out static TLS (TVISA.md section 19.2), and then makes relocated data read-only.
 4. Registers the image's trap-site table and unwind tables with the process, so traps and faults are reported per TVISA.md section 17.10.
@@ -329,15 +329,15 @@ The kernel is an image of profile `kernel`, linked for Tarwin's kernel code mode
 
 Tarwin's code is Swift compiled as Embedded Swift with strict concurrency checking, with these rules:
 
-1. `unsafe` blocks are the only place where raw pointers are dereferenced, MMIO is accessed, privileged assembly is called, or page tables are edited. Every `unsafe` block carries a comment stating the invariant it relies on; review rejects one without it.
-2. Floating-point and vector types appear only in functions marked `@KernelFloatingPoint`, which bracket their use with the scheduler's lazy state save (section 12.10). Everything else is compiled with `no_fp_regs`.
+1. Unsafe code (Swift's unsafe pointer and unchecked constructs, marked `unsafe` under strict memory safety checking) is the only place where raw pointers are dereferenced, MMIO is accessed, privileged assembly is called, or page tables are edited. Every such use carries a comment stating the invariant it relies on; review rejects one without it.
+2. Floating-point and vector types appear only in functions marked `@KernelFloatingPoint`, which bracket their use with the scheduler's lazy state save (section 12.10). Everything else is compiled for general-purpose registers only, so no other kernel code can touch floating-point or vector state.
 3. Every function declares its context: `@AnyContext` (callable with interrupts disabled and while holding spinlocks), `@Sleepable` (may block). The default is `@Sleepable`. The compiler checks that `@AnyContext` code calls only `@AnyContext` code and never allocates with sleeping allocation flags (`TARWIN-K0001`).
-4. No unwinding: every kernel function is `nounwind`. Recoverable errors are `Result` values; unrecoverable ones panic (section 30).
+4. No unwinding: no kernel function unwinds, and the kernel is built without unwind tables. Recoverable errors are returned as values (Swift `Result` or typed errors, which Embedded Swift returns directly); unrecoverable ones panic (section 30).
 5. Recursion is allowed only where a static bound on depth is stated and checked by the stack analysis (section 8.3).
 
 ### 8.2 The kernel standard library
 
-The kernel's `std` replacement, `kcore`, provides collections that never allocate implicitly (callers pass allocation contexts), intrusive lists and trees, lock types (section 15), atomic types, per-CPU variables, bit manipulation, checked arithmetic, and the kernel allocator interface (section 14). The general Swift standard library is not linked into the kernel.
+The kernel's own library, `kcore`, provides collections that never allocate implicitly (callers pass allocation contexts), intrusive lists and trees, lock types (section 15), atomic types, per-CPU variables, bit manipulation, checked arithmetic, and the kernel allocator interface (section 14). Only the Embedded Swift core library is linked into the kernel; the general Swift standard library, its runtime and Foundation are not.
 
 ### 8.3 Stacks
 
@@ -345,7 +345,7 @@ Each thread has a kernel stack of 32 KiB on aarch64 (two 16 KiB pages) and 24 Ki
 
 ### 8.4 Per-CPU data
 
-Per-CPU variables are globals with the kernel profile's `percpu` attribute. The per-CPU base is `TPIDR_EL1` on aarch64, `GS` base on x64, and on rv64 the `sscratch`-addressed per-CPU block whose address the kernel loads into `tp` on kernel entry (user `tp` is saved in the thread's trap frame).
+Per-CPU variables are declared through `kcore`'s per-CPU storage type, which places them in the per-CPU block. The per-CPU base is `TPIDR_EL1` on aarch64, `GS` base on x64, and on rv64 the `sscratch`-addressed per-CPU block whose address the kernel loads into `tp` on kernel entry (user `tp` is saved in the thread's trap frame).
 
 ---
 
@@ -441,7 +441,7 @@ The kernel reads and writes user memory only through copy routines that use unpr
 | Asynchronous operations | Submission and completion rings of ports (section 10.5) |
 | Uncontended synchronization | `Sync.wait32`/`wake` only enter the kernel when a thread must sleep or be woken |
 | GPU submission | User-mode queues (Ember.md section 29.4) |
-| Driver I/O | Rings and doorbells (section 19.6) |
+| Driver I/O | Rings (section 19.5) and doorbells (section 22.3) |
 
 ### 10.5 Port rings
 
@@ -666,21 +666,21 @@ The kernel maps physical memory in a non-executable direct map, keeps kernel sta
 
 The Swift kernel profile's allocation operations lower to these entry points:
 
-| Entry point | Kernel-profile operation |
+| Entry point | Swift operation |
 | --- | --- |
-| `Tarwin.Allocator.allocate(size, alignment, type, flags) -> ptr` | `heap.alloc.raw` |
-| `Tarwin.Allocator.allocateCounted(size, alignment, descriptor, type, flags) -> ptr` | `heap.alloc.counted` |
-| `Tarwin.Allocator.allocateUnique(size, alignment, descriptor, type, flags) -> ptr` | `heap.alloc.unique` |
-| `Tarwin.Allocator.reallocate(ptr, size, alignment, flags) -> ptr` | `heap.realloc.raw` |
-| `Tarwin.Allocator.free(ptr)` | `heap.free.raw`, and destruction of unique and counted objects |
+| `Tarwin.Allocator.allocate(size, alignment, type, flags) -> ptr` | Raw memory allocation |
+| `Tarwin.Allocator.allocateCounted(size, alignment, descriptor, type, flags) -> ptr` | Allocation of a reference-counted object (a class instance) |
+| `Tarwin.Allocator.allocateUnique(size, alignment, descriptor, type, flags) -> ptr` | Allocation of a uniquely owned object (heap storage of a noncopyable value) |
+| `Tarwin.Allocator.reallocate(ptr, size, alignment, flags) -> ptr` | Raw memory reallocation |
+| `Tarwin.Allocator.free(ptr)` | Raw memory release, and destruction of unique and counted objects |
 | `Tarwin.Allocator.retain(ptr)`, `release(ptr)` | Counted references |
 | `Tarwin.Allocator.weakNew(ptr)`, `weakLoad(ptr)`, `weakRelease(ptr)` | Weak references |
 
-`type` is the `typeid` of the allocated Swift type; `flags` select `Sleepable` or `AnyContext` allocation.
+`type` is the build's 64-bit type identifier of the allocated Swift type, never zero; `flags` select `Sleepable` or `AnyContext` allocation.
 
 ### 14.2 Type isolation
 
-Allocations are served from zones keyed by size class and type bucket, where the bucket is derived from the `typeid`. Virtual address ranges given to a zone are never reused by another zone, even after their pages are freed, so a dangling pointer to one type can never reach an object of another.
+Allocations are served from zones keyed by size class and type bucket, where the bucket is derived from the type identifier. Virtual address ranges given to a zone are never reused by another zone, even after their pages are freed, so a dangling pointer to one type can never reach an object of another.
 
 ### 14.3 Initialization and tagging
 
@@ -1071,7 +1071,7 @@ Protected data lives in pages the kernel maps read-only. One small component, th
 | Tessera release key (hybrid Ed25519 and ML-DSA-65) | Boot sets, system images, system frameworks, pipeline-built applications and drivers | Always |
 | Device key (in the TPM or secure element) | Images finalized by the compile service, probes, code produced by the JIT service | On this device only |
 | Developer certificates (valid at most 182 days) | Development builds | In developer mode only |
-| User-enrolled platform key | Boot sets and system images built by the user | On standard installations (section 25.6) |
+| User-enrolled platform key | Boot sets and system images built by the user | On standard installations (section 25.5) |
 
 4. Revocation lists ship with every train and are enforced at load.
 
