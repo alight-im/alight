@@ -597,6 +597,7 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
       throw TrainPackageArchiveError.unreadable(path)
     }
     var remaining = entry.size
+    var extractedHash = SHA256()
     do {
       while remaining != 0 {
         let amount = min(UInt64(1024 * 1024), remaining)
@@ -604,8 +605,17 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
         guard UInt64(piece.count) == amount else {
           throw TrainPackageArchiveError.malformedArchive("short object " + entry.path)
         }
+        piece.withUnsafeBytes { extractedHash.update($0) }
         try output.write(contentsOf: piece)
         remaining -= amount
+      }
+      // Verification and extraction are separate passes over the archive so a
+      // multi-gigabyte image is never held in memory. Hashing the bytes as
+      // they are written keeps those passes bound together: an archive object
+      // replaced after verification cannot become extraction output merely
+      // because its first pass authenticated.
+      guard extractedHash.finish() == entry.digest else {
+        throw TrainPackageArchiveError.objectDigestMismatch(entry.path)
       }
       try output.close()
     } catch let error as TrainPackageArchiveError {

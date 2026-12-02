@@ -150,22 +150,33 @@ private struct MirrorPackageFixture {
   var objectBytes: UInt64
 }
 
-private func prepareMirrorPackage() throws -> MirrorPackageFixture {
+private func prepareMirrorPackage(wholeImageSectors: UInt64 = 2) throws -> MirrorPackageFixture {
+  guard wholeImageSectors >= 2 else { throw MirrorFixtureFailure.invalid }
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
   let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
-  let second = [UInt8](repeating: 0, count: systemSectorBytes)
+  let zeroSector = [UInt8](repeating: 0, count: systemSectorBytes)
   var head = [UInt8](repeating: 0, count: systemSectorBytes)
   for index in 0..<systemSectorBytes { head[index] = UInt8(truncatingIfNeeded: index * 31 + 7) }
   let targetRoot = mirrorSha256(head)
+  let baseTail: UInt64 = 2
+  let targetTail = baseTail + wholeImageSectors
+  let targetHead = targetTail - 1
+  var wholeSectors: [UInt64: [UInt8]] = [:]
+  var sector = baseTail
+  while sector < targetHead {
+    wholeSectors[sector] = zeroSector
+    sector += 1
+  }
+  wholeSectors[targetHead] = head
   let wholeDelta = try mirrorMakeDelta(
-    baseRoot: .zero, baseTail: 2, targetRoot: targetRoot, targetHead: 3, targetTail: 4,
-    sectors: [2: second, 3: head])
+    baseRoot: .zero, baseTail: baseTail, targetRoot: targetRoot,
+    targetHead: targetHead, targetTail: targetTail, sectors: wholeSectors)
   let baseRoot = mirrorSha256([UInt8]("earlier base".utf8))
   let delta = try mirrorMakeDelta(
-    baseRoot: baseRoot, baseTail: 3, targetRoot: targetRoot, targetHead: 3, targetTail: 4,
-    sectors: [3: head])
+    baseRoot: baseRoot, baseTail: targetHead, targetRoot: targetRoot,
+    targetHead: targetHead, targetTail: targetTail, sectors: [targetHead: head])
 
   let bootA = try mirrorMakeBootSet(slot: "A", targetRoot: targetRoot)
   let bootB = try mirrorMakeBootSet(slot: "B", targetRoot: targetRoot)
@@ -227,6 +238,28 @@ private func prepareMirrorPackage() throws -> MirrorPackageFixture {
 private func removeMirrorFixture(_ fixture: MirrorPackageFixture) {
   try? FileManager.default.removeItem(at: fixture.publication)
   try? FileManager.default.removeItem(atPath: fixture.archive)
+}
+
+private func copyMirrorFixtureTree(_ fixture: MirrorPackageFixture) throws -> URL {
+  let mirror = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  try FileManager.default.copyItem(at: fixture.publication, to: mirror)
+  return mirror
+}
+
+private func mirrorTreeFiles(_ root: URL) throws -> [String: [UInt8]] {
+  var result: [String: [UInt8]] = [:]
+  guard let enumerator = FileManager.default.enumerator(atPath: root.path)
+  else { throw MirrorFixtureFailure.invalid }
+  while let relative = enumerator.nextObject() as? String {
+    let url = root.appendingPathComponent(relative)
+    guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+      values.isRegularFile == true,
+      let bytes = FileManager.default.contents(atPath: url.path)
+    else { continue }
+    result[relative.replacingOccurrences(of: "\\", with: "/")] = [UInt8](bytes)
+  }
+  return result
 }
 
 // MARK: - Loopback mirror server
@@ -595,6 +628,121 @@ final class MirrorValidationTests: XCTestCase {
       }
       XCTAssertTrue(object.hasPrefix("FROM-"))
     }
+  }
+
+  func testMirrorStageProducesExactAuthenticatedTreeAndLayoutValidates() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+
+    let staged = try stageTrainMirrorLayout(
+      package: fixture.archive, output: output, authority: fixture.authority)
+    XCTAssertEqual(staged.objects, 16)
+    XCTAssertEqual(staged.bytes, fixture.objectBytes)
+    XCTAssertEqual(try mirrorTreeFiles(URL(fileURLWithPath: output)), fixture.objects)
+
+    let checked = try validateTrainMirrorLayout(
+      package: fixture.archive, mirror: output, authority: fixture.authority)
+    XCTAssertEqual(checked, staged)
+  }
+
+  func testMirrorLayoutRejectsChangedObjectByte() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let mirror = try copyMirrorFixtureTree(fixture)
+    defer { try? FileManager.default.removeItem(at: mirror) }
+    let object = mirror.appendingPathComponent("IMAGE-A.TDL")
+    guard var bytes = FileManager.default.contents(atPath: object.path).map({ [UInt8]($0) }),
+      bytes.count > 20
+    else { throw MirrorFixtureFailure.invalid }
+    bytes[17] ^= 0x5a
+    try Data(bytes).write(to: object)
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorLayout(
+        package: fixture.archive, mirror: mirror.path, authority: fixture.authority)
+    ) { error in
+      guard case TrainMirrorLayoutError.objectMismatch(let path, let offset) = error else {
+        XCTFail("expected objectMismatch, got \(error)")
+        return
+      }
+      XCTAssertEqual(path, "IMAGE-A.TDL")
+      XCTAssertEqual(offset, 17)
+    }
+  }
+
+  func testMirrorLayoutRejectsForeignObject() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let mirror = try copyMirrorFixtureTree(fixture)
+    defer { try? FileManager.default.removeItem(at: mirror) }
+    try Data([0]).write(to: mirror.appendingPathComponent(".DS_Store"))
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorLayout(
+        package: fixture.archive, mirror: mirror.path, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(error as? TrainMirrorLayoutError, .unexpectedObject(".DS_Store"))
+    }
+  }
+
+  func testMirrorLayoutRejectsMissingDeltaObject() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let mirror = try copyMirrorFixtureTree(fixture)
+    defer { try? FileManager.default.removeItem(at: mirror) }
+    let missing = fixture.objects.keys.first { $0.hasPrefix("FROM-") && $0.hasSuffix("/IMAGE-A.TDL") }
+    let path = try XCTUnwrap(missing)
+    try FileManager.default.removeItem(at: mirror.appendingPathComponent(path))
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorLayout(
+        package: fixture.archive, mirror: mirror.path, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(error as? TrainMirrorLayoutError, .missingObject(path))
+    }
+  }
+
+  func testMirrorStageRefusesExistingOutputWithoutReplacingIt() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: output) }
+    try Data([77]).write(to: output.appendingPathComponent("sentinel"))
+
+    XCTAssertThrowsError(
+      try stageTrainMirrorLayout(
+        package: fixture.archive, output: output.path, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(error as? TrainMirrorLayoutError, .outputConflict(output.path))
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: output.appendingPathComponent("sentinel").path))
+  }
+
+  func testLargeMirrorLayoutStagingAndValidationThroughput() throws {
+    let fixture = try prepareMirrorPackage(wholeImageSectors: 513)
+    defer { removeMirrorFixture(fixture) }
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+
+    let stageStarted = Date()
+    let staged = try stageTrainMirrorLayout(
+      package: fixture.archive, output: output, authority: fixture.authority)
+    let stagedSeconds = Date().timeIntervalSince(stageStarted)
+    let checkStarted = Date()
+    let checked = try validateTrainMirrorLayout(
+      package: fixture.archive, mirror: output, authority: fixture.authority)
+    let checkedSeconds = Date().timeIntervalSince(checkStarted)
+    let megabytes = Double(staged.bytes) / (1024 * 1024)
+    print(
+      "mirror layout benchmark: staged \(megabytes) MB in \(stagedSeconds)s, "
+        + "validated in \(checkedSeconds)s")
+    XCTAssertEqual(checked.bytes, fixture.objectBytes)
   }
 
   func testUnreachableMirrorFails() throws {

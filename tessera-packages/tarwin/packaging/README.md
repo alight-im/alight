@@ -416,6 +416,42 @@ publishes the record by rename only after its complete bytes are synchronized.
 Metadata binds digests and the architecture only; authenticating the
 signatures against enrolled roots remains `tarwin-package-check`'s contract.
 
+## Local mirror staging
+
+Before a mirror can serve a train, release automation has to produce the
+document tree it uploads. Plain archive extraction is not that contract: it
+proves object digests but does not authenticate the train under installation
+trust. `mirrorstage` closes that pre-upload gap. It verifies and extracts the
+package only under a temporary sibling, authenticates the extraction end to
+end and cross-checks the archive header, then moves the exact tree into place
+atomically. An unauthenticated or incomplete train never appears at the
+operator-visible mirror root.
+
+```
+tarwin-package-pack mirrorstage --package <archive> --output <mirror-root> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack mirrorlayoutcheck --package <archive> --mirror <mirror-root> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+The output root must not exist: staging never merges into a tree that may
+carry stale objects. `mirrorlayoutcheck` authenticates the package again,
+then requires exactly the authenticated publication namespace and compares
+every object byte for byte in streaming passes. Missing, truncated, overlong
+or changed objects fail, as do foreign files or directories, links and other
+non-regular entries. The tree is deliberately exact rather than tolerant of
+`.DS_Store` or `._*` spill: it is the machine contract for what will be
+uploaded, so host metadata must be excluded before upload rather than carried
+into the mirror namespace. The multi-megabyte staging and validation
+benchmark in `MirrorValidationTests` prints both operation durations, so
+release CI has an operation-level performance signal for the pre-upload gate.
+
 ## Served-mirror validation
 
 Neither the archive nor the release layout is what a device downloads: the
@@ -455,6 +491,8 @@ the authenticated publication's or they are rejected.
 `TrainPublicationValidationError` cases a caller can present, with the report
 carrying the kernel architecture established by boot-set artifact validation,
 plus `validateTrainPackage` for the end-to-end artifact gate,
+`stageTrainMirrorLayout` and `validateTrainMirrorLayout` for the exact
+pre-upload mirror document tree,
 `validateTrainMirror` and the host-side `TrainMirrorConnection` for the
 served-mirror distribution gate,
 `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the
