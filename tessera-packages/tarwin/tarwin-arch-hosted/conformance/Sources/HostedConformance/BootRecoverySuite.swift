@@ -451,12 +451,16 @@ private struct HostedRecoveryFixture {
       securityVersion: decoded.securityVersion, systemRoot: targetRoot, slot: slot,
       body: (0..<999).map { UInt8(truncatingIfNeeded: $0 &* 31) })
     bootSetSignature = HostedRecoveryAuthority.signBootSet(bootSet)
+    let bootDigest = hostedRecoveryDigest(bootSet)
+    let bootSize = UInt64(bootSet.count)
+    let signatureDigest = hostedRecoveryDigest(bootSetSignature)
+    let signatureSize = UInt64(bootSetSignature.count)
     remanifest {
       $0.slot = slot
-      $0.bootSetDigest = hostedRecoveryDigest(bootSet)
-      $0.bootSetSize = UInt64(bootSet.count)
-      $0.bootSetSignatureDigest = hostedRecoveryDigest(bootSetSignature)
-      $0.bootSetSignatureSize = UInt64(bootSetSignature.count)
+      $0.bootSetDigest = bootDigest
+      $0.bootSetSize = bootSize
+      $0.bootSetSignatureDigest = signatureDigest
+      $0.bootSetSignatureSize = signatureSize
     }
   }
 
