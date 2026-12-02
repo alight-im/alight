@@ -59,6 +59,18 @@ private func tarwinRoot() -> URL {
   }
 }
 
+@Test func gpuSuiteWiringCoversEverySpecGpuCase() {
+  let required: Set<String> = [
+    "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
+    "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
+    "gpu.presentation-deadline",
+  ]
+  let entries = hostSuiteEntries(suite: "gpu")
+  #expect(entries.contains { $0.id == "device.gpu" })
+  #expect(entries.contains { $0.packagePath == "tarwin-gpu" && $0.filter == "TarwinGPUTests" })
+  #expect(required.isSubset(of: Set(entries.flatMap(\.relatedCases))))
+}
+
 @Test func registryCoversEverySubsystemSwiftPMTestTarget() throws {
   let root = tarwinRoot()
   let harnessSelfTests: Set<String> = [

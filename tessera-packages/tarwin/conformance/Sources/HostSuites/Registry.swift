@@ -34,7 +34,7 @@ struct HostSuiteEntry: Equatable, Sendable {
 
 let hostSuiteNames = [
   "objects-ipc", "system-calls", "scheduling", "memory", "allocator",
-  "loader-signing", "security", "devices", "storage", "network", "hypervisor",
+  "loader-signing", "security", "devices", "gpu", "storage", "network", "hypervisor",
   "power", "boot-update", "probes", "platform", "limits",
 ]
 
@@ -69,7 +69,12 @@ private let securityCases = [
 ]
 private let deviceCases = [
   "device.dma-isolation", "device.interrupts", "device.restart-under-load",
-  "device.hotplug-removal", "device.metal-paravirtual-gpu",
+  "device.hotplug-removal", "device.ember-paravirtual-gpu",
+]
+private let gpuCases = [
+  "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
+  "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
+  "gpu.presentation-deadline",
 ]
 private let storageCases = [
   "storage.trfs-format-reference", "storage.power-cut", "storage.encryption", "storage.qos",
@@ -97,13 +102,13 @@ private let platformCases = [
 ]
 private let tvmmCases = [
   "tvmm.snapshot-restore", "tvmm.migration", "tvmm.hotplug", "tvmm.job-limits",
-  "tvmm.venus", "tvmm.tvgpu-metal", "tvmm.console", "tvmm.pci-msi-msix",
+  "tvmm.venus", "tvmm.tvgpu-ember", "tvmm.console", "tvmm.pci-msi-msix",
   "tvmm.cpu-topology", "tvmm.direct-boot-tbib", "tvmm.secure-uefi-vtpm",
   "tvmm.block-multiqueue", "tvmm.net-nat-bridge", "tvmm.rng", "tvmm.vsock",
   "tvmm.input", "tvmm.audio", "tvmm.fs-grant-dax", "tvmm.iommu", "tvmm.balloon",
   "tvmm.pmem", "tvmm.ptp", "tvmm.scanout-surfaces", "tvmm.snapshot-incremental",
-  "tvmm.cpu-hotplug", "tvmm.metal-context-grants", "tvmm.metal-clear-blit",
-  "tvmm.metal-ordered-release", "tvmm.metal-quarantine", "tvmm.mosaic-present-deadline",
+  "tvmm.cpu-hotplug", "tvmm.ember-context-grants", "tvmm.ember-clear-blit",
+  "tvmm.ember-ordered-release", "tvmm.ember-quarantine", "tvmm.mosaic-present-deadline",
 ]
 private let androidCases = [
   "android.per-window-surfaces", "android.grant-isolation", "android.input",
@@ -281,22 +286,24 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "device.core", suite: "devices", package: "tarwin-device",
     filter: "TarwinDeviceTests", relatedCases: deviceCases),
   HostSuiteEntry(
-    "device.gpu", suite: "devices", package: "tarwin-gpu", filter: "TarwinGPUTests",
-    relatedCases: ["device.metal-paravirtual-gpu"]),
+    "device.gpu", suite: "gpu", package: "tarwin-gpu", filter: "TarwinGPUTests",
+    relatedCases: gpuCases + ["device.ember-paravirtual-gpu"],
+    additionalSuites: ["devices"]),
   HostSuiteEntry(
-    "drivers.adreno-gpu", suite: "devices", package: "drivers/adreno-gpu",
-    filter: "AdrenoGPUTests", relatedCases: ["device.metal-paravirtual-gpu"]),
+    "drivers.adreno-gpu", suite: "gpu", package: "drivers/adreno-gpu",
+    filter: "AdrenoGPUTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    additionalSuites: ["devices"]),
   HostSuiteEntry(
-    "drivers.metal-gpu", suite: "devices", package: "drivers/metal-gpu",
-    filter: "HostedMetalGPUTests", relatedCases: ["device.metal-paravirtual-gpu"],
-    requirements: [.metal]),
+    "drivers.metal-gpu", suite: "gpu", package: "drivers/metal-gpu",
+    filter: "HostedMetalGPUTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    additionalSuites: ["devices"], requirements: [.metal]),
   HostSuiteEntry(
     "drivers.mac-audio", suite: "devices", package: "drivers/mac-audio",
     filter: "MacAudioTests", relatedCases: deviceCases, requirements: [.apple]),
   HostSuiteEntry(
-    "drivers.mac-display", suite: "devices", package: "drivers/mac-display",
-    filter: "MacDisplayTests", relatedCases: ["device.metal-paravirtual-gpu"],
-    requirements: [.metal]),
+    "drivers.mac-display", suite: "gpu", package: "drivers/mac-display",
+    filter: "MacDisplayTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    additionalSuites: ["devices"], requirements: [.metal]),
   HostSuiteEntry(
     "drivers.mac-hid", suite: "devices", package: "drivers/mac-hid",
     filter: "MacHIDTests", relatedCases: deviceCases, requirements: [.apple]),
@@ -316,13 +323,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "drivers.usb-storage", suite: "storage", package: "drivers/usb-storage",
     filter: "USBMassStorageTests", relatedCases: storageCases),
   HostSuiteEntry(
-    "drivers.tvgpu", suite: "devices", package: "drivers/tvgpu",
-    filter: "TvGpuGuestTests", relatedCases: ["device.metal-paravirtual-gpu"]),
+    "drivers.tvgpu", suite: "gpu", package: "drivers/tvgpu",
+    filter: "TvGpuGuestTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    additionalSuites: ["devices"]),
   HostSuiteEntry(
-    "drivers.tvgpu-metal", suite: "devices", package: "drivers/tvgpu",
+    "drivers.tvgpu-metal", suite: "gpu", package: "drivers/tvgpu",
     filter: "MosaicMetalTests",
-    relatedCases: ["device.metal-paravirtual-gpu", "tvmm.mosaic-present-deadline"],
-    requirements: [.metal]),
+    relatedCases: ["device.ember-paravirtual-gpu", "tvmm.mosaic-present-deadline"],
+    additionalSuites: ["devices"], requirements: [.metal]),
   HostSuiteEntry(
     "block.core", suite: "storage", package: "tarwin-block",
     filter: "TarwinBlockTests", relatedCases: storageCases),
@@ -355,7 +363,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: hypervisorCases),
   HostSuiteEntry(
     "tvmm.core", suite: "hypervisor", package: "tvmm", filter: "TVMMTests",
-    relatedCases: tvmmCases + androidCases),
+    relatedCases: tvmmCases + androidCases, additionalSuites: ["gpu"]),
   HostSuiteEntry(
     "power.core", suite: "power", package: "tarwin-power", filter: "TarwinPowerTests",
     relatedCases: powerCases),
