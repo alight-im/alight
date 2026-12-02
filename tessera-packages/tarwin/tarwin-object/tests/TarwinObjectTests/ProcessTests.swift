@@ -372,6 +372,31 @@ final class ProcessTests: XCTestCase {
     }
   }
 
+  func testJobDenialsRemoveNetworkAndJitFromEffectiveEntitlementCeiling() {
+    let network = TarwinEntitlement.networkMask
+    let initial = network | TarwinEntitlement.tirDynamic | TarwinEntitlement.schedulingRealtime
+    fixture(entitlements: initial) { process, tree, _, _ in
+      XCTAssertEqual(process.effectiveEntitlements(tree: tree), initial)
+
+      var deniedNetwork = tree.policy(tree.root)!
+      deniedNetwork.denials = 2
+      XCTAssertTrue(tree.tighten(tree.root, to: deniedNetwork))
+      XCTAssertEqual(
+        process.effectiveEntitlements(tree: tree),
+        TarwinEntitlement.tirDynamic | TarwinEntitlement.schedulingRealtime)
+      XCTAssertFalse(process.permitsEntitlement(TarwinEntitlement.networkClient, tree: tree))
+      XCTAssertFalse(process.permitsEntitlement(TarwinEntitlement.networkRaw, tree: tree))
+      XCTAssertTrue(process.permitsEntitlement(TarwinEntitlement.tirDynamic, tree: tree))
+
+      var deniedJit = tree.policy(tree.root)!
+      deniedJit.denials = 6
+      XCTAssertTrue(tree.tighten(tree.root, to: deniedJit))
+      XCTAssertEqual(process.effectiveEntitlements(tree: tree), TarwinEntitlement.schedulingRealtime)
+      XCTAssertFalse(process.permitsEntitlement(TarwinEntitlement.tirDynamic, tree: tree))
+      XCTAssertTrue(process.permitsEntitlement(TarwinEntitlement.schedulingRealtime, tree: tree))
+    }
+  }
+
   func testObjectInfoProductionUsesLiveExecutionState() {
     fixture { process, tree, a, _ in
       let id = a.pointee.header.pointee.koid

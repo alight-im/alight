@@ -174,7 +174,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(cpu.charging, 2)
     XCTAssertTrue(
       call.reply(
-        transaction: 7, channel: fixture.pair, now: 3, cpu: &cpu, message: wireReplyMessage(7),
+        transaction: 7, channel: &fixture.pair, now: 3, cpu: &cpu, message: wireReplyMessage(7),
         sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }))
     XCTAssertEqual(call.state, .replied)
@@ -257,7 +257,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(cpu.charging, 2)
     XCTAssertTrue(
       call.reply(
-        transaction: 11, channel: fixture.pair, now: 2, cpu: &cpu, message: wireReplyMessage(11),
+        transaction: 11, channel: &fixture.pair, now: 2, cpu: &cpu, message: wireReplyMessage(11),
         sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }))
     XCTAssertEqual(cpu.running, 2)
@@ -291,7 +291,7 @@ final class ServiceWaiterTests: XCTestCase {
       XCTAssertNil(fixture.pair.peek(at: .b))
       XCTAssertTrue(
         call.reply(
-          transaction: 12, channel: fixture.pair, now: 2, cpu: &cpu, message: wireReplyMessage(12),
+          transaction: 12, channel: &fixture.pair, now: 2, cpu: &cpu, message: wireReplyMessage(12),
           sender: &fixture.receiver, receiver: &fixture.sender,
           invalidate: { _ in XCTFail() }))
     default:
@@ -469,7 +469,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertTrue(waiters.waiting(for: second.service))
     XCTAssertTrue(
       call.reply(
-        transaction: 21, channel: first.pair, now: 3, cpu: &cpu, message: wireReplyMessage(21),
+        transaction: 21, channel: &first.pair, now: 3, cpu: &cpu, message: wireReplyMessage(21),
         sender: &first.receiver, receiver: &first.sender,
         invalidate: { _ in XCTFail() }))
 
@@ -588,7 +588,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(cpu.charging, 2)
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 31, channel: fixture.pair,
+        service: fixture.service, transaction: 31, channel: &fixture.pair,
         now: 2, cpu: &cpu, message: wireReplyMessage(31),
         sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .replied)

@@ -199,16 +199,94 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(cpu.charging, 2)
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 21, channel: fixture.pair, now: 2, cpu: &cpu,
+        service: fixture.service, transaction: 21, channel: &fixture.pair, now: 2, cpu: &cpu,
         message: wireReplyMessage(21), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .replied)
     XCTAssertEqual(active.count, 0)
     XCTAssertEqual(cpu.running, 2)
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 21, channel: fixture.pair, now: 3, cpu: &cpu,
+        service: fixture.service, transaction: 21, channel: &fixture.pair, now: 3, cpu: &cpu,
         message: wireReplyMessage(21), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .notFound)
+  }
+
+  func testLargeReplyUsesChannelPathAndRestoresCaller() {
+    let fixture = ActiveFixture()
+    var cpu = harness()
+    let storage = slots(capacity: 1)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var call = makeCall(fixture: fixture, cpu: &cpu, transaction: 41)
+    install(call, into: &active, service: fixture.service, transaction: 41)
+    call = nil
+
+    XCTAssertEqual(
+      active.reply(
+        service: fixture.service, transaction: 41, channel: &fixture.pair, now: 2, cpu: &cpu,
+        message: wireReplyMessage(41, byteCount: 129, fill: 0x5a),
+        sender: &fixture.receiver, receiver: &fixture.sender,
+        invalidate: { _ in XCTFail() }), .replied)
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(cpu.running, 2)
+    XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
+
+    var size = ChannelSize()
+    var output = [UInt8](repeating: 0, count: 129)
+    output.withUnsafeMutableBytes { bytes in
+      XCTAssertEqual(
+        fixture.pair.receive(
+          at: .a, into: bytes, names: UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0),
+          table: &fixture.sender, size: &size, notify: { _ in }), .ok)
+    }
+    XCTAssertEqual(size.bytes, 129)
+    XCTAssertEqual(output[24], 0x5a)
+    XCTAssertEqual(output[128], 0x5a)
+  }
+
+  func testLargeReplyWaitsForChannelSpaceWithoutConsumingDonation() {
+    let fixture = ActiveFixture()
+    var cpu = harness()
+    let storage = slots(capacity: 1)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var call = makeCall(fixture: fixture, cpu: &cpu, transaction: 42)
+    install(call, into: &active, service: fixture.service, transaction: 42)
+    call = nil
+
+    [UInt8](repeating: 1, count: 1).withUnsafeBytes { bytes in
+      XCTAssertEqual(
+        fixture.pair.send(
+          from: .b, bytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0),
+          table: &fixture.receiver, invalidate: { _ in XCTFail() }, retire: { _ in },
+          notify: { _ in }), .ok)
+    }
+    XCTAssertEqual(
+      active.reply(
+        service: fixture.service, transaction: 42, channel: &fixture.pair, now: 2, cpu: &cpu,
+        message: wireReplyMessage(42, byteCount: 129, fill: 0x5a),
+        sender: &fixture.receiver, receiver: &fixture.sender,
+        invalidate: { _ in XCTFail() }), .wouldBlock)
+    XCTAssertEqual(active.count, 1)
+    XCTAssertEqual(cpu.running, 1)
+
+    var size = ChannelSize()
+    var output = [UInt8](repeating: 0, count: 129)
+    output.withUnsafeMutableBytes { bytes in
+      XCTAssertEqual(
+        fixture.pair.receive(
+          at: .a, into: bytes, names: UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0),
+          table: &fixture.sender, size: &size, notify: { _ in }), .ok)
+    }
+    XCTAssertEqual(size.bytes, 1)
+    XCTAssertEqual(
+      active.reply(
+        service: fixture.service, transaction: 42, channel: &fixture.pair, now: 3, cpu: &cpu,
+        message: wireReplyMessage(42, byteCount: 129, fill: 0x5a),
+        sender: &fixture.receiver, receiver: &fixture.sender,
+        invalidate: { _ in XCTFail() }), .replied)
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(cpu.running, 2)
   }
 
   func testDeadlineWinsAndLateReplyIsDiscarded() {
@@ -225,7 +303,7 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(cpu.running, 2)
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 22, channel: fixture.pair, now: 5, cpu: &cpu,
+        service: fixture.service, transaction: 22, channel: &fixture.pair, now: 5, cpu: &cpu,
         message: wireReplyMessage(22), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .notFound)
     XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
@@ -243,7 +321,7 @@ final class ActiveServiceCallTests: XCTestCase {
 
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 32, channel: fixture.pair, now: 5, cpu: &cpu,
+        service: fixture.service, transaction: 32, channel: &fixture.pair, now: 5, cpu: &cpu,
         message: wireReplyMessage(32), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .rejected)
     XCTAssertEqual(active.count, 1)
@@ -254,7 +332,7 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(cpu.running, 2)
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 32, channel: fixture.pair, now: 5, cpu: &cpu,
+        service: fixture.service, transaction: 32, channel: &fixture.pair, now: 5, cpu: &cpu,
         message: wireReplyMessage(32), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .notFound)
   }
@@ -272,7 +350,7 @@ final class ActiveServiceCallTests: XCTestCase {
     fixture.pair.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 33, channel: fixture.pair, now: 2, cpu: &cpu,
+        service: fixture.service, transaction: 33, channel: &fixture.pair, now: 2, cpu: &cpu,
         message: wireReplyMessage(33), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .rejected)
     XCTAssertEqual(active.count, 1)
@@ -319,7 +397,7 @@ final class ActiveServiceCallTests: XCTestCase {
     [UInt8](repeating: 9, count: 129).withUnsafeBytes { bytes in
       XCTAssertEqual(
         active.reply(
-          service: fixture.service, transaction: 25, channel: fixture.pair, now: 2, cpu: &cpu,
+          service: fixture.service, transaction: 25, channel: &fixture.pair, now: 2, cpu: &cpu,
           message: ServiceMessage(
             bytes: bytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0)),
           sender: &fixture.receiver, receiver: &fixture.sender,
@@ -329,7 +407,7 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(cpu.running, 1)
     XCTAssertEqual(
       active.reply(
-        service: fixture.service, transaction: 25, channel: fixture.pair, now: 3, cpu: &cpu,
+        service: fixture.service, transaction: 25, channel: &fixture.pair, now: 3, cpu: &cpu,
         message: wireReplyMessage(25), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .replied)
     XCTAssertEqual(active.count, 0)
@@ -349,7 +427,7 @@ final class ActiveServiceCallTests: XCTestCase {
       }
       XCTAssertEqual(
         active.reply(
-          service: fixture.service, transaction: 26, channel: fixture.pair, now: 1, cpu: &cpu,
+          service: fixture.service, transaction: 26, channel: &fixture.pair, now: 1, cpu: &cpu,
           message: wireReplyMessage(26), sender: &fixture.receiver, receiver: &fixture.sender,
           invalidate: { _ in XCTFail() }), .notFound)
       active.abandon(reservation)

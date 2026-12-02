@@ -24,7 +24,8 @@
     guard let hartHz, hartHz != 0 else { return false }
     disable()
     guard let target else { return true }
-    guard target != .max else { return false }
+    // Sstc has no nonzero-arming special case: the whole UInt64 compare
+    // word is architectural state, including zero and UInt64.max.
     compare(target)
     return true
   }

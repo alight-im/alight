@@ -82,6 +82,16 @@ public struct ChannelQueue: ~Copyable {
   }
   public var nextSize: ChannelSize? { readable ? lengths[first] : nil }
 
+  /// Transport-only preflight for one write. Handle validation remains a
+  /// separate exact-batch operation; this answers whether the bounded queue
+  /// itself can accept the message without moving or consuming anything.
+  func canWrite(byteCount: Int, handleCount: Int) -> Bool {
+    guard handleCount <= 64, channelMessageFits(UInt64(byteCount), UInt64(handleCount)),
+      !senderClosed, !receiverClosed, writable
+    else { return false }
+    return byteCount <= payload.count - usedBytes
+  }
+
   public mutating func write(
     _ bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>,
     from table: inout HandleTable, invalidate: (UInt64) -> Void,
