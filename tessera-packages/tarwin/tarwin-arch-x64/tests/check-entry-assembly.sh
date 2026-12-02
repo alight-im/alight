@@ -23,6 +23,8 @@ for symbol in \
   tarwin_x64_context_switch_process \
   tarwin_x64_fp_save \
   tarwin_x64_fp_restore \
+  tarwin_x64_xsave_mask \
+  tarwin_x64_xrstor_mask \
   tarwin_x64_syscall_entry \
   tarwin_x64_iret_frame \
   tarwin_x64_vector_stub_base \
@@ -137,8 +139,22 @@ if grep -q notrack "$out/disassembly"; then
   echo 'NOTRACK indirect branch found in kernel text' >&2
   exit 1
 fi
-test "$(grep -c xsave64 "$out/disassembly")" -ge 2
-test "$(grep -c xrstor64 "$out/disassembly")" -ge 2
+test "$(grep -c xsave64 "$out/disassembly")" -ge 4
+test "$(grep -c xrstor64 "$out/disassembly")" -ge 4
+# The mask-exact lazy-state primitives pass the complete 64-bit mask through
+# EDX:EAX rather than truncating optional components above bit 31.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+for name, instruction in (('tarwin_x64_xsave_mask', 'xsave64'), ('tarwin_x64_xrstor_mask', 'xrstor64')):
+    start = text.index(name + ':')
+    end = text.index('9:  ud2', start)
+    body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
+    body = [line for line in body if line]
+    for required in ('mov %rsi, %rax', 'mov %rsi, %rdx', 'shr $32, %rdx', instruction + ' (%rdi)'):
+        if required not in body:
+            raise SystemExit(name + ' is missing ' + required)
+PY
 # The standalone kernel-FP bracket uses exactly the ordinary eager mask in
 # both save and restore paths; optional lazy components are outside it.
 test "$(grep -Fc 'mov $7, %eax' "$root/Sources/TarwinArchX64Asm/Entry.S")" -ge 4

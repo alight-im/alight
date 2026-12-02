@@ -97,3 +97,61 @@ import TarwinArchX64
     #expect(!lacking.mandatoryComplete)
   }
 }
+
+@Test func amdIBPBEvidenceUsesOnlyTheExtendedLeaf80000008Rows() {
+  var snapshot = [UInt64](repeating: 0, count: 40)
+  snapshot[0] = 13
+  snapshot[4] = 0x80000008
+  func read(_ words: [UInt64]) -> X64TargetFeatures {
+    words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+
+  // Word 29 belongs to leaf 8000000A in the fixed snapshot. Its bit 12 is
+  // SVM/ASID information, never AMD IBPB evidence.
+  snapshot[29] = 1 << 12
+  #expect(!read(snapshot).indirectBranchPredictionBarrier)
+
+  snapshot[37] = 1 << 12
+  #expect(read(snapshot).indirectBranchPredictionBarrier)
+
+  // A producer that has not grown the optional rows supplies no AMD evidence,
+  // even when its extended maximum covers the leaf.
+  let short = Array(snapshot.prefix(36))
+  #expect(!read(short).indirectBranchPredictionBarrier)
+
+  // The Intel architectural enumeration remains sufficient without leaf
+  // 80000008.
+  var intel = [UInt64](repeating: 0, count: 32)
+  intel[0] = 13
+  intel[4] = 0x80000007
+  intel[15] = 1 << 26
+  #expect(read(intel).indirectBranchPredictionBarrier)
+}
+
+@Test func amxEvidenceRequiresTileXCR0AndXFDStateControl() {
+  let completeEDX = (UInt64(1) << 22) | (UInt64(1) << 24) | (UInt64(1) << 25)
+  let xcr0 = x64XSaveAMXComponentMask
+  let xfd = UInt64(1) << 4
+  let complete = X64AMXFeatureEvidence(
+    cpuid7EDX: completeEDX, xsaveSubleaf1EAX: xfd, xcr0Low32: xcr0)
+  #expect(complete.tile && complete.bf16 && complete.int8)
+  #expect(complete.xfd && complete.xcr0Components && complete.usableLazyAMX)
+
+  #expect(!X64AMXFeatureEvidence(
+    cpuid7EDX: completeEDX & ~(UInt64(1) << 24), xsaveSubleaf1EAX: xfd, xcr0Low32: xcr0
+  ).usableLazyAMX)
+  #expect(!X64AMXFeatureEvidence(
+    cpuid7EDX: completeEDX, xsaveSubleaf1EAX: 0, xcr0Low32: xcr0
+  ).usableLazyAMX)
+  #expect(!X64AMXFeatureEvidence(
+    cpuid7EDX: completeEDX, xsaveSubleaf1EAX: xfd, xcr0Low32: UInt64(1) << 17
+  ).usableLazyAMX)
+  #expect(!X64AMXFeatureEvidence(
+    cpuid7EDX: completeEDX, xsaveSubleaf1EAX: xfd, xcr0Low32: UInt64(1) << 18
+  ).usableLazyAMX)
+  // Arithmetic subsets are independent user-visible instruction evidence;
+  // neither one changes the state the kernel must preserve.
+  let tileOnly = X64AMXFeatureEvidence(
+    cpuid7EDX: UInt64(1) << 24, xsaveSubleaf1EAX: xfd, xcr0Low32: xcr0)
+  #expect(tileOnly.usableLazyAMX && !tileOnly.bf16 && !tileOnly.int8)
+}

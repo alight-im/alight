@@ -31,6 +31,14 @@ void tarwin_aarch64_eret_frame(uint64_t frame, uint64_t kernelStackTop);
 void tarwin_aarch64_fp_save(uint64_t storage);
 void tarwin_aarch64_fp_restore(uint64_t storage);
 
+/* Lazy non-streaming SVE z/p/FFR copies. Valid only after machine-wide SVE
+ * evidence and while the composition knows the lane is not in streaming mode.
+ * Storage is 16-byte aligned; its required size is the dynamic layout
+ * 64 + 32*vl + 17*(vl/8), where vl is the current vector length in bytes. */
+uint64_t tarwin_aarch64_sve_vector_length(void);
+uint64_t tarwin_aarch64_sve_save(uint64_t storage, uint64_t count);
+uint64_t tarwin_aarch64_sve_restore(uint64_t storage, uint64_t count);
+
 /* Expected-fault user copies and their exact fixup-boundary symbols. */
 uint64_t tarwin_aarch64_ldtr8(uint64_t address, uint64_t out);
 uint64_t tarwin_aarch64_sttr8(uint64_t address, uint64_t value);

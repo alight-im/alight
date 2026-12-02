@@ -22,6 +22,9 @@ for symbol in \
   tarwin_aarch64_context_switch_process_gcs \
   tarwin_aarch64_fp_save \
   tarwin_aarch64_fp_restore \
+  tarwin_aarch64_sve_vector_length \
+  tarwin_aarch64_sve_save \
+  tarwin_aarch64_sve_restore \
   tarwin_aarch64_install_exception_vectors \
   tarwin_aarch64_eret_frame \
   tarwin_aarch64_vectors \

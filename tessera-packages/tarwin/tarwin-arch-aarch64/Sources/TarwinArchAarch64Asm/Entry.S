@@ -576,6 +576,136 @@ tarwin_aarch64_fp_restore:
     ldp q30, q31, [x0, #480]
     ret
 
+/* Lazy SVE register-state copies for Tarwin §12.10.  These primitives are
+ * valid only after machine-wide SVE feature proof, while the current lane is
+ * non-streaming, and while the scheduler owns interrupt exclusion and the
+ * thread whose state is live.  They deliberately do not inspect SVCR or infer
+ * SME policy: streaming-mode z/p state belongs to the SME composition, not to
+ * this non-streaming SVE image.
+ *
+ * Storage layout is dynamic because the implemented vector length is machine
+ * evidence.  Byte zero is the vector length in bytes, bytes 8...63 are zero,
+ * z0...z31 begin at byte 64, p0...p15 follow, and FFR follows the predicates:
+ *
+ *   size = 64 + 32*vl + 17*(vl/8), where vl is rdvl bytes.
+ *
+ * x0 is 16-byte-aligned storage and x1 its pinned allocation extent.
+ * Save publishes the length header only after every register byte has been
+ * written.  Restore accepts only the current rdvl length and an extent large
+ * enough for the complete image.  Result x0 is one on success and zero on
+ * invalid shape; invalid input performs no register or memory mutation other
+ * than the validation reads already made.
+ */
+.arch_extension sve2
+
+.balign 16
+.globl tarwin_aarch64_sve_vector_length
+tarwin_aarch64_sve_vector_length:
+    bti c
+    rdvl x0, #1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_sve_save
+tarwin_aarch64_sve_save:
+    bti c
+    cbz x0, 9f
+    tst x0, #15
+    b.ne 9f
+    rdvl x9, #1
+    cmp x9, #16
+    b.lo 9f
+    cmp x9, #256
+    b.hi 9f
+    tst x9, #15
+    b.ne 9f
+    lsl x10, x9, #5          /* 32 z registers. */
+    lsr x11, x9, #3              /* Predicate/FFR bytes per register. */
+    lsl x12, x11, #4         /* 16 predicates. */
+    add x13, x12, x11            /* 16 predicates plus FFR. */
+    add x14, x10, x13
+    add x14, x14, #64
+    cmp x1, x14
+    b.lo 9f
+
+    add x15, x0, #64
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str z\n, [x15, #\n, MUL VL]
+.endr
+    add x15, x15, x10            /* Predicate image base. */
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    str p\n, [x15, #\n, MUL VL]
+.endr
+    add x16, x15, x12            /* FFR image byte. */
+    rdffr p0.b
+    str p0, [x16]
+    ldr p0, [x15]                /* p0 was only the RDFFR scratch register. */
+
+    stp xzr, xzr, [x0, #8]
+    stp xzr, xzr, [x0, #24]
+    stp xzr, xzr, [x0, #40]
+    str xzr, [x0, #56]
+    str x9, [x0, #0]             /* Publish the valid image last. */
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_sve_restore
+tarwin_aarch64_sve_restore:
+    bti c
+    cbz x0, 9f
+    tst x0, #15
+    b.ne 9f
+    rdvl x9, #1
+    cmp x9, #16
+    b.lo 9f
+    cmp x9, #256
+    b.hi 9f
+    tst x9, #15
+    b.ne 9f
+    ldr x14, [x0, #0]
+    cmp x14, x9
+    b.ne 9f
+    ldp x14, x15, [x0, #8]
+    orr x14, x14, x15
+    ldp x15, x16, [x0, #24]
+    orr x14, x14, x15
+    orr x14, x14, x16
+    ldp x15, x16, [x0, #40]
+    orr x14, x14, x15
+    orr x14, x14, x16
+    ldr x15, [x0, #56]
+    orr x14, x14, x15
+    cbnz x14, 9f
+    lsl x10, x9, #5
+    lsr x11, x9, #3
+    lsl x12, x11, #4
+    add x13, x12, x11
+    add x14, x10, x13
+    add x14, x14, #64
+    cmp x1, x14
+    b.lo 9f
+
+    add x15, x0, #64
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr z\n, [x15, #\n, MUL VL]
+.endr
+    add x15, x15, x10            /* Predicate image base. */
+    add x16, x15, x12            /* FFR image byte. */
+    ldr p0, [x16]
+    wrffr p0.b
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    ldr p\n, [x15, #\n, MUL VL]
+.endr
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
+.arch_extension nosve
+
 /* Unprivileged user-copy primitives.  The labels at each access and fixup are
  * exported so the synchronous-abort dispatcher can recognize exactly one
  * expected faulting instruction and redirect ELR to the corresponding fixup.
