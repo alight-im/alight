@@ -231,9 +231,11 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertEqual(emitted.first?.count, 20 + 20 + 1460)
   }
 
-  private func smallSegmentConnection(control: TcpControlLaw = .cubic) -> TcpConnection {
+  private func smallSegmentConnection(control: TcpControlLaw = .cubic, synWindow: UInt16 = 60_000)
+    -> TcpConnection
+  {
     let syn = tcpSegment(
-      wire(.max, [], flags: 18, options: [2, 4, 0, 8, 4, 2, 0, 0], ack: 5, window: 60_000))!
+      wire(.max, [], flags: 18, options: [2, 4, 0, 8, 4, 2, 0, 0], ack: 5, window: synWindow))!
     let path = TcpPath(
       local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
       remotePort: syn.sourcePort, mtu: 1500)!
@@ -276,6 +278,72 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertTrue(payloads.isEmpty)
     XCTAssertTrue(c.pump(at: 2, emit: emit))
     XCTAssertEqual(payloads, [[1, 2, 3, 4, 5, 6]])
+  }
+
+  func testSenderSwsWithholdsSmallPartialWindowUntilOverrideTimeout() {
+    var c = smallSegmentConnection(synWindow: 8)
+    var payloads: [[UInt8]] = []
+    func emit(_ bytes: [UInt8]) -> Bool {
+      guard let segment = tcpSegment(bytes) else { return false }
+      if !segment.payload.isEmpty { payloads.append(Array(segment.payload)) }
+      return true
+    }
+    XCTAssertEqual(
+      c.writeBuffered([1, 2, 3, 4, 5, 6, 7, 8][...], at: 2, emit: emit), 8)
+    XCTAssertEqual(payloads, [[1, 2, 3, 4, 5, 6, 7, 8]])
+    // Acknowledge the whole first flight while reopening only three octets.
+    // Max(SND.WND) remains eight, so three is below both Eff.snd.MSS and the
+    // RFC 9293 half-window threshold for a six-octet queued write.
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(0, [], ack: 13, window: 3))!, at: 3) { _ in true })
+    payloads.removeAll()
+    XCTAssertEqual(c.writeBuffered([9, 10, 11, 12, 13, 14][...], at: 4, emit: emit), 6)
+    XCTAssertTrue(payloads.isEmpty)
+    XCTAssertFalse(c.pump(at: 1_000_004, emit: emit))
+    XCTAssertTrue(payloads.isEmpty)
+    // One second is inside RFC 9293's permitted override-timeout range for
+    // every conforming choice, so the withheld usable window must force a
+    // transmission by then even though it is smaller than a full segment.
+    XCTAssertTrue(c.pump(at: 1_000_000_004, emit: emit))
+    XCTAssertEqual(payloads, [[9, 10, 11]])
+  }
+
+  func testSenderSwsEmitsAtHalfMaximumWindowWithoutWaiting() {
+    var c = smallSegmentConnection(synWindow: 8)
+    var payloads: [[UInt8]] = []
+    func emit(_ bytes: [UInt8]) -> Bool {
+      guard let segment = tcpSegment(bytes) else { return false }
+      if !segment.payload.isEmpty { payloads.append(Array(segment.payload)) }
+      return true
+    }
+    XCTAssertEqual(
+      c.writeBuffered([1, 2, 3, 4, 5, 6, 7, 8][...], at: 2, emit: emit), 8)
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(0, [], ack: 13, window: 4))!, at: 3) { _ in true })
+    payloads.removeAll()
+    XCTAssertEqual(c.writeBuffered([9, 10, 11, 12, 13, 14][...], at: 4, emit: emit), 6)
+    XCTAssertEqual(payloads, [[9, 10, 11, 12]])
+  }
+
+  func testSenderSwsExactWriteIsRetryableRatherThanQueuedBeforeWindowPermits() {
+    var c = smallSegmentConnection(synWindow: 8)
+    var payloads: [[UInt8]] = []
+    func emit(_ bytes: [UInt8]) -> Bool {
+      guard let segment = tcpSegment(bytes) else { return false }
+      if !segment.payload.isEmpty { payloads.append(Array(segment.payload)) }
+      return true
+    }
+    XCTAssertEqual(c.write([1, 2, 3, 4, 5, 6, 7, 8][...], at: 2, emit: emit), 8)
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(0, [], ack: 13, window: 3))!, at: 3) { _ in true })
+    payloads.removeAll()
+    XCTAssertEqual(c.write([9, 10, 11, 12, 13, 14][...], at: 4, emit: emit), 0)
+    XCTAssertTrue(payloads.isEmpty)
+    // Exact writes have no timer-driven emission because the refused bytes
+    // never entered TCP, but the RFC's override still applies to a later
+    // retry of the same offered data once a conforming timeout has elapsed.
+    XCTAssertEqual(c.write([9, 10, 11, 12, 13, 14][...], at: 1_000_000_004, emit: emit), 3)
+    XCTAssertEqual(payloads, [[9, 10, 11]])
   }
 
   func testNagleStillEmitsWholeEffectiveMssSegments() {

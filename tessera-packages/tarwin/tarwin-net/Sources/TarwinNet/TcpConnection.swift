@@ -118,6 +118,11 @@ private func delta(_ a: UInt32, _ b: UInt32) -> Int { Int(Int32(bitPattern: a &-
 func tcpLater(_ now: UInt64, _ delay: UInt64) -> UInt64 {
   now > UInt64.max - delay ? .max : now + delay
 }
+/// RFC 9293's sender silly-window override timeout may be anywhere in
+/// 0.1...1.0 seconds. The sender uses the same bounded 200 ms scale as the
+/// endpoint corking policy; the timer is a liveness backstop, not the normal
+/// emission path.
+private let tcpSenderSwsOverrideNanos: UInt64 = 200_000_000
 func tcpWindowShift(_ bytes: Int) -> UInt8 {
   var shift: UInt8 = 0
   while (65535 << shift) < bytes { shift += 1 }
@@ -266,6 +271,16 @@ public struct TcpConnection: ~Copyable {
   /// superseded one when the cumulative ACK number does not advance).
   private var latestTimestampEcho: UInt32?
   private var sendShift: UInt8 = 0, receiveShift: UInt8 = 0, maxPeerWindow = 0
+  /// RFC 9293 sender silly-window avoidance override deadline. Armed only
+  /// while kernel-owned output is buffered and the offered window is too
+  /// small for rules 1–3; exact one-shot writes stay retryable backpressure
+  /// instead of entering TCP before they can be emitted.
+  private var senderSwsOverrideDeadline: UInt64?
+  /// The same override for an exact one-shot write repeatedly refused by
+  /// sender SWS. The bytes remain outside TCP, so there is no timer-driven
+  /// emission; the deadline only makes a later retry admissible. It is not
+  /// part of nextDeadline because no kernel-owned output exists to emit.
+  private var senderSwsExactOverrideDeadline: UInt64?
   /// RFC 9438 congestion law. Bytes in flight are measured in sequence space;
   /// the window is the law's segment count times the effective peer MSS.
   private var cubic: CubicControl
@@ -717,6 +732,7 @@ public struct TcpConnection: ~Copyable {
     consider(persist?.deadline)
     if persist == nil { consider(probeDeadline) }
     consider(corkUntil)
+    if !output.isEmpty { consider(senderSwsOverrideDeadline) }
     if let ka = keepalive, ka.count > 0, ka.interval > 0,
       state == .established || state == .closeWait
     {
@@ -753,6 +769,8 @@ public struct TcpConnection: ~Copyable {
     unreachableAbort = unreachableAbort || unreachable
     output = []
     corkUntil = nil
+    senderSwsOverrideDeadline = nil
+    senderSwsExactOverrideDeadline = nil
     flights.removeAll()
     crossed = nil
     deferred = nil
@@ -2016,14 +2034,27 @@ public struct TcpConnection: ~Copyable {
       bytesSent += 1
       return 1
     }
-    let n = nagleEmission(min(sendAllowance, payload, bytes.count, sendBufferRemaining))
+    let offered = min(payload, bytes.count, sendBufferRemaining)
+    let usable = usablePeerWindowBytes
+    var permitted = senderSwsWindowPermits(queued: offered, usable: usable)
+    if !permitted, offered > 0, usable > 0 {
+      if let deadline = senderSwsExactOverrideDeadline, now >= deadline {
+        permitted = true
+      } else if senderSwsExactOverrideDeadline == nil {
+        senderSwsExactOverrideDeadline = tcpLater(now, tcpSenderSwsOverrideNanos)
+      }
+    }
+    let swsPermitted = permitted ? offered : 0
+    let n = nagleEmission(min(sendAllowance, swsPermitted))
     guard n > 0 else { return 0 }
     if tcpSegmentationActive, n > outputLimit {
       guard startTsoBatch(Array(bytes.prefix(n)), at: now, emit: emit) else { return 0 }
+      senderSwsExactOverrideDeadline = nil
       bytesSent += UInt64(n)
       return n
     }
     guard start(0x18, Array(bytes.prefix(n)), now, emit) else { return 0 }
+    senderSwsExactOverrideDeadline = nil
     bytesSent += UInt64(n)
     return n
   }
@@ -2836,9 +2867,73 @@ public struct TcpConnection: ~Copyable {
     return pacingRate(windowBytes: UInt64(segments) * UInt64(max(1, outputLimit)), srttNanos: srtt)
   }
 
-  var sendAllowance: Int {
-    max(0, min(peerWindow, congestionBytes) - congestionInflight)
+  /// RFC 9293's usable window U = SND.UNA + SND.WND - SND.NXT in
+  /// connection-local arithmetic. Since `peerWindow` is already the window
+  /// relative to the latest cumulative acknowledgment, U is what remains
+  /// after all outstanding sequence space, including SYN/FIN units.
+  private var usablePeerWindowBytes: Int {
+    max(0, peerWindow - inFlightBytes)
   }
+
+  var sendAllowance: Int {
+    // The receiver window is a hard sequence-space bound. Congestion
+    // recovery may subtract SACKed or lost flights from the congestion
+    // inflation measure, but it can never create usable receiver window
+    // beyond SND.UNA + SND.WND.
+    min(usablePeerWindowBytes, max(0, congestionBytes - congestionInflight))
+  }
+
+  /// RFC 9293 §3.8.6.2.1 rules 1–3 for data already queued in TCP. Every
+  /// data frame this connection publishes carries PSH, so rule 2 applies
+  /// when the whole queued amount fits in the usable window. The half-window
+  /// comparison rounds up because the rule is a fraction of a byte-counted
+  /// window; using floor arithmetic would permit a one-octet emission when
+  /// Max(SND.WND) is three.
+  private func senderSwsWindowPermits(queued: Int, usable: Int) -> Bool {
+    guard queued > 0, usable > 0 else { return false }
+    let covered = min(queued, usable)
+    let segment = outputLimit
+    if segment > 0, covered >= segment { return true }
+    // RFC 9293 puts the SND.NXT = SND.UNA conditions in brackets because
+    // they are imposed by Nagle. TCP_NODELAY disables exactly that inhibition;
+    // it does not relax the usable-window arithmetic itself.
+    // SYN/FIN control units occupy sequence space for window arithmetic but
+    // are not outstanding payload for Nagle. Fast Open depends on this
+    // distinction: a cookie-validated server may send a small response while
+    // its SYN/ACK is still the only unacknowledged sequence unit.
+    guard !corkSmallWrites || !hasUnacknowledgedPayload else { return false }
+    if queued <= usable { return true }
+    return covered >= max(1, (maxPeerWindow + 1) / 2)
+  }
+
+  /// Sender-SWS admission for kernel-owned buffered output. Rule 4's
+  /// override timer starts only when output is actually inside the TCP
+  /// sender; exact one-shot writes remain outside until they can publish.
+  private mutating func senderSwsOutputAllowance(at now: UInt64) -> Int {
+    let queued = output.count
+    guard queued > 0 else {
+      senderSwsOverrideDeadline = nil
+      return 0
+    }
+    let usable = usablePeerWindowBytes
+    if senderSwsWindowPermits(queued: queued, usable: usable) {
+      senderSwsOverrideDeadline = nil
+      return min(queued, usable)
+    }
+    guard usable > 0 else { return 0 }
+    if let deadline = senderSwsOverrideDeadline, now >= deadline {
+      // Keep the fired deadline latched until consumeOutput proves emission.
+      // Congestion control can independently make sendAllowance zero exactly
+      // when the override fires; rearming then would defeat the RFC's
+      // deadlock-avoidance purpose even though no byte could legally leave.
+      return min(queued, usable)
+    }
+    if senderSwsOverrideDeadline == nil {
+      senderSwsOverrideDeadline = tcpLater(now, tcpSenderSwsOverrideNanos)
+    }
+    return 0
+  }
+
   /// RFC 9293's small-segment avoidance (the Nagle algorithm) as an
   /// emission rule: while any payload byte remains unacknowledged, fresh
   /// output is emitted only in whole effective-MSS segments. A writer can
@@ -2881,6 +2976,7 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func consumeOutput(_ count: Int) {
     output.removeFirst(count)
+    senderSwsOverrideDeadline = nil
     if output.isEmpty {
       output = []
     } else if output.startIndex >= 4096 && output.startIndex >= output.count {
@@ -2932,7 +3028,8 @@ public struct TcpConnection: ~Copyable {
     var progressed = false
     while !output.isEmpty {
       let tsoLimit = tcpSegmentationActive ? tcpSegmentationPayloadLimit : payload
-      let allowance = min(sendAllowance, tsoLimit)
+      let swsAllowance = senderSwsOutputAllowance(at: now)
+      let allowance = min(sendAllowance, tsoLimit, swsAllowance)
       let n = nagleEmission(min(allowance, output.count))
       guard n > 0 else { break }
       if tcpSegmentationActive, n > payload {

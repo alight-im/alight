@@ -153,8 +153,18 @@ final class TcpListenerTests: XCTestCase {
       XCTAssertEqual(c.state, .closeWait)
       XCTAssertEqual(c.read(upTo: 9) { Array($0) == [0, 255] }, 2)
       XCTAssertTrue(c.endOfInput)
+      // The sixteen-byte usable window is below both the peer MSS and half
+      // the maximum window this scaling handshake showed. Sender SWS first
+      // refuses the exact write as retryable backpressure; the RFC 9293
+      // override makes the same offer admissible by the end of its conforming
+      // one-second range.
       XCTAssertEqual(
         c.write(Array(repeating: 17, count: 32)[...], at: 1) { b in
+          last = tcpSegment(b)
+          return true
+        }, 0)
+      XCTAssertEqual(
+        c.write(Array(repeating: 17, count: 32)[...], at: 1_000_000_001) { b in
           last = tcpSegment(b)
           return true
         }, 16)

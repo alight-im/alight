@@ -423,6 +423,104 @@ final class BalloonTests: XCTestCase {
     XCTAssertTrue(ledger.mayUse(physicalAddress: 0x17_0000))
   }
 
+  func testHintedPageEarlyReleaseRequiresSuccessfulWholePageInitialization() {
+    var disabled = VirtioBalloonLedger(mustTellHost: true)
+    XCTAssertFalse(disabled.releaseHintedPageForReuse(physicalAddress: 0x19_0000, initialize: { _ in true }))
+
+    var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
+    XCTAssertEqual(ledger.updateFreePageHintCommand(10), .start(10))
+    XCTAssertNotNil(
+      ledger.submitFreePageHints(
+        physicalAddresses: [0x19_0000, 0x1a_0000, 0x1c_0000, 0x1d_0000], publish: { _ in true }))
+
+    var invoked = false
+    XCTAssertFalse(ledger.releaseHintedPageForReuse(physicalAddress: 0x1b_0000, initialize: { _ in
+      invoked = true
+      return true
+    }))
+    XCTAssertFalse(invoked)
+    XCTAssertFalse(ledger.releaseHintedPageForReuse(physicalAddress: 0x19_0000, initialize: { _ in false }))
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x19_0000))
+
+    var initialized: [UInt64] = []
+    XCTAssertTrue(ledger.releaseHintedPageForReuse(physicalAddress: 0x19_0000, initialize: { address in
+      initialized.append(address)
+      return true
+    }))
+    XCTAssertTrue(ledger.releaseHintedPageForReuse(physicalAddress: 0x1c_0000, initialize: { address in
+      initialized.append(address)
+      return true
+    }))
+    XCTAssertTrue(ledger.releaseHintedPageForReuse(physicalAddress: 0x1d_0000, initialize: { address in
+      initialized.append(address)
+      return true
+    }))
+    XCTAssertEqual(initialized, [0x19_0000, 0x1c_0000, 0x1d_0000])
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x19_0000))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x1c_0000))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x1d_0000))
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x1a_0000))
+    XCTAssertFalse(ledger.releaseHintedPageForReuse(physicalAddress: 0x19_0000, initialize: { _ in true }))
+
+    guard case .done(let released) = ledger.updateFreePageHintCommand(1) else {
+      return XCTFail("DONE did not release the remaining hinted page")
+    }
+    XCTAssertEqual(released, [0x1a_0000])
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x1a_0000))
+  }
+
+  /// Early hinted-page release is indexed per page. It must stay independent
+  /// of unrelated balloon ownership and of other outstanding hints when
+  /// memory pressure forces reuse.
+  func testHintedPageEarlyReleaseBenchmarkAtBalloonScale() {
+    func populated(_ count: Int) -> VirtioBalloonLedger {
+      var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
+      for index in 0..<count {
+        let address = UInt64(0x30_0000 + index * 0x1000)
+        guard
+          let operation = ledger.submitInflate(physicalAddresses: [address], publish: { _ in true }),
+          ledger.acknowledgeInflate(operation)
+        else {
+          XCTFail("benchmark balloon population was rejected")
+          return ledger
+        }
+      }
+      return ledger
+    }
+    func measure(_ input: VirtioBalloonLedger, hintedCount: Int, releaseCount: Int) -> UInt64 {
+      var ledger = input
+      let hinted = (0..<hintedCount).map { UInt64(0x3000_0000 + $0 * 0x1000) }
+      guard
+        ledger.updateFreePageHintCommand(11) == .start(11),
+        ledger.submitFreePageHints(physicalAddresses: hinted, publish: { _ in true }) != nil
+      else {
+        XCTFail("benchmark hint population was rejected")
+        return 0
+      }
+      var released = 0
+      let start = Self.nanoseconds()
+      for address in hinted.prefix(releaseCount) {
+        guard ledger.releaseHintedPageForReuse(physicalAddress: address, initialize: { _ in true }) else {
+          XCTFail("benchmark early release was rejected")
+          return 0
+        }
+        released += 1
+      }
+      let elapsed = Self.nanoseconds() - start
+      XCTAssertEqual(released, releaseCount)
+      return elapsed
+    }
+
+    let releaseCount = 64
+    let small = measure(populated(512), hintedCount: 64, releaseCount: releaseCount)
+    let large = measure(populated(4096), hintedCount: 4096, releaseCount: releaseCount)
+    print(
+      "virtio-balloon hint early-release benchmark: \(small) ns small, \(large) ns large for \(releaseCount) releases")
+    XCTAssertLessThanOrEqual(
+      large, small * 3 + 1_000_000,
+      "early hinted-page release cost grew toward a scan of unrelated balloon or other hinted pages")
+  }
+
   func testEmptyFreePageHintRoundPublishesCommandAndStopAsSeparateOutputs() {
     var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
     XCTAssertEqual(ledger.updateFreePageHintCommand(7), .start(7))

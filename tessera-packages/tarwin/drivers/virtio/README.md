@@ -161,13 +161,14 @@ active command already heads the stream, and completion emits a separate
 four-byte STOP output. Pages are validated before publication; while hinted
 they are withheld from guest reuse and from balloon/report overlap. Ownership
 and command-publication state roll back together if atomic queue publication
-fails. STOP invalidates the round without releasing memory; DONE is the only
-transition that releases all hinted pages, in submission order, as
-uninitialized free memory. The implementation deliberately does not use the
-specification's optional early-release permission, so no pre-DONE hinted page
-can be reused without initialization. DONE uses an insertion-ordered hinted
-page index rather than scanning unrelated balloon ownership, with benchmark
-evidence beside a 4,096-page population.
+fails. STOP invalidates the round without releasing memory; DONE releases all
+remaining hinted pages, in submission order, as uninitialized free memory. A
+memory manager under pressure may release one hinted page before DONE, but only
+through a successful caller-owned whole-page initialization write; failure
+leaves the exact page hinted. Early release and DONE use a linked
+insertion-ordered hinted-page index rather than scanning unrelated balloon
+ownership or already released history, both with benchmark evidence beside a
+4,096-page population.
 
 The split-ring publication and DMA pinning of report/hint pages, the poison
 memory writes themselves, configuration `num_pages` policy, statistics and
