@@ -21,6 +21,11 @@ public enum ProbeHardeningPolicy {
     | KernelHardening.stackProtector.rawValue
     | KernelHardening.heapQuarantine.rawValue
     | KernelHardening.addressRandomization.rawValue
+    | KernelHardening.userModeInstructionPrevention.rawValue
+    | KernelHardening.faultingPointerAuthentication.rawValue
+    | KernelHardening.hardwareShadowStack.rawValue
+    | KernelHardening.protectedDataPermissionOverlay.rawValue
+    | KernelHardening.enhancedUserAccessSeparation.rawValue
 
   /// Hardening outcomes section 25.2 requires independent of optional CPU
   /// hardware. These exactly mirror `requiredKernelHardening` before optional
@@ -36,7 +41,10 @@ public enum ProbeHardeningPolicy {
     switch architecture {
     case .aarch64:
       required.insert(.codePointerAuthentication)
-    case .x64, .rv64:
+    case .x64:
+      required.insert(.heapQuarantine)
+      required.insert(.userModeInstructionPrevention)
+    case .rv64:
       required.insert(.heapQuarantine)
     }
     return required.rawValue
@@ -46,12 +54,26 @@ public enum ProbeHardeningPolicy {
     switch architecture {
     case .aarch64:
       // Section 25.2 permits quarantine in addition to MTE on AArch64.
-      return knownMask
-    case .x64, .rv64:
-      // Code-pointer signing and allocation tagging have no x64/rv64
-      // architectural mechanism in the section 25.2 table.
+      // UMIP is an x64 control-register protection and has no meaning there.
+      return knownMask & ~KernelHardening.userModeInstructionPrevention.rawValue
+    case .x64:
+      // Code-pointer signing, allocation tagging, FPAC and a supplemental
+      // architectural shadow-stack bit have no x64 mechanism in the security
+      // package's outcome table; CET is already backward-edge integrity.
       return knownMask & ~(KernelHardening.codePointerAuthentication.rawValue
-        | KernelHardening.memoryTagging.rawValue)
+        | KernelHardening.memoryTagging.rawValue
+        | KernelHardening.faultingPointerAuthentication.rawValue
+        | KernelHardening.hardwareShadowStack.rawValue)
+    case .rv64:
+      // rv64 has none of the architecture-specific optional mechanisms named
+      // by the current outcome word. Zicfiss is backward-edge integrity.
+      return knownMask & ~(KernelHardening.codePointerAuthentication.rawValue
+        | KernelHardening.memoryTagging.rawValue
+        | KernelHardening.userModeInstructionPrevention.rawValue
+        | KernelHardening.faultingPointerAuthentication.rawValue
+        | KernelHardening.hardwareShadowStack.rawValue
+        | KernelHardening.protectedDataPermissionOverlay.rawValue
+        | KernelHardening.enhancedUserAccessSeparation.rawValue)
     }
   }
 

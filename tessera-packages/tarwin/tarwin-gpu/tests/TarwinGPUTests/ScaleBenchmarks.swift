@@ -459,4 +459,101 @@ final class GpuScaleBenchmarkTests: XCTestCase {
     }
   }
 
+  func testSparseBindingLifecycleCostDoesNotGrowAtScale() {
+    accounting(
+      entitlements: TarwinEntitlement.ember(0)!,
+      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
+        return XCTFail()
+      }
+      let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 1)
+      let allocationBytes = UInt64(32 * 512)
+      var allocation = GpuAllocation(id: 93, bytes: allocationBytes, backing: .system)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          tree: tree, retire: retire))
+      let ids = KoidSource()
+      func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
+        let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+        pointer.initialize(
+          to: ObjectHeader(source: ids, ownerJob: 0, kind: kind, maximumRights: 0x300)!)
+        return pointer
+      }
+      let memory = object(TarwinKind.memory)
+      let buffer = object(TarwinKind.dmaBuffer)
+      let domain = object(TarwinKind.iommuDomain)
+      defer {
+        for pointer in [memory, buffer, domain] {
+          XCTAssertEqual(pointer.pointee.release(), .destroy)
+          pointer.deinitialize(count: 1)
+          pointer.deallocate()
+        }
+      }
+      guard let geometry = GpuSparseGeometry(
+        regionBytes: 512, regionCount: 32, unbackedRead: .zero),
+        let facts = GpuSystemMemoryMappingFacts(
+          mapping: 93, buffer: buffer.pointee.koid, memory: memory.pointee.koid,
+          domain: domain.pointee.koid, device: 55, offset: 0, bytes: allocationBytes,
+          ioAddress: 0x40_0000, access: .both),
+        let access = GpuTranslationAccess(read: true, write: true, execute: false),
+        let proof = queueContextProof(client: client, tree: tree, device: 55, epoch: 9)
+      else { return XCTFail() }
+      var recordStorage = [GpuSparseRegionRecord](repeating: GpuSparseRegionRecord(), count: 32)
+      recordStorage.withUnsafeMutableBufferPointer { records in
+        guard var sparse = GpuSparseResidency(
+          process: client.member, context: proof.context, device: 55, slotEpoch: 9,
+          geometry: geometry, storage: records)
+        else {
+          XCTFail("valid sparse residency rejected")
+          return
+        }
+        var liveRegions = [UInt32]()
+        liveRegions.reserveCapacity(16)
+        for index in stride(from: 0, to: 32, by: 2) {
+          guard sparse.bindSystem(
+            region: UInt32(index),
+            context: proof, operations: GpuOperationClass.render, client: client, tree: tree,
+            allocation: allocation, memory: memory,
+            memoryBytes: allocationBytes, buffer: buffer, domain: domain,
+            facts: facts, allocationOffset: UInt64(index) * 512, access: access,
+            installAtomically: { _ in true }) != nil
+          else {
+            XCTFail("initial sparse binding rejected")
+            return
+          }
+          liveRegions.append(UInt32(index))
+        }
+
+        let iterations = 4000
+        let batch = 500
+        var batchTimes: [UInt64] = []
+        var failures = 0
+        var start = Self.nanoseconds()
+        for iteration in 0..<iterations {
+          let region = liveRegions[(iteration &* 131) % liveRegions.count]
+          if !sparse.unbind(region: region, invalidateAtomically: { _ in true }) { failures &+= 1 }
+          if sparse.bindSystem(
+            region: region,
+            context: proof, operations: GpuOperationClass.render, client: client, tree: tree,
+            allocation: allocation, memory: memory,
+            memoryBytes: allocationBytes, buffer: buffer, domain: domain,
+            facts: facts, allocationOffset: UInt64(region) * 512, access: access,
+            installAtomically: { _ in true }) == nil
+          { failures &+= 1 }
+          if (iteration + 1) % batch == 0 {
+            let end = Self.nanoseconds()
+            batchTimes.append(end - start)
+            start = end
+          }
+        }
+        XCTAssertEqual(failures, 0)
+        XCTAssertEqual(sparse.count, 16)
+        Self.checkScale(
+          batchTimes, batch: batch, iterations: iterations, "sparse bind+unbind")
+      }
+    }
+  }
+
 }
