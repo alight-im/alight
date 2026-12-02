@@ -5,7 +5,7 @@ import Testing
 private struct CrashFixture: CrashSnapshot {
   var process: UInt64 = 77
   var thread: UInt64 = 88
-  var runtimeCode: UInt16 = 12
+  var runtimeCode: UInt32 = 12
   var faultAddress: UInt64 = 0x1122_3344_5566_7788
   var signingSource: UInt8 = 2
   var developerMode: UInt8 = 0
@@ -29,7 +29,7 @@ func crashReportCommitsCompleteIdentityFaultRegistersAndBacktrace() {
   #expect(crashReportSize(106, { bytes[Int($0)] }) == 106)
   #expect(bytes[0] == CrashReportLayout.committed && persists == 3)
   #expect(bytes[12] == 1 && bytes[13] == 40)
-  #expect(bytes[17] == 12 && bytes[19] == 2 && bytes[20] == 0 && bytes[21] == 0)
+  #expect(bytes[17] == 12 && bytes[21] == 2 && bytes[22] == 0 && bytes[23] == 0)
   #expect(bytes[25] == 77 && bytes[33] == 88)
   #expect(bytes[41] == 0x88 && bytes[42] == 0x77 && bytes[48] == 0x11)
   #expect(bytes[49] == 4 && bytes[51] == 3)
@@ -43,12 +43,26 @@ func crashReportCommitsCompleteIdentityFaultRegistersAndBacktrace() {
 }
 
 @Test
+func crashReportPreservesTheWholeLibTesseraFaultReason() {
+  var fixture = CrashFixture()
+  fixture.runtimeCode = 0x8000_0012
+  var bytes = [UInt8](repeating: 0, count: 106)
+  #expect(captureCrashReport(
+    fixture, capacity: 106, put: { bytes[Int($0)] = $1 }, persist: {}))
+  #expect(crashReportSize(106, { bytes[Int($0)] }) == 106)
+  // The LibTessera CrashReport reason is a UInt32. The train-private record
+  // must carry its high bits rather than narrowing the exception identity to
+  // the small numeric values currently listed for Swift runtime traps.
+  #expect(Array(bytes[17..<21]) == [0x12, 0, 0, 0x80])
+}
+
+@Test
 func crashReportTruncatesOnlyFramesAndMarksThatTruncation() {
   var bytes = [UInt8](repeating: 0, count: 98)
   #expect(captureCrashReport(
     CrashFixture(), capacity: 98, put: { bytes[Int($0)] = $1 }, persist: {}))
   #expect(crashReportSize(98, { bytes[Int($0)] }) == 98)
-  #expect(bytes[21] == 1)
+  #expect(bytes[23] == 1)
   #expect(bytes[86] == 2 && bytes[88] == 1)
   var fixture = CrashFixture()
   fixture.frameCount = 257

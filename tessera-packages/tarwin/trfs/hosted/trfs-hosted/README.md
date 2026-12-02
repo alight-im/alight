@@ -14,9 +14,11 @@ public API.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the
-  granted folder one component at a time with `O_NOFOLLOW`, hides symbolic
-  links and refuses `.`, `..` and `/` in names, so requests never leave the
-  folder. Read-only grants refuse every change. `HostFolderServer` is the
+  granted folder one component at a time with `O_NOFOLLOW` and refuses `.`,
+  `..` and `/` in names, so requests never leave the folder. Symbolic links
+  are exposed as metadata-only link nodes: the server can read or remove the
+  link object but never opens or follows its target. Read-only grants refuse
+  every change. `HostFolderServer` is the
   ring loop, with the same contract as `ReadOnlyServer`.
 - Shared-folder handoff (agreed with H1 and H7): Tessera.app keeps the
   bookmark, opens the folder (`HostFolderGrant.directoryFD()`) and sends the
@@ -29,6 +31,9 @@ reports the consumed byte count and treats offset `UInt64.max` as an
 `O_APPEND` server-side append; `create` takes the name as input and the kind
 in `offset` (1 file, 2 directory) and returns the node; `remove` takes the
 name; `rename` takes `old 0x00 new` from directory `node` to directory
-`other`; `setAttributes` sets the size to `offset`; `statFileSystem` returns
-the fixed 64-byte `FsVolumeStatistics` payload in host allocation units. Run
-only filtered tests here.
+`other`; `symbolicLink` takes `name 0x00 target` (a target of at most 4,096
+bytes) and returns the new node; `readLink` returns exact link contents and
+`.noSpace` without a prefix when the output share is too small;
+`setAttributes` sets the size to `offset`; `statFileSystem` returns the fixed
+64-byte `FsVolumeStatistics` payload in host allocation units. Run only
+filtered tests here.
