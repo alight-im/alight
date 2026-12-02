@@ -39,19 +39,17 @@ private func lowerFirst(_ name: String) -> String {
   let text = try String(
     contentsOf: tarwinFile("tarwin-object/Sources/TarwinObject/ObjectKind.swift"), encoding: .utf8)
   let values = constants(in: text)
-  #expect(objectTypeDefinitions.count == 32)
-  #expect(Set(objectTypeDefinitions.map(\.code)).count == 32)
+  #expect(objectTypeDefinitions.map(\.code) == Array(0...32))
+  #expect(Set(objectTypeDefinitions.map(\.code)).count == objectTypeDefinitions.count)
   for type in objectTypeDefinitions where type.disposition == "defined" {
     #expect(values[lowerFirst(type.name)] == UInt64(type.code), Comment(rawValue: type.name))
   }
   #expect(values["interrupt"] == 19)
   #expect(values["performanceSession"] == 31)
+  #expect(values["fence"] == 32)
   #expect(objectTypeDefinitions.first { $0.code == 17 }?.disposition == "reserved-rejection")
   #expect(objectTypeDefinitions.first { $0.code == 18 }?.disposition == "reserved-rejection")
-  // fence is Tarwin-private and deliberately outside the public normative
-  // object-type definitions whose user-visible range ends at 31.
-  #expect(values["fence"] == 32)
-  #expect(!objectTypeDefinitions.contains { $0.code == 32 })
+  #expect(objectTypeDefinitions.first { $0.code == 32 }?.disposition == "defined")
 }
 
 @Test func objectRightAndSignalDefinitionsAreSpecComplete() throws {
@@ -81,6 +79,7 @@ private func lowerFirst(_ name: String) -> String {
   #expect(rows.filter { $0.hasPrefix("object-signal\t") }.count == objectSignalDefinitions.count)
   #expect(rows.contains("object-type\t17\tReserved17\treserved-rejection"))
   #expect(rows.contains("object-type\t31\tPerformanceSession\tdefined"))
+  #expect(rows.contains("object-type\t32\tFence\tdefined"))
   #expect(rows.contains("object-right\t15\tGrant\tenforce"))
   #expect(rows.contains("object-signal\t31\tUSER_7\tenforce"))
 }
