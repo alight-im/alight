@@ -61,8 +61,7 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     guard userBufferInRange(
       optionsAddress, 64, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
-    var storage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
-      (0, 0, 0, 0, 0, 0, 0, 0)
+    var storage = InlineArray<64, UInt8>(repeating: 0)
     if let failure = context.preflight(executable: words[0], job: 0, port: words[2]) {
       switch failure {
       case .invalidHandle: return Self.error(2)
@@ -80,25 +79,33 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     guard copied else { return Self.error(1) }
     // name Buffer @0, arguments @16, initialHandles @24, initialCount u32 @32,
     // flags u32 @36, job @40, stackSize @48, reserved @56.
-    let nameCount = storage.1
-    let initialCount64 = storage.4 & 0xFFFF_FFFF
-    let flags = UInt32(truncatingIfNeeded: storage.4 >> 32)
+    let fields = withUnsafeBytes(of: &storage) { raw in
+      (
+        nameAddress: wireUInt64(raw, at: 0), nameCount: wireUInt64(raw, at: 8),
+        arguments: wireUInt64(raw, at: 16), initialHandles: wireUInt64(raw, at: 24),
+        initialCount: wireUInt32(raw, at: 32), flags: wireUInt32(raw, at: 36),
+        job: wireUInt64(raw, at: 40), stackSize: wireUInt64(raw, at: 48),
+        reserved: wireUInt64(raw, at: 56)
+      )
+    }
+    let nameCount = fields.nameCount
+    let initialCount64 = UInt64(fields.initialCount)
+    let flags = fields.flags
     guard nameCount <= 64,
-      userBufferInRange(storage.0, nameCount, context.userRange.lowerBound, context.userRange.upperBound),
+      userBufferInRange(fields.nameAddress, nameCount, context.userRange.lowerBound, context.userRange.upperBound),
       initialCount64 <= Self.maximumStartupEntries,
       userBufferInRange(
-        storage.3, initialCount64 &* 16, context.userRange.lowerBound, context.userRange.upperBound),
-      flags & ~7 == 0, storage.7 == 0
+        fields.initialHandles, initialCount64 &* 16, context.userRange.lowerBound, context.userRange.upperBound),
+      flags & ~7 == 0, fields.reserved == 0
     else { return Self.error(1) }
-    var nameStorage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
-      (0, 0, 0, 0, 0, 0, 0, 0)
+    var nameStorage = InlineArray<64, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &nameStorage) { raw in
       let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
-      guard context.readBytes(from: storage.0, into: scratch) else { return Self.error(1) }
+      guard context.readBytes(from: fields.nameAddress, into: scratch) else { return Self.error(1) }
       switch context.launch(
-        executable: words[0], name: UnsafeRawBufferPointer(scratch), arguments: storage.2,
-        initialHandles: storage.3, initialCount: UInt32(initialCount64), flags: flags,
-        job: storage.5, stackSize: storage.6, port: words[2], key: words[3]
+        executable: words[0], name: UnsafeRawBufferPointer(scratch), arguments: fields.arguments,
+        initialHandles: fields.initialHandles, initialCount: fields.initialCount, flags: flags,
+        job: fields.job, stackSize: fields.stackSize, port: words[2], key: words[3]
       ) {
       case .submitted: return CallResult()
       case .invalidArgument: return Self.error(1)

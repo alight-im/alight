@@ -63,4 +63,38 @@ final class WaitQueuePerformanceTests: XCTestCase {
     XCTAssertEqual(threads, (1..<capacity).map(UInt64.init))
     XCTAssertEqual(queue.queuedCount(), 0)
   }
+
+  /// Scheduler diagnostics and completion admission may ask for cardinality
+  /// on a full queue. The answer must already exist as queue metadata; walking
+  /// the FIFO chain would make every query proportional to unrelated sleepers.
+  func testQueuedCountBenchmarkAtScale() {
+    let capacity = 1024
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    defer {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+    }
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      return XCTFail("wait queue setup")
+    }
+    for i in 0..<capacity {
+      XCTAssertNotNil(queue.prepare(thread: UInt64(i + 1), context: 0))
+    }
+    var wrong = false
+    measure {
+      for _ in 0..<16_384 {
+        if queue.queuedCount() != capacity { wrong = true }
+      }
+    }
+    XCTAssertFalse(wrong)
+  }
 }

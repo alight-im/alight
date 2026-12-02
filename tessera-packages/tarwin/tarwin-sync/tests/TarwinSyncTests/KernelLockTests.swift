@@ -53,17 +53,17 @@ final class KernelLockTests: XCTestCase {
   func testMutexHandsOffInFIFOOrderAndInheritsHighestWaiter() {
     withMutex { mutex in
       XCTAssertEqual(
-        mutex.lock(thread: 1, context: 101, precedence: 5, spinLimit: 0), .acquired)
+        mutex.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false), .acquired)
 
       var ticket2: MutexTicket?
       var ticket3: MutexTicket?
-      switch mutex.lock(thread: 2, context: 202, precedence: 5, spinLimit: 0) {
+      switch mutex.lock(thread: 2, context: 202, precedence: 5, ownerRunning: false) {
       case .queued(let ticket, let donation):
         ticket2 = ticket
         XCTAssertNil(donation)
       default: XCTFail("second thread did not queue")
       }
-      switch mutex.lock(thread: 3, context: 303, precedence: 9, spinLimit: 0) {
+      switch mutex.lock(thread: 3, context: 303, precedence: 9, ownerRunning: false) {
       case .queued(let ticket, let donation):
         ticket3 = ticket
         XCTAssertEqual(donation, MutexDonation(owner: 1, context: 303, precedence: 9))
@@ -92,16 +92,16 @@ final class KernelLockTests: XCTestCase {
 
   func testMutexHandoffStaysFifoAcrossCancelledSlotReuse() {
     withMutex { mutex in
-      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 5, spinLimit: 0), .acquired)
+      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false), .acquired)
       var tickets: [MutexTicket] = []
       for thread: UInt64 in [2, 3, 4] {
         guard case .queued(let ticket, _) = mutex.lock(
-          thread: thread, context: thread * 100 + 3, precedence: 6, spinLimit: 0)
+          thread: thread, context: thread * 100 + 3, precedence: 6, ownerRunning: false)
         else { return XCTFail("thread did not queue") }
         tickets.append(ticket)
       }
       XCTAssertTrue(mutex.cancel(tickets[0]))
-      guard case .queued = mutex.lock(thread: 5, context: 503, precedence: 6, spinLimit: 0)
+      guard case .queued = mutex.lock(thread: 5, context: 503, precedence: 6, ownerRunning: false)
       else { return XCTFail("cancelled slot was not reusable") }
 
       guard case .handedOff(let first) = mutex.unlock(thread: 1)
@@ -119,12 +119,12 @@ final class KernelLockTests: XCTestCase {
 
   func testMutexInheritanceFollowsHighestRemainingWaiterAfterHeapRemovals() {
     withMutex { mutex in
-      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 5, spinLimit: 0), .acquired)
+      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false), .acquired)
       var tickets: [MutexTicket] = []
       let arrivals: [(UInt64, UInt64, UInt32)] = [(2, 202, 5), (3, 303, 9), (4, 404, 7), (5, 505, 8)]
       for item in arrivals {
         guard case .queued(let ticket, _) = mutex.lock(
-          thread: item.0, context: item.1, precedence: item.2, spinLimit: 0)
+          thread: item.0, context: item.1, precedence: item.2, ownerRunning: false)
         else { return XCTFail("thread did not queue") }
         tickets.append(ticket)
       }
@@ -139,6 +139,11 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(mutex.currentInheritedPrecedence(), 5)
       XCTAssertEqual(mutex.currentInheritedContext(), 101)
     }
+  }
+
+  func testMutexAdaptiveSpinIsBoundedByOwnerRunningState() {
+    XCTAssertEqual(KernelMutex.adaptiveSpinLimit(ownerRunning: true), 64)
+    XCTAssertEqual(KernelMutex.adaptiveSpinLimit(ownerRunning: false), 0)
   }
 
   /// Concurrent exercise rig for a primitive whose correctness is the test
@@ -174,7 +179,7 @@ final class KernelLockTests: XCTestCase {
     func exercise(thread: UInt64, context: UInt64, iterations: Int) {
       for _ in 0..<iterations {
         if failure.load(ordering: .acquiring) != 0 { return }
-        switch mutex.pointee.lock(thread: thread, context: context, precedence: 100, spinLimit: 4) {
+        switch mutex.pointee.lock(thread: thread, context: context, precedence: 100, ownerRunning: true) {
         case .acquired:
           if mutex.pointee.currentInheritedContext() != context
             || mutex.pointee.currentInheritedPrecedence() != 100
@@ -398,6 +403,62 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+  func testRwLockReaderIndexSurvivesRandomReleaseAndReacquisition() {
+    let capacity = 256
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: capacity)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: 1)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock stress setup")
+    }
+
+    var active: [UInt64] = []
+    var removed: [UInt64] = []
+    active.reserveCapacity(capacity)
+    for thread in 1...UInt64(capacity) {
+      XCTAssertEqual(lock.readLock(thread: thread, context: thread &+ 1000, precedence: 4), .acquired)
+      active.append(thread)
+    }
+
+    var random: UInt64 = 0x9E37_79B9_7F4A_7C15
+    for _ in 0..<capacity / 2 {
+      random ^= random << 13
+      random ^= random >> 7
+      random ^= random << 17
+      let index = Int(random % UInt64(active.count))
+      let thread = active.remove(at: index)
+      XCTAssertEqual(lock.unlockRead(thread: thread), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: thread), .invalid)
+      removed.append(thread)
+    }
+
+    for thread in removed {
+      XCTAssertEqual(lock.readLock(thread: thread, context: thread &+ 1000, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: thread, context: thread &+ 1000, precedence: 4), .invalid)
+      active.append(thread)
+    }
+    for thread in active {
+      XCTAssertEqual(lock.ownerState(thread: thread)?.thread, thread)
+    }
+    for thread in active {
+      XCTAssertEqual(lock.unlockRead(thread: thread), .unlocked)
+    }
+    for thread in active {
+      XCTAssertNil(lock.ownerState(thread: thread))
+    }
+  }
+
   private func withWaitQueue(_ body: (borrowing KernelWaitQueue) -> Void) {
     let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: 3)
     let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
@@ -544,12 +605,12 @@ final class KernelLockTests: XCTestCase {
     withAddressQueue { queue in
       var blocked: [(slot: Int, owner: UInt64)] = []
       var ready: [(slot: Int, reason: WaitEnd)] = []
-      var moved = 0
+      var movedOwners: [(old: UInt64, new: UInt64)] = []
       let change: (AddressChange) -> Void = { event in
         switch event {
         case .block(let ticket, _, let owner): blocked.append((ticket.slot, owner))
         case .ready(let ticket, _, _, let reason): ready.append((ticket.slot, reason))
-        case .move: moved += 1
+        case .move(_, _, _, let oldOwner, let newOwner): movedOwners.append((oldOwner, newOwner))
         }
       }
       switch queue.arm(
@@ -587,6 +648,40 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(ready.map(\.reason), [.woken])
       if let firstTicket { XCTAssertFalse(queue.finish(firstTicket, reason: .timeout, change: change)) }
 
+      // A 64-bit waiter consumed by wakeCount never moves to the target, so
+      // a merely 32-bit-aligned target cannot invalidate the requeue. The
+      // width rule applies to exactly the FIFO waiters selected for movement,
+      // not to every waiter that happens to share the source address.
+      guard case .blocked(let wideTicket) = queue.arm(
+        slot: 2, key: first, width: 8, expected: 7, deadline: .max,
+        load: { 7 }, now: { 0 }, change: change)
+      else { return XCTFail("wide waiter did not block") }
+      let consumedWide = queue.requeue(from: first, wake: 1, to: target, move: 1, change: change)
+      XCTAssertEqual(consumedWide?.woken, 1)
+      XCTAssertEqual(consumedWide?.moved, 0)
+      XCTAssertFalse(queue.finish(wideTicket, reason: .timeout, change: change))
+
+      // A naturally aligned 64-bit target can receive a wide waiter, but the
+      // owner-Identifier PI encoding exists only for 32-bit wait words.
+      let wideTarget = WaitAddress(frame: 12, offset: 8)
+      guard case .blocked(let wideMoveTicket) = queue.arm(
+        slot: 2, key: first, width: 8, expected: 7, deadline: .max,
+        load: { 7 }, now: { 0 }, change: change)
+      else { return XCTFail("wide requeue waiter did not block") }
+      var wideOwnerSamples = 0
+      let wideResult = queue.requeue(
+        from: first, wake: 0, to: wideTarget, move: 1,
+        newOwner: {
+          wideOwnerSamples += 1
+          return 23
+        }, change: change)
+      XCTAssertEqual(wideResult?.woken, 0)
+      XCTAssertEqual(wideResult?.moved, 1)
+      XCTAssertEqual(wideOwnerSamples, 0)
+      XCTAssertEqual(movedOwners.last?.new, 0)
+      XCTAssertEqual(queue.wake(wideTarget, count: 1, change: change), 1)
+      XCTAssertFalse(queue.finish(wideMoveTicket, reason: .cancelled, change: change))
+
       guard case .blocked(let requeueTicket) = queue.arm(
         slot: 0, key: first, width: 4, expected: piWord, deadline: .max, owner: 19,
         load: { piWord }, now: { 0 }, change: change)
@@ -601,7 +696,8 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(result?.woken, 0)
       XCTAssertEqual(result?.moved, 1)
       XCTAssertEqual(ownerSamples, 1)
-      XCTAssertEqual(moved, 1)
+      XCTAssertEqual(movedOwners.count, 2)
+      XCTAssertEqual(movedOwners.last?.new, 23)
       XCTAssertEqual(queue.wake(first, count: 1, change: change), 0)
       XCTAssertEqual(queue.wake(target, count: 1, change: change), 1)
       XCTAssertFalse(queue.finish(requeueTicket, reason: .cancelled, change: change))
@@ -616,6 +712,41 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+  func testRequeueWidthValidationFollowsExactFifoMoveSelection() {
+    let source = WaitAddress(frame: 20, offset: 0)
+    let target = WaitAddress(frame: 21, offset: 4)
+    withAddressQueue { queue in
+      let change: (AddressChange) -> Void = { _ in }
+
+      // A wide waiter selected for movement rejects a target that is only
+      // 32-bit aligned. The rejection happens before either side effect.
+      guard case .blocked(let selectedWide) = queue.arm(
+        slot: 0, key: source, width: 8, expected: 7, deadline: .max,
+        load: { 7 }, now: { 0 }, change: change)
+      else { return XCTFail("selected wide waiter did not block") }
+      XCTAssertNil(queue.requeue(from: source, wake: 0, to: target, move: 1, change: change))
+      XCTAssertTrue(queue.finish(selectedWide, reason: .timeout, change: change))
+
+      // FIFO selection matters: when only the leading narrow waiter fits in
+      // requeueCount, a later wide waiter at the same source is outside the
+      // operation and cannot make it InvalidArgument.
+      guard case .blocked = queue.arm(
+        slot: 0, key: source, width: 4, expected: 5, deadline: .max,
+        load: { 5 }, now: { 0 }, change: change)
+      else { return XCTFail("leading narrow waiter did not block") }
+      guard case .blocked(let trailingWide) = queue.arm(
+        slot: 1, key: source, width: 8, expected: 7, deadline: .max,
+        load: { 7 }, now: { 0 }, change: change)
+      else { return XCTFail("trailing wide waiter did not block") }
+      let movedNarrow = queue.requeue(from: source, wake: 0, to: target, move: 1, change: change)
+      XCTAssertEqual(movedNarrow?.woken, 0)
+      XCTAssertEqual(movedNarrow?.moved, 1)
+      XCTAssertEqual(queue.wake(source, count: 1, change: change), 1)
+      XCTAssertFalse(queue.finish(trailingWide, reason: .timeout, change: change))
+      XCTAssertEqual(queue.wake(target, count: 1, change: change), 1)
+    }
+  }
+
   func testObjectWakeSelectsMatchingSignalMasksInArmingOrder() {
     let objectKey = WaitAddress(frame: 17, offset: 0)
     withAddressQueue { queue in
@@ -623,17 +754,24 @@ final class KernelLockTests: XCTestCase {
       let change: (AddressChange) -> Void = { event in
         if case .ready(let ticket, _, _, _) = event { ready.append(ticket.slot) }
       }
+      var tickets: [Int: SleepTicket] = [:]
       for (slot, mask) in [(0, UInt32(0x8)), (1, UInt32(0x2)), (2, UInt32(0xa))] {
-        guard case .blocked = queue.armObject(
+        guard case .blocked(let ticket) = queue.armObject(
           slot: slot, key: objectKey, objectMask: mask, deadline: .max,
           load: { 0 }, now: { 0 }, change: change)
         else { return XCTFail("object waiter \(slot) did not block") }
+        tickets[slot] = ticket
+        XCTAssertNil(queue.objectWakeSnapshot(ticket))
       }
 
       XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x4, change: change), 0)
       XCTAssertEqual(ready, [])
+      XCTAssertNil(queue.objectWakeSnapshot(tickets[0]!))
       XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x2, change: change), 2)
       XCTAssertEqual(ready, [1, 2])
+      XCTAssertEqual(queue.objectWakeSnapshot(tickets[1]!), 0x2)
+      XCTAssertEqual(queue.objectWakeSnapshot(tickets[2]!), 0x2)
+      XCTAssertNil(queue.objectWakeSnapshot(tickets[0]!))
 
       guard case .blocked(let ticket) = queue.armObject(
         slot: 1, key: objectKey, objectMask: 0x8, deadline: .max,
@@ -641,6 +779,7 @@ final class KernelLockTests: XCTestCase {
       else { return XCTFail("rearmed object waiter did not block") }
       XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x8, change: change), 2)
       XCTAssertEqual(ready, [1, 2, 0, 1])
+      XCTAssertEqual(queue.objectWakeSnapshot(ticket), 0x8)
       XCTAssertFalse(queue.finish(ticket, reason: .timeout, change: change))
     }
   }

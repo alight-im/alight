@@ -20,6 +20,9 @@ public struct EventEndpoints: ~Copyable {
   public static var writableSignals: UInt32 { TarwinSignal.userMask | TarwinSignal.signaled }
   public static var initialRights: UInt64 { TarwinRights.defaultCreated }
   private let first: UnsafePointer<ObjectHeader>, second: UnsafePointer<ObjectHeader>?
+  // KOID copies let the registry act on the exact last-handle transition even
+  // when the closing table has already dropped the final object reference.
+  private let firstKoid: UInt64, secondKoid: UInt64?
   private var published = false, firstClosed = false, secondClosed = false
   public var paired: Bool { second != nil }
 
@@ -36,6 +39,8 @@ public struct EventEndpoints: ~Copyable {
     }
     self.first = first
     self.second = second
+    self.firstKoid = first.pointee.koid
+    self.secondKoid = second?.pointee.koid
   }
 
   /// Both creator references are still owned by the allocating registry.
@@ -52,9 +57,23 @@ public struct EventEndpoints: ~Copyable {
       _ = first.pointee.release()
       return EventNames(.badState)
     }
+    // Reserve the closeable capability counts before publishing any signal or
+    // name. Like the table-capacity preflight above, this makes publication
+    // atomic instead of forcing a partially installed pair to be rolled back.
+    guard first.pointee.retainHandle() else {
+      _ = first.pointee.release()
+      if let second { _ = second.pointee.release() }
+      return EventNames(.limit)
+    }
+    if let second, !second.pointee.retainHandle() {
+      _ = first.pointee.releaseHandle()
+      _ = first.pointee.release()
+      _ = second.pointee.release()
+      return EventNames(.limit)
+    }
     _ = first.pointee.updateSignals(clear: .max, set: initial)
     func install(_ h: UnsafePointer<ObjectHeader>, in table: inout HandleTable) -> UInt64 {
-      switch table.installMoved(ObjectGrant(header: h, rights: Self.initialRights)) {
+      switch table.installMoved(ObjectGrant.movedHandle(header: h, rights: Self.initialRights)) {
       case .installed(let name): return name
       case .limit: preconditionFailure("event publication lost reserved table capacity")
       }
@@ -102,17 +121,14 @@ public struct EventEndpoints: ~Copyable {
     }
   }
 
-  /// Final endpoint destruction, not the removal of one name or a move
-  /// into a message. Notify once and preserve the survivor's last signals.
-  public mutating func destroy(
-    _ h: UnsafePointer<ObjectHeader>, notify: (UnsafePointer<ObjectHeader>) -> Void
+  private mutating func closeEnd(
+    _ firstEnd: Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) {
-    guard published, h == first || h == second, h.pointee.released else { return }
     let survivor: UnsafePointer<ObjectHeader>?
-    if h == first && !firstClosed {
+    if firstEnd && !firstClosed {
       firstClosed = true
       survivor = secondClosed ? nil : second
-    } else if h == second && !secondClosed {
+    } else if !firstEnd && !secondClosed {
       secondClosed = true
       survivor = firstClosed ? nil : first
     } else {
@@ -122,5 +138,36 @@ public struct EventEndpoints: ~Copyable {
       _ = survivor.pointee.updateSignals(clear: 0, set: TarwinSignal.peerClosed)
       notify(survivor)
     }
+  }
+
+  /// The normative peer-close transition: the last closeable handle to this
+  /// endpoint has disappeared from every process table and in-transit transfer.
+  /// This is deliberately earlier than object destruction; kernel references,
+  /// in-flight operations and read epochs may keep the closed object's storage
+  /// live without keeping the endpoint open. True means this record owns koid.
+  @discardableResult
+  public mutating func lastHandleClosed(
+    koid: UInt64, notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Bool {
+    guard published else { return false }
+    if koid == firstKoid {
+      closeEnd(true, notify: notify)
+      return true
+    }
+    if koid == secondKoid {
+      closeEnd(false, notify: notify)
+      return true
+    }
+    return false
+  }
+
+  /// Final endpoint destruction. Destruction after an already reported last
+  /// handle close changes no peer state; destruction without that report is a
+  /// conservative fallback so a registry integration cannot lose the close.
+  public mutating func destroy(
+    _ h: UnsafePointer<ObjectHeader>, notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
+    guard published, h == first || h == second, h.pointee.released else { return }
+    closeEnd(h == first, notify: notify)
   }
 }

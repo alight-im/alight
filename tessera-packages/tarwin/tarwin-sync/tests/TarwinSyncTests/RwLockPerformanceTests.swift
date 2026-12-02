@@ -57,4 +57,56 @@ final class RwLockPerformanceTests: XCTestCase {
     }
     XCTAssertFalse(failed)
   }
+
+  /// Read unlock and reacquire resolve their owner record on every lock hot
+  /// path. At a full owner table those operations must use the intrusive
+  /// thread-id index rather than probe inactive capacity; the self-restoring
+  /// rotation below keeps all owner slots occupied across repetitions.
+  func testReaderReleaseAndReacquireBenchmarkAtScale() {
+    let capacity = 1024
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: capacity)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: 1)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock reader benchmark setup")
+    }
+    var active: [UInt64] = []
+    active.reserveCapacity(capacity)
+    for thread in 1...UInt64(capacity) {
+      guard lock.readLock(thread: thread, context: thread &+ 1000, precedence: 4) == .acquired
+      else { return XCTFail("initial reader \(thread) did not acquire") }
+      active.append(thread)
+    }
+
+    var random: UInt64 = 0x243F_6A88_85A3_08D3
+    var failed = false
+    measure {
+      for _ in 0..<1024 {
+        random ^= random << 13
+        random ^= random >> 7
+        random ^= random << 17
+        let index = Int(random % UInt64(active.count))
+        let thread = active[index]
+        if lock.unlockRead(thread: thread) != .unlocked {
+          failed = true
+          continue
+        }
+        if lock.readLock(thread: thread, context: thread &+ 1000, precedence: 4) != .acquired {
+          failed = true
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+  }
 }

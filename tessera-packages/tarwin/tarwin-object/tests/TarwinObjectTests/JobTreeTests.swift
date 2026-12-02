@@ -96,7 +96,8 @@ final class JobTreeTests: XCTestCase {
       for invalid in [
         { (p: inout JobLimits) in p.ioRank += 1 }, { $0.jetsamBand += 1 }, { $0.entitlements |= 4 },
         { $0.killOnClose = false }, { $0.denials = 0 }, { $0.threadsPerProcess += 1 },
-        { $0.maxQos += 1 },
+        { $0.maxQos += 1 }, { $0.processes = 1_048_577 },
+        { $0.threadsPerProcess = 65_537 }, { $0.handlesPerProcess = 1_048_577 },
         { $0.handlesPerProcess += 1 }, { $0.cpuShare += 1 }, { $0.denials = 8 },
       ] {
         var policy = lower
@@ -131,12 +132,17 @@ final class JobTreeTests: XCTestCase {
       XCTAssertTrue(tree.setFrozen(false, job: tree.root))
       XCTAssertEqual(tree.returnGate(a), .frozen)
       XCTAssertEqual(tree.returnGate(b), .run)
-      tree.lastHandleClosed(tree.root)
+      var kicks: [ProcessKey] = []
+      tree.lastHandleClosed(tree.root) { kicks.append($0) }
       XCTAssertEqual(tree.returnGate(b), .run)
+      XCTAssertEqual(kicks, [])
       var visits: [ProcessKey] = []
       tree.visitMembers(of: child) { visits.append($0) }
       XCTAssertEqual(visits, [a])
-      tree.lastHandleClosed(child)
+      tree.lastHandleClosed(child) { kicks.append($0) }
+      XCTAssertEqual(kicks, [a])
+      tree.lastHandleClosed(child) { kicks.append($0) }
+      XCTAssertEqual(kicks, [a], "an already killed job must not kick members again")
       XCTAssertFalse(tree.setFrozen(false, job: grand))
       XCTAssertEqual(tree.returnGate(a), .terminate)
       XCTAssertEqual(tree.returnGate(b), .run)

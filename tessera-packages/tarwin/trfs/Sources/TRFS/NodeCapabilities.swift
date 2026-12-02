@@ -290,6 +290,39 @@ public struct TrfsNamespace {
     return .success(target)
   }
 
+  /// Mint the kernel payload of a change-notification stream on this Node.
+  /// Directory watches require Enumerate; file watches require Read. Recursive
+  /// scope is meaningful only for a directory and additionally requires the
+  /// Traverse right that authorizes the subtree. The caller supplies the fixed
+  /// event storage it pins inside the resulting kernel object.
+  public func watch<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability, mask: UInt32,
+    storage: UnsafeMutableBufferPointer<UInt8>
+  ) -> Result<TrfsWatch, TrfsNamespaceError> {
+    if let error = valid(node: node) { return .failure(error) }
+    guard mask & ~TrfsWatchMask.validBits == 0, mask & TrfsWatchMask.eventBits != 0
+    else { return .failure(.invalidArgument) }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    switch volumeIO.kind(of: node.object, in: snapshot) {
+    case .directory:
+      guard node.rights & TrfsRights.enumerate != 0 else { return .failure(.accessDenied) }
+      if mask & TrfsWatchMask.recursive != 0, node.rights & TrfsRights.traverse == 0 {
+        return .failure(.accessDenied)
+      }
+    case .file:
+      guard mask & TrfsWatchMask.recursive == 0 else { return .failure(.invalidArgument) }
+      guard node.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+    case .symlink:
+      return .failure(.unsupported)
+    case nil:
+      return .failure(.notFound)
+    }
+    guard let watch = TrfsWatch(
+      volume: volume, mount: mount, object: node.object, mask: mask, storage: storage)
+    else { return .failure(.invalidArgument) }
+    return .success(watch)
+  }
+
   public func delete<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
     recursive: Bool = false

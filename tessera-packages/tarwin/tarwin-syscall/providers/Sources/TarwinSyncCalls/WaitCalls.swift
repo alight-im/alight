@@ -20,8 +20,11 @@ public protocol WaitQueueContext {
   /// restore the previous state on return. Never covers a VM fault or park.
   func critical<R>(_ body: () -> R) -> R
   func monotonic() -> UInt64
-  /// Resolve only a validated PI word to a live thread; ordinary words return 0.
-  func owner(of: Word, ifEqualTo: UInt32) -> UInt64
+  /// Resolve the owner bits of one already sampled 32-bit PI word to a live
+  /// thread; ordinary or dead owners return 0. This deliberately receives the
+  /// word value rather than the user-memory accessor: implementations must
+  /// never take a second, racier user-word sample while a wait is being armed.
+  func liveOwner32(encodedWord: UInt32) -> UInt64
   /// Commit scheduler state, retain/transfer/release frame pins, update PI,
   /// and arm/disarm this ticket's timer. Queues call this with their locks held.
   func change(_ event: AddressChange, deadline: UInt64)
@@ -31,10 +34,11 @@ extension WaitQueueContext {
   /// Sample the current 32-bit PI word and resolve its owner. Sync.wait uses
   /// the equality-checked entry point because its expected word is normative;
   /// requeue has no expected target word, only the owner encoding carried by
-  /// the target at the locked queue decision point.
+  /// the target at the locked queue decision point. That requeue sample is the
+  /// one and only user-word sample used for the owner decision.
   func currentOwner32(of word: Word) -> UInt64 {
     guard let value = word.load(), value <= UInt64(UInt32.max) else { return 0 }
-    return owner(of: word, ifEqualTo: UInt32(value))
+    return liveOwner32(encodedWord: UInt32(value))
   }
 }
 
@@ -121,7 +125,7 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
           q.pointee.arm(
             slot: context.threadSlot, key: word.physical, width: width, expected: expected,
             deadline: deadline,
-            owner: width == 4 ? context.owner(of: word, ifEqualTo: UInt32(expected)) : 0,
+            owner: width == 4 ? context.liveOwner32(encodedWord: UInt32(expected)) : 0,
             load: word.load, now: context.monotonic,
             change: { context.change($0, deadline: deadline) })
         }
@@ -159,7 +163,7 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
                 change: { context.change($0, deadline: .max) })
             })
           else { return error(1) }
-          return .completed(CallResult(first: UInt64(n.woken) + UInt64(n.moved)))
+          return .completed(CallResult(first: UInt64(n.woken)))
         } ?? error(1)
       } ?? error(1)
     }

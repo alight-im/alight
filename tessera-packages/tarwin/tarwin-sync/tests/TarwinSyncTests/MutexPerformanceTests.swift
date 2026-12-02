@@ -31,11 +31,11 @@ final class MutexPerformanceTests: XCTestCase {
     }
     var owner: UInt64 = 1
     XCTAssertEqual(
-      mutex.lock(thread: owner, context: 101, precedence: precedence(owner), spinLimit: 0),
+      mutex.lock(thread: owner, context: 101, precedence: precedence(owner), ownerRunning: false),
       .acquired)
     for thread in 2...UInt64(capacity) {
       guard case .queued = mutex.lock(
-        thread: thread, context: thread * 100, precedence: precedence(thread), spinLimit: 0)
+        thread: thread, context: thread * 100, precedence: precedence(thread), ownerRunning: false)
       else { return XCTFail("initial thread \(thread) did not queue") }
     }
 
@@ -52,7 +52,7 @@ final class MutexPerformanceTests: XCTestCase {
         next = handoff.thread
         owner = next
         guard case .queued = mutex.lock(
-          thread: old, context: UInt64(10_000 + round), precedence: precedence(old), spinLimit: 0)
+          thread: old, context: UInt64(10_000 + round), precedence: precedence(old), ownerRunning: false)
         else {
           failed = true
           continue
