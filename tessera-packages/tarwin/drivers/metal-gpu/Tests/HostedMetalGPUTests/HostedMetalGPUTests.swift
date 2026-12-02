@@ -1,3 +1,4 @@
+#if canImport(Metal)
 import HostedMetalGPU
 import IOSurface
 import Metal
@@ -39,6 +40,8 @@ private final class KernelFence: HostedFenceSink {
   private let header: UnsafeMutablePointer<ObjectHeader>
   private let storage: UnsafeMutableBufferPointer<HandleCell>
   private let waiters: UnsafeMutableBufferPointer<FenceWait>
+  private let priorityWaiters: UnsafeMutableBufferPointer<UInt64>
+  private let waiterIndex: UnsafeMutableBufferPointer<FenceWaitIndex>
   private let word: UnsafeMutablePointer<Atomic<UInt64>>
   private var table: HandleTable
   private var fence: FenceObject
@@ -61,9 +64,15 @@ private final class KernelFence: HostedFenceSink {
     waitName = wait
     waiters = .allocate(capacity: 2)
     waiters.initialize(repeating: FenceWait(key: 0, target: 0, priority: 0))
+    priorityWaiters = .allocate(capacity: 2)
+    priorityWaiters.initialize(repeating: 0)
+    waiterIndex = .allocate(capacity: 4)
+    waiterIndex.initialize(repeating: FenceWaitIndex())
     word = .allocate(capacity: 1)
     word.initialize(to: Atomic(0))
-    fence = FenceObject(header: header, word: word, waiters: waiters)!
+    fence = FenceObject(
+      header: header, word: word, waiters: waiters, priorityWaiters: priorityWaiters,
+      waiterIndex: waiterIndex)!
   }
 
   func wait(_ value: UInt64) -> FenceReply {
@@ -92,6 +101,10 @@ private final class KernelFence: HostedFenceSink {
     storage.deallocate()
     waiters.deinitialize()
     waiters.deallocate()
+    priorityWaiters.deinitialize()
+    priorityWaiters.deallocate()
+    waiterIndex.deinitialize()
+    waiterIndex.deallocate()
     word.deinitialize(count: 1)
     word.deallocate()
   }
@@ -138,7 +151,7 @@ final class HostedMetalGPUTests: XCTestCase {
     defer { sink.close() }
 
     func register() -> (MosaicGrant, HostedRenderFence)? {
-      gpu.register(client: 3, compositor: 7, epoch: 9, surface: 5, width: 15, height: 16, fence: sink)
+      gpu.register(client: 3, context: 4, compositor: 7, epoch: 9, surface: 5, width: 15, height: 16, fence: sink)
     }
     accounting.admit = false
     XCTAssertNil(register())
@@ -156,7 +169,7 @@ final class HostedMetalGPUTests: XCTestCase {
     guard case .parked = sink.wait(1) else { return XCTFail("Fence wait did not park") }
     let command = try XCTUnwrap(lane.present(
       by: 3, epoch: 9, now: 1, deadline: 5, operation: .clear(0xff12_34ab), canRead: { _ in false },
-      submit: { gpu.submit($0, client: 3, surface: 5, now: 1, deadline: 5) }))
+      submit: { gpu.submit($0, client: 3, context: 4, surface: 5, now: 1, deadline: 5) }))
     XCTAssertEqual(fence.completedValue, 0)
     XCTAssertEqual(sink.value, 0)
     let placement = HostedPlacement(client: 3, command: command, x: 1, y: 2)
@@ -181,7 +194,7 @@ final class HostedMetalGPUTests: XCTestCase {
     XCTAssertFalse(gpu.finishPresentation(.presented(old, time: 1)))
     XCTAssertNil(gpu.hit(output: 1, generation: 2, x: 2, y: 3))
     XCTAssertEqual(sink.value, 1)
-    XCTAssertTrue(gpu.retireSurface(client: 3, surface: 5, epoch: 9))
+    XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: 5, epoch: 9))
     XCTAssertEqual(accounting.charged, 0)
     XCTAssertNil(register())
     XCTAssertEqual(sink.wait(2), .deviceRemoved)
@@ -209,12 +222,12 @@ final class HostedMetalGPUTests: XCTestCase {
 
     fill(0xff38_ba52)
     func admit(_ epoch: UInt64) -> HostedImportedSurface? {
-      gpu.importSurface(backing, client: 3, compositor: 7, epoch: epoch, surface: 5)
+      gpu.importSurface(backing, client: 3, context: 4, compositor: 7, epoch: epoch, surface: 5)
     }
     let imported = try XCTUnwrap(admit(1))
-    XCTAssertNil(gpu.importSurface(backing, client: 3, compositor: 7, epoch: 1, surface: 6))
+    XCTAssertNil(gpu.importSurface(backing, client: 3, context: 4, compositor: 7, epoch: 1, surface: 6))
     XCTAssertEqual(accounting.charged, 0)
-    XCTAssertFalse(gpu.retireSurface(client: 3, surface: 5, epoch: 1))
+    XCTAssertFalse(gpu.retireSurface(client: 3, context: 4, surface: 5, epoch: 1))
     let mode = try XCTUnwrap(
       HostedOutputMode(output: 1, generation: 1, width: 32, height: 24, scale: 1, refreshHz: 60))
     XCTAssertTrue(gpu.configure(mode, compositor: 7))
@@ -278,3 +291,4 @@ final class HostedMetalGPUTests: XCTestCase {
     return try XCTUnwrap(nil as T?, "Metal operation timed out")
   }
 }
+#endif

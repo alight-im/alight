@@ -2,12 +2,16 @@
 /// completion, DMA revocation and cache maintenance, even on errors or unplug.
 /// Until then it owns the pins; no timeout can substitute for a drain.
 /// The driver receives a ciphertext pin, never a CPU pointer or a key.
+///
+/// `partition` is asserted by the trusted block layer, never by bytes on the
+/// volume. It lets the encrypted-media adapters reject a key/geometry binding
+/// attached to the wrong partition before any key is used.
 public protocol TrfsRetiredBlockIO {
   var blocks: UInt64 { get }
+  var partition: TrfsPartitionIdentity { get }
   func transfer(_ block: UInt64, physical: UInt64, count: Int, read: Bool) -> Int?
   func flush() -> Bool
   func erase(_ bytes: UnsafeMutableRawBufferPointer)
-  func sha256(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest
 }
 
 /// Serialize all uses of this binding. The cipher and both 4 KiB pins are
@@ -15,22 +19,27 @@ public protocol TrfsRetiredBlockIO {
 /// and remain live until the last operation returns.
 public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedia {
   private let io: IO, cipher: UnsafeMutablePointer<C>, cache: SectorPin, stage: SectorPin
-  private let key: UInt64
+  /// The trusted geometry/key binding admitted at construction. Exposing the
+  /// opaque facts lets the mount owner audit epoch rotation without making the
+  /// key reference transferable or exportable.
+  public let binding: TrfsVolumeCryptoBinding
   public var blocks: UInt64 { io.blocks }
   public init?(
-    io: IO, cipher: UnsafeMutablePointer<C>, privatePage: SectorPin, ciphertext: SectorPin
+    io: IO, cipher: UnsafeMutablePointer<C>, privatePage: SectorPin, ciphertext: SectorPin,
+    binding: TrfsVolumeCryptoBinding
   ) {
-    let key = cipher.pointee.keyObject
-    guard privatePage.bytes.count == 4096, ciphertext.bytes.count == 4096,
+    guard binding.matches(io), cipher.pointee.keyObject == binding.keyObject,
+      privatePage.bytes.count == 4096, ciphertext.bytes.count == 4096,
       XtsSector(
-        unit: .init(block: 0, tweak: 0, keyObject: key), cache: privatePage, staging: ciphertext)
+        unit: .init(block: 0, tweak: 0, keyObject: binding.keyObject), cache: privatePage,
+        staging: ciphertext)
         != nil
     else { return nil }
     self.io = io
     self.cipher = cipher
     self.cache = privatePage
     self.stage = ciphertext
-    self.key = key
+    self.binding = binding
   }
   private func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard bytes.count == 4096, let address = bytes.baseAddress else { return false }
@@ -44,7 +53,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
   private func operate(_ block: UInt64, read: Bool) -> Bool {
     guard block < blocks,
       var t = XtsSector(
-        unit: .init(block: block, tweak: block, keyObject: key),
+        unit: .init(block: block, tweak: block, keyObject: binding.keyObject),
         cache: cache, staging: stage)
     else { return false }
     var transferred: Int?
@@ -72,5 +81,59 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     return operate(block, read: false)
   }
   public func flush() -> Bool { io.flush() }
-  public func sha256(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest { io.sha256(bytes) }
+}
+
+/// TRFS media over controller inline encryption with a hardware-wrapped key.
+/// The programmer runs once while the trusted mount is constructed and must
+/// install `binding.keyObject` — already hardware-wrapped and nonexportable —
+/// in the controller keyslot selected for this partition and epoch. TRFS never
+/// possesses wrapped-key bytes, raw-key bytes or a keyslot primitive it can
+/// hand to the driver.
+///
+/// The one pinned plaintext frame remains kernel-owned. It is mapped to the
+/// controller only for one terminally retired transfer; user drivers receive
+/// no CPU mapping, key, or authority over the pin. Software encryption above
+/// remains mandatory unless the platform's inline-encryption contract proves
+/// this isolation and hardware-wrapped-key use.
+public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
+  private let io: IO, pin: SectorPin
+  public let binding: TrfsVolumeCryptoBinding
+  public var blocks: UInt64 { io.blocks }
+
+  public init?(
+    io: IO, plaintext pin: SectorPin, binding: TrfsVolumeCryptoBinding,
+    programWrappedKey: (TrfsVolumeCryptoBinding) -> Bool
+  ) {
+    guard pin.bytes.count == 4096, binding.matches(io), programWrappedKey(binding)
+    else { return nil }
+    self.io = io
+    self.pin = pin
+    self.binding = binding
+  }
+
+  private func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    guard bytes.count == 4096, let a = bytes.baseAddress, let b = pin.bytes.baseAddress
+    else { return false }
+    let x = UInt(bitPattern: a), y = UInt(bitPattern: b)
+    return (x > y ? x - y : y - x) >= 4096
+  }
+
+  public func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
+    guard block < blocks, valid(.init(dst)) else { return false }
+    io.erase(pin.bytes)
+    defer { io.erase(pin.bytes) }
+    guard io.transfer(block, physical: pin.physical, count: 4096, read: true) == 4096
+    else { return false }
+    dst.copyMemory(from: .init(pin.bytes))
+    return true
+  }
+
+  public func write(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard block < blocks, valid(bytes) else { return false }
+    pin.bytes.copyMemory(from: bytes)
+    defer { io.erase(pin.bytes) }
+    return io.transfer(block, physical: pin.physical, count: 4096, read: false) == 4096
+  }
+
+  public func flush() -> Bool { io.flush() }
 }

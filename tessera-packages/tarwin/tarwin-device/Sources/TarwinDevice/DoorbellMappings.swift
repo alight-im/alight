@@ -67,7 +67,9 @@ public struct DoorbellMappings: ~Copyable {
       return .unavailable
     }
     guard slot.owns(callerProcess, epoch) else { return .denied }
-    switch caller.pinWithinEpoch(rangeName, kind: TarwinKind.mmioRange, need: 528) {
+    switch caller.pinWithinEpoch(
+      rangeName, kind: TarwinKind.mmioRange, need: TarwinRights.map | TarwinRights.manage)
+    {
     case .accessDenied: return .denied
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
@@ -76,11 +78,18 @@ public struct DoorbellMappings: ~Copyable {
       r.drop(retire: retire)
       guard exact else { return .invalidHandle }
     }
-    var i = 0
-    while i < pages.count && pages[i].offset < offset { i += 1 }
+    var low = 0
+    var high = pages.count
+    while low < high {
+      let middle = low + (high - low) / 2
+      if pages[middle].offset < offset { low = middle + 1 } else { high = middle }
+    }
+    let i = low
     guard i < pages.count, pages[i].offset == offset else { return .notDesignated }
     guard pages[i].client == nil else { return .busy }
-    switch caller.pinWithinEpoch(processName, kind: TarwinKind.process, need: 512) {
+    switch caller.pinWithinEpoch(
+      processName, kind: TarwinKind.process, need: TarwinRights.manage)
+    {
     case .accessDenied: return .denied
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType

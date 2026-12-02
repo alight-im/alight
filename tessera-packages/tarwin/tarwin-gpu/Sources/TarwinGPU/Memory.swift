@@ -1,6 +1,75 @@
 import TarwinObject
 
-public enum GpuBacking { case system, deviceLocal }
+public enum GpuBacking: Equatable { case system, deviceLocal }
+
+/// Direction of device access to a pinned system-memory range. The values
+/// mirror the device package's DMA directions without making this package
+/// depend on the device registry's internals.
+public enum GpuSystemMemoryAccess: Equatable {
+  case deviceRead
+  case deviceWrite
+  case both
+}
+
+/// Trusted facts read from a live DMA mapping by the device registry. Driver
+/// or client bytes never supply these fields. `memoryBytes` is supplied
+/// separately because it belongs to the Memory object, not the DmaBuffer.
+public struct GpuSystemMemoryMappingFacts: Equatable {
+  public let mapping: UInt64, buffer: UInt64, memory: UInt64, domain: UInt64, device: UInt64
+  public let offset: UInt64, bytes: UInt64, ioAddress: UInt64
+  public let access: GpuSystemMemoryAccess
+
+  public init?(
+    mapping: UInt64, buffer: UInt64, memory: UInt64, domain: UInt64, device: UInt64,
+    offset: UInt64, bytes: UInt64, ioAddress: UInt64, access: GpuSystemMemoryAccess
+  ) {
+    guard mapping != 0, buffer != 0, memory != 0, domain != 0, device != 0, bytes != 0
+    else { return nil }
+    self.mapping = mapping
+    self.buffer = buffer
+    self.memory = memory
+    self.domain = domain
+    self.device = device
+    self.offset = offset
+    self.bytes = bytes
+    self.ioAddress = ioAddress
+    self.access = access
+  }
+}
+
+/// Validation proof for publishing one charged system-backed GPU allocation
+/// to one device. This is a snapshot, not ownership: the caller already holds
+/// the Memory and DmaBuffer object references whose destruction performs unpin
+/// and IOTLB invalidation, and it must discard the proof when either object
+/// or the device slot is retired.
+public struct GpuSystemMemoryBinding: Equatable {
+  public let allocation: UInt64, mapping: UInt64, buffer: UInt64, memory: UInt64, domain: UInt64, device: UInt64
+  public let offset: UInt64, bytes: UInt64, ioAddress: UInt64
+  public let access: GpuSystemMemoryAccess
+
+  fileprivate init(
+    allocation: UInt64, facts: GpuSystemMemoryMappingFacts
+  ) {
+    self.allocation = allocation
+    mapping = facts.mapping
+    buffer = facts.buffer
+    memory = facts.memory
+    domain = facts.domain
+    device = facts.device
+    offset = facts.offset
+    bytes = facts.bytes
+    ioAddress = facts.ioAddress
+    access = facts.access
+  }
+}
+
+/// Memory backing proof shared by GPU translations and user-mode queues. The
+/// system case is the exact charged Memory/DmaBuffer/IOMMU composition; the
+/// device-local case is a registered object inside the trusted aperture.
+public enum GpuMemoryBackingProof: Equatable {
+  case system(GpuSystemMemoryBinding)
+  case deviceLocal(base: UInt64, bytes: UInt64)
+}
 
 /// Unique kernel payload for the allocation. CPU and GPU views share this
 /// record; neither the allocation size nor its owner is supplied by a client.
@@ -12,11 +81,59 @@ public struct GpuAllocation: ~Copyable {
     case retired
   }
   fileprivate var state: State = .fresh
+  /// The exact registered device-local physical object backing this unique
+  /// allocation. System memory has no such base. This is kernel composition
+  /// state, never a driver-supplied alias or object-local ID; `DeviceMemoryTable`
+  /// binds it once after charging and before any CPU, GPU or queue translation.
+  var deviceMemoryBase: UInt64?
+  /// Kernel object identity of that registered physical memory object.
+  var deviceMemoryObject: UInt64?
+  /// Nonzero kernel device identity of the aperture table that created the
+  /// binding. Resource admission compares this trusted identity with the
+  /// context device so one GPU's aperture object cannot become another GPU's
+  /// object merely because both registrations are internally consistent.
+  var deviceMemoryDevice: UInt64?
   public init?(id: UInt64, bytes: UInt64, backing: GpuBacking) {
     guard id != 0, bytes != 0 else { return nil }
     self.id = id
     self.bytes = bytes
     self.backing = backing
+    deviceMemoryBase = nil
+    deviceMemoryObject = nil
+    deviceMemoryDevice = nil
+  }
+}
+
+extension GpuAllocation {
+  /// The process charged for this allocation, when it is live. Composition
+  /// validation uses this kernel accounting identity; it never trusts the
+  /// owner named in a driver or client request.
+  public var chargedProcess: ProcessKey? {
+    guard case .charged(let process) = state else { return nil }
+    return process
+  }
+
+  /// Validate the exact trusted Memory/DmaBuffer/IommuDomain composition
+  /// before a system-backed allocation is published into a GPU address space.
+  /// The caller holds all three object references under the slot/registry
+  /// lock; this method checks identities and range shape but does not pin,
+  /// map, invalidate or take ownership itself.
+  public func validateSystemBinding(
+    memory: UnsafePointer<ObjectHeader>, memoryBytes: UInt64,
+    buffer: UnsafePointer<ObjectHeader>, domain: UnsafePointer<ObjectHeader>,
+    facts: GpuSystemMemoryMappingFacts
+  ) -> GpuSystemMemoryBinding? {
+    guard backing == .system, memoryBytes != 0, facts.bytes == bytes,
+      facts.offset < memoryBytes, facts.bytes <= memoryBytes - facts.offset,
+      memory.pointee.kind == TarwinKind.memory,
+      buffer.pointee.kind == TarwinKind.dmaBuffer,
+      domain.pointee.kind == TarwinKind.iommuDomain,
+      facts.memory == memory.pointee.koid,
+      facts.buffer == buffer.pointee.koid,
+      facts.domain == domain.pointee.koid
+    else { return nil }
+    guard case .charged = state else { return nil }
+    return GpuSystemMemoryBinding(allocation: id, facts: facts)
   }
 }
 
@@ -43,7 +160,8 @@ public struct GpuFootprint: ~Copyable {
   ) -> Bool {
     guard allocation.state == .fresh, count < objectLimit, allocation.bytes <= limit - used,
       client.member == member, client.exit == nil, tree.returnGate(member) != .terminate,
-      case .found(let grant) = driver.pinWithinEpoch(name, kind: TarwinKind.process, need: 1 << 9)
+      case .found(let grant) = driver.pinWithinEpoch(
+        name, kind: TarwinKind.process, need: TarwinRights.manage)
     else { return false }
     let matches = grant.header == client.header
     grant.drop(retire: retire)
@@ -64,6 +182,7 @@ public struct GpuFootprint: ~Copyable {
     isRetired: (UInt64) -> Bool
   ) -> Bool {
     guard allocation.state == .charged(member), count != 0, used >= allocation.bytes,
+      allocation.backing == .system || allocation.deviceMemoryBase == nil,
       isRetired(allocation.id)
     else { return false }
     let next = used - allocation.bytes

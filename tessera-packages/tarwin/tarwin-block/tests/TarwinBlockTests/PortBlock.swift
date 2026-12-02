@@ -24,6 +24,11 @@ private struct Ports: IoPorts, ~Copyable {
   mutating func wakePort(_ k: UInt64, count: Int) { woken += count }
 }
 final class PortBlockTests: XCTestCase {
+  func limits(_ capacity: UInt64) -> BlockLimits {
+    BlockLimits(
+      capacity: capacity, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false)!
+  }
   func testCancellationUnderLoadWaitsForDrainAndPreservesOrderAcrossRestart() {
     let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 2)
     let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
@@ -42,7 +47,7 @@ final class PortBlockTests: XCTestCase {
       memory.deallocate()
     }
     var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
-    var q = PortBlockQueue(capacity: 64, blockBytes: 512, queueCount: 1, depth: 4, slots: slots)!
+    var q = PortBlockQueue(limits: limits(64), queueCount: 1, depth: 4, slots: slots)!
     var ring = IoRingMapping(initializing: memory, count: 64, stride: 64)!.endpoint(
       completion: false, producer: true)!
     func cmd(_ lba: UInt64) -> BlockCommand {
@@ -132,7 +137,7 @@ final class PortBlockTests: XCTestCase {
       memory.deallocate()
     }
     var ports = Ports(a: CompletionPort(storage: portSlots)!, b: CompletionPort(storage: otherSlots)!)
-    var q = PortBlockQueue(capacity: 512, blockBytes: 512, queueCount: 1, depth: 4, slots: slots)!
+    var q = PortBlockQueue(limits: limits(512), queueCount: 1, depth: 4, slots: slots)!
     var ring = IoRingMapping(initializing: memory, count: 64, stride: 64)!.endpoint(
       completion: false, producer: true)!
     func command(_ op: BlockOp, _ lba: UInt64, _ qos: IoQos) -> BlockCommand {

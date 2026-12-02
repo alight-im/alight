@@ -36,7 +36,7 @@ final class Offscreen: PresentHost {
   }
   func submit(_ command: MetalPresentCommand, lease: UInt64) -> PresentSubmission {
     guard pinned && lease == 1 else { return .notSubmitted }
-    let result = driver.submit(bytes: command.bytes, by: binding.context) {
+    let result = driver.submit(bytes: command.bytes, by: 5) {
       self.allowRead && $0 == 73 ? self.image : nil
     }
     switch result {
@@ -70,10 +70,11 @@ func run(guest: Bool) throws {
   }
   let grant = try require(
     MosaicGrant(
-      client: 5, compositor: 9, epoch: 7, surface: 19, width: 64, height: 48, chargedBytes: 12288),
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 64, height: 48,
+      chargedBytes: 12288),
     "grant")
   let device = try require(MetalSurfaceDevice(grant: grant, queue: queue, target: target), "driver")
-  let binding = try require(PresentBinding(guest: 1, context: 5, epoch: 7), "binding")
+  let binding = try require(PresentBinding(guest: 1, context: 44, epoch: 7), "binding")
   let host = Offscreen(binding, device, source)
   let vmm = try require(MetalPresentation(binding: binding, maxInFlight: 1, host: host), "channel")
   let console = GuestConsole()

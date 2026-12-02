@@ -6,7 +6,7 @@ import XCTest
 
 final class SurfaceTests: XCTestCase {
   let grant = MosaicGrant(
-    client: 5, compositor: 9, epoch: 7, surface: 19,
+    client: 5, context: 44, compositor: 9, epoch: 7, surface: 19,
     width: 64, height: 48, chargedBytes: 12288)!
   let clearHex =
     "544d533101000100070000000000000001000000000000001300000000000000000000000000000015cd5b0700000000204080ff400000003000000000000000"
@@ -93,7 +93,7 @@ final class SurfaceTests: XCTestCase {
     XCTAssertTrue(lane.reusable)
     XCTAssertNil(
       MosaicGrant(
-        client: 5, compositor: 9, epoch: 7, surface: 19, width: 64, height: 48,
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 64, height: 48,
         chargedBytes: 12287))
     XCTAssertNil(
       lane.present(

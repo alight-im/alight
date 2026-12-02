@@ -318,7 +318,8 @@ public struct GpuTimeline: ~Copyable {
   public init?(
     storage: UnsafeMutableBufferPointer<FenceWait>,
     priorities priorityHeap: UnsafeMutableBufferPointer<UInt64>,
-    index waiterIndex: UnsafeMutableBufferPointer<FenceWaitIndex>
+    index waiterIndex: UnsafeMutableBufferPointer<FenceWaitIndex>,
+    initialValue: UInt64 = 0
   ) {
     guard !storage.isEmpty, priorityHeap.count == storage.count,
       waiterIndex.count >= storage.count * 2,
@@ -328,6 +329,7 @@ public struct GpuTimeline: ~Copyable {
     for i in 0..<waiterIndex.count {
       guard waiterIndex[i].state == fenceIndexEmpty else { return nil }
     }
+    value = initialValue
     waiters = storage
     priorities = priorityHeap
     index = waiterIndex

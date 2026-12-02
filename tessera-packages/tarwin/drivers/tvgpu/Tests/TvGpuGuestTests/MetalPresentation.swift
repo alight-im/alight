@@ -4,7 +4,7 @@ import XCTest
 
 final class MetalPresentationLaneTests: XCTestCase {
   private let grant = MosaicGrant(
-    client: 5, compositor: 9, epoch: 7, surface: 19,
+    client: 5, context: 44, compositor: 9, epoch: 7, surface: 19,
     width: 64, height: 48, chargedBytes: 64 * 48 * 4)!
 
   private func word(_ bytes: [UInt8], _ offset: Int, _ width: Int) -> UInt64 {
@@ -23,6 +23,8 @@ final class MetalPresentationLaneTests: XCTestCase {
       wire = bytes
       return .accepted
     }
+    XCTAssertEqual(command?.client, 5)
+    XCTAssertEqual(command?.context, 44)
     XCTAssertEqual(command?.epoch, 7)
     XCTAssertEqual(command?.serial, 1)
     XCTAssertEqual(wire.count, 64)
@@ -50,7 +52,7 @@ final class MetalPresentationLaneTests: XCTestCase {
     tampered[32] = 1
     XCTAssertNil(MetalSurfaceCommand(bytes: tampered, grant: grant))
     let other = MosaicGrant(
-      client: 5, compositor: 9, epoch: 7, surface: 20,
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 20,
       width: 64, height: 48, chargedBytes: 64 * 48 * 4)!
     XCTAssertNil(MetalSurfaceCommand(bytes: wire, grant: other))
   }
@@ -150,6 +152,14 @@ final class MetalPresentationLaneTests: XCTestCase {
     receipt[16] = 0
     receipt[17] = 0
     XCTAssertNil(MosaicReceipt(bytes: receipt))
+
+    var slot = MosaicReceipt(.rendered, command: command).slotBytes
+    XCTAssertEqual(slot.count, 64)
+    XCTAssertEqual(Array(slot[0..<32]), MosaicReceipt(.rendered, command: command).bytes)
+    XCTAssertEqual(Array(slot[32..<64]), [UInt8](repeating: 0, count: 32))
+    XCTAssertEqual(MosaicReceipt(slotBytes: slot), MosaicReceipt(.rendered, command: command))
+    slot[32] = 1
+    XCTAssertNil(MosaicReceipt(slotBytes: slot), "nonzero reserved padding parsed as a receipt")
 
     lane.revoke()
     XCTAssertFalse(lane.reusable)

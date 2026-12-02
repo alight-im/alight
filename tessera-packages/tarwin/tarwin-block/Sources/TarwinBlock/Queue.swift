@@ -1,5 +1,6 @@
 import TarwinBlockWire
 import TarwinIPC
+import TarwinIoCompletion
 
 public typealias BlockOp = TarwinBlockWire.BlockOp
 public typealias IoQos = TarwinBlockWire.IoQos
@@ -15,13 +16,21 @@ public struct BlockCommand: Equatable {
   public let blocks: UInt64
   public let qos: IoQos
   public let queue: UInt32
+  /// Zone operations are commands, not DMA shape. The scheduler owns this
+  /// action so a driver restart replays exactly the operation first accepted;
+  /// payload resolution supplies only the vector-list pins for data operations.
+  public let zone: ZoneAction
 
-  public init(op: BlockOp, lba: UInt64, blocks: UInt64, qos: IoQos, queue: UInt32) {
+  public init(
+    op: BlockOp, lba: UInt64, blocks: UInt64, qos: IoQos, queue: UInt32,
+    zone: ZoneAction = .none
+  ) {
     self.op = op
     self.lba = lba
     self.blocks = blocks
     self.qos = qos
     self.queue = queue
+    self.zone = zone
   }
 }
 
@@ -39,6 +48,36 @@ public struct BlockTicket: Equatable {
   }
 }
 
+/// One fixed pending-operation slot. The scheduler fields and the port
+/// completion binding share the slot because both describe the same live
+/// operation; separating them would require a second fixed slab and an
+/// additional lifecycle invariant. The caller owns initialized slots until
+/// the device is removed and every terminal operation has been released.
+/// ID zero is the only externally constructible empty state.
+public struct BlockSlot: ~Copyable {
+  var op: BlockOp = .read
+  var lba: UInt64 = 0
+  var blocks: UInt64 = 0
+  var qos: IoQos = .background
+  var queue: UInt32 = 0
+  var zone: ZoneAction = .none
+  var id: UInt64 = 0
+  var state: BlockState = .pending
+  var replay = false
+  var scheduled = false
+
+  var bytes: UInt64 = 0
+  var reservation: IoReservation?
+  var terminal: BlockStatus?
+  var cancelling = false
+
+  public init() {}
+
+  var command: BlockCommand {
+    BlockCommand(op: op, lba: lba, blocks: blocks, qos: qos, queue: queue, zone: zone)
+  }
+}
+
 func priority(_ qos: IoQos) -> Int {
   return switch qos {
   case .deadline: 5
@@ -51,7 +90,7 @@ func priority(_ qos: IoQos) -> Int {
 }
 
 func barrier(_ cmd: BlockCommand) -> Bool {
-  return cmd.op == .flush || cmd.op == .zone
+  return cmd.op == .flush
 }
 
 func conflicts(_ first: BlockCommand, _ second: BlockCommand) -> Bool {
@@ -63,8 +102,14 @@ func conflicts(_ first: BlockCommand, _ second: BlockCommand) -> Bool {
 
 // One dispatch table per device, across all hardware queues. All operations
 // run under its lock. IDs are never recycled, including after a restart.
-public struct BlockQueue: Equatable {
-  public let capacity: UInt64
+// The pending slab is caller-pinned fixed storage; no operation allocates or
+// scans completion history.
+public struct BlockQueue: ~Copyable {
+  /// Immutable feature and geometry snapshot published at registration. The
+  /// scheduler rejects unsupported operations before they can occupy ordered
+  /// pending slots; drivers still revalidate complete wire requests and pins.
+  public let limits: BlockLimits
+  public var capacity: UInt64 { limits.capacity }
   public let queueCount: UInt32
   public let pendingLimit: Int
   public let depth: UInt32
@@ -72,11 +117,70 @@ public struct BlockQueue: Equatable {
   public internal(set) var lastId: UInt64 = 0
   public internal(set) var offline: Bool = false
   public internal(set) var count: Int = 0
-  public internal(set) var entries: [BlockTicket] = []
+  private let slots: UnsafeMutableBufferPointer<BlockSlot>
   /// §20.2 adaptive throttle accounting: decayed blocks completed per side.
   /// Foreground is UserInitiated and above — the classes that bypass.
   public internal(set) var bandwidthForeground: UInt64 = 0
   public internal(set) var bandwidthBackground: UInt64 = 0
+
+  /// Initialize a scheduler over exactly `pendingLimit` empty fixed slots.
+  /// The caller keeps the slab pinned and exclusive for the device lifetime.
+  public init?(
+    limits: BlockLimits, queueCount: UInt32, pendingLimit: Int, depth: UInt32,
+    slots: UnsafeMutableBufferPointer<BlockSlot>
+  ) {
+    guard queueCount > 0, pendingLimit > 0, depth > 0, slots.count == pendingLimit
+    else { return nil }
+    for index in 0..<slots.count where slots[index].id != 0 { return nil }
+    self.init(
+      verifiedLimits: limits, queueCount: queueCount, pendingLimit: pendingLimit,
+      depth: depth, slots: slots)
+  }
+
+  /// Same-module composition uses this after proving the public contract;
+  /// splitting validation avoids optional conditional initialization of the
+  /// move-only scheduler in a move-only completion queue.
+  init(
+    verifiedLimits limits: BlockLimits, queueCount: UInt32, pendingLimit: Int, depth: UInt32,
+    slots: UnsafeMutableBufferPointer<BlockSlot>
+  ) {
+    self.limits = limits
+    self.queueCount = queueCount
+    self.pendingLimit = pendingLimit
+    self.depth = depth
+    self.slots = slots
+  }
+
+  private func ticket(at index: Int) -> BlockTicket {
+    BlockTicket(
+      command: BlockCommand(
+        op: slots[index].op, lba: slots[index].lba, blocks: slots[index].blocks,
+        qos: slots[index].qos, queue: slots[index].queue, zone: slots[index].zone),
+      id: slots[index].id, state: slots[index].state, replay: slots[index].replay)
+  }
+
+  private func index(of id: UInt64, scheduledOnly: Bool = true) -> Int? {
+    for index in 0..<slots.count {
+      if slots[index].id == id && (!scheduledOnly || slots[index].scheduled) { return index }
+    }
+    return nil
+  }
+
+  private mutating func unschedule(at index: Int) {
+    guard slots[index].scheduled else { return }
+    slots[index].scheduled = false
+    count -= 1
+  }
+
+  /// Clear the scheduler identity of a slot whose completion has no client
+  /// binding left in this structure. Port-backed slots keep the ID until
+  /// DMA retirement and reservation release clear the whole slot.
+  private mutating func clearSchedulerIdentity(at index: Int) {
+    unschedule(at: index)
+    slots[index].id = 0
+    slots[index].state = .pending
+    slots[index].replay = false
+  }
 
   func accepts(_ cmd: BlockCommand) -> Bool {
     if offline || cmd.queue >= queueCount || depth == 0 || count >= pendingLimit
@@ -87,19 +191,43 @@ public struct BlockQueue: Equatable {
     if cmd.op == .flush {
       if cmd.lba != 0 || cmd.blocks != 0 { return false }
     } else {
-      if cmd.blocks == 0 || cmd.lba >= capacity || cmd.blocks > capacity - cmd.lba { return false }
+      if cmd.blocks == 0 { return false }
     }
-    return true
+    guard (cmd.op == .zone) == (cmd.zone != .none) else { return false }
+    return limits.supportsShape(op: cmd.op, lba: cmd.lba, blocks: cmd.blocks, zone: cmd.zone)
   }
 
   public mutating func enqueue(_ cmd: BlockCommand) -> UInt64 {
     guard accepts(cmd) else { return 0 }
     return enqueueAccepted(cmd)
   }
+
   mutating func enqueueAccepted(_ cmd: BlockCommand) -> UInt64 {
+    var free = -1
+    for index in 0..<slots.count where slots[index].id == 0 {
+      free = index
+      break
+    }
+    guard free >= 0 else { return 0 }
+    return enqueueAccepted(cmd, at: free)
+  }
+
+  /// Enqueue into the exact empty slot chosen by a serialized caller. Keeping
+  /// this choice atomic with reservation setup prevents the client binding
+  /// and scheduler command from ever naming different slots.
+  mutating func enqueueAccepted(_ cmd: BlockCommand, at index: Int) -> UInt64 {
+    guard index >= 0, index < slots.count, slots[index].id == 0 else { return 0 }
     lastId += 1
-    let ticket = BlockTicket(command: cmd, id: lastId, state: .pending, replay: false)
-    if count < entries.count { entries[count] = ticket } else { entries.append(ticket) }
+    slots[index].op = cmd.op
+    slots[index].lba = cmd.lba
+    slots[index].blocks = cmd.blocks
+    slots[index].qos = cmd.qos
+    slots[index].queue = cmd.queue
+    slots[index].zone = cmd.zone
+    slots[index].id = lastId
+    slots[index].state = .pending
+    slots[index].replay = false
+    slots[index].scheduled = true
     count += 1
     return lastId
   }
@@ -108,57 +236,70 @@ public struct BlockQueue: Equatable {
   /// or above on any hardware queue. Bandwidth belongs to the device, not to
   /// one queue.
   private func foregroundActive() -> Bool {
-    for index in 0..<count
-      where priority(entries[index].command.qos) >= priority(.initiated) {
+    for index in 0..<slots.count
+      where slots[index].scheduled && priority(slots[index].qos) >= priority(.initiated) {
       return true
     }
     return false
   }
+
   /// §20.2: while foreground I/O exists, Background is throttled to a share
   /// of device bandwidth — a floor of one eighth of completed blocks. With
   /// no foreground the share rises unchecked; the decaying counters keep the
   /// measurement recent rather than lifetime-average.
   private func backgroundThrottled() -> Bool {
     guard foregroundActive() else { return false }
-    let total = bandwidthForeground + bandwidthBackground
-    guard total > 0 else { return false }
-    return bandwidthBackground * 8 >= total
+    guard bandwidthForeground != 0 || bandwidthBackground != 0 else { return false }
+    // bg/(fg+bg) >= 1/8 is exactly 7*bg >= fg. Comparing against
+    // ceil(fg/7) avoids overflowing the multiplication or the total.
+    let threshold = bandwidthForeground / 7 + (bandwidthForeground % 7 == 0 ? 0 : 1)
+    return bandwidthBackground >= threshold
   }
+
   private func next(_ queue: UInt32) -> Int? {
     if offline || queue >= queueCount { return nil }
     let throttled = backgroundThrottled()
     var active: UInt32 = 0
     var lowInFlight = false
-    for index in 0..<count {
-      let ticket = entries[index]
-      if ticket.command.queue == queue && ticket.state == .issued {
-        active += 1
-        if priority(ticket.command.qos) < priority(.interactive) { lowInFlight = true }
-      }
+    for index in 0..<slots.count {
+      guard slots[index].scheduled, slots[index].queue == queue,
+        slots[index].state == .issued
+      else { continue }
+      active += 1
+      if priority(slots[index].qos) < priority(.interactive) { lowInFlight = true }
     }
     if active >= depth { return nil }
     var best: Int = -1
     var rank: Int = -1
-    for at in 0..<count {
-      let t = entries[at]
-      if t.command.queue != queue || t.state != .pending { continue }
-      let qos = priority(t.command.qos)
+    var bestId = UInt64.max
+    for at in 0..<slots.count {
+      guard slots[at].scheduled, slots[at].queue == queue, slots[at].state == .pending
+      else { continue }
+      let qos = priority(slots[at].qos)
       if qos < priority(.interactive) && lowInFlight { continue }
-      if t.command.qos == .background && throttled { continue }
+      if slots[at].qos == .background && throttled { continue }
       var blocked = false
-      for earlier in 0..<at {
-        if conflicts(entries[earlier].command, t.command)
-          || (t.replay && entries[earlier].replay && entries[earlier].state == .pending)
+      for earlier in 0..<slots.count
+        where slots[earlier].scheduled && slots[earlier].id < slots[at].id {
+        let before = BlockCommand(
+          op: slots[earlier].op, lba: slots[earlier].lba, blocks: slots[earlier].blocks,
+          qos: slots[earlier].qos, queue: slots[earlier].queue, zone: slots[earlier].zone)
+        let current = BlockCommand(
+          op: slots[at].op, lba: slots[at].lba, blocks: slots[at].blocks,
+          qos: slots[at].qos, queue: slots[at].queue, zone: slots[at].zone)
+        if conflicts(before, current)
+          || (slots[at].replay && slots[earlier].replay && slots[earlier].state == .pending)
         {
           blocked = true
           break
         }
       }
       if blocked { continue }
-      let score = t.replay ? 6 : qos
-      if score > rank {
+      let score = slots[at].replay ? 6 : qos
+      if score > rank || (score == rank && slots[at].id < bestId) {
         best = Int(at)
         rank = score
+        bestId = slots[at].id
       }
     }
     return best < 0 ? nil : best
@@ -166,8 +307,8 @@ public struct BlockQueue: Equatable {
 
   public mutating func dispatch(_ queue: UInt32) -> UInt64 {
     guard let best = next(queue) else { return 0 }
-    entries[best].state = .issued
-    return entries[best].id
+    slots[best].state = .issued
+    return slots[best].id
   }
 
   /// Under the queue lock: resolve the payload for this epoch, then publish.
@@ -177,15 +318,19 @@ public struct BlockQueue: Equatable {
     ring: inout RingEndpoint
   ) -> BlockPublish {
     guard let i = next(queue) else { return .idle }
-    let ticket = entries[i]
+    let ticket = ticket(at: i)
     let c = ticket.command
-    guard let p = payload(ticket.id, epoch),
-      let request = BlockRequest(
-        id: ticket.id, epoch: epoch,
-        lba: c.lba, blocks: c.blocks, queue: queue, op: c.op, qos: c.qos, payload: p)
+    guard let resolved = payload(ticket.id, epoch) else { return .invalid }
+    // The action is scheduler state, not a freshly resolved driver payload.
+    // Reinstalling it here makes restart replay byte-identical in this field
+    // even if a payload resolver mistakes it for DMA-dependent state.
+    let p = BlockPayload(list: resolved.list, vectors: resolved.vectors, zone: c.zone)
+    guard let request = BlockRequest(
+      id: ticket.id, epoch: epoch,
+      lba: c.lba, blocks: c.blocks, queue: queue, op: c.op, qos: c.qos, payload: p)
     else { return .invalid }
     let step = ring.push(request.record())
-    if case .transferred = step { entries[i].state = .issued }
+    if case .transferred = step { slots[i].state = .issued }
     return .ring(step)
   }
 
@@ -201,16 +346,16 @@ public struct BlockQueue: Equatable {
   }
 
   func lookup(_ id: UInt64) -> BlockTicket? {
-    for i in 0..<count where entries[i].id == id { return entries[i] }
-    return nil
+    guard let index = index(of: id) else { return nil }
+    return ticket(at: index)
   }
 
+  /// Remove an operation from scheduling without discarding its client-facing
+  /// slot identity. Port-backed operations use this while terminal status,
+  /// pinned buffers and the completion reservation are retired.
   mutating func forget(_ id: UInt64) {
-    for i in 0..<count where entries[i].id == id {
-      for j in (i + 1)..<count { entries[j - 1] = entries[j] }
-      count -= 1
-      return
-    }
+    guard let index = index(of: id, scheduledOnly: false) else { return }
+    unschedule(at: index)
   }
 
   /// Count a terminal device transfer in the adaptive bandwidth window.
@@ -219,26 +364,31 @@ public struct BlockQueue: Equatable {
   /// device bandwidth was already consumed by the completion being accounted.
   mutating func accountCompletion(_ ticket: BlockTicket) {
     guard ticket.command.blocks > 0 else { return }
-    if ticket.command.qos == .background {
-      bandwidthBackground &+= ticket.command.blocks
-    } else if priority(ticket.command.qos) >= priority(.initiated) {
-      bandwidthForeground &+= ticket.command.blocks
+    func saturatingAdd(_ value: UInt64, _ amount: UInt64) -> UInt64 {
+      let (sum, overflow) = value.addingReportingOverflow(amount)
+      return overflow ? UInt64.max : sum
     }
-    // Decaying window: halve both sides past 2^32 total blocks, keeping
-    // the share measurement recent and the arithmetic inside 64 bits.
-    let total = bandwidthForeground + bandwidthBackground
-    if total >= 1 << 32 {
+    if ticket.command.qos == .background {
+      bandwidthBackground = saturatingAdd(bandwidthBackground, ticket.command.blocks)
+    } else if priority(ticket.command.qos) >= priority(.initiated) {
+      bandwidthForeground = saturatingAdd(bandwidthForeground, ticket.command.blocks)
+    }
+    // Decaying window: halve both sides once either side reaches 2^32
+    // blocks. A single very large request can need several halvings; the
+    // 64-bit width makes this loop statically bounded and it cannot wrap.
+    let window = UInt64(1) << 32
+    while bandwidthForeground >= window || bandwidthBackground >= window {
       bandwidthForeground /= 2
       bandwidthBackground /= 2
     }
   }
 
   public mutating func complete(_ queue: UInt32, _ sourceEpoch: UInt64, _ id: UInt64) -> Bool {
-    guard !offline, sourceEpoch == epoch, let t = lookup(id), t.command.queue == queue,
-      t.state == .issued
+    guard !offline, sourceEpoch == epoch, let index = index(of: id),
+      slots[index].queue == queue, slots[index].state == .issued
     else { return false }
-    accountCompletion(t)
-    forget(id)
+    accountCompletion(ticket(at: index))
+    clearSchedulerIdentity(at: index)
     return true
   }
 
@@ -246,25 +396,20 @@ public struct BlockQueue: Equatable {
   public mutating func restart() -> Bool {
     if offline || epoch == 0xffff_ffff_ffff_ffff { return false }
     epoch += 1
-    for at in 0..<count {
-      entries[at].state = .pending
-      entries[at].replay = true
+    for index in 0..<slots.count where slots[index].scheduled {
+      slots[index].state = .pending
+      slots[index].replay = true
     }
     return true
   }
 
   public mutating func removeDevice(_ deviceRemoved: (UInt64) -> Void) {
     offline = true
-    for index in 0..<count { deviceRemoved(entries[index].id) }
+    for index in 0..<slots.count where slots[index].scheduled {
+      deviceRemoved(slots[index].id)
+      clearSchedulerIdentity(at: index)
+    }
     count = 0
-    entries = []
-  }
-
-  public init(capacity: UInt64, queueCount: UInt32, pendingLimit: Int, depth: UInt32) {
-    self.capacity = capacity
-    self.queueCount = queueCount
-    self.pendingLimit = pendingLimit
-    self.depth = depth
   }
 }
 

@@ -1,0 +1,462 @@
+import TarwinObject
+import XCTest
+
+@testable import TarwinGPU
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// GPU fences sit in every frame-completion path and device-memory objects
+/// bound DMA lifetime. Their fixed storage may make one operation cost a
+/// bounded amount, but that cost must not grow with the number of operations
+/// already performed.
+final class GpuScaleBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  private static func checkScale(
+    _ batchTimes: [UInt64], batch: Int, iterations: Int, _ name: String,
+    file: StaticString = #filePath, line: UInt = #line
+  ) {
+    XCTAssertEqual(batchTimes.count, iterations / batch, file: file, line: line)
+    // Drop the first warm-up batch, then compare the least noisy batch in each
+    // half. Positive interference from the shared host must not become a
+    // false scale failure; a genuine history-dependent scan raises both minima.
+    let half = batchTimes.count / 2
+    let firstHalf = batchTimes[1..<half].min()
+    let secondHalf = batchTimes[half...].min()
+    guard let first = firstHalf, let second = secondHalf else { return }
+    let perOperation = Double(second) / Double(batch)
+    print("\(name): \(perOperation) ns per operation")
+    print("\(name) batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      second, first * 3,
+      "\(name) minimum batch cost grew from \(first) to \(second) ns over \(iterations) iterations",
+      file: file, line: line)
+    XCTAssertLessThan(perOperation, 200_000, file: file, line: line)
+  }
+
+  func testFenceExactCancelAndInsertCostDoesNotGrowAtScale() {
+    var waiterStorage = [FenceWait](repeating: FenceWait(key: 0, target: 0, priority: 0), count: 256)
+    var priorityStorage = [UInt64](repeating: 0, count: 256)
+    var indexStorage = [FenceWaitIndex](repeating: FenceWaitIndex(), count: 512)
+    waiterStorage.withUnsafeMutableBufferPointer { waiters in
+      priorityStorage.withUnsafeMutableBufferPointer { priorities in
+        indexStorage.withUnsafeMutableBufferPointer { index in
+          guard var timeline = GpuTimeline(storage: waiters, priorities: priorities, index: index)
+          else {
+            XCTFail("valid timeline storage rejected")
+            return
+          }
+          let liveCount = 128
+          var liveKeys = [UInt64]()
+          liveKeys.reserveCapacity(liveCount)
+          let donate: (UInt32) -> Void = { _ in }
+          for key in 1...UInt64(liveCount) {
+            XCTAssertEqual(
+              timeline.waitFor(true, FenceWait(key: key, target: .max, priority: 1), donate),
+              .queued)
+            liveKeys.append(key)
+          }
+
+          let iterations = 4000
+          let batch = 500
+          var batchTimes: [UInt64] = []
+          var failures = 0
+          var nextKey = UInt64(liveCount + 1)
+          var start = Self.nanoseconds()
+          for iteration in 0..<iterations {
+            let slot = iteration % liveCount
+            if !timeline.cancel(liveKeys[slot], donate) { failures &+= 1 }
+            if timeline.waitFor(
+              true, FenceWait(key: nextKey, target: .max, priority: 1), donate) != .queued
+            { failures &+= 1 }
+            liveKeys[slot] = nextKey
+            nextKey &+= 1
+            if (iteration + 1) % batch == 0 {
+              let end = Self.nanoseconds()
+              batchTimes.append(end - start)
+              start = end
+            }
+          }
+          XCTAssertEqual(failures, 0)
+          XCTAssertEqual(timeline.count, liveCount)
+          Self.checkScale(
+            batchTimes, batch: batch, iterations: iterations, "fence cancel+insert")
+        }
+      }
+    }
+  }
+
+  private func measureDoorbellLookups(_ count: Int, iterations: Int) -> UInt64? {
+    let offsets = (0..<count).map { UInt64($0) * 4096 }
+    let apertureBytes = UInt64(count) * 4096
+    return offsets.withUnsafeBufferPointer { storage in
+      guard let set = DoorbellPageSet(
+        storage: storage, apertureBytes: apertureBytes, pageBytes: 4096)
+      else { return nil as UInt64? }
+      var accepted = 0
+      let start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        let index = (iteration &* 131) % count
+        if set.contains(offsets[index]) { accepted &+= 1 }
+      }
+      let end = Self.nanoseconds()
+      XCTAssertEqual(accepted, iterations)
+      return end - start
+    }
+  }
+
+  func testDoorbellLookupCostDoesNotScanEveryPage() {
+    let iterations = 200_000
+    guard let small = measureDoorbellLookups(64, iterations: iterations),
+      let large = measureDoorbellLookups(4096, iterations: iterations)
+    else {
+      XCTFail("valid doorbell sets rejected")
+      return
+    }
+    print("doorbell lookup 64 entries: \(Double(small) / Double(iterations)) ns per operation")
+    print("doorbell lookup 4096 entries: \(Double(large) / Double(iterations)) ns per operation")
+    // Binary search grows by only a few probes across this 64× size increase;
+    // the linear scan this type replaces would grow roughly 64×.
+    XCTAssertLessThanOrEqual(large, small * 12)
+  }
+
+  private func measureDeviceMemoryChurn(
+    capacity: Int, liveCount: Int, iterations: Int
+  ) -> UInt64? {
+    guard let aperture = GpuMemoryAperture(
+      deviceBase: 0, deviceBytes: UInt64(capacity * 2) * 4096,
+      cpuBase: 0, cpuBytes: 0, pageBytes: 4096)
+    else { return nil }
+    var recordStorage = [DeviceMemoryRecord](repeating: DeviceMemoryRecord(), count: capacity)
+    return recordStorage.withUnsafeMutableBufferPointer { records in
+      guard var table = DeviceMemoryTable(storage: records, aperture: aperture, device: 55)
+      else { return nil as UInt64? }
+      var liveBases = [UInt64]()
+      liveBases.reserveCapacity(liveCount)
+      for index in 0..<liveCount {
+        let base = UInt64(index * 4096)
+        guard table.register(base: base, bytes: 4096, cpuVisible: false)
+        else { return nil as UInt64? }
+        liveBases.append(base)
+      }
+      var failures = 0
+      let start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        let base = liveBases[(iteration &* 131) % liveCount]
+        if !table.unregister(base: base, bytes: 4096) { failures &+= 1 }
+        if !table.register(base: base, bytes: 4096, cpuVisible: false) { failures &+= 1 }
+      }
+      let end = Self.nanoseconds()
+      XCTAssertEqual(failures, 0)
+      return end - start
+    }
+  }
+
+  func testDeviceMemoryChurnCostDoesNotScanLiveRecords() {
+    let iterations = 20_000
+    guard let small = measureDeviceMemoryChurn(capacity: 128, liveCount: 64, iterations: iterations),
+      let large = measureDeviceMemoryChurn(capacity: 2048, liveCount: 1024, iterations: iterations)
+    else {
+      XCTFail("valid device-memory tables rejected")
+      return
+    }
+    print("device-memory churn 64 live: \(Double(small) / Double(iterations)) ns per operation pair")
+    print("device-memory churn 1024 live: \(Double(large) / Double(iterations)) ns per operation pair")
+    // Sixteen times as many live objects add only a few AVL levels; the sorted
+    // array this replaces paid sixteen times as many payload moves.
+    XCTAssertLessThanOrEqual(large, small * 8)
+  }
+
+  func testDeviceMemoryExactUnregisterRegisterCostDoesNotGrowAtScale() {
+    guard let aperture = GpuMemoryAperture(
+      deviceBase: 0, deviceBytes: 1 << 20, cpuBase: 0, cpuBytes: 1 << 20, pageBytes: 4096)
+    else {
+      XCTFail("valid aperture rejected")
+      return
+    }
+    var recordStorage = [DeviceMemoryRecord](repeating: DeviceMemoryRecord(), count: 256)
+    recordStorage.withUnsafeMutableBufferPointer { records in
+      guard var table = DeviceMemoryTable(storage: records, aperture: aperture, device: 55) else {
+        XCTFail("valid device-memory storage rejected")
+        return
+      }
+      let liveCount = 128
+      var liveBases = [UInt64]()
+      liveBases.reserveCapacity(liveCount)
+      for index in 0..<liveCount {
+        let base = UInt64(index * 4096)
+        XCTAssertTrue(table.register(base: base, bytes: 4096, cpuVisible: false))
+        liveBases.append(base)
+      }
+
+      let iterations = 4000
+      let batch = 500
+      var batchTimes: [UInt64] = []
+      var failures = 0
+      var start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        let slot = iteration % liveCount
+        let base = liveBases[slot]
+        if !table.unregister(base: base, bytes: 4096) { failures &+= 1 }
+        if !table.register(base: base, bytes: 4096, cpuVisible: false) { failures &+= 1 }
+        if (iteration + 1) % batch == 0 {
+          let end = Self.nanoseconds()
+          batchTimes.append(end - start)
+          start = end
+        }
+      }
+      XCTAssertEqual(failures, 0)
+      XCTAssertEqual(table.count, liveCount)
+      Self.checkScale(
+        batchTimes, batch: batch, iterations: iterations, "device-memory unregister+register")
+    }
+  }
+
+
+  private func measureAddressSpaceChurn(
+    capacity: Int, liveCount: Int, iterations: Int
+  ) -> UInt64? {
+    var result: UInt64?
+    accounting { client, driver, tree, _, _, _ in
+      guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
+        return XCTFail()
+      }
+      let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 1)
+      var allocation = GpuAllocation(id: 90, bytes: 8192, backing: .system)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          tree: tree, retire: retire))
+      let ids = KoidSource()
+      func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
+        let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+        pointer.initialize(
+          to: ObjectHeader(source: ids, ownerJob: 0, kind: kind, maximumRights: 0x300)!)
+        return pointer
+      }
+      let memory = object(TarwinKind.memory)
+      let buffer = object(TarwinKind.dmaBuffer)
+      let domain = object(TarwinKind.iommuDomain)
+      defer {
+        for pointer in [memory, buffer, domain] {
+          XCTAssertEqual(pointer.pointee.release(), .destroy)
+          pointer.deinitialize(count: 1)
+          pointer.deallocate()
+        }
+      }
+      let gpuBase = UInt64(0x2_0000_0000)
+      guard let geometry = GpuAddressSpaceGeometry(
+        base: gpuBase, bytes: UInt64(capacity * 2) * 4096, pageBytes: 4096),
+        let facts = GpuSystemMemoryMappingFacts(
+          mapping: 92, buffer: buffer.pointee.koid, memory: memory.pointee.koid,
+          domain: domain.pointee.koid, device: 55, offset: 4096, bytes: 8192,
+          ioAddress: 0x40_0000, access: .both),
+        let access = GpuTranslationAccess(read: true, write: true, execute: false)
+      else { return XCTFail() }
+      var recordStorage = [GpuTranslationRecord](repeating: GpuTranslationRecord(), count: capacity)
+      recordStorage.withUnsafeMutableBufferPointer { records in
+        guard var space = GpuAddressSpace(
+          process: client.member, context: 44, device: 55, slotEpoch: 9,
+          kind: .driverManaged, geometry: geometry, storage: records)
+        else {
+          XCTFail("valid address-space storage rejected")
+          return
+        }
+        var liveAddresses = [UInt64]()
+        liveAddresses.reserveCapacity(liveCount)
+        for index in 0..<liveCount {
+          let gpuAddress = gpuBase + UInt64(index) * 4096
+          guard space.mapSystem(
+            allocation: allocation, memory: memory, memoryBytes: 12_288,
+            buffer: buffer, domain: domain, facts: facts,
+            allocationOffset: 0, bytes: 4096, gpuAddress: gpuAddress, access: access) != nil
+          else {
+            XCTFail("initial translation rejected")
+            return
+          }
+          liveAddresses.append(gpuAddress)
+        }
+        var failures = 0
+        let start = Self.nanoseconds()
+        for iteration in 0..<iterations {
+          let gpuAddress = liveAddresses[(iteration &* 131) % liveCount]
+          if !space.unmap(gpuAddress: gpuAddress, bytes: 4096, invalidate: { _ in true }) {
+            failures &+= 1
+          }
+          if space.mapSystem(
+            allocation: allocation, memory: memory, memoryBytes: 12_288,
+            buffer: buffer, domain: domain, facts: facts,
+            allocationOffset: 0, bytes: 4096, gpuAddress: gpuAddress, access: access) == nil
+          { failures &+= 1 }
+        }
+        let end = Self.nanoseconds()
+        XCTAssertEqual(failures, 0)
+        result = end - start
+      }
+    }
+    return result
+  }
+
+  func testAddressSpaceChurnCostDoesNotScanLiveTranslations() {
+    let iterations = 20_000
+    guard let small = measureAddressSpaceChurn(capacity: 128, liveCount: 64, iterations: iterations),
+      let large = measureAddressSpaceChurn(capacity: 2048, liveCount: 1024, iterations: iterations)
+    else {
+      XCTFail("valid GPU address spaces rejected")
+      return
+    }
+    print("address-space churn 64 live: \(Double(small) / Double(iterations)) ns per operation pair")
+    print("address-space churn 1024 live: \(Double(large) / Double(iterations)) ns per operation pair")
+    // Sixteen times as many live translations add only a few AVL levels; a
+    // sorted array or scan would pay roughly sixteen times as much work.
+    XCTAssertLessThanOrEqual(large, small * 8)
+  }
+
+  func testUserQueueValidationCostDoesNotGrowAtScale() {
+    accounting(
+      entitlements: TarwinEntitlement.ember(0)!,
+      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
+        return XCTFail()
+      }
+      let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 1)
+      var allocation = GpuAllocation(id: 71, bytes: 12_288, backing: .system)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          tree: tree, retire: retire))
+      let ids = KoidSource()
+      func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
+        let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+        pointer.initialize(
+          to: ObjectHeader(source: ids, ownerJob: 0, kind: kind, maximumRights: 0x300)!)
+        return pointer
+      }
+      let memory = object(TarwinKind.memory)
+      let buffer = object(TarwinKind.dmaBuffer)
+      let domain = object(TarwinKind.iommuDomain)
+      defer {
+        for pointer in [memory, buffer, domain] {
+          XCTAssertEqual(pointer.pointee.release(), .destroy)
+          pointer.deinitialize(count: 1)
+          pointer.deallocate()
+        }
+      }
+      guard let geometry = GpuUserQueueGeometry(capacity: 64, slotBytes: 64),
+        let facts = GpuSystemMemoryMappingFacts(
+          mapping: 91, buffer: buffer.pointee.koid, memory: memory.pointee.koid,
+          domain: domain.pointee.koid, device: 55, offset: 0, bytes: 12_288,
+          ioAddress: 0x40_0000, access: .both)
+      else { return XCTFail() }
+      guard let proof = queueContextProof(client: client, tree: tree, device: 55, epoch: 4)
+      else { return XCTFail("valid render context rejected") }
+      let offsets = [UInt64(4096)]
+      offsets.withUnsafeBufferPointer { pages in
+        guard let designated = DoorbellPageSet(
+          storage: pages, apertureBytes: 8192, pageBytes: 4096)
+        else { return XCTFail() }
+        let doorbell = DoorbellGrant(process: client.member.id, page: 4096, slotEpoch: 4)
+        let iterations = 4000
+        let batch = 500
+        var batchTimes: [UInt64] = []
+        var accepted = 0
+        var start = Self.nanoseconds()
+        for iteration in 0..<iterations {
+          if let submission = GpuUserQueue.validateSystemSubmission(
+            geometry: geometry, allocation: allocation, memory: memory,
+            memoryBytes: 12_288, buffer: buffer, domain: domain, facts: facts,
+            queueOffset: 0, process: client.member, context: proof.context, device: 55,
+            doorbell: doorbell, designated: designated, liveEpoch: 4),
+            let completion = GpuUserQueue.validateSystemCompletion(
+              geometry: geometry, allocation: allocation, memory: memory,
+              memoryBytes: 12_288, buffer: buffer, domain: domain, facts: facts,
+              queueOffset: 4224, process: client.member, context: proof.context, device: 55,
+              liveEpoch: 4),
+            GpuUserQueue.validatePair(
+              submission: submission, completion: completion,
+              context: proof, operations: GpuOperationClass.render,
+              client: client, tree: tree) != nil
+          { accepted &+= 1 }
+          if (iteration + 1) % batch == 0 {
+            let end = Self.nanoseconds()
+            batchTimes.append(end - start)
+            start = end
+          }
+        }
+        XCTAssertEqual(accepted, iterations)
+        Self.checkScale(
+          batchTimes, batch: batch, iterations: iterations, "user-queue validation")
+      }
+    }
+  }
+  func testDeviceCpuMappingLifecycleCostDoesNotGrowAtScale() {
+    accounting { client, driver, tree, _, _, _ in
+      guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
+        return XCTFail()
+      }
+      let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 1)
+      var allocation = GpuAllocation(id: 92, bytes: 4096, backing: .deviceLocal)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          tree: tree, retire: retire))
+      guard let aperture = GpuMemoryAperture(
+        deviceBase: 0x10_0000, deviceBytes: 0x10_0000,
+        cpuBase: 0x10_0000, cpuBytes: 0x10_0000, pageBytes: 4096),
+        let access = GpuDeviceCpuAccess(read: true, write: false)
+      else { return XCTFail() }
+      var recordStorage = [DeviceMemoryRecord](repeating: DeviceMemoryRecord(), count: 8)
+      recordStorage.withUnsafeMutableBufferPointer { records in
+        let ids = KoidSource()
+        let physical = gpuTestMemoryObject(ids)
+        defer { releaseGpuTestObject(physical) }
+        guard var table = DeviceMemoryTable(storage: records, aperture: aperture, device: 55),
+          table.register(base: 0x10_0000, bytes: 4096, cpuVisible: true),
+          table.bindAllocation(&allocation, base: 0x10_0000, memoryObject: physical)
+        else {
+          XCTFail("valid device-memory binding rejected")
+          return
+        }
+        let iterations = 4000
+        let batch = 500
+        var batchTimes: [UInt64] = []
+        var failures = 0
+        var start = Self.nanoseconds()
+        for iteration in 0..<iterations {
+          guard let mapping = table.mapCpu(
+            allocation: allocation, memoryBase: 0x10_0000, memoryBytes: 4096,
+            process: client.member, context: 44, slotEpoch: 9, access: access,
+            installNeverExecutableDeviceMemory: { _ in true })
+          else {
+            failures &+= 1
+            continue
+          }
+          if !table.unmapCpu(mapping, unmapAndSynchronize: { $0 == mapping }) { failures &+= 1 }
+          if !table.unbindAllocation(&allocation, deviceReferencesDrained: { $0 == 92 }) { failures &+= 1 }
+          if !table.bindAllocation(&allocation, base: 0x10_0000, memoryObject: physical) { failures &+= 1 }
+          if (iteration + 1) % batch == 0 {
+            let end = Self.nanoseconds()
+            batchTimes.append(end - start)
+            start = end
+          }
+        }
+        XCTAssertEqual(failures, 0)
+        Self.checkScale(
+          batchTimes, batch: batch, iterations: iterations,
+          "device CPU-map+unmap+bind cycle")
+      }
+    }
+  }
+
+}

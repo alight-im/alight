@@ -1,4 +1,19 @@
+import TarwinBlockWire
+import TarwinDevice
+import TarwinIPC
 import XCTest
+
+final class BlockTestSlotSlab {
+  let slots: UnsafeMutableBufferPointer<BlockSlot>
+  init(count: Int) {
+    slots = UnsafeMutableBufferPointer<BlockSlot>.allocate(capacity: count)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockSlot()) }
+  }
+  deinit {
+    slots.deinitialize()
+    slots.deallocate()
+  }
+}
 
 @testable import TarwinBlock
 
@@ -9,8 +24,16 @@ final class QueueTests: XCTestCase {
     return BlockCommand(op: op, lba: lba, blocks: blocks, qos: qos, queue: queue)
   }
 
+  func queueLimits(_ capacity: UInt64) -> BlockLimits {
+    return BlockLimits(
+      capacity: capacity, blockBytes: 512, maxVectors: 64, flush: true, fua: true,
+      discard: true, zero: true, readOnly: false, atomicUnit: 1)!
+  }
+
+
   func testForegroundBypassesLowWithoutReorderingOverlaps() {
-    var q = BlockQueue(capacity: 1024, queueCount: 1, pendingLimit: 64, depth: 32)
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
     let a = q.enqueue(cmd(.write, 0, 4, .background, 0))
     let b = q.enqueue(cmd(.write, 4, 4, .utility, 0))
     XCTAssertTrue(q.dispatch(0) == b)
@@ -24,8 +47,25 @@ final class QueueTests: XCTestCase {
     XCTAssertTrue(q.dispatch(0) == c)
   }
 
+  func testRequestIDsNotSlotReuseOrderConflictingWork() {
+    let slab = BlockTestSlotSlab(count: 2)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 2, depth: 2, slots: slab.slots)!
+    let filler = q.enqueue(cmd(.read, 100, 1, .interactive, 0))
+    let older = q.enqueue(cmd(.write, 0, 4, .background, 0))
+    XCTAssertEqual(q.dispatch(0), filler)
+    XCTAssertTrue(q.complete(0, 1, filler))
+    // The completed slot is physically first. Reusing it for this newer
+    // interactive request must not let it pass the older conflicting write.
+    let newer = q.enqueue(cmd(.read, 2, 1, .interactive, 0))
+    XCTAssertNotEqual(newer, 0)
+    XCTAssertEqual(q.dispatch(0), older)
+    XCTAssertTrue(q.complete(0, 1, older))
+    XCTAssertEqual(q.dispatch(0), newer)
+  }
+
   func testAtMostOneIssuedLowerClassPrecedesInteractiveRead() {
-    var q = BlockQueue(capacity: 64, queueCount: 1, pendingLimit: 8, depth: 8)
+    let slab = BlockTestSlotSlab(count: 8)
+    var q = BlockQueue(limits: queueLimits(64), queueCount: 1, pendingLimit: 8, depth: 8, slots: slab.slots)!
     let active = q.enqueue(cmd(.read, 0, 1, .standard, 0))
     XCTAssertEqual(q.dispatch(0), active)
     _ = q.enqueue(cmd(.read, 1, 1, .initiated, 0))
@@ -35,7 +75,8 @@ final class QueueTests: XCTestCase {
   }
 
   func testFlushSpansQueuesAndRestartRejectsStaleCompletion() {
-    var q = BlockQueue(capacity: 64, queueCount: 2, pendingLimit: 64, depth: 4)
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(64), queueCount: 2, pendingLimit: 64, depth: 4, slots: slab.slots)!
     let a = q.enqueue(cmd(.write, 0, 1, .utility, 1))
     let f = q.enqueue(cmd(.flush, 0, 0, .standard, 0))
     let b = q.enqueue(cmd(.write, 2, 1, .initiated, 1))
@@ -53,14 +94,16 @@ final class QueueTests: XCTestCase {
   }
 
   func testRefusesOverflowAndMalformedFlush() {
-    var q = BlockQueue(capacity: 0xffff_ffff_ffff_ffff, queueCount: 1, pendingLimit: 1, depth: 1)
+    let slab = BlockTestSlotSlab(count: 1)
+    var q = BlockQueue(limits: queueLimits(0xffff_ffff_ffff_ffff), queueCount: 1, pendingLimit: 1, depth: 1, slots: slab.slots)!
     XCTAssertTrue(q.enqueue(cmd(.fua, 0xffff_ffff_ffff_fffe, 2, .interactive, 0)) == 0)
     XCTAssertTrue(q.enqueue(cmd(.flush, 0, 1, .interactive, 0)) == 0)
     XCTAssertTrue(q.enqueue(cmd(.write, 0, 1, .standard, 1)) == 0)
   }
 
   func testBackgroundThrottledAtFloorShareWhileForegroundActive() {
-    var q = BlockQueue(capacity: 1024, queueCount: 1, pendingLimit: 64, depth: 32)
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
     // Seed a window exactly at the floor: background holds one eighth of
     // completed blocks, so it must yield while foreground work exists.
     q.bandwidthBackground = 1
@@ -75,7 +118,8 @@ final class QueueTests: XCTestCase {
   }
 
   func testBackgroundFloorGuaranteesProgressUnderForegroundLoad() {
-    var q = BlockQueue(capacity: 1024, queueCount: 1, pendingLimit: 64, depth: 32)
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
     // Background holds nothing of the window: below the floor it must be
     // admitted even while foreground work is issued on the device.
     q.bandwidthBackground = 0
@@ -87,7 +131,8 @@ final class QueueTests: XCTestCase {
   }
 
   func testCompletionsFeedTheThrottleWindow() {
-    var q = BlockQueue(capacity: 1024, queueCount: 1, pendingLimit: 64, depth: 32)
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
     // Drive real completions: seven interactive blocks then one background
     // block put background exactly at the floor of one eighth.
     for i in 0..<7 {
@@ -110,7 +155,8 @@ final class QueueTests: XCTestCase {
   }
 
   func testThrottleWindowDecaysWithoutLosingTheShare() {
-    var q = BlockQueue(capacity: 1024, queueCount: 1, pendingLimit: 64, depth: 32)
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
     q.bandwidthForeground = (1 << 32) - 8
     q.bandwidthBackground = 8
     let fg = q.enqueue(cmd(.read, 0, 8, .interactive, 0))
@@ -128,8 +174,42 @@ final class QueueTests: XCTestCase {
     XCTAssertEqual(q.dispatch(0), bg)
   }
 
+  func testSchedulerRejectsUnsupportedOperationsBeforeAllocation() {
+    let readOnlyLimits = BlockLimits(
+      capacity: 64, blockBytes: 512, maxVectors: 4, flush: false, fua: false,
+      discard: false, zero: false, readOnly: true)!
+    let slab = BlockTestSlotSlab(count: 4)
+    var q = BlockQueue(limits: readOnlyLimits, queueCount: 1, pendingLimit: 4, depth: 2, slots: slab.slots)!
+    let read = q.enqueue(cmd(.read, 0, 1, .standard, 0))
+    XCTAssertNotEqual(read, 0)
+    XCTAssertEqual(q.count, 1)
+    XCTAssertEqual(q.enqueue(cmd(.write, 1, 1, .standard, 0)), 0)
+    XCTAssertEqual(q.enqueue(cmd(.flush, 0, 0, .standard, 0)), 0)
+    XCTAssertEqual(q.enqueue(cmd(.discard, 1, 1, .standard, 0)), 0)
+    XCTAssertEqual(q.count, 1)
+  }
+
+  func testHugeCompletionsCannotOverflowThrottleAccounting() {
+    let slab = BlockTestSlotSlab(count: 4)
+    var q = BlockQueue(
+      limits: queueLimits(0xffff_ffff_ffff_ffff), queueCount: 1, pendingLimit: 4,
+      depth: 4, slots: slab.slots)!
+    let huge = q.enqueue(cmd(.write, 0, UInt64(1) << 33, .background, 0))
+    XCTAssertNotEqual(huge, 0)
+    XCTAssertEqual(q.dispatch(0), huge)
+    XCTAssertTrue(q.complete(0, 1, huge))
+    XCTAssertLessThan(q.bandwidthBackground, UInt64(1) << 32)
+    let foreground = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
+    let background = q.enqueue(cmd(.write, UInt64(1) << 34, 1, .background, 0))
+    XCTAssertEqual(q.dispatch(0), foreground)
+    // The completed window is all background, so the next background request
+    // yields rather than multiplying a huge counter by eight.
+    XCTAssertEqual(q.dispatch(0), 0)
+  }
+
   func testUtilityIsNotBandwidthThrottled() {
-    var q = BlockQueue(capacity: 1024, queueCount: 1, pendingLimit: 64, depth: 32)
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
     // §20.2 throttles Background alone; Utility yields priority order but is
     // never bandwidth-capped.
     q.bandwidthBackground = 0
@@ -138,5 +218,100 @@ final class QueueTests: XCTestCase {
     XCTAssertEqual(q.dispatch(0), fg)
     let u = q.enqueue(cmd(.write, 100, 4, .utility, 0))
     XCTAssertEqual(q.dispatch(0), u)
+  }
+
+  func testZoneOperationsConflictByZoneNotDeviceWide() {
+    let limits = BlockLimits(
+      capacity: 16, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false, zoneBlocks: 4)!
+    let slab = BlockTestSlotSlab(count: 4)
+    var q = BlockQueue(limits: limits, queueCount: 1, pendingLimit: 4, depth: 3, slots: slab.slots)!
+    func zone(_ lba: UInt64, _ action: ZoneAction) -> BlockCommand {
+      BlockCommand(op: .zone, lba: lba, blocks: 4, qos: .interactive, queue: 0, zone: action)
+    }
+    let first = q.enqueue(zone(0, .open))
+    let disjoint = q.enqueue(zone(4, .close))
+    let overlappingWrite = q.enqueue(
+      BlockCommand(op: .write, lba: 1, blocks: 1, qos: .interactive, queue: 0))
+    XCTAssertEqual(q.dispatch(0), first)
+    XCTAssertEqual(q.dispatch(0), disjoint)
+    XCTAssertEqual(q.dispatch(0), 0)
+    XCTAssertTrue(q.complete(0, 1, first))
+    // Once the overlapping zone operation retires, the write need not wait
+    // for the still-issued operation in the disjoint second zone.
+    XCTAssertEqual(q.dispatch(0), overlappingWrite)
+  }
+
+  func testOverlappingZoneOperationsRemainOrdered() {
+    let limits = BlockLimits(
+      capacity: 16, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false, zoneBlocks: 4)!
+    let slab = BlockTestSlotSlab(count: 2)
+    var q = BlockQueue(limits: limits, queueCount: 1, pendingLimit: 2, depth: 2, slots: slab.slots)!
+    func zone(_ action: ZoneAction) -> BlockCommand {
+      BlockCommand(op: .zone, lba: 0, blocks: 4, qos: .interactive, queue: 0, zone: action)
+    }
+    let first = q.enqueue(zone(.open))
+    let second = q.enqueue(zone(.finish))
+    XCTAssertEqual(q.dispatch(0), first)
+    XCTAssertEqual(q.dispatch(0), 0)
+    XCTAssertTrue(q.complete(0, 1, first))
+    XCTAssertEqual(q.dispatch(0), second)
+  }
+
+  func testZoneActionIsSchedulerStateAndSurvivesRestartReplay() {
+    let limits = BlockLimits(
+      capacity: 16, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false, zoneBlocks: 4)!
+    let slab = BlockTestSlotSlab(count: 4)
+    var q = BlockQueue(limits: limits, queueCount: 1, pendingLimit: 4, depth: 2, slots: slab.slots)!
+    XCTAssertEqual(
+      q.enqueue(BlockCommand(op: .zone, lba: 0, blocks: 4, qos: .standard, queue: 0)), 0)
+    XCTAssertEqual(
+      q.enqueue(
+        BlockCommand(op: .write, lba: 0, blocks: 1, qos: .standard, queue: 0, zone: .reset)), 0)
+
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096 + 8192, alignment: 4096)
+    defer { memory.deallocate() }
+    let pair = IoRingMapping(initializing: memory, count: 64, stride: 64)!
+    var producer = pair.endpoint(completion: false, producer: true)!
+    var consumer = pair.endpoint(completion: false, producer: false)!
+    func takeRequest(epoch: UInt64) -> BlockRequest? {
+      var record = RingRecord()
+      switch consumer.pop(into: &record) {
+      case .transferred: break
+      default: return nil
+      }
+      return BlockRequest(record: record, epoch: epoch, queue: 0)
+    }
+    // A payload resolver only resolves DMA pins. Even when it incorrectly
+    // supplies another action, the wire must carry the scheduler-owned action.
+    func publishWrongAction(_ queue: inout BlockQueue) -> BlockPublish {
+      queue.publish(queue: 0, payload: { _, _ in
+        BlockPayload(list: 0, vectors: 0, zone: .reset)
+      }, ring: &producer)
+    }
+    func transferred(_ result: BlockPublish) -> Bool {
+      guard case .ring(.transferred) = result else { return false }
+      return true
+    }
+
+    let open = q.enqueue(
+      BlockCommand(op: .zone, lba: 0, blocks: 4, qos: .standard, queue: 0, zone: .open))
+    XCTAssertNotEqual(open, 0)
+    XCTAssertTrue(transferred(publishWrongAction(&q)))
+    XCTAssertEqual(takeRequest(epoch: 1)?.payload.zone, .open)
+    XCTAssertTrue(q.complete(0, 1, open))
+
+    let close = q.enqueue(
+      BlockCommand(op: .zone, lba: 4, blocks: 4, qos: .standard, queue: 0, zone: .close))
+    XCTAssertNotEqual(close, 0)
+    XCTAssertTrue(transferred(publishWrongAction(&q)))
+    XCTAssertEqual(takeRequest(epoch: 1)?.payload.zone, .close)
+    XCTAssertTrue(q.restart())
+    XCTAssertTrue(transferred(publishWrongAction(&q)))
+    let replayed = takeRequest(epoch: 2)
+    XCTAssertEqual(replayed?.id, close)
+    XCTAssertEqual(replayed?.payload.zone, .close)
   }
 }

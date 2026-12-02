@@ -1,0 +1,403 @@
+import Synchronization
+import XCTest
+
+@testable import TvGpuGuest
+
+final class TvGpuSoftwareDeviceTests: XCTestCase {
+  private func allocation(_ bytes: Int) -> UnsafeMutableRawPointer {
+    let pointer = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
+    pointer.initializeMemory(as: UInt8.self, repeating: 0, count: bytes)
+    return pointer
+  }
+
+  private func put(_ value: UInt64, bytes count: Int, at offset: Int, into output: inout [UInt8]) {
+    for index in 0..<count {
+      output[offset + index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8))
+    }
+  }
+
+  private func blitWire(grant: MosaicGrant, serial: UInt64, image: UInt64) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: 64)
+    put(0x3153_4d54, bytes: 4, at: 0, into: &bytes)
+    put(1, bytes: 2, at: 4, into: &bytes)
+    put(2, bytes: 2, at: 6, into: &bytes)
+    put(grant.epoch, bytes: 8, at: 8, into: &bytes)
+    put(serial, bytes: 8, at: 16, into: &bytes)
+    put(grant.surface, bytes: 8, at: 24, into: &bytes)
+    put(image, bytes: 8, at: 32, into: &bytes)
+    put(20, bytes: 8, at: 40, into: &bytes)
+    put(UInt64(grant.width), bytes: 4, at: 52, into: &bytes)
+    put(UInt64(grant.height), bytes: 4, at: 56, into: &bytes)
+    return bytes
+  }
+
+  private struct RingFixture {
+    let commandMemory: UnsafeMutableRawPointer
+    let receiptMemory: UnsafeMutableRawPointer
+    let surfaceMemory: UnsafeMutableRawPointer
+    let commandScratch: UnsafeMutableRawPointer
+    let receiptScratch: UnsafeMutableRawPointer
+    let deviceCommandScratch: UnsafeMutableRawPointer
+    let deviceCompletionScratch: UnsafeMutableRawPointer
+    let commandBytes: Int
+    let receiptBytes: Int
+
+    static func make() -> RingFixture? {
+      guard let commandBytes = TvGpuTransportLayout.commandBytes(capacity: 64),
+        let receiptBytes = TvGpuTransportLayout.receiptBytes(capacity: 64)
+      else { return nil }
+      let fixture = RingFixture(
+        commandMemory: allocate(commandBytes), receiptMemory: allocate(receiptBytes),
+        surfaceMemory: allocate(4 * 4 * 4), commandScratch: allocate(64),
+        receiptScratch: allocate(64), deviceCommandScratch: allocate(64),
+        deviceCompletionScratch: allocate(64), commandBytes: commandBytes,
+        receiptBytes: receiptBytes)
+      return fixture
+
+      func allocate(_ bytes: Int) -> UnsafeMutableRawPointer {
+        let pointer = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
+        pointer.initializeMemory(as: UInt8.self, repeating: 0, count: bytes)
+        return pointer
+      }
+    }
+
+    func deallocate() {
+      commandMemory.deallocate()
+      receiptMemory.deallocate()
+      surfaceMemory.deallocate()
+      commandScratch.deallocate()
+      receiptScratch.deallocate()
+      deviceCommandScratch.deallocate()
+      deviceCompletionScratch.deallocate()
+    }
+
+    var commandBuffer: UnsafeMutableRawBufferPointer {
+      UnsafeMutableRawBufferPointer(start: commandMemory, count: commandBytes)
+    }
+    var receiptBuffer: UnsafeMutableRawBufferPointer {
+      UnsafeMutableRawBufferPointer(start: receiptMemory, count: receiptBytes)
+    }
+    var surfaceImage: TvGpuSoftwareImage? {
+      TvGpuSoftwareImage(
+        bytes: UnsafeMutableRawBufferPointer(start: surfaceMemory, count: 4 * 4 * 4),
+        width: 4, height: 4)
+    }
+  }
+
+  func testDeviceLaneExecutesRingCommandAndPublishesDistinctReceipts() {
+    guard let fixture = RingFixture.make() else {
+      XCTFail("fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+      commandCapacity: 64, receiptCapacity: 64),
+      let device = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        commandCapacity: 64, receiptCapacity: 64),
+      let grant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image = fixture.surfaceImage,
+      let surface = TvGpuSoftwareSurface(grant: grant, target: image)
+    else {
+      XCTFail("endpoints rejected")
+      return
+    }
+    guard var channel = TvGpuPresentationChannel(
+      grant: grant, endpoint: guest,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.commandScratch, count: 64),
+      receiptScratch: UnsafeMutableRawBufferPointer(start: fixture.receiptScratch, count: 64)),
+      var lane = TvGpuSoftwareDeviceLane(
+        surface: surface, endpoint: device,
+        identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+        commandScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCommandScratch, count: 64),
+        completionScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCompletionScratch, count: 64))
+    else {
+      XCTFail("channel or device lane rejected")
+      return
+    }
+    guard let command = channel.present(
+      by: 5, epoch: 7, now: 1, deadline: 20, operation: .clear(0xff20_1040),
+      canRead: { _ in false })
+    else {
+      XCTFail("present rejected")
+      return
+    }
+
+    XCTAssertEqual(lane.pollCommand { _ in nil }, .accepted)
+    XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.submissions, 1)
+    XCTAssertNil(lane.performanceCounters(performanceEntitled: false))
+    for pixelIndex in 0..<16 {
+      XCTAssertEqual(
+        fixture.surfaceMemory.load(fromByteOffset: pixelIndex * 4, as: UInt8.self), 0x40)
+      XCTAssertEqual(
+        fixture.surfaceMemory.load(fromByteOffset: pixelIndex * 4 + 1, as: UInt8.self), 0x10)
+      XCTAssertEqual(
+        fixture.surfaceMemory.load(fromByteOffset: pixelIndex * 4 + 2, as: UInt8.self), 0x20)
+      XCTAssertEqual(
+        fixture.surfaceMemory.load(fromByteOffset: pixelIndex * 4 + 3, as: UInt8.self), 0xff)
+    }
+    XCTAssertEqual(lane.pollRendered(), .published)
+    XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 1)
+    XCTAssertEqual(channel.pollCompletion(), .completed)
+    XCTAssertFalse(channel.reusable)
+
+    guard lane.sample(by: 9, command: command) != nil else {
+      XCTFail("device lane did not expose the completed surface")
+      return
+    }
+    lane.holdForCopy()
+    lane.endCopy()
+    XCTAssertEqual(lane.publishRelease(by: 9, epoch: grant.epoch, serial: command.serial), .published)
+    XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 2)
+    XCTAssertEqual(channel.pollCompletion(), .completed)
+    XCTAssertTrue(channel.reusable)
+  }
+
+  func testDeviceLaneRetainsExactCompletionAcrossRingBackpressure() {
+    guard let fixture = RingFixture.make() else {
+      XCTFail("fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+      commandCapacity: 64, receiptCapacity: 64),
+      let device = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        commandCapacity: 64, receiptCapacity: 64),
+      let grant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image = fixture.surfaceImage,
+      let surface = TvGpuSoftwareSurface(grant: grant, target: image)
+    else {
+      XCTFail("endpoints rejected")
+      return
+    }
+    guard var channel = TvGpuPresentationChannel(
+      grant: grant, endpoint: guest,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.commandScratch, count: 64),
+      receiptScratch: UnsafeMutableRawBufferPointer(start: fixture.receiptScratch, count: 64))
+    else {
+      XCTFail("channel rejected")
+      return
+    }
+    guard let command = channel.present(
+      by: 5, epoch: 7, now: 1, deadline: 20, operation: .clear(0xff00_0000),
+      canRead: { _ in false })
+    else {
+      XCTFail("present rejected")
+      return
+    }
+
+    // Fill all 64 completion slots before moving the endpoint into the lane.
+    // They are drained through the raw consumer ring, so the guest lane never
+    // interprets filler records as frame evidence.
+    let filler = MosaicReceipt(.failed, command: command).slotBytes
+    for _ in 0..<64 {
+      XCTAssertEqual(filler.withUnsafeBytes { device.complete($0) }, .written)
+    }
+    XCTAssertEqual(filler.withUnsafeBytes { device.complete($0) }, .full)
+
+    guard var lane = TvGpuSoftwareDeviceLane(
+      surface: surface, endpoint: device,
+      identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCommandScratch, count: 64),
+      completionScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCompletionScratch, count: 64))
+    else {
+      XCTFail("device lane rejected")
+      return
+    }
+    XCTAssertEqual(lane.pollCommand { _ in nil }, .accepted)
+    XCTAssertEqual(lane.pollRendered(), .pending)
+    XCTAssertEqual(lane.pendingCompletion, MosaicReceipt(.rendered, command: command))
+    XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 0)
+
+    guard let completionRing = TvGpuSpscRing(
+      opening: fixture.receiptBuffer, capacity: 64,
+      slotBytes: TvGpuTransportLayout.receiptSlotBytes)
+    else {
+      XCTFail("raw completion ring rejected")
+      return
+    }
+    let drain = UnsafeMutableRawBufferPointer(start: fixture.receiptScratch, count: 64)
+    for _ in 0..<64 {
+      XCTAssertEqual(completionRing.read(into: drain), .copied)
+    }
+    XCTAssertEqual(completionRing.read(into: drain), .empty)
+
+    XCTAssertEqual(lane.pollRendered(), .published)
+    XCTAssertNil(lane.pendingCompletion)
+    XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.completions, 1)
+    XCTAssertEqual(channel.pollCompletion(), .completed)
+    XCTAssertFalse(channel.reusable)
+  }
+
+  func testDeviceLaneQuarantinesUnparseableCommandAndFailsInadmissibleCommand() {
+    guard let fixture = RingFixture.make() else {
+      XCTFail("fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+      commandCapacity: 64, receiptCapacity: 64),
+      let device = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        commandCapacity: 64, receiptCapacity: 64),
+      let grant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image = fixture.surfaceImage,
+      let surface = TvGpuSoftwareSurface(grant: grant, target: image)
+    else {
+      XCTFail("endpoints rejected")
+      return
+    }
+
+    // Transport carries exact bytes without parsing them. Zero bytes pass
+    // through the ring but are not a TMS1 command, so no exact failure
+    // completion can be trusted; the lane quarantines instead.
+    let zero = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(zero.withUnsafeBytes { guest.submitCommand($0) }, .written)
+    guard var lane = TvGpuSoftwareDeviceLane(
+      surface: surface, endpoint: device,
+      identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCommandScratch, count: 64),
+      completionScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCompletionScratch, count: 64))
+    else {
+      XCTFail("device lane rejected")
+      return
+    }
+    XCTAssertEqual(lane.pollCommand { _ in nil }, .transportFault)
+    XCTAssertTrue(lane.isQuarantined)
+    XCTAssertNil(lane.pendingCompletion)
+    XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.submissions, 1)
+    XCTAssertEqual(lane.performanceCounters(performanceEntitled: true)?.faults, 1)
+    XCTAssertEqual(
+      lane.takeFaultReport(),
+      TvGpuFaultReport(
+        scope: .queue, adapter: 31, context: 44, queue: 41,
+        kind: .malformedCommand, addressClass: .none, recoveryPossible: false))
+    XCTAssertNil(lane.takeFaultReport())
+
+    // A parseable blit whose source object cannot resolve is not silently
+    // dropped. The lane publishes exact terminal failure evidence for the
+    // consumed frame and remains quarantined for resource drain.
+    guard let second = RingFixture.make() else {
+      XCTFail("second fixture rejected")
+      return
+    }
+    defer { second.deallocate() }
+    guard let guest2 = TvGpuGuestEndpoint.initialize(
+      commandMemory: second.commandBuffer, receiptMemory: second.receiptBuffer,
+      commandCapacity: 64, receiptCapacity: 64),
+      let device2 = TvGpuDeviceEndpoint(
+        openingCommandMemory: second.commandBuffer, receiptMemory: second.receiptBuffer,
+        commandCapacity: 64, receiptCapacity: 64),
+      let grant2 = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image2 = second.surfaceImage,
+      let surface2 = TvGpuSoftwareSurface(grant: grant2, target: image2)
+    else {
+      XCTFail("second endpoints rejected")
+      return
+    }
+    let wire = blitWire(grant: grant2, serial: 1, image: 77)
+    XCTAssertEqual(wire.withUnsafeBytes { guest2.submitCommand($0) }, .written)
+    guard var lane2 = TvGpuSoftwareDeviceLane(
+      surface: surface2, endpoint: device2,
+      identity: TvGpuLaneIdentity(adapter: 31, queue: 42)!,
+      commandScratch: UnsafeMutableRawBufferPointer(start: second.deviceCommandScratch, count: 64),
+      completionScratch: UnsafeMutableRawBufferPointer(start: second.deviceCompletionScratch, count: 64))
+    else {
+      XCTFail("second device lane rejected")
+      return
+    }
+    XCTAssertEqual(lane2.pollCommand { _ in nil }, .rejected)
+    XCTAssertTrue(lane2.isQuarantined)
+    XCTAssertEqual(
+      lane2.takeFaultReport(),
+      TvGpuFaultReport(
+        scope: .command, adapter: 31, context: 44, queue: 42, serial: 1,
+        kind: .admissionFailure, addressClass: .none, recoveryPossible: false))
+    XCTAssertEqual(lane2.performanceCounters(performanceEntitled: true)?.submissions, 1)
+    XCTAssertEqual(lane2.performanceCounters(performanceEntitled: true)?.faults, 1)
+    XCTAssertEqual(lane2.performanceCounters(performanceEntitled: true)?.completions, 1)
+    guard let completionRing = TvGpuSpscRing(
+      opening: second.receiptBuffer, capacity: 64,
+      slotBytes: TvGpuTransportLayout.receiptSlotBytes)
+    else {
+      XCTFail("second completion ring rejected")
+      return
+    }
+    let output = UnsafeMutableRawBufferPointer(start: second.receiptScratch, count: 64)
+    XCTAssertEqual(completionRing.read(into: output), .copied)
+    let copied = (0..<64).map { output.baseAddress!.load(fromByteOffset: $0, as: UInt8.self) }
+    XCTAssertEqual(MosaicReceipt(slotBytes: copied)?.phase, .failed)
+    XCTAssertEqual(MosaicReceipt(slotBytes: copied)?.serial, 1)
+  }
+  func testAdmissionFaultAndFailureCompletionTransportFaultAreReportedInOrder() {
+    guard let fixture = RingFixture.make() else {
+      XCTFail("fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+      commandCapacity: 64, receiptCapacity: 64),
+      let device = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        commandCapacity: 64, receiptCapacity: 64),
+      let grant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
+        chargedBytes: 4 * 4 * 4),
+      let image = fixture.surfaceImage,
+      let surface = TvGpuSoftwareSurface(grant: grant, target: image)
+    else {
+      XCTFail("endpoints rejected")
+      return
+    }
+    let wire = blitWire(grant: grant, serial: 1, image: 77)
+    XCTAssertEqual(wire.withUnsafeBytes { guest.submitCommand($0) }, .written)
+
+    // Fault-inject the completion producer position after publication but
+    // before the device lane uses the endpoint. The exact inadmissible-command
+    // fault must remain first; the failure publication's transport corruption
+    // is the second and terminal report, never a retry loop.
+    let completionProducer = fixture.receiptMemory.assumingMemoryBound(to: Atomic<UInt64>.self)
+    completionProducer.pointee.store(.max, ordering: .relaxed)
+
+    guard var lane = TvGpuSoftwareDeviceLane(
+      surface: surface, endpoint: device,
+      identity: TvGpuLaneIdentity(adapter: 31, queue: 43)!,
+      commandScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCommandScratch, count: 64),
+      completionScratch: UnsafeMutableRawBufferPointer(start: fixture.deviceCompletionScratch, count: 64))
+    else {
+      XCTFail("device lane rejected")
+      return
+    }
+    XCTAssertEqual(lane.pollCommand { _ in nil }, .rejected)
+    XCTAssertTrue(lane.isQuarantined)
+    XCTAssertEqual(
+      lane.takeFaultReport(),
+      TvGpuFaultReport(
+        scope: .command, adapter: 31, context: 44, queue: 43, serial: 1,
+        kind: .admissionFailure, addressClass: .none, recoveryPossible: false))
+    XCTAssertEqual(
+      lane.takeFaultReport(),
+      TvGpuFaultReport(
+        scope: .queue, adapter: 31, context: 44, queue: 43,
+        kind: .transportCorruption, addressClass: .none, recoveryPossible: false))
+    XCTAssertNil(lane.takeFaultReport())
+    let counters = lane.performanceCounters(performanceEntitled: true)
+    XCTAssertEqual(counters?.submissions, 1)
+    XCTAssertEqual(counters?.faults, 2)
+    XCTAssertEqual(counters?.completions, 0)
+  }
+
+}

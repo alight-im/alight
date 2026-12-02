@@ -20,13 +20,13 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 read-only virtual disk. They verify every byte of the intact file page and refuse the
 same page with one corrupted byte. This does not establish controller I/O or signed boot.
 
-**Presentation:** Metal replaces the earlier Ember graphics target. TVMM validates the guest
+**Presentation:** Ember remains the graphics API; Metal is a hosted rendering backend. TVMM validates the guest
 driver's TMS1 clear/blit and TMC1 completion contract on a prebound client channel; it does
 not add these commands to virtio-gpu. Hosted offscreen execution is separate from display
 acceptance. Three QEMU debug kernels also exercise this exchange over a diagnostic monitor
 relay using the Embedded guest driver. Separate receipts follow GPU rendering and the
 compositor's completed offscreen copy; pixels are checked in both textures, not at scanout.
-New acceptance receipts bind W0/W1 QEMU runs separately from physical devices. v3 receipts also bind the exact machine-readable section 32/34 test definitions supplied to the lab adapter.
+New acceptance receipts bind W0/W1 QEMU runs separately from physical devices. v3 receipts also bind the exact machine-readable section 32/34 test definitions supplied to the lab adapter. Ember.md now defines the GPU driver contract; the kernel GPU package validates Ember user-mode queue pairs (including direction aliasing), GPU address-space translation composition, same-device DMA domain validation and direction, exact device-local allocation/aperture-object/Memory-object binding, never-executable CPU aperture mapping lifetime, process charge, entitlement-aware contexts, usage-checked buffer/texture admission and doorbells. A portable software MosaicDisplay provider executes clear/blit into readable caller-owned pixels and preserves distinct compositor-copy release. The paravirtual presentation transport uses Ember-sized ring entries: a 32-byte TMC1 completion record is carried in a zero-padded 64-byte slot. Its software device lane now emits scoped payload-free fault reports and entitlement-gated context-isolated performance counters. Native queue execution and device page-table programming remain unverified.
 
 **Probes and tracing:** Probe images are one canonical ELF64 container with an exact signed
 `.tarwin.probe` manifest, signed as a detached hybrid Ed25519/ML-DSA-65 device-role
