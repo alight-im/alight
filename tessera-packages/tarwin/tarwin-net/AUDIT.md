@@ -43,8 +43,11 @@ connection and join APIs still require their callers to supply an ISS;
 quiet-time policy across worker generations remains a composition concern.
 Receiver silly-window-syndrome avoidance is now wire-visible: small reads
 withhold right-edge growth until the RFC 9293 MSS-or-half-buffer increment.
-Sender SWS avoidance, the Nagle algorithm and delayed acknowledgments remain
-open conformance work.
+Nagle small-segment avoidance is wired end to end: ordinary endpoint writes
+become kernel-owned output and emit only whole effective-MSS flights while
+payload is unacknowledged, while exact one-shot MPTCP writes treat the same
+refusal as retryable scheduler backpressure. Sender SWS avoidance beyond the
+Nagle rule and delayed acknowledgments remain open conformance work.
 
 ### Boundaries that stand (documented, deliberate)
 

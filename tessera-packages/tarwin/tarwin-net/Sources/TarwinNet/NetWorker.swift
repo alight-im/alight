@@ -1192,10 +1192,10 @@ public final class NetWorker {
       switch streamState(koid) {
       case .established, .closeWait:
         // closeWait still accepts writes — the peer closed ITS side only.
-        // WRITABLE is write-acceptance, not emission capacity: exactly
-        // the guard write() itself applies.
+        // WRITABLE is write-acceptance, not emission capacity: buffered
+        // output may remain behind Nagle while memory admission stays open.
         if session != nil
-          || pump.withConnectionAccess(connection, { $0.writableBytes > 0 }) == true
+          || pump.withConnectionAccess(connection, { $0.bufferedWritableBytes > 0 }) == true
         {
           bits |= writable
         }
@@ -2543,6 +2543,11 @@ public final class NetWorker {
     }
 
     adoptPumpSessions()
+
+    // Accepted TCP output is kernel-owned even when a transmit ring or tunnel
+    // was full. Retry those refusals once at the serialized pass boundary;
+    // ordinary congestion/Nagle inhibition stays timer- or ACK-driven instead.
+    pump.serviceEgressRetry(at: now, publish: publish)
 
     // 5. readiness: translate pump object invalidations into endpoint koids,
     //    then recompute only those endpoints. Delivery after loopback so one

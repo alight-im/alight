@@ -843,13 +843,15 @@ final class EndpointStreamIoTests: XCTestCase {
     XCTAssertEqual(ctx.completions.count, 2)
     ctx.completions.removeAll()
 
-    // receive submitted first on the server side: must wait for data
+    // receive submitted first on the server side: WaitAll over exactly the
+    // message length, because TCP may segment the independent spans
+    // differently while Nagle avoidance is active.
+    let message = Array("hello wire".utf8)
     ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
-    ctx.userMemory[0x6000] = vector([(0x5000, 32)])
-    let sub = invoke(&provider, TarwinCall.endpointReceive, [pair.server, 0x6000, 1, 0, 55, 201])
+    ctx.userMemory[0x6000] = vector([(0x5000, message.count)])
+    let sub = invoke(&provider, TarwinCall.endpointReceive, [pair.server, 0x6000, 1, 2, 55, 201])
     XCTAssertEqual(sub.status, 0)
     // client sends "hello wire" split across two vector spans
-    let message = Array("hello wire".utf8)
     ctx.userMemory[0x7000] = Array(message.prefix(5))
     ctx.userMemory[0x7100] = Array(message.dropFirst(5))
     ctx.userMemory[0x7200] = vector([(0x7000, 5), (0x7100, message.count - 5)])

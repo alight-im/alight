@@ -130,6 +130,8 @@ final class TcpDssTests: XCTestCase {
   func testMappingAdvancesWithSubflowSequence() {
     let box = Box()
     open(box)
+    // Mapping sequencing is under test, not Nagle's small-write inhibition.
+    box.connection?.corkSmallWrites = false
     var segments: [TcpSegment] = []
     _ = box.connection?.write([UInt8](repeating: 7, count: 100)[...], at: 3) {
       segments.append(tcpSegment($0)!)
