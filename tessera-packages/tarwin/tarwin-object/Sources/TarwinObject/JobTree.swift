@@ -66,6 +66,18 @@ public struct JobUsage: Equatable {
   public fileprivate(set) var processes: UInt32 = 0
   public fileprivate(set) var footprint: UInt64 = 0
 }
+
+/// Snapshot used for JobInfo production. CPU time is supplied by the scheduler
+/// because the object registry enforces membership/lifetime, not timekeeping.
+public struct JobInfoValues: Equatable {
+  public let jobId: UInt64
+  public let parentJobId: UInt64
+  public let processCount: UInt32
+  public let childJobCount: UInt32
+  public let state: UInt32
+  public let residentBytes: UInt64
+  public let cpuTime: UInt64
+}
 public enum ReturnGate: Equatable { case run, frozen, terminate }
 
 public struct JobNode {
@@ -74,8 +86,8 @@ public struct JobNode {
   fileprivate var usage = JobUsage(), frozen = false, killed = false
   // Intrusive child and direct-member lists. They let state changes touch the
   // affected subtree rather than scanning every process in the system.
-  fileprivate var firstChild = -1, nextSibling = -1, prevSibling = -1
-  fileprivate var firstMember = -1
+  fileprivate var firstChild = -1, nextSibling = -1, prevSibling = -1, childJobs: UInt32 = 0
+  fileprivate var firstMember = -1, directProcesses: UInt32 = 0
   // Free-list and koid-index links. The index is a treap: object KOIDs are
   // the binary-search keys and their mixed values are heap priorities. It is
   // stored in the nodes themselves, so lookup and admission never scan either
@@ -405,6 +417,33 @@ public struct JobTree: ~Copyable {
   }
   public func usage(_ job: JobKey) -> JobUsage? { valid(job) ? jobs[job.slot].usage : nil }
 
+  /// Produce the live registry facts behind JobInfo. The public process count
+  /// is direct membership, while `usage.processes` is the subtree population
+  /// used for the Killing/Dead transition. Empty child-job objects still being
+  /// retired therefore do not keep a killed job Killing.
+  public func infoValues(_ job: JobKey, cpuTime: UInt64) -> JobInfoValues? {
+    guard valid(job) else { return nil }
+    let node = jobs[job.slot]
+    let parentId = node.parent.map { jobs[$0].id } ?? 0
+    let state: UInt32 = node.killed ? (node.usage.processes == 0 ? 2 : 1) : 0
+    return JobInfoValues(
+      jobId: node.id, parentJobId: parentId, processCount: node.directProcesses,
+      childJobCount: node.childJobs, state: state, residentBytes: node.usage.footprint,
+      cpuTime: cpuTime)
+  }
+
+  /// Serialize this job's Object.info record directly from live tree state.
+  public func writeInfo(
+    _ job: JobKey, version: UInt32, into output: UnsafeMutableRawBufferPointer,
+    cpuTime: UInt64
+  ) -> Bool {
+    guard let values = infoValues(job, cpuTime: cpuTime) else { return false }
+    return ObjectInfoWire.writeJobV1(
+      into: output, version: version, jobId: values.jobId, parentJobId: values.parentJobId,
+      processCount: values.processCount, childJobCount: values.childJobCount,
+      state: values.state, residentBytes: values.residentBytes, cpuTime: values.cpuTime)
+  }
+
   /// The live job directly containing a live process. Exception escalation and
   /// diagnostics use this instead of caching a job key that teardown may invalidate.
   public func enclosingJob(of process: ProcessKey) -> JobKey? {
@@ -438,6 +477,7 @@ public struct JobTree: ~Copyable {
     jobs[i].prevSibling = -1
     if sibling >= 0 { jobs[sibling].prevSibling = i }
     jobs[parent.slot].firstChild = i
+    jobs[parent.slot].childJobs += 1
     jobIndexInsert(i, id: id)
     return JobKey(slot: i, generation: jobs[i].generation, id: id)
   }
@@ -468,6 +508,7 @@ public struct JobTree: ~Copyable {
     members[i].prevInJob = -1
     if next >= 0 { members[next].prevInJob = i }
     jobs[job.slot].firstMember = i
+    jobs[job.slot].directProcesses += 1
     memberIndexInsert(i, id: id)
     _ = walk(job.slot) {
       jobs[$0].usage.processes += 1
@@ -515,6 +556,7 @@ public struct JobTree: ~Copyable {
     let next = members[process.slot].nextInJob
     if previous >= 0 { members[previous].nextInJob = next } else { jobs[m.job].firstMember = next }
     if next >= 0 { members[next].prevInJob = previous }
+    jobs[m.job].directProcesses -= 1
     memberIndexRemove(process.slot)
     members[process.slot].id = 0
     members[process.slot].footprint = 0
@@ -532,6 +574,7 @@ public struct JobTree: ~Copyable {
       let next = jobs[job.slot].nextSibling
       if previous >= 0 { jobs[previous].nextSibling = next } else { jobs[parent].firstChild = next }
       if next >= 0 { jobs[next].prevSibling = previous }
+      jobs[parent].childJobs -= 1
     }
     jobIndexRemove(job.slot)
     let generation = jobs[job.slot].generation

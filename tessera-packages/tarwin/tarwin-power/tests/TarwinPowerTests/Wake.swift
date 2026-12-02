@@ -316,4 +316,107 @@ final class WakeSourceRegistryTests: XCTestCase {
       XCTAssertTrue(registry.unregister(owner: 1, id: second))
     }
   }
+
+  func testSleepArmingSkipsDisabledSourcesAndRollsBackRefusalsInReverseOrder() {
+    withWakeSources(4) { registry in
+      let first = registry.register(owner: 1, device: 2, kind: .interrupt, pattern: nil)
+      let disabled = registry.register(owner: 2, device: 3, kind: .interrupt, pattern: nil)
+      let third = registry.register(owner: 3, device: 4, kind: .interrupt, pattern: nil)
+      XCTAssertNotEqual(first, 0)
+      XCTAssertNotEqual(disabled, 0)
+      XCTAssertNotEqual(third, 0)
+      XCTAssertTrue(registry.setEnabled(owner: 2, id: disabled, enabled: false))
+      var scratchStorage = [UInt64](repeating: 0, count: registry.count)
+      scratchStorage.withUnsafeMutableBufferPointer { scratch in
+        var armTrace: [UInt64] = []
+        var rollbackTrace: [UInt64] = []
+        XCTAssertFalse(
+          registry.armForSleep(
+            token: 41, scratch: scratch,
+            arm: { source, token in
+              XCTAssertEqual(token, 41)
+              armTrace.append(source.id)
+              return source.id != third
+            },
+            disarm: { source, _ in rollbackTrace.append(source.id) }))
+        XCTAssertEqual(armTrace, [first, third])
+        XCTAssertEqual(rollbackTrace, [first])
+        // Rollback cleared the armed mark, so normal running-state ownership
+        // operations are immediately available again.
+        XCTAssertTrue(registry.unregister(owner: 1, id: first))
+      }
+    }
+  }
+
+  func testArmedWakeSurvivesProcessTeardownUntilSuccessfulPlatformDisarm() {
+    withWakeSources(3) { registry in
+      let victim = registry.register(owner: 7, device: 2, kind: .interrupt, pattern: nil)
+      let quiet = registry.register(owner: 8, device: 3, kind: .interrupt, pattern: nil)
+      XCTAssertNotEqual(victim, 0)
+      XCTAssertNotEqual(quiet, 0)
+      XCTAssertTrue(registry.setEnabled(owner: 8, id: quiet, enabled: false))
+      var scratchStorage = [UInt64](repeating: 0, count: registry.count)
+      scratchStorage.withUnsafeMutableBufferPointer { scratch in
+        XCTAssertTrue(
+          registry.armForSleep(
+            token: 73, scratch: scratch,
+            arm: { _, _ in true }, disarm: { _, _ in }))
+      }
+      // Running-state reconfiguration cannot remove or rewrite the source while
+      // it is the platform's armed wake path. Mandatory teardown is deferred
+      // instead, so the wake remains attributable and validatable.
+      XCTAssertFalse(registry.unregister(owner: 7, id: victim))
+      XCTAssertFalse(registry.setEnabled(owner: 7, id: victim, enabled: false))
+      registry.dropProcess(7)
+      XCTAssertEqual(
+        registry.activate(id: victim),
+        WakeEvent(source: victim, owner: 7, device: 2, cause: .interrupt))
+      XCTAssertEqual(registry.count, 2)
+
+      var failFirstDisarm = true
+      var disarmed: [UInt64] = []
+      XCTAssertFalse(
+        registry.disarmForSleep(token: 73) { source, token in
+          XCTAssertEqual(token, 73)
+          disarmed.append(source.id)
+          if failFirstDisarm {
+            failFirstDisarm = false
+            return false
+          }
+          return true
+        })
+      XCTAssertEqual(disarmed, [victim])
+      XCTAssertNotNil(registry.source(id: victim))
+      XCTAssertTrue(
+        registry.disarmForSleep(token: 73) { source, _ in
+          disarmed.append(source.id)
+          return true
+        })
+      XCTAssertEqual(disarmed, [victim, victim])
+      XCTAssertNil(registry.source(id: victim))
+      XCTAssertNil(registry.activate(id: victim))
+      XCTAssertEqual(registry.count, 1)
+      XCTAssertNotNil(registry.source(id: quiet))
+
+      // The deferred-teardown mark is slot state, not a property of the next
+      // registration recycled into that fixed storage.
+      let replacement = registry.register(owner: 9, device: 2, kind: .interrupt, pattern: nil)
+      XCTAssertNotEqual(replacement, 0)
+      scratchStorage.withUnsafeMutableBufferPointer { scratch in
+        XCTAssertTrue(
+          registry.armForSleep(
+            token: 75, scratch: scratch,
+            arm: { _, _ in true }, disarm: { _, _ in }))
+      }
+      scratchStorage.withUnsafeMutableBufferPointer { scratch in
+        XCTAssertFalse(
+          registry.armForSleep(
+            token: 76, scratch: scratch,
+            arm: { _, _ in true }, disarm: { _, _ in }))
+      }
+      XCTAssertTrue(registry.disarmForSleep(token: 75, disarm: { _, _ in true }))
+      XCTAssertNotNil(registry.source(id: replacement))
+      XCTAssertTrue(registry.unregister(owner: 9, id: replacement))
+    }
+  }
 }

@@ -78,6 +78,18 @@ public struct ThreadExecution: ~Copyable {
     self.header = header
     self.process = process
   }
+
+  /// Serialize this thread's Object.info Thread record. The scheduler owns
+  /// CPU time; the thread object owns identity, lifecycle state, requested
+  /// QoS and the terminal code.
+  public func writeInfo(
+    version: UInt32, into output: UnsafeMutableRawBufferPointer, cpuTime: UInt64
+  ) -> Bool {
+    ObjectInfoWire.writeThreadV1(
+      into: output, version: version, threadId: header.pointee.koid,
+      processId: process.id, phase: phase, qos: requestedQos, exitCode: exitCode,
+      cpuTime: cpuTime)
+  }
   /// Bind creation parameters before admission can make the thread startable.
   /// The composition calls this after validating the user mapping, its guard,
   /// the TCB and the machine context allocation, all before publication.
@@ -171,6 +183,23 @@ public struct ProcessExecution: ~Copyable {
     if exit != nil { return .stopping }
     if suspended { return .suspended }
     return started ? .running : .created
+  }
+
+  /// Serialize this process's Object.info Process record. Scheduler, memory
+  /// and launcher state remain inputs; the object record supplies identity,
+  /// lifecycle state, exact live thread/handle counts and terminal status.
+  public func writeInfo(
+    version: UInt32, into output: UnsafeMutableRawBufferPointer, appId: UInt64,
+    isMain: Bool, startTime: UInt64, cpuTime: UInt64, residentBytes: UInt64,
+    mappedBytes: UInt64
+  ) -> Bool {
+    let terminal = exit ?? TaskExit(.exited, code: 0)
+    return ObjectInfoWire.writeProcessV1(
+      into: output, version: version, processId: header.pointee.koid, jobId: job.id,
+      appId: appId, phase: phase, isMain: isMain, exitCode: terminal.code,
+      startTime: startTime, cpuTime: cpuTime, threadCount: threadCount,
+      handleCount: UInt32(handles.count), residentBytes: residentBytes,
+      mappedBytes: mappedBytes, terminationReason: terminal.reason)
   }
 
   /// Tarwin §9.5: a process may use only the entitlement bits present in both

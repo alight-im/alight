@@ -366,4 +366,51 @@ final class ProcessTests: XCTestCase {
     }
   }
 
+  func testObjectInfoProductionUsesLiveExecutionState() {
+    fixture { process, tree, a, _ in
+      let id = a.pointee.header.pointee.koid
+      XCTAssertEqual(process.join(a, qos: 3, realtimeEntitled: false, tree: tree), .added)
+      XCTAssertTrue(process.start(id, tree: tree))
+      guard case .installed = process.currentThreadHandle(id, tree: tree) else { return XCTFail() }
+      var bytes = [UInt8](repeating: 0xaa, count: 96)
+      XCTAssertTrue(bytes.withUnsafeMutableBytes {
+        process.writeInfo(
+          version: 1, into: $0, appId: 77, isMain: true, startTime: 10, cpuTime: 20,
+          residentBytes: 30, mappedBytes: 40)
+      })
+      func u32(_ offset: Int) -> UInt32 {
+        UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8
+          | UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24
+      }
+      func u64(_ offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for i in 0..<8 { value |= UInt64(bytes[offset + i]) << UInt64(i * 8) }
+        return value
+      }
+      XCTAssertEqual(u64(0), process.header.pointee.koid)
+      XCTAssertEqual(u64(8), tree.root.id)
+      XCTAssertEqual(u64(16), 77)
+      XCTAssertEqual(u32(24), 1)
+      XCTAssertEqual(bytes[28], 1)
+      XCTAssertEqual(u64(40), 10)
+      XCTAssertEqual(u64(48), 20)
+      XCTAssertEqual(u32(56), 1)
+      XCTAssertEqual(u32(60), 1)
+      XCTAssertEqual(u64(64), 30)
+      XCTAssertEqual(u64(72), 40)
+
+      XCTAssertTrue(process.setBlocked(true, id: id))
+      var threadBytes = [UInt8](repeating: 0xaa, count: 48)
+      XCTAssertTrue(threadBytes.withUnsafeMutableBytes {
+        a.pointee.writeInfo(version: 1, into: $0, cpuTime: 9)
+      })
+      XCTAssertEqual(threadBytes[16], 2)
+      XCTAssertEqual(threadBytes[20], 3)
+      XCTAssertFalse(threadBytes.withUnsafeMutableBytes {
+        a.pointee.writeInfo(version: 2, into: $0, cpuTime: 9)
+      })
+    }
+  }
+
+
 }
