@@ -75,6 +75,12 @@ public final class NetTxBridge {
     for pin in outstanding { pin.released(pin.external, .deviceRemoved) }
   }
 
+  /// Largest contiguous copy-mode frame this bridge can publish. TSO
+  /// composition reads this before enabling oversized TCP superframes;
+  /// referenced zero-copy frames have their own pin contract and are not
+  /// bounded by this copy pool geometry.
+  public var maximumCopyFrameBytes: Int { slotBytes }
+
   /// Earliest departure time waiting in the interface queue. Composition
   /// includes this in the network task's next wake: a paced packet cannot
   /// rely on unrelated ingress or timer work for its transmission pass.
@@ -96,11 +102,14 @@ public final class NetTxBridge {
       UnsafeMutableRawBufferPointer(rebasing: pool[offset..<offset + egress.bytes.count])
         .copyMemory(from: src)
     }
+    let wireCost = egress.tcpSegmentSize > 0
+      ? tcpSegmentationWireBytes(egress.bytes, segmentSize: Int(egress.tcpSegmentSize)) : nil
     let key = box.queue.enqueue(
       TxPacket(
         process: process, flow: egress.flow, memory: memoryId, offset: UInt64(offset),
         bytes: UInt32(egress.bytes.count), notBefore: egress.notBefore,
-        background: egress.background, offloads: offloads, segmentSize: segmentSize),
+        background: egress.background, offloads: offloads, segmentSize: segmentSize,
+        costBytes: UInt32(min(wireCost ?? egress.bytes.count, Int(UInt32.max)))),
       allowed: { _, _ in true },
       pin: { _, _, _, _ in
         guard nextPin < .max else { return 0 }

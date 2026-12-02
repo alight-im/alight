@@ -122,4 +122,81 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertFalse(c.pump(at: 120_000_000_100) { _ in false })
     XCTAssertEqual(c.state, .closed)
   }
+  func testTcpSegmentationPublishesOneSuperframeWithMssGranularAcknowledgement() {
+    let syn = tcpSegment(
+      wire(
+        .max, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 5, window: 60_000))!
+    var path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort, remotePort: 80,
+      mtu: 1500)!
+    path.tcpSegmentationFrameBytes = 8192
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 4096, control: .cubic)!
+    var emitted: [[UInt8]] = []
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    XCTAssertTrue(c.pump(at: 1) { _ in true })
+    let payload = [UInt8](repeating: 7, count: 2920)
+    XCTAssertEqual(
+      c.write(payload[...], at: 2) { bytes in
+        emitted.append(bytes)
+        return true
+      }, payload.count)
+    XCTAssertEqual(emitted.count, 1)
+    guard let frame = emitted.first else { return XCTFail("missing TSO frame") }
+    XCTAssertEqual(frame.count, 20 + 20 + payload.count)
+    XCTAssertEqual(Int(frame[2]) << 8 | Int(frame[3]), frame.count)
+    XCTAssertEqual(Array(frame.suffix(payload.count)), payload)
+    XCTAssertEqual(c.unacknowledged, UInt32(payload.count))
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(0, [], ack: 5 + 1460, window: 60_000))!, at: 3) { _ in true })
+    XCTAssertEqual(c.unacknowledged, UInt32(payload.count - 1460))
+  }
+
+  func testTcpSegmentationPublicationRefusalCommitsNoFlight() {
+    let syn = tcpSegment(
+      wire(
+        .max, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 5, window: 60_000))!
+    var path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort, remotePort: 80,
+      mtu: 1500)!
+    path.tcpSegmentationFrameBytes = 8192
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 4096, control: .cubic)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    XCTAssertTrue(c.pump(at: 1) { _ in true })
+    let payload = [UInt8](repeating: 3, count: 2920)
+    XCTAssertEqual(c.write(payload[...], at: 2) { _ in false }, 0)
+    XCTAssertEqual(c.unacknowledged, 0)
+    var emitted = 0
+    XCTAssertEqual(
+      c.write(payload[...], at: 2) { _ in
+        emitted += 1
+        return true
+      }, payload.count)
+    XCTAssertEqual(emitted, 1)
+    XCTAssertEqual(c.unacknowledged, UInt32(payload.count))
+  }
+
+  func testLargeWriteWithoutTcpSegmentationKeepsOrdinarySegmentPrefixSemantics() {
+    let syn = tcpSegment(
+      wire(
+        .max, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 5, window: 60_000))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort, remotePort: 80,
+      mtu: 1500)!
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 4096, control: .cubic)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    XCTAssertTrue(c.pump(at: 1) { _ in true })
+    var emitted: [[UInt8]] = []
+    let offered = [UInt8](repeating: 9, count: 4380)
+    XCTAssertEqual(
+      c.write(offered[...], at: 2) { bytes in
+        emitted.append(bytes)
+        return true
+      }, 1460)
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertEqual(emitted.first?.count, 20 + 20 + 1460)
+  }
+
 }

@@ -20,7 +20,12 @@ private func header(_ r: borrowing RingRecord, used: Int) -> NetDirection? {
 /// capability bits of Tarwin §21.4: checksum 1, TCP segmentation 2, UDP
 /// segmentation 4, receive coalescing 8, VLAN 16. On transmit they request
 /// the hardware action; on receive completion they report what the driver
-/// did. No other bits exist.
+/// did. A TCP-segmentation transmit frame is one oversized IP packet whose
+/// TCP checksum field is that packet's partial pseudo-header seed;
+/// segmentSize is payload bytes in
+/// every emitted segment except the last, and the device replicates the
+/// TCP/IP headers while rewriting sequence numbers, lengths and checksums.
+/// No other bits exist.
 public let netFrameOffloadMask: UInt32 = 0x1f
 
 public func netFrameOffloadsValid(_ offloads: UInt32, _ segmentSize: UInt32) -> Bool {

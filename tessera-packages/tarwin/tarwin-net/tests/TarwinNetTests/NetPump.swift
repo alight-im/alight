@@ -105,6 +105,31 @@ final class NetPumpTests: XCTestCase {
     pump.expire(at: 2_000_000_000) { e in sink.publish(e) }
     XCTAssertEqual(sink.packets.first?.background, true)
   }
+
+  func testTcpSegmentationEgressCarriesExactSegmentMetadataOnlyForSuperframe() {
+    var path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    path.tcpSegmentationFrameBytes = 8192
+    let conn = TcpConnection(path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3, control: .cubic)!
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(conn)!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(
+      wire(70, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 1001, window: 60_000))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    sink.packets.removeAll()
+    let offered = [UInt8](repeating: 4, count: 2920)
+    XCTAssertEqual(pump.write(id, offered[...], at: 12) { e in sink.publish(e) }, offered.count)
+    guard let superframe = sink.packets.first(where: { $0.bytes.count > 1500 })
+    else { return XCTFail("write did not publish a TSO superframe") }
+    XCTAssertEqual(superframe.tcpSegmentSize, 1460)
+    XCTAssertEqual(superframe.bytes.count, 20 + 20 + offered.count)
+    for packet in sink.packets where packet.bytes.count <= 1500 {
+      XCTAssertEqual(packet.tcpSegmentSize, 0)
+    }
+  }
 }
 
 final class NetPumpRateTests: XCTestCase {

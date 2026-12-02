@@ -22,6 +22,12 @@ public struct TcpPath: Equatable {
   /// completes it (same contract as UDP, EX-103). Composition stamps it
   /// once per connection when the egress interface has the capability.
   public var checksumOffload = false
+  /// Largest IP packet bytes the composition's transmit path can hand to a
+  /// TCP-segmentation-capable interface, zero when TSO is unavailable. The
+  /// connection still tracks ordinary MSS-sized flights; this cap only lets
+  /// contiguous first transmissions share one hardware-segmented superframe.
+  /// It is offload-consumption state, never path identity.
+  public var tcpSegmentationFrameBytes = 0
   public init?(
     local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16, mtu: Int,
     hops: UInt8 = 64, dscp: UInt8 = 0
@@ -54,7 +60,7 @@ public struct TcpPath: Equatable {
   /// connections where ECN negotiation did not complete).
   func encode(
     _ seq: UInt32, _ ack: UInt32, _ flags: UInt8, _ win: UInt32, _ options: [UInt8], _ data: [UInt8],
-    ae: Bool = false, mark: IpEcn? = nil
+    ae: Bool = false, mark: IpEcn? = nil, segmentedChecksumSeed: Bool = false
   ) -> [UInt8] {
     let opt = (options.count + 3) & ~3
     let header = 20 + opt
@@ -96,7 +102,11 @@ public struct TcpPath: Equatable {
     b.replaceSubrange(ip + 20..<ip + 20 + options.count, with: options)
     b.append(contentsOf: data)
     let pseudo = sumBytes(b, addr, local.count * 2, 0) + UInt32(tcp) + 6
-    if checksumOffload {
+    if checksumOffload || segmentedChecksumSeed {
+      // TSO needs the same seed even when the interface did not advertise
+      // ordinary checksum offload: segmentation hardware rewrites sequence
+      // numbers and lengths per emitted segment, so it necessarily owns the
+      // transport checksum completion for a superframe.
       putWord(&b, ip + 16, (pseudo & 0xffff) + (pseudo >> 16) & 0xffff)
     } else {
       putWord(&b, ip + 16, 0xffff ^ sumBytes(b, ip, tcp, (pseudo & 0xffff) + (pseudo >> 16)))
@@ -193,7 +203,17 @@ public enum TcpFastOpenStart: Equatable {
 /// one lock; callbacks never reenter. The caller authorizes the interface
 /// and epoch at ingress and on *every* egress, including retransmissions.
 /// Supply an unpredictable kernel-generated ISS and a monotonic clock in ns.
+/// Synchronous publication facts shared with the pump's emit closure.
+/// TcpConnection methods are mutating, so the closure cannot safely read the
+/// connection while publication is in progress; this one-word side channel is
+/// written immediately before the synchronous emit call and read only there.
+final class TcpTransmitMetadata {
+  var segmentBytes = 0
+}
+
 public struct TcpConnection: ~Copyable {
+  private let transmitMetadata = TcpTransmitMetadata()
+  var tcpTransmitMetadata: TcpTransmitMetadata { transmitMetadata }
   public private(set) var state: TcpState = .idle
   public private(set) var path: TcpPath
   private let capacity: Int, retryLimit: Int
@@ -594,7 +614,7 @@ public struct TcpConnection: ~Copyable {
       outputStateAllowed,
       deferred == nil, !retransmitNeeded
     else { return 0 }
-    let payload = outputLimit
+    let payload = tcpSegmentationActive ? tcpSegmentationPayloadLimit : outputLimit
     return max(0, min(sendAllowance, payload, sendBufferRemaining))
   }
   /// One byte can be retained for a zero-window probe without publishing
@@ -752,7 +772,7 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func packet(
     _ seq: UInt32, _ flags: UInt8, _ data: [UInt8], omitFastOpen: Bool = false,
-    joinProof: Bool = false, capableProof: Bool = false
+    joinProof: Bool = false, capableProof: Bool = false, segmentedChecksumSeed: Bool = false
   ) -> [UInt8] {
     if flags == 18, let peer = crossed {
       return peer.reply(
@@ -771,7 +791,13 @@ public struct TcpConnection: ~Copyable {
     }
     let ack = rx.acknowledgement
     let ts = recent.map { tcpTimestamp(localTimestamp, echo: $0) } ?? []
-    let room = min(40, (data.isEmpty ? path.mss : effectiveMss) - data.count)
+    // In a hardware-segmented superframe the payload length does not consume
+    // one segment's option space: the interface replicates the header with
+    // every emitted segment. Measure option room against one logical segment,
+    // never against the concatenated payload, and clamp rather than letting a
+    // negative length become a large bit-masked option budget.
+    let segmentReference = segmentedChecksumSeed ? max(0, outputLimit) : data.count
+    let room = max(0, min(40, (data.isEmpty ? path.mss : effectiveMss) - segmentReference))
     var opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
     // Congestion feedback has priority over optional signaling after loss
     // feedback. A full three-field option is always used: truncation is an
@@ -826,7 +852,8 @@ public struct TcpConnection: ~Copyable {
     let ecnFlags: UInt8 = accurate ? (ace & 2 != 0 ? TcpEcnBit.cwr : 0) | (ace & 1 != 0 ? TcpEcnBit.ece : 0) : 0
     return path.encode(
       seq, ack.next, flags | ecnFlags, min(65535, ack.window >> receiveShift), opts, data,
-      ae: accurate && ace & 4 != 0, mark: accurate && !ecnCapableSendingDisabled ? .ect1 : nil)
+      ae: accurate && ace & 4 != 0, mark: accurate && !ecnCapableSendingDisabled ? .ect1 : nil,
+      segmentedChecksumSeed: segmentedChecksumSeed)
   }
   /// Fix the data-plane constants once negotiation completed. Idempotent.
   private mutating func armMultipath() {
@@ -1756,14 +1783,17 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func publish(
     _ seq: UInt32, _ flags: UInt8, _ bytes: [UInt8], _ emit: ([UInt8]) -> Bool,
-    omitFastOpen: Bool = false, joinProof: Bool = false, capableProof: Bool = false
+    omitFastOpen: Bool = false, joinProof: Bool = false, capableProof: Bool = false,
+    segmentedChecksumSeed: Bool = false
   ) -> Bool {
     let feedbackBefore = ecnRxBytes
     let initialProbeBefore = accEcnInitialSent
     let dataProbeBefore = accEcnDataProbePending
     let probeRangeBefore = accEcnProbeDataRange
+    transmitMetadata.segmentBytes = segmentedChecksumSeed ? max(0, outputLimit) : 0
     guard emit(packet(
-      seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof, capableProof: capableProof))
+      seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof, capableProof: capableProof,
+      segmentedChecksumSeed: segmentedChecksumSeed))
     else {
       // A frame declined by egress was never feedback. Keep the byte-counter
       // deltas pending so the next emitted ACK carries the most recent values.
@@ -1855,6 +1885,42 @@ public struct TcpConnection: ~Copyable {
     state = .synSent
     return true
   }
+  /// Publish one first-transmission TSO superframe while retaining ordinary
+  /// MSS-sized flight records underneath it. This split is the core offload
+  /// contract: the device may emit many wire segments, but acknowledgment,
+  /// SACK, RACK, congestion accounting and retransmission continue to see the
+  /// same per-segment sequence ranges they would have seen without TSO.
+  /// Publication is atomic at the transport boundary — if egress refuses the
+  /// superframe no flight or sequence state advances.
+  private mutating func startTsoBatch(_ bytes: [UInt8], at now: UInt64, emit: ([UInt8]) -> Bool)
+    -> Bool
+  {
+    let segment = outputLimit
+    guard tcpSegmentationActive, segment > 0, bytes.count > segment,
+      bytes.count <= tcpSegmentationPayloadLimit,
+      publish(next, 0x18, bytes, emit, segmentedChecksumSeed: true)
+    else { return false }
+    var offset = 0
+    while offset < bytes.count {
+      let count = min(segment, bytes.count - offset)
+      var flight = Flight(
+        sequence: next &+ UInt32(offset), data: Array(bytes[offset..<offset + count]),
+        flags: 0x18, deadline: tcpLater(now, rto), first: now, lastSent: now,
+        stamp: localTimestamp)
+      flight.deliveredAtFirst = deliveredTotal
+      flight.appLimited = offset + count == bytes.count
+      flights.append(flight)
+      offset += count
+    }
+    next = next &+ UInt32(bytes.count)
+    // The superframe carries the current cumulative ACK in every emitted
+    // wire segment, so it discharges the same acknowledgment obligation as
+    // an ordinary data segment.
+    ackPending = false
+    ackRetryPending = false
+    return true
+  }
+
   /// Return the accepted prefix length. It is retained until cumulatively ACKed.
   public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
     -> Int
@@ -1864,7 +1930,7 @@ public struct TcpConnection: ~Copyable {
       outputStateAllowed,
       deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
-    let payload = outputLimit
+    let payload = tcpSegmentationActive ? tcpSegmentationPayloadLimit : outputLimit
     if peerWindow == 0, payload > 0, sendBufferRemaining > 0, let byte = bytes.first {
       deferred = .byte(byte)
       updatePersist(now)
@@ -1872,7 +1938,13 @@ public struct TcpConnection: ~Copyable {
       return 1
     }
     let n = min(sendAllowance, payload, bytes.count, sendBufferRemaining)
-    guard n > 0, start(0x18, Array(bytes.prefix(n)), now, emit) else { return 0 }
+    guard n > 0 else { return 0 }
+    if tcpSegmentationActive, n > outputLimit {
+      guard startTsoBatch(Array(bytes.prefix(n)), at: now, emit: emit) else { return 0 }
+      bytesSent += UInt64(n)
+      return n
+    }
+    guard start(0x18, Array(bytes.prefix(n)), now, emit) else { return 0 }
     bytesSent += UInt64(n)
     return n
   }
@@ -2576,6 +2648,37 @@ public struct TcpConnection: ~Copyable {
     return max(0, effectiveMss - (recent == nil ? 0 : 12) - multipathBytes - accEcnBytes)
   }
 
+  /// Largest concatenated payload this connection may publish as one TSO
+  /// superframe. The 60-byte TCP-header reservation is deliberately the
+  /// maximum header, not the current one: composition's frame capacity is a
+  /// hard memory fact while option use can vary with acknowledgment state.
+  /// Zero means no useful superframe can exist on this path.
+  private var tcpSegmentationPayloadLimit: Int {
+    guard path.tcpSegmentationFrameBytes > 0 else { return 0 }
+    let frameCap = min(path.tcpSegmentationFrameBytes, 65_535)
+    return max(0, frameCap - path.ip - 60)
+  }
+
+  /// TSO is only safe for the plain-TCP data plane. Multipath DSS mappings
+  /// bind exact payload spans and AccECN feedback can vary per segment, so
+  /// those modes keep independent MSS-sized wire packets. Loss recovery also
+  /// keeps ordinary segment-sized retransmission frames; TSO batches only
+  /// first transmissions whose flight records remain MSS-granular below.
+  private var tcpSegmentationActive: Bool {
+    let noMultipath = multipath == nil && mpPassive == nil
+    // A failed MP_CAPABLE negotiation leaves a plain-TCP wire connection;
+    // TSO is safe there. Proposed or successful multipath is not: DSS bytes
+    // bind exact sequence spans and hardware cannot rewrite them per emitted
+    // segment.
+    let plainAfterFallback = multipathOutcome == .fallback
+    guard path.tcpSegmentationFrameBytes > 0, noMultipath || plainAfterFallback,
+      mpJoin == nil, mpJoinPassive == nil, mpSendIdsn == 0, mpInfiniteSend == nil, !accurate
+    else { return false }
+    let segment = outputLimit
+    return segment > 0 && tcpSegmentationPayloadLimit > segment
+  }
+
+
   /// RFC 1191/4443 path-MTU feedback from an ICMP error quoting one of this
   /// connection's own packets. Only decreases apply; errors quoting ancient
   /// larger MTUs or garbage are ignored. Returns the new effective ceiling
@@ -2623,9 +2726,10 @@ public struct TcpConnection: ~Copyable {
     // Once publication starts, drain this backing store before extending it.
     // SendBuffer is a payload-occupancy budget, so already staged bytes count
     // once and only the remaining budget admits fresh application bytes.
+    let emissionLimit = tcpSegmentationActive ? tcpSegmentationPayloadLimit : outputLimit
     let mechanical = joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
       && emptyCloseProof == nil && output.startIndex == 0
-      ? max(0, outputLimit - output.count) : 0
+      ? max(0, emissionLimit - output.count) : 0
     return min(mechanical, sendBufferRemaining)
   }
   /// Called only at send commit under the stream lock. No transport callback
@@ -2927,17 +3031,30 @@ public struct TcpConnection: ~Copyable {
         updatePersist(now)
       } else {
         // Pipeline: drain as much of the backing store as the lesser of the
-        // peer and congestion windows admits, in per-segment flights.
+        // peer and congestion windows admits. Without segmentation offload
+        // each flight is one segment. With TSO the first publication may be
+        // one superframe, but startTsoBatch still installs MSS-granular
+        // flights underneath it, preserving loss and acknowledgment behavior.
         let payload = max(1, outputLimit)
         var progressed = false
         while !output.isEmpty {
-          let allowance = min(sendAllowance, payload)
+          let tsoLimit = tcpSegmentationActive ? tcpSegmentationPayloadLimit : payload
+          let allowance = min(sendAllowance, tsoLimit)
           let n = min(allowance, output.count)
           guard n > 0 else { break }
-          guard start(0x18, Array(output.prefix(n)), now, emit) else {
+          if tcpSegmentationActive, n > payload {
+            guard startTsoBatch(Array(output.prefix(n)), at: now, emit: emit) else {
+              return progressed
+            }
+            consumeOutput(n)
+            progressed = true
+            continue
+          }
+          let ordinary = min(n, payload)
+          guard ordinary > 0, start(0x18, Array(output.prefix(ordinary)), now, emit) else {
             return progressed
           }
-          consumeOutput(n)
+          consumeOutput(ordinary)
           progressed = true
         }
         if progressed { return true }
