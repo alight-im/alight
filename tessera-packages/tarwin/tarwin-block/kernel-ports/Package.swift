@@ -39,5 +39,5 @@ let package = Package(
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
-      ]),
+      ], path: "tests/TarwinBlockKernelTests"),
   ])
