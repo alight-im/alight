@@ -278,6 +278,7 @@ private func armProtectionStorageIsValid(
     tables.trap != nil, tables.unwindIndex != nil,
     let initializers = inspectImageInitializers(
       image, file: file, machine: ElfMachine.aarch64, context: initializerContext),
+    let gpuEntryCount = loaderGPUEntryCount(directory, section: section),
     installImageSegments(image, file: file, memory: memory),
     applyArmImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
@@ -287,5 +288,6 @@ private func armProtectionStorageIsValid(
       signer: &signer, provider: &provider)
   else { return nil }
   return ImageLoadRegistration(
-    exceptionTables: tables, initializers: initializers, systemCallRange: systemCallRange)
+    exceptionTables: tables, initializers: initializers, systemCallRange: systemCallRange,
+    gpuEntryCount: gpuEntryCount)
 }

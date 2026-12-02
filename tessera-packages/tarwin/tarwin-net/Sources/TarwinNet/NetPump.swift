@@ -149,6 +149,10 @@ public final class NetPump {
   /// Whether echo requests are answered (the ping service). Composition's
   /// policy knob; default on per the ICMP host requirements.
   public var echoAnswers = true
+  /// RFC 1122 delayed-acknowledgement policy for transport connections this
+  /// composition creates. Zero preserves immediate-ACK mechanism behavior;
+  /// NetWorker installs the positive bounded policy used by the kernel stack.
+  var delayedAcknowledgementDelay: UInt64 = 0
   /// Outstanding ping echo requests, keyed by sequence: the composition
   /// ping client uses one fixed identifier, so sequence alone disambiguates.
   /// Values are (sentAt, deadline) in the pump's nanosecond clock.
@@ -574,12 +578,13 @@ public final class NetPump {
 
   @discardableResult
   public func write(
-    _ id: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64, publish: (NetEgress) -> Bool
+    _ id: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64, drain: Bool = true,
+    publish: (NetEgress) -> Bool
   ) -> Int {
     guard let ctx = egressContext(id) else { return 0 }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.writeBuffered(bytes, at: now) { wire in
+      conn.writeBuffered(bytes, at: now, drain: drain) { wire in
         self.emitPacket(id, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
       }
     } ?? 0
@@ -938,10 +943,11 @@ public final class NetPump {
     stampedPath.checksumOffload = tcpChecksumOffload
     stampedPath.tcpSegmentationFrameBytes = tcpSegmentationFrameBytes
     guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),
-      let conn = TcpConnection(
+      var conn = TcpConnection(
       path: stampedPath, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
     else { return nil }
+    conn.delayedAcknowledgementDelay = delayedAcknowledgementDelay
     guard let id = add(consume conn) else { return nil }
     pendingJoinSessions[id] = session
     return id
@@ -1194,6 +1200,7 @@ public final class NetPump {
     nextListenerOrdinal &+= 1
     let id = NetPump.listenerBit | nextListenerOrdinal
     listeners[id] = ListenerBox(consume listener)
+    listeners[id]?.listener.delayedAcknowledgementDelay = delayedAcknowledgementDelay
     if let tail = listenerTail {
       listenerNext[tail] = id
       listenerPrevious[id] = tail
@@ -2421,11 +2428,11 @@ public final class NetPump {
       guard let segment = tcpSegment(packet, checksumValidated: checksumValidated)
       else { return .malformed }
       if input(segment, at: now, admit: permit) {
-        // Owed ACKs — the handshake-completing one above all — emit in
-        // this same pass. nextDeadline deliberately ignores ackPending
-        // (delayed-ack timing is policy, not mechanism), so without this
-        // pump a pure ACK obligation would strand until unrelated timer
-        // pressure fired. pump() is a cheap no-op when nothing is owed.
+        // Owed ACKs — the handshake-completing one above all — are offered
+        // in this same pass. Immediate obligations have no timer of their
+        // own, while a delayed obligation either emits now (second segment)
+        // or this pump's rearm publishes its exact deadline. pump() is a
+        // cheap no-op when nothing is presently owed.
         let tuple = TcpTuple(
           local: segment.destination, remote: segment.source,
           localPort: segment.destinationPort, remotePort: segment.sourcePort)

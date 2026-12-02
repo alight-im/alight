@@ -135,6 +135,11 @@ public final class NetWorker {
     interfaceOffloads: InterfaceOffloads? = nil
   ) {
     pump = NetPump(capacity: capacity)
+    // RFC 1122 requires delayed acknowledgments below a 500 ms ceiling and
+    // at least every second full-sized segment. Twenty microseconds batches
+    // same-pass peer traffic without sacrificing Tarwin's microsecond-scale
+    // loopback/interactive targets; data replies still piggyback sooner.
+    pump.delayedAcknowledgementDelay = 20_000
     self.interface = interface
     self.epoch = epoch
     self.bridge = bridge
@@ -991,6 +996,7 @@ public final class NetWorker {
         receiveBytes: negotiatedReceiveBytes,
         retries: retries, multipathKey: key)
     else { return .failure(.invalidTuple) }
+    connection.delayedAcknowledgementDelay = pump.delayedAcknowledgementDelay
     if let bytes = configuredStreamSendBytes(koid) {
       guard connection.setSendBufferLimit(bytes) else { return .failure(.invalidTuple) }
     }
@@ -1065,7 +1071,9 @@ public final class NetWorker {
   /// Write into an endpoint stream: session streams write data-level,
   /// plain streams write connection-level. Returns bytes accepted.
   @discardableResult
-  public func writeStream(_ koid: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64) -> Int {
+  public func writeStream(
+    _ koid: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64, drain: Bool = true
+  ) -> Int {
     adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
     if let session {
@@ -1076,9 +1084,18 @@ public final class NetWorker {
       markSignalDirty(koid)
       return count
     }
-    let accepted = pump.write(connection, bytes, at: now) { self.publishEgress($0) }
+    let accepted = pump.write(connection, bytes, at: now, drain: drain) { self.publishEgress($0) }
     if accepted != 0 { markSignalDirty(koid) }
     return accepted
+  }
+
+  /// Service one stream after a batch of kernel-owned write acceptance.
+  /// Vectored sends use this once per operation poll so segmentation and
+  /// Nagle see the whole accepted batch rather than each Buffer boundary.
+  @discardableResult
+  public func serviceStream(_ koid: UInt64, at now: UInt64) -> Bool {
+    guard case .stream(let connection, nil)? = endpoints[koid] else { return false }
+    return pump.pump(connection, at: now) { self.publishEgress($0) }
   }
 
   /// Read from an endpoint stream. Returns empty for unknown or
@@ -1098,7 +1115,15 @@ public final class NetWorker {
         return true
       }
     }
-    if !out.isEmpty { markSignalDirty(koid) }
+    if !out.isEmpty {
+      // Consumption can open the receive window and therefore owes wire
+      // behavior, not just local completion state. Input-triggered ACKs may
+      // lawfully be delayed, but a read-generated window update must reach
+      // the peer promptly; service the connection in the same serialized
+      // operation instead of waiting for an unrelated retransmission timer.
+      _ = pump.pump(connection, at: now) { self.publishEgress($0) }
+      markSignalDirty(koid)
+    }
     return out
   }
 

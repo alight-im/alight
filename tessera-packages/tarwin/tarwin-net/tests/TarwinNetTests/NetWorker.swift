@@ -302,6 +302,22 @@ final class NetWorkerTests: XCTestCase {
     XCTAssertLessThanOrEqual(bestSimulated, 8_000)
   }
 
+  func testActiveStreamInheritsBoundedDelayedAcknowledgementPolicy() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!
+    ])
+    XCTAssertTrue(worker.createEndpoint(koid: 1))
+    guard case .success = worker.connectEndpoint(
+      1, remote: [127, 0, 0, 1], remotePort: 80, localPort: 9999, receiveBytes: 4096,
+      retries: 3, entitlements: NetWorker.networkClient, at: 0)
+    else { return XCTFail("connect refused") }
+    guard case .stream(let connection, _)? = worker.binding(of: 1),
+      let delay = worker.pump.withConnectionAccess(connection, { $0.delayedAcknowledgementDelay })
+    else { return XCTFail("active connection missing") }
+    XCTAssertGreaterThan(delay, 0)
+    XCTAssertLessThan(delay, 500_000_000)
+  }
 
   func testLoopbackHandshakeAndDataThroughWorkerPasses() {
     let worker = makeWorker()

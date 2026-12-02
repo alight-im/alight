@@ -99,6 +99,10 @@ public struct TcpListener: ~Copyable {
   /// segmentation hardware, zero when unavailable. Promoted connections
   /// inherit the same generation-local offload fact as checksum offload.
   public var tcpSegmentationFrameBytes = 0
+  /// RFC 1122 delayed-acknowledgement policy promoted connections inherit.
+  /// Zero is immediate-ACK compatibility mode; the worker composition sets
+  /// a positive value below the RFC's 500 ms ceiling.
+  var delayedAcknowledgementDelay: UInt64 = 0
   private let local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64, limit: Int,
     capacity: Int, control: TcpControlLaw
   /// True when `local` is the family unspecified address: the listener
@@ -322,9 +326,10 @@ public struct TcpListener: ~Copyable {
         var c = TcpConnection(
           accepted: path, localNext: p.ack, peer: e.peer, capacity: capacity,
           timestampOffset: e.offset, now: now, control: control,
-          multipathResponder: responder, multipathJoinResponder: joinResponder),
-        c.input(p, at: now, admit: { _ in true })
+          multipathResponder: responder, multipathJoinResponder: joinResponder)
       else { return .ignored }
+      c.delayedAcknowledgementDelay = delayedAcknowledgementDelay
+      guard c.input(p, at: now, admit: { _ in true }) else { return .ignored }
       releaseMultipathToken(entries[i])
       entries.remove(at: i)
       return .established(c)
@@ -403,12 +408,13 @@ public struct TcpListener: ~Copyable {
         fastOpenCookie: issuedCookie)
       _ = emit(path, response)
       guard
-        let c = TcpConnection(
+        var c = TcpConnection(
           accepted: path, localNext: iss &+ 1, peer: syn, capacity: capacity,
           timestampOffset: tsValue, now: now, control: control,
           multipathResponder: responder, multipathJoinResponder: joinResponder,
           earlySynReceived: true)
       else { return .ignored }
+      c.delayedAcknowledgementDelay = delayedAcknowledgementDelay
       return .established(c)
     }
     var halfOpen = HalfOpen(

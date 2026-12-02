@@ -327,6 +327,7 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
     tables.trap != nil, tables.unwindIndex != nil,
     let initializers = inspectImageInitializers(
       image, file: file, machine: machine, context: initializerContext),
+    let gpuEntryCount = loaderGPUEntryCount(directory, section: section),
     installImageSegments(image, file: file, memory: memory),
     applyPlainImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
@@ -336,5 +337,6 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
       featureScratch: featureScratch, rollback: rollback, provider: &provider)
   else { return nil }
   return ImageLoadRegistration(
-    exceptionTables: tables, initializers: initializers, systemCallRange: systemCallRange)
+    exceptionTables: tables, initializers: initializers, systemCallRange: systemCallRange,
+    gpuEntryCount: gpuEntryCount)
 }

@@ -46,8 +46,11 @@ withhold right-edge growth until the RFC 9293 MSS-or-half-buffer increment.
 Nagle small-segment avoidance is wired end to end: ordinary endpoint writes
 become kernel-owned output and emit only whole effective-MSS flights while
 payload is unacknowledged, while exact one-shot MPTCP writes treat the same
-refusal as retryable scheduler backpressure. Sender SWS avoidance beyond the
-Nagle rule and delayed acknowledgments remain open conformance work.
+refusal as retryable scheduler backpressure. RFC 1122 delayed acknowledgments
+are wired through the worker composition: a lone contiguous segment waits for
+a bounded deadline, the second segment is acknowledged immediately, loss or
+window events bypass the delay, and reverse-path data piggybacks it. Sender
+SWS avoidance beyond the Nagle rule remains open conformance work.
 
 ### Boundaries that stand (documented, deliberate)
 
