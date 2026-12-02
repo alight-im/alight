@@ -372,6 +372,80 @@ private func prepareOutput(_ host: SoundPort, _ streams: inout [PcmStream]) {
   #expect(VirtioSound.transfer(queue: 1, segments: mixed, streams: &streams, host: host) == .invalid)
 }
 
+@Test func virtioSoundPciRetainsWaitingOutputFramesExactly() throws {
+  let host = SoundPort()
+  let device = try #require(VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  func configure(_ queue: UInt64, descriptor: UInt64, driver: UInt64, used: UInt64) throws {
+    try #require(put(22, 2, queue))
+    try #require(put(32, 8, descriptor) && put(40, 8, driver) && put(48, 8, used))
+    try #require(put(28, 2, 1))
+  }
+  try configure(0, descriptor: 1024, driver: 1088, used: 1152)
+  try configure(2, descriptor: 1280, driver: 1344, used: 1408)
+  try #require(put(20, 1, 15))
+
+  // Configure and prepare output stream zero through the control queue.
+  func controlChain(length: UInt64) {
+    host.put(1024, 2000, 8)
+    host.put(1032, length, 4)
+    host.put(1036, 1, 2)
+    host.put(1038, 1, 2)
+    host.put(1040, 2100, 8)
+    host.put(1048, 4, 4)
+    host.put(1052, 2, 2)
+  }
+  controlChain(length: 24)
+  putBytes(host, 2000, setParamsRequest())
+  host.put(1090, 1, 2)
+  #expect(put(4096, 2, 0))
+  #expect(soundStatus(host.bytes, 2100) == 0x8000 && host.load16Acquire(1154) == 1)
+  controlChain(length: 8)
+  putBytes(host, 2000, soundRequest(0x0102))
+  host.put(1090, 2, 2)
+  #expect(put(4096, 2, 0))
+  #expect(soundStatus(host.bytes, 2100) == 0x8000 && host.load16Acquire(1154) == 2)
+
+  // The first TX attempt is definite pre-transfer audio backpressure.
+  let frameCount = 256
+  let request = le32(0) + (0..<frameCount).map { UInt8($0 & 255) }
+  putBytes(host, 2200, request)
+  host.put(1280, 2200, 8)
+  host.put(1288, UInt64(request.count), 4)
+  host.put(1292, 1, 2)
+  host.put(1294, 1, 2)
+  host.put(1296, 2400, 8)
+  host.put(1304, 8, 4)
+  host.put(1308, 2, 2)
+  host.put(1346, 1, 2)
+  host.outputAnswer = .wait
+  #expect(put(4104, 2, 2))
+  #expect(host.waiting.count == 1 && host.waiting[0].0 == 2 && host.waiting[0].1)
+  #expect(host.outputCalls == 1 && host.outputBytes.isEmpty)
+  #expect(host.load16Acquire(1410) == 0)
+
+  // The head is still driver-owned. Rewriting both its stream identifier and
+  // every frame byte must not change the transfer the device first accepted.
+  putBytes(host, 2200, le32(1) + Array(repeating: 0xe1, count: frameCount))
+  host.outputAnswer = .completed
+  #expect(device.resume(queue: 2))
+  #expect(host.outputBytes.count == 1)
+  #expect(host.outputBytes[0] == Array(request.dropFirst(4)))
+  #expect(soundStatus(host.bytes, 2400) == 0x8000)
+  #expect(host.load16Acquire(1410) == 1 && vword(host.bytes, 1416, 4) == 8)
+}
+
 @Test func virtioSoundControlQueueCompletesPcmInfoThroughThePciTransport() throws {
   let host = SoundPort()
   let device = try #require(VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: host))

@@ -155,14 +155,23 @@ public struct VirtioSound {
   }
 
   static func controlTransfer(
-    segments: [Segment], streams: inout [PcmStream], host: any SoundHost
+    segments: [Segment], streams: inout [PcmStream], host: any SoundHost,
+    inputOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     guard let sizes = shape(segments), sizes.readable != 0, sizes.writable >= 4 else {
       return .invalid
     }
     return host.withPinnedPayload(segments) {
-      guard let request = gatherDeviceRequest(segments, host.readByte), request.count >= 4
-      else { return .invalid }
+      let request: [UInt8]
+      if let override = inputOverride {
+        guard UInt64(override.count) == sizes.readable else { return .invalid }
+        request = override
+      } else {
+        guard let gathered = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
+        request = gathered
+        snapshot?(gathered)
+      }
+      guard request.count >= 4 else { return .invalid }
       let operation = vword(request, 0, 4)
       if operation == 0x0100 {  // VIRTIO_SND_R_PCM_INFO
         guard request.count == 16 else {
@@ -242,7 +251,8 @@ public struct VirtioSound {
   }
 
   static func ioTransfer(
-    queue: Int, segments: [Segment], streams: inout [PcmStream], host: any SoundHost
+    queue: Int, segments: [Segment], streams: inout [PcmStream], host: any SoundHost,
+    inputOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     guard queue == 2 || queue == 3, let sizes = shape(segments) else { return .invalid }
     if queue == 2 {
@@ -252,8 +262,16 @@ public struct VirtioSound {
     }
 
     return host.withPinnedPayload(segments) {
-      guard let request = gatherDeviceRequest(segments, host.readByte), request.count >= 4
-      else { return .invalid }
+      let request: [UInt8]
+      if let override = inputOverride {
+        guard UInt64(override.count) == sizes.readable else { return .invalid }
+        request = override
+      } else {
+        guard let gathered = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
+        request = gathered
+        snapshot?(gathered)
+      }
+      guard request.count >= 4 else { return .invalid }
       let streamID = vword(request, 0, 4)
       guard streamID < UInt64(streams.count) else {
         return ioCompletion(status: ioError, frames: [], segments: segments, host: host)
@@ -306,11 +324,14 @@ public struct VirtioSound {
   }
 
   static func transfer(
-    queue: Int, segments: [Segment], streams: inout [PcmStream], host: any SoundHost
+    queue: Int, segments: [Segment], streams: inout [PcmStream], host: any SoundHost,
+    inputOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     switch queue {
     case 0:
-      return controlTransfer(segments: segments, streams: &streams, host: host)
+      return controlTransfer(
+        segments: segments, streams: &streams, host: host,
+        inputOverride: inputOverride, snapshot: snapshot)
     case 1:
       // No jack, PCM-period, xrun or control-element event surface is offered.
       // Keep a correctly posted event buffer owned by the device; completing it
@@ -320,7 +341,9 @@ public struct VirtioSound {
       }
       return .waitForHost
     case 2, 3:
-      return ioTransfer(queue: queue, segments: segments, streams: &streams, host: host)
+      return ioTransfer(
+        queue: queue, segments: segments, streams: &streams, host: host,
+        inputOverride: inputOverride, snapshot: snapshot)
     default:
       return .invalid
     }
@@ -333,6 +356,11 @@ private final class SoundBackend: VirtioPCIBackend {
   var streams: [PcmStream]
   weak var function: VirtioPCIFunction?
   var pumps: [QueuePump?] = [nil, nil, nil, nil]
+  /// The exact guest input bytes of each data/control queue's retained head.
+  /// Host-audio backpressure is pre-transfer backpressure, so a retry must
+  /// not reinterpret a stream identifier or output frame bytes the still-
+  /// uncompleted driver could have overwritten.
+  var retainedInputs: [Int: [UInt8]] = [:]
   var master = false
   var ram: GuestAperture { host.ram }
 
@@ -353,6 +381,10 @@ private final class SoundBackend: VirtioPCIBackend {
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps = [nil, nil, nil, nil]
+    // Reset is the cancellation point of pre-transfer backpressure. No audio
+    // bytes changed ownership for these messages, so their snapshots are
+    // dropped with the queue pumps rather than replayed into a new stream.
+    retainedInputs.removeAll()
     streams = initialStreams
     return true
   }
@@ -374,7 +406,18 @@ private final class SoundBackend: VirtioPCIBackend {
     var delivered = true
     let result = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: { VirtioSound.transfer(queue: queue, segments: $0, streams: &streams, host: host) },
+      attempt: { segments in
+        var gathered: [UInt8]?
+        let transfer = VirtioSound.transfer(
+          queue: queue, segments: segments, streams: &streams, host: host,
+          inputOverride: retainedInputs[queue], snapshot: { gathered = $0 })
+        if transfer == .waitForHost {
+          if retainedInputs[queue] == nil { retainedInputs[queue] = gathered }
+        } else {
+          retainedInputs[queue] = nil
+        }
+        return transfer
+      },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump
     // Eventq waits are permanent in this no-events profile, not a host-readiness
