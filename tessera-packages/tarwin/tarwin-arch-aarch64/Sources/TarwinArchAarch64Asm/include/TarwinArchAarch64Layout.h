@@ -16,11 +16,11 @@
 .equ TARWIN_CONTEXT_MTE_FAULTS, 640
 .equ TARWIN_CONTEXT_Q0, 128
 
-.equ TARWIN_FRAME_SIZE, 832
-.equ TARWIN_FRAME_ALLOC, 848      /* frame plus 16 bytes of entry metadata */
-.equ TARWIN_FRAME_TOTAL, 864      /* frame allocation plus entry scratch */
-.equ TARWIN_FRAME_KIND, 832
-.equ TARWIN_FRAME_FAR, 840
+.equ TARWIN_FRAME_SIZE, 848
+.equ TARWIN_FRAME_ALLOC, 864      /* frame plus 16 bytes of entry metadata */
+.equ TARWIN_FRAME_TOTAL, 880      /* frame allocation plus entry scratch */
+.equ TARWIN_FRAME_KIND, 848
+.equ TARWIN_FRAME_FAR, 856
 .equ TARWIN_FRAME_SP, 248
 .equ TARWIN_FRAME_ELR, 256
 .equ TARWIN_FRAME_SPSR, 264
@@ -31,7 +31,10 @@
 .equ TARWIN_FRAME_USER_GCSPR, 304
 /* Interrupted GCSPR_EL2; zero unless kernel GCS is on. */
 .equ TARWIN_FRAME_KERNEL_GCSPR, 312
-.equ TARWIN_FRAME_Q0, 320
+/* Interrupted POR_EL0; zero unless user FEAT_S1POE state is live. The next
+ * word is zero padding that keeps the vector lane sixteen-byte aligned. */
+.equ TARWIN_FRAME_USER_POR, 320
+.equ TARWIN_FRAME_Q0, 336
 .equ TARWIN_VECTOR_TEMP, 96
 
 /* Per-CPU exception control at TPIDR_EL1. */
@@ -48,6 +51,7 @@
 /* Bits of the word at TARWIN_PERCPU_USER_GCS. */
 .equ TARWIN_PERCPU_GCS_USER, 0        /* user GCS execution is on */
 .equ TARWIN_PERCPU_GCS_KERNEL, 1      /* this CPU's kernel runs on a guarded control stack */
+.equ TARWIN_PERCPU_POE_USER, 2        /* user POR_EL0 state exists and is live */
 /* GCSCR_EL2: PCRSEL and RVCHKEN; PUSHMEn, STREn and EXLOCKEN clear. */
 .equ TARWIN_GCSCR_KERNEL, 0x21
 
@@ -117,7 +121,8 @@
 .equ TARWIN_SUSPEND_ZCR, 448
 .equ TARWIN_SUSPEND_SMCR, 456
 .equ TARWIN_SUSPEND_POR, 464
-.equ TARWIN_SUSPEND_SIZE, 472
+.equ TARWIN_SUSPEND_POR_EL0, 472
+.equ TARWIN_SUSPEND_SIZE, 480
 .equ TARWIN_SUSPEND_ARMED, 0x54575350      /* state word while firmware holds the CPU */
 /* Bits of the block's feature word: the optional register banks it holds. */
 .equ TARWIN_SUSPEND_HAS_TCR2, 0

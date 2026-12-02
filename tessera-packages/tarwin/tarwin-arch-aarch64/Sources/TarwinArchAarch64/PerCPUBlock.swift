@@ -13,9 +13,10 @@ public struct ArmPerCPUControl {
   public var exceptionStackTop: UInt64
   /// Exception frames active on this CPU; owned by the entry assembly.
   public var exceptionNesting: UInt64
-  /// `ArmPerCPUExceptionLayout.userGCSActive` once user GCS execution is on
-  /// and `kernelGCSActive` once this CPU's kernel runs on a guarded control
-  /// stack.
+  /// `ArmPerCPUExceptionLayout.userGCSActive` once user GCS execution is on,
+  /// `kernelGCSActive` once this CPU's kernel runs on a guarded control
+  /// stack and `userPermissionOverlayActive` once machine-wide FEAT_S1POE
+  /// evidence permits live user POR_EL0 state.
   public var userGCS: UInt64
   /// The value `armMTEExceptionControl` computed, zero until MTE is admitted.
   public var memoryTagging: UInt64

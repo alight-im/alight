@@ -366,4 +366,4 @@ probe_percpu: .skip 64
 probe_contexts: .skip 2 * 1024
 .balign 16
 probe_roots: .skip 128
-probe_user_frame: .skip 848
+probe_user_frame: .skip 864
