@@ -106,6 +106,45 @@ final class BlockWireTests: XCTestCase {
     ], scratchCount: 1))
   }
 
+  func testDisjointVectorValidationHandlesTheEndOfTheIOVAAddressSpace() {
+    let limits = BlockLimits(
+      capacity: 64, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false)!
+    func disjoint(_ vectors: [BlockDmaVector]) -> Bool {
+      let r = BlockRequest(
+        id: 1, epoch: 2, lba: 8, blocks: 8, queue: 3, op: .read, qos: .interactive,
+        payload: BlockPayload(list: 0x1000, vectors: UInt32(vectors.count)))!
+      var scratch = [UInt32](repeating: 0, count: vectors.count)
+      return vectors.withUnsafeBufferPointer { snapshot in
+        scratch.withUnsafeMutableBufferPointer { order in
+          limits.checkDisjointVectors(r, snapshot: snapshot, scratch: order) { _, _, _ in true }
+        }
+      }
+    }
+
+    // A vector may validly occupy the final byte of the u64 IOVA space: its
+    // last byte is representable even though its exclusive end is not. Such a
+    // vector remains valid when it is disjoint from the rest of the list.
+    XCTAssertTrue(disjoint([
+      BlockDmaVector(address: 0x2000, bytes: 1),
+      BlockDmaVector(address: .max - 4094, bytes: 4095),
+    ]))
+
+    // The same edge must not make overlap evidence wrap away. These two
+    // one-byte vectors both occupy the final byte while their lengths still
+    // add up with the lower vector to the request's exact transfer length.
+    XCTAssertFalse(disjoint([
+      BlockDmaVector(address: 0x2000, bytes: 4094),
+      BlockDmaVector(address: .max, bytes: 1),
+      BlockDmaVector(address: .max, bytes: 1),
+    ]))
+    XCTAssertFalse(disjoint([
+      BlockDmaVector(address: 0x2000, bytes: 4093),
+      BlockDmaVector(address: .max - 1, bytes: 2),
+      BlockDmaVector(address: .max, bytes: 1),
+    ]))
+  }
+
   func testDisjointValidationCostDoesNotBecomeQuadraticAtScale() {
     func measure(_ count: Int) -> UInt64 {
       let limits = BlockLimits(
