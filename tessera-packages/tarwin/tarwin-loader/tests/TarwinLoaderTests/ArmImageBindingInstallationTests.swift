@@ -66,12 +66,20 @@ final class ArmImageBindingInstallationTests: XCTestCase {
     install: Bool = false, fileOverride: [UInt8]? = nil,
     overlapExceptionScratchWithMemory: Bool = false,
     shortProtectionOutput: Bool = false,
-    placementOverride: ImagePlacementReservation? = nil
+    placementOverride: ImagePlacementReservation? = nil,
+    role: ImageLoadRole = .ordinary,
+    profileRange: Range<Int>? = nil,
+    expectedProtectionOutput: [UInt8] = [11, 9]
   ) -> Bool {
     let file = fileOverride ?? armFile()
     let section = armRecords()
+    let notes = profileRange.map {
+      ImageNotes(
+        buildID: nil, signature: nil, buildIDRecord: nil, signatureRecord: nil,
+        entitlements: nil, train: nil, target: nil, finalizer: nil, profile: $0)
+    }
     let image = InspectedImage(
-      entry: 0, notes: ImageNotes(), programHeaders: install ? 64..<176 : 64..<120,
+      entry: 0, notes: notes ?? ImageNotes(), programHeaders: install ? 64..<176 : 64..<120,
       loaderRecords: nil)
     return file.withUnsafeBytes { fileBytes in
       section.withUnsafeBytes { sectionBytes in
@@ -124,7 +132,7 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                                 let registration = installArmImageWithBindings(
                                   image, directory: directory, file: fileBytes, section: sectionBytes,
                                   memory: memoryBytes, placement: placement,
-                                  imageRole: .ordinary,
+                                  imageRole: role,
                                   importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                                   trustedFeatures: trustedBytes, tls: reservation,
                                   initializerContext: .processMainThread,
@@ -132,10 +140,13 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                                   rollback: rollbackBytes,
                                   protection: protection, signer: &signer, provider: &provider)
                               else { return false }
-                              XCTAssertEqual(Array(outputBuffer), [11, 9])
+                              XCTAssertEqual(Array(outputBuffer), expectedProtectionOutput)
+                              let expectedRange = role == .libTessera
+                                ? placement.range.lowerBound..<(placement.range.lowerBound + 256)
+                                : nil
                               return registration.exceptionTables.trap?.count == 0
                                 && registration.exceptionTables.unwindIndex != nil
-                                && registration.systemCallRange == nil
+                                && registration.systemCallRange == expectedRange
                                 && registration.initializers.count == 0
                                 && registration.initializers.context == .processMainThread
                             }
@@ -255,5 +266,43 @@ final class ArmImageBindingInstallationTests: XCTestCase {
     XCTAssertFalse(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile()))
     XCTAssertEqual(memory, stagedArmImage())
+  }
+
+  private func libTesseraShapedArmFile(profile: Bool) -> [UInt8] {
+    var file = installableArmFile()
+    file[68] = 5  // the one PT_LOAD is executable, never writable here
+    if profile {
+      file[300] = 1  // note 7: system profile
+      file[301] = 1  // note 7: framework kind
+    }
+    return file
+  }
+
+  func testArmLibTesseraRoleRegistersExactSystemCallRangeAtInstall() {
+    // Mirror of the plain-image wiring proof on the AArch64 composition path:
+    // the 256 executable memory bytes at image virtual address zero become
+    // the process system-call range at the final load bias.
+    var memory = [UInt8](repeating: 0xcc, count: 32_768)
+    var provider = ArmProvider()
+    XCTAssertTrue(
+      run(
+        memory: &memory, provider: &provider, install: true,
+        fileOverride: libTesseraShapedArmFile(profile: true),
+        role: .libTessera, profileRange: 300..<302, expectedProtectionOutput: [13, 9]))
+    XCTAssertEqual(armWord(memory, 8), 0x1_0000_0021)
+  }
+
+  func testArmLibTesseraRoleFailsBeforeStagingWithoutSystemFrameworkProfile() {
+    // The identical installable image without the system-framework profile
+    // note is refused by the role check, which runs before validation and
+    // staging: target memory stays byte-identical.
+    var memory = [UInt8](repeating: 0xcc, count: 32_768)
+    let original = memory
+    var provider = ArmProvider()
+    XCTAssertFalse(
+      run(
+        memory: &memory, provider: &provider, install: true,
+        fileOverride: libTesseraShapedArmFile(profile: false), role: .libTessera))
+    XCTAssertEqual(memory, original, "a failed role check stages nothing")
   }
 }

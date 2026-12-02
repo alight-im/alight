@@ -93,12 +93,20 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     install: Bool = false,
     fileOverride: [UInt8]? = nil,
     shortProtectionOutput: Bool = false,
-    placementOverride: ImagePlacementReservation? = nil
+    placementOverride: ImagePlacementReservation? = nil,
+    role: ImageLoadRole = .ordinary,
+    profileRange: Range<Int>? = nil,
+    expectedProtectionOutput: [UInt8] = [11, 9]
   ) -> Bool {
     let file = fileOverride ?? compositionFile()
     let section = CompositionRecords(tlsSymbol: install ? 0 : 128).serialized()
+    let notes = profileRange.map {
+      ImageNotes(
+        buildID: nil, signature: nil, buildIDRecord: nil, signatureRecord: nil,
+        entitlements: nil, train: nil, target: nil, finalizer: nil, profile: $0)
+    }
     let image = InspectedImage(
-      entry: 0, notes: ImageNotes(), programHeaders: install ? 64..<232 : 64..<176,
+      entry: 0, notes: notes ?? ImageNotes(), programHeaders: install ? 64..<232 : 64..<176,
       loaderRecords: nil)
     return file.withUnsafeBytes { fileBytes in
       section.withUnsafeBytes { sectionBytes in
@@ -166,7 +174,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                   let registration = installPlainImageWithBindings(
                                     image, directory: directory, file: fileBytes, section: sectionBytes,
                                     memory: memoryBytes, placement: placement, machine: machine,
-                                    imageRole: .ordinary,
+                                    imageRole: role,
                                     importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                                     trustedFeatures: trustedBytes, tls: reservation,
                                     initializerContext: .loadingThread,
@@ -174,10 +182,13 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                     exceptionScratch: effectiveExceptionScratch,
                                     rollback: rollbackBytes, protection: protection, provider: &provider)
                                 else { return false }
-                                XCTAssertEqual(Array(outputBuffer), [11, 9])
+                                XCTAssertEqual(Array(outputBuffer), expectedProtectionOutput)
+                                let expectedRange = role == .libTessera
+                                  ? placement.range.lowerBound..<(placement.range.lowerBound + 256)
+                                  : nil
                                 return registration.exceptionTables.trap?.count == 0
                                   && registration.exceptionTables.unwindIndex != nil
-                                  && registration.systemCallRange == nil
+                                  && registration.systemCallRange == expectedRange
                                   && registration.initializers.count == 0
                                   && registration.initializers.context == .loadingThread
                               }
@@ -384,4 +395,60 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     XCTAssertFalse(run(memory: &memory, provider: &provider, install: true, fileOverride: noTLS))
     XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 8192))
   }
+
+  private func libTesseraShapedFile(profile: Bool) -> [UInt8] {
+    var file = installableFile()
+    file[68] = 5  // the one PT_LOAD is executable, never writable here
+    if profile {
+      file[300] = 1  // note 7: system profile
+      file[301] = 1  // note 7: framework kind
+    }
+    return file
+  }
+
+  func testLibTesseraRoleRegistersExactSystemCallRangeAtInstall() {
+    // The composition fixture's single PT_LOAD is 256 bytes at image virtual
+    // address zero. Making it executable and adding the system-framework
+    // profile note makes the image a valid LibTessera-shaped input for this
+    // wiring: the registration must carry exactly those memory bytes at the
+    // final bias, computed inside `run` from the placement it made.
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
+    var provider = CompositionProvider()
+    XCTAssertTrue(
+      run(
+        memory: &memory, provider: &provider, install: true,
+        fileOverride: libTesseraShapedFile(profile: true),
+        role: .libTessera, profileRange: 300..<302, expectedProtectionOutput: [13, 9]))
+    XCTAssertEqual(compositionWord(memory, 8), 0x1_0000_0010)
+    XCTAssertEqual(compositionWord(memory, 24), 0x5000)
+  }
+
+  func testLibTesseraRoleFailsBeforeStagingWithoutSystemFrameworkProfile() {
+    // The identical installable image without the system-framework profile
+    // is not LibTessera: the only difference from the positive test is the
+    // note, so the refusal is the role check, and because that check runs
+    // before validation and staging every byte of target memory is untouched.
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
+    let original = memory
+    var provider = CompositionProvider()
+    XCTAssertFalse(
+      run(
+        memory: &memory, provider: &provider, install: true,
+        fileOverride: libTesseraShapedFile(profile: false), role: .libTessera))
+    XCTAssertEqual(memory, original, "a failed role check stages nothing")
+
+    // A second executable PT_LOAD inside the program-header span the
+    // installer sees: role computation rejects split system-library code
+    // before staging, even with the right profile.
+    var splitProvider = CompositionProvider()
+    var splitFile = libTesseraShapedFile(profile: true)
+    splitFile[120] = 1
+    splitFile[124] = 5
+    XCTAssertFalse(
+      run(
+        memory: &memory, provider: &splitProvider, install: true, fileOverride: splitFile,
+        role: .libTessera, profileRange: 300..<302))
+    XCTAssertEqual(memory, original, "split executable code stages nothing")
+  }
+
 }
