@@ -725,4 +725,88 @@ final class PowerScaleBenchmarkTests: XCTestCase {
       large, small * 3,
       "energy battery-scan cost grew from \(small) to \(large) ns per batch when machine capacity grew")
   }
+
+  /// Boot-time table normalization is an in-place heap sort: its per-point
+  /// cost may grow only logarithmically with the number of points being
+  /// normalized, never quadratically like insertion or selection sorting.
+  func testCPUEnergyModelBootSortCostDoesNotBecomeQuadratic() {
+    func measure(_ count: Int) -> UInt64 {
+      var template: [CPUEnergyPoint] = []
+      template.reserveCapacity(count)
+      for index in 0..<count {
+        guard let point = CPUEnergyPoint(
+          frequencyHz: UInt64(count - index) * 100,
+          powerMicrowatts: UInt32((index & 63) + 2))
+        else {
+          XCTFail()
+          return 0
+        }
+        template.append(point)
+      }
+      var points = template
+      var checksum: UInt64 = 0
+      let measured = Self.batches(iterations: 200, batch: 50) { _ in
+        for index in 0..<count { points[index] = template[index] }
+        points.withUnsafeMutableBufferPointer { sortCPUEnergyPoints($0) }
+        checksum &+= UInt64(points[0].powerMicrowatts)
+      }
+      XCTAssertGreaterThan(checksum, 0)
+      return measured.min()! / 50 / UInt64(count)
+    }
+    let small = measure(256)
+    let large = measure(4_096)
+    print("cpu-energy boot sort quiet batches (ns per point): points256=\(small), points4096=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 8,
+      "cpu-energy boot-sort per-point cost grew from \(small) to \(large) ns, beyond a linearithmic bound")
+  }
+
+  /// Certified energy-model lookup is direct to the CPU's range and binary
+  /// search only inside that CPU's static operating-point table. Adding more
+  /// CPUs sharing the same table must not slow the dispatch-frequency path.
+  func testCPUEnergyModelLookupCostDoesNotGrowWithCPUCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      var points: [CPUEnergyPoint] = []
+      for index in 0..<16 {
+        guard let point = CPUEnergyPoint(
+          frequencyHz: UInt64(index + 1) * 100, powerMicrowatts: UInt32(index + 2))
+        else {
+          XCTFail()
+          return 0
+        }
+        points.append(point)
+      }
+      let ranges = [CPUEnergyRange](repeating: CPUEnergyRange(start: 0, count: 16)!, count: capacity)
+      return points.withUnsafeBufferPointer { pointBuffer in
+        ranges.withUnsafeBufferPointer { rangeBuffer in
+          guard let models = CPUEnergyModelSet(points: pointBuffer, ranges: rangeBuffer)
+          else {
+            XCTFail()
+            return 0
+          }
+          var failures = 0
+          var total: UInt64 = 0
+          let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+            let cpu = (iteration * 31) % capacity
+            let frequency = UInt64((iteration & 15) + 1) * 100
+            guard let power = models.powerMicrowatts(cpu: cpu, frequencyHz: frequency)
+            else {
+              failures &+= 1
+              return
+            }
+            total &+= UInt64(power)
+          }
+          XCTAssertEqual(failures, 0)
+          XCTAssertGreaterThan(total, 0)
+          return measured.min()!
+        }
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("cpu-energy lookup quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "cpu-energy lookup cost grew from \(small) to \(large) ns per batch when CPU capacity grew")
+  }
 }

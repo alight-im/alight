@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, thermal bands and scheduler throttling policy, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, thermal bands and scheduler throttling policy, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -31,9 +31,13 @@ The single-writer PowerPageWriter publishes the existing LibTessera §18.1 64-by
 `EnergyLedger` uses fixed process, CPU and driver-counter slots. At dispatch,
 idle and each **observed** frequency change, settle the old interval and bind
 the next accounting context. Use the scheduler's charging context during
-direct IPC donation, not the currently executing server. Supply the calibrated
-microwatts for the actual CPU and operating point; unknown intervals appear as
-unmodelled CPU-ns rather than using an estimated ceiling as a measured rate.
+direct IPC donation, not the currently executing server. `CPUEnergyModelSet`
+validates caller-pinned exact frequency/microwatt operating-point ranges per
+CPU (shared immutable ranges may serve identical CPUs) and looks up the actual
+CPU/frequency by direct index plus binary search. Boot composition may use the
+in-place fixed-storage sort for unordered firmware slices. An observed
+frequency absent from that certified model appears as unmodelled CPU-ns rather
+than being interpolated or using an estimated ceiling as a measured rate.
 
 Bind each GPU, display or radio work context to its retained process at
 creation. Only its authenticated driver channel may report ordered cumulative

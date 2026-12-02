@@ -112,6 +112,18 @@ public struct ArmPsciMachine {
     return true
   }
 
+  /// Re-establish the cold power state after the machine owner has completed
+  /// a real architectural reset of devices and memory. Hot-added CPUs remain
+  /// firmware-present but offline; reset does not destroy their backing. The
+  /// terminal transition is latched until this point so no vCPU can continue
+  /// the pre-reset machine while reset is still incomplete.
+  public mutating func machineDidReset() {
+    terminalEvent = nil
+    for index in poweredOn.indices {
+      poweredOn[index] = present[index] && index < topology.bootCount
+    }
+  }
+
   private static func negativePsci(_ magnitude: Int32) -> UInt64 {
     UInt64(bitPattern: Int64(-Int64(magnitude)))
   }
@@ -152,9 +164,13 @@ public struct ArmPsciMachine {
   }
 
   private mutating func system(
-    _ event: ArmPsciSystemEvent, _ accept: (ArmPsciSystemEvent) -> Bool
+    _ event: ArmPsciSystemEvent, _ accept: (ArmPsciSystemEvent, UInt64) -> Bool
   ) -> ArmPsciReply {
-    guard terminalEvent == nil, accept(event) else {
+    // The backend prepares the exact register-bank value an erroneous resume
+    // would observe before the transition becomes visible. Otherwise a host
+    // failure after acceptance could turn a terminal PSCI transition into an
+    // ambiguous resumed vCPU.
+    guard terminalEvent == nil, accept(event, Self.internalFailure) else {
       return .return(Self.internalFailure)
     }
     terminalEvent = event
@@ -175,7 +191,7 @@ public struct ArmPsciMachine {
     argument3: UInt64,
     startCpu: (Int, UInt64, UInt64) -> Bool,
     stopCpu: (Int) -> Bool,
-    acceptSystem: (ArmPsciSystemEvent) -> Bool
+    acceptSystem: (ArmPsciSystemEvent, UInt64) -> Bool
   ) -> ArmPsciReply {
     guard terminalEvent == nil, cpuIsPoweredOn(cpu) else {
       return .return(Self.internalFailure)

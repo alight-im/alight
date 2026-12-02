@@ -865,6 +865,59 @@ private func withThermalZones<Result>(
   }
 }
 
+@Test func cpuEnergyModelSuppliesExactFrequencyPowerToAccounting() {
+  guard let slow = CPUEnergyPoint(frequencyHz: 100, powerMicrowatts: 4),
+    let fast = CPUEnergyPoint(frequencyHz: 200, powerMicrowatts: 12),
+    let range = CPUEnergyRange(start: 0, count: 2)
+  else {
+    Issue.record("conformance energy model construction failed")
+    return
+  }
+  let points = [slow, fast]
+  let ranges = [range]
+  points.withUnsafeBufferPointer { pointBuffer in
+    ranges.withUnsafeBufferPointer { rangeBuffer in
+      guard let models = CPUEnergyModelSet(points: pointBuffer, ranges: rangeBuffer) else {
+        Issue.record("valid CPU energy model was rejected")
+        return
+      }
+      var accountSlots = [EnergyAccountSlot](repeating: EnergyAccountSlot(), count: 1)
+      var cpuSlots = [EnergyCPUSlot](repeating: EnergyCPUSlot(), count: 1)
+      var counterSlots = [EnergyCounterSlot](repeating: EnergyCounterSlot(), count: 0)
+      accountSlots.withUnsafeMutableBufferPointer { accounts in
+        cpuSlots.withUnsafeMutableBufferPointer { cpus in
+          counterSlots.withUnsafeMutableBufferPointer { counters in
+            guard var ledger = EnergyLedger(
+              id: 2, accounts: accounts, cpus: cpus, counters: counters),
+              let process = ledger.openProcess(at: 0)
+            else {
+              Issue.record("energy ledger rejected fixed storage or a process")
+              return
+            }
+            let started = ledger.switchCPU(
+              0, at: 0, to: process, frequencyHz: 200, energyModels: models)
+            // A frequency absent from the certified table is not interpolated
+            // or charged at a neighbor's rate; its time is explicitly unmodelled.
+            let unmodelled = ledger.switchCPU(
+              0, at: 1_000_000_000, to: process, frequencyHz: 150, energyModels: models)
+            let idled = ledger.switchCPU(
+              0, at: 2_000_000_000, to: nil, frequencyHz: 0, energyModels: models)
+            #expect(started)
+            #expect(unmodelled)
+            #expect(idled)
+            guard let usage = ledger.close(process) else {
+              Issue.record("energy account did not close after the CPU idled")
+              return
+            }
+            #expect(usage.cpu.microjoules == 12)
+            #expect(usage.unmodelledNs == 1_000_000_000)
+          }
+        }
+      }
+    }
+  }
+}
+
 @Test func thermalZoneRegistryUsesProvenanceFreshnessAndHandheldSkin() {
   withThermalZones(4) { zones in
     let firmwarePlatform = zones.register(

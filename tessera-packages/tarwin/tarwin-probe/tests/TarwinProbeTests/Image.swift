@@ -65,7 +65,17 @@ func makeProbeELF(architecture: ProbeArchitecture = .aarch64) -> [UInt8] {
   put64(&bytes, 0x68, 0x10)
   put64(&bytes, 0x70, 0x1000)
 
-  for i in 0..<16 { bytes[0x1000 + i] = UInt8(i + 1) }
+  // Entries at offsets zero and eight both begin with the target architecture's
+  // forward-edge landing pad, so tests can exercise nonzero in-code entries.
+  let pad: [UInt8]
+  switch architecture {
+  case .x64: pad = [0xf3, 0x0f, 0x1e, 0xfa]
+  case .aarch64: pad = [0x5f, 0x24, 0x03, 0xd5]
+  case .rv64: pad = [0x17, 0, 0, 0]
+  }
+  for entry in [0, 8] {
+    for i in pad.indices { bytes[0x1000 + entry + i] = pad[i] }
+  }
   let encoded = encodeProbeManifest(
     hook: .tracepoint, hookIdentifier: 44, architecture: architecture,
     train: ProbeTrainVersion(year: 26, month: 11, week: 1), hardening: probeHardening(for: architecture),
@@ -152,8 +162,27 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
   #expect(parse(bytes) == nil)
 
   bytes = makeProbeELF()
-  put64(&bytes, 24, 0x100f)
+  bytes[0x1000] = 0x90
+  #expect(parse(bytes) == nil)
+
+  bytes = makeProbeELF()
+  put64(&bytes, 24, 0x1008)
   #expect(parse(bytes) != nil)
+
+  // An in-code entry still needs the complete architecture landing pad. A
+  // one-byte tail is file-backed but cannot contain the pad, and fixed-width
+  // targets do not accept an otherwise correct pad at an unaligned byte.
+  bytes = makeProbeELF()
+  put64(&bytes, 24, 0x100f)
+  #expect(parse(bytes) == nil)
+
+  bytes = makeProbeELF()
+  bytes[0x1009] = 0x5f
+  bytes[0x100a] = 0x24
+  bytes[0x100b] = 0x03
+  bytes[0x100c] = 0xd5
+  put64(&bytes, 24, 0x1009)
+  #expect(parse(bytes) == nil)
 
   // The last byte of executable memory is supplied by the file. An entry in
   // zero-filled memory past file bytes is not executable probe code.
