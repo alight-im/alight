@@ -159,4 +159,84 @@ final class SvaTests: XCTestCase {
         invalidateAtc: complete, drainWrites: complete, releasePageTables: complete))
     XCTAssertEqual(domain.verdict(for: request), .noBinding)
   }
+
+  private func makeProof(
+    id: UInt64 = 41, process: UInt64 = 501, group: UInt64 = 9,
+    driver: UInt64 = 101, epoch: UInt64 = 31
+  ) -> SvaConsentProof {
+    guard let proof = SvaConsentProof(
+      id: id, process: process,
+      lease: GroupLease(node: 11, group: group, process: driver, epoch: epoch))
+    else { fatalError("proof construction") }
+    return proof
+  }
+
+  private func bind(
+    _ domain: inout SvaDomain, _ proof: SvaConsentProof,
+    liveLease: GroupLease? = nil,
+    validConsent: SvaConsentProof? = nil
+  ) -> Result<SvaBinding, SvaBindRejection> {
+    let live = liveLease ?? proof.lease
+    let valid = validConsent ?? proof
+    return domain.bind(
+      consent: proof,
+      validateLease: { $0 == live },
+      validateConsent: { $0 == valid },
+      attach: { _ in true })
+  }
+
+  func testBindAuthenticatesExactLiveLeaseAndConsentBeforeAttach() {
+    var domain = makeDomain()
+    let proof = makeProof()
+    var attachCalls = 0
+    let result = domain.bind(
+      consent: proof,
+      validateLease: { lease in
+        XCTAssertEqual(lease, proof.lease)
+        return true
+      },
+      validateConsent: { consent in
+        XCTAssertEqual(consent, proof)
+        return true
+      },
+      attach: { pasid in
+        attachCalls += 1
+        XCTAssertEqual(pasid, 1)
+        return true
+      })
+    guard case .success(let binding) = result else { return XCTFail("authenticated bind refused") }
+    XCTAssertEqual(attachCalls, 1)
+    XCTAssertEqual(binding.process, 501)
+    XCTAssertEqual(binding.consent, proof)
+    XCTAssertEqual(domain.binding(forConsent: 41), binding)
+  }
+
+  func testBindRefusesForeignGroupStaleLeaseAndForgedConsentWithoutAttach() {
+    var domain = makeDomain()
+    let foreign = makeProof(group: 10)
+    XCTAssertEqual(bind(&domain, foreign), .failure(.consentOutsideDomain))
+
+    let stale = makeProof(epoch: 30)
+    XCTAssertEqual(
+      bind(&domain, stale, liveLease: makeProof(epoch: 31).lease), .failure(.leaseNotLive))
+
+    let forgedID = makeProof(id: 42)
+    XCTAssertEqual(
+      bind(&domain, forgedID, validConsent: makeProof(id: 43)), .failure(.consentInvalid))
+    XCTAssertTrue(domain.isEmpty)
+  }
+
+  func testRetirementDropsExactConsentLookup() {
+    var domain = makeDomain()
+    let proof = makeProof()
+    guard case .success(let binding) = bind(&domain, proof) else { return XCTFail("bind") }
+    XCTAssertEqual(domain.binding(forConsent: proof.id), binding)
+    let done: (UInt64, UInt32) -> SvaCompletion = { _, _ in .complete }
+    XCTAssertTrue(
+      domain.retire(
+        pasid: binding.pasid, stopRequests: done, detach: done, invalidateIotlb: done,
+        invalidateAtc: done, drainWrites: done, releasePageTables: done))
+    XCTAssertNil(domain.binding(forConsent: proof.id))
+    XCTAssertNil(domain.binding(forProcess: proof.process))
+  }
 }

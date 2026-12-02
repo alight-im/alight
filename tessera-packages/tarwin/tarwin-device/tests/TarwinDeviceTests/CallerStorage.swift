@@ -303,8 +303,9 @@ final class CallerStorageTests: XCTestCase {
     XCTAssertEqual(domain.binding(forProcess: 13), next)
   }
 
-  /// A page request names a PASID and a bind names a process; neither may
-  /// walk the domain's bindings.
+  /// A page request names a PASID, a bind names a process and consent
+  /// revocation names its exact identifier; none may walk the domain's
+  /// bindings.
   func testSvaLookupBenchmarkIsFlatInBindings() {
     func measure(_ bindings: UInt64) -> UInt64 {
       var domain = SvaDomain(group: 4, capacity: SvaDomain.maximumCapacity)!
@@ -313,7 +314,8 @@ final class CallerStorageTests: XCTestCase {
         for round in 0..<60_000 as Range<UInt64> {
           let process = (1 + round % 8) &* 0x9e37
           guard let binding = domain.binding(forProcess: process),
-            domain.binding(forPasid: binding.pasid) != nil
+            domain.binding(forPasid: binding.pasid) != nil,
+            domain.binding(forConsent: binding.consent.id) != nil
           else { preconditionFailure("binding lost") }
         }
       }
