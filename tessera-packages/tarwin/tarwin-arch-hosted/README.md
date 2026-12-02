@@ -52,6 +52,23 @@ deallocates it exactly once. Ordered descriptors are exposed as such, while
 unsupported flavors are still destroyed as invalid rather than exposing bytes
 or rights without their ownership.
 
+Mach port lifecycle notifications are primitive owned messages rather than
+side-channel polling. `requestNotification` arms no-senders for a receive
+right, or dead-name and send-possible for a send or send-once right, moving a
+fresh send-once notification right into Mach and releasing any replaced
+request exactly once. Mach keeps dead-name and send-possible in one request
+slot per send right, so arming one replaces the other;
+`cancelSendRightNotification` cancels either form while
+`cancelNoSendersNotification` cancels the receive-right request. Releasing a
+replaced or cancelled send-once right can itself queue Mach's automatic
+send-once notification; callers must drain it rather than treating every
+notification-port message as the armed event. Received
+messages decode `HostMachPortNotification` exactly: no-senders carries the
+make-send count, send-possible, dead-name and port-deleted carry the port
+name, port-destroyed carries its receive right as the message's owned port
+descriptor, and an unused reply right's automatic send-once notification is
+`.sendOnce` with an empty payload.
+
 `HostMemory` adopts exactly one Mach memory-entry send reference. Anonymous
 entries are page-rounded and carry a maximum access; with `purgeable` they
 are XNU purgeable objects. Entries captured from an existing mapping either
