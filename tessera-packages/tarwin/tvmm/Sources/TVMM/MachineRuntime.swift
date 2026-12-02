@@ -270,6 +270,32 @@ public final class TvmmMachineRuntime {
     return true
   }
 
+  /// Program boot vCPU 0 with one already installed direct-boot entry. The
+  /// runtime's serialized lane is the only place that can pair the machine's
+  /// architecture with the handoff argument state; the backend then owns the
+  /// architectural mode, cache, MMU and secondary-CPU facts section 6.6 assigns
+  /// to entry preparation. False means no initial entry was committed.
+  public func prepareInitialBoot(entry: UInt64, state: TarwinBootEntryState) -> Bool {
+    let architectureMatches: Bool
+    switch (topology.architecture, state) {
+    case (.aarch64, .aarch64), (.x64, .x64), (.rv64, .rv64):
+      architectureMatches = true
+    default:
+      architectureMatches = false
+    }
+    guard architectureMatches, cpus.indices.contains(0),
+      let bootCpu = cpus[0] as? TvmmInitialBootCpuBackend
+    else { return false }
+    return bootCpu.prepareInitialBoot(entry: entry, state: state)
+  }
+
+  /// Program boot vCPU 0 from one installer-produced direct boot. Accepting
+  /// only the installer result keeps the entry address and handoff argument
+  /// state tied to the exact bytes admitted into guest memory.
+  public func prepareInitialBoot(_ install: TvmmDirectBootInstall) -> Bool {
+    prepareInitialBoot(entry: install.kernelEntry, state: install.entryState)
+  }
+
   /// Reset only the CPU power control plane after the machine owner has
   /// completed the architectural reset of devices and memory. Until that call
   /// a terminal PSCI transition remains latched, so an early re-entry cannot
