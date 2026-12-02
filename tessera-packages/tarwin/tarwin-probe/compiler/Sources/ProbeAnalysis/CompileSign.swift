@@ -4,6 +4,7 @@ public enum ProbeCompileSignResult {
   case signed(cost: UInt64, imageBytes: UInt64, signatureBytes: UInt64)
   case analysisFailed(AnalysisFailure)
   case artifactInvalid
+  case bindingMismatch
   case manifestInvalid
   case imageInvalid
   case signingFailed
@@ -17,7 +18,7 @@ public enum ProbeCompileSignResult {
 /// caller's output writers. Output storage can still fail partway through the
 /// final copy; any result other than `signed` means the caller must destroy
 /// both partial outputs and present no artifact to the kernel.
-public func compileAndSignVerifiedProbeImage(
+func compileAndSignVerifiedProbeImage(
   terms: [ProbeTerm], hook: ProbeHook, hookIdentifier: UInt64,
   maps: [ProbeMapShape], architecture: ProbeArchitecture, train: ProbeTrainVersion,
   hardening: UInt64,
@@ -84,10 +85,13 @@ public func compileAndSignVerifiedProbeImage(
     cost: cost, imageBytes: imageBytes, signatureBytes: ProbeDeviceSignatureLayout.bytes)
 }
 
-/// Decode a canonical compiler verification artifact and run the complete
-/// compile/sign pipeline. The artifact is evidence input, not authority: every
-/// term is analyzed again before manifest emission, and signing happens only
-/// after the emitted ELF exists.
+/// Decode a bound canonical compiler verification artifact and run the
+/// complete compile/sign pipeline. The artifact is evidence input, not
+/// authority: its compile-input binding is recomputed over the canonical term
+/// prefix and exact native-code/compile facts, every term is analyzed again
+/// before manifest emission, and signing happens only after the emitted ELF
+/// exists. An unbound artifact or a binding mismatch reaches neither emission
+/// nor a private-key operation.
 public func compileAndSignVerifiedProbeArtifact(
   artifactLength: UInt64, artifactByte: (UInt64) -> UInt8,
   hook: ProbeHook, hookIdentifier: UInt64,
@@ -100,12 +104,52 @@ public func compileAndSignVerifiedProbeArtifact(
   writeImage: (UInt64, UInt8) -> Bool,
   writeSignature: (UInt64, UInt8) -> Bool
 ) -> ProbeCompileSignResult {
-  guard let terms = parseProbeVerificationArtifact(length: artifactLength, byte: artifactByte)
+  // Copy both variable-length inputs exactly once. The digest, ELF emission
+  // and signing input must describe the same bytes even if the caller's
+  // accessors are unstable or side-effecting; evidence consistency cannot be
+  // established by reading mutable input twice. The artifact itself is bounded
+  // by the TPVF term limit, and the ELF plan is validated before the native
+  // code copy so malformed scalar sizes do not become allocation sizes.
+  guard artifactLength <= UInt64(Int.max),
+    let unboundMaximum = ProbeVerificationArtifactLayout.bytes(
+      terms: ProbeVerificationArtifactLayout.maxTerms),
+    artifactLength <= unboundMaximum + ProbeVerificationArtifactLayout.bindingBytes
   else { return .artifactInvalid }
-  return compileAndSignVerifiedProbeImage(
-    terms: terms, hook: hook, hookIdentifier: hookIdentifier,
+  var artifactBytes = [UInt8](repeating: 0, count: Int(artifactLength))
+  var copyIndex: UInt64 = 0
+  while copyIndex < artifactLength {
+    artifactBytes[Int(copyIndex)] = artifactByte(copyIndex)
+    copyIndex += 1
+  }
+
+  guard elfFlags == 0, maps.count <= 64 else { return .manifestInvalid }
+  let manifestBytes = ProbeManifestLayout.headerBytes
+    + UInt64(maps.count) * ProbeManifestLayout.mapBytes
+  guard let inputPlan = planProbeELFImage(
+    codeBytes: codeBytes, entryOffset: entryOffset, manifestBytes: manifestBytes),
+    inputPlan.imageBytes <= UInt64(Int.max), codeBytes <= UInt64(Int.max)
+  else { return .imageInvalid }
+  var inputCode = [UInt8](repeating: 0, count: Int(codeBytes))
+  copyIndex = 0
+  while copyIndex < codeBytes {
+    inputCode[Int(copyIndex)] = codeByte(copyIndex)
+    copyIndex += 1
+  }
+
+  guard let artifact = parseBoundProbeVerificationArtifact(
+    length: artifactLength, byte: { artifactBytes[Int($0)] })
+  else { return .artifactInvalid }
+  guard let expectedBinding = probeCompileBindingDigest(
+    artifactLength: artifact.unboundLength, artifactByte: { artifactBytes[Int($0)] },
+    hook: hook, hookIdentifier: hookIdentifier,
     maps: maps, architecture: architecture, train: train, hardening: hardening,
-    codeBytes: codeBytes, codeByte: codeByte, entryOffset: entryOffset,
+    codeBytes: codeBytes, codeByte: { inputCode[Int($0)] }, entryOffset: entryOffset)
+  else { return .artifactInvalid }
+  guard expectedBinding == artifact.binding else { return .bindingMismatch }
+  return compileAndSignVerifiedProbeImage(
+    terms: artifact.terms, hook: hook, hookIdentifier: hookIdentifier,
+    maps: maps, architecture: architecture, train: train, hardening: hardening,
+    codeBytes: codeBytes, codeByte: { inputCode[Int($0)] }, entryOffset: entryOffset,
     elfFlags: elfFlags,
     ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign,
     writeImage: writeImage, writeSignature: writeSignature)

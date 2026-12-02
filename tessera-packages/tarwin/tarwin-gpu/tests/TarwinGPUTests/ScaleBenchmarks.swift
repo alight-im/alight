@@ -556,4 +556,54 @@ final class GpuScaleBenchmarkTests: XCTestCase {
     }
   }
 
+  func testCompletionOrderLifecycleCostDoesNotGrowAtScale() {
+    var recordStorage = [GpuCompletionRecord](repeating: GpuCompletionRecord(), count: 64)
+    recordStorage.withUnsafeMutableBufferPointer { records in
+      guard var order = GpuCompletionOrder(storage: records)
+      else {
+        XCTFail("valid completion-order storage rejected")
+        return
+      }
+      let liveCount = 32
+      var liveSequences = [UInt64]()
+      liveSequences.reserveCapacity(liveCount)
+      var nextTimeline: UInt64 = 1
+      for _ in 0..<liveCount {
+        let admission = order.submit(signalValue: nextTimeline)
+        XCTAssertEqual(admission.status, .admitted)
+        liveSequences.append(admission.sequence)
+        nextTimeline += 1
+      }
+
+      let iterations = 4000
+      let batch = 500
+      var batchTimes: [UInt64] = []
+      var failures = 0
+      var publishedEvidence: UInt64 = 0
+      var start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        let slot = iteration % liveCount
+        let update = order.complete(sequence: liveSequences[slot], terminal: .finished) { event in
+          publishedEvidence &+= event.sequence
+        }
+        if update.status != .published || update.publishedCount != 1 { failures &+= 1 }
+        let admission = order.submit(signalValue: nextTimeline)
+        if admission.status != .admitted { failures &+= 1 }
+        liveSequences[slot] = admission.sequence
+        nextTimeline += 1
+        if (iteration + 1) % batch == 0 {
+          let end = Self.nanoseconds()
+          batchTimes.append(end - start)
+          start = end
+        }
+      }
+      XCTAssertEqual(failures, 0)
+      XCTAssertGreaterThan(publishedEvidence, 0)
+      XCTAssertEqual(order.outstandingCount, liveCount)
+      Self.checkScale(
+        batchTimes, batch: batch, iterations: iterations,
+        "completion-order publish+submit")
+    }
+  }
+
 }
