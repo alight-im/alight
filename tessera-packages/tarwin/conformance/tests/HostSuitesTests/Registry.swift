@@ -1,0 +1,180 @@
+import Foundation
+import Testing
+
+@testable import Acceptance
+@testable import HostSuites
+
+private func tarwinRoot() -> URL {
+  URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()  // HostSuitesTests
+    .deletingLastPathComponent()  // tests
+    .deletingLastPathComponent()  // conformance
+    .deletingLastPathComponent()  // tarwin
+}
+
+@Test func registryNamesAreUniqueAndUseKnownSuites() {
+  let ids = hostSuiteEntries.map(\.id)
+  #expect(Set(ids).count == ids.count)
+  #expect(Set(hostSuiteNames).count == hostSuiteNames.count)
+  for entry in hostSuiteEntries {
+    #expect(hostSuiteNames.contains(entry.suite))
+    for suite in entry.additionalSuites { #expect(hostSuiteNames.contains(suite)) }
+    #expect(!entry.packagePath.isEmpty)
+    #expect(!entry.filter.isEmpty)
+    #expect(!entry.relatedCases.isEmpty)
+    #expect(Set(entry.relatedCases).count == entry.relatedCases.count)
+  }
+  for suite in hostSuiteNames {
+    #expect(!hostSuiteEntries(suite: suite).isEmpty)
+  }
+}
+
+@Test func registryTracesOnlyToCataloguedAcceptanceCases() {
+  var catalog = Set(cases())
+  for arch in ["aarch64", "x64", "rv64"] {
+    catalog.formUnion(platformCases(arch, backend: nil))
+  }
+  catalog.formUnion(nativeStorageCases(nil))
+  catalog.formUnion(["hv.nested", "hv.reject-nested", "hv.confidential-attestation", "hv.reject-confidential"])
+  for entry in hostSuiteEntries {
+    for key in entry.relatedCases {
+      #expect(catalog.contains(key), Comment(rawValue: "\(entry.id): \(key)"))
+    }
+  }
+}
+
+@Test func registryPackageAndTargetWiringExists() throws {
+  let root = tarwinRoot()
+  for entry in hostSuiteEntries {
+    let package = root.appendingPathComponent(entry.packagePath)
+    let manifest = package.appendingPathComponent("Package.swift")
+    #expect(FileManager.default.fileExists(atPath: manifest.path), Comment(rawValue: entry.id))
+    let text = try String(contentsOf: manifest, encoding: .utf8)
+    let pattern = "\\.testTarget\\s*\\(\\s*name:\\s*\"" + NSRegularExpression.escapedPattern(for: entry.filter) + "\""
+    let expression = try NSRegularExpression(pattern: pattern)
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    #expect(
+      expression.firstMatch(in: text, range: range) != nil,
+      Comment(rawValue: "\(entry.id): \(entry.filter)"))
+  }
+}
+
+@Test func registryCoversEverySubsystemSwiftPMTestTarget() throws {
+  let root = tarwinRoot()
+  let harnessSelfTests: Set<String> = [
+    "AcceptanceTests", "HostSuitesTests", "ProcessControlTests", "QemuMatrixTests",
+  ]
+  // Coverage is package,target pair exact. Two packages may use the same
+  // conventional test-target name; wiring one must never make the other
+  // disappear from the backlog.
+  let wired = Set(hostSuiteEntries.map { $0.packagePath + ":" + $0.filter })
+  let expression = try NSRegularExpression(pattern: "\\.testTarget\\s*\\(\\s*name:\\s*\"([^\"]+)\"")
+  var missing: [String] = []
+  guard
+    let enumerator = FileManager.default.enumerator(
+      at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+  else {
+    Issue.record("cannot enumerate tarwin packages")
+    return
+  }
+  for case let manifest as URL in enumerator where manifest.lastPathComponent == "Package.swift" {
+    let text = try String(contentsOf: manifest, encoding: .utf8)
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    let package = manifest.deletingLastPathComponent().path.replacingOccurrences(
+      of: root.path + "/", with: "")
+    for match in expression.matches(in: text, range: range) {
+      guard let nameRange = Range(match.range(at: 1), in: text) else { continue }
+      let name = String(text[nameRange])
+      if !wired.contains(package + ":" + name), !harnessSelfTests.contains(name) {
+        missing.append(package + ":" + name)
+      }
+    }
+  }
+  #expect(missing.isEmpty, Comment(rawValue: missing.sorted().joined(separator: ",")))
+}
+
+@Test func argumentParsingSelectsEntriesAndSuitesWithoutDuplicates() {
+  guard case .run(let root, let output, let entries) = parseHostSuiteArguments([
+    "/tarwin", "/out", "--suite", "objects-ipc", "--entry", "objects.core", "--entry",
+    "syscall.core",
+  ])
+  else {
+    Issue.record("expected run invocation")
+    return
+  }
+  #expect(root == "/tarwin")
+  #expect(output == "/out")
+  #expect(entries.contains { $0.id == "objects.core" })
+  #expect(entries.contains { $0.id == "syscall.core" })
+  #expect(entries.filter { $0.id == "objects.core" }.count == 1)
+  #expect(parseHostSuiteArguments(["--list"]) == .list)
+  if case .usage = parseHostSuiteArguments(["/tarwin", "/out", "--suite", "missing"]) {
+    return
+  }
+  Issue.record("unknown suite must be a usage error")
+}
+
+@Test func allSelectionIncludesEveryRegisteredEntry() {
+  guard case .run(_, _, let entries) = parseHostSuiteArguments(["/tarwin", "/out", "--all"])
+  else {
+    Issue.record("expected all run invocation")
+    return
+  }
+  #expect(entries.count == hostSuiteEntries.count)
+  #expect(Set(entries.map(\.id)) == Set(hostSuiteEntries.map(\.id)))
+}
+
+@Test func swiftTestCountRequiresAnActualRun() {
+  #expect(swiftTestRunCount(in: "✔ Test run with 21 tests in 0 suites passed after 1.0 seconds.") == 21)
+  #expect(
+    swiftTestRunCount(
+      in: "✔ Test run with 2 tests passed after 1.0 seconds.\n✔ Test run with 3 tests passed after 1.0 seconds.")
+      == 5)
+  #expect(swiftTestRunCount(in: "✔ Test run with 0 tests in 0 suites passed after 0.0 seconds.") == 0)
+  #expect(swiftTestRunCount(in: "build complete") == nil)
+  #expect(swiftTestRunCount(in: "Test run with 2 tests in 0 suites passed after 1.0 seconds.") == nil)
+  #expect(swiftTestRunCount(in: "Executed 2 tests, with 0 failures in 0.1 seconds") == nil)
+  #expect(swiftTestRunCount(in: "✔ Test run with ١٢ tests in 0 suites passed after 1.0 seconds.") == nil)
+  #expect(
+    swiftTestRunCount(
+      in: "✔ Test run with 999999999999999999999999999999999999999 tests in 0 suites passed after 1.0 seconds.")
+      == nil)
+}
+
+@Test func xctestRunCountComesFromTheFinalAggregateNotPerSuiteLines() {
+  let log = """
+    Test Suite 'ProcessTests' passed at 2026-12-02 01:10:37.154
+    \t Executed 7 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+    Test Suite 'ResourceAndEntitlementTests' passed at 2026-12-02 01:10:37.155
+    \t Executed 2 tests, with 0 failures (0 unexpected) in 0.0 (0.0) seconds
+    Test Suite 'Selected tests' passed at 2026-12-02 01:10:37.168
+    \t Executed 39 tests, with 0 failures (0 unexpected) in 0.736 (0.736) seconds
+    """
+  #expect(swiftTestRunCount(in: log) == 39)
+  let failed = """
+    Test Suite 'Selected tests' failed at 2026-12-02 01:10:37.168
+    \t Executed 12 tests, with 1 failure (0 unexpected) in 0.1 (0.1) seconds
+    """
+  #expect(swiftTestRunCount(in: failed) == 12)
+  let empty = """
+    Test Suite 'Selected tests' passed at 2026-12-02 01:10:37.168
+    \t Executed 0 tests, with 0 failures (0 unexpected) in 0.0 (0.0) seconds
+    """
+  #expect(swiftTestRunCount(in: empty) == 0)
+}
+
+@Test func mixedFrameworkRunCountAddsBothFormats() {
+  let log = """
+    Test Suite 'Selected tests' passed at 2026-12-02 01:10:37.168
+    \t Executed 39 tests, with 0 failures (0 unexpected) in 0.736 (0.736) seconds
+    ✔ Test run with 4 tests in 0 suites passed after 0.001 seconds.
+    """
+  #expect(swiftTestRunCount(in: log) == 43)
+}
+
+@Test func skippedTestsAreNotHostedEvidence() {
+  #expect(swiftTestHasSkippedTests(in: "➜ Test externalReference() skipped: \"fixture missing\""))
+  #expect(swiftTestHasSkippedTests(in: "Test Case '-[FATTests.Volume testExternal]' skipped (0.001 seconds)."))
+  #expect(!swiftTestHasSkippedTests(in: "✔ Test run with 2 tests in 0 suites passed after 0.1 seconds."))
+  #expect(!swiftTestHasSkippedTests(in: "✔ Test logFilterSkipsWork() passed after 0.001 seconds."))
+}

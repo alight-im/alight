@@ -3,6 +3,8 @@ import Testing
 
 @testable import ProbeAnalysis
 
+private let x64ProbeHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
+
 private let compileSignTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
 private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
 
@@ -16,7 +18,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
   var signedMessages: [[UInt8]] = []
   let result = compileAndSignVerifiedProbeImage(
     terms: terms, hook: .tracepoint, hookIdentifier: 77,
-    maps: [shape], architecture: .x64, train: compileSignTrain, hardening: 0x5a5,
+    maps: [shape], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3, elfFlags: 0,
     ed25519Sign: { message in
@@ -63,7 +65,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
     length: imageBytes, architecture: .x64, read: { image[Int($0)] }),
     let manifest = parseProbeManifest(
       layout.manifestLength, { image[Int(layout.manifestOffset + $0)] },
-      architecture: .x64, hardening: 0x5a5, train: compileSignTrain)
+      architecture: .x64, hardening: x64ProbeHardening, train: compileSignTrain)
   else {
     Issue.record("signed image does not parse")
     return
@@ -79,7 +81,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
   var signCalls = 0
   let rejected = compileAndSignVerifiedProbeImage(
     terms: [.recursiveCall], hook: .tracepoint, hookIdentifier: 77,
-    maps: [], architecture: .x64, train: compileSignTrain, hardening: 0x5a5,
+    maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3, elfFlags: 0,
     ed25519Sign: { _ in
@@ -107,7 +109,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
 
   let unsigned = compileAndSignVerifiedProbeImage(
     terms: [.definedScalar], hook: .tracepoint, hookIdentifier: 77,
-    maps: [], architecture: .x64, train: compileSignTrain, hardening: 0x5a5,
+    maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3, elfFlags: 0,
     ed25519Sign: { _ in [UInt8](repeating: 0, count: 64) },
@@ -133,7 +135,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
     var signatureBytes = 0
     let result = compileAndSignVerifiedProbeImage(
       terms: [.definedScalar], hook: .tracepoint, hookIdentifier: 77,
-      maps: [], architecture: .x64, train: compileSignTrain, hardening: 0x5a5,
+      maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
       codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
       entryOffset: 3, elfFlags: 0,
       ed25519Sign: { _ in [UInt8](repeating: 0x45, count: 64) },
@@ -181,7 +183,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
   let result = compileAndSignVerifiedProbeArtifact(
     artifactLength: artifactLength, artifactByte: { artifact[Int($0)] },
     hook: .tracepoint, hookIdentifier: 77,
-    maps: [], architecture: .x64, train: compileSignTrain, hardening: 0,
+    maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3, elfFlags: 0,
     ed25519Sign: { _ in
@@ -215,7 +217,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
   let invalid = compileAndSignVerifiedProbeArtifact(
     artifactLength: artifactLength, artifactByte: { artifact[Int($0)] },
     hook: .tracepoint, hookIdentifier: 77,
-    maps: [], architecture: .x64, train: compileSignTrain, hardening: 0,
+    maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3, elfFlags: 0,
     ed25519Sign: { _ in

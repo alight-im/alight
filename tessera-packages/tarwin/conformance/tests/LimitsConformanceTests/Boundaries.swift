@@ -1,18 +1,21 @@
 import TarwinHV
 import TarwinIPC
+import TarwinIPCChannels
+import TarwinMM
 import TarwinObject
 import TarwinProbe
+import TarwinTaskCore
 import TarwinTime
 import Testing
 
 private func makesCompletionPort(_ storage: UnsafeMutableBufferPointer<PortSlot>) -> Bool {
-  guard var port = CompletionPort(storage: storage) else { return false }
+  guard let port = CompletionPort(storage: storage) else { return false }
   _ = port.readable
   return true
 }
 
 private func makesTimerQueue(_ storage: UnsafeMutableBufferPointer<TimerSlot>) -> Bool {
-  guard var queue = OneShotTimers(storage: storage, identity: 1, domain: .monotonic, wakesSystem: false)
+  guard let queue = OneShotTimers(storage: storage, identity: 1, domain: .monotonic, wakesSystem: false)
   else { return false }
   _ = queue.count
   return true
@@ -30,6 +33,45 @@ private func makesTimerQueue(_ storage: UnsafeMutableBufferPointer<TimerSlot>) -
   #expect(channelMessageFits(65_536, 64))
   #expect(!channelMessageFits(65_537, 64))
   #expect(!channelMessageFits(65_536, 65))
+}
+
+private func channelQueueAdmits(storageCount: Int) -> Bool {
+  let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: storageCount)
+  lengths.initialize(repeating: ChannelSize())
+  defer {
+    lengths.deinitialize()
+    lengths.deallocate()
+  }
+  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 1, alignment: 1)
+  defer { payload.deallocate() }
+  let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: storageCount * 64)
+  defer { grants.deallocate() }
+  guard let queue = ChannelQueue(lengths: lengths, bytes: payload, grants: grants) else {
+    return false
+  }
+  return queue.count == 0 && queue.writable
+}
+
+@Test func channelQueueDefaultLimitIsSpecExact() {
+  #expect(ChannelQueue.maxMessages == 1_024)
+  #expect(channelQueueAdmits(storageCount: 1))
+  #expect(channelQueueAdmits(storageCount: 1_024))
+  #expect(!channelQueueAdmits(storageCount: 1_025))
+}
+
+@Test func portPendingPacketLimitIsSpecExact() {
+  var boundary = PortCredits(capacity: 65_536, pending: 0, available: 0)
+  #expect(boundary.free() == 65_536)
+  let reservedAtBoundary = boundary.reserve()
+  #expect(reservedAtBoundary)
+  #expect(boundary.free() == 65_535)
+
+  var beyond = PortCredits(capacity: 65_537, pending: 0, available: 0)
+  #expect(beyond.free() == 0)
+  let reservedBeyond = beyond.reserve()
+  let postedBeyond = beyond.postUser()
+  #expect(!reservedBeyond)
+  #expect(!postedBeyond)
 }
 
 @Test func ringEntryRangeAndPowerOfTwoRuleAreSpecExact() {
@@ -91,4 +133,97 @@ private func makesTimerQueue(_ storage: UnsafeMutableBufferPointer<TimerSlot>) -
   #expect(validMap(atBoundary, 1, 16_777_216))
   let beyond = ProbeMapShape(kind: .arrayMap, capacity: 16_777_217, elementSize: 1)
   #expect(!validMap(beyond, 1, .max))
+}
+
+@Test func cpuAndPhysicalMemoryLimitsAreSpecExact() {
+  #expect(physicalMemoryAddressLimit == 4_503_599_627_370_496)
+  let exactEnd = [
+    PhysicalMemoryMapEntry(
+      base: physicalMemoryAddressLimit - 4096, length: 4096, kind: .usable)
+  ]
+  exactEnd.withUnsafeBufferPointer { entries in
+    #expect(validPhysicalMemoryMap(entries))
+  }
+  let pastEnd = [
+    PhysicalMemoryMapEntry(
+      base: physicalMemoryAddressLimit - 4096, length: 8192, kind: .usable)
+  ]
+  pastEnd.withUnsafeBufferPointer { entries in
+    #expect(!validPhysicalMemoryMap(entries))
+  }
+  let startingPastLimit = [
+    PhysicalMemoryMapEntry(base: physicalMemoryAddressLimit, length: 4096, kind: .usable)
+  ]
+  startingPastLimit.withUnsafeBufferPointer { entries in
+    #expect(!validPhysicalMemoryMap(entries))
+  }
+
+  func kernelStackTableAdmits(
+    _ cpuCount: Int, slots: UnsafeMutableBufferPointer<KernelStackSlot>
+  ) -> Bool {
+    guard let table = KernelStackTable(slots: slots, architecture: .x64, cpuCount: cpuCount)
+    else { return false }
+    return table.cpuCount == cpuCount
+  }
+  var stackSlots = [KernelStackSlot](repeating: KernelStackSlot(), count: 1)
+  stackSlots.withUnsafeMutableBufferPointer { slots in
+    #expect(kernelStackTableAdmits(4096, slots: slots))
+    #expect(!kernelStackTableAdmits(4097, slots: slots))
+  }
+}
+
+private func limitJobPolicy(
+  processes: UInt32, threads: UInt32, handles: UInt32
+) -> JobPolicy {
+  JobPolicy(
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: .max, cpuLimitPpb: 1_000_000_000,
+    cpuWindowNS: 1, ioCeiling: .max, maximumProcesses: processes,
+    maximumThreadsPerProcess: threads, maximumHandlesPerProcess: handles,
+    entitlementCeiling: .max, killOnClose: false)!
+}
+
+@Test func systemProcessLimitIsExactAndCleansUpWithoutPartialAdmission() {
+  var storage = [JobSlot](repeating: JobSlot(), count: 1)
+  storage.withUnsafeMutableBufferPointer { buffer in
+    var table = JobTable(storage: buffer)
+    let policy = limitJobPolicy(processes: 1_048_576, threads: 65_536, handles: 1_048_576)
+    let rootCreated = table.createRoot(id: 1, policy: policy)
+    #expect(rootCreated)
+
+    var admitted = 0
+    while admitted < 1_048_576 {
+      guard table.addProcess(to: 1, initialFootprint: 0) else { break }
+      admitted += 1
+    }
+    #expect(admitted == 1_048_576)
+    let beyondAdmission = table.addProcess(to: 1, initialFootprint: 0)
+    #expect(!beyondAdmission)
+
+    var removed = 0
+    while removed < 1_048_576 {
+      guard table.removeProcess(from: 1, finalFootprint: 0) else { break }
+      removed += 1
+    }
+    #expect(removed == 1_048_576)
+    let beyondRemoval = table.removeProcess(from: 1, finalFootprint: 0)
+    #expect(!beyondRemoval)
+  }
+}
+
+@Test func threadAndHandleJobPolicyLimitsAreSpecExact() {
+  func admissionIsExact(threads: UInt32, handles: UInt32) -> Bool {
+    var storage = [JobSlot](repeating: JobSlot(), count: 1)
+    return storage.withUnsafeMutableBufferPointer { buffer in
+      var table = JobTable(storage: buffer)
+      let policy = limitJobPolicy(processes: 1_048_576, threads: threads, handles: handles)
+      guard table.createRoot(id: 1, policy: policy) else { return false }
+      return table.canCreateThread(in: 1, existingThreadsInProcess: threads - 1)
+        && !table.canCreateThread(in: 1, existingThreadsInProcess: threads)
+        && table.canInstallHandle(in: 1, existingHandlesInProcess: handles - 1)
+        && !table.canInstallHandle(in: 1, existingHandlesInProcess: handles)
+    }
+  }
+
+  #expect(admissionIsExact(threads: 8_192, handles: 65_536))
+  #expect(admissionIsExact(threads: 65_536, handles: 1_048_576))
 }

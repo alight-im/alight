@@ -3,6 +3,8 @@ import Testing
 
 @testable import ProbeAnalysis
 
+private let x64ProbeHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
+
 private let emissionTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
 
 private func emissionName(_ result: ProbeManifestEmission) -> String {
@@ -25,7 +27,7 @@ private func emissionName(_ result: ProbeManifestEmission) -> String {
   var output = [UInt8](repeating: 0, count: 64)
   let result = emitVerifiedProbeManifest(
     terms: [.mapLoad(access)], hook: .tracepoint, hookIdentifier: 5, maps: [array],
-    architecture: .x64, train: emissionTrain, hardening: 0x33,
+    architecture: .x64, train: emissionTrain, hardening: x64ProbeHardening,
     write: { at, byte in
       output[Int(at)] = byte
       return true
@@ -36,7 +38,7 @@ private func emissionName(_ result: ProbeManifestEmission) -> String {
   }
   #expect(cost == 1)
   guard let parsed = parseProbeManifest(
-    64, { output[Int($0)] }, architecture: .x64, hardening: 0x33, train: emissionTrain)
+    64, { output[Int($0)] }, architecture: .x64, hardening: x64ProbeHardening, train: emissionTrain)
   else {
     Issue.record("parse")
     return
@@ -50,7 +52,7 @@ private func emissionName(_ result: ProbeManifestEmission) -> String {
   var writes = 0
   let rejected = emitVerifiedProbeManifest(
     terms: [.helper(.redirect)], hook: .endpoint, hookIdentifier: 5, maps: [],
-    architecture: .x64, train: emissionTrain, hardening: 0x33,
+    architecture: .x64, train: emissionTrain, hardening: x64ProbeHardening,
     write: { _, _ in
       writes += 1
       return true
@@ -60,7 +62,7 @@ private func emissionName(_ result: ProbeManifestEmission) -> String {
   let invalidMap = ProbeMapShape(kind: .ring, capacity: 3, elementSize: 8)
   let invalid = emitVerifiedProbeManifest(
     terms: [.definedScalar], hook: .tracepoint, hookIdentifier: 5, maps: [invalidMap],
-    architecture: .x64, train: emissionTrain, hardening: 0x33,
+    architecture: .x64, train: emissionTrain, hardening: x64ProbeHardening,
     write: { _, _ in true })
   #expect(emissionName(invalid) == "manifestInvalid")
 }

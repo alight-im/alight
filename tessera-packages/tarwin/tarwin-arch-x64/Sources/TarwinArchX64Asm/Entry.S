@@ -1,0 +1,872 @@
+/*
+ * Tarwin x64 privileged entry, exception and machine-context primitives.
+ *
+ * This file is the only x64 privileged-assembly implementation in the
+ * kernel.  It is empty for hosted x64 tools (Linux, macOS and Windows define
+ * their host OS macros); the freestanding x64 kernel build has no host-OS
+ * macro and therefore emits the primitives.
+ */
+#if defined(__x86_64__) && !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
+
+.equ TARWIN_X64_CONTEXT_RBX, 0
+.equ TARWIN_X64_CONTEXT_RBP, 8
+.equ TARWIN_X64_CONTEXT_R12, 16
+.equ TARWIN_X64_CONTEXT_R13, 24
+.equ TARWIN_X64_CONTEXT_R14, 32
+.equ TARWIN_X64_CONTEXT_R15, 40
+.equ TARWIN_X64_CONTEXT_RSP, 48
+.equ TARWIN_X64_CONTEXT_RIP, 56
+.equ TARWIN_X64_CONTEXT_SHADOW_TOKEN, 64
+.equ TARWIN_X64_CONTEXT_XSAVE, 128
+.equ TARWIN_X64_CONTEXT_SIZE, 1152
+.equ TARWIN_X64_CONTEXT_ALIGN, 64
+
+.equ TARWIN_X64_FRAME_RAX, 0
+.equ TARWIN_X64_FRAME_RBX, 8
+.equ TARWIN_X64_FRAME_RCX, 16
+.equ TARWIN_X64_FRAME_RDX, 24
+.equ TARWIN_X64_FRAME_RSI, 32
+.equ TARWIN_X64_FRAME_RDI, 40
+.equ TARWIN_X64_FRAME_RBP, 48
+.equ TARWIN_X64_FRAME_RSP, 56
+.equ TARWIN_X64_FRAME_R8, 64
+.equ TARWIN_X64_FRAME_R9, 72
+.equ TARWIN_X64_FRAME_R10, 80
+.equ TARWIN_X64_FRAME_R11, 88
+.equ TARWIN_X64_FRAME_R12, 96
+.equ TARWIN_X64_FRAME_R13, 104
+.equ TARWIN_X64_FRAME_R14, 112
+.equ TARWIN_X64_FRAME_R15, 120
+.equ TARWIN_X64_FRAME_RIP, 128
+.equ TARWIN_X64_FRAME_RFLAGS, 136
+.equ TARWIN_X64_FRAME_CS, 144
+.equ TARWIN_X64_FRAME_SS, 152
+.equ TARWIN_X64_FRAME_ERROR, 160
+.equ TARWIN_X64_FRAME_VECTOR, 168
+.equ TARWIN_X64_FRAME_CR2, 176
+.equ TARWIN_X64_FRAME_FROM_USER, 184
+.equ TARWIN_X64_FRAME_XSAVE, 256
+.equ TARWIN_X64_FRAME_IRET, 1280
+.equ TARWIN_X64_FRAME_ALLOC, 1408
+
+/* Per-CPU control published through the kernel GS base.  The block itself is
+ * owned by the composition, pinned, and 64-byte aligned.  Offset zero is the
+ * aligned per-CPU exception-stack top, eight the entry-owned nesting count,
+ * sixteen the system-call kernel-stack top, twenty-four entry scratch for the
+ * user stack pointer, and thirty-two/forty the user SS/CS facts the composition
+ * installs with its GDT and STAR/MSR setup.
+ */
+.equ TARWIN_X64_PERCPU_EXCEPTION_TOP, 0
+.equ TARWIN_X64_PERCPU_EXCEPTION_NESTING, 8
+.equ TARWIN_X64_PERCPU_SYSCALL_TOP, 16
+.equ TARWIN_X64_PERCPU_USER_RSP, 24
+.equ TARWIN_X64_PERCPU_USER_SS, 32
+.equ TARWIN_X64_PERCPU_USER_CS, 40
+
+.equ TARWIN_X64_SYSCALL_VECTOR, 256
+
+.section .bss.tarwin_x64_boot_stack, "aw", @nobits
+.balign 4096
+.globl tarwin_x64_boot_stack_bottom
+.hidden tarwin_x64_boot_stack_bottom
+tarwin_x64_boot_stack_bottom:
+    .zero 24576
+.globl tarwin_x64_boot_stack_top
+tarwin_x64_boot_stack_top:
+
+.section .text.tarwin_x64_entry, "ax", @progbits
+.balign 16
+.globl tarwin_x64_kernel_entry
+tarwin_x64_kernel_entry:
+    endbr64
+    cli
+    cld
+    mov %rdi, %rbx              /* physical TBIB address */
+    lea tarwin_x64_boot_stack_top(%rip), %rsp
+    and $-16, %rsp
+    xor %ebp, %ebp
+    mov %rbx, %rdi
+    call tarwin_kernel_bootstrap
+    /* The bootstrap contract is noreturn.  A return is a fatal composition
+     * error; keep the CPU offline rather than executing stale input state.
+     */
+    cli
+0:  hlt
+    jmp 0b
+
+/* The composition supplies tarwin_kernel_thread_exit.  Initial machine
+ * contexts carry their entry in rbx and argument in rbp; the first switch to
+ * them returns here because the context's instruction pointer names this
+ * symbol.  ENDBR64 is required: kernel IBT is mandatory on Tarwin x64.
+ */
+.balign 16
+.globl tarwin_x64_thread_entry
+tarwin_x64_thread_entry:
+    endbr64
+    mov %rbp, %rdi
+    call *%rbx
+    call tarwin_kernel_thread_exit
+    /* Thread entry functions and the exit call are noreturn. */
+    ud2
+
+/* Initialize one 1,152-byte machine context.  Arguments:
+ *   rdi = 64-byte-aligned context storage
+ *   rsi = 16-byte-aligned kernel stack top
+ *   rdx = thread entry, rcx = thread argument
+ *   r8  = shadow-stack restore-token address, or zero while CET is inactive
+ * Result: eax = 1 on exact validation, zero otherwise.
+ * The context XSAVE image is architecturally zero. Its zero XSTATE_BV header
+ * makes XRSTOR initialize x87, SSE and AVX state rather than copying any stale
+ * legacy-area bytes.
+ */
+.balign 16
+.globl tarwin_x64_context_init
+tarwin_x64_context_init:
+    test %rdi, %rdi
+    je 9f
+    test %rdx, %rdx
+    je 9f
+    test $63, %rdi
+    jne 9f
+    test $15, %rsi
+    jne 9f
+    mov %rdi, %r9
+    xor %eax, %eax
+    mov $(TARWIN_X64_CONTEXT_SIZE / 8), %r10d
+1:  mov %rax, (%r9)
+    add $8, %r9
+    dec %r10d
+    jne 1b
+    mov %rdx, TARWIN_X64_CONTEXT_RBX(%rdi)
+    mov %rcx, TARWIN_X64_CONTEXT_RBP(%rdi)
+    lea tarwin_x64_thread_entry(%rip), %r9
+    sub $8, %rsi
+    mov %rsi, TARWIN_X64_CONTEXT_RSP(%rdi)
+    mov %r9, (%rsi)               /* first context switch returns here */
+    mov %r9, TARWIN_X64_CONTEXT_RIP(%rdi)
+    mov %r8, TARWIN_X64_CONTEXT_SHADOW_TOKEN(%rdi)
+    mov $1, %eax
+    ret
+9:  xor %eax, %eax
+    ret
+
+/* Save the outgoing kernel thread's callee-owned integer state and its eager
+ * x87/SSE/AVX state, then restore the incoming context.  Interrupt exclusion,
+ * queue ownership and pinned context storage are scheduler invariants.  The
+ * XSAVE mask x87|SSE|AVX is Tarwin's mandatory ordinary-vector state; XFD-
+ * controlled AMX and any optional wider architectural units are lazy state
+ * owned by the scheduler composition, not silently discarded here.
+ */
+.balign 16
+.globl tarwin_x64_context_switch
+tarwin_x64_context_switch:
+    endbr64
+    test $63, %rdi
+    jne 8f
+    test $63, %rsi
+    jne 8f
+    mov %rbx, TARWIN_X64_CONTEXT_RBX(%rdi)
+    mov %rbp, TARWIN_X64_CONTEXT_RBP(%rdi)
+    mov %r12, TARWIN_X64_CONTEXT_R12(%rdi)
+    mov %r13, TARWIN_X64_CONTEXT_R13(%rdi)
+    mov %r14, TARWIN_X64_CONTEXT_R14(%rdi)
+    mov %r15, TARWIN_X64_CONTEXT_R15(%rdi)
+    mov %rsp, TARWIN_X64_CONTEXT_RSP(%rdi)
+    mov (%rsp), %rax             /* continuation return address */
+    mov %rax, TARWIN_X64_CONTEXT_RIP(%rdi)
+    mov $7, %eax
+    xor %edx, %edx
+    xsave64 TARWIN_X64_CONTEXT_XSAVE(%rdi)
+
+    mov TARWIN_X64_CONTEXT_RSP(%rsi), %rsp
+    mov $7, %eax
+    xor %edx, %edx
+    xrstor64 TARWIN_X64_CONTEXT_XSAVE(%rsi)
+
+    /* Switch supervisor shadow stacks with the architected restore-token
+     * handoff.  RDSSP is a NOP while CET is inactive, so the seeded value one
+     * selects the non-CET boot path.  When active, remember where SAVEPREVSSP
+     * will place the outgoing thread's next restore token (SSP is 8-byte
+     * aligned in 64-bit mode), restore the incoming token, then immediately
+     * save the previous stack.  RSTORSSP's CF must reach SAVEPREVSSP intact;
+     * the two instructions are therefore adjacent with no flag-writing work
+     * between them.
+     */
+    mov $1, %eax
+    rdsspq %rax
+    cmp $1, %rax
+    je 7f
+    mov %rax, %rdx
+    sub $8, %rdx
+    mov %rdx, TARWIN_X64_CONTEXT_SHADOW_TOKEN(%rdi)
+    mov TARWIN_X64_CONTEXT_SHADOW_TOKEN(%rsi), %rcx
+    rstorssp (%rcx)
+    saveprevssp
+7:
+    mov TARWIN_X64_CONTEXT_RBX(%rsi), %rbx
+    mov TARWIN_X64_CONTEXT_RBP(%rsi), %rbp
+    mov TARWIN_X64_CONTEXT_R12(%rsi), %r12
+    mov TARWIN_X64_CONTEXT_R13(%rsi), %r13
+    mov TARWIN_X64_CONTEXT_R14(%rsi), %r14
+    mov TARWIN_X64_CONTEXT_R15(%rsi), %r15
+    mov TARWIN_X64_CONTEXT_RIP(%rsi), %rax
+    cmp %rax, (%rsp)
+    jne 8f
+    /* RET, never a NOTRACK indirect jump, is the context-switch control
+     * transfer.  IBT remains enforced for every true indirect branch while
+     * the shadow stack checks this backward edge against the continuation.
+     */
+    ret
+8:  ud2
+
+/* User-copy primitives.  The access and fixup symbols are the exact expected-
+ * fault boundary used by the page-fault dispatcher.  SMAP is mandatory, so
+ * every user access is bracketed by STAC/CLAC after composition range checks.
+ */
+.balign 16
+.globl tarwin_x64_user_load8
+tarwin_x64_user_load8:
+    endbr64
+    stac
+.globl tarwin_x64_user_load8_access
+tarwin_x64_user_load8_access:
+    mov (%rdi), %rax
+    clac
+    mov %rax, (%rsi)
+    mov $1, %eax
+    ret
+.globl tarwin_x64_user_load8_fixup
+tarwin_x64_user_load8_fixup:
+    clac
+    xor %eax, %eax
+    ret
+
+.balign 16
+.globl tarwin_x64_user_store8
+tarwin_x64_user_store8:
+    endbr64
+    stac
+.globl tarwin_x64_user_store8_access
+tarwin_x64_user_store8_access:
+    mov %rsi, (%rdi)
+    clac
+    mov $1, %eax
+    ret
+.globl tarwin_x64_user_store8_fixup
+tarwin_x64_user_store8_fixup:
+    clac
+    xor %eax, %eax
+    ret
+
+/* Fixed-stride indirect-branch thunks.  Every entry is exactly sixteen bytes:
+ * one near jump plus trap padding.  The composition constructs IDT descriptors
+ * at runtime as base + vector * 16, avoiding absolute code-address data in the
+ * kernel image.
+ */
+.balign 16
+.globl tarwin_x64_vector_stub_base
+tarwin_x64_vector_stub_base:
+.macro TARWIN_X64_VECTOR_TRAMPOLINE n
+    jmp tarwin_x64_isr\n
+    .space 11, 0xf1
+.endm
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
+    TARWIN_X64_VECTOR_TRAMPOLINE \n
+.endr
+
+/* Architecture stubs normalize error-code and no-error-code vectors to:
+ * vector, error, RIP, CS, RFLAGS, [RSP, SS].  Each body is private; only the
+ * fixed-stride trampoline is an IDT target.
+ */
+.macro TARWIN_X64_ISR_NOERROR n
+.balign 16
+tarwin_x64_isr\n:
+    endbr64
+    pushq $0
+    pushq $\n
+    jmp tarwin_x64_exception_common
+.endm
+.macro TARWIN_X64_ISR_ERROR n
+.balign 16
+tarwin_x64_isr\n:
+    endbr64
+    pushq $\n
+    jmp tarwin_x64_exception_common
+.endm
+
+.irp n,0,1,2,3,4,5,6,7,9,15,16,18,19
+    TARWIN_X64_ISR_NOERROR \n
+.endr
+.irp n,8,10,11,12,13,14,17,21,29,30
+    TARWIN_X64_ISR_ERROR \n
+.endr
+.irp n,20,22,23,24,25,26,27,28,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
+    TARWIN_X64_ISR_NOERROR \n
+.endr
+
+/* SYSCALL entry.  Tarwin returns through the complete frame/IRET path rather
+ * than SYSRET so every non-result register is preserved exactly.  The user
+ * SS/CS facts are composition-owned because the GDT layout is a boot decision.
+ */
+.balign 16
+.globl tarwin_x64_syscall_entry
+tarwin_x64_syscall_entry:
+    endbr64
+    swapgs
+    mov %rsp, %gs:TARWIN_X64_PERCPU_USER_RSP
+    mov %gs:TARWIN_X64_PERCPU_SYSCALL_TOP, %rsp
+    test $15, %rsp
+    jne tarwin_x64_bad_percpu
+    pushq %gs:TARWIN_X64_PERCPU_USER_SS
+    pushq %gs:TARWIN_X64_PERCPU_USER_RSP
+    pushq %r11
+    pushq %gs:TARWIN_X64_PERCPU_USER_CS
+    pushq %rcx
+    pushq $0
+    pushq $TARWIN_X64_SYSCALL_VECTOR
+    jmp tarwin_x64_exception_common
+
+/* Common exception/interrupt entry.  Interrupt gates clear IF; this entry
+ * nevertheless executes LFENCE before kernel state interpretation at a user
+ * boundary so speculative user control flow does not carry into dispatch.
+ * First entries run on the per-CPU exception stack; nested entries continue
+ * below the existing exception frame.  The frame layout is the Swift-visible
+ * X64TrapLayout contract.
+ */
+.balign 16
+tarwin_x64_exception_common:
+    /* The kernel ABI requires DF clear.  SYSCALL already masks DF, but an
+     * exception or interrupt can arrive while user code has it set.
+     */
+    cld
+    /* Preserve the four scratch registers needed for entry control without
+     * interpreting kernel memory first.  S points at this temporary block;
+     * the normalized vector frame begins at S+32.
+     */
+    push %r15
+    push %r14
+    push %r13
+    push %r12
+    push %rax
+    mov %rsp, %r12
+
+    xor %r15d, %r15d
+    mov 64(%r12), %rax            /* hardware CS */
+    test $3, %eax
+    je 1f
+    mov $1, %r15d
+    cmpq $TARWIN_X64_SYSCALL_VECTOR, 40(%r12)
+    je 1f                         /* syscall entry already performed swapgs */
+    swapgs
+1:  lfence
+    mov $1, %r13
+    lock xaddq %r13, %gs:TARWIN_X64_PERCPU_EXCEPTION_NESTING
+    test %r13, %r13
+    jne 2f
+    mov %gs:TARWIN_X64_PERCPU_EXCEPTION_TOP, %r14
+    test %r14, %r14
+    je tarwin_x64_bad_percpu
+    test $63, %r14
+    jne tarwin_x64_bad_percpu
+    mov %r14, %rsp
+2:
+    sub $(TARWIN_X64_FRAME_ALLOC + 64), %rsp
+    and $-64, %rsp
+
+    /* Whole interrupted integer state.  R12...R15 come from the temporary
+     * block; every other register is still live at this point.
+     */
+    mov %rax, TARWIN_X64_FRAME_RAX(%rsp)   /* overwritten below */
+    mov %rbx, TARWIN_X64_FRAME_RBX(%rsp)
+    mov %rcx, TARWIN_X64_FRAME_RCX(%rsp)
+    mov %rdx, TARWIN_X64_FRAME_RDX(%rsp)
+    mov %rsi, TARWIN_X64_FRAME_RSI(%rsp)
+    mov %rdi, TARWIN_X64_FRAME_RDI(%rsp)
+    mov %rbp, TARWIN_X64_FRAME_RBP(%rsp)
+    mov %r8, TARWIN_X64_FRAME_R8(%rsp)
+    mov %r9, TARWIN_X64_FRAME_R9(%rsp)
+    mov %r10, TARWIN_X64_FRAME_R10(%rsp)
+    mov %r11, TARWIN_X64_FRAME_R11(%rsp)
+    mov 8(%r12), %rax
+    mov %rax, TARWIN_X64_FRAME_R12(%rsp)
+    mov 16(%r12), %rax
+    mov %rax, TARWIN_X64_FRAME_R13(%rsp)
+    mov 24(%r12), %rax
+    mov %rax, TARWIN_X64_FRAME_R14(%rsp)
+    mov 32(%r12), %rax
+    mov %rax, TARWIN_X64_FRAME_R15(%rsp)
+
+    mov 40(%r12), %rax            /* vector */
+    mov %rax, TARWIN_X64_FRAME_VECTOR(%rsp)
+    mov 48(%r12), %rax            /* error */
+    mov %rax, TARWIN_X64_FRAME_ERROR(%rsp)
+    mov 56(%r12), %rax            /* RIP */
+    mov %rax, TARWIN_X64_FRAME_RIP(%rsp)
+    mov 64(%r12), %rax            /* CS */
+    mov %rax, TARWIN_X64_FRAME_CS(%rsp)
+    mov 72(%r12), %rax            /* RFLAGS */
+    mov %rax, TARWIN_X64_FRAME_RFLAGS(%rsp)
+    mov %r15, TARWIN_X64_FRAME_FROM_USER(%rsp)
+    /* A 64-bit IDT gate always pushes the old SS and RSP, including an
+     * intra-privilege kernel exception.  Unlike a legacy protected-mode
+     * frame there is no three-word kernel-only form in long mode, so both
+     * user and kernel entries load the architectural words directly.
+     */
+    mov 80(%r12), %rax            /* interrupted RSP */
+    mov %rax, TARWIN_X64_FRAME_RSP(%rsp)
+    mov 88(%r12), %rax            /* interrupted SS */
+    mov %rax, TARWIN_X64_FRAME_SS(%rsp)
+    mov %cr2, %rax
+    mov %rax, TARWIN_X64_FRAME_CR2(%rsp)
+    mov 0(%r12), %rax
+    mov %rax, TARWIN_X64_FRAME_RAX(%rsp)
+
+    /* Save eager ordinary x87/SSE/AVX state.  The frame base is 64-byte
+     * aligned and the xsave offset is 256, satisfying XSAVE alignment.
+     */
+    mov $7, %eax
+    xor %edx, %edx
+    xsave64 TARWIN_X64_FRAME_XSAVE(%rsp)
+
+    mov %rsp, %rdi
+    mov TARWIN_X64_FRAME_VECTOR(%rsp), %rsi
+    call tarwin_x64_exception_dispatch
+
+    cli
+    mov $-1, %rax
+    lock xaddq %rax, %gs:TARWIN_X64_PERCPU_EXCEPTION_NESTING
+    test %rax, %rax
+    je tarwin_x64_bad_percpu
+
+    /* Construct the architectural IRET frame in the tail of our frame before
+     * any register restore can overwrite the source values.
+     */
+    mov TARWIN_X64_FRAME_RIP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET(%rsp)
+    mov TARWIN_X64_FRAME_CS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 8(%rsp)
+    mov TARWIN_X64_FRAME_RFLAGS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 16(%rsp)
+    mov TARWIN_X64_FRAME_RSP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 24(%rsp)
+    mov TARWIN_X64_FRAME_SS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 32(%rsp)
+
+    mov $7, %eax
+    xor %edx, %edx
+    xrstor64 TARWIN_X64_FRAME_XSAVE(%rsp)
+
+    mov TARWIN_X64_FRAME_FROM_USER(%rsp), %rax
+    test %rax, %rax
+    je 5f
+    swapgs
+5:  mov TARWIN_X64_FRAME_RBX(%rsp), %rbx
+    mov TARWIN_X64_FRAME_RCX(%rsp), %rcx
+    mov TARWIN_X64_FRAME_RDX(%rsp), %rdx
+    mov TARWIN_X64_FRAME_RSI(%rsp), %rsi
+    mov TARWIN_X64_FRAME_RDI(%rsp), %rdi
+    mov TARWIN_X64_FRAME_RBP(%rsp), %rbp
+    mov TARWIN_X64_FRAME_R8(%rsp), %r8
+    mov TARWIN_X64_FRAME_R9(%rsp), %r9
+    mov TARWIN_X64_FRAME_R10(%rsp), %r10
+    mov TARWIN_X64_FRAME_R11(%rsp), %r11
+    mov TARWIN_X64_FRAME_R12(%rsp), %r12
+    mov TARWIN_X64_FRAME_R13(%rsp), %r13
+    mov TARWIN_X64_FRAME_R14(%rsp), %r14
+    mov TARWIN_X64_FRAME_R15(%rsp), %r15
+    mov TARWIN_X64_FRAME_RAX(%rsp), %rax
+    lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
+    iretq
+
+tarwin_x64_bad_percpu:
+    cli
+0:  hlt
+    jmp 0b
+
+/* Enter user execution with one complete frame.  rdi is the frame, rsi the
+ * thread's 16-byte-aligned kernel stack top, rdx the user FS base (the TCB),
+ * and rcx the user shadow-stack pointer.  The composition publishes the
+ * kernel stack as the syscall entry stack before this transition.  Interrupts
+ * are masked here because the transition is non-restartable.  This primitive
+ * does not return.  User address canonicality is validated by the Swift
+ * wrapper for the active paging mode.
+ */
+.balign 16
+.globl tarwin_x64_iret_frame
+tarwin_x64_iret_frame:
+    endbr64
+    cli
+    test $15, %rdi
+    jne tarwin_x64_bad_percpu
+    test $15, %rsi
+    jne tarwin_x64_bad_percpu
+    test %rdx, %rdx
+    je tarwin_x64_bad_percpu
+    test %rcx, %rcx
+    je tarwin_x64_bad_percpu
+    test $7, %rcx
+    jne tarwin_x64_bad_percpu
+    cmpq $1, TARWIN_X64_FRAME_FROM_USER(%rdi)
+    jne tarwin_x64_bad_percpu
+    mov %rsi, %r10
+    mov %rdx, %r8
+    mov %rcx, %r9
+    mov $0xc0000100, %ecx           /* IA32_FS_BASE */
+    mov %r8, %rax
+    mov %r8, %rdx
+    shr $32, %rdx
+    wrmsr
+    mov $0x6a7, %ecx                /* IA32_PL3_SSP */
+    mov %r9, %rax
+    mov %r9, %rdx
+    shr $32, %rdx
+    wrmsr
+    mov %r10, %rsi
+    mov %rsi, %gs:TARWIN_X64_PERCPU_SYSCALL_TOP
+    mov %rdi, %rsp
+    mov TARWIN_X64_FRAME_FROM_USER(%rsp), %rax
+    test %rax, %rax
+    je 2f
+    swapgs
+2:  mov TARWIN_X64_FRAME_RIP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET(%rsp)
+    mov TARWIN_X64_FRAME_CS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 8(%rsp)
+    mov TARWIN_X64_FRAME_RFLAGS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 16(%rsp)
+    mov TARWIN_X64_FRAME_RSP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 24(%rsp)
+    mov TARWIN_X64_FRAME_SS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 32(%rsp)
+    mov $7, %eax
+    xor %edx, %edx
+    xrstor64 TARWIN_X64_FRAME_XSAVE(%rsp)
+    mov TARWIN_X64_FRAME_RBX(%rsp), %rbx
+    mov TARWIN_X64_FRAME_RCX(%rsp), %rcx
+    mov TARWIN_X64_FRAME_RDX(%rsp), %rdx
+    mov TARWIN_X64_FRAME_RSI(%rsp), %rsi
+    mov TARWIN_X64_FRAME_RDI(%rsp), %rdi
+    mov TARWIN_X64_FRAME_RBP(%rsp), %rbp
+    mov TARWIN_X64_FRAME_R8(%rsp), %r8
+    mov TARWIN_X64_FRAME_R9(%rsp), %r9
+    mov TARWIN_X64_FRAME_R10(%rsp), %r10
+    mov TARWIN_X64_FRAME_R11(%rsp), %r11
+    mov TARWIN_X64_FRAME_R12(%rsp), %r12
+    mov TARWIN_X64_FRAME_R13(%rsp), %r13
+    mov TARWIN_X64_FRAME_R14(%rsp), %r14
+    mov TARWIN_X64_FRAME_R15(%rsp), %r15
+    mov TARWIN_X64_FRAME_RAX(%rsp), %rax
+    lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
+    iretq
+
+
+/* Descriptor-table and task-register primitives. The operand is the pinned
+ * architectural 10-byte pseudo-descriptor (limit at byte zero, base at byte
+ * two); serialization and TSS validity are Swift composition work.
+ */
+.globl tarwin_x64_lgdt
+tarwin_x64_lgdt:
+    lgdt (%rdi)
+    ret
+.globl tarwin_x64_lidt
+tarwin_x64_lidt:
+    lidt (%rdi)
+    ret
+.globl tarwin_x64_ltr
+tarwin_x64_ltr:
+    ltr %di
+    ret
+
+/* Reload flat kernel data segments and far-return through the supplied code
+ * selector. Composition passes the fixed Tarwin selectors and executes this
+ * once during boot before interrupts or user transitions. */
+.globl tarwin_x64_reload_kernel_segments
+tarwin_x64_reload_kernel_segments:
+    mov %esi, %ds
+    mov %esi, %es
+    mov %esi, %ss
+    pushq %rdi
+    leaq 1f(%rip), %rax
+    pushq %rax
+    lretq
+1:  ret
+
+/* Control-register, MSR, CPUID and per-CPU primitives.  Validation of values
+ * is Swift composition policy; these are exact single architectural operations.
+ */
+.balign 16
+.globl tarwin_x64_cpuid
+tarwin_x64_cpuid:
+    push %rbx
+    mov %rdx, %r8
+    mov %esi, %ecx
+    mov %edi, %eax
+    cpuid
+    mov %eax, 0(%r8)
+    mov %ebx, 4(%r8)
+    mov %ecx, 8(%r8)
+    mov %edx, 12(%r8)
+    pop %rbx
+    ret
+
+.balign 16
+.globl tarwin_x64_read_msr
+tarwin_x64_read_msr:
+    mov %edi, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+
+.balign 16
+.globl tarwin_x64_write_msr
+tarwin_x64_write_msr:
+    mov %edi, %ecx
+    mov %rsi, %rax
+    mov %rsi, %rdx
+    shr $32, %rdx
+    wrmsr
+    ret
+
+.balign 16
+.globl tarwin_x64_read_gs_base
+tarwin_x64_read_gs_base:
+    mov $0xc0000101, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+
+.balign 16
+.globl tarwin_x64_write_gs_base
+tarwin_x64_write_gs_base:
+    mov %rdi, %rax
+    mov %rdi, %rdx
+    shr $32, %rdx
+    mov $0xc0000101, %ecx
+    wrmsr
+    ret
+
+.balign 16
+.globl tarwin_x64_read_cr0
+tarwin_x64_read_cr0:
+    mov %cr0, %rax
+    ret
+.globl tarwin_x64_read_cr2
+tarwin_x64_read_cr2:
+    mov %cr2, %rax
+    ret
+.globl tarwin_x64_read_cr3
+tarwin_x64_read_cr3:
+    mov %cr3, %rax
+    ret
+.globl tarwin_x64_read_cr4
+tarwin_x64_read_cr4:
+    mov %cr4, %rax
+    ret
+.globl tarwin_x64_write_cr3
+tarwin_x64_write_cr3:
+    mov %rdi, %cr3
+    ret
+.globl tarwin_x64_write_cr4
+tarwin_x64_write_cr4:
+    mov %rdi, %cr4
+    ret
+
+/* Local x2APIC deadline-timer primitives.  The composition proves x2APIC,
+ * invariant-TSC and TSC-deadline support before using them.  These wrappers
+ * expose exactly the architectural MSRs and never install a vector, change
+ * APIC mode or substitute a periodic timer.
+ */
+.balign 16
+.globl tarwin_local_irq_masked
+tarwin_local_irq_masked:
+    pushfq
+    pop %rax
+    test $0x200, %rax             /* RFLAGS.IF */
+    sete %al                      /* interrupts are masked when IF is zero */
+    movzbl %al, %eax
+    ret
+.balign 16
+.globl tarwin_local_apic_base
+tarwin_local_apic_base:
+    mov $0x1b, %ecx               /* IA32_APIC_BASE */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+.balign 16
+.globl tarwin_local_svr
+tarwin_local_svr:
+    mov $0x80f, %ecx              /* x2APIC spurious-vector register */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+.balign 16
+.globl tarwin_local_lvt
+tarwin_local_lvt:
+    mov $0x832, %ecx              /* x2APIC LVT timer register */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+.balign 16
+.globl tarwin_local_tsc_compare
+tarwin_local_tsc_compare:
+    mov %rdi, %rax
+    mov %rdi, %rdx
+    shr $32, %rdx
+    mov $0x6e0, %ecx              /* IA32_TSC_DEADLINE */
+    wrmsr
+    ret
+
+/* Exact TLB primitives.  INVPCID's descriptor is a sixteen-byte pinned memory
+ * operand whose type is the register operand; composition constructs it with
+ * x64InvpcidDescriptor.  INVLPGB/TLBSYNC are optional-model operations and are
+ * selected by composition only after CPUID evidence.
+ */
+.balign 16
+.globl tarwin_x64_invlpg
+tarwin_x64_invlpg:
+    invlpg (%rdi)
+    ret
+.balign 16
+.globl tarwin_x64_invpcid
+tarwin_x64_invpcid:
+    invpcid (%rsi), %rdi
+    ret
+.balign 16
+.globl tarwin_x64_invlpgb
+tarwin_x64_invlpgb:
+    mov %rdi, %rax
+    mov %rsi, %rcx
+    /* rdx already carries the third architectural input word. */
+    invlpgb
+    ret
+.balign 16
+.globl tarwin_x64_tlbsync
+tarwin_x64_tlbsync:
+    tlbsync
+    ret
+
+/* CET supervisor primitives.  Composition writes token memory only through
+ * WRSS and uses RDSSP's nop-when-inactive property with an input of one to
+ * distinguish inactive CET (one) from an architecturally aligned live SSP.
+ */
+.balign 16
+.globl tarwin_x64_rdssp
+tarwin_x64_rdssp:
+    mov $1, %eax
+    rdsspq %rax
+    ret
+.balign 16
+.globl tarwin_x64_wrss
+tarwin_x64_wrss:
+    wrssq %rsi, (%rdi)
+    ret
+.balign 16
+.globl tarwin_x64_setssbsy
+tarwin_x64_setssbsy:
+    setssbsy
+    ret
+.balign 16
+.globl tarwin_x64_clrssbsy
+tarwin_x64_clrssbsy:
+    clrssbsy (%rdi)
+    ret
+.balign 16
+.globl tarwin_x64_rstorssp
+tarwin_x64_rstorssp:
+    rstorssp (%rdi)
+    ret
+.balign 16
+.globl tarwin_x64_saveprevssp
+tarwin_x64_saveprevssp:
+    saveprevssp
+    ret
+.balign 16
+.globl tarwin_x64_incssp
+tarwin_x64_incssp:
+    incsspq %rdi
+    ret
+
+/* MMIO primitives.  Loads are fenced after the read so speculative ordering
+ * cannot carry device side effects across the primitive boundary; stores are
+ * followed by MFENCE.  The address and width are validated by composition.
+ */
+.balign 16
+.globl tarwin_x64_mmio_load8
+tarwin_x64_mmio_load8:
+    movzbl (%rdi), %eax
+    lfence
+    ret
+.globl tarwin_x64_mmio_load16
+tarwin_x64_mmio_load16:
+    movzwl (%rdi), %eax
+    lfence
+    ret
+.globl tarwin_x64_mmio_load32
+tarwin_x64_mmio_load32:
+    movl (%rdi), %eax
+    lfence
+    ret
+.globl tarwin_x64_mmio_load64
+tarwin_x64_mmio_load64:
+    movq (%rdi), %rax
+    lfence
+    ret
+.globl tarwin_x64_mmio_store8
+tarwin_x64_mmio_store8:
+    mov %sil, (%rdi)
+    mfence
+    ret
+.globl tarwin_x64_mmio_store16
+tarwin_x64_mmio_store16:
+    mov %si, (%rdi)
+    mfence
+    ret
+.globl tarwin_x64_mmio_store32
+tarwin_x64_mmio_store32:
+    mov %esi, (%rdi)
+    mfence
+    ret
+.globl tarwin_x64_mmio_store64
+tarwin_x64_mmio_store64:
+    mov %rsi, (%rdi)
+    mfence
+    ret
+.globl tarwin_x64_mmio_order
+tarwin_x64_mmio_order:
+    mfence
+    ret
+
+.balign 16
+.globl tarwin_x64_hlt
+tarwin_x64_hlt:
+    hlt
+    ret
+.globl tarwin_x64_pause
+tarwin_x64_pause:
+    pause
+    ret
+.globl tarwin_x64_cli
+tarwin_x64_cli:
+    cli
+    ret
+.globl tarwin_x64_sti
+tarwin_x64_sti:
+    sti
+    ret
+.globl tarwin_x64_read_rflags
+tarwin_x64_read_rflags:
+    pushfq
+    pop %rax
+    ret
+.globl tarwin_x64_write_rflags_if
+tarwin_x64_write_rflags_if:
+    push %rdi
+    popfq
+    ret
+
+#endif

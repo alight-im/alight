@@ -1,0 +1,151 @@
+import Testing
+import TarwinArchRv64
+
+private let rva23UserBits: [UInt64] = [
+  RvExtensionBit.i, RvExtensionBit.m, RvExtensionBit.a, RvExtensionBit.f,
+  RvExtensionBit.d, RvExtensionBit.c, RvExtensionBit.zba, RvExtensionBit.zbb,
+  RvExtensionBit.zbs, RvExtensionBit.zicsr, RvExtensionBit.zicntr,
+  RvExtensionBit.zihpm, RvExtensionBit.ziccif, RvExtensionBit.ziccrse,
+  RvExtensionBit.ziccamoa, RvExtensionBit.zicclsm, RvExtensionBit.za64rs,
+  RvExtensionBit.zihintpause, RvExtensionBit.zic64b, RvExtensionBit.zicbom,
+  RvExtensionBit.zicbop, RvExtensionBit.zicboz, RvExtensionBit.zfhmin,
+  RvExtensionBit.zkt, RvExtensionBit.v, RvExtensionBit.zvfhmin,
+  RvExtensionBit.zvbb, RvExtensionBit.zvkt, RvExtensionBit.zihintntl,
+  RvExtensionBit.zicond, RvExtensionBit.zimop, RvExtensionBit.zcmop,
+  RvExtensionBit.zcb, RvExtensionBit.zfa, RvExtensionBit.zawrs,
+  RvExtensionBit.supm, RvExtensionBit.zicfiss, RvExtensionBit.zicfilp,
+]
+
+private let rva23SupervisorBits: [UInt64] = [
+  RvExtensionBit.zifencei, RvExtensionBit.ss1p13, RvExtensionBit.svbare,
+  RvExtensionBit.sv39, RvExtensionBit.svade, RvExtensionBit.ssccptr,
+  RvExtensionBit.sstvecd, RvExtensionBit.sstvala, RvExtensionBit.sscounterenw,
+  RvExtensionBit.svpbmt, RvExtensionBit.svinval, RvExtensionBit.svnapot,
+  RvExtensionBit.sstc, RvExtensionBit.sscofpmf, RvExtensionBit.ssnpm,
+  RvExtensionBit.ssu64xl, RvExtensionBit.h, RvExtensionBit.ssstateen,
+  RvExtensionBit.shcounterenw, RvExtensionBit.shvstvala, RvExtensionBit.shtvala,
+  RvExtensionBit.shvstvecd, RvExtensionBit.shvsatpa, RvExtensionBit.shgatpa,
+]
+
+private let zvkTargetBits: [UInt64] = [
+  RvExtensionBit.zbc, RvExtensionBit.zvbc, RvExtensionBit.zvkg,
+  RvExtensionBit.zvkned, RvExtensionBit.zvknhb, RvExtensionBit.zacas,
+  RvExtensionBit.zfh, RvExtensionBit.zvfh,
+]
+
+private func rvFeatureSnapshot() -> [UInt64] {
+  var snapshot = [UInt64](repeating: 0, count: 7)
+  snapshot[0] = 1
+  for bit in rva23UserBits + rva23SupervisorBits + [RvExtensionBit.ssaia] {
+    snapshot[1 + Int(bit / 64)] |= UInt64(1) << (bit % 64)
+  }
+  snapshot[4] = 2 << 24  // SBI 2.0
+  snapshot[5] = 1  // sv48
+  snapshot[6] = 16  // VLEN=128, one architectural vector-register byte count
+  return snapshot
+}
+
+private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
+  words.withUnsafeBufferPointer { RvProcessorFeatures($0) }
+}
+
+@Test func discoveryBitNumbersAreFixed() {
+  // These positions are the port's snapshot contract. They are deliberately
+  // literal here so a careless edit of the public constants fails loudly.
+  #expect(RvExtensionBit.i == 0 && RvExtensionBit.h == 6 && RvExtensionBit.v == 7)
+  #expect(RvExtensionBit.za64rs == 9)
+  #expect(RvExtensionBit.zicfiss == 29 && RvExtensionBit.zicfilp == 30)
+  #expect(RvExtensionBit.zifencei == 34)
+  #expect(RvExtensionBit.zvbb == 41 && RvExtensionBit.zvkt == 48)
+  #expect(RvExtensionBit.supm == 50)
+  #expect(RvExtensionBit.ssaia == 52 && RvExtensionBit.svinval == 75)
+  #expect(RvExtensionBit.shgatpa == 74)
+}
+
+@Test func mandatoryCompleteRequiresEveryFact() {
+  let snapshot = rvFeatureSnapshot()
+  #expect(read(snapshot)?.mandatoryComplete == true)
+  #expect(read(snapshot)?.profileBaseline == true)
+  #expect(read(snapshot)?.supervisorProfile == true)
+  #expect(read(snapshot)?.sv57 == false)
+
+  // Dropping any single RVA23 or Tarwin-mandatory extension bit fails completion.
+  for bit in rva23UserBits + rva23SupervisorBits + [RvExtensionBit.ssaia] {
+    var lacking = snapshot
+    lacking[1 + Int(bit / 64)] ^= UInt64(1) << (bit % 64)
+    #expect(read(lacking)?.mandatoryComplete == false)
+  }
+
+  // In particular, the vector and pointer-masking parts of RVA23 cannot be
+  // relabeled optional by the boot-chain parser.
+  for bit in [RvExtensionBit.v, RvExtensionBit.zvfhmin, RvExtensionBit.zvbb,
+    RvExtensionBit.zvkt, RvExtensionBit.supm, RvExtensionBit.za64rs]
+  {
+    var lacking = snapshot
+    lacking[1 + Int(bit / 64)] ^= UInt64(1) << (bit % 64)
+    #expect(read(lacking)?.profileBaseline == false)
+  }
+
+  // sv48 missing from the mmu-type mask fails completion.
+  var noSv48 = snapshot
+  noSv48[5] = 0
+  #expect(read(noSv48)?.mandatoryComplete == false)
+
+  // Zero or non-power-of-two vector lengths cannot size a machine context.
+  var noVectorLength = snapshot
+  noVectorLength[6] = 0
+  #expect(read(noVectorLength)?.mandatoryComplete == false)
+  var badVectorLength = snapshot
+  badVectorLength[6] = 24
+  #expect(read(badVectorLength)?.mandatoryComplete == false)
+  #expect(read(snapshot)?.vectorLengthBytes == 16)
+
+  // SBI 1.x or a missing version fails completion.
+  var sbi1 = snapshot
+  sbi1[4] = 1 << 24
+  #expect(read(sbi1)?.mandatoryComplete == false)
+  var sbi0 = snapshot
+  sbi0[4] = 0
+  #expect(read(sbi0)?.mandatoryComplete == false)
+}
+
+@Test func snapshotFormatIsExact() {
+  let snapshot = rvFeatureSnapshot()
+  #expect(read(Array(snapshot.dropLast())) == nil)
+  var badFormat = snapshot
+  badFormat[0] = 2
+  #expect(read(badFormat) == nil)
+  badFormat[0] = 0
+  #expect(read(badFormat) == nil)
+}
+
+@Test func optionalFeaturesAreExactHartFacts() {
+  var snapshot = rvFeatureSnapshot()
+  snapshot[1 + Int(RvExtensionBit.zkr / 64)] |= UInt64(1) << (RvExtensionBit.zkr % 64)
+  for bit in zvkTargetBits {
+    snapshot[1 + Int(bit / 64)] |= UInt64(1) << (bit % 64)
+  }
+  snapshot[1 + Int(RvExtensionBit.svvptc / 64)] |= UInt64(1) << (RvExtensionBit.svvptc % 64)
+  snapshot[1 + Int(RvExtensionBit.smmtt / 64)] |= UInt64(1) << (RvExtensionBit.smmtt % 64)
+  snapshot[5] |= 2  // sv57
+  let features = read(snapshot)
+  #expect(features?.hardwareEntropy == true)
+  #expect(features?.vectorCrypto == true)
+  #expect(features?.svvptc == true)
+  #expect(features?.smmtt == true)
+  #expect(features?.sv57 == true)
+  #expect(features?.mandatoryComplete == true)
+
+  // Every rv64.zvk delta is required before the target fact is true.
+  for bit in zvkTargetBits {
+    var lackingOne = snapshot
+    lackingOne[1 + Int(bit / 64)] ^= UInt64(1) << (bit % 64)
+    #expect(read(lackingOne)?.vectorCrypto == false)
+  }
+
+  // Optional bits never substitute for mandatory ones.
+  var lacking = snapshot
+  lacking[1] &= ~(UInt64(1) << RvExtensionBit.h)
+  #expect(read(lacking)?.mandatoryComplete == false)
+  #expect(read(lacking)?.sv57 == true)
+}

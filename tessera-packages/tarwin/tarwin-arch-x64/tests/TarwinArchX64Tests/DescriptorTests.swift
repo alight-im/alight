@@ -53,14 +53,63 @@ import Testing
   #expect(x64StaleLeafInvalidation(leaf: leaf, va: va, la57: false, cachePolicy: .writeCombining, publishedGeneration: 1, currentGeneration: 2) == va)
 }
 
+@Test func invlpgbRegisterSerializationIsArchitectural() {
+  let va: UInt64 = 0x0000_7f80_0000_0000
+  let operands = x64InvlpgbOperands(
+    va: va, pcid: 0x123, pageCount: 7, stride: .largePage,
+    matchVirtualAddress: true, matchPCID: true, includeGlobal: true,
+    finalOnly: true, includeNested: true, la57: false)
+  #expect(operands?.rax == va | 0x3f)
+  #expect(operands?.rcx == (UInt64(1) << 31) | 6)
+  #expect(operands?.rdx == 0x123 << 16)
+
+  let pcidOnly = x64InvlpgbOperands(
+    va: 0, pcid: 7, pageCount: 1, stride: .page,
+    matchVirtualAddress: false, matchPCID: true, includeGlobal: false,
+    finalOnly: false, includeNested: false, la57: false)
+  #expect(pcidOnly?.rax == 0x6 && pcidOnly?.rcx == 0 && pcidOnly?.rdx == 7 << 16)
+  #expect(x64InvlpgbAllNonGlobalOperands().rax == 4)
+  #expect(x64InvlpgbAllIncludingGlobalOperands().rax == 12)
+
+  #expect(x64InvlpgbOperands(
+    va: va + 1, pcid: 0, pageCount: 1, stride: .page,
+    matchVirtualAddress: true, matchPCID: false, includeGlobal: false,
+    finalOnly: false, includeNested: false, la57: false) == nil)
+  #expect(x64InvlpgbOperands(
+    va: va, pcid: 0, pageCount: 0, stride: .page,
+    matchVirtualAddress: true, matchPCID: false, includeGlobal: false,
+    finalOnly: false, includeNested: false, la57: false) == nil)
+  #expect(x64InvlpgbOperands(
+    va: 1 << 20, pcid: 0, pageCount: 1, stride: .page,
+    matchVirtualAddress: false, matchPCID: false, includeGlobal: false,
+    finalOnly: false, includeNested: false, la57: false) == nil)
+  #expect(x64InvlpgbOperands(
+    va: 0, pcid: 3, pageCount: 1, stride: .page,
+    matchVirtualAddress: false, matchPCID: false, includeGlobal: false,
+    finalOnly: false, includeNested: false, la57: false) == nil)
+  #expect(x64InvlpgbOperands(
+    va: 0, pcid: 0x1000, pageCount: 1, stride: .page,
+    matchVirtualAddress: false, matchPCID: true, includeGlobal: false,
+    finalOnly: false, includeNested: false, la57: false) == nil)
+}
+
 @Test func userTranslationBuildsTablesWithPolicyLeaves() {
   let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 8 * 4096, alignment: 16)
-  defer { storage.deallocate() }
+  let kernelStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 4096, alignment: 16)
+  defer { storage.deallocate(); kernelStorage.deallocate() }
   let root: UInt64 = 0x100000
-  guard var t = X64UserTranslation(backing: storage, physical: root, paBits: 52) else {
+  guard var t = X64UserTranslation(backing: storage, physical: root, paBits: 52),
+    var kernel = X64KernelTranslation(backing: kernelStorage, physical: 0x800000, paBits: 52)
+  else {
     Issue.record("init")
     return
   }
+  let kernelInserted = kernel.insert(
+    virtual: x64KernelHalfBase(la57: false), physical: 0x900000,
+    write: false, execute: true)
+  let kernelFrozen = kernel.freezeTemplate()
+  #expect(kernelInserted)
+  #expect(kernelFrozen)
   let va: UInt64 = 1 << 32
   let first = t.insert(virtual: va, physical: 0x40000, write: true, execute: false)
   let device = t.insertCached(
@@ -81,11 +130,45 @@ import Testing
   #expect(t.leaf(va + 1) == nil)
   let words = storage.bindMemory(to: UInt64.self)
   #expect(words[0] == root + 4096 + 7)
+  let kernelImported = t.importKernelHalf(kernel)
+  #expect(kernelImported)
   guard let finished = t.finish() else {
     Issue.record("finish")
     return
   }
   #expect(finished.physical == root && !finished.la57)
+}
+
+@Test func userTranslationFailedCapacityIsNonMutating() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 3 * 4096, alignment: 16)
+  defer { storage.deallocate() }
+  guard var t = X64UserTranslation(backing: storage, physical: 0x100000, paBits: 52) else {
+    Issue.record("init")
+    return
+  }
+  // A 4 KiB mapping in PML4 slot zero needs three new tables but only two
+  // backing pages remain. The failed attempt must leave both free for a
+  // 1 GiB leaf in a different top-level slot, which needs only one.
+  let smallInsert = t.insert(virtual: 1 << 32, physical: 0x40000, write: true, execute: false)
+  #expect(!smallInsert)
+  #expect(t.usedPages == 1)
+  let largeInsert = t.insertLarge(
+    virtual: UInt64(1) << 39, physical: UInt64(1) << 30, write: true, execute: false,
+    level: .page1GiB)
+  #expect(largeInsert)
+  #expect(t.usedPages == 2)
+  #expect(t.largeLeaf(UInt64(1) << 39, level: .page1GiB) != nil)
+}
+
+@Test func userTranslationBackingBeyond255PagesDoesNotTrapCapacityCheck() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 260 * 4096, alignment: 16)
+  defer { storage.deallocate() }
+  guard var t = X64UserTranslation(backing: storage, physical: 0x100000, paBits: 52) else {
+    Issue.record("init")
+    return
+  }
+  let inserted = t.insert(virtual: 1 << 32, physical: 0x40000, write: true, execute: false)
+  #expect(inserted)
 }
 
 @Test func inveptDescriptors() {

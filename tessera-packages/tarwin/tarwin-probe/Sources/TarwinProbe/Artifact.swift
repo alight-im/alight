@@ -117,6 +117,7 @@ public func encodeProbeManifest(
 ) -> Bool {
   if !validManifestTrain(train) || hookIdentifier == 0 || worstCaseCost == 0
     || worstCaseCost > ProbeLimit.instructions || mapCount > 64
+    || !ProbeHardeningPolicy.validWord(hardening, architecture: architecture)
   {
     return false
   }
@@ -189,6 +190,7 @@ public func parseProbeManifest(
   let hookIdentifier = probeLittleEndian(read, 28, 8)
   if hardening != requiredHardening || cost == 0 || cost > ProbeLimit.instructions
     || hookIdentifier == 0 || !probeReservedZero(read, 36, 4)
+    || !ProbeHardeningPolicy.validWord(requiredHardening, architecture: requiredArchitecture)
   {
     return nil
   }

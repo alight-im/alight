@@ -63,17 +63,24 @@ func qemuReference(_ line: String) -> Reference? {
 }
 
 // The full-suite emulator rehearsal is independent of the aarch64-only W0/W1
-// milestone archive. It has no hardware-discovery columns: conditional cases
-// remain present in both supported and refusal forms, and its rows never count
-// as physical acceptance.
+// milestone archive. It has no battery or machine-role discovery, but nested
+// and confidential virtualization are optional machine features exactly as on
+// physical hardware. The operator-controlled emulator inventory therefore
+// declares those two yes/no capabilities; an x64 row then names the CPU model's
+// virtualization backend exactly as a physical row does. VMX and SVM are
+// mutually exclusive CPU models, so an unidentified row could never complete
+// both architectural suites.
 func qemuSuiteReference(_ line: String) -> Reference? {
   let f = line.components(separatedBy: "\t")
-  guard f.count == 4, f[0] == "qemu-suite", ["aarch64", "x64", "rv64"].contains(f[1]),
-    validSiteID(f[2]), safeID(f[3])
+  guard (6...7).contains(f.count), f[0] == "qemu-suite", ["aarch64", "x64", "rv64"].contains(f[1]),
+    validSiteID(f[2]), safeID(f[3]),
+    f[4...5].allSatisfy({ $0 == "yes" || $0 == "no" }),
+    f.count == 6 ? f[1] != "x64" : f[1] == "x64" && ["vmx", "svm"].contains(f[6])
   else { return nil }
   return Reference(
     target: .qemuSuite, arch: f[1], serial: f[2], tarwin: f[3], linux: "", battery: false,
-    nested: false, confidential: false, backend: nil, storage: nil)
+    nested: f[4] == "yes", confidential: f[5] == "yes", backend: f.count == 7 ? f[6] : nil,
+    storage: nil)
 }
 
 func captureExists(_ file: URL) -> Bool {
@@ -82,6 +89,17 @@ func captureExists(_ file: URL) -> Bool {
     info.isRegularFile == true, let size = info.fileSize, size > 0
   else { return false }
   return file.pathExtension == "log" || size <= 2048
+}
+
+// The build column binds a result to the measured software. Only the Tarwin
+// rows carry the Tarwin build identifier. The hypervisor `bare-metal`
+// comparator is the nonvirtualized Linux workload on the same reference
+// machine: using the same Linux workload on both sides isolates virtualization
+// overhead instead of measuring a different userland. Every Linux, io_uring,
+// filesystem, KVM and bare-metal comparator therefore carries the inventory's
+// Linux build identifier.
+func evidenceBuild(_ ref: Reference, system: String) -> String {
+  system == "tarwin" ? ref.tarwin : ref.linux
 }
 
 func evidence(_ root: String, _ ref: Reference, _ key: String, _ system: String, _ trial: Int)
@@ -93,15 +111,48 @@ func evidence(_ root: String, _ ref: Reference, _ key: String, _ system: String,
   for ext in ["log", "tsv"] {
     guard captureExists(stem.appendingPathExtension(ext)) else { return nil }
   }
-  guard let line = try? String(contentsOf: stem.appendingPathExtension("tsv"), encoding: .utf8)
+  guard let text = try? String(contentsOf: stem.appendingPathExtension("tsv"), encoding: .utf8)
   else { return nil }
-  let fields = line.trimmingCharacters(in: .newlines).components(separatedBy: "\t")
+  // Exactly one logical TSV record. A single terminal LF is conventional but
+  // optional; leading records, blank records and CR line endings are not.
+  var lines = text.components(separatedBy: "\n")
+  if lines.count == 2 && lines[1].isEmpty { lines.removeLast() }
+  guard lines.count == 1, !lines[0].contains("\r") else { return nil }
+  let fields = lines[0].components(separatedBy: "\t")
   let binding = [
     "26.11.1", ref.target.rawValue, ref.arch, ref.serial, key, system,
-    system == "tarwin" ? ref.tarwin : ref.linux, String(trial),
+    evidenceBuild(ref, system: system), String(trial),
   ]
-  guard fields.count == 9, fields.dropLast().elementsEqual(binding) else { return nil }
+  guard fields.count == 9, fields.prefix(8).elementsEqual(binding) else { return nil }
   return fields.last
+}
+
+// Performance measurements carry a tenth field with the exact unit selected
+// by the controller's sealed definition. Without that binding the numeric
+// value is typeless: an adapter could report time-per-operation where the
+// budget requires operations-per-time and still produce a positive Double.
+func measurementEvidence(
+  _ root: String, _ ref: Reference, _ key: String, _ system: String, _ trial: Int,
+  unit: String
+) -> String? {
+  let dir = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
+  let stem = dir.appendingPathComponent(ref.serial).appendingPathComponent(key)
+    .appendingPathComponent("\(system)-\(trial)")
+  let file = stem.appendingPathExtension("tsv")
+  guard captureExists(stem.appendingPathExtension("log")), captureExists(file),
+    let text = try? String(contentsOf: file, encoding: .utf8)
+  else { return nil }
+  var lines = text.components(separatedBy: "\n")
+  if lines.count == 2 && lines[1].isEmpty { lines.removeLast() }
+  guard lines.count == 1, !lines[0].contains("\r") else { return nil }
+  let fields = lines[0].components(separatedBy: "\t")
+  let binding = [
+    "26.11.1", ref.target.rawValue, ref.arch, ref.serial, key, system,
+    evidenceBuild(ref, system: system), String(trial),
+  ]
+  guard fields.count == 10, fields.prefix(8).elementsEqual(binding), fields[9] == unit
+  else { return nil }
+  return fields[8]
 }
 
 func positive(_ text: String) -> Double? {
@@ -124,7 +175,10 @@ enum Verdict: String {
 func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget) -> Verdict {
   func mean(_ system: String) -> Double? {
     geometricMean(
-      (1...10).compactMap { evidence(root, ref, budget.name, system, $0).flatMap(positive) })
+      (1...10).compactMap {
+        measurementEvidence(root, ref, budget.name, system, $0, unit: budget.unit)
+          .flatMap(positive)
+      })
   }
   guard let measured = mean("tarwin") else { return .missing }
   var baseline = 1.0

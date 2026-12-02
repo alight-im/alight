@@ -1,0 +1,808 @@
+/* Tarwin rv64 privileged entry and context primitives.
+ *
+ * Contract boundary: this file exports architecture primitives only. Thread
+ * creation, trap interpretation, shadow-stack publication, Sv48 root activation
+ * and scheduling policy belong to the kernel composition.
+ */
+#if defined(__riscv) && (__riscv_xlen == 64) && !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
+.option push
+.option arch, +zicfiss, +zicfilp, +h, +svinval, +v
+
+.equ TARWIN_RV64_CONTEXT_S0, 0
+.equ TARWIN_RV64_CONTEXT_S1, 8
+.equ TARWIN_RV64_CONTEXT_S2, 16
+.equ TARWIN_RV64_CONTEXT_S3, 24
+.equ TARWIN_RV64_CONTEXT_S4, 32
+.equ TARWIN_RV64_CONTEXT_S5, 40
+.equ TARWIN_RV64_CONTEXT_S6, 48
+.equ TARWIN_RV64_CONTEXT_S7, 56
+.equ TARWIN_RV64_CONTEXT_S8, 64
+.equ TARWIN_RV64_CONTEXT_S9, 72
+.equ TARWIN_RV64_CONTEXT_S10, 80
+.equ TARWIN_RV64_CONTEXT_S11, 88
+.equ TARWIN_RV64_CONTEXT_RA, 96
+.equ TARWIN_RV64_CONTEXT_SP, 104
+.equ TARWIN_RV64_CONTEXT_FCSR, 112
+.equ TARWIN_RV64_CONTEXT_SHADOW, 120
+.equ TARWIN_RV64_CONTEXT_F0, 128
+.equ TARWIN_RV64_CONTEXT_VTYPE, 384
+.equ TARWIN_RV64_CONTEXT_VL, 392
+.equ TARWIN_RV64_CONTEXT_VSTART, 400
+.equ TARWIN_RV64_CONTEXT_VCSR, 408
+.equ TARWIN_RV64_CONTEXT_VLENB, 416
+.equ TARWIN_RV64_CONTEXT_VECTOR, 448
+.equ TARWIN_RV64_CONTEXT_FIXED_SIZE, 448
+.equ TARWIN_RV64_CONTEXT_ALIGN, 64
+
+/* x1..x31 are stored in register order at (xN - 1) * 8. */
+.equ TARWIN_RV64_FRAME_RA, 0
+.equ TARWIN_RV64_FRAME_SP, 8
+.equ TARWIN_RV64_FRAME_GP, 16
+.equ TARWIN_RV64_FRAME_TP, 24
+.equ TARWIN_RV64_FRAME_T0, 32
+.equ TARWIN_RV64_FRAME_T1, 40
+.equ TARWIN_RV64_FRAME_T2, 48
+.equ TARWIN_RV64_FRAME_S0, 56
+.equ TARWIN_RV64_FRAME_S1, 64
+.equ TARWIN_RV64_FRAME_A0, 72
+.equ TARWIN_RV64_FRAME_A1, 80
+.equ TARWIN_RV64_FRAME_A2, 88
+.equ TARWIN_RV64_FRAME_A3, 96
+.equ TARWIN_RV64_FRAME_A4, 104
+.equ TARWIN_RV64_FRAME_A5, 112
+.equ TARWIN_RV64_FRAME_A6, 120
+.equ TARWIN_RV64_FRAME_A7, 128
+.equ TARWIN_RV64_FRAME_S2, 136
+.equ TARWIN_RV64_FRAME_S3, 144
+.equ TARWIN_RV64_FRAME_S4, 152
+.equ TARWIN_RV64_FRAME_S5, 160
+.equ TARWIN_RV64_FRAME_S6, 168
+.equ TARWIN_RV64_FRAME_S7, 176
+.equ TARWIN_RV64_FRAME_S8, 184
+.equ TARWIN_RV64_FRAME_S9, 192
+.equ TARWIN_RV64_FRAME_S10, 200
+.equ TARWIN_RV64_FRAME_S11, 208
+.equ TARWIN_RV64_FRAME_T3, 216
+.equ TARWIN_RV64_FRAME_T4, 224
+.equ TARWIN_RV64_FRAME_T5, 232
+.equ TARWIN_RV64_FRAME_T6, 240
+.equ TARWIN_RV64_FRAME_SEPC, 248
+.equ TARWIN_RV64_FRAME_SSTATUS, 256
+.equ TARWIN_RV64_FRAME_SCAUSE, 264
+.equ TARWIN_RV64_FRAME_STVAL, 272
+.equ TARWIN_RV64_FRAME_FCSR, 280
+.equ TARWIN_RV64_FRAME_FROM_USER, 288
+.equ TARWIN_RV64_FRAME_F0, 296
+.equ TARWIN_RV64_FRAME_SIZE, 560
+.equ TARWIN_RV64_FRAME_ALLOC, 560
+.equ TARWIN_RV64_FRAME_USER_SSP, 552
+.equ TARWIN_RV64_FRAME_ALIGN, 16
+
+.equ TARWIN_RV64_PERCPU_EXCEPTION_TOP, 0
+.equ TARWIN_RV64_PERCPU_EXCEPTION_NESTING, 8
+.equ TARWIN_RV64_PERCPU_ENTRY_T6, 16
+.equ TARWIN_RV64_PERCPU_ENTRY_SP, 24
+.equ TARWIN_RV64_PERCPU_USER_TP, 32
+.equ TARWIN_RV64_PERCPU_ENTRY_T4, 40
+.equ TARWIN_RV64_PERCPU_ENTRY_T5, 48
+.equ TARWIN_RV64_PERCPU_ENTRY_USER_SSP, 56
+.equ TARWIN_RV64_PERCPU_KERNEL_SSP, 64
+
+.section .text.tarwin_rv64_entry,"ax",@progbits
+.balign 16
+.globl tarwin_rv64_kernel_entry
+.type tarwin_rv64_kernel_entry,@function
+tarwin_rv64_kernel_entry:
+    lpad 0
+    csrw sie, zero
+    csrw sip, zero
+    /* sstatus.FS=Dirty and VS=Dirty: ordinary floating-point and vector
+       state is eager, never lazily enabled or carried as an unknown initial
+       machine state. */
+    li t0, 0x6600
+    csrs sstatus, t0
+    csrr t0, satp
+    bnez t0, tarwin_rv64_bad_boot
+    la sp, tarwin_rv64_boot_stack_top
+    andi sp, sp, -16
+    mv fp, zero
+    /* a0 is the boot hart id and a1 the physical TBIB address, exactly as
+       supplied by the boot environment. */
+    call tarwin_kernel_bootstrap
+0:  wfi
+    j 0b
+
+.globl tarwin_rv64_bad_boot
+tarwin_rv64_bad_boot:
+0:  wfi
+    j 0b
+
+/* context_init(context, stackTop, entry, argument, initialShadowSP)
+ * The vector extension is mandatory in rv64.base, so the context has a
+ * machine-dependent size: the fixed 448-byte integer/FP/control header plus
+ * 32 * vlenb bytes for v0...v31. The primitive reads vlenb itself rather
+ * than trusting a size argument, and stores it in the context. Context
+ * switch compares this fact on both sides so a heterogeneous-VLEN migration
+ * is terminal instead of silent vector-state corruption; Tarwin platforms
+ * must present one VLEN across every hart (decision AR-022).
+ */
+.globl tarwin_rv64_context_init
+.type tarwin_rv64_context_init,@function
+tarwin_rv64_context_init:
+    lpad 0
+    beqz a0, 8f
+    andi t0, a0, TARWIN_RV64_CONTEXT_ALIGN - 1
+    bnez t0, 8f
+    andi t0, a1, 15
+    bnez t0, 8f
+    beqz a2, 8f
+    csrr t2, vlenb
+    beqz t2, 8f
+    addi t0, t2, -1
+    and t0, t0, t2
+    bnez t0, 8f                     /* vlenb is architectural power-of-two */
+    slli t3, t2, 5                  /* 32 vector registers */
+    addi t3, t3, TARWIN_RV64_CONTEXT_FIXED_SIZE
+    srli t3, t3, 3                  /* the complete size is a qword count */
+    mv t4, a0
+1:  sd zero, 0(t4)
+    addi t4, t4, 8
+    addi t3, t3, -1
+    bnez t3, 1b
+    sd a1, TARWIN_RV64_CONTEXT_SP(a0)
+    sd a2, TARWIN_RV64_CONTEXT_S0(a0)
+    sd a3, TARWIN_RV64_CONTEXT_S1(a0)
+    sd a4, TARWIN_RV64_CONTEXT_SHADOW(a0)
+    sd t2, TARWIN_RV64_CONTEXT_VLENB(a0)
+    la t1, tarwin_rv64_thread_entry
+    sd t1, TARWIN_RV64_CONTEXT_RA(a0)
+    ret
+8:  unimp
+
+/* Thread entries are kernel function pointers supplied by composition. The
+   ABI entry receives its argument in a0; a return is a bug and is terminal. */
+.type tarwin_rv64_thread_entry,@function
+tarwin_rv64_thread_entry:
+    mv a0, s1
+    jalr ra, s0, 0
+0:  unimp
+    j 0b
+
+/* context_switch(save, restore). Kernel preemption is disabled by the caller,
+   so callee-saved integer state, FCSR and f0...f31, the complete scalable
+   vector state, and the supervisor shadow-stack pointer are the ordinary
+   execution state. Saving every vector register is deliberate: unlike SVE,
+   SME or AMX, RVV is rv64.base ordinary vector state and Tarwin §12.10 makes
+   it eager at every switch. The shadow field is the incoming stack's SSP
+   itself. For a new thread it names one prepared shadow-stack word containing
+   the thread-entry return address; unlike x64 CET, Zicfiss exposes a writable
+   supervisor SSP CSR. */
+.globl tarwin_rv64_context_switch
+.type tarwin_rv64_context_switch,@function
+tarwin_rv64_context_switch:
+    lpad 0
+    andi t0, a0, TARWIN_RV64_CONTEXT_ALIGN - 1
+    bnez t0, 8f
+    andi t0, a1, TARWIN_RV64_CONTEXT_ALIGN - 1
+    bnez t0, 8f
+    csrr t2, vlenb
+    ld t3, TARWIN_RV64_CONTEXT_VLENB(a0)
+    bne t2, t3, 8f
+    ld t3, TARWIN_RV64_CONTEXT_VLENB(a1)
+    bne t2, t3, 8f
+    sd s0, TARWIN_RV64_CONTEXT_S0(a0)
+    sd s1, TARWIN_RV64_CONTEXT_S1(a0)
+    sd s2, TARWIN_RV64_CONTEXT_S2(a0)
+    sd s3, TARWIN_RV64_CONTEXT_S3(a0)
+    sd s4, TARWIN_RV64_CONTEXT_S4(a0)
+    sd s5, TARWIN_RV64_CONTEXT_S5(a0)
+    sd s6, TARWIN_RV64_CONTEXT_S6(a0)
+    sd s7, TARWIN_RV64_CONTEXT_S7(a0)
+    sd s8, TARWIN_RV64_CONTEXT_S8(a0)
+    sd s9, TARWIN_RV64_CONTEXT_S9(a0)
+    sd s10, TARWIN_RV64_CONTEXT_S10(a0)
+    sd s11, TARWIN_RV64_CONTEXT_S11(a0)
+    sd ra, TARWIN_RV64_CONTEXT_RA(a0)
+    sd sp, TARWIN_RV64_CONTEXT_SP(a0)
+    frcsr t0
+    sd t0, TARWIN_RV64_CONTEXT_FCSR(a0)
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fsd f\n, TARWIN_RV64_CONTEXT_F0 + 8*\n(a0)
+.endr
+    csrr t0, vtype
+    sd t0, TARWIN_RV64_CONTEXT_VTYPE(a0)
+    csrr t0, vl
+    sd t0, TARWIN_RV64_CONTEXT_VL(a0)
+    csrr t0, vstart
+    sd t0, TARWIN_RV64_CONTEXT_VSTART(a0)
+    csrr t0, vcsr
+    sd t0, TARWIN_RV64_CONTEXT_VCSR(a0)
+    slli t2, t2, 3                  /* bytes covered by one eight-register group */
+    addi t3, a0, TARWIN_RV64_CONTEXT_VECTOR
+    vs8r.v v0, (t3)
+    add t3, t3, t2
+    vs8r.v v8, (t3)
+    add t3, t3, t2
+    vs8r.v v16, (t3)
+    add t3, t3, t2
+    vs8r.v v24, (t3)
+    csrr t0, ssp
+    sd t0, TARWIN_RV64_CONTEXT_SHADOW(a0)
+
+    ld t0, TARWIN_RV64_CONTEXT_SHADOW(a1)
+    beqz t0, 8f
+    andi t1, t0, 7
+    bnez t1, 8f
+    csrw ssp, t0
+    csrr t2, vlenb
+    slli t2, t2, 3
+    addi t3, a1, TARWIN_RV64_CONTEXT_VECTOR
+    vl8re8.v v0, (t3)
+    add t3, t3, t2
+    vl8re8.v v8, (t3)
+    add t3, t3, t2
+    vl8re8.v v16, (t3)
+    add t3, t3, t2
+    vl8re8.v v24, (t3)
+    ld t0, TARWIN_RV64_CONTEXT_VTYPE(a1)
+    ld t1, TARWIN_RV64_CONTEXT_VL(a1)
+    vsetvl x0, t1, t0               /* also resets vstart */
+    ld t0, TARWIN_RV64_CONTEXT_VSTART(a1)
+    csrw vstart, t0
+    ld t0, TARWIN_RV64_CONTEXT_VCSR(a1)
+    csrw vcsr, t0
+    ld s0, TARWIN_RV64_CONTEXT_S0(a1)
+    ld s1, TARWIN_RV64_CONTEXT_S1(a1)
+    ld s2, TARWIN_RV64_CONTEXT_S2(a1)
+    ld s3, TARWIN_RV64_CONTEXT_S3(a1)
+    ld s4, TARWIN_RV64_CONTEXT_S4(a1)
+    ld s5, TARWIN_RV64_CONTEXT_S5(a1)
+    ld s6, TARWIN_RV64_CONTEXT_S6(a1)
+    ld s7, TARWIN_RV64_CONTEXT_S7(a1)
+    ld s8, TARWIN_RV64_CONTEXT_S8(a1)
+    ld s9, TARWIN_RV64_CONTEXT_S9(a1)
+    ld s10, TARWIN_RV64_CONTEXT_S10(a1)
+    ld s11, TARWIN_RV64_CONTEXT_S11(a1)
+    ld ra, TARWIN_RV64_CONTEXT_RA(a1)
+    ld sp, TARWIN_RV64_CONTEXT_SP(a1)
+    ld t0, TARWIN_RV64_CONTEXT_FCSR(a1)
+    fscsr t0
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fld f\n, TARWIN_RV64_CONTEXT_F0 + 8*\n(a1)
+.endr
+    ret
+8:  unimp
+
+/* Direct-vector trap entry. stvec points here with vector mode zero. The
+   per-CPU invariant is tp=per-CPU base and sscratch=0 while in the kernel;
+   while user runs sscratch is the per-CPU base. */
+.globl tarwin_rv64_trap_entry
+.type tarwin_rv64_trap_entry,@function
+.balign 4
+tarwin_rv64_trap_entry:
+    csrrw tp, sscratch, tp
+    beqz tp, 1f
+    sd t6, TARWIN_RV64_PERCPU_ENTRY_T6(tp)
+    sd sp, TARWIN_RV64_PERCPU_ENTRY_SP(tp)
+    sd t4, TARWIN_RV64_PERCPU_ENTRY_T4(tp)
+    sd t5, TARWIN_RV64_PERCPU_ENTRY_T5(tp)
+    csrr t6, sscratch
+    sd t6, TARWIN_RV64_PERCPU_USER_TP(tp)
+    csrw sscratch, zero
+    /* User and supervisor shadow stacks share the architectural ssp CSR.
+       Capture the user value, then restore this kernel thread's supervisor
+       SSP before any kernel call or return can consume shadow state. */
+    csrrw t5, ssp, zero
+    sd t5, TARWIN_RV64_PERCPU_ENTRY_USER_SSP(tp)
+    ld t5, TARWIN_RV64_PERCPU_KERNEL_SSP(tp)
+    csrw ssp, t5
+    li t6, 1
+    j 2f
+1:  csrrw tp, sscratch, tp
+    sd t6, TARWIN_RV64_PERCPU_ENTRY_T6(tp)
+    sd sp, TARWIN_RV64_PERCPU_ENTRY_SP(tp)
+    sd t4, TARWIN_RV64_PERCPU_ENTRY_T4(tp)
+    sd t5, TARWIN_RV64_PERCPU_ENTRY_T5(tp)
+    sd zero, TARWIN_RV64_PERCPU_ENTRY_USER_SSP(tp)
+    li t6, 0
+2:
+    /* t6 is the user flag. Increment the nesting count atomically. */
+    li t5, 1
+    addi t4, tp, TARWIN_RV64_PERCPU_EXCEPTION_NESTING
+    amoadd.d t5, t5, (t4)
+    bnez t5, 3f
+    ld sp, TARWIN_RV64_PERCPU_EXCEPTION_TOP(tp)
+    beqz sp, tarwin_rv64_bad_percpu
+    andi t4, sp, 15
+    bnez t4, tarwin_rv64_bad_percpu
+3:
+    li t4, TARWIN_RV64_FRAME_ALLOC
+    sub sp, sp, t4
+    andi sp, sp, -16
+    sd ra, TARWIN_RV64_FRAME_RA(sp)
+    sd gp, TARWIN_RV64_FRAME_GP(sp)
+    sd t0, TARWIN_RV64_FRAME_T0(sp)
+    sd t1, TARWIN_RV64_FRAME_T1(sp)
+    sd t2, TARWIN_RV64_FRAME_T2(sp)
+    sd s0, TARWIN_RV64_FRAME_S0(sp)
+    sd s1, TARWIN_RV64_FRAME_S1(sp)
+    sd a0, TARWIN_RV64_FRAME_A0(sp)
+    sd a1, TARWIN_RV64_FRAME_A1(sp)
+    sd a2, TARWIN_RV64_FRAME_A2(sp)
+    sd a3, TARWIN_RV64_FRAME_A3(sp)
+    sd a4, TARWIN_RV64_FRAME_A4(sp)
+    sd a5, TARWIN_RV64_FRAME_A5(sp)
+    sd a6, TARWIN_RV64_FRAME_A6(sp)
+    sd a7, TARWIN_RV64_FRAME_A7(sp)
+    sd s2, TARWIN_RV64_FRAME_S2(sp)
+    sd s3, TARWIN_RV64_FRAME_S3(sp)
+    sd s4, TARWIN_RV64_FRAME_S4(sp)
+    sd s5, TARWIN_RV64_FRAME_S5(sp)
+    sd s6, TARWIN_RV64_FRAME_S6(sp)
+    sd s7, TARWIN_RV64_FRAME_S7(sp)
+    sd s8, TARWIN_RV64_FRAME_S8(sp)
+    sd s9, TARWIN_RV64_FRAME_S9(sp)
+    sd s10, TARWIN_RV64_FRAME_S10(sp)
+    sd s11, TARWIN_RV64_FRAME_S11(sp)
+    sd t3, TARWIN_RV64_FRAME_T3(sp)
+    ld t5, TARWIN_RV64_PERCPU_ENTRY_T4(tp)
+    sd t5, TARWIN_RV64_FRAME_T4(sp)
+    ld t5, TARWIN_RV64_PERCPU_ENTRY_T5(tp)
+    sd t5, TARWIN_RV64_FRAME_T5(sp)
+    sd t6, TARWIN_RV64_FRAME_FROM_USER(sp)
+    ld t5, TARWIN_RV64_PERCPU_ENTRY_T6(tp)
+    sd t5, TARWIN_RV64_FRAME_T6(sp)
+    ld t5, TARWIN_RV64_PERCPU_ENTRY_SP(tp)
+    sd t5, TARWIN_RV64_FRAME_SP(sp)
+    /* Save tp as observed in the interrupted context. In a user frame it is
+       the user thread pointer captured from sscratch; in kernel it is the
+       per-CPU base already resident in tp. */
+    beqz t6, 4f
+    ld t5, TARWIN_RV64_PERCPU_USER_TP(tp)
+    j 5f
+4:  mv t5, tp
+5:  sd t5, TARWIN_RV64_FRAME_TP(sp)
+    csrr t5, sepc
+    sd t5, TARWIN_RV64_FRAME_SEPC(sp)
+    csrr t5, sstatus
+    sd t5, TARWIN_RV64_FRAME_SSTATUS(sp)
+    csrr t5, scause
+    sd t5, TARWIN_RV64_FRAME_SCAUSE(sp)
+    csrr t5, stval
+    sd t5, TARWIN_RV64_FRAME_STVAL(sp)
+    ld t5, TARWIN_RV64_PERCPU_ENTRY_USER_SSP(tp)
+    sd t5, TARWIN_RV64_FRAME_USER_SSP(sp)
+    /* The frame above preserves the interrupted sstatus before the kernel
+       touches it. Supervisor trap and switch code must be able to save the
+       mandatory ordinary FP/vector state even if a malformed frame or a
+       kernel path left FS/VS clear; user enablement remains the frame's own
+       restored sstatus, not this temporary supervisor permission. */
+    li t5, 0x6600
+    csrs sstatus, t5
+    frcsr t5
+    sd t5, TARWIN_RV64_FRAME_FCSR(sp)
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fsd f\n, TARWIN_RV64_FRAME_F0 + 8*\n(sp)
+.endr
+    mv a0, sp
+    call tarwin_rv64_exception_dispatch
+
+    csrci sstatus, 2             /* SIE=0: restoration is non-restartable */
+    ld t5, TARWIN_RV64_FRAME_SEPC(sp)
+    csrw sepc, t5
+    /* Restore floating-point state while supervisor FS/VS permission is
+       explicitly enabled.  The interrupted frame's sstatus is published only
+       after the FP loads below; a user frame with FS/VS clear must not
+       disable the restoration instructions themselves. */
+    li t5, 0x6600
+    csrs sstatus, t5
+    ld t5, TARWIN_RV64_FRAME_FCSR(sp)
+    fscsr t5
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fld f\n, TARWIN_RV64_FRAME_F0 + 8*\n(sp)
+.endr
+    /* Decrement while tp still names the per-CPU block. Only then may a
+       user return replace tp with the user thread pointer. */
+    li t5, -1
+    addi t4, tp, TARWIN_RV64_PERCPU_EXCEPTION_NESTING
+    amoadd.d t5, t5, (t4)
+    /* Publish sscratch and the user SSP for a user return before restoring
+       tp. Save the live supervisor SSP first: ssp is one architectural CSR
+       shared across privilege transitions, so the next user trap needs this
+       exact kernel value. */
+    ld t5, TARWIN_RV64_FRAME_SSTATUS(sp)
+    andi t5, t5, 0x100
+    bnez t5, 6f
+    csrr t5, ssp
+    sd t5, TARWIN_RV64_PERCPU_KERNEL_SSP(tp)
+    ld t5, TARWIN_RV64_FRAME_USER_SSP(sp)
+    csrw ssp, t5
+    csrw sscratch, tp
+    ld tp, TARWIN_RV64_FRAME_TP(sp)
+6:
+    ld t5, TARWIN_RV64_FRAME_SSTATUS(sp)
+    li t4, -3                  /* keep current SIE clear; sret restores it from SPIE */
+    and t5, t5, t4
+    csrw sstatus, t5
+    ld ra, TARWIN_RV64_FRAME_RA(sp)
+    ld gp, TARWIN_RV64_FRAME_GP(sp)
+    ld t0, TARWIN_RV64_FRAME_T0(sp)
+    ld t1, TARWIN_RV64_FRAME_T1(sp)
+    ld t2, TARWIN_RV64_FRAME_T2(sp)
+    ld s0, TARWIN_RV64_FRAME_S0(sp)
+    ld s1, TARWIN_RV64_FRAME_S1(sp)
+    ld a0, TARWIN_RV64_FRAME_A0(sp)
+    ld a1, TARWIN_RV64_FRAME_A1(sp)
+    ld a2, TARWIN_RV64_FRAME_A2(sp)
+    ld a3, TARWIN_RV64_FRAME_A3(sp)
+    ld a4, TARWIN_RV64_FRAME_A4(sp)
+    ld a5, TARWIN_RV64_FRAME_A5(sp)
+    ld a6, TARWIN_RV64_FRAME_A6(sp)
+    ld a7, TARWIN_RV64_FRAME_A7(sp)
+    ld s2, TARWIN_RV64_FRAME_S2(sp)
+    ld s3, TARWIN_RV64_FRAME_S3(sp)
+    ld s4, TARWIN_RV64_FRAME_S4(sp)
+    ld s5, TARWIN_RV64_FRAME_S5(sp)
+    ld s6, TARWIN_RV64_FRAME_S6(sp)
+    ld s7, TARWIN_RV64_FRAME_S7(sp)
+    ld s8, TARWIN_RV64_FRAME_S8(sp)
+    ld s9, TARWIN_RV64_FRAME_S9(sp)
+    ld s10, TARWIN_RV64_FRAME_S10(sp)
+    ld s11, TARWIN_RV64_FRAME_S11(sp)
+    ld t3, TARWIN_RV64_FRAME_T3(sp)
+    ld t4, TARWIN_RV64_FRAME_T4(sp)
+    ld t5, TARWIN_RV64_FRAME_T5(sp)
+    ld t6, TARWIN_RV64_FRAME_T6(sp)
+    ld sp, TARWIN_RV64_FRAME_SP(sp)
+    sret
+
+/* Initial entry into a user frame. Composition passes the frame base and a
+   kernel exception top; the frame must be complete, aligned and represent a
+   user context. This primitive never returns. */
+.globl tarwin_rv64_sret_frame
+.type tarwin_rv64_sret_frame,@function
+tarwin_rv64_sret_frame:
+    lpad 0
+    /* The transition is non-restartable.  Enforce the primitive's masked-
+     * interrupt boundary here exactly as the trap-return path does before it
+     * republishes sepc, sstatus, sscratch and the user/kernel SSP pair.
+     */
+    csrci sstatus, 2             /* SIE=0 */
+    andi t0, a0, TARWIN_RV64_FRAME_ALIGN - 1
+    bnez t0, tarwin_rv64_bad_percpu
+    andi t0, a1, 15
+    bnez t0, tarwin_rv64_bad_percpu
+    sd a1, TARWIN_RV64_PERCPU_EXCEPTION_TOP(tp)
+    li t0, 0
+    sd t0, TARWIN_RV64_PERCPU_EXCEPTION_NESTING(tp)
+    ld t0, TARWIN_RV64_FRAME_SSTATUS(a0)
+    andi t0, t0, 0x100
+    bnez t0, tarwin_rv64_bad_percpu
+    ld t0, TARWIN_RV64_FRAME_USER_SSP(a0)
+    beqz t0, tarwin_rv64_bad_percpu
+    andi t1, t0, 7
+    bnez t1, tarwin_rv64_bad_percpu
+    csrr t1, ssp
+    sd t1, TARWIN_RV64_PERCPU_KERNEL_SSP(tp)
+    csrw ssp, t0
+    csrw sscratch, tp
+    mv sp, a0
+    ld t5, TARWIN_RV64_FRAME_SEPC(sp)
+    csrw sepc, t5
+    /* Restore floating-point state while supervisor FS/VS permission is
+       explicitly enabled.  The interrupted frame's sstatus is published only
+       after the FP loads below; a user frame with FS/VS clear must not
+       disable the restoration instructions themselves. */
+    li t5, 0x6600
+    csrs sstatus, t5
+    /* This primitive is first user entry, so its vector state is the initial
+       zero state even when the composition entered the kernel thread without
+       passing through a machine-context restore first. Set AVL to e8/m8
+       VLMAX (eight times vlenb) and write each eight-register group; RVV is
+       mandatory, so this is exact state initialization rather than optional
+       cleanup. */
+    csrr t4, vlenb
+    slli t4, t4, 3
+    li t5, 0xc3                  /* vtype: e8, m8, tail/mask agnostic */
+    vsetvl t4, t4, t5
+    vmv.v.i v0, 0
+    vmv.v.i v8, 0
+    vmv.v.i v16, 0
+    vmv.v.i v24, 0
+    li t5, 0
+    vsetvl x0, t5, t5            /* initial vl=0, vtype=0 */
+    csrw vstart, zero
+    csrw vcsr, zero
+    ld t5, TARWIN_RV64_FRAME_FCSR(sp)
+    fscsr t5
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fld f\n, TARWIN_RV64_FRAME_F0 + 8*\n(sp)
+.endr
+    ld t5, TARWIN_RV64_FRAME_SSTATUS(sp)
+    li t4, -3                  /* keep current SIE clear; sret restores it from SPIE */
+    and t5, t5, t4
+    csrw sstatus, t5
+    ld tp, TARWIN_RV64_FRAME_TP(sp)
+    ld ra, TARWIN_RV64_FRAME_RA(sp)
+    ld gp, TARWIN_RV64_FRAME_GP(sp)
+    ld t0, TARWIN_RV64_FRAME_T0(sp)
+    ld t1, TARWIN_RV64_FRAME_T1(sp)
+    ld t2, TARWIN_RV64_FRAME_T2(sp)
+    ld s0, TARWIN_RV64_FRAME_S0(sp)
+    ld s1, TARWIN_RV64_FRAME_S1(sp)
+    ld a0, TARWIN_RV64_FRAME_A0(sp)
+    ld a1, TARWIN_RV64_FRAME_A1(sp)
+    ld a2, TARWIN_RV64_FRAME_A2(sp)
+    ld a3, TARWIN_RV64_FRAME_A3(sp)
+    ld a4, TARWIN_RV64_FRAME_A4(sp)
+    ld a5, TARWIN_RV64_FRAME_A5(sp)
+    ld a6, TARWIN_RV64_FRAME_A6(sp)
+    ld a7, TARWIN_RV64_FRAME_A7(sp)
+    ld s2, TARWIN_RV64_FRAME_S2(sp)
+    ld s3, TARWIN_RV64_FRAME_S3(sp)
+    ld s4, TARWIN_RV64_FRAME_S4(sp)
+    ld s5, TARWIN_RV64_FRAME_S5(sp)
+    ld s6, TARWIN_RV64_FRAME_S6(sp)
+    ld s7, TARWIN_RV64_FRAME_S7(sp)
+    ld s8, TARWIN_RV64_FRAME_S8(sp)
+    ld s9, TARWIN_RV64_FRAME_S9(sp)
+    ld s10, TARWIN_RV64_FRAME_S10(sp)
+    ld s11, TARWIN_RV64_FRAME_S11(sp)
+    ld t3, TARWIN_RV64_FRAME_T3(sp)
+    ld t4, TARWIN_RV64_FRAME_T4(sp)
+    ld t5, TARWIN_RV64_FRAME_T5(sp)
+    ld t6, TARWIN_RV64_FRAME_T6(sp)
+    ld sp, TARWIN_RV64_FRAME_SP(sp)
+    sret
+
+.globl tarwin_rv64_bad_percpu
+tarwin_rv64_bad_percpu:
+0:  unimp
+    j 0b
+
+/* User-copy primitives. sstatus.SUM is set only around the single user access;
+   fixup symbols are exact fault redirection targets supplied by composition. */
+.globl tarwin_rv64_user_load8
+.type tarwin_rv64_user_load8,@function
+tarwin_rv64_user_load8:
+    lpad 0
+    li t2, 0x40000
+    csrrs t0, sstatus, t2
+.globl tarwin_rv64_user_load8_access
+tarwin_rv64_user_load8_access:
+    ld t1, 0(a0)
+    li t2, 0x40000
+    csrc sstatus, t2
+    sd t1, 0(a1)
+    li a0, 1
+    ret
+.globl tarwin_rv64_user_load8_fixup
+tarwin_rv64_user_load8_fixup:
+    li t2, 0x40000
+    csrc sstatus, t2
+    li a0, 0
+    ret
+
+.globl tarwin_rv64_user_store8
+.type tarwin_rv64_user_store8,@function
+tarwin_rv64_user_store8:
+    lpad 0
+    li t2, 0x40000
+    csrrs t0, sstatus, t2
+.globl tarwin_rv64_user_store8_access
+tarwin_rv64_user_store8_access:
+    sd a1, 0(a0)
+    li t2, 0x40000
+    csrc sstatus, t2
+    li a0, 1
+    ret
+.globl tarwin_rv64_user_store8_fixup
+tarwin_rv64_user_store8_fixup:
+    li t2, 0x40000
+    csrc sstatus, t2
+    li a0, 0
+    ret
+
+/* Translation and ordering primitives. */
+.globl tarwin_rv64_sfence_vma
+tarwin_rv64_sfence_vma:
+    sfence.vma a0, a1
+    ret
+.globl tarwin_rv64_sinval_vma
+tarwin_rv64_sinval_vma:
+    sinval.vma a0, a1
+    ret
+.globl tarwin_rv64_hfence_gvma
+tarwin_rv64_hfence_gvma:
+    hfence.gvma a0, a1
+    ret
+/* SATP replacement is exactly the CSR write. ASID-aware root switches must
+   not pay a whole-context TLB flush: the memory composition performs
+   SFENCE.VMA only when it reuses an ASID, changes translation mode, or
+   otherwise lacks uniqueness evidence. */
+.globl tarwin_rv64_write_satp
+tarwin_rv64_write_satp:
+    csrw satp, a0
+    ret
+.globl tarwin_rv64_write_stvec
+tarwin_rv64_write_stvec:
+    csrw stvec, a0
+    ret
+/* Kernel-mode per-CPU installation is one atomic architectural transition:
+   tp carries the per-CPU base and sscratch is zero. Publishing a nonzero
+   sscratch while kernel text can trap would make the next entry look like a
+   user entry, so no standalone write-ssscratch primitive is exported. */
+.globl tarwin_rv64_install_percpu_base
+tarwin_rv64_install_percpu_base:
+    mv tp, a0
+    csrw sscratch, zero
+    ret
+.globl tarwin_rv64_read_tp
+tarwin_rv64_read_tp:
+    mv a0, tp
+    ret
+.globl tarwin_rv64_write_stimecmp
+tarwin_rv64_write_stimecmp:
+    csrw stimecmp, a0
+    ret
+.globl tarwin_rv64_read_time
+tarwin_rv64_read_time:
+    csrr a0, time
+    ret
+/* Byte length of one architectural vector register on this hart. The boot
+   composition reads it on every hart and requires one uniform value before
+   SMP publication; machine contexts carry the value as migration evidence. */
+.globl tarwin_rv64_read_vlenb
+tarwin_rv64_read_vlenb:
+    csrr a0, vlenb
+    ret
+
+/* Zicfiss/Zicfilp primitives. They fault if the corresponding supervisor
+   control is disabled; composition makes that a machine-feature failure. */
+.globl tarwin_rv64_ssrdp
+tarwin_rv64_ssrdp:
+    ssrdp a0
+    ret
+.globl tarwin_rv64_write_ssp
+tarwin_rv64_write_ssp:
+    csrw ssp, a0
+    ret
+.globl tarwin_rv64_sspush
+tarwin_rv64_sspush:
+    mv t0, a0
+    sspush t0
+    ret
+.globl tarwin_rv64_sspopchk
+tarwin_rv64_sspopchk:
+    mv t0, a0
+    sspopchk t0
+    ret
+.globl tarwin_rv64_ssamoswapd
+tarwin_rv64_ssamoswapd:
+    mv t0, a0
+    ssamoswap.d a0, a1, (t0)
+    ret
+
+
+/* SBI 2.0 BASE/HSM and AIA IMSIC primitives. The caller never interprets a
+   value when the SBI error word is nonzero. HSM state transitions are
+   firmware-owned; these wrappers only issue exact ordered calls. */
+.globl tarwin_sbi_hsm_present
+tarwin_sbi_hsm_present:
+    li a0, 0x48534d
+    li a7, 16
+    li a6, 3
+    ecall
+    seqz a0, a0
+    snez a1, a1
+    and a0, a0, a1
+    ret
+.globl tarwin_sbi_hsm_status
+tarwin_sbi_hsm_status:
+    li a7, 0x48534d
+    li a6, 2
+    ecall
+    bnez a0, 1f
+    mv a0, a1
+    ret
+1:  li a0, -1
+    ret
+.globl tarwin_sbi_hsm_start
+tarwin_sbi_hsm_start:
+    fence rw, rw
+    li a7, 0x48534d
+    li a6, 0
+    ecall
+    ret
+.globl tarwin_sbi_hsm_stop
+tarwin_sbi_hsm_stop:
+    fence rw, rw
+    li a7, 0x48534d
+    li a6, 1
+    ecall
+    ret
+
+.globl tarwin_imsic_read
+tarwin_imsic_read:
+    /* siselect/sireg are a two-register indirect window.  Mask SIE while the
+       window is borrowed so an interrupt handler cannot observe or mutate a
+       half-restored select; restore the caller's original SIE state, never
+       enable interrupts unconditionally. */
+    csrrci t1, sstatus, 2
+    andi t1, t1, 2               /* preserve exactly the caller's SIE state */
+    csrrw t0, 0x150, a0
+    csrr a0, 0x151
+    csrw 0x150, t0
+    csrs sstatus, t1
+    ret
+.globl tarwin_imsic_write
+tarwin_imsic_write:
+    csrrci t1, sstatus, 2
+    andi t1, t1, 2               /* preserve exactly the caller's SIE state */
+    csrrw t0, 0x150, a0
+    csrw 0x151, a1
+    csrw 0x150, t0
+    csrs sstatus, t1
+    ret
+
+/* MMIO: ordinary scalar accesses with a following fence. Device-memory page
+   attributes supply the architectural ordering domain. */
+.globl tarwin_rv64_mmio_load8
+tarwin_rv64_mmio_load8:
+    lbu a0, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_load16
+tarwin_rv64_mmio_load16:
+    lhu a0, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_load32
+tarwin_rv64_mmio_load32:
+    lwu a0, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_load64
+tarwin_rv64_mmio_load64:
+    ld a0, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_store8
+tarwin_rv64_mmio_store8:
+    fence io, io
+    sb a1, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_store16
+tarwin_rv64_mmio_store16:
+    fence io, io
+    sh a1, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_store32
+tarwin_rv64_mmio_store32:
+    fence io, io
+    sw a1, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_store64
+tarwin_rv64_mmio_store64:
+    fence io, io
+    sd a1, 0(a0)
+    fence io, io
+    ret
+.globl tarwin_rv64_mmio_order
+tarwin_rv64_mmio_order:
+    fence io, io
+    ret
+
+.section .bss.tarwin_rv64_boot_stack,"aw",@nobits
+.balign 16
+.globl tarwin_rv64_boot_stack
+tarwin_rv64_boot_stack:
+    .zero 24576
+.globl tarwin_rv64_boot_stack_top
+tarwin_rv64_boot_stack_top:
+
+.option pop
+#endif

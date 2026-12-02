@@ -1,0 +1,404 @@
+// Host-side suite wiring for Tarwin conformance development.
+//
+// An entry is a runnable filtered SwiftPM test target in the package that owns
+// the mechanism. `relatedCases` is traceability back to the acceptance catalog;
+// it never turns a hosted unit test into on-target acceptance evidence.
+enum HostSuiteRequirement: String, Equatable, Sendable {
+  case apple
+  case metal
+}
+
+struct HostSuiteEntry: Equatable, Sendable {
+  let id: String
+  let suite: String
+  let additionalSuites: [String]
+  let packagePath: String
+  let filter: String
+  let relatedCases: [String]
+  let requirements: [HostSuiteRequirement]
+
+  init(
+    _ id: String, suite: String, package packagePath: String, filter: String,
+    relatedCases: [String], additionalSuites: [String] = [],
+    requirements: [HostSuiteRequirement] = []
+  ) {
+    self.id = id
+    self.suite = suite
+    self.additionalSuites = additionalSuites
+    self.packagePath = packagePath
+    self.filter = filter
+    self.relatedCases = relatedCases
+    self.requirements = requirements
+  }
+}
+
+let hostSuiteNames = [
+  "objects-ipc", "system-calls", "scheduling", "memory", "allocator",
+  "loader-signing", "security", "devices", "storage", "network", "hypervisor",
+  "power", "boot-update", "probes", "platform", "limits",
+]
+
+private let objectCases = ["objects.types-rights-signals", "objects.handle-lifetime"]
+private let ipcCases = [
+  "ipc.channel", "ipc.port", "ipc.ring", "ipc.call", "ipc.cancel", "ipc.peer-death",
+]
+private let syscallCases = ["syscall.valid-index", "syscall.invalid-index"]
+private let schedulerCases = [
+  "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
+  "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
+  "sched.kernel-floating-point", "sched.lazy-extended-vector",
+]
+private let memoryCases = [
+  "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
+  "memory.large-pages", "memory.tags", "memory.sva",
+]
+private let allocatorCases = [
+  "allocator.type-isolation", "allocator.zero-tag-quarantine", "allocator.failure",
+]
+private let loaderCases = [
+  "loader.relocations", "loader.image-integrity", "loader.page-integrity",
+  "loader.expiry-revocation", "loader.train-target",
+]
+private let securityCases = [
+  "security.control-flow", "security.shadow-stack", "security.user-memory",
+  "security.gated-writer", "security.speculation-cpu-model",
+  "security.capability-only", "security.measured-firmware", "security.cpu-admission",
+  "security.return-control-flow", "security.indirect-control-flow",
+  "security.code-pointer-integrity", "security.attestation-challenge",
+  "security.key-isolation",
+]
+private let deviceCases = [
+  "device.dma-isolation", "device.interrupts", "device.restart-under-load",
+  "device.hotplug-removal", "device.metal-paravirtual-gpu",
+]
+private let storageCases = [
+  "storage.trfs-format-reference", "storage.power-cut", "storage.encryption", "storage.qos",
+]
+private let networkCases = [
+  "net.packetdrill", "net.ipv6", "net.offloads", "net.filters", "net.vpn",
+]
+private let hypervisorCases = [
+  "hv.guest-tessera", "hv.guest-linux", "hv.guest-android", "hv.guest-windows",
+  "hv.architecture-suite", "hv.device-assignment", "hv.dirty-log", "hv.access",
+  "hv.creator-thread", "hv.register-sets", "hv.cancel-running", "hv.map-protect-unmap",
+  "hv.remote-shootdown", "hv.interrupt-routing", "hv.timer-offset", "hv.assignment-iommu",
+  "hv.assignment-interrupt", "hv.assignment-mmio", "hv.exit.mmio", "hv.exit.hypercall",
+  "hv.exit.system-register", "hv.exit.wait", "hv.exit.exception", "hv.exit.debug",
+  "hv.exit.shutdown-reset", "hv.exit.port-io", "hv.guest.pv-clock", "hv.guest.steal-time",
+  "hv.guest.spin-yield", "hv.guest.detect", "hv.vhe-stage2", "hv.vgic-its",
+  "hv.vgic-ack-eoi", "hv.vgic-masked-pending", "hv.cntvoff", "hv.virtual-timer-ppi",
+  "hv.arm-scalar-mmio", "hv.hs-gstage", "hv.imsic", "hv.imsic-guest-file",
+  "hv.imsic-claim", "hv.htimedelta", "hv.vstimecmp", "hv.rv-scalar-mmio",
+  "hv.rv-compressed-mmio", "hv.vmx-ept", "hv.apicv", "hv.svm-npt", "hv.avic",
+  "hv.tsc-offset-scale",
+]
+private let platformCases = [
+  "platform.driver-boundary", "platform.completion-rings", "platform.no-loadable-modules",
+]
+private let tvmmCases = [
+  "tvmm.snapshot-restore", "tvmm.migration", "tvmm.hotplug", "tvmm.job-limits",
+  "tvmm.venus", "tvmm.tvgpu-metal", "tvmm.console", "tvmm.pci-msi-msix",
+  "tvmm.cpu-topology", "tvmm.direct-boot-tbib", "tvmm.secure-uefi-vtpm",
+  "tvmm.block-multiqueue", "tvmm.net-nat-bridge", "tvmm.rng", "tvmm.vsock",
+  "tvmm.input", "tvmm.audio", "tvmm.fs-grant-dax", "tvmm.iommu", "tvmm.balloon",
+  "tvmm.pmem", "tvmm.ptp", "tvmm.scanout-surfaces", "tvmm.snapshot-incremental",
+  "tvmm.cpu-hotplug", "tvmm.metal-context-grants", "tvmm.metal-clear-blit",
+  "tvmm.metal-ordered-release", "tvmm.metal-quarantine", "tvmm.mosaic-present-deadline",
+]
+private let androidCases = [
+  "android.per-window-surfaces", "android.grant-isolation", "android.input",
+  "android.clipboard", "android.notifications", "android.audio", "android.camera-grant",
+  "android.file-grant", "android.job-sandbox",
+]
+private let powerCases = ["power.10000-cycles", "power.wake", "power.thermal"]
+private let bootCases = [
+  "boot.ab-fallback", "boot.rollback", "boot.recovery", "boot.soft-reboot", "boot.live-update",
+]
+private let probeCases = [
+  "probes.verifier-positive", "probes.verifier-negative", "probes.hooks",
+  "probes.signed-native", "probes.resource", "probes.maps-and-rings",
+  "probes.helper-isolation",
+]
+private let traceCases = [
+  "trace.log-filter-ring", "trace.perfetto", "trace.counters-ownership",
+  "trace.panic-warm-reset", "trace.debug-only", "trace.per-cpu-events", "trace.user-ring",
+  "trace.monotonic", "trace.counter-callchains", "trace.crash-report", "trace.debug-dump",
+  "trace.stop-all", "trace.release-no-debugger",
+]
+private let limitCases = [
+  "limits.cpus", "limits.physical-memory", "limits.numa-nodes", "limits.processes",
+  "limits.threads-default", "limits.threads-policy", "limits.handles-default",
+  "limits.handles-policy", "limits.channel-bytes", "limits.channel-handles",
+  "limits.queue-default", "limits.queue-option", "limits.port-packets",
+  "limits.ring-range-and-power-of-two", "limits.mappings", "limits.memory-object-bytes",
+  "limits.timers", "limits.virtual-machines", "limits.vcpus", "limits.probe-instructions",
+  "limits.probe-map-entries",
+]
+
+let hostSuiteEntries: [HostSuiteEntry] = [
+  HostSuiteEntry(
+    "conformance.objects", suite: "objects-ipc", package: "conformance",
+    filter: "ObjectConformanceTests", relatedCases: objectCases),
+  HostSuiteEntry(
+    "conformance.ipc", suite: "objects-ipc", package: "conformance",
+    filter: "IPCConformanceTests", relatedCases: ipcCases),
+  HostSuiteEntry(
+    "conformance.scheduling", suite: "scheduling", package: "conformance",
+    filter: "SchedulerConformanceTests", relatedCases: schedulerCases),
+  HostSuiteEntry(
+    "conformance.sync", suite: "scheduling", package: "conformance",
+    filter: "SyncConformanceTests",
+    relatedCases: ["sched.inheritance-donation", "ipc.cancel"]),
+  HostSuiteEntry(
+    "conformance.time", suite: "scheduling", package: "conformance",
+    filter: "TimeConformanceTests",
+    relatedCases: ["sched.deadline-admission-budget", "limits.timers"]),
+  HostSuiteEntry(
+    "conformance.memory", suite: "memory", package: "conformance",
+    filter: "MemoryConformanceTests", relatedCases: memoryCases),
+  HostSuiteEntry(
+    "conformance.limits", suite: "limits", package: "conformance",
+    filter: "LimitsConformanceTests", relatedCases: limitCases),
+  HostSuiteEntry(
+    "conformance.security", suite: "security", package: "conformance",
+    filter: "SecurityConformanceTests",
+    relatedCases: [
+      "security.user-memory", "security.gated-writer", "security.speculation-cpu-model",
+      "security.cpu-admission", "security.key-isolation",
+    ]),
+  HostSuiteEntry(
+    "conformance.probes", suite: "probes", package: "conformance",
+    filter: "ProbeConformanceTests", relatedCases: probeCases),
+  HostSuiteEntry(
+    "conformance.hypervisor", suite: "hypervisor", package: "conformance",
+    filter: "HypervisorConformanceTests", relatedCases: hypervisorCases),
+  HostSuiteEntry(
+    "conformance.power", suite: "power", package: "conformance",
+    filter: "PowerConformanceTests", relatedCases: powerCases),
+  HostSuiteEntry(
+    "conformance.boot", suite: "boot-update", package: "conformance",
+    filter: "BootConformanceTests", relatedCases: bootCases),
+  HostSuiteEntry(
+    "platform.kcore", suite: "platform", package: "kcore", filter: "KCoreTests",
+    relatedCases: platformCases),
+  HostSuiteEntry(
+    "platform.aarch64", suite: "platform", package: "tarwin-arch-aarch64",
+    filter: "TarwinArchAarch64Tests", relatedCases: platformCases),
+  HostSuiteEntry(
+    "platform.x64", suite: "platform", package: "tarwin-arch-x64",
+    filter: "TarwinArchX64Tests", relatedCases: platformCases),
+  HostSuiteEntry(
+    "platform.rv64", suite: "platform", package: "tarwin-arch-rv64",
+    filter: "TarwinArchRv64Tests", relatedCases: platformCases),
+  HostSuiteEntry(
+    "platform.arch-hosted", suite: "platform", package: "tarwin-arch-hosted",
+    filter: "TarwinArchHostedTests", relatedCases: platformCases),
+  HostSuiteEntry(
+    "objects.core", suite: "objects-ipc", package: "tarwin-object",
+    filter: "TarwinObjectTests", relatedCases: objectCases),
+  HostSuiteEntry(
+    "ipc.core", suite: "objects-ipc", package: "tarwin-ipc",
+    filter: "TarwinIPCTests", relatedCases: ipcCases),
+  HostSuiteEntry(
+    "sync.core", suite: "scheduling", package: "tarwin-sync",
+    filter: "TarwinSyncTests",
+    relatedCases: ["sched.inheritance-donation", "ipc.cancel"]),
+  HostSuiteEntry(
+    "syscall.core", suite: "system-calls", package: "tarwin-syscall",
+    filter: "TarwinSyscallTests", relatedCases: syscallCases),
+  HostSuiteEntry(
+    "syscall.call-index", suite: "system-calls", package: "tarwin-syscall",
+    filter: "CallIndexTests", relatedCases: syscallCases + ["train.native-abi"]),
+  HostSuiteEntry(
+    "syscall.providers", suite: "system-calls", package: "tarwin-syscall/providers",
+    filter: "TarwinProviderTests",
+    relatedCases: syscallCases + objectCases + ["sched.inheritance-donation"]),
+  HostSuiteEntry(
+    "syscall.channel-calls", suite: "system-calls", package: "tarwin-syscall/channel-calls",
+    filter: "TarwinChannelCallTests", relatedCases: syscallCases + ipcCases),
+  HostSuiteEntry(
+    "syscall.trap-decode", suite: "system-calls", package: "tarwin-syscall/hosted/trap-decode",
+    filter: "TarwinTrapDecodeTests", relatedCases: syscallCases),
+  HostSuiteEntry(
+    "syscall.hosted-transport", suite: "system-calls", package: "tarwin-syscall/hosted",
+    filter: "TarwinGateTransportTests", relatedCases: syscallCases, requirements: [.apple]),
+  HostSuiteEntry(
+    "syscall.hosted-gate", suite: "system-calls", package: "tarwin-syscall/hosted",
+    filter: "TarwinHostedGateTests", relatedCases: syscallCases, requirements: [.apple]),
+  HostSuiteEntry(
+    "syscall.hosted-task", suite: "system-calls", package: "tarwin-syscall/hosted/kernel-gate",
+    filter: "HostedTaskTests", relatedCases: syscallCases, requirements: [.apple]),
+  HostSuiteEntry(
+    "syscall.hosted-kernel-gate", suite: "system-calls", package: "tarwin-syscall/hosted/kernel-gate",
+    filter: "TarwinKernelGateTests", relatedCases: syscallCases, requirements: [.apple]),
+  HostSuiteEntry(
+    "task.core", suite: "system-calls", package: "tarwin-task",
+    filter: "TarwinTaskCoreTests", relatedCases: syscallCases),
+  HostSuiteEntry(
+    "task.protocol", suite: "objects-ipc", package: "tarwin-task",
+    filter: "TarwinTaskProtocolTests", relatedCases: objectCases),
+  HostSuiteEntry(
+    "task.transport", suite: "objects-ipc", package: "tarwin-task",
+    filter: "TarwinTaskTransportTests", relatedCases: objectCases + ipcCases),
+  HostSuiteEntry(
+    "scheduling.core", suite: "scheduling", package: "tarwin-sched",
+    filter: "TarwinSchedTests", relatedCases: schedulerCases),
+  HostSuiteEntry(
+    "time.core", suite: "scheduling", package: "tarwin-time",
+    filter: "TarwinTimeTests",
+    relatedCases: ["sched.deadline-admission-budget", "limits.timers"]),
+  HostSuiteEntry(
+    "memory.core", suite: "memory", package: "tarwin-mm", filter: "TarwinMMTests",
+    relatedCases: memoryCases + allocatorCases, additionalSuites: ["allocator"]),
+  HostSuiteEntry(
+    "memory.hosted", suite: "memory", package: "tarwin-mm/hosted/TarwinMMHosted",
+    filter: "TarwinMMHostedTests", relatedCases: memoryCases),
+  HostSuiteEntry(
+    "memory.hosted-integration", suite: "memory", package: "tarwin-mm/hosted/Integration",
+    filter: "HostedPagerIntegrationTests", relatedCases: memoryCases + storageCases,
+    additionalSuites: ["storage"], requirements: [.apple]),
+  HostSuiteEntry(
+    "loader.core", suite: "loader-signing", package: "tarwin-loader",
+    filter: "TarwinLoaderTests", relatedCases: loaderCases),
+  HostSuiteEntry(
+    "loader.w0", suite: "loader-signing", package: "tarwin-loader/w0",
+    filter: "TarwinW0Tests", relatedCases: loaderCases + bootCases),
+  HostSuiteEntry(
+    "loader.hosted", suite: "loader-signing", package: "tarwin-loader/hosted/TarwinLoaderHosted",
+    filter: "TarwinLoaderHostedTests", relatedCases: loaderCases),
+  HostSuiteEntry(
+    "loader.hosted-integration", suite: "loader-signing",
+    package: "tarwin-loader/hosted/integration", filter: "HostedLoaderIntegrationTests",
+    relatedCases: loaderCases + syscallCases, additionalSuites: ["system-calls"],
+    requirements: [.apple]),
+  HostSuiteEntry(
+    "security.core", suite: "security", package: "tarwin-security",
+    filter: "TarwinSecurityTests", relatedCases: securityCases),
+  HostSuiteEntry(
+    "security.random", suite: "security", package: "tarwin-security/random",
+    filter: "TarwinRandomTests", relatedCases: ["security.key-isolation"]),
+  HostSuiteEntry(
+    "device.core", suite: "devices", package: "tarwin-device",
+    filter: "TarwinDeviceTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "device.gpu", suite: "devices", package: "tarwin-gpu", filter: "TarwinGPUTests",
+    relatedCases: ["device.metal-paravirtual-gpu"]),
+  HostSuiteEntry(
+    "drivers.adreno-gpu", suite: "devices", package: "drivers/adreno-gpu",
+    filter: "AdrenoGPUTests", relatedCases: ["device.metal-paravirtual-gpu"]),
+  HostSuiteEntry(
+    "drivers.metal-gpu", suite: "devices", package: "drivers/metal-gpu",
+    filter: "HostedMetalGPUTests", relatedCases: ["device.metal-paravirtual-gpu"],
+    requirements: [.metal]),
+  HostSuiteEntry(
+    "drivers.mac-audio", suite: "devices", package: "drivers/mac-audio",
+    filter: "MacAudioTests", relatedCases: deviceCases, requirements: [.apple]),
+  HostSuiteEntry(
+    "drivers.mac-display", suite: "devices", package: "drivers/mac-display",
+    filter: "MacDisplayTests", relatedCases: ["device.metal-paravirtual-gpu"],
+    requirements: [.metal]),
+  HostSuiteEntry(
+    "drivers.mac-hid", suite: "devices", package: "drivers/mac-hid",
+    filter: "MacHIDTests", relatedCases: deviceCases, requirements: [.apple]),
+  HostSuiteEntry(
+    "drivers.mac-power", suite: "power", package: "drivers/mac-power",
+    filter: "MacPowerTests", relatedCases: powerCases, requirements: [.apple]),
+  HostSuiteEntry(
+    "drivers.virtio", suite: "devices", package: "drivers/virtio",
+    filter: "VirtioGuestTests", relatedCases: deviceCases + networkCases + storageCases),
+  HostSuiteEntry(
+    "drivers.nvme", suite: "storage", package: "drivers/nvme",
+    filter: "NVMeDriverTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "drivers.ufs", suite: "storage", package: "drivers/ufs", filter: "UFSDriverTests",
+    relatedCases: storageCases),
+  HostSuiteEntry(
+    "drivers.usb-storage", suite: "storage", package: "drivers/usb-storage",
+    filter: "USBMassStorageTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "drivers.tvgpu", suite: "devices", package: "drivers/tvgpu",
+    filter: "TvGpuGuestTests", relatedCases: ["device.metal-paravirtual-gpu"]),
+  HostSuiteEntry(
+    "drivers.tvgpu-metal", suite: "devices", package: "drivers/tvgpu",
+    filter: "MosaicMetalTests",
+    relatedCases: ["device.metal-paravirtual-gpu", "tvmm.mosaic-present-deadline"],
+    requirements: [.metal]),
+  HostSuiteEntry(
+    "block.core", suite: "storage", package: "tarwin-block",
+    filter: "TarwinBlockTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "block.hosted", suite: "storage", package: "tarwin-block/hosted/tarwin-block-hosted",
+    filter: "TarwinBlockHostedTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "trfs.core", suite: "storage", package: "trfs", filter: "TRFSTests",
+    relatedCases: storageCases),
+  HostSuiteEntry(
+    "storage.removable-archives", suite: "storage", package: "trfs", filter: "FATTests",
+    relatedCases: storageCases),
+  HostSuiteEntry(
+    "storage.hosted", suite: "storage", package: "trfs/hosted/trfs-hosted",
+    filter: "TRFSHostedTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "storage.external-reference", suite: "storage", package: "trfs/external-reference",
+    filter: "ExternalReferenceTests", relatedCases: ["storage.trfs-format-reference", "storage.encryption"]),
+  HostSuiteEntry(
+    "network.core", suite: "network", package: "tarwin-net", filter: "TarwinNetTests",
+    relatedCases: networkCases),
+  HostSuiteEntry(
+    "network.hosted", suite: "network", package: "tarwin-net/hosted/tarwin-net-hosted",
+    filter: "TarwinNetHostedTests", relatedCases: networkCases),
+  HostSuiteEntry(
+    "hypervisor.calls", suite: "hypervisor", package: "tarwin-hv",
+    filter: "TarwinHVCallTests", relatedCases: hypervisorCases),
+  HostSuiteEntry(
+    "hypervisor.core", suite: "hypervisor", package: "tarwin-hv", filter: "TarwinHVTests",
+    relatedCases: hypervisorCases),
+  HostSuiteEntry(
+    "tvmm.core", suite: "hypervisor", package: "tvmm", filter: "TVMMTests",
+    relatedCases: tvmmCases + androidCases),
+  HostSuiteEntry(
+    "power.core", suite: "power", package: "tarwin-power", filter: "TarwinPowerTests",
+    relatedCases: powerCases),
+  HostSuiteEntry(
+    "boot.kernel", suite: "boot-update", package: "tarwin-boot",
+    filter: "TarwinBootTests", relatedCases: bootCases),
+  HostSuiteEntry(
+    "boot.loader", suite: "boot-update", package: "tarboot", filter: "TarbootTests",
+    relatedCases: bootCases),
+  HostSuiteEntry(
+    "probes.core", suite: "probes", package: "tarwin-probe",
+    filter: "TarwinProbeTests", relatedCases: probeCases),
+  HostSuiteEntry(
+    "probes.compiler", suite: "probes", package: "tarwin-probe/compiler",
+    filter: "ProbeAnalysisTests", relatedCases: probeCases),
+  HostSuiteEntry(
+    "trace.core", suite: "probes", package: "tarwin-trace", filter: "TarwinTraceTests",
+    relatedCases: traceCases),
+  HostSuiteEntry(
+    "trace.debug-image", suite: "probes", package: "tarwin-trace/debug-image",
+    filter: "TarwinDebugImageTests",
+    relatedCases: ["trace.debug-dump", "trace.stop-all", "trace.release-no-debugger"]),
+  HostSuiteEntry(
+    "trace.perfetto-export", suite: "probes", package: "tarwin-trace/export",
+    filter: "PerfettoExportTests", relatedCases: ["trace.perfetto", "trace.monotonic"]),
+  HostSuiteEntry(
+    "integration.hosted-io", suite: "storage", package: "conformance/hosted-e2e",
+    filter: "HostedIOChecksTests", relatedCases: storageCases + networkCases + syscallCases,
+    additionalSuites: ["network", "system-calls"], requirements: [.apple]),
+  HostSuiteEntry(
+    "integration.tarwind-hosted", suite: "system-calls", package: "conformance/tarwind-hosted",
+    filter: "HostedConformanceTests", relatedCases: syscallCases + deviceCases,
+    additionalSuites: ["devices"], requirements: [.apple]),
+]
+
+func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {
+  [entry.suite] + entry.additionalSuites
+}
+
+func hostSuiteEntry(id: String) -> HostSuiteEntry? {
+  hostSuiteEntries.first { $0.id == id }
+}
+
+func hostSuiteEntries(suite: String) -> [HostSuiteEntry] {
+  hostSuiteEntries.filter { $0.suite == suite || $0.additionalSuites.contains(suite) }
+}

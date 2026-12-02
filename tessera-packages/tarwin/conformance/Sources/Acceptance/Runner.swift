@@ -56,7 +56,12 @@ private func score(
     case .qemu:
       for key in qemuMilestones { report("qemu " + arch + " " + key, .missing) }
     case .qemuSuite:
-      for key in qemuSuiteCases(arch) { report("qemu-suite " + arch + " " + key, .missing) }
+      let keys =
+        ref.map {
+          qemuSuiteCases(
+            $0.arch, backend: $0.backend, nested: $0.nested, confidential: $0.confidential)
+        } ?? qemuSuiteCases(arch)
+      for key in keys { report("qemu-suite " + arch + " " + key, .missing) }
     case .physical:
       unverified(arch, ref)
     }
@@ -112,8 +117,7 @@ private func score(
       continue
     }
     for key in requiredCases(ref) {
-      let value = evidence(root, ref, key, "tarwin", 1)
-      report(key, value == "pass" ? .passed : value == "fail" ? .missed : .missing)
+      report(key, suiteVerdict(root: root, ref: ref, key: key, collection: id))
     }
     if !physical { continue }
     // W10 needs at least one actual x64 desktop and an Arm laptop or

@@ -13,15 +13,29 @@ let package = Package(
     .package(path: "../tarwin-sched"),
     .package(path: "../tarwin-time"),
     .package(path: "../tarwin-hv"),
+    .package(path: "../tarwin-task"),
+    .package(path: "../tarwin-sync"),
     .package(path: "../tarwin-probe"),
+    .package(path: "../tarwin-security"),
+    .package(path: "../tarwin-power"),
+    .package(path: "../tarwin-boot"),
   ],
   targets: [
-    .target(name: "Acceptance"),
-    .target(name: "QemuMatrix"),
+    .target(name: "Acceptance", dependencies: ["ProcessControl"]),
+    .target(name: "ProcessControl"),
+    .target(name: "HostSuites", dependencies: ["ProcessControl"]),
+    .target(name: "QemuMatrix", dependencies: ["ProcessControl"]),
     .executableTarget(name: "tarwin-conformance", dependencies: ["Acceptance"]),
+    .executableTarget(name: "tarwin-host-suites", dependencies: ["HostSuites"]),
     .executableTarget(name: "tarwin-qemu-matrix", dependencies: ["QemuMatrix"]),
     .testTarget(
-      name: "AcceptanceTests", dependencies: ["Acceptance"], path: "tests/AcceptanceTests"),
+      name: "AcceptanceTests", dependencies: ["Acceptance", "ProcessControl"], path: "tests/AcceptanceTests"),
+    .testTarget(
+      name: "HostSuitesTests", dependencies: ["Acceptance", "HostSuites"],
+      path: "tests/HostSuitesTests"),
+    .testTarget(
+      name: "ProcessControlTests", dependencies: ["ProcessControl"],
+      path: "tests/ProcessControlTests"),
     .testTarget(
       name: "MemoryConformanceTests",
       dependencies: [
@@ -40,6 +54,14 @@ let package = Package(
       dependencies: [.product(name: "TarwinSched", package: "tarwin-sched")],
       path: "tests/SchedulerConformanceTests"),
     .testTarget(
+      name: "TimeConformanceTests",
+      dependencies: [.product(name: "TarwinTime", package: "tarwin-time")],
+      path: "tests/TimeConformanceTests"),
+    .testTarget(
+      name: "SyncConformanceTests",
+      dependencies: [.product(name: "TarwinSync", package: "tarwin-sync")],
+      path: "tests/SyncConformanceTests"),
+    .testTarget(
       name: "IPCConformanceTests",
       dependencies: [
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
@@ -50,12 +72,35 @@ let package = Package(
       name: "LimitsConformanceTests",
       dependencies: [
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinHV", package: "tarwin-hv"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinMM", package: "tarwin-mm"),
+        .product(name: "TarwinTaskCore", package: "tarwin-task"),
       ],
       path: "tests/LimitsConformanceTests"),
+    .testTarget(
+      name: "HypervisorConformanceTests",
+      dependencies: [.product(name: "TarwinHV", package: "tarwin-hv")],
+      path: "tests/HypervisorConformanceTests"),
+    .testTarget(
+      name: "PowerConformanceTests",
+      dependencies: [.product(name: "TarwinPower", package: "tarwin-power")],
+      path: "tests/PowerConformanceTests"),
+    .testTarget(
+      name: "BootConformanceTests",
+      dependencies: [.product(name: "TarwinBoot", package: "tarwin-boot")],
+      path: "tests/BootConformanceTests"),
+    .testTarget(
+      name: "ProbeConformanceTests",
+      dependencies: [.product(name: "TarwinProbe", package: "tarwin-probe")],
+      path: "tests/ProbeConformanceTests"),
+    .testTarget(
+      name: "SecurityConformanceTests",
+      dependencies: [.product(name: "TarwinSecurity", package: "tarwin-security")],
+      path: "tests/SecurityConformanceTests"),
     .testTarget(
       name: "QemuMatrixTests", dependencies: ["QemuMatrix"], path: "tests/QemuMatrixTests"),
   ])

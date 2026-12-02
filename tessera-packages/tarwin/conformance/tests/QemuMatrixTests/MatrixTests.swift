@@ -37,9 +37,14 @@ import Testing
   let lld = bin.appendingPathComponent("ld.lld").path
   try Data("#!/bin/sh\nexit 0\n".utf8).write(to: URL(fileURLWithPath: lld))
   try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lld)
+  #expect(!validToolchain(bin.path))
+  let objcopy = bin.appendingPathComponent("llvm-objcopy").path
+  try Data("#!/bin/sh\nexit 0\n".utf8).write(to: URL(fileURLWithPath: objcopy))
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: objcopy)
   #expect(validToolchain(bin.path))
   #expect(findToolchain(["PATH": bin.path]) == bin.path)
   #expect(findToolchain(["SWIFT_TOOLCHAIN": bin.path, "PATH": "/definitely-missing"]) == bin.path)
+  #expect(findToolchain(["SWIFT_TOOLCHAIN": "/definitely-missing", "PATH": bin.path]) == nil)
   #expect(findToolchain(["PATH": "/definitely-missing"]) == nil)
 }
 

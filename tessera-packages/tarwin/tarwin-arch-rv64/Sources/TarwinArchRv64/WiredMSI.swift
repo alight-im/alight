@@ -19,25 +19,28 @@ public struct RvWiredMSI {
   /// Cold, exclusive domain only: never enable delivery on another owner's
   /// already active sources. Source stays masked until the local file is ready.
   public func installMasked(read: (UInt32) -> UInt32, write: (UInt32, UInt32) -> Void) -> Bool {
-    let config = source * 4, dest = 0x3000 + config
-    guard read(0) == 0x8000_0004, read(config) == 0 else { return false }
-    for word in 0...(sources / 32) where read(0x1e00 + 4 * word) != 0 { return false }
-    write(config, 6)
+    guard let config = RvAPLICRegister.sourceConfigOffset(source: source, sources: sources),
+      let dest = RvAPLICRegister.targetOffset(source: source, sources: sources)
+    else { return false }
+    guard read(RvAPLICRegister.domainConfig) == 0x8000_0004, read(config) == 0 else { return false }
+    for word in 0...(sources / 32) where read(RvAPLICRegister.setIEBase + 4 * word) != 0 { return false }
+    write(config, RvAPLICSourceMode.levelHigh.rawValue)
     write(dest, target)
-    guard read(config) == 6, read(dest) == target else { return false }
-    write(0, 0x104)
-    return read(0) == 0x8000_0104
+    guard read(config) == RvAPLICSourceMode.levelHigh.rawValue, read(dest) == target else { return false }
+    write(RvAPLICRegister.domainConfig, RvAPLICDomainConfig.value(enable: true, msiDelivery: true))
+    return read(RvAPLICRegister.domainConfig)
+      == (0x8000_0000 | RvAPLICDomainConfig.value(enable: true, msiDelivery: true))
   }
 
   /// Re-sample an asserted level before enabling; an MSI consumes its APLIC
   /// pending bit. Call after servicing the device or on initial registration.
   public func unmask(write: (UInt32, UInt32) -> Void) {
-    write(0x1cdc, source)
-    write(0x1edc, source)
+    write(RvAPLICRegister.clearIPNumber, source)
+    write(RvAPLICRegister.setIENumber, source)
   }
 
-  public func mask(write: (UInt32, UInt32) -> Void) { write(0x1fdc, source) }
+  public func mask(write: (UInt32, UInt32) -> Void) { write(RvAPLICRegister.clearIENumber, source) }
 
-  public var enableSelect: UInt64 { 0xc0 + 2 * UInt64(identity / 64) }
-  public var enableBit: UInt64 { 1 << (identity % 64) }
+  public var enableSelect: UInt64 { UInt64(RvIMSIC.enableSelect(for: identity) ?? 0) }
+  public var enableBit: UInt64 { UInt64(RvIMSIC.bit(for: identity) ?? 0) }
 }

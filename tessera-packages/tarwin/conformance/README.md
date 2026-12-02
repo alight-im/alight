@@ -17,52 +17,116 @@ swift run --package-path conformance tarwin-conformance --train refs.tsv /absolu
 
 Use the train owner's inventory of **all** reference devices. Each non-comment row begins with eight tab-separated fields: `physical arch serial tarwin-build linux-build battery nested confidential`. Architectures: aarch64, x64, rv64. Append a ninth field, `vmx` or `svm`, for x64 only; an old x64 row with no identified backend cannot pass. Flags: yes/no from hardware discovery. Build identifiers name unique immutable builds; the Linux identifier must be the latest stable mainline configured per workload, not a distro version. The same serial must denote the same physical machine across reboots. Bind these identifiers to measured boot logs, approved reference inventory, compiler/options, workload versions and board configuration in the archived capture. The runner cannot authenticate a lab operator's claims.
 
-In collection mode the output directory must not already exist. The runner starts the supplied executable once per reference **without a shell**, with argv: arch, serial, Tarwin build, Linux build, output root, plan path. The plan contains every required (key, system, trial) triple, tab-separated, including ten independent samples for each comparator. Next to it, `<serial>.definitions.tsv` carries the controller's exact machine-readable test definitions: every case key; every §32 limit as decimal exact boundary, one-beyond rule and unit; and, in physical performance runs, every comparator, direction, unit and ten-trial rule. The adapter must read those exact definitions rather than a copied table. The lab adapter owns machine reservation, boot, timeouts, workload execution, isolation of captures from guests and pinning the same compiler/options (including SPEC), corpus, units, configuration, and device serial. It must derive result bindings from its target, not echo requests. The controller records the entire inventory and a fresh collection ID. After a clean adapter exit, it seals the exact definitions plus SHA-256 hashes of every planned result and raw capture in a v3 receipt tied to that ID. It rechecks the inventory, exact definitions, every receipt and every captured byte before scoring. Dropping a reference, mixing runs, changing a definition, log or value, or replaying pre-v3 archives is not verified. Keep the complete directory read-only during scoring. These unkeyed receipts detect accidental changes; an operator able to replace the archive can also replace the receipts. Preserve it in trusted immutable lab storage. Hashing uses the host's standard `shasum` on macOS or `sha256sum` on Linux, with no shell. Never supply a fixture or guest-controlled controller.
+In collection mode the output directory must not already exist. The runner starts the supplied executable once per reference **without a shell**, with argv: arch, serial, Tarwin build, Linux build, output root, plan path. The plan contains every required (key, system, trial) triple, tab-separated, including ten independent samples for each comparator. Next to it, `<serial>.definitions.tsv` carries the controller's exact machine-readable test definitions: every case key; every object type (including reserved-code rejection), generic right and signal; every train-matched syscall number and symbol with its valid-and-invalid-argument requirement, plus machine-readable coverage header and outcome rows for both populations; both relocation kinds with their architecture-exact outcomes; every diagnostic code with its required response; every §32 limit as decimal exact boundary, one-beyond rule and unit; the continuous coverage-guided fuzzing surfaces, mutation dimensions, required active-run/coverage/corpus/execution/counterexample evidence and failure vocabulary; and, in physical performance runs, every comparator, direction, unit and ten-trial rule. The adapter must read those exact definitions rather than a copied table. The lab adapter owns machine reservation, boot, timeouts, workload execution, isolation of captures from guests and pinning the same compiler/options (including SPEC), corpus, units, configuration, and device serial. It must derive result bindings from its target, not echo requests. The controller records the entire inventory and a fresh collection ID. After a clean adapter exit, it seals the exact definitions plus SHA-256 hashes of every planned result and raw capture in a v5 receipt tied to that ID. It rechecks the inventory, exact definitions, every receipt and every captured byte before scoring. Dropping a reference, mixing runs, changing a definition, log or value, or replaying pre-v5 archives is not verified. Keep the complete directory read-only during scoring. These unkeyed receipts detect accidental changes; an operator able to replace the archive can also replace the receipts. Preserve it in trusted immutable lab storage. Hashing uses the host's standard `shasum` on macOS or `sha256sum` on Linux, discovered through `PATH` rather than a fixed host layout and invoked directly with no shell. Never supply a fixture or guest-controlled controller.
 
 For each triple it writes `<root>/<serial>/<key>/<system>-<trial>.log` (original nonempty capture) and the sibling `.tsv` (one line, tabs):
 ```
-26.11.1  physical|qemu|qemu-suite  arch  serial  key  system  build  trial  value
+26.11.1  physical|qemu|qemu-suite  arch  serial  key  system  build  trial  value  [unit]
 ```
-For a suite case, value is pass/fail and trial is 1; pass means every assertion for that case executed on-target. Benchmark values must be positive, finite, unrounded and in consistent units: latency (microseconds, except probe nanoseconds), throughput/rate (operations, bytes, packets or builds per unit time), power (watts). For guest CPU-bound use equal work per time; for build benchmarks use builds per time, not elapsed time. For interactive/deadline use the measured percentile under load per trial. For power cycles the controller must capture at least 10,000 successful cycles per reference. Persist configuration and raw logs per comparator. Bare-metal CPU-bound comparison uses the nonvirtualized workload on the reference hardware (Linux build). Nested/confidential refusal gets tested even when the hardware lacks support.
+Only a `tarwin` system row carries the inventory's Tarwin build identifier. Linux, io_uring, ext4, btrfs, KVM and bare-metal comparator rows carry the inventory's Linux build identifier; as below, the bare-metal CPU-bound comparator is the same nonvirtualized Linux workload running directly on the reference hardware.
+
+For a suite case the row has exactly the first nine fields, value is pass/fail and trial is 1; pass means every assertion for that case executed on-target. For a §34.2 performance measurement the row has a tenth field naming the exact unit from the sealed budget definition; the checker rejects a missing or different unit before using the number. A continuous-fuzz pass additionally means the capture is a current health record of the always-on coverage-guided fuzzer for that exact architecture and build: active run identity, coverage and corpus totals, execution count and counterexample state are bound in the log, all definition-listed mutation dimensions are enabled, and no listed failure or unresolved counterexample is present. A fixed seed corpus, one-off smoke run, host-only fuzzer or fuzzer of a different build cannot pass. Benchmark values must be positive, finite, unrounded and in consistent units: latency (microseconds, except probe nanoseconds), throughput/rate (operations, bytes, packets or builds per unit time), power (watts). For guest CPU-bound use equal work per time; for build benchmarks use builds per time, not elapsed time. For interactive/deadline use the measured percentile under load per trial. For power cycles the controller must capture at least 10,000 successful cycles per reference. Persist configuration and raw logs per comparator. Bare-metal CPU-bound comparison uses the nonvirtualized workload on the reference hardware (Linux build). Nested/confidential refusal gets tested even when the hardware lacks support.
+
+Every `<serial>.definitions.tsv` starts `tarwin-conformance-definitions<TAB>v5<TAB>26.11.1<TAB><collection-id>`; the collection ID is the uppercase UUID in `collection.tsv`. It is both a freshness challenge and part of the sealed input. A continuous-fuzz `.log` must begin with this machine-readable health prefix (exactly one mutation row for every dimension named in the definitions and no other dimension), after which the raw fuzzer transcript may follow:
+```
+tarwin-fuzz-health	v1	26.11.1
+collection	<collection-id>
+key	syscall.continuous-fuzz|ring.continuous-fuzz
+arch	<aarch64|x64|rv64>
+build	<tarwin-build>
+run	<fuzzer-run-id>
+method	coverage-guided
+surface	<definition-surface>
+inputs	valid-and-invalid
+mutation	<dimension>	enabled
+coverage-edges	<positive decimal integer>
+corpus-entries	<positive decimal integer>
+executions	<positive decimal integer>
+counterexamples	0
+failures	none
+active	true
+end	tarwin-fuzz-health
+```
+The checker requires exact key, collection, architecture and build binding, a safe active-run identifier, exactly the listed mutation population with every mutation enabled, positive counters, zero counterexamples, the exact failure vocabulary (`none` or a nonrepeated comma-separated subset of the definition-listed failures) and the terminator. Unknown or duplicated header fields, a missing or extra mutation, malformed failure punctuation, a non-fuzz prose log or a pass value without this prefix is `NOT VERIFIED`; explicit inactivity, a disabled mutation, any counterexample or any listed failure is `FAIL` even when the result row says `pass`.
+
+The object population case uses the same strict prefix shape with header `tarwin-object-coverage<TAB>v1<TAB>26.11.1`, exactly one row for every controller-defined object type (`object-type<TAB>code<TAB>defined-pass` or `reserved-rejected`), right (`object-right<TAB>bit<TAB>enforced`) and signal (`object-signal<TAB>bit<TAB>observed`), then `end<TAB>tarwin-object-coverage`. The syscall index cases use header `tarwin-syscall-coverage<TAB>v1<TAB>26.11.1` and exactly one `call<TAB>number<TAB>symbol<TAB>valid-executed` row in `syscall.valid-index`, or exactly one `call<TAB>number<TAB>symbol<TAB>invalid-rejected` row in `syscall.invalid-index`, for every train-numbered call before `end<TAB>tarwin-syscall-coverage`. Rows may not be duplicated, omitted, added outside the sealed population, or carry another symbol. Missing or malformed coverage is `NOT VERIFIED`; a complete capture with an explicit wrong outcome is `FAIL` even when the result row says `pass`.
+
+The `loader.relocations` case uses header `tarwin-loader-relocation-coverage<TAB>v1<TAB>26.11.1` and exactly one `loader-relocation<TAB>kind<TAB>outcome` row for each of the two §7.3 relocation kinds before `end<TAB>tarwin-loader-relocation-coverage`. Both rows require a nonempty table. The relative outcome is `nonempty-relr-decoded-image-base-added`. The authenticated-relative outcome is `nonempty-type-tag-validated-image-base-added-storage-signed` on aarch64 and `nonempty-type-tag-validated-image-base-added` on x64 and rv64. The definitions archive carries the architecture-exact rows; an empty-table proof, a missing or extra kind, malformed structure, an unsigned aarch64 authenticated relocation or another wrong outcome cannot pass.
+
+Every `diagnostic.TARWIN-*` case uses header `tarwin-diagnostic-health<TAB>v1<TAB>26.11.1` and exactly one `diagnostic<TAB>code<TAB>response` row before `end<TAB>tarwin-diagnostic-health`. The code must be the case's own code and the response must be the exact §35 response sealed in the definitions archive: `build-error`, `terminate-process`, `refuse-operation`, `jetsam-process`, `reject-boot-set`, `fall-back-to-other-slot`, `refuse-boot`, `refuse-device-grant`, `restart-driver`, `report-feature-unavailable` or `panic-kernel`. For the three build-error codes the adapter archives the exact target cross-compile refusal. A missing/extra row, another code or malformed structure is `NOT VERIFIED`; the required code with a wrong observed response is `FAIL`.
+
+The `power.10000-cycles` `.log` likewise begins with a strict `tarwin-power-cycles<TAB>v1<TAB>26.11.1` prefix containing `collection`, `key`, `arch`, `build`, `successful-cycles`, `failed-cycles` and `end<TAB>tarwin-power-cycles`; raw suspend/resume output follows. At least 10,000 successful cycles and zero failed cycles are required. A shortfall or failure is `FAIL`; a missing, malformed, stale-collection or prose-only capture is `NOT VERIFIED`.
+
+Every machine-readable terminator above is an exact line terminated by LF. A suffix, missing newline or terminator embedded in trailing raw output does not terminate the header.
 
 The checker compares per-workload geometric means, not an average across devices or workloads. The metadata comparator is the better of separately measured ext4 and btrfs for **each** operation. Missing data, unsupported ISAs, a different serial/build, a failed case, or any missed gate blocks the train. Exit: 0 = catalogued gates passed, 1 = blocked, 2 = invocation/inventory error. A green report still requires review of captures and the coverage ledger; it is not a certificate of full spec conformance.
+
+### Hosted subsystem suite wiring
+
+`tarwin-host-suites` is the development runner for the subsystem tests already present in this tree:
+
+```sh
+swift run --package-path conformance tarwin-host-suites --list
+swift run --package-path conformance tarwin-host-suites /path/to/tarwin /new/output-dir --suite memory
+swift run --package-path conformance tarwin-host-suites /path/to/tarwin /new/output-dir --entry probes.core
+swift run --package-path conformance tarwin-host-suites /path/to/tarwin /new/output-dir --all
+```
+
+`--list` emits the machine-readable wiring: suite, entry, package, SwiftPM filter, related acceptance-catalog keys and host requirements. The runner executes entries sequentially, never in parallel, through `nice -n 10` and `swift test -j 2 --filter <target>` in each owning package's normal SwiftPM build directory. Each child is in its own process group, so a timeout terminates SwiftPM, compiler and test descendants together. It treats a missing package, tool, host requirement, matching test, skipped test or filter as `not-verified`; a zero-test filter can never pass. Metal entries require a runtime Metal device, not just a macOS SDK. `host-suites.tsv` records status, reason, exit code, duration, log path, requirements and traceability keys. `TARWIN_HOST_SUITE_TIMEOUT_SECONDS` changes the 30-minute per-entry timeout.
+
+These passes are hosted development evidence only. They do not execute a kernel on aarch64, x64 or rv64, do not satisfy `--qemu-suites`, and never become §34 acceptance or §34.2 performance evidence. Acceptance still requires the on-target adapters and archives above.
 
 ### Three-ISA QEMU functional suites
 
 `--qemu-suites` is the machine-readable harness for the full §34.1 functional
-catalog on QEMU. Its inventory rows are exactly four tab-separated fields:
+catalog on QEMU. Its inventory rows declare the optional nested and
+confidential-virtualization facilities exposed by that emulator configuration
+(the first `yes|no` is nested, the second confidential); an x64 row appends the
+CPU model's virtualization backend exactly as a physical row does:
 
 ```
-qemu-suite  aarch64|x64|rv64  serial  tarwin-build
+qemu-suite  aarch64|rv64  serial  tarwin-build  yes|no  yes|no
+qemu-suite  x64             serial  tarwin-build  yes|no  yes|no  vmx|svm
 ```
 
-An inventory must cover all three architectures. The controller plans one
-Tarwin trial for every functional suite case, includes both execution and
-refusal forms of conditional virtualization tests, emits the exact §32 decimal
-limit definitions, seals them into the same v3 receipt format and blocks the
-train on any missing or failed case. Because the inventory has no physical
-hardware-discovery columns, it has no form-factor case, no W10 reference-class
-check and no §34.2 comparator trials. QEMU results are real emulator evidence
-only: they never become physical acceptance, W0/W1 milestone evidence, or a
-performance-gate result. `--qemu` remains the separate aarch64-only W0/W1
-milestone archive.
+The adapter must validate that the machine actually has the declared facilities;
+an incorrect declaration cannot select the easier conditional case. An x64 row
+without its backend is invalid: VMX and SVM are mutually exclusive CPU models,
+so one unidentified row cannot truthfully complete both architectural suites.
+Enroll separate emulator machines when both x64 models, or both presence and
+absence of an optional facility, are in scope. An inventory must cover all
+three architectures. The controller plans one Tarwin trial for every functional
+suite case, chooses the execution or refusal form of each conditional
+virtualization test from the declared machine, emits the exact §32 decimal
+limit definitions, seals them into the same v5 receipt format and blocks the
+train on any missing or failed case. Because the inventory has no battery,
+native-storage or machine-role discovery, it has no form-factor case, no W10
+reference-class check and no §34.2 comparator trials. QEMU results are real
+emulator evidence only: they never become physical acceptance, W0/W1 milestone
+evidence, or a performance-gate result. `--qemu` remains the separate
+aarch64-only W0/W1 milestone archive.
 
 ### Development milestones versus physical evidence
 
 `swift run --package-path conformance tarwin-qemu-matrix /path/to/tarwin /new/output-dir`
 is the three-ISA emulator matrix. It discovers a complete Embedded Swift
-toolchain (`swift`, `swiftc`, `clang` and `ld.lld`) and the three QEMU system
-emulators from `PATH` (`SWIFT_TOOLCHAIN` may name the toolchain directory),
-then sequentially executes the existing freestanding stage-two, debug-kernel
+toolchain (`swift`, `swiftc`, `clang`, `ld.lld` and `llvm-objcopy`) and the three QEMU system
+emulators from `PATH` (`SWIFT_TOOLCHAIN` may name the toolchain directory; a
+named but incomplete toolchain blocks the run rather than falling back to a
+different compiler), then sequentially executes the existing freestanding
+stage-two, debug-kernel
 allocator/scheduler/console and available IRQ/timer diagnostics for aarch64,
-x64 and rv64. It writes `matrix.tsv` with one machine-readable row per
+x64 and rv64 under `nice -n 10`. It writes `matrix.tsv` with one machine-readable row per
 development case, preserves UART and runner logs, never runs matrix rows in
 parallel on shared build machines, and exits nonzero with `not-verified` rows
-when an emulator or diagnostic is absent. Each emulator run has a 600-second
+when an emulator, shell, priority tool or diagnostic is absent. Each diagnostic runs in its own process group so timeout termination reaches both the monitor shell and its emulator. Each emulator run has a 600-second
 default timeout, adjustable as `TARWIN_QEMU_TIMEOUT_SECONDS` for slow shared
 hosts. These rows are emulator-development
 evidence only: they are not W0/W1 signed-boot receipts, not §34 suite passes
-and not performance evidence.
+and not performance evidence. The convenience guest/storage/Metal scripts
+also discover `nice` through `PATH` and wrap every compiler or emulator
+diagnostic in `nice -n 10`; the hosted end-to-end check uses filtered `-j 2`
+SwiftPM invocations rather than a bare package test run.
 
 On a Mac, run `sh conformance/check-storage-guest.sh` with TRFS's GuestIO value-type
 transport present. Each ISA boots an independently linked debug guest twice against a
@@ -132,15 +196,17 @@ both conditional branches (e.g. test nested execution **or** test refusal)
 and battery metrics pending discovery. Scoring an incomplete archive also
 names each affected case and budget, not just the missing device. Sealed
 runs predating an expanded plan cannot pass using the old receipt.
-Use `--qemu --unverified` for the development milestones alone, or
-`--train --unverified` for both ledgers. QEMU rows are labeled `qemu-aarch64`,
-not counted as physical Arm evidence.
+Use `--qemu --unverified` for the W0/W1 development milestones alone,
+`--qemu-suites --unverified` for the three-ISA emulator rehearsal, or
+`--train --unverified` for the physical plus W0/W1 ledgers. Milestone rows are
+labeled `qemu-aarch64` and rehearsal rows `qemu-suite-<isa>`; neither counts as
+physical evidence.
 
 | Spec | What each capture must show |
 | --- | --- |
 | §§1–4, 33, 36.1, 38 | Link map and signed service boundary; measured firmware and CPU admission; no ambient authority or fallback. Check train ABI, Driver API and TBIB windows, layers and changelog. For each TW decision cite the linked implementation and evidence for this build; a copy of the decision text is not proof. Bind canonical TRFS, Metal and MosaicDisplay contracts; missing upstream inputs block acceptance. |
 | §§23–24 | Execute mapped guest RAM and failed access after revocation on the selected architecture, including remote CPUs; verify register state, exits, timer and interrupt routing. Check admission/refusal against discovered optional features, assigned DMA/IRQ isolation, actual guest boots, firmware and vTPM; exercise each host service with valid and revoked grants. An instruction fixture or debug console boot cannot satisfy any guest OS or production service gate. |
 | §§27–28 | Exercise each hook and permitted effect with an authenticated native probe, rejected authorization, map bounds, measured overhead, trace clock and counter ownership. Recover a panic record across warm reset, capture a debug dump, stop all CPUs, verify no release debugger. |
-| §32 | For each limit independently: boundary, one beyond, policy override where specified, cleanup and no partial success. Include units and actual counts, not parsed constants. |
+| §32 | For each limit independently: boundary, one beyond, policy override where specified, cleanup and no partial success. The `.log` starts with a strict `tarwin-limit-health` v1 prefix bound to the collection, architecture, build, rule and unit. A maximum records the accepted boundary count and rejected one-beyond count; the ring range records both accepted ends, both outside rejections and one rejected in-range non-power. It records whether the specified policy/option override was exercised, then `cleanup complete` and `partial-success none` before raw output. Malformed structure is NOT VERIFIED; incorrect counts, incomplete cleanup or partial success are FAIL. |
 | §§34–35 | Independent suite results and ten-trial performance comparisons as above. Capture each diagnostic **and** its required build failure, refusal, fallback, termination, restart or panic. Build-time diagnostics are tied to the tested artifact, not triggered on a live kernel. |
 | §36.2 | W0/W1 explicitly need platform QEMU boot and object/IPC evidence, not a debug guest. W2–W7 depend on the corresponding memory/loader, IPC/scheduler, device/Metal, storage/network, security and power suites. W8 requires Tessera and Linux guests; W9/W10 require ISA parity and hardware; W11 Android per-app surfaces; W12 every budget. Milestones depend on those captures and integration review, never a blanket pass flag. |

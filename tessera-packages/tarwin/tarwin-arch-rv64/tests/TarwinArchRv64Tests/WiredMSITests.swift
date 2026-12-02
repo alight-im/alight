@@ -24,7 +24,7 @@ import Testing
   #expect(regs[0x302c] == destination)
   route.unmask(write: write)
   route.mask(write: write)
-  #expect(writes.map(\.0) == [0x2c, 0x302c, 0, 0x1cdc, 0x1edc, 0x1fdc])
+  #expect(writes.map(\.0) == [0x2c, 0x302c, 0, 0x1ddc, 0x1edc, 0x1fdc])
   #expect(writes.suffix(3).allSatisfy { $0.1 == 11 })
 }
 

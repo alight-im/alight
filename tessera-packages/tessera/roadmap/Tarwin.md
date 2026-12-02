@@ -1483,7 +1483,7 @@ Indices increase without wrapping and are reduced modulo the entry count. A prod
 
 ### A.5 File-system ring protocol
 
-User-space file-system servers (section 20.5) receive requests and return completions over a ring pair, with operations: `lookup`, `getAttributes`, `setAttributes`, `read`, `write`, `create`, `remove`, `rename`, `readDirectory`, `link`, `symbolicLink`, `readLink`, `flush`, `sync`, `statFileSystem`, `watch`, and the extended-attribute operations. Data moves through Memory objects shared with the kernel's file cache; servers never receive capabilities beyond the volume they serve.
+User-space file-system servers (section 20.5) receive requests and return completions over a ring pair, with operations: `lookup`, `getAttributes`, `setAttributes`, `read`, `write`, `create`, `remove`, `rename`, `readDirectory`, `link`, `symbolicLink`, `readLink`, `flush`, `sync`, `statFileSystem`, `watch`, and the extended-attribute operations. Data moves through Memory objects shared with the kernel's file cache; servers never receive capabilities beyond the volume they serve. A `write` offset of `UInt64.max` is the server's atomic append position. A successful completion's byte count is produced output bytes for output-producing operations and consumed input bytes for `write`; error completions carry a zero count.
 
 ---
 

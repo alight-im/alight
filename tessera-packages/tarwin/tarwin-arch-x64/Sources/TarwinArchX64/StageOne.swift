@@ -8,13 +8,43 @@ import KCore
 // bytes: 0=WB(6) 1=WT(4) 2=UC-(7) 3=UC(0) 4=WB(6) 5=WP(5) 6=WC(1) 7=UC(0).
 public let x64CachePat: UInt64 = 0x0001_0506_0007_0406
 
-// 4 KiB leaf PAT-index bits: bit 7 = PAT, bit 4 = PCD, bit 3 = PWT.
-public func x64CacheLeafBits(_ policy: MemoryCachePolicy) -> UInt64 {
+// Tarwin's PAT-index assignment. Index 6 is WC after the boot PAT write;
+// index 3 is the architected-reset UC entry shared by uncached and device
+// mappings. Write-back uses index zero.
+public func x64CachePatIndex(_ policy: MemoryCachePolicy) -> UInt64 {
   switch policy {
   case .writeBack: return 0
-  case .writeCombining: return (1 << 7) | (1 << 4)  // PAT index 6 = WC
-  case .uncached, .device: return (1 << 4) | (1 << 3)  // PAT index 3 = UC
+  case .writeCombining: return 6
+  case .uncached, .device: return 3
   }
+}
+
+// 4 KiB leaf PAT-index bits: bit 7 = PAT, bit 4 = PCD, bit 3 = PWT.
+public func x64CacheLeafBits(_ policy: MemoryCachePolicy) -> UInt64 {
+  let index = x64CachePatIndex(policy)
+  return ((index & 4) != 0 ? UInt64(1) << 7 : 0)
+    | ((index & 2) != 0 ? UInt64(1) << 4 : 0)
+    | ((index & 1) != 0 ? UInt64(1) << 3 : 0)
+}
+
+// Large-leaf PAT-index bits. In a 2 MiB or 1 GiB leaf bit 7 is the
+// page-size bit, so the architectural PAT bit moves to bit 12; PCD/PWT
+// remain bits 4/3.
+public func x64LargeCacheLeafBits(_ policy: MemoryCachePolicy) -> UInt64 {
+  let index = x64CachePatIndex(policy)
+  return ((index & 4) != 0 ? UInt64(1) << 12 : 0)
+    | ((index & 2) != 0 ? UInt64(1) << 4 : 0)
+    | ((index & 1) != 0 ? UInt64(1) << 3 : 0)
+}
+
+/// Architectural large-page levels in a four- or five-level x64 walk.  The
+/// numeric value is the level above the final 4 KiB leaf: one is a 2 MiB
+/// PD leaf and two a 1 GiB PDPT leaf.
+public enum X64LargePageLevel: UInt8, Equatable, Sendable {
+  case page2MiB = 1
+  case page1GiB = 2
+
+  public var bytes: UInt64 { UInt64(1) << (12 + UInt64(rawValue) * 9) }
 }
 
 // Final 4 KiB user leaf in four- or five-level paging with the cache policy
@@ -37,6 +67,33 @@ public func x64UserPage(_ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool)
   x64UserPageCached(pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack)
 }
 
+/// A user 2 MiB or 1 GiB leaf with the architectural PS bit and large-leaf
+/// PAT encoding. Both endpoints of the physically contiguous extent must be
+/// representable with the machine's physical-address width.
+public func x64UserLargePageCached(
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
+  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel
+) -> UInt64 {
+  let size = level.bytes
+  let physicalLimit = paBits < 64 ? UInt64(1) << UInt64(paBits) : 0
+  if paBits < 32 || paBits > 52 || (write && execute) || pa & (size - 1) != 0
+    || physicalLimit == 0 || pa >= physicalLimit || size > physicalLimit - pa
+  {
+    return 0
+  }
+  let rw: UInt64 = write ? 2 : 0
+  let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
+  return pa | 5 | rw | nx | (UInt64(1) << 7) | x64LargeCacheLeafBits(cachePolicy)
+}
+
+/// Default WB PAT form of x64UserLargePageCached.
+public func x64UserLargePage(
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, level: X64LargePageLevel
+) -> UInt64 {
+  x64UserLargePageCached(
+    pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack, level: level)
+}
+
 /// Whether a published 4 KiB leaf carries exactly the PAT index a policy
 /// requires. Comparing encodings rather than decoding memory types keeps the
 /// uncached/device ambiguity out of the invalidation decision: both encode
@@ -51,4 +108,58 @@ public func x64UserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCac
 public func x64WalkIndex(_ va: UInt64, levelFromLeaf: UInt8, la57: Bool) -> UInt64 {
   if levelFromLeaf > 4 || (levelFromLeaf == 4 && !la57) { return 512 }
   return (va >> (12 + UInt64(levelFromLeaf) * 9)) & 511
+}
+
+/// First canonical address in the x64 kernel half. In both four- and
+/// five-level paging this boundary is also the first address whose top-level
+/// index is 256, so upper-half root indices can be shared without touching a
+/// user-half index.
+public func x64KernelHalfBase(la57: Bool) -> UInt64 {
+  let bits: UInt64 = la57 ? 56 : 47
+  return ~((UInt64(1) << bits) - 1)
+}
+
+/// Whether `address` is canonical in the x64 kernel half for the selected
+/// paging mode. The canonical upper half is contiguous through UInt64.max.
+public func x64CanonicalKernelAddress(_ address: UInt64, la57: Bool) -> Bool {
+  address >= x64KernelHalfBase(la57: la57)
+}
+
+/// A kernel 4 KiB leaf. User is clear and W^X is enforced. `global` is an
+/// explicit composition choice: it is appropriate only for translations with
+/// identical meaning on every CPU and never for per-CPU windows.
+public func x64KernelPageCached(
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
+  cachePolicy: MemoryCachePolicy, global: Bool = false
+) -> UInt64 {
+  if paBits < 32 || paBits > 52 || (write && execute) || (pa & 4095) != 0
+    || pa >= (UInt64(1) << UInt64(paBits))
+  {
+    return 0
+  }
+  let rw: UInt64 = write ? 2 : 0
+  let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
+  let globalBit: UInt64 = global ? 1 << 8 : 0
+  return pa | 1 | rw | nx | globalBit | x64CacheLeafBits(cachePolicy)
+}
+
+/// A kernel 2 MiB or 1 GiB leaf with the architectural PS bit and large-leaf
+/// PAT encoding. The global bit follows the same composition rule as the
+/// base-page encoder.
+public func x64KernelLargePageCached(
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
+  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, global: Bool = false
+) -> UInt64 {
+  let size = level.bytes
+  let physicalLimit = paBits < 64 ? UInt64(1) << UInt64(paBits) : 0
+  if paBits < 32 || paBits > 52 || (write && execute) || pa & (size - 1) != 0
+    || physicalLimit == 0 || pa >= physicalLimit || size > physicalLimit - pa
+  {
+    return 0
+  }
+  let rw: UInt64 = write ? 2 : 0
+  let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
+  let globalBit: UInt64 = global ? 1 << 8 : 0
+  return pa | 1 | rw | nx | globalBit | (UInt64(1) << 7)
+    | x64LargeCacheLeafBits(cachePolicy)
 }

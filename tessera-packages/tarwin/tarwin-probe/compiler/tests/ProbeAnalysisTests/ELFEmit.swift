@@ -3,6 +3,11 @@ import Testing
 @testable import ProbeAnalysis
 @testable import TarwinProbe
 
+private let x64ProbeHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
+private func probeHardening(for architecture: ProbeArchitecture) -> UInt64 {
+  ProbeHardeningPolicy.minimumWord(for: architecture)
+}
+
 private let elfTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
 private let elfCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
 
@@ -21,7 +26,7 @@ private func emissionFixture(
   var output = [UInt8](repeating: 0, count: Int(plan.imageBytes))
   let result = emitVerifiedProbeELFImage(
     terms: terms, hook: .tracepoint, hookIdentifier: 77,
-    maps: maps, architecture: architecture, train: elfTrain, hardening: 0x5a5,
+    maps: maps, architecture: architecture, train: elfTrain, hardening: probeHardening(for: architecture),
     codeBytes: UInt64(elfCode.count), codeByte: { elfCode[Int($0)] },
     entryOffset: entryOffset, elfFlags: 0,
     write: { offset, byte in
@@ -61,7 +66,7 @@ private func emissionFixture(
 
     guard let manifest = parseProbeManifest(
       image.manifestLength, { fixture.bytes[Int(image.manifestOffset + $0)] },
-      architecture: architecture, hardening: 0x5a5, train: elfTrain)
+      architecture: architecture, hardening: probeHardening(for: architecture), train: elfTrain)
     else {
       Issue.record("emitted manifest rejected")
       continue
@@ -153,7 +158,7 @@ private func emissionFixture(
   var writes = 0
   let result = emitVerifiedProbeELFImage(
     terms: [.recursiveCall], hook: .tracepoint, hookIdentifier: 77,
-    maps: [], architecture: .x64, train: elfTrain, hardening: 0x5a5,
+    maps: [], architecture: .x64, train: elfTrain, hardening: x64ProbeHardening,
     codeBytes: UInt64(elfCode.count), codeByte: { elfCode[Int($0)] },
     entryOffset: 0, elfFlags: 0,
     write: { _, _ in

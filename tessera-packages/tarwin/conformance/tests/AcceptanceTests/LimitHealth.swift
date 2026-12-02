@@ -1,0 +1,124 @@
+import Foundation
+import Testing
+
+@testable import Acceptance
+
+func makeLimitCapture(
+  root: URL, ref: Reference, key: String, collection: UUID, result: String = "pass",
+  collectionField: String? = nil, boundary: String? = nil, beyond: String? = nil,
+  lower: String = "64", upper: String = "65536", below: String = "63",
+  above: String = "65537", nonPower: String = "96", cleanup: String = "complete",
+  partial: String = "none", overrideState: String? = nil, terminator: Bool = true
+) throws {
+  let requirement = try #require(limitRequirements.first { $0.key == key })
+  let needsOverride =
+    key == "limits.threads-policy" || key == "limits.handles-policy"
+    || key == "limits.queue-option"
+  var lines = [
+    "tarwin-limit-health\tv1\t26.11.1",
+    "collection\t" + (collectionField ?? collection.uuidString),
+    "key\t" + key,
+    "arch\t" + ref.arch,
+    "build\t" + ref.tarwin,
+    "rule\t" + requirement.rule,
+    "unit\t" + requirement.unit,
+  ]
+  if requirement.rule == "maximum" {
+    let first = requirement.first
+    lines.append("boundary-accepted\t" + (boundary ?? first))
+    lines.append("beyond-rejected\t" + (beyond ?? String(UInt64(first)! + 1)))
+  } else {
+    lines += [
+      "lower-boundary-accepted\t" + lower,
+      "upper-boundary-accepted\t" + upper,
+      "below-range-rejected\t" + below,
+      "above-range-rejected\t" + above,
+      "non-power-rejected\t" + nonPower,
+    ]
+  }
+  lines += [
+    "override\t" + (overrideState ?? (needsOverride ? "exercised" : "not-applicable")),
+    "cleanup\t" + cleanup,
+    "partial-success\t" + partial,
+  ]
+  if terminator { lines.append("end\ttarwin-limit-health") }
+  lines.append("raw target counter output follows")
+
+  let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(key)
+    .appendingPathComponent("tarwin-1")
+  try FileManager.default.createDirectory(
+    at: stem.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data(lines.joined(separator: "\n").utf8).write(to: stem.appendingPathExtension("log"))
+  let row = [
+    "26.11.1", ref.target.rawValue, ref.arch, ref.serial, key, "tarwin", ref.tarwin, "1", result,
+  ].joined(separator: "\t")
+  try Data(row.utf8).write(to: stem.appendingPathExtension("tsv"))
+}
+
+private func limitFixture() throws -> (URL, Reference, UUID) {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  let ref = try #require(qemuSuiteReference("qemu-suite\tx64\tvirt\ttrain\tyes\tno\tvmx"))
+  return (root, ref, UUID())
+}
+
+@Test func maximumLimitPassRequiresExactBoundaryCleanupAndOverrideEvidence() throws {
+  let (root, ref, id) = try limitFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  try makeLimitCapture(root: root, ref: ref, key: "limits.channel-handles", collection: id)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: "limits.channel-handles", collection: id) == .passed)
+
+  try makeLimitCapture(root: root, ref: ref, key: "limits.queue-option", collection: id)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: "limits.queue-option", collection: id) == .passed)
+}
+
+@Test func maximumLimitRejectsWrongBoundaryCleanupPartialSuccessAndOverride() throws {
+  let (root, ref, id) = try limitFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let key = "limits.channel-handles"
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, boundary: "63")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, beyond: "64")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, cleanup: "incomplete")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, partial: "present")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(
+    root: root, ref: ref, key: "limits.handles-policy", collection: id,
+    overrideState: "not-applicable")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: "limits.handles-policy", collection: id) == .missed)
+}
+
+@Test func ringRangePassRequiresBothEndsRejectionOutsideAndANonPower() throws {
+  let (root, ref, id) = try limitFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let key = "limits.ring-range-and-power-of-two"
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .passed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, nonPower: "64")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, upper: "65535")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+}
+
+@Test func proseOrWrongCollectionCannotSatisfyLimitEvidence() throws {
+  let (root, ref, id) = try limitFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let key = "limits.port-packets"
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, terminator: false)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
+  try makeLimitCapture(
+    root: root, ref: ref, key: key, collection: id, collectionField: UUID().uuidString)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id)
+  let log = root.appendingPathComponent(ref.serial).appendingPathComponent(key)
+    .appendingPathComponent("tarwin-1.log")
+  let text = try String(contentsOf: log, encoding: .utf8)
+  try Data(text.replacingOccurrences(
+    of: "end\ttarwin-limit-health\n", with: "end\ttarwin-limit-health-suffix\n").utf8)
+    .write(to: log)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, result: "fail")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+}

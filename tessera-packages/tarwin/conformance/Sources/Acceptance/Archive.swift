@@ -1,8 +1,15 @@
 import Foundation
+import ProcessControl
 
 extension Reference {
   var row: String {
-    if target != .physical { return [target.rawValue, arch, serial, tarwin].joined(separator: "\t") }
+    if target != .physical {
+      var fields = [target.rawValue, arch, serial, tarwin]
+      if target == .qemuSuite {
+        fields += [nested ? "yes" : "no", confidential ? "yes" : "no"]
+      }
+      return (fields + (backend.map { [$0] } ?? [])).joined(separator: "\t")
+    }
     return
       ([
         "physical", arch, serial, tarwin, linux, battery ? "yes" : "no",
@@ -36,23 +43,38 @@ func archiveID(_ root: String, _ refs: [Reference], create: Bool) -> UUID? {
   return id
 }
 
-func captureHashes(_ root: String, _ ref: Reference, _ plan: [Sample]) -> Data? {
+// The digest tool is discovered on the machine running the controller. No
+// host layout is baked into the harness: a lab may keep its audited coreutils
+// or perl shasum in its own PATH component.
+func sha256Executable(environment: [String: String]) -> String? {
+  let path = environment["PATH"] ?? ""
+  #if os(macOS)
+    return executableInSearchPath("shasum", path: path)
+  #else
+    return executableInSearchPath("sha256sum", path: path)
+  #endif
+}
+
+func captureHashes(
+  _ root: String, _ ref: Reference, _ plan: [Sample],
+  environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Data? {
   let dir = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial)
   let paths = plan.flatMap { [$0.stem + ".tsv", $0.stem + ".log"] }
   for path in paths {
     guard captureExists(dir.appendingPathComponent(path)) else { return nil }
   }
+  guard let executable = sha256Executable(environment: environment) else { return nil }
   let child = Process()
+  child.executableURL = URL(fileURLWithPath: executable)
   #if os(macOS)
-    child.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
     child.arguments = ["-a", "256", "-b", "--"] + paths
   #else
-    child.executableURL = URL(fileURLWithPath: "/usr/bin/sha256sum")
     child.arguments = ["-b", "--"] + paths
   #endif
   child.currentDirectoryURL = dir
-  child.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin"]
+  child.environment = ["LC_ALL": "C"]
   child.standardInput = FileHandle.nullDevice
   let out = Pipe()
   child.standardOutput = out

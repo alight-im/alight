@@ -1,3 +1,58 @@
+public struct VirtioIommuReservedMemory: Equatable, Sendable {
+  public let subtype: UInt8
+  public let start: UInt64
+  public let end: UInt64
+
+  /// One RESV_MEM value. Addresses use the wire contract's inclusive end;
+  /// subtype zero is reserved platform memory and subtype one the MSI doorbell.
+  public init?(subtype: UInt8, start: UInt64, end: UInt64) {
+    guard subtype <= 1, start <= end else { return nil }
+    self.subtype = subtype
+    self.start = start
+    self.end = end
+  }
+
+  func encode(into bytes: inout [UInt8]) {
+    bytes.append(1)  // RESV_MEM, with the property header's reserved high bits zero
+    bytes.append(0)
+    bytes.append(20)  // value bytes after the four-byte property header
+    bytes.append(0)
+    bytes.append(subtype)
+    bytes.append(0)
+    bytes.append(0)
+    bytes.append(0)
+    for index in 0..<8 {
+      bytes.append(UInt8(truncatingIfNeeded: start >> UInt64(index * 8)))
+    }
+    for index in 0..<8 {
+      bytes.append(UInt8(truncatingIfNeeded: end >> UInt64(index * 8)))
+    }
+  }
+}
+
+/// Canonical endpoint property lists are bounded by one probe buffer, sorted,
+/// non-overlapping and contain at most one MSI doorbell. The ordering is a
+/// device canonicalization, not guest-visible semantic ordering.
+public func canonicalIommuReservedMemory(
+  _ input: [VirtioIommuReservedMemory], probeSize: Int
+) -> [VirtioIommuReservedMemory]? {
+  guard probeSize >= 0, input.count <= probeSize / 24 else { return nil }
+  let sorted = input.sorted {
+    ($0.start, $0.end, $0.subtype) < ($1.start, $1.end, $1.subtype)
+  }
+  var sawMsi = false
+  var previous: VirtioIommuReservedMemory?
+  for region in sorted {
+    if region.subtype == 1 {
+      guard !sawMsi else { return nil }
+      sawMsi = true
+    }
+    if let previous, region.start <= previous.end { return nil }
+    previous = region
+  }
+  return sorted
+}
+
 public struct GuestTranslation {
   public let start: UInt64
   public let end: UInt64
@@ -30,6 +85,7 @@ public struct GuestDomain {
   // the domain number in the message. No BYPASS or MMIO mapping is advertised.
   public mutating func command(
     _ b: [UInt8],
+    reservedMemory: [VirtioIommuReservedMemory] = [],
     _ updateNestedAndInvalidate: ([GuestTranslation]) -> Bool
   ) -> UInt64 {
     if b.count < 8 || pageSize < 4096 || (pageSize & (pageSize - 1)) != 0 { return 4 }
@@ -44,6 +100,11 @@ public struct GuestDomain {
     // whole mappings it covers, while a boundary inside one fails as a split.
     if start > end { return 5 }
     if op == 3 && (start % pageSize != 0 || end % pageSize != pageSize - 1) { return 5 }
+    if op == 3 {
+      for region in reservedMemory where start <= region.end && region.start <= end {
+        return 5
+      }
+    }
     var next: [GuestTranslation] = []
     for m in maps {
       if start > m.end || m.start > end {
@@ -77,6 +138,10 @@ public struct GuestDomain {
 /// generation do not depend on command history order.
 public struct VirtioIommuDomainState {
   public internal(set) var endpoints: [UInt32]
+  /// Canonical probe properties keyed by endpoint. Attachment admits exactly
+  /// matching property sets into one domain, so the first endpoint's list is
+  /// the domain's MAP restriction list.
+  public internal(set) var endpointReservations: [UInt32: [VirtioIommuReservedMemory]] = [:]
   public internal(set) var translations: GuestDomain
 
   public init(id: UInt32, pageSize: UInt64, maxMappings: Int, ram: GuestAperture) {
@@ -92,6 +157,8 @@ public struct VirtioIommuDomainState {
 /// it becomes visible here; a definite false answer leaves the prior snapshot
 /// intact and retryable.
 public struct VirtioIommuMachine {
+  public static let probeSize = 512
+
   public let inputStart: UInt64
   public let inputEnd: UInt64
   public let domainStart: UInt32
@@ -147,6 +214,7 @@ public struct VirtioIommuMachine {
 
   private mutating func attach(
     _ request: [UInt8], endpointExists: (UInt32) -> Bool,
+    reservedMemory: (UInt32) -> [VirtioIommuReservedMemory],
     install: ([VirtioIommuDomainState]) -> Bool
   ) -> UInt8 {
     let domain = UInt32(vword(request, 4, 4))
@@ -157,6 +225,9 @@ public struct VirtioIommuMachine {
     for byte in request[16..<20] where byte != 0 { return 4 }
     guard domain >= domainStart, domain <= domainEnd else { return 5 }
     guard endpointExists(endpoint) else { return 6 }
+    guard let properties = canonicalIommuReservedMemory(
+      reservedMemory(endpoint), probeSize: Self.probeSize)
+    else { return 3 }
 
     if let location = endpointLocation(endpoint), domains[location.domain].translations.id == UInt64(domain) {
       return 0
@@ -164,6 +235,7 @@ public struct VirtioIommuMachine {
     var next = domains
     if let location = endpointLocation(endpoint) {
       next[location.domain].endpoints.remove(at: location.index)
+      next[location.domain].endpointReservations[endpoint] = nil
       if next[location.domain].endpoints.isEmpty {
         next.remove(at: location.domain)
       }
@@ -172,12 +244,19 @@ public struct VirtioIommuMachine {
       guard !next[index].endpoints.contains(endpoint), next[index].endpoints.count < 256 else {
         return 8
       }
+      if let first = next[index].endpoints.first,
+        next[index].endpointReservations[first] != properties
+      {
+        return 2
+      }
       Self.insertSorted(endpoint, into: &next[index].endpoints)
+      next[index].endpointReservations[endpoint] = properties
     } else {
       guard next.count < 64 else { return 8 }
       var created = VirtioIommuDomainState(
         id: domain, pageSize: pageSize, maxMappings: maxMappingsPerDomain, ram: ram)
       created.endpoints.append(endpoint)
+      created.endpointReservations[endpoint] = properties
       next.append(created)
       next = Self.sortedDomains(next)
     }
@@ -198,6 +277,7 @@ public struct VirtioIommuMachine {
     else { return 4 }
     var next = domains
     next[location.domain].endpoints.remove(at: location.index)
+    next[location.domain].endpointReservations[endpoint] = nil
     if next[location.domain].endpoints.isEmpty {
       next.remove(at: location.domain)
     }
@@ -214,6 +294,7 @@ public struct VirtioIommuMachine {
   public mutating func command(
     _ request: [UInt8], mapUnmapNegotiated: Bool,
     endpointExists: (UInt32) -> Bool,
+    reservedMemory: (UInt32) -> [VirtioIommuReservedMemory] = { _ in [] },
     install: ([VirtioIommuDomainState]) -> Bool
   ) -> UInt8? {
     guard request.count >= 4 else { return nil }
@@ -221,7 +302,7 @@ public struct VirtioIommuMachine {
     let exactLength: Int
     switch type {
     case 1: exactLength = 20
-    case 2: exactLength = 16
+    case 2: exactLength = 20
     case 3: exactLength = 36
     case 4: exactLength = 28
     default: return nil
@@ -229,7 +310,9 @@ public struct VirtioIommuMachine {
     guard request.count == exactLength else { return nil }
     switch type {
     case 1:
-      return attach(request, endpointExists: endpointExists, install: install)
+      return attach(
+        request, endpointExists: endpointExists, reservedMemory: reservedMemory,
+        install: install)
     case 2:
       return detach(request, endpointExists: endpointExists, install: install)
     case 3, 4:
@@ -241,7 +324,13 @@ public struct VirtioIommuMachine {
       let end = vword(request, 16, 8)
       guard start >= inputStart, end <= inputEnd else { return 5 }
       var translations = domains[index].translations
-      let status = translations.command(request) { replacement in
+      let domainReservations: [VirtioIommuReservedMemory]
+      if let first = domains[index].endpoints.first {
+        domainReservations = domains[index].endpointReservations[first] ?? []
+      } else {
+        domainReservations = []
+      }
+      let status = translations.command(request, reservedMemory: domainReservations) { replacement in
         var candidate = domains
         candidate[index].translations.maps = replacement
         return install(candidate)
@@ -253,6 +342,29 @@ public struct VirtioIommuMachine {
     default:
       return nil
     }
+  }
+
+  /// Validate and answer one PROBE request's readable bytes. The returned
+  /// property field is always exactly probe_size bytes: unsuccessful answers
+  /// carry zero properties, while a successful answer pads its canonical list
+  /// with zeroes as §5.13.6.7 requires.
+  public func probe(
+    _ request: [UInt8], endpointExists: (UInt32) -> Bool,
+    reservedMemory: (UInt32) -> [VirtioIommuReservedMemory]
+  ) -> (status: UInt8, properties: [UInt8])? {
+    guard request.count == 72 else { return nil }
+    let endpoint = UInt32(vword(request, 4, 4))
+    var properties = [UInt8](repeating: 0, count: Self.probeSize)
+    guard endpointExists(endpoint) else { return (6, properties) }
+    let supplied = reservedMemory(endpoint)
+    guard supplied.count <= Self.probeSize / 24 else { return (4, properties) }
+    guard let canonical = canonicalIommuReservedMemory(supplied, probeSize: Self.probeSize)
+    else { return (3, properties) }
+    var encoded: [UInt8] = []
+    for region in canonical { region.encode(into: &encoded) }
+    guard encoded.count <= Self.probeSize else { return (3, properties) }
+    for index in encoded.indices { properties[index] = encoded[index] }
+    return (0, properties)
   }
 }
 
@@ -287,11 +399,13 @@ public struct VirtioIommuFault: Equatable, Sendable {
   }
 }
 
-// Virtio 1.3 §5.13. One request queue and one event queue. PROBE, bypass and
+// Virtio 1.3 §5.13. One request queue and one event queue. Bypass and
 // MMIO-memory-type features are not advertised: endpoints are machine-supplied,
 // unattached endpoints have no authority, and nested assignment uses normal
-// memory translations. Faults enter only through reportFault from the nested
-// host-IOMMU fault path; none is fabricated or inferred from control traffic.
+// memory translations. PROBE is advertised with the fixed 512-byte property
+// window used by the reference virtio implementation. Faults enter only through
+// reportFault from the nested host-IOMMU fault path; none is fabricated or
+// inferred from control traffic.
 public struct VirtioIOMMU {
   public let function: VirtioPCIFunction
   private let backend: IommuBackend
@@ -311,19 +425,20 @@ public struct VirtioIOMMU {
     else { return nil }
     let backend = IommuBackend(host, machine: machine)
     var config: [UInt8] = []
-    for _ in 0..<32 { config.append(0) }
+    for _ in 0..<36 { config.append(0) }
     Self.putConfig(&config, 0, pageSize, 8)
     Self.putConfig(&config, 8, inputStart, 8)
     Self.putConfig(&config, 16, inputEnd, 8)
     Self.putConfig(&config, 24, UInt64(domainStart), 4)
     Self.putConfig(&config, 28, UInt64(domainEnd), 4)
+    Self.putConfig(&config, 32, UInt64(VirtioIommuMachine.probeSize), 4)
     backend.configuration = config
     guard
       let function = VirtioPCIFunction(
         device: 23, classCode: 0xff0000,
-        features: (1 << 32) | 1 | 2 | 4,
+        features: (1 << 32) | 1 | 2 | 4 | 16,
         queues: [queueSize, queueSize], vectors: vectors,
-        configLength: 32, backend: backend)
+        configLength: 36, backend: backend)
     else { return nil }
     self.backend = backend
     self.function = function
@@ -359,7 +474,7 @@ public struct VirtioIOMMU {
 
   static func transfer(
     segments: [Segment], host: any IommuHost, machine: inout VirtioIommuMachine,
-    mapUnmapNegotiated: Bool
+    mapUnmapNegotiated: Bool, probeNegotiated: Bool = false
   ) -> QueueTransfer {
     var writable = false
     var writableSpace: UInt64 = 0
@@ -379,10 +494,24 @@ public struct VirtioIOMMU {
     guard readableSpace != 0 else { return .invalid }
     return host.withPinnedPayload(segments) {
       guard let request = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
+      if request.first == 5 {
+        // Without negotiated PROBE the device writes nothing and uses length
+        // zero. With it, the writable portion is properties[probe_size] then
+        // the ordinary four-byte tail, never a split or shortened report.
+        guard probeNegotiated else { return .complete(0) }
+        guard let answer = machine.probe(
+          request, endpointExists: host.endpointExists, reservedMemory: host.reservedMemory(for:))
+        else { return .complete(0) }
+        var reply = answer.properties
+        reply.append(contentsOf: [answer.status, 0, 0, 0])
+        guard scatterDeviceReply(segments, reply, host.writeByte) else { return .invalid }
+        return .complete(UInt64(reply.count))
+      }
       guard writableSpace >= 4,
         let status = machine.command(
           request, mapUnmapNegotiated: mapUnmapNegotiated,
-          endpointExists: host.endpointExists, install: host.installTranslations)
+          endpointExists: host.endpointExists, reservedMemory: host.reservedMemory(for:),
+          install: host.installTranslations)
       else { return .complete(0) }
       guard scatterDeviceReply(segments, [status, 0, 0, 0], host.writeByte) else {
         return .invalid
@@ -407,10 +536,18 @@ public protocol IommuHost: AnyObject, PinnedQueueMemory {
   func readByte(_ address: UInt64) -> UInt8
   func writeByte(_ address: UInt64, _ value: UInt8)
   func endpointExists(_ endpoint: UInt32) -> Bool
+  /// Platform-reserved virtual address ranges for one endpoint. The default
+  /// is no reserved memory; implementations must return semantically static
+  /// machine facts, not driver-controlled data.
+  func reservedMemory(for endpoint: UInt32) -> [VirtioIommuReservedMemory]
   func installTranslations(_ domains: [VirtioIommuDomainState]) -> Bool
   func schedule(waitingForHost: Bool)
   func inject(message: UInt64, data: UInt32) -> Bool
   func setINTx(asserted: Bool)
+}
+
+extension IommuHost {
+  public func reservedMemory(for endpoint: UInt32) -> [VirtioIommuReservedMemory] { [] }
 }
 
 private final class IommuBackend: VirtioPCIBackend {
@@ -423,6 +560,7 @@ private final class IommuBackend: VirtioPCIBackend {
   var pendingFaults: [VirtioIommuFault] = []
   var master = false
   var mapUnmapNegotiated = false
+  var probeNegotiated = false
   var ram: GuestAperture { host.ram }
 
   init(_ host: any IommuHost, machine: VirtioIommuMachine) {
@@ -452,6 +590,7 @@ private final class IommuBackend: VirtioPCIBackend {
     eventPump = nil
     pendingFaults = []
     mapUnmapNegotiated = false
+    probeNegotiated = false
     return true
   }
 
@@ -465,7 +604,9 @@ private final class IommuBackend: VirtioPCIBackend {
   }
 
   func transportStateDidChange() {
-    mapUnmapNegotiated = (function?.common.transport.accepted ?? 0) & 4 != 0
+    let accepted = function?.common.transport.accepted ?? 0
+    mapUnmapNegotiated = accepted & 4 != 0
+    probeNegotiated = accepted & 16 != 0
   }
 
   func kick(queue: Int, layout: SplitQueueLayout) -> Bool {
@@ -478,7 +619,7 @@ private final class IommuBackend: VirtioPCIBackend {
       attempt: {
         VirtioIOMMU.transfer(
           segments: $0, host: host, machine: &machine,
-          mapUnmapNegotiated: mapUnmapNegotiated)
+          mapUnmapNegotiated: mapUnmapNegotiated, probeNegotiated: probeNegotiated)
       },
       interrupt: { delivered = function.queueInterrupt(0) })
     requestPump = pump

@@ -1,0 +1,70 @@
+/// RVA23/Svpbmt/Sstc CSR and feature constants used by composition. Values
+/// are architectural encodings; the hardware-enable sequence remains assembly
+/// and boot-composition work.
+public enum Rv64SStatus {
+  public static let sie: UInt64 = 1 << 1
+  public static let spie: UInt64 = 1 << 5
+  public static let spp: UInt64 = 1 << 8
+  /// VS is the vector-extension status field, exactly analogous to FS.
+  /// It is not a virtualization-mode field: hypervisor virtualization state
+  /// lives in hstatus, never in sstatus bits 10...9.
+  public static let vectorMask: UInt64 = 3 << 9
+  public static let vectorOff: UInt64 = 0
+  public static let vectorInitial: UInt64 = 1 << 9
+  public static let vectorClean: UInt64 = 2 << 9
+  public static let vectorDirty: UInt64 = 3 << 9
+  public static let fsMask: UInt64 = 3 << 13
+  public static let fsOff: UInt64 = 0
+  public static let fsInitial: UInt64 = 1 << 13
+  public static let fsClean: UInt64 = 2 << 13
+  public static let fsDirty: UInt64 = 3 << 13
+  public static let xsMask: UInt64 = 3 << 15
+  public static let sum: UInt64 = 1 << 18
+  public static let mxr: UInt64 = 1 << 19
+  public static let uxl32: UInt64 = 1 << 32
+  public static let uxl64: UInt64 = 2 << 32
+}
+
+/// satp mode field and Sv48 encoding helpers.
+public enum Rv64Satp {
+  public static let modeBare: UInt64 = 0
+  public static let modeSv39: UInt64 = 8
+  public static let modeSv48: UInt64 = 9
+  public static let modeSv57: UInt64 = 10
+  public static let asidMask: UInt64 = 0xffff
+
+  /// The satp PPN field is 44 bits of page number, so a page-aligned root
+  /// may occupy the architectural 56-bit physical-address space. The mode
+  /// itself does not narrow the PPN encoding.
+  public static func sv48(rootPhysical: UInt64, asid: UInt16) -> UInt64? {
+    guard rootPhysical != 0, rootPhysical & 4095 == 0, rootPhysical < UInt64(1) << 56
+    else { return nil }
+    return (modeSv48 << 60) | (UInt64(asid) << 44) | (rootPhysical >> 12)
+  }
+
+  public static func sv57(rootPhysical: UInt64, asid: UInt16) -> UInt64? {
+    guard rootPhysical != 0, rootPhysical & 4095 == 0, rootPhysical < UInt64(1) << 56
+    else { return nil }
+    return (modeSv57 << 60) | (UInt64(asid) << 44) | (rootPhysical >> 12)
+  }
+}
+
+/// Zicfiss/Zicfilp are mandatory. There is no valid optional fallback; these
+/// predicates validate only topology inputs before machine-specific enablement.
+public func rvUserShadowStackBytes(stackBytes: UInt64) -> UInt64? {
+  guard stackBytes >= 4096, stackBytes <= UInt64(1) << 47 else { return nil }
+  let minimum = max(UInt64(16_384), stackBytes / 8)
+  let remainder = minimum & 4095
+  return remainder == 0 ? minimum : minimum + 4096 - remainder
+}
+
+/// An LPAD immediate is 12 bits in the base Zicfilp encoding. Tarwin kernel
+/// exported primitive entries use label zero; nonzero labels are user ABI work.
+public func rvLandingPadImmediateValid(_ immediate: UInt32) -> Bool { immediate < 4096 }
+
+/// Whether an stvec base is a direct-mode kernel entry address in the active
+/// translation mode. rv64 kernel text is upper-half; the boundary is Sv48 or
+/// Sv57 specific, never the lower Sv39 boundary used by some other kernels.
+public func rvTrapVectorValid(_ address: UInt64, sv57: Bool) -> Bool {
+  address != 0 && address & 3 == 0 && rvCanonicalKernelAddress(address, sv57: sv57)
+}
