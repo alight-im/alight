@@ -1,11 +1,12 @@
 import KCore
 
 /// The exact reason the immutable memory map cannot own the complete ACPI
-/// root chain whose processor inventory was admitted. The structural handoff
-/// proof covers only the RSDP prefix; these cases concern every byte of the
-/// checksum-covered root, XSDT and MADT extents the one-pass discovery
-/// consumed. Table cases are named per table so allocator corruption is
-/// exact evidence rather than a coverage question.
+/// root chain whose processor inventory or multiprocessor-wakeup mechanism
+/// was admitted. The structural handoff proof covers only the RSDP prefix;
+/// these cases concern every byte of the checksum-covered root, XSDT and
+/// MADT extents the one-pass discovery consumed. Table cases are named per
+/// table so allocator corruption is exact evidence rather than a coverage
+/// question.
 public enum ACPIInventoryOwnershipFailure: Error, Equatable {
   case memoryMapTruncated(requiredBytes: UInt64, providedBytes: UInt64)
   case malformedMemoryMap(entryIndex: Int)

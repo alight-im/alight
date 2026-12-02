@@ -340,6 +340,36 @@ public enum ACPIX64WakeupMailboxDiscoveryFailure: Error, Equatable {
   case table(MADTX64WakeupMailboxFailure)
 }
 
+/// The checksum-valid root chain and mailbox scan consumed by x64
+/// multiprocessor-wakeup discovery. The MADT location carries the exact
+/// checksum-covered RSDP, XSDT and MADT extents, so a boot composition can
+/// bind the discovery to immutable memory ownership without re-reading
+/// mutable table memory to learn where the chain was.
+struct ACPIX64WakeupMailboxDiscoveryEvidence: Equatable, Sendable {
+  let mailbox: ACPIMultiprocessorWakeupMailbox?
+  let madt: ACPIMADTLocation
+}
+
+/// Locate and scan x64's ACPI multiprocessor-wakeup mechanism while keeping
+/// the exact root-chain evidence of the scan. This is the checked form the
+/// early-boot composition uses before ownership binding; callers that do not
+/// bind memory ownership should use the public admission below instead.
+@_semantics("tarwin.context.any")
+func locateACPIX64WakeupMailbox<S: ByteSource>(
+  _ source: S, rsdp: UInt64
+) -> Result<ACPIX64WakeupMailboxDiscoveryEvidence, ACPIX64WakeupMailboxDiscoveryFailure> {
+  let location: ACPIMADTLocation
+  switch locateACPIMADT(source, rsdp: rsdp) {
+  case .success(let found): location = found
+  case .failure(let failure): return .failure(.firmware(failure))
+  }
+  switch admitMADTX64WakeupMailbox(source, madt: location) {
+  case .success(let mailbox):
+    return .success(ACPIX64WakeupMailboxDiscoveryEvidence(mailbox: mailbox, madt: location))
+  case .failure(let failure): return .failure(.table(failure))
+  }
+}
+
 /// Locate and admit x64's ACPI multiprocessor-wakeup mechanism through the
 /// same checksum-valid root chain used for processor inventory. A successful
 /// nil means the machine has no mailbox mechanism; the universal
@@ -349,14 +379,9 @@ public enum ACPIX64WakeupMailboxDiscoveryFailure: Error, Equatable {
 public func admitACPIX64WakeupMailbox<S: ByteSource>(
   _ source: S, rsdp: UInt64
 ) -> Result<ACPIMultiprocessorWakeupMailbox?, ACPIX64WakeupMailboxDiscoveryFailure> {
-  let location: ACPIMADTLocation
-  switch locateACPIMADT(source, rsdp: rsdp) {
-  case .success(let found): location = found
-  case .failure(let failure): return .failure(.firmware(failure))
-  }
-  switch admitMADTX64WakeupMailbox(source, madt: location) {
-  case .success(let mailbox): return .success(mailbox)
-  case .failure(let failure): return .failure(.table(failure))
+  switch locateACPIX64WakeupMailbox(source, rsdp: rsdp) {
+  case .success(let evidence): return .success(evidence.mailbox)
+  case .failure(let failure): return .failure(failure)
   }
 }
 
