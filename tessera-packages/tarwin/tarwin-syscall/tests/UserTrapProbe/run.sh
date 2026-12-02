@@ -82,8 +82,18 @@ for arch in "$@"; do
     for path in $modules "tarwin-arch-$arch/Sources/$archmodule" \
         tarwin-syscall/arch-copy/Sources/TarwinUserCopy; do
         module=${path##*/}
-        compile -module-name "$module" -emit-module \
-            -emit-module-path "$dir/$module.swiftmodule" "$root/$path"/*.swift
+        if [ "$module" = TarwinSyscallEdge ]; then
+            # The probe composes the embedded exact dispatcher itself. The
+            # rest of the edge package is its hosted exactness oracle, whose
+            # variable-length route and register models are not kernel code.
+            compile -module-name "$module" -emit-module \
+                -emit-module-path "$dir/$module.swiftmodule" \
+                "$root/$path/Arguments.swift" "$root/$path/Errors.swift" \
+                "$root/$path/ExactDispatch.swift" "$root/$path/ExactTraps.swift"
+        else
+            compile -module-name "$module" -emit-module \
+                -emit-module-path "$dir/$module.swiftmodule" "$root/$path"/*.swift
+        fi
     done
 
     # The process image links alone, as a separate program would.
