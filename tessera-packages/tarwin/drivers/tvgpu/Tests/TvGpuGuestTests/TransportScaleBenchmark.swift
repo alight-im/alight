@@ -89,4 +89,45 @@ final class TvGpuTransportScaleBenchmarkTests: XCTestCase {
       "round-trip minimum batch cost grew from \(first) to \(second) ns over \(iterations) iterations")
     XCTAssertLessThan(perOperation, 200_000)
   }
+
+  func testQueueTeardownPollCostDoesNotGrowAtScale() {
+    var hooks = ImmediateTeardownHooks()
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var incomplete = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      var teardown = TvGpuQueueTeardown()
+      if teardown.poll(hooks: &hooks) != .complete { incomplete &+= 1 }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(incomplete, 0)
+    XCTAssertEqual(batchTimes.count, iterations / batch)
+    let half = batchTimes.count / 2
+    guard let first = batchTimes[..<half].min(), let second = batchTimes[half...].min()
+    else { return }
+    let perTeardown = Double(second) / Double(batch)
+    print("tvgpu queue teardown poll: \(perTeardown) ns per complete lifecycle")
+    print("tvgpu teardown batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      second, first * 3,
+      "teardown minimum batch cost grew from \(first) to \(second) ns over \(iterations) iterations")
+    XCTAssertLessThan(perTeardown, 200_000)
+  }
+}
+
+private struct ImmediateTeardownHooks: TvGpuQueueTeardownHooks {
+  mutating func stopDoorbells() -> Bool { true }
+  mutating func stopInterrupts() -> Bool { true }
+  mutating func stopDeviceConsumption() -> Bool { true }
+  mutating func drainGpuAccess() -> Bool { true }
+  mutating func drainCpuAccess() -> Bool { true }
+  mutating func drainScanoutAccess() -> Bool { true }
+  mutating func invalidateMappings() -> Bool { true }
+  mutating func releaseMemory() -> Bool { true }
 }
