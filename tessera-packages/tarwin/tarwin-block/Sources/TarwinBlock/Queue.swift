@@ -256,6 +256,17 @@ public struct BlockQueue: ~Copyable {
     return bandwidthBackground >= threshold
   }
 
+  /// A nonzero floor share is a guarantee, not only a cap: once foreground
+  /// completions dominate the decaying window, Background must receive one
+  /// hardware-queue lane even under saturated foreground queue depth.
+  private func backgroundBelowFloor() -> Bool {
+    guard foregroundActive(), bandwidthForeground != 0 || bandwidthBackground != 0 else {
+      return false
+    }
+    let threshold = bandwidthForeground / 7 + (bandwidthForeground % 7 == 0 ? 0 : 1)
+    return bandwidthBackground < threshold
+  }
+
   private func next(_ queue: UInt32) -> Int? {
     if offline || queue >= queueCount { return nil }
     let throttled = backgroundThrottled()
@@ -275,6 +286,22 @@ public struct BlockQueue: ~Copyable {
       }
     }
     if active >= depth { return nil }
+
+    var pendingBackground = false
+    for index in 0..<slots.count
+      where slots[index].scheduled && slots[index].queue == queue
+        && slots[index].state == .pending && slots[index].qos == .background
+    {
+      pendingBackground = true
+      break
+    }
+    let floorDeficit = pendingBackground && !lowInFlight && backgroundBelowFloor()
+    // With depth above one, reserve the final lane for a deficit Background
+    // request instead of letting saturation by higher classes consume every
+    // lane forever. Depth one has no lane to reserve, so the deficit request
+    // is ranked above ordinary foreground work below.
+    let reserveBackgroundLane = floorDeficit && depth > 1
+
     var best: Int = -1
     var rank: Int = -1
     var bestId = UInt64.max
@@ -290,6 +317,9 @@ public struct BlockQueue: ~Copyable {
         continue
       }
       if slots[at].qos == .background && throttled { continue }
+      if reserveBackgroundLane && slots[at].qos != .background && active + 1 >= depth {
+        continue
+      }
       var blocked = false
       for earlier in 0..<slots.count
         where slots[earlier].scheduled && slots[earlier].id < slots[at].id {
@@ -307,7 +337,15 @@ public struct BlockQueue: ~Copyable {
         }
       }
       if blocked { continue }
-      let score = slots[at].replay ? 6 : qos
+      // Double the ordinary priority scale so the depth-one floor rescue can
+      // sit strictly between UserInteractive and Deadline rather than tying
+      // either class. Replay ordering remains above every QoS class.
+      var score = slots[at].replay ? 11 : qos * 2
+      // A single-deep hardware queue cannot hold a Background lane beside
+      // foreground traffic. Time-multiplex that queue instead: a Background
+      // request below its floor outranks ordinary foreground work, but still
+      // sits behind deadline and replay ordering.
+      if floorDeficit && depth == 1 && slots[at].qos == .background { score = 9 }
       if score > rank || (score == rank && slots[at].id < bestId) {
         best = Int(at)
         rank = score

@@ -140,6 +140,50 @@ final class QueueTests: XCTestCase {
     XCTAssertEqual(q.dispatch(0), bg)
   }
 
+  func testBackgroundFloorReservesALaneUnderSaturatedForegroundDepth() {
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 2, slots: slab.slots)!
+    q.bandwidthBackground = 0
+    q.bandwidthForeground = 1000
+    let first = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
+    let second = q.enqueue(cmd(.read, 10, 1, .interactive, 0))
+    XCTAssertEqual(q.dispatch(0), first)
+    XCTAssertEqual(q.dispatch(0), second)
+    let bg = q.enqueue(cmd(.read, 100, 1, .background, 0))
+    XCTAssertTrue(q.complete(0, 1, second))
+    // Saturating foreground arrivals may use every lane except the final one
+    // while Background is below its floor; otherwise they would starve it.
+    let replacement = q.enqueue(cmd(.read, 20, 1, .interactive, 0))
+    XCTAssertEqual(q.dispatch(0), bg)
+    // The reserved lane is now occupied by Background, so the depth-two queue
+    // is full until it completes; only then may the foreground replacement in.
+    XCTAssertEqual(q.dispatch(0), 0)
+    XCTAssertTrue(q.complete(0, 1, bg))
+    XCTAssertEqual(q.dispatch(0), replacement)
+  }
+
+  func testBackgroundFloorTimeMultiplexesASingleDeepQueue() {
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 1, slots: slab.slots)!
+    q.bandwidthBackground = 0
+    q.bandwidthForeground = 1000
+    let active = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
+    XCTAssertEqual(q.dispatch(0), active)
+    let fg = q.enqueue(cmd(.read, 10, 1, .interactive, 0))
+    let bg = q.enqueue(cmd(.read, 100, 1, .background, 0))
+    let realtime = q.enqueue(cmd(.read, 200, 1, .deadline, 0))
+    XCTAssertTrue(q.complete(0, 1, active))
+    // The rescue is not a realtime inversion: Deadline keeps priority even on
+    // the single-deep queue. Once it completes, guaranteeing the floor does
+    // require occasional inversion of the ordinary foreground preference.
+    XCTAssertEqual(q.dispatch(0), realtime)
+    XCTAssertTrue(q.complete(0, 1, realtime))
+    XCTAssertEqual(q.dispatch(0), bg)
+    XCTAssertEqual(q.dispatch(0), 0)
+    XCTAssertTrue(q.complete(0, 1, bg))
+    XCTAssertEqual(q.dispatch(0), fg)
+  }
+
   func testCompletionsFeedTheThrottleWindow() {
     let slab = BlockTestSlotSlab(count: 64)
     var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
@@ -210,7 +254,7 @@ final class QueueTests: XCTestCase {
     XCTAssertTrue(q.complete(0, 1, huge))
     XCTAssertLessThan(q.bandwidthBackground, UInt64(1) << 32)
     let foreground = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
-    let background = q.enqueue(cmd(.write, UInt64(1) << 34, 1, .background, 0))
+    _ = q.enqueue(cmd(.write, UInt64(1) << 34, 1, .background, 0))
     XCTAssertEqual(q.dispatch(0), foreground)
     // The completed window is all background, so the next background request
     // yields rather than multiplying a huge counter by eight.
