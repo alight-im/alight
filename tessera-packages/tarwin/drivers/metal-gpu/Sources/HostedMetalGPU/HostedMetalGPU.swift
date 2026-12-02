@@ -1,3 +1,4 @@
+#if canImport(Metal)
 import IOSurface
 import Metal
 import MosaicMetal
@@ -72,7 +73,7 @@ public struct HostedCompositionResult {
 @MainActor
 public final class HostedMetalGPU {
   private struct SurfaceKey: Hashable {
-    let client, surface: UInt64
+    let client, context, surface: UInt64
   }
 
   public let device: any MTLDevice
@@ -92,17 +93,17 @@ public final class HostedMetalGPU {
   }
 
   public func register(
-    client: UInt64, compositor: UInt64, epoch: UInt64, surface: UInt64,
+    client: UInt64, context: UInt64, compositor: UInt64, epoch: UInt64, surface: UInt64,
     width: UInt32, height: UInt32, fence sink: any HostedFenceSink
   ) -> (MosaicGrant, HostedRenderFence)? {
-    let key = SurfaceKey(client: client, surface: surface)
+    let key = SurfaceKey(client: client, context: context, surface: surface)
     guard surfaces[key] == nil, imports[key] == nil,
       epoch > usedEpochs[key, default: 0], allocationID < .max,
-      client != 0, compositor != 0, surface != 0,
+      client != 0, context != 0, compositor != 0, surface != 0,
       let (backing, texture) = MetalBacking.make(
         device: device, width: Int(width), height: Int(height)),
       let grant = MosaicGrant(
-        client: client, compositor: compositor, epoch: epoch, surface: surface,
+        client: client, context: context, compositor: compositor, epoch: epoch, surface: surface,
         width: width, height: height, chargedBytes: UInt64(backing.allocationSize)),
       let gpu = MetalSurfaceDevice(grant: grant, queue: queue, target: texture),
       let fence = HostedRenderFence(device: device, sink: sink),
@@ -121,10 +122,11 @@ public final class HostedMetalGPU {
   /// Register host-owned, nonplanar BGRA8 storage without charging a Tarwin client.
   /// Only trusted host code may supply the identity and backing.
   public func importSurface(
-    _ backing: IOSurface, client: UInt64, compositor: UInt64, epoch: UInt64, surface: UInt64
+    _ backing: IOSurface, client: UInt64, context: UInt64, compositor: UInt64, epoch: UInt64,
+    surface: UInt64
   ) -> HostedImportedSurface? {
-    let key = SurfaceKey(client: client, surface: surface)
-    guard client != 0, compositor != 0, surface != 0,
+    let key = SurfaceKey(client: client, context: context, surface: surface)
+    guard client != 0, context != 0, compositor != 0, surface != 0,
       surfaces[key] == nil, imports[key] == nil, epoch > usedEpochs[key, default: 0],
       (1...16384).contains(backing.width), (1...16384).contains(backing.height),
       backing.pixelFormat == 0x42475241, backing.planeCount == 0,
@@ -133,7 +135,7 @@ public final class HostedMetalGPU {
       !imports.values.contains(where: { $0.backing.surfaceID == backing.surfaceID }),
       let texture = MetalBacking.texture(device: device, surface: backing)
     else { return nil }
-    let handle = HostedImportedSurface(client: client, surface: surface, epoch: epoch)
+    let handle = HostedImportedSurface(client: client, context: context, surface: surface, epoch: epoch)
     imports[key] = HostImport(handle: handle, compositor: compositor, backing: backing, texture: texture)
     usedEpochs[key] = epoch
     return handle
@@ -142,7 +144,7 @@ public final class HostedMetalGPU {
   /// Stop admission immediately; retry retirement after collecting any outstanding copy.
   @discardableResult
   public func retireSurface(_ surface: HostedImportedSurface) -> Bool {
-    let key = SurfaceKey(client: surface.client, surface: surface.surface)
+    let key = SurfaceKey(client: surface.client, context: surface.context, surface: surface.surface)
     guard let entry = imports[key], entry.handle === surface else { return false }
     entry.retiring = true
     guard !entry.inFlight else { return false }
@@ -151,10 +153,10 @@ public final class HostedMetalGPU {
   }
 
   public func submit(
-    _ bytes: [UInt8], client: UInt64, surface: UInt64, now: UInt64,
+    _ bytes: [UInt8], client: UInt64, context: UInt64, surface: UInt64, now: UInt64,
     deadline: UInt64, readable: Set<UInt64> = []
   ) -> MosaicSubmission {
-    let key = SurfaceKey(client: client, surface: surface)
+    let key = SurfaceKey(client: client, context: context, surface: surface)
     guard let entry = surfaces[key], !entry.retiring, entry.pending == nil, now < deadline,
       let command = MetalSurfaceCommand(bytes: bytes, grant: entry.grant),
       command.deadline == deadline,
@@ -163,7 +165,7 @@ public final class HostedMetalGPU {
 
     var readSource: SurfaceKey?
     let result = entry.gpu?.submit(bytes: bytes, by: client) { id in
-      let sourceKey = SurfaceKey(client: client, surface: id)
+      let sourceKey = SurfaceKey(client: client, context: context, surface: id)
       guard sourceKey != key, readable.contains(id), let source = surfaces[sourceKey],
         !source.retiring, source.pending == nil, source.grant.epoch == entry.grant.epoch,
         source.grant.compositor == entry.grant.compositor
@@ -196,8 +198,8 @@ public final class HostedMetalGPU {
 
   /// Stop admission and refund only after submissions, copies and retained hit maps drain.
   @discardableResult
-  public func retireSurface(client: UInt64, surface: UInt64, epoch: UInt64) -> Bool {
-    let key = SurfaceKey(client: client, surface: surface)
+  public func retireSurface(client: UInt64, context: UInt64, surface: UInt64, epoch: UInt64) -> Bool {
+    let key = SurfaceKey(client: client, context: context, surface: surface)
     guard let entry = surfaces[key], entry.grant.epoch == epoch else { return false }
     entry.retiring = true
     guard (entry.pending == nil || entry.rendered),
@@ -249,8 +251,9 @@ public final class HostedMetalGPU {
     var layers: [MosaicLayer] = []
     var keys: [SurfaceKey] = []
     for p in placements {
-      let key = SurfaceKey(client: p.client, surface: p.command.surface)
-      guard let surface = surfaces[key], !surface.retiring, surface.rendered,
+      let key = SurfaceKey(client: p.client, context: p.command.context, surface: p.command.surface)
+      guard p.client == p.command.client, p.command.context != 0,
+        let surface = surfaces[key], !surface.retiring, surface.rendered,
         surface.pending == p.command, let gpu = surface.gpu
       else { return false }
       keys.append(key)
@@ -277,7 +280,7 @@ public final class HostedMetalGPU {
     var keys: Set<SurfaceKey> = []
     for placement in importedPlacements {
       let handle = placement.surface
-      let key = SurfaceKey(client: handle.client, surface: handle.surface)
+      let key = SurfaceKey(client: handle.client, context: handle.context, surface: handle.surface)
       guard keys.insert(key).inserted, let source = imports[key], source.handle === handle,
         source.compositor == compositor, !source.inFlight, !source.retiring
       else { return false }
@@ -381,7 +384,7 @@ public final class HostedMetalGPU {
   public func hit(output id: UInt64, generation: UInt64, x: UInt32, y: UInt32) -> MosaicHit? {
     guard let output = outputs[id], output.mode?.generation == generation,
       let hit = output.latched?.hit(x: x, y: y),
-      let surface = surfaces[SurfaceKey(client: hit.client, surface: hit.surface)],
+      let surface = surfaces[SurfaceKey(client: hit.client, context: hit.context, surface: hit.surface)],
       !surface.retired, !surface.retiring, surface.grant.epoch == hit.epoch
     else { return nil }
     return hit
@@ -468,3 +471,4 @@ public final class HostedMetalGPU {
     }
   }
 }
+#endif

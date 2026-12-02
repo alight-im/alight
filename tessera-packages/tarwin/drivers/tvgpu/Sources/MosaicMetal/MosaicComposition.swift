@@ -12,7 +12,7 @@
     }
   }
   public struct MosaicHit: Equatable {
-    public let client, surface, epoch: UInt64
+    public let client, context, surface, epoch: UInt64
     public let x, y: UInt32
   }
 
@@ -54,7 +54,7 @@
       for l in layers {
         guard let (g, t) = l.device.sample(by: owner, command: l.frame),
           t !== backbuffer, t.device.registryID == queue.device.registryID,
-          !grants.contains(where: { $0.surface == g.surface })
+          !grants.contains(where: { $0.context == g.context && $0.surface == g.surface })
         else { return nil }
         images.append(t)
         grants.append(g)
@@ -137,7 +137,8 @@
         let g = grants[i]
         if dx >= 0 && dy >= 0 && dx < g.width && dy < g.height {
           return MosaicHit(
-            client: g.client, surface: g.surface, epoch: g.epoch, x: UInt32(dx), y: UInt32(dy))
+            client: g.client, context: g.context, surface: g.surface, epoch: g.epoch,
+            x: UInt32(dx), y: UInt32(dy))
         }
       }
       return nil

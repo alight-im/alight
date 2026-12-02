@@ -145,4 +145,62 @@ final class FenceObjectTests: XCTestCase {
     XCTAssertEqual(scheduler.values, [5, 5, 5])
     XCTAssertEqual(scheduler.boost, 0)
   }
+
+  func testInitialValueIsPublishedAndEnforcedAtObjectBoundary() {
+    let ids = KoidSource()
+    let h = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    h.initialize(to: ObjectHeader(source: ids, ownerJob: 2, kind: TarwinKind.fence, maximumRights: 255)!)
+    let output = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
+    output.initialize(to: Atomic(UInt64.max))
+    defer {
+      h.deinitialize(count: 1)
+      h.deallocate()
+      output.deinitialize(count: 1)
+      output.deallocate()
+    }
+    withUnsafeTemporaryAllocation(of: FenceWait.self, capacity: 1) { waits in
+      waits.initialize(repeating: FenceWait(key: 0, target: 0, priority: 0))
+      defer { waits.deinitialize() }
+      withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 1) { priorities in
+        priorities.initialize(repeating: 0)
+        defer { priorities.deinitialize() }
+        withUnsafeTemporaryAllocation(of: FenceWaitIndex.self, capacity: 2) { index in
+          index.initialize(repeating: FenceWaitIndex())
+          defer { index.deinitialize() }
+          withUnsafeTemporaryAllocation(of: HandleCell.self, capacity: 1) { cells in
+            defer { cells.deinitialize() }
+            var table = HandleTable(storage: cells, salt: 19)!
+            var fence = FenceObject(
+              header: h, word: output, waiters: waits, priorityWaiters: priorities,
+              waiterIndex: index, initialValue: 41)!
+            XCTAssertEqual(output.pointee.load(ordering: .acquiring), 41)
+            let name = named(table.install(h, rights: 195))
+            var scheduler = Scheduler(word: output)
+            var retired = 0
+            let retire: (UnsafePointer<ObjectHeader>) -> Void = { p in
+              XCTAssertEqual(p, UnsafePointer(h))
+              retired += 1
+            }
+            func call(_ op: UInt64, _ value: UInt64) -> FenceReply {
+              fence.invoke(
+                number: op, name: name, value: value, priority: 0, table: table.reader,
+                scheduler: &scheduler, retire: retire)
+            }
+            XCTAssertEqual(call(TarwinCall.fenceWait, 41), .ready)
+            XCTAssertEqual(call(TarwinCall.fenceSignal, 40), .invalidValue)
+            guard case .parked(let ticket) = call(TarwinCall.fenceWait, 42) else {
+              return XCTFail("initial-value fence did not park a future value")
+            }
+            XCTAssertEqual(call(TarwinCall.fenceSignal, 42), .ready)
+            XCTAssertEqual(scheduler.completed, [ticket])
+            XCTAssertEqual(scheduler.values, [42])
+            XCTAssertTrue(table.close(name, retire: retire))
+            table.drain { _ in XCTFail() }
+            XCTAssertEqual(retired, 0)
+            XCTAssertEqual(h.pointee.release(), .destroy)
+          }
+        }
+      }
+    }
+  }
 }

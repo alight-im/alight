@@ -1,0 +1,256 @@
+/// Result of consuming at most one command-ring slot for a software device
+/// lane. `.rejected` means the copied bytes formed a wire command but device
+/// admission refused it; the lane is quarantined and an exact failure receipt
+/// is published or retained in `pendingCompletion` for ordered transmission.
+public enum TvGpuDeviceCommandPoll: Equatable {
+  case empty
+  case accepted
+  case rejected
+  case transportFault
+}
+
+/// Result of publishing a device completion. `.pending` means the completion
+/// ring was validly full and the exact receipt remains retained inside the
+/// device lane; it is never dropped or reordered because of backpressure.
+public enum TvGpuDeviceCompletionPoll: Equatable {
+  case empty
+  case published
+  case pending
+  case transportFault
+}
+
+/// One ring-attached software device lane for the MosaicDisplay presentation
+/// profile. The lane owns no memory: ring storage belongs to the transport
+/// binding, pixel backing to the memory owner, and the two scratch slots to
+/// the driver. It consumes only private copies produced by
+/// `TvGpuDeviceEndpoint`, executes them through `TvGpuSoftwareSurface`, and
+/// copies completion records back before release publication. Doorbell and
+/// interrupt edges remain outside this portable type.
+///
+/// This is deliberately one authenticated grant/lane. A device service can
+/// replicate the value for independently prebound queues without giving one
+/// surface's wire integer authority in another context.
+public struct TvGpuSoftwareDeviceLane: ~Copyable {
+  private var surface: TvGpuSoftwareSurface
+  private let endpoint: TvGpuDeviceEndpoint
+  private let grant: MosaicGrant
+  private let commandScratch: UnsafeMutableRawBufferPointer
+  private let completionScratch: UnsafeMutableRawBufferPointer
+  private var pending: MosaicReceipt?
+  private var transportFailed = false
+  private let identity: TvGpuLaneIdentity
+  private var counters = TvGpuLaneCounters()
+  private var firstFaultReport: TvGpuFaultReport?
+  private var secondFaultReport: TvGpuFaultReport?
+
+  public init?(
+    surface: consuming TvGpuSoftwareSurface,
+    endpoint: consuming TvGpuDeviceEndpoint,
+    identity: TvGpuLaneIdentity,
+    commandScratch: UnsafeMutableRawBufferPointer,
+    completionScratch: UnsafeMutableRawBufferPointer
+  ) {
+    guard commandScratch.count == TvGpuTransportLayout.commandSlotBytes,
+      completionScratch.count == TvGpuTransportLayout.receiptSlotBytes,
+      commandScratch.baseAddress != nil, completionScratch.baseAddress != nil,
+      !TvGpuSoftwareImage.overlaps(
+        UnsafeRawBufferPointer(commandScratch), UnsafeRawBufferPointer(completionScratch))
+    else { return nil }
+    grant = surface.grant
+    self.surface = consume surface
+    self.endpoint = consume endpoint
+    self.identity = identity
+    self.commandScratch = commandScratch
+    self.completionScratch = completionScratch
+  }
+
+  public var outstanding: MetalSurfaceCommand? { surface.outstanding }
+  public var pendingCompletion: MosaicReceipt? { pending }
+  public var isQuarantined: Bool { transportFailed || surface.isRetired }
+
+  /// Context-isolated counter state is visible to a client only when the
+  /// caller has already evaluated Tarwin's live `tessera.ember.performance`
+  /// entitlement query for that client. The boolean is not authority by
+  /// itself; it is the driver boundary's recorded result of that query.
+  public func performanceCounters(performanceEntitled: Bool) -> TvGpuLaneCounters? {
+    performanceEntitled ? counters : nil
+  }
+
+  /// Take the oldest lane fault report. The lane's state machine can produce
+  /// at most two reports before terminal quarantine: the command fault that
+  /// retires the lane and, while publishing that failure, a transport fault.
+  /// They therefore occupy two fixed report slots rather than allocating or
+  /// dropping the second fault silently.
+  public mutating func takeFaultReport() -> TvGpuFaultReport? {
+    guard let report = firstFaultReport else { return nil }
+    firstFaultReport = secondFaultReport
+    secondFaultReport = nil
+    return report
+  }
+
+  public mutating func recordReset() { counters.recordReset() }
+  public mutating func recordPowerTransition() { counters.recordPowerTransition() }
+  public mutating func setMemoryPressure(bytes: UInt64) {
+    counters.setMemoryPressure(bytes: bytes)
+  }
+  public mutating func recordPresentationLatency(nanoseconds: UInt64) {
+    counters.recordPresentationLatency(nanoseconds: nanoseconds)
+  }
+
+  private mutating func recordFault(
+    scope: TvGpuFaultScope, kind: TvGpuFaultKind, serial: UInt64
+  ) {
+    counters.recordFault()
+    guard let report = TvGpuFaultReport(
+      scope: scope, adapter: identity.adapter, context: grant.context,
+      queue: identity.queue, serial: serial, kind: kind,
+      addressClass: .none, recoveryPossible: false)
+    else { return }
+    if firstFaultReport == nil {
+      firstFaultReport = report
+    } else if secondFaultReport == nil {
+      secondFaultReport = report
+    }
+  }
+
+  private mutating func transportFault() {
+    guard !transportFailed else { return }
+    transportFailed = true
+    recordFault(scope: .queue, kind: .transportCorruption, serial: 0)
+    surface.revoke()
+  }
+
+  /// Publish a receipt only when no older receipt is waiting. A full ring is
+  /// backpressure, not loss: retain the exact value and let the caller retry
+  /// through `flushPending` or the normal completion poll. Corrupt positions
+  /// or scratch aliasing quarantine the transport rather than being retried
+  /// as ordinary fullness.
+  private mutating func publish(_ receipt: MosaicReceipt) -> TvGpuDeviceCompletionPoll {
+    guard !transportFailed else { return .transportFault }
+    guard pending == nil else { return .pending }
+    guard receipt.encodeSlot(into: completionScratch) else {
+      transportFault()
+      return .transportFault
+    }
+    switch endpoint.complete(UnsafeRawBufferPointer(completionScratch)) {
+    case .written:
+      counters.recordCompletion()
+      return .published
+    case .full:
+      pending = receipt
+      return .pending
+    case .malformed, .violation:
+      transportFault()
+      return .transportFault
+    }
+  }
+
+  /// Retry the oldest retained completion. Completion order is FIFO per this
+  /// serial lane, so a pending value blocks newer completion publication.
+  public mutating func flushPending() -> TvGpuDeviceCompletionPoll {
+    guard !transportFailed else { return .transportFault }
+    guard let receipt = pending else { return .empty }
+    guard receipt.encodeSlot(into: completionScratch) else {
+      transportFault()
+      return .transportFault
+    }
+    switch endpoint.complete(UnsafeRawBufferPointer(completionScratch)) {
+    case .written:
+      counters.recordCompletion()
+      pending = nil
+      return .published
+    case .full:
+      return .pending
+    case .malformed, .violation:
+      transportFault()
+      return .transportFault
+    }
+  }
+
+  /// Consume at most one copied command slot and execute it synchronously in
+  /// the software surface. Unparseable bytes are transport corruption: no
+  /// exact epoch/serial exists for a failure receipt, so the lane is
+  /// quarantined. A parseable but inadmissible command is definitely failed,
+  /// never retried in place; its exact failure receipt is published when the
+  /// completion ring accepts it or retained as backpressure otherwise.
+  public mutating func pollCommand(
+    resolveRead: (UInt64) -> TvGpuSoftwareImage?
+  ) -> TvGpuDeviceCommandPoll {
+    guard !transportFailed else { return .transportFault }
+    guard !surface.isRetired else { return .rejected }
+    switch endpoint.pollCommand(into: commandScratch) {
+    case .empty:
+      return .empty
+    case .malformed, .violation:
+      transportFault()
+      return .transportFault
+    case .copied:
+      break
+    }
+    counters.recordSubmission()
+    let copied = UnsafeRawBufferPointer(commandScratch)
+    guard let command = MetalSurfaceCommand(buffer: copied, grant: grant) else {
+      recordFault(scope: .queue, kind: .malformedCommand, serial: 0)
+      transportFailed = true
+      surface.revoke()
+      return .transportFault
+    }
+    switch surface.submit(buffer: copied, by: grant.client, resolveRead: resolveRead) {
+    case .accepted:
+      return .accepted
+    case .notSubmitted, .indeterminate:
+      // The wire command names an exact frame but cannot be admitted. The
+      // safest honest state is terminal failure for this lane; do not leave
+      // its timeline indeterminate or silently drop the consumed submission.
+      recordFault(scope: .command, kind: .admissionFailure, serial: command.serial)
+      surface.revoke()
+      _ = publish(MosaicReceipt(.failed, command: command))
+      return .rejected
+    }
+  }
+
+  /// Publish the software surface's completed-render receipt. If the receipt
+  /// ring is full the exact completion remains pending; queueing inside the
+  /// device lane does not signal the client and does not make the surface
+  /// sampleable through the wire before publication.
+  public mutating func pollRendered() -> TvGpuDeviceCompletionPoll {
+    guard !transportFailed else { return .transportFault }
+    if pending != nil { return flushPending() }
+    guard !surface.isRetired, let receipt = surface.poll() else { return .empty }
+    return publish(receipt)
+  }
+
+  /// Generate and publish the compositor-release receipt after the caller's
+  /// copy has completed. Release remains distinct from GPU completion. If an
+  /// older completion is backpressured, the surface release is not consumed
+  /// early; the compositor must retry after `flushPending` publishes it.
+  public mutating func publishRelease(
+    by compositor: UInt64, epoch: UInt64, serial: UInt64
+  ) -> TvGpuDeviceCompletionPoll {
+    guard !transportFailed else { return .transportFault }
+    guard pending == nil else { return .pending }
+    guard !surface.isRetired,
+      let receipt = surface.release(by: compositor, epoch: epoch, serial: serial)
+    else { return .empty }
+    return publish(receipt)
+  }
+
+  /// Sampling is local to the trusted compositor path. The caller still must
+  /// bracket the copy with `holdForCopy`/`endCopy`; the wire release is made
+  /// only by `publishRelease` after that copy completes.
+  public func sample(
+    by compositor: UInt64, command: MetalSurfaceCommand
+  ) -> (grant: MosaicGrant, image: TvGpuSoftwareImage)? {
+    surface.sample(by: compositor, command: command)
+  }
+
+  public mutating func holdForCopy() { surface.holdForCopy() }
+  public mutating func endCopy() { surface.endCopy() }
+
+  /// Terminal revocation keeps the exact outstanding frame visible as drain
+  /// evidence and stops all further command and completion generation.
+  public mutating func revoke() {
+    surface.revoke()
+    pending = nil
+  }
+}

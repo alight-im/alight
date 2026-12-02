@@ -1,9 +1,9 @@
-# MosaicDisplay 1 — Metal presentation on Tarwin
+# MosaicDisplay 1 — paravirtual presentation on Tarwin
 
 MosaicDisplay is the user-space compositor. It alone configures displays and
 the seat's input routing. Tarwin §22 supplies memory attribution, revocable
 doorbells, timeline fences and work intervals. DeviceKit supplies an isolated
-driver slot. Metal is the graphics API; no Ember spec or runtime is required.
+driver slot. Ember is Tarwin's graphics API; Metal is only a hosted rendering backend, not the device contract. [Ember.md](../../tessera/roadmap/Ember.md) defines the driver contract above this document's limited paravirtual presentation profile.
 
 ## Objects and ownership
 
@@ -15,8 +15,8 @@ never overwrite one still used for scanout. Drivers without hardware support
 for the required isolation must refuse the operation.
 
 Mosaic grants one client in one authenticated GPU context access to a surface.
-The grant binds the process, compositor, nonzero local surface ID, non-repeating
-slot epoch, format and dimensions. IDs on the wire are local, not capabilities
+The grant binds the process, authenticated GPU context, compositor, nonzero
+context-local surface ID, non-repeating slot epoch, format and dimensions. IDs on the wire are local, not capabilities
 or addresses. Charge system or device-local backing and aliases once against
 the client job **before** admission; retain and drain mappings before refund.
 A destination must be writable and a blit source must be a separately retained
@@ -35,14 +35,17 @@ focus invalidates pending routing; keyboard input additionally requires the
 seat's current focus grant. Clipboard, camera, audio and file-picker grants
 are independent and not encoded by this interface.
 
-## Metal surface profile 1
+## Surface profile 1
 
 This first profile is a real, limited presentation contract, not a complete
-Metal API or Apple GPU firmware ABI. Negotiate at context setup; no silent
-fallback. It uses single-sample BGRA8Unorm linear 2D textures, no scaling,
+Ember API or any host GPU firmware ABI. Negotiate at context setup; no silent
+fallback. It uses single-sample linear BGRA8 2D images, no scaling,
 1…16384 pixels on each axis, and a single outstanding frame per surface.
-A clear uses a Metal render pass with load=clear and store=store; a blit copies
-the complete 2D image at mip 0, slice 0. Shader delivery stays on the separate
+A clear fills the destination with one pixel value; a blit copies
+the complete 2D image. A hosted Metal provider implements those semantics
+with a render pass or blit encoder. The portable software provider implements
+them as exact memory fills and copies so every architecture has a reference
+backend; neither provider makes queueing itself a completion. Shader delivery stays on the separate
 verified module path. Unsupported formats, shader features and opcodes fail,
 rather than executing user code or bypassing the TVISA verifier. A guest
 binding needs no Apple SDK. A hosted provider may use the Metal SDK.
@@ -67,10 +70,13 @@ The scheduler and coherent fence word remain Tarwin kernel services.
 |52, 56|4 each|exact grant width and height|
 |60|4|reserved zero|
 
-### Completion (32 bytes, little-endian)
+### Completion record (32 bytes, little-endian)
 
 ASCII TMC1 at 0; u16 version=1 at 4; u16 phase at 6; u64 epoch, serial and
-surface at 8, 16 and 24. No unbound mailbox may supply a completion.
+surface at 8, 16 and 24. No unbound mailbox may supply a completion. On the
+user-mode queue transport this record occupies the first 32 bytes of a
+64-byte fixed slot; bytes 32…63 of that slot are reserved zero and are
+validated before the record is interpreted.
 
 1. Phase 1 (rendered): exact successful GPU completion; ownership passes to
    the compositor, not back to the producer.
@@ -84,6 +90,44 @@ surface at 8, 16 and 24. No unbound mailbox may supply a completion.
    GPU, CPU and scanout access before releasing storage. Rebind with a fresh
    epoch. A stale, reordered or duplicate reply never frees another frame.
 
+## Transport profile 1
+
+Commands and completions use two separate single-producer/single-consumer
+shared-memory rings. The command ring's only producer is the guest endpoint
+and its only consumer is the device endpoint; the completion ring runs in the
+opposite direction. The binding that creates each shared-memory object
+initializes it exactly once before publishing it and owns its lifetime and
+cache-coherence policy. A ring is byte layout:
+
+| Offset | Content |
+|---:|---|
+|0|u64 monotonic producer position|
+|64|u64 monotonic consumer position|
+|128|`capacity` fixed slots|
+
+The capacity is a power of two from 64 through 65,536, as required by
+Ember.md section 29.4. Command slots are 64 bytes and completion slots are
+64 bytes (a 32-byte completion record plus 32 reserved-zero bytes). Positions
+never wrap; a slot index is
+its position modulo capacity. The producer copies the complete slot before a
+release store of the next producer position. The consumer acquires that
+position, copies the slot into private memory, validates only the copy, and
+then releases the next consumer position. Valid positions always satisfy
+`consumer <= producer` and `producer - consumer <= capacity`; a violation or
+position wrap is a transport violation. Quarantine the lane and drain it
+rather than treating shared bytes as queue evidence.
+
+Ring notification is outside these bytes. The guest may write a designated
+doorbell only after release publication of command positions; the device may
+raise the bound interrupt only after release publication of completion
+positions. The rings themselves perform no allocation, kernel call, doorbell
+or interrupt. A full command ring is definite non-submission, not ownership
+of a frame ticket. A full completion ring is backpressure, never completion
+loss: the device retains the exact receipt, publishes FIFO completions before
+newer completion evidence, and retries publication as the guest consumes
+slots. Internal retention does not signal the client or make the frame
+compositor-ready before the ring publication exists.
+
 ## Compositing and acceptance
 
 The opaque baseline clears the private target to black and copies each ready
@@ -94,9 +138,12 @@ sampled source early. Hit testing uses the same placements in reverse order.
 The baseline omits blending, HDR, transforms, cursor planes and overlays;
 do not advertise them. Future profiles require negotiated versions.
 
-Test command and completion bytes independently across guest and TVMM, read
-back actual Metal-rendered pixels, verify source grants, stale completions
-and separate render/release, and compare composed pixels with input geometry.
+Test command bytes and zero-padded completion slots independently across
+guest and TVMM, read back actual Metal-rendered pixels, verify source grants,
+stale completions and separate render/release, and compare composed pixels
+with input geometry. The portable software provider must additionally execute
+those bytes through the ring transport into readable pixels and through a
+completed compositor copy before release.
 A hosted device (even with real MTLCommandBuffer completion) is not booted
 Tarwin, a physical display driver, a working interrupt-driven native Fence,
 display mode setting, an authenticated seat router or a deadline measurement.

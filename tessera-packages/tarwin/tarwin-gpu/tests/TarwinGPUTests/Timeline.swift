@@ -38,6 +38,39 @@ final class TimelineTests: XCTestCase {
     }
   }
 
+  func testInitialValueIsAlreadyReachedAndSignalsCannotRegressBelowIt() {
+    withUnsafeTemporaryAllocation(of: FenceWait.self, capacity: 1) { storage in
+      storage.initialize(repeating: FenceWait(key: 0, target: 0, priority: 0))
+      defer { storage.deinitialize() }
+      withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 1) { priorities in
+        priorities.initialize(repeating: 0)
+        defer { priorities.deinitialize() }
+        withUnsafeTemporaryAllocation(of: FenceWaitIndex.self, capacity: 2) { index in
+          index.initialize(repeating: FenceWaitIndex())
+          defer { index.deinitialize() }
+          guard var t = GpuTimeline(
+            storage: storage, priorities: priorities, index: index, initialValue: 41)
+          else {
+            XCTFail("valid initial-value timeline rejected")
+            return
+          }
+          let donate: (UInt32) -> Void = { _ in }
+          let publish: (UInt64) -> Void = { _ in }
+          var woken: UInt64 = 0
+          let wake: (UInt64) -> Void = { woken = $0 }
+          XCTAssertEqual(t.value, 41)
+          XCTAssertEqual(
+            t.waitFor(true, FenceWait(key: 7, target: 41, priority: 3), donate), .ready)
+          XCTAssertEqual(
+            t.waitFor(true, FenceWait(key: 7, target: 42, priority: 3), donate), .queued)
+          XCTAssertFalse(t.advance(true, 40, publish, wake, donate))
+          XCTAssertTrue(t.advance(true, 42, publish, wake, donate))
+          XCTAssertEqual(woken, 7)
+        }
+      }
+    }
+  }
+
   func testHeapWakesInTargetOrderAndExactCancellationSurvivesChurn() {
     withUnsafeTemporaryAllocation(of: FenceWait.self, capacity: 64) { storage in
       storage.initialize(repeating: FenceWait(key: 0, target: 0, priority: 0))
@@ -209,10 +242,29 @@ final class TimelineTests: XCTestCase {
     let ok: (UInt64, UInt64, UInt64, UInt64) -> Bool = { p, o, b, e in
       return p == 2 && o == 16384 && b == 16384 && e == 7
     }
-    let g = DoorbellGrant(process: 2, page: 16384, slotEpoch: 7)
-    XCTAssertTrue(grantDoorbell(32768, 16384, [16384], g, 7, ok))
-    XCTAssertTrue(!grantDoorbell(32767, 16384, [16384], g, 7, ok))
-    XCTAssertTrue(!grantDoorbell(32768, 16384, [0], g, 7, ok))
-    XCTAssertTrue(!grantDoorbell(32768, 16384, [16384], g, 8, ok))
+    let offsets = [UInt64(16384)]
+    offsets.withUnsafeBufferPointer { storage in
+      guard let designated = DoorbellPageSet(
+        storage: storage, apertureBytes: 32768, pageBytes: 16384)
+      else {
+        XCTFail("valid doorbell set rejected")
+        return
+      }
+      let g = DoorbellGrant(process: 2, page: 16384, slotEpoch: 7)
+      XCTAssertTrue(grantDoorbell(designated, g, 7, ok))
+      XCTAssertTrue(!grantDoorbell(designated, g, 8, ok))
+      XCTAssertTrue(!grantDoorbell(designated, g, 0, ok))
+      XCTAssertTrue(!grantDoorbell(
+        designated, DoorbellGrant(process: 0, page: 16384, slotEpoch: 7), 7, ok))
+      XCTAssertTrue(!grantDoorbell(
+        designated, DoorbellGrant(process: 2, page: 0, slotEpoch: 7), 7, ok))
+    }
+    for invalid in [[UInt64(0), 8192], [8192, 8192], [32768], [16384, 8192]] {
+      invalid.withUnsafeBufferPointer { storage in
+        if case .some = DoorbellPageSet(storage: storage, apertureBytes: 32768, pageBytes: 16384) {
+          XCTFail("invalid doorbell set accepted")
+        }
+      }
+    }
   }
 }

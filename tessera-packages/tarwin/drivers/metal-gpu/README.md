@@ -1,9 +1,11 @@
 # Hosted Metal GPU
 
 `HostedMetalGPU` is the macOS DeviceKit-side executor for the existing
-`TvGpuGuest` surface profile. Its caller supplies authenticated client and
-compositor identities, slot epochs, retained read grants, a scheduler deadline
-in host ticks, and the accounting and fence services. Do not pass through
+`TvGpuGuest` surface profile. Its caller supplies authenticated client,
+GPU-context and compositor identities, slot epochs, retained read grants, a
+scheduler deadline in host ticks, and the accounting and fence services.
+Surface keys are the complete client/context/surface triple; the same numeric
+surface in another authenticated context is distinct. Do not pass through
 identities or read grants supplied by the client.
 
 The driver charges the actual IOSurface allocation before returning a grant.
@@ -25,7 +27,7 @@ on a lost connection it must drain host access before discarding it. Hit-test
 results still require the seat router to check live input grants.
 
 For a CPU-rendered preview or boot console, trusted host code can use
-`importSurface(_:client:compositor:epoch:surface:)` to retain a nonplanar BGRA8
+`importSurface(_:client:context:compositor:epoch:surface:)` to retain a nonplanar BGRA8
 IOSurface without charging a Tarwin client or exposing a guest grant. Unlock
 CPU writes before calling `compose(output:generation:compositor:importedPlacements:)`.
 On successful admission, do not write the source again until its entry in
