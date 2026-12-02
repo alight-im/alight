@@ -325,20 +325,24 @@ public func handleDebugPacket(
         finishSimpleReply(2, send)
         return .replied
       }
+      // Snapshot the complete range before emitting '$'. A translation-backed
+      // memory accessor may fail or change between reads; rereading after the
+      // frame starts would otherwise make a torn packet or mixed snapshot.
+      var chunk = InlineArray<1024, UInt8>(repeating: 0)
       var offset: UInt64 = 0
       while offset < length.value {
-        if readMemory(address.value + offset) == nil {
+        guard let byte = readMemory(address.value + offset) else {
           finishSimpleReply(2, send)
           return .replied
         }
+        chunk[Int(offset)] = byte
         offset += 1
       }
       var out = Reply()
       send(36)
       offset = 0
       while offset < length.value {
-        guard let byte = readMemory(address.value + offset) else { return .ignored }
-        out.hex(byte, send)
+        out.hex(chunk[Int(offset)], send)
         offset += 1
       }
       out.finish(send)

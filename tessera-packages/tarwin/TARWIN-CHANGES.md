@@ -45,7 +45,9 @@ performance-session creation separates owned thread/process access from system-w
 authorized by the exact registered Debug resource. Panic records now bind the online-CPU
 count in their fixed header and checksum and validate exactly that many per-CPU
 register/backtrace pairs before the log and trace tails, so an internally ordered
-prefix capture cannot pass as complete all-CPU evidence. Bounded fixed-size probe
+prefix capture cannot pass as complete all-CPU evidence. GDB memory reads now
+snapshot the complete bounded range before framing a reply, so unstable stopped-machine
+translation cannot produce torn packets or mixed evidence. Bounded fixed-size probe
 ring writes and source-bound Perfetto ring draining are tested in isolation. Live
 signed probe attachment, secure-element private-key operations, PMU delivery and
 measured hook overhead remain unverified.
