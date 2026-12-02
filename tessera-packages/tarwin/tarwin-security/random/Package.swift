@@ -13,7 +13,8 @@ let package = Package(
     .package(path: "../../tarwin-object"), .package(path: "../../tarwin-boot"),
   ],
   targets: [
-    .target(name: "TarwinRandomCore"),
+    .target(
+      name: "TarwinRandomCore", swiftSettings: [.enableExperimentalFeature("Volatile")]),
     .target(
       name: "TarwinProcessKeys",
       dependencies: [
@@ -37,9 +38,10 @@ let package = Package(
     .testTarget(
       name: "TarwinRandomTests",
       dependencies: [
-        "TarwinRandomCore", "TarwinKernelRandom", "TarwinProcessKeys",
+        "TarwinRandomCore", "TarwinKernelRandom", "TarwinProcessKeys", "TarwinRandomCalls",
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
   ])
