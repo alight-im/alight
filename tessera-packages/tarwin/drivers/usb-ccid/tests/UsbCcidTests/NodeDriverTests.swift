@@ -299,6 +299,37 @@ final class NodeDriverTests: XCTestCase {
     XCTAssertEqual(bench.endpoint?.description.extendedLengths, false)
   }
 
+
+  func testAPinEntryThroughTheEndpoint() async throws {
+    var received: [UInt8]?
+    let inserted = SimulatedSmartCard()
+    inserted.application = { _, data, _ in
+      received = data
+      return SimulatedCardAnswer(status: 0x9000)
+    }
+    let bench = try Bench(reader {
+      $0.level = .shortAPDU
+      $0.pinVerification = true
+    }, cards: [inserted])
+    try await bench.start().get()
+    let endpoint = try XCTUnwrap(bench.endpoint)
+    XCTAssertTrue(endpoint.description.pinVerification)
+    XCTAssertFalse(endpoint.description.pinModification)
+    try endpoint.powerOn(slot: 0).get()
+    try await bench.finish()
+    bench.reader.pinEntries = ["1357"]
+    var verification = SmartCardPINVerification()
+    verification.apdu = command(0x20, data: [UInt8](repeating: 0xff, count: 8))
+    verification.formatting.format = .ascii
+    verification.formatting.blockBytes = 8
+    try endpoint.enterPIN(slot: 0, operation: .verify(verification)).get()
+    try await bench.finish()
+    XCTAssertEqual(received, [0x31, 0x33, 0x35, 0x37, 0xff, 0xff, 0xff, 0xff])
+    XCTAssertEqual(try endpoint.takeResponse(slot: 0).get(), [0x90, 0x00])
+    bench.assertClean()
+    XCTAssertEqual(inserted.protocolErrors, [])
+  }
+
   func testStartIsRefusedWhereTheReaderCannotBeDriven() async throws {
     // A reader of single characters.
     var bench = try Bench(reader { $0.level = .character })

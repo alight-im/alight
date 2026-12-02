@@ -60,6 +60,28 @@ take turns. A command the reader does not answer within
 the bulk message), takes the card's power and ends the exchange with
 `cancelled`: what the card did with the command is not known.
 
+`enterPIN` is the PIN entry of readers with a keypad (CCID 1.1 section
+6.1.11, PC_to_RDR_Secure), for the cards whose PIN must never reach the
+host. The operation says how the PIN is laid out in the VERIFY or
+CHANGE/UNBLOCK command: how digits become PIN bytes, where the block
+sits in the command's data and is justified, whether the digit count is
+inserted and where, the fewest and most digits, what ends the entry,
+the messages of the reader's display and their language. The
+driver serializes it into the PIN data structure of the specification:
+the digit limits as the little-endian word the specification writes,
+the message indices as many as their number reaches. The reader prompts,
+takes the digits on its keypad, formats them into the command and sends
+it; the response APDU is taken with `takeResponse` as after a
+`transmit`, `cancel` gives the entry up, and an entry the user never
+finishes or refuses on the keypad ends with `pinTimeout` or
+`pinCancelled`. Entering a PIN is as slow as its user, so the entry is
+waited for `pinMilliseconds` rather than a command's deadline. Readers
+at the extended level take the structure in pieces as they do an APDU;
+readers of protocol units carry the PIN exchange with the card
+themselves, the host's part is the same command. Only VERIFY and
+CHANGE/UNBLOCK may carry a PIN: the structure of any other instruction
+is the reader's to refuse, and the simulated one does.
+
 ## Tests
 
     nice -n 10 swift test -j 2 --filter UsbCcidTests.FunctionTests
@@ -75,7 +97,10 @@ with nothing to do cost an exchange nothing.
 
 - Readers that leave the card's single characters to the host (exchange
   level "character").
-- PIN entry on the reader (Secure), Escape, Mechanical, the clock and data
-  rate commands, and memory cards that speak no ISO/IEC 7816-3 protocol.
+- Escape, Mechanical, the clock and data rate commands, and memory cards
+  that speak no ISO/IEC 7816-3 protocol. The simulated reader's keypad
+  is carried at the APDU levels only; a reader of protocol units does
+  the PIN exchange with the card itself, which the simulation does not
+  reproduce.
 - APDUs of the extended lengths over T=0 (the card's ENVELOPE command is
   its client's to use).
