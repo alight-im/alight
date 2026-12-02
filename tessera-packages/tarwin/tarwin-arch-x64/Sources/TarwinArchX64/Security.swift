@@ -3,9 +3,13 @@
 /// boot, but §5.1 makes SMEP, SMAP, UMIP and CET mandatory before kernel code
 /// runs on every CPU.
 public enum X64CR4 {
+  public static let pae: UInt64 = 1 << 5
+  public static let osfxsr: UInt64 = 1 << 9
+  public static let osxmmexcpt: UInt64 = 1 << 10
   public static let umip: UInt64 = 1 << 11
   public static let fsgsbase: UInt64 = 1 << 16
   public static let pcide: UInt64 = 1 << 17
+  public static let osxsave: UInt64 = 1 << 18
   public static let smep: UInt64 = 1 << 20
   public static let smap: UInt64 = 1 << 21
   public static let pke: UInt64 = 1 << 22
@@ -13,6 +17,27 @@ public enum X64CR4 {
   public static let la57: UInt64 = 1 << 12
 
   public static let tarwinMandatory = umip | smep | smap | cet
+}
+
+/// x64 CR0 bits needed by the kernel's long-mode execution state.  ET/MP/NE
+/// are the architectural x87 baseline, WP protects kernel read-only memory,
+/// and cache-disable/not-write-through can never be part of a coherent boot.
+public enum X64CR0 {
+  public static let protectionEnable: UInt64 = 1 << 0
+  public static let monitorCoprocessor: UInt64 = 1 << 1
+  public static let emulation: UInt64 = 1 << 2
+  public static let taskSwitched: UInt64 = 1 << 3
+  public static let extensionType: UInt64 = 1 << 4
+  public static let numericError: UInt64 = 1 << 5
+  public static let writeProtect: UInt64 = 1 << 16
+  public static let alignmentMask: UInt64 = 1 << 18
+  public static let notWriteThrough: UInt64 = 1 << 29
+  public static let cacheDisable: UInt64 = 1 << 30
+  public static let paging: UInt64 = 1 << 31
+
+  public static let tarwinRequired = protectionEnable | monitorCoprocessor | extensionType
+    | numericError | writeProtect | paging
+  public static let tarwinForbidden = emulation | taskSwitched | notWriteThrough | cacheDisable
 }
 
 /// IA32_S_CET control bits.

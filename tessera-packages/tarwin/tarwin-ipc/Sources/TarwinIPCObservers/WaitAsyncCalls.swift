@@ -25,7 +25,7 @@ public struct WaitAsyncCalls<C: SignalCaller>: CallProvider {
       return CallResult(status: syscallStatus(10, 1))
     }
     guard words.count == 5, let mask = UInt32(exactly: words[1]), mask != 0,
-      let raw = UInt32(exactly: words[2]), let mode = SignalWaitMode(rawValue: raw)
+      let raw = UInt8(exactly: words[2]), let mode = SignalWaitMode(rawValue: raw)
     else { return CallResult(status: syscallStatus(1, 1)) }
     let result = context.withObservers(source: words[0]) { process, table, observers, ports, now in
       observers.arm(

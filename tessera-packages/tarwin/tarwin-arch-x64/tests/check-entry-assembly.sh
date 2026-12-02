@@ -14,6 +14,10 @@ defined="$out/defined"
 llvm-nm --defined-only "$out/Entry.o" >"$defined"
 for symbol in \
   tarwin_x64_kernel_entry \
+  tarwin_x64_ap_trampoline_start \
+  tarwin_x64_ap_trampoline_end \
+  tarwin_x64_ap_acpi_entry \
+  tarwin_x64_ap_trampoline_address \
   tarwin_x64_context_init \
   tarwin_x64_context_switch \
   tarwin_x64_syscall_entry \
@@ -124,13 +128,40 @@ grep -q tlbsync "$out/disassembly"
 python3 - "$out/disassembly" <<'PY'
 import sys
 lines=[x.strip() for x in open(sys.argv[1]) if x.strip()]
+rstor=[]
 for i,line in enumerate(lines):
     if 'rstorssp' in line:
-        if 'saveprevssp' not in lines[i+1]:
-            raise SystemExit('RSTORSSP and SAVEPREVSSP are not adjacent')
-        break
+        rstor.append(i)
+        if i + 1 < len(lines) and 'saveprevssp' in lines[i+1]:
+            break
 else:
-    raise SystemExit('missing RSTORSSP')
+    if not rstor:
+        raise SystemExit('missing RSTORSSP')
+    raise SystemExit('context-switch RSTORSSP and SAVEPREVSSP are not adjacent')
+PY
+# The AP template is copied byte-for-byte, so it must contain no relocations.
+if llvm-objdump -r "$out/Entry.o" | grep -q 'RELOCATION RECORDS FOR \[\.text\.tarwin_x64_ap_trampoline\]'; then
+  echo 'AP trampoline template contains relocations' >&2
+  exit 1
+fi
+# Its copyable image is exactly one 4 KiB page, with real entry at offset 0
+# and ACPI mailbox entry at the serializer-published fixed offset.
+python3 - "$defined" <<'PY'
+import re, sys
+symbols={}
+for line in open(sys.argv[1]):
+    parts=line.split()
+    if len(parts) >= 3 and parts[2].startswith('tarwin_x64_ap_'):
+        symbols[parts[2]]=int(parts[0],16)
+start=symbols.get('tarwin_x64_ap_trampoline_start')
+end=symbols.get('tarwin_x64_ap_trampoline_end')
+acpi=symbols.get('tarwin_x64_ap_acpi_entry')
+if start is None or end is None or acpi is None:
+    raise SystemExit('missing AP trampoline bounds or ACPI entry')
+if end-start != 4096:
+    raise SystemExit('AP trampoline template is not exactly 4096 bytes')
+if acpi-start != 0x300:
+    raise SystemExit('AP trampoline ACPI entry is not at offset 0x300')
 PY
 # Long-mode exception frames always carry the interrupted SS/RSP.  The entry
 # must load those architectural words, not synthesize a legacy protected-mode

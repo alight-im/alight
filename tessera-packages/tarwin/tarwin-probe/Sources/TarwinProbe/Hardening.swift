@@ -33,11 +33,19 @@ public enum ProbeHardeningPolicy {
   /// probe manifest validation available when only the signed target word is
   /// present, while `requiredWord` below remains the feature-complete helper.
   public static func minimumWord(for architecture: ProbeArchitecture) -> UInt64 {
-    var required: KernelHardening = [
-      .userExecutionPrevention, .userAccessPrevention, .forwardEdgeIntegrity,
-      .backwardEdgeIntegrity, .readOnlyAfterInitialization, .protectedDataGating,
-      .heapTypeIsolation, .heapZeroInitialization, .stackProtector, .addressRandomization,
-    ]
+    // OptionSet array literals allocate in Swift even when every element is
+    // constant. Build the fixed word bit-by-bit so the kernel-profile compile
+    // remains allocation-free rather than merely equivalent on host builds.
+    var required = KernelHardening.userExecutionPrevention
+    required.insert(.userAccessPrevention)
+    required.insert(.forwardEdgeIntegrity)
+    required.insert(.backwardEdgeIntegrity)
+    required.insert(.readOnlyAfterInitialization)
+    required.insert(.protectedDataGating)
+    required.insert(.heapTypeIsolation)
+    required.insert(.heapZeroInitialization)
+    required.insert(.stackProtector)
+    required.insert(.addressRandomization)
     switch architecture {
     case .aarch64:
       required.insert(.codePointerAuthentication)

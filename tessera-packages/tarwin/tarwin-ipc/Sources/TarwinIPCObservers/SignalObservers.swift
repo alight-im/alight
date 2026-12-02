@@ -1,7 +1,11 @@
 import TarwinIPC
 import TarwinObject
 
-public enum SignalWaitMode: UInt32 { case once, level, edge }
+/// Wait modes are owned by the object model so every observer implementation
+/// agrees on LibTessera's Once/Repeat/Edge wire values. IPC re-exports the
+/// type for callers that import only its completion-side composition.
+public typealias SignalWaitMode = TarwinObject.SignalWaitMode
+
 public enum SignalArmResult: Equatable {
   case armed, invalidArgument, invalidHandle, wrongType, denied, limit
 }
