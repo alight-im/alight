@@ -63,6 +63,26 @@ public struct TvGpuPresentationChannel: ~Copyable {
     }
   }
 
+  /// Present and ring the exact caller-bound doorbell only when the command
+  /// was copied and release-published. Definite non-submission and transport
+  /// corruption produce no edge. The hook supplies the platform's exact
+  /// granted-range write; this method provides only the post-publication order.
+  public mutating func present<D: TvGpuDoorbellHook & ~Copyable>(
+    by client: UInt64,
+    epoch: UInt64,
+    now: UInt64,
+    deadline: UInt64,
+    operation: MetalSurfaceOp,
+    canRead: (UInt64) -> Bool,
+    doorbell: inout D
+  ) -> MetalSurfaceCommand? {
+    let command = present(
+      by: client, epoch: epoch, now: now, deadline: deadline, operation: operation,
+      canRead: canRead)
+    if command != nil { doorbell.ring() }
+    return command
+  }
+
   /// Consume at most one completion slot. A malformed or nonmatching
   /// authenticated receipt is not left in the ring to be retried forever. It is a transport
   /// violation: quarantine the lane while retaining the exact outstanding

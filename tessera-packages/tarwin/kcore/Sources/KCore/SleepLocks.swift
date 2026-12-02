@@ -9,20 +9,24 @@ import Builtin
 /// share one. Bit 31 is reserved for the waiters flag, so token zero and
 /// tokens outside that range are invalid rather than silently truncatable.
 ///
-/// `wait32` is the critical atomicity boundary: it may block only if the
-/// addressed word still equals `expected` at the instant the current thread is
-/// queued. While queued it applies the waiter's scheduling priority to
-/// `ownerToken` according to the scheduler's priority-inheritance rules, and
-/// it must wake after a matching `wake32` even though the woken thread then
-/// races normally for ownership. Returning false means the value changed (or
-/// the wait was interrupted by a scheduler-defined primitive) without sleeping
-/// through the state transition.
+/// `wait32` and `wait64` are the critical atomicity boundary: they may block
+/// only if the addressed word still equals `expected` at the instant the
+/// current thread is queued. A 32-bit wait names the owner token encoded in
+/// that word; while queued the scheduler applies the waiter's scheduling
+/// priority to that owner according to its priority-inheritance rules. A
+/// 64-bit wait carries no owner token because generation and condition words
+/// do not encode one owner. Every waiter must wake after a matching `wake`
+/// even though the woken thread then races normally for ownership or re-reads
+/// its condition. Returning false means the value changed (or the wait was
+/// interrupted by a scheduler-defined primitive) without sleeping through the
+/// state transition.
 public protocol KernelSleepLockBackend {
   func currentOwnerToken() -> UInt32?
   func ownerCanSpin(_ ownerToken: UInt32) -> Bool
   func spinPause()
   func wait32(wordAddress: UInt, expected: UInt32, ownerToken: UInt32) -> Bool
-  func wake32(wordAddress: UInt, count: UInt32) -> UInt32
+  func wait64(wordAddress: UInt, expected: UInt64) -> Bool
+  func wake(wordAddress: UInt, count: UInt32) -> UInt32
 }
 
 /// Tarwin §15.1 sleeping mutex. The word layout is the §15.2 PI-capable shape:
@@ -123,7 +127,7 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
         "KernelMutex unlocked by a non-owner")
       if state.compareExchangeAcqRel(expected: observed, desired: 0).exchanged {
         if observed & Self.waitersBit != 0 {
-          _ = backend.wake32(wordAddress: state.waitQueueAddress, count: 1)
+          _ = backend.wake(wordAddress: state.waitQueueAddress, count: 1)
         }
         return
       }
@@ -145,5 +149,16 @@ extension KernelAtomicUInt32 {
   /// implementation.
   @unsafe public var waitQueueAddress: UInt {
     UInt(bitPattern: UnsafeMutablePointer<UInt32>(Builtin.addressOfRawLayout(self)))
+  }
+}
+
+extension KernelAtomicUInt64 {
+  /// Stable address of the backing word, for the scheduler's wait-on-address
+  /// table. The containing object must remain pinned for the entire time a
+  /// thread can queue on it; this address carries no lifetime ownership and
+  /// must never be dereferenced directly outside the scheduler's atomic-word
+  /// implementation.
+  @unsafe public var waitQueueAddress: UInt {
+    UInt(bitPattern: UnsafeMutablePointer<UInt64>(Builtin.addressOfRawLayout(self)))
   }
 }
