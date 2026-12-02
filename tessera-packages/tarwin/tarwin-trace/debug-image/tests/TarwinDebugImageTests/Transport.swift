@@ -10,11 +10,14 @@ private struct TransportMachine {
   var resumes = 0
 }
 
-private func rspPacket(_ text: String) -> [UInt8] {
-  let payload = Array(text.utf8)
+private func rspPacketBytes(_ payload: [UInt8]) -> [UInt8] {
   var sum: UInt64 = 0
   for byte in payload { sum = (sum + UInt64(byte)) & 255 }
   return [36] + payload + [35, digit(sum >> 4), digit(sum & 15)]
+}
+
+private func rspPacket(_ text: String) -> [UInt8] {
+  rspPacketBytes(Array(text.utf8))
 }
 
 private func unpackTransportReply(_ output: [UInt8]) -> String? {
@@ -98,6 +101,24 @@ private func feed(
   #expect(result == nil)
   #expect(output == [45])
   #expect(machine.registerReads == 0 && machine.memoryWrites == 0)
+}
+
+@Test func transportUnescapesBinaryMemoryWritesBeforeDispatch() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+
+  // X4,3: followed by logical bytes 0, '#' and '}'. The two special bytes
+  // use their wire escapes; the checksum is over every transmitted payload byte.
+  let payload = Array("X4,3:".utf8) + [0, 125, 3, 125, 93]
+  let result = feed(rspPacketBytes(payload), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(unpackTransportReply(output) == "OK")
+  #expect(machine.memory[4] == 0 && machine.memory[5] == 35 && machine.memory[6] == 125)
+  #expect(machine.memoryWrites == 3)
 }
 
 @Test func detachRepliesBeforeClosingAndResumesExactlyOnce() {

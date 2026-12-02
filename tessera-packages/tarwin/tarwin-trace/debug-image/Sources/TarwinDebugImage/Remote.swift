@@ -1,7 +1,8 @@
-// Debug-image-only, polled GDB RSP. ASCII inspection packets need no binary
-// escape decoding. Unknown commands receive an empty reply. The platform owns
-// the bounded scratch page, verified debug boot state and exclusive transport.
-public enum RxState { case idle, data, checkHigh, checkLow }
+// Debug-image-only, polled GDB RSP. Packet input decodes the protocol's
+// XOR-0x20 binary escape while validating the checksum over the transmitted
+// bytes. Unknown commands receive an empty reply. The platform owns the
+// bounded scratch page, verified debug boot state and exclusive transport.
+public enum RxState { case idle, data, escape, checkHigh, checkLow }
 public enum RxAction { case more, ack, reject, packet }
 func nibble(_ b: UInt8) -> UInt64 {
   if b >= 48 && b <= 57 { return UInt64(b) - 48 }
@@ -19,7 +20,7 @@ public struct PacketReader {
   public init() {}
 
   public mutating func receive(_ b: UInt8, _ save: (UInt64, UInt8) -> Void) -> RxAction {
-    if b == 36 {
+    if b == 36 && state != .escape {
       length = 0
       checksum = 0
       state = .data
@@ -32,6 +33,11 @@ public struct PacketReader {
         state = .checkHigh
         return .more
       }
+      if b == 125 {  // '}' introduces one XOR-0x20 binary byte
+        checksum = (checksum + UInt64(b)) & 255
+        state = .escape
+        return .more
+      }
       if length >= 4096 {
         state = .idle
         return .reject
@@ -39,6 +45,18 @@ public struct PacketReader {
       save(length, b)
       length += 1
       checksum = (checksum + UInt64(b)) & 255
+
+    case .escape:
+      state = .data
+      if length >= 4096 {
+        state = .idle
+        return .reject
+      }
+      // The RSP checksum covers the two transmitted bytes, while packet
+      // scratch receives the single decoded byte they represent.
+      checksum = (checksum + UInt64(b)) & 255
+      save(length, b ^ 0x20)
+      length += 1
 
     case .checkHigh:
       high = nibble(b)

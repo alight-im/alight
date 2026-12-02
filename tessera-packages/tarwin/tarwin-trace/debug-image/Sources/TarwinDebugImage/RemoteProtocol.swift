@@ -266,6 +266,31 @@ public func handleDebugPacket(
     finishSimpleReply(wrote ? 1 : 2, send)
     return .replied
   }
+  if command == 88 {  // X: binary memory write, already unescaped by PacketReader
+    let address = scanHex(n, get, 1)
+    if !address.valid || address.next >= n || get(address.next) != 44 {  // ,
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let length = scanHex(n, get, address.next + 1)
+    if !length.valid || length.value == 0 || length.value > 1024
+      || length.value - 1 > 0xffff_ffff_ffff_ffff - address.value
+      || length.next >= n || get(length.next) != 58  // :
+      || n != length.next + 1 + length.value
+    {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let data = length.next + 1
+    var offset: UInt64 = 0
+    var wrote = true
+    while offset < length.value {
+      if !writeMemory(address.value + offset, get(data + offset)) { wrote = false }
+      offset += 1
+    }
+    finishSimpleReply(wrote ? 1 : 2, send)
+    return .replied
+  }
   if command == 109 || command == 77 {  // m or M
     let address = scanHex(n, get, 1)
     if !address.valid || address.next >= n || get(address.next) != 44 {  // ,

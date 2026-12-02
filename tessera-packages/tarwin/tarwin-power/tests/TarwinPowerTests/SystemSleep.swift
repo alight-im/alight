@@ -219,6 +219,71 @@ final class SystemSleepTests: XCTestCase {
     }
   }
 
+  func testOverdueWakeAlarmBlocksAdmissionUntilDrained() {
+    let p = PinnedGate()
+    withWakeLocks(0) { locks in
+      withSystemSleep(nodes: 0, dependencies: [], gate: p.gate) { c, alarms in
+        let due = alarms.schedule(process: 9, port: 8, key: 7, deadline: 10, tolerance: 4)
+        XCTAssertNotEqual(due, 0)
+        guard case .admitted(let slackToken) = c.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, now: 12,
+          expired: { _ in XCTFail() })
+        else {
+          XCTFail("a wake alarm still inside its tolerance window blocks suspend admission")
+          return
+        }
+        XCTAssertEqual(
+          c.suspend(
+            slackToken,
+            arm: { _, _ in false },
+            sleep: { _ in false },
+            park: { _, _ in XCTFail() },
+            resume: { _ in false },
+            disarmAndDrain: { _ in true }),
+          .finished(.armingFailed))
+        XCTAssertEqual(
+          c.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, now: 14,
+            expired: { _ in XCTFail() }),
+          .blocked)
+        XCTAssertEqual(alarms.takeDue(now: 14)?.id, due)
+        guard case .admitted = c.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, now: 14,
+          expired: { _ in XCTFail() })
+        else {
+          XCTFail("a drained wake alarm still blocks suspend admission")
+          return
+        }
+      }
+    }
+
+    let mobileGate = PinnedGate()
+    withWakeLocks(0) { locks in
+      withSystemSleep(
+        nodes: 0, dependencies: [], gate: mobileGate.gate, connectedStandbySupported: true
+      ) { c, alarms in
+        let due = alarms.schedule(process: 9, port: 8, key: 7, deadline: 10, tolerance: 0)
+        let maintenance = alarms.schedulePeriodic(
+          process: 1, port: 2, key: 3, deadline: 20, tolerance: 0, period: 10)
+        XCTAssertNotEqual(due, 0)
+        XCTAssertNotEqual(maintenance, 0)
+        XCTAssertEqual(
+          c.admit(
+            .connectedStandby, locks: &locks, alarms: alarms,
+            maintenanceWake: maintenance, now: 10, expired: { _ in XCTFail() }),
+          .blocked)
+        XCTAssertEqual(alarms.takeDue(now: 10)?.id, due)
+        guard case .admitted = c.admit(
+          .connectedStandby, locks: &locks, alarms: alarms,
+          maintenanceWake: maintenance, now: 10, expired: { _ in XCTFail() })
+        else {
+          XCTFail("a drained non-maintenance wake alarm still blocks connected standby")
+          return
+        }
+      }
+    }
+  }
+
   func testConnectedStandbyIsOnlyAdmittedOnSupportingMobileHardware() {
     let p = PinnedGate()
     withWakeLocks(0) { locks in
@@ -245,6 +310,7 @@ final class SystemSleepTests: XCTestCase {
             .connectedStandby, locks: &locks, alarms: alarms, maintenanceWake: oneShot, now: 0,
             expired: { _ in XCTFail() }),
           .unsupported)
+        XCTAssertTrue(alarms.cancel(oneShot))
         var maintenance = alarms.schedulePeriodic(
           process: 1, port: 2, key: 4, deadline: 10, tolerance: 0, period: 10)
         XCTAssertNotEqual(maintenance, 0)
