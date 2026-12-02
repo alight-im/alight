@@ -197,8 +197,12 @@ import KCore
   /// Execute one validated stage-one broadcast invalidation.  Operand
   /// construction remains exact; this primitive adds the required leading and
   /// trailing barriers in assembly and reports an unknown operation as false.
-  public func armInvalidateStage1(_ operation: ArmTlbiOp, va: UInt64, asid: UInt16) -> Bool {
-    guard let operand = armTlbiOperand(operation, va: va, asid: asid) else { return false }
+  public func armInvalidateStage1(
+    _ operation: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8
+  ) -> Bool {
+    guard let operand = armTlbiOperandForASIDWidth(
+      operation, va: va, asid: asid, asidBits: asidBits)
+    else { return false }
     return tlbi(UInt64(operation.rawValue), operand) == 1
   }
 
@@ -215,6 +219,33 @@ import KCore
       operation, va: va, asid: asid, asidBits: asidBits, scale: scale, num: num)
     else { return false }
     return tlbi(UInt64(operation.rawValue), operand) == 1
+  }
+
+  /// Execute every remaining step of a fixed-storage invalidation plan on
+  /// this CPU. Each assembly primitive carries the required barrier pair, so
+  /// every completed instruction is individually synchronized; a false return
+  /// means an implementation rejected an operation after any earlier steps had
+  /// already become globally visible. The unexecuted step remains at the front of
+  /// the plan, so a caller can diagnose or retry it; earlier invalidation cannot
+  /// be rolled back, but over-invalidation never violates memory correctness. Cross-core shootdown
+  /// membership and page-table-write ordering remain composition invariants.
+  public func armInvalidateStage1Plan(_ plan: inout ArmTlbiInvalidationPlan) -> Bool {
+    while !plan.isFinished {
+      let beforeStep = plan
+      guard let step = plan.nextStep() else { return false }
+      let completed: Bool
+      switch step {
+      case let .single(operation, _, operand):
+        completed = tlbi(UInt64(operation.rawValue), operand) == 1
+      case let .range(operation, _, _, _, _, operand):
+        completed = tlbi(UInt64(operation.rawValue), operand) == 1
+      }
+      guard completed else {
+        plan = beforeStep
+        return false
+      }
+    }
+    return plan.isFinished
   }
 
   public func armWaitForInterrupt() { waitForInterrupt() }

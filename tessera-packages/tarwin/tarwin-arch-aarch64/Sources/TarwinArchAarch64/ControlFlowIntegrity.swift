@@ -67,6 +67,42 @@ public enum ArmControlFlowSCTLR {
   }
 }
 
+/// FEAT_EPAN system-control composition. EPAN is SCTLR_EL2 bit 57 in the
+/// EL2&0 host regime: with PAN active it extends privileged-access exclusion
+/// to pages executable by EL0, closing the privileged-data-access hole left by
+/// baseline PAN for execute-only user memory. The encoding does not exist
+/// before FEAT_PAN3, so publication is conditional on machine-wide optional
+/// feature evidence and never part of the unconditional kernel CFI bit set.
+public enum ArmEnhancedPrivilegedAccessControl {
+  public static let epanBit = UInt64(1) << 57
+
+  /// Replace no baseline state: the optional bit is simply added to the exact
+  /// current SCTLR_EL2 value read by composition. All other fields belong to
+  /// their own validated control paths.
+  public static func controlWrite(current: UInt64) -> UInt64 {
+    current | epanBit
+  }
+
+  public static func enabled(in control: UInt64) -> Bool {
+    control & epanBit != 0
+  }
+}
+
+#if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  /// Publish EPAN after the machine-wide FEAT_PAN3 intersection has been
+  /// proven. Exact readback is required because writing a bit that does not
+  /// exist on the implementation cannot be treated as admission evidence.
+  public func armEnableEnhancedPrivilegedAccessNever(
+    machineWideFeatures: ArmOptionalProcessorFeatures
+  ) -> Bool {
+    guard machineWideFeatures.contains(.epan) else { return false }
+    armWriteEL2SystemControl(
+      ArmEnhancedPrivilegedAccessControl.controlWrite(current: armReadEL2SystemControl())
+    )
+    return ArmEnhancedPrivilegedAccessControl.enabled(in: armReadEL2SystemControl())
+  }
+#endif
+
 /// Reference implementation of the entry shim's key derivation. The boot
 /// composition can recompute the expected key storage from the TBIB entropy
 /// seed it verified and compare it word for word with the published assembly
