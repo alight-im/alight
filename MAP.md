@@ -24,16 +24,21 @@ Files at the top:
   walks the mirror's package graph) in the Linux matrix. Mirror pushes do not
   trigger the workflow:
   they are synthetic Cairn backports that can arrive seconds apart, so main
-  is validated in batches instead. An hourly batch diffs the newest green
-  scheduled or manual validation checkpoint on the same branch to the current
-  head; a failed hourly batch is never a checkpoint, so its range remains
-  inside the next delta. Before the first green checkpoint the chain restarts
-  from the parent of the oldest scheduled or manual batch found in the
-  bounded scan of GitHub's batch history, so a failed first batch remains
-  inside every later range; only when no earlier batch is visible does a
-  genuinely first batch bootstrap from the tested commit's parent. If that
-  checkpoint scan cannot be completed, detection treats every package as
-  dirty rather than risking an unvalidated gap. Pull-request validation
+  is validated in batches instead. An hourly batch diffs the newest
+  reachable green scheduled or manual validation checkpoint on the same
+  branch to the current head: a checkpoint is accepted only when GitHub's
+  comparison API proves the tested head descends from it, green runs left
+  behind on rewritten mirror history are skipped, and a tested head already
+  interior to a range a newer green batch validated yields a deliberately
+  empty validation range rather than repeating validation the checkpoint
+  chain already provides; a failed hourly batch is never a checkpoint, so
+  its range remains inside the next delta. Before the first green checkpoint
+  the chain restarts from the parent of the oldest scheduled or manual batch
+  found in the bounded scan of GitHub's batch history, so a failed first
+  batch remains inside every later range; only when no earlier batch is
+  visible does a genuinely first batch bootstrap from the tested commit's
+  parent. If that checkpoint scan cannot be completed, detection treats
+  every package as dirty rather than risking an unvalidated gap. Pull-request validation
   diffs the checked-out merge commit against its first parent when the
   checkout really is a merge commit, so a base branch that advanced after
   the event cannot pull unrelated base changes into the range; a non-merge
@@ -68,11 +73,12 @@ Files at the top:
   a missing detector output, a malformed entry, an unsupported Linux
   runner/architecture pair, a cache slug shared by two packages, a matrix
   package whose own manifest is absent, a release-product name outside the
-  artifact and shell-word contract, duplicate Linux artifact names or a
-  product set wider than the explicit upload fanout fail detection rather
-  than becoming a no-work pass, cross-package cache contamination, an
-  untested build, one binary overwriting another or a built product with no
-  artifact upload. Build and release-binary legs restore
+  artifact and shell-word contract or duplicate Linux artifact names fail
+  detection rather than becoming a no-work pass, cross-package cache
+  contamination, an untested build or one binary overwriting another; a
+  product set wider than the fixed upload fanout is chunked into another
+  matrix row that fits the upload slots rather than refused, so no product
+  is built with no artifact upload. Build and release-binary legs restore
   SwiftPM object caches keyed by toolchain, purpose, architecture and a
   fingerprint of the package's local dependency closure. An unchanged input
   reuses its newest generation without saving a duplicate; a changed input
@@ -100,9 +106,10 @@ Files at the top:
   that belongs to no range wherever their dependency closure is mirrored.
   Runs upload the dirty registered release products' Linux binaries as
   Actions artifacts retained for 30 days. Products of one package and
-  architecture share a grouped build job and its incremental object tree,
-  while upload still publishes one `<product>-linux-<arch>` artifact per
-  product; an incremental run does not carry artifacts for packages it did
+  architecture share a grouped build job per upload-sized chunk and its
+  incremental object tree, every chunk reusing the package's shared cache
+  namespace, while upload still publishes one `<product>-linux-<arch>`
+  artifact per product; an incremental run does not carry artifacts for packages it did
   not build. A validation range touching `.github` uses the first available
   smoke package among `tarwin-image`, Tarwin packaging, MeshScale and Cairn.
   Tarwin's host tools come first because their local dependency closure stays
