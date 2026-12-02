@@ -9,15 +9,17 @@
 // Entry.S interrupt path. The probe boots QEMU's q35 intel-iommu device and:
 //
 // 1. publishes one cold 256-entry interrupt-remapping table in x2APIC mode;
-// 2. enables remapping through the real IRTA/GCMD/GSTS register sequence;
-// 3. programs pin 4 masked as a remappable high-active edge route to IRTE 7;
-// 4. proves a UART request raised while masked does not enter the IDT;
-// 5. after unmasking, takes the request through IRTE 7's vector and x2APIC
+// 2. performs any required global interrupt-entry invalidation through the
+//    real queued-invalidation ring after the table-pointer transition;
+// 3. enables remapping through the real IRTA/GCMD/GSTS register sequence;
+// 4. programs pin 4 masked as a remappable high-active edge route to IRTE 7;
+// 5. proves a UART request raised while masked does not enter the IDT;
+// 6. after unmasking, takes the request through IRTE 7's vector and x2APIC
 //    destination with the production frame evidence;
-// 6. masks in dispatch, proves a masked request remains undelivered;
-// 7. retargets IRTE 7 to a replacement vector, completes a selective
-//    interrupt-entry invalidation through the real queued-invalidation ring
-//    and takes a later edge only at the replacement vector.
+// 7. masks in dispatch, proves a masked request remains undelivered;
+// 8. retargets IRTE 7 to a replacement vector, completes a selective
+//    interrupt-entry invalidation through the same ring and takes a later
+//    edge only at the replacement vector.
 //
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number, printed by Boot.S as two letters ('a' is 0): the high and
@@ -204,7 +206,8 @@ func vtd() -> X64VtdMMIO? {
 /// Publish the probe's one-page table, enable the unit cold and prove every
 /// asynchronous status transition. Returns zero or the step that failed.
 func startInterruptRemapping() -> UInt64 {
-  guard let unit = vtd(), let capabilities = unit.extendedCapabilities(),
+  guard let unit = vtd(), let capability = unit.capability(),
+    let capabilities = unit.extendedCapabilities(),
     x64VtdInterruptRemappingSupported(extendedCapabilities: capabilities, x2APIC: true),
     let initialStatus = unit.globalStatus(),
     x64VtdColdInterruptRemappingStatus(initialStatus)
@@ -246,17 +249,24 @@ func startInterruptRemapping() -> UInt64 {
     physical: physical, indexBits: 8, hostAddressBits: 48, x2APIC: true),
     unit.writeInterruptRemappingTablePointer(pointer),
     unit.request(.setTablePointer),
-    spinUntil(1_000_000, { unit.interruptRemappingTableActive() ?? false }),
-    unit.request(.enable),
-    spinUntil(1_000_000, { unit.interruptRemappingEnabled() ?? false })
+    spinUntil(1_000_000, { unit.interruptRemappingTableActive() ?? false })
   else { return 6 }
+  if x64VtdInterruptEntryInvalidationRequiredAfterTablePointer(capability: capability) {
+    guard invalidateRemappingEntries(.allInterruptEntries) else { return 7 }
+  }
+  guard unit.request(.enable),
+    spinUntil(1_000_000, { unit.interruptRemappingEnabled() ?? false })
+  else { return 8 }
   return 0
 }
 
-/// Invalidate one rewritten IRTE through the unit's real queued-invalidation
-/// ring and wait for hardware completion. Completion of the ordered wait
-/// descriptor is the evidence that no cached copy of the old entry remains.
-func invalidateRemappingEntry(_ index: UInt16) -> Bool {
+/// Submit one interrupt-entry invalidation through the unit's real queued
+/// invalidation ring and wait for hardware completion. Completion of the
+/// ordered wait descriptor is the evidence that no cached copy it names
+/// remains.
+func invalidateRemappingEntries(
+  _ descriptor: X64VtdQueuedInvalidationDescriptor
+) -> Bool {
   guard let unit = vtd(), let tailValue = unit.invalidationQueueTail(),
     let tail = x64VtdInvalidationQueueIndex(
       tailValue, capacity: invalidationEntries, wideDescriptors: false),
@@ -270,7 +280,7 @@ func invalidateRemappingEntry(_ index: UInt16) -> Bool {
   guard let wait = X64VtdQueuedInvalidationDescriptor.wait(
     token: 1, statusAddress: statusPhysical, hostAddressBits: 48),
     x64WriteQueuedInvalidationDescriptor(
-      into: bytes(queue, 4096), descriptor: .interruptEntry(index),
+      into: bytes(queue, 4096), descriptor: descriptor,
       index: tail, capacity: invalidationEntries),
     x64WriteQueuedInvalidationDescriptor(
       into: bytes(queue, 4096), descriptor: wait,
@@ -404,7 +414,7 @@ func main() -> UInt64 {
   else { return 0x39 }
   write(.expectedVector, UInt64(retargetedVector))
   store(interruptTableAddress(), Int(remappingIndex) * 16, retargeted.low)
-  guard invalidateRemappingEntry(remappingIndex) else { return 0x3a }
+  guard invalidateRemappingEntries(.interruptEntry(remappingIndex)) else { return 0x3a }
 
   // Unmasking permits a later independent edge through the same wire, now at
   // the replacement vector.
