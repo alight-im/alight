@@ -2582,7 +2582,8 @@ public struct MemoryObjectSpace: ~Copyable {
   /// references to the old block.
   public borrowing func recompressCompressedPage<H: MatchTable>(
     _ handle: MemoryObjectHandle, page: Int,
-    pool: inout CompressedSegment, scratch: UnsafeMutableBufferPointer<UInt8>, table: inout H
+    pool: inout CompressedSegment, scratch: UnsafeMutableBufferPointer<UInt8>, table: inout H,
+    workspace: inout ZstdWorkspace
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
       return false
@@ -2594,7 +2595,8 @@ public struct MemoryObjectSpace: ~Copyable {
     let scratchPrefix = UnsafeMutableBufferPointer(start: scratch.baseAddress, count: logical)
     var frame = ScratchFrameBuffer(bytes: scratchPrefix)
     guard let compressed = entries[entry].compressed,
-      let replacement = pool.recompressZstd(compressed, scratch: &frame, table: &table)
+      let replacement = pool.recompressZstd(
+        compressed, scratch: &frame, table: &table, workspace: &workspace)
     else { return false }
     unlinkCompressedEntry(entry)
     entries[entry].compressed = replacement

@@ -13,9 +13,8 @@ private final class BenchmarkMachine: SchedulerMachine {
 }
 
 final class SchedulerPerformanceTests: XCTestCase {
-  /// Full resident-set EEVDF rotation. BootstrapCPU deliberately caps one
-  /// logical CPU at 64 threads, so this is the scheduler's largest per-CPU
-  /// selection problem rather than a reduced test shape.
+  /// EEVDF rotation with the inline resident set full. The same rotation at
+  /// the section 32 thread limit is in RunQueueScaleBenchmarks.
   func testEEVDFDispatchBenchmarkAtFullResidentSet() {
     var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
     for id in UInt64(1)...UInt64(64) {
@@ -106,8 +105,8 @@ final class SchedulerPerformanceTests: XCTestCase {
   }
 
   /// Lazy-vector trap handling is a rare enable operation, but it runs in the
-  /// scheduler's accounting critical path and must stay constant at the full
-  /// 64-thread resident-set limit. The repeated calls below exercise the exact
+  /// scheduler's accounting critical path and must stay constant with the inline
+  /// resident set full. The repeated calls below exercise the exact
   /// already-enabled fast path that follows the one architectural trap.
   func testExtendedVectorFirstUseBenchmarkAtFullResidentSet() {
     var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
@@ -274,7 +273,7 @@ final class SchedulerPerformanceTests: XCTestCase {
 
   /// Work-interval placement demand is a membership lookup plus fixed-width
   /// arithmetic before the existing wake-placement scan. Measure the lookup at
-  /// the scheduler queue's full 64-member interval shape with the contributing
+  /// a 64-member interval with the contributing
   /// member last in sorted order; unrelated resident CPUs cannot affect it.
   func testWorkIntervalPlacementDemandBenchmarkAtMembershipCapacity() {
     let memberCount = 64
@@ -310,11 +309,12 @@ final class SchedulerPerformanceTests: XCTestCase {
   }
 
   /// Work-interval frequency aggregation searches only the selected frequency
-  /// cluster. Use the scheduler's full 64-thread resident set against an
-  /// eight-CPU cluster: 63 members reside outside it and the one contributing
-  /// member is the final member on its final CPU beneath unrelated resident
-  /// work, so the nonzero result takes the longest intended scan without
-  /// depending on unrelated clusters.
+  /// cluster, asking each of its CPUs' identity indexes about each demanding
+  /// member. Use a 64-member interval against an eight-CPU cluster: 63 members
+  /// reside outside it and the one contributing member is the last member on
+  /// the last CPU beneath unrelated resident work, so the nonzero result takes
+  /// every lookup miss before the one hit, without depending on unrelated
+  /// clusters or on how many threads the cluster's CPUs hold.
   func testWorkIntervalFrequencyDemandBenchmarkAtFullResidentSet() {
     let memberCount = 64
     let fixture = SMPFixture((0..<9).map {
@@ -325,9 +325,8 @@ final class SchedulerPerformanceTests: XCTestCase {
       XCTAssertNotNil(fixture.heart(0).pointee.wake(id, now: 0))
     }
     // Fill the target cluster with unrelated resident work before adding the
-    // one interval member to the final slot of its final CPU. The occupancy
-    // mask therefore cannot skip empty target queues, and every membership
-    // probe takes the binary-search miss path before the final hit.
+    // one interval member to its final CPU, so every identity lookup
+    // walks a populated index and misses before the final hit.
     var unrelated = UInt64(1_000)
     for cpu in 1...8 {
       let count = cpu == 8 ? 63 : 64
@@ -492,7 +491,7 @@ final class SchedulerPerformanceTests: XCTestCase {
   /// SMP thread-location probes ask every CPU whether it owns one identity.
   /// Keep the resident set full and query both present and absent identities;
   /// exact-match lookup must stay a short hash-chain walk rather than a scan
-  /// of all 64 slots on every CPU.
+  /// of the resident set on every CPU.
   func testThreadIdentityLookupBenchmarkAtFullResidentSet() {
     var cpu = BootstrapCPU(now: 0, identity: 1)
     for id in UInt64(1)...64 {

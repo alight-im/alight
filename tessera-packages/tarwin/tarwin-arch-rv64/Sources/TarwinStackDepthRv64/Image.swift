@@ -1,0 +1,160 @@
+/// A function of a linked ELF image, as far as stack depth needs it.
+public struct StackFunction: Equatable, Sendable {
+  public var name: String
+  public var address: UInt64
+  public var end: UInt64
+  /// What each instruction of the function does to the stack pointer and the
+  /// call graph, in address order; data ranges are excluded.
+  public var effects: [StackEffect]
+
+  public init(name: String, address: UInt64, end: UInt64, effects: [StackEffect]) {
+    self.name = name
+    self.address = address
+    self.end = end
+    self.effects = effects
+  }
+
+  /// Decode `code`, the function's bytes starting at `address`.
+  public init(name: String, address: UInt64, code: [UInt8]) {
+    self.init(
+      name: name, address: address, end: address + UInt64(code.count),
+      effects: stackEffects(code: code[...], address: address))
+  }
+}
+
+public enum StackImageError: Error, Equatable {
+  case wrongMachine
+  case truncated
+  case noSymbols
+}
+
+/// Read every executable section of a little-endian ELF64 image of this
+/// architecture and split it into functions at symbol boundaries. A function
+/// runs from its symbol to the next symbol in the section because assembly
+/// labels carry no size. `$d` mapping symbols start data and `$x` resumes
+/// code; an `STT_OBJECT` symbol is data up to the next code symbol, for
+/// assemblers that emit no mapping symbols.
+public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
+  func u16(_ o: Int) throws -> Int {
+    guard o >= 0, o + 2 <= bytes.count else { throw StackImageError.truncated }
+    return Int(bytes[o]) | Int(bytes[o + 1]) << 8
+  }
+  func u32(_ o: Int) throws -> UInt32 {
+    guard o >= 0, o + 4 <= bytes.count else { throw StackImageError.truncated }
+    return UInt32(bytes[o]) | UInt32(bytes[o + 1]) << 8 | UInt32(bytes[o + 2]) << 16
+      | UInt32(bytes[o + 3]) << 24
+  }
+  func u64(_ o: Int) throws -> UInt64 {
+    try UInt64(u32(o)) | UInt64(u32(o + 4)) << 32
+  }
+  func offset(_ value: UInt64) throws -> Int {
+    guard value <= UInt64(bytes.count) else { throw StackImageError.truncated }
+    return Int(value)
+  }
+  guard bytes.count >= 64, bytes[0] == 0x7f, bytes[1] == 0x45, bytes[2] == 0x4c, bytes[3] == 0x46,
+    bytes[4] == 2, bytes[5] == 1, try u16(18) == stackImageMachine
+  else { throw StackImageError.wrongMachine }
+
+  let sectionTable = try offset(u64(40))
+  let sectionSize = try u16(58)
+  let sectionCount = try u16(60)
+  guard sectionSize >= 64 else { throw StackImageError.truncated }
+  struct Section { var type: UInt32, flags, address, offset, size: UInt64, link: UInt32, entry: UInt64 }
+  var sections: [Section] = []
+  for index in 0..<sectionCount {
+    let base = sectionTable + index * sectionSize
+    sections.append(
+      Section(
+        type: try u32(base + 4), flags: try u64(base + 8), address: try u64(base + 16),
+        offset: try u64(base + 24), size: try u64(base + 32), link: try u32(base + 40),
+        entry: try u64(base + 56)))
+  }
+  guard let symbols = sections.first(where: { $0.type == 2 }), symbols.entry >= 24,
+    Int(symbols.link) < sections.count
+  else { throw StackImageError.noSymbols }
+  let strings = sections[Int(symbols.link)]
+  func name(_ index: UInt32) throws -> String {
+    var o = try offset(strings.offset + UInt64(index))
+    var text: [UInt8] = []
+    while o < bytes.count, bytes[o] != 0 {
+      text.append(bytes[o])
+      o += 1
+    }
+    return String(decoding: text, as: UTF8.self)
+  }
+
+  struct Mark { var address: UInt64, name: String, section: Int, object: Bool }
+  var marks: [Mark] = []
+  let symbolBase = try offset(symbols.offset)
+  for index in 0..<Int(symbols.size / symbols.entry) {
+    let base = symbolBase + index * Int(symbols.entry)
+    let section = try u16(base + 6)
+    guard base + 24 <= bytes.count else { throw StackImageError.truncated }
+    let kind = bytes[base + 4] & 15
+    // NOTYPE (assembly labels and mapping symbols), OBJECT and FUNC only,
+    // in executable sections that occupy the file.
+    guard kind <= 2, section > 0, section < sections.count,
+      sections[section].flags & 4 != 0, sections[section].type == 1
+    else { continue }
+    let text = try name(u32(base))
+    // Assembler-local labels (`.L…`) are positions inside a function.
+    guard !text.isEmpty, !text.hasPrefix(".L") else { continue }
+    let address = try u64(base + 8)
+    guard address >= sections[section].address,
+      address - sections[section].address <= sections[section].size
+    else { throw StackImageError.truncated }
+    marks.append(Mark(address: address, name: text, section: section, object: kind == 1))
+  }
+  // At one address a mapping symbol sorts first so it applies to the function.
+  marks.sort {
+    ($0.section, $0.address, $0.name.hasPrefix("$") ? 0 : 1, $0.name)
+      < ($1.section, $1.address, $1.name.hasPrefix("$") ? 0 : 1, $1.name)
+  }
+
+  var functions: [StackFunction] = []
+  var current: StackFunction?
+  var mappedData = false
+  var objectData = false
+  var cursor: UInt64 = 0
+  func take(upTo limit: UInt64, section: Section) throws {
+    guard var function = current else { return }
+    let start = max(cursor, function.address)
+    if !mappedData, !objectData, limit > start {
+      let from = try offset(section.offset + (start - section.address))
+      let to = try offset(section.offset + (limit - section.address))
+      function.effects += stackEffects(code: bytes[from..<to], address: start)
+    }
+    function.end = limit
+    current = function
+  }
+  var index = 0
+  while index < marks.count {
+    let mark = marks[index]
+    let section = sections[mark.section]
+    try take(upTo: mark.address, section: section)
+    cursor = mark.address
+    if mark.name.hasPrefix("$d") {
+      mappedData = true
+    } else if mark.name.hasPrefix("$x") {
+      mappedData = false
+    } else if mark.object {
+      objectData = true
+    } else if current?.address != mark.address || current == nil {
+      if let done = current { functions.append(done) }
+      current = StackFunction(name: mark.name, address: mark.address, end: mark.address, effects: [])
+      objectData = false
+    } else {
+      objectData = false
+    }
+    let last = index + 1 == marks.count || marks[index + 1].section != mark.section
+    if last {
+      try take(upTo: section.address + section.size, section: section)
+      if let done = current { functions.append(done) }
+      current = nil
+      mappedData = false
+      objectData = false
+    }
+    index += 1
+  }
+  return functions
+}

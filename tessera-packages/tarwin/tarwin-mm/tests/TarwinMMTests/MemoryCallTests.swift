@@ -2522,6 +2522,7 @@ private final class BackingProviderHarness {
   let ledgerPointer = UnsafeMutablePointer<SwapLedger>.allocate(capacity: 1)
   let keyPointer = UnsafeMutablePointer<BootSwapKey>.allocate(capacity: 1)
   let tablePointer = UnsafeMutablePointer<PageMatchTable>.allocate(capacity: 1)
+  let workspacePointer = UnsafeMutablePointer<ZstdWorkspace>.allocate(capacity: 1)
   let providers: MemoryBackingProviders
 
   init?() {
@@ -2545,6 +2546,7 @@ private final class BackingProviderHarness {
     ledgerPointer.initialize(to: SwapLedger(slots: swapSlots))
     keyPointer.initialize(to: consume key)
     tablePointer.initialize(to: table)
+    workspacePointer.initialize(to: ZstdWorkspace())
     let ledger = ledgerPointer
     let image = swapImage
     let stride = 4096
@@ -2565,10 +2567,12 @@ private final class BackingProviderHarness {
         return UnsafeMutableBufferPointer(
           start: (base + slot * stride).assumingMemoryBound(to: UInt8.self), count: stride)
       },
-      matchTable: tablePointer)
+      matchTable: tablePointer, zstdWorkspace: workspacePointer)
   }
 
   deinit {
+    workspacePointer.deinitialize(count: 1)
+    workspacePointer.deallocate()
     tablePointer.deinitialize(count: 1)
     tablePointer.deallocate()
     keyPointer.deinitialize(count: 1)

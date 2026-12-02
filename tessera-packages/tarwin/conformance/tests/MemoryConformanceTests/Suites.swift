@@ -296,6 +296,7 @@ private func withMemorySpace(
 }
 
 @Test func memorySuiteReclaimCodecIsLz4AndCompactorCodecIsZstdLevel1() {
+  var workspace = ZstdWorkspace()
   // §13.6: LZ4 on the reclaim path, zstd level 1 for the background compactor.
   // Pin the zstd frame magic and the level-1 single-segment wire shape.
   var input = TestBytes(64)
@@ -309,7 +310,7 @@ private func withMemorySpace(
     Issue.record("match table")
     return
   }
-  let result = zstdLevel1Compress(input, output: &packed, table: &table)
+  let result = zstdLevel1Compress(input, output: &packed, table: &table, workspace: &workspace)
   #expect(result.ok)
   // zstd frame magic 0xfd2fb528 little-endian.
   #expect(packed.byteAt(0) == 0x28 && packed.byteAt(1) == 0xb5)
