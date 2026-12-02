@@ -129,6 +129,57 @@ final class TunnelTests: XCTestCase {
     XCTAssertEqual(softwareGeneration.drain(maxPackets: 1).first?.bytes, partial)
   }
 
+  func testTunnelCaptureExpandsTcpSuperframeIntoWirePackets() {
+    let local: [UInt8] = [192, 0, 2, 2]
+    let remote: [UInt8] = [192, 0, 2, 1]
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) },
+      interfaceOffloads: .tcpSegmentation)
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: local, prefixLength: 24)!
+    ])
+    XCTAssertTrue(makeTunnel(worker))
+    let captureAll = NetworkTunnelRoute(family: .v4, prefix: [0, 0, 0, 0], prefixLength: 0)!
+    XCTAssertNil(worker.configureTunnel(koid: 9, routes: [captureAll], entitlements: NetWorker.networkVpn))
+    XCTAssertTrue(worker.createEndpoint(koid: 2))
+    guard case .success = worker.connectEndpoint(
+      2, remote: remote, remotePort: 80, localPort: 0x8144, receiveBytes: 4096, retries: 3,
+      entitlements: NetWorker.networkClient, at: 1_000_000)
+    else { return XCTFail("connect refused") }
+    guard let capturedSyn = worker.drainTunnel(koid: 9, maxPackets: 1)?.first,
+      let syn = tcpSegment(capturedSyn.bytes)
+    else { return XCTFail("tunnel did not capture SYN") }
+    let synAck = wire(
+      70, [], flags: 18, options: [2, 4, 5, 0xb4], ack: syn.sequence &+ 1, window: 60_000)
+    XCTAssertTrue(worker.injectTunnel(koid: 9, frame: synAck))
+    worker.runPass(at: 2_000_000)
+    _ = worker.drainTunnel(koid: 9, maxPackets: 8)
+    // BBR's initial congestion window admits one segment. Acknowledging it
+    // grows the window; the next write is the one large enough to batch.
+    let firstPayload = [UInt8](repeating: 10, count: 1460)
+    XCTAssertEqual(worker.writeStream(2, firstPayload[...], at: 3_000_000), firstPayload.count)
+    guard let first = worker.drainTunnel(koid: 9, maxPackets: 8)?
+      .compactMap({ tcpSegment($0.bytes) }).first(where: { !$0.payload.isEmpty })
+    else { return XCTFail("first data packet missing") }
+    let acknowledge = wire(
+      71, [], ack: first.sequence &+ UInt32(first.payload.count), window: 60_000)
+    XCTAssertTrue(worker.injectTunnel(koid: 9, frame: acknowledge))
+    worker.runPass(at: 4_000_000)
+    _ = worker.drainTunnel(koid: 9, maxPackets: 8)
+    let payload = [UInt8](repeating: 11, count: 2920)
+    XCTAssertEqual(worker.writeStream(2, payload[...], at: 5_000_000), payload.count)
+    guard let captured = Optional(worker.drainTunnel(koid: 9, maxPackets: 8) ?? [])
+    else { return XCTFail("tunnel drain failed") }
+    let data = captured.compactMap { tcpSegment($0.bytes) }.filter { !$0.payload.isEmpty }
+    XCTAssertEqual(data.count, 2)
+    XCTAssertEqual(data.reduce(0) { $0 + $1.payload.count }, payload.count)
+    if data.count == 2 {
+      XCTAssertEqual(data[1].sequence, data[0].sequence &+ UInt32(data[0].payload.count))
+      XCTAssertEqual(Array(data[0].payload) + Array(data[1].payload), payload)
+    }
+    XCTAssertTrue(worker.drainDriver().isEmpty)
+  }
+
   func testTunnelBackpressureDoesNotLeakSelectedTraffic() {
     let worker = makeWorker()
     XCTAssertTrue(makeTunnel(worker, packetLimit: 1))

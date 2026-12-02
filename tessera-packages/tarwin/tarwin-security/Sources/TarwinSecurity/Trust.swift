@@ -31,8 +31,15 @@ public func signerPermitted(
   case .device:
     localDevice && (purpose == .finalized || purpose == .probe || purpose == .dynamicCode)
   case .developer:
+    // Section 25.3 scopes developer certificates to development builds, not
+    // to three native-image kinds. Finalized images, probes and JIT code are
+    // the device key's separate artifact classes even in developer mode.
+    // Section 25.5 independently keeps certified installations on
+    // Tessera-signed boot sets.
     developerMode && certificateDays > 0 && certificateDays <= 182
-      && (purpose == .application || purpose == .driver || purpose == .framework)
+      && (purpose == .bootSet || purpose == .system || purpose == .framework
+        || purpose == .application || purpose == .driver)
+      && (purpose != .bootSet || !certified)
   case .enrolledPlatform: !certified && (purpose == .bootSet || purpose == .system)
   }
 }

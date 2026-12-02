@@ -8,6 +8,11 @@ public struct TxPacket {
   /// publish. Zero means software-always behavior, exactly as before
   /// offload metadata existed.
   public let offloads: UInt32, segmentSize: UInt32
+  /// Byte cost used for fair-queue finish accounting. Zero means `bytes`.
+  /// TSO uses the expanded on-wire cost because the stored superframe omits
+  /// the headers hardware will replicate; the ring completion byte count
+  /// remains `bytes`.
+  public let costBytes: UInt32
   /// Zero is a contiguous frame at memory+offset. Nonzero means memory+offset
   /// names the pinned scatter-vector list instead; bytes remains the whole
   /// frame and the pin covers scatterVectors × 16 list bytes.
@@ -15,7 +20,7 @@ public struct TxPacket {
   public init(
     process: UInt64, flow: UInt64, memory: UInt64, offset: UInt64, bytes: UInt32,
     notBefore: UInt64, background: Bool, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
-    scatterVectors: UInt32 = 0
+    costBytes: UInt32 = 0, scatterVectors: UInt32 = 0
   ) {
     self.process = process
     self.flow = flow
@@ -26,6 +31,7 @@ public struct TxPacket {
     self.background = background
     self.offloads = offloads
     self.segmentSize = segmentSize
+    self.costBytes = costBytes == 0 ? bytes : costBytes
     self.scatterVectors = scatterVectors
   }
 }
@@ -87,7 +93,7 @@ public struct InterfaceTxQueue: ~Copyable {
     issued += 1
     flows[f].process = p.process
     flows[f].id = p.flow
-    flows[f].finish = flowFinish(flows[f].finish, virtualTime, p.bytes)
+    flows[f].finish = flowFinish(flows[f].finish, virtualTime, p.costBytes)
     packets[i].request = p
     packets[i].key = issued
     packets[i].pin = token

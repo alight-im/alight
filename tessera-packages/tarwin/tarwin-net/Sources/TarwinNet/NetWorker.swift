@@ -168,6 +168,9 @@ public final class NetWorker {
       pump.tcpChecksumOffload = interfaceOffloads.contains(.checksum)
       pump.udpChecksumOffload = interfaceOffloads.contains(.checksum)
       pump.udpSegmentationOffload = interfaceOffloads.contains(.udpSegmentation)
+      pump.tcpSegmentationFrameBytes =
+        interfaceOffloads.contains(.tcpSegmentation)
+        ? min(65_535, self.bridge?.maximumCopyFrameBytes ?? 65_535) : 0
     }
     pump.automaticSessions = true
     pump.sessionEntropy = {
@@ -857,6 +860,7 @@ public final class NetWorker {
           ? pump.makeMultipathJoinParameterResolver() : nil)
     else { return .invalidTuple }
     listener.checksumOffload = pump.tcpChecksumOffload
+    listener.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
     let id = pump.addListener(consume listener)
     endpoints[koid] = .listener(id)
     listenerEndpointById[id] = koid
@@ -942,6 +946,7 @@ public final class NetWorker {
     }
     var stampedPath = path
     stampedPath.checksumOffload = pump.tcpChecksumOffload
+    stampedPath.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
     let negotiatedReceiveBytes = configuredStreamReceiveBytes(koid, fallback: receiveBytes)
     guard
       var connection = TcpConnection(
@@ -2551,12 +2556,31 @@ public final class NetWorker {
     // onto the interface because the tunnel queue is full or the endpoint
     // is mid-teardown: publication failure is transport backpressure/loss.
     if let koid = tunnelRoutes.tunnel(forPacket: egress.bytes) {
-      guard var tunnel = tunnels[koid],
-        tunnel.enqueue(
-          egress,
-          finishTcpChecksum: checksumSeed && pump.tcpChecksumOffload,
+      guard var tunnel = tunnels[koid] else { return false }
+      var batch = [egress]
+      if egress.tcpSegmentSize > 0 {
+        // Tunnel endpoints consume real inner IP packets, not a link-layer
+        // pre-segmentation representation. Expand the superframe here and
+        // accept the expansion atomically; if the endpoint queue cannot hold
+        // every segment, the connection remains retryable exactly as though
+        // the physical interface had declined the original frame.
+        guard let segments = tcpSoftwareSegments(egress.bytes, segmentSize: Int(egress.tcpSegmentSize))
+        else { return false }
+        batch = segments.map {
+          NetEgress(
+            connection: egress.connection, bytes: $0, notBefore: egress.notBefore,
+            flow: egress.flow, background: egress.background)
+        }
+      }
+      guard tunnel.canEnqueueAll(batch) else { return false }
+      for packet in batch {
+        let segmentedExpansion = batch.count > 1
+        guard tunnel.enqueue(
+          packet,
+          finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
           finishUdpChecksum: checksumSeed && pump.udpChecksumOffload)
-      else { return false }
+        else { return false }
+      }
       tunnels[koid] = tunnel
       markSignalDirty(koid)
       return true
@@ -2571,6 +2595,12 @@ public final class NetWorker {
       let v4 = egress.bytes[0] == 0x45
       let proto = v4 ? egress.bytes[9] : egress.bytes[6]
       if checksumSeed, proto == 6, pump.tcpChecksumOffload { offloads |= 1 }
+      if proto == 6, egress.tcpSegmentSize > 0,
+        pump.tcpSegmentationFrameBytes >= egress.bytes.count
+      {
+        offloads |= 2
+        segmentSize = egress.tcpSegmentSize
+      }
       if proto == 17 {
         if checksumSeed, pump.udpChecksumOffload { offloads |= 1 }
         // Segmentation marking is exact for the same reason as checksum:
