@@ -27,18 +27,22 @@ Files at the top:
   is validated in batches instead. An hourly batch diffs the newest
   reachable green scheduled or manual validation checkpoint on the same
   branch to the current head: a checkpoint is accepted only when GitHub's
-  comparison API proves the tested head descends from it, green runs left
-  behind on rewritten mirror history are skipped, and a tested head already
-  interior to a range a newer green batch validated yields a deliberately
-  empty validation range rather than repeating validation the checkpoint
-  chain already provides; a failed hourly batch is never a checkpoint, so
+  comparison API proves the tested head descends from it, and green runs
+  left behind on rewritten mirror history are skipped. When the comparison
+  instead proves the tested head is an ancestor of a newer green run's head,
+  that newer endpoint validation is not evidence for the older tree: net
+  diffs can hide content that later changed again or was reverted, so the
+  scan continues to an older green checkpoint this head descends from and
+  the late batch still validates its own range rather than passing as a
+  no-op. A failed hourly batch is never a checkpoint, so
   its range remains inside the next delta. Before the first green checkpoint
   the chain restarts from the parent of the oldest scheduled or manual batch
   found in the bounded scan of GitHub's batch history, so a failed first
   batch remains inside every later range; only when no earlier batch is
   visible does a genuinely first batch bootstrap from the tested commit's
   parent. If that checkpoint scan cannot be completed, detection treats
-  every package as dirty rather than risking an unvalidated gap. Pull-request validation
+  every package as dirty rather than risking an unvalidated gap.
+  Pull-request validation
   diffs the checked-out merge commit against its first parent when the
   checkout really is a merge commit, so a base branch that advanced after
   the event cannot pull unrelated base changes into the range; a non-merge
@@ -84,7 +88,8 @@ Files at the top:
   reuses its newest generation without saving a duplicate; a changed input
   may seed from the newest generation for the same package and toolchain.
   When external dependency resolution is not pinned in the checkout, or a
-  manifest interpolates a local dependency path the static graph cannot fingerprint,
+  manifest interpolates a local dependency path the static graph cannot
+  fingerprint,
   same-input reuse is disabled so an invisible input cannot hide in the cache.
   A restore that fails outright discards any partially extracted `.build`
   tree before compiling and forces a replacement generation after the clean
@@ -93,8 +98,13 @@ Files at the top:
   a compile failure with incremental-cache corruption signatures is rebuilt
   once from a clean tree. Every run is independent: no concurrency group
   retires a queued or in-flight validation, matrix fan-out bounds only how
-  many legs run at once, and every job carries a bounded timeout. Transient
-  network loss is isolated from source verdicts rather than ignored:
+  many legs run at once, and every job carries a bounded timeout. Detection
+  enforces that uncancelled shape before choosing a validation base: a
+  workflow or job concurrency key, a job without a bounded timeout or a
+  matrix without an explicit `fail-fast: false` fails the run, so
+  cancellation cannot silently re-enter while green checkpoint evidence
+  continues to depend on complete verdicts. Transient network loss is
+  isolated from source verdicts rather than ignored:
   checkouts and artifact uploads retry once, compile and test failures with
   SwiftPM dependency-fetch outage signatures retry once, and validation-base
   fetches are bounded and retried before an everything-dirty fallback is
@@ -151,6 +161,6 @@ Files at the top:
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
 - `RELEASES.md`: the release policy: CI publication gates, Tarwin train
-  layout, metadata and served-mirror validation, package versions and
-  release-note rotation.
+  layout, pre-upload mirror staging, metadata and served-mirror validation,
+  package versions and release-note rotation.
 - `GITHUB_MIRROR_ALLOW_LIST.txt`: what this mirror publishes.
