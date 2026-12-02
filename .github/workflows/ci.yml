@@ -21,9 +21,13 @@ on:
 permissions:
   contents: read
 
+# On main a run always finishes: the mirror pushes every landing, and
+# cancelling would leave main untested. GitHub keeps one run going plus the
+# newest waiting, so main's latest state is always tested. A pull request's
+# older runs are cancelled by its newer pushes.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   detect:

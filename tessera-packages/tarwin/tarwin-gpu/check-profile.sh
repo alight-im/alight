@@ -34,6 +34,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/Sources/TarwinGPU/Doorbell.swift" \
     "$here/Sources/TarwinGPU/Context.swift" \
     "$here/Sources/TarwinGPU/Resources.swift" \
+    "$here/Sources/TarwinGPU/Sharing.swift" \
     "$here/Sources/TarwinGPU/UserQueue.swift" \
     -o "$out/$target-critical.o"
 done

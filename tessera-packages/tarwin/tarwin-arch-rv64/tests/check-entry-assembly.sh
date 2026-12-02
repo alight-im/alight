@@ -13,6 +13,7 @@ defined="$out/defined"
 llvm-nm --defined-only "$out/Entry.o" >"$defined"
 for symbol in \
   tarwin_rv64_kernel_entry \
+  tarwin_rv64_secondary_entry \
   tarwin_rv64_context_init \
   tarwin_rv64_context_switch \
   tarwin_rv64_trap_entry \
@@ -148,5 +149,59 @@ test "$(grep -c 'vmv[.]v[.]i v24, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")"
 # Kernel entry and both trap-return paths explicitly enable supervisor FS/VS
 # before eager state access; user enablement remains the frame's sstatus.
 test "$(grep -c 'li t5, 0x6600' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+# Boot-hart and secondary-hart entries both enable user-mode CFI (senvcfg
+# LPE|SSE = 0xc) before any kernel code runs on the hart, per Tarwin §6.7.
+test "$(grep -c 'csrs senvcfg, t0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+test "$(grep -c 'li t0, 0xc' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+# The secondary-hart veneer validates its boot block before the translation
+# switch, fences exactly once after the satp write, and transfers control with
+# one register jump whose target is the kernel-virtual bootstrap entry.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+start = text.index('tarwin_rv64_secondary_entry:')
+end = text.index('tarwin_rv64_context_init:')
+body = text[start:end]
+lines = []
+incomment = False
+for raw in body.splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    # Drop C-style comment lines before inspecting the instruction stream.
+    while line:
+        if incomment:
+            close = line.find('*/')
+            if close < 0:
+                line = ''
+                break
+            line = line[close + 2:].strip()
+            incomment = False
+            continue
+        openat = line.find('/*')
+        if openat < 0:
+            break
+        close = line.find('*/', openat)
+        if close < 0:
+            line = line[:openat].strip()
+            incomment = True
+            break
+        line = (line[:openat] + ' ' + line[close + 2:]).strip()
+    if line:
+        lines.append(line)
+satp = lines.index('csrw satp, t0')
+if lines[satp + 1] != 'sfence.vma':
+    raise SystemExit('secondary veneer satp write is not immediately fenced')
+jump = lines.index('jr t4')
+if any(not (l.endswith(':') or l.startswith('.')) for l in lines[jump + 1:]):
+    raise SystemExit('instructions follow the secondary veneer virtual jump')
+if body.count('tarwin_rv64_bad_boot') < 7:
+    raise SystemExit('secondary veneer is missing boot-block validation')
+# Nothing after the fence may touch memory through a boot-block load: the
+# identity-mapped tail must carry kernel-virtual state in registers alone.
+tail = lines[satp + 2:]
+if any(l.startswith(('ld ', 'lw ', 'sd ', 'sw ')) for l in tail):
+    raise SystemExit('secondary veneer loads or stores after the satp fence')
+PY
 
 echo "rv64 entry assembly: cross-assembled and link boundary checked"

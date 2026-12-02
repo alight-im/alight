@@ -1,4 +1,4 @@
-public enum KernelCategory: UInt8 {
+public enum KernelCategory: UInt8, Sendable {
   case boot, sched, vm, alloc, ipc, loader, security, device, block, trfs, net, gpu, hypervisor,
     power, thermal, probe, panic
 }
