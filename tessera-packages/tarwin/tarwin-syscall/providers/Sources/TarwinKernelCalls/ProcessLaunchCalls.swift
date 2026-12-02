@@ -15,11 +15,11 @@ public enum ProcessLaunchOutcome {
 
 /// Kernel boundary for Process.launch. The implementation resolves the
 /// executable node (Read | Execute), the optional job handle and the port,
-/// copies and validates the StartupEntry list — tags 1...2 and 15...4095 are
-/// not the parent's to supply — moves the entry handles, and routes the
-/// request to the Launcher. The provider validates the wire shape and the
-/// user ranges before any of that, and copies the fixed 64-byte options
-/// struct itself.
+/// moves the handles in the provider's copied StartupEntry snapshot, and
+/// routes the request to the Launcher. The provider validates the wire shape
+/// and user ranges, copies the fixed 64-byte options struct, and copies and
+/// validates the entry list — tags 1...2 and 15...4095 are not the parent's
+/// to supply — before any of that.
 public protocol ProcessLaunchContext {
   var userRange: Range<UInt64> { get }
   mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
@@ -31,9 +31,16 @@ public protocol ProcessLaunchContext {
   /// with the copied job value before copying variable-length user input or
   /// submitting the launch.
   mutating func preflight(executable: UInt64, job: UInt64, port: UInt64) -> ProcessLaunchOutcome?
+  /// `initialEntries` is the exact copied wire list, `initialCount * 16`
+  /// bytes long, with tags already validated. It is valid only for this call:
+  /// the implementation must synchronously move the entry handles and copy any
+  /// other fields it needs before returning submission or failure. A result
+  /// other than `.submitted` means submission never happened, so every entry
+  /// handle must still be in the caller's table; `.submitted` means each one
+  /// was moved exactly once.
   mutating func launch(
     executable: UInt64, name: UnsafeRawBufferPointer, arguments: UInt64,
-    initialHandles: UInt64, initialCount: UInt32, flags: UInt32, job: UInt64,
+    initialEntries: UnsafeRawBufferPointer, initialCount: UInt32, flags: UInt32, job: UInt64,
     stackSize: UInt64, port: UInt64, key: UInt64
   ) -> ProcessLaunchOutcome
 }
@@ -113,24 +120,36 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     if let failure = context.preflight(executable: words[0], job: fields.job, port: words[2]) {
       return Self.preflightError(failure)
     }
-    var nameStorage = InlineArray<64, UInt8>(repeating: 0)
-    return withUnsafeMutableBytes(of: &nameStorage) { raw in
-      let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
-      guard context.readBytes(from: fields.nameAddress, into: scratch) else { return Self.error(1) }
-      switch context.launch(
-        executable: words[0], name: UnsafeRawBufferPointer(scratch), arguments: fields.arguments,
-        initialHandles: fields.initialHandles, initialCount: fields.initialCount, flags: flags,
-        job: fields.job, stackSize: fields.stackSize, port: words[2], key: words[3]
-      ) {
-      case .submitted: return CallResult()
-      case .invalidArgument: return Self.error(1)
-      case .invalidHandle: return Self.error(2)
-      case .wrongType: return Self.error(3)
-      case .accessDenied: return Self.error(4)
-      case .notEntitled: return Self.error(5)
-      case .notFound: return Self.error(20)
-      case .quotaExceeded: return Self.error(32)
-      case .outOfMemory: return Self.error(30)
+    // Copy the entries once, after all handle authority has been proved. The
+    // launch boundary consumes this snapshot synchronously, so a user thread
+    // racing writes to the source array cannot change the tag or handle values
+    // after validation. EX-125 bounds the snapshot at 4 KiB.
+    var entryStorage = InlineArray<4096, UInt8>(repeating: 0)
+    return withUnsafeMutableBytes(of: &entryStorage) { entriesRaw in
+      let entryBytes = Int(initialCount64) * 16
+      let entries = UnsafeMutableRawBufferPointer(rebasing: entriesRaw[..<entryBytes])
+      guard context.readBytes(from: fields.initialHandles, into: entries),
+        validParentStartupEntries(UnsafeRawBufferPointer(entries))
+      else { return Self.error(1) }
+      var nameStorage = InlineArray<64, UInt8>(repeating: 0)
+      return withUnsafeMutableBytes(of: &nameStorage) { raw in
+        let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
+        guard context.readBytes(from: fields.nameAddress, into: scratch) else { return Self.error(1) }
+        switch context.launch(
+          executable: words[0], name: UnsafeRawBufferPointer(scratch), arguments: fields.arguments,
+          initialEntries: UnsafeRawBufferPointer(entries), initialCount: fields.initialCount, flags: flags,
+          job: fields.job, stackSize: fields.stackSize, port: words[2], key: words[3]
+        ) {
+        case .submitted: return CallResult()
+        case .invalidArgument: return Self.error(1)
+        case .invalidHandle: return Self.error(2)
+        case .wrongType: return Self.error(3)
+        case .accessDenied: return Self.error(4)
+        case .notEntitled: return Self.error(5)
+        case .notFound: return Self.error(20)
+        case .quotaExceeded: return Self.error(32)
+        case .outOfMemory: return Self.error(30)
+        }
       }
     }
   }

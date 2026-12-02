@@ -131,6 +131,43 @@ private func compileBoundArtifact(
   #expect(signCalls == 0 && imageWrites == 0 && signatureWrites == 0)
 }
 
+@Test func artifactMissingCompilerModeEvidenceCannotReachCompileEvenWithARecomputedBinding() throws {
+  let fixture = try #require(makeBindingFixture(terms: [.definedScalar], maps: []))
+  let modes = [
+    ProbeVerificationArtifactLayout.requiredCompilerModes ^ ProbeVerificationArtifactLayout.embeddedSwiftMode,
+    ProbeVerificationArtifactLayout.requiredCompilerModes ^ ProbeVerificationArtifactLayout.strictConcurrencyMode,
+    ProbeVerificationArtifactLayout.requiredCompilerModes ^ ProbeVerificationArtifactLayout.kernelCodeModel,
+    ProbeVerificationArtifactLayout.requiredCompilerModes | 8,
+  ]
+  for mode in modes {
+    var artifact = fixture.bound
+    artifact[5] = mode
+    let rebound = try #require(
+      probeCompileBindingDigest(
+        artifactLength: fixture.unboundLength, artifactByte: { artifact[Int($0)] },
+        hook: .tracepoint, hookIdentifier: 77,
+        maps: [], architecture: .x64, train: bindingTrain, hardening: bindingHardening,
+        codeBytes: UInt64(bindingCode.count), codeByte: { bindingCode[Int($0)] }, entryOffset: 3))
+    var index: UInt64 = 0
+    while index < ProbeVerificationArtifactLayout.bindingBytes {
+      artifact[Int(fixture.unboundLength + index)] = rebound.byte(index)
+      index += 1
+    }
+
+    var signCalls = 0
+    var imageWrites = 0
+    var signatureWrites = 0
+    let result = compileBoundArtifact(
+      artifact, maps: [],
+      signCalls: &signCalls, imageWrites: &imageWrites, signatureWrites: &signatureWrites)
+    guard case .artifactInvalid = result else {
+      Issue.record("artifact without the complete kernel-probe compiler profile reached compile/sign")
+      return
+    }
+    #expect(signCalls == 0 && imageWrites == 0 && signatureWrites == 0)
+  }
+}
+
 @Test func compileBindingMismatchNeverReachesEmissionOrSigning() throws {
   let fixture = try #require(makeBindingFixture())
   let shape = ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)

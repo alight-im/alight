@@ -94,12 +94,12 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     message: ServiceMessage, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> Bool {
-    guard let open = channel.serviceOpen(openService) else { return false }
-    if !open {
-      _ = cancel(peerClosed: true, now: now, cpu: &cpu)
-      return false
-    }
-    if expire(now, cpu: &cpu) { return false }
+    guard let open = channel.serviceOpen(openService), open else { return false }
+    // Deadline and peer death have their own exactly-once owners. If either
+    // has already become observable, this reply is merely late: leave the
+    // donation live so the expiry or close drain can consume it, revoke the
+    // loan and produce the caller's terminal completion exactly once.
+    guard deadline == .max || now < deadline else { return false }
     var next = call
     guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
       sender.owns(serverTable), next.reply(transaction, cpu.running, now),

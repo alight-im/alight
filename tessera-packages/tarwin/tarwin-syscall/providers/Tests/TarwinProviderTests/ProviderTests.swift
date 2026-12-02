@@ -1484,7 +1484,7 @@ final class ProviderTests: XCTestCase {
       var jobPreflightOutcome: ProcessLaunchOutcome = .accessDenied
       var outcome: ProcessLaunchOutcome = .submitted
       var preflights: [(UInt64, UInt64, UInt64)] = []
-      var launches: [(UInt64, String, UInt64, UInt64, UInt32, UInt32, UInt64, UInt64, UInt64, UInt64)] = []
+      var launches: [(UInt64, String, UInt64, [UInt8], UInt32, UInt32, UInt64, UInt64, UInt64, UInt64)] = []
       func readBytes(from address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
         if faultReads { return false }
         let offset = Int(address - userRange.lowerBound)
@@ -1498,13 +1498,27 @@ final class ProviderTests: XCTestCase {
       }
       func launch(
         executable: UInt64, name: UnsafeRawBufferPointer, arguments: UInt64,
-        initialHandles: UInt64, initialCount: UInt32, flags: UInt32, job: UInt64,
+        initialEntries: UnsafeRawBufferPointer, initialCount: UInt32, flags: UInt32, job: UInt64,
         stackSize: UInt64, port: UInt64, key: UInt64
       ) -> ProcessLaunchOutcome {
         launches.append((executable, String(decoding: UnsafeBufferPointer(
           start: name.baseAddress?.assumingMemoryBound(to: UInt8.self), count: name.count), as: UTF8.self),
-          arguments, initialHandles, initialCount, flags, job, stackSize, port, key))
+          arguments, Array(initialEntries), initialCount, flags, job, stackSize, port, key))
         return outcome
+      }
+      func writeEntryTag(_ tag: UInt32, index: Int) {
+        let at = Int(0x3000 - userRange.lowerBound) + index * 16
+        for byte in 0..<4 { memory[at + byte] = UInt8(truncatingIfNeeded: tag >> (byte * 8)) }
+      }
+      func writeEntries() {
+        for index in 0..<256 {
+          let at = Int(0x3000 - userRange.lowerBound) + index * 16
+          writeEntryTag(UInt32(4096 + index), index: index)
+          let handle = UInt64(0x5000 + index)
+          for byte in 0..<8 {
+            memory[at + 8 + byte] = UInt8(truncatingIfNeeded: handle >> (byte * 8))
+          }
+        }
       }
       func writeOptions(
         nameAddress: UInt64 = 0x2000, nameCount: UInt64 = 5, arguments: UInt64 = 0,
@@ -1524,6 +1538,7 @@ final class ProviderTests: XCTestCase {
     }
     var calls = ProcessLaunchCalls(context: Context())
     calls.context.writeOptions()
+    calls.context.writeEntries()
     func invoke(_ words: [UInt64]) -> CallResult {
       words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.processLaunch, words: $0) }
     }
@@ -1568,6 +1583,16 @@ final class ProviderTests: XCTestCase {
     calls.context.faultReads = false
     XCTAssertTrue(calls.context.launches.isEmpty)
 
+    // Startup tags 1...2 and 15...4095 are not the parent's to supply, and
+    // zero is not a tag. The provider rejects the copied wire entry before
+    // the launch boundary can move its handle.
+    for tag in [UInt32(0), 1, 2, 15, 4095] {
+      calls.context.writeEntryTag(tag, index: 0)
+      XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 1)
+    }
+    calls.context.writeEntryTag(4096, index: 0)
+    XCTAssertTrue(calls.context.launches.isEmpty)
+
     // A valid launch passes every field through.
     calls.context.writeOptions(arguments: 44, initialCount: 3, flags: 5, job: 55, stackSize: 65536)
     XCTAssertEqual(invoke([11, 0x1000, 22, 33]).status, 0)
@@ -1576,7 +1601,10 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(got.0, 11)
     XCTAssertEqual(got.1, "child")
     XCTAssertEqual(got.2, 44)
-    XCTAssertEqual(got.3, 0x3000)
+    XCTAssertEqual(got.3.count, 48)
+    XCTAssertEqual(Array(got.3[0..<4]), [0, 16, 0, 0])
+    XCTAssertEqual(Array(got.3[8..<12]), [0, 80, 0, 0])
+    XCTAssertEqual(Array(got.3[16..<20]), [1, 16, 0, 0])
     XCTAssertEqual(got.4, 3)
     XCTAssertEqual(got.5, 5)
     XCTAssertEqual(got.6, 55)
