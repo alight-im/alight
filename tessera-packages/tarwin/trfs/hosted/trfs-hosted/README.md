@@ -32,11 +32,15 @@ public API.
   `.exFat` mount such an image before constructing its A.5 ring server;
   malformed media constructs no server rather than answering a request from
   a partial mount. `HostedRemovableProbe` scans the image as a whole medium,
-  an MBR disk or an authenticated primary GPT, in disk order, and
-  `HostedRemovableServer.mount` mounts the first valid FAT or exFAT range it
-  finds. A malformed or overlapping table never falls through to interpreting
-  its bytes as a whole-disk file system, and a malformed candidate constructs
-  no partial server before a later valid partition is tried.
+  an MBR disk or an authenticated primary GPT, in disk order.
+  `HostedRemovableServer.mount` mounts either the first valid FAT or exFAT
+  range or, through its `volume:` form, exactly one previously probed range.
+  The exact form re-authenticates source entry, offset, length and format
+  against the live table, so a composition can start one server per chosen
+  partition without a shifted table silently mounting different bytes. A
+  malformed or overlapping table never falls through to interpreting its
+  bytes as a whole-disk file system, and a malformed candidate constructs no
+  partial server before a later valid partition is tried.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the
