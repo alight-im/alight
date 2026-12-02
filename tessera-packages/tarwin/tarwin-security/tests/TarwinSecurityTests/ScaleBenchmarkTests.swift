@@ -288,9 +288,10 @@ final class ScaleBenchmarkTests: XCTestCase {
           userRange: user, userAddress: 0x2000,
           kernelRange: kernel, kernelAddress: 0x1_0000_1000,
           byteCount: bytes,
+          maskInterrupts: { true },
           openAccess: { false },
           copyBytes: { true },
-          closeAccess: { _ in })
+          closeAccess: { _ in }, restoreInterrupts: { _ in })
         if outcome == .copied { copied += 1 }
       }
       XCTAssertEqual(copied, 1_000_000)
