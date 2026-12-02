@@ -434,6 +434,194 @@ final class SystemSleepTests: XCTestCase {
     }
   }
 
+  func testPlatformSuspendSequencesSecondaryMemoryAndBootCPU() {
+    let p = PinnedGate()
+    withWakeLocks(0) { locks in
+      withSystemSleep(
+        nodes: 2, dependencies: [.init(dependent: 0, provider: 1)], gate: p.gate
+      ) { c, alarms in
+        guard case .admitted(let token) = c.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, now: 0,
+          expired: { _ in XCTFail() })
+        else {
+          XCTFail()
+          return
+        }
+        var trace: [String] = []
+        let result = c.suspendWithPlatform(
+          token,
+          arm: { _, _ in
+            trace.append("arm")
+            return true
+          },
+          sleep: {
+            trace.append("down\($0)")
+            return true
+          },
+          resume: {
+            trace.append("up\($0)")
+            return true
+          },
+          disarmAndDrain: { _ in
+            trace.append("drain")
+            return true
+          },
+          parkSecondaryCPUs: { mode, armedToken in
+            XCTAssertEqual(mode, .suspendToIdle)
+            XCTAssertEqual(armedToken, token)
+            trace.append("secondary-down")
+            return true
+          },
+          prepareMemorySelfRefresh: {
+            trace.append("memory-prepare")
+            return true
+          },
+          parkBootCPU: { _, armedToken in
+            trace.append("boot-idle")
+            XCTAssertTrue(p.gate.pointee.signal(armedToken, cause: .timer) {})
+          },
+          finishMemorySelfRefresh: { trace.append("memory-finish") },
+          resumeSecondaryCPUs: { trace.append("secondary-up") })
+        XCTAssertEqual(result, .finished(.wake(.timer)))
+        XCTAssertEqual(
+          trace,
+          [
+            "arm", "down0", "down1", "secondary-down", "memory-prepare", "boot-idle",
+            "memory-finish", "secondary-up", "up1", "up0", "drain",
+          ])
+      }
+    }
+  }
+
+  func testPlatformSuspendRefusalsDoNotParkOrSkipRecovery() {
+    let p = PinnedGate()
+    withWakeLocks(0) { locks in
+      withSystemSleep(
+        nodes: 2, dependencies: [.init(dependent: 0, provider: 1)], gate: p.gate
+      ) { c, alarms in
+        func admitCycle() -> UInt64? {
+          guard case .admitted(let token) = c.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, now: 0,
+            expired: { _ in XCTFail() })
+          else { return nil }
+          return token
+        }
+
+        // Secondary-park refusal is before any platform effect: memory is not
+        // entered, the boot CPU is not idled and devices resume in reverse order.
+        guard let secondaryToken = admitCycle() else {
+          XCTFail()
+          return
+        }
+        var trace: [String] = []
+        var result = c.suspendWithPlatform(
+          secondaryToken,
+          arm: { _, _ in true },
+          sleep: {
+            trace.append("down\($0)")
+            return true
+          },
+          resume: {
+            trace.append("up\($0)")
+            return true
+          },
+          disarmAndDrain: { _ in true },
+          parkSecondaryCPUs: { _, _ in
+            trace.append("secondary-refused")
+            return false
+          },
+          prepareMemorySelfRefresh: {
+            trace.append("memory-prepare")
+            return true
+          },
+          parkBootCPU: { _, _ in trace.append("boot-idle") },
+          finishMemorySelfRefresh: { trace.append("memory-finish") },
+          resumeSecondaryCPUs: { trace.append("secondary-up") })
+        XCTAssertEqual(result, .finished(.platformRefused))
+        XCTAssertEqual(trace, ["down0", "down1", "secondary-refused", "up1", "up0"])
+
+        // Memory-preparation refusal happens after secondaries are parked, so they
+        // are restored before device rollback; the boot CPU still never idles.
+        guard let memoryToken = admitCycle() else {
+          XCTFail()
+          return
+        }
+        trace.removeAll()
+        result = c.suspendWithPlatform(
+          memoryToken,
+          arm: { _, _ in true },
+          sleep: {
+            trace.append("down\($0)")
+            return true
+          },
+          resume: {
+            trace.append("up\($0)")
+            return true
+          },
+          disarmAndDrain: { _ in true },
+          parkSecondaryCPUs: { _, _ in
+            trace.append("secondary-down")
+            return true
+          },
+          prepareMemorySelfRefresh: {
+            trace.append("memory-prepare-refused")
+            return false
+          },
+          parkBootCPU: { _, _ in trace.append("boot-idle") },
+          finishMemorySelfRefresh: { trace.append("memory-finish") },
+          resumeSecondaryCPUs: { trace.append("secondary-up") })
+        XCTAssertEqual(result, .finished(.platformRefused))
+        XCTAssertEqual(
+          trace,
+          ["down0", "down1", "secondary-down", "memory-prepare-refused", "secondary-up", "up1", "up0"])
+      }
+    }
+  }
+
+  func testWakeRacingSecondaryParkTakesWakePathBeforeMemory() {
+    let p = PinnedGate()
+    withWakeLocks(0) { locks in
+      withSystemSleep(
+        nodes: 1, dependencies: [], gate: p.gate
+      ) { c, alarms in
+        guard case .admitted(let token) = c.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, now: 0,
+          expired: { _ in XCTFail() })
+        else {
+          XCTFail()
+          return
+        }
+        var trace: [String] = []
+        let result = c.suspendWithPlatform(
+          token,
+          arm: { _, _ in true },
+          sleep: {
+            trace.append("down\($0)")
+            return true
+          },
+          resume: {
+            trace.append("up\($0)")
+            return true
+          },
+          disarmAndDrain: { _ in true },
+          parkSecondaryCPUs: { _, armedToken in
+            trace.append("secondary-refused")
+            XCTAssertTrue(p.gate.pointee.signal(armedToken, cause: .interrupt) {})
+            return false
+          },
+          prepareMemorySelfRefresh: {
+            trace.append("memory-prepare")
+            return true
+          },
+          parkBootCPU: { _, _ in trace.append("boot-idle") },
+          finishMemorySelfRefresh: { trace.append("memory-finish") },
+          resumeSecondaryCPUs: { trace.append("secondary-up") })
+        XCTAssertEqual(result, .finished(.wake(.interrupt)))
+        XCTAssertEqual(trace, ["down0", "secondary-refused", "up0"])
+      }
+    }
+  }
+
   func testFiniteHostSuspendCyclesAndPartialArmingFailures() {
     let p = PinnedGate()
     withWakeLocks(0) { locks in

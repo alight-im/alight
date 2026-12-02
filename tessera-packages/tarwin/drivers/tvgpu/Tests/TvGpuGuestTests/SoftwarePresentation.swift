@@ -145,11 +145,11 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
     guard let guest = TvGpuGuestEndpoint.initialize(
       commandMemory: UnsafeMutableRawBufferPointer(start: commandMemory, count: commandBytes),
       receiptMemory: UnsafeMutableRawBufferPointer(start: receiptMemory, count: receiptBytes),
-      commandCapacity: 64, receiptCapacity: 64),
+      negotiation: tvGpuTestNegotiation()!),
       var device = TvGpuDeviceEndpoint(
         openingCommandMemory: UnsafeMutableRawBufferPointer(start: commandMemory, count: commandBytes),
         receiptMemory: UnsafeMutableRawBufferPointer(start: receiptMemory, count: receiptBytes),
-        commandCapacity: 64, receiptCapacity: 64),
+        negotiation: tvGpuTestNegotiation()!),
       let grant = MosaicGrant(
         client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 4, height: 4,
         chargedBytes: 4 * 4 * 4),

@@ -93,6 +93,10 @@ public enum DeviceKitLogPayload: Equatable, Sendable {
   case restart(
     cause: DeviceKitRestartCause, durationMilliseconds: UInt64, ordinal: UInt32)
   case restartBudgetExhausted(cause: DeviceKitRestartCause, failures: Int)
+  /// A committed replacement of the active device-policy override set of
+  /// section 6.5. Both sides are carried because clearing policy is as
+  /// security- and behavior-significant as installing it.
+  case matchOverrideChange(previous: MatchOverridePolicy?, current: MatchOverridePolicy?)
 }
 
 /// One structured manager event. The transport supplies the timestamp and

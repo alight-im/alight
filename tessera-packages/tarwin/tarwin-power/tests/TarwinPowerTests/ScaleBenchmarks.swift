@@ -350,10 +350,15 @@ final class PowerScaleBenchmarkTests: XCTestCase {
                   failures &+= 1
                   return
                 }
-                if sleep.suspend(
+                if sleep.suspendWithPlatform(
                   token,
-                  arm: { _, _ in true }, sleep: { _ in true }, park: { _, _ in },
-                  resume: { _ in true }, disarmAndDrain: { _ in true })
+                  arm: { _, _ in true }, sleep: { _ in true },
+                  resume: { _ in true }, disarmAndDrain: { _ in true },
+                  parkSecondaryCPUs: { _, _ in true },
+                  prepareMemorySelfRefresh: { true },
+                  parkBootCPU: { _, _ in },
+                  finishMemorySelfRefresh: {},
+                  resumeSecondaryCPUs: {})
                   != .finished(.platformReturned)
                 { failures &+= 1 }
               }

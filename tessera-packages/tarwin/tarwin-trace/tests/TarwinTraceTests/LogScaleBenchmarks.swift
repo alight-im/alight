@@ -33,7 +33,10 @@ private func benchmarkNanoseconds() -> UInt64 {
     return
   }
 
-  var producer = KernelLogProducer(capacity: 64)
+  guard var producer = KernelLogProducer(capacity: 64) else {
+    Issue.record("kernel log producer")
+    return
+  }
   let iterations = 160_000
   let batch = 20_000
   var batchTimes: [UInt64] = []

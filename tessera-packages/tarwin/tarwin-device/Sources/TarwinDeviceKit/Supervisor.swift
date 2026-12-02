@@ -17,9 +17,10 @@ public enum MatchOverride: Equatable, Sendable {
 }
 
 /// Apply overrides to the ranked candidate list (section 6.5): exclusions
-/// are removed; a pin selects exactly the pinned driver when it is installed
-/// and matches at all; prefer-generic reverses the vendor advantage by
-/// ranking non-vendor candidates first within the same specificity.
+/// are removed; a pin selects exactly the pinned driver and leaves no
+/// fallback when that driver is absent, excluded or non-matching;
+/// prefer-generic reverses the vendor advantage by ranking non-vendor
+/// candidates first within the same specificity.
 public func applyOverrides(
   _ candidates: [MatchCandidate], overrides: [MatchOverride]
 ) -> [MatchCandidate] {
@@ -30,10 +31,11 @@ public func applyOverrides(
     }
   }
   for o in overrides {
-    if case .pin(let p, let d) = o,
-      let pinned = result.first(where: { $0.package == p && $0.driver == d })
-    {
-      return [pinned]
+    if case .pin(let p, let d) = o {
+      // A pin is an exact device-policy binding, not a preference. When the
+      // pinned driver is absent, excluded or does not match, no other driver
+      // may silently take the node instead.
+      return result.filter { $0.package == p && $0.driver == d }
     }
   }
   if overrides.contains(.preferGeneric) {

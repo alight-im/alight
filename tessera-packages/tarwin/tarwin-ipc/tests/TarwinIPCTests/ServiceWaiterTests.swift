@@ -700,4 +700,49 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(active.count, 0)
   }
 
+  /// Only an oversized valid request may use the channel fallback. A
+  /// response-shaped message submitted as a request is invalid at the service
+  /// boundary: it must not be queued as undrainable ordinary input, consume
+  /// the parked server, or reserve an active-call slot.
+  func testTrackedSubmitRejectsMalformedRequestInsteadOfQueueingIt() {
+    let fixture = WaiterFixture()
+    var cpu = cpuWithServerAndClient()
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 36, deadline: .max, now: 1, cpu: &cpu,
+        waiters: &waiters, message: wireReplyMessage(36), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .failed(.invalidArgument))
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(waiters.count, 1)
+    XCTAssertNil(fixture.pair.peek(at: .b))
+
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 37, deadline: .max, now: 2, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(37), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .direct)
+    XCTAssertEqual(
+      active.cancelNextForServer(1, now: 3, cpu: &cpu), .cancelled(transaction: 37))
+    XCTAssertEqual(active.count, 0)
+  }
+
 }

@@ -103,6 +103,11 @@ public struct DeviceKitRegistry {
   // immutable once inserted, so removal ordering can follow only the subtree
   // it answers rather than rebuilding adjacency by scanning every device.
   private var providerChildrenIndex: [UInt64: Set<UInt64>] = [:]
+  // Active device-policy overrides by boot node identifier. They are bounded
+  // per node and disappear with the node, so registry memory follows live
+  // devices rather than accumulating hot-plug history. The external policy
+  // store owns cross-boot persistence and reinstalls policy for a replacement.
+  private var matchOverridePolicies: [UInt64: MatchOverridePolicy] = [:]
   private var nextWatch: UInt64 = 1
   private let nodeLimit: Int
   private let watchLimit: Int
@@ -268,6 +273,40 @@ public struct DeviceKitRegistry {
     nodes[id] = record
     publishMutation(.changed(record.info), before: before, after: record.info)
     return nil
+  }
+
+  /// Atomically replace the section 6.5 override set recorded for one active
+  /// node. The shell supplies policy already attributed to the device maker's
+  /// certified-device policy or to the developer-mode user; this boundary
+  /// validates shape, commits the complete replacement and emits its mandatory
+  /// registry log record. An empty set clears the record. Replaying the exact
+  /// current policy is an idempotent no-op rather than a second audit event.
+  public mutating func setMatchOverrides(
+    node id: UInt64, origin: MatchOverrideOrigin, overrides: [MatchOverride]
+  ) -> MatchOverrideRejection? {
+    guard let info = nodes[id]?.info, info.state != .removed else { return .unknownNode }
+    if let rejection = validateMatchOverrides(overrides) { return rejection }
+    let previous = matchOverridePolicies[id]
+    let current = overrides.isEmpty ? nil : MatchOverridePolicy(origin: origin, overrides: overrides)
+    guard current != previous else { return nil }
+    matchOverridePolicies[id] = current
+    reportLog(
+      DeviceKitLogEvent(
+        category: .match, level: .info, node: info.id, stableID: info.stableID,
+        payload: .matchOverrideChange(previous: previous, current: current)))
+    return nil
+  }
+
+  /// The complete active override policy for one node. The small bounded
+  /// array is copied so later registry mutation cannot alter a value already
+  /// handed to matching.
+  public borrowing func matchOverridePolicy(for id: UInt64) -> MatchOverridePolicy? {
+    matchOverridePolicies[id]
+  }
+
+  /// The overrides in application order for `applyOverrides`.
+  public borrowing func matchOverrides(for id: UInt64) -> [MatchOverride] {
+    matchOverridePolicies[id]?.overrides ?? []
   }
 
   /// Validate and register one driver family endpoint. The manager shell
@@ -521,6 +560,7 @@ public struct DeviceKitRegistry {
       // already been deindexed. Drop the node's own adjacency entry as part
       // of the same mutation rather than leaving authority for a gone node.
       providerChildrenIndex[node] = nil
+      matchOverridePolicies[node] = nil
       deindexNode(final)
       publish(.removed(node, record.info.stableID), matching: final)
       reportStateChange(final, from: final.state, to: .removed)

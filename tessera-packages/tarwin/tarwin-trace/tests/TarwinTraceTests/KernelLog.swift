@@ -33,7 +33,10 @@ import Testing
   var filter = KernelLogFilter(defaultLevel: .warning)
   filter.set(.security, minimum: .info)
   filter.set(.gpu, minimum: nil)
-  var log = KernelLogProducer(capacity: 64)
+  guard var log = KernelLogProducer(capacity: 64) else {
+    Issue.record("kernel log producer")
+    return
+  }
   var samples = 0
   var reads = 0
   var stores = 0
@@ -73,7 +76,10 @@ import Testing
 
 @Test func kernelLogWireIsCanonicalAndByteProducerPublishesWholeSlots() {
   let filter = KernelLogFilter(defaultLevel: .trace)
-  var log = KernelLogProducer(capacity: 64)
+  guard var log = KernelLogProducer(capacity: 64) else {
+    Issue.record("kernel log producer")
+    return
+  }
   var slots = [UInt8](repeating: 0xff, count: 64 * Int(KernelLogWireLayout.recordBytes))
   var writes = 0
   var head: UInt64 = 0
@@ -121,7 +127,10 @@ import Testing
 
 @Test func kernelLogDrainValidatesBeforeTailAndHonorsLoggerBackpressure() {
   let filter = KernelLogFilter(defaultLevel: .trace)
-  var producer = KernelLogProducer(capacity: 64)
+  guard var producer = KernelLogProducer(capacity: 64) else {
+    Issue.record("kernel log producer")
+    return
+  }
   var slots = [UInt8](repeating: 0, count: 64 * Int(KernelLogWireLayout.recordBytes))
   var head: UInt64 = 0
   let written = producer.recordBytes(
@@ -226,6 +235,19 @@ private func kernelLogListFilter(
   #expect(enabledFirst?.action(.security, .error) == .enable)
 }
 
+@Test func kernelLogProducerCapacityIsTheKernelRingLimit() {
+  for capacity: UInt64 in [0, 63, 96, 65_537] {
+    switch KernelLogProducer(capacity: capacity) {
+    case .some: Issue.record("invalid kernel log ring capacity accepted")
+    case .none: break
+    }
+  }
+  switch KernelLogProducer(capacity: 65_536) {
+  case .some: break
+  case .none: Issue.record("maximum valid kernel log ring rejected")
+  }
+}
+
 @Test func kernelLogListCompilationRejectsWrongSubsystemMalformedAndUnboundedInput() {
   let entries = [KernelLogListEntry(category: .boot, level: .fault, action: .enable)]
   #expect(
@@ -245,6 +267,28 @@ private func kernelLogListFilter(
       subsystemByte: { KernelLogSubsystem.byte($0) },
       entryCount: 1,
       entry: { _ in nil }) == nil)
+
+  // Full coverage of the 119 outcomes does not make an unreadable trailing
+  // rule disappear: installation consumes the complete bounded input.
+  var allTriples: [KernelLogListEntry] = []
+  for categoryRaw in UInt8(0)..<17 {
+    for levelRaw in UInt8(0)..<7 {
+      guard let category = KernelCategory(rawValue: categoryRaw),
+        let level = KernelLogLevel(rawValue: levelRaw)
+      else {
+        Issue.record("kernel log matrix construction")
+        return
+      }
+      allTriples.append(KernelLogListEntry(category: category, level: level, action: .enable))
+    }
+  }
+  #expect(allTriples.count == 119)
+  #expect(
+    KernelLogFilter(
+      subsystemByteCount: KernelLogSubsystem.byteCount,
+      subsystemByte: { KernelLogSubsystem.byte($0) },
+      entryCount: 120,
+      entry: { index in index < 119 ? allTriples[Int(index)] : nil }) == nil)
 }
 
 @Test func sampledLogListEntriesRecordExactlyOneInSixtyFourWithoutWorkWhenSkipped() {
@@ -259,7 +303,10 @@ private func kernelLogListFilter(
   #expect(filter.records(.net, .debug))
   #expect(filter.action(.net, .debug) == .sample)
 
-  var producer = KernelLogProducer(capacity: 64)
+  guard var producer = KernelLogProducer(capacity: 64) else {
+    Issue.record("kernel log producer")
+    return
+  }
   var timestamps = 0
   var messageReads = 0
   var stores = 0

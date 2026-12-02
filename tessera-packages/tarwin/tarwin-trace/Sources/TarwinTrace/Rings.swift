@@ -96,14 +96,16 @@ public func logEnabled(_ level: UInt64, _ minimum: UInt64) -> Bool { return leve
 // One writer per ring (kernel CPU or user thread). The ring owner keeps 'produced'
 // private. Accessors supply acquire/release and write the whole record before publication.
 // The reader's ticket is untrusted: invalid cursors must not yield a writable pointer.
+// Capacity is immutable and valid by construction at the public producer boundary,
+// so the hit path below checks only cursor fullness, never repeating geometry work.
 struct RingCursor {
   let capacity: UInt64
   var produced: UInt64 = 0
   var dropped: UInt64 = 0
 
   mutating func reserve(_ consumed: UInt64) -> UInt64? {
-    if capacity < 64 || capacity > 65536 || (capacity & (capacity - 1)) != 0 || consumed > produced
-      || produced - consumed >= capacity || produced == 0xffff_ffff_ffff_ffff
+    if consumed > produced || produced - consumed >= capacity
+      || produced == 0xffff_ffff_ffff_ffff
     {
       if dropped < 0xffff_ffff_ffff_ffff { dropped += 1 }
       return nil
@@ -121,7 +123,17 @@ public struct TraceProducer: ~Copyable {
   public var capacity: UInt64 { cursor.capacity }
   public var produced: UInt64 { cursor.produced }
   public var dropped: UInt64 { cursor.dropped }
-  public init(capacity: UInt64) { cursor = RingCursor(capacity: capacity) }
+  // Internal total constructor for producers that have already proven the
+  // section 32 ring geometry. The public initializer performs that proof.
+  init(validatedCapacity capacity: UInt64) {
+    cursor = RingCursor(capacity: capacity)
+  }
+
+  public init?(capacity: UInt64) {
+    guard capacity >= 64, capacity <= 65_536, (capacity & (capacity - 1)) == 0
+    else { return nil }
+    self.init(validatedCapacity: capacity)
+  }
 
   public mutating func push(
     _ record: TraceRecord, _ consumed: UInt64,
@@ -174,7 +186,7 @@ public struct KernelTraceProducer: ~Copyable {
       (capacity & (capacity - 1)) == 0
     else { return nil }
     self.cpu = cpu
-    producer = TraceProducer(capacity: capacity)
+    producer = TraceProducer(validatedCapacity: capacity)
   }
 
   private func rejection(currentCpu: UInt64, _ record: TraceRecord) -> KernelTraceWriteResult? {

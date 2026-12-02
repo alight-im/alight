@@ -126,14 +126,16 @@ public struct KernelLogFilter {
       index += 1
     }
     actions = .init(repeating: 0)
-    var matched: UInt64 = 0
     index = 0
-    while index < entryCount && matched < 119 {
+    while index < entryCount {
+      // Even after all 119 outcomes are known, the bounded control input is
+      // consumed to its end. Otherwise unreadable trailing input would be
+      // accepted merely because redundant earlier rules happened to cover the
+      // matrix.
       guard let rule = entry(index) else { return nil }
       let at = Self.index(rule.category, rule.level)
       if actions[at] & 0x80 == 0 {
         actions[at] = 0x80 | rule.action.rawValue
-        matched += 1
       }
       index += 1
     }
@@ -301,7 +303,9 @@ public struct KernelLogProducer: ~Copyable {
   private var cursor: RingCursor
   private var sampleCounters: InlineArray<119, UInt64>
   public var dropped: UInt64 { cursor.dropped }
-  public init(capacity: UInt64) {
+  public init?(capacity: UInt64) {
+    guard capacity >= 64, capacity <= 65_536, (capacity & (capacity - 1)) == 0
+    else { return nil }
     cursor = RingCursor(capacity: capacity)
     sampleCounters = .init(repeating: 0)
   }

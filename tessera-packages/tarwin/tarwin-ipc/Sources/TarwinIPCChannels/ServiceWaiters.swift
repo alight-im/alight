@@ -1,3 +1,4 @@
+import TarwinIPC
 import TarwinObject
 
 /// Fixed storage for one parked Service.receive thread. Slots are initialized
@@ -186,6 +187,20 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ServiceSubmission<CPU> {
     guard deadline == .max || now < deadline else { return .expired }
+    // Preserve the transport's handle-validation ordering without moving a
+    // handle: a bad list is not hidden by a malformed service header. Then
+    // only an oversized but otherwise valid request may fall back to the
+    // channel. Response-shaped, event-shaped or cross-transaction bytes are
+    // not service requests at all; queueing them would strand the call as
+    // undrainable ordinary input instead of reporting the invalid submission.
+    switch validateChannelHandleNames(message.names, table: sender) {
+    case .allowed: break
+    case .invalidHandle, .wrongType: return .failed(.invalidHandle)
+    case .accessDenied: return .failed(.accessDenied)
+    }
+    guard serviceRequestTransactionValid(message.bytes, transaction: transaction) else {
+      return .failed(.invalidArgument)
+    }
     if let call = directCall(
       service: service, pair: pair, from: end, transaction: transaction,
       deadline: deadline, now: now, cpu: &cpu, message: message, replyTo: area,

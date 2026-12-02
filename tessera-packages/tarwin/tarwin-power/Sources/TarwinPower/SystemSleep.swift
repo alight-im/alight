@@ -1,7 +1,7 @@
 public enum SleepMode: Equatable { case suspendToIdle, connectedStandby }
 public enum SleepExit: Equatable {
   case wake(WakeCause)
-  case armingFailed, deviceRefused, platformReturned
+  case armingFailed, deviceRefused, platformRefused, platformReturned
 }
 public enum SuspendResult: Equatable {
   case busy, recovering
@@ -76,13 +76,19 @@ public struct SystemSleep: ~Copyable {
     self.mode = mode
     return .admitted(token)
   }
+  private enum ParkOutcome: Equatable {
+    case completed
+    case refused
+  }
+
   /// Arm sources before powering down the first device. The platform idle
   /// primitive must check gate.armed(token) as part of parking, paired with
   /// the producer's persistent kick. A plain check followed by WFI is unsafe.
-  public mutating func suspend(
+  private mutating func transition(
     _ token: UInt64,
     arm: (SleepMode, UInt64) -> Bool, sleep: (Int) -> Bool,
-    park: (SleepMode, UInt64) -> Void, resume: (Int) -> Bool, disarmAndDrain: (UInt64) -> Bool
+    park: (SleepMode, UInt64) -> ParkOutcome, resume: (Int) -> Bool,
+    disarmAndDrain: (UInt64) -> Bool
   ) -> SuspendResult {
     guard generation == token, let mode, outcome == nil else { return .busy }
     if !arm(mode, token) {
@@ -103,14 +109,80 @@ public struct SystemSleep: ~Copyable {
       }
       if devices.asleep != 0 { return .recovering }
     } else {
-      if gate.pointee.armed(token) { park(mode, token) }
+      var parkOutcome = ParkOutcome.completed
+      if gate.pointee.armed(token) { parkOutcome = park(mode, token) }
       if let cause = gate.pointee.cause(token) {
         outcome = .wake(cause)
       } else {
-        outcome = .platformReturned
+        outcome = parkOutcome == .completed ? .platformReturned : .platformRefused
       }
     }
     return recover(resume: resume, disarmAndDrain: disarmAndDrain)
+  }
+
+  /// Arm sources before powering down the first device. The platform idle
+  /// primitive must check gate.armed(token) as part of parking, paired with
+  /// the producer's persistent kick. A plain check followed by WFI is unsafe.
+  /// Use this primitive only when that one platform operation already contains
+  /// the required secondary-CPU and memory-self-refresh ordering; otherwise
+  /// use `suspendWithPlatform`, which makes that ordering explicit.
+  public mutating func suspend(
+    _ token: UInt64,
+    arm: (SleepMode, UInt64) -> Bool, sleep: (Int) -> Bool,
+    park: (SleepMode, UInt64) -> Void, resume: (Int) -> Bool, disarmAndDrain: (UInt64) -> Bool
+  ) -> SuspendResult {
+    transition(
+      token,
+      arm: arm, sleep: sleep,
+      park: { mode, token in
+        park(mode, token)
+        return .completed
+      },
+      resume: resume, disarmAndDrain: disarmAndDrain)
+  }
+
+  /// Suspend with the platform operations in the order Tarwin requires but
+  /// cannot itself perform portably: secondary CPUs are parked while memory
+  /// is still coherent, the memory controller is prepared for self-refresh,
+  /// and the boot CPU enters the platform's deepest idle state. While the
+  /// machine is idle the platform must hold memory in self-refresh; the exact
+  /// hardware transition may be inside the deepest-idle primitive. Wake or a
+  /// spurious return reverses the software preparation before the first
+  /// device is resumed.
+  ///
+  /// `parkSecondaryCPUs` returns false only when it has left every secondary
+  /// CPU running; it may use the token to fail fast on a pending wake. Memory
+  /// preparation is also a pre-effect refusal. `parkBootCPU` owns the final
+  /// atomic armed check paired with the persistent wake kick and the platform
+  /// evidence that memory reached self-refresh for the idle interval.
+  /// Finishing memory self-refresh and secondary resume are mandatory
+  /// platform operations after a successful preparation/park pair, so they
+  /// are infallible at this boundary.
+  public mutating func suspendWithPlatform(
+    _ token: UInt64,
+    arm: (SleepMode, UInt64) -> Bool, sleep: (Int) -> Bool,
+    resume: (Int) -> Bool, disarmAndDrain: (UInt64) -> Bool,
+    parkSecondaryCPUs: (SleepMode, UInt64) -> Bool,
+    prepareMemorySelfRefresh: () -> Bool,
+    parkBootCPU: (SleepMode, UInt64) -> Void,
+    finishMemorySelfRefresh: () -> Void,
+    resumeSecondaryCPUs: () -> Void
+  ) -> SuspendResult {
+    transition(
+      token,
+      arm: arm, sleep: sleep,
+      park: { mode, token in
+        guard parkSecondaryCPUs(mode, token) else { return .refused }
+        guard prepareMemorySelfRefresh() else {
+          resumeSecondaryCPUs()
+          return .refused
+        }
+        parkBootCPU(mode, token)
+        finishMemorySelfRefresh()
+        resumeSecondaryCPUs()
+        return .completed
+      },
+      resume: resume, disarmAndDrain: disarmAndDrain)
   }
   /// Retry only the unavailable provider or undrained wake sources. No
   /// second sleep is admitted and no already restored dependent is replayed.
