@@ -230,6 +230,26 @@ private func readCLIFile(_ path: String) throws -> [UInt8] {
         && !report.contains("image-signature=native-image-authenticated"))
   }
 
+  /// The command report exposes the artifact's complete program-header
+  /// census as stable key=value lines, so release reproduction evidence does
+  /// not reduce the verified layout to one load count.
+  @Test func reportCarriesTheCompleteSegmentCensus() throws {
+    let fixture = try makeCLIAuthenticationFixture()
+    defer { fixture.remove() }
+    let report = try runTarwinImageVerify(arguments: ["aarch64", fixture.image])
+    #expect(
+      report.contains("segment-census-program-headers=")
+        && report.contains("segment-census-loads=")
+        && report.contains("segment-census-read-execute=")
+        && report.contains("segment-census-read-only=")
+        && report.contains("segment-census-read-write=")
+        && report.contains("segment-census-other-protection=")
+        && report.contains("segment-census-tls=")
+        && report.contains("segment-census-relro=")
+        && report.contains("segment-census-note=")
+        && report.contains("segment-census-other="))
+  }
+
   /// A root file that is not the independently enrolled issuer of the image's
   /// chains cannot authenticate the artifact through the command, even though
   /// the image carries a structurally valid chain of its own.

@@ -12,10 +12,11 @@ private let verificationTrain = KernelImageVersion(year: 26, month: 11, week: 1)
 
 private func verifyKernelImage(
   architecture: KernelImageArchitecture = .aarch64, slots: Int = 64,
-  role: ImageRole = .kernel, entitlements: [UInt8] = [91, 93]
+  role: ImageRole = .kernel, entitlements: [UInt8] = [91, 93], tlsDataBytes: Int = 0
 ) throws -> [UInt8] {
   var link = StaticLink(architecture: architecture)
   link.relocatedSlots = slots
+  link.tlsDataBytes = tlsDataBytes
   var metadata = KernelImageMetadata.baseline(
     architecture, buildTrain: verificationTrain, tirVersion: verificationTrain,
     expiryTrain: verificationTrain)!
@@ -50,6 +51,33 @@ private func signedKernelImage() throws -> [UInt8] {
         && verification.scalableVectors == .fixed(vscale: 1)
         && verification.profile == 3 && verification.kind == 4
         && verification.entry != 0)
+  }
+
+  /// The program-header census accounts for every header the linked kernel
+  /// carries, split into the exact load protection classes and the RELRO and
+  /// note descriptions of the Tessera profile.
+  @Test func segmentCensusAccountsForEveryKernelProgramHeader() throws {
+    let verification = try verifyImageArtifact(verifyKernelImage(), architecture: .aarch64)
+    let census = verification.segmentCensus
+    #expect(
+      census.programHeaders == 6 && census.loads == verification.loadSegments
+        && census.readExecuteLoads == 1 && census.readOnlyLoads == 1
+        && census.readWriteLoads == 2 && census.otherProtectionLoads == 0
+        && census.tlsDescriptions == 0 && census.relroDescriptions == 1
+        && census.noteDescriptions == 1 && census.otherHeaders == 0)
+  }
+
+  /// A TLS template is its own PT_TLS description, never a second load of
+  /// the same bytes; the writable template's PT_LOAD remains the only load
+  /// counted for it.
+  @Test func tlsDescriptionIsCensusedBesideItsLoad() throws {
+    let image = try verifyKernelImage(role: .driver, tlsDataBytes: 16)
+    let verification = try verifyImageArtifact(image, architecture: .aarch64, role: .driver)
+    let census = verification.segmentCensus
+    #expect(
+      census.programHeaders == 8 && census.loads == verification.loadSegments
+        && census.readWriteLoads == 3 && census.tlsDescriptions == 1
+        && census.relroDescriptions == 1 && census.noteDescriptions == 1)
   }
 
   /// A signed image verifies only through the proof path: the report says
