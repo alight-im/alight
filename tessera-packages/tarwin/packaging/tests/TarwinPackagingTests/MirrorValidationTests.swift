@@ -673,6 +673,45 @@ final class MirrorValidationTests: XCTestCase {
     }
   }
 
+  func testMirrorLayoutRejectsTruncatedObject() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let mirror = try copyMirrorFixtureTree(fixture)
+    defer { try? FileManager.default.removeItem(at: mirror) }
+    let object = mirror.appendingPathComponent("BOOT-A.TIR")
+    guard var bytes = FileManager.default.contents(atPath: object.path).map({ [UInt8]($0) }),
+      bytes.count > 4
+    else { throw MirrorFixtureFailure.invalid }
+    bytes.removeLast(4)
+    try Data(bytes).write(to: object)
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorLayout(
+        package: fixture.archive, mirror: mirror.path, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(error as? TrainMirrorLayoutError, .objectTruncated("BOOT-A.TIR"))
+    }
+  }
+
+  func testMirrorLayoutRejectsOverlongObject() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let mirror = try copyMirrorFixtureTree(fixture)
+    defer { try? FileManager.default.removeItem(at: mirror) }
+    let object = mirror.appendingPathComponent("BOOT-A.TIR")
+    guard var bytes = FileManager.default.contents(atPath: object.path).map({ [UInt8]($0) })
+    else { throw MirrorFixtureFailure.invalid }
+    bytes.append(0xe1)
+    try Data(bytes).write(to: object)
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorLayout(
+        package: fixture.archive, mirror: mirror.path, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(error as? TrainMirrorLayoutError, .objectOverlong("BOOT-A.TIR"))
+    }
+  }
+
   func testMirrorLayoutRejectsForeignObject() throws {
     let fixture = try prepareMirrorPackage()
     defer { removeMirrorFixture(fixture) }

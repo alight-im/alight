@@ -125,15 +125,9 @@ private func readLayoutChunk(_ handle: FileHandle, count: Int) throws -> Data {
   return result
 }
 
-private func objectSize(_ url: URL) -> UInt64? {
-  guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-    let size = attributes[.size] as? NSNumber
-  else { return nil }
-  return size.uint64Value
-}
-
-/// Compare one object in one streaming pass over both sides. Length errors
-/// are reported after comparing the overlapping bytes so content corruption
+/// Compare one object in one streaming pass over both sides, reading to EOF
+/// rather than trusting a size sampled before the pass. Length errors are
+/// reported after comparing the overlapping bytes so content corruption
 /// remains a mismatch at its exact position rather than a size-only failure.
 private func compareLayoutObject(
   _ relative: String, extraction: URL, mirror: URL
@@ -143,8 +137,7 @@ private func compareLayoutObject(
   guard FileManager.default.fileExists(atPath: actualURL.path) else {
     throw TrainMirrorLayoutError.missingObject(relative)
   }
-  guard regularFile(actualURL), let expectedSize = objectSize(expectedURL),
-    let actualSize = objectSize(actualURL),
+  guard regularFile(actualURL),
     let expected = try? FileHandle(forReadingFrom: expectedURL),
     let actual = try? FileHandle(forReadingFrom: actualURL)
   else {
@@ -159,31 +152,29 @@ private func compareLayoutObject(
   }
 
   var offset: UInt64 = 0
-  let common = min(expectedSize, actualSize)
-  while offset < common {
-    let amount = min(UInt64(1024 * 1024), common - offset)
-    guard let expectedBytes = try? readLayoutChunk(expected, count: Int(amount)),
-      let actualBytes = try? readLayoutChunk(actual, count: Int(amount)),
-      UInt64(expectedBytes.count) == amount, UInt64(actualBytes.count) == amount
+  while true {
+    guard let expectedBytes = try? readLayoutChunk(expected, count: 1024 * 1024),
+      let actualBytes = try? readLayoutChunk(actual, count: 1024 * 1024)
     else { throw TrainMirrorLayoutError.unreadable(relative) }
     if expectedBytes != actualBytes {
       var at = 0
+      let common = min(expectedBytes.count, actualBytes.count)
       expectedBytes.withUnsafeBytes { expectedBuffer in
         actualBytes.withUnsafeBytes { actualBuffer in
-          while at < Int(amount), expectedBuffer[at] == actualBuffer[at] { at += 1 }
+          while at < common, expectedBuffer[at] == actualBuffer[at] { at += 1 }
         }
       }
-      throw TrainMirrorLayoutError.objectMismatch(relative, offset + UInt64(at))
+      if at < common {
+        throw TrainMirrorLayoutError.objectMismatch(relative, offset + UInt64(at))
+      }
+      if actualBytes.count < expectedBytes.count {
+        throw TrainMirrorLayoutError.objectTruncated(relative)
+      }
+      throw TrainMirrorLayoutError.objectOverlong(relative)
     }
-    offset += amount
+    if expectedBytes.isEmpty { return offset }
+    offset += UInt64(expectedBytes.count)
   }
-  if actualSize < expectedSize {
-    throw TrainMirrorLayoutError.objectTruncated(relative)
-  }
-  if actualSize > expectedSize {
-    throw TrainMirrorLayoutError.objectOverlong(relative)
-  }
-  return expectedSize
 }
 
 /// Compare a document tree with an authenticated extraction. Foreign files
