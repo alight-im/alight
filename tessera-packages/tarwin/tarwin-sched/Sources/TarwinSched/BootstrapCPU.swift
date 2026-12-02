@@ -120,6 +120,12 @@ public struct BootstrapCPU: ~Copyable {
   // queued effective class. This count lets empty or fully frozen classes be
   // skipped without repeatedly dismantling their heaps.
   private var stoppedCounts = InlineArray<7, UInt8>(repeating: 0)
+  // Conservative oldest-ready evidence for the three classes that have a
+  // section-12.2 starvation bound. A hint may be older than the true minimum
+  // after the minimum-thread leaves or resets its request, but never newer:
+  // insertion lowers it and a scan recomputes it. That makes a negative
+  // answer exact without paying a second ordered heap on every dispatch.
+  private var starvationReadyHints = InlineArray<7, UInt64>(repeating: .max)
   // Fixed-slot fractional class-clock state. The denominator is the last
   // nonzero aggregate weight; conversion at a weight change is floored,
   // keeping the integer clock monotone without allocation or widening state.
@@ -606,6 +612,11 @@ public struct BootstrapCPU: ~Copyable {
     guard count < 64 else { return }
     repairHeap(i, from: count, qos: qos, eligible: eligible, count: count + 1)
     setHeapCount(qos, eligible: eligible, count + 1)
+    if starvationBound(UInt8(qos)) != 0,
+      slots[i].readyAt < starvationReadyHints[qos]
+    {
+      starvationReadyHints[qos] = slots[i].readyAt
+    }
     if slots[i].userReturnStopped { stoppedCounts[qos] += 1 }
   }
 
@@ -1332,31 +1343,35 @@ public struct BootstrapCPU: ~Copyable {
     !slots[i].userReturnStopped && thermalAllows(i)
   }
 
-  /// Find the strongest strictly starved lower-class candidate. The scan is
-  /// skipped entirely unless a populated class below the current highest
-  /// class exists; in the common same-class or empty-lower-class dispatch the
-  /// heap root supplies the winner without visiting every resident slot.
+  /// Find the strongest strictly starved lower-class candidate. Per-class
+  /// ready-age hints give an exact negative answer without touching the
+  /// runnable set: when even the oldest possible resident of a class has not
+  /// strictly exceeded that class's bound, no scan of that class can find a
+  /// candidate. A stale hint costs one scan, which recomputes the minimum;
+  /// the starvation decision itself keeps the exact dispatchBefore order.
   private mutating func starvationCandidate(now: UInt64, highest: UInt8) -> Int? {
-    var lowerPopulated = false
-    if highest > SchedClass.background {
-      for qos in Int(SchedClass.background)..<Int(highest) {
-        if totalRunHeapCount(qos) != 0 {
-          lowerPopulated = true
-          break
-        }
-      }
-    }
-    guard lowerPopulated else { return nil }
+    guard highest > SchedClass.background else { return nil }
     var best: Int?
     var bestWait: UInt64 = 0
-    for heapClass in 1...Int(SchedClass.deadline) {
+    for heapClass in Int(SchedClass.background)..<Int(highest) {
+      let heapClassQos = UInt8(heapClass)
+      let bound = starvationBound(heapClassQos)
+      guard bound != 0, totalRunHeapCount(heapClass) != 0 else { continue }
+      let hint = starvationReadyHints[heapClass]
+      // This is exactly the negation of DispatchKey.starvationWait != 0 for
+      // every thread whose ready time is at or after the hint. Overflow cannot
+      // occur because the subtraction is guarded by now >= hint.
+      if now < hint || now - hint <= bound { continue }
+
+      var oldestQueued = UInt64.max
       var ordinal = 0
       while ordinal < totalRunHeapCount(heapClass) {
         let i = runHeapEntry(heapClass, ordinal: ordinal)
         ordinal += 1
+        oldestQueued = min(oldestQueued, slots[i].readyAt)
         guard dispatchEligible(i) else { continue }
         let qos = effectiveClass(i)
-        guard qos < highest, starvationBound(qos) != 0 else { continue }
+        guard qos == heapClassQos else { continue }
         let wait = key(i).starvationWait(now)
         guard wait != 0 else { continue }
         guard let old = best else {
@@ -1371,6 +1386,12 @@ public struct BootstrapCPU: ~Copyable {
           bestWait = wait
         }
       }
+      // Even a currently stopped or thermally vetoed resident can become
+      // dispatchable later without changing its original waiting age. The
+      // hint therefore remains the oldest queued resident, not merely the
+      // oldest currently eligible one; that is conservative in exactly the
+      // direction that cannot miss a starvation boundary.
+      starvationReadyHints[heapClass] = oldestQueued
     }
     return best
   }

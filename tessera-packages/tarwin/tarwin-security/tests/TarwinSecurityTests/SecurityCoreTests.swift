@@ -264,29 +264,28 @@ final class SecurityCoreTests: XCTestCase {
     XCTAssertFalse(AttestationMeasurementCatalog([])!.contains(low))
   }
 
-  func testEveryPageInIsVerifiedAndMismatchTerminatesOnce() {
-    var terminations = 0
+  func testEveryPageInIsVerifiedAndMismatchReportsTerminationCauseOnce() {
     var pager = CodeImagePager(pageCount: 2, loaderAuthenticationValid: true, signerPolicyValid: true)
     XCTAssertNotNil(pager)
-    XCTAssertFalse(pager!.pageIn(0, verifyPage: { _ in true }, terminateProcess: {}))
+    XCTAssertNil(pager!.pageIn(0, verifyPage: { _ in true }))
     XCTAssertTrue(pager!.sealExecutable())
     var verified: [UInt64] = []
-    XCTAssertTrue(
+    XCTAssertEqual(
       pager!.pageIn(0, verifyPage: {
         verified.append($0)
         return true
-      }, terminateProcess: {}))
-    XCTAssertTrue(
+      }), .prepared)
+    XCTAssertEqual(
       pager!.pageIn(0, verifyPage: {
         verified.append($0)
         return true
-      }, terminateProcess: {}))
+      }), .prepared)
     XCTAssertEqual(verified, [0, 0])
-    XCTAssertFalse(
-      pager!.pageIn(1, verifyPage: { _ in false }, terminateProcess: { terminations += 1 }))
-    XCTAssertFalse(
-      pager!.pageIn(1, verifyPage: { _ in true }, terminateProcess: { terminations += 1 }))
-    XCTAssertEqual(terminations, 1)
+    XCTAssertEqual(
+      pager!.pageIn(1, verifyPage: { _ in false }), .invalidated(.codeSignatureInvalid))
+    XCTAssertEqual(
+      pager!.pageIn(1, verifyPage: { _ in true }), .alreadyInvalid)
+    XCTAssertNil(pager!.pageIn(2, verifyPage: { _ in true }))
 
     XCTAssertTrue(entitlementGranted(.hypervisor, signedMask: 0b100000, jobCeiling: 0b111111))
     XCTAssertFalse(entitlementGranted(.hypervisor, signedMask: 0b100000, jobCeiling: 0b011111))
