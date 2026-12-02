@@ -11,9 +11,10 @@ translation on and holds the storage of the kernel's object space
 handle table with one object, and the kernel side of the namespace boundary. The process
 half is linked alone, mapped for the unprivileged mode and entered there.
 It makes system calls with the architecture's instruction (`svc #0`,
-`syscall`, `ecall`), and each one goes through the package's trap decoder
-(`Arm64Trap`, `X64Trap`, `Rv64Trap`), `dispatchCall` and the providers a
-kernel composes: `HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`
+`syscall`, `ecall`), and each one goes through the exact edge trap decoder
+(`dispatchExactArm64EL0`, `dispatchExactX64Syscall`,
+`dispatchExactRv64EL0`), `dispatchExactCall` and the providers a kernel
+composes: `HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`
 and `NamespaceCalls`, joined by `CallProviderRouter` inside one
 `UserCopyProvider`. User memory is reached only through `UserCopy` over
 `ArchUserCopy` (`tarwin-syscall/arch-copy`), which is the architecture
