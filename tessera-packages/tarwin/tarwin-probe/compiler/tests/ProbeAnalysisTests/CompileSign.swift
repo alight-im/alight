@@ -163,17 +163,37 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xc3]
 
 @Test func compileAndSignVerifiedArtifactPipelineConsumesCanonicalAnalysisEvidence() {
   let terms: [ProbeTerm] = [.definedScalar]
-  guard let artifactLength = ProbeVerificationArtifactLayout.bytes(terms: 1) else {
+  guard let unboundLength = ProbeVerificationArtifactLayout.bytes(terms: 1) else {
     Issue.record("artifact length")
     return
   }
-  var artifact = [UInt8](repeating: 0, count: Int(artifactLength))
+  var unbound = [UInt8](repeating: 0, count: Int(unboundLength))
   guard writeProbeVerificationArtifact(terms, write: { index, byte in
+    guard index < UInt64(unbound.count) else { return false }
+    unbound[Int(index)] = byte
+    return true
+  }) else {
+    Issue.record("unbound artifact emission")
+    return
+  }
+  guard let binding = probeCompileBindingDigest(
+    artifactLength: unboundLength, artifactByte: { unbound[Int($0)] },
+    hook: .tracepoint, hookIdentifier: 77,
+    maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
+    codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
+    entryOffset: 3)
+  else {
+    Issue.record("compile binding")
+    return
+  }
+  let artifactLength = unboundLength + ProbeVerificationArtifactLayout.bindingBytes
+  var artifact = [UInt8](repeating: 0, count: Int(artifactLength))
+  guard writeBoundProbeVerificationArtifact(terms, binding: binding, write: { index, byte in
     guard index < UInt64(artifact.count) else { return false }
     artifact[Int(index)] = byte
     return true
   }) else {
-    Issue.record("artifact emission")
+    Issue.record("bound artifact emission")
     return
   }
 

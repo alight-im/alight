@@ -26,6 +26,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   "$compiler" -I "$out" -target "$target" -enable-experimental-feature Embedded \
     -O -wmo -parse-as-library -emit-object -no-allocations -module-name TarwinGPUCritical \
     "$here/Sources/TarwinGPU/Timeline.swift" \
+    "$here/Sources/TarwinGPU/CompletionOrder.swift" \
     "$here/Sources/TarwinGPU/FenceObject.swift" \
     "$here/Sources/TarwinGPU/Presentation.swift" \
     "$here/Sources/TarwinGPU/Memory.swift" \
