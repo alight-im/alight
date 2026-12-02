@@ -4,9 +4,102 @@ import SCMISimulation
 import TarwinDeviceKit
 import XCTest
 
-/// The four families on the model: what the manager asks is what the
+/// The five families on the model: what the manager asks is what the
 /// platform does, and what the platform says is what the manager hears.
 final class FamilyTests: XCTestCase {
+  private func startedPinBench(
+    _ configure: (inout SimulatedSCMIConfiguration) -> Void = { _ in }
+  ) async throws -> Bench {
+    var configuration = board()
+    configure(&configuration)
+    let bench = Bench(configuration)
+    bench.environment.pinDescription = SCMIPinControlDescription(states: [
+      SCMIPinControlStateDescription(
+        name: "uart-default", firmwareHandle: 0x81, groups: [0], function: 0,
+        configuration: PinConfiguration(bias: .pullUp, driveStrength: 5)),
+      SCMIPinControlStateDescription(
+        name: "spare-default", firmwareHandle: 0x82, pins: [2], function: 1,
+        configuration: PinConfiguration(lowPowerMode: 2)),
+      SCMIPinControlStateDescription(
+        name: "uart-sleep", firmwareHandle: 0x83, groups: [0], function: 0,
+        configuration: PinConfiguration(bias: .pullDown, lowPowerMode: 1)),
+    ])
+    try await bench.start().get()
+    return bench
+  }
+
+  func testPinsStatesAndConfigurationAreDescribedAndChanged() async throws {
+    let bench = try await startedPinBench()
+    let pins = try bench.pins
+    XCTAssertEqual(pins.pinCount, 3)
+    XCTAssertEqual(pins.stateCount, 3)
+    XCTAssertEqual(try pins.describe(pin: 2).get().name, "the-pin-the-spare-signal-uses")
+    XCTAssertEqual(try pins.state(firmwareHandle: 0x81).get(), 0)
+    XCTAssertEqual(
+      try pins.describe(state: 0).get(),
+      PinStateDescription(
+        name: "uart-default", firmwareHandle: 0x81, pins: [0, 1],
+        configuration: PinConfiguration(bias: .pullUp, driveStrength: 5)))
+
+    XCTAssertEqual(try pins.multiplexer(pin: 0).get(), 0xffff_ffff)
+    XCTAssertEqual(
+      try pins.configuration(pin: 0).get(),
+      PinConfiguration(bias: .pullUp, driveStrength: 3))
+    try pins.configure(
+      pin: 1,
+      PinConfiguration(bias: .pullDown, inputSchmitt: true, driveStrength: 7, slewRate: 2)
+    ).get()
+    XCTAssertEqual(
+      try pins.configuration(pin: 1).get(),
+      PinConfiguration(bias: .pullDown, inputSchmitt: true, driveStrength: 7, slewRate: 2))
+    XCTAssertEqual(bench.model.pins[1].configurations[6], 1)
+    XCTAssertEqual(bench.model.pins[1].configurations[15], 1)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testPinStatesSelectReplaceHoldAndReleaseTheirPins() async throws {
+    // One association or configuration a message exercises both paginated
+    // pin-control lists through the state transition.
+    let bench = try await startedPinBench { $0.entriesPerAnswer = 1 }
+    let pins = try bench.pins
+    XCTAssertEqual(try pins.holder(pin: 0).get(), nil)
+    try pins.select(state: 0, replacing: nil).get()
+    XCTAssertEqual(try pins.holder(pin: 0).get(), 0)
+    XCTAssertEqual(try pins.holder(pin: 1).get(), 0)
+    XCTAssertEqual(try pins.multiplexer(pin: 0).get(), 0)
+    XCTAssertEqual(
+      try pins.configuration(pin: 1).get(),
+      PinConfiguration(bias: .pullUp, driveStrength: 5))
+    XCTAssertTrue(bench.model.pinGroups[0].requested)
+
+    // Another user of the group's pins cannot take them, except as the
+    // atomic replacement of the state that holds them.
+    XCTAssertTrue(isInvalid(pins.select(state: 2, replacing: nil)))
+    try pins.select(state: 2, replacing: 0).get()
+    XCTAssertEqual(try pins.holder(pin: 0).get(), 2)
+    XCTAssertTrue(isInvalid(pins.release(state: 0)))
+    XCTAssertEqual(bench.model.pinGroups[0].configurations[6], 1)
+    XCTAssertEqual(bench.model.pinGroups[0].configurations[16], 1)
+
+    try pins.release(state: 2).get()
+    XCTAssertEqual(try pins.holder(pin: 0).get(), nil)
+    XCTAssertFalse(bench.model.pinGroups[0].requested)
+    try pins.select(state: 1, replacing: nil).get()
+    XCTAssertEqual(try pins.holder(pin: 2).get(), 1)
+    XCTAssertEqual(try pins.multiplexer(pin: 2).get(), 1)
+    XCTAssertEqual(bench.model.pins[2].configurations[16], 2)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testPinOwnershipCommandsAreOptionalInThePlatform() async throws {
+    let bench = try await startedPinBench { $0.ownsPinResources = false }
+    try bench.pins.select(state: 0, replacing: nil).get()
+    XCTAssertEqual(try bench.pins.holder(pin: 1).get(), 0)
+    try bench.pins.release(state: 0).get()
+    XCTAssertEqual(try bench.pins.holder(pin: 1).get(), nil)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
   func testClocksAreDescribedWithTheirNamesAndRates() async throws {
     let bench = try await Bench.started()
     let clocks = try bench.clocks

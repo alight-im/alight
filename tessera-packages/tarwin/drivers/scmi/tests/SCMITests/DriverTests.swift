@@ -10,11 +10,12 @@ final class DriverTests: XCTestCase {
   func testStartRegistersAFamilyForEachProtocolThePlatformHas() async throws {
     let bench = try await Bench.started()
     XCTAssertEqual(
-      Set(bench.manager.registered.keys), ["Clock", "Regulator", "Reset", "PowerDomain"])
+      Set(bench.manager.registered.keys),
+      ["Clock", "Regulator", "Reset", "PowerDomain", "PinControl"])
     XCTAssertEqual(bench.manager.properties["scmi.vendor"], .string("Tessera"))
     XCTAssertEqual(
       bench.manager.properties["scmi.protocols"],
-      .array([.u64(0x11), .u64(0x14), .u64(0x16), .u64(0x17)]))
+      .array([.u64(0x11), .u64(0x14), .u64(0x16), .u64(0x17), .u64(0x19)]))
     XCTAssertEqual(bench.manager.properties["clock.count"], .u64(3))
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("Tessera/Model"))
     XCTAssertEqual(bench.model.findings, [])
@@ -48,7 +49,7 @@ final class DriverTests: XCTestCase {
     configuration.subVendor = nil
     configuration.implementationVersion = nil
     let bench = try await Bench.started(configuration)
-    XCTAssertEqual(Set(bench.manager.registered.keys), ["Clock", "Reset"])
+    XCTAssertEqual(Set(bench.manager.registered.keys), ["Clock", "Reset", "PinControl"])
     XCTAssertEqual(try bench.clocks.rate(clock: 0).get(), 1_843_200)
     XCTAssertEqual(bench.model.findings, [])
   }
@@ -57,7 +58,8 @@ final class DriverTests: XCTestCase {
     var configuration = board()
     configuration.brokenProtocols = [SCMIProtocolID.voltage]
     let bench = try await Bench.started(configuration)
-    XCTAssertEqual(Set(bench.manager.registered.keys), ["Clock", "Reset", "PowerDomain"])
+    XCTAssertEqual(
+      Set(bench.manager.registered.keys), ["Clock", "Reset", "PowerDomain", "PinControl"])
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("unusable"))
     try bench.resets.pulse(reset: 0).get()
   }

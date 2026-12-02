@@ -1,9 +1,9 @@
 // The platform behind a channel: what it says it is, the protocols it
-// implements, and the commands of the four protocols the power plane's
-// families are made of (clock, voltage, reset and power domain). Every
+// implements, and the commands of the protocols the power plane's families
+// are made of (clock, voltage, reset, power domain and pin control). Every
 // operation on a resource is a fixed number of commands whatever the
-// number of resources; what a resource is (its name, its rates or levels)
-// is asked for once, when somebody first wants it, and kept.
+// number of resources; what a resource is (its name, its rates, levels or
+// associations) is asked for once, when somebody first wants it, and kept.
 
 import PlatformServices
 import TarwinDeviceKit
@@ -15,6 +15,7 @@ public enum SCMIProtocolID {
   public static let clock: UInt8 = 0x14
   public static let reset: UInt8 = 0x16
   public static let voltage: UInt8 = 0x17
+  public static let pinControl: UInt8 = 0x19
 }
 
 /// What the platform says it is.
@@ -80,6 +81,31 @@ struct SCMIPlatform: Sendable {
     static let on: UInt32 = 0x7
     static let off: UInt32 = 0x0
   }
+  enum PinWire {
+    static let attributes: UInt8 = 0x3
+    static let listAssociations: UInt8 = 0x4
+    static let settingsGet: UInt8 = 0x5
+    static let settingsConfigure: UInt8 = 0x6
+    static let request: UInt8 = 0x7
+    static let release: UInt8 = 0x8
+    static let nameGet: UInt8 = 0x9
+    static let extendedName: UInt32 = 1 << 31
+    static let pin: UInt32 = 0
+    static let group: UInt32 = 1
+    static let function: UInt32 = 2
+    static let noFunction: UInt32 = 0xffff_ffff
+    static let allConfigurations: UInt32 = 1 << 18
+    static let functionValid: UInt32 = 1 << 10
+
+    static let biasDisable: UInt32 = 2
+    static let biasPullUp: UInt32 = 4
+    static let biasPullDefault: UInt32 = 5
+    static let biasPullDown: UInt32 = 6
+    static let driveStrength: UInt32 = 10
+    static let inputSchmitt: UInt32 = 15
+    static let lowPowerMode: UInt32 = 16
+    static let slewRate: UInt32 = 20
+  }
   /// A list that comes in pieces (rates, levels): how many values this
   /// piece has, whether they are a range, and how many are left.
   enum Pieces {
@@ -94,6 +120,25 @@ struct SCMIPlatform: Sendable {
     let count: Int
   }
 
+  /// Pin control has three resource spaces rather than one count: pins,
+  /// groups of pins, and the functions a group or pin can be multiplexed to.
+  struct PinResources: Sendable {
+    let major: UInt16
+    let pinCount: Int
+    let groupCount: Int
+    let functionCount: Int
+  }
+
+  struct PinGroupDescription: Equatable, Sendable {
+    var name: String
+    var pins: [Int]
+  }
+
+  struct PinFunctionDescription: Equatable, Sendable {
+    var name: String
+    var groups: [Int]
+  }
+
   var channel: SCMIChannel
   let identity: SCMIIdentity
   let baseVersion: UInt32
@@ -101,12 +146,27 @@ struct SCMIPlatform: Sendable {
   let regulators: Family?
   let resets: Family?
   let domains: Family?
+  let pinControl: PinResources?
+  /// The states firmware gives the pin controller. The driver environment
+  /// supplies them already resolved to the platform's pin, group and function
+  /// numbers; the protocol itself does not know device-tree state nodes.
+  var pinStates: [SCMIPinControlStateDescription] = []
   /// Protocols the platform lists and then would not describe.
   let unusable: [UInt8]
   private var clockDescriptions: [Int: ClockDescription] = [:]
   private var regulatorDescriptions: [Int: RegulatorDescription] = [:]
   private var resetDescriptions: [Int: ResetDescription] = [:]
   private var domainDescriptions: [Int: PowerDomainDescription] = [:]
+  private var pinDescriptions: [Int: PinDescription] = [:]
+  private var pinGroupDescriptions: [Int: PinGroupDescription] = [:]
+  private var pinFunctionDescriptions: [Int: PinFunctionDescription] = [:]
+  /// Group membership inverted once, the first time a per-pin answer needs
+  /// it. Associations are immutable, so later pin operations do not scan.
+  private var groupsByPin: [Int: [Int]]?
+  /// Selected pin-control state by held pin. The manager's family contract
+  /// is enforced locally even when a platform has no ownership commands.
+  private var pinHolders: [Int: Int] = [:]
+  private var selectedPinStates: Set<Int> = []
 
   /// Asks the platform what it is. A platform whose base protocol is not
   /// one this driver knows is `unsupported`.
@@ -173,6 +233,29 @@ struct SCMIPlatform: Sendable {
     regulators = try family(SCMIProtocolID.voltage)
     resets = try family(SCMIProtocolID.reset)
     domains = try family(SCMIProtocolID.powerDomain)
+    if protocols.contains(SCMIProtocolID.pinControl) {
+      do throws(DriverError) {
+        let version = try channel.call(
+          SCMIProtocolID.pinControl, Common.version, atLeast: 1, "a protocol's version")[0]
+        let attributes = try channel.call(
+          SCMIProtocolID.pinControl, Common.attributes, atLeast: 2,
+          "the pin-control protocol's attributes")
+        let pinCount = Int(attributes[0] & 0xffff)
+        guard pinCount > 0 else {
+          throw .hardware(attributes[0], "the platform describes no pins")
+        }
+        pinControl = PinResources(
+          major: UInt16(version >> 16), pinCount: pinCount,
+          groupCount: Int(attributes[0] >> 16), functionCount: Int(attributes[1] & 0xffff))
+      } catch {
+        if error == .deviceRemoved || error == .deviceNotResponding { throw error }
+        if case .hardware = error { throw error }
+        unusable.append(SCMIProtocolID.pinControl)
+        pinControl = nil
+      }
+    } else {
+      pinControl = nil
+    }
     self.unusable = unusable
     self.channel = channel
   }
@@ -191,11 +274,13 @@ struct SCMIPlatform: Sendable {
   /// A resource's name: the long one when the platform says there is one
   /// and gives it, the sixteen characters of its attributes otherwise.
   private mutating func name(
-    _ protocolID: UInt8, _ id: UInt32, short: ArraySlice<UInt32>, extended: Bool, command: UInt8
+    _ protocolID: UInt8, _ id: UInt32, short: ArraySlice<UInt32>, extended: Bool, command: UInt8,
+    extraParameters: [UInt32] = []
   ) throws(DriverError) -> String {
     if extended {
       do throws(DriverError) {
-        let answer = try channel.call(protocolID, command, [id], atLeast: 2, "a name")
+        let answer = try channel.call(
+          protocolID, command, [id] + extraParameters, atLeast: 2, "a name")
         let long = scmiName(answer.dropFirst().prefix(16))
         if !long.isEmpty { return long }
       } catch {
@@ -434,5 +519,522 @@ struct SCMIPlatform: Sendable {
     _ = try channel.call(
       SCMIProtocolID.powerDomain, Power.stateSet, [0, id, on ? 0 : Power.off],
       on ? "turning a power domain on" : "turning a power domain off")
+  }
+
+  // MARK: Pin control
+
+  private func pinResource(_ index: Int, _ selector: UInt32, _ kind: String) throws(DriverError)
+    -> UInt32
+  {
+    guard let pinControl else { throw .unsupported("the platform has no pin control") }
+    let count: Int
+    switch selector {
+    case PinWire.pin: count = pinControl.pinCount
+    case PinWire.group: count = pinControl.groupCount
+    default: count = pinControl.functionCount
+    }
+    guard index >= 0, index < count else {
+      throw .invalidRequest("the platform has no such " + kind)
+    }
+    return UInt32(index)
+  }
+
+  /// A pin, group or function association list. Associations are sixteen-bit
+  /// values packed two to a little-endian word, unlike the thirty-two-bit
+  /// entries of clock rates and regulator levels.
+  private mutating func pinAssociations(
+    _ identifier: UInt32, _ selector: UInt32, _ what: String
+  ) throws(DriverError) -> [Int] {
+    var values: [Int] = []
+    var expectedRemaining: Int?
+    while true {
+      let answer = try channel.call(
+        SCMIProtocolID.pinControl, PinWire.listAssociations,
+        [identifier, selector, UInt32(values.count)], atLeast: 1, what)
+      let flags = answer[0]
+      let count = Int(flags & 0xfff)
+      let remaining = Int(flags >> 16)
+      guard answer.count - 1 >= (count + 1) / 2 else {
+        throw .hardware(flags, "the platform's answer to " + what + " is short")
+      }
+      if let expectedRemaining {
+        guard count > 0, remaining == expectedRemaining - count else {
+          throw .hardware(flags, "the platform's " + what + " do not add up")
+        }
+      }
+      for index in 0..<count {
+        let word = answer[1 + index / 2]
+        values.append(Int(word >> UInt32(16 * (index % 2)) & 0xffff))
+      }
+      if remaining == 0 { break }
+      guard count > 0 else { throw .hardware(flags, "the platform's " + what + " never end") }
+      expectedRemaining = remaining
+    }
+    return values
+  }
+
+  mutating func describe(pin: Int) throws(DriverError) -> PinDescription {
+    let id = try pinResource(pin, PinWire.pin, "pin")
+    if let known = pinDescriptions[pin] { return known }
+    let answer = try channel.call(
+      SCMIProtocolID.pinControl, PinWire.attributes, [id, PinWire.pin], atLeast: 5, "a pin")
+    let extended = answer[0] & PinWire.extendedName != 0 && (pinControl?.major ?? 0) >= 1
+    let name = try name(
+      SCMIProtocolID.pinControl, id, short: answer[1..<5], extended: extended,
+      command: PinWire.nameGet, extraParameters: [PinWire.pin])
+    let description = PinDescription(name: name)
+    pinDescriptions[pin] = description
+    return description
+  }
+
+  mutating func describePinGroup(_ group: Int) throws(DriverError) -> PinGroupDescription {
+    let id = try pinResource(group, PinWire.group, "pin group")
+    if let known = pinGroupDescriptions[group] { return known }
+    let answer = try channel.call(
+      SCMIProtocolID.pinControl, PinWire.attributes, [id, PinWire.group], atLeast: 5,
+      "a pin group")
+    let count = Int(answer[0] & 0xffff)
+    guard count > 0 else { throw .hardware(answer[0], "a pin group has no pins") }
+    let pins = try pinAssociations(id, PinWire.group, "a pin group's pins")
+    guard pins.count == count, pins.allSatisfy({ $0 >= 0 && $0 < (pinControl?.pinCount ?? 0) }),
+      Set(pins).count == pins.count
+    else { throw .hardware(UInt32(pins.count), "a pin group's pins are malformed") }
+    let extended = answer[0] & PinWire.extendedName != 0 && (pinControl?.major ?? 0) >= 1
+    let name = try name(
+      SCMIProtocolID.pinControl, id, short: answer[1..<5], extended: extended,
+      command: PinWire.nameGet, extraParameters: [PinWire.group])
+    let description = PinGroupDescription(name: name, pins: pins)
+    pinGroupDescriptions[group] = description
+    return description
+  }
+
+  mutating func describePinFunction(_ function: Int) throws(DriverError) -> PinFunctionDescription {
+    let id = try pinResource(function, PinWire.function, "pin function")
+    if let known = pinFunctionDescriptions[function] { return known }
+    let answer = try channel.call(
+      SCMIProtocolID.pinControl, PinWire.attributes, [id, PinWire.function], atLeast: 5,
+      "a pin function")
+    let count = Int(answer[0] & 0xffff)
+    guard count > 0 else { throw .hardware(answer[0], "a pin function has no groups") }
+    let groups = try pinAssociations(id, PinWire.function, "a pin function's groups")
+    guard groups.count == count,
+      groups.allSatisfy({ $0 >= 0 && $0 < (pinControl?.groupCount ?? 0) }),
+      Set(groups).count == groups.count
+    else { throw .hardware(UInt32(groups.count), "a pin function's groups are malformed") }
+    let extended = answer[0] & PinWire.extendedName != 0 && (pinControl?.major ?? 0) >= 1
+    let name = try name(
+      SCMIProtocolID.pinControl, id, short: answer[1..<5], extended: extended,
+      command: PinWire.nameGet, extraParameters: [PinWire.function])
+    let description = PinFunctionDescription(name: name, groups: groups)
+    pinFunctionDescriptions[function] = description
+    return description
+  }
+
+  private struct PinSetting: Sendable {
+    var type: UInt32
+    var value: UInt32
+  }
+
+  private struct PinSettings: Sendable {
+    var function: UInt32
+    var configurations: [PinSetting]
+  }
+
+  /// Every configuration of one pin or group, with the function currently
+  /// selected for it. The protocol paginates the configuration pairs.
+  private mutating func pinSettings(
+    _ identifier: UInt32, _ selector: UInt32
+  ) throws(DriverError) -> PinSettings {
+    var settings: [PinSetting] = []
+    var function: UInt32?
+    var expectedRemaining: Int?
+    while true {
+      let attributes = selector << 16 | PinWire.allConfigurations | UInt32(settings.count) << 8
+      let answer = try channel.call(
+        SCMIProtocolID.pinControl, PinWire.settingsGet, [identifier, attributes], atLeast: 2,
+        "pin settings")
+      let reported = answer[1]
+      let count = Int(reported & 0xff)
+      let remaining = Int(reported >> 24)
+      guard answer.count - 2 >= count * 2 else {
+        throw .hardware(reported, "the platform's pin settings answer is short")
+      }
+      if let expectedRemaining {
+        guard count > 0, remaining == expectedRemaining - count else {
+          throw .hardware(reported, "the platform's pin settings do not add up")
+        }
+      }
+      if function == nil { function = answer[0] }
+      guard function == answer[0] else {
+        throw .hardware(answer[0], "the platform's selected function changes inside one answer")
+      }
+      for index in 0..<count {
+        let type = answer[2 + index * 2] & 0xff
+        let value = answer[3 + index * 2]
+        guard !settings.contains(where: { $0.type == type }) else {
+          throw .hardware(type, "the platform repeats one pin setting")
+        }
+        settings.append(PinSetting(type: type, value: value))
+      }
+      if remaining == 0 { break }
+      guard count > 0 else { throw .hardware(reported, "the platform's pin settings never end") }
+      expectedRemaining = remaining
+    }
+    return PinSettings(function: function ?? PinWire.noFunction, configurations: settings)
+  }
+
+  /// Sends configuration pairs in the largest whole commands the channel
+  /// holds. `function` is the protocol's no-function value for a pure
+  /// configuration change.
+  private mutating func configurePinSettings(
+    _ identifier: UInt32, _ selector: UInt32, function: UInt32, configurations: [PinSetting],
+    _ what: String
+  ) throws(DriverError) {
+    let selectsFunction = function != PinWire.noFunction
+    guard selectsFunction || !configurations.isEmpty else { return }
+    let room = (channel.capacity - 3) / 2
+    guard room > 0 else { throw .invalidRequest("the channel cannot hold one pin setting") }
+    var offset = 0
+    repeat {
+      let count = min(room, max(1, configurations.count - offset))
+      var parameters = [identifier, function, 0]
+      parameters.reserveCapacity(3 + count * 2)
+      if offset < configurations.count {
+        for setting in configurations[offset..<offset + count] {
+          parameters.append(setting.type)
+          parameters.append(setting.value)
+        }
+      }
+      parameters[2] = selector | UInt32(offset < configurations.count ? count : 0) << 2
+        | (selectsFunction ? PinWire.functionValid : 0)
+      _ = try channel.call(
+        SCMIProtocolID.pinControl, PinWire.settingsConfigure, parameters, what)
+      offset += count
+    } while offset < configurations.count
+  }
+
+  private mutating func requestOrReleasePinResource(
+    _ identifier: UInt32, _ selector: UInt32, request: Bool
+  ) throws(DriverError) {
+    do throws(DriverError) {
+      _ = try channel.call(
+        SCMIProtocolID.pinControl, request ? PinWire.request : PinWire.release,
+        [identifier, selector], request ? "requesting a pin resource" : "releasing a pin resource")
+    } catch {
+      // Ownership commands are optional in the protocol. The family still
+      // enforces ownership locally for this agent.
+      if case .unsupported = error { return }
+      throw error
+    }
+  }
+
+  private mutating func groupsContaining(pin: Int) throws(DriverError) -> [Int] {
+    guard let pinControl else { throw .unsupported("the platform has no pin control") }
+    if groupsByPin == nil {
+      var inverse: [Int: [Int]] = [:]
+      for group in 0..<pinControl.groupCount {
+        for pin in try describePinGroup(group).pins {
+          inverse[pin, default: []].append(group)
+        }
+      }
+      groupsByPin = inverse
+    }
+    return groupsByPin?[pin] ?? []
+  }
+
+  mutating func pinMultiplexer(pin: Int) throws(DriverError) -> UInt32 {
+    let id = try pinResource(pin, PinWire.pin, "pin")
+    let own = try pinSettings(id, PinWire.pin).function
+    guard own == PinWire.noFunction else { return own }
+    // The protocol normally multiplexes a group, while the family asks for
+    // one pin. A pin-specific selection wins; otherwise the first group the
+    // pin belongs to gives its effective function.
+    for group in try groupsContaining(pin: pin) {
+      let id = try pinResource(group, PinWire.group, "pin group")
+      let function = try pinSettings(id, PinWire.group).function
+      if function != PinWire.noFunction { return function }
+    }
+    return PinWire.noFunction
+  }
+
+  mutating func pinConfiguration(pin: Int) throws(DriverError) -> PinConfiguration {
+    let id = try pinResource(pin, PinWire.pin, "pin")
+    // Group settings are the electrical settings of every pin in the group;
+    // a setting made for the pin itself replaces the group's value.
+    var values: [UInt32: UInt32] = [:]
+    for group in try groupsContaining(pin: pin) {
+      let id = try pinResource(group, PinWire.group, "pin group")
+      for setting in try pinSettings(id, PinWire.group).configurations {
+        values[setting.type] = setting.value
+      }
+    }
+    for setting in try pinSettings(id, PinWire.pin).configurations {
+      values[setting.type] = setting.value
+    }
+    let settings = values.keys.sorted().map { PinSetting(type: $0, value: values[$0] ?? 0) }
+    var configuration = PinConfiguration()
+    var bias: PinBias?
+    for setting in settings {
+      switch setting.type {
+      case PinWire.biasDisable, PinWire.biasPullUp, PinWire.biasPullDown:
+        // The bias types are active flags: zero is no bias of that kind,
+        // while zero is a real value for strength, rate and mode settings.
+        guard setting.value != 0 else { continue }
+        let value: PinBias
+        switch setting.type {
+        case PinWire.biasDisable: value = .none
+        case PinWire.biasPullUp: value = .pullUp
+        default: value = .pullDown
+        }
+        guard bias == nil || bias == value else {
+          throw .hardware(setting.type, "the platform reports conflicting pin bias")
+        }
+        bias = value
+      case PinWire.biasPullDefault:
+        throw .unsupported("the platform's default pin bias has no family representation")
+      case PinWire.inputSchmitt:
+        configuration.inputSchmitt = setting.value != 0
+      case PinWire.driveStrength:
+        configuration.driveStrength = setting.value
+      case PinWire.lowPowerMode:
+        configuration.lowPowerMode = setting.value
+      case PinWire.slewRate:
+        configuration.slewRate = setting.value
+      default: break
+      }
+    }
+    configuration.bias = bias
+    return configuration
+  }
+
+  private func pinConfigurationPairs(_ change: PinConfiguration) -> [PinSetting] {
+    var settings: [PinSetting] = []
+    if let bias = change.bias {
+      let type: UInt32
+      switch bias {
+      case .none: type = PinWire.biasDisable
+      case .pullUp: type = PinWire.biasPullUp
+      case .pullDown: type = PinWire.biasPullDown
+      }
+      settings.append(PinSetting(type: type, value: 1))
+    }
+    if let schmitt = change.inputSchmitt {
+      settings.append(PinSetting(type: PinWire.inputSchmitt, value: schmitt ? 1 : 0))
+    }
+    if let strength = change.driveStrength {
+      settings.append(PinSetting(type: PinWire.driveStrength, value: strength))
+    }
+    if let slew = change.slewRate {
+      settings.append(PinSetting(type: PinWire.slewRate, value: slew))
+    }
+    if let lowPower = change.lowPowerMode {
+      settings.append(PinSetting(type: PinWire.lowPowerMode, value: lowPower))
+    }
+    return settings
+  }
+
+  mutating func configurePin(pin: Int, _ change: PinConfiguration) throws(DriverError) {
+    let id = try pinResource(pin, PinWire.pin, "pin")
+    try configurePinSettings(
+      id, PinWire.pin, function: PinWire.noFunction,
+      configurations: pinConfigurationPairs(change), "configuring a pin")
+  }
+
+  /// Validates and installs the firmware states the driver environment
+  /// resolved. No command is needed: platform resource numbers are checked
+  /// against the counts discovery already answered for.
+  mutating func installPinStates(_ states: [SCMIPinControlStateDescription]) throws(DriverError) {
+    guard pinControl != nil else { throw .unsupported("the platform has no pin control") }
+    var handles: Set<UInt32> = []
+    for state in states {
+      guard !state.pins.isEmpty || !state.groups.isEmpty else {
+        throw .invalidRequest("a pin-control state names no pins or groups")
+      }
+      guard Set(state.pins).count == state.pins.count,
+        Set(state.groups).count == state.groups.count
+      else { throw .invalidRequest("a pin-control state repeats a pin or group") }
+      for pin in state.pins { _ = try pinResource(pin, PinWire.pin, "pin") }
+      for group in state.groups { _ = try pinResource(group, PinWire.group, "pin group") }
+      if let function = state.function {
+        _ = try pinResource(function, PinWire.function, "pin function")
+      }
+      if let handle = state.firmwareHandle {
+        guard handles.insert(handle).inserted else {
+          throw .invalidRequest("two pin-control states use one firmware handle")
+        }
+      }
+    }
+    pinStates = states
+  }
+
+  mutating func describePinState(state: Int) throws(DriverError) -> PinStateDescription {
+    guard state >= 0, state < pinStates.count else {
+      throw .invalidRequest("the controller has no such pin-control state")
+    }
+    let description = pinStates[state]
+    return PinStateDescription(
+      name: description.name, firmwareHandle: description.firmwareHandle,
+      pins: try pinsOfPinState(state), configuration: description.configuration)
+  }
+
+  func pinState(firmwareHandle: UInt32) throws(DriverError) -> Int {
+    guard let state = pinStates.firstIndex(where: { $0.firmwareHandle == firmwareHandle }) else {
+      throw .invalidRequest("the controller has no such pin-control state")
+    }
+    return state
+  }
+
+  private mutating func layoutOfPinState(
+    _ state: Int
+  ) throws(DriverError) -> (pins: [Int], groupPins: Set<Int>, directPins: Set<Int>) {
+    let description = pinStates[state]
+    var groupPins = Set<Int>()
+    for group in description.groups {
+      groupPins.formUnion(try describePinGroup(group).pins)
+    }
+    // A pin named both directly and through one of the state's groups is
+    // owned through the group: requesting it twice is not another ownership.
+    let directPins = Set(description.pins).subtracting(groupPins)
+    let pins = groupPins.union(directPins)
+    for pin in pins { _ = try pinResource(pin, PinWire.pin, "pin") }
+    return (pins.sorted(), groupPins, directPins)
+  }
+
+  private mutating func pinsOfPinState(_ state: Int) throws(DriverError) -> [Int] {
+    try layoutOfPinState(state).pins
+  }
+
+  func pinHolder(pin: Int) throws(DriverError) -> Int? {
+    _ = try pinResource(pin, PinWire.pin, "pin")
+    return pinHolders[pin]
+  }
+
+  /// The state transition the family promises: conflicts are decided before
+  /// the platform is asked for anything. Ownership commands are rolled back
+  /// when a later command fails; a hardware failure after a mux or config
+  /// write is device evidence, never silently continued.
+  mutating func selectPinState(state: Int, replacing: Int?) throws(DriverError) {
+    guard state >= 0, state < pinStates.count else {
+      throw .invalidRequest("the controller has no such pin-control state")
+    }
+    if selectedPinStates.contains(state) { return }
+    if let replacing {
+      guard replacing >= 0, replacing < pinStates.count, replacing != state,
+        selectedPinStates.contains(replacing)
+      else { throw .invalidRequest("the pin-control state being replaced is not selected") }
+    }
+    let layout = try layoutOfPinState(state)
+    let pins = layout.pins
+    for pin in pins {
+      if let holder = pinHolders[pin], holder != replacing {
+        throw .invalidRequest("a pin of the pin-control state is already held")
+      }
+    }
+    let description = pinStates[state]
+    if let function = description.function {
+      // Function associations are firmware evidence too: the state may name
+      // a group the function cannot select. Resolve everything before the
+      // first hardware-visible command.
+      let groups = try describePinFunction(function).groups
+      for group in description.groups where !groups.contains(group) {
+        throw .invalidRequest("the pin-control state's function does not use one of its groups")
+      }
+    }
+    let directPins = layout.directPins
+    var replacedGroups = Set<Int>()
+    var replacedPins = Set<Int>()
+    if let replacing {
+      let oldLayout = try layoutOfPinState(replacing)
+      replacedGroups = Set(pinStates[replacing].groups)
+      replacedPins = oldLayout.directPins
+    }
+    var requested: [(UInt32, UInt32)] = []
+    do throws(DriverError) {
+      for group in description.groups where !replacedGroups.contains(group) {
+        let id = try pinResource(group, PinWire.group, "pin group")
+        try requestOrReleasePinResource(id, PinWire.group, request: true)
+        requested.append((id, PinWire.group))
+      }
+      for pin in directPins.sorted() where !replacedPins.contains(pin) {
+        let id = try pinResource(pin, PinWire.pin, "pin")
+        try requestOrReleasePinResource(id, PinWire.pin, request: true)
+        requested.append((id, PinWire.pin))
+      }
+      if let function = description.function {
+        let functionID = try pinResource(function, PinWire.function, "pin function")
+        for group in description.groups {
+          let id = try pinResource(group, PinWire.group, "pin group")
+          try configurePinSettings(
+            id, PinWire.group, function: functionID, configurations: [],
+            "selecting a pin function")
+        }
+        for pin in directPins.sorted() {
+          let id = try pinResource(pin, PinWire.pin, "pin")
+          try configurePinSettings(
+            id, PinWire.pin, function: functionID, configurations: [],
+            "selecting a pin function")
+        }
+      }
+      let configurations = pinConfigurationPairs(description.configuration)
+      if !configurations.isEmpty {
+        for group in description.groups {
+          let id = try pinResource(group, PinWire.group, "pin group")
+          try configurePinSettings(
+            id, PinWire.group, function: PinWire.noFunction, configurations: configurations,
+            "configuring a pin group")
+        }
+        for pin in directPins.sorted() {
+          let id = try pinResource(pin, PinWire.pin, "pin")
+          try configurePinSettings(
+            id, PinWire.pin, function: PinWire.noFunction, configurations: configurations,
+            "configuring a pin")
+        }
+      }
+    } catch {
+      for (id, selector) in requested.reversed() {
+        try? requestOrReleasePinResource(id, selector, request: false)
+      }
+      throw error
+    }
+    if let replacing {
+      let newGroups = Set(description.groups)
+      for group in replacedGroups where !newGroups.contains(group) {
+        let id = try pinResource(group, PinWire.group, "pin group")
+        try requestOrReleasePinResource(id, PinWire.group, request: false)
+      }
+      let newDirectPins = directPins
+      for pin in replacedPins where !newDirectPins.contains(pin) {
+        let id = try pinResource(pin, PinWire.pin, "pin")
+        try requestOrReleasePinResource(id, PinWire.pin, request: false)
+      }
+      let oldPins = try pinsOfPinState(replacing)
+      for pin in oldPins where pinHolders[pin] == replacing { pinHolders.removeValue(forKey: pin) }
+      selectedPinStates.remove(replacing)
+    }
+    for pin in pins { pinHolders[pin] = state }
+    selectedPinStates.insert(state)
+  }
+
+  mutating func releasePinState(state: Int) throws(DriverError) {
+    guard state >= 0, state < pinStates.count else {
+      throw .invalidRequest("the controller has no such pin-control state")
+    }
+    guard selectedPinStates.contains(state) else {
+      throw .invalidRequest("the pin-control state is not selected")
+    }
+    let description = pinStates[state]
+    let layout = try layoutOfPinState(state)
+    let pins = layout.pins
+    let directPins = layout.directPins
+    for group in description.groups {
+      let id = try pinResource(group, PinWire.group, "pin group")
+      try requestOrReleasePinResource(id, PinWire.group, request: false)
+    }
+    for pin in directPins.sorted() {
+      let id = try pinResource(pin, PinWire.pin, "pin")
+      try requestOrReleasePinResource(id, PinWire.pin, request: false)
+    }
+    for pin in pins where pinHolders[pin] == state { pinHolders.removeValue(forKey: pin) }
+    selectedPinStates.remove(state)
   }
 }
