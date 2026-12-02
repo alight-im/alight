@@ -270,6 +270,60 @@ public struct WaitPropagation: ~Copyable {
     }
   }
 
+  /// Add every active edge owned by `node` to the reverse-flood queue. This
+  /// is a type method rather than a nested function so Embedded Swift never
+  /// needs a heap-allocated capture context for the queue state.
+  private func enqueueReverseEdges(
+    of node: UInt64, reverseHead: inout Int, reverseTail: inout Int,
+    reverseVisitedHead: inout Int
+  ) {
+    var index = ownerBuckets[Self.bucket(for: node, count: ownerBuckets.count)]
+    while index != -1 {
+      let next = edges[index].ownerNext
+      if edges[index].owner == node, edges[index].active, !edges[index].queued {
+        edges[index].queued = true
+        edges[index].reverseVisitedNext = reverseVisitedHead
+        reverseVisitedHead = index
+        edges[index].queueNext = -1
+        if reverseTail == -1 {
+          reverseHead = index
+        } else {
+          edges[reverseTail].queueNext = index
+        }
+        reverseTail = index
+      }
+      index = next
+    }
+  }
+
+  /// Drain the reverse-flood queue until its fan-in is exhausted or the
+  /// monotone maximum reaches UserInteractive. All state is passed explicitly
+  /// for the same no-capture reason as enqueueReverseEdges.
+  private func drainReverseEdges(
+    reverseHead: inout Int, reverseTail: inout Int,
+    reverseVisitedHead: inout Int, upstreamMaximum: inout UInt8
+  ) {
+    while reverseHead != -1 {
+      let edgeIndex = reverseHead
+      reverseHead = edges[edgeIndex].queueNext
+      if reverseHead == -1 { reverseTail = -1 }
+      let edge = edges[edgeIndex]
+      if edge.waiterClass > upstreamMaximum { upstreamMaximum = edge.waiterClass }
+      if upstreamMaximum == SchedClass.interactive {
+        // UserInteractive is the highest class this graph can donate. Once
+        // it reaches the monotone cascade maximum, further fan-in cannot
+        // change any downstream result. Already marked edges remain linked
+        // through reverseVisitedNext and are cleaned by the caller.
+        reverseHead = -1
+        reverseTail = -1
+        break
+      }
+      enqueueReverseEdges(
+        of: edge.waiter, reverseHead: &reverseHead, reverseTail: &reverseTail,
+        reverseVisitedHead: &reverseVisitedHead)
+    }
+  }
+
   /// Visit every owner whose donated class can change after a wait edge is
   /// begun, ended or reclassified, passing that owner's complete propagated
   /// class. `firstOwner` is the owner endpoint of the changed edge; using the
@@ -309,51 +363,15 @@ public struct WaitPropagation: ~Copyable {
     var reverseVisitedHead = -1
     var upstreamMaximum = UInt8(0)
 
-    func enqueueReverseEdges(of node: UInt64) {
-      var index = ownerBuckets[Self.bucket(for: node, count: ownerBuckets.count)]
-      while index != -1 {
-        let next = edges[index].ownerNext
-        if edges[index].owner == node, edges[index].active, !edges[index].queued {
-          edges[index].queued = true
-          edges[index].reverseVisitedNext = reverseVisitedHead
-          reverseVisitedHead = index
-          edges[index].queueNext = -1
-          if reverseTail == -1 {
-            reverseHead = index
-          } else {
-            edges[reverseTail].queueNext = index
-          }
-          reverseTail = index
-        }
-        index = next
-      }
-    }
-
-    func drainReverseEdges() {
-      while reverseHead != -1 {
-        let edgeIndex = reverseHead
-        reverseHead = edges[edgeIndex].queueNext
-        if reverseHead == -1 { reverseTail = -1 }
-        let edge = edges[edgeIndex]
-        if edge.waiterClass > upstreamMaximum { upstreamMaximum = edge.waiterClass }
-        if upstreamMaximum == SchedClass.interactive {
-          // UserInteractive is the highest class this graph can donate. Once
-          // it reaches the monotone cascade maximum, further fan-in cannot
-          // change any downstream result. Already marked edges remain linked
-          // through reverseVisitedNext and are cleaned below.
-          reverseHead = -1
-          reverseTail = -1
-          break
-        }
-        enqueueReverseEdges(of: edge.waiter)
-      }
-    }
-
     var complete = true
     forEachForwardOwner(from: firstOwner) { owner in
       if upstreamMaximum < SchedClass.interactive {
-        enqueueReverseEdges(of: owner)
-        drainReverseEdges()
+        enqueueReverseEdges(
+          of: owner, reverseHead: &reverseHead, reverseTail: &reverseTail,
+          reverseVisitedHead: &reverseVisitedHead)
+        drainReverseEdges(
+          reverseHead: &reverseHead, reverseTail: &reverseTail,
+          reverseVisitedHead: &reverseVisitedHead, upstreamMaximum: &upstreamMaximum)
       }
       guard let base = baseClass(owner) else {
         complete = false

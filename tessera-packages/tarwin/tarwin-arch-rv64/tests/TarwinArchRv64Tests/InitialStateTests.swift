@@ -69,6 +69,37 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
       sv57: false) == nil)
 }
 
+@Test func perCPUControlInitializationPublishesExactTrapEntryFacts() {
+  let bytes = Rv64PerCPULayout.minimumSize
+  let raw = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: Rv64PerCPULayout.alignment)
+  defer { raw.deallocate() }
+  raw.initializeMemory(as: UInt64.self, repeating: UInt64.max, count: bytes / 8)
+  let words = UnsafeMutableBufferPointer(
+    start: raw.assumingMemoryBound(to: UInt64.self), count: bytes / 8)
+  let stackTop = UInt64(0xffff_8000_0001_0000)
+  let kernelSSP = UInt64(0xffff_8000_0002_0ff8)
+  #expect(initializeRv64PerCPUControlBlock(
+    words, exceptionStackTop: stackTop, kernelSSP: kernelSSP))
+  #expect(words[Rv64PerCPULayout.exceptionStackTop / 8] == stackTop)
+  #expect(words[Rv64PerCPULayout.exceptionNesting / 8] == 0)
+  for offset in [
+    Rv64PerCPULayout.entryT6, Rv64PerCPULayout.entrySP, Rv64PerCPULayout.userTP,
+    Rv64PerCPULayout.entryT4, Rv64PerCPULayout.entryT5, Rv64PerCPULayout.entryUserSSP,
+  ] {
+    #expect(words[offset / 8] == 0)
+  }
+  #expect(words[Rv64PerCPULayout.kernelSSP / 8] == kernelSSP)
+  #expect(!initializeRv64PerCPUControlBlock(
+    words, exceptionStackTop: stackTop + 8, kernelSSP: kernelSSP))
+  #expect(!initializeRv64PerCPUControlBlock(
+    words, exceptionStackTop: stackTop, kernelSSP: kernelSSP + 4))
+  #expect(!initializeRv64PerCPUControlBlock(
+    words, exceptionStackTop: 4096, kernelSSP: kernelSSP))
+  let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: 4)
+  #expect(!initializeRv64PerCPUControlBlock(
+    short, exceptionStackTop: stackTop, kernelSSP: kernelSSP))
+}
+
 @Test func kernelFloatingPointStorageFollowsTheMachineVectorWidth() {
   for vlenb in [16 as UInt64, 32, 64] {
     #expect(Rv64KernelFloatingPointLayout.size(vlenb: vlenb)

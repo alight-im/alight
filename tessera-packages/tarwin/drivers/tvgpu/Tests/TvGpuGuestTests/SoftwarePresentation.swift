@@ -146,7 +146,7 @@ final class TvGpuSoftwarePresentationTests: XCTestCase {
       commandMemory: UnsafeMutableRawBufferPointer(start: commandMemory, count: commandBytes),
       receiptMemory: UnsafeMutableRawBufferPointer(start: receiptMemory, count: receiptBytes),
       commandCapacity: 64, receiptCapacity: 64),
-      let device = TvGpuDeviceEndpoint(
+      var device = TvGpuDeviceEndpoint(
         openingCommandMemory: UnsafeMutableRawBufferPointer(start: commandMemory, count: commandBytes),
         receiptMemory: UnsafeMutableRawBufferPointer(start: receiptMemory, count: receiptBytes),
         commandCapacity: 64, receiptCapacity: 64),

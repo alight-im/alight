@@ -26,7 +26,7 @@ final class TvGpuPresentationChannelTests: XCTestCase {
     guard let guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
       commandCapacity: 64, receiptCapacity: 64),
-      let device = TvGpuDeviceEndpoint(
+      var device = TvGpuDeviceEndpoint(
         openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
         commandCapacity: 64, receiptCapacity: 64)
     else {
@@ -102,7 +102,7 @@ final class TvGpuPresentationChannelTests: XCTestCase {
     guard let guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
       commandCapacity: 64, receiptCapacity: 64),
-      let device = TvGpuDeviceEndpoint(
+      var device = TvGpuDeviceEndpoint(
         openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
         commandCapacity: 64, receiptCapacity: 64)
     else {
@@ -163,7 +163,7 @@ final class TvGpuPresentationChannelTests: XCTestCase {
     commandBuffer: UnsafeMutableRawBufferPointer,
     receiptBuffer: UnsafeMutableRawBufferPointer
   ) {
-    guard let guest = TvGpuGuestEndpoint.initialize(
+    guard var guest = TvGpuGuestEndpoint.initialize(
       commandMemory: commandMemory, receiptMemory: receiptMemory,
       commandCapacity: 64, receiptCapacity: 64)
     else {

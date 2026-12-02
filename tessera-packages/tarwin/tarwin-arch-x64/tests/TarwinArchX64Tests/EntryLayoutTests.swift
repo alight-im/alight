@@ -25,6 +25,32 @@ import Testing
   #expect(!X64PerCPULayout.validBlock(address: 0x2000, count: 63))
 }
 
+@Test func perCPUControlInitializationPublishesExactEntryFacts() {
+  let bytes = X64PerCPULayout.minimumSize
+  let raw = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: X64PerCPULayout.alignment)
+  defer { raw.deallocate() }
+  raw.initializeMemory(as: UInt64.self, repeating: UInt64.max, count: bytes / 8)
+  let words = UnsafeMutableBufferPointer(
+    start: raw.assumingMemoryBound(to: UInt64.self), count: bytes / 8)
+  let exceptionTop = UInt64(0xffff_8000_0001_0000)
+  let syscallTop = UInt64(0xffff_8000_0002_0000)
+  #expect(initializeX64PerCPUControlBlock(
+    words, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop))
+  #expect(words[X64PerCPULayout.exceptionStackTop / 8] == exceptionTop)
+  #expect(words[X64PerCPULayout.exceptionNesting / 8] == 0)
+  #expect(words[X64PerCPULayout.syscallStackTop / 8] == syscallTop)
+  #expect(words[X64PerCPULayout.userStackScratch / 8] == 0)
+  #expect(words[X64PerCPULayout.userSS / 8] == X64SegmentLayout.userData)
+  #expect(words[X64PerCPULayout.userCS / 8] == X64SegmentLayout.userCode)
+  #expect(!initializeX64PerCPUControlBlock(
+    words, exceptionStackTop: exceptionTop + 8, syscallStackTop: syscallTop))
+  #expect(!initializeX64PerCPUControlBlock(
+    words, exceptionStackTop: exceptionTop, syscallStackTop: 4096))
+  let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: 4)
+  #expect(!initializeX64PerCPUControlBlock(
+    short, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop))
+}
+
 @Test func kernelFloatingPointBracketStorageValidationIsExact() {
   let size = X64KernelFloatingPointLayout.size
   let alignment = UInt64(X64KernelFloatingPointLayout.alignment)

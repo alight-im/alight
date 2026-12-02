@@ -63,6 +63,37 @@ public enum Rv64PerCPULayout {
   }
 }
 
+/// Initialize every trap-entry-owned word in one validated per-CPU control
+/// block before stvec or user execution is published. Scratch and user-save
+/// slots start at zero because no trap frame is active. `kernelSSP` is the
+/// supervisor shadow-stack pointer belonging to the exception stack; its
+/// backing topology and shadow-page publication remain composition
+/// obligations rather than facts this memory write can prove.
+@unsafe public func initializeRv64PerCPUControlBlock(
+  _ words: UnsafeMutableBufferPointer<UInt64>,
+  exceptionStackTop: UInt64, kernelSSP: UInt64, sv57: Bool = false
+) -> Bool {
+  guard words.count >= Rv64PerCPULayout.minimumSize / 8,
+    let base = words.baseAddress,
+    Rv64PerCPULayout.validBlock(
+      address: UInt64(UInt(bitPattern: base)), count: Rv64PerCPULayout.minimumSize),
+    exceptionStackTop & UInt64(Rv64KernelStack.alignment - 1) == 0,
+    kernelSSP & 7 == 0,
+    rvCanonicalKernelAddress(exceptionStackTop, sv57: sv57),
+    rvCanonicalKernelAddress(kernelSSP, sv57: sv57)
+  else { return false }
+  words[Rv64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
+  words[Rv64PerCPULayout.exceptionNesting / 8] = 0
+  words[Rv64PerCPULayout.entryT6 / 8] = 0
+  words[Rv64PerCPULayout.entrySP / 8] = 0
+  words[Rv64PerCPULayout.userTP / 8] = 0
+  words[Rv64PerCPULayout.entryT4 / 8] = 0
+  words[Rv64PerCPULayout.entryT5 / 8] = 0
+  words[Rv64PerCPULayout.entryUserSSP / 8] = 0
+  words[Rv64PerCPULayout.kernelSSP / 8] = kernelSSP
+  return true
+}
+
 /// Kernel-stack architecture facts fixed by Tarwin §8. rv64 thread and
 /// exception stacks are 24 KiB with a guard page below and shadow stack beside.
 public enum Rv64KernelStack {

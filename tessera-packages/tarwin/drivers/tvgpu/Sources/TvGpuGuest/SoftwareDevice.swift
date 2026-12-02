@@ -32,7 +32,7 @@ public enum TvGpuDeviceCompletionPoll: Equatable {
 /// surface's wire integer authority in another context.
 public struct TvGpuSoftwareDeviceLane: ~Copyable {
   private var surface: TvGpuSoftwareSurface
-  private let endpoint: TvGpuDeviceEndpoint
+  private var endpoint: TvGpuDeviceEndpoint
   private let grant: MosaicGrant
   private let commandScratch: UnsafeMutableRawBufferPointer
   private let completionScratch: UnsafeMutableRawBufferPointer

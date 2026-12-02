@@ -22,20 +22,20 @@ final class TvGpuRingTests: XCTestCase {
     memory(ringBytes) { storage in
       storage.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0xaa, count: storage.count)
       for capacity in [0, 1, 2, 4, 32, 63, 65, 96, 131_072] {
-        if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: capacity, slotBytes: 64) {
+        if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: capacity, slotBytes: 64, role: .producer) {
           XCTFail("accepted invalid capacity \(capacity)")
         }
       }
       for slotBytes in [0, 32, 63, 96, 256] {
-        if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: slotBytes) {
+        if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: slotBytes, role: .producer) {
           XCTFail("accepted invalid slot width \(slotBytes)")
         }
       }
-      if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 1 << 60, slotBytes: 128) { XCTFail() }
+      if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 1 << 60, slotBytes: 128, role: .producer) { XCTFail() }
       let slice = UnsafeMutableRawBufferPointer(
         start: storage.baseAddress!.advanced(by: 64), count: storage.count - 64)
-      if case .some = TvGpuSpscRing.initialize(memory: slice, capacity: 64, slotBytes: 64) { XCTFail() }
-      guard case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64) else {
+      if case .some = TvGpuSpscRing.initialize(memory: slice, capacity: 64, slotBytes: 64, role: .producer) { XCTFail() }
+      guard case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer) else {
         XCTFail("valid minimum Ember geometry rejected")
         return
       }
@@ -45,18 +45,18 @@ final class TvGpuRingTests: XCTestCase {
     }
     memory(ringBytes, alignment: 8) { storage in
       if UInt(bitPattern: storage.baseAddress) % 64 != 0 {
-        if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64) { XCTFail() }
+        if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer) { XCTFail() }
       }
     }
     memory(ringBytes - 1) { storage in
-      if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64) { XCTFail() }
+      if case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer) { XCTFail() }
     }
   }
 
   func testFifoCopyWrapsSlotIndexesWithoutOverwritingLiveSlots() {
     memory(128 + 64 * 64) { storage in
-      guard let producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64),
-        let consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64)
+      guard var producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer)
       else {
         XCTFail("valid shared ring rejected")
         return
@@ -86,8 +86,8 @@ final class TvGpuRingTests: XCTestCase {
 
   func testWriteCopiesBeforePublicationAndBadSlotSizesAreRejected() {
     memory(128 + 64 * 64) { storage in
-      guard let producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64),
-        let consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64)
+      guard var producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer)
       else {
         XCTFail("valid shared ring rejected")
         return
@@ -106,8 +106,8 @@ final class TvGpuRingTests: XCTestCase {
 
   func testCorruptOrOverlappingSharedMemoryNeverBecomesQueueEvidence() {
     memory(128 + 64 * 64) { storage in
-      guard let producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64),
-        let consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64),
+      guard var producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer),
         let base = storage.baseAddress
       else {
         XCTFail("valid shared ring rejected")
@@ -134,8 +134,8 @@ final class TvGpuRingTests: XCTestCase {
 
   func testPresentationLaneSubmitsThroughRingAndReceiverReadsCopiedCommand() {
     memory(128 + 64 * 64) { storage in
-      guard let commands = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64),
-        let device = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64)
+      guard var commands = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var device = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer)
       else {
         XCTFail("valid shared ring rejected")
         return
@@ -155,6 +155,90 @@ final class TvGpuRingTests: XCTestCase {
       XCTAssertEqual(wire.withUnsafeMutableBytes { device.read(into: $0) }, .copied)
       XCTAssertEqual(MetalSurfaceCommand(bytes: wire, grant: grant), command)
       XCTAssertEqual(wire.withUnsafeMutableBytes { device.read(into: $0) }, .empty)
+    }
+  }
+
+  func testFaultInjectedPositionRewritesAreTransportViolations() {
+    // Producer regression after the consumer has observed a later position.
+    memory(128 + 64 * 64) { storage in
+      guard var producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer),
+        let base = storage.baseAddress
+      else { return XCTFail("valid shared ring rejected") }
+      var output = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(bytes(1).withUnsafeBytes { producer.write($0) }, .written)
+      XCTAssertEqual(output.withUnsafeMutableBytes { consumer.read(into: $0) }, .copied)
+      XCTAssertEqual(bytes(2).withUnsafeBytes { producer.write($0) }, .written)
+      XCTAssertEqual(bytes(3).withUnsafeBytes { producer.write($0) }, .written)
+      output = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(output.withUnsafeMutableBytes { consumer.read(into: $0) }, .copied)
+      base.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(2, ordering: .relaxed)
+      output = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(output.withUnsafeMutableBytes { consumer.read(into: $0) }, .violation)
+      XCTAssertEqual(output, [UInt8](repeating: 0, count: 64), "regressed producer position became a copied slot")
+    }
+
+    // Consumer regression after the producer has observed consumption.
+    memory(128 + 64 * 64) { storage in
+      guard var producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer),
+        let base = storage.baseAddress
+      else { return XCTFail("valid shared ring rejected") }
+      var output = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(bytes(4).withUnsafeBytes { producer.write($0) }, .written)
+      XCTAssertEqual(output.withUnsafeMutableBytes { consumer.read(into: $0) }, .copied)
+      XCTAssertEqual(bytes(5).withUnsafeBytes { producer.write($0) }, .written)
+      base.advanced(by: 64).assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(0, ordering: .relaxed)
+      XCTAssertEqual(bytes(6).withUnsafeBytes { producer.write($0) }, .violation)
+    }
+
+    // Even a forward rewrite of this endpoint's own position is corruption:
+    // only the serialized role owner may publish it, one slot at a time.
+    memory(128 + 64 * 64) { storage in
+      guard var producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer),
+        let base = storage.baseAddress
+      else { return XCTFail("valid shared ring rejected") }
+      XCTAssertEqual(bytes(7).withUnsafeBytes { producer.write($0) }, .written)
+      base.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(2, ordering: .relaxed)
+      XCTAssertEqual(bytes(8).withUnsafeBytes { producer.write($0) }, .violation)
+
+      base.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(1, ordering: .relaxed)
+      XCTAssertEqual(bytes(8).withUnsafeBytes { producer.write($0) }, .violation,
+        "restoring shared bytes must not unquarantine a violated endpoint")
+      base.advanced(by: 64).assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(1, ordering: .relaxed)
+      var output = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(output.withUnsafeMutableBytes { consumer.read(into: $0) }, .violation)
+      XCTAssertEqual(output, [UInt8](repeating: 0, count: 64), "rewritten consumer position became a copied slot")
+    }
+  }
+
+  func testEndpointRolesAndInitiallyNoncanonicalPositionsAreRejected() {
+    memory(128 + 64 * 64) { storage in
+      guard var producer = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        var consumer = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer)
+      else { return XCTFail("valid shared ring rejected") }
+      var output = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(output.withUnsafeMutableBytes { producer.read(into: $0) }, .malformed)
+      XCTAssertEqual(bytes(9).withUnsafeBytes { consumer.write($0) }, .malformed)
+    }
+
+    memory(128 + 64 * 64) { storage in
+      guard case .some = TvGpuSpscRing.initialize(memory: storage, capacity: 64, slotBytes: 64, role: .producer),
+        let base = storage.baseAddress
+      else { return XCTFail("valid shared ring rejected") }
+      let head = base.assumingMemoryBound(to: Atomic<UInt64>.self)
+      let tail = base.advanced(by: 64).assumingMemoryBound(to: Atomic<UInt64>.self)
+      head.pointee.store(0, ordering: .relaxed)
+      tail.pointee.store(1, ordering: .relaxed)
+      if case .some = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .consumer) {
+        XCTFail("consumer-ahead opening accepted")
+      }
+      head.pointee.store(65, ordering: .relaxed)
+      tail.pointee.store(0, ordering: .relaxed)
+      if case .some = TvGpuSpscRing(opening: storage, capacity: 64, slotBytes: 64, role: .producer) {
+        XCTFail("over-capacity opening accepted")
+      }
     }
   }
 
