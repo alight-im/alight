@@ -16,7 +16,6 @@ public struct CompressedSlot {
   fileprivate var freeNext = -2
   fileprivate var allAgePrevious = -2, allAgeNext = -2
   fileprivate var lz4AgePrevious = -2, lz4AgeNext = -2
-  fileprivate var unsharedAgePrevious = -2, unsharedAgeNext = -2
   public init() {}
 }
 
@@ -57,7 +56,6 @@ private struct SegmentBytes: ByteBuffer {
 private enum CompressedAgeClass {
   case all
   case lz4
-  case unshared
 }
 
 /// A scalable pool of wired compressed-storage shards. Every shard is one
@@ -85,7 +83,6 @@ public struct CompressedSegment: ~Copyable {
   private var serial: UInt64 = 0
   private var allAgeHeads = InlineArray<256, Int>(repeating: -1)
   private var lz4AgeHeads = InlineArray<256, Int>(repeating: -1)
-  private var unsharedAgeHeads = InlineArray<256, Int>(repeating: -1)
 
   /// Original one-shard form. It remains the smallest compressed pool: one
   /// wired base page and one caller-owned slot array of at most 64 entries.
@@ -245,7 +242,6 @@ public struct CompressedSegment: ~Copyable {
     switch kind {
     case .all: return (slots[slot].allAgePrevious, slots[slot].allAgeNext)
     case .lz4: return (slots[slot].lz4AgePrevious, slots[slot].lz4AgeNext)
-    case .unshared: return (slots[slot].unsharedAgePrevious, slots[slot].unsharedAgeNext)
     }
   }
 
@@ -259,9 +255,6 @@ public struct CompressedSegment: ~Copyable {
     case .lz4:
       slots[slot].lz4AgePrevious = previous
       slots[slot].lz4AgeNext = next
-    case .unshared:
-      slots[slot].unsharedAgePrevious = previous
-      slots[slot].unsharedAgeNext = next
     }
   }
 
@@ -269,7 +262,6 @@ public struct CompressedSegment: ~Copyable {
     switch kind {
     case .all: return allAgeHeads[age]
     case .lz4: return lz4AgeHeads[age]
-    case .unshared: return unsharedAgeHeads[age]
     }
   }
 
@@ -277,7 +269,6 @@ public struct CompressedSegment: ~Copyable {
     switch kind {
     case .all: allAgeHeads[age] = value
     case .lz4: lz4AgeHeads[age] = value
-    case .unshared: unsharedAgeHeads[age] = value
     }
   }
 
@@ -314,13 +305,11 @@ public struct CompressedSegment: ~Copyable {
   private mutating func linkLiveSlot(_ slot: Int, codec: CompressedCodec) {
     linkAge(slot, .all)
     if codec == .lz4Reclaim { linkAge(slot, .lz4) }
-    linkAge(slot, .unshared)
   }
 
   private mutating func unlinkLiveSlot(_ slot: Int, codec: CompressedCodec) {
     unlinkAge(slot, .all)
     if codec == .lz4Reclaim { unlinkAge(slot, .lz4) }
-    unlinkAge(slot, .unshared)
   }
 
   /// Change the age in every index that contains the slot. Reinserting at the
@@ -332,14 +321,11 @@ public struct CompressedSegment: ~Copyable {
     else { return }
     let all = ageLinked(slot, .all)
     let lz4 = ageLinked(slot, .lz4)
-    let unshared = ageLinked(slot, .unshared)
     if all { unlinkAge(slot, .all) }
     if lz4 { unlinkAge(slot, .lz4) }
-    if unshared { unlinkAge(slot, .unshared) }
     slots[slot].accessAge = age
     if all { linkAge(slot, .all) }
     if lz4 { linkAge(slot, .lz4) }
-    if unshared { linkAge(slot, .unshared) }
   }
 
   private mutating func finishStore(
@@ -515,7 +501,6 @@ public struct CompressedSegment: ~Copyable {
       if slots[current].serial != 0 && slots[current].accessAge <= coldThreshold {
         if kind == .all
           || (kind == .lz4 && slots[current].codec == .lz4Reclaim && slots[current].references != 0)
-          || (kind == .unshared && slots[current].references == 1)
         {
           return compressedPage(current)
         }
@@ -608,10 +593,11 @@ public struct CompressedSegment: ~Copyable {
     return nil
   }
 
-  /// Coldest privately held compressed block eligible for encrypted swap.
+  /// Coldest compressed block eligible for encrypted swap. Shared immutable
+  /// blocks are eligible because object memory retargets every owner exactly.
   public borrowing func swapCandidate(coldThreshold: UInt8) -> CompressedPage? {
     var probes = 0
-    return firstCandidate(kind: .unshared, coldThreshold: coldThreshold, probes: &probes)
+    return firstCandidate(kind: .all, coldThreshold: coldThreshold, probes: &probes)
   }
 
   /// Number of compressed-list nodes the first-candidate search examines.
@@ -619,17 +605,18 @@ public struct CompressedSegment: ~Copyable {
   /// evidence rather than being part of reclaim-path operation state.
   public borrowing func swapCandidateSelectionProbes(coldThreshold: UInt8) -> Int {
     var probes = 0
-    _ = firstCandidate(kind: .unshared, coldThreshold: coldThreshold, probes: &probes)
+    _ = firstCandidate(kind: .all, coldThreshold: coldThreshold, probes: &probes)
     return probes
   }
 
-  /// Next privately held compressed-block swap candidate after one the caller
-  /// tried and rejected. Clone-shared blocks are absent from this index, so
-  /// the scan never walks ownership states that can never be swapped.
+  /// Next cold compressed-block swap candidate after one the caller tried and
+  /// rejected. Clone-shared blocks are legitimate swap publications: object
+  /// memory retargets every owner through its exact reverse index, so this
+  /// scan uses the all-block age index.
   public borrowing func swapCandidate(
     coldThreshold: UInt8, after previous: CompressedPage
   ) -> CompressedPage? {
-    nextCandidate(after: previous, kind: .unshared, coldThreshold: coldThreshold)
+    nextCandidate(after: previous, kind: .all, coldThreshold: coldThreshold)
   }
 
   /// Compatibility form for the original fixed 64-slot interface.
@@ -666,7 +653,6 @@ public struct CompressedSegment: ~Copyable {
   /// Retention is explicit and bounded; the final discard reclaims storage.
   public mutating func retain(_ ref: CompressedPage) -> Bool {
     guard let s = slot(ref), s.references != 0, s.references != .max else { return false }
-    if s.references == 1 { unlinkAge(ref.slot, .unshared) }
     slots[ref.slot].references += 1
     return true
   }
@@ -676,7 +662,6 @@ public struct CompressedSegment: ~Copyable {
   public mutating func discard(_ ref: CompressedPage) -> Bool {
     guard let s = slot(ref), s.references != 0 else { return false }
     slots[ref.slot].references -= 1
-    if slots[ref.slot].references == 1 { linkAge(ref.slot, .unshared) }
     guard slots[ref.slot].references == 0 else { return true }
 
     unlinkLiveSlot(ref.slot, codec: s.codec)

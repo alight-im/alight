@@ -7,7 +7,7 @@ private func machineFirmwareHex(_ value: UInt64) -> String {
   String(value, radix: 16, uppercase: false)
 }
 
-private func machineApertureValid(_ aperture: GuestAperture, pageAligned: Bool = true) -> Bool {
+func machineApertureValid(_ aperture: GuestAperture, pageAligned: Bool = true) -> Bool {
   aperture.length != 0 && aperture.length <= UInt64.max - aperture.base
     && (!pageAligned || (aperture.base & 4095 == 0 && aperture.length & 4095 == 0))
 }
@@ -16,7 +16,7 @@ private func machineApertureEnd(_ aperture: GuestAperture) -> UInt64 {
   aperture.base + aperture.length
 }
 
-private func machineAperturesOverlap(_ left: GuestAperture, _ right: GuestAperture) -> Bool {
+func machineAperturesOverlap(_ left: GuestAperture, _ right: GuestAperture) -> Bool {
   left.base < machineApertureEnd(right) && right.base < machineApertureEnd(left)
 }
 

@@ -1,3 +1,19 @@
+public enum PCIMMIOReadResult: Equatable, Sendable {
+  case hole
+  case value(UInt64)
+  case failure
+  case ambiguous
+  case invalid
+}
+
+public enum PCIMMIOWriteResult: Equatable, Sendable {
+  case hole
+  case completed
+  case failure
+  case ambiguous
+  case invalid
+}
+
 // One ECAM bus with up to 32 single-function endpoints. BAR addresses are
 // decoded only within the machine's reserved guest MMIO hole, never host memory.
 public final class VirtioPCIBridge {
@@ -80,10 +96,17 @@ public final class VirtioPCIBridge {
     return device.configWrite(Int(offset & 4095), width, value)
   }
 
-  private func target(_ address: UInt64, _ width: Int) -> (VirtioPCIFunction, Int)? {
+  private enum BarTarget {
+    case none
+    case ambiguous
+    case invalid
+    case one(VirtioPCIFunction, Int)
+  }
+
+  private func barTarget(_ address: UInt64, _ width: Int) -> BarTarget {
     guard [1, 2, 4, 8].contains(width), address % UInt64(width) == 0,
       containsSpan(aperture, address, UInt64(width))
-    else { return nil }
+    else { return .invalid }
     var match: (VirtioPCIFunction, Int)?
     for (slot, device) in slots where device.decodes && !removing.contains(slot) {
       let base = UInt64(device.base)
@@ -91,11 +114,54 @@ public final class VirtioPCIBridge {
       guard containsSpan(aperture, base, size), address >= base, address - base < size else {
         continue
       }
-      guard match == nil else { return nil }  // two live BARs decode this cycle
+      guard match == nil else { return .ambiguous }  // two live BARs decode this cycle
       match = (device, Int(address - base))
     }
-    return match
+    guard let match else { return .none }
+    return .one(match.0, match.1)
   }
+
+  private func target(_ address: UInt64, _ width: Int) -> (VirtioPCIFunction, Int)? {
+    guard case .one(let device, let offset) = barTarget(address, width) else { return nil }
+    return (device, offset)
+  }
+
+  /// Decode and perform one BAR MMIO read exactly once. The result preserves
+  /// the difference between an ordinary bus hole, device/backend failure and
+  /// ambiguous machine composition; probing `read` cannot do so because nil is
+  /// both absence and failure, and reading some registers has side effects.
+  public func readDecoding(address: UInt64, width: Int) -> PCIMMIOReadResult {
+    switch barTarget(address, width) {
+    case .none:
+      return .hole
+    case .ambiguous:
+      return .ambiguous
+    case .invalid:
+      return .invalid
+    case .one(let device, let offset):
+      guard let value = device.read(offset, width) else { return .failure }
+      return .value(value)
+    }
+  }
+
+  /// Decode and perform one BAR MMIO write exactly once, with the same hole,
+  /// failure and ambiguity distinctions as `readDecoding`.
+  public func writeDecoding(address: UInt64, width: Int, value: UInt64) -> PCIMMIOWriteResult {
+    switch barTarget(address, width) {
+    case .none:
+      return .hole
+    case .ambiguous:
+      return .ambiguous
+    case .invalid:
+      return .invalid
+    case .one(let device, let offset):
+      guard width == 8 || value >> (width * 8) == 0,
+        device.write(offset, width, value)
+      else { return .failure }
+      return .completed
+    }
+  }
+
   public func read(address: UInt64, width: Int) -> UInt64? {
     guard let (device, offset) = target(address, width) else { return nil }
     return device.read(offset, width)

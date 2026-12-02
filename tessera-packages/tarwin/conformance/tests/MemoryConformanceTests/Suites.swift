@@ -464,6 +464,13 @@ private func withMemorySpace(
           let compressed = space.compressPage(
             object, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
           #expect(compressed)
+          // §13.7 swaps the compressed pool's cold segments even when a
+          // copy-on-write clone shares the immutable compressed block: every
+          // owner is retargeted to the same encrypted publication.
+          guard let clone = space.clone(object, compressedPool: &pool, swapLedger: &ledger) else {
+            Issue.record("clone")
+            return
+          }
           let swappedOut = swapImage.withUnsafeMutableBufferPointer { image in
             space.swapOutCompressedPage(
               object, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
@@ -471,7 +478,9 @@ private func withMemorySpace(
           }
           #expect(swappedOut)
           let backingState = space.faultBacking(object, page: 0)
+          let cloneBackingState = space.faultBacking(clone, page: 0)
           #expect(backingState == .swapped)
+          #expect(cloneBackingState == .swapped)
           // §13.7: plaintext never reaches the swap image.
           var longestRun = 0
           var run = 0
@@ -497,6 +506,24 @@ private func withMemorySpace(
           #expect(readBack == pattern)
           let tagAfter = space.memoryTag(object, page: 0, granule: 0)
           #expect(tagAfter == 9)
+          // Restoring the first owner retired only one reference. The clone's
+          // shared encrypted publication remains available and restores the
+          // same bytes independently.
+          let cloneStillSwapped = space.faultBacking(clone, page: 0)
+          #expect(cloneStillSwapped == .swapped)
+          let cloneSwappedIn = swapImage.withUnsafeBufferPointer { image in
+            space.swapInPage(
+              clone, page: 0, ledger: &ledger, key: swapKey,
+              swapInput: UnsafeRawBufferPointer(image),
+              frameScratch: scratch, compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          #expect(cloneSwappedIn)
+          var cloneByte: UInt8 = 0
+          let cloneRead = withUnsafeMutableBytes(of: &cloneByte) {
+            space.read(clone, offset: 0, into: $0)
+          }
+          let cloneTagAfter = space.memoryTag(clone, page: 0, granule: 0)
+          #expect(cloneRead && cloneByte == 0x51 && cloneTagAfter == 9)
         }
       }
     }

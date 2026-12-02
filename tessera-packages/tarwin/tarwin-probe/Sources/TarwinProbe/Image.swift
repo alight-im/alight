@@ -103,8 +103,9 @@ public func probeELFMachine(_ architecture: ProbeArchitecture) -> UInt64 {
 /// one file-backed read/execute text load at 0x1000, exact null/text/manifest/
 /// string-table sections in order, canonical zero padding and no trailing or
 /// writable bytes. Dynamic-linker semantics, executable zero-fill, hidden
-/// mutable image state, extra metadata and an entry outside file-backed code
-/// are all rejected. The manifest itself is parsed separately because its
+/// mutable image state, extra metadata, an entry outside file-backed code and
+/// an entry without the target's forward-edge landing pad are all rejected.
+/// The manifest itself is parsed separately because its
 /// train and hardening facts are composition inputs.
 public func parseProbeELFImage(
   length: UInt64, architecture: ProbeArchitecture, read: (UInt64) -> UInt8
@@ -185,8 +186,18 @@ public func parseProbeELFImage(
   }
   let executableBytes = memoryBytes
   // BSS-style zero fill in an executable segment is not code. The probe entry
-  // must denote a byte the signed file actually supplies.
+  // must denote a byte the signed file actually supplies, and that first byte
+  // must be the target's forward-edge landing pad. The compile service performs
+  // the same check before signing; the kernel parser does not rely on the signer
+  // having done so when it composes the immutable image into a hook attachment.
   if entry < loadAddress || entry - loadAddress >= fileBytes { return nil }
+  if !probeEntryLandingPadValid(
+    architecture: architecture, codeBytes: fileBytes,
+    entryOffset: entry - loadAddress,
+    byte: { read(loadOffset + $0) })
+  {
+    return nil
+  }
 
   let stringsHeader = sectionOffset + UInt64(stringIndex) * 64
   let stringsType = probeELF32(read, stringsHeader + 4)

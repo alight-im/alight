@@ -36,7 +36,7 @@ private func psciNoAction(
   machine.call(
     function: function, cpu: cpu, argument1: argument1, argument2: argument2,
     argument3: argument3,
-    startCpu: { _, _, _ in true }, stopCpu: { _ in true }, acceptSystem: { _ in true })
+    startCpu: { _, _, _ in true }, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
 }
 
 @Test func psciColdMachinePublishesOnlyBootCpusAndHotplugOwnsOffState() throws {
@@ -91,7 +91,7 @@ private func psciNoAction(
     startCpu: { index, entry, context in
       starts.append((index, entry, context))
       return true
-    }, stopCpu: { _ in true }, acceptSystem: { _ in true })
+    }, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
   #expect(reply == .return(0))
   #expect(starts.count == 1)
   #expect(starts[0].0 == 3 && starts[0].1 == 0x4000_1000 && starts[0].2 == 0xfeed)
@@ -102,7 +102,7 @@ private func psciNoAction(
     function: 0xc400_0003, cpu: 0,
     argument1: 0x101, argument2: 0x4000_1000, argument3: 0,
     startCpu: { _, _, _ in againStarts += 1; return true },
-    stopCpu: { _ in true }, acceptSystem: { _ in true })
+    stopCpu: { _ in true }, acceptSystem: { _, _ in true })
   #expect(again == .return(psciError(4)))
   #expect(againStarts == 0)
 }
@@ -129,7 +129,7 @@ private func psciNoAction(
     let reply = machine.call(
       function: 0xc400_0003, cpu: 0,
       argument1: affinity, argument2: entry, argument3: 0,
-      startCpu: start, stopCpu: { _ in true }, acceptSystem: { _ in true })
+      startCpu: start, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
     #expect(reply == .return(psciError(error)))
   }
   #expect(starts == 0)
@@ -141,7 +141,7 @@ private func psciNoAction(
     startCpu: { _, _, _ in
       starts += 1
       return false
-    }, stopCpu: { _ in true }, acceptSystem: { _ in true })
+    }, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
   #expect(refused == .return(psciError(6)))
   #expect(starts == 1)
   #expect(!machine.cpuIsPoweredOn(3))
@@ -160,7 +160,7 @@ private func psciNoAction(
     startCpu: { index, entry, context in
       observed = (index, entry, context)
       return true
-    }, stopCpu: { _ in true }, acceptSystem: { _ in true })
+    }, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
   #expect(reply == .return(0))
   #expect(observed?.0 == 3)
   #expect(observed?.1 == 0x4000_1000)
@@ -177,7 +177,7 @@ private func psciNoAction(
       stops += 1
       #expect(index == 1)
       return false
-    }, acceptSystem: { _ in true })
+    }, acceptSystem: { _, _ in true })
   #expect(refused == .return(psciError(6)))
   #expect(machine.cpuIsPoweredOn(1))
 
@@ -187,7 +187,7 @@ private func psciNoAction(
     stopCpu: { index in
       stops += 1
       return index == 1
-    }, acceptSystem: { _ in true })
+    }, acceptSystem: { _, _ in true })
   #expect(accepted == .cpuPoweredOff(1))
   #expect(stops == 2)
   #expect(!machine.cpuIsPoweredOn(1))
@@ -230,14 +230,14 @@ private func psciNoAction(
   let refused = machine.call(
     function: 0x8400_0008, cpu: 0, argument1: 0, argument2: 0, argument3: 0,
     startCpu: { _, _, _ in true }, stopCpu: { _ in true },
-    acceptSystem: { _ in false })
+    acceptSystem: { _, _ in false })
   #expect(refused == .return(psciError(6)))
   #expect(machine.terminalEvent == nil)
 
   let accepted = machine.call(
     function: 0x8400_0008, cpu: 0, argument1: 0, argument2: 0, argument3: 0,
     startCpu: { _, _, _ in true }, stopCpu: { _ in true },
-    acceptSystem: { event in
+    acceptSystem: { event, _ in
       events.append(event)
       return true
     })
@@ -251,7 +251,7 @@ private func psciNoAction(
   var machine = try #require(psciMachine())
   let reserved = machine.call(
     function: 0xc400_0012, cpu: 0, argument1: 1, argument2: 0x1234, argument3: 0,
-    startCpu: { _, _, _ in true }, stopCpu: { _ in true }, acceptSystem: { _ in true })
+    startCpu: { _, _, _ in true }, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
   #expect(reserved == .return(psciError(2)))
   #expect(machine.terminalEvent == nil)
 
@@ -260,7 +260,7 @@ private func psciNoAction(
     function: 0xc400_0012, cpu: 0, argument1: 0x8000_0007, argument2: 0x1234_5678,
     argument3: 0,
     startCpu: { _, _, _ in true }, stopCpu: { _ in true },
-    acceptSystem: { event in
+    acceptSystem: { event, _ in
       observed = event
       return true
     })
@@ -277,7 +277,7 @@ private func psciNoAction(
     argument1: 0, argument2: 0x4000_1000, argument3: 0,
     startCpu: { _, _, _ in actions += 1; return true },
     stopCpu: { _ in actions += 1; return true },
-    acceptSystem: { _ in actions += 1; return true })
+    acceptSystem: { _, _ in actions += 1; return true })
   #expect(reply == .return(psciError(1)))
   #expect(actions == 0)
   #expect(machine.cpuIsPoweredOn(0))
