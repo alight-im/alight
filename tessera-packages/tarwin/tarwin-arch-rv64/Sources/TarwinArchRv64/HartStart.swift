@@ -7,7 +7,7 @@
   public func rvHartStatus(_ hart: UInt64) -> UInt64? {
     guard hart != .max, present() == 1 else { return nil }
     let status = state(hart)
-    return status <= 6 ? status : nil
+    return rvHartStateValid(status) ? status : nil
   }
 
   public func rvHartIsStopped(_ hart: UInt64) -> Bool {
@@ -21,7 +21,7 @@
   public func startStoppedRvHart(
     _ hart: UInt64, bootHart: UInt64, physicalEntry: UInt64, opaque: UInt64
   ) -> Bool {
-    guard hart != bootHart, physicalEntry != 0, physicalEntry & 3 == 0,
+    guard rvHartStartInputValid(hart: hart, bootHart: bootHart, physicalEntry: physicalEntry),
       rvHartIsStopped(hart) else { return false }
     return start(hart, physicalEntry, opaque) == 0
   }

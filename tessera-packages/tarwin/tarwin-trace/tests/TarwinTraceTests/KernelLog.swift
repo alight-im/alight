@@ -191,3 +191,97 @@ import Testing
   case .none: break
   }
 }
+
+private func kernelLogListFilter(
+  _ entries: [KernelLogListEntry], subsystemByte: @escaping (UInt64) -> UInt8 = {
+    KernelLogSubsystem.byte($0)
+  }, subsystemByteCount: UInt64 = KernelLogSubsystem.byteCount
+) -> KernelLogFilter? {
+  KernelLogFilter(
+    subsystemByteCount: subsystemByteCount, subsystemByte: subsystemByte,
+    entryCount: UInt64(entries.count), entry: { entries[Int($0)] })
+}
+
+@Test func orderedExactLogListRulesUseFirstMatchAndDefaultDisable() {
+  let disabledFirst = kernelLogListFilter([
+    KernelLogListEntry(category: .security, level: .error, action: .disable),
+    KernelLogListEntry(category: .security, level: .error, action: .enable),
+    KernelLogListEntry(category: .vm, level: .warning, action: .enable),
+  ])
+  guard let disabledFirst else {
+    Issue.record("disabled-first list")
+    return
+  }
+  #expect(disabledFirst.action(.security, .error) == .disable)
+  #expect(disabledFirst.action(.vm, .warning) == .enable)
+  // Rules are exact triples: neither another level in the same category nor
+  // another category at the same level is enabled by either rule.
+  #expect(disabledFirst.action(.security, .fault) == .disable)
+  #expect(disabledFirst.action(.net, .warning) == .disable)
+
+  let enabledFirst = kernelLogListFilter([
+    KernelLogListEntry(category: .security, level: .error, action: .enable),
+    KernelLogListEntry(category: .security, level: .error, action: .disable),
+  ])
+  #expect(enabledFirst?.action(.security, .error) == .enable)
+}
+
+@Test func kernelLogListCompilationRejectsWrongSubsystemMalformedAndUnboundedInput() {
+  let entries = [KernelLogListEntry(category: .boot, level: .fault, action: .enable)]
+  #expect(
+    kernelLogListFilter(entries, subsystemByte: { _ in 0 }) == nil)
+  #expect(
+    kernelLogListFilter(
+      entries, subsystemByteCount: KernelLogSubsystem.byteCount - 1) == nil)
+  #expect(
+    KernelLogFilter(
+      subsystemByteCount: KernelLogSubsystem.byteCount,
+      subsystemByte: { KernelLogSubsystem.byte($0) },
+      entryCount: KernelLogListLimits.maximumEntries + 1,
+      entry: { _ in entries[0] }) == nil)
+  #expect(
+    KernelLogFilter(
+      subsystemByteCount: KernelLogSubsystem.byteCount,
+      subsystemByte: { KernelLogSubsystem.byte($0) },
+      entryCount: 1,
+      entry: { _ in nil }) == nil)
+}
+
+@Test func sampledLogListEntriesRecordExactlyOneInSixtyFourWithoutWorkWhenSkipped() {
+  guard
+    let filter = kernelLogListFilter([
+      KernelLogListEntry(category: .net, level: .debug, action: .sample)
+    ])
+  else {
+    Issue.record("sample list")
+    return
+  }
+  #expect(filter.records(.net, .debug))
+  #expect(filter.action(.net, .debug) == .sample)
+
+  var producer = KernelLogProducer(capacity: 64)
+  var timestamps = 0
+  var messageReads = 0
+  var stores = 0
+  var head: UInt64 = 0
+  for occurrence in 0..<UInt64(129) {
+    let result = producer.record(
+      .net, .debug, filter: filter,
+      monotonic: {
+        timestamps += 1
+        return occurrence
+      },
+      length: 1,
+      readByte: { _ in
+        messageReads += 1
+        return 65
+      },
+      tail: { 0 },
+      write: { _, _ in stores += 1 },
+      publish: { head = $0 })
+    let recorded = occurrence == 0 || occurrence == 64 || occurrence == 128
+    #expect(result == (recorded ? .stored : .filtered))
+  }
+  #expect(stores == 3 && timestamps == 3 && messageReads == 3 && head == 3)
+  #expect(producer.dropped == 0)
+}
