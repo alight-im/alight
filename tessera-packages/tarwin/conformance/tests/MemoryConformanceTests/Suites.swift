@@ -690,6 +690,13 @@ private func withMemorySpace(
   #expect(!canPromoteLargePage(
     architecture: .x64, kind: .x64Page2MiB, mappingBase: 8 * size, mappingSize: size,
     largeBase: base, populatedBytes: size, uniformPermissions: true))
+  // §13.2 reserves the 64 GiB aarch64 block form for the kernel direct map;
+  // it is never an anonymous/file-cache transparent promotion candidate.
+  let directBlock = UInt64(64) * 1024 * 1024 * 1024
+  #expect(!canPromoteLargePage(
+    architecture: .aarch64, kind: .aarch64Direct64GiB, mappingBase: 0,
+    mappingSize: directBlock, largeBase: 0, populatedBytes: directBlock,
+    uniformPermissions: true))
 }
 
 // MARK: - §34.1 Memory: tagging preservation and modes
