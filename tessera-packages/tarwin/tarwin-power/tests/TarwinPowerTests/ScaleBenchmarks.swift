@@ -1,0 +1,620 @@
+import TarwinPower
+import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// The workspace performance rule applies to power management too: object
+/// operations may not scan accumulated history. These benchmarks compare the
+/// quietest early and late fixed-size batches. Taking the quietest batch on
+/// both sides avoids depending on the shared test machine's scheduling noise;
+/// an implementation whose cost grows with completed operations still diverges.
+final class PowerScaleBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  private static func checkScale(
+    _ batches: [UInt64], batch: Int, iterations: Int, _ name: String,
+    file: StaticString = #filePath, line: UInt = #line
+  ) {
+    XCTAssertEqual(batches.count, iterations / batch, file: file, line: line)
+    XCTAssertGreaterThanOrEqual(batches.count, 4, file: file, line: line)
+    let half = batches.count / 2
+    guard let first = batches[..<half].min(), let last = batches[half...].min() else { return }
+    let perOperation = Double(last) / Double(batch)
+    print("\(name): \(perOperation) ns per operation")
+    print("\(name) batch times (ns per \(batch)): \(batches)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "\(name) cost grew from \(first) to \(last) ns per batch over \(iterations) operations",
+      file: file, line: line)
+    XCTAssertLessThan(
+      perOperation, 500_000,
+      "\(name) cost \(perOperation) ns exceeds the constant-time bound",
+      file: file, line: line)
+  }
+
+  private static func batches(
+    iterations: Int, batch: Int, operation: (Int) -> Void
+  ) -> [UInt64] {
+    var result: [UInt64] = []
+    var start = nanoseconds()
+    for iteration in 0..<iterations {
+      operation(iteration)
+      if (iteration + 1) % batch == 0 {
+        let end = nanoseconds()
+        result.append(end - start)
+        start = end
+      }
+    }
+    return result
+  }
+
+  /// Acquire, validation and release are direct fixed-slot free-list operations.
+  /// A scan of prior generations or processes would grow over these iterations.
+  func testWakeLockOperationCostDoesNotGrowAtScale() {
+    withWakeLocks(64) { locks in
+      var failures = 0
+      let measured = Self.batches(iterations: 8_000, batch: 1_000) { _ in
+        let id = locks.acquire(42, .system, true, kind: .cpu, deadline: .max)
+        if id == 0 || !locks.release(id) { failures &+= 1 }
+      }
+      XCTAssertEqual(failures, 0)
+      Self.checkScale(measured, batch: 1_000, iterations: 8_000, "wake-lock acquire+release")
+    }
+  }
+
+  /// Expiry is timer/admission-path work. The deadline heap and the counted
+  /// system-scope bit must keep acquire+expire+admission cost nearly unchanged
+  /// when the fixed table capacity grows; a scan of empty slots would diverge.
+  func testWakeLockExpiryCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeLocks(capacity) { locks in
+        var failures = 0
+        let measured = Self.batches(iterations: 8_000, batch: 1_000) { _ in
+          let id = locks.acquire(42, .system, true, kind: .cpu, deadline: 1)
+          if id == 0 {
+            failures &+= 1
+            return
+          }
+          var expired = 0
+          var holder: WakeHolder?
+          locks.expire(now: 1) { expired &+= 1; holder = $0 }
+          // Expiry ends the power assertion but not object lifetime. Close the
+          // terminal object here so this benchmark measures the steady-state
+          // expire+close path rather than intentional retained-handle growth.
+          if let holder, !locks.release(holder.id) { failures &+= 1 }
+          if expired != 1 || locks.preventsSystemSleep() { failures &+= 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-lock expiry quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-lock expiry cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// DeviceKit's slot-power query uses the fixed scope hash index. With the
+  /// same load factor at small and large capacities, unrelated locks in other
+  /// buckets and all empty slots must stay out of the query path.
+  func testWakeLockDeviceQueryCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeLocks(capacity) { locks in
+        let occupants = capacity * 3 / 4
+        var failures = 0
+        for device in 0..<occupants {
+          if locks.acquire(
+            UInt64(device + 1), .device(UInt64(device)), true, kind: .network, deadline: nil) == 0
+          { failures &+= 1 }
+        }
+        let target = UInt64(occupants / 2)
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+          if !locks.preventsSleep(.device(target)) { failures &+= 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        XCTAssertEqual(locks.count, occupants)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-lock device-query quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-lock device-query cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// The power service's who-holds-what view and final object destruction
+  /// must follow live assertions only. A scan of empty fixed capacity would
+  /// diverge here.
+  func testWakeLockSnapshotAndFinalCloseCostDoNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeLocks(capacity) { locks in
+        var seen = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+          let id = locks.acquire(42, .device(7), true, kind: .network, deadline: nil)
+          if id == 0 {
+            XCTFail()
+            return
+          }
+          locks.forEachHolder { _ in seen &+= 1 }
+          if !locks.release(id) { XCTFail() }
+        }
+        XCTAssertEqual(seen, 4_000)
+        XCTAssertEqual(locks.count, 0)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-lock snapshot+final-close quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-lock snapshot+final-close cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// CPU interval settlement and an ordered driver-counter report are the two
+  /// steady-state accounting operations. Both mutate fixed slots only.
+  func testEnergyAccountingOperationCostDoesNotGrowAtScale() throws {
+    var accounts = [EnergyAccountSlot](repeating: .init(), count: 1)
+    var cpus = [EnergyCPUSlot](repeating: .init(), count: 1)
+    var counters = [EnergyCounterSlot](repeating: .init(), count: 1)
+    try accounts.withUnsafeMutableBufferPointer { accountStorage in
+      try cpus.withUnsafeMutableBufferPointer { cpuStorage in
+        try counters.withUnsafeMutableBufferPointer { counterStorage in
+          var ledger = EnergyLedger(
+            id: 91, accounts: accountStorage, cpus: cpuStorage, counters: counterStorage)!
+          let process = try XCTUnwrap(ledger.openProcess(at: 0))
+          let counter = try XCTUnwrap(
+            ledger.bindCounter(at: 0, for: process, source: .gpu, baseline: 0))
+          var failures = 0
+          var total: UInt64 = 0
+          let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+            let now = UInt64(iteration + 1)
+            total &+= 1
+            let switched = ledger.switchCPU(
+              0, at: now, to: process, frequencyHz: iteration & 1 == 0 ? 100 : 200
+            ) { _, hz in hz == 100 ? 4 : 8 }
+            if !switched || !ledger.report(
+              counter, sequence: UInt64(iteration + 1), cumulative: total)
+            { failures &+= 1 }
+          }
+          XCTAssertEqual(failures, 0)
+          Self.checkScale(measured, batch: 1_000, iterations: 8_000, "energy switch+report")
+        }
+      }
+    }
+  }
+
+  /// Per-process sampling follows only the CPUs attributed to that process,
+  /// and close proves quiescence through inverse counts. Neither operation may
+  /// scan every CPU or driver counter present in a large machine.
+  func testEnergyQueryAndCloseCostDoNotGrowWithMachineCapacity() {
+    func measureSample(_ capacity: Int) -> UInt64 {
+      var accounts = [EnergyAccountSlot](repeating: .init(), count: 1)
+      var cpus = [EnergyCPUSlot](repeating: .init(), count: capacity)
+      var counters = [EnergyCounterSlot](repeating: .init(), count: capacity)
+      return accounts.withUnsafeMutableBufferPointer { accountStorage in
+        cpus.withUnsafeMutableBufferPointer { cpuStorage in
+          counters.withUnsafeMutableBufferPointer { counterStorage in
+            var ledger = EnergyLedger(
+              id: 92, accounts: accountStorage, cpus: cpuStorage, counters: counterStorage)!
+            let process = ledger.openProcess(at: 0)!
+            XCTAssertTrue(
+              ledger.switchCPU(0, at: 0, to: process, frequencyHz: 100) { _, _ in 4 })
+            let measured = Self.batches(iterations: 4_000, batch: 1_000) { iteration in
+              if ledger.sample(process, at: UInt64(iteration + 1)) == nil { XCTFail() }
+            }
+            return measured.min()!
+          }
+        }
+      }
+    }
+    func measureClose(_ capacity: Int) -> UInt64 {
+      var accounts = [EnergyAccountSlot](repeating: .init(), count: 1)
+      var cpus = [EnergyCPUSlot](repeating: .init(), count: capacity)
+      var counters = [EnergyCounterSlot](repeating: .init(), count: capacity)
+      return accounts.withUnsafeMutableBufferPointer { accountStorage in
+        cpus.withUnsafeMutableBufferPointer { cpuStorage in
+          counters.withUnsafeMutableBufferPointer { counterStorage in
+            var ledger = EnergyLedger(
+              id: 93, accounts: accountStorage, cpus: cpuStorage, counters: counterStorage)!
+            var failures = 0
+            let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+              guard let process = ledger.openProcess(at: 0),
+                let counter = ledger.bindCounter(at: 0, for: process, source: .gpu, baseline: 0),
+                ledger.finish(counter, sequence: 1, cumulative: 1),
+                ledger.close(process) != nil
+              else {
+                failures &+= 1
+                return
+              }
+            }
+            XCTAssertEqual(failures, 0)
+            return measured.min()!
+          }
+        }
+      }
+    }
+    let sampleSmall = measureSample(64)
+    let sampleLarge = measureSample(1_024)
+    let closeSmall = measureClose(64)
+    let closeLarge = measureClose(1_024)
+    print("energy sample quiet batches (ns per 1000): capacity64=\(sampleSmall), capacity1024=\(sampleLarge)")
+    print("energy close quiet batches (ns per 1000): capacity64=\(closeSmall), capacity1024=\(closeLarge)")
+    XCTAssertLessThanOrEqual(
+      sampleLarge, sampleSmall * 3,
+      "energy sample cost grew from \(sampleSmall) to \(sampleLarge) ns per batch when machine capacity grew")
+    XCTAssertLessThanOrEqual(
+      closeLarge, closeSmall * 3,
+      "energy close cost grew from \(closeSmall) to \(closeLarge) ns per batch when machine capacity grew")
+  }
+
+  /// Thermal dispatch admission is one fixed-window reservation. It must not
+  /// scan prior slices even after many window rollovers and band transitions.
+  func testThermalReservationCostDoesNotGrowAtScale() throws {
+    let limits = try XCTUnwrap(
+      ClusterThermalLimits(
+        nominalHz: 3_000, fairHz: 2_500, seriousHz: 1_800, criticalHz: 1_000,
+        windowNs: 1_000, utilityBackgroundNs: 200, userInitiatedNs: 450))
+    var governor = ClusterGovernor(limits: limits, now: 0)
+    XCTAssertTrue(
+      governor.refresh(
+        zones: [ThermalZone(millidegrees: 70, fair: 50, serious: 65, critical: 80)],
+        skin: nil, handheld: false, fresh: true
+      ) { $0 == 1_800 })
+    var granted: UInt64 = 0
+    let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+      let work: ThermalWork = iteration & 1 == 0 ? .background : .initiated
+      granted &+= governor.reserve(work, now: UInt64(iteration), wanted: 3)
+    }
+    XCTAssertGreaterThan(granted, 0)
+    Self.checkScale(measured, batch: 1_000, iterations: 8_000, "thermal reserve")
+  }
+
+  /// PowerInfo publication and the trapless client readback are fixed 72-byte
+  /// records; neither may inspect prior refreshes.
+  func testPowerPagePublicationCostDoesNotGrowAtScale() throws {
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    guard var writer = PowerPageWriter(initializing: page) else {
+      XCTFail()
+      return
+    }
+    var failures = 0
+    let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+      let time = UInt64(iteration + 1)
+      guard let sample = PowerSample(
+        percent: 72, state: 2, external: 1, thermal: .fair, lowPower: false,
+        timeToEmpty: 0, timeToFull: 0, drawMilliwatts: 100, cpuThrottle: 0,
+        gpuThrottle: 0, updated: time)
+      else {
+        failures &+= 1
+        return
+      }
+      if !writer.publish(sample, notify: {})
+        || readPowerPage(UnsafeRawBufferPointer(page)) != sample
+      { failures &+= 1 }
+    }
+    XCTAssertEqual(failures, 0)
+    Self.checkScale(measured, batch: 1_000, iterations: 8_000, "power-page publish+read")
+  }
+
+  /// Connected-standby admission (including its direct maintenance-wake
+  /// proof), fixed dependency-order transitions and gate retirement are
+  /// bounded by the device count, not by the number of completed cycles.
+  func testSuspendCycleCostDoesNotGrowAtScale() {
+    let gateStorage = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+    gateStorage.initialize(to: WakeGate())
+    defer {
+      gateStorage.deinitialize(count: 1)
+      gateStorage.deallocate()
+    }
+    let dependencies = [PowerEdge(dependent: 0, provider: 1)]
+    var scratch = [Int](repeating: 0, count: suspendScratchCount(nodes: 2, edges: 1)!)
+    var order = [Int](repeating: 0, count: 2)
+    dependencies.withUnsafeBufferPointer { dependencyBuffer in
+      scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+        order.withUnsafeMutableBufferPointer { orderBuffer in
+          withWakeLocks(0) { locks in
+            withWakeAlarms(1) { alarms in
+              let maintenance = alarms.schedulePeriodic(
+                process: 1, port: 2, key: 3, deadline: 1, tolerance: 0, period: 1)
+              XCTAssertNotEqual(maintenance, 0)
+              guard var sleep = SystemSleep(
+                nodes: 2, dependencies: dependencyBuffer, scratch: scratchBuffer,
+                order: orderBuffer, gate: UnsafePointer(gateStorage),
+                connectedStandbySupported: true)
+              else {
+                XCTFail()
+                return
+              }
+              var failures = 0
+              let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+                guard
+                  case .admitted(let token) = sleep.admit(
+                    .connectedStandby, locks: &locks, alarms: alarms,
+                    maintenanceWake: maintenance, now: 0,
+                    expired: { _ in XCTFail() })
+                else {
+                  failures &+= 1
+                  return
+                }
+                if sleep.suspend(
+                  token,
+                  arm: { _, _ in true }, sleep: { _ in true }, park: { _, _ in },
+                  resume: { _ in true }, disarmAndDrain: { _ in true })
+                  != .finished(.platformReturned)
+                { failures &+= 1 }
+              }
+              XCTAssertEqual(failures, 0)
+              Self.checkScale(
+                measured, batch: 1_000, iterations: 4_000, "connected-standby transaction")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Suspend arming and audit enumerate live wake sources. They must not scan
+  /// the much larger fixed registration capacity for a single active source.
+  func testWakeSourceEnumerationCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeSources(capacity) { registry in
+        let id = registry.register(owner: 1, device: 2, kind: .interrupt, pattern: nil)
+        XCTAssertNotEqual(id, 0)
+        var seen = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+          registry.forEachSource { _ in seen &+= 1 }
+        }
+        XCTAssertEqual(seen, 4_000)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-source enumeration quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-source enumeration cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// Process teardown follows the victim owner's hash chain rather than all
+  /// live wake registrations. Re-registering the victim inside the measured
+  /// operation keeps the test in steady state; unrelated occupants at the same
+  /// load factor prove empty capacity and unrelated owners do not dominate it.
+  func testWakeSourceOwnerTeardownCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeSources(capacity) { registry in
+        let occupants = capacity * 3 / 4
+        for index in 0..<occupants {
+          XCTAssertNotEqual(
+            registry.register(
+              owner: UInt64(index + 2), device: 2, kind: .interrupt, pattern: nil),
+            0)
+        }
+        var failures = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+          let victim = registry.register(owner: 1, device: 2, kind: .interrupt, pattern: nil)
+          if victim == 0 {
+            failures &+= 1
+            return
+          }
+          registry.dropProcess(1)
+          if registry.source(id: victim) != nil { failures &+= 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        XCTAssertEqual(registry.count, occupants)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-source owner-teardown quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-source owner teardown cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// Wake-source registration, direct activation and owner release are
+  /// generationed fixed-slot operations. A scan of live or historical sources
+  /// would diverge over these iterations.
+  func testWakeSourceOperationCostDoesNotGrowAtScale() throws {
+    try withWakeSources(64) { registry in
+      let pattern = try XCTUnwrap(WakePattern(offset: 0, data: [0xa5], mask: [0xff]))
+      var failures = 0
+      let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+        let id = registry.register(
+          owner: 1, device: 2, kind: iteration & 1 == 0 ? .interrupt : .networkPattern,
+          pattern: iteration & 1 == 0 ? nil : pattern)
+        if id == 0 {
+          failures &+= 1
+          return
+        }
+        let event = iteration & 1 == 0
+          ? registry.activate(id: id)
+          : registry.activate(id: id, packet: [0xa5])
+        if event == nil || !registry.unregister(owner: 1, id: id) { failures &+= 1 }
+      }
+      XCTAssertEqual(failures, 0)
+      Self.checkScale(measured, batch: 1_000, iterations: 8_000, "wake-source register+activate+release")
+    }
+  }
+
+  /// Auditing active alarms walks heap occupants rather than every fixed slot.
+  func testWakeAlarmAuditCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeAlarms(capacity) { alarms in
+        let id = alarms.schedule(process: 1, port: 2, key: 3, deadline: .max, tolerance: 0)
+        XCTAssertNotEqual(id, 0)
+        var seen = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+          alarms.forEachActive { _ in seen &+= 1 }
+        }
+        XCTAssertEqual(seen, 4_000)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-alarm audit quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-alarm audit cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// Power.scheduleWake insertion and cancellation are bounded heap
+  /// operations over fixed slots, independent of the number of alarms that
+  /// already fired. The alternating deadlines exercise both heap directions.
+  func testWakeAlarmOperationCostDoesNotGrowAtScale() {
+    withWakeAlarms(64) { alarms in
+      var failures = 0
+      let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+        let id = alarms.schedule(
+          process: 1, port: 2, key: UInt64(iteration),
+          deadline: 1_000_000 + UInt64((iteration * 37) % 61),
+          tolerance: UInt64(iteration % 17))
+        if id == 0 || !alarms.cancel(id) { failures &+= 1 }
+      }
+      XCTAssertEqual(failures, 0)
+      Self.checkScale(measured, batch: 1_000, iterations: 8_000, "wake-alarm schedule+cancel")
+    }
+  }
+
+  /// Periodic connected-standby rearming unlinks and reinserts one live slot
+  /// in both heaps. It must stay bounded by the fixed live-heap height at both
+  /// small and large capacity and must never scan the periods that elapsed.
+  func testWakeAlarmPeriodicRearmCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withWakeAlarms(capacity) { alarms in
+        let occupants = capacity * 3 / 4
+        for index in 0..<occupants {
+          XCTAssertNotEqual(
+            alarms.schedule(
+              process: UInt64(index + 2), port: 2, key: UInt64(index), deadline: .max, tolerance: 0),
+            0)
+        }
+        let id = alarms.schedulePeriodic(
+          process: 1, port: 2, key: 3, deadline: 1, tolerance: 3, period: 17)
+        XCTAssertNotEqual(id, 0)
+        var now: UInt64 = 1
+        var failures = 0
+        let measured = Self.batches(iterations: 8_000, batch: 1_000) { _ in
+          guard let due = alarms.takeDue(now: now), due.id == id,
+            let next = alarms.nextDeadline
+          else {
+            failures &+= 1
+            return
+          }
+          now = next
+        }
+        XCTAssertEqual(failures, 0)
+        XCTAssertEqual(alarms.count, occupants + 1)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("wake-alarm periodic-rearm quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-alarm periodic rearm cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// Sensor-owner teardown follows the victim owner's hash chain rather than
+  /// all live zones. The victim is re-registered inside the measured loop so
+  /// teardown cost is steady-state, while unrelated occupants preserve bucket
+  /// collisions at the same load factor.
+  func testThermalZoneOwnerTeardownCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withThermalZones(capacity) { zones in
+        let occupants = capacity * 3 / 4
+        for index in 0..<occupants {
+          XCTAssertNotEqual(
+            zones.register(
+              owner: UInt64(index + 2), origin: .sensorDriver, role: .platform,
+              fair: 50, serious: 65, critical: 80, staleAfter: .max),
+            0)
+        }
+        var failures = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+          let victim = zones.register(
+            owner: 1, origin: .sensorDriver, role: .platform,
+            fair: 50, serious: 65, critical: 80, staleAfter: .max)
+          if victim == 0 {
+            failures &+= 1
+            return
+          }
+          zones.dropOwner(1)
+          if zones.zone(id: victim) != nil { failures &+= 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        XCTAssertEqual(zones.count, occupants)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("thermal-zone owner-teardown quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "thermal-zone owner teardown cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  /// Thermal-zone registration, sensor sample update and removal are direct
+  /// fixed-slot operations. Recycling many generations must not scan zone
+  /// history or empty capacity.
+  func testThermalZoneOperationCostDoesNotGrowAtScale() {
+    withThermalZones(64) { zones in
+      var failures = 0
+      let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+        let id = zones.register(
+          owner: 1, origin: iteration & 1 == 0 ? .firmwareTable : .sensorDriver,
+          role: .platform, fair: 50, serious: 65, critical: 80, staleAfter: 100)
+        if id == 0 || !zones.record(owner: 1, id: id, millidegrees: 60, now: UInt64(iteration + 1))
+          || !zones.remove(owner: 1, id: id)
+        { failures &+= 1 }
+      }
+      XCTAssertEqual(failures, 0)
+      Self.checkScale(measured, batch: 1_000, iterations: 8_000, "thermal-zone register+record+remove")
+    }
+  }
+
+  /// Evaluating one live zone follows the active-zone list. Empty fixed
+  /// capacity for absent sensors must stay out of the thermal policy path.
+  func testThermalZoneEvaluationCostDoesNotGrowWithTableCapacity() {
+    func measure(_ capacity: Int) -> UInt64 {
+      withThermalZones(capacity) { zones in
+        let id = zones.register(
+          owner: 1, origin: .sensorDriver, role: .platform,
+          fair: 50, serious: 65, critical: 80, staleAfter: .max)
+        XCTAssertNotEqual(id, 0)
+        XCTAssertTrue(zones.record(owner: 1, id: id, millidegrees: 60, now: 0))
+        var failures = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { iteration in
+          let evaluation = zones.evaluate(now: UInt64(iteration + 1), handheld: false)
+          if !evaluation.complete || evaluation.band != .fair { failures &+= 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print("thermal-zone evaluation quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "thermal-zone evaluation cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+}

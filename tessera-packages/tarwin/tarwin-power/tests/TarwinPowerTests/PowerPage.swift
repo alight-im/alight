@@ -46,6 +46,35 @@ final class PowerPageTests: XCTestCase {
     w[2].store(256, ordering: .sequentiallyConsistent)
     w[8].store(4, ordering: .sequentiallyConsistent)
     XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(page)))
+
+    // Every range-checked LibTessera field is validated by the client reader,
+    // not merely by the writer's constructor. Restore each word before moving
+    // to the next corruption so exactly one bound is broken at a time.
+    func corrupt(_ index: Int, _ value: UInt64, _ check: () -> Void) {
+      let original = w[index].load(ordering: .sequentiallyConsistent)
+      w[index].store(value, ordering: .sequentiallyConsistent)
+      check()
+      w[index].store(original, ordering: .sequentiallyConsistent)
+    }
+    w[2].store(1, ordering: .sequentiallyConsistent)
+    w[8].store(2, ordering: .sequentiallyConsistent)
+    corrupt(0, UInt64(101) | UInt64(2) << 32) {
+      XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(page)))
+    }
+    corrupt(0, UInt64(72) | UInt64(5) << 32) {
+      XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(page)))
+    }
+    corrupt(1, UInt64(5) | UInt64(2) << 32) {
+      XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(page)))
+    }
+    corrupt(5, UInt64(3456) | UInt64(101) << 32) {
+      XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(page)))
+    }
+    corrupt(6, 101) {
+      XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(page)))
+    }
+    XCTAssertEqual(readPowerPage(UnsafeRawBufferPointer(page)), sample(42))
+
     w[8].store(UInt64.max - 1, ordering: .sequentiallyConsistent)
     XCTAssertFalse(writer.publish(sample(43)) { XCTFail() })
     XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(rebasing: page[1...])))

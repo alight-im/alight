@@ -2,7 +2,78 @@ public enum WakeSourceKind: Equatable {
   case interrupt
   case timer
   case networkPattern
-  case policyChange
+}
+
+/// A fixed-size network wake match. The power service copies the untrusted
+/// wire bytes into this inline object at registration; matching an interrupt
+/// or packet never follows heap references or allocates. At most 128 bytes
+/// are significant, enough for the Ethernet/IPv4/IPv6/transport prefix a
+/// wake filter may inspect without making IRQ work proportional to a packet.
+public struct WakePattern: Equatable {
+  public static let maximumBytes = 128
+  public let offset: Int
+  public let byteCount: Int
+  private var data: InlineArray<128, UInt8>
+  private var mask: InlineArray<128, UInt8>
+
+  private static func valid(offset: Int, count: Int, maskCount: Int) -> Bool {
+    offset >= 0 && count > 0 && count <= maximumBytes && count == maskCount
+  }
+
+  public init?(
+    offset: Int, data bytes: UnsafeBufferPointer<UInt8>, mask bits: UnsafeBufferPointer<UInt8>
+  ) {
+    guard Self.valid(offset: offset, count: bytes.count, maskCount: bits.count) else { return nil }
+    var significant = false
+    for i in 0..<bytes.count where bits[i] != 0 { significant = true }
+    guard significant else { return nil }
+    self.offset = offset
+    byteCount = bytes.count
+    data = InlineArray<128, UInt8>(repeating: 0)
+    mask = InlineArray<128, UInt8>(repeating: 0)
+    for i in 0..<bytes.count {
+      data[i] = bytes[i]
+      mask[i] = bits[i]
+    }
+  }
+
+  public init?(offset: Int, data bytes: [UInt8], mask bits: [UInt8]) {
+    guard Self.valid(offset: offset, count: bytes.count, maskCount: bits.count) else { return nil }
+    var significant = false
+    for i in 0..<bytes.count where bits[i] != 0 { significant = true }
+    guard significant else { return nil }
+    self.offset = offset
+    byteCount = bytes.count
+    data = InlineArray<128, UInt8>(repeating: 0)
+    mask = InlineArray<128, UInt8>(repeating: 0)
+    for i in 0..<bytes.count {
+      data[i] = bytes[i]
+      mask[i] = bits[i]
+    }
+  }
+
+  public static func == (_ lhs: WakePattern, _ rhs: WakePattern) -> Bool {
+    guard lhs.offset == rhs.offset, lhs.byteCount == rhs.byteCount else { return false }
+    for i in 0..<lhs.byteCount {
+      if lhs.data[i] != rhs.data[i] || lhs.mask[i] != rhs.mask[i] { return false }
+    }
+    return true
+  }
+
+  /// Match exactly the significant bytes. Bytes outside the mask do not
+  /// matter, but the packet must contain the whole masked extent: a truncated
+  /// packet is never a wake match.
+  public func matches(_ packet: UnsafeBufferPointer<UInt8>) -> Bool {
+    guard offset <= packet.count, byteCount <= packet.count - offset else { return false }
+    for i in 0..<byteCount {
+      if ((packet[offset + i] ^ data[i]) & mask[i]) != 0 { return false }
+    }
+    return true
+  }
+
+  public func matches(_ packet: [UInt8]) -> Bool {
+    packet.withUnsafeBufferPointer { matches($0) }
+  }
 }
 
 public struct WakeSource: Equatable {
@@ -40,84 +111,259 @@ public struct WakeEvent: Equatable {
   }
 }
 
-/// Serialized wake-source registry. Registration authority has already been
-/// checked by the power service; `owner` is the resolved process and `device`
-/// the registered device, never caller-supplied attribution text. Activation
-/// refuses disabled or unregistered sources and validates a network pattern
-/// against the exact packet bytes before producing an attributed event.
-public struct WakeSourceRegistry: Equatable {
-  public let limit: Int
-  private var sequence: UInt64 = 0
-  private var count: Int = 0
-  private var entries: [WakeSource] = []
+public struct WakeSourceSlot {
+  fileprivate var generation: UInt64 = 0
+  fileprivate var nextFree: Int = 0
+  fileprivate var source: WakeSource?
+  /// Intrusive live-registration list used by arming and audit so those
+  /// operations do not inspect empty fixed slots.
+  fileprivate var activePrevious: Int = -1, activeNext: Int = -1
+  /// Intrusive owner hash chain used by process teardown. The chain contains
+  /// only live registrations; unrelated empty slots are never visited.
+  fileprivate var ownerPrevious: Int = -1, ownerNext: Int = -1
+  public init() {}
+}
 
-  public init(limit: Int) {
-    self.limit = max(0, limit)
+/// Serialized wake-source registry over caller-pinned fixed storage. Source
+/// IDs carry a slot generation, so activation, enable/disable and owner
+/// unregister are direct-index operations in interrupt context. Process
+/// teardown, suspend arming and audit follow an intrusive live-registration
+/// list rather than empty capacity. Registration copies patterns inline and
+/// no operation allocates.
+public struct WakeSourceRegistry: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<WakeSourceSlot>
+  private let ownerBuckets: UnsafeMutableBufferPointer<Int>
+  private let stride: UInt64
+  private var freeHead: Int = -1
+  private var activeHead: Int = -1, activeTail: Int = -1
+  public private(set) var count: Int = 0
+  public var limit: Int { slots.count }
+
+  /// `ownerBuckets` is caller-pinned fixed storage initialized to -1. Its
+  /// count must be a power of two; sizing it with the table keeps owner
+  /// teardown proportional to that owner's collision chain, not every live
+  /// wake registration in the machine.
+  public init?(
+    slots: UnsafeMutableBufferPointer<WakeSourceSlot>,
+    ownerBuckets: UnsafeMutableBufferPointer<Int>
+  ) {
+    guard ownerBuckets.count > 0, ownerBuckets.count & (ownerBuckets.count - 1) == 0
+    else { return nil }
+    for i in 0..<ownerBuckets.count where ownerBuckets[i] != -1 { return nil }
+    for i in 0..<slots.count {
+      guard slots[i].generation == 0, slots[i].nextFree == 0, slots[i].source == nil,
+        slots[i].activePrevious == -1, slots[i].activeNext == -1,
+        slots[i].ownerPrevious == -1, slots[i].ownerNext == -1
+      else { return nil }
+    }
+    for i in 0..<slots.count {
+      slots[i].generation = 1
+      slots[i].nextFree = i + 1 < slots.count ? i + 1 : -1
+    }
+    if slots.count > 0 { freeHead = 0 }
+    self.slots = slots
+    self.ownerBuckets = ownerBuckets
+    stride = UInt64(slots.count)
   }
 
+  private func makeID(slot: Int, generation: UInt64) -> UInt64? {
+    let (base, overflow) = (generation - 1).multipliedReportingOverflow(by: stride)
+    if overflow { return nil }
+    let (id, addingOverflow) = base.addingReportingOverflow(UInt64(slot) + 1)
+    return addingOverflow || id == 0 ? nil : id
+  }
+
+  private func decode(_ id: UInt64) -> (slot: Int, generation: UInt64)? {
+    guard id != 0, stride != 0 else { return nil }
+    let value = id - 1
+    return (Int(value % stride), value / stride + 1)
+  }
+
+  private func liveSlot(_ id: UInt64) -> Int? {
+    guard let decoded = decode(id), slots[decoded.slot].generation == decoded.generation,
+      slots[decoded.slot].source?.id == id
+    else { return nil }
+    return decoded.slot
+  }
+
+  private mutating func linkActive(_ slot: Int) {
+    slots[slot].activePrevious = activeTail
+    slots[slot].activeNext = -1
+    if activeTail >= 0 {
+      slots[activeTail].activeNext = slot
+    } else {
+      activeHead = slot
+    }
+    activeTail = slot
+  }
+
+  private mutating func unlinkActive(_ slot: Int) {
+    let previous = slots[slot].activePrevious
+    let next = slots[slot].activeNext
+    if previous >= 0 {
+      slots[previous].activeNext = next
+    } else {
+      activeHead = next
+    }
+    if next >= 0 {
+      slots[next].activePrevious = previous
+    } else {
+      activeTail = previous
+    }
+    slots[slot].activePrevious = -1
+    slots[slot].activeNext = -1
+  }
+
+  private func ownerBucket(_ owner: UInt64) -> Int {
+    Int(owner & UInt64(ownerBuckets.count - 1))
+  }
+
+  private mutating func linkOwner(_ slot: Int, owner: UInt64) {
+    let bucket = ownerBucket(owner)
+    slots[slot].ownerPrevious = -1
+    slots[slot].ownerNext = ownerBuckets[bucket]
+    if ownerBuckets[bucket] >= 0 { slots[ownerBuckets[bucket]].ownerPrevious = slot }
+    ownerBuckets[bucket] = slot
+  }
+
+  private mutating func unlinkOwner(_ slot: Int, owner: UInt64) {
+    let bucket = ownerBucket(owner)
+    let previous = slots[slot].ownerPrevious
+    let next = slots[slot].ownerNext
+    if previous >= 0 {
+      slots[previous].ownerNext = next
+    } else {
+      ownerBuckets[bucket] = next
+    }
+    if next >= 0 { slots[next].ownerPrevious = previous }
+    slots[slot].ownerPrevious = -1
+    slots[slot].ownerNext = -1
+  }
+
+  private mutating func retireSlot(_ slot: Int) {
+    unlinkActive(slot)
+    unlinkOwner(slot, owner: slots[slot].source!.owner)
+    slots[slot].source = nil
+    if slots[slot].generation == UInt64.max {
+      // A generation that cannot advance is retired permanently rather than
+      // ever allowing an old interrupt or packet filter ID to alias.
+      slots[slot].generation = 0
+      slots[slot].nextFree = -1
+    } else {
+      slots[slot].generation += 1
+      slots[slot].nextFree = freeHead
+      freeHead = slot
+    }
+    count -= 1
+  }
+
+  /// Register a source after the power service has resolved the owning
+  /// process and, for device-originated sources, DeviceKit's wake-capable
+  /// device. Interrupts and network patterns must name that device. A timer
+  /// may instead use device zero: timer objects are wake sources in their own
+  /// right and Tarwin does not invent a device for them. Network patterns are
+  /// valid only as constructed fixed patterns; every other kind carries no
+  /// pattern.
   public mutating func register(
     owner: UInt64, device: UInt64, kind: WakeSourceKind, pattern: WakePattern?
   ) -> UInt64 {
-    guard owner != 0, device != 0, count < limit, sequence != UInt64.max else { return 0 }
+    guard owner != 0, freeHead >= 0 else { return 0 }
+    if kind != .timer, device == 0 { return 0 }
     if kind == .networkPattern {
-      guard let pattern, !pattern.data.isEmpty, pattern.data.count == pattern.mask.count
-      else { return 0 }
+      guard pattern != nil else { return 0 }
     } else if pattern != nil {
       return 0
     }
-    sequence += 1
-    let source = WakeSource(
-      id: sequence, owner: owner, device: device, kind: kind, pattern: pattern, enabled: true)
-    if count == entries.count { entries.append(source) } else { entries[count] = source }
-    count += 1
-    return sequence
+    while freeHead >= 0 {
+      let slot = freeHead
+      let generation = slots[slot].generation
+      guard generation != 0, let id = makeID(slot: slot, generation: generation) else {
+        slots[slot].generation = 0
+        freeHead = slots[slot].nextFree
+        slots[slot].nextFree = -1
+        continue
+      }
+      freeHead = slots[slot].nextFree
+      slots[slot].nextFree = -1
+      slots[slot].source = WakeSource(
+        id: id, owner: owner, device: device, kind: kind, pattern: pattern, enabled: true)
+      linkActive(slot)
+      linkOwner(slot, owner: owner)
+      count += 1
+      return id
+    }
+    return 0
   }
 
   public mutating func unregister(owner: UInt64, id: UInt64) -> Bool {
-    for i in 0..<count where entries[i].owner == owner && entries[i].id == id {
-      count -= 1
-      entries[i] = entries[count]
-      return true
-    }
-    return false
+    guard let slot = liveSlot(id), slots[slot].source?.owner == owner else { return false }
+    retireSlot(slot)
+    return true
   }
 
   public mutating func setEnabled(owner: UInt64, id: UInt64, enabled: Bool) -> Bool {
-    for i in 0..<count where entries[i].owner == owner && entries[i].id == id {
-      entries[i].enabled = enabled
-      return true
-    }
-    return false
+    guard let slot = liveSlot(id), var source = slots[slot].source, source.owner == owner
+    else { return false }
+    source.enabled = enabled
+    slots[slot].source = source
+    return true
   }
 
+  public func source(id: UInt64) -> WakeSource? {
+    guard let slot = liveSlot(id) else { return nil }
+    return slots[slot].source
+  }
+
+  /// Visit every live registration exactly once. Suspend arming and audit
+  /// inherently have output proportional to live registrations, so the
+  /// intrusive active list never makes them scan empty fixed capacity;
+  /// interrupt activation remains the direct-index path above.
+  public func forEachSource(_ yield: (WakeSource) -> Void) {
+    var slot = activeHead
+    while slot >= 0 {
+      if let source = slots[slot].source { yield(source) }
+      slot = slots[slot].activeNext
+    }
+  }
+
+  /// Process teardown rescinds every registration owned by that process. It
+  /// follows the owner's intrusive bucket chain, so cost is proportional to
+  /// that owner's registrations plus colliding live registrations rather than
+  /// every wake source in the machine. It is intentionally not the interrupt
+  /// hot path; direct activation by an old ID fails as soon as each slot
+  /// generation advances.
   public mutating func dropProcess(_ owner: UInt64) {
-    var kept = 0
-    for i in 0..<count where entries[i].owner != owner {
-      entries[kept] = entries[i]
-      kept += 1
+    var slot = ownerBuckets[ownerBucket(owner)]
+    while slot >= 0 {
+      let next = slots[slot].ownerNext
+      if slots[slot].source?.owner == owner { retireSlot(slot) }
+      slot = next
     }
-    count = kept
   }
 
-  public func activate(id: UInt64, packet: [UInt8]? = nil) -> WakeEvent? {
-    for i in 0..<count where entries[i].id == id && entries[i].enabled {
-      let source = entries[i]
-      switch source.kind {
-      case .interrupt:
-        guard packet == nil else { return nil }
-        return WakeEvent(source: id, owner: source.owner, device: source.device, cause: .interrupt)
-      case .timer:
-        guard packet == nil else { return nil }
-        return WakeEvent(source: id, owner: source.owner, device: source.device, cause: .timer)
-      case .policyChange:
-        guard packet == nil else { return nil }
-        return WakeEvent(source: id, owner: source.owner, device: source.device, cause: .policyChange)
-      case .networkPattern:
-        guard let packet, let pattern = source.pattern, pattern.matches(packet) else { return nil }
-        return WakeEvent(
-          source: id, owner: source.owner, device: source.device, cause: .networkPattern)
-      }
+  /// Validate an interrupt, timer or exact packet bytes against a still live,
+  /// enabled registration. This is allocation-free and suitable for the IRQ
+  /// side; only the trusted controller for the source may use the returned
+  /// event to signal the suspend gate.
+  public func activate(id: UInt64, rawPacket: UnsafeBufferPointer<UInt8>? = nil) -> WakeEvent? {
+    guard let slot = liveSlot(id), let source = slots[slot].source, source.enabled
+    else { return nil }
+    switch source.kind {
+    case .interrupt:
+      guard rawPacket == nil else { return nil }
+      return WakeEvent(source: id, owner: source.owner, device: source.device, cause: .interrupt)
+    case .timer:
+      guard rawPacket == nil else { return nil }
+      return WakeEvent(source: id, owner: source.owner, device: source.device, cause: .timer)
+    case .networkPattern:
+      guard let rawPacket, let pattern = source.pattern, pattern.matches(rawPacket)
+      else { return nil }
+      return WakeEvent(
+        source: id, owner: source.owner, device: source.device, cause: .networkPattern)
     }
-    return nil
+  }
+
+  public func activate(id: UInt64, packet: [UInt8]) -> WakeEvent? {
+    packet.withUnsafeBufferPointer { activate(id: id, rawPacket: $0) }
   }
 }

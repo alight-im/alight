@@ -17,13 +17,15 @@ public struct ThermalZone: Equatable {
     self.critical = critical
   }
 }
-private func thermalLevel(_ z: ThermalZone) -> Int {
+func thermalLevel(_ z: ThermalZone) -> Int {
   if z.fair >= z.serious || z.serious >= z.critical || z.millidegrees >= z.critical { return 3 }
   if z.millidegrees >= z.serious { return 2 }
   if z.millidegrees >= z.fair { return 1 }
   return 0
 }
-public func thermalBand(_ zones: [ThermalZone], skin: ThermalZone? = nil) -> ThermalBand {
+public func thermalBand(_ zones: UnsafeBufferPointer<ThermalZone>, skin: ThermalZone? = nil)
+  -> ThermalBand
+{
   var level = skin.map(thermalLevel) ?? 0
   for zone in zones { level = max(level, thermalLevel(zone)) }
   switch level {
@@ -34,18 +36,22 @@ public func thermalBand(_ zones: [ThermalZone], skin: ThermalZone? = nil) -> The
   }
 }
 
+public func thermalBand(_ zones: [ThermalZone], skin: ThermalZone? = nil) -> ThermalBand {
+  zones.withUnsafeBufferPointer { thermalBand($0, skin: skin) }
+}
+
 /// Board-certified maximum frequencies (Hz) and per-cluster dispatch
 /// allowances (CPU-ns per window). Do not assume a particular OPP table.
 public struct ClusterThermalLimits {
-  let nominal: UInt64, fair: UInt64, serious: UInt64, critical: UInt64
-  let window: UInt64, low: UInt64, medium: UInt64
+  public let nominal: UInt64, fair: UInt64, serious: UInt64, critical: UInt64
+  public let window: UInt64, low: UInt64, initiated: UInt64
   public init?(
     nominalHz: UInt64, fairHz: UInt64, seriousHz: UInt64, criticalHz: UInt64, windowNs: UInt64,
-    utilityBackgroundNs: UInt64, nonInteractiveNs: UInt64
+    utilityBackgroundNs: UInt64, userInitiatedNs: UInt64
   ) {
     guard criticalHz > 0, criticalHz <= seriousHz, seriousHz <= fairHz, fairHz <= nominalHz,
       windowNs > 0,
-      utilityBackgroundNs <= nonInteractiveNs, nonInteractiveNs <= windowNs
+      utilityBackgroundNs <= windowNs, userInitiatedNs <= windowNs
     else { return nil }
     nominal = nominalHz
     fair = fairHz
@@ -53,7 +59,7 @@ public struct ClusterThermalLimits {
     critical = criticalHz
     window = windowNs
     low = utilityBackgroundNs
-    medium = nonInteractiveNs
+    initiated = userInitiatedNs
   }
 }
 public enum ThermalWork { case background, utility, standard, initiated, interactive, deadline }
@@ -65,20 +71,23 @@ public struct ClusterGovernor: ~Copyable {
   private let limits: ClusterThermalLimits
   public private(set) var band: ThermalBand = .critical
   public private(set) var maximumHz: UInt64 = 0
-  private var start: UInt64, last: UInt64, lowUsed: UInt64 = 0, mediumUsed: UInt64 = 0
+  private var start: UInt64, last: UInt64, lowUsed: UInt64 = 0, initiatedUsed: UInt64 = 0
   public init(limits: ClusterThermalLimits, now: UInt64) {
     self.limits = limits
     start = now
     last = now
   }
+  /// Fixed-storage form used by the kernel composition; the zone snapshot
+  /// storage needs to live only for this decision because the result is the
+  /// worst band, not references to the samples.
   public mutating func refresh(
-    zones: [ThermalZone], skin: ThermalZone?, handheld: Bool, fresh: Bool,
+    zones: UnsafeBufferPointer<ThermalZone>, skin: ThermalZone?, handheld: Bool, fresh: Bool,
     programMaximum: (UInt64) -> Bool
   ) -> Bool {
     if !fresh || zones.isEmpty || (handheld && skin == nil) {
       band = .critical
     } else {
-      band = thermalBand(zones, skin: skin)
+      band = thermalBand(zones, skin: handheld ? skin : nil)
     }
     let hz: UInt64
     switch band {
@@ -92,6 +101,38 @@ public struct ClusterGovernor: ~Copyable {
     maximumHz = hz
     return true
   }
+
+  /// Apply the registry's already evaluated zone set. The evaluation owns
+  /// provenance, per-zone freshness and handheld skin participation; this
+  /// governor still owns programming the actuator before admitting dispatch.
+  public mutating func refresh(
+    evaluation: ThermalZoneEvaluation, programMaximum: (UInt64) -> Bool
+  ) -> Bool {
+    band = evaluation.band
+    let hz: UInt64
+    switch band {
+    case .nominal: hz = limits.nominal
+    case .fair: hz = limits.fair
+    case .serious: hz = limits.serious
+    case .critical: hz = limits.critical
+    }
+    maximumHz = 0
+    guard programMaximum(hz) else { return false }
+    maximumHz = hz
+    return true
+  }
+
+  /// Hosted/test convenience. Kernel callers use the fixed-storage overload
+  /// above so taking a thermal decision never requires an allocating array.
+  public mutating func refresh(
+    zones: [ThermalZone], skin: ThermalZone?, handheld: Bool, fresh: Bool,
+    programMaximum: (UInt64) -> Bool
+  ) -> Bool {
+    zones.withUnsafeBufferPointer {
+      refresh(zones: $0, skin: skin, handheld: handheld, fresh: fresh, programMaximum: programMaximum)
+    }
+  }
+
   /// The caller preempts at the returned slice length. Every class observes
   /// the hardware maximum; interactive/deadline work is not quota-throttled.
   public mutating func reserve(_ work: ThermalWork, now: UInt64, wanted: UInt64) -> UInt64 {
@@ -101,7 +142,7 @@ public struct ClusterGovernor: ~Copyable {
     if elapsed >= limits.window {
       start = now - elapsed % limits.window
       lowUsed = 0
-      mediumUsed = 0
+      initiatedUsed = 0
     }
     var n = min(wanted, min(limits.window - (now - start), UInt64.max - now))
     switch work {
@@ -110,9 +151,9 @@ public struct ClusterGovernor: ~Copyable {
       if band == .serious || band == .critical { n = min(n, limits.low - lowUsed) }
     case .standard, .initiated: break
     }
-    if band == .critical { n = min(n, limits.medium - mediumUsed) }
+    if band == .critical && work == .initiated { n = min(n, limits.initiated - initiatedUsed) }
     if work == .background || work == .utility { lowUsed += min(n, limits.low - lowUsed) }
-    mediumUsed += min(n, limits.medium - mediumUsed)
+    if work == .initiated { initiatedUsed += min(n, limits.initiated - initiatedUsed) }
     return n
   }
 }

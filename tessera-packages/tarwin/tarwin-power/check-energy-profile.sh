@@ -1,11 +1,27 @@
 #!/bin/sh
 set -eu
-src="$(dirname "$0")/Sources/TarwinPower"
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+src="$here/Sources/TarwinPower"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
+  mkdir "$out/$target"
+  "${SWIFTC:-swiftc}" -target "$target" -O -wmo -enable-experimental-feature Embedded \
+    -no-allocations -parse-as-library -emit-module -module-name TarwinTime \
+    "$here/../tarwin-time/Sources/TarwinTime"/*.swift \
+    -emit-module-path "$out/$target/TarwinTime.swiftmodule"
+  "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \
+    -enable-experimental-feature Embedded -no-allocations -parse-as-library -emit-module \
+    -module-name TarwinSched "$here/../tarwin-sched/Sources/TarwinSched"/*.swift \
+    -emit-module-path "$out/$target/TarwinSched.swiftmodule"
+  "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \
+    -enable-experimental-feature Embedded -no-allocations -parse-as-library -emit-object \
+    -module-name TarwinPower "$src"/*.swift -o "$out/$target/power.o"
   "${SWIFTC:-swiftc}" -target "$target" -O -wmo -enable-experimental-feature Embedded \
     -no-allocations -parse-as-library -emit-object -module-name TarwinEnergy \
-    "$src/Accounting.swift" "$src/EnergyLedger.swift" -o "$out/$target.o"
-  printf '%s\n' "$target: no-allocations energy object built"
+    "$src/Accounting.swift" "$src/EnergyLedger.swift" -o "$out/$target/energy.o"
+  "${SWIFTC:-swiftc}" -target "$target" -O -wmo -enable-experimental-feature Embedded \
+    -no-allocations -parse-as-library -emit-object -module-name TarwinWake \
+    "$src/WakeGate.swift" "$src/Wake.swift" "$src/WakeSources.swift" "$src/WakeAlarms.swift" -o "$out/$target/wake.o"
+  printf '%s\n' "$target: non-allocating embedded power object and focused energy/wake objects built"
 done

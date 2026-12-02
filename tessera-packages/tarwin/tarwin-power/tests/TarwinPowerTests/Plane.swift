@@ -2,19 +2,43 @@ import XCTest
 
 @testable import TarwinPower
 
+private func withPowerPlane<Result>(
+  _ nodes: Int, _ edges: [PowerEdge],
+  _ body: (
+    UnsafeBufferPointer<PowerEdge>, UnsafeMutableBufferPointer<Int>,
+    UnsafeMutableBufferPointer<Int>
+  ) throws -> Result
+) rethrows -> Result {
+  let edgeCopy = edges
+  var scratch = [Int](repeating: 0, count: suspendScratchCount(nodes: nodes, edges: edges.count)!)
+  var order = [Int](repeating: 0, count: nodes)
+  return try edgeCopy.withUnsafeBufferPointer { edgeBuffer in
+    try scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+      try order.withUnsafeMutableBufferPointer { orderBuffer in
+        try body(edgeBuffer, scratchBuffer, orderBuffer)
+      }
+    }
+  }
+}
+
 final class PlaneTests: XCTestCase {
   func testCycleOrUnknownProviderSuspendsNothing() {
     let cycle = [PowerEdge(dependent: 0, provider: 1), PowerEdge(dependent: 1, provider: 0)]
-    XCTAssertTrue(planSuspend(2, cycle) == SuspendPlan.invalid)
-    XCTAssertTrue(planSuspend(1, cycle) == SuspendPlan.invalid)
+    withPowerPlane(2, cycle) { edges, scratch, order in
+      XCTAssertFalse(planSuspend(2, edges, scratch: scratch, into: order))
+    }
+    withPowerPlane(1, cycle) { edges, scratch, order in
+      XCTAssertFalse(planSuspend(1, edges, scratch: scratch, into: order))
+    }
+    XCTAssertNil(suspendScratchCount(nodes: -1, edges: 0))
+    XCTAssertNil(suspendScratchCount(nodes: .max, edges: 2))
   }
 
   func testFailedSuspendRollsBackAndRetryResumesProvidersFirst() {
     let edges = [PowerEdge(dependent: 2, provider: 1), PowerEdge(dependent: 1, provider: 0)]
-    switch planSuspend(3, edges) {
-    case .invalid: XCTAssertTrue(false)
-    case .order(let order):
-      var s = SleepTransaction(order: order)
+    withPowerPlane(3, edges) { edgeBuffer, scratch, orderBuffer in
+      XCTAssertTrue(planSuspend(3, edgeBuffer, scratch: scratch, into: orderBuffer))
+      var s = SleepTransaction(order: UnsafeBufferPointer(orderBuffer))
       var log: Int = 0
       let sleep: (Int) -> Bool = { n in
         log = log * 10 + n + 1
@@ -33,7 +57,7 @@ final class PlaneTests: XCTestCase {
 
   func testAccountsFractionalCpuSlicesAndHottestZone() {
     var energy = ProcessEnergy()
-    for t in 0..<10 { energy.addCpu(100_000_000, 1) }
+    for _ in 0..<10 { energy.addCpu(100_000_000, 1) }
     XCTAssertTrue(energy.microjoules == 1 && energy.fraction == 0)
     energy.addDevice(8)
     XCTAssertTrue(energy.microjoules == 9)
