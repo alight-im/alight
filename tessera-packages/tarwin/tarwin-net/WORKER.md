@@ -524,18 +524,25 @@ allocation-free for all three targets.
 
 ### Step 2: the pump and worker object graph
 
-Connection object placement LANDED (NET-115): `TcpConnectionObjectTable`
-formats one aligned object slot per `FlowTable` slot in owner memory and
-moves live `TcpConnection` values into, mutably through and back out of
-those slots without a class box. The hosted `ConnectionTable` allocates
-the object bytes and flow-index words once at capacity. This is the object
-half of connection-table conversion; the slab half below remains.
+Connection object and slab placement LANDED (NET-115/NET-116):
+`TcpConnectionObjectTable` formats one aligned object slot per `FlowTable`
+slot in owner memory and lends every slot a uniform slab laid out by
+`TcpConnectionLayout`. Its active and passive creation operations use the
+slab of the exact slot the next insertion will take; a creation whose
+receive or emission sizing exceeds that uniform layout answers nil before
+touching table state. The hosted `ConnectionTable` allocates object bytes,
+slab storage and flow-index words once at capacity. NetPump's joined
+subflows and listener promotions and NetWorker's active opens now create
+on that memory, so the pump's connection-creation paths make no
+per-connection object box or slab allocation. Direct hosted insertion of a
+connection over equivalent external owner memory remains supported while
+the rest of the owner graph converts.
 
 NetPump (2846 lines), NetWorker (3440), UdpMailbox/TcpService/MpPipe
 hosted forms: same treatment, table forms first (most already exist:
 AcceptQueue, MessageRing, DatagramEgress, MpMappingRing…). The listener
-is converted; what remains is the owner graph that must supply its
-factory from connection-table slab memory. Endpoint syscall providers
+is converted and its factory is now table memory; what remains is the
+owner graph above the connection table. Endpoint syscall providers
 (EndpointCalls 1778 lines) convert last: their copyIn/copyOut surface is
 inherently span-based in the kernel (NET-096 direction), the hosted array
 adapters remain hosted.

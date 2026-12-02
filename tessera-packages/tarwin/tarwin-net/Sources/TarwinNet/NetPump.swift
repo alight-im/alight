@@ -352,9 +352,17 @@ public final class NetPump {
 
   /// `demuxKey` keys the connection table's tuple hash. Composition draws
   /// it from its entropy source, so a peer cannot choose tuples that share
-  /// one probe run.
-  public init(capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0)) {
-    table = ConnectionTable(capacity: capacity, key: demuxKey)
+  /// one probe run. `connectionReceiveBytes` and `connectionScratchBytes`
+  /// size the table's uniform per-slot slabs; a connection whose creation
+  /// parameters exceed them is refused rather than reallocating a slot.
+  public init(
+    capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
+    connectionReceiveBytes: Int = 1_048_576,
+    connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes
+  ) {
+    table = ConnectionTable(
+      capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
+      scratchBytes: connectionScratchBytes)
     states = TcpStateMap(capacity: capacity)
     reassembler = IpReassembler(key: demuxKey)!
   }
@@ -1075,7 +1083,7 @@ public final class NetPump {
     stampedPath.checksumOffload = tcpChecksumOffload
     stampedPath.tcpSegmentationFrameBytes = tcpSegmentationFrameBytes
     guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),
-      var conn = TcpConnection(
+      var conn = table.makeConnection(
       path: stampedPath, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
     else { return nil }
@@ -1452,24 +1460,40 @@ public final class NetPump {
       // The listener asks `permit` only for a segment it matched, so the
       // endpoint filter sees exactly the packets this listener would take.
       var filtered = false
-      let result = box.listener.input(
-        segment, path: path, interface: interface, epoch: epoch, at: now,
-        permit: { candidate in
-          guard permit(candidate) else { return false }
-          if let listenerFilter, !listenerFilter(id) {
-            filtered = true
-            return false
-          }
-          return true
-        },
-        initial: { initialForPath?(path) ?? initial() },
-        canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
-        emit: { p, bytes in
-          self.emitPacket(id, now, self.flow(of: p), self.background.contains(id), bytes, publish)
-        },
-        multipathTokenInUse: { token in
-          multipathTokens.contains(token)
-        }, multipathTokenChange: applyMultipathTokenChange)
+      var promoted: TcpListenInput?
+      segment.withArrival { arrival in
+        promoted = box.listener.inputPromoting(
+          arrival, path: path, interface: interface, epoch: epoch, at: now,
+          permit: { (_: TcpArrival) in
+            guard permit(segment) else { return false }
+            if let listenerFilter, !listenerFilter(id) {
+              filtered = true
+              return false
+            }
+            return true
+          },
+          initial: { initialForPath?(path) ?? initial() },
+          canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
+          emit: { p, bytes in
+            self.emitPacket(
+              id, now, self.flow(of: p), self.background.contains(id), packetCopy(bytes), publish)
+          },
+          multipathTokenInUse: { token in
+            multipathTokens.contains(token)
+          }, multipathTokenChange: applyMultipathTokenChange,
+          makeConnection: {
+            path, localNext, peer, payload, capacity, timestampOffset, now, control,
+            multipathResponder, multipathJoinResponder, earlySynReceived in
+            table.makeConnection(
+              accepted: path, localNext: localNext, peer: peer, payload: payload,
+              capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
+              multipathResponder: multipathResponder,
+              multipathJoinResponder: multipathJoinResponder,
+              earlySynReceived: earlySynReceived)
+          })
+      }
+      // Invariant: `withArrival` ran its body, which assigned the result.
+      let result = promoted.take()!
       rearmListener(id)
       switch consume result {
       case .ignored:

@@ -636,6 +636,9 @@ public struct TcpConnection: ~Copyable {
   private let slabWords: UnsafeMutableBufferPointer<UInt64>
   private let slabBytes: UnsafeMutableRawBufferPointer
   private let slabOwned: Bool
+  /// Slab base addresses, internal owner evidence for the connection table.
+  var slabWordBase: UnsafeMutablePointer<UInt64>? { slabWords.baseAddress }
+  var slabByteBase: UnsafeMutableRawPointer? { slabBytes.baseAddress }
   public private(set) var state: TcpState = .idle
   public private(set) var path: TcpPath
   private let capacity: Int, retryLimit: Int
@@ -952,6 +955,13 @@ public struct TcpConnection: ~Copyable {
     var probePending: Bool
   }
   private var emptyCloseProof: EmptyCloseProof?
+  /// Largest scratch any representable path can ask for: the maximum IPv6
+  /// header plus TCP header and full option space, then the largest payload
+  /// request. That request is the IPv4-mtu MSS (65535 - 20 - 20), larger
+  /// than either conservative Fast Open data or a maximum segmentation
+  /// superframe's payload after its maximum headers.
+  public static var maximumSegmentScratchBytes: Int { 65_595 }
+
   /// Bytes of fixed emission scratch this path can ever ask for. Ordinary
   /// payload is bounded by the path MSS, an active open's SYN payload by the
   /// conservative RFC 7413 limit and a segmentation superframe by the frame
