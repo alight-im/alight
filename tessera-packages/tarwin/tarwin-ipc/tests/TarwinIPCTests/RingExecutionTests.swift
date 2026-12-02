@@ -102,7 +102,7 @@ final class RingExecutionTests: XCTestCase {
       XCTAssertTrue(work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
       XCTAssertEqual(work.backend.signal?.object, 44)
       XCTAssertEqual(work.backend.signal?.mask, 5)
-      XCTAssertEqual(work.backend.signal?.mode, .level)
+      XCTAssertEqual(work.backend.signal?.mode, .repeating)
       XCTAssertEqual(work.backend.signal?.key, 88)
       XCTAssertEqual(queue.available, 0)
       // No backend wake means no waiter notification here; success ownership

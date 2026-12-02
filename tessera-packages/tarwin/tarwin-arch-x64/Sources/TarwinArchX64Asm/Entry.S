@@ -74,7 +74,284 @@ tarwin_x64_boot_stack_bottom:
 .globl tarwin_x64_boot_stack_top
 tarwin_x64_boot_stack_top:
 
+.section .text.tarwin_x64_ap_trampoline, "ax", @progbits
+.balign 4096
+.globl tarwin_x64_ap_trampoline_start
+tarwin_x64_ap_trampoline_start:
+    /* Real-mode SIPI enters at page offset zero.  This exact near jump is
+     * rel16 +253, landing at offset 0x100.  Bytes 3...0xff are the fixed
+     * boot-data header copied with the template. */
+    .byte 0xe9, 0xfd, 0x00
+    .byte 0
+tarwin_x64_ap_magic:
+    .long 0x50415854              /* "TXAP" little endian */
+tarwin_x64_ap_boot_cr0:          /* 0x08 */
+    .quad 0
+tarwin_x64_ap_boot_cr3:          /* 0x10 */
+    .quad 0
+tarwin_x64_ap_boot_cr4:          /* 0x18 */
+    .quad 0
+tarwin_x64_ap_boot_efer:         /* 0x20 */
+    .quad 0
+tarwin_x64_ap_supervisor_cet:    /* 0x28 */
+    .quad 0
+tarwin_x64_ap_shadow_token:      /* 0x30 */
+    .quad 0
+tarwin_x64_ap_stack_top:         /* 0x38 */
+    .quad 0
+tarwin_x64_ap_percpu_base:       /* 0x40 */
+    .quad 0
+tarwin_x64_ap_entry:             /* 0x48 */
+    .quad 0
+tarwin_x64_ap_cpu_id:            /* 0x50 */
+    .quad 0
+tarwin_x64_ap_status:            /* 0x58 */
+    .quad 0
+tarwin_x64_ap_far_target:        /* 0x60: offset32 + selector16 */
+    .long 0
+    .word 0
+    .word 0
+tarwin_x64_ap_gdtr:              /* 0x68: limit16 + base32 */
+    .word 31
+    .long 0
+    .word 0
+tarwin_x64_ap_gdtr64:            /* 0x70: limit16 + base64 */
+    .word 31
+    .quad 0
+    .space 6, 0
+tarwin_x64_ap_gdt:               /* 0x80 */
+    .quad 0
+    .quad 0x00cf9b000000ffff      /* 0x08: flat 32-bit code */
+    .quad 0x00cf93000000ffff      /* 0x10: flat data */
+    .quad 0x00af9b000000ffff      /* 0x18: flat 64-bit code */
+    .space 0x100 - (. - tarwin_x64_ap_trampoline_start), 0
+
+.equ TARWIN_X64_AP_OFF_MAGIC, tarwin_x64_ap_magic - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_CR0, tarwin_x64_ap_boot_cr0 - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_CR3, tarwin_x64_ap_boot_cr3 - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_CR4, tarwin_x64_ap_boot_cr4 - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_EFER, tarwin_x64_ap_boot_efer - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_FAR, tarwin_x64_ap_far_target - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_GDTR, tarwin_x64_ap_gdtr - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_GDTR64, tarwin_x64_ap_gdtr64 - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_GDT, tarwin_x64_ap_gdt - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_REAL, tarwin_x64_ap_real_entry - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_32, tarwin_x64_ap32 - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_64, tarwin_x64_ap64 - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_OFF_ACPI, tarwin_x64_ap_acpi_entry - tarwin_x64_ap_trampoline_start
+.equ TARWIN_X64_AP_MAGIC_VALUE, 0x50415854
+
+.code16
+tarwin_x64_ap_real_entry:
+    cli
+    cld
+    mov %cs, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    xor %ebx, %ebx
+    mov %cs, %bx
+    shl $4, %ebx                  /* physical base of this trampoline page */
+
+    mov $TARWIN_X64_AP_OFF_MAGIC, %si
+    mov (%si), %eax
+    cmp $TARWIN_X64_AP_MAGIC_VALUE, %eax
+    jne tarwin_x64_ap_halt16
+
+    mov %ebx, %eax
+    add $TARWIN_X64_AP_OFF_GDT, %eax
+    mov $TARWIN_X64_AP_OFF_GDTR, %si
+    mov %eax, 2(%si)              /* physical base in the 16/32-bit GDTR */
+    mov %ebx, %eax
+    add $TARWIN_X64_AP_OFF_32, %eax
+    mov $TARWIN_X64_AP_OFF_FAR, %si
+    mov %eax, (%si)
+    movw $0x8, 4(%si)             /* flat 32-bit code selector */
+
+    mov $TARWIN_X64_AP_OFF_GDTR, %si
+    lgdtl (%si)
+    mov %cr0, %eax
+    or $1, %eax                   /* CR0.PE, paging remains off */
+    mov %eax, %cr0
+    mov $TARWIN_X64_AP_OFF_FAR, %si
+    ljmpl *(%si)
+
+tarwin_x64_ap_halt16:
+    cli
+0:  hlt
+    jmp 0b
+
+.code32
+tarwin_x64_ap32:
+    mov $0x10, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    mov %eax, %ss
+    mov %eax, %fs
+    mov %eax, %gs
+
+    mov TARWIN_X64_AP_OFF_CR4(%ebx), %eax
+    mov %eax, %cr4
+    mov TARWIN_X64_AP_OFF_CR3(%ebx), %eax
+    mov %eax, %cr3               /* low secondary root, decision AX-023 */
+    mov $0xc0000080, %ecx         /* IA32_EFER */
+    mov TARWIN_X64_AP_OFF_EFER(%ebx), %eax
+    mov TARWIN_X64_AP_OFF_EFER + 4(%ebx), %edx
+    wrmsr
+    mov TARWIN_X64_AP_OFF_CR0(%ebx), %eax
+    mov %eax, %cr0               /* PE|PG and Tarwin's cache/write-protect state */
+
+    mov %ebx, %eax
+    add $TARWIN_X64_AP_OFF_64, %eax
+    mov %eax, TARWIN_X64_AP_OFF_FAR(%ebx)
+    movw $0x18, TARWIN_X64_AP_OFF_FAR + 4(%ebx)
+    ljmp *TARWIN_X64_AP_OFF_FAR(%ebx)
+
+.code64
+/* Common 64-bit tail used by the real-mode transition.  Execution is still
+ * in the low identity-mapped trampoline.  Every dynamic input comes from the
+ * copied page through RIP-relative accesses; no static image address is used.
+ */
+tarwin_x64_ap64:
+    mov $0x10, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    mov %eax, %ss
+    mov %eax, %fs
+    mov %eax, %gs
+    jmp tarwin_x64_ap64_common
+
+.space 0x300 - (. - tarwin_x64_ap_trampoline_start), 0
+
+/* ACPI multiprocessor-wakeup entry. Firmware enters in 64-bit long mode with
+ * paging enabled through identity translation. It may name this interior
+ * entry address; unlike SIPI it does not start at offset zero.  Derive the
+ * copied page base from the live RIP before touching absolute memory.
+ */
+.globl tarwin_x64_ap_acpi_entry
+.balign 16
+tarwin_x64_ap_acpi_entry:
+    lea 0(%rip), %rbx
+    sub $TARWIN_X64_AP_OFF_ACPI + 7, %rbx
+    cli
+    cld
+    /* Publish a 64-bit GDTR for our copied GDT.  The temporary stack in the
+     * trampoline page exists only for the far return that reloads CS. */
+    lea TARWIN_X64_AP_OFF_GDT(%rbx), %rax
+    mov %rax, tarwin_x64_ap_gdtr64 + 2 - tarwin_x64_ap_trampoline_start(%rbx)
+    lea TARWIN_X64_AP_OFF_GDTR64(%rbx), %rax
+    lgdt (%rax)
+    mov %rbx, %rsp
+    add $0xf00, %rsp
+    mov %rbx, %rax
+    add $TARWIN_X64_AP_OFF_ACPI + 1f - tarwin_x64_ap_acpi_entry, %rax
+    pushq $0x18
+    pushq %rax
+    lretq
+1:
+    mov $0x10, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    mov %eax, %ss
+    mov %eax, %fs
+    mov %eax, %gs
+    /* LA57 cannot be changed while paging is enabled.  The ACPI path is
+     * valid only when firmware entered in the paging mode the kernel uses. */
+    mov %cr4, %rax
+    xor tarwin_x64_ap_boot_cr4(%rip), %rax
+    test $0x1000, %rax            /* CR4.LA57 */
+    jnz tarwin_x64_ap_halt64
+    mov tarwin_x64_ap_boot_cr4(%rip), %rax
+    mov %rax, %cr4
+    mov tarwin_x64_ap_boot_cr3(%rip), %rax
+    mov %rax, %cr3               /* the root identity-maps this page */
+    mov $0xc0000080, %ecx
+    mov tarwin_x64_ap_boot_efer(%rip), %rax
+    mov tarwin_x64_ap_boot_efer(%rip), %rdx
+    shr $32, %rdx
+    wrmsr
+    mov tarwin_x64_ap_boot_cr0(%rip), %rax
+    mov %rax, %cr0
+    jmp tarwin_x64_ap64_common
+
+tarwin_x64_ap_halt64:
+    cli
+0:  hlt
+    jmp 0b
+
+/* Final transition.  Interrupts are off and the kernel secondary root is
+ * active.  Activate mandatory supervisor CET before the first indirect jump
+ * to kernel composition code; the token write uses WRSS, never an ordinary
+ * store.  The first ordinary kernel entry receives the published x2APIC ID
+ * in rdi and is otherwise owned entirely by the composition.
+ */
+tarwin_x64_ap64_common:
+    cmpl $TARWIN_X64_AP_MAGIC_VALUE, tarwin_x64_ap_magic(%rip)
+    jne tarwin_x64_ap_halt64
+    mov tarwin_x64_ap_stack_top(%rip), %rax
+    test %rax, %rax
+    je tarwin_x64_ap_halt64
+    test $15, %rax
+    jne tarwin_x64_ap_halt64
+    mov tarwin_x64_ap_percpu_base(%rip), %rdi
+    test %rdi, %rdi
+    je tarwin_x64_ap_halt64
+    test $63, %rdi
+    jne tarwin_x64_ap_halt64
+    mov tarwin_x64_ap_shadow_token(%rip), %rsi
+    test %rsi, %rsi
+    je tarwin_x64_ap_halt64
+    test $7, %rsi
+    jne tarwin_x64_ap_halt64
+    mov tarwin_x64_ap_entry(%rip), %r8
+    test %r8, %r8
+    je tarwin_x64_ap_halt64
+
+    mov %rax, %rsp
+    xor %ebp, %ebp
+    mov %rdi, %rax
+    mov %rdi, %rdx
+    shr $32, %rdx
+    mov $0xc0000101, %ecx         /* IA32_GS_BASE: kernel per-CPU base */
+    wrmsr
+
+    /* IA32_S_CET: enable WRSS first, construct the end-of-stack restore
+     * token, then publish Tarwin's complete supervisor-CET state before
+     * RSTORSSP activates the stack.  No CALL executes while enforcement is
+     * without a valid SSP because this sequence is straight-line assembly.
+     */
+    mov $0x6a2, %ecx              /* IA32_S_CET */
+    mov $2, %eax                  /* WRSS_EN */
+    xor %edx, %edx
+    wrmsr
+    lea 8(%rsi), %rax
+    or $1, %rax                   /* 64-bit restore token: token+8|1 */
+    wrssq %rax, (%rsi)
+    mov tarwin_x64_ap_supervisor_cet(%rip), %rax
+    mov tarwin_x64_ap_supervisor_cet(%rip), %rdx
+    shr $32, %rdx
+    wrmsr
+    rstorssp (%rsi)
+    mov $1, %edi
+    incsspq %rdi                /* discard the previous-SSP token; no prior stack exists */
+
+    movq $1, tarwin_x64_ap_status(%rip)
+    mov tarwin_x64_ap_cpu_id(%rip), %rdi
+    jmp *%r8
+    ud2
+
+    .space 4096 - (. - tarwin_x64_ap_trampoline_start), 0
+.globl tarwin_x64_ap_trampoline_end
+tarwin_x64_ap_trampoline_end:
+
 .section .text.tarwin_x64_entry, "ax", @progbits
+.balign 16
+.globl tarwin_x64_ap_trampoline_address
+tarwin_x64_ap_trampoline_address:
+    endbr64
+    lea tarwin_x64_ap_trampoline_start(%rip), %rax
+    ret
+
 .balign 16
 .globl tarwin_x64_kernel_entry
 tarwin_x64_kernel_entry:

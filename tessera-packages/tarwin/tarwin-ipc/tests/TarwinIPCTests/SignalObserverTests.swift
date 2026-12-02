@@ -126,7 +126,7 @@ final class SignalObserverTests: XCTestCase {
     XCTAssertEqual(f.observers.count, 0)
     XCTAssertEqual(f.arm(.edge, 2), .armed)
     XCTAssertNil(f.take(1))
-    XCTAssertEqual(f.arm(.level, 3, name: f.duplicate), .armed)
+    XCTAssertEqual(f.arm(.repeating, 3, name: f.duplicate), .armed)
     // The first level delivery cannot overtake the earlier edge.
     XCTAssertNil(f.take(1))
     f.set(9, 2)
@@ -203,7 +203,7 @@ final class SignalObserverTests: XCTestCase {
     let f = ObserverFixture()
     f.set(8, 10)
     let result = f.observers.armInPort(
-      process: 77, source: f.source, mask: 9, mode: .level, key: 44,
+      process: 77, source: f.source, mask: 9, mode: .repeating, key: 44,
       table: f.table, at: 12, port: f.ports.id, queue: &f.ports.port)
     XCTAssertEqual(result, SignalRingArmResult(status: .armed, wake: 1))
     XCTAssertEqual(f.observers.count, 1)
