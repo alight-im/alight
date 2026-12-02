@@ -47,6 +47,24 @@ final class EnergyLedgerTests: XCTestCase {
     }
   }
 
+  func testZeroFrequencyIsOnlyTheIdleSentinel() throws {
+    try withLedger { l in
+      let app = try XCTUnwrap(l.openProcess(at: 0))
+      func rate(_ cpu: Int, _ hz: UInt64) -> UInt32? { hz == 100 ? 10 : nil }
+      XCTAssertTrue(l.switchCPU(0, at: 0, to: app, frequencyHz: 100, model: rate))
+      // A process cannot be running at zero hertz. Rejecting the malformed
+      // dispatch report must not settle or reclassify the live interval as
+      // unmodelled work.
+      XCTAssertFalse(l.switchCPU(0, at: 100, to: app, frequencyHz: 0, model: rate))
+      XCTAssertFalse(l.switchCPU(0, at: 100, to: nil, frequencyHz: 100, model: rate))
+      XCTAssertTrue(l.switchCPU(0, at: 100, to: nil, frequencyHz: 0, model: rate))
+      let usage = try XCTUnwrap(l.close(app))
+      XCTAssertEqual(usage.runtimeNs, 100)
+      XCTAssertEqual(usage.unmodelledNs, 0)
+      XCTAssertEqual(usage.cpu.fraction, 1_000)
+    }
+  }
+
   func testResetLossReuseReplayAndSaturation() throws {
     try withLedger { l in
       let a = try XCTUnwrap(l.openProcess(at: 0))

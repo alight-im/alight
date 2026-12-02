@@ -866,6 +866,10 @@ private func withThermalZones<Result>(
           _, _ in 1_000_000
         }
         #expect(started)
+        // Zero hertz is the idle sentinel, not a frequency at which a process
+        // can run; malformed dispatch evidence is rejected before accounting
+        // state changes.
+        #expect(!ledger.switchCPU(0, at: 0, to: process, frequencyHz: 0) { _, _ in nil })
         guard let gpu = ledger.bindCounter(at: 0, for: process, source: .gpu, baseline: 100)
         else {
           Issue.record("energy ledger rejected a per-context GPU counter")

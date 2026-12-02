@@ -1,9 +1,15 @@
 import XCTest
 @testable import TarwinDeviceKit
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 final class DeviceKitFamilyRegistrationTests: XCTestCase {
   private let authority = PublicationAuthority(boundNodes: [7], publishedNodes: [8])
-  private let api: Set<String> = ["Block", "UsbDevice", "Clock"]
+  private let api: Set<String> = ["Block", "UsbDevice", "Clock", "Audio"]
   private let offers: Set<String> = ["Block", "UsbDevice"]
 
   private func evaluate(
@@ -74,5 +80,88 @@ final class DeviceKitFamilyRegistrationTests: XCTestCase {
       family: "UsbDevice", node: 3, authority: authority, nodeStateRemoved: false,
       apiFamilies: api, offeredFamilies: ["Block"], existingFamilies: [])
     XCTAssertEqual(rejection, .undeclaredFamily)
+  }
+
+  private static func connectionTarget(
+    id: UInt64 = 20, families: [String] = ["UsbDevice"], state: NodeState = .running
+  ) -> NodeInfo {
+    NodeInfo(
+      id: id, stableID: StableNodeID(high: 0, low: id), name: "target", provider: 1,
+      families: families, properties: [:], state: state, powerState: .on, driver: nil)
+  }
+
+  private func connect(
+    family: String = "UsbDevice", consumer: UInt64 = 7,
+    target: NodeInfo? = DeviceKitFamilyRegistrationTests.connectionTarget(),
+    used: Set<String> = ["UsbDevice"],
+    grants: Set<DriverFamilyEndpointGrant> = [
+      DriverFamilyEndpointGrant(node: 7, family: "UsbDevice")
+    ]
+  ) -> DriverFamilyConnectionRejection? {
+    evaluateDriverConnectFamily(
+      family: family, consumerNode: consumer, target: target,
+      apiFamilies: api, usedFamilies: used, endpointGrants: grants)
+  }
+
+  func testDriverConnectRequiresManifestUseExactGrantAndLiveRegisteredEndpoint() {
+    XCTAssertNil(connect())
+    XCTAssertEqual(connect(family: ""), .malformedFamily)
+    XCTAssertEqual(connect(consumer: 0), .zeroConsumerNode)
+    XCTAssertEqual(connect(family: "NoSuchFamily"), .unknownFamily)
+    XCTAssertEqual(
+      connect(
+        family: "Audio", used: ["Audio"],
+        grants: [DriverFamilyEndpointGrant(node: 7, family: "Audio")]),
+      .familyNotDriverAccessible)
+    XCTAssertEqual(connect(used: []), .undeclaredUse)
+    XCTAssertEqual(connect(grants: []), .endpointNotGranted)
+    XCTAssertEqual(
+      connect(grants: [DriverFamilyEndpointGrant(node: 8, family: "UsbDevice")]),
+      .endpointNotGranted)
+    XCTAssertEqual(connect(target: nil), .unknownTargetNode)
+    XCTAssertEqual(
+      connect(target: Self.connectionTarget(state: .removed)), .targetNodeRemoved)
+    XCTAssertEqual(
+      connect(target: Self.connectionTarget(families: [])), .endpointUnavailable)
+
+    // Authority is decided before target lookup: a driver without the exact
+    // grant cannot use the result to probe whether a target or endpoint exists.
+    XCTAssertEqual(connect(target: nil, grants: []), .endpointNotGranted)
+  }
+
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
+  /// Connection admission is a session-establishment hot path for composite
+  /// drivers. Grant lookup must stay indexed as unrelated shared-process
+  /// grants accumulate rather than scanning the process's whole inventory.
+  func testDriverConnectionBenchmarkAtGrantInventoryScale() {
+    func measure(population: UInt64, iterations: Int) -> UInt64 {
+      var grants = Set<DriverFamilyEndpointGrant>()
+      for node in 1...population {
+        grants.insert(DriverFamilyEndpointGrant(node: node, family: "Clock"))
+      }
+      grants.insert(DriverFamilyEndpointGrant(node: population + 1, family: "UsbDevice"))
+      let target = Self.connectionTarget()
+      let start = Self.nanoseconds()
+      for _ in 0..<iterations {
+        XCTAssertNil(
+          evaluateDriverConnectFamily(
+            family: "UsbDevice", consumerNode: population + 1, target: target,
+            apiFamilies: api, usedFamilies: ["UsbDevice"], endpointGrants: grants))
+      }
+      return Self.nanoseconds() - start
+    }
+
+    let iterations = 512
+    let small = measure(population: 512, iterations: iterations)
+    let large = measure(population: 4096, iterations: iterations)
+    print("driver connect benchmark: \(small) ns small, \(large) ns large")
+    XCTAssertLessThanOrEqual(
+      large, small * 3 + 2_000_000,
+      "driver connection admission grew with unrelated endpoint-grant population")
   }
 }

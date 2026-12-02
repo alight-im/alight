@@ -35,9 +35,12 @@ direct IPC donation, not the currently executing server. `CPUEnergyModelSet`
 validates caller-pinned exact frequency/microwatt operating-point ranges per
 CPU (shared immutable ranges may serve identical CPUs) and looks up the actual
 CPU/frequency by direct index plus binary search. Boot composition may use the
-in-place fixed-storage sort for unordered firmware slices. An observed
-frequency absent from that certified model appears as unmodelled CPU-ns rather
-than being interpolated or using an estimated ceiling as a measured rate.
+in-place fixed-storage sort for unordered firmware slices. Frequency zero is
+only the idle sentinel: pairing it with a running process (or a nonzero
+frequency with idle) is malformed dispatch evidence and is rejected without
+mutating accounting. An observed nonzero frequency absent from that certified
+model appears as unmodelled CPU-ns rather than being interpolated or using an
+estimated ceiling as a measured rate.
 
 Bind each GPU, display or radio work context to its retained process at
 creation. Only its authenticated driver channel may report ordered cumulative

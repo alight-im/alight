@@ -133,6 +133,21 @@ public enum FamilyAuthority {
     }
   }
 
+  /// Whether any driver may consume this family through `DriverContext.connect`.
+  /// Bus/platform families are driver-only, while `UsbDevice` is both a driver
+  /// family and an application device-access family. System-service, Ember,
+  /// kernel-only and unknown families are never driver-consumable authority,
+  /// even if a malicious or malformed manifest names them in `uses`.
+  public static func admitsDriverUse(_ family: String) -> Bool {
+    guard let rule = rule(for: family) else { return false }
+    switch rule {
+    case .driverOnly, .driverOrApplicationDeviceAccess:
+      return true
+    case .kernelOnly, .systemService, .ember, .applicationDeviceAccess:
+      return false
+    }
+  }
+
   /// Evaluate one connection against the authenticated principal and the node
   /// it would reach. Refusals always carry DK-0040; there is no silent or
   /// family-specific fallback authority.
