@@ -297,4 +297,228 @@ final class NestedIntegrationTests: XCTestCase {
     let page = ram + 0x1000
     XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
   }
+
+  /// Writes the register-page control record of an inner vCPU that runs
+  /// through stage-one translation. Every stage-one table is itself a guest
+  /// IPA page, so the walk reads and marks them through the real stage-two
+  /// radix tables exactly as hardware does.
+  private func writeStageOneControl(
+    _ machine: PhysicalMachine, architecture: NestedArchitecture,
+    interceptMask: UInt64, pc: UInt64, description: NestedStageOneDescription
+  ) {
+    writeControl(machine, architecture: architecture, interceptMask: interceptMask, pc: pc)
+    let page = PhysicalMachine.ramPA + 0x1000
+    machine.writeWord(page + NestedRegisterLayout.translationMode * 8, description.mode)
+    machine.writeWord(
+      page + NestedRegisterLayout.stage1Configuration * 8, description.packedConfiguration)
+    machine.writeWord(
+      page + NestedRegisterLayout.stage1Root * 8, description.rootIntermediateAddress)
+  }
+
+  /// The x64 stage-one table shape the integration guests share: root at IPA
+  /// 0x8000, then pdpt, pd and pt at the following pages. `leaves` maps page
+  /// virtual addresses to the IPA they translate to; a false `writable` leaf
+  /// is read-only. Entries are user, present and executable.
+  private func writeX64StageOneTables(
+    _ machine: PhysicalMachine, leaves: [(va: UInt64, ipa: UInt64, writable: Bool)]
+  ) {
+    let backing = PhysicalMachine.ramPA
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    func entry(_ ipa: UInt64, write: Bool = true) -> UInt64 {
+      ipa | 1 | (write ? 2 : 0) | 4
+    }
+    for leaf in leaves {
+      machine.writeWord(backing + 0x8000 + index(leaf.va, 3) * 8, entry(0x9000))
+      machine.writeWord(backing + 0x9000 + index(leaf.va, 2) * 8, entry(0xa000))
+      machine.writeWord(backing + 0xa000 + index(leaf.va, 1) * 8, entry(0xb000))
+      machine.writeWord(backing + 0xb000 + index(leaf.va, 0) * 8, entry(leaf.ipa, write: leaf.writable))
+    }
+  }
+
+  func testX64StageOneInnerAccessesThroughRealEPTTables() {
+    guard let machine = PhysicalMachine(),
+      let tables = buildOuterMachine(machine, format: .ept)
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    let ram = PhysicalMachine.ramPA
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+    // Inner code lives at IPA 0x4000 but runs at virtual 0x10_0000; the data
+    // page is IPA 0x7000 behind virtual 0x20_0000. Non-identity at both
+    // translation levels, so only a real two-level walk can satisfy it.
+    writeX64StageOneTables(
+      machine, leaves: [(va: 0x10_0000, ipa: 0x4000, writable: true),
+        (va: 0x20_0000, ipa: 0x7000, writable: true)])
+    machine.writeWord(ram + 0x7000, 0x1234)
+    machine.writeInstruction(ram + 0x4000, .move(register: 5, value: 0x20_0000))
+    machine.writeInstruction(ram + 0x4010, .load(register: 6, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4020, .move(register: 7, value: 0xbeef))
+    machine.writeInstruction(ram + 0x4030, .store(register: 7, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4040, .hypercall(3))
+    let description = NestedStageOneDescription.x64(
+      configuration: X64StageOneConfiguration(), rootIntermediateAddress: 0x8000)
+    writeStageOneControl(
+      machine, architecture: .x64VMX,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x10_0000, description: description)
+
+    var state = TVISAGuestState()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(state.pc, 32)
+    // The load read the seeded data through both translation levels; the
+    // store overwrote it in machine memory at the non-identity backing.
+    XCTAssertEqual(machine.readWord(ram + 0x7000), 0xbeef)
+    let page = ram + 0x1000
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+    XCTAssertEqual(
+      machine.readWord(page + (NestedRegisterLayout.firstGeneralRegister + 6) * 8), 0x1234)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.programCounter * 8), 0x10_0050)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.executed * 8), 5)
+    // Hardware access state reached the stage-one tables themselves through
+    // the outer stage-two translation: accessed on every level of both
+    // walks, dirty only on the written data leaf.
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    XCTAssertTrue(machine.readWord(ram + 0x8000 + index(0x20_0000, 3) * 8) & 1 << 5 != 0)
+    XCTAssertTrue(machine.readWord(ram + 0x9000 + index(0x20_0000, 2) * 8) & 1 << 5 != 0)
+    XCTAssertTrue(machine.readWord(ram + 0xa000 + index(0x20_0000, 1) * 8) & 1 << 5 != 0)
+    let dataLeaf = machine.readWord(ram + 0xb000 + index(0x20_0000, 0) * 8)
+    XCTAssertTrue(dataLeaf & 1 << 5 != 0)
+    XCTAssertTrue(dataLeaf & 1 << 6 != 0)
+    let codeLeaf = machine.readWord(ram + 0xb000 + index(0x10_0000, 0) * 8)
+    XCTAssertTrue(codeLeaf & 1 << 5 != 0)
+    XCTAssertTrue(codeLeaf & 1 << 6 == 0)
+  }
+
+  func testX64StageOnePermissionFaultReflectsWithVirtualAddress() {
+    guard let machine = PhysicalMachine(),
+      let tables = buildOuterMachine(machine, format: .ept)
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    let ram = PhysicalMachine.ramPA
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+    writeX64StageOneTables(
+      machine, leaves: [(va: 0x10_0000, ipa: 0x4000, writable: true),
+        (va: 0x20_0000, ipa: 0x7000, writable: false)])
+    machine.writeWord(ram + 0x7000, 0x1234)
+    machine.writeInstruction(ram + 0x4000, .move(register: 5, value: 0x20_0000))
+    machine.writeInstruction(ram + 0x4010, .move(register: 7, value: 0xbeef))
+    machine.writeInstruction(ram + 0x4020, .store(register: 7, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4030, .hypercall(3))
+    let description = NestedStageOneDescription.x64(
+      configuration: X64StageOneConfiguration(), rootIntermediateAddress: 0x8000)
+    writeStageOneControl(
+      machine, architecture: .x64VMX,
+      interceptMask: UInt64(1) << NestedExitCause.memoryFault,
+      pc: 0x10_0000, description: description)
+
+    var state = TVISAGuestState()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    // The guest hypervisor intercepts memory faults, so the fault is
+    // reflected: enterGuest completes and the outer hypercall ends the run.
+    // The exit record names the faulting virtual address, never an
+    // intermediate or host address.
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(state.pc, 32)
+    let page = ram + 0x1000
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.memoryFault)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitAddress * 8), 0x20_0000)
+    // Qualification: write operation, width eight, transfer register seven.
+    XCTAssertEqual(
+      machine.readWord(page + NestedRegisterLayout.exitQualification * 8), 1 | 8 << 8 | 7 << 16)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitInstructionRegister * 8), 7)
+    // A faulting store writes nothing, and the denied leaf gains accessed
+    // but never dirty state.
+    XCTAssertEqual(machine.readWord(ram + 0x7000), 0x1234)
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    let dataLeaf = machine.readWord(ram + 0xb000 + index(0x20_0000, 0) * 8)
+    XCTAssertTrue(dataLeaf & 1 << 5 != 0)
+    XCTAssertTrue(dataLeaf & 1 << 6 == 0)
+  }
+
+  /// The rv64 stage-one table shape: root at IPA 0x8000, then one table per
+  /// level beneath it. Pointers carry only the valid bit; leaves carry
+  /// valid, read, write, execute and user.
+  private func writeRVStageOneTables(
+    _ machine: PhysicalMachine, leaves: [(va: UInt64, ipa: UInt64)]
+  ) {
+    let backing = PhysicalMachine.ramPA
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    func pointer(_ ipa: UInt64) -> UInt64 { ipa >> 2 | 1 }
+    func leaf(_ ipa: UInt64) -> UInt64 { ipa >> 2 | 0x1f }
+    for leafEntry in leaves {
+      machine.writeWord(backing + 0x8000 + index(leafEntry.va, 3) * 8, pointer(0x9000))
+      machine.writeWord(backing + 0x9000 + index(leafEntry.va, 2) * 8, pointer(0xa000))
+      machine.writeWord(backing + 0xa000 + index(leafEntry.va, 1) * 8, pointer(0xb000))
+      machine.writeWord(backing + 0xb000 + index(leafEntry.va, 0) * 8, leaf(leafEntry.ipa))
+    }
+  }
+
+  func testRVStageOneInnerAccessesThroughRealSv48x4Tables() {
+    guard let machine = PhysicalMachine(),
+      let tables = buildOuterMachine(machine, format: .sv48x4)
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    let ram = PhysicalMachine.ramPA
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+    writeRVStageOneTables(
+      machine, leaves: [(va: 0x10_0000, ipa: 0x4000), (va: 0x20_0000, ipa: 0x7000)])
+    machine.writeWord(ram + 0x7000, 0x1234)
+    machine.writeInstruction(ram + 0x4000, .move(register: 5, value: 0x20_0000))
+    machine.writeInstruction(ram + 0x4010, .load(register: 6, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4020, .move(register: 7, value: 0xbeef))
+    machine.writeInstruction(ram + 0x4030, .store(register: 7, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4040, .hypercall(3))
+    let description = NestedStageOneDescription.rv64(
+      configuration: RVStageOneConfiguration(), rootIntermediateAddress: 0x8000)
+    writeStageOneControl(
+      machine, architecture: .rv64,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x10_0000, description: description)
+
+    var state = TVISAGuestState()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .rv64, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(machine.readWord(ram + 0x7000), 0xbeef)
+    let page = ram + 0x1000
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+    XCTAssertEqual(
+      machine.readWord(page + (NestedRegisterLayout.firstGeneralRegister + 6) * 8), 0x1234)
+    // RISC-V hardware A/D updates touch the leaf alone: accessed bit 6 and,
+    // for the store, dirty bit 7. Non-leaf pointers architecturally carry no
+    // access state and must be exactly what the guest hypervisor wrote.
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    XCTAssertEqual(machine.readWord(ram + 0x8000 + index(0x20_0000, 3) * 8), 0x9000 >> 2 | 1)
+    XCTAssertEqual(machine.readWord(ram + 0x9000 + index(0x20_0000, 2) * 8), 0xa000 >> 2 | 1)
+    XCTAssertEqual(machine.readWord(ram + 0xa000 + index(0x20_0000, 1) * 8), 0xb000 >> 2 | 1)
+    let dataLeaf = machine.readWord(ram + 0xb000 + index(0x20_0000, 0) * 8)
+    XCTAssertTrue(dataLeaf & 1 << 6 != 0)
+    XCTAssertTrue(dataLeaf & 1 << 7 != 0)
+    let codeLeaf = machine.readWord(ram + 0xb000 + index(0x10_0000, 0) * 8)
+    XCTAssertTrue(codeLeaf & 1 << 6 != 0)
+    XCTAssertTrue(codeLeaf & 1 << 7 == 0)
+  }
 }
