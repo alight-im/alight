@@ -1,32 +1,77 @@
 // Host-side suite wiring for Tarwin conformance development.
 //
 // An entry is a runnable filtered SwiftPM test target in the package that owns
-// the mechanism. `relatedCases` is traceability back to the acceptance catalog;
-// it never turns a hosted unit test into on-target acceptance evidence.
+// the mechanism, or an existing executable shell diagnostic such as the QEMU
+// integration checks. `relatedCases` is traceability back to the acceptance
+// catalog; it never turns a hosted unit test into on-target acceptance evidence.
 enum HostSuiteRequirement: String, Equatable, Sendable {
   case apple
   case metal
+  case qemu
+}
+
+enum HostSuiteExecution: Equatable, Sendable {
+  case swiftTest(packagePath: String, filter: String)
+  case script(path: String)
 }
 
 struct HostSuiteEntry: Equatable, Sendable {
   let id: String
   let suite: String
   let additionalSuites: [String]
-  let packagePath: String
-  let filter: String
+  let execution: HostSuiteExecution
   let relatedCases: [String]
   let requirements: [HostSuiteRequirement]
+
+  // Compatibility projections used by the machine-readable wiring report.
+  // For a script they identify the containing package area and script name;
+  // the execution enum remains authoritative and prevents treating a shell
+  // diagnostic as a SwiftPM filter.
+  var packagePath: String {
+    switch execution {
+    case .swiftTest(let packagePath, _): return packagePath
+    case .script(let path):
+      guard let slash = path.lastIndex(of: "/") else { return "." }
+      return String(path[..<slash])
+    }
+  }
+
+  var filter: String {
+    switch execution {
+    case .swiftTest(_, let filter): return filter
+    case .script(let path):
+      guard let slash = path.lastIndex(of: "/") else { return path }
+      return String(path[path.index(after: slash)...])
+    }
+  }
 
   init(
     _ id: String, suite: String, package packagePath: String, filter: String,
     relatedCases: [String], additionalSuites: [String] = [],
     requirements: [HostSuiteRequirement] = []
   ) {
+    self.init(
+      id, suite: suite, execution: .swiftTest(packagePath: packagePath, filter: filter),
+      relatedCases: relatedCases, additionalSuites: additionalSuites, requirements: requirements)
+  }
+
+  init(
+    script id: String, suite: String, path: String, relatedCases: [String],
+    additionalSuites: [String] = [], requirements: [HostSuiteRequirement] = []
+  ) {
+    self.init(
+      id, suite: suite, execution: .script(path: path), relatedCases: relatedCases,
+      additionalSuites: additionalSuites, requirements: requirements)
+  }
+
+  private init(
+    _ id: String, suite: String, execution: HostSuiteExecution, relatedCases: [String],
+    additionalSuites: [String], requirements: [HostSuiteRequirement]
+  ) {
     self.id = id
     self.suite = suite
     self.additionalSuites = additionalSuites
-    self.packagePath = packagePath
-    self.filter = filter
+    self.execution = execution
     self.relatedCases = relatedCases
     self.requirements = requirements
   }
@@ -97,6 +142,8 @@ private let hypervisorCases = [
   "hv.rv-compressed-mmio", "hv.vmx-ept", "hv.apicv", "hv.svm-npt", "hv.avic",
   "hv.tsc-offset-scale",
 ]
+private let qemuStageTwoCases = ["hv.vhe-stage2", "hv.hs-gstage", "hv.svm-npt"]
+private let qemuStageTwoTimerCases = ["hv.virtual-timer-ppi", "hv.vstimecmp"]
 private let platformCases = [
   "platform.driver-boundary", "platform.completion-rings", "platform.no-loadable-modules",
 ]
@@ -397,6 +444,20 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "integration.tarwind-hosted", suite: "system-calls", package: "conformance/tarwind-hosted",
     filter: "HostedConformanceTests", relatedCases: syscallCases + deviceCases,
     additionalSuites: ["devices"], requirements: [.apple]),
+  HostSuiteEntry(
+    script: "integration.qemu-stage-two", suite: "hypervisor",
+    path: "conformance/check-guest-entry.sh",
+    relatedCases: qemuStageTwoCases + ["hv.vmx-ept"] + qemuStageTwoTimerCases,
+    additionalSuites: ["platform"], requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-storage", suite: "storage",
+    path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
+    additionalSuites: ["hypervisor"], requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-metal-guest", suite: "gpu",
+    path: "conformance/check-metal-guest.sh",
+    relatedCases: ["device.ember-paravirtual-gpu", "tvmm.tvgpu-ember", "tvmm.mosaic-present-deadline"],
+    additionalSuites: ["hypervisor"], requirements: [.metal, .qemu]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

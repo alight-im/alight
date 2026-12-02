@@ -46,17 +46,44 @@ private func tarwinRoot() -> URL {
 @Test func registryPackageAndTargetWiringExists() throws {
   let root = tarwinRoot()
   for entry in hostSuiteEntries {
-    let package = root.appendingPathComponent(entry.packagePath)
-    let manifest = package.appendingPathComponent("Package.swift")
-    #expect(FileManager.default.fileExists(atPath: manifest.path), Comment(rawValue: entry.id))
-    let text = try String(contentsOf: manifest, encoding: .utf8)
-    let pattern = "\\.testTarget\\s*\\(\\s*name:\\s*\"" + NSRegularExpression.escapedPattern(for: entry.filter) + "\""
-    let expression = try NSRegularExpression(pattern: pattern)
-    let range = NSRange(text.startIndex..<text.endIndex, in: text)
-    #expect(
-      expression.firstMatch(in: text, range: range) != nil,
-      Comment(rawValue: "\(entry.id): \(entry.filter)"))
+    switch entry.execution {
+    case .swiftTest(let packagePath, let filter):
+      let package = root.appendingPathComponent(packagePath)
+      let manifest = package.appendingPathComponent("Package.swift")
+      #expect(FileManager.default.fileExists(atPath: manifest.path), Comment(rawValue: entry.id))
+      let text = try String(contentsOf: manifest, encoding: .utf8)
+      let pattern = "\\.testTarget\\s*\\(\\s*name:\\s*\"" + NSRegularExpression.escapedPattern(for: filter) + "\""
+      let expression = try NSRegularExpression(pattern: pattern)
+      let range = NSRange(text.startIndex..<text.endIndex, in: text)
+      #expect(
+        expression.firstMatch(in: text, range: range) != nil,
+        Comment(rawValue: "\(entry.id): \(filter)"))
+    case .script(let path):
+      let script = root.appendingPathComponent(path)
+      #expect(FileManager.default.fileExists(atPath: script.path), Comment(rawValue: entry.id))
+      let text = try String(contentsOf: script, encoding: .utf8)
+      #expect(text.hasPrefix("#!/bin/sh\n"), Comment(rawValue: entry.id))
+      #expect(text.contains("nice"), Comment(rawValue: entry.id))
+    }
   }
+}
+
+@Test func qemuIntegrationScriptsAreRegisteredAsScriptsNotSwiftFilters() {
+  let scripts = hostSuiteEntries.filter {
+    if case .script = $0.execution { return true }
+    return false
+  }
+  #expect(Set(scripts.map(\.id)) == [
+    "integration.qemu-stage-two", "integration.qemu-storage", "integration.qemu-metal-guest",
+  ])
+  for entry in scripts {
+    #expect(entry.requirements.contains(.qemu), Comment(rawValue: entry.id))
+    #expect(entry.filter.hasSuffix(".sh"), Comment(rawValue: entry.id))
+    #expect(entry.packagePath == "conformance", Comment(rawValue: entry.id))
+  }
+  #expect(scripts.contains { $0.suite == "hypervisor" })
+  #expect(scripts.contains { $0.suite == "storage" })
+  #expect(scripts.contains { $0.suite == "gpu" && $0.requirements.contains(.metal) })
 }
 
 @Test func gpuSuiteWiringCoversEverySpecGpuCase() {
