@@ -84,26 +84,28 @@ final class MetalDeviceLaneTests: XCTestCase {
     width: 64, height: 48, chargedBytes: 64 * 48 * 4)!
   private let region = MTLRegionMake2D(0, 0, 64, 48)
 
-  private func makeTarget(_ gpu: any MTLDevice) -> (any MTLTexture)? {
+  private func makeTarget(_ gpu: any MTLDevice, width: Int = 64, height: Int = 48) -> (any MTLTexture)? {
     let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .bgra8Unorm, width: 64, height: 48, mipmapped: false)
+      pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
     descriptor.usage = [.renderTarget, .shaderRead]
     descriptor.storageMode = .shared
     return gpu.makeTexture(descriptor: descriptor)
   }
 
-  private func pixels(_ texture: any MTLTexture) -> [UInt8] {
-    var pixels = [UInt8](repeating: 1, count: 64 * 48 * 4)
+  private func pixels(_ texture: any MTLTexture, width: Int = 64, height: Int = 48) -> [UInt8] {
+    var pixels = [UInt8](repeating: 1, count: width * height * 4)
+    let region = MTLRegionMake2D(0, 0, width, height)
     pixels.withUnsafeMutableBytes {
-      texture.getBytes($0.baseAddress!, bytesPerRow: 256, from: region, mipmapLevel: 0)
+      texture.getBytes($0.baseAddress!, bytesPerRow: width * 4, from: region, mipmapLevel: 0)
     }
     return pixels
   }
 
-  private func prepareSentinel(_ texture: any MTLTexture, _ value: UInt8) {
-    let sentinel = [UInt8](repeating: value, count: 64 * 48 * 4)
+  private func prepareSentinel(_ texture: any MTLTexture, _ value: UInt8, width: Int = 64, height: Int = 48) {
+    let sentinel = [UInt8](repeating: value, count: width * height * 4)
+    let region = MTLRegionMake2D(0, 0, width, height)
     sentinel.withUnsafeBytes {
-      texture.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 256)
+      texture.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: width * 4)
     }
   }
 
@@ -332,6 +334,126 @@ final class MetalDeviceLaneTests: XCTestCase {
     let fault = try XCTUnwrap(rig.lane.takeFaultReport())
     XCTAssertEqual(fault.kind, .reset)
     XCTAssertEqual(fault.serial, command.serial)
+  }
+
+
+  func testSurfaceRebindKeepsTheLaneAndExecutesOnTheFreshMetalTarget() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeRig(gpu, queue: queue) else {
+      XCTFail("rig rejected")
+      return
+    }
+    defer { rig.fixture.deallocate() }
+
+    // Complete one frame on the original registration first. Rebinding is a
+    // surface replacement, not a fresh lane: the next wire serial continues
+    // after it instead of restarting at one.
+    let first = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff00_00ff),
+        canRead: { _ in false }))
+    var interrupt = CountingInterrupt()
+    XCTAssertEqual(
+      rig.lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(pumpRendered(&rig.lane), .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .rendered(first))
+    XCTAssertEqual(
+      rig.lane.publishRelease(by: 9, epoch: 7, serial: first.serial, interrupt: &interrupt),
+      .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .released(first))
+
+    prepareSentinel(rig.target, 0x5a)
+    let originalSentinel = pixels(rig.target)
+    let replacementTarget = try XCTUnwrap(makeTarget(gpu, width: 2, height: 2))
+    let replacementGrant = try XCTUnwrap(MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 16))
+    XCTAssertTrue(rig.channel.rebindSurface(grant: replacementGrant))
+    XCTAssertTrue(rig.lane.rebindSurface(grant: replacementGrant, target: replacementTarget))
+
+    let command = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 2, deadline: .max - 1, operation: .clear(0xff80_4020),
+        canRead: { _ in false }))
+    XCTAssertEqual(command.serial, first.serial + 1)
+    XCTAssertEqual(command.surface, 23)
+    XCTAssertEqual(
+      rig.lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(pumpRendered(&rig.lane), .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .rendered(command))
+    XCTAssertEqual(pixels(replacementTarget, width: 2, height: 2), [
+      0x20, 0x40, 0x80, 0xff,
+      0x20, 0x40, 0x80, 0xff,
+      0x20, 0x40, 0x80, 0xff,
+      0x20, 0x40, 0x80, 0xff,
+    ])
+    XCTAssertEqual(pixels(rig.target), originalSentinel)
+    XCTAssertEqual(
+      rig.lane.publishRelease(by: 9, epoch: 7, serial: command.serial, interrupt: &interrupt),
+      .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .released(command))
+    XCTAssertTrue(rig.channel.reusable)
+  }
+
+  func testSurfaceRebindIsRefusedUntilFrameEvidenceDrains() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeRig(gpu, queue: queue) else {
+      XCTFail("rig rejected")
+      return
+    }
+    defer { rig.fixture.deallocate() }
+
+    let replacementTarget = try XCTUnwrap(makeTarget(gpu, width: 2, height: 2))
+    let replacementGrant = try XCTUnwrap(MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 16))
+    let command = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff80_4020),
+        canRead: { _ in false }))
+    var interrupt = CountingInterrupt()
+    XCTAssertEqual(
+      rig.lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(pumpRendered(&rig.lane), .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .rendered(command))
+
+    XCTAssertFalse(rig.channel.rebindSurface(grant: replacementGrant))
+    XCTAssertFalse(rig.lane.rebindSurface(grant: replacementGrant, target: replacementTarget))
+    XCTAssertNotNil(rig.lane.sample(by: 9, command: command))
+    rig.lane.holdForCopy()
+    rig.lane.endCopy()
+    XCTAssertEqual(
+      rig.lane.publishRelease(by: 9, epoch: 7, serial: command.serial, interrupt: &interrupt),
+      .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .released(command))
+    XCTAssertTrue(rig.channel.rebindSurface(grant: replacementGrant))
+    XCTAssertTrue(rig.lane.rebindSurface(grant: replacementGrant, target: replacementTarget))
+  }
+
+  func testSurfaceRebindRefusesAWrongCompositorOrIncompatibleTarget() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeRig(gpu, queue: queue) else {
+      XCTFail("rig rejected")
+      return
+    }
+    defer { rig.fixture.deallocate() }
+
+    let target = try XCTUnwrap(makeTarget(gpu, width: 2, height: 2))
+    let wrongCompositor = try XCTUnwrap(MosaicGrant(
+      client: 5, context: 44, compositor: 10, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 16))
+    let replacementGrant = try XCTUnwrap(MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 16))
+    let wrongSize = try XCTUnwrap(makeTarget(gpu, width: 4, height: 4))
+    XCTAssertFalse(rig.channel.rebindSurface(grant: wrongCompositor))
+    XCTAssertFalse(rig.lane.rebindSurface(grant: wrongCompositor, target: target))
+    XCTAssertFalse(rig.lane.rebindSurface(grant: replacementGrant, target: wrongSize))
+    XCTAssertTrue(rig.channel.rebindSurface(grant: replacementGrant))
+    XCTAssertTrue(rig.lane.rebindSurface(grant: replacementGrant, target: target))
   }
 
   func testResetOfUnconsumedPublishedCommandFailsItWithoutExecuting() throws {

@@ -240,7 +240,7 @@ public enum MosaicSubmission { case accepted, notSubmitted, indeterminate }
 /// Serialize channel completions and slot revocation. The kernel binds caller,
 /// deadline and source access from retained handles before entering the lane.
 public struct MetalPresentationLane: ~Copyable {
-  private let grant: MosaicGrant
+  private var grant: MosaicGrant
   private var issued: UInt64 = 0, current: MetalSurfaceCommand?, rendered = false, retired = false
   public var reusable: Bool { !retired && current == nil }
   /// Exact command whose backing, source and scanout references must drain
@@ -249,6 +249,21 @@ public struct MetalPresentationLane: ~Copyable {
   public var outstanding: MetalSurfaceCommand? { current }
   public var isRetired: Bool { retired }
   public init(_ g: MosaicGrant) { grant = g }
+
+  /// Bind submission to a fresh surface registration of this same lane.
+  /// The lane may be rebound only while no frame is outstanding; wire
+  /// receipts carry no registration generation, so older evidence cannot be
+  /// distinguished after a target change. Client, context, compositor and
+  /// device epoch remain exact, while the monotonic serial counter is
+  /// deliberately preserved across the replacement.
+  @discardableResult
+  public mutating func rebind(grant newGrant: MosaicGrant) -> Bool {
+    guard reusable, newGrant.client == grant.client, newGrant.context == grant.context,
+      newGrant.compositor == grant.compositor, newGrant.epoch == grant.epoch
+    else { return false }
+    grant = newGrant
+    return true
+  }
 
   #if !hasFeature(Embedded)
     public mutating func present(

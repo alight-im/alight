@@ -39,8 +39,9 @@
     /// The trusted registration this device was constructed for. Internal so
     /// the ring-attached device lane can prove endpoint negotiation binding;
     /// it is registration metadata, never parsed wire bytes.
-    let grant: MosaicGrant
-    private let queue: any MTLCommandQueue, target: any MTLTexture
+    var grant: MosaicGrant
+    private let queue: any MTLCommandQueue
+    private var target: any MTLTexture
     private var issued: UInt64 = 0, submitted: MetalSurfaceCommand?, buffer: (any MTLCommandBuffer)?
     private var delivered = false, retired = false, composing = false
     public init?(grant: MosaicGrant, queue: any MTLCommandQueue, target: any MTLTexture) {
@@ -51,6 +52,25 @@
       self.queue = queue
       self.target = target
     }
+    /// Bind execution to a fresh surface registration of this lane's client,
+    /// context, compositor and device epoch. The old registration must have
+    /// no submitted, rendered-but-unreleased or compositor-copy state left:
+    /// wire receipts carry no registration generation, so rebinding earlier
+    /// could make old and new surface evidence indistinguishable. The
+    /// monotonic `issued` serial state deliberately survives the rebind.
+    @discardableResult
+    public func rebind(grant newGrant: MosaicGrant, target newTarget: any MTLTexture) -> Bool {
+      guard !retired, submitted == nil, !delivered, !composing,
+        newGrant.client == grant.client, newGrant.context == grant.context,
+        newGrant.compositor == grant.compositor, newGrant.epoch == grant.epoch,
+        Self.compatible(newTarget, newGrant, queue.device),
+        newTarget.usage.contains(.renderTarget), !newTarget.isFramebufferOnly
+      else { return false }
+      grant = newGrant
+      target = newTarget
+      return true
+    }
+
     private static func compatible(_ t: any MTLTexture, _ g: MosaicGrant, _ device: any MTLDevice)
       -> Bool
     {

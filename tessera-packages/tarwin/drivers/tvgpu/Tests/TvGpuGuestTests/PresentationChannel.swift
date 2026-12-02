@@ -93,6 +93,88 @@ final class TvGpuPresentationChannelTests: XCTestCase {
     }
   }
 
+
+  private func exerciseRebind(
+    commandMemory: UnsafeMutableRawBufferPointer,
+    receiptMemory: UnsafeMutableRawBufferPointer,
+    commandBuffer: UnsafeMutableRawBufferPointer,
+    receiptBuffer: UnsafeMutableRawBufferPointer
+  ) {
+    guard let guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: commandMemory, receiptMemory: receiptMemory,
+      negotiation: tvGpuTestNegotiation()!),
+      var device = TvGpuDeviceEndpoint(
+        openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
+        negotiation: tvGpuTestNegotiation()!)
+    else {
+      XCTFail("valid paired transport rejected")
+      return
+    }
+    guard var channel = TvGpuPresentationChannel(
+      grant: grant(), endpoint: guest,
+      commandScratch: commandBuffer, receiptScratch: receiptBuffer)
+    else {
+      XCTFail("valid channel rejected")
+      return
+    }
+    guard let first = channel.present(
+      by: 5, epoch: 7, now: 1, deadline: 20, operation: .clear(0xff00_0080),
+      canRead: { _ in false })
+    else {
+      XCTFail("first frame rejected")
+      return
+    }
+    var wire = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(wire.withUnsafeMutableBytes { device.pollCommand(into: $0) }, .copied)
+    for phase in [MosaicPhase.rendered, .released] {
+      let receipt = MosaicReceipt(phase, command: first).slotBytes
+      XCTAssertEqual(receipt.withUnsafeBytes { device.complete($0) }, .written)
+      XCTAssertEqual(channel.pollCompletion(), .completed)
+    }
+
+    let wrongCompositor = MosaicGrant(
+      client: 5, context: 44, compositor: 10, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 16)!
+    let replacement = MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 16)!
+    XCTAssertFalse(channel.rebindSurface(grant: wrongCompositor))
+    XCTAssertTrue(channel.rebindSurface(grant: replacement))
+    guard let second = channel.present(
+      by: 5, epoch: 7, now: 2, deadline: 20, operation: .clear(0xff80_4020),
+      canRead: { _ in false })
+    else {
+      XCTFail("replacement frame rejected")
+      return
+    }
+    XCTAssertEqual(second.serial, first.serial + 1)
+    XCTAssertEqual(second.surface, 23)
+    XCTAssertEqual(wire.withUnsafeMutableBytes { device.pollCommand(into: $0) }, .copied)
+    XCTAssertEqual(MetalSurfaceCommand(bytes: wire, grant: replacement), second)
+  }
+
+  func testSurfaceRebindPreservesTransportAndSerialOrdering() {
+    guard let commandBytes = TvGpuTransportLayout.commandBytes(capacity: 64),
+      let receiptBytes = TvGpuTransportLayout.receiptBytes(capacity: 64)
+    else {
+      XCTFail("valid transport geometry rejected")
+      return
+    }
+    var commandScratch = [UInt8](repeating: 0, count: 64)
+    var receiptScratch = [UInt8](repeating: 0, count: 64)
+    commandScratch.withUnsafeMutableBytes { commandBuffer in
+      receiptScratch.withUnsafeMutableBytes { receiptBuffer in
+        memory(commandBytes) { commandMemory in
+          memory(receiptBytes) { receiptMemory in
+            exerciseRebind(
+              commandMemory: commandMemory, receiptMemory: receiptMemory,
+              commandBuffer: commandBuffer, receiptBuffer: receiptBuffer)
+          }
+        }
+      }
+    }
+  }
+
   private func exerciseMalformedCompletion(
     commandMemory: UnsafeMutableRawBufferPointer,
     receiptMemory: UnsafeMutableRawBufferPointer,

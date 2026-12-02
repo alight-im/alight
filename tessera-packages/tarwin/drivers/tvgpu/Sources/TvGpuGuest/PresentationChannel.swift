@@ -46,6 +46,16 @@ public struct TvGpuPresentationChannel: ~Copyable {
   public var outstanding: MetalSurfaceCommand? { lane.outstanding }
   public var isRetired: Bool { lane.isRetired }
 
+  /// Bind submission to a fresh surface registration of this same transport
+  /// lane. The rings and monotonic serial state survive; rebind is refused
+  /// while an old-registration frame is outstanding or when the registration
+  /// does not belong to this endpoint's client, context and lane epoch.
+  @discardableResult
+  public mutating func rebindSurface(grant: MosaicGrant) -> Bool {
+    guard endpoint.negotiation.binds(grant: grant) else { return false }
+    return lane.rebind(grant: grant)
+  }
+
   /// Encode one frame into private scratch, copy it to the command ring and
   /// admit it only when the ring accepted the copy. A full ring is definite
   /// non-submission; serial gaps are permitted by the wire contract.
