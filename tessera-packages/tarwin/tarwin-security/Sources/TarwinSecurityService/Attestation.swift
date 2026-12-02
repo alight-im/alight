@@ -84,17 +84,10 @@ public func validAttestation(
   quoteValid: (AttestationStatement) -> Bool,
   identityChainValid: ([UInt8]) -> Bool
 ) -> Bool {
-  guard !statement.nonce.isEmpty, statement.nonce == expectedNonce,
-    trustedMeasurements.contains(statement.bootMeasurements),
-    !statement.identityCertificate.isEmpty, !statement.quote.isEmpty,
-    statement.mode.developerMode == measuredDeveloperMode,
-    statement.mode.debugImage == measuredDebugImage
+  guard attestationPolicyHolds(
+    statement, expectedNonce: expectedNonce, trustedMeasurements: trustedMeasurements,
+    certifiedReleaseRoot: certifiedReleaseRoot, enrolledUserRoot: enrolledUserRoot,
+    measuredDeveloperMode: measuredDeveloperMode, measuredDebugImage: measuredDebugImage)
   else { return false }
-  switch statement.mode.kind {
-  case .certified:
-    guard certifiedReleaseRoot else { return false }
-  case .standard:
-    guard enrolledUserRoot else { return false }
-  }
   return identityChainValid(statement.identityCertificate) && quoteValid(statement)
 }

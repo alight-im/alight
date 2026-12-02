@@ -2,11 +2,11 @@
 // this primitive inside its own trust boundary: host storage or boot-chain code
 // may move bytes, but never chooses what a PCR extension means.
 struct TPM2SHA256 {
-  private var h: [UInt32] = [
+  private var h: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) = (
     0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-  ]
-  private var block = [UInt8](repeating: 0, count: 64)
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19
+  )
+  private var block = InlineArray<64, UInt8>(repeating: 0)
   private var fill = 0
   private var total: UInt64 = 0
   private var finished = false
@@ -30,7 +30,7 @@ struct TPM2SHA256 {
   }
 
   private mutating func compress() {
-    var w = [UInt32](repeating: 0, count: 64)
+    var w = InlineArray<64, UInt32>(repeating: 0)
     for i in 0..<16 {
       w[i] = UInt32(block[4 * i]) << 24 | UInt32(block[4 * i + 1]) << 16
         | UInt32(block[4 * i + 2]) << 8 | UInt32(block[4 * i + 3])
@@ -41,8 +41,8 @@ struct TPM2SHA256 {
       w[i] = w[i - 16] &+ (Self.rotate(x, 7) ^ Self.rotate(x, 18) ^ (x >> 3))
         &+ w[i - 7] &+ (Self.rotate(y, 17) ^ Self.rotate(y, 19) ^ (y >> 10))
     }
-    var a = h[0], b = h[1], c = h[2], d = h[3]
-    var e = h[4], f = h[5], g = h[6], hh = h[7]
+    var a = h.0, b = h.1, c = h.2, d = h.3
+    var e = h.4, f = h.5, g = h.6, hh = h.7
     for i in 0..<64 {
       let first = hh &+ (Self.rotate(e, 6) ^ Self.rotate(e, 11) ^ Self.rotate(e, 25))
         &+ ((e & f) ^ (~e & g)) &+ Self.roundConstants[i] &+ w[i]
@@ -57,14 +57,14 @@ struct TPM2SHA256 {
       b = a
       a = first &+ second
     }
-    h[0] &+= a
-    h[1] &+= b
-    h[2] &+= c
-    h[3] &+= d
-    h[4] &+= e
-    h[5] &+= f
-    h[6] &+= g
-    h[7] &+= hh
+    h.0 &+= a
+    h.1 &+= b
+    h.2 &+= c
+    h.3 &+= d
+    h.4 &+= e
+    h.5 &+= f
+    h.6 &+= g
+    h.7 &+= hh
   }
 
   mutating func add(_ bytes: [UInt8]) {
@@ -114,8 +114,10 @@ struct TPM2SHA256 {
     while fill != 56 { addByte(0) }
     for i in 0..<8 { addByte(UInt8(truncatingIfNeeded: bits >> UInt64(56 - 8 * i))) }
     var out = [UInt8](repeating: 0, count: 32)
+    let words: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) = h
+    let outputWords: [UInt32] = [words.0, words.1, words.2, words.3, words.4, words.5, words.6, words.7]
     for i in 0..<32 {
-      out[i] = UInt8(truncatingIfNeeded: h[i / 4] >> UInt32(24 - 8 * (i % 4)))
+      out[i] = UInt8(truncatingIfNeeded: outputWords[i / 4] >> UInt32(24 - 8 * (i % 4)))
     }
     return out
   }

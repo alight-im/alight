@@ -471,6 +471,36 @@ final class SnapshotVolumeTests: XCTestCase {
     }
   }
 
+  func testFailedWideFrameLoadScrubsEveryAuthenticatedPrefixBeforeReturn() throws {
+    let d = Disk()
+    var v = TrfsVolume(media: d, scratch: scratch)!
+    XCTAssertTrue(v.formatBlank())
+    let file = try XCTUnwrap(v.create(1, name: a, kind: .file))
+    XCTAssertTrue(Data(repeating: 0x5a, count: 4096).withUnsafeBytes {
+      v.writePage(file, index: 0, bytes: $0)
+    })
+    XCTAssertTrue(Data([1, 2, 3]).withUnsafeBytes { v.writePage(file, index: 1, bytes: $0) })
+    let root = try XCTUnwrap(v.snapshot)
+    let frames = Frames(file)
+    try withUnsafePointer(to: &v) { pointer in
+      let store = TrfsSnapshotStore(volume: pointer, root: root, frames: frames)
+      XCTAssertTrue(store.load(object: 99, offset: 0, valid: 4099, into: 0x4000))
+      XCTAssertTrue(frames.page[..<4096].allSatisfy { $0 == 0x5a })
+
+      // Corrupt the sector holding the second page's bytes. This makes the
+      // second authenticated page fail after the first page has already been
+      // copied into the 16 KiB frame.
+      let sector = try XCTUnwrap(
+        d.live.firstIndex {
+          $0.starts(with: [1, 2, 3]) && $0.dropFirst(3).allSatisfy { $0 == 0 }
+        })
+      d.live[sector][0] ^= 1
+      frames.page.initializeMemory(as: UInt8.self, repeating: 0xa5)
+      XCTAssertFalse(store.load(object: 99, offset: 0, valid: 4099, into: 0x4000))
+      XCTAssertTrue(frames.page.allSatisfy { $0 == 0 })
+    }
+  }
+
   func testSystemMountMeasuresOnlyTheVerifiedHeadAndNeverRetriesAnUncertainExtend() throws {
     let d = Disk()
     var v = TrfsVolume(media: d, scratch: scratch)!
