@@ -86,7 +86,7 @@
     public var retainedCompletionCount: Int {
       (pending == nil ? 0 : 1) + (followingPending == nil ? 0 : 1)
     }
-    public var isQuarantined: Bool { transportFailed }
+    public var isQuarantined: Bool { transportFailed || device.isRetired }
 
     /// Bind execution to a fresh surface registration of this same lane.
     /// The rings, endpoint, interrupt ordering and lane-wide monotonic serial
@@ -242,6 +242,7 @@
       resolveRead: (UInt64) -> MosaicMetalSourceGrant?, interrupt: inout I
     ) -> TvGpuDeviceCommandPoll {
       guard !transportFailed else { return .transportFault }
+      guard !device.isRetired else { return .rejected }
       switch endpoint.pollCommand(into: commandScratch) {
       case .empty:
         return .empty
