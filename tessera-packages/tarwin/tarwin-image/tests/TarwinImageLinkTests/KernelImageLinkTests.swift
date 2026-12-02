@@ -320,10 +320,15 @@ private func linkNativeBindingInput(_ input: StaticLink) throws -> LinkedKernelI
 }
 
 /// A static x64 framework link carrying exact input evidence for one data
-/// import, one runtime entry, one dispatch set, one feature byte and one TLD1
-/// v2 dispatch data field. The input `.tirload` names the same image RVAs the
-/// converter preserves, so no evidence is rewritten or inferred from names.
-private func nativeBindingInput(relativeRecords: Bool = false) -> StaticLink {
+/// import, one runtime entry, one dispatch set, one feature byte and one
+/// dispatch data field. The input `.tirload` names the same image RVAs the
+/// converter preserves, so no evidence is inferred from names. The field can
+/// arrive either as an already formed input TLD1 v2 table or as the source
+/// DISPATCH64 relocation a static linker leaves for image conversion.
+private func nativeBindingInput(
+  relativeRecords: Bool = false, inputDispatchFields: Bool = true,
+  sourceDispatchFixups: Bool = false
+) -> StaticLink {
   var input = StaticLink(architecture: .x64)
   let tag: UInt32 = 0x1234
   input.code = initializerCode(.x64, tags: [tag, tag])
@@ -351,7 +356,7 @@ private func nativeBindingInput(relativeRecords: Bool = false) -> StaticLink {
   dispatch += wireLE(input.codeAt + 32, 8) + wireLE(1, 2) + wireText("avx2")
   dispatch += wireLE(fallback, 8) + wireLE(0, 2)
   let relativeBytes = relativeRecords ? wireLE(input.relocatedAt, 8) : []
-  let tables: [(bytes: [UInt8], count: UInt32)] = [
+  var tables: [(bytes: [UInt8], count: UInt32)] = [
     (relativeBytes, relativeRecords ? 1 : 0),
     ([], 0),
     (imports, 1),
@@ -360,9 +365,18 @@ private func nativeBindingInput(relativeRecords: Bool = false) -> StaticLink {
     ([], 0),
     (wireLE(0, 4), 1),
     (wireLE(input.tirFeatureAt, 8) + wireText("avx2"), 1),
-    (wireLE(dispatchField, 8) + wireLE(dispatchSlot, 8), 1),
   ]
+  if inputDispatchFields {
+    tables.append((wireLE(dispatchField, 8) + wireLE(dispatchSlot, 8), 1))
+  }
   input.metadataSections = [(".tirload", tld1Directory(tables))]
+  if sourceDispatchFixups {
+    input.relocations = input.effectiveRelocations + [
+      StaticLink.Relocation(
+        offset: dispatchField, type: tarwinSourceDispatch64RelocationType, symbol: 7,
+        addend: 0)
+    ]
+  }
   return input
 }
 
@@ -446,6 +460,111 @@ private func nativeBindingInput(relativeRecords: Bool = false) -> StaticLink {
     #expect(
       recordsMatch && outputImport == (input.tirImportContent ?? [])
         && outputFeatures == (input.tirFeatureContent ?? []) && relro)
+  }
+
+  /// A static linker's zero-addend DISPATCH64 source fixup is not copied as
+  /// an ELF relocation or rewritten in place: the converter binds it through
+  /// the immutable fallback word and emits exactly the TLD1 v2 field record
+  /// the runtime resolver consumes.
+  @Test func sourceDispatchFixupsBecomeVersion2FieldRecords() throws {
+    let input = nativeBindingInput(inputDispatchFields: false, sourceDispatchFixups: true)
+    let image = try linkNativeBindingInput(input)
+    let outputRecords = try #require(sectionBytes(image.bytes, named: ".tirload"))
+    let relocated = try #require(sectionBytes(image.bytes, named: ".data.rel.ro"))
+    let expectedFields = wireLE(input.relocatedAt + 8, 8) + wireLE(input.tirImportAt + 24, 8)
+    let fieldsMatch = outputRecords.withUnsafeBytes { raw -> Bool in
+      guard outputRecords[4] == 2, outputRecords[6] == 9,
+        let directory = TarwinLoader.inspectLoaderRecords(raw, addressLimit: UInt64.max),
+        directory[.dispatchFields].count == 1
+      else { return false }
+      return Array(outputRecords[directory[.dispatchFields].bytes]) == expectedFields
+    }
+    #expect(fieldsMatch && word(relocated, 8) == input.codeAt + 16)
+  }
+
+  /// Multiple fields of one dispatch set are independent DISPATCH64 fixups.
+  /// The output table is canonical field order even when the static linker's
+  /// relocation list names a later field first; sharing the set's slot is the
+  /// intended many-field case, not duplicate authority.
+  @Test func unorderedSharedDispatchSourceFieldsAreCanonicalized() throws {
+    var input = nativeBindingInput(inputDispatchFields: false, sourceDispatchFixups: true)
+    var content = input.relocatedContent ?? []
+    put64(input.codeAt + 16, into: &content, at: 40)
+    input.relocatedContent = content
+    var relocations = input.effectiveRelocations
+    let first = relocations.removeLast()
+    relocations.append(
+      StaticLink.Relocation(
+        offset: input.relocatedAt + 40, type: tarwinSourceDispatch64RelocationType,
+        symbol: 8, addend: 0))
+    relocations.append(first)
+    input.relocations = relocations
+
+    let image = try linkNativeBindingInput(input)
+    let outputRecords = try #require(sectionBytes(image.bytes, named: ".tirload"))
+    let slot = wireLE(input.tirImportAt + 24, 8)
+    let expected = wireLE(input.relocatedAt + 8, 8) + slot
+      + wireLE(input.relocatedAt + 40, 8) + slot
+    let fieldsMatch = outputRecords.withUnsafeBytes { raw -> Bool in
+      guard let directory = TarwinLoader.inspectLoaderRecords(raw, addressLimit: UInt64.max),
+        directory[.dispatchFields].count == 2
+      else { return false }
+      return Array(outputRecords[directory[.dispatchFields].bytes]) == expected
+    }
+    #expect(fieldsMatch)
+  }
+
+  /// The source relocation carries no numeric binding operand of its own.
+  /// A nonzero addend cannot be silently ignored because it would be a second
+  /// binding authority beside the immutable fallback word.
+  @Test func dispatchSourceFixupWithAnAddendIsRefused() {
+    var input = nativeBindingInput(inputDispatchFields: false, sourceDispatchFixups: true)
+    var relocations = input.effectiveRelocations
+    relocations[relocations.count - 1].addend = 8
+    input.relocations = relocations
+    #expect(throws: KernelLinkError.self) { try linkNativeBindingInput(input) }
+  }
+
+  /// The source fixup has no explicit tag, so its only binding evidence is
+  /// the field's original fallback word. A word naming another candidate is
+  /// not authority to choose or infer a dispatch set.
+  @Test func dispatchSourceFixupWithAForeignWordIsRefused() {
+    var input = nativeBindingInput(inputDispatchFields: false, sourceDispatchFixups: true)
+    var content = input.relocatedContent ?? []
+    put64(input.codeAt + 32, into: &content, at: 8)
+    input.relocatedContent = content
+    #expect(throws: KernelLinkError.self) { try linkNativeBindingInput(input) }
+  }
+
+  /// Already formed TLD1 field records and source fixups describe the same
+  /// authority. The converter refuses their combination rather than merging
+  /// two potentially divergent sources into one signed table.
+  @Test func competingDispatchFieldAuthoritiesAreRefused() {
+    let input = nativeBindingInput(inputDispatchFields: true, sourceDispatchFixups: true)
+    #expect(throws: KernelLinkError.self) { try linkNativeBindingInput(input) }
+  }
+
+  /// DISPATCH64 fields are RELRO data of `.data.rel.ro`, not ordinary
+  /// writable storage. Moving the same fixup into `.data` is refused rather
+  /// than relocated into a section the runtime contract does not permit.
+  @Test func dispatchSourceFixupOutsideRelocatedReadOnlyDataIsRefused() {
+    var input = nativeBindingInput(inputDispatchFields: false, sourceDispatchFixups: true)
+    var relocations = input.effectiveRelocations
+    relocations[relocations.count - 1].offset = input.dataAt
+    input.relocations = relocations
+    #expect(throws: KernelLinkError.self) { try linkNativeBindingInput(input) }
+  }
+
+  /// Kernel-profile images retain the section 7.5 relative-only rule; a
+  /// non-kernel source binding fixup is still a non-relative relocation there.
+  @Test func kernelDispatchSourceFixupIsRefused() {
+    let input = nativeBindingInput(inputDispatchFields: false, sourceDispatchFixups: true)
+    #expect(
+      throws: KernelLinkError.nonRelativeRelocation(
+        type: tarwinSourceDispatch64RelocationType, offset: input.relocatedAt + 8))
+    {
+      try link(input)
+    }
   }
 
   /// `.tirimport` is exclusively the resolver's write area. A relocation into
