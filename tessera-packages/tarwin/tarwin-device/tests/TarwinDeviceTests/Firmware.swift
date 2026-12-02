@@ -71,9 +71,9 @@ final class FirmwareMmioTests: XCTestCase {
     let d = actual?.first
     XCTAssertEqual(d?.registers, DeviceRange(base: 0x1_0000_3100, length: 0x200))
     XCTAssertEqual(d?.path, Array("/outer/inner/virtio@100".utf8))
-    // DTSpec: interrupt-parent is not inherited. The device has none of its
-    // own, so the resolver walks its devicetree parent chain instead.
-    XCTAssertNil(d?.interruptParent)
+    // DTSpec: interrupt-parent is inherited. The device has no override of
+    // its own, so the root's controller phandle is its effective parent.
+    XCTAssertEqual(d?.interruptParent, 17)
     XCTAssertNotEqual(d?.node, d?.parent)
     XCTAssertEqual(d?.interrupts?.length, 4)
     XCTAssertEqual(blob.byteAt((d?.interrupts?.at ?? 0) + 3), 5)
@@ -185,10 +185,10 @@ final class FirmwarePlatformInventoryTests: XCTestCase {
     XCTAssertEqual(
       device.registers,
       [DeviceRange(base: 0x4000_1000, length: 0x200), DeviceRange(base: 0x4000_2000, length: 0x100)])
-    // The device declares its own interrupt-parent, so it is carried; the
-    // root's property alone would not be inherited down the tree.
+    // The device declares the same controller explicitly; the bus has no
+    // override and therefore inherits the root's controller phandle.
     XCTAssertEqual(device.interruptParent, 17)
-    XCTAssertNil(bus.interruptParent)
+    XCTAssertEqual(bus.interruptParent, 17)
     XCTAssertEqual(device.power.powerDomains?.length, 8)
     XCTAssertEqual(device.power.clocks?.length, 16)
     XCTAssertEqual(device.power.resets?.length, 8)

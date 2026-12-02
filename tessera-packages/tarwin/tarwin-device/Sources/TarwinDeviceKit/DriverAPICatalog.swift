@@ -41,8 +41,8 @@ public enum DriverAPICatalog {
   ].map { DriverAPIFamilyIntroduction(name: $0, introduced: firstVersion)! }
 
   /// All families whose introduction version is not after `version`.
-  /// Versions before 26.11 have no Driver API catalog at all; later versions
-  /// inherit every earlier family because section 19.3 forbids removing or
+  /// Versions before 26.11 are unrepresentable; later versions inherit every
+  /// earlier family because section 19.3 forbids removing or
   /// changing an existing operation's semantics for older targets.
   public static func families(in version: DriverAPIVersion) -> Set<String> {
     Set(

@@ -36,6 +36,6 @@ if [ "$status" -ne 0 ]; then
   echo "qemu secondary-entry probe exited with status $status" >&2
   exit 1
 fi
-grep -Fx 'AARCH64-SECONDARY-ENTRY-PSCI' "$out/qemu.log" >/dev/null
+grep -Fx 'AARCH64-SECONDARY-ENTRY-PSCI-CPUOFF' "$out/qemu.log" >/dev/null
 
-echo "aarch64 secondary entry: PSCI handoff, MPIDR and stack passed"
+echo "aarch64 secondary entry: PSCI handoff, MPIDR, stack, AFFINITY_INFO and CPU_OFF passed"

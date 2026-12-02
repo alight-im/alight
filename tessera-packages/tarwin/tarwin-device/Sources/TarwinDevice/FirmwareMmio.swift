@@ -49,7 +49,9 @@ public struct FirmwarePlatformNode: Equatable {
   public let compatible: FdtBytes
   public let registers: [DeviceRange]
   /// Raw binding-specific interrupt cells: the interrupt-controller driver
-  /// resolves the phandle and decodes these before any vector is granted.
+  /// decodes these before any vector is granted. `interruptParent` is the
+  /// effective inherited parent phandle of DTSpec's interrupt-parent rule,
+  /// not merely a property physically present on this node.
   public let interruptParent: UInt32?
   public let interrupts: FdtBytes?
   public let interruptsExtended: FdtBytes?
@@ -65,13 +67,21 @@ public struct FirmwarePlatformNode: Equatable {
   public let dmaCoherent: Bool?
   public let isSimpleBus: Bool
   public let isVirtioMmio: Bool
+  /// Interrupt-controller metadata. `phandle` is the firmware-assigned node
+  /// identifier (`phandle` or the matching deprecated `linux,phandle`) used
+  /// by interrupt references; `interruptCells` is the controller's specifier
+  /// width. They are evidence for the trusted interrupt owner, never grants.
+  public let phandle: UInt32?
+  public let interruptController: Bool
+  public let interruptCells: UInt32?
 
   public init(
     node: UInt64, parent: UInt64, name: FdtBytes, path: [UInt8], compatible: FdtBytes,
     registers: [DeviceRange], interruptParent: UInt32?, interrupts: FdtBytes?,
     interruptsExtended: FdtBytes?, power: FirmwarePowerResources, iommus: FdtBytes?,
     iommuMap: FdtBytes?, iommuMapMask: UInt32?, dmaCoherent: Bool?, isSimpleBus: Bool,
-    isVirtioMmio: Bool
+    isVirtioMmio: Bool, phandle: UInt32? = nil, interruptController: Bool = false,
+    interruptCells: UInt32? = nil
   ) {
     self.node = node
     self.parent = parent
@@ -89,6 +99,9 @@ public struct FirmwarePlatformNode: Equatable {
     self.dmaCoherent = dmaCoherent
     self.isSimpleBus = isSimpleBus
     self.isVirtioMmio = isVirtioMmio
+    self.phandle = phandle
+    self.interruptController = interruptController
+    self.interruptCells = interruptCells
   }
 }
 
@@ -115,6 +128,10 @@ private struct Frame {
   var iommuMapMask: UInt32?
   var wakeupSource = false
   var dmaCoherent: Bool?
+  var phandle: UInt32?
+  var linuxPhandle: UInt32?
+  var interruptController = false
+  var interruptCells: UInt32?
   var seen: UInt64 = 0, simple = false, virtio = false
 
   init(node: UInt64, name: FdtBytes, enabled: Bool, interruptParent: UInt32?, addressCells: UInt64, sizeCells: UInt64) {
@@ -258,6 +275,27 @@ private func property<S: ByteSource>(_ s: S, _ item: FdtItem, _ f: inout Frame) 
   } else if isName("dma-noncoherent") {
     guard f.take(1 << 18), n == 0, f.dmaCoherent == nil else { return false }
     f.dmaCoherent = false
+  } else if isName("phandle") {
+    guard f.take(1 << 19), n == 4 else { return false }
+    let ph = UInt32(number(s, p, 4))
+    guard ph != 0, ph != .max else { return false }
+    f.phandle = ph
+  } else if isName("linux,phandle") {
+    guard f.take(1 << 20), n == 4 else { return false }
+    let ph = UInt32(number(s, p, 4))
+    guard ph != 0, ph != .max else { return false }
+    f.linuxPhandle = ph
+  } else if isName("interrupt-controller") {
+    guard f.take(1 << 21), n == 0 else { return false }
+    f.interruptController = true
+  } else if isName("#interrupt-cells") {
+    guard f.take(1 << 22), n == 4 else { return false }
+    let cells = UInt32(number(s, p, 4))
+    // Interrupt specifiers are bounded kernel evidence. Every mainstream
+    // controller binding used by the supported architectures is within this
+    // width; wider binding-specific data is not silently truncated.
+    guard (1...8).contains(cells) else { return false }
+    f.interruptCells = cells
   }
   return true
 }
@@ -368,6 +406,7 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
   var stack: [Frame] = []
   var entries: [InventoryEntry] = []
   var canonicalPaths: Set<[UInt8]> = []
+  var phandles: [UInt32] = []
   var nodeCount = 0
   while !cursor.ended {
     let item = nextItem(s, c: &cursor)
@@ -380,10 +419,9 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
       stack.append(
         Frame(
           node: item.nameAt, name: FdtBytes(at: item.nameAt, length: item.nameLength),
-          // DTSpec v0.4: interrupt-parent is per node, never inherited. When
-          // absent the interrupt parent is the devicetree parent; the
-          // interrupt-controller owner walks the parent chain through the
-          // recorded offsets, so only this node's own property is carried.
+          // Only this node's explicit interrupt-parent override is stored in
+          // the frame; inheritance is resolved when the node closes and all
+          // ancestors are still on the stack.
           enabled: parent?.enabled ?? true, interruptParent: nil,
           // DTSpec v0.4: address/size cells are explicitly per node and are
           // not inherited; a missing property defaults to 2 address cells and
@@ -393,6 +431,29 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
       guard let frame = stack.last, let path = canonicalNodePath(s, stack),
         canonicalPaths.insert(path).inserted
       else { return nil }
+      // A node may carry either spelling of its phandle, but never two
+      // different identities. Phandles are global within one immutable tree:
+      // aliasing two nodes would make interrupt and IOMMU references ambiguous.
+      if frame.phandle != nil, frame.linuxPhandle != nil,
+        frame.phandle != frame.linuxPhandle
+      { return nil }
+      let phandle = frame.phandle ?? frame.linuxPhandle
+      if let phandle { phandles.append(phandle) }
+      // An interrupt controller without its specifier width cannot decode
+      // any client. The inverse is not required: interrupt nexus nodes (for
+      // example PCIe interrupt-map nodes) also carry #interrupt-cells without
+      // being controllers themselves, so the width remains inventory evidence.
+      guard !frame.interruptController || frame.interruptCells != nil else { return nil }
+      // DTSpec's interrupt-parent property is inherited down the device tree
+      // until a nearer node overrides it. Walk outward from this node so an
+      // explicit leaf property wins over a bus or root default.
+      var effectiveInterruptParent: UInt32?
+      for ancestor in stack.reversed() {
+        if let phandle = ancestor.interruptParent {
+          effectiveInterruptParent = phandle
+          break
+        }
+      }
       if stack.count > 1, frame.enabled, let compatible = frame.compatible {
         guard let registers = physicalEntries(s, stack) else { return nil }
         entries.append(
@@ -400,14 +461,16 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
             node: FirmwarePlatformNode(
               node: frame.node, parent: stack[stack.count - 2].node, name: frame.name,
               path: path, compatible: compatible, registers: registers,
-              interruptParent: frame.interruptParent, interrupts: frame.interrupts,
+              interruptParent: effectiveInterruptParent, interrupts: frame.interrupts,
               interruptsExtended: frame.extended,
               power: FirmwarePowerResources(
                 powerDomains: frame.powerDomains, clocks: frame.clocks, resets: frame.resets,
                 interconnects: frame.interconnects, wakeupSource: frame.wakeupSource),
               iommus: frame.iommus, iommuMap: frame.iommuMap,
               iommuMapMask: frame.iommuMapMask, dmaCoherent: frame.dmaCoherent,
-              isSimpleBus: frame.simple, isVirtioMmio: frame.virtio),
+              isSimpleBus: frame.simple, isVirtioMmio: frame.virtio,
+              phandle: phandle, interruptController: frame.interruptController,
+              interruptCells: frame.interruptCells),
             depth: stack.count - 1))
       } else if frame.enabled, frame.reg != nil {
         // Even an enabled node which is not emitted must have well-formed
@@ -419,6 +482,12 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
     case 3:
       guard !stack.isEmpty, property(s, item, &stack[stack.count - 1]) else { return nil }
     default: break
+    }
+  }
+  phandles.sort()
+  if phandles.count > 1 {
+    for index in 1..<phandles.count where phandles[index - 1] == phandles[index] {
+      return nil
     }
   }
   // Translated MMIO apertures are exclusive inventory resources. Sorting the

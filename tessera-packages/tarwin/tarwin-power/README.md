@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, thermal bands and scheduler throttling policy, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, thermal-reservation, power-page and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, thermal bands and scheduler throttling policy, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -43,8 +43,12 @@ binding. Export the final summary before recycling the process slot. The
 power-service view and scheduler/driver hooks must use the same serialized
 book and clock. Intrusive inverse CPU lists and reference counts keep a
 per-process sample or close proportional to that process's active accounting
-state rather than to the machine's CPU and driver-counter capacity. The tests
-exercise the real bootstrap scheduler's donated context with synthetic
-operating points and reports, not physical power measurements. Run
+state rather than to the machine's CPU and driver-counter capacity. Battery
+usage reporting samples every open account at one Boot-time instant through
+the intrusive open-account list; empty capacity and exported history are never
+scanned, and rows that cannot settle are reported as accounting gaps rather
+than zero energy. The tests exercise the real bootstrap scheduler's donated
+context with synthetic operating points and reports, not physical power
+measurements. Run
 `SWIFTC=swiftc sh check-energy-profile.sh` for the nonallocating three-ISA
 object check.

@@ -114,4 +114,50 @@ final class EnergyLedgerTests: XCTestCase {
       XCTAssertEqual(l.sample(server, at: 2300)?.runtimeNs, 300)
     }
   }
+
+  func testBatteryUsageScanFollowsOnlyOpenAccountsAtOneTimestamp() throws {
+    try withLedger { l in
+      let first = try XCTUnwrap(l.openProcess(at: 0))
+      let second = try XCTUnwrap(l.openProcess(at: 1))
+      XCTAssertEqual(l.activeAccountCount, 2)
+      func rate(_ cpu: Int, _ hz: UInt64) -> UInt32? { hz == 100 ? 10 : nil }
+      XCTAssertTrue(l.switchCPU(0, at: 0, to: first, frequencyHz: 100, model: rate))
+      XCTAssertTrue(l.switchCPU(1, at: 0, to: second, frequencyHz: 100, model: rate))
+
+      var rows: [Int: EnergyUsage] = [:]
+      var scan = l.sampleActiveAccounts(at: 1_000) { rows[$0.processSlot] = $0.usage }
+      XCTAssertEqual(scan, EnergyAccountScan(activeAccounts: 2, sampledAccounts: 2, unavailableAccounts: 0))
+      XCTAssertEqual(rows.count, 2)
+      XCTAssertEqual(rows[0]?.runtimeNs, 1_000)
+      XCTAssertEqual(rows[1]?.runtimeNs, 1_000)
+      XCTAssertEqual(rows[0]?.cpu.microjoules, 0)
+      XCTAssertEqual(rows[0]?.cpu.fraction, 10_000)
+
+      // A row whose CPU clock input is in the future is an accounted gap, not
+      // a zero-energy row, and it does not suppress another process's sample.
+      XCTAssertTrue(l.switchCPU(0, at: 2_000, to: first, frequencyHz: 100, model: rate))
+      rows.removeAll()
+      scan = l.sampleActiveAccounts(at: 1_500) { rows[$0.processSlot] = $0.usage }
+      XCTAssertEqual(scan, EnergyAccountScan(activeAccounts: 2, sampledAccounts: 1, unavailableAccounts: 1))
+      XCTAssertNil(rows[0])
+      XCTAssertEqual(rows[1]?.runtimeNs, 1_500)
+
+      // Final export removes the account from the live scan. Reopening the
+      // same fixed slot produces one new generationed row rather than history.
+      XCTAssertTrue(l.switchCPU(1, at: 2_000, to: nil, frequencyHz: 0, model: rate))
+      XCTAssertNotNil(l.close(second))
+      rows.removeAll()
+      scan = l.sampleActiveAccounts(at: 2_500) { rows[$0.processSlot] = $0.usage }
+      XCTAssertEqual(scan.activeAccounts, 1)
+      XCTAssertEqual(rows.count, 1)
+      XCTAssertNotNil(rows[0])
+      let replacement = try XCTUnwrap(l.openProcess(at: 1))
+      XCTAssertNotEqual(replacement, second)
+      rows.removeAll()
+      scan = l.sampleActiveAccounts(at: 2_500) { rows[$0.processSlot] = $0.usage }
+      XCTAssertEqual(scan, EnergyAccountScan(activeAccounts: 2, sampledAccounts: 2, unavailableAccounts: 0))
+      XCTAssertEqual(rows.count, 2)
+      XCTAssertEqual(rows[1]?.runtimeNs, 0)
+    }
+  }
 }
