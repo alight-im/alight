@@ -223,7 +223,7 @@ final class TimerSpaceTests: XCTestCase {
     let port = kernel.kernel.create()
     for round in 0..<10 {
       let timers = (0..<4).map { _ in kernel.timer() }
-      XCTAssertEqual(kernel.calls.call(TarwinCall.timerCreate, [0]).status, status(33))
+      XCTAssertEqual(kernel.calls.call(TarwinCall.timerCreate, [0]).status, status(30))
       for (index, timer) in timers.enumerated() {
         XCTAssertEqual(kernel.set(timer, at: 2000, port: port, key: UInt64(index)), 0)
       }
@@ -343,7 +343,7 @@ final class TimerSpaceTests: XCTestCase {
     for round in 0..<40 {
       let timer = kernel.timer()
       let other = kernel.timer()
-      XCTAssertEqual(kernel.calls.call(TarwinCall.timerCreate, [0]).status, status(33))
+      XCTAssertEqual(kernel.calls.call(TarwinCall.timerCreate, [0]).status, status(30))
       XCTAssertEqual(kernel.set(timer, at: 1 << 40, port: port, key: UInt64(round)), 0)
       kernel.kernel.close(timer)
       kernel.kernel.close(other)
