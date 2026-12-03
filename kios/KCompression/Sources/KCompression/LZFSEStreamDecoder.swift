@@ -62,13 +62,18 @@ final class LZFSEStreamDecoder {
     }
 
     /// An FSE input stream read backwards (`fse_in_stream64`).
+    ///
+    /// The low `bitCount` bits of `accumulator` are the bits not yet pulled; the bits above them
+    /// are spent and ignored. A flush leaves 56 to 63 bits, and the pulls between two flushes
+    /// take at most 54 (four literals of up to 10 bits, or an L, M and D of up to 14, 17 and 23),
+    /// so `bitCount` stays within 0..<64 and the shifts below never reach the word size.
     private struct BitStream {
         var accumulator: UInt64 = 0
         var bitCount: Int32 = 0
 
         /// `fse_in_checked_init64`: `position` moves down to the bytes loaded.
         mutating func initialize(
-            _ base: UnsafeMutablePointer<UInt8>, bits n: Int32, position: inout Int, lowerBound: Int
+            _ base: UnsafePointer<UInt8>, bits n: Int32, position: inout Int, lowerBound: Int
         ) -> Bool {
             if n != 0 {
                 if position < lowerBound + 8 { return false }
@@ -86,27 +91,26 @@ final class LZFSEStreamDecoder {
             return true
         }
 
-        /// `fse_in_checked_flush64`.
-        mutating func flush(_ base: UnsafeMutablePointer<UInt8>, position: inout Int, lowerBound: Int) -> Bool {
-            let nbits = (63 - bitCount) & -8
-            let next = position - Int(nbits >> 3)
+        /// `fse_in_checked_flush64`: tops the stream up with whole bytes to 56 bits or more.
+        @inline(__always)
+        mutating func flush(_ base: UnsafePointer<UInt8>, position: inout Int, lowerBound: Int) -> Bool {
+            let nbits = (63 &- bitCount) & -8
+            let next = position &- Int(nbits &>> 3)
             if next < lowerBound { return false }
             position = next
             let incoming = UInt64(littleEndian: UnsafeRawPointer(base + next).loadUnaligned(as: UInt64.self))
-            accumulator = (nbits == 0 ? accumulator : accumulator << UInt64(nbits)) | Self.mask(incoming, nbits)
-            bitCount += nbits
+            let shift = UInt64(truncatingIfNeeded: nbits)
+            accumulator = (accumulator &<< shift) | (incoming & ((1 &<< shift) &- 1))
+            bitCount &+= nbits
             return true
         }
 
-        static func mask(_ x: UInt64, _ nbits: Int32) -> UInt64 {
-            nbits >= 64 ? x : (nbits <= 0 ? 0 : x & ((1 << UInt64(nbits)) - 1))
-        }
-
+        /// The next `n` bits (at most 32). Only the count moves, so one pull does not wait for
+        /// the one before it beyond a subtraction.
+        @inline(__always)
         mutating func pull(_ n: Int32) -> UInt64 {
-            bitCount -= n
-            let result = bitCount >= 64 || bitCount < 0 ? 0 : accumulator >> UInt64(bitCount)
-            accumulator = Self.mask(accumulator, bitCount)
-            return result
+            bitCount &-= n
+            return (accumulator &>> UInt64(truncatingIfNeeded: bitCount)) & ((1 &<< UInt64(truncatingIfNeeded: n)) &- 1)
         }
     }
 
@@ -130,10 +134,25 @@ final class LZFSEStreamDecoder {
         var literalFreq = [UInt16](repeating: 0, count: 256)
     }
 
-    /// The input buffer at offset 0, the output buffer at `dstBegin`.
+    /// Where a decoder's bytes live.
+    private enum Storage {
+        /// One zero-filled allocation from `ZeroedBufferPool`: input at offset 0, output at `dstBegin`.
+        case pooled
+        /// One `malloc` allocation laid out the same way.
+        case allocated
+        /// The caller's own source and destination, which the decoder neither owns nor frees.
+        case callerBuffers
+    }
+
+    /// The decoder's own buffer, input at offset 0 and output at `dstBegin`, which stream decoding
+    /// and LZVN blocks work in. With `Storage.callerBuffers` it is the destination and unused.
     private let base: UnsafeMutablePointer<UInt8>
+    /// The memory `src` offsets index: `base`, or the caller's source.
+    private let input: UnsafePointer<UInt8>
+    /// The memory `dst` offsets index: `base`, or the caller's destination.
+    private let output: UnsafeMutablePointer<UInt8>
     private let literalLimit: Int
-    // `lzfse_decoder_state`, as offsets into `base`.
+    // `lzfse_decoder_state`, as offsets into `input` and `output`.
     private var src = 0
     private let srcBegin = 0
     private var srcEnd = 0
@@ -161,8 +180,7 @@ final class LZFSEStreamDecoder {
     private let dDecoder = UnsafeMutablePointer<ValueEntry>.allocate(capacity: 256)
     private let literalDecoder = UnsafeMutablePointer<Int32>.allocate(capacity: 1024)
     private let literals = UnsafeMutablePointer<UInt8>.allocate(capacity: LZFSEStreamDecoder.literalsPerBlock + 64)
-    /// Whether `base` came from `ZeroedBufferPool` (stream decoders) rather than `malloc`.
-    private let pooled: Bool
+    private let storage: Storage
     /// The furthest input byte ever stored, for returning a pooled buffer.
     private var inputHighWater = 0
     // LZVN and uncompressed block state.
@@ -191,11 +209,35 @@ final class LZFSEStreamDecoder {
         let size = sourceCapacity + destinationCapacity + 16
         guard let memory = pooled ? ZeroedBufferPool.shared.take(size: size) : malloc(size) else { return nil }
         base = memory.bindMemory(to: UInt8.self, capacity: size)
-        self.pooled = pooled
+        input = UnsafePointer(base)
+        output = base
+        storage = pooled ? .pooled : .allocated
         dstBegin = sourceCapacity
         dst = sourceCapacity
         dstEnd = sourceCapacity + destinationCapacity
         emitted = sourceCapacity
+        initializeTables()
+    }
+
+    /// A decoder that reads `source` and writes `destination` where they are. It must not meet
+    /// an LZVN block, which works in the one-buffer layout (see `holdsNoLZVNBlock`).
+    private init(
+        algorithm: UInt32, source: UnsafePointer<UInt8>, count: Int, destination: UnsafeMutablePointer<UInt8>, capacity: Int
+    ) {
+        literalLimit = algorithm == 0x891 ? 15_000 : 40_000
+        base = destination
+        input = source
+        output = destination
+        storage = .callerBuffers
+        srcEnd = count
+        dstBegin = 0
+        dst = 0
+        dstEnd = capacity
+        emitted = 0
+        initializeTables()
+    }
+
+    private func initializeTables() {
         lDecoder.initialize(repeating: ValueEntry(), count: 64)
         mDecoder.initialize(repeating: ValueEntry(), count: 64)
         dDecoder.initialize(repeating: ValueEntry(), count: 256)
@@ -204,15 +246,18 @@ final class LZFSEStreamDecoder {
     }
 
     deinit {
-        if pooled {
+        switch storage {
+        case .pooled:
             // Writes stay below the input high-water mark and, in the output region, at most 64
             // bytes past the furthest decoded or LZVN-written byte.
             let outputEnd = Swift.max(dst, outputWritten) + 64
             ZeroedBufferPool.shared.give(
                 UnsafeMutableRawPointer(base), size: dstEnd + 16,
                 dirty: [0..<(inputHighWater + 16), dstBegin..<outputEnd])
-        } else {
+        case .allocated:
             free(base)
+        case .callerBuffers:
+            break
         }
         lDecoder.deallocate()
         mDecoder.deallocate()
@@ -231,6 +276,18 @@ final class LZFSEStreamDecoder {
         _ source: UnsafePointer<UInt8>, count: Int, into destination: UnsafeMutablePointer<UInt8>, capacity: Int,
         algorithm: UInt32
     ) -> Int {
+        if holdsNoLZVNBlock(source, count: count) {
+            // Blocks decode straight into the destination. Their copies stay inside it and run at
+            // most 32 bytes past the bytes decoded so far, which are scratch to the caller unless
+            // decoding goes on to cover them: a full destination is covered to its last byte.
+            let decoder = LZFSEStreamDecoder(
+                algorithm: algorithm, source: source, count: count, destination: destination, capacity: capacity)
+            switch decoder.decode() {
+            case .ok: return decoder.dst
+            case .destinationFull: return capacity
+            case .sourceEmpty, .error: return 0
+            }
+        }
         guard
             let decoder = LZFSEStreamDecoder(
                 algorithm: algorithm, sourceCapacity: count, destinationCapacity: capacity, pooled: false)
@@ -245,6 +302,44 @@ final class LZFSEStreamDecoder {
         let written = Swift.min(Swift.max(decoder.dst, decoder.outputWritten), decoder.dstEnd) - decoder.dstBegin
         destination.update(from: decoder.base + decoder.dstBegin, count: written)
         return status == .ok ? written : capacity
+    }
+
+    /// Whether the blocks of `source`, followed header to header, reach the end-of-stream block
+    /// through uncompressed and `bvx1`/`bvx2` blocks only, all wholly present.
+    ///
+    /// The decoder walks the same chain, so such a stream never brings it to an LZVN block,
+    /// whose decoder reads and writes one buffer holding the input below the output. Any other
+    /// stream (an LZVN block, an unknown magic, a block cut short) is left to that layout.
+    private static func holdsNoLZVNBlock(_ source: UnsafePointer<UInt8>, count: Int) -> Bool {
+        func word(_ offset: Int) -> UInt32 {
+            UInt32(littleEndian: UnsafeRawPointer(source + offset).loadUnaligned(as: UInt32.self))
+        }
+        func quad(_ offset: Int) -> UInt64 {
+            UInt64(littleEndian: UnsafeRawPointer(source + offset).loadUnaligned(as: UInt64.self))
+        }
+        var offset = 0
+        while count - offset >= 4 {
+            let size: Int
+            switch word(offset) {
+            case endOfStreamMagic:
+                return true
+            case uncompressedMagic:
+                guard count - offset >= 8 else { return false }
+                size = 8 + Int(word(offset + 4))
+            case compressedV1Magic:
+                guard count - offset >= 772 else { return false }
+                size = 772 + Int(word(offset + 20)) + Int(word(offset + 24))
+            case compressedV2Magic:
+                guard count - offset >= 32 else { return false }
+                size = Int(field(quad(offset + 24), 0, 32)) + Int(field(quad(offset + 8), 20, 20))
+                    + Int(field(quad(offset + 16), 40, 20))
+            default:
+                return false
+            }
+            guard size <= count - offset else { return false }
+            offset += size
+        }
+        return false
     }
 
     /// Decodes the first `count` bytes of a stream, or all of it when it is shorter.
@@ -336,11 +431,11 @@ final class LZFSEStreamDecoder {
     // MARK: Block decoding (`lzfse_decode`)
 
     private func load32(_ offset: Int) -> UInt32 {
-        UInt32(littleEndian: UnsafeRawPointer(base + offset).loadUnaligned(as: UInt32.self))
+        UInt32(littleEndian: UnsafeRawPointer(input + offset).loadUnaligned(as: UInt32.self))
     }
 
     private func load64(_ offset: Int) -> UInt64 {
-        UInt64(littleEndian: UnsafeRawPointer(base + offset).loadUnaligned(as: UInt64.self))
+        UInt64(littleEndian: UnsafeRawPointer(input + offset).loadUnaligned(as: UInt64.self))
     }
 
     private static func field(_ v: UInt64, _ offset: Int, _ bits: Int) -> UInt32 {
@@ -374,7 +469,7 @@ final class LZFSEStreamDecoder {
         var frequencies = [UInt16](repeating: 0, count: 360)
         for i in 0..<360 {
             while position < end && accumulatorBits + 8 <= 32 {
-                accumulator |= UInt32(base[position]) << UInt32(accumulatorBits)
+                accumulator |= UInt32(input[position]) << UInt32(accumulatorBits)
                 accumulatorBits += 8
                 position += 1
             }
@@ -404,7 +499,7 @@ final class LZFSEStreamDecoder {
     /// Reads a `bvx1` header, whose frequency tables are stored raw.
     private func readV1Header(at offset: Int) -> BlockHeader {
         var header = BlockHeader()
-        func u16(_ at: Int) -> UInt16 { UInt16(base[offset + at]) | UInt16(base[offset + at + 1]) << 8 }
+        func u16(_ at: Int) -> UInt16 { UInt16(input[offset + at]) | UInt16(input[offset + at + 1]) << 8 }
         header.magic = load32(offset)
         header.rawBytes = load32(offset + 4)
         header.literals = load32(offset + 12)
@@ -500,8 +595,9 @@ final class LZFSEStreamDecoder {
     private static func decodeValue(_ state: inout UInt16, _ table: UnsafePointer<ValueEntry>, _ stream: inout BitStream) -> Int32 {
         let entry = table[Int(state)]
         let bits = UInt32(truncatingIfNeeded: stream.pull(Int32(entry.totalBits)))
-        state = UInt16(truncatingIfNeeded: Int(entry.delta) + Int(bits >> UInt32(entry.valueBits)))
-        return entry.base &+ Int32(bitPattern: UInt32(BitStream.mask(UInt64(bits), Int32(entry.valueBits))))
+        let valueBits = UInt32(entry.valueBits)
+        state = UInt16(truncatingIfNeeded: Int(entry.delta) &+ Int(bits &>> valueBits))
+        return entry.base &+ Int32(bitPattern: bits & ((1 &<< valueBits) &- 1))
     }
 
     private func decode() -> DecodeStatus {
@@ -565,7 +661,7 @@ final class LZFSEStreamDecoder {
                     src += Int(header.literalPayloadBytes)
                     var position = src
                     var stream = BitStream()
-                    if !stream.initialize(base, bits: header.literalBits, position: &position, lowerBound: srcBegin) {
+                    if !stream.initialize(input, bits: header.literalBits, position: &position, lowerBound: srcBegin) {
                         return .error
                     }
                     var state0 = header.literalStates[0]
@@ -575,7 +671,7 @@ final class LZFSEStreamDecoder {
                     let table = UnsafePointer(literalDecoder)
                     var i = 0
                     while i < Int(header.literals) {
-                        if !stream.flush(base, position: &position, lowerBound: srcBegin) { return .error }
+                        if !stream.flush(input, position: &position, lowerBound: srcBegin) { return .error }
                         literals[i] = Self.decodeLiteral(&state0, table, &stream)
                         literals[i &+ 1] = Self.decodeLiteral(&state1, table, &stream)
                         literals[i &+ 2] = Self.decodeLiteral(&state2, table, &stream)
@@ -585,7 +681,7 @@ final class LZFSEStreamDecoder {
                     currentLiteral = 0
                     var lmdPosition = src + Int(header.lmdPayloadBytes)
                     var lmd = BitStream()
-                    if !lmd.initialize(base, bits: header.lmdBits, position: &lmdPosition, lowerBound: src) {
+                    if !lmd.initialize(input, bits: header.lmdBits, position: &lmdPosition, lowerBound: src) {
                         return .error
                     }
                     lState = header.lState
@@ -610,7 +706,7 @@ final class LZFSEStreamDecoder {
                 copySize = min(copySize, srcEnd - src)
                 if dstEnd <= dst { return .destinationFull }
                 copySize = min(copySize, dstEnd - dst)
-                (base + dst).update(from: base + src, count: copySize)
+                (output + dst).update(from: input + src, count: copySize)
                 src += copySize
                 dst += copySize
                 uncompressedRawBytes -= UInt32(copySize)
@@ -621,6 +717,9 @@ final class LZFSEStreamDecoder {
                 blockMagic = 0
                 src += lmdPayloadBytes
             case Self.compressedLZVNMagic:
+                // The opcode decoder needs the one-buffer layout; `holdsNoLZVNBlock` keeps LZVN
+                // blocks away from a decoder working in the caller's buffers.
+                if storage == .callerBuffers { return .error }
                 if lzvnPayloadBytes > 0 && srcEnd <= src { return .sourceEmpty }
                 var lzvn = LZVNOpcodeDecoder()
                 lzvn.src = src
@@ -652,45 +751,35 @@ final class LZFSEStreamDecoder {
         }
     }
 
-    /// Copies `count` bytes in 16-byte chunks, writing up to 15 bytes past them.
+    /// Copies a literal run of `count` bytes in 16-byte blocks, writing at most 16 bytes past it.
     @inline(__always)
-    private static func copyChunks(_ target: UnsafeMutablePointer<UInt8>, from source: UnsafePointer<UInt8>, count: Int) {
-        var index = 0
-        while index < count {
-            UnsafeMutableRawPointer(target + index).storeBytes(
-                of: UnsafeRawPointer(source + index).loadUnaligned(as: SIMD16<UInt8>.self), as: SIMD16<UInt8>.self)
-            index &+= 16
-        }
+    private static func copyLiterals(_ target: UnsafeMutablePointer<UInt8>, from source: UnsafePointer<UInt8>, count: Int) {
+        OverrunningCopy.copy16(from: source, to: target)
+        if count > 16 { copyLiteralTail(target, from: source, count: count) }
+    }
+
+    private static func copyLiteralTail(_ target: UnsafeMutablePointer<UInt8>, from source: UnsafePointer<UInt8>, count: Int) {
+        var done = 16
+        repeat {
+            OverrunningCopy.copy16(from: source + done, to: target + done)
+            done &+= 16
+        } while done < count
     }
 
     /// Copies a `count`-byte match from `distance` (at least 1) back, as a byte-by-byte copy would,
-    /// writing up to 15 bytes past it.
+    /// writing at most 32 bytes past it.
     @inline(__always)
     private static func copyMatch(_ target: UnsafeMutablePointer<UInt8>, distance: Int, count: Int) {
         if distance >= 16 {
-            copyChunks(target, from: target - distance, count: count)
-            return
-        }
-        var index = 0
-        if distance >= 8 {
-            while index < count {
-                UnsafeMutableRawPointer(target + index).storeBytes(
-                    of: UnsafeRawPointer(target + (index &- distance)).loadUnaligned(as: UInt64.self), as: UInt64.self)
-                index &+= 8
+            let match = UnsafePointer(target - distance)
+            OverrunningCopy.copy16(from: match, to: target)
+            OverrunningCopy.copy16(from: match + 16, to: target + 16)
+            if count > 32 { OverrunningCopy.copyFarMatchTail(from: match, to: target, offset: distance, length: count) }
+        } else {
+            OverrunningCopy.copyNearMatchHead(to: target, offset: distance)
+            if count > OverrunningCopy.nearMatchHead {
+                OverrunningCopy.copyNearMatchTail(to: target, offset: distance, length: count)
             }
-            return
-        }
-        // The bytes repeat with period `distance`: after the first eight, a whole number of
-        // periods back holds the same bytes.
-        while index < 8 {
-            target[index] = target[index &- distance]
-            index &+= 1
-        }
-        let period = distance &* ((8 &+ distance &- 1) / distance)
-        while index < count {
-            UnsafeMutableRawPointer(target + index).storeBytes(
-                of: UnsafeRawPointer(target + (index &- period)).loadUnaligned(as: UInt64.self), as: UInt64.self)
-            index &+= 8
         }
     }
 
@@ -727,7 +816,7 @@ final class LZFSEStreamDecoder {
         var resume = lv != 0 || mv != 0
         while resume || symbols > 0 {
             if !resume {
-                if !stream.flush(base, position: &position, lowerBound: srcBegin) { return .error }
+                if !stream.flush(input, position: &position, lowerBound: srcBegin) { return .error }
                 lv = Self.decodeValue(&l, lDecoder, &stream)
                 // The platform bounds literals by the variant's limit with no slack: an L that
                 // runs past it fails, though reference lzfse allows 64 more bytes.
@@ -744,35 +833,35 @@ final class LZFSEStreamDecoder {
             let D = Int(dv)
             if L + M <= remaining {
                 // At least 32 bytes stay free past the match and the literal buffer has 64 bytes of
-                // slack, so the copies may run up to 15 bytes long.
+                // slack, so the literal copy may run 16 bytes long and the match copy 32.
                 remaining -= L + M
-                Self.copyChunks(base + out, from: literals + literal, count: L)
+                Self.copyLiterals(output + out, from: literals + literal, count: L)
                 out += L
                 literal += L
-                Self.copyMatch(base + out, distance: D, count: M)
+                Self.copyMatch(output + out, distance: D, count: M)
                 out += M
             } else {
                 remaining += 32
                 if L <= remaining {
-                    (base + out).update(from: literals + literal, count: L)
+                    (output + out).update(from: literals + literal, count: L)
                     out += L
                     literal += L
                     remaining -= L
                     lv = 0
                 } else {
-                    (base + out).update(from: literals + literal, count: remaining)
+                    (output + out).update(from: literals + literal, count: remaining)
                     out += remaining
                     literal += remaining
                     lv -= Int32(remaining)
                     return saveAndReturnFull()
                 }
                 if M <= remaining {
-                    for i in 0..<M { base[out + i] = base[out + i - D] }
+                    for i in 0..<M { output[out + i] = output[out + i - D] }
                     out += M
                     remaining -= M
                     mv = 0
                 } else {
-                    for i in 0..<remaining { base[out + i] = base[out + i - D] }
+                    for i in 0..<remaining { output[out + i] = output[out + i - D] }
                     out += remaining
                     mv -= Int32(remaining)
                     return saveAndReturnFull()

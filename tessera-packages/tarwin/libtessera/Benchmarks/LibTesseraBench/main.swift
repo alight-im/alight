@@ -83,6 +83,21 @@ do {
   }
 }
 
+// The time service's clock calls are register calls of three and four
+// words: constant work, however often the clock is corrected.
+do {
+  let clock = Handle(raw: 11)
+  measure("clock step (Clock.step)", iterations: iterations) { i in
+    try? tessera.clockStep(clock, utc: UInt64(i), errorBound: 250, source: .trusted)
+  }
+  measure("clock slew (Clock.slew)", iterations: iterations) { i in
+    try? tessera.clockSlew(clock, by: Int64(i) - 1_000, errorBound: 250, source: .trusted)
+  }
+  measure("clock leap (Clock.leap)", iterations: iterations) { i in
+    try? tessera.clockLeap(clock, .insertion, startingAtBoot: UInt64(i))
+  }
+}
+
 let path = Array("Library/Application Support/Cache/thumbnails/0042.bin".utf8)
 measure("path check + 6-word call (Node.lookup)", iterations: iterations) { _ in
   path.withUnsafeBytes {
