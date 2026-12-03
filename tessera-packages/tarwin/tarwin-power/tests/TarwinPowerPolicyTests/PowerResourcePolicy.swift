@@ -441,11 +441,15 @@ final class PowerResourcePolicyTests: XCTestCase {
     let machine = Machine()
     var slots = [WakeSourceSlot](repeating: WakeSourceSlot(), count: 4)
     var owners = [Int](repeating: -1, count: 4)
+    let devices = UnsafeMutableBufferPointer<Int>.allocate(capacity: 4)
+    devices.initialize(repeating: -1)
+    defer { devices.deallocate() }
     var scratch = [UInt64](repeating: 0, count: 4)
     slots.withUnsafeMutableBufferPointer { slots in
       owners.withUnsafeMutableBufferPointer { owners in
         scratch.withUnsafeMutableBufferPointer { scratch in
-          var registry = WakeSourceRegistry(slots: slots, ownerBuckets: owners)!
+          var registry = WakeSourceRegistry(
+            slots: slots, ownerBuckets: owners, deviceBuckets: devices)!
           let keyboard = registry.register(owner: 7, device: 70, kind: .interrupt, pattern: nil)
           let lid = registry.register(owner: 8, device: 80, kind: .interrupt, pattern: nil)
           func armed(_ token: UInt64) -> Set<UInt64> {

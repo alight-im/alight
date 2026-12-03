@@ -74,6 +74,17 @@ public struct WakePattern: Equatable {
   public func matches(_ packet: [UInt8]) -> Bool {
     packet.withUnsafeBufferPointer { matches($0) }
   }
+
+  /// The same match over a packet that is not one run of bytes (a frame in a
+  /// ring, a chain of buffers): `byteAt` reads one byte of a packet of
+  /// `count` bytes, and is asked only for bytes the mask makes significant.
+  public func matches(count: Int, byteAt: (Int) -> UInt8) -> Bool {
+    guard count >= 0, offset <= count, byteCount <= count - offset else { return false }
+    for i in 0..<byteCount where mask[i] != 0 {
+      if ((byteAt(offset + i) ^ data[i]) & mask[i]) != 0 { return false }
+    }
+    return true
+  }
 }
 
 public struct WakeSource: Equatable {
@@ -127,6 +138,9 @@ public struct WakeSourceSlot {
   /// Intrusive owner hash chain used by process teardown. The chain contains
   /// only live registrations; unrelated empty slots are never visited.
   fileprivate var ownerPrevious: Int = -1, ownerNext: Int = -1
+  /// Intrusive device hash chain of network patterns, so a received packet
+  /// is matched against its own device's patterns and no others.
+  fileprivate var devicePrevious: Int = -1, deviceNext: Int = -1
   /// The suspend token for which platform wake hardware is armed, or zero
   /// while disarmed. A process teardown during that suspend interval is
   /// deferred until the platform disarm succeeds; retiring the registration
@@ -145,6 +159,7 @@ public struct WakeSourceSlot {
 public struct WakeSourceRegistry: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<WakeSourceSlot>
   private let ownerBuckets: UnsafeMutableBufferPointer<Int>
+  private let deviceBuckets: UnsafeMutableBufferPointer<Int>
   private let stride: UInt64
   private var freeHead: Int = -1
   private var activeHead: Int = -1, activeTail: Int = -1
@@ -154,18 +169,25 @@ public struct WakeSourceRegistry: ~Copyable {
   /// `ownerBuckets` is caller-pinned fixed storage initialized to -1. Its
   /// count must be a power of two; sizing it with the table keeps owner
   /// teardown proportional to that owner's collision chain, not every live
-  /// wake registration in the machine.
+  /// wake registration in the machine. `deviceBuckets` is the same kind of
+  /// storage for the network patterns of each device: a received packet is
+  /// matched against the patterns in its device's chain.
   public init?(
     slots: UnsafeMutableBufferPointer<WakeSourceSlot>,
-    ownerBuckets: UnsafeMutableBufferPointer<Int>
+    ownerBuckets: UnsafeMutableBufferPointer<Int>,
+    deviceBuckets: UnsafeMutableBufferPointer<Int>
   ) {
-    guard ownerBuckets.count > 0, ownerBuckets.count & (ownerBuckets.count - 1) == 0
+    guard ownerBuckets.count > 0, ownerBuckets.count & (ownerBuckets.count - 1) == 0,
+      deviceBuckets.count > 0, deviceBuckets.count & (deviceBuckets.count - 1) == 0,
+      ownerBuckets.baseAddress != deviceBuckets.baseAddress
     else { return nil }
     for i in 0..<ownerBuckets.count where ownerBuckets[i] != -1 { return nil }
+    for i in 0..<deviceBuckets.count where deviceBuckets[i] != -1 { return nil }
     for i in 0..<slots.count {
       guard slots[i].generation == 0, slots[i].nextFree == 0, slots[i].source == nil,
         slots[i].activePrevious == -1, slots[i].activeNext == -1,
         slots[i].ownerPrevious == -1, slots[i].ownerNext == -1,
+        slots[i].devicePrevious == -1, slots[i].deviceNext == -1,
         slots[i].armedToken == 0, !slots[i].dropAfterDisarm
       else { return nil }
     }
@@ -176,6 +198,7 @@ public struct WakeSourceRegistry: ~Copyable {
     if slots.count > 0 { freeHead = 0 }
     self.slots = slots
     self.ownerBuckets = ownerBuckets
+    self.deviceBuckets = deviceBuckets
     stride = UInt64(slots.count)
   }
 
@@ -253,9 +276,40 @@ public struct WakeSourceRegistry: ~Copyable {
     slots[slot].ownerNext = -1
   }
 
+  /// Device identifiers are often consecutive or aligned addresses, so the
+  /// bucket comes from the high bits of a multiplicative hash.
+  private func deviceBucket(_ device: UInt64) -> Int {
+    let mixed = device &* 0x9e37_79b9_7f4a_7c15
+    return Int((mixed >> 32) & UInt64(deviceBuckets.count - 1))
+  }
+
+  private mutating func linkDevice(_ slot: Int, device: UInt64) {
+    let bucket = deviceBucket(device)
+    slots[slot].devicePrevious = -1
+    slots[slot].deviceNext = deviceBuckets[bucket]
+    if deviceBuckets[bucket] >= 0 { slots[deviceBuckets[bucket]].devicePrevious = slot }
+    deviceBuckets[bucket] = slot
+  }
+
+  private mutating func unlinkDevice(_ slot: Int, device: UInt64) {
+    let previous = slots[slot].devicePrevious
+    let next = slots[slot].deviceNext
+    if previous >= 0 {
+      slots[previous].deviceNext = next
+    } else {
+      deviceBuckets[deviceBucket(device)] = next
+    }
+    if next >= 0 { slots[next].devicePrevious = previous }
+    slots[slot].devicePrevious = -1
+    slots[slot].deviceNext = -1
+  }
+
   private mutating func retireSlot(_ slot: Int) {
     unlinkActive(slot)
     unlinkOwner(slot, owner: slots[slot].source!.owner)
+    if slots[slot].source!.kind == .networkPattern {
+      unlinkDevice(slot, device: slots[slot].source!.device)
+    }
     slots[slot].source = nil
     slots[slot].armedToken = 0
     slots[slot].dropAfterDisarm = false
@@ -304,6 +358,7 @@ public struct WakeSourceRegistry: ~Copyable {
         id: id, owner: owner, device: device, kind: kind, pattern: pattern, enabled: true)
       linkActive(slot)
       linkOwner(slot, owner: owner)
+      if kind == .networkPattern { linkDevice(slot, device: device) }
       count += 1
       return id
     }
@@ -491,5 +546,47 @@ public struct WakeSourceRegistry: ~Copyable {
 
   public func activate(id: UInt64, packet: [UInt8]) -> WakeEvent? {
     packet.withUnsafeBufferPointer { activate(id: id, rawPacket: $0) }
+  }
+
+  /// The wake a packet received by `device` is, while the machine sleeps
+  /// under `token`: the most recently registered network pattern of that
+  /// device that is armed for this sleep and matches the packet, or nil. It
+  /// reads the device's chain only, whatever else is registered, and never
+  /// allocates. `byteAt` reads one byte of the packet's `count`.
+  public func matchPacket(
+    device: UInt64, token: UInt64, count: Int, byteAt: (Int) -> UInt8
+  ) -> WakeEvent? {
+    guard device != 0, token != 0 else { return nil }
+    var slot = deviceBuckets[deviceBucket(device)]
+    while slot >= 0 {
+      if slots[slot].armedToken == token, let source = slots[slot].source,
+        source.device == device, let pattern = source.pattern,
+        pattern.matches(count: count, byteAt: byteAt)
+      {
+        return WakeEvent(
+          source: source.id, owner: source.owner, device: device, cause: .networkPattern)
+      }
+      slot = slots[slot].deviceNext
+    }
+    return nil
+  }
+
+  public func matchPacket(
+    device: UInt64, token: UInt64, rawPacket: UnsafeBufferPointer<UInt8>
+  ) -> WakeEvent? {
+    matchPacket(device: device, token: token, count: rawPacket.count) { rawPacket[$0] }
+  }
+
+  /// How many network patterns `device` has armed for the sleep `token`:
+  /// what its receive path has to match against while the machine sleeps.
+  public func armedPatternCount(device: UInt64, token: UInt64) -> Int {
+    guard device != 0, token != 0 else { return 0 }
+    var found = 0
+    var slot = deviceBuckets[deviceBucket(device)]
+    while slot >= 0 {
+      if slots[slot].armedToken == token, slots[slot].source?.device == device { found += 1 }
+      slot = slots[slot].deviceNext
+    }
+    return found
   }
 }

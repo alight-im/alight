@@ -272,6 +272,8 @@ private func wakeSources(_ context: inout CaseContext) {
   sourceSlots.initialize(repeating: WakeSourceSlot())
   let sourceBuckets = UnsafeMutableBufferPointer<Int>.allocate(capacity: 8)
   sourceBuckets.initialize(repeating: -1)
+  let sourceDevices = UnsafeMutableBufferPointer<Int>.allocate(capacity: 8)
+  sourceDevices.initialize(repeating: -1)
   let sourceScratch = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
   sourceScratch.initialize(repeating: 0)
   let timerSlots = UnsafeMutableBufferPointer<TimerSlot>.allocate(capacity: 4)
@@ -291,6 +293,7 @@ private func wakeSources(_ context: inout CaseContext) {
     sourceSlots.deinitialize()
     sourceSlots.deallocate()
     sourceBuckets.deallocate()
+    sourceDevices.deallocate()
     sourceScratch.deallocate()
     timerSlots.deinitialize()
     timerSlots.deallocate()
@@ -302,7 +305,8 @@ private func wakeSources(_ context: inout CaseContext) {
       gate: gate),
     let alarms = WakeAlarms(slots: alarmSlots),
     let locks = WakeLocks(slots: lockSlots, deviceBuckets: lockBuckets),
-    let sources = WakeSourceRegistry(slots: sourceSlots, ownerBuckets: sourceBuckets),
+    let sources = WakeSourceRegistry(
+      slots: sourceSlots, ownerBuckets: sourceBuckets, deviceBuckets: sourceDevices),
     var timers = OneShotTimers(storage: timerSlots, identity: 1, domain: .boot, wakesSystem: true)
   else {
     context.fail("the suspend controller refused the machine's power plane")
