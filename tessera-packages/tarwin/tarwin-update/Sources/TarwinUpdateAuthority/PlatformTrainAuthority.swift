@@ -205,12 +205,15 @@ public struct PlatformTrainAuthority<Roots: EnrolledSigningRoots>: TrainAuthorit
         return trainSignerAdmitted(signer, trust: trust)
       })
     guard case .authenticated(let set) = result,
-      let slot = BootSlot(rawValue: set.configuration.slot)
+      let slot = BootSlot(rawValue: set.configuration.slot),
+      // Authenticated above: the recorded digest is the kernel member's.
+      let kernel = kernelImageDigest(ofBootSet: bootSet.archive)
     else { return nil }
     var root = set.inventory.systemImageRootHash
     return BootSetClaims(
       securityVersion: set.configuration.securityVersion,
-      systemRoot: withUnsafeBytes(of: &root) { Digest256($0, at: 0) }, slot: slot)
+      systemRoot: withUnsafeBytes(of: &root) { Digest256($0, at: 0) }, slot: slot,
+      kernel: kernel)
   }
 
   public func securityFloor() -> UInt64 { floor }

@@ -91,7 +91,9 @@ private struct Device {
   mutating func sign(with signer: TrainSigningIdentity) {
     fixture.bootSetSignature = signer.sign(bootSet: fixture.bootSet)!
     let (archive, signature) = (fixture.bootSet, fixture.bootSetSignature)
+    let kernel = archive.withUnsafeBytes { kernelImageDigest(ofBootSet: $0)! }
     fixture.remanifest {
+      $0.kernelDigest = kernel
       $0.bootSetDigest = digest(archive)
       $0.bootSetSize = UInt64(archive.count)
       $0.bootSetSignatureDigest = digest(signature)
@@ -188,7 +190,16 @@ private struct Device {
       claims
         == BootSetClaims(
           securityVersion: device.fixture.decoded.securityVersion,
-          systemRoot: device.fixture.targetRoot, slot: .b))
+          systemRoot: device.fixture.targetRoot, slot: .b,
+          kernel: device.fixture.decoded.kernelDigest))
+  }
+
+  @Test func aManifestNamingAnotherKernelThanItsBootSetCarriesIsRefused() {
+    var device = Device()
+    #expect(device.verify() == nil)
+    device.fixture.remanifest { $0.kernelDigest = digest("some other kernel") }
+    device.fixture.signature = release.sign(manifest: device.fixture.manifest)!
+    #expect(device.verify() == .bootSetMismatch)
   }
 
   @Test func aRootTheInstallationNeverEnrolledSignsNothing() {

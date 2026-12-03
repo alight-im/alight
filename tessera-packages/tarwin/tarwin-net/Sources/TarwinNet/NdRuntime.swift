@@ -23,13 +23,17 @@ public final class NdRuntime {
   private var routerSolicitationsSent = 0
   private var nextRouterSolicitationNs: UInt64?
 
+  /// `cacheKey` keys the neighbor cache's index; the composition draws it
+  /// from its entropy source, so on-link senders cannot choose addresses
+  /// that share one probe run.
   public init?(
     interface: NeighborInterface, cacheLimit: Int = 256, retryNs: UInt64 = 1_000_000_000,
     reachableNs: UInt64 = 30_000_000_000, identifier: [UInt8]? = nil,
-    generation: AddressGeneration? = nil
+    generation: AddressGeneration? = nil, cacheKey: (UInt64, UInt64) = (0, 0)
   ) {
     guard let table = NeighborTable(
-      interface: interface, limit: cacheLimit, retryNs: retryNs, reachableNs: reachableNs)
+      interface: interface, limit: cacheLimit, retryNs: retryNs, reachableNs: reachableNs,
+      key: cacheKey)
     else { return nil }
     self.interface = interface
     self.table = table
