@@ -257,6 +257,26 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
   }
 
+  func testReservedInterceptMaskBitsAreMalformedControl() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(memory, interceptMask: 1 | (UInt64(1) << 15), pc: 0x4000)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    guard case .controlFailure(.control(let error)) = result else {
+      XCTFail("expected malformed control, got \(result)")
+      return
+    }
+    XCTAssertEqual(error.slot, NestedRegisterLayout.interceptMask)
+    XCTAssertEqual(error.reason, .reservedBits)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
+  }
+
   func testEnterGuestControlReadFaultIsOrdinaryMemoryFault() {
     var (memory, stage2) = makeIdentityMachine()
     stage2.unmap(intermediate: 0x1000, length: 0x1000)
