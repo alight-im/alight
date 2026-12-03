@@ -82,6 +82,30 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.rows.contains { $0 == "limit-behavior\tchannel-handles\tcompleted-passed" })
   }
 
+  func testChannelQueueDefaultLimitHolds() {
+    let result = run("limits.queue-default")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "default queue limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tqueue-default\tcompleted-passed" })
+  }
+
+  func testChannelQueueOptionLimitHolds() {
+    let result = run("limits.queue-option")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "queue option limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tqueue-option\tcompleted-passed" })
+  }
+
+  func testPortPacketLimitHolds() {
+    let result = run("limits.port-packets")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "port packet limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tport-packets\tcompleted-passed" })
+  }
+
   func testMeasuredFirmwareHolds() {
     let result = run("security.measured-firmware")
     XCTAssertEqual(
