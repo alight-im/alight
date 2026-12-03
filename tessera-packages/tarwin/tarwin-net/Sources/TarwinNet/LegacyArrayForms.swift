@@ -2593,3 +2593,191 @@ public struct MpScheduler {
   }
   public var scaledAlpha: UInt64 { core.scaledAlpha }
 }
+
+// MARK: - MPTCP session (growing form of MpSession.swift)
+
+/// `MpSessionTable` owning its records, which grow as needed, over byte
+/// arrays. An address that is not 4 or 16 bytes long is refused wherever
+/// it is given.
+public struct MpSession {
+  /// One subflow's identity within the session.
+  public struct Subflow: Equatable {
+    public let local: [UInt8], remote: [UInt8]
+    public let localPort: UInt16, remotePort: UInt16
+    public let localAddressId: UInt8?, remoteAddressId: UInt8?
+    public let active: Bool
+  }
+
+  /// An authenticated address and the port to use when joining it.
+  public struct PeerAdvertisement: Equatable {
+    public let address: [UInt8]
+    public let port: UInt16
+  }
+
+  public typealias Role = MpSessionTable.Role
+
+  private var core: MpSessionTable
+  private var words = [UInt64](repeating: 0, count: MpSessionTable.storageWords(records: 8))
+
+  public init(
+    role: Role, localKey: UInt64, peerKey: UInt64, entropy: UInt64,
+    checksumRequired: Bool = false
+  ) {
+    core = MpSessionTable(
+      role: role, localKey: localKey, peerKey: peerKey, entropy: entropy,
+      checksumRequired: checksumRequired)
+  }
+
+  public var role: Role { core.role }
+  public var localKey: UInt64 { core.localKey }
+  public var peerKey: UInt64 { core.peerKey }
+  public var checksumRequired: Bool { core.checksumRequired }
+  public var receiverToken: UInt32 { core.receiverToken }
+  public var localIdsn: UInt64 { core.localIdsn }
+  public var peerIdsn: UInt64 { core.peerIdsn }
+  public var peerToken: UInt32 { core.peerToken }
+  public var subflowCount: Int { core.subflowCount }
+
+  /// Run a change with room for whatever it adds: no operation adds more
+  /// records than there are plus a few.
+  private mutating func change<R>(
+    _ body: (inout MpSessionTable, UnsafeMutableBufferPointer<UInt64>) -> R
+  ) -> R {
+    let capacity = words.count / MpSessionTable.recordWords
+    if capacity - core.recordCount < core.recordCount + 4 {
+      words.append(contentsOf: [UInt64](repeating: 0, count: words.count + 4 * MpSessionTable.recordWords))
+    }
+    var core = self.core
+    let result = words.withUnsafeMutableBufferPointer { body(&core, $0) }
+    self.core = core
+    return result
+  }
+  /// For queries: nothing is written through the words.
+  private func reading<R>(_ body: (MpSessionTable, UnsafeMutableBufferPointer<UInt64>) -> R) -> R {
+    words.withUnsafeBufferPointer { body(core, UnsafeMutableBufferPointer(mutating: $0)) }
+  }
+
+  /// Token lookup closure in the exact shape TcpListener's multipathJoin
+  /// parameter consumes.
+  public func joinLookup() -> (UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
+    let core = self.core
+    return { core.keys(forToken: $0) }
+  }
+  public mutating func drawNonce() -> UInt32? { core.drawNonce() }
+
+  @discardableResult
+  public mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return change { core, words in core.setInitialLocalAddress(address, words) }
+  }
+  mutating func restrictPeerSourceJoins(address: [UInt8], port: UInt16) {
+    guard let address = NetAddress(address) else { return }
+    core.restrictPeerSourceJoins(address: address, port: port)
+  }
+  func permitsPeerJoin(address: [UInt8], port: UInt16) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return reading { core, words in core.permitsPeerJoin(address: address, port: port, words) }
+  }
+  mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return change { core, words in core.reserveLocalAddress(address, id: id, words) }
+  }
+  mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
+    guard let address = NetAddress(localAddress) else { return nil }
+    return change { core, words in core.joinParameters(localAddress: address, words) }
+  }
+  public mutating func joinInitiator(localAddress: [UInt8], backup: Bool = false)
+    -> (handshake: MpJoinHandshake, addressId: UInt8)?
+  {
+    guard let address = NetAddress(localAddress) else { return nil }
+    return change { core, words in
+      core.joinInitiator(localAddress: address, backup: backup, words)
+    }
+  }
+  @discardableResult
+  public mutating func attach(_ subflow: Subflow) -> Bool {
+    guard let local = NetAddress(subflow.local), let remote = NetAddress(subflow.remote) else {
+      return false
+    }
+    let tuple = MpSubflowTuple(
+      local: local, remote: remote, localPort: subflow.localPort,
+      remotePort: subflow.remotePort, localAddressId: subflow.localAddressId,
+      remoteAddressId: subflow.remoteAddressId, active: subflow.active)
+    return change { core, words in core.attach(tuple, words) }
+  }
+  var subflows: [Subflow] {
+    var all: [Subflow] = []
+    reading { core, words in
+      core.forEachSubflow(words) {
+        all.append(
+          Subflow(
+            local: $0.local.bytes, remote: $0.remote.bytes, localPort: $0.localPort,
+            remotePort: $0.remotePort, localAddressId: $0.localAddressId,
+            remoteAddressId: $0.remoteAddressId, active: $0.active))
+      }
+    }
+    return all
+  }
+  public func observedPeerAddresses(for id: UInt8) -> [[UInt8]] {
+    var all: [[UInt8]] = []
+    reading { core, words in core.forEachObservedPeerAddress(for: id, words) { all.append($0.bytes) } }
+    return all
+  }
+  public func advertisedPeerAddresses(for id: UInt8) -> [PeerAdvertisement] {
+    var all: [PeerAdvertisement] = []
+    reading { core, words in
+      core.forEachAdvertisedPeerAddress(for: id, words) {
+        all.append(PeerAdvertisement(address: $0.bytes, port: $1))
+      }
+    }
+    return all
+  }
+  mutating func recordPeerAdvertisement(
+    id: UInt8, address: [UInt8], port: UInt16?, sourcePort: UInt16
+  ) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return change { core, words in
+      core.recordPeerAdvertisement(
+        id: id, address: address, port: port, sourcePort: sourcePort, words)
+    }
+  }
+  mutating func withdrawPeerAddress(id: UInt8) -> Bool {
+    change { core, words in core.withdrawPeerAddress(id: id, words) }
+  }
+  @discardableResult
+  public mutating func detach(local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16)
+    -> Bool
+  {
+    guard let local = NetAddress(local), let remote = NetAddress(remote) else { return false }
+    return change { core, words in
+      core.detach(local: local, remote: remote, localPort: localPort, remotePort: remotePort, words)
+    }
+  }
+}
+
+/// Registry for hosts holding multiple sessions: the token-indexed lookup
+/// listeners actually consume. One host may serve many multipath sessions
+/// on the same port; the registry fans the token out to the right one.
+public struct MpSessionRegistry {
+  private var entries: [UInt32: (localKey: UInt64, peerKey: UInt64)] = [:]
+  public init() {}
+  /// Register a session's token binding. False when the token collides —
+  /// the session cannot be joined on this host until the collision
+  /// resolves (RFC 8684 §3.2 leaves the host free to refuse).
+  @discardableResult
+  public mutating func register(_ session: MpSession) -> Bool {
+    let token = session.receiverToken
+    guard entries[token] == nil else { return false }
+    entries[token] = (localKey: session.localKey, peerKey: session.peerKey)
+    return true
+  }
+  public mutating func unregister(_ session: MpSession) {
+    entries.removeValue(forKey: session.receiverToken)
+  }
+  /// The lookup closure in listener shape.
+  public func lookup() -> (UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
+    let table = entries
+    return { token in table[token] }
+  }
+  public var count: Int { entries.count }
+}

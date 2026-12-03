@@ -162,6 +162,17 @@ guest_in8:
     xorl    %eax, %eax
     inb     %dx, %al
     ret
+    .global guest_out32
+guest_out32:
+    movl    %edi, %edx
+    movl    %esi, %eax
+    outl    %eax, %dx
+    ret
+    .global guest_in32
+guest_in32:
+    movl    %edi, %edx
+    inl     %dx, %eax
+    ret
     .global guest_pause
 guest_pause:
     pause

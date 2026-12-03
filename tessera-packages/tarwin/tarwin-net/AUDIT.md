@@ -391,11 +391,12 @@ owner's buffer, NET-053) and `MptcpData` (`MpSendStream` and
 `MpReceiveStream`: the MPTCP data planes over a ring and words the owner
 supplies, NET-054) and `MpScheduler` (`MpSendSchedule`: the session
 scheduler over that stream, the coupled paths and per-subflow flight
-words, NET-055).
+words, NET-055) and `MpSession` (`MpSessionTable`: keys, join nonces and
+address records in the owner's words, NET-056).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (send and
-receive queues), the MPTCP session and pipe, the Ethernet link and the endpoint
+receive queues), the MPTCP pipe, the Ethernet link and the endpoint
 mailboxes. They reach converted code through
 `LegacyArrayForms.swift`.

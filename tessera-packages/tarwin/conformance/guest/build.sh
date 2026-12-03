@@ -80,6 +80,7 @@ tarwin-syscall/providers/Sources/TarwinSyncCalls
 tarwin-syscall/providers/Sources/TarwinKernelCalls
 tarwin-syscall/providers/Sources/TarwinCallKernel
 tarwin-trace/Sources/TarwinTrace
+tarwin-trace/debug-image/Sources/TarwinDebugImage
 tarwin-security/Sources/TarwinSecurity
 tarwin-loader/Sources/TarwinLoader
 tarwin-ipc/Sources/TarwinIPC

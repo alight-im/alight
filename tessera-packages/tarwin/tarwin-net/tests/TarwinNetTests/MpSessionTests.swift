@@ -75,18 +75,23 @@ final class MpSessionTests: XCTestCase {
     XCTAssertEqual(session.joinInitiator(localAddress: [192, 0, 2, 3])?.addressId, 1)
   }
 
-  func testJoinNonceUsesKeyedPrfAndNeverRepeats() {
-    var session = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
-    XCTAssertEqual(session.drawNonce(), 0xf38f_d8a1)
-    XCTAssertEqual(session.drawNonce(), 0xc34a_9797)
-    var differentSeed = MpSession(
-      role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 43)
-    XCTAssertNotEqual(differentSeed.drawNonce(), 0xf38f_d8a1)
-    var issued: Set<UInt32> = [0xf38f_d8a1, 0xc34a_9797]
-    for _ in 0..<1024 {
-      guard let nonce = session.drawNonce() else { return XCTFail("nonce stream exhausted") }
-      XCTAssertTrue(issued.insert(nonce).inserted)
+  func testJoinNonceIsKeyedBySeedAndKeysAndNeverRepeats() {
+    func stream(entropy: UInt64, localKey: UInt64, count: Int) -> [UInt32] {
+      var session = MpSession(
+        role: .initiator, localKey: localKey, peerKey: serverKey, entropy: entropy)
+      return (0..<count).compactMap { _ in session.drawNonce() }
     }
+    let first = stream(entropy: 42, localKey: clientKey, count: 4096)
+    XCTAssertEqual(first.count, 4096)
+    XCTAssertEqual(Set(first).count, first.count)
+    // The same seed and keys give the same stream; another seed or key
+    // gives another.
+    XCTAssertEqual(stream(entropy: 42, localKey: clientKey, count: 8), Array(first[..<8]))
+    XCTAssertNotEqual(stream(entropy: 43, localKey: clientKey, count: 8), Array(first[..<8]))
+    XCTAssertNotEqual(stream(entropy: 42, localKey: clientKey &+ 1, count: 8), Array(first[..<8]))
+    // Not the draw's number in the clear, nor a fixed offset from it.
+    let steps = Set(zip(first, first.dropFirst()).map { $1 &- $0 })
+    XCTAssertGreaterThan(steps.count, first.count / 2)
   }
 
   func testActiveAndPassiveJoinsCompleteThroughSession() {

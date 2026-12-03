@@ -335,15 +335,19 @@ element and model diagnostic sources. No recovery boot set is
 built that runs `RecoveryProgram`, and nothing implements `RecoveryLink`
 on a device (a USB function or serial driver), nor `RecoveryMachine` or
 `EraseDevice`. `TarwinRecoveryHost` and `tarwin-recover` have talked only to
-the program on the same host, over socket pairs and a Unix socket: the
-serial path (`openRecoveryDevice` putting a terminal in raw mode) has not
-been run against a terminal or a device, and they have been built and run
-on Linux only. `BootDiagnosticSource` has read model
-memory only, through a `DiagnosticMemory` no kernel implements yet. It has no Embedded
-Swift or kernel-profile gate: the modules it joins (`TarwinUpdate`, `TRFS`
-and what they import) are not compiled that way by any check of this
-package, so only the hosted build shows it compiles; its own code allocates
-nothing and takes all memory from its caller.
+the program on the same host, over socket pairs, a Unix socket and a
+pseudoterminal: the serial path (`openRecoveryDevice` putting a terminal in
+raw mode at the speed asked) has carried exports and a restore through the
+host kernel's line discipline, but not over a serial port or to a device,
+and they have been built and run on Linux only. `BootDiagnosticSource` has
+read model memory only, through a `DiagnosticMemory` no kernel implements
+yet. `recovery/check-embedded.sh` (PN-055) compiles the module, the modules
+it joins and `RecoveryProgram` composed over a device's parts as
+no-allocation Embedded Swift for the three targets and links the result;
+that composition (`recovery/EmbeddedComposition`) leaves every device
+part as an undefined symbol and has never run. The module is not run
+through the §8.1 kernel-profile checker (context discipline, an invariant on
+every `unsafe`).
 
 The probe runs on emulators only. On x64 and rv64 the Watchdog Action Table
 is the probe's own, written as a firmware for the device would, not one a
@@ -394,4 +398,6 @@ hosted machine.
 `swift test --filter TarwinPanicRecoveryTests` and
 `swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
 operations; `--filter RecoveryHostTests` there runs the host library and the
-`tarwin-recover` tool against the program.
+`tarwin-recover` tool against the program, `--filter RecoverySerialTests`
+runs them over a pseudoterminal, and `recovery/check-embedded.sh` compiles
+and links the recovery program as a kernel would for the three targets.

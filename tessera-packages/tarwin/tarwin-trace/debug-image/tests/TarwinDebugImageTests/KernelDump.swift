@@ -575,6 +575,19 @@ func dumpIsDurableBeforeItsHeaderSaysSo(device: BootDevice) {
   #expect(StoredDump(rig: rig, partition: partition, blockBytes: run.blockBytes).verified)
 }
 
+/// A device reports a failed command as a target failure and says why in
+/// the SCSI status: the unit attention after a reset is one, and is retried
+/// (every dump of these tests starts with it). A target failure whose
+/// status claims success is still a failure.
+@Test func ufsTargetFailureWithoutAStatusFailsTheDump() {
+  let rig = rig()
+  var setup = DumpSetup(device: .ufs, partition: partition, extents: someExtents)
+  setup.ufs = { $0.targetFailureAtCommand = 2 }
+  let run = runDump(setup, on: rig)
+  #expect(run.result == .deviceFailed)
+  #expect(!StoredDump(rig: rig, partition: partition, blockBytes: run.blockBytes).verified)
+}
+
 @Test func ufsPartitionBeyondThirtyTwoBitBlockAddressesIsWrittenWhereItLies() {
   // The unit is larger than the blocks a ten-byte write can name; the
   // rig's disk holds the unit's blocks from `before` on. The first

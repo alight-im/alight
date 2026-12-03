@@ -240,9 +240,13 @@ enum HostMachine {
       guard
         let disk = DiskImage(path: path, memory: ram, lane: lane, deliver: deliver(slot: slot))
       else { return .failure(.disk(path)) }
+      // A request queue for each processor the guest has (§24.3
+      // "Multi-queue", VM-051), each with its own interrupt.
+      let queues = min(count, VirtioBlock.queueLimit)
       guard
         let device = VirtioBlock(
-          queueSize: queueSize, queues: 1, vectors: 2, backing: disk.features, host: disk),
+          queueSize: queueSize, queues: queues, vectors: UInt16(queues + 1),
+          backing: disk.features, host: disk),
         bridge.install(device.function, slot: slot)
       else { return .failure(.host) }
       disk.device = device
