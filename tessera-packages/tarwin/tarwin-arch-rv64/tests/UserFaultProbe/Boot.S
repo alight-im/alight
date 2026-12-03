@@ -93,6 +93,7 @@
 .equ USER_STORE_VSTART, 520
 .equ USER_STORE_VL, 528
 .equ USER_STORE_VTYPE, 536
+.equ USER_STORE_SCRATCH, 544
 .equ USER_STORE_VECTOR, 576
 
 .option arch, +zicfiss, +zicfilp, +v
@@ -430,7 +431,13 @@ after_instruction_fault:
 user_no_landing_pad:
     j user_bad                        /* never executes: the missing pad faults */
 after_forward_edge:
-    li t1, 0x52000006                 /* restore the uniform file */
+    /* Prove the target-bearing t1 itself crossed the boundary before making
+       the file uniform for the ordinary whole-state check. */
+    sd t2, USER_STORE_SCRATCH(sp)
+    la t2, user_no_landing_pad
+    bne t1, t2, user_bad
+    ld t2, USER_STORE_SCRATCH(sp)
+    li t1, 0x52000006
     CAPTURE_AND_VERIFY_STATE
 
     /* Fault 7: a backward-edge violation. The pushed word is the uniform
