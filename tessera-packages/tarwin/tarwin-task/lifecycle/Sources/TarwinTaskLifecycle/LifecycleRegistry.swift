@@ -1296,10 +1296,14 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     releaseMemory(of: token, queueRetryOnFailure: true)
   }
 
-  /// The live generation and pinned task-space process `koid` names, for a
-  /// host that must wait for exactly the termination it starts.
+  /// The live generation and task-space process `koid` names. This proof is
+  /// meaningful only inside the object space's read epoch: the epoch keeps
+  /// the fixed process slot from being recycled if termination finishes
+  /// concurrently, while the lifecycle gate proves that recycling has not
+  /// already happened. `terminateForMemory` composes exactly those two edges;
+  /// no caller may use the bare process address after leaving the epoch.
   @_semantics("tarwin.context.any")
-  public mutating func terminationTarget(
+  private func terminationTarget(
     forKoid koid: UInt64
   ) -> (token: LifecycleProcessToken, process: UnsafeMutablePointer<ProcessCallState>)? {
     gate.lock()
@@ -1313,8 +1317,28 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return unsafe (LifecycleProcessToken(slot: slot, generation: generation), process)
   }
 
+  /// Jetsam attribution plus the exact generation token the host waits on.
+  /// Lookup and the task-space termination attempt run in one object-space
+  /// read epoch. If the process exits first, its fixed slot can be retired but
+  /// cannot be recycled beneath this attempt; `terminate` then loses the
+  /// first-claimant race instead of hitting a later occupant (Tarwin §11.5).
+  // Invariant: `tasks` is the kernel's pinned task space and `machine.cpuSlot`
+  // is the current CPU's epoch-reader slot.
+  @_semantics("tarwin.context.any")
+  func terminateForMemoryWithToken<M: CallMachine>(
+    _ koid: UInt64, reason: JetsamReason, tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
+  ) -> (accepted: Bool, token: LifecycleProcessToken)? {
+    let space = unsafe tasks.pointee.space
+    return unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) { () -> (accepted: Bool, token: LifecycleProcessToken)? in
+      guard let target = terminationTarget(forKoid: koid) else { return nil }
+      let accepted = unsafe tasks.pointee.terminate(
+        target.process, cause: TaskExit(.outOfMemory, code: Int64(reason.rawValue)), machine: machine)
+      return (accepted: accepted, token: target.token)
+    }
+  }
+
   /// Jetsam bridge: prove the koid names a live process in this generation,
-  /// then terminate the pinned task-space object as `outOfMemory` (Tarwin
+  /// then terminate exactly that process generation as `outOfMemory` (Tarwin
   /// §11.5). False when the process is already exiting or retired.
   // Invariant: `tasks` is the kernel's pinned task space.
   @_semantics("tarwin.context.any")
@@ -1322,9 +1346,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   public mutating func terminateForMemory<M: CallMachine>(
     _ koid: UInt64, reason: JetsamReason, tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
   ) -> Bool {
-    guard let target = unsafe terminationTarget(forKoid: koid) else { return false }
-    return unsafe tasks.pointee.terminate(
-      target.process, cause: TaskExit(.outOfMemory, code: Int64(reason.rawValue)), machine: machine)
+    guard let outcome = unsafe terminateForMemoryWithToken(
+      koid, reason: reason, tasks: tasks, machine: machine)
+    else { return false }
+    return outcome.accepted
   }
 
   /// Whether pressure retirement has completed for this exact generation.
