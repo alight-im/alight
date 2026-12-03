@@ -550,3 +550,14 @@ final class Smmuv3Tests: XCTestCase {
     XCTAssertLessThan(large, small * 4 + 5_000_000)
   }
 }
+
+extension Smmuv3Tests {
+  func testServesTheKernelDmaPathAsATranslation() {
+    let (machine, unit, m, r) = started()
+    var translation = Smmuv3Translation(unit: unit, registers: r, memory: m)
+    XCTAssertEqual(translation.deviceCaches, unit.ats)
+    checkDmaTranslation(&translation, requesters: (0x42, 0x43), exactDirections: false) {
+      machine.reach($0, $1, write: $2)
+    }
+  }
+}

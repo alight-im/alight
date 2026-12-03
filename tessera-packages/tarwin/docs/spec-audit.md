@@ -6255,6 +6255,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the group retires the mappings before unpinning and before reset
   (`kernel/Tests/TarwinDeviceKernelTests/DmaTests.swift`). The model
   behind those tests is the test board's, not an IOMMU.
+  Narrowed by DV-107: `IommuDma`
+  (`kernel/Sources/TarwinDeviceKernel/IommuDma.swift`) is a
+  `DeviceDmaHardware` over any of the four backends through
+  `DmaTranslation` (`Sources/TarwinDevice/DmaTranslation.swift`), with
+  `IommuDomains` holding a domain per group and `IommuTeardown` blocking
+  the group's requesters after reset. The device calls now run over the
+  kernel's RISC-V IOMMU driver against an emulated unit, and what a device
+  reaches is read from that unit's walk
+  (`kernel/Tests/TarwinDeviceKernelTests/IommuDmaTests.swift`); each
+  backend's adapter is checked against its own emulated walk
+  (`testServesTheKernelDmaPathAsATranslation` in
+  `tests/TarwinDeviceTests/{Smmuv3,VtdScalable,AmdVi,RiscvIommu}.swift`).
+  Still open here: `DmaMemoryPins`, the boundary to `tarwin-mm`, has no
+  conformer outside tests; legacy-mode VT-d (`VtdDomain`) has no
+  `DmaTranslation` adapter; and no kernel composes any of it.
   Narrowed by DV-099: the slot carries its `Interrupt` objects;
   `KernelDeviceContext` conforms to `InterruptsCallContext` and
   `InterruptCallContext`, so `DeviceSlot.interrupts`,
@@ -6307,7 +6322,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   would keep two records of who holds a page.
   Still open: the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
-  `teardown`, `isolate`, `dma`, `interrupts`) is supplied only by the package's tests; no linked kernel
+  `teardown`, `isolate`, `interrupts`) is supplied only by the package's tests (`dma` and the
+  requester half of `isolate` and `teardown` have `IommuDma`, `IommuDomains.attach` and
+  `IommuTeardown` since DV-107, over memory pins only tests supply); no linked kernel
   constructs the space; and no system call creates a slot (open
   question 14).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.

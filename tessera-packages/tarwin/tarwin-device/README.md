@@ -246,6 +246,20 @@ is retried. Revoking the group retires every mapping the same way after the
 composition has stopped the group's requesters and before the reset. A space
 built with the initializer that takes no DMA storage has no domains.
 
+`IommuDma` (DV-107) is the `DeviceDmaHardware` for a machine with a
+translation unit. It runs over any backend through `DmaTranslation`
+(`Smmuv3Translation`, `VtdScalableTranslation`, `AmdViTranslation`,
+`RiscvIommuTranslation`) and over `DmaMemoryPins`, which the memory manager
+supplies. `IommuDomains` keeps one domain per group in storage the
+composition pins: `attach` from `DeviceCallMachine.isolate` binds the
+group's requester IDs to its domain, `IommuTeardown` around the
+composition's `GroupTeardown` blocks them again after the reset, and
+`forget` returns the record when the group leaves the machine. Size the
+records to at most the unit's domain identifiers, the requester storage to
+a whole multiple of the records, and the index to a power of two of at
+least twice the records. A mapping, a retirement and a lease cost the same
+however many groups are attached.
+
 The cost of a mapping does not depend on how many devices are assigned. It
 does scan the mappings of its own domain, which `mappingsPerSlot` bounds, and
 pinning and mapping run under the one device lock.

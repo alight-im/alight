@@ -157,7 +157,7 @@ extension Host {
 
   func settleAll() {
     var teardown = teardown()
-    var dma = BoardDma(board: board)
+    var dma = HostDma(board: board)
     var doorbells = BoardDoorbells(board: board)
     devices.pointee.settle(
       limit: 1 << 20, cpu: 0, teardown: &teardown, dma: &dma, doorbells: &doorbells,

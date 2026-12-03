@@ -93,6 +93,10 @@ final class Board: @unchecked Sendable {
   var aperture = DeviceRange(base: 0x10_0000, length: 1 << 30)
   var dmaRecords: [String] = []
   var refusePin = false
+  /// A translation unit behind the groups (`IommuBoard.swift`): when set,
+  /// isolation, DMA and the reset step go through the kernel's own unit
+  /// driver instead of the tables above.
+  var iommu: BoardIommu?
   private var nextPin: UInt64 = 1
   private var random: UInt64 = 0x9e37_79b9_7f4a_7c15
 
@@ -106,13 +110,13 @@ final class Board: @unchecked Sendable {
       }
     }
   }
-  fileprivate func nextRandom() -> UInt64 {
+  func nextRandom() -> UInt64 {
     note {
       $0.random = $0.random &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
       return $0.random ^ ($0.random >> 29)
     }
   }
-  fileprivate func pin(memory: UInt64, span: DmaSpan) -> UInt64 {
+  func pin(memory: UInt64, span: DmaSpan) -> UInt64 {
     note {
       guard !$0.refusePin else { return 0 }
       let token = $0.nextPin
@@ -183,7 +187,7 @@ final class Board: @unchecked Sendable {
       return true
     }
   }
-  fileprivate func step(_ name: String) -> Bool {
+  func step(_ name: String) -> Bool {
     note {
       $0.teardown.append(name)
       return !$0.stuck.contains(name)
@@ -433,6 +437,20 @@ struct BoardTeardown: GroupTeardown {
     return true
   }
   mutating func retireDma(group: UInt64) -> Bool { board.step("dma-\(group)") }
+  mutating func reset(group: UInt64) -> Bool {
+    guard let iommu = board.note({ $0.iommu }) else { return board.step("reset-\(group)") }
+    var teardown = IommuTeardown(
+      inner: BoardReset(board: board), domains: iommu.domains, unit: iommu.unit)
+    return teardown.reset(group: group)
+  }
+}
+
+/// The reset of a group's devices on a board with a translation unit.
+struct BoardReset: GroupTeardown {
+  let board: Board
+  mutating func maskInterrupts(group: UInt64) -> Bool { true }
+  mutating func revokeMaps(group: UInt64) -> Bool { true }
+  mutating func retireDma(group: UInt64) -> Bool { true }
   mutating func reset(group: UInt64) -> Bool { board.step("reset-\(group)") }
 }
 
