@@ -5,6 +5,7 @@ public struct ArmInitialControlStack {
   // Check return addresses and push on calls. No explicit EL0 stores/pushes.
   public static let control: UInt64 = (1 << 10) | (1 << 5) | 1
 
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing ArmUserTranslation, shadow: Range<UInt64>, physical: UInt64,
     stackBytes: UInt64

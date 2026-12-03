@@ -16,6 +16,7 @@ public let armCacheMair: UInt64 = 0x0000_0000_0444_00ff
 public let armTaggedCacheMair: UInt64 = 0x0000_00f0_0444_00ff
 public let armTaggedMemoryAttrIndex: UInt64 = 4
 
+@_semantics("tarwin.context.any")
 public func armCacheAttrIndex(_ policy: MemoryCachePolicy) -> UInt64 {
   switch policy {
   case .writeBack: return 0
@@ -29,6 +30,7 @@ public func armCacheAttrIndex(_ policy: MemoryCachePolicy) -> UInt64 {
 // addresses. Reject LPA2 rather than ignoring descriptor bits repurposed by
 // that translation regime. The cache policy selects the MAIR index in
 // descriptor bits [4:2].
+@_semantics("tarwin.context.any")
 public func armUserPageCached(
   _ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool, cachePolicy: MemoryCachePolicy
 ) -> UInt64 {
@@ -40,6 +42,7 @@ public func armUserPageCached(
 }
 
 // MAIR index 0 = normal WB form of armUserPageCached.
+@_semantics("tarwin.context.any")
 public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
   armUserPageCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
 }
@@ -49,6 +52,7 @@ public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) ->
 /// valid base policy is write-back and the AttrIndx field is replaced with
 /// the tagged-memory index. This constructor performs no MTE feature proof;
 /// composition must require machine-wide FEAT_MTE2 before publishing it.
+@_semantics("tarwin.context.any")
 public func armUserTaggedPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
   let page = armUserPage(pa, write: write, execute: execute, lpa2: lpa2)
   guard page != 0 else { return 0 }
@@ -58,6 +62,7 @@ public func armUserTaggedPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bo
 /// Whether a published leaf is a tagged-normal-memory translation. This is
 /// deliberately independent of cache-policy matching: index four has different
 /// tag-storage side effects and is never interchangeable with ordinary WB.
+@_semantics("tarwin.context.any")
 public func armStageOneLeafIsTaggedMemory(_ leaf: UInt64) -> Bool {
   leaf & 1 != 0 && (leaf >> 2) & 7 == armTaggedMemoryAttrIndex
 }
@@ -79,6 +84,7 @@ public let armContiguous2MiBPageCount = 128
 /// user-accessible or device-memory form exists. Physical frame zero is a
 /// legitimate frame here: unlike a null optional address, a valid descriptor
 /// remains nonzero because its type and attribute bits are set.
+@_semantics("tarwin.context.any")
 public func armKernelDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
   if pa & (armBlock64GiBSize - 1) != 0 || pa >= UInt64(1) << 48
     || pa > (UInt64(1) << 48) - armBlock64GiBSize
@@ -91,6 +97,7 @@ public func armKernelDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
 /// requires; the permissions remain privileged read-write/non-executable and
 /// composition may publish it only after machine-wide MTE proof and tagged
 /// MAIR/TCR programming.
+@_semantics("tarwin.context.any")
 public func armKernelTaggedDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
   let block = armKernelDirectMapBlock64GiB(pa)
   guard block != 0 else { return 0 }
@@ -104,6 +111,7 @@ public func armKernelTaggedDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
 /// the guarded-page bit for executable mappings, as it does for pages. LPA2
 /// remains rejected because its output-address bits repurpose upper descriptor
 /// bits that this encoding must never guess at.
+@_semantics("tarwin.context.any")
 public func armUserBlock32MiBCached(
   _ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool, cachePolicy: MemoryCachePolicy
 ) -> UInt64 {
@@ -116,6 +124,7 @@ public func armUserBlock32MiBCached(
 }
 
 /// MAIR index 0 = normal WB form of armUserBlock32MiBCached.
+@_semantics("tarwin.context.any")
 public func armUserBlock32MiB(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
   armUserBlock32MiBCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
 }
@@ -123,6 +132,7 @@ public func armUserBlock32MiB(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bo
 /// Tagged-normal-write-back form of the 32 MiB user block. Its permission,
 /// shareability and contiguity fields are exactly those of the ordinary WB
 /// block; only AttrIndx selects the tagged memory type.
+@_semantics("tarwin.context.any")
 public func armUserTaggedBlock32MiB(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
   let block = armUserBlock32MiB(pa, write: write, execute: execute, lpa2: lpa2)
   guard block != 0 else { return 0 }
@@ -136,6 +146,7 @@ public func armUserTaggedBlock32MiB(_ pa: UInt64, write: Bool, execute: Bool, lp
 /// mismatched memory attributes for one physical page are architecturally
 /// unpredictable. Non-leaf or non-memory descriptors are not translations of
 /// object pages and never match.
+@_semantics("tarwin.context.any")
 public func armUserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCachePolicy) -> Bool {
   // Valid block descriptors end in 0b01 and valid page descriptors in 0b11;
   // both are leaf memory translations and carry AttrIndx in the same bits.
@@ -144,6 +155,7 @@ public func armUserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCac
 }
 
 // 48-bit VA: the first level has one index bit, not the sign-extension bits.
+@_semantics("tarwin.context.any")
 public func armWalkIndex(_ va: UInt64, level: UInt8) -> UInt64 {
   if level > 3 { return 2048 }
   return (va >> (14 + (3 - UInt64(level)) * 11)) & (level == 0 ? 1 : 2047)

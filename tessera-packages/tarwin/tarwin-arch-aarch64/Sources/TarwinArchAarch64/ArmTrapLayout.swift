@@ -32,6 +32,7 @@ public enum ArmPerCPUExceptionLayout {
   public static let userGCSActive: UInt64 = 1
 }
 
+@_semantics("tarwin.context.any")
 private func userWordSpan(_ address: UInt64, _ range: Range<UInt64>, _ count: Int) -> Bool {
   count > 0 && address & 7 == 0 && range.lowerBound >= 1 << 32 && range.upperBound <= 1 << 47
     && range.contains(address) && UInt64(count) <= (range.upperBound - address) / 8
@@ -40,6 +41,11 @@ private func userWordSpan(_ address: UInt64, _ range: Range<UInt64>, _ count: In
 /// Untagged W1 syscall tail. Hold the current process and its map stable;
 /// load must use the VHE unprivileged instruction and its exact fault fixup.
 /// No caller-supplied address is dereferenced as a kernel pointer.
+// Invariant: `out` is the base of `words`, checked non-nil, and `i`, `j` come
+// from `words.indices`, so `out + i` and `out[j]` stay inside the caller's
+// buffer. The user address is only passed to `load` as an integer, never
+// dereferenced here.
+@_semantics("tarwin.context.any")
 @unsafe public func copyArmUserWords(
   from address: UInt64, range: Range<UInt64>,
   into words: UnsafeMutableBufferPointer<UInt64>,
@@ -48,8 +54,8 @@ private func userWordSpan(_ address: UInt64, _ range: Range<UInt64>, _ count: In
   guard let out = words.baseAddress, userWordSpan(address, range, words.count)
   else { return false }
   for i in words.indices {
-    if !load(address + UInt64(i) * 8, out + i) {
-      for j in words.indices { out[j] = 0 }
+    if unsafe !load(address + UInt64(i) * 8, out + i) {
+      for j in words.indices { unsafe out[j] = 0 }
       return false
     }
   }
@@ -58,13 +64,18 @@ private func userWordSpan(_ address: UInt64, _ range: Range<UInt64>, _ count: In
 
 /// Copy only initialized public result words. A later fault does not undo
 /// a completed store; the caller must report failure, not a complete result.
+// Invariant: `i` comes from `words.indices`; the caller of this `@unsafe`
+// function vouches that `words` is initialized. The user address is only passed
+// to `store` as an integer.
+@_semantics("tarwin.context.any")
 @unsafe public func writeArmUserWords(
   to address: UInt64, range: Range<UInt64>, from words: UnsafeBufferPointer<UInt64>,
   store: (UInt64, UInt64) -> Bool
 ) -> Bool {
-  guard words.baseAddress != nil, userWordSpan(address, range, words.count) else { return false }
+  guard unsafe words.baseAddress != nil, userWordSpan(address, range, words.count)
+  else { return false }
   for i in words.indices {
-    guard store(address + UInt64(i) * 8, words[i]) else { return false }
+    guard unsafe store(address + UInt64(i) * 8, words[i]) else { return false }
   }
   return true
 }

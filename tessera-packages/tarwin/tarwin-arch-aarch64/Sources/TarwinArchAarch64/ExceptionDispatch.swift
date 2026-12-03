@@ -37,6 +37,7 @@ public enum ArmExceptionDisposition: Equatable, Sendable {
   case kernelPanic
 }
 
+@_semantics("tarwin.context.any")
 private func armLowerA64SyncDisposition(
   _ syndrome: ArmExceptionSyndrome
 ) -> ArmExceptionDisposition {
@@ -81,6 +82,7 @@ private func armLowerA64SyncDisposition(
 /// Classify one architectural exception slot and syndrome without allocating
 /// or consulting mutable global state. The frame still owns exact registers;
 /// this result says which kernel path may consume them.
+@_semantics("tarwin.context.any")
 public func armExceptionDisposition(
   slot: ArmExceptionVectorSlot,
   syndrome: ArmExceptionSyndrome,

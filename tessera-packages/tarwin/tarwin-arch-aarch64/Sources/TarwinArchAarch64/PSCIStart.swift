@@ -1,11 +1,13 @@
 /// PSCI CPU_ON/CPU_OFF use the MPIDR affinity fields, not the raw register.
 /// AArch64 MPIDR_EL1 also carries control bits (notably bit 31), so accepting
 /// a raw value here would reject every CPU read directly from hardware.
+@_semantics("tarwin.context.any")
 public func armPSCIAffinityID(rawMPIDR: UInt64) -> UInt64 {
   rawMPIDR & 0x0000_00ff_00ff_ffff
 }
 
 /// True when a value contains only the four PSCI affinity fields.
+@_semantics("tarwin.context.any")
 public func armPSCIAffinityIDIsValid(_ affinity: UInt64) -> Bool {
   affinity & ~UInt64(0x0000_00ff_00ff_ffff) == 0
 }
@@ -15,6 +17,7 @@ public func armPSCIAffinityIDIsValid(_ affinity: UInt64) -> Bool {
 /// SMC/HVC calling-convention bit, not the width of every argument.
 public enum ArmPSCIFunctionID: UInt32, Sendable {
   /// SMCCC calling-convention bit 30: zero is SMC32 and one is SMC64.
+  @_semantics("tarwin.context.any")
   public var is64Bit: Bool { rawValue & 0x4000_0000 != 0 }
 
   case version = 0x8400_0000
@@ -46,6 +49,7 @@ public enum ArmPSCIFunctionID: UInt32, Sendable {
 public struct ArmPSCIVersion: Equatable, Sendable {
   public let rawValue: UInt32
 
+  @_semantics("tarwin.context.any")
   public init?(returnWord: UInt64) {
     guard returnWord <= UInt64(UInt32.max) else { return nil }
     let raw = UInt32(returnWord)
@@ -54,6 +58,7 @@ public struct ArmPSCIVersion: Equatable, Sendable {
     rawValue = raw
   }
 
+  @_semantics("tarwin.context.any")
   public init?(major: UInt16, minor: UInt16) {
     // Version major 0x8000 or above would alias a negative error in the w0
     // encoding and is therefore not a valid architectural version value.
@@ -61,12 +66,15 @@ public struct ArmPSCIVersion: Equatable, Sendable {
     rawValue = UInt32(major) << 16 | UInt32(minor)
   }
 
+  @_semantics("tarwin.context.any")
   public var major: UInt16 { UInt16(rawValue >> 16) }
+  @_semantics("tarwin.context.any")
   public var minor: UInt16 { UInt16(rawValue & 0xffff) }
 
   /// Tarwin §5.1 makes PSCI 1.1 mandatory. Later major versions are accepted
   /// only because the PSCI contract is backward compatible; a pre-1.1
   /// interface is unsupported hardware evidence.
+  @_semantics("tarwin.context.any")
   public var supportsTarwin: Bool {
     major > 1 || (major == 1 && minor >= 1)
   }
@@ -91,6 +99,7 @@ public enum ArmPSCIError: Equatable, Sendable {
   case invalidAddress
   case unknown(Int64)
 
+  @_semantics("tarwin.context.any")
   public init(rawValue: Int64) {
     switch rawValue {
     case -1: self = .notSupported
@@ -112,6 +121,7 @@ public enum ArmPSCIStatus: Equatable, Sendable {
   case failure(ArmPSCIError)
 }
 
+@_semantics("tarwin.context.any")
 private func armPSCISignedReturn(_ word: UInt64, is64Bit: Bool) -> Int64? {
   if is64Bit { return Int64(bitPattern: word) }
   // A 32-bit architectural result is returned in W0. Nonzero upper X0 bits
@@ -125,6 +135,7 @@ private func armPSCISignedReturn(_ word: UInt64, is64Bit: Bool) -> Int64? {
 /// not a caller preference: negative errors are 64-bit signed for SMC64 and
 /// 32-bit signed in W0 for SMC32. Positive values are invalid for these
 /// operations and fail closed as malformed firmware responses.
+@_semantics("tarwin.context.any")
 public func armPSCIDecodeStatusReturn(_ word: UInt64, is64Bit: Bool) -> ArmPSCIStatus? {
   guard let signed = armPSCISignedReturn(word, is64Bit: is64Bit) else { return nil }
   if signed == 0 { return .success }
@@ -145,6 +156,7 @@ public enum ArmPSCIAffinityInfoResult: Equatable, Sendable {
 
 /// Decode AFFINITY_INFO exactly. Values above ON_PENDING are reserved, not a
 /// fourth state, and must not be interpreted by power or hotplug composition.
+@_semantics("tarwin.context.any")
 public func armPSCIDecodeAffinityInfoReturn(_ word: UInt64, is64Bit: Bool) -> ArmPSCIAffinityInfoResult? {
   guard let signed = armPSCISignedReturn(word, is64Bit: is64Bit) else { return nil }
   if signed < 0 { return .failure(ArmPSCIError(rawValue: signed)) }
@@ -164,6 +176,7 @@ public enum ArmPSCIFeatureAvailability: Equatable, Sendable {
 /// Decode PSCI_FEATURES. NOT_SUPPORTED is a defined negative answer rather
 /// than a transport failure; every other negative value is an error and every
 /// nonnegative word is supported-function evidence with its exact bits.
+@_semantics("tarwin.context.any")
 public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailability? {
   guard let signed = armPSCISignedReturn(word, is64Bit: false) else { return nil }
   if signed == -1 { return .notSupported }
@@ -173,9 +186,11 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_psci_smc")
+  @_semantics("tarwin.context.any")
   private func smc(_ fid: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64
 
   @_extern(c, "tarwin_aarch64_wfi")
+  @_semantics("tarwin.context.any")
   private func psciWaitForInterrupt()
 
   /// Versioned PSCI 1.1-or-later client for Tarwin's EL2 host. Tarwin runs
@@ -189,6 +204,7 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
 
     /// Read and admit the firmware version. Construction performs no probing
     /// beyond PSCI_VERSION and does not mutate firmware or CPU power state.
+    @_semantics("tarwin.context.any")
     public init?() {
       guard let version = ArmPSCIVersion(
         returnWord: smc(UInt64(ArmPSCIFunctionID.version.rawValue), 0, 0, 0)),
@@ -200,6 +216,7 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
     /// Query exact support for one standard function. The result is only
     /// firmware evidence; power policy still decides whether an optional
     /// operation is appropriate for this machine.
+    @_semantics("tarwin.context.any")
     public func featureAvailability(
       _ function: ArmPSCIFunctionID
     ) -> ArmPSCIFeatureAvailability? {
@@ -210,6 +227,7 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
     /// Query an individual CPU at lowest affinity level zero. The affinity
     /// operand contains Aff0...Aff3 only; raw MPIDR control bits are rejected
     /// before the firmware call rather than interpreted as a different CPU.
+    @_semantics("tarwin.context.any")
     public func affinityState(affinity: UInt64) -> ArmPSCIAffinityInfoResult? {
       guard armPSCIAffinityIDIsValid(affinity) else { return nil }
       return armPSCIDecodeAffinityInfoReturn(
@@ -221,6 +239,7 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
     /// the entry point, stack and boot data until the enumerated secondary has
     /// reported its state. Accepted is not online: CPU_ON success means only
     /// that firmware accepted the transition.
+    @_semantics("tarwin.context.any")
     public func startCPU(
       affinity: UInt64, bootAffinity: UInt64, physicalEntry: UInt64, context: UInt64
     ) -> Bool {
@@ -238,6 +257,7 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
     /// this function returns only the exact rejection error. If broken
     /// firmware returns success or a malformed positive response, the CPU
     /// parks in WFI rather than resuming through a missing power transition.
+    @_semantics("tarwin.context.any")
     @unsafe public func stopCurrentCPU() -> ArmPSCIError {
       let result = smc(UInt64(ArmPSCIFunctionID.cpuOff.rawValue), 0, 0, 0)
       if case .failure(let error) = armPSCIDecodeStatusReturn(
@@ -253,6 +273,7 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
   /// control of online/offline transitions. `affinity` is the value returned
   /// by `armPSCIAffinityID(rawMPIDR:)`. An OFF result is local to this query;
   /// CPU_ON also checks PSCI's return code.
+  @_semantics("tarwin.context.any")
   public func armSMCCPUIsOff(affinity: UInt64) -> Bool {
     guard armPSCIAffinityIDIsValid(affinity), let client = ArmPSCIClient()
     else { return false }
@@ -262,6 +283,7 @@ public func armPSCIDecodeFeaturesReturn(_ word: UInt64) -> ArmPSCIFeatureAvailab
   /// The boot owner reserves the entry point, stack and boot data until
   /// the enumerated secondary has reported its state. Both CPU arguments are
   /// PSCI affinity IDs, not raw MPIDR values. Accepted != online.
+  @_semantics("tarwin.context.any")
   public func startOffArmSMCCPU(
     affinity: UInt64, bootAffinity: UInt64, physicalEntry: UInt64, context: UInt64
   ) -> Bool {

@@ -19,13 +19,16 @@ public struct ArmKernelThreadStack: Sendable {
   public let stackPhysical: Range<UInt64>
   public let shadowPhysical: Range<UInt64>
 
+  @_semantics("tarwin.context.any")
   public var stackTop: UInt64 { stack.upperBound }
   /// Initial GCSPR value: the last eight-byte slot of the shadow storage.
   /// The context initializer writes the first return target there. After the
   /// first return the pointer becomes `shadow.upperBound`, the empty initial
   /// high-water mark; subsequent calls push downward in the normal GCS order.
+  @_semantics("tarwin.context.any")
   public var initialShadowPointer: UInt64 { shadow.upperBound - 8 }
 
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing ArmKernelTranslation,
     stackVA: UInt64, stackPA: UInt64,

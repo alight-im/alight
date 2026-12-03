@@ -15,12 +15,14 @@
 
 extension ArmGICITSTyper {
   /// GITS_TYPER.CIL: when set, collection identifiers are the full 16 bits.
+  @_semantics("tarwin.context.any")
   public var collectionIDLimit16: Bool { rawValue & (UInt64(1) << 36) != 0 }
 
   /// Implemented collection identifier width in bits, applying the
   /// architectural CIL rule. A hardware-collection implementation still
   /// reports its width here; whether a given collection is memory- or
   /// hardware-backed is a placement decision of the composition.
+  @_semantics("tarwin.context.any")
   public var collectionIDBits: UInt8 {
     if collectionIDLimit16 { return 16 }
     return UInt8((rawValue >> 32) & 0xf) + 1
@@ -28,7 +30,9 @@ extension ArmGICITSTyper {
 
   /// GICv4.1 forms of the vPE commands. Tarwin's physical-MSI path does not
   /// depend on them, but they decide which command encodings even exist.
+  @_semantics("tarwin.context.any")
   public var supportsVMOVP: Bool { rawValue & (UInt64(1) << 37) != 0 }
+  @_semantics("tarwin.context.any")
   public var supportsVMAPP: Bool { rawValue & (UInt64(1) << 40) != 0 }
 }
 
@@ -44,6 +48,7 @@ public struct ArmGICITSCapabilities: Equatable, Sendable {
   public let collectionIDBits: UInt8
   public let targetsArePhysicalAddresses: Bool
 
+  @_semantics("tarwin.context.any")
   public init?(typer: ArmGICITSTyper) {
     guard typer.supportsPhysicalLPIs else { return nil }
     deviceIDBits = typer.deviceIDBits
@@ -52,14 +57,17 @@ public struct ArmGICITSCapabilities: Equatable, Sendable {
     targetsArePhysicalAddresses = typer.targetsArePhysicalAddresses
   }
 
+  @_semantics("tarwin.context.any")
   public func deviceIDFits(_ device: UInt32) -> Bool {
     deviceIDBits >= 32 || device < (UInt32(1) << deviceIDBits)
   }
 
+  @_semantics("tarwin.context.any")
   public func eventIDFits(_ event: UInt32) -> Bool {
     interruptIDBits >= 32 || event < (UInt32(1) << interruptIDBits)
   }
 
+  @_semantics("tarwin.context.any")
   public func collectionFits(_ collection: UInt16) -> Bool {
     collectionIDBits >= 16 || collection < (UInt16(1) << collectionIDBits)
   }
@@ -81,6 +89,7 @@ public enum ArmGICITSTarget: Equatable, Sendable {
 }
 
 /// GICR_TYPER processor-number field, the input of a PTA=0 ITS target.
+@_semantics("tarwin.context.any")
 public func armGICRedistributorProcessorNumber(_ typer: UInt64) -> UInt16 {
   UInt16((typer >> 8) & 0xffff)
 }
@@ -91,6 +100,7 @@ public func armGICRedistributorProcessorNumber(_ typer: UInt64) -> UInt16 {
 /// frames are 64 KiB aligned. Processor numbers occupy bits [31:16]: the
 /// architectural field is the low 16 bits of the target field that begins at
 /// command bit 16.
+@_semantics("tarwin.context.any")
 public func armGICITSTargetField(_ target: ArmGICITSTarget) -> UInt64? {
   switch target {
   case .physical(let address):
@@ -101,6 +111,7 @@ public func armGICITSTargetField(_ target: ArmGICITSTarget) -> UInt64? {
   }
 }
 
+@_semantics("tarwin.context.any")
 private func armGICITSTargetMatches(
   _ target: ArmGICITSTarget, capabilities: ArmGICITSCapabilities
 ) -> Bool {
@@ -117,6 +128,7 @@ extension ArmITSCommand {
   /// DeviceID width and the declared EventID width does not exceed what the
   /// ITS accepts. A wider declaration is not a smaller table — it is a
   /// device whose untranslatable events the software pretended away.
+  @_semantics("tarwin.context.any")
   public static func validatedMapDevice(
     device: UInt32, interruptTranslationTablePhysical: UInt64, entriesLog2: UInt8,
     valid: Bool, capabilities: ArmGICITSCapabilities
@@ -132,6 +144,7 @@ extension ArmITSCommand {
   /// physical LPI numerically equal to the event ID. Tarwin's MSI allocation
   /// does not rely on event-equals-LPI coincidence, but the encoding is
   /// architectural and exact.
+  @_semantics("tarwin.context.any")
   public static func validatedMapInterrupt(
     device: UInt32, event: UInt32, collection: UInt16,
     capabilities: ArmGICITSCapabilities
@@ -149,6 +162,7 @@ extension ArmITSCommand {
   /// MAPC validated against the machine: collection width exact and target
   /// form matching GITS_TYPER.PTA. Mixing the forms is architecturally
   /// meaningless rather than a narrower mapping, so it is unrepresentable.
+  @_semantics("tarwin.context.any")
   public static func validatedMapCollection(
     collection: UInt16, target: ArmGICITSTarget, valid: Bool,
     capabilities: ArmGICITSCapabilities
@@ -166,6 +180,7 @@ extension ArmITSCommand {
   /// MAPTI validated against the machine. The physical ID must be an
   /// architectural LPI; whether it fits the machine's implemented LPI width
   /// is proved when the LPI property table is sized, not here.
+  @_semantics("tarwin.context.any")
   public static func validatedMapEvent(
     device: UInt32, event: UInt32, physicalInterrupt: UInt32, collection: UInt16,
     capabilities: ArmGICITSCapabilities
@@ -180,6 +195,7 @@ extension ArmITSCommand {
   /// MOVI validated against the machine: retargeting one mapped interrupt to
   /// another collection without changing its physical LPI is the §18.2 CPU
   /// placement mechanism for a driver whose threads migrate.
+  @_semantics("tarwin.context.any")
   public static func validatedMoveInterrupt(
     device: UInt32, event: UInt32, collection: UInt16,
     capabilities: ArmGICITSCapabilities
@@ -193,6 +209,7 @@ extension ArmITSCommand {
   /// INT validated against the machine. Generating a mapped interrupt through
   /// the translator is the architectural injection form; Tarwin never invents
   /// a non-architectural one for §18.2's bound-interrupt test path.
+  @_semantics("tarwin.context.any")
   public static func validatedInterrupt(
     device: UInt32, event: UInt32, capabilities: ArmGICITSCapabilities
   ) -> ArmITSCommand? {
@@ -202,6 +219,7 @@ extension ArmITSCommand {
   }
 
   /// CLEAR validated against the machine.
+  @_semantics("tarwin.context.any")
   public static func validatedClear(
     device: UInt32, event: UInt32, capabilities: ArmGICITSCapabilities
   ) -> ArmITSCommand? {
@@ -213,6 +231,7 @@ extension ArmITSCommand {
   /// DISCARD validated against the machine. Teardown order — mask at the
   /// device, complete the bound Interrupt object, then discard — is
   /// composition policy; this is only the exact final command.
+  @_semantics("tarwin.context.any")
   public static func validatedDiscard(
     device: UInt32, event: UInt32, capabilities: ArmGICITSCapabilities
   ) -> ArmITSCommand? {
@@ -225,6 +244,7 @@ extension ArmITSCommand {
   /// carries only device and event; the collection is whatever the mapping
   /// names, which is exactly why stale-cache invalidation cannot be directed
   /// at the wrong CPU by a retarget in flight.
+  @_semantics("tarwin.context.any")
   public static func validatedInvalidate(
     device: UInt32, event: UInt32, capabilities: ArmGICITSCapabilities
   ) -> ArmITSCommand? {
@@ -234,6 +254,7 @@ extension ArmITSCommand {
   }
 
   /// INVALL validated against the machine.
+  @_semantics("tarwin.context.any")
   public static func validatedInvalidateAll(
     collection: UInt16, capabilities: ArmGICITSCapabilities
   ) -> ArmITSCommand? {
@@ -245,6 +266,7 @@ extension ArmITSCommand {
   /// operation as visible to interrupt delivery only after the matching SYNC
   /// has retired, which is what makes §18.2's acknowledge/mask/complete
   /// ordering exact across MSI translation.
+  @_semantics("tarwin.context.any")
   public static func validatedSynchronize(
     target: ArmGICITSTarget, capabilities: ArmGICITSCapabilities
   ) -> ArmITSCommand? {
@@ -261,6 +283,7 @@ extension ArmITSCommand {
   /// redistributor bases; the command is architecturally undefined for a
   /// PTA=0 ITS, so the capabilities gate refuses it there rather than
   /// emitting bytes the silicon cannot interpret.
+  @_semantics("tarwin.context.any")
   public static func validatedMoveAll(
     from: ArmGICITSTarget, to: ArmGICITSTarget,
     capabilities: ArmGICITSCapabilities
@@ -284,6 +307,7 @@ extension ArmITSCommand {
 /// low five bits zero because commands are 32 bytes; bit 0 is the Retry flag
 /// the ITS reports on a backed-off read, never something software writes
 /// into an advancing tail.
+@_semantics("tarwin.context.any")
 public func armGICITSCommandWriterValue(byteOffset: UInt32, queueBytes: UInt32) -> UInt64? {
   guard queueBytes >= 32, queueBytes & 31 == 0, queueBytes <= 256 * 4096,
     byteOffset & 31 == 0, byteOffset < queueBytes
@@ -295,6 +319,7 @@ public func armGICITSCommandWriterValue(byteOffset: UInt32, queueBytes: UInt32) 
 /// occupies bits [19:5]. A reserved upper bit or a non-command-aligned low
 /// nibble makes the value unusable fail-closed because an implementation
 /// error report must never be mistaken for forward progress.
+@_semantics("tarwin.context.any")
 public func armGICITSCommandReaderValue(_ raw: UInt64) -> (byteOffset: UInt32, stalled: Bool)? {
   guard (raw & ~UInt64(0xf_ffff)) == 0, (raw & 0x1e) == 0 else { return nil }
   return (UInt32(raw & 0x000f_ffe0), raw & 1 != 0)
@@ -303,6 +328,7 @@ public func armGICITSCommandReaderValue(_ raw: UInt64) -> (byteOffset: UInt32, s
 /// Advance one command-queue byte offset by one 32-byte entry with wrap at
 /// the queue end. Returns nil for a malformed queue shape or a misaligned
 /// offset rather than silently corrupting the ring arithmetic.
+@_semantics("tarwin.context.any")
 public func armGICITSCommandQueueAdvance(byteOffset: UInt32, queueBytes: UInt32) -> UInt32? {
   guard queueBytes >= 32, queueBytes & 31 == 0, byteOffset & 31 == 0,
     byteOffset < queueBytes
@@ -316,6 +342,7 @@ public func armGICITSCommandQueueAdvance(byteOffset: UInt32, queueBytes: UInt32)
 /// so usable capacity is the whole queue minus one entry; the composition
 /// enforces that backpressure before writing and this helper only computes
 /// exact distances.
+@_semantics("tarwin.context.any")
 public func armGICITSCommandQueueFreeBytes(
   writer: UInt32, reader: UInt32, queueBytes: UInt32
 ) -> UInt32? {
@@ -341,6 +368,7 @@ public struct ArmGICITSTableBaseReadback: Equatable, Sendable {
   public let pages: UInt16
   public let physical: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(rawValue: UInt64) {
     valid = rawValue & (UInt64(1) << 63) != 0
     indirect = rawValue & (UInt64(1) << 62) != 0
@@ -366,11 +394,13 @@ public struct ArmGICITSTableBaseReadback: Equatable, Sendable {
   }
 
   /// Whole bytes of table memory the register describes.
+  @_semantics("tarwin.context.any")
   public var tableBytes: UInt64 { UInt64(pages) * pageSize.bytes }
 
   /// Number of entries the table holds at the read-back entry size, or nil
   /// when the read-back entry size exceeds the table itself — a malformed or
   /// hostile implementation, never a table Tarwin walks.
+  @_semantics("tarwin.context.any")
   public var entryCount: UInt64? {
     let bytes = tableBytes
     let size = UInt64(entrySize)
@@ -383,6 +413,7 @@ public struct ArmGICITSTableBaseReadback: Equatable, Sendable {
 /// an ITS accepting `deviceIDBits` can receive. The composition compares the
 /// allocation against the read-back `entryCount` and only then treats the
 /// table as covering every representable device.
+@_semantics("tarwin.context.any")
 public func armGICITSDeviceTableEntries(deviceIDBits: UInt8) -> UInt64 {
   UInt64(1) << min(deviceIDBits, 32)
 }

@@ -30,6 +30,7 @@ public enum ArmKernelPACKeyLayout {
   /// Validate the scalar shape of a key block about to be published into a
   /// secondary CPU handoff. Page ownership, lifetime and the physical
   /// contiguity of the block are boot-composition proofs.
+  @_semantics("tarwin.context.any")
   public static func validateHandoff(keysPhysical: UInt64) -> Bool {
     keysPhysical != 0 && keysPhysical & UInt64(handoffAlignment - 1) == 0
   }
@@ -37,10 +38,13 @@ public enum ArmKernelPACKeyLayout {
   /// A machine-wide key set whose eighty bytes are all zero is a derivation
   /// or copy failure, never valid key material. The entry shim applies the
   /// same reduction before installing anything.
+  // Invariant: `words.count >= 10` is checked first, so indices 0 through 9
+  // exist.
+  @_semantics("tarwin.context.any")
   public static func keyMaterialIsNonzero(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
     guard words.count >= 10 else { return false }
     var reduction: UInt64 = 0
-    for index in 0..<10 { reduction |= words[index] }
+    for index in 0..<10 { unsafe reduction |= words[index] }
     return reduction != 0
   }
 }
@@ -62,6 +66,7 @@ public enum ArmControlFlowSCTLR {
   /// True when a read-back SCTLR_EL2 value has every kernel control-flow bit
   /// the shim programs. Other bits are composition state and are not masked
   /// off here: callers compare the bits they own, never whole registers.
+  @_semantics("tarwin.context.any")
   public static func kernelControlFlowEnabled(in sctlr: UInt64) -> Bool {
     sctlr & kernelBits == kernelBits
   }
@@ -79,10 +84,12 @@ public enum ArmEnhancedPrivilegedAccessControl {
   /// Replace no baseline state: the optional bit is simply added to the exact
   /// current SCTLR_EL2 value read by composition. All other fields belong to
   /// their own validated control paths.
+  @_semantics("tarwin.context.any")
   public static func controlWrite(current: UInt64) -> UInt64 {
     current | epanBit
   }
 
+  @_semantics("tarwin.context.any")
   public static func enabled(in control: UInt64) -> Bool {
     control & epanBit != 0
   }
@@ -92,6 +99,7 @@ public enum ArmEnhancedPrivilegedAccessControl {
   /// Publish EPAN after the machine-wide FEAT_PAN3 intersection has been
   /// proven. Exact readback is required because writing a bit that does not
   /// exist on the implementation cannot be treated as admission evidence.
+  @_semantics("tarwin.context.any")
   public func armEnableEnhancedPrivilegedAccessNever(
     machineWideFeatures: ArmOptionalProcessorFeatures
   ) -> Bool {
@@ -123,6 +131,7 @@ public enum ArmKernelPACKeyDerivation {
 
   /// Per-output nonzero separation constant (hexadecimal digits of pi),
   /// matching the assembly macro invocations exactly.
+  @_semantics("tarwin.context.any")
   public static func separationConstant(at index: Int) -> UInt64? {
     switch index {
     case 0: 0x243F_6A88_85A3_08D3
@@ -140,6 +149,7 @@ public enum ArmKernelPACKeyDerivation {
   }
 
   /// Seed word index pair (a, b) for one output word, matching the assembly.
+  @_semantics("tarwin.context.any")
   public static func inputPair(at index: Int) -> (Int, Int)? {
     switch index {
     case 0: (0, 3)
@@ -157,6 +167,7 @@ public enum ArmKernelPACKeyDerivation {
   }
 
   @inline(never)
+  @_semantics("tarwin.context.any")
   private static func splitmix64Finalizer(_ input: UInt64) -> UInt64 {
     var z = input
     z = (z ^ (z &>> 30)) &* 0xBF58_476D_1CE4_E5B9
@@ -166,29 +177,35 @@ public enum ArmKernelPACKeyDerivation {
 
   /// Derive one output word. `seed` is the eight-word TBIB entropy seed and
   /// `outputIndex` selects APIA low through APGA high in storage order.
+  // Invariant: `seed.count >= 8` is checked first and `inputPair(at:)` returns
+  // indices below 8.
+  @_semantics("tarwin.context.any")
   public static func deriveWord(seed: UnsafeBufferPointer<UInt64>, outputIndex: Int) -> UInt64? {
     guard seed.count >= 8, outputIndex >= 0, outputIndex < outputWordCount,
       let (a, b) = inputPair(at: outputIndex),
       let separationConstant = separationConstant(at: outputIndex)
     else { return nil }
-    let input = seed[a] ^ seed[b] ^ separationConstant
+    let input = unsafe seed[a] ^ seed[b] ^ separationConstant
     return splitmix64Finalizer(input)
   }
 
   /// Derive the complete ten-word key block into caller-owned storage.
   /// Returns false without partial publication when either buffer is short
   /// or the seed is entirely zero, matching the shim's fail-closed rule.
+  // Invariant: `seed.count >= 8` and `out.count >= 10` are checked first, so
+  // `seed[0..<8]` and `out[0..<10]` exist.
+  @_semantics("tarwin.context.any")
   public static func derive(
     seed: UnsafeBufferPointer<UInt64>,
     into out: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
     guard seed.count >= 8, out.count >= 10 else { return false }
     var reduction: UInt64 = 0
-    for index in 0..<8 { reduction |= seed[index] }
+    for index in 0..<8 { unsafe reduction |= seed[index] }
     guard reduction != 0 else { return false }
     for index in 0..<10 {
-      guard let word = deriveWord(seed: seed, outputIndex: index) else { return false }
-      out[index] = word
+      guard let word = unsafe deriveWord(seed: seed, outputIndex: index) else { return false }
+      unsafe out[index] = word
     }
     return true
   }

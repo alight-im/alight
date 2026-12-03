@@ -1,26 +1,34 @@
 #if hasFeature(Embedded) && hasFeature(Extern) && arch(arm64) && os(none)
   @_extern(c, "tarwin_w1_switch_user_root")
+  @_semantics("tarwin.context.any")
   private func switchDirect(_ user: UInt64, _ host: UInt64) -> UInt32
   @_extern(c, "tarwin_w1_switch_user_root_tagged")
+  @_semantics("tarwin.context.any")
   private func switchDirectTagged(_ user: UInt64, _ host: UInt64) -> UInt32
   @_extern(c, "tarwin_w1_switch_guarded_root")
+  @_semantics("tarwin.context.any")
   private func switchGuarded(_ user: UInt64, _ host: UInt64) -> UInt32
   @_extern(c, "tarwin_w1_switch_guarded_root_tagged")
+  @_semantics("tarwin.context.any")
   private func switchGuardedTagged(_ user: UInt64, _ host: UInt64) -> UInt32
   @_extern(c, "tarwin_w1_switch_user_root_configured")
+  @_semantics("tarwin.context.any")
   private func switchDirectConfigured(
     _ user: UInt64, _ host: UInt64, _ tcr: UInt64, _ tcr2: UInt64,
     _ pir: UInt64, _ pire0: UInt64, _ mair: UInt64
   ) -> UInt32
   @_extern(c, "tarwin_w1_switch_guarded_root_configured")
+  @_semantics("tarwin.context.any")
   private func switchGuardedConfigured(
     _ user: UInt64, _ host: UInt64, _ tcr: UInt64, _ tcr2: UInt64,
     _ pir: UInt64, _ pire0: UInt64, _ mair: UInt64
   ) -> UInt32
   @_extern(c, "tarwin_w1_check_host_write")
+  @_semantics("tarwin.context.any")
   private func checkHostWrite(_ root: UInt64, _ virtual: UInt64, _ physical: UInt64) -> UInt32
 #endif
 
+@_semantics("tarwin.context.any")
 private func armRootSwitchWitnesses(
   layout: ArmPermissionLayout, configuration: ArmEL2TranslationConfiguration
 ) -> (tcr2: UInt64, pir: UInt64, pire0: UInt64)? {
@@ -47,6 +55,7 @@ extension ArmFinishedKernelRoot {
   /// Check the live EL2 translation of an upper-half 16 KiB frame before
   /// the first write. Keep this immutable root active on this CPU through
   /// use. This checks one host VA, not aliases, DMA or process ownership.
+  @_semantics("tarwin.context.any")
   @unsafe public func permitsLocalWrite(virtual: UInt64, physical frame: UInt64) -> Bool {
     guard virtual >= 0xffff_8000_0000_0000, frame != 0, frame < 1 << 48,
       (virtual | frame) & 16383 == 0 else { return false }
@@ -67,6 +76,7 @@ extension ArmFinishedKernelRoot {
 /// invalidates local lower-half translations before publication so that two
 /// distinct processes cannot alias one another through untagged ASID zero;
 /// schedulers must use the ASID-labelled overload below.
+@_semantics("tarwin.context.any")
 @unsafe public func switchArmUserRoot(
   _ user: borrowing ArmFinishedUserRoot, host: borrowing ArmFinishedKernelRoot
 ) -> Bool {
@@ -86,6 +96,7 @@ extension ArmFinishedKernelRoot {
 /// allocation and must have completed the required ASID invalidation before
 /// reusing a released value. Distinct live roots must use distinct ASIDs on a
 /// CPU; equal root/ASID pairs may retain translations across switches.
+@_semantics("tarwin.context.any")
 @unsafe public func switchArmUserRoot(
   _ user: borrowing ArmFinishedUserRoot, host: borrowing ArmFinishedKernelRoot,
   asid: UInt16, asidBits: UInt8
@@ -109,6 +120,7 @@ extension ArmFinishedKernelRoot {
 /// The primitive rejects mismatched TCR/MAIR/TCR2/PIR witnesses, unmasked
 /// exceptions, absent PAN, a wrong host TTBR1 and low-half kernel execution
 /// state rather than silently publishing under inherited firmware meaning.
+@_semantics("tarwin.context.any")
 @unsafe public func switchArmUserRoot(
   _ user: borrowing ArmFinishedUserRoot, host: borrowing ArmFinishedKernelRoot,
   asid: UInt16, asidBits: UInt8, configuration: ArmEL2TranslationConfiguration

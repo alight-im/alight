@@ -19,6 +19,7 @@ public enum ArmRASUncorrectedErrorType: UInt8, Equatable, Sendable {
 /// collapsed: they are still evidence in a machine-check record.
 public struct ArmRASPrimaryErrorCode: Equatable, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
   public static let none = Self(rawValue: 0x00)
@@ -49,6 +50,7 @@ public struct ArmRASPrimaryErrorCode: Equatable, Sendable {
   public static let pcieErrorLog = Self(rawValue: 0x19)
   public static let otherInternalError = Self(rawValue: 0x1a)
 
+  @_semantics("tarwin.context.any")
   public var isArchitecturallyDefined: Bool { rawValue <= 0x1a }
 }
 
@@ -58,28 +60,45 @@ public struct ArmRASPrimaryErrorCode: Equatable, Sendable {
 /// `ArmRASErrorFeature.kind` and are not interpreted by this type.
 public struct ArmRASErrorStatus: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   private func bit(_ index: UInt8) -> Bool { rawValue & (UInt64(1) << index) != 0 }
 
+  @_semantics("tarwin.context.any")
   public var addressValid: Bool { bit(31) }
+  @_semantics("tarwin.context.any")
   public var valid: Bool { bit(30) }
+  @_semantics("tarwin.context.any")
   public var uncorrected: Bool { bit(29) }
+  @_semantics("tarwin.context.any")
   public var errorReported: Bool { bit(28) }
+  @_semantics("tarwin.context.any")
   public var overflow: Bool { bit(27) }
+  @_semantics("tarwin.context.any")
   public var miscellaneousValid: Bool { bit(26) }
+  @_semantics("tarwin.context.any")
   public var corrected: ArmRASCorrectedError {
     ArmRASCorrectedError(rawValue: UInt8((rawValue >> 24) & 3)) ?? .none
   }
+  @_semantics("tarwin.context.any")
   public var deferred: Bool { bit(23) }
+  @_semantics("tarwin.context.any")
   public var poison: Bool { bit(22) }
+  @_semantics("tarwin.context.any")
   public var uncorrectedType: ArmRASUncorrectedErrorType {
     ArmRASUncorrectedErrorType(rawValue: UInt8((rawValue >> 20) & 3)) ?? .uncontainable
   }
+  @_semantics("tarwin.context.any")
   public var critical: Bool { bit(19) }
+  @_semantics("tarwin.context.any")
   public var resetValid: Bool { bit(18) }
+  @_semantics("tarwin.context.any")
   public var resetValid2: Bool { bit(17) }
+  @_semantics("tarwin.context.any")
   public var implementationErrorCode: UInt8 { UInt8((rawValue >> 8) & 0xff) }
+  @_semantics("tarwin.context.any")
   public var primaryErrorCode: ArmRASPrimaryErrorCode {
     ArmRASPrimaryErrorCode(rawValue: UInt8(rawValue & 0xff))
   }
@@ -90,8 +109,10 @@ public struct ArmRASErrorStatus: Equatable, Sendable {
   /// are written as all ones because W1C semantics clear each bit separately.
   /// Software must read the register back: a newly recorded error makes the
   /// acknowledgment incomplete rather than being silently discarded.
+  @_semantics("tarwin.context.any")
   public func acknowledgmentValue() -> UInt64 {
     var value: UInt64 = 0
+    @_semantics("tarwin.context.any")
     func setBit(_ index: UInt8, when condition: Bool) {
       if condition { value |= UInt64(1) << index }
     }
@@ -131,11 +152,15 @@ public enum ArmRASRecordKind: UInt8, Equatable, Sendable {
 /// to avoid interpreting continuation or proxy syndrome as a normal record.
 public struct ArmRASErrorFeature: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   public var errorReportingLogging: UInt8 { UInt8(rawValue & 3) }
+  @_semantics("tarwin.context.any")
   public var errorRecordType: UInt8 { UInt8((rawValue >> 2) & 3) }
 
+  @_semantics("tarwin.context.any")
   public var kind: ArmRASRecordKind {
     let ed = errorReportingLogging
     let ert = errorRecordType
@@ -146,6 +171,7 @@ public struct ArmRASErrorFeature: Equatable, Sendable {
     return .reserved
   }
 
+  @_semantics("tarwin.context.any")
   public var isNormalRecord: Bool { kind == .normalFirst || kind == .normalSubordinate }
 }
 
@@ -154,20 +180,29 @@ public struct ArmRASErrorFeature: Equatable, Sendable {
 /// incorrect-attribute address is never used to retire memory.
 public struct ArmRASErrorAddress: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   private func bit(_ index: UInt8) -> Bool { rawValue & (UInt64(1) << index) != 0 }
 
+  @_semantics("tarwin.context.any")
   public var nonSecure: Bool { bit(63) }
+  @_semantics("tarwin.context.any")
   public var securityIncorrect: Bool { bit(62) }
+  @_semantics("tarwin.context.any")
   public var addressIncorrect: Bool { bit(61) }
+  @_semantics("tarwin.context.any")
   public var isVirtualAddress: Bool { bit(60) }
+  @_semantics("tarwin.context.any")
   public var physicalAddressSpaceExtension: Bool { bit(59) }
+  @_semantics("tarwin.context.any")
   public var physicalAddress: UInt64 { rawValue & 0x00ff_ffff_ffff_ffff }
 
   /// The exact non-secure PADDR when the record proves it is correct. FEAT_RME
   /// systems use NS=1,NSE=0 for the Non-secure physical address space; NSE is
   /// RES0 elsewhere and zero is therefore required on every supported system.
+  @_semantics("tarwin.context.any")
   public var usableNonSecurePhysicalAddress: UInt64? {
     guard nonSecure, !physicalAddressSpaceExtension, !securityIncorrect,
       !addressIncorrect, !isVirtualAddress
@@ -182,6 +217,7 @@ public struct ArmRASErrorRecord: Equatable, Sendable {
   public let status: ArmRASErrorStatus
   public let address: ArmRASErrorAddress
 
+  @_semantics("tarwin.context.any")
   public init(
     index: UInt16, feature: ArmRASErrorFeature,
     status: ArmRASErrorStatus, address: ArmRASErrorAddress
@@ -192,6 +228,7 @@ public struct ArmRASErrorRecord: Equatable, Sendable {
     self.address = address
   }
 
+  @_semantics("tarwin.context.any")
   public var isActionableMemoryRecord: Bool {
     feature.isNormalRecord && status.valid
       && (status.uncorrected || status.deferred || status.corrected != .none)
@@ -217,6 +254,7 @@ public struct ArmMemoryErrorAction: Equatable, Sendable {
   public let panic: Bool
   public let diagnosticOnly: Bool
 
+  @_semantics("tarwin.context.any")
   public init(
     physicalPage: UInt64?, countCorrected: Bool = false, retirePage: Bool = false,
     terminateUserMappings: Bool = false, panic: Bool = false, diagnosticOnly: Bool = false
@@ -230,6 +268,7 @@ public struct ArmMemoryErrorAction: Equatable, Sendable {
   }
 }
 
+@_semantics("tarwin.context.any")
 private func armRASPageNumber(_ address: UInt64, pageSize: UInt64) -> UInt64? {
   guard pageSize != 0, pageSize & (pageSize - 1) == 0 else { return nil }
   return address & ~(pageSize - 1)
@@ -247,6 +286,7 @@ private func armRASPageNumber(_ address: UInt64, pageSize: UInt64) -> UInt64? {
 /// threshold. Unknown ownership or a non-actionable address can never be
 /// treated as user memory: section 18.5 permits process termination only when
 /// trusted reverse mappings prove the error is confined to user pages.
+@_semantics("tarwin.context.any")
 public func armMemoryErrorAction(
   record: ArmRASErrorRecord, pageSize: UInt64,
   ownership: ArmMemoryErrorOwnership, correctedErrorCount: UInt64,
@@ -278,12 +318,19 @@ public func armMemoryErrorAction(
 }
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_erridr") private func readERRIDR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_errselr") private func readERRSELR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_errselr") private func writeERRSELR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_erxfr") private func readERXFR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_erxstatus") private func readERXSTATUS() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_erxstatus") private func writeERXSTATUS(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_erxaddr") private func readERXADDR() -> UInt64
 
   /// Error-record system-register access. FEAT_RAS presence is feature
@@ -291,6 +338,7 @@ public func armMemoryErrorAction(
   /// not infer support from a nonzero read because an out-of-range or absent
   /// register may be UNDEFINED, RAZ or implementation defined.
   public enum ArmRASSystemRegisters {
+    @_semantics("tarwin.context.any")
     public static func errorRecordCount() -> UInt16 {
       UInt16(readERRIDR() & 0xffff)
     }
@@ -298,6 +346,7 @@ public func armMemoryErrorAction(
     /// Select an implemented record. A write is verified by reading SEL back;
     /// out-of-range indices are never written because their readback and even
     /// their exception behavior are implementation defined.
+    @_semantics("tarwin.context.any")
     public static func select(record index: UInt16) -> Bool {
       guard index < errorRecordCount() else { return false }
       writeERRSELR(UInt64(index))
@@ -307,6 +356,7 @@ public func armMemoryErrorAction(
     /// Read the currently selected record. The caller owns serialization of
     /// ERRSELR/ERX* on this CPU and masks interrupts or otherwise prevents a
     /// second reader from changing the selection between the accesses.
+    @_semantics("tarwin.context.any")
     public static func readSelected() -> (feature: ArmRASErrorFeature, status: ArmRASErrorStatus, address: ArmRASErrorAddress) {
       (
         ArmRASErrorFeature(rawValue: readERXFR()),
@@ -321,6 +371,7 @@ public func armMemoryErrorAction(
     /// error that arrived between read and clear. False means the record is
     /// still valid and must be read again rather than retrying blindly with
     /// the stale acknowledgment.
+    @_semantics("tarwin.context.any")
     public static func acknowledgeSelected(_ status: ArmRASErrorStatus) -> Bool {
       writeERXSTATUS(status.acknowledgmentValue())
       return !ArmRASErrorStatus(rawValue: readERXSTATUS()).valid

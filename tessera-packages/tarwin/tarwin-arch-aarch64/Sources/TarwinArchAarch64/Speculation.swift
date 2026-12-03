@@ -7,6 +7,7 @@
 /// processes. "Share a job" means the same job object, not merely a common
 /// ancestor in the job tree; every process otherwise shares the root job and
 /// the mitigation would never run.
+@_semantics("tarwin.context.any")
 public func armProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) -> Bool {
   if fromJob == 0 || toJob == 0 { return true }
   return fromJob != toJob
@@ -14,9 +15,11 @@ public func armProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) 
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_aarch64_context_switch_process")
+  @_semantics("tarwin.context.any")
   private func armContextSwitchProcess(_ save: UInt64, _ restore: UInt64)
 
   @_extern(c, "tarwin_aarch64_context_switch_process_gcs")
+  @_semantics("tarwin.context.any")
   private func armContextSwitchProcessGCS(_ save: UInt64, _ restore: UInt64)
 
   /// Switch machine contexts across a process boundary when the two owning
@@ -25,26 +28,36 @@ public func armProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) 
   /// membership itself, so the caller supplies both job object identifiers
   /// and remains responsible for choosing matching user roots/ASIDs. Invalid
   /// or unknown job identity fails closed by taking the barrier form.
+  // Invariant: Passes the caller's two machine-context addresses unchanged to
+  // the context switch; the caller of this `@unsafe` function vouches that both
+  // are valid, pinned context blocks and that `restore` is not running on
+  // another CPU.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchArmMachineContextBetweenJobs(
     save: UInt64, restore: UInt64, fromJob: UInt64, toJob: UInt64
   ) {
     if armProcessPredictionBarrierRequired(fromJob: fromJob, toJob: toJob) {
       armContextSwitchProcess(save, restore)
     } else {
-      switchArmMachineContext(save: save, restore: restore)
+      unsafe switchArmMachineContext(save: save, restore: restore)
     }
   }
 
   /// The FEAT_GCS form of `switchArmMachineContextBetweenJobs`. Select it
   /// only under the same machine-wide GCS proof and consistent-use contract
   /// as `switchArmMachineContextGCS`.
+  // Invariant: Passes the caller's two machine-context addresses unchanged to
+  // the context switch; the caller of this `@unsafe` function vouches that both
+  // are valid, pinned context blocks and that `restore` is not running on
+  // another CPU.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchArmMachineContextBetweenJobsGCS(
     save: UInt64, restore: UInt64, fromJob: UInt64, toJob: UInt64
   ) {
     if armProcessPredictionBarrierRequired(fromJob: fromJob, toJob: toJob) {
       armContextSwitchProcessGCS(save, restore)
     } else {
-      switchArmMachineContextGCS(save: save, restore: restore)
+      unsafe switchArmMachineContextGCS(save: save, restore: restore)
     }
   }
 #endif
@@ -58,6 +71,7 @@ public func armProcessPredictionBarrierRequired(fromJob: UInt64, toJob: UInt64) 
 /// composition cannot publish a word the entry would interpret differently.
 public struct ArmEntrySpeculationControl: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   private init(rawValue: UInt64) { self.rawValue = rawValue }
 
   /// The CPU declares architecturally (CSV2_3 or ECBHB), or the train's table
@@ -73,10 +87,12 @@ public struct ArmEntrySpeculationControl: Equatable, Sendable {
 
   /// The architected sequence of `iterations` taken branches that overwrites
   /// the branch history buffer. Zero iterations is not a mitigation.
+  @_semantics("tarwin.context.any")
   public static func branchLoop(iterations: UInt16) -> Self? {
     iterations == 0 ? nil : Self(rawValue: 2 | UInt64(iterations) << 8)
   }
 
+  @_semantics("tarwin.context.any")
   public var loopIterations: UInt16? {
     rawValue & 0xff == 2 ? UInt16(truncatingIfNeeded: rawValue >> 8) : nil
   }
@@ -111,6 +127,7 @@ public struct ArmSpeculationModel: Equatable, Sendable {
   /// Branch-loop iterations; zero records a model known not to be exposed.
   public let loopIterations: UInt16
 
+  @_semantics("tarwin.context.any")
   public func matches(midr: UInt64) -> Bool {
     UInt8(truncatingIfNeeded: midr >> 24) == implementer
       && UInt16(truncatingIfNeeded: midr >> 4) & 0xfff == part
@@ -128,7 +145,9 @@ public enum ArmSpeculationModelTable {
   public static let train: (year: UInt8, month: UInt8, revision: UInt8) = (26, 11, 1)
   public static let count = 23
 
+  @_semantics("tarwin.context.any")
   public static func model(at index: Int) -> ArmSpeculationModel? {
+    @_semantics("tarwin.context.any")
     func arm(_ part: UInt16, _ k: UInt16) -> ArmSpeculationModel {
       ArmSpeculationModel(implementer: 0x41, part: part, loopIterations: k)
     }
@@ -161,6 +180,7 @@ public enum ArmSpeculationModelTable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public static func lookup(midr: UInt64) -> ArmSpeculationModel? {
     var index = 0
     while index < count {
@@ -181,6 +201,7 @@ public enum ArmSpeculationModelTable {
 /// The table precedes firmware because a table row needs no SMC on the
 /// system-call path; firmware is the only answer for a model the train's
 /// table does not know.
+@_semantics("tarwin.context.any")
 public func armSpeculationAdmission(
   midr: UInt64, pfr0: UInt64, mmfr1: UInt64, isar2: UInt64,
   firmware: ArmSpeculationFirmwareAnswer
@@ -223,6 +244,7 @@ public enum ArmSpeculationFirmwareCall {
   /// Decode the 32-bit `SMCCC_ARCH_FEATURES` result for workaround 3. Every
   /// value other than zero and one, including the negative error codes,
   /// fails closed.
+  @_semantics("tarwin.context.any")
   public static func answer(featuresResult: UInt64) -> ArmSpeculationFirmwareAnswer {
     switch Int32(truncatingIfNeeded: featuresResult) {
     case 0: return .required

@@ -8,6 +8,7 @@ public enum ArmDescriptorKind: UInt8, Equatable, Sendable {
 
 /// Classify `descriptor` at `level` (0...3). nil is a reserved encoding: a
 /// block at level 0, the block encoding at level 3, or a level out of range.
+@_semantics("tarwin.context.any")
 public func armStageOneDescriptorKind(_ descriptor: UInt64, level: UInt8) -> ArmDescriptorKind? {
   guard level <= 3 else { return nil }
   switch descriptor & 3 {
@@ -18,6 +19,7 @@ public func armStageOneDescriptorKind(_ descriptor: UInt64, level: UInt8) -> Arm
 }
 
 /// Bytes of virtual address space one entry at `level` translates.
+@_semantics("tarwin.context.any")
 public func armStageOneEntrySpan(level: UInt8) -> UInt64? {
   guard level <= 3 else { return nil }
   return UInt64(1) << (14 + 11 * (3 - UInt64(level)))
@@ -61,6 +63,7 @@ private let armLeafIdentityMask: UInt64 = 0x0013_ffff_ffff_fb3c
 /// `leafOnly` is false when the old entry is a table: the invalidation must
 /// then also remove cached copies of the table descriptor, over the whole
 /// span of the entry. nil means a reserved encoding or level.
+@_semantics("tarwin.context.any")
 public func armStageOneLiveEdit(old: UInt64, new: UInt64, level: UInt8) -> ArmLiveEdit? {
   guard let oldKind = armStageOneDescriptorKind(old, level: level),
     let newKind = armStageOneDescriptorKind(new, level: level)
@@ -104,6 +107,7 @@ public let armLiveEditMaximumInvalidations: UInt64 = 512
 /// The invalidation for an edit of the entry at `level` that translates
 /// `virtual`. `global` says the entry is not ASID-tagged (kernel half), where
 /// an ASID flush would miss it.
+@_semantics("tarwin.context.any")
 public func armLiveEditInvalidation(
   virtual: UInt64, level: UInt8, leafOnly: Bool, global: Bool, rangeInstructionsAvailable: Bool
 ) -> ArmLiveEditInvalidation? {
@@ -141,6 +145,7 @@ public struct ArmLiveEditSequence: Equatable, Sendable {
   public let invalidation: ArmLiveEditInvalidation
   public private(set) var position: UInt8 = 0
 
+  @_semantics("tarwin.context.any")
   public init?(
     old: UInt64, new: UInt64, virtual: UInt64, level: UInt8, global: Bool,
     rangeInstructionsAvailable: Bool
@@ -162,6 +167,7 @@ public struct ArmLiveEditSequence: Equatable, Sendable {
   }
 
   /// Steps this sequence has in total.
+  @_semantics("tarwin.context.any")
   public var stepCount: Int {
     switch edit {
     case .unchanged: return 0
@@ -171,10 +177,12 @@ public struct ArmLiveEditSequence: Equatable, Sendable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public var isFinished: Bool { Int(position) >= stepCount }
 
   /// The next step, or nil when the edit is complete. Call only after the
   /// previous step has finished.
+  @_semantics("tarwin.context.any")
   public mutating func nextStep() -> ArmLiveEditStep? {
     guard !isFinished else { return nil }
     defer { position += 1 }

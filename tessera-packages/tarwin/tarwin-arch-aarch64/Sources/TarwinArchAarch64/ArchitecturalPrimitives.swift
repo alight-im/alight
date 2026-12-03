@@ -1,96 +1,162 @@
 import KCore
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_daif_mask") private func daifMask() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_daif_read") private func daifRead() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_daif_write") private func daifWrite(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_percpu_base") private func readPerCPUBase() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_percpu_base") private func writePerCPUBase(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_mpidr") private func readMPIDR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cntfrq") private func readCNTFRQ() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cntvct") private func readCNTVCT() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cntpct") private func readCNTPCT() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cnthp_ctl") private func readCNTHPControl() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_cnthp_ctl") private func writeCNTHPControl(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cnthp_cval") private func readCNTHPCompare() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_cnthp_cval") private func writeCNTHPCompare(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_cnthp_tval") private func writeCNTHPTimerValue(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_rndr_checked") private func readRNDRChecked(_ out: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_rndrrs_checked") private func readRNDRRSChecked(_ out: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_id_registers") private func readIDRegisters(_ out: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_hcr") private func readHCR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_hcr") private func writeHCR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cptr") private func readCPTR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_cptr") private func writeCPTR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cpacr") private func readCPACR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_cpacr") private func writeCPACR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_zcr") private func readZCR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_zcr") private func writeZCR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_smcr") private func readSMCR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_smcr") private func writeSMCR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_sctlr") private func readSCTLR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_sctlr") private func writeSCTLR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_tcr") private func readTCR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_tcr") private func writeTCR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_mair") private func writeMAIR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_ttbr0") private func readTTBR0() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_ttbr0") private func writeTTBR0(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_ttbr1") private func readTTBR1() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_ttbr1") private func writeTTBR1(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_tcr2") private func readTCR2() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_tcr2") private func writeTCR2(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_pir") private func readPIR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_pir") private func writePIR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_pire0") private func readPIRE0() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_pire0") private func writePIRE0(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_set_pan") private func setPAN()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_gcscr") private func readGCSCR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_gcscr") private func writeGCSCR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_gcspr") private func readGCSPR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_gcspr") private func writeGCSPR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_gcsb_dsync") private func gcsbDSync()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_tlbi") private func tlbi(_ op: UInt64, _ operand: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_wfi") private func waitForInterrupt()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_sev") private func sendEvent()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_pause") private func pause()
 
   /// Mask debug exceptions, SError, IRQ and FIQ, returning the previous DAIF.
   /// The returned token is the only correct restore value for nested masking.
+  @_semantics("tarwin.context.any")
   public func armMaskArchitectedExceptions() -> UInt64 { daifMask() }
+  @_semantics("tarwin.context.any")
   public func armArchitectedExceptionMask() -> UInt64 { daifRead() }
 
   /// Restore a token returned by `armMaskArchitectedExceptions`.  Callers must
   /// not invent a DAIF value: user-visible interrupt state is in SPSR, not here.
+  @_semantics("tarwin.context.any")
   public func armRestoreArchitectedExceptionMask(_ token: UInt64) { daifWrite(token) }
 
   /// TPIDR_EL1 is the kernel per-CPU base.  Offset zero publishes the aligned
   /// exception-stack top and offset eight the entry-owned nesting count.
+  @_semantics("tarwin.context.any")
   public func armPerCPUBase() -> UInt64 { readPerCPUBase() }
 
   /// Install the aligned per-CPU block for this CPU.  The caller owns the block,
   /// keeps it pinned and private, initializes its exception-control words before
   /// vectors are installed, and never aliases user or DMA memory.
+  @_semantics("tarwin.context.any")
   public func armInstallPerCPUBase(_ base: UInt64) -> Bool {
     guard base != 0, base & 15 == 0 else { return false }
     writePerCPUBase(base)
     return readPerCPUBase() == base
   }
 
+  @_semantics("tarwin.context.any")
   public func armProcessorAffinity() -> UInt64 { readMPIDR() }
+  @_semantics("tarwin.context.any")
   public func armCounterFrequency() -> UInt64 { readCNTFRQ() }
+  @_semantics("tarwin.context.any")
   public func armVirtualCounter() -> UInt64 { readCNTVCT() }
 
   /// Physical counter used as host monotonic time evidence. CNTVCT remains
   /// available for composition code that has proved the virtual offset; the
   /// timer itself is the EL2 physical CNTHP timer, not an EL1 timer owned by
   /// a guest or lower-level runtime.
+  @_semantics("tarwin.context.any")
   public func armPhysicalCounter() -> UInt64 { readCNTPCT() }
+  @_semantics("tarwin.context.any")
   public func armEL2PhysicalTimerControl() -> UInt64 { readCNTHPControl() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2PhysicalTimerControl(_ control: ArmEL2PhysicalTimerControl) {
     writeCNTHPControl(control.rawValue)
   }
+  @_semantics("tarwin.context.any")
   public func armEL2PhysicalTimerCompare() -> UInt64 { readCNTHPCompare() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2PhysicalTimerCompare(_ value: UInt64) { writeCNTHPCompare(value) }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2PhysicalTimerValue(_ value: UInt64) { writeCNTHPTimerValue(value) }
 
   /// Read one FEAT_RNG output word into caller-owned aligned storage.
@@ -100,6 +166,7 @@ import KCore
   /// random word itself. Use requires machine-wide RNG proof in
   /// `ArmProcessorSetFeatures`; the primitives deliberately perform no
   /// probing because the register encodings are absent before the feature.
+  @_semantics("tarwin.context.any")
   @unsafe public func armHardwareRandomWord(
     into word: UnsafeMutablePointer<UInt64>
   ) -> Bool {
@@ -110,6 +177,7 @@ import KCore
   /// Read one freshly reseeded FEAT_RNG output word. This is the entropy
   /// primitive for seed material; ordinary RNDR output is a conditioned DRBG
   /// word and is not equivalent evidence for reseeding another generator.
+  @_semantics("tarwin.context.any")
   @unsafe public func armHardwareRandomReseededWord(
     into word: UnsafeMutablePointer<UInt64>
   ) -> Bool {
@@ -122,6 +190,7 @@ import KCore
   /// the primitive performs no allocation and never treats input as a pointer.
   /// Seventeen words are mandatory because feature admission includes the
   /// optional PFR2/ZFR0/SMFR0/MMFR3/MMFR4 evidence as zero when absent.
+  @_semantics("tarwin.context.any")
   @unsafe public func armReadProcessorIDRegisters(
     into words: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
@@ -136,47 +205,73 @@ import KCore
   /// architected values from feature evidence before calling these; the
   /// primitives deliberately do not merge caller bits with unknown firmware
   /// state or pretend that a write ignored by hardware succeeded.
+  @_semantics("tarwin.context.any")
   public func armReadHypervisorControl() -> UInt64 { readHCR() }
+  @_semantics("tarwin.context.any")
   public func armWriteHypervisorControl(_ value: UInt64) { writeHCR(value) }
+  @_semantics("tarwin.context.any")
   public func armReadEL2CoprocessorControl() -> UInt64 { readCPTR() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2CoprocessorControl(_ value: UInt64) { writeCPTR(value) }
 
   /// CPACR_EL1 is the per-user lower-EL floating-point/SVE/SME trap control.
   /// Construct values with the exact CPACR helpers in LazyVectorControl.swift;
   /// do not use CPTR_EL2 as a substitute in the VHE host regime.
+  @_semantics("tarwin.context.any")
   public func armReadUserCoprocessorAccessControl() -> UInt64 { readCPACR() }
+  @_semantics("tarwin.context.any")
   public func armWriteUserCoprocessorAccessControl(_ value: UInt64) { writeCPACR(value) }
 
   /// Host scalable-vector-length controls, valid only after the matching
   /// machine-wide SVE/SME feature evidence. Construct lengths with
   /// `armZCREL2Value` and `armSMCREL2Value`; raw access does not prove the
   /// feature or constrain a value to the implementation.
+  @_semantics("tarwin.context.any")
   public func armReadSVEVectorLengthControl() -> UInt64 { readZCR() }
+  @_semantics("tarwin.context.any")
   public func armWriteSVEVectorLengthControl(_ value: UInt64) { writeZCR(value) }
+  @_semantics("tarwin.context.any")
   public func armReadSMEVectorLengthControl() -> UInt64 { readSMCR() }
+  @_semantics("tarwin.context.any")
   public func armWriteSMEVectorLengthControl(_ value: UInt64) { writeSMCR(value) }
+  @_semantics("tarwin.context.any")
   public func armReadEL2SystemControl() -> UInt64 { readSCTLR() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2SystemControl(_ value: UInt64) { writeSCTLR(value) }
+  @_semantics("tarwin.context.any")
   public func armReadEL2TranslationControl() -> UInt64 { readTCR() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2TranslationControl(_ value: UInt64) { writeTCR(value) }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2MemoryAttributes(_ value: UInt64) { writeMAIR(value) }
 
   /// Initial translation-root installation. The composition uses these once
   /// before enabling the MMU; after publication, live user-root replacement
   /// must use the witness-checked tagged switch primitives in RootSwitch.
+  @_semantics("tarwin.context.any")
   public func armReadUserTranslationRootRegister() -> UInt64 { readTTBR0() }
+  @_semantics("tarwin.context.any")
   public func armWriteUserTranslationRootRegister(_ value: UInt64) { writeTTBR0(value) }
+  @_semantics("tarwin.context.any")
   public func armReadKernelTranslationRootRegister() -> UInt64 { readTTBR1() }
+  @_semantics("tarwin.context.any")
   public func armWriteKernelTranslationRootRegister(_ value: UInt64) { writeTTBR1(value) }
 
   /// TCR2 and permission-indirection registers exist only with the matching
   /// machine-wide feature evidence decoded into ArmOptionalProcessorFeatures.
+  @_semantics("tarwin.context.any")
   public func armReadEL2TranslationControl2() -> UInt64 { readTCR2() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2TranslationControl2(_ value: UInt64) { writeTCR2(value) }
+  @_semantics("tarwin.context.any")
   public func armReadEL2PermissionIndirection() -> UInt64 { readPIR() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL2PermissionIndirection(_ value: UInt64) { writePIR(value) }
+  @_semantics("tarwin.context.any")
   public func armReadEL0PermissionIndirection() -> UInt64 { readPIRE0() }
+  @_semantics("tarwin.context.any")
   public func armWriteEL0PermissionIndirection(_ value: UInt64) { writePIRE0(value) }
+  @_semantics("tarwin.context.any")
   public func armSetPrivilegedAccessNever() { setPAN() }
 
   /// Raw EL2 guarded-control-stack control access. These entry points are
@@ -184,19 +279,25 @@ import KCore
   /// constructed by the security composition; GCSPR normally belongs to the
   /// machine-context switch, with direct access reserved for bootstrap, panic
   /// capture and debug-stop paths that already own the CPU.
+  @_semantics("tarwin.context.any")
   public func armReadGCSControl() -> UInt64 { readGCSCR() }
+  @_semantics("tarwin.context.any")
   public func armWriteGCSControl(_ value: UInt64) { writeGCSCR(value) }
+  @_semantics("tarwin.context.any")
   public func armReadGCSPointer() -> UInt64 { readGCSPR() }
+  @_semantics("tarwin.context.any")
   public func armWriteGCSPointer(_ value: UInt64) { writeGCSPR(value) }
 
   /// Architected GCS synchronization barrier. Use before reading GCS memory
   /// through a non-GCS access or consuming completion of a GCS operation in a
   /// panic/debug path; ordinary context switching does not open such a window.
+  @_semantics("tarwin.context.any")
   public func armGCSSynchronize() { gcsbDSync() }
 
   /// Execute one validated stage-one broadcast invalidation.  Operand
   /// construction remains exact; this primitive adds the required leading and
   /// trailing barriers in assembly and reports an unknown operation as false.
+  @_semantics("tarwin.context.any")
   public func armInvalidateStage1(
     _ operation: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8
   ) -> Bool {
@@ -211,6 +312,7 @@ import KCore
   /// the instruction is undefined, so this entry point deliberately does not
   /// probe or fall back. The assembly supplies the same leading and trailing
   /// barriers as the single-page primitive.
+  @_semantics("tarwin.context.any")
   public func armInvalidateStage1Range(
     _ operation: ArmTlbiRangeOp, va: UInt64, asid: UInt16, asidBits: UInt8,
     scale: UInt8, num: UInt8
@@ -229,6 +331,7 @@ import KCore
   /// the plan, so a caller can diagnose or retry it; earlier invalidation cannot
   /// be rolled back, but over-invalidation never violates memory correctness. Cross-core shootdown
   /// membership and page-table-write ordering remain composition invariants.
+  @_semantics("tarwin.context.any")
   public func armInvalidateStage1Plan(_ plan: inout ArmTlbiInvalidationPlan) -> Bool {
     while !plan.isFinished {
       let beforeStep = plan
@@ -248,23 +351,40 @@ import KCore
     return plan.isFinished
   }
 
+  @_semantics("tarwin.context.any")
   public func armWaitForInterrupt() { waitForInterrupt() }
+  @_semantics("tarwin.context.any")
   public func armSendEvent() { sendEvent() }
+  @_semantics("tarwin.context.any")
   public func armSpinPause() { pause() }
 
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_read_iar1") private func iccReadIAR1() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_eoir1") private func iccWriteEOIR1(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_dir") private func iccWriteDIR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_read_pmr") private func iccReadPMR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_pmr") private func iccWritePMR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_bpr1") private func iccWriteBPR1(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_igrpen1") private func iccWriteIGRPEN1(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_read_igrpen1") private func iccReadIGRPEN1() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_sgi1r") private func iccWriteSGI1R(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_read_sre_el2") private func iccReadSRE() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_sre_el2") private func iccWriteSRE(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_read_ctlr_el1") private func iccReadCTLR() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_icc_write_ctlr_el1") private func iccWriteCTLR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_gic_cpu_init") private func gicCPUInit(_ interruptsOnPMR: UInt64) -> UInt64
 
   /// KernelInterruptMask implementation for ordinary interrupts delivered
@@ -276,10 +396,12 @@ import KCore
   public struct ArmGICOrdinaryInterruptMask: KernelInterruptMask {
     public let policy: ArmGICPseudoNMIPolicy
 
+    @_semantics("tarwin.context.any")
     public init(policy: ArmGICPseudoNMIPolicy) {
       self.policy = policy
     }
 
+    @_semantics("tarwin.context.any")
     public func maskInterrupts() -> UInt64 {
       let token = ArmGICCPUInterface.readPriorityMask()
       let masked = policy.priorityMaskMaskingOrdinaryInterrupts(
@@ -288,6 +410,7 @@ import KCore
       return token
     }
 
+    @_semantics("tarwin.context.any")
     public func restoreInterrupts(_ token: UInt64) {
       ArmGICCPUInterface.writePriorityMask(token)
     }
@@ -297,18 +420,31 @@ import KCore
   /// translation, routing and interrupt-object serialization are composition
   /// responsibilities; these operations mutate only this CPU's interface.
   public enum ArmGICCPUInterface {
+    @_semantics("tarwin.context.any")
     public static func acknowledgeGroup1() -> UInt64 { iccReadIAR1() }
+    @_semantics("tarwin.context.any")
     public static func endGroup1(_ interrupt: UInt64) { iccWriteEOIR1(interrupt) }
+    @_semantics("tarwin.context.any")
     public static func deactivate(_ interrupt: UInt64) { iccWriteDIR(interrupt) }
+    @_semantics("tarwin.context.any")
     public static func readPriorityMask() -> UInt64 { iccReadPMR() }
+    @_semantics("tarwin.context.any")
     public static func writePriorityMask(_ value: UInt64) { iccWritePMR(value) }
+    @_semantics("tarwin.context.any")
     public static func writeGroup1BinaryPoint(_ value: UInt64) { iccWriteBPR1(value) }
+    @_semantics("tarwin.context.any")
     public static func writeGroup1Enable(_ value: UInt64) { iccWriteIGRPEN1(value) }
+    @_semantics("tarwin.context.any")
     public static func readGroup1Enable() -> UInt64 { iccReadIGRPEN1() }
+    @_semantics("tarwin.context.any")
     public static func sendGroup1SGI(_ value: UInt64) { iccWriteSGI1R(value) }
+    @_semantics("tarwin.context.any")
     public static func readSystemRegisterEnable() -> UInt64 { iccReadSRE() }
+    @_semantics("tarwin.context.any")
     public static func writeSystemRegisterEnable(_ value: UInt64) { iccWriteSRE(value) }
+    @_semantics("tarwin.context.any")
     public static func readControl() -> UInt64 { iccReadCTLR() }
+    @_semantics("tarwin.context.any")
     public static func writeControl(_ value: UInt64) { iccWriteCTLR(value) }
 
     /// Initialize this CPU interface for Tarwin's Group-1 interrupt delivery.
@@ -319,17 +455,20 @@ import KCore
     /// PMR before enabling Group 1. A false result is unsupported-hardware or
     /// firmware-control evidence and must stop interrupt publication on this
     /// CPU; it is never a partially usable controller.
+    @_semantics("tarwin.context.any")
     public static func initializeForTarwin(policy: ArmGICPseudoNMIPolicy) -> Bool {
       gicCPUInit(UInt64(policy.interruptsOnPMR)) == 1
     }
 
     /// Publish Tarwin's pseudo-NMI priority gate: watchdog and profiling
     /// remain signalable, ordinary priorities are masked.
+    @_semantics("tarwin.context.any")
     public static func maskOrdinaryInterrupts(_ policy: ArmGICPseudoNMIPolicy) {
       iccWritePMR(UInt64(policy.maskOrdinaryInterruptsPMR))
     }
 
     /// Return the priority mask to the policy's interrupts-on value.
+    @_semantics("tarwin.context.any")
     public static func unmaskInterrupts(_ policy: ArmGICPseudoNMIPolicy) {
       iccWritePMR(UInt64(policy.interruptsOnPMR))
     }

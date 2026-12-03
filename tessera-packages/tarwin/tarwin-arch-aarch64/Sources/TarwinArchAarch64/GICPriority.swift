@@ -15,6 +15,7 @@ public struct ArmGICPrioritySpace: Equatable, Sendable {
   /// [10:8], with the architecturally valid encodings 3...7 representing
   /// four through eight bits. Lower encodings are reserved and must not be
   /// silently interpreted as a priority width.
+  @_semantics("tarwin.context.any")
   public init?(controlRegister: UInt64) {
     let encoding = (controlRegister >> 8) & 0x7
     guard encoding >= 3 else { return nil }
@@ -24,6 +25,7 @@ public struct ArmGICPrioritySpace: Equatable, Sendable {
   /// GICv3 implementations implement four through eight priority bits. The
   /// count is CPU-interface evidence read by the composition; accepting a
   /// reserved width here would silently change every priority's meaning.
+  @_semantics("tarwin.context.any")
   public init?(implementedBits: UInt8) {
     guard (4...8).contains(implementedBits) else { return nil }
     self.implementedBits = implementedBits
@@ -35,12 +37,14 @@ public struct ArmGICPrioritySpace: Equatable, Sendable {
 
   /// A byte whose unimplemented low bits are zero. Rejecting noncanonical
   /// input prevents a value from being silently rounded to another priority.
+  @_semantics("tarwin.context.any")
   public func canonicalPriority(_ value: UInt8) -> UInt8? {
     value & ~canonicalMask == 0 ? value : nil
   }
 
   /// Whether `priority` is masked when ICC_PMR holds `priorityMask`.
   /// Both values must already be canonical for this priority space.
+  @_semantics("tarwin.context.any")
   public func masks(priority: UInt8, priorityMask: UInt8) -> Bool {
     priority > priorityMask
   }
@@ -51,6 +55,7 @@ public struct ArmGICPrioritySpace: Equatable, Sendable {
 /// AP1R0, six add AP1R1, and seven or eight use all four registers. CPU
 /// initialization must not access wider registers on narrower implementations:
 /// they are not part of that implementation's architected CPU-interface state.
+@_semantics("tarwin.context.any")
 public func armGICGroup1ActivePriorityRegisterCount(implementedBits: UInt8) -> Int? {
   switch implementedBits {
   case 4, 5: return 1
@@ -72,6 +77,7 @@ public struct ArmGICPseudoNMIPolicy: Equatable, Sendable {
   public let maskOrdinaryInterruptsPMR: UInt8
   public let interruptsOnPMR: UInt8
 
+  @_semantics("tarwin.context.any")
   public init?(
     space: ArmGICPrioritySpace,
     watchdogPriority: UInt8,
@@ -99,18 +105,22 @@ public struct ArmGICPseudoNMIPolicy: Equatable, Sendable {
     self.interruptsOnPMR = interruptsOnPMR
   }
 
+  @_semantics("tarwin.context.any")
   public func watchdogSurvivesOrdinaryMask(in space: ArmGICPrioritySpace) -> Bool {
     !space.masks(priority: watchdogPriority, priorityMask: maskOrdinaryInterruptsPMR)
   }
 
+  @_semantics("tarwin.context.any")
   public func profilingSurvivesOrdinaryMask(in space: ArmGICPrioritySpace) -> Bool {
     !space.masks(priority: profilingPriority, priorityMask: maskOrdinaryInterruptsPMR)
   }
 
+  @_semantics("tarwin.context.any")
   public func ordinaryIsMasked(in space: ArmGICPrioritySpace) -> Bool {
     space.masks(priority: ordinaryPriority, priorityMask: maskOrdinaryInterruptsPMR)
   }
 
+  @_semantics("tarwin.context.any")
   public func ordinaryIsEnabled(in space: ArmGICPrioritySpace) -> Bool {
     !space.masks(priority: ordinaryPriority, priorityMask: interruptsOnPMR)
   }
@@ -119,6 +129,7 @@ public struct ArmGICPseudoNMIPolicy: Equatable, Sendable {
   /// priority-mask values are more restrictive, so an already stronger mask is
   /// never weakened by a nested ordinary-interrupt lock. The returned value is
   /// the value to write; the original PMR remains the restore token.
+  @_semantics("tarwin.context.any")
   public func priorityMaskMaskingOrdinaryInterrupts(currentPMR: UInt8) -> UInt8 {
     min(currentPMR, maskOrdinaryInterruptsPMR)
   }
@@ -129,6 +140,7 @@ public struct ArmGICPseudoNMIPolicy: Equatable, Sendable {
 /// same meaning on every conforming GICv3 implementation. Watchdog evidence
 /// outranks profiling because losing it can reset the machine; both outrank
 /// ordinary driver and kernel interrupts.
+@_semantics("tarwin.context.any")
 public func armGICTarwinPseudoNMIPolicy(
   space: ArmGICPrioritySpace
 ) -> ArmGICPseudoNMIPolicy? {

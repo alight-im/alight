@@ -16,10 +16,12 @@ public enum ArmKernelIPI: UInt8, Equatable, Sendable {
   public static let count = 3
 
   /// The SGI INTID that carries this request.
+  @_semantics("tarwin.context.any")
   public var interruptID: UInt32 { UInt32(rawValue) }
 
   /// Classify an INTID returned by `armGICAcknowledgedGroup1Interrupt`.
   /// Returns nil for every INTID that is not one of the kernel's SGIs.
+  @_semantics("tarwin.context.any")
   public init?(acknowledged interruptID: UInt32) {
     guard interruptID < UInt32(Self.count), let value = Self(rawValue: UInt8(interruptID))
     else { return nil }
@@ -28,17 +30,20 @@ public enum ArmKernelIPI: UInt8, Equatable, Sendable {
 
   /// Whether the request must be delivered while the target has ordinary
   /// interrupts masked through ICC_PMR.
+  @_semantics("tarwin.context.any")
   public var deliveredWhileOrdinaryInterruptsMasked: Bool { self == .stop }
 
   /// The GIC priority byte for this request under `policy`. Reschedule and
   /// remote calls are ordinary interrupts. Stop shares the watchdog's
   /// priority: both end normal execution on the CPU, and neither may wait
   /// behind a profiling sample.
+  @_semantics("tarwin.context.any")
   public func priority(in policy: ArmGICPseudoNMIPolicy) -> UInt8 {
     self == .stop ? policy.watchdogPriority : policy.ordinaryPriority
   }
 
   /// ICC_SGI1R_EL1 value that sends this request to one CPU.
+  @_semantics("tarwin.context.any")
   public func sendValue(to affinity: ArmGICAffinity, rangeSelectorsSupported: Bool) -> UInt64? {
     armGICSGI1RSingleTargetValue(
       interrupt: rawValue, affinity: affinity, rangeSelectorsSupported: rangeSelectorsSupported)
@@ -46,6 +51,7 @@ public enum ArmKernelIPI: UInt8, Equatable, Sendable {
 
   /// ICC_SGI1R_EL1 value that sends this request to several CPUs of one
   /// affinity cluster; see `armGICSGI1RTargetListValue` for the constraints.
+  @_semantics("tarwin.context.any")
   public func sendValue(
     toCluster affinity: ArmGICAffinity, targetList: UInt16, rangeSelectorsSupported: Bool
   ) -> UInt64? {
@@ -58,6 +64,7 @@ public enum ArmKernelIPI: UInt8, Equatable, Sendable {
   /// the sender. Only stop is broadcast: a panic must not walk CPU topology
   /// that may be the thing that is corrupt. Reschedule and remote calls name
   /// their targets, so an idle CPU is never woken for another CPU's work.
+  @_semantics("tarwin.context.any")
   public var broadcastValue: UInt64? {
     self == .stop ? armGICSGI1RBroadcastValue(interrupt: rawValue) : nil
   }
@@ -70,6 +77,7 @@ public struct ArmGICRedistributorWrite: Equatable, Sendable {
   public let value: UInt32
   public let width: Width
 
+  @_semantics("tarwin.context.any")
   public init(offset: UInt64, value: UInt32, width: Width) {
     self.offset = offset
     self.value = value
@@ -100,11 +108,13 @@ public struct ArmKernelIPIRedistributorPlan: Equatable, Sendable {
   /// The current GICR_IGROUPR0 value; bits 16...31 (PPIs) are preserved.
   public let currentGroup: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(policy: ArmGICPseudoNMIPolicy, currentGroup: UInt32) {
     self.policy = policy
     self.currentGroup = currentGroup
   }
 
+  @_semantics("tarwin.context.any")
   public func write(at index: Int) -> ArmGICRedistributorWrite? {
     switch index {
     case 0:

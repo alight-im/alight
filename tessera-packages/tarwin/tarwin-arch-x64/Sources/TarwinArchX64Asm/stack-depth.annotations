@@ -37,3 +37,5 @@ frame tarwin_x64_clear_branch_history 112
 # Return stack filling pushes TARWIN_X64_RETURN_STACK_ENTRIES (32) return
 # addresses below its own before it moves the stack pointer back over them.
 frame tarwin_x64_fill_return_stack 264
+# Shadow-stack activation makes one local call and drops its return address.
+frame tarwin_x64_activate_shadow_stack 16

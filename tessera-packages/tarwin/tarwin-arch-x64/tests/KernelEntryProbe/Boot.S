@@ -47,6 +47,11 @@ long_entry:
     movw %ax, %gs
     lea harness_stack_top(%rip), %rsp
     xor %ebp, %ebp
+    /* Arrive with EFLAGS.AC set: the entry, not the loader, closes user
+       access when it turns SMAP on. */
+    pushfq
+    orq $0x40000, (%rsp)
+    popfq
     lea tbib(%rip), %rdi
     jmp tarwin_x64_kernel_entry
 
@@ -83,6 +88,55 @@ tarwin_kernel_bootstrap:
     sub $24576, %rax
     cmp %rax, %rcx
     jb fail
+
+    /* Section 6.7: every security control this CPU enumerates is already
+       on, and none it does not enumerate was written. */
+    mov %cr0, %rax
+    test $0x10000, %rax           /* WP */
+    je fail
+    xor %r8d, %r8d                /* expected CR4 controls */
+    xor %r9d, %r9d                /* expected IA32_S_CET */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 1f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $7, %ebx                   /* SMEP */
+    jnc 2f
+    or $0x100000, %r8d
+2:  bt $20, %ebx                  /* SMAP */
+    jnc 2f
+    or $0x200000, %r8d
+2:  bt $2, %ecx                   /* UMIP */
+    jnc 2f
+    or $0x800, %r8d
+2:  bt $7, %ecx                   /* CET shadow stacks */
+    jnc 2f
+    or $0x800000, %r8d
+2:  bt $20, %edx                  /* CET indirect branch tracking */
+    jnc 1f
+    or $0x800000, %r8d
+    mov $4, %r9d
+1:  mov %cr4, %rax
+    and $0xb00800, %eax           /* CET, SMAP, SMEP and UMIP */
+    cmp %r8d, %eax
+    jne fail
+    pushfq
+    pop %rax
+    test $0x40000, %rax           /* AC: user access closed under SMAP */
+    jne fail
+    test $0x800000, %r8d
+    je 1f
+    mov $0x6a2, %ecx              /* IA32_S_CET */
+    rdmsr
+    cmp %r9d, %eax
+    jne fail
+    test %edx, %edx
+    jne fail
+1:  test $0x300000, %r8d
+    je fail                       /* a CPU with neither proves nothing here */
 
     cmpb $0x54, tbib(%rip)        /* TBIB magic byte 0 ('T') */
     jne fail

@@ -14,6 +14,7 @@ defined="$out/defined"
 llvm-nm --defined-only "$out/Entry.o" >"$defined"
 for symbol in \
   tarwin_x64_kernel_entry \
+  tarwin_x64_activate_shadow_stack \
   tarwin_x64_ap_trampoline_start \
   tarwin_x64_ap_trampoline_end \
   tarwin_x64_ap_acpi_entry \
