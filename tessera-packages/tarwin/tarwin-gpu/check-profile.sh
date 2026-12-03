@@ -15,7 +15,9 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     tarwin-sched:TarwinSched
   do
     name=${dep#*:}
+    # RawLayout: tarwin-sched initializes its run queue in place.
     "$compiler" -I "$out" -target "$target" -enable-experimental-feature Embedded \
+      -enable-experimental-feature RawLayout \
       -O -wmo -parse-as-library -emit-module -module-name "$name" \
       "$here/../${dep%:*}/Sources/$name"/*.swift \
       -emit-module-path "$out/$name.swiftmodule"

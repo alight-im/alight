@@ -1,5 +1,7 @@
 /// AML data-type conversion, comparison and concatenation (ACPI 6.5
 /// §19.3.5), matching ACPICA where the specification leaves a choice.
+import TarwinDevice
+
 extension AcpiInterpreter {
   func resolve(root: Bool, carets: Int, _ segments: [UInt32], from scope: Int32) -> Int32? {
     var at: Int32 = root ? 0 : scope

@@ -33,21 +33,25 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   else
     set -- "$package"/Sources/*/*.swift
   fi
+  # The whole device module compiles allocation-free (decision AC-008).
+  allocation=
+  if [ "$(basename "$package")" = tarwin-device ]; then allocation=-no-allocations; fi
   "$compiler" -I "$out" -target "$target" $features -O -wmo -parse-as-library -emit-object \
-    -module-name TarwinIO "$@" -o "$out/$target.o"
+    $allocation -module-name TarwinIO "$@" -o "$out/$target.o"
   if [ "$(basename "$package")" = tarwin-device ]; then
-    src="$package/Sources/TarwinDevice"
     "$compiler" -I "$out" -target "$target" $features -O -wmo -parse-as-library -emit-object \
       -no-allocations -module-name DoorbellProfile "$package/tests/DoorbellProfile.swift" -o "$out/$target-doorbell.o"
+    # Firmware interpretation (AML, flattened device tree) is cold boot and
+    # hot-plug work in its own module; it is the one part that allocates.
     # The AML interpreter is generic over its host: only a concrete host
     # lowers its body for the kernel profile.
+    "$compiler" -I "$out" -target "$target" $features -O -wmo -parse-as-library -emit-module \
+      -module-name TarwinFirmware "$package"/Sources/TarwinFirmware/*.swift \
+      -module-alias TarwinDevice=TarwinIO -emit-module-path "$out/TarwinFirmware.swiftmodule"
     "$compiler" -I "$out" -target "$target" $features -O -wmo -parse-as-library -emit-object \
       -module-name AcpiProfile "$package/tests/AcpiProfile.swift" -o "$out/$target-acpi.o"
     "$compiler" -I "$out" -target "$target" $features -O -wmo -parse-as-library -emit-object \
       -no-allocations -module-name ColdFenceProfile "$package/tests/ColdFenceProfile.swift" -o "$out/$target-continuity.o"
-    "$compiler" -I "$out" -target "$target" $features -O -wmo -parse-as-library -emit-object \
-      -no-allocations -module-name TarwinCritical "$src/GroupLease.swift" "$src/RecordingPayload.swift" "$src/Interrupt.swift" "$src/Range.swift" "$src/Dma.swift" \
-      "$src/Vtd.swift" "$src/VtdScalable.swift" "$src/Smmuv3.swift" "$src/RiscvIommu.swift" "$src/AmdVi.swift" "$src/AmdViShared.swift" "$src/ColdVirtPCI.swift" "$src/VirtBootFence.swift" "$src/PortInterrupt.swift" "$src/InterruptCall.swift" "$src/IoRing.swift" "$src/Binding.swift" "$src/Domain.swift" "$src/PeerDma.swift" "$src/Slot.swift" "$src/DoorbellMappings.swift" "$src/Pci.swift" "$src/PciWalk.swift" "$src/Mcfg.swift" "$src/Native.swift" "$src/ConfigCalls.swift" "$src/PowerReset.swift" -o "$out/$target-critical.o"
   elif [ "$(basename "$package")" = trfs ]; then
     "$compiler" -I "$out" -target "$target" $features -O -wmo -parse-as-library -emit-object \
       -no-allocations -module-name TrfsSector "$package/Sources/TRFS/Pager.swift" "$package/Sources/TRFS/XtsSector.swift" -o "$out/$target-xts.o"

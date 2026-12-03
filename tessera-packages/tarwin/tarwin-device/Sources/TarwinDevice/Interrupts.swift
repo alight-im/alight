@@ -18,6 +18,16 @@ private func validInterruptObject(_ header: UnsafePointer<ObjectHeader>) -> Bool
     && header.pointee.maximumRights & interruptDriverRights == interruptDriverRights
 }
 
+/// True when no value occurs twice. `scratch` is reordered; the work is a
+/// sort, so a platform answer cannot make validation quadratic.
+private func allDistinct(_ scratch: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+  sortInPlace(scratch) { $0 < $1 }
+  if scratch.count > 1 {
+    for index in 1..<scratch.count where scratch[index - 1] == scratch[index] { return false }
+  }
+  return true
+}
+
 /// The immutable wired-interrupt objects published for one live slot epoch.
 /// The device registry owns a reference to every object in this inventory for
 /// at least as long as the lease can be active, including across handle close
@@ -26,18 +36,25 @@ private func validInterruptObject(_ header: UnsafePointer<ObjectHeader>) -> Bool
 public struct SlotInterruptInventory {
   public let slot: UnsafePointer<ObjectHeader>
   public let lease: GroupLease
-  public let interrupts: [UnsafePointer<ObjectHeader>]
+  // Invariant: addresses the registry's initialized, immutable object list
+  // for at least as long as the lease can be active.
+  public let interrupts: UnsafeBufferPointer<UnsafePointer<ObjectHeader>>
 
+  /// `scratch` holds at least one word per interrupt and is overwritten.
   public init?(
     slot: UnsafePointer<ObjectHeader>, lease: GroupLease,
-    interrupts: [UnsafePointer<ObjectHeader>]
+    interrupts: UnsafeBufferPointer<UnsafePointer<ObjectHeader>>,
+    scratch: UnsafeMutableBufferPointer<UInt64>
   ) {
     guard slot.pointee.kind == TarwinKind.deviceSlot, lease.epoch != 0,
-      interrupts.count <= maximumDeviceInterrupts
+      interrupts.count <= maximumDeviceInterrupts, scratch.count >= interrupts.count
     else { return nil }
-    var unique = Set<UnsafePointer<ObjectHeader>>()
-    for interrupt in interrupts {
-      guard validInterruptObject(interrupt), unique.insert(interrupt).inserted else { return nil }
+    for index in 0..<interrupts.count {
+      guard validInterruptObject(interrupts[index]) else { return nil }
+      scratch[index] = UInt64(UInt(bitPattern: interrupts[index]))
+    }
+    guard allDistinct(UnsafeMutableBufferPointer(rebasing: scratch[0..<interrupts.count])) else {
+      return nil
     }
     self.slot = slot
     self.lease = lease
@@ -80,19 +97,25 @@ public struct DeviceVectorObject {
 /// handle is installed; a malformed answer is released without publication.
 public struct SlotVectorAllocation {
   public let lease: GroupLease
-  public let vectors: [DeviceVectorObject]
+  // Invariant: addresses the platform allocator's initialized batch until
+  // the allocation is published or released.
+  public let vectors: UnsafeBufferPointer<DeviceVectorObject>
 
-  public init?(lease: GroupLease, vectors: [DeviceVectorObject], count: UInt32) {
+  /// `scratch` holds at least `count` words and is overwritten.
+  public init?(
+    lease: GroupLease, vectors: UnsafeBufferPointer<DeviceVectorObject>, count: UInt32,
+    scratch: UnsafeMutableBufferPointer<UInt64>
+  ) {
     guard lease.epoch != 0, count != 0, count <= maximumDeviceInterrupts,
-      vectors.count == Int(count)
+      vectors.count == Int(count), scratch.count >= vectors.count
     else { return nil }
-    var vectorIDs = Set<UInt32>()
-    var objects = Set<UnsafePointer<ObjectHeader>>()
-    for vector in vectors {
-      guard vectorIDs.insert(vector.vector).inserted,
-        objects.insert(vector.object).inserted
-      else { return nil }
+    let work = UnsafeMutableBufferPointer(rebasing: scratch[0..<vectors.count])
+    for index in 0..<vectors.count { work[index] = UInt64(vectors[index].vector) }
+    guard allDistinct(work) else { return nil }
+    for index in 0..<vectors.count {
+      work[index] = UInt64(UInt(bitPattern: vectors[index].object))
     }
+    guard allDistinct(work) else { return nil }
     self.lease = lease
     self.vectors = vectors
   }
@@ -103,7 +126,7 @@ private func interruptError(_ code: UInt32) -> CallResult {
 }
 
 private func closeInstalled(
-  _ names: [UInt64], count: Int, table: inout HandleTable,
+  _ names: UnsafeMutableBufferPointer<UInt64>, count: Int, table: inout HandleTable,
   retire: (UnsafePointer<ObjectHeader>) -> Void
 ) {
   for i in 0..<count {
@@ -124,10 +147,13 @@ public struct SlotInterruptsQuery {
   /// fault-recoverable unprivileged accesses. Object installation is
   /// preflighted and rolled back if that copy or an impossible late install
   /// failure occurs, so an error never publishes a subset of the inventory.
+  /// `names` is the composition's handle-name scratch for this call, at
+  /// least `maximumDeviceInterrupts` words; it is overwritten.
   public func issue(
     to process: inout ProcessExecution, tree: borrowing JobTree,
     registry: borrowing HardwareRegistry,
     lookup: (UnsafePointer<ObjectHeader>) -> SlotInterruptInventory?,
+    names: UnsafeMutableBufferPointer<UInt64>,
     copyOut: (UInt64, UnsafeRawBufferPointer) -> Bool
   ) -> CallResult {
     let owner = process.member.id
@@ -152,7 +178,7 @@ public struct SlotInterruptsQuery {
         let total = inventory.interrupts.count
         let writeCount = min(Int(capacity), total)
         guard writeCount <= table.freeCount else { return interruptError(33) }
-        var names = [UInt64](repeating: 0, count: writeCount)
+        guard writeCount <= names.count else { return interruptError(30) }
         var installed = 0
         func closeInstalledObjects() {
           closeInstalled(names, count: installed, table: &table) { _ in
@@ -176,10 +202,10 @@ public struct SlotInterruptsQuery {
           }
         }
         if writeCount != 0 {
-          let copied = names.withUnsafeBufferPointer { buffer in
-            copyOut(output, UnsafeRawBufferPointer(buffer))
-          }
-          guard copied else {
+          guard
+            copyOut(
+              output, UnsafeRawBufferPointer(UnsafeBufferPointer(rebasing: names[0..<writeCount])))
+          else {
             closeInstalledObjects()
             return interruptError(1)
           }
@@ -203,13 +229,16 @@ public struct SlotAllocateVectorsQuery {
   /// group and slot epoch, route them toward the driver process's CPUs and
   /// install interrupt remapping before returning. It must be idempotently
   /// reversible through `release`; `release` is invoked only when the kernel
-  /// cannot publish the otherwise successful allocation.
+  /// cannot publish the otherwise successful allocation. `names` is the
+  /// composition's handle-name scratch for this call, at least
+  /// `maximumDeviceInterrupts` words; it is overwritten.
   public func issue(
     to process: inout ProcessExecution, tree: borrowing JobTree,
     registry: borrowing HardwareRegistry,
     lookup: (UnsafePointer<ObjectHeader>) -> SlotObjectLeaseBinding?,
     allocate: (UInt64, UInt64, UInt32) -> SlotVectorAllocation?,
     releaseAllocation: (SlotVectorAllocation) -> Void,
+    names: UnsafeMutableBufferPointer<UInt64>,
     copyOut: (UInt64, UnsafeRawBufferPointer) -> Bool
   ) -> CallResult {
     let owner = process.member.id
@@ -226,6 +255,7 @@ public struct SlotAllocateVectorsQuery {
           output != 0, output & 7 == 0
         else { return interruptError(1) }
         guard count <= table.freeCount else { return interruptError(33) }
+        guard count <= UInt64(names.count) else { return interruptError(30) }
         // The slot object alone is not authority: lookup derives the lease
         // from the live registry below. Composition supplies it through the
         // same lookup discipline as the other slot object calls.
@@ -243,14 +273,14 @@ public struct SlotAllocateVectorsQuery {
           releaseAllocation(allocation)
           return interruptError(70)
         }
-        var names = [UInt64](repeating: 0, count: Int(count))
         var installed = 0
         func closeInstalledObjects() {
           closeInstalled(names, count: installed, table: &table) { _ in
             preconditionFailure("allocated interrupt lost its reference")
           }
         }
-        for vector in allocation.vectors {
+        for index in 0..<allocation.vectors.count {
+          let vector = allocation.vectors[index]
           switch table.install(vector.object, rights: interruptDriverRights) {
           case .installed(let name):
             names[installed] = name
@@ -269,10 +299,10 @@ public struct SlotAllocateVectorsQuery {
             return interruptError(70)
           }
         }
-        let copied = names.withUnsafeBufferPointer { buffer in
-          copyOut(output, UnsafeRawBufferPointer(buffer))
-        }
-        guard copied else {
+        guard
+          copyOut(
+            output, UnsafeRawBufferPointer(UnsafeBufferPointer(rebasing: names[0..<installed])))
+        else {
           closeInstalledObjects()
           releaseAllocation(allocation)
           return interruptError(1)

@@ -12,6 +12,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     -module-name TvGpuEmbeddedCheck -emit-object \
     "$here/Sources/TvGpuGuest/MetalPresentation.swift" \
     "$here/Sources/TvGpuGuest/Profile.swift" \
+    "$here/Sources/TvGpuGuest/Doorbell.swift" \
     "$here/Sources/TvGpuGuest/Diagnostics.swift" \
     "$here/Sources/TvGpuGuest/Log.swift" \
     "$here/Sources/TvGpuGuest/Ring.swift" \

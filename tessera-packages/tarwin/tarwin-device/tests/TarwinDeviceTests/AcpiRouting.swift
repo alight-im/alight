@@ -1,3 +1,4 @@
+import TarwinFirmware
 import TarwinDevice
 import XCTest
 

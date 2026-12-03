@@ -19,7 +19,9 @@ for arch in "$@"; do
     d="$out/$arch"
     mkdir -p "$d/esp/EFI/BOOT"
     app="$d/esp/EFI/BOOT/BOOT$suffix.EFI"
-    flags=(-target "$triple" -enable-experimental-feature Embedded -no-allocations -wmo -O
+    flags=(-target "$triple" -enable-experimental-feature Embedded -enable-experimental-feature Extern
+           -enable-experimental-feature RawLayout -enable-experimental-feature Volatile
+           -enable-builtin-module -no-allocations -wmo -O
            -Xfrontend -disable-stack-protector -parse-as-library -I "$d")
     if [[ $arch == x86_64 ]]; then flags+=(-D TARBOOT_EFI_PE_COFF); fi
     module() {
@@ -27,11 +29,15 @@ for arch in "$@"; do
         shift
         "$bin/swiftc" "${flags[@]}" -module-name "$mod" -emit-module -emit-module-path "$d/$mod.swiftmodule" "$@"
     }
-    for name in kcore/KCore tarwin-boot/TarwinBoot tarboot/Tarboot tarwin-object/TarwinObject tarwin-syscall/TarwinABI tarwin-syscall/TarwinSyscall; do
-        module "${name#*/}" "$r/${name%/*}/Sources/${name#*/}"/*.swift
+    for name in kcore/KCore tarwin-boot/TarwinBoot tarboot/Tarboot tarwin-object/TarwinObject tarwin-syscall/TarwinABI tarwin-syscall/TarwinSyscall tarwin-ipc/TarwinIPC tarwin-device/TarwinIoCompletion; do
+        # Some modules keep sources in subfolders.
+        mapfile -t sources < <(find "$r/${name%/*}/Sources/${name#*/}" -name '*.swift' | sort)
+        module "${name#*/}" "${sources[@]}"
     done
     src="$r/tarwin-device/Sources/TarwinDevice"
-    module TarwinDevice "$src"/{PciWalk,Pci,Range,Mcfg,Native,Slot,ConfigCalls}.swift
+    # The whole module: its files reference one another, and it needs no
+    # allocator, so the probe links it as it stands.
+    module TarwinDevice "$src"/*.swift
     "$bin/swiftc" "${flags[@]}" -module-name FirmwarePCI -emit-ir -o "$d/main.ll" "$here/Probe.swift" "$here/ConfigAccess.swift" "$here/Q35Ecam.swift" "$r/tarboot/tests/FirmwareProbe/Memory.swift"
     if [[ $arch == riscv64 ]]; then
         edk=${EDK_BASETOOLS:?set EDK_BASETOOLS to edk2-stable202408 BaseTools}

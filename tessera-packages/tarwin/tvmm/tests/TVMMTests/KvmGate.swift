@@ -270,10 +270,12 @@ private let linuxInitrd = ProcessInfo.processInfo.environment["TVMM_LINUX_INITRD
 /// Boots Linux to user space on tvmm's machine: the kernel finds the
 /// virtio devices through ACPI and ECAM, the guest's init copies the disk's
 /// first block to its second, answers a line typed on the console, and
-/// powers off. Needs a kernel image and the initramfs of
+/// powers off; with more than one processor the guest starts the others
+/// itself and reports them all online. Needs a kernel image and the initramfs of
 /// `tests/linux-guest` (see make-initrd.sh).
-@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
-func linuxGuestBootsToUserSpaceUsesItsDevicesAndPowersOff() throws {
+@Test(
+  .enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil), arguments: [1, 4])
+func linuxGuestBootsToUserSpaceUsesItsDevicesAndPowersOff(cpus: Int) throws {
   let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
   let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
 
@@ -309,6 +311,7 @@ func linuxGuestBootsToUserSpaceUsesItsDevicesAndPowersOff() throws {
     })
 
   var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 256 << 20)
+  configuration.cpus = cpus
   configuration.initrd = [UInt8](initrd)
   configuration.commandLine = "console=hvc0 quiet panic=-1"
   configuration.disks = [disk.path]
@@ -320,6 +323,7 @@ func linuxGuestBootsToUserSpaceUsesItsDevicesAndPowersOff() throws {
   for descriptor in [fromGuest[0], toGuest[0], toGuest[1]] { close(descriptor) }
 
   #expect(end == .success(.shutdown))
+  #expect(seen.text.contains("tvmm-guest-cpus:\(cpus):"))
   #expect(seen.text.contains("tvmm-guest-heard:\(word):"))
   let after = [UInt8](try Data(contentsOf: disk))
   #expect(Array(after[4096..<8192]) == token)

@@ -104,18 +104,91 @@ public struct PciWritableConfigRegister: Equatable, Sendable {
   }
 }
 
+/// The security capabilities of one function in ascending offset order. The
+/// extended-capability chain is bounded, so the list is a fixed value.
+public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
+  public static let capacity = 64
+  private var offsets = InlineArray<64, UInt16>(repeating: 0)
+  private var kinds = InlineArray<64, UInt8>(repeating: 0)
+  public private(set) var count = 0
+
+  public init() {}
+
+  /// Insert keeping ascending offset order. False, with the list unchanged,
+  /// when it is full.
+  @discardableResult
+  public mutating func insert(_ capability: PciConfigSecurityCapability) -> Bool {
+    guard count < Self.capacity else { return false }
+    var at = count
+    while at > 0, UInt32(offsets[at - 1]) > capability.offset {
+      offsets[at] = offsets[at - 1]
+      kinds[at] = kinds[at - 1]
+      at -= 1
+    }
+    offsets[at] = UInt16(capability.offset)
+    kinds[at] = capability.kind.rawValue
+    count += 1
+    return true
+  }
+
+  public subscript(index: Int) -> PciConfigSecurityCapability {
+    precondition(index >= 0 && index < count, "capability index outside the list")
+    // Both fields were taken from a valid capability in `insert`.
+    return PciConfigSecurityCapability(
+      kind: PciConfigSecurityCapability.Kind(rawValue: kinds[index])!,
+      offset: UInt32(offsets[index]))!
+  }
+
+  public static func == (
+    left: PciConfigSecurityCapabilityList, right: PciConfigSecurityCapabilityList
+  ) -> Bool {
+    guard left.count == right.count else { return false }
+    for index in 0..<left.count
+    where left.offsets[index] != right.offsets[index] || left.kinds[index] != right.kinds[index] {
+      return false
+    }
+    return true
+  }
+}
+
 /// The complete write filter for one enumerated PCI function. Construction
 /// rejects inconsistent trusted input rather than silently intersecting it.
 /// Reads are outside this type; `ConfigSpace` may read every filtered
 /// configuration register subject to normal config access rules.
-public struct PciConfigWriteFilter: Equatable, Sendable {
-  private let protectedBytes: [DeviceRange]
-  private let writableByShape: [UInt32: PciWritableConfigRegister]
+///
+/// Protected bytes are one bit per configuration byte, so the protection
+/// test is a mask. The writable registers stay in the storage enumeration
+/// classified them into, ordered by offset. One bit per configuration byte
+/// marks where a register starts and each 64-byte word carries the number of
+/// registers before it, so the register at an offset is found by one
+/// population count however many are classified.
+public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
+  private var protected = InlineArray<64, UInt64>(repeating: 0)
+  // Invariant: addresses the enumeration owner's initialized, immutable
+  // register table, ascending by offset with no overlap, for the filter's
+  // whole life. Nothing writes it after construction, which is what makes
+  // sharing the filter across CPUs sound.
+  private let writable: UnsafeBufferPointer<PciWritableConfigRegister>
+  private var starts = InlineArray<64, UInt64>(repeating: 0)
+  private var before = InlineArray<64, UInt16>(repeating: 0)
 
-  private static func shapeKey(offset: UInt32, width: UInt32) -> UInt32 {
-    // The offset is below 4,096 and the width is one of 1, 2 and 4, so the
-    // pair has an exact small integer encoding.
-    offset << 8 | width
+  /// True when any byte of `range`, which lies inside the 4 KiB space, is set.
+  private func anyProtected(_ range: DeviceRange) -> Bool {
+    var byte = Int(range.base)
+    let end = byte + Int(range.length)
+    while byte < end {
+      if protected[byte >> 6] & (1 << UInt64(byte & 63)) != 0 { return true }
+      byte += 1
+    }
+    return false
+  }
+  private mutating func protect(_ range: DeviceRange) {
+    var byte = Int(range.base)
+    let end = byte + Int(range.length)
+    while byte < end {
+      protected[byte >> 6] |= 1 << UInt64(byte & 63)
+      byte += 1
+    }
   }
 
   /// PCI/PCIe standard-header bytes whose mutation is forbidden by Tarwin
@@ -159,31 +232,33 @@ public struct PciConfigWriteFilter: Equatable, Sendable {
   /// PRI or PASID capability behind bytes the kernel cannot parse.
   public static func scanSecurityCapabilities(
     read: (UInt32, UInt32) -> UInt32?
-  ) -> Result<[PciConfigSecurityCapability], SecurityCapabilityScanRejection> {
+  ) -> Result<PciConfigSecurityCapabilityList, SecurityCapabilityScanRejection> {
     guard let first = read(0x100, 4) else { return .failure(.malformedConfigurationRead) }
-    if first == 0 { return .success([]) }
+    var capabilities = PciConfigSecurityCapabilityList()
+    if first == 0 { return .success(capabilities) }
 
     var offset: UInt32 = 0x100
     var header = first
-    var visited = Set<UInt32>()
-    var capabilities: [PciConfigSecurityCapability] = []
-    for _ in 0..<64 {
-      guard offset >= 0x100, offset <= 0xffc, offset & 3 == 0,
-        visited.insert(offset).inserted
-      else { return .failure(.capabilityListCycle) }
+    // One bit per dword of the 4 KiB configuration space.
+    var visited = InlineArray<16, UInt64>(repeating: 0)
+    for _ in 0..<PciConfigSecurityCapabilityList.capacity {
+      guard offset >= 0x100, offset <= 0xffc, offset & 3 == 0 else {
+        return .failure(.capabilityListCycle)
+      }
+      let dword = Int(offset >> 2)
+      guard visited[dword >> 6] & (1 << UInt64(dword & 63)) == 0 else {
+        return .failure(.capabilityListCycle)
+      }
+      visited[dword >> 6] |= 1 << UInt64(dword & 63)
       let id = UInt16(truncatingIfNeeded: header)
       let next = (header >> 20) & 0xfff
       guard id != 0, id != 0xffff else { return .failure(.malformedExtendedCapabilityList) }
       if let kind = PciConfigSecurityCapability.Kind(extendedCapabilityID: id) {
-        guard let capability = PciConfigSecurityCapability(kind: kind, offset: offset) else {
-          return .failure(.malformedExtendedCapabilityList)
-        }
-        capabilities.append(capability)
+        guard let capability = PciConfigSecurityCapability(kind: kind, offset: offset),
+          capabilities.insert(capability)
+        else { return .failure(.malformedExtendedCapabilityList) }
       }
-      if next == 0 {
-        capabilities.sort { $0.offset < $1.offset }
-        return .success(capabilities)
-      }
+      if next == 0 { return .success(capabilities) }
       guard next >= 0x100, next <= 0xffc, next & 3 == 0 else {
         return .failure(.malformedExtendedCapabilityList)
       }
@@ -195,39 +270,42 @@ public struct PciConfigWriteFilter: Equatable, Sendable {
     return .failure(.capabilityListCycle)
   }
 
+  /// `writableRegisters` is the enumeration owner's storage. The filter
+  /// reorders it by offset and keeps reading it: it must stay alive and
+  /// unmodified for as long as any copy of the filter exists.
   public init?(
     headerType: UInt8,
-    securityCapabilities: [PciConfigSecurityCapability],
-    writableRegisters: [PciWritableConfigRegister]
+    securityCapabilities: PciConfigSecurityCapabilityList,
+    writableRegisters: UnsafeMutableBufferPointer<PciWritableConfigRegister>
   ) {
-    var protected = [Self.standardProtectedBytes(headerType: headerType)]
-    protected.reserveCapacity(securityCapabilities.count + 1)
-    var capabilityOffsets = Set<UInt32>()
-    for capability in securityCapabilities {
-      guard capabilityOffsets.insert(capability.offset).inserted else { return nil }
-      let bytes = capability.protectedBytes
-      for existing in protected where existing.overlaps(bytes) { return nil }
-      protected.append(bytes)
+    writable = UnsafeBufferPointer(writableRegisters)
+    protect(Self.standardProtectedBytes(headerType: headerType))
+    for index in 0..<securityCapabilities.count {
+      let bytes = securityCapabilities[index].protectedBytes
+      guard !anyProtected(bytes) else { return nil }
+      protect(bytes)
     }
+    sortInPlace(writableRegisters) { $0.offset < $1.offset }
+    for index in 0..<writableRegisters.count {
+      let register = writableRegisters[index]
+      if index != 0, writableRegisters[index - 1].bytes.overlaps(register.bytes) { return nil }
+      if anyProtected(register.bytes) { return nil }
+      starts[Int(register.offset) >> 6] |= 1 << UInt64(register.offset & 63)
+    }
+    var total = 0
+    for word in 0..<64 {
+      before[word] = UInt16(total)
+      total += starts[word].nonzeroBitCount
+    }
+  }
 
-    let sortedWritable = writableRegisters.sorted { left, right in
-      if left.offset != right.offset { return left.offset < right.offset }
-      return left.width < right.width
+  public static func == (left: PciConfigWriteFilter, right: PciConfigWriteFilter) -> Bool {
+    guard left.writable.count == right.writable.count else { return false }
+    for word in 0..<64 where left.protected[word] != right.protected[word] { return false }
+    for index in 0..<left.writable.count where left.writable[index] != right.writable[index] {
+      return false
     }
-    var shapes: [UInt32: PciWritableConfigRegister] = [:]
-    shapes.reserveCapacity(sortedWritable.count)
-    for index in sortedWritable.indices {
-      let register = sortedWritable[index]
-      if index != sortedWritable.startIndex {
-        let prior = sortedWritable[sortedWritable.index(before: index)]
-        if prior.bytes.overlaps(register.bytes) { return nil }
-      }
-      if protected.contains(where: { $0.overlaps(register.bytes) }) { return nil }
-      let key = Self.shapeKey(offset: register.offset, width: register.width)
-      guard shapes.updateValue(register, forKey: key) == nil else { return nil }
-    }
-    protectedBytes = protected.sorted { $0.base < $1.base }
-    writableByShape = shapes
+    return true
   }
 
   /// The kernel policy for one proposed access. Only an exactly matching
@@ -236,9 +314,14 @@ public struct PciConfigWriteFilter: Equatable, Sendable {
   /// classified field, and a narrower access cannot alter write-one-to-clear
   /// or side-effect bits the classification did not admit.
   public func policy(offset: UInt32, width: UInt32) -> ConfigPolicy {
-    guard let register = writableByShape[Self.shapeKey(offset: offset, width: width)] else {
-      return ConfigPolicy(writable: 0, plainReadWrite: false)
-    }
+    let none = ConfigPolicy(writable: 0, plainReadWrite: false)
+    guard offset < 4096 else { return none }
+    let word = Int(offset) >> 6
+    let bit = UInt64(1) << UInt64(offset & 63)
+    // Registers do not overlap, so at most one starts at this offset.
+    guard starts[word] & bit != 0 else { return none }
+    let register = writable[Int(before[word]) + (starts[word] & (bit - 1)).nonzeroBitCount]
+    guard register.width == width else { return none }
     return ConfigPolicy(writable: register.writableMask, plainReadWrite: true)
   }
 
@@ -250,22 +333,13 @@ public struct PciConfigWriteFilter: Equatable, Sendable {
     guard width == 1 || width == 2 || width == 4, offset < 4096, offset % width == 0 else {
       return false
     }
-    let bytes = DeviceRange(base: UInt64(offset), length: UInt64(width))
-    // Protected extents are sorted by base. Find the first extent that does
-    // not end at or before the access; because both the extents and access
-    // are bounded in one 4 KiB page, these additions cannot overflow.
-    var low = protectedBytes.startIndex
-    var high = protectedBytes.endIndex
-    while low < high {
-      let middle = protectedBytes.index(low, offsetBy: protectedBytes.distance(from: low, to: high) / 2)
-      let range = protectedBytes[middle]
-      if range.base + range.length <= UInt64(offset) {
-        low = protectedBytes.index(after: middle)
-      } else {
-        high = middle
-      }
-    }
-    guard low != protectedBytes.endIndex else { return true }
-    return !protectedBytes[low].overlaps(bytes)
+    return !anyProtected(DeviceRange(base: UInt64(offset), length: UInt64(width)))
   }
 }
+
+#if !hasFeature(Embedded)
+  extension PciConfigSecurityCapabilityList: RandomAccessCollection {
+    public var startIndex: Int { 0 }
+    public var endIndex: Int { count }
+  }
+#endif

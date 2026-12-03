@@ -1410,6 +1410,8 @@ Tarwin is one Swift package tree, layered so that no package depends on a higher
 | 5 | `trfs` (TRFS.md), `tarwin-hv`, `tarwin-probe`, `tarwin-trace` |
 | Separate | `tarboot`, `tvmm`, LibTessera's native backend |
 
+A package this table does not name (for example the panic, update, kernel-image and process-creation packages) belongs to the lowest layer that is not below any package it depends on, MUST NOT be depended on by a package of a lower layer, and is recorded in `docs/decisions.md` with the section it implements. The composition that links the kernel image is above every layer and nothing depends on it. Dependencies of test targets are outside this rule.
+
 ### 36.2 Milestones
 
 | Milestone | Content | Exit test |
@@ -1516,4 +1518,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-020 | Transparent driver restart with request replay | Driver crashes are invisible to applications |
 | TW-021 | ELF64 as the image container under the Tessera profile, with kernel-processed loader records | Standard tooling for debugging and symbols; no dynamic-linker semantics |
 | TW-022 | Performance gates against mainline Linux block a train | The 5% goal is enforced, not aspirational |
+| TW-024 | Packages beyond the table of section 36.1 take the lowest layer their dependencies allow; the kernel-image composition is above every layer; test-only dependencies are exempt | Sections 29 and 30 and the kernel link had no package in the table; the layering rule must still bind the packages that implement them |
 

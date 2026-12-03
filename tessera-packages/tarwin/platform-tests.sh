@@ -19,6 +19,7 @@ trap 'rm -rf "$out"' EXIT
 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
 "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh"
 "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
+"$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh"
 "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh"
 "$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
 "$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh"

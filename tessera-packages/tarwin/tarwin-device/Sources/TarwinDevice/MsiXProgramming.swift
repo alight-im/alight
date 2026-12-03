@@ -89,26 +89,40 @@ private func validMsiXTable(_ capability: MsiXCapability) -> Bool {
 /// makes retries and recordings deterministic. The batch changes no Swift
 /// allocation state; `MsiXVectorAllocator` owns index lifetime, and the
 /// controller owner owns interrupt-remapping lifetime.
-public struct MsiXVectorProgramming: Equatable, Sendable {
+///
+/// The batch works over the caller's storage and reorders it in place. The
+/// caller keeps that storage alive and untouched until the batch completes
+/// or is abandoned.
+public struct MsiXVectorProgramming: Equatable {
   public let table: MsiXBarStructure
-  public let assignments: [MsiXVectorAssignment]
+  // Invariant: addresses the caller's initialized batch, sorted by vector
+  // with no duplicates, for as long as this value is used.
+  public let assignments: UnsafeBufferPointer<MsiXVectorAssignment>
   public private(set) var phase: MsiXProgrammingPhase = .maskingFunction
 
-  public init?(capability: MsiXCapability, assignments: [MsiXVectorAssignment]) {
+  public init?(
+    capability: MsiXCapability, assignments: UnsafeMutableBufferPointer<MsiXVectorAssignment>
+  ) {
     guard validMsiXTable(capability),
-      !assignments.isEmpty, assignments.count <= Int(capability.tableSize)
+      assignments.count != 0, assignments.count <= Int(capability.tableSize)
     else { return nil }
-    var seen = Set<UInt16>()
-    var ordered: [MsiXVectorAssignment] = []
-    for assignment in assignments {
-      guard assignment.vector < capability.tableSize,
-        seen.insert(assignment.vector).inserted
+    sortInPlace(assignments) { $0.vector < $1.vector }
+    for index in 0..<assignments.count {
+      guard assignments[index].vector < capability.tableSize,
+        index == 0 || assignments[index - 1].vector != assignments[index].vector
       else { return nil }
-      ordered.append(assignment)
     }
-    ordered.sort { $0.vector < $1.vector }
     table = capability.table
-    self.assignments = ordered
+    self.assignments = UnsafeBufferPointer(assignments)
+  }
+
+  public static func == (left: MsiXVectorProgramming, right: MsiXVectorProgramming) -> Bool {
+    guard left.table == right.table, left.phase == right.phase,
+      left.assignments.count == right.assignments.count
+    else { return false }
+    for index in 0..<left.assignments.count
+    where left.assignments[index] != right.assignments[index] { return false }
+    return true
   }
 
   /// Advance as far as synchronously proven. False leaves the sequence at the
@@ -205,24 +219,38 @@ public enum MsiXRetirementPhase: Equatable, Sendable {
 /// unreachable while masked, and overwriting them on the next allocation is
 /// sufficient. Clearing them would add writes without closing a race because
 /// the mask is the only delivery gate.
-public struct MsiXVectorRetirement: Equatable, Sendable {
+///
+/// The batch works over the caller's storage and reorders it in place. The
+/// caller keeps that storage alive and untouched until retirement completes.
+public struct MsiXVectorRetirement: Equatable {
   public let table: MsiXBarStructure
-  public let vectors: [UInt16]
+  // Invariant: addresses the caller's initialized batch, ascending with no
+  // duplicates, for as long as this value is used.
+  public let vectors: UnsafeBufferPointer<UInt16>
   public private(set) var phase: MsiXRetirementPhase = .maskingFunction
 
-  public init?(capability: MsiXCapability, vectors: [UInt16]) {
+  public init?(capability: MsiXCapability, vectors: UnsafeMutableBufferPointer<UInt16>) {
     guard validMsiXTable(capability),
-      !vectors.isEmpty, vectors.count <= Int(capability.tableSize)
+      vectors.count != 0, vectors.count <= Int(capability.tableSize)
     else { return nil }
-    var seen = Set<UInt16>()
-    var ordered: [UInt16] = []
-    for vector in vectors {
-      guard vector < capability.tableSize, seen.insert(vector).inserted else { return nil }
-      ordered.append(vector)
+    sortInPlace(vectors) { $0 < $1 }
+    for index in 0..<vectors.count {
+      guard vectors[index] < capability.tableSize,
+        index == 0 || vectors[index - 1] != vectors[index]
+      else { return nil }
     }
-    ordered.sort()
     table = capability.table
-    self.vectors = ordered
+    self.vectors = UnsafeBufferPointer(vectors)
+  }
+
+  public static func == (left: MsiXVectorRetirement, right: MsiXVectorRetirement) -> Bool {
+    guard left.table == right.table, left.phase == right.phase,
+      left.vectors.count == right.vectors.count
+    else { return false }
+    for index in 0..<left.vectors.count where left.vectors[index] != right.vectors[index] {
+      return false
+    }
+    return true
   }
 
   /// Advance masking as far as synchronously proven. The function mask is

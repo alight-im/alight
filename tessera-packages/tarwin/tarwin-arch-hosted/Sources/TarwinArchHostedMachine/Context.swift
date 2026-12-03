@@ -90,6 +90,15 @@ public final class HostedMachineContext: @unchecked Sendable {
   /// Waits for a finished context's host thread to end.
   public func join() { thread?.join() }
 
+  /// Waits out the moment in which another CPU has given the context up
+  /// but its thread has not parked yet. Returns at once for a context that
+  /// is resumable or finished.
+  func waitUntilResumable() {
+    monitor.lock()
+    while state == .running { monitor.wait() }
+    monitor.unlock()
+  }
+
   /// Marks a resumable context running. False when it is running or finished.
   func claim() -> Bool {
     monitor.lock()
@@ -144,6 +153,7 @@ public final class HostedMachineContext: @unchecked Sendable {
     }
     monitor.lock()
     state = .finished
+    monitor.broadcast()
     monitor.unlock()
     record.cpu = nil
     record.machine = nil
@@ -179,6 +189,7 @@ extension HostedMachine {
     // straight back, and must find this context resumable.
     current.monitor.lock()
     current.state = .suspended
+    current.monitor.broadcast()
     current.monitor.unlock()
     record.cpu = nil
     record.machine = nil

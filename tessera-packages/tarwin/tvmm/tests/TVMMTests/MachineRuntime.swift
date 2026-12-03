@@ -582,6 +582,25 @@ private func wire(
   #expect(hv.integers[0] == 0x55 && last.reason == .shutdown)
 }
 
+@Test func x64SecondaryCpuEntersTheKernelWithoutAnEntryAndOnlyIt() throws {
+  let hv = ModelHypervisor()
+  // The first x64 CPU and every CPU of another architecture need an entry
+  // from the VMM; the kernel's local APIC starts only x64 secondaries.
+  let first = TvmmNativeCpu(architecture: .x64, handle: 1, index: 0, port: hv)
+  let arm = TvmmNativeCpu(architecture: .aarch64, handle: 2, index: 1, port: hv)
+  #expect(!first.awaitStartup() && !arm.awaitStartup())
+  #expect(first.run() == nil && arm.run() == nil && hv.calls.isEmpty)
+
+  let second = TvmmNativeCpu(architecture: .x64, handle: 3, index: 1, port: hv)
+  #expect(second.awaitStartup())
+  #expect(!second.awaitStartup())
+  let program = hv.program
+  hv.script = [wire(8)]
+  // It enters the kernel, and the VMM wrote it no entry state.
+  #expect(second.run()?.reason == .shutdown)
+  #expect(hv.program == program)
+}
+
 @Test func nativeCpuNeverEntersWithAnUncompletedLoadOrAFailedFlush() throws {
   let hv = ModelHypervisor()
   let cpu = TvmmNativeCpu(architecture: .rv64, handle: 1, index: 2, port: hv)

@@ -60,7 +60,8 @@ the doorbell and interrupt edges, and the device must refuse a producer
 position rewritten behind its back; Ember presents frames whose device model
 and compositor path run on a second processor, and every composed pixel is
 compared. `gpu.doorbell-revocation` has no case: the image runs without an
-address space, so a write-only uncached mapping cannot be shown on it.
+address space and over no trapping device model, so neither a doorbell
+mapping nor its revocation can be shown on it (decision GP-044).
 
 NUMA nodes, default threads per process and mappings per process have no case
 yet: no kernel package holds a mechanism that enforces them.

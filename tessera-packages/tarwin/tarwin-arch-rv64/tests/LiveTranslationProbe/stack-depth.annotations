@@ -1,0 +1,10 @@
+# Composition facts of the live-translation probe for tests/check-stack-depth.sh.
+# The probe's boot code loads sp with its own stack top before any store.
+frame _start 0
+# probe_try_call calls the one page the probe hands it, which holds a single
+# `ret` when it runs at all: a callee with no frame.
+external probe_try_call 0
+# The probe starts no secondary hart and no thread; a kernel composition
+# names its bootstrap and thread entry points here.
+calls tarwin_rv64_secondary_entry probe_fail
+calls tarwin_rv64_thread_entry probe_fail

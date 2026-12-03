@@ -9,6 +9,8 @@
 /// String passed to a method, returned from one or indexed is the same object
 /// everywhere it is visible. A String holds its characters without the
 /// terminating NUL.
+import TarwinDevice
+
 public final class AcpiBytes {
   public var bytes: [UInt8]
   public init(_ bytes: [UInt8]) { self.bytes = bytes }

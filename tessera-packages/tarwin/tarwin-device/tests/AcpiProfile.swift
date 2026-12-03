@@ -3,6 +3,7 @@
 // lowered for Embedded Swift where a concrete host instantiates it; indirect
 // platform hooks keep the optimizer from folding the evaluation away.
 import KCore
+import TarwinFirmware
 import TarwinIO
 
 public struct ProfileAcpiHost: AcpiHost {

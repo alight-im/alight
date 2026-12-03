@@ -250,6 +250,17 @@ public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
     }
   }
 
+  /// x64: a vCPU other than the first is started by the guest itself, with
+  /// INIT and a startup message through its local APIC, which the kernel
+  /// emulates (§23.4). Until then the kernel holds it in wait-for-startup:
+  /// `run` blocks and returns only for an exit request. The VMM therefore
+  /// programs no entry; it only lets the vCPU's thread enter `run`.
+  public func awaitStartup() -> Bool {
+    guard architecture == .x64, index != 0, !started else { return false }
+    started = true
+    return true
+  }
+
   public func stop() -> Bool {
     guard started else { return false }
     started = false

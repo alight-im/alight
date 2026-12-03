@@ -2,6 +2,8 @@
 /// the device inventory section 19.1 enumerates.
 
 /// A device's ACPI status (`_STA`, ACPI 6.5 §6.3.7).
+import TarwinDevice
+
 public struct AcpiStatus: Equatable, Sendable {
   public let bits: UInt32
   public var present: Bool { bits & 1 != 0 }
@@ -451,12 +453,14 @@ extension AcpiInterpreter {
       }
     case .success(let value):
       switch value {
-      case .uninitialized: return .completed([])
-      case .integer(let word): return .completed([word])
+      case .uninitialized: return .completed(FirmwareWords())
+      case .integer(let word):
+        var words = FirmwareWords()
+        words.append(word)
+        return .completed(words)
       case .package(let package):
         guard package.elements.count <= maximumFirmwareServiceWords else { return .fault }
-        var words: [UInt64] = []
-        words.reserveCapacity(package.elements.count)
+        var words = FirmwareWords()
         for element in package.elements {
           guard case .integer(let word) = element else { return .fault }
           words.append(word)

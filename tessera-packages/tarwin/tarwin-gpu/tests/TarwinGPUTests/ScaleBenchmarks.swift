@@ -113,6 +113,50 @@ final class GpuScaleBenchmarkTests: XCTestCase {
     }
   }
 
+  /// The whole grant decision: enforcement, slot checks, designation lookup
+  /// and the mapping hook, alternating a granted and a refused platform.
+  private func measureDoorbellGrants(_ count: Int, iterations: Int) -> UInt64? {
+    let offsets = (0..<count).map { UInt64($0) * 4096 }
+    let apertureBytes = UInt64(count) * 4096
+    return offsets.withUnsafeBufferPointer { storage in
+      guard let set = DoorbellPageSet(
+        storage: storage, apertureBytes: apertureBytes, pageBytes: 4096)
+      else { return nil as UInt64? }
+      let backings = [
+        DoorbellBacking.trapped(loadsFault: true, fetchesFault: true), .memoryMapped,
+      ]
+      var mapped = 0
+      var granted = 0
+      let start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        let page = offsets[(iteration &* 131) % count]
+        let enforcement = DoorbellEnforcement.decide(
+          translation: .nativeStageOne, backing: backings[iteration & 1])
+        if grantDoorbell(
+          set, DoorbellGrant(process: 5, page: page, slotEpoch: 2), 2,
+          enforcement: enforcement, { _, _, _, _ in mapped &+= 1; return true })
+        { granted &+= 1 }
+      }
+      let end = Self.nanoseconds()
+      XCTAssertEqual(granted, (iterations + 1) / 2)
+      XCTAssertEqual(mapped, granted)
+      return end - start
+    }
+  }
+
+  func testDoorbellGrantCostDoesNotGrowWithDesignatedPages() {
+    let iterations = 200_000
+    guard let small = measureDoorbellGrants(64, iterations: iterations),
+      let large = measureDoorbellGrants(4096, iterations: iterations)
+    else {
+      XCTFail("valid doorbell sets rejected")
+      return
+    }
+    print("doorbell grant 64 pages: \(Double(small) / Double(iterations)) ns per operation")
+    print("doorbell grant 4096 pages: \(Double(large) / Double(iterations)) ns per operation")
+    XCTAssertLessThanOrEqual(large, small * 12)
+  }
+
   func testDoorbellLookupCostDoesNotScanEveryPage() {
     let iterations = 200_000
     guard let small = measureDoorbellLookups(64, iterations: iterations),

@@ -113,7 +113,7 @@ public func bootTestMain(
       info.bootSetSize >= 24 && set[0] == 0x54 && set[1] == 0x49 && set[2] == 0x52
         && set[3] == 0x41, "boot set present")
     console.text("  slot=")
-    console.put(info.slot == 0 ? 0x41 : info.slot == 1 ? 0x42 : 0x3f)
+    console.put(info.slot == 0 ? 0x41 : info.slot == 1 ? 0x42 : info.slot == 2 ? 0x52 : 0x3f)
     console.line("")
   }
 

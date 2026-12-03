@@ -34,6 +34,7 @@ let package = Package(
         .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinFirmware", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "VirtioBlockService", package: "virtio"),
         .product(name: "VirtioGuest", package: "virtio"),

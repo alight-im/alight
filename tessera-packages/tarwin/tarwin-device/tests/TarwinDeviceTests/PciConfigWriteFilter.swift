@@ -150,7 +150,7 @@ final class PciConfigWriteFilterTests: XCTestCase {
   func testSecurityCapabilityScanEmptyMalformedAndCyclicChains() {
     func header(_ id: UInt32, next: UInt32 = 0) -> UInt32 { id | (1 << 16) | (next << 20) }
     switch PciConfigWriteFilter.scanSecurityCapabilities(read: { _, _ in 0 }) {
-    case .success(let capabilities): XCTAssertEqual(capabilities, [])
+    case .success(let capabilities): XCTAssertTrue(capabilities.isEmpty)
     case .failure(let rejection): XCTFail("empty scan rejected: \(rejection)")
     }
     if case .failure(let rejection) = PciConfigWriteFilter.scanSecurityCapabilities(read: { _, _ in nil }) {
@@ -227,8 +227,8 @@ final class PciConfigWriteFilterTests: XCTestCase {
 
   /// Configuration writes are rare beside MMIO, but the filter is on a
   /// driver-visible syscall path and must not become a scan of the largest
-  /// representable ordinary-register inventory. The exact-shape dictionary
-  /// keeps a hit flat as unrelated classified registers grow.
+  /// representable ordinary-register inventory. The start bitmap and its
+  /// running counts keep a hit flat as unrelated classified registers grow.
   func testPolicyLookupBenchmarkAtConfigurationScale() {
     func populated(_ count: Int) -> PciConfigWriteFilter {
       var registers: [PciWritableConfigRegister] = []

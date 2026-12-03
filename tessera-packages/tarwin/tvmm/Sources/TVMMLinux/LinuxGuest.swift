@@ -53,13 +53,13 @@ public enum LinuxGuest {
   public static func run(_ configuration: LinuxGuestConfiguration)
     -> Result<TvmmMachineEnd, LinuxGuestError>
   {
-    // One aperture of RAM below the ECAM segment; one vCPU until the
-    // runtime has an x64 secondary-CPU path.
+    // One aperture of RAM below the ECAM segment. Every vCPU has an xAPIC
+    // identifier, which bounds their number.
     guard configuration.memoryBytes % 4096 == 0, configuration.memoryBytes >= 64 << 20,
       configuration.memoryBytes <= ecam.base
     else { return .failure(.configuration("memory must be 64 MiB to 3584 MiB")) }
-    guard configuration.cpus == 1 else {
-      return .failure(.configuration("this backend runs one vCPU"))
+    guard configuration.cpus >= 1, configuration.cpus <= 254 else {
+      return .failure(.configuration("1 to 254 vCPUs"))
     }
     guard configuration.disks.count <= 29 else {
       return .failure(.configuration("at most 29 disks"))
@@ -68,10 +68,14 @@ public enum LinuxGuest {
       return .failure(.kernelImage)
     }
     guard let gate = KvmCallGate() else { return .failure(.noHypervisor) }
-    guard let one = MachineCpuGeometry(sockets: 1, coresPerSocket: 1, threadsPerCore: 1),
+    // The guest's CPUs are threads of this process: their number is not
+    // bound by the host's, so the host is described as the guest sees it.
+    let count = configuration.cpus
+    guard
+      let geometry = MachineCpuGeometry(sockets: 1, coresPerSocket: count, threadsPerCore: 1),
       let topology = MachineCpuTopology(
-        architecture: .x64, hostCount: 1, hostGeometry: one, hostCommonFeatures: 0,
-        geometry: one, bootCount: 1, selectedFeatures: 0),
+        architecture: .x64, hostCount: count, hostGeometry: geometry, hostCommonFeatures: 0,
+        geometry: geometry, bootCount: count, selectedFeatures: 0),
       let power = TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604),
       let bridge = VirtioPCIBridge(aperture: pciMemory)
     else { return .failure(.host) }
@@ -149,7 +153,9 @@ public enum LinuxGuest {
       guard ram.write(write.address, write.bytes[...]) else { return .failure(.layout) }
     }
 
-    // The machine and its one vCPU, which belongs to this thread.
+    // The machine. Its first vCPU belongs to this thread; each other one
+    // to a thread of its own, which makes it, waits for the runtime, and
+    // runs it. The guest starts those CPUs itself.
     let machine = TvmmNativeMachine(
       hypervisor: hypervisor, handle: machineHandle, topology: topology, lane: lane)
     let cpu: TvmmNativeCpu
@@ -158,10 +164,43 @@ public enum LinuxGuest {
     case .success(let made): cpu = made
     }
     handles.append(cpu.handle)
-    guard
+
+    let others = Others()
+    var threads: [HostThread] = []
+    // Registered after the handles' release, so it runs before it: no
+    // vCPU is closed under a thread that still runs it.
+    defer {
+      lane.serialized {
+        if others.phase == .making { others.phase = .abandoned }
+        lane.wakeAll()
+      }
+      for thread in threads { thread.join() }
+    }
+    // The machine serializes itself on the lane, so its threads share it.
+    let shared = Shared(machine)
+    for index in 1..<count {
+      let thread = HostThread {
+        let machine = shared.machine
+        let made = machine.makeCpu(index: index)
+        let run: Bool = lane.serialized {
+          if case .success(let cpu) = made { others.handles.append(cpu.handle) }
+          others.answered += 1
+          lane.wakeAll()
+          while others.phase == .making { lane.sleep() }
+          if case .success = made { return others.phase == .running }
+          return false
+        }
+        if run { _ = machine.runCpu(index: index) }
+      }
+      guard let thread else { return .failure(.host) }
+      threads.append(thread)
+    }
+    lane.serialized { while others.answered < threads.count { lane.sleep() } }
+    handles.append(contentsOf: lane.serialized { others.handles })
+    guard let bootCpus = machine.bootCpus(),
       let runtime = TvmmMachineRuntime(
         topology: topology, ram: ramAperture, ecam: ecam, pciMemory: pciMemory, executable: [],
-        bridge: bridge, bootCpus: [cpu], power: power)
+        bridge: bridge, bootCpus: bootCpus, power: power)
     else { return .failure(.host) }
     let prepared = lane.serialized {
       // The Linux 64-bit entry takes the boot parameters in RSI.
@@ -169,6 +208,10 @@ public enum LinuxGuest {
         && cpu.writeIntegerRegister(6, value: boot.bootParameters)
     }
     guard prepared, machine.attach(runtime) else { return .failure(.host) }
+    lane.serialized {
+      others.phase = .running
+      lane.wakeAll()
+    }
 
     if let input = configuration.consoleInput, !console.read(from: input) {
       return .failure(.host)
@@ -178,5 +221,18 @@ public enum LinuxGuest {
     case .notRunnable: return .failure(.host)
     }
   }
+}
+
+private final class Shared: @unchecked Sendable {
+  let machine: TvmmNativeMachine
+  init(_ machine: TvmmNativeMachine) { self.machine = machine }
+}
+
+/// What the first vCPU's thread and the others agree on, on the lane.
+private final class Others: @unchecked Sendable {
+  enum Phase { case making, running, abandoned }
+  var phase = Phase.making
+  var answered = 0
+  var handles: [UInt64] = []
 }
 #endif

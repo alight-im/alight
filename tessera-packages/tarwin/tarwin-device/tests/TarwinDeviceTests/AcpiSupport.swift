@@ -1,4 +1,5 @@
 import KCore
+import TarwinFirmware
 import TarwinDevice
 import XCTest
 

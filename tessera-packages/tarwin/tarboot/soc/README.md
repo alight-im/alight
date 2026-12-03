@@ -19,6 +19,14 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   boots reach `BOOT-TEST PASS` at different placements. Needs an OpenSSL with
   ML-DSA (`OPENSSL`).
 
+- `qemu/slots.sh <work directory>`: section 6.5 on the machine. Boots sets
+  for slot A, slot B and recovery through refusals and the restarts they
+  cause (decision BO-062) and checks, per scenario, which set the kernel was
+  entered from, the section 35 codes printed and the TPM's slot variable and
+  anti-rollback counter afterwards.
+- `qemu/common.sh`, `qemu/tpm.sh`: what `boot.sh` and `slots.sh` share
+  (building and signing the sets; reaching the TPM between runs).
+
 What the chain must provide is listed in decisions BO-051 (boot sets and
 devices in the tree), BO-053 (platform declarations) and BO-054 (TPM NV
 indices).
