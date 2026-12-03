@@ -1,9 +1,20 @@
 // The host end of a guest's virtio-vsock device (Tarwin §24.3, decision
 // VM-054): the socket switch `VirtioVsock` leaves to its host. The device
 // carries packets; the switch is the peer at the host's address (CID 2). It
-// keeps the guest's stream connections, each joined to one host stream the
+// keeps the guest's connections, each joined to one host stream the
 // embedder supplies, and moves bytes between the two under the credit each
 // side grants the other.
+//
+// A connection is a stream of bytes or a sequence of messages (seqpacket,
+// VM-056), as the side that began it asked. A message reaches the other
+// side whole or not at all: one the guest sends is given to the host stream
+// when its last packet has come, and one the host sends is read whole and
+// cut into packets the guest's credit and buffers allow, the last marked
+// as the message's end. A message is at most `receiveLimit` bytes from the
+// guest, and at most the smaller of that and the guest's buffer from the
+// host: a guest holds a message until it has all of it, so a larger one
+// could never arrive, and the connection is reset. A message of no bytes
+// from the guest is dropped: the host could not tell it from the end.
 //
 // A connection starts from either side. The guest connects to a host port:
 // the embedder is asked for the stream behind that port, and the guest is
@@ -35,11 +46,18 @@ public enum TvmmVsockReceive: Sendable, Equatable { case data([UInt8]), none, en
 public protocol TvmmVsockStreams: AnyObject {
   /// Begin a stream to what the host has behind `port`; nil when there is
   /// nothing there (the guest's connection is refused).
-  func connect(port: UInt32) -> UInt64?
+  /// `messages`: a sequence of messages, not a stream of bytes.
+  func connect(port: UInt32, messages: Bool) -> UInt64?
   func connection(_ stream: UInt64) -> TvmmVsockConnection
   /// How many of `bytes` the stream took (0: none now); nil: it failed.
   func send(_ stream: UInt64, _ bytes: ArraySlice<UInt8>) -> Int?
   func receive(_ stream: UInt64, maximum: Int) -> TvmmVsockReceive
+  /// Give a stream of messages one message, whole: true when it took it,
+  /// false when it takes none now, nil when it failed.
+  func sendMessage(_ stream: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool?
+  /// The next whole message of a stream of messages; failed when it is
+  /// longer than `maximum`.
+  func receiveMessage(_ stream: UInt64, maximum: Int) -> TvmmVsockReceive
   /// The guest sends nothing more on this stream.
   func finish(_ stream: UInt64)
   func close(_ stream: UInt64)
@@ -100,6 +118,16 @@ public final class TvmmVsockSwitch {
     /// Bytes the guest sent that the host stream has not taken, from `at`.
     var toHost: [UInt8] = []
     var at = 0
+    /// Of a connection of messages: the lengths of the whole messages in
+    /// `toHost`, from `lengthsAt`, and how many bytes after them belong to
+    /// a message whose end has not come.
+    var lengths: [Int] = []
+    var lengthsAt = 0
+    var partial = 0
+    /// Of a connection of messages: the host's message being given to the
+    /// guest, from `fromAt`.
+    var fromHost: [UInt8] = []
+    var fromAt = 0
     var owed: Owed = []
     /// In the queue of connections with work for the guest.
     var queued = false
@@ -203,6 +231,48 @@ public final class TvmmVsockSwitch {
       let room = min(Int(credit), maximumBytes - Self.header, 1 << 16)
       // A buffer that holds a header only: the guest's next may hold more.
       guard room > 0 else { return .wait }
+      if connection.socket.messages {
+        if connection.fromAt == connection.fromHost.count {
+          // The next message, which the guest must be able to hold whole.
+          let limit = Int(min(connection.socket.peerCapacity, configuration.receiveLimit))
+          switch streams.receiveMessage(connection.stream, maximum: limit) {
+          case .data(let bytes):
+            guard !bytes.isEmpty, bytes.count <= limit else {
+              end(connection, reset: true)
+              continue
+            }
+            connection.fromHost = bytes
+            connection.fromAt = 0
+          case .none:
+            connection.readable = false
+            dequeue(connection)
+            watch(connection)
+            continue
+          case .end:
+            connection.hostEnded = true
+            connection.owed.insert(.shutdown)
+            continue
+          case .failed:
+            end(connection, reset: true)
+            continue
+          }
+        }
+        let count = min(room, connection.fromHost.count - connection.fromAt)
+        guard connection.socket.reserveSend(UInt64(count)) else {
+          end(connection, reset: true)
+          continue
+        }
+        let part = Array(connection.fromHost[connection.fromAt..<connection.fromAt + count])
+        connection.fromAt += count
+        let last = connection.fromAt == connection.fromHost.count
+        if last {
+          connection.fromHost = []
+          connection.fromAt = 0
+        }
+        rotate(connection)
+        // The message's end, which is also a record's.
+        return .packet(packet(connection, operation: 5, flags: last ? 3 : 0, payload: part))
+      }
       switch streams.receive(connection.stream, maximum: room) {
       case .data(let bytes):
         guard !bytes.isEmpty, bytes.count <= room,
@@ -242,7 +312,8 @@ public final class TvmmVsockSwitch {
     let type = vword(packet, 28, 2)
     let operation = vword(packet, 30, 2)
 
-    if destination == Self.hostCid, type == 1, let connection = connections[key] {
+    if destination == Self.hostCid, (1...2).contains(type), let connection = connections[key] {
+      // One of the other type is not the connection's: it ends there.
       take(packet, on: connection)
       return .completed
     }
@@ -253,9 +324,9 @@ public final class TvmmVsockSwitch {
       transmitWaiting = true
       return .wait
     }
-    guard destination == Self.hostCid, type == 1, operation == 1,
+    guard destination == Self.hostCid, (1...2).contains(type), operation == 1,
       connections.count < configuration.connectionLimit,
-      let stream = streams.connect(port: key.hostPort)
+      let stream = streams.connect(port: key.hostPort, messages: type == 2)
     else {
       refuse(packet)
       return .completed
@@ -264,7 +335,8 @@ public final class TvmmVsockSwitch {
       key: key, stream: stream,
       socket: GuestSocket(
         guestCid: configuration.guestCid, guestPort: UInt64(key.guestPort),
-        hostPort: UInt64(key.hostPort), receiveLimit: configuration.receiveLimit),
+        hostPort: UInt64(key.hostPort), receiveLimit: configuration.receiveLimit,
+        messages: type == 2),
       state: .connecting)
     guard byStream[stream] == nil, connection.socket.receive(packet, { _ in false }) == .accept
     else {
@@ -314,8 +386,9 @@ public final class TvmmVsockSwitch {
   /// Connect `stream`, which the caller holds, to the guest's `guestPort`.
   /// The guest answers: `established` when something listens there,
   /// otherwise the stream is closed. False, with the stream left to the
-  /// caller, when the switch has no room for it.
-  public func open(guestPort: UInt32, stream: UInt64) -> Bool {
+  /// caller, when the switch has no room for it. `messages`: the stream
+  /// is one of messages, and so is the guest's socket.
+  public func open(guestPort: UInt32, stream: UInt64, messages: Bool = false) -> Bool {
     guard connections.count < configuration.connectionLimit, byStream[stream] == nil,
       resets.count - resetsHead < configuration.strayLimit
     else { return false }
@@ -331,7 +404,7 @@ public final class TvmmVsockSwitch {
       socket: GuestSocket(
         guestCid: configuration.guestCid, guestPort: UInt64(guestPort),
         hostPort: UInt64(key.hostPort), receiveLimit: configuration.receiveLimit,
-        requested: true),
+        requested: true, messages: messages),
       state: .requested)
     connections[key] = connection
     byStream[stream] = connection
@@ -420,6 +493,14 @@ public final class TvmmVsockSwitch {
       } else {
         connection.toHost += payload
       }
+      if connection.socket.messages {
+        connection.partial += payload.count
+        // The message's last packet. One of no bytes is dropped.
+        if vword(packet, 32, 4) & 1 != 0, connection.partial != 0 {
+          connection.lengths.append(connection.partial)
+          connection.partial = 0
+        }
+      }
     case .sendCredit:
       connection.owed.insert(.credit)
     case .credit, .peerShutdown:
@@ -435,16 +516,55 @@ public final class TvmmVsockSwitch {
   /// stream having taken it.
   private func flush(_ connection: Connection) {
     guard connection.state == .open else { return }
-    while connection.at < connection.toHost.count {
-      guard let taken = streams.send(connection.stream, connection.toHost[connection.at...])
-      else {
-        end(connection, reset: true)
-        return
+    if connection.socket.messages {
+      while connection.lengthsAt < connection.lengths.count {
+        let length = connection.lengths[connection.lengthsAt]
+        guard
+          let taken = streams.sendMessage(
+            connection.stream, connection.toHost[connection.at..<connection.at + length])
+        else {
+          end(connection, reset: true)
+          return
+        }
+        guard taken, connection.socket.consumed(UInt64(length)) else { break }
+        connection.at += length
+        connection.lengthsAt += 1
       }
-      guard taken > 0, taken <= connection.toHost.count - connection.at,
-        connection.socket.consumed(UInt64(taken))
-      else { break }
-      connection.at += taken
+      if connection.lengthsAt == connection.lengths.count {
+        connection.lengths.removeAll(keepingCapacity: connection.lengths.count <= 1024)
+        connection.lengthsAt = 0
+        // A message the guest will never end, having said it sends no
+        // more, is no message.
+        if connection.socket.peerShut & 2 != 0, connection.partial != 0,
+          connection.socket.consumed(UInt64(connection.partial))
+        {
+          connection.toHost.removeLast(connection.partial)
+          connection.partial = 0
+        }
+      } else if connection.lengthsAt >= 1024, connection.lengthsAt * 2 >= connection.lengths.count {
+        connection.lengths.removeFirst(connection.lengthsAt)
+        connection.lengthsAt = 0
+      }
+    } else {
+      while connection.at < connection.toHost.count {
+        guard let taken = streams.send(connection.stream, connection.toHost[connection.at...])
+        else {
+          end(connection, reset: true)
+          return
+        }
+        guard taken > 0, taken <= connection.toHost.count - connection.at,
+          connection.socket.consumed(UInt64(taken))
+        else { break }
+        connection.at += taken
+      }
+    }
+    // What the stream took does not stay: a guest that keeps ahead of a
+    // slow stream would otherwise have every byte it ever sent held here.
+    if connection.at >= 1 << 16, connection.at * 2 >= connection.toHost.count,
+      connection.at < connection.toHost.count
+    {
+      connection.toHost.removeFirst(connection.at)
+      connection.at = 0
     }
     if connection.at == connection.toHost.count {
       connection.toHost.removeAll(keepingCapacity: connection.toHost.count <= 1 << 16)
@@ -499,7 +619,9 @@ public final class TvmmVsockSwitch {
     case .open:
       wanted = (
         !connection.readable && !connection.hostEnded,
-        connection.at < connection.toHost.count
+        connection.socket.messages
+          ? connection.lengthsAt < connection.lengths.count
+          : connection.at < connection.toHost.count
       )
     }
     if let now = connection.watching, now == wanted { return }
@@ -565,7 +687,8 @@ public final class TvmmVsockSwitch {
       source: Self.hostCid, destination: configuration.guestCid,
       sourcePort: connection.key.hostPort, destinationPort: connection.key.guestPort,
       operation: operation, flags: flags, bufferSize: configuration.receiveLimit,
-      forwarded: connection.socket.forwarded, payload: payload)
+      forwarded: connection.socket.forwarded, payload: payload,
+      type: connection.socket.messages ? 2 : 1)
   }
 
   /// The reset that answers a packet belonging to no connection, from the

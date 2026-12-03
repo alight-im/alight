@@ -364,7 +364,7 @@ enum HostMachine {
         let made = SocketLink(
           sockets: sockets, memory: ram, lane: lane, deliver: deliver(slot: socketSlot)),
         let device = VirtioVsock(
-          queueSize: queueSize, vectors: 4, guestCid: sockets.guestCid, seqpacket: false,
+          queueSize: queueSize, vectors: 4, guestCid: sockets.guestCid, seqpacket: true,
           host: made)
       else { return .failure(.sockets) }
       socketLink = made

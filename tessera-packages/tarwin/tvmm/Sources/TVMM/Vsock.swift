@@ -13,6 +13,9 @@ public struct GuestSocket {
   public let guestPort: UInt64
   public let hostPort: UInt64
   public let receiveLimit: UInt64
+  /// A socket of messages (seqpacket) and not of a stream of bytes: its
+  /// data packets may carry the two message flags.
+  public let messages: Bool
   public internal(set) var phase: SocketPhase = .listen
   public internal(set) var peerShut: UInt64 = 0
   public internal(set) var outstanding: UInt64 = 0
@@ -23,8 +26,9 @@ public struct GuestSocket {
 
   public init(
     guestCid: UInt64, guestPort: UInt64, hostPort: UInt64, receiveLimit: UInt64,
-    requested: Bool = false
+    requested: Bool = false, messages: Bool = false
   ) {
+    self.messages = messages
     self.guestCid = guestCid
     self.guestPort = guestPort
     self.hostPort = hostPort
@@ -37,7 +41,7 @@ public struct GuestSocket {
       || guestCid < 3 || guestCid >= 0xffff_ffff || receiveLimit > 0xffff_ffff
       || vword(command, 0, 8) != guestCid || vword(command, 8, 8) != 2
       || vword(command, 16, 4) != guestPort || vword(command, 20, 4) != hostPort
-      || vword(command, 28, 2) != 1
+      || vword(command, 28, 2) != (messages ? 2 : 1)
     {
       return .reject
     }
@@ -48,7 +52,7 @@ public struct GuestSocket {
     let fwd = vword(command, 40, 4)
     let advance = (0x1_0000_0000 + fwd - peerForward) & 0xffff_ffff
     if size != UInt64(command.count - 44) || (op != 5 && size != 0)
-      || advance > outstanding || (op != 4 && flags != 0) || flags > 3
+      || advance > outstanding || (op != 4 && flags != 0 && !(messages && op == 5)) || flags > 3
     {
       return .reject
     }

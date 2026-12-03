@@ -9865,10 +9865,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tvmm run --sockets`). A Linux guest connects to a host port, is
     refused where nothing listens, serves a host program, and is told
     its connections are gone in a machine restored from a snapshot
-    (`tests/TVMMTests/LinuxSockets.swift`). **Standing:** the seqpacket
-    feature is carried by the device model (`VsockPCI.swift:39`) but
-    the machine offers it to no guest (`HostMachine.swift:346`,
-    `seqpacket: false`) and the switch joins stream sockets only; the Tessera guest has no socket driver; the §24.5 Android
+    (`tests/TVMMTests/LinuxSockets.swift`). "Seqpacket" (VM-056): the switch
+    keeps connections of messages, joined to Unix seqpacket sockets at
+    the same ports and to `<dir>/guest-messages`; a Linux guest
+    exchanges short and long messages both ways
+    (`linuxGuestAndHostExchangeMessagesThroughSockets`). **Standing:**
+    the Tessera guest has no socket driver; the §24.5 Android
     agent that would use the channel does not exist.
     Read against its sources at 7531; it stands (slot 28 is
     `HostMachine.socketSlot`, `:213`; the transport reset of a restored

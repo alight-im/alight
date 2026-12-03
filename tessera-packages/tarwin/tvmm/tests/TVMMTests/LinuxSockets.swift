@@ -115,8 +115,10 @@ private final class HostPort: @unchecked Sendable {
   private var thread: HostThread?
   let connections = Mutex(0)
 
-  init(path: String, serve: @escaping @Sendable (Int32) -> Void) throws {
-    listener = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+  init(
+    path: String, messages: Bool = false, serve: @escaping @Sendable (Int32) -> Void
+  ) throws {
+    listener = socket(AF_UNIX, Int32((messages ? SOCK_SEQPACKET : SOCK_STREAM).rawValue), 0)
     var name = unixAddress(path)
     let bound = withUnsafePointer(to: &name) {
       $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -308,5 +310,106 @@ func linuxGuestAndHostReachEachOtherThroughSockets() throws {
   for line in ["CONNECT", "CONNECT ", "connect 1", "CONNECT 1 ", "CONNECT -1", "CONNECT 99999999999"] {
     #expect(SocketPorts.port(inRequest: Array(line.utf8)) == nil)
   }
+}
+
+/// One message of a socket of messages; nil at its end.
+private func readMessage(_ descriptor: Int32) -> [UInt8]? {
+  var buffer = [UInt8](repeating: 0, count: 1 << 18)
+  while true {
+    let count = recv(descriptor, &buffer, buffer.count, 0)
+    if count < 0, errno == EINTR { continue }
+    return count > 0 ? Array(buffer[..<count]) : nil
+  }
+}
+
+private func writeMessage(_ descriptor: Int32, _ bytes: [UInt8]) -> Bool {
+  while true {
+    let count = send(descriptor, bytes, bytes.count, Int32(MSG_NOSIGNAL))
+    if count < 0, errno == EINTR { continue }
+    return count == bytes.count
+  }
+}
+
+/// §24.3 virtio-vsock "Stream and seqpacket" (VM-056), on a Linux guest:
+/// messages the guest sends to a host port come back as it sent them, each
+/// whole, short and long (longer than one packet holds); a socket of one
+/// kind is refused at a port of the other; and a host program exchanges
+/// messages with a guest port through the machine's listener. Needs the
+/// kernel image and initramfs of `tests/linux-guest`.
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestAndHostExchangeMessagesThroughSockets() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+  let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "tvmm-m-\(UInt32.random(in: 0...UInt32.max))")
+  let sockets = scratch.appendingPathComponent("s").path
+  try FileManager.default.createDirectory(atPath: sockets, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let problems = Problems()
+
+  // Port 5100 answers each message with the same message; port 5000 is a
+  // stream's.
+  let echo = try HostPort(path: sockets + "/5100", messages: true) { peer in
+    while let message = readMessage(peer) {
+      guard writeMessage(peer, message) else { break }
+    }
+    close(peer)
+  }
+  let stream = try HostPort(path: sockets + "/5000") { peer in close(peer) }
+  defer {
+    echo.stop()
+    stream.stop()
+  }
+
+  let session = try Session()
+  try session.play {
+    guard session.line("tvmm-guest-serving:") == "listening" else {
+      return problems.fail("the guest did not listen")
+    }
+    let peer = socket(AF_UNIX, Int32(SOCK_SEQPACKET.rawValue), 0)
+    defer { close(peer) }
+    var name = unixAddress(sockets + "/guest-messages")
+    let connected = withUnsafePointer(to: &name) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        connect(peer, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+      }
+    }
+    guard connected, writeMessage(peer, Array("CONNECT 6100".utf8)),
+      let answer = readMessage(peer), answer.starts(with: Array("OK ".utf8))
+    else { return problems.fail("the guest's message port was not reached") }
+    for index in 0..<40 {
+      let message = (0..<(index * 4999 % 90_000 + 1)).map {
+        UInt8(truncatingIfNeeded: $0 &* 13 &+ index)
+      }
+      guard writeMessage(peer, message) else {
+        return problems.fail("the guest stopped taking messages")
+      }
+      if readMessage(peer) != message {
+        return problems.fail("message \(index) did not come back as it was sent")
+      }
+    }
+    shutdown(peer, Int32(SHUT_RDWR))
+    if session.line("tvmm-guest-serving:4") == nil {
+      problems.fail("the guest did not see the end of the host's messages")
+    }
+    session.type("end")
+  }
+
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 256 << 20)
+  configuration.cpus = 2
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1 tvmm.messages"
+  configuration.sockets = HostMachineSockets(directory: sockets)
+  configuration.consoleOutput = session.fromGuest[1]
+  configuration.consoleInput = session.toGuest[0]
+  let end = LinuxGuest.run(configuration)
+  session.finish()
+  #expect(end == .success(.shutdown))
+  #expect(problems.all.isEmpty, "\(problems.all)")
+  #expect(session.text.contains("tvmm-guest-exchanged:60:60:0:"))
+  #expect(session.text.contains("tvmm-guest-stream:refused:"))
+  #expect(session.text.contains("tvmm-guest-other:refused:"))
+  #expect(session.text.contains("tvmm-guest-serving:40:"))
+  #expect(!FileManager.default.fileExists(atPath: sockets + "/guest-messages"))
 }
 #endif

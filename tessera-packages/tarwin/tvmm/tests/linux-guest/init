@@ -140,7 +140,22 @@ if /bin/busybox grep -q tvmm.above /proc/cmdline; then
   echo "tvmm-guest-kept:$($b sha256sum < /tmp/copy | $b cut -d' ' -f1):$($b wc -c < /tmp/more):$($b tr -d y < /tmp/more | $b wc -c):"
   $b poweroff -f
 fi
-if /bin/busybox grep -q tvmm.sockets /proc/cmdline; then
+if /bin/busybox grep -q tvmm.messages /proc/cmdline; then
+  # The message socket test (tests/TVMMTests/LinuxSockets.swift): the guest
+  # exchanges messages with a host port, is refused where the host's
+  # socket is of the other kind, and serves a host program.
+  b=/bin/busybox
+  for module in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+    [ -f /modules/$module.ko ] && $b insmod /modules/$module.ko
+  done
+  echo "tvmm-guest-exchanged:$(/bin/vsock messages 5100 60):"
+  echo "tvmm-guest-stream:$(/bin/vsock send 5100 1):"
+  echo "tvmm-guest-other:$(/bin/vsock messages 5000 1):"
+  /bin/vsock serve-messages 6100 | while read word; do echo "tvmm-guest-serving:$word:"; done
+  read -t 120 line
+  $b poweroff -f
+fi
+
   # The socket test (tests/TVMMTests/LinuxSockets.swift): the guest reaches
   # a host port and is refused at one nothing listens on, the host reaches
   # a guest port, and a connection held across a snapshot is ended in the
