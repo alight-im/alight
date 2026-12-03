@@ -81,3 +81,33 @@ guest_sbi:
     .balign 4
 guest_boot_lottery:
     .word   0
+
+    // Low-power idle and its wake sources, for the power cases. Supervisor
+    // interrupts stay globally disabled: WFI still returns when an interrupt
+    // enabled in sie is pending, and the caller reads sip instead of trapping.
+    .section .text.idle, "ax"
+    .balign 4
+    .global guest_idle_wait
+guest_idle_wait:
+    wfi
+    ret
+    .global guest_counter
+guest_counter:
+    rdtime  a0
+    ret
+    .global guest_interrupt_enable_set
+guest_interrupt_enable_set:
+    csrs    sie, a0
+    ret
+    .global guest_interrupt_enable_clear
+guest_interrupt_enable_clear:
+    csrc    sie, a0
+    ret
+    .global guest_interrupt_pending
+guest_interrupt_pending:
+    csrr    a0, sip
+    ret
+    .global guest_interrupt_pending_clear
+guest_interrupt_pending_clear:
+    csrc    sip, a0
+    ret

@@ -167,6 +167,22 @@ guest_pause:
     pause
     ret
 
+    // Low-power idle and its wake sources, for the power cases. HLT returns
+    // only for an interrupt the processor takes, so the wait opens the
+    // interrupt window for exactly the halt: STI takes effect after the next
+    // instruction, which makes the enable and the halt one step. The wake
+    // vectors return at once; the caller reads the local APIC's in-service
+    // register to learn which interrupt arrived and ends it there.
+    .global guest_idle_wait
+guest_idle_wait:
+    sti
+    hlt
+    cli
+    ret
+    .global guest_wake_vector
+guest_wake_vector:
+    iretq
+
     // Real-mode entry of an application processor. The boot processor copies
     // these bytes to physical 0x8000 and sends a startup IPI for that page, so
     // every address here is written as its place in the copy. It repeats the
@@ -232,6 +248,7 @@ guest_idtr:
 guest_ap_stack:
     .quad   0
     .balign 4096
+    .global guest_idt
 guest_idt:
     .space  256 * 16
     .section .pagetables, "aw", @nobits

@@ -15,6 +15,7 @@ services, drivers, tools and apps.
 | `tessera/build/tarwin/` | Tarwin bootstrap composition: boot CPU run queue and deadlines, image preflight, W1 authorized-init PCR 10 measurement and paired process/library address reservations |
 | `tessera/build/tarwin-profile/` | Hosted KLF Swift kernel-profile preflight; rejects app-profile output instead of relabeling it |
 | `tessera/build/tarwin-stage0/` | Non-allocating Embedded Swift W0 kernel and hosted A12 image packaging; unsigned signing input, not a release |
+| `tessera/build/tarwin-kernel/` | The kernel image composition (Tarwin §7.5, §7.6): `build-kernel.sh` compiles the `tarwin-*` packages as Embedded Swift for aarch64, x64 and rv64 and links them with `kernel.ld` and `tarwin-image-link` into one kernel image; `TarwinKernel` is the bootstrap from the §6.6 entry state to the randomized virtual base; `boot-check.sh` boots the image under QEMU |
 | `system/` | The system volume's package: the init Tessera runs from its read-only system volume |
 | `init/` | Init |
 | `bootstrap/` | The service broker every named service checks in with |

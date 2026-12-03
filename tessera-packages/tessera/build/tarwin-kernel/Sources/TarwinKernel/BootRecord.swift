@@ -1,0 +1,52 @@
+import TarwinBoot
+import TarwinImage
+
+/// What the physical stage hands to the virtual stage, kept in the record
+/// page kernel.ld reserves. Everything in it was validated before it was
+/// written; the virtual stage trusts nothing else.
+struct BootRecord {
+  var info: BootInfo
+  var image: KernelImageMap
+  /// Root of the kernel's upper-half tables.
+  var root: UInt64
+  /// Root holding the transition window (the same root where the
+  /// architecture has one table for both halves).
+  var lowRoot: UInt64
+  var usedTablePages: Int
+  /// Set by the virtual stage once the startup ranges are drawn.
+  var layout: KernelStartupLayout?
+  var stage: BootStage
+}
+
+enum BootStage: UInt8 {
+  /// Running at the physical placement; tables built, not yet active.
+  case physical = 1
+  /// Running at the virtual base on the first thread's stack.
+  case virtual = 2
+  /// Transition window dropped, direct map live, traps installed.
+  case established = 3
+}
+
+/// Offset in the record page of the word that publishes the stage reached
+/// to an observer of physical memory (`boot-check.sh` reads it through the
+/// emulator's monitor): `bootStageMark` with the stage in its low byte.
+let bootStageWordOffset: UInt64 = 4088
+let bootStageMark: UInt64 = 0x5441_5257_494e_0000  // "TARWIN"
+
+func publishBootStage(_ record: UnsafeMutablePointer<BootRecord>, _ stage: BootStage) {
+  record.pointee.stage = stage
+  (UnsafeMutableRawPointer(record) + Int(bootStageWordOffset))
+    .assumingMemoryBound(to: UInt64.self).pointee = bootStageMark | UInt64(stage.rawValue)
+}
+
+/// The record of this boot, for kernel code that runs after the bootstrap.
+/// Valid only at the virtual base.
+public func withKernelBootLayout<R>(
+  _ body: (KernelImageMap, KernelStartupLayout) -> R
+) -> R? {
+  let storage = bootStorage()
+  guard let record = UnsafePointer<BootRecord>(bitPattern: UInt(storage.record)),
+    record.pointee.stage == .established, let layout = record.pointee.layout
+  else { return nil }
+  return body(record.pointee.image, layout)
+}
