@@ -165,6 +165,12 @@ struct ProbeMachine: CallMachine {
   func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
     Layout.state.pointee.publications += 1
   }
+  // The probe's one process has one thread that never leaves the CPU, and
+  // nothing in it ends a process: there is no thread to kick or to stop.
+  func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func exitCurrentThread(code: Int64) {}
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
 }
 
 typealias ProcessContext = KernelCallContext<ProbeMachine>
@@ -296,24 +302,51 @@ public func kernelStart() -> UInt64 {
   else { fail("USER-TRAP-PROBE-FAILED object space\n") }
   space.initializeElement(at: 0, to: objects)
 
-  // The process, and its first object: a directory it may rename entries in.
+  // The job tree with its root, and the one process in it.
+  let nodes = carve(&cursor, JobNode.self, 1)
+  nodes.initializeElement(at: 0, to: JobNode())
+  let members = carve(&cursor, JobMember.self, 1)
+  members.initializeElement(at: 0, to: JobMember())
+  let limits = JobLimits(
+    processes: 1, threadsPerProcess: 1, handlesPerProcess: UInt32(Layout.cellCount),
+    footprint: .max, cpuShare: 100, maxQos: 5, jetsamBand: 6, ioRank: 0, entitlements: 0,
+    denials: 0, killOnClose: false)
+  let tasks = carve(&cursor, KernelTaskSpace.self, 1)
+  guard
+    let taskSpace = KernelTaskSpace(
+      space: UnsafePointer(space.baseAddress!), rootLimits: limits, jobNodes: nodes,
+      jobMembers: members, jobSlots: carve(&cursor, JobSlot.self, 1),
+      jobHeaders: carve(&cursor, ObjectHeader.self, 1), jobOfNode: carve(&cursor, Int.self, 1),
+      processSlots: carve(&cursor, ProcessSlot.self, 1),
+      processHeaders: carve(&cursor, ObjectHeader.self, 1),
+      processStates: carve(&cursor, ProcessCallState.self, 1),
+      processOfMember: carve(&cursor, Int.self, 1))
+  else { fail("USER-TRAP-PROBE-FAILED task space\n") }
+  tasks.initializeElement(at: 0, to: taskSpace)
+  space[0].bind(tasks: tasks.baseAddress!)
+  let threads = carve(&cursor, ThreadSlot.self, 1)
+  threads.initializeElement(at: 0, to: ThreadSlot())
+  guard
+    let process = tasks[0].createProcess(
+      in: tasks[0].rootJob, threads: threads,
+      cells: carve(&cursor, HandleCell.self, Layout.cellCount), salt: 7, machine: ProbeMachine())
+  else { fail("USER-TRAP-PROBE-FAILED process\n") }
+
+  // Its first object: a directory it may rename entries in.
   let nodeRights = TarwinRights.defaultCreated | TarwinRights.create | TarwinRights.delete
   let object = carve(&cursor, ObjectHeader.self, 1)
-  let process = carve(&cursor, ProcessCallState.self, 1)
   guard
     let header = ObjectHeader(
-      source: koids[0], ownerJob: 1, kind: TarwinKind.node, maximumRights: nodeRights),
-    let table = HandleTable(storage: carve(&cursor, HandleCell.self, Layout.cellCount), salt: 7),
-    let koid = koids[0].issue()
+      source: koids[0], ownerJob: process.pointee.job, kind: TarwinKind.node,
+      maximumRights: nodeRights)
   else { fail("USER-TRAP-PROBE-FAILED kernel objects\n") }
   object.initializeElement(at: 0, to: header)
-  process.initializeElement(at: 0, to: ProcessCallState(table: table, koid: koid, job: 1))
   Layout.state.initialize(
     to: KernelState(
-      object: object.baseAddress!, space: space.baseAddress!, process: process.baseAddress!,
+      object: object.baseAddress!, space: space.baseAddress!, process: process,
       scratch: carve(&cursor, UInt64.self, Layout.scratchWords)))
 
-  let installed = process[0].withTable(
+  let installed = process.pointee.withTable(
     space: UnsafePointer(space.baseAddress!), machine: ProbeMachine()
   ) { table, _ in
     table.install(UnsafePointer(object.baseAddress!), rights: nodeRights)

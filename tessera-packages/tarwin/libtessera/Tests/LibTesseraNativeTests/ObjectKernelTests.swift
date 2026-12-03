@@ -24,7 +24,9 @@ import Testing
 final class ObjectKernel: @unchecked Sendable {
   let space: UnsafeMutablePointer<KernelObjectSpace>
   let koids: UnsafeMutablePointer<KoidSource>
-  let process: UnsafeMutablePointer<ProcessCallState>
+  let tasks: UnsafeMutablePointer<KernelTaskSpace>
+  // Made last in `init`, by the kernel's own machine.
+  private(set) var process: UnsafeMutablePointer<ProcessCallState>! = nil
   private let condition = NSCondition()
   private var ends: [WaitEnd?]
   private var blocked: [Bool]
@@ -47,7 +49,7 @@ final class ObjectKernel: @unchecked Sendable {
     koids = .allocate(capacity: 1)
     koids.initialize(to: KoidSource())
     space = .allocate(capacity: 1)
-    process = .allocate(capacity: 1)
+    tasks = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -68,14 +70,34 @@ final class ObjectKernel: @unchecked Sendable {
         eventSlots: slab(EventSlot.self, events), eventHeaders: slab(ObjectHeader.self, events * 2),
         eventRecords: slab(EventEndpoints.self, events), eventIndex: slab(Int.self, index),
         waitPins: slab(WaitPin.self, threads), pinIndex: slab(Int.self, 16))!)
-    let table = HandleTable(storage: slab(HandleCell.self, handles), salt: 5)!
-    process.initialize(to: ProcessCallState(table: table, koid: koids.pointee.issue()!, job: 1))
+    // The job tree with its root, and the one process in it.
+    let nodes = slab(JobNode.self, 1)
+    nodes.initialize(repeating: JobNode())
+    let members = slab(JobMember.self, 1)
+    members.initialize(repeating: JobMember())
+    let limits = JobLimits(
+      processes: 1, threadsPerProcess: UInt32(threads), handlesPerProcess: UInt32(handles),
+      footprint: .max, cpuShare: 100, maxQos: 5, jetsamBand: 6, ioRank: 0, entitlements: 0,
+      denials: 0, killOnClose: false)
+    tasks.initialize(
+      to: KernelTaskSpace(
+        space: UnsafePointer(space), rootLimits: limits, jobNodes: nodes, jobMembers: members,
+        jobSlots: slab(JobSlot.self, 1), jobHeaders: slab(ObjectHeader.self, 1),
+        jobOfNode: slab(Int.self, 1), processSlots: slab(ProcessSlot.self, 1),
+        processHeaders: slab(ObjectHeader.self, 1),
+        processStates: slab(ProcessCallState.self, 1), processOfMember: slab(Int.self, 1))!)
+    space.pointee.bind(tasks: tasks)
+    let slots = slab(ThreadSlot.self, threads)
+    slots.initialize(repeating: ThreadSlot())
+    process = tasks.pointee.createProcess(
+      in: tasks.pointee.rootJob, threads: slots, cells: slab(HandleCell.self, handles), salt: 5,
+      machine: Machine(kernel: self, threadSlot: 0, objectWait: false))!
   }
 
   deinit {
     for pointer in storage { pointer.deallocate() }
     space.deallocate()
-    process.deallocate()
+    tasks.deallocate()
     koids.deallocate()
   }
 
@@ -244,6 +266,11 @@ final class ObjectKernel: @unchecked Sendable {
     func lastHandleClosed(koid: UInt64, kind: UInt32) {}
     func invalidated(process: UInt64, name: UInt64) {}
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
+    // These tests end no process and no thread, and change no job.
+    func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
+    func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+    func exitCurrentThread(code: Int64) {}
+    func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
   }
 }
 

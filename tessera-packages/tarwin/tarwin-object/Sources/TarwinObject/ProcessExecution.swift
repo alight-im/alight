@@ -150,8 +150,9 @@ public enum ProcessPhase: Equatable {
   case created, running, suspended, stopping, cleaning, terminated
 }
 
-/// Task lifecycle under the kernel task lock. Take the tree lock before the
-/// task lock when an operation needs both. The caller keeps the process
+/// Task lifecycle under the kernel task lock. An operation that needs the
+/// tree lock and the task lock takes them in the one order its composition
+/// fixed for every such operation. The caller keeps the process
 /// record, header and slot array stable until completion. A joined thread
 /// is independently pinned until the switch path acknowledges it has stopped.
 @safe
@@ -448,6 +449,14 @@ public struct ProcessExecution: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func withHandlesWriter<R>(_ body: (inout HandleTable) -> R) -> R {
     body(&handles)
+  }
+  /// Narrow the table to the job's present handle limit (Tarwin §11.1). A
+  /// composition whose handle writers do not go through `withHandles` calls
+  /// this under the table writer lock after a policy changed.
+  @_semantics("tarwin.context.any")
+  public mutating func applyHandlePolicy(tree: borrowing JobTree) {
+    guard let policy = tree.policy(job) else { return }
+    handles.tighten(to: policy.handlesPerProcess)
   }
   public var handleReader: HandleReadView {
     @_semantics("tarwin.context.any") get { handles.reader }
