@@ -171,6 +171,54 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("user word load, table walk", small: small.1, large: large.1)
   }
 
+  /// Section 10.3: a bulk copy is one pass over the pages it touches. Its
+  /// cost per copy may not follow how much the space maps, and a page of
+  /// it costs far less than the same page taken a word at a time.
+  func testBulkUserCopyDoesNotGrowWithMappedPages() throws {
+    func measure(pages: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+      let space = HostedAddressSpace(machine: machine)
+      let page = space.pageBytes
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: page, alignment: page)
+      memory.initializeMemory(as: UInt8.self, repeating: 0, count: page)
+      defer { memory.deallocate() }
+      for index in 0..<pages {
+        XCTAssertTrue(space.map(UInt(0x100000 + index * page), host: memory, pageCount: 1, access: [.read, .write]))
+      }
+      let copy = HostedUserCopy(machine: machine)
+      var buffer = [UInt8](repeating: 0, count: page)
+      return machine.run(cpu: 0) {
+        machine.activate(space)
+        var at = 0
+        // Each copy starts mid-page on a page the cache has dropped.
+        let load = nanosPerOperation(20_000) {
+          at = (at + 257) % (pages - 1)
+          let address = UInt64(0x100000 + at * page + 24)
+          buffer.withUnsafeMutableBytes { _ = copy.loadUserBytes(from: address, into: $0) }
+        }
+        let store = nanosPerOperation(20_000) {
+          at = (at + 257) % (pages - 1)
+          let address = UInt64(0x100000 + at * page + 24)
+          buffer.withUnsafeBytes { _ = copy.storeUserBytes($0, to: address) }
+        }
+        let words = nanosPerOperation(2_000) {
+          at = (at + 257) % (pages - 1)
+          let address = UInt64(0x100000 + at * page + 24)
+          for offset in stride(from: 0, to: page, by: 8) {
+            _ = copy.loadUserWord(from: address + UInt64(offset))
+          }
+        }
+        return (load, store, words)
+      }!
+    }
+    let small = try measure(pages: 1_024)
+    let large = try measure(pages: 262_144)
+    assertFlat("bulk user load, one page", small: small.0, large: large.0)
+    assertFlat("bulk user store, one page", small: small.1, large: large.1)
+    print("benchmark one page a word at a time: \(Int(large.2)) ns/op")
+    XCTAssertLessThan(large.0, large.2, "a bulk load is slower than its words")
+  }
+
   func testWakeSourceBookkeepingDoesNotGrowWithMachineSize() throws {
     func measure(cpus: Int, lines: Int) throws -> (Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: lines))

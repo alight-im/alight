@@ -1448,6 +1448,14 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     gate.unlock()
   }
 
+  /// The kernel withdraws the lease of the slot object with this koid while
+  /// its driver may still hold the handle: the device issued DMA outside its
+  /// domain (Tarwin §19.6, `TARWIN-D0003`). `settle` revokes the lease in the
+  /// mandatory order; the handle then names an object that answers
+  /// `DeviceLost`. Constant work under any lock.
+  @_semantics("tarwin.context.any")
+  public func withdraw(koid: UInt64) { lastHandleClosed(koid: koid) }
+
   /// The last reference to `header` has gone (the kernel's
   /// `CallMachine.destroy`). True when it was one of the space's objects, a
   /// slot, one of a slot's register ranges, a slot's domain or a DMA

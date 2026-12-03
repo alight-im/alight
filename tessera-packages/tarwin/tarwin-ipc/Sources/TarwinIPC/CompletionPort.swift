@@ -96,6 +96,10 @@ public struct PortSlot {
   fileprivate var bucketHead = -1, bucketNext = -1
   fileprivate var keyHead = -1, keyTail = -1, keyPrev = -1, keyNext = -1
   fileprivate var ownerHead = -1, ownerTail = -1, ownerPrev = -1, ownerNext = -1
+  // The slot is on the chain of reservations `takeNewOwner` has still to
+  // report. It stays there through the slot's reuse until it is taken.
+  fileprivate var unreported = false
+  fileprivate var unreportedNext = -1
   public init() {}
 }
 
@@ -109,6 +113,7 @@ public struct CompletionPort: ~Copyable {
   private var mapping: UInt?
   private var publishedThrough: UInt32 = 0, consumedThrough: UInt32 = 0
   private var serial: UInt64 = 0
+  private var unreportedHead = -1
   public private(set) var available = 0
   public private(set) var closed = false
   /// A published packet stays readable until the mapped consumer advances.
@@ -207,7 +212,11 @@ public struct CompletionPort: ~Copyable {
     let keyTail = slots[i].keyTail
     let ownerHead = slots[i].ownerHead
     let ownerTail = slots[i].ownerTail
+    let unreported = slots[i].unreported
+    let unreportedNext = slots[i].unreportedNext
     slots[i] = PortSlot()
+    slots[i].unreported = unreported
+    slots[i].unreportedNext = unreportedNext
     slots[i].bucketHead = bucketHead
     slots[i].keyHead = keyHead
     slots[i].keyTail = keyTail
@@ -239,6 +248,11 @@ public struct CompletionPort: ~Copyable {
     slots[i].packet.kind = kind
     slots[i].attachment = attachment
     linkCancellation(i)
+    if owner != nil, !slots[i].unreported {
+      slots[i].unreported = true
+      slots[i].unreportedNext = unreportedHead
+      unreportedHead = i
+    }
     if repeating {
       let p = free
       free = slots[p].list
@@ -336,6 +350,23 @@ public struct CompletionPort: ~Copyable {
     unlinkCancellation(op.index)
     slots[op.index].state = .cancelling
     return finish(op, at: now) { preconditionFailure("cancelled operation committed a result") }
+  }
+
+  /// The next slot in which an operation was reserved through a handle name
+  /// since the slot was last taken here, with the name the operation pending
+  /// there now was reserved through (nil when that operation has already
+  /// ended), or nil when every reservation has been reported. A slot is
+  /// reported once however often it was reused meanwhile. Whoever keeps an
+  /// index from handle names to the ports holding their operations takes
+  /// these before it lets go of the port's lock; the port itself needs
+  /// nobody to.
+  public mutating func takeNewOwner() -> (slot: Int, owner: OperationHandle?)? {
+    let i = unreportedHead
+    guard i >= 0 else { return nil }
+    unreportedHead = slots[i].unreportedNext
+    slots[i].unreported = false
+    slots[i].unreportedNext = -1
+    return (i, slots[i].state == .pending ? slots[i].owner : nil)
   }
 
   /// Closing, replacing or transferring one name does not cancel work
@@ -550,6 +581,7 @@ public struct CompletionPort: ~Copyable {
       }
       slots[i] = PortSlot()
     }
+    unreportedHead = -1
     available = 0
     head = -1
     tail = -1

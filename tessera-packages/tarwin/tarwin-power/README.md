@@ -188,6 +188,17 @@ passed in the retention state; `check-power-guest.sh` does not do that. No
 kernel architecture port enters these states yet, and no state that loses
 context or stops the local timer has been entered anywhere.
 
+### The kind of machine (§26.1, §26.4 rule 3)
+
+`MachineForm` says what the firmware calls the machine. Read it once at boot
+with `deviceTreeMachineForm(tree)` (the root's `chassis-type`) or
+`fixedAcpiMachineForm(fadt)` (the FADT's preferred profile), both in
+`TarwinPowerFirmware`, and build `SystemSleep(…form:)` and call
+`ThermalZones.evaluate(now:form:)` with it: connected standby is offered on
+mobile forms and skin zones count on handheld ones (PW-089). A description
+that says nothing is `unspecified`, neither; one that cannot be read is
+refused with a reason (PW-090).
+
 ## The Power resource's policy
 
 The `TarwinPowerPolicy` product is the kernel side of what the `Power`

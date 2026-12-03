@@ -150,30 +150,43 @@ public struct DeviceRestartCoordinator: Equatable {
   /// Begin the kernel part of a transparent restart. If teardown work cannot
   /// finish synchronously, call `advanceStop` again; it resumes at the first
   /// uncertain step rather than repeating a completed destructive operation.
+  /// `through` is the last teardown step this call may run: an owner whose
+  /// teardown is sequenced by the registry (one call per step) passes the
+  /// step it was asked for, and the answer is then whether teardown has
+  /// passed that step.
   @discardableResult
   public mutating func begin<P: DriverRestartPlatform & ~Copyable>(
-    failure: DriverFailure, at now: UInt64, platform: inout P,
-    reportDiagnostic: (DeviceDiagnostic) -> Void = { _ in }
+    failure: DriverFailure, at now: UInt64, through limit: DeviceStopStep = .reset,
+    platform: inout P, reportDiagnostic: (DeviceDiagnostic) -> Void = { _ in }
   ) -> Bool {
-    guard phase == .running else { return false }
+    switch phase {
+    case .running: startedAt = now
+    // The replacement failed before the data paths were moving again: what
+    // it was already given is captured afresh and the downtime is still
+    // counted from the first failure.
+    case .resuming: break
+    default: return false
+    }
     self.failure = failure
-    startedAt = now
     phase = .stopping(.preserveRequests)
     reportDiagnostic(
       DeviceDiagnostic(
         code: failure == .dmaFault ? .dmaFault : .driverRestart,
         group: group, epoch: epoch, failure: failure))
-    return advanceStop(platform: &platform)
+    return advanceStop(through: limit, platform: &platform)
   }
 
   /// Advance teardown as far as the platform can prove. `false` means the
   /// device remains fenced and the same instance must be retried later.
+  /// With `through`, teardown runs no further than that step and the answer
+  /// is whether it has passed it.
   @discardableResult
   public mutating func advanceStop<P: DriverRestartPlatform & ~Copyable>(
-    platform: inout P
+    through limit: DeviceStopStep = .reset, platform: inout P
   ) -> Bool {
     while true {
       guard case .stopping(let step) = phase else { return phase == .awaitingReplacement }
+      guard step.rawValue <= limit.rawValue else { return true }
       let complete: Bool
       switch step {
       case .preserveRequests:

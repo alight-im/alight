@@ -1682,6 +1682,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     conformer outside tests and the LibTessera target probe; the hosted
     kernel cancels network operations only
     (`tarwin-net/Sources/TarwinNet/NetWorker.swift:880`, `:986`).
+  - §9.2, since EX-156: `TarwinKind.stream` is now created and checked by
+    `tarwin-syscall/streams` (`KernelStreamSpace.create`,
+    `KernelStreamContext.hold`); the statement below stands for the
+    other four types.
   - §9.2. Repeated per type: `TarwinKind.stream` (14), `.wakeLock`
     (15), `.ring` (29), `.workInterval` (30) and `.performanceSession`
     (31) are still named by no source but `ObjectKind.swift`, and no
@@ -2083,6 +2087,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `KernelNamespaceCalls.swift:29`). Four are met only by the hosted
     kernel, which did not build at 3010: `PinnedWaitWord`,
     `ProcessLaunchContext`, `ThreadSpawnContext`, `TimeCallClock`.
+    (`StreamContext` is met since EX-156 by `KernelStreamContext`,
+    `tarwin-syscall/streams`; the kernel composition does not link it.)
     Thirteen are met by nothing: `ChannelCallContext`,
     `CrashReporterContext`, `DebugCallContext`, `EndpointIoContext`,
     `LogCallContext`, `MemoryObjectContext`, `ObjectWaitAsyncContext`,
@@ -4155,6 +4161,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   table is one `TimerTable`, not the sharded `KernelTimerSpace`, whose
   two words are the same over every shard. Class slack (open question
   19) and the `Clock` calls (open question 20) are unchanged.
+- §17.1 at 5293 (TS-131; `BootCalibrationTests` run here, 12 tests and
+  one benchmark passed, `HostedTimekeeperTests` passed, and the kernel
+  profile of `tarwin-time` holds on the three targets). "calibrated at
+  boot against the firmware-reported frequency and, where available, a
+  second reference" is now one procedure of the kernel profile,
+  `calibrateCounter`
+  (`tarwin-time/Sources/TarwinTime/BootCalibration.swift`), which the
+  hosted machine's `bootCounter` calls and any port can: it corroborates
+  an exact report against the reference, accepts it alone where there
+  is no reference, and measures a counter nothing states exactly (an
+  x64 processor without CPUID leaf 15H) from two agreeing comparisons.
+  **Gap that remains:** the native kernel still calibrates nothing;
+  `archCounterFrequency` of `tessera/build/tarwin-kernel`
+  (`ArchX64.swift`) reads the CPUID leaves itself, takes leaf 16H's
+  nominal frequency as the counter's and reads no second reference.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -7010,6 +7031,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   not `KernelTimerSpace`; the hosted kernel
   (`tessera/build/tarwin-hosted`) still constructs neither the
   timekeeper nor this platform, and the native kernel has no sleep path.
+- At 5245 (PW-089, PW-090; `MachineFormTests` run here, 8 tests passed)
+  the two facts §26.1 and §26.4 rule 3 hang on the kind of machine have
+  a source. `MachineForm` (`tarwin-power/Sources/TarwinPower/MachineForm.swift`)
+  is read by `deviceTreeMachineForm` from the root's `chassis-type` and
+  by `fixedAcpiMachineForm` from the FADT's preferred profile
+  (`tarwin-power/Sources/TarwinPowerFirmware/MachineForm.swift`);
+  `SystemSleep.init(…form:)` offers connected standby on mobile forms and
+  `ThermalZones.evaluate(now:form:)` applies skin zones on handheld ones.
+  This answers "nothing derives it from the machine" and "nothing takes
+  it from the machine's description" above for the decoders.
+  **Gaps that remain:** no kernel composition calls either reader (the
+  native kernel builds no `SystemSleep` or `ThermalZones`), the QEMU
+  device trees carry no `chassis-type`, and no reference device's
+  description has been read.
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
   wake by network pattern have not run on hardware; the emulated machines
@@ -8610,7 +8645,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-syscall/providers/Sources/TarwinKernelCalls/StreamCalls.swift:45`)
   over a `StreamContext` protocol (`:28`). **Gap:** nothing conforms to
   `StreamContext` outside tests, so no kernel `Stream` object or
-  kernel-mediated ring stands behind the calls. "GPU": the specification
+  kernel-mediated ring stands behind the calls.
+  Since EX-156 `KernelStreamContext`
+  (`tarwin-syscall/streams/Sources/TarwinStreamKernel/KernelStreamContext.swift`)
+  conforms to it over `KernelStreamSpace`, which creates the two ends of a
+  stream as headers of type Stream and enforces slot ownership, rights and
+  `OVERRUN`. **Gap that remains:** the kernel composition links neither,
+  and `Device.list`, `Stream.open` and `Stream.control` end at
+  `StreamCallMachine.forwardStream`, which nothing implements, there being
+  no Devices service. "GPU": the specification
   was corrected (TW-031). The row named a `GpuDevice` object that
   LibTessera's section 17 ("LibTessera has none"), §9.1's type table and
   §22 do not have; `libtessera/Sources/LibTesseraNative` rightly has no

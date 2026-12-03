@@ -115,6 +115,25 @@ extension Host {
     }
   }
 
+  /// Commit an inventory on a machine with transparent driver restart.
+  func replug(_ inventory: [HardwareDevice], reason: Unplug = .orderly) -> Bool {
+    let staged = devices.pointee.reconcile { registry in
+      inventory.withUnsafeBufferPointer { devices in
+        registry.stage(devices, replaced: UnsafeBufferPointer(start: nil, count: 0), reason: reason)
+      }
+    }
+    return staged
+      && devices.pointee.commit(
+        restarts: UnsafePointer(restarts), teardown: BoardTeardown(board: board),
+        hardware: BoardRestart(board: board))
+  }
+
+  /// The restart table's deferred work.
+  func pollRestarts() {
+    var hardware = BoardRestart(board: board)
+    restarts.pointee.poll(limit: 1 << 20, hardware: &hardware)
+  }
+
   /// The node identifier the registry gave the function with requester `id`.
   func node(_ id: UInt16, file: StaticString = #filePath, line: UInt = #line) -> UInt64 {
     let found = devices.pointee.reconcile { registry -> UInt64? in
@@ -135,7 +154,7 @@ extension Host {
   }
 
   func settleAll() {
-    var teardown = BoardTeardown(board: board)
+    var teardown = teardown()
     var dma = BoardDma(board: board)
     var doorbells = BoardDoorbells(board: board)
     devices.pointee.settle(

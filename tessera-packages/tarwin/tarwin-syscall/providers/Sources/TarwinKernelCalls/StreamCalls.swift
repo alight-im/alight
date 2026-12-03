@@ -17,6 +17,12 @@ public enum StreamOutcome {
   case formatUnsupported
   case userDenied
   case internalError
+  /// The other end of the stream is gone, as its device end sees it.
+  case peerClosed
+  /// The port has no room for the completion, or no stream is free.
+  case outOfMemory
+  /// The caller's handle table is full (`Stream.buffer`).
+  case tooManyHandles
 }
 
 /// Kernel boundary for the device-stream surface (§16). The Devices service
@@ -80,6 +86,9 @@ public struct StreamCalls<C: StreamContext>: CallProvider {
     case .formatUnsupported: return error(72)
     case .userDenied: return error(53)
     case .internalError: return error(90)
+    case .peerClosed: return error(27)
+    case .outOfMemory: return error(30)
+    case .tooManyHandles: return error(33)
     }
   }
 

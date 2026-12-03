@@ -392,6 +392,26 @@ public struct HostedUserCopy: Sendable {
     }
   }
 
+  /// The boundary's bulk load (`UserCopyPrimitive.loadUserBytes`): fills
+  /// kernel storage from user memory in one pass, a page at a time. False
+  /// when any byte is unreadable; the destination is then unspecified.
+  public func loadUserBytes(
+    from address: UInt64, into destination: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    copyIn(from: address, to: destination)
+  }
+
+  /// The boundary's bulk store (`UserCopyPrimitive.storeUserBytes`): writes
+  /// kernel storage to user memory in one pass, a page at a time, as a
+  /// hardware copy routine does. It stops at the first page it may not
+  /// write, so the pages before that one have been written when it returns
+  /// false; `copyOut` is the store that writes nothing when it is refused.
+  public func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool {
+    transfer(address, source.count, .write) { user, offset, count in
+      if let base = source.baseAddress { user.copyMemory(from: base + offset, byteCount: count) }
+    }
+  }
+
   private func transfer(
     _ address: UInt64, _ count: Int, _ need: HostedUserAccess,
     _ body: (UnsafeMutableRawPointer, Int, Int) -> Void
