@@ -1,0 +1,200 @@
+import Synchronization
+import TarwinGPUKernel
+import TarwinGPUMemory
+import TarwinMM
+import XCTest
+
+/// Tarwin §22.2: a fence's value is "a 64-bit value in memory visible to CPUs
+/// and devices". These tests hold the pin to that over the real memory
+/// manager: the kernel's word is the object's word, and stays so.
+final class FenceWordPinTests: XCTestCase {
+  func testThePinnedWordIsTheWordTheObjectsMappingsRead() {
+    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let (koid, handle) = host.object()
+    XCTAssertTrue(host.write(handle, pageBytes + 24, 7))
+    guard let (word, _) = host.pin(koid, UInt64(pageBytes + 24)) else { return XCTFail("refused") }
+    // What the object held before the pin is the fence's first value.
+    XCTAssertEqual(word.pointee.load(ordering: .relaxed), 7)
+    // The kernel's signal is what a client's mapping reads.
+    word.pointee.store(0x1122_3344_5566_7788, ordering: .relaxed)
+    XCTAssertEqual(host.read(handle, pageBytes + 24), 0x1122_3344_5566_7788)
+    // The neighbouring words of the page are not the fence's.
+    XCTAssertEqual(host.read(handle, pageBytes + 16), 0)
+    XCTAssertEqual(host.read(handle, pageBytes + 32), 0)
+  }
+
+  func testAWordOfAPageNeverTouchedIsCommittedAndZero() {
+    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let (koid, handle) = host.object()
+    guard let (word, _) = host.pin(koid, 8) else { return XCTFail("refused") }
+    XCTAssertEqual(word.pointee.load(ordering: .relaxed), 0)
+    word.pointee.store(5, ordering: .relaxed)
+    XCTAssertEqual(host.read(handle, 8), 5)
+  }
+
+  func testThePageCannotLeaveWhileItIsPinned() {
+    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let (koid, handle) = host.object()
+    guard let (word, pin) = host.pin(koid, 0) else { return XCTFail("refused") }
+    word.pointee.store(9, ordering: .relaxed)
+    XCTAssertFalse(host.memory.objects.decommit(handle, pageRange: 0..<1))
+    XCTAssertFalse(host.memory.destroyObject(handle))
+    XCTAssertEqual(host.read(handle, 0), 9)
+    // A release alone does not touch the memory manager: the page is still
+    // pinned until the worker drains.
+    host.pins.release(pin)
+    XCTAssertTrue(host.pins.needsDrain)
+    XCTAssertFalse(host.memory.destroyObject(handle))
+    XCTAssertEqual(host.pins.drain(memory: host.memory), 1)
+    XCTAssertFalse(host.pins.needsDrain)
+    XCTAssertEqual(host.pins.liveCount, 0)
+    XCTAssertTrue(host.memory.destroyObject(handle))
+  }
+
+  func testAnObjectRetiredWhileAFenceLivesIsDestroyedAfterTheDrain() {
+    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let (koid, handle) = host.object()
+    guard let (word, pin) = host.pin(koid, 0) else { return XCTFail("refused") }
+    // The last handle of the Memory object closes; the fence still signals.
+    host.memory.retireBinding(koid)
+    var destroyed = 0
+    host.memory.reclaimRetiredBindings {
+      let done = host.memory.destroyObject($0)
+      if done { destroyed += 1 }
+      return done
+    }
+    XCTAssertEqual(destroyed, 0)
+    word.pointee.store(3, ordering: .relaxed)
+    XCTAssertEqual(host.read(handle, 0), 3)
+    host.pins.release(pin)
+    host.pins.drain(memory: host.memory)
+    host.memory.reclaimRetiredBindings {
+      let done = host.memory.destroyObject($0)
+      if done { destroyed += 1 }
+      return done
+    }
+    XCTAssertEqual(destroyed, 1)
+    XCTAssertNil(host.memory.object(forKoid: koid))
+  }
+
+  func testAFrameSharedWithACloneIsCopiedSoTheFenceIsTheObjectsAlone() {
+    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let (koid, handle) = host.object()
+    XCTAssertTrue(host.write(handle, 0, 40))
+    guard let clone = host.memory.objects.clone(handle) else { return XCTFail("no clone") }
+    guard let (word, _) = host.pin(koid, 0) else { return XCTFail("refused") }
+    XCTAssertEqual(word.pointee.load(ordering: .relaxed), 40)
+    word.pointee.store(41, ordering: .relaxed)
+    XCTAssertEqual(host.read(handle, 0), 41)
+    XCTAssertEqual(host.read(clone, 0), 40)
+  }
+
+  func testTwoFencesOfOnePageShareItAndEachHoldsIt() {
+    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let (koid, handle) = host.object()
+    guard let first = host.pin(koid, 0), let second = host.pin(koid, 8) else {
+      return XCTFail("refused")
+    }
+    XCTAssertEqual(second.word, first.word + 1)
+    host.pins.release(first.pin)
+    host.pins.drain(memory: host.memory)
+    XCTAssertFalse(host.memory.objects.decommit(handle, pageRange: 0..<1))
+    second.word.pointee.store(2, ordering: .relaxed)
+    XCTAssertEqual(host.read(handle, 8), 2)
+    host.pins.release(second.pin)
+    host.pins.drain(memory: host.memory)
+    XCTAssertTrue(host.memory.objects.decommit(handle, pageRange: 0..<1))
+  }
+
+  func testWordsAFenceMayNotUseAreRefusedAndLeaveNothingPinned() {
+    let host = Harness(objects: 4, frames: 16, pins: 4)
+    let (koid, handle) = host.object()
+    let end = UInt64(host.objectPages * pageBytes)
+    XCTAssertEqual(host.refusal(koid, 4), FenceWordPins.invalid)
+    XCTAssertEqual(host.refusal(koid, end), FenceWordPins.invalid)
+    XCTAssertEqual(host.refusal(koid, UInt64.max - 7), FenceWordPins.invalid)
+    XCTAssertEqual(host.refusal(koid + 100, 0), FenceWordPins.invalid)
+    let (sealedKoid, sealed) = host.object()
+    XCTAssertTrue(host.memory.objects.seal(sealed))
+    XCTAssertEqual(host.refusal(sealedKoid, 0), FenceWordPins.invalid)
+    XCTAssertEqual(host.pins.liveCount, 0)
+    XCTAssertTrue(host.memory.destroyObject(handle))
+    XCTAssertTrue(host.memory.destroyObject(sealed))
+  }
+
+  func testNoFreePinOrFrameIsExhaustionAndIsUndoneByARelease() {
+    // Two pins, and frames for one page only.
+    let host = Harness(objects: 4, frames: 1, pins: 2)
+    let (koid, _) = host.object()
+    guard let first = host.pin(koid, 0) else { return XCTFail("refused") }
+    XCTAssertEqual(host.refusal(koid, UInt64(pageBytes)), FenceWordPins.exhausted)
+    guard let second = host.pin(koid, 16) else { return XCTFail("refused") }
+    XCTAssertEqual(host.refusal(koid, 24), FenceWordPins.exhausted)
+    XCTAssertEqual(host.pins.liveCount, 2)
+    host.pins.release(first.pin)
+    // Not before the worker drained.
+    XCTAssertEqual(host.refusal(koid, 24), FenceWordPins.exhausted)
+    host.pins.drain(memory: host.memory)
+    XCTAssertNotNil(host.pin(koid, 24))
+    host.pins.release(second.pin)
+  }
+
+  func testATokenReleasedTwiceOrOfAnEarlierUseChangesNothing() {
+    let host = Harness(objects: 4, frames: 16, pins: 1)
+    let (koid, handle) = host.object()
+    guard let first = host.pin(koid, 0) else { return XCTFail("refused") }
+    host.pins.release(first.pin)
+    host.pins.release(first.pin)
+    XCTAssertEqual(host.pins.drain(memory: host.memory), 1)
+    host.pins.release(first.pin)
+    XCTAssertEqual(host.pins.drain(memory: host.memory), 0)
+    // The one slot is used again; the old token must not release the new pin.
+    guard let second = host.pin(koid, 0) else { return XCTFail("refused") }
+    XCTAssertNotEqual(second.pin, first.pin)
+    host.pins.release(first.pin)
+    host.pins.release(0)
+    host.pins.release(UInt64.max)
+    XCTAssertFalse(host.pins.needsDrain)
+    XCTAssertFalse(host.memory.objects.decommit(handle, pageRange: 0..<1))
+    host.pins.release(second.pin)
+    XCTAssertEqual(host.pins.drain(memory: host.memory), 1)
+    XCTAssertTrue(host.memory.objects.decommit(handle, pageRange: 0..<1))
+  }
+
+  /// Fences are destroyed on any processor while the memory worker drains:
+  /// every release is unpinned exactly once, whatever the interleaving.
+  func testReleasesFromManyThreadsAreEachDrainedOnce() {
+    let count = 2048
+    let host = Harness(objects: count / 2 + 1, frames: count, pins: count, objectPages: 2)
+    var tokens: [UInt64] = []
+    var handles: [MemoryObjectHandle] = []
+    for _ in 0..<count / 2 {
+      let (koid, handle) = host.object()
+      handles.append(handle)
+      for page in 0..<2 {
+        guard let made = host.pin(koid, UInt64(page * pageBytes)) else { return XCTFail("refused") }
+        tokens.append(made.pin)
+      }
+    }
+    let pins = host.pins
+    let threads = 8
+    let finished = Atomic<Int>(0)
+    let all = tokens
+    for thread in 0..<threads {
+      Thread.detachNewThread {
+        // Each token is released by two threads; one of them wins.
+        for at in stride(from: thread % (threads / 2), to: all.count, by: threads / 2) {
+          pins.release(all[at])
+        }
+        finished.add(1, ordering: .relaxed)
+      }
+    }
+    var drained = 0
+    while finished.load(ordering: .relaxed) < threads || host.pins.needsDrain {
+      drained += host.pins.drain(memory: host.memory)
+    }
+    XCTAssertEqual(drained, count)
+    XCTAssertEqual(host.pins.liveCount, 0)
+    for handle in handles { XCTAssertTrue(host.memory.destroyObject(handle)) }
+  }
+}

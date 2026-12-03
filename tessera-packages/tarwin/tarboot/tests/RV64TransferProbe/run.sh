@@ -8,7 +8,13 @@
 # its modules and its Entry.S unchanged), builds the probe, boots it, and
 # requires:
 #   - every hart of firmware's MADT reported evidence, the others each
-#     started through SBI HSM for their own vlenb and stopped again,
+#     started through SBI HSM for their own vlenb and their own record of
+#     supervisor control-flow integrity and stopped again,
+#   - every hart reported landing pads and shadow stacks as its SBI firmware
+#     will grant them (PROBE_INTEGRITY=grantable, the default, which needs
+#     firmware with those firmware-features, OpenSBI 1.7 or later, named by
+#     TARBOOT_SBI) or as unavailable (PROBE_INTEGRITY=unavailable, for
+#     firmware without them, which tarboot refuses),
 #   - the stand-in kernel was entered in HS-mode with a0 = the boot hart,
 #     a1 = the boot information block, satp = 0 and interrupts off, every
 #     other hart stopped as SBI HSM reports it.
@@ -70,7 +76,7 @@ cp "$vars" "$work/vars.fd"
 rm -f "$work/console" && : > "$work/console"
 # shellcheck disable=SC2086
 "$qemu" -machine "virt,aia=aplic-imsic,acpi=on${PROBE_MACHINE:+,$PROBE_MACHINE}" \
-  -cpu "$cpu" -smp "$harts" -m "${GUEST_MEMORY:-4G}" \
+  -cpu "$cpu" -smp "$harts" -m "${GUEST_MEMORY:-4G}" ${TARBOOT_SBI:+-bios "$TARBOOT_SBI"} \
   -display none -monitor none -serial file:"$work/console" \
   -drive if=pflash,format=raw,readonly=on,file="$code" \
   -drive if=pflash,format=raw,file="$work/vars.fd" \
@@ -85,4 +91,4 @@ while kill -0 $machine_pid 2>/dev/null && [ $waited -lt "${SECONDS_LIMIT:-120}" 
 done
 sleep 1
 grep '^RV64-PROBE' "$work/console" || true
-python3 "$here/check.py" "$work/console" "$harts"
+python3 "$here/check.py" "$work/console" "$harts" "${PROBE_INTEGRITY:-grantable}"

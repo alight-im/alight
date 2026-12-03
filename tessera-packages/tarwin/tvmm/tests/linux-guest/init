@@ -59,6 +59,13 @@ if /bin/busybox grep -q tvmm.entropy /proc/cmdline; then
   echo "tvmm-guest-entropy-bytes:$($b dd if=/dev/hwrng bs=4096 count=64 2>/dev/null | $b wc -c):"
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.features /proc/cmdline; then
+  # The processor test (tests/TVMMTests/LinuxCpu.swift): what the guest's
+  # kernel found its processors to be.
+  echo "tvmm-guest-cpus:$(/bin/busybox grep -c ^processor /proc/cpuinfo):"
+  echo "tvmm-guest-cpu-flags:$(/bin/busybox grep -m1 ^flags /proc/cpuinfo | /bin/busybox cut -d: -f2):"
+  /bin/busybox poweroff -f
+fi
 if /bin/busybox grep -q tvmm.ranges /proc/cmdline; then
   # The disk test (tests/TVMMTests/LinuxBlock.swift): the disk has a
   # request queue for each processor, every processor reads it at once,

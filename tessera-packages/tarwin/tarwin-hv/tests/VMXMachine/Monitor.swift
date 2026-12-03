@@ -255,6 +255,7 @@ struct Monitor: ~Copyable {
   var bus: X64ApicBus
   var cpus: [CpuSlot?]
   var machine = false
+  var features: X64GuestFeatures = .all
   var clockOrigin: UInt64 = 0
   var wallClock: UInt64 = 0
   var loaded = -1
@@ -339,6 +340,12 @@ struct Monitor: ~Copyable {
       }
       guard a[0] == 2, a[4] == 0 else { return complete(slot, Status.unsupported) }
       guard !machine else { return complete(slot, Status.limit) }
+      // The feature word, against this processor's groups (HV-030).
+      switch X64GuestFeatures.admit(word: a[3], host: .host { cpuid($0, $1) }) {
+      case .success(let admitted): features = admitted
+      case .failure(let error):
+        return complete(slot, error == .invalid ? Status.invalidArgument : Status.unsupported)
+      }
       machine = true
       clockOrigin = rdtsc()
       wallClock = words[Mailbox.extra]
@@ -458,7 +465,8 @@ struct Monitor: ~Copyable {
       index: index, cpuCount: Self.capacity,
       physicalBits: UInt8(min(cpuid(0x8000_0008).eax & 0xff, 48)), cr4Allowed: allowed,
       eptPointer: tablePointer, msrBitmap: UInt64(UInt(bitPattern: bitmap)), tscHz: tscHz,
-      tscOffset: 0 &- clockOrigin, clockOrigin: clockOrigin, wallClock: wallClock)
+      tscOffset: 0 &- clockOrigin, clockOrigin: clockOrigin, wallClock: wallClock,
+      features: features)
     guard
       var cpu = VMXGuestCpu(
         controls: controls, configuration: configuration, apicIdentifier: UInt32(index),

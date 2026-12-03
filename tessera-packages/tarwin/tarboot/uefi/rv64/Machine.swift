@@ -17,6 +17,8 @@ func sbiCall(
   _ result: UnsafeMutablePointer<Int64>)
 @_silgen_name("tarboot_leave_translation")
 func leaveTranslation()
+@_silgen_name("tarboot_supervisor_integrity")
+func readSupervisorIntegrity(_ words: UnsafeMutablePointer<UInt64>)
 @_silgen_name("tarboot_enter_kernel")
 func enterKernel(_ entry: UInt64, _ tbib: UInt64, _ hart: UInt64) -> Never
 @_silgen_name("tarboot_stop")
@@ -43,8 +45,9 @@ let sbiHartState: UInt64 = 0x48_534d  // "HSM"
 /// HSM hart_get_status: 0 started, 1 stopped; anything else is in transit.
 func hartStatus(_ hart: UInt64) -> UInt64? { sbi(sbiHartState, 2, hart) }
 
-/// Probe one stopped hart: start it at the vlenb probe, wait for its word,
-/// and wait until HSM reports it stopped again. A hart SBI starts runs
+/// Probe one stopped hart: start it at the probe, wait for its words (its
+/// vlenb and its integrity record), and wait until HSM reports it stopped
+/// again. A hart SBI starts runs
 /// untranslated; firmware maps memory one to one, so the addresses this
 /// hart holds are the ones that hart needs.
 func probeSecondary(_ hart: UInt64, words: UnsafeMutablePointer<UInt64>) -> UInt64? {
@@ -79,11 +82,19 @@ func hartShortfall(_ hart: RV64ProcessorAdmission) -> StaticString {
   if !hart.sv48 { return "a hart lacks Sv48" }
   if !hart.shadowStack { return "a hart lacks Zicfiss" }
   if !hart.landingPad { return "a hart lacks Zicfilp" }
+  if !hart.supervisorShadowStack { return "firmware gives supervisor mode no shadow stacks" }
+  if !hart.supervisorLandingPad { return "firmware gives supervisor mode no landing pads" }
   if !hart.supervisorAIA { return "a hart lacks Ssaia" }
   if !hart.interruptFile { return "a hart has no IMSIC interrupt file" }
   if !hart.wiredDomain { return "no APLIC delivers to the IMSIC" }
   if !hart.sbi2 { return "firmware is below SBI 2.0" }
   return "a hart has no usable vector register length"
+}
+
+/// The integrity record in a hart's probe words, reduced.
+func probedIntegrity(_ words: UnsafeMutablePointer<UInt64>) -> RV64SupervisorIntegrityEvidence? {
+  rv64SupervisorIntegrityEvidence(
+    UnsafeBufferPointer(start: words + 2, count: rv64SupervisorIntegrityWords))
 }
 
 enum HartSurvey {
@@ -92,17 +103,23 @@ enum HartSurvey {
 }
 
 /// Hand `visit` every hart of `inventory` with its seven-word discovery
-/// snapshot and the interrupt evidence firmware's tables give for it: the ISA string and MMU type firmware's tables give for that
-/// hart, the SBI version, and the vlenb the hart itself read (the boot hart
-/// here; each other hart started through SBI HSM for that one read and
-/// stopped again). Returns the boot hart's identifier, or the reason the
+/// snapshot, the interrupt evidence firmware's tables give for it and the
+/// hart's own record of supervisor control-flow integrity. The snapshot is
+/// the ISA string and MMU type firmware's tables give for that hart, the
+/// SBI version, and the vlenb the hart itself read (the boot hart here;
+/// each other hart started through SBI HSM for its reads and stopped
+/// again). Returns the boot hart's identifier, or the reason the
 /// survey stopped: `visit`'s own, or that the machine is not in the state
-/// section 6.6 starts from. `words` holds 2 words, `evidence` seven.
+/// section 6.6 starts from. `words` holds `rv64HartProbeWords` words,
+/// `evidence` seven.
 func visitHarts(
   firmware: borrowing FirmwareBootServices, tables: FirmwareTableLocations,
   regions: UnsafeBufferPointer<FirmwareRegion>, inventory: UnsafeBufferPointer<FirmwareProcessor>,
   words: UnsafeMutablePointer<UInt64>, evidence: UnsafeMutableBufferPointer<UInt64>,
-  visit: (FirmwareProcessor, UnsafeBufferPointer<UInt64>, RV64InterruptEvidence) -> StaticString?
+  visit: (
+    FirmwareProcessor, UnsafeBufferPointer<UInt64>, RV64InterruptEvidence,
+    RV64SupervisorIntegrityEvidence
+  ) -> StaticString?
 ) -> (bootHardwareID: UInt64, refusal: StaticString?) {
   // Section 6.6 enters the kernel in HS-mode; an application started
   // anywhere else (plain S-mode, or a guest's VS-mode) cannot produce that.
@@ -114,15 +131,18 @@ func visitHarts(
     let bootHardwareID = bootHart.verifiedID(in: inventory, hsmStatus: hartStatus)
   else { return (0, "no boot hart, or another hart is running") }
   let bootVlenb = readVectorLengthBytes()
+  readSupervisorIntegrity(words + 2)
+  // `words` holds the record the hart being reported wrote about itself.
   func report(_ processor: FirmwareProcessor, vlenb: UInt64) -> StaticString? {
     guard
       firmwareRV64ProcessorEvidence(
         tables, processor: processor, sbiVersion: sbiVersion, vlenb: vlenb, in: regions,
-        into: evidence)
+        into: evidence),
+      let integrity = probedIntegrity(words)
     else { return "firmware does not describe a hart" }
     return visit(
       processor, UnsafeBufferPointer(evidence),
-      firmwareRV64InterruptEvidence(tables, processor: processor, in: regions))
+      firmwareRV64InterruptEvidence(tables, processor: processor, in: regions), integrity)
   }
   for processor in inventory where processor.hardwareID == bootHardwareID {
     if let refusal = report(processor, vlenb: bootVlenb) { return (bootHardwareID, refusal) }
@@ -146,8 +166,11 @@ func surveyHarts(
   let survey = visitHarts(
     firmware: firmware, tables: tables, regions: regions, inventory: inventory, words: words,
     evidence: evidence
-  ) { _, snapshot, interrupts in
-    guard let admitted = admitRV64ProcessorEvidence(snapshot, interrupts: interrupts) else {
+  ) { _, snapshot, interrupts, integrity in
+    guard
+      let admitted = admitRV64ProcessorEvidence(
+        snapshot, interrupts: interrupts, integrity: integrity)
+    else {
       return "firmware does not describe a hart"
     }
     guard admitted.mandatory,

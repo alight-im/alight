@@ -34,14 +34,14 @@ private func failure<T>(_ result: Result<T, TvmmHypervisorError>) -> TvmmHypervi
     let hypervisor = TvmmNativeHypervisor(gate: kernel)
     let result = hypervisor.createMachine(
       TvmmMachineConfiguration(
-        architecture: asked, addressBits: 39, cpuFeatures: 0x15, nested: asked == .x64,
+        architecture: asked, addressBits: 39, cpuFeatures: 0x0d, nested: asked == .x64,
         confidential: asked == .rv64))
     guard case .success = result, let made = kernel.world.configuration else {
       Issue.record("kernel refused \(asked)")
       continue
     }
     #expect(made.architecture == architecture && made.interruptController == controller)
-    #expect(made.addressBits == 39 && made.cpuFeatures == 0x15)
+    #expect(made.addressBits == 39 && made.cpuFeatures == 0x0d)
     #expect(made.nested == (asked == .x64) && made.confidential == (asked == .rv64))
   }
 }
@@ -454,4 +454,58 @@ private func tables() -> (GuestAperture, [GuestAperture]) {
   // Generous against scheduler noise on a shared machine; a table scan
   // would be hundreds of times slower.
   #expect(large.nanoseconds < small.nanoseconds * 8 + 20_000)
+}
+
+/// tvmm's names for the x64 feature groups are the kernel's (HV-030,
+/// VM-052): the same words are feature sets, name the same CPUID bits and
+/// extended state, and the same processor has the same groups.
+@Test func tvmmNamesTheX64FeatureGroupsAsTheKernelDoes() {
+  func same(_ a: TvmmCpuidWords, _ b: X64CpuidResult) -> Bool {
+    a.eax == b.eax && a.ebx == b.ebx && a.ecx == b.ecx && a.edx == b.edx
+  }
+  let leaves: [(UInt32, UInt32)] = [
+    (0, 0), (1, 0), (6, 0), (7, 0), (7, 1), (7, 2), (0xd, 0), (0xd, 1), (0x8000_0001, 0),
+    (0x8000_0008, 0),
+  ]
+  for word in UInt64(0)..<256 {
+    let kernel = X64GuestFeatures(word: word), monitor = TvmmX64Features(word: word)
+    #expect(kernel?.rawValue == monitor?.rawValue)
+    guard let kernel, let monitor else { continue }
+    #expect(kernel.withheldExtendedState == monitor.withheldExtendedState)
+    for (leaf, subleaf) in leaves {
+      #expect(
+        same(
+          monitor.withheld(leaf: leaf, subleaf: subleaf),
+          kernel.withheld(leaf: leaf, subleaf: subleaf)))
+    }
+  }
+  // Processors made of every combination of the bits either side reads.
+  var seed: UInt64 = 0x9e37_79b9_7f4a_7c15
+  func next() -> UInt32 {
+    seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    return UInt32(truncatingIfNeeded: seed >> 33) | UInt32(truncatingIfNeeded: seed >> 13)
+  }
+  for _ in 0..<2000 {
+    let limit: UInt32 = next() & 1 == 0 ? 0x16 : 0xb
+    let one = (next(), next()), seven = (next(), next(), next()), state = next()
+    let kernel = X64GuestFeatures.host { leaf, subleaf in
+      switch (leaf, subleaf) {
+      case (0, _): return X64CpuidResult(limit, 0, 0, 0)
+      case (1, _): return X64CpuidResult(0, 0, one.0, one.1)
+      case (7, 0): return X64CpuidResult(0, seven.0, seven.1, seven.2)
+      case (0xd, 0): return X64CpuidResult(state, 0, 0, 0)
+      default: return .zero
+      }
+    }
+    let monitor = TvmmX64Features.host { leaf, subleaf in
+      switch (leaf, subleaf) {
+      case (0, _): return TvmmCpuidWords(limit, 0, 0, 0)
+      case (1, _): return TvmmCpuidWords(0, 0, one.0, one.1)
+      case (7, 0): return TvmmCpuidWords(0, seven.0, seven.1, seven.2)
+      case (0xd, 0): return TvmmCpuidWords(state, 0, 0, 0)
+      default: return .zero
+      }
+    }
+    #expect(kernel.rawValue == monitor.rawValue)
+  }
 }

@@ -22,7 +22,10 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 - `rv64/Main.swift`: the same sequence for rv64. Every hart is admitted
   from its RHCT entry (ISA string and MMU type), the SBI version and the
   `vlenb` the hart itself reads: each other hart is started through SBI HSM
-  for that read and stopped again.
+  for that read and stopped again. On the same visit each hart records
+  whether landing pads and shadow stacks are in force for supervisor mode
+  or its SBI firmware will grant them (`../soc/rv64/Integrity.S`, decision
+  BO-076); a hart with neither is refused.
 - `rv64/Machine.swift`, `rv64/Entry.S`, `rv64/application.ld`: those reads;
   the section 6.6 entry state (HS-mode, firmware's translation dropped
   after ExitBootServices, every other hart stopped as SBI HSM reports it);

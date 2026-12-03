@@ -155,10 +155,14 @@ public struct VMXGuestConfiguration: Sendable {
   public var clockOrigin: UInt64
   /// Nanoseconds since 1970 at the clock's zero, for the wall-clock record.
   public var wallClock: UInt64
+  /// The instruction-set groups the machine was created with (HV-030).
+  public var features: X64GuestFeatures
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, cr4Allowed: UInt64, eptPointer: UInt64,
-    msrBitmap: UInt64, tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64
+    msrBitmap: UInt64, tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64,
+    features: X64GuestFeatures = .all
   ) {
+    self.features = features
     self.index = index
     self.cpuCount = cpuCount
     self.physicalBits = physicalBits
@@ -290,7 +294,7 @@ public struct VMXGuestCpu {
     cpuid = X64GuestCpuid(
       cpuCount: UInt32(configuration.cpuCount), apicIdentifier: apicIdentifier,
       physicalBits: configuration.physicalBits, cr4Allowed: configuration.cr4Allowed,
-      rdtscp: controls.rdtscp, invpcid: controls.invpcid)
+      rdtscp: controls.rdtscp, invpcid: controls.invpcid, features: configuration.features)
     primary = controls.primary
     entry = controls.entry
     tscOffset = configuration.tscOffset

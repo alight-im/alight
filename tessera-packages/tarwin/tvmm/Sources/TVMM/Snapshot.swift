@@ -58,11 +58,16 @@ public struct TvmmSnapshotShape: Equatable, Sendable {
   public let requiredDevices: UInt64
   /// The disks captured with the machine, one bit per disk index.
   public let disks: UInt64
+  /// The processor features the machine was created with (the create
+  /// word, §23.3): a guest carries on only on processors that still have
+  /// what it found when it booted.
+  public let cpuFeatures: UInt64
 
   public init?(
     memoryBytes: UInt64, pageShift: UInt8, cpuCount: Int, requiredDevices: UInt64,
-    disks: UInt64 = 0
+    disks: UInt64 = 0, cpuFeatures: UInt64 = 0
   ) {
+    self.cpuFeatures = cpuFeatures
     guard pageShift >= 12, pageShift <= 16, memoryBytes != 0,
       memoryBytes & (UInt64(1) << pageShift - 1) == 0, cpuCount > 0, cpuCount <= 512
     else { return nil }
@@ -86,10 +91,10 @@ public struct TvmmSnapshotManifest: Equatable, Sendable {
   public let stateBytes: UInt64
   public let stateDigest: [UInt8]
 
-  static let byteCount = 120
+  static let byteCount = 128
 
   func encoded() -> [UInt8] {
-    var bytes: [UInt8] = [0x54, 0x56, 0x53, 0x4e, 2, shape.pageShift]
+    var bytes: [UInt8] = [0x54, 0x56, 0x53, 0x4e, 3, shape.pageShift]
     func put(_ value: UInt64, _ width: Int) {
       for index in 0..<width { bytes.append(UInt8(truncatingIfNeeded: value >> UInt64(8 * index))) }
     }
@@ -100,14 +105,15 @@ public struct TvmmSnapshotManifest: Equatable, Sendable {
     put(shape.requiredDevices, 8)
     put(stateBytes, 8)
     put(shape.disks, 8)
+    put(shape.cpuFeatures, 8)
     bytes += stateDigest
     bytes += TPM2SHA256.hash(bytes)
     return bytes
   }
 
   static func decode(_ bytes: [UInt8]) -> TvmmSnapshotManifest? {
-    guard bytes.count == byteCount, Array(bytes[0..<5]) == [0x54, 0x56, 0x53, 0x4e, 2],
-      TPM2SHA256.hash(Array(bytes[0..<88])) == Array(bytes[88..<120])
+    guard bytes.count == byteCount, Array(bytes[0..<5]) == [0x54, 0x56, 0x53, 0x4e, 3],
+      TPM2SHA256.hash(Array(bytes[0..<96])) == Array(bytes[96..<128])
     else { return nil }
     func word(_ offset: Int, _ width: Int) -> UInt64 {
       var value: UInt64 = 0
@@ -117,12 +123,12 @@ public struct TvmmSnapshotManifest: Equatable, Sendable {
     guard
       let shape = TvmmSnapshotShape(
         memoryBytes: word(24, 8), pageShift: bytes[5], cpuCount: Int(word(6, 2)),
-        requiredDevices: word(32, 8), disks: word(48, 8)),
+        requiredDevices: word(32, 8), disks: word(48, 8), cpuFeatures: word(56, 8)),
       word(8, 8) != 0, word(16, 8) != word(8, 8)
     else { return nil }
     return TvmmSnapshotManifest(
       identifier: word(8, 8), parent: word(16, 8), shape: shape, stateBytes: word(40, 8),
-      stateDigest: Array(bytes[56..<88]))
+      stateDigest: Array(bytes[64..<96]))
   }
 }
 

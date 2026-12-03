@@ -1577,19 +1577,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     10.1 with a composed aarch64 kernel linked from main that day: two
     boots through the raw payload, `stage 5` (`scheduled`) at two
     different virtual bases.
-  - **Gap (rv64, §5.1):** the same run with the composed rv64 kernel fails.
-    The kernel is entered, turns translation on and takes an illegal
-    instruction on `ssamoswap.d` in `tarwin_rv64_context_init`
-    (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:338`) with its
-    stage word at 1: QEMU 10.1's OpenSBI is v1.5.1, which has no FWFT
-    extension, so nothing can turn supervisor shadow stacks on, and the
-    trap goes to the vector `tarboot` left in `stvec`. `tarboot` admits
-    that machine because the processor has Zicfiss
-    (`RV64ProcessorAdmission.swift:190`); it does not check that the
-    firmware has enabled it for supervisor mode or offers FWFT to do so,
-    which section 5.1's "Zicfiss and Zicfilp in supervisor mode" needs.
-    The boot-test kernel does not use shadow stacks, so `boot.sh` and
-    `slots.sh` pass on rv64.
+  - rv64, §5.1 "Zicfiss and Zicfilp in supervisor mode": until 6113
+    `tarboot` admitted a hart on the two extensions alone, and the
+    composed rv64 kernel entered through it took an illegal instruction on
+    its first shadow-stack store under QEMU 10.1's OpenSBI (v1.5.1, no
+    firmware-features extension), where nothing can switch supervisor
+    shadow stacks on. Each hart is now admitted only when landing pads and
+    shadow stacks are in force for supervisor mode or its SBI firmware
+    will grant them (decision BO-076): `tarboot_supervisor_integrity`
+    (`tarboot/soc/rv64/Integrity.S`) observes the hart and asks firmware,
+    on the boot hart and on every other hart in its SBI HSM probe;
+    `rv64SupervisorIntegrityEvidence` and `admitRV64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/RV64ProcessorAdmission.swift`) reduce and
+    judge it. Tests `supervisorIntegrityIsWhatTheHartEnforcesOrItsFirmwareWillGrant`,
+    `supervisorIntegrityIsUnavailableWhereNothingCanSwitchItOn`,
+    `rv64BootAdmissionNeedsBothIntegrityFeaturesInSupervisorMode`. Run on
+    QEMU 10.1 `virt`, `-cpu max`: under OpenSBI 1.7 (`TARBOOT_SBI`)
+    `soc/qemu/boot.sh` passes with two harts, `tests/RV64TransferProbe`
+    reports both features grantable on each of four harts, and
+    `soc/qemu/tarwin.sh` with a composed rv64 kernel linked from main on
+    2026-12-03 reaches `stage 5` twice at different bases; under QEMU's
+    own OpenSBI the probe reports both unavailable on every hart and
+    `boot.sh` ends in TARWIN-B0004 ("firmware gives supervisor mode no
+    landing pads or shadow stacks").
+    **Gap:** the "in force" case has not run on a machine: no firmware
+    here enters the supervisor with menvcfg.LPE or menvcfg.SSE set.
+    `tarboot`'s own rv64 code is built without landing pads, so a chain
+    that enters it with pads enforced stops in `tarboot`'s trap vector
+    before admission. The UEFI application's refusal for this fact
+    (`uefi/rv64/Machine.swift`, `hartShortfall`) is reached only through
+    the transfer probe, since QEMU's EDK II is refused earlier.
   - §6.7: no secondary processor is started
     (`kernelSecondaryBootstrap` halts, `ArchAarch64.swift:355`); the
     gap above stands.
@@ -7720,11 +7737,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `gpu-kernel/Tests/TarwinGPUKernelTests/FenceSpaceTests.swift` (the group
   a donation names, registration and its refusals) and
   `gpu-donation/check-embedded.sh`.
+- Narrowed by GP-055: `tarwin-gpu/gpu-memory` (`TarwinGPUMemory`,
+  `Sources/TarwinGPUMemory/FenceWordPins.swift`) is the memory half of
+  `FenceCallMachine`: `FenceWordPins.pin` answers `pinFenceWord` over a
+  `MemoryComposition` of `tarwin-mm` (the page made resident, the
+  object's own and pinned; the word's kernel address inside frame
+  memory) and `release` answers `unpinFenceWord` from any context, the
+  unpinning itself done by the memory worker's `drain`. Verified by
+  `gpu-memory/Tests/TarwinGPUMemoryTests/FenceWordPinTests.swift` over
+  the real `MemoryObjectSpace` and `MemoryComposition` (the kernel's word
+  is the word the object reads; decommit and destruction refused while
+  pinned; a retired object destroyed after the drain; a clone's frame not
+  written; refusals leave nothing pinned; releases from eight threads
+  each drained once), `FenceWordPinBenchmarkTests.swift` (flat beside
+  8,192 pins) and `gpu-memory/check-embedded.sh`.
 - Gap: no kernel image registers `FenceCalls` over `KernelGpuFenceContext`
   in its dispatcher yet, and none implements `FenceCallMachine`: nothing
-  composes `FenceDonation` with a kernel's scheduler, and `pinFenceWord`
-  over the Memory objects of `tarwin-mm` exists only in the host tests'
-  machine. `createFence` and `setCompletionThread` have no call number
+  composes `FenceDonation` with a kernel's scheduler or `FenceWordPins`
+  with its memory worker. `createFence` and `setCompletionThread` have no call number
   (the private call bank has no such calls), so nothing in user mode
   reaches them.
   `GpuRecoveryEvidence` (`Recovery.swift`) is implemented only by host
@@ -7827,10 +7857,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `gpu.doorbell-revocation` grants with such a handle too.
 - §22.2 ("a 64-bit value in memory visible to CPUs and devices"):
   `FenceObject` and `KernelFences.create` take the word's address from
-  their caller and store the initial value before a handle exists; making
-  the word visible to the device and mapping it read-only into clients is
-  left to "the composition" (`FenceCalls.swift:309`), which no package
-  has. "Fences can be exported to other processes": a handle derived with
+  their caller and store the initial value before a handle exists. In the
+  native kernel the word is one of a Memory object, pinned by
+  `FenceWordPins` (GP-055), so every mapping of that object, the driver's
+  and a client's read-only one, reads what the kernel signals; mapping
+  the object into a client and programming its address into the device
+  are the driver's ordinary Memory and DMA calls. "Fences can be exported to other processes": a handle derived with
   fewer rights reaches the same timeline
   (`tests/TarwinGPUTests/FenceObject.swift:30`), and the fence handles of
   `tests/TarwinGPUTests/FenceCalls.swift` carry `Transfer`. The trace
@@ -8407,15 +8439,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     file opened by path (`DiskImage`), not an image on TRFS, and its
     snapshots are tvmm's own (VM-047), not TRFS copy-on-write; requests
     of every queue complete on the machine's one device lane.
-  - **Gap, §24.2 CPUs** ("Up to the host's count; topology and features
-    the configuration selects from the host's"): `HostMachine.run`
-    accepts 1 to 254 vCPUs whatever the host has and describes the host
-    to `MachineCpuTopology` as the guest itself (`:111` to `:118`:
-    "their number is not bound by the host's, so the host is described
-    as the guest sees it"), with no selected feature
-    (`selectedFeatures: 0`, `cpuFeatures: 0`). The bound and the feature
-    selection are in `CpuTopology.swift:70` to `:88`; the composer does
-    not give them the host.
+  - **§24.2 CPUs** ("Up to the host's count; topology and features
+    the configuration selects from the host's"): `HostMachine.run` takes
+    at most the host's processor count and gives the guest the feature
+    groups the configuration selects of those the host has (VM-052,
+    HV-030); the selection is the create word, honoured by the KVM gate
+    and by `VMXGuestCpu`, and a Linux guest finds exactly the selected
+    groups (`tests/TVMMTests/LinuxCpu.swift`). **Standing**: the guest's
+    processors are always cores of one socket; a socket or thread layout
+    cannot be selected because the kernel answers the CPUID topology
+    leaves from the vCPU index and §23.3's create call carries no
+    topology. aarch64 and rv64 feature words are not defined.
   - **Gap, §24.2 Memory** ("ballooning and free-page reporting"): guest
     RAM is one memory object mapped whole (`:135` to `:146`); with no
     `VirtioBalloon` in the machine nothing returns a page.

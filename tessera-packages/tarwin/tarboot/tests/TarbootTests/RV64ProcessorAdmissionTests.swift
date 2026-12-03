@@ -29,9 +29,97 @@ private func rvBootSnapshot() -> [UInt64] {
 
 private func rvAdmission(
   _ words: [UInt64],
-  interrupts: RV64InterruptEvidence = RV64InterruptEvidence(interruptFile: true, wiredDomain: true)
+  interrupts: RV64InterruptEvidence = RV64InterruptEvidence(interruptFile: true, wiredDomain: true),
+  integrity: RV64SupervisorIntegrityEvidence = RV64SupervisorIntegrityEvidence(
+    landingPads: .grantable, shadowStacks: .grantable)
 ) -> RV64ProcessorAdmission? {
-  words.withUnsafeBufferPointer { admitRV64ProcessorEvidence($0, interrupts: interrupts) }
+  words.withUnsafeBufferPointer {
+    admitRV64ProcessorEvidence($0, interrupts: interrupts, integrity: integrity)
+  }
+}
+
+private let notCalled = UInt64.max
+private let notSupported = UInt64(bitPattern: -2)
+private let deniedLocked = UInt64(bitPattern: -13)
+
+/// One hart's record: what it enforces now, whether firmware has the
+/// firmware-features extension, and its three answers for each feature.
+private func integrity(
+  enforced: UInt64 = 0, extension probe: [UInt64] = [0, 1],
+  landingPads: [UInt64] = [0, 0, 0], shadowStacks: [UInt64] = [0, 0, 0]
+) -> RV64SupervisorIntegrityEvidence? {
+  ([enforced] + probe + landingPads + shadowStacks).withUnsafeBufferPointer {
+    rv64SupervisorIntegrityEvidence($0)
+  }
+}
+
+@Test func supervisorIntegrityIsWhatTheHartEnforcesOrItsFirmwareWillGrant() {
+  // Firmware that leaves both off and answers for both, unlocked.
+  #expect(
+    integrity()
+      == RV64SupervisorIntegrityEvidence(landingPads: .grantable, shadowStacks: .grantable))
+  // A chain that switched both on: no firmware call is needed, or made.
+  let absent = [notSupported, 0]
+  let silent = [notCalled, notCalled, notCalled]
+  #expect(
+    integrity(enforced: 3, extension: absent, landingPads: silent, shadowStacks: silent)
+      == RV64SupervisorIntegrityEvidence(landingPads: .inForce, shadowStacks: .inForce))
+  // Each feature stands by itself.
+  #expect(
+    integrity(enforced: 1, shadowStacks: [notSupported, 0, notCalled])
+      == RV64SupervisorIntegrityEvidence(landingPads: .inForce, shadowStacks: .unavailable))
+  #expect(
+    integrity(enforced: 2)
+      == RV64SupervisorIntegrityEvidence(landingPads: .grantable, shadowStacks: .inForce))
+}
+
+@Test func supervisorIntegrityIsUnavailableWhereNothingCanSwitchItOn() {
+  let neither = RV64SupervisorIntegrityEvidence(
+    landingPads: .unavailable, shadowStacks: .unavailable)
+  let silent = [notCalled, notCalled, notCalled]
+  // No firmware-features extension: the call failed, or answered "absent".
+  #expect(
+    integrity(extension: [notSupported, 0], landingPads: silent, shadowStacks: silent) == neither)
+  #expect(integrity(extension: [0, 0], landingPads: silent, shadowStacks: silent) == neither)
+  // The extension without these features.
+  let unsupported = [notSupported, 0, notCalled]
+  #expect(integrity(landingPads: unsupported, shadowStacks: unsupported) == neither)
+  // Off and locked off.
+  let locked = [0, 0, deniedLocked]
+  #expect(integrity(landingPads: locked, shadowStacks: locked) == neither)
+  // Firmware reporting a feature on that the hart does not enforce.
+  let claimed = [0, 1, notCalled]
+  #expect(integrity(landingPads: claimed, shadowStacks: claimed) == neither)
+  // Answers for a feature count only from firmware that has the extension.
+  #expect(integrity(extension: [notSupported, 1]) == neither)
+  // A record cut short is no evidence.
+  #expect([UInt64](repeating: 0, count: 8).withUnsafeBufferPointer {
+    rv64SupervisorIntegrityEvidence($0)
+  } == nil)
+}
+
+@Test func rv64BootAdmissionNeedsBothIntegrityFeaturesInSupervisorMode() {
+  let snapshot = rvBootSnapshot()
+  let states: [RV64SupervisorFeature] = [.inForce, .grantable, .unavailable]
+  for pads in states {
+    for stacks in states {
+      let admitted = rvAdmission(
+        snapshot,
+        integrity: RV64SupervisorIntegrityEvidence(landingPads: pads, shadowStacks: stacks))
+      #expect(admitted?.mandatory == (pads != .unavailable && stacks != .unavailable))
+      #expect(admitted?.supervisorLandingPad == (pads != .unavailable))
+      #expect(admitted?.supervisorShadowStack == (stacks != .unavailable))
+      // The hart implements both whatever its firmware does.
+      #expect(admitted?.landingPad == true && admitted?.shadowStack == true)
+    }
+  }
+  // Firmware cannot grant what the hart does not implement.
+  var noShadowStacks = snapshot
+  noShadowStacks[1] &= ~(UInt64(1) << 29)
+  let lacking = rvAdmission(
+    noShadowStacks,
+    integrity: RV64SupervisorIntegrityEvidence(landingPads: .inForce, shadowStacks: .inForce))
+  #expect(lacking?.supervisorShadowStack == false && lacking?.mandatory == false)
 }
 
 @Test func rv64BootAdmissionRequiresEveryMandatoryFact() {

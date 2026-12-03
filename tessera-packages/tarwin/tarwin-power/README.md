@@ -201,22 +201,39 @@ gives the governor the table without the withdrawn states, and
 update, say). A CPU has at most 64 states. `swift test --filter
 IdleEntryPathTests` covers this and measures a pass on 16 and 4,096 CPUs.
 
-The ports are in `power-ports` (`TarwinPowerPorts`, PW-093, PW-094):
+The ports are in `power-ports` (`TarwinPowerPorts`, PW-093 to PW-096):
 
-| Port | Architectural wait | Firmware states |
+| Port | Architectural wait | Other states |
 | --- | --- | --- |
 | `ArmIdlePort` | WFI | PSCI `CPU_SUSPEND`, in the `power_state` layout firmware reports |
 | `RvIdlePort` | WFI | SBI `hart_suspend` |
-| `X64IdlePort` | MWAIT C1 | MWAIT hints CPUID leaf 5 reports |
+| `X64IdlePort` | MWAIT C1 | MWAIT hints CPUID leaf 5 reports; processor-control port reads where the board allows them |
+| `X64HaltIdlePort` | HLT | processor-control port reads where the board allows them |
 
-`X64IdlePort` is made for one pass of the idle loop with the wake-word value
-the loop read, and exists only where MONITOR/MWAIT is usable; `_CST` states
-entered by an I/O port read are not admitted. Run `swift test --filter
-TarwinPowerPortsTests` in `power-ports` for what each port admits and how it
-reads the architecture's answers, and `sh power-ports/check-embedded.sh` to
-compile each port for its target as non-allocating Embedded Swift. The ports
-have not been run on a machine: the conformance guest still enters idle
-through its own helpers.
+An x64 port is made for one pass of the idle loop with the wake value the
+loop read. `X64IdlePort` exists only where MONITOR/MWAIT is usable; a waker
+advances the CPU's wake word and sends nothing. `X64HaltIdlePort` is for
+every other x64 CPU. Its wake is an `X64IdleInterruptWake`: the waker calls
+`signal()` and sends the CPU an interrupt when that returns true, which it
+does only while the CPU is waiting or about to. `_CST` states entered by
+reading a processor-control port are admitted only when the board gives the
+port an `X64PortReadIdle`, which says the processor keeps its caches
+coherent in those states by itself; on `X64IdlePort` the waker then also
+asks the wake's `needsInterrupt` after advancing the word.
+
+In `power-ports`, `swift test --filter TarwinPowerPortsTests` covers what
+each port admits, how it reads the architecture's answers and, with a waker
+and an idle loop on two threads, that no wake is lost; `sh
+check-embedded.sh` compiles each port for its target as non-allocating
+Embedded Swift and assembles the x64 idle routines; `sh
+tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
+port reads through `X64HaltIdlePort` and the idle entry path, emulated and
+under hardware virtualization. QEMU has no processor-control port that stops
+its CPU, so the probe shows everything around such a read and not the stop
+itself. The other ports have not been run on a machine through this
+package (the MWAIT entry under `X64IdlePort` has its own probe in
+`tarwin-arch-x64`), and the conformance guest still enters idle through its
+own helpers.
 
 ### The kind of machine (§26.1, §26.4 rule 3)
 

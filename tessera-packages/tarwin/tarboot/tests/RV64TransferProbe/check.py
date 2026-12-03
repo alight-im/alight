@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Judge one run of the rv64 transfer probe (run.sh).
 
-check.py <console file> <harts>
+check.py <console file> <harts> <grantable|unavailable>
 """
 import re
 import sys
 
-console, harts = sys.argv[1], int(sys.argv[2])
+console, harts, integrity = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 values = {}
 flags = set()
 for line in open(console, errors="replace"):
@@ -39,6 +39,12 @@ words = values.get("evidence", [])
 need(len(words) == 6 * harts, "a hart's evidence is incomplete")
 lengths = {words[6 * hart + 5] for hart in range(harts)}
 need(len(lengths) == 1 and 0 not in lengths, "the harts did not each read one vector length")
+# Every hart asked its own firmware about landing pads and shadow stacks:
+# 1 when firmware will grant the feature, 0 when nothing can switch it on.
+expected = {"grantable": 1, "unavailable": 0}[integrity]
+for name in ("landing-pads", "shadow-stacks"):
+    need(values.get(name, []) == [expected] * harts,
+         "not every hart reported %s as %s" % (name, integrity))
 need(one("kernel-a0") == one("boot-hart"), "a0 is not the boot hart")
 need(one("kernel-a1") == one("tbib"), "a1 is not the boot information block")
 need(one("kernel-satp") == 0, "translation is on at kernel entry")

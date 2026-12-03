@@ -81,7 +81,11 @@ private final class Machine {
   var nextSlotId: UInt32 = 0
   var logging = false
   var cpus: [UInt64: Cpu] = [:]
-  init(fd: Int32) { self.fd = fd }
+  let features: TvmmX64Features
+  init(fd: Int32, features: TvmmX64Features) {
+    self.fd = fd
+    self.features = features
+  }
   deinit { close(fd) }
 }
 
@@ -239,6 +243,12 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       return fail(Status.invalidArgument)
     }
     guard r.a0 == 2, r.a4 == 0 else { return fail(Status.unsupported) }
+    // The feature word names groups this host has, or the machine is not
+    // made (HV-030).
+    guard let features = TvmmX64Features(word: r.a3) else { return fail(Status.invalidArgument) }
+    guard TvmmX64Features(rawValue: hostCpuFeatures).contains(features) else {
+      return fail(Status.unsupported)
+    }
     let fd = KVM.call(kvm, KVM.createVM)
     guard fd >= 0 else { return fail(errno == ENOMEM ? Status.outOfMemory : Status.limit) }
     // Local APIC in the kernel and nothing else. The task-state and
@@ -255,7 +265,7 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       Glibc.close(fd)
       return fail(Status.unsupported)
     }
-    return locked { done(insert(.machine(Machine(fd: fd)))) }
+    return locked { done(insert(.machine(Machine(fd: fd, features: features)))) }
   }
 
   private func register(_ machine: Machine, _ slot: Slot, remove: Bool = false) -> Bool {
@@ -409,7 +419,9 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     let fd = KVM.call(machine.fd, KVM.createVcpu, UInt(r.a1))
     guard fd >= 0 else { return fail(errno == ENOMEM ? Status.outOfMemory : Status.limit) }
     let state = mmap(nil, runStateLength, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-    guard let state, state != MAP_FAILED, identify(cpu: fd, index: UInt32(r.a1)) else {
+    guard let state, state != MAP_FAILED,
+      identify(cpu: fd, index: UInt32(r.a1), features: machine.features)
+    else {
       Glibc.close(fd)
       return fail(Status.outOfMemory)
     }
@@ -425,18 +437,72 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     return done(insert(.cpu(cpu)))
   }
 
-  /// Give the vCPU the host's processor identification, with its own APIC
-  /// identifier and the in-kernel APIC's features.
-  private func identify(cpu fd: Int32, index: UInt32) -> Bool {
+  /// The host's processor identification as KVM gives it to guests: ten
+  /// words an entry after a two-word header, the entry's leaf, subleaf and
+  /// flags first and its four registers from the fourth word.
+  private func supportedCpuid() -> [UInt32]? {
     let capacity = 256
     var table = [UInt32](repeating: 0, count: 2 + capacity * 10)
     table[0] = UInt32(capacity)
-    return table.withUnsafeMutableBytes { bytes -> Bool in
-      guard KVM.call(kvm, KVM.getSupportedCpuid, bytes.baseAddress!) == 0 else { return false }
-      let words = bytes.bindMemory(to: UInt32.self)
-      for entry in 0..<Int(words[0]) {
+    let ok = table.withUnsafeMutableBytes {
+      KVM.call(kvm, KVM.getSupportedCpuid, $0.baseAddress!) == 0
+    }
+    return ok ? table : nil
+  }
+
+  /// One vCPU for each processor the host has online.
+  public var hostCpuCount: Int { max(1, Int(sysconf(Int32(_SC_NPROCESSORS_ONLN)))) }
+
+  /// The feature groups KVM presents on every processor of this host.
+  public var hostCpuFeatures: UInt64 {
+    guard let table = supportedCpuid() else { return 0 }
+    return TvmmX64Features.host { leaf, subleaf in
+      for entry in 0..<Int(table[0]) {
         let at = 2 + entry * 10
+        // An entry without the subleaf flag answers every subleaf.
+        if table[at] == leaf, table[at + 1] == subleaf || table[at + 2] & 1 == 0 {
+          return TvmmCpuidWords(table[at + 3], table[at + 4], table[at + 5], table[at + 6])
+        }
+      }
+      return .zero
+    }.rawValue
+  }
+
+  /// Give the vCPU the host's processor identification less the feature
+  /// groups its machine was created without, with its own APIC identifier
+  /// and the in-kernel APIC's features.
+  private func identify(cpu fd: Int32, index: UInt32, features: TvmmX64Features) -> Bool {
+    guard var table = supportedCpuid() else { return false }
+    let count = Int(table[0])
+    // The extended state the guest keeps, and the size of an area that
+    // holds every component of it.
+    let withheldState = UInt32(truncatingIfNeeded: features.withheldExtendedState)
+    var area: UInt32 = 576
+    for entry in 0..<count {
+      let at = 2 + entry * 10
+      let subleaf = table[at + 1]
+      guard table[at] == 0xd, subleaf >= 2, subleaf < 32 else { continue }
+      if withheldState >> subleaf & 1 != 0 {
+        for word in 3...6 { table[at + word] = 0 }
+      } else if table[at + 5] & 1 == 0 {
+        area = max(area, table[at + 4] + table[at + 3])
+      }
+    }
+    return table.withUnsafeMutableBytes { bytes -> Bool in
+      let words = bytes.bindMemory(to: UInt32.self)
+      for entry in 0..<count {
+        let at = 2 + entry * 10
+        let withheld = features.withheld(leaf: words[at], subleaf: words[at + 1])
+        words[at + 3] &= ~withheld.eax
+        words[at + 4] &= ~withheld.ebx
+        words[at + 5] &= ~withheld.ecx
+        words[at + 6] &= ~withheld.edx
         switch words[at] {
+        case 0xd where words[at + 1] == 0:
+          if words[at + 3] & withheldState != 0 {
+            words[at + 3] &= ~withheldState
+            words[at + 5] = area
+          }
         case 1:
           words[at + 4] = words[at + 4] & 0x00ff_ffff | index << 24
           words[at + 5] |= 1 << 21 | 1 << 24 | 1 << 31  // x2APIC, TSC deadline, hypervisor

@@ -25,6 +25,11 @@ public protocol TvmmHostGate: TvmmCallGate {
   /// The memory object's bytes in this process, valid until it is closed.
   func bytes(ofMemory handle: UInt64) -> UnsafeMutableRawBufferPointer?
   @discardableResult func close(handle: UInt64) -> Bool
+  /// How many vCPUs a machine of this host may have (§24.2 "Up to the
+  /// host's count"), and the processor features every one of its
+  /// processors has, as a create word (`TvmmX64Features`).
+  var hostCpuCount: Int { get }
+  var hostCpuFeatures: UInt64 { get }
 }
 
 extension KvmCallGate: TvmmHostGate {}
@@ -43,6 +48,11 @@ extension KvmCallGate: TvmmHostGate {}
 private func closingPipe(_ ends: UnsafeMutablePointer<Int32>, _ flags: Int32) -> Int32
 
 public final class VmxMonitorGate: TvmmHostGate, @unchecked Sendable {
+  /// The monitor runs up to its capacity of vCPUs, whatever the machine
+  /// under it has; its processors are that machine's, which are this
+  /// host's as its KVM presents them.
+  public var hostCpuCount: Int { 16 }
+  public let hostCpuFeatures: UInt64 = KvmCallGate()?.hostCpuFeatures ?? 0
   // The mailbox layout, shared with the monitor's `Mailbox`.
   private static let mailboxBase = 64 << 20
   private static let poolBase: UInt64 = 128 << 20

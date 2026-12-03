@@ -33,11 +33,14 @@ public struct X64GuestCpuid: Sendable {
   /// virtualization controls enable them.
   public let rdtscp: Bool
   public let invpcid: Bool
+  /// The instruction-set groups the machine was created with (HV-030).
+  public let features: X64GuestFeatures
 
   public init(
     cpuCount: UInt32, apicIdentifier: UInt32, physicalBits: UInt8, cr4Allowed: UInt64,
-    rdtscp: Bool, invpcid: Bool
+    rdtscp: Bool, invpcid: Bool, features: X64GuestFeatures = .all
   ) {
+    self.features = features
     self.cpuCount = cpuCount
     self.apicIdentifier = apicIdentifier
     self.physicalBits = physicalBits
@@ -53,6 +56,7 @@ public struct X64GuestCpuid: Sendable {
     guard allowed(18) else { return 0 }
     let leaf = host(0xd, 0)
     return (UInt64(leaf.edx) << 32 | UInt64(leaf.eax)) & Self.extendedStateOffered
+      & ~features.withheldExtendedState
   }
 
   /// True when `value` is an XCR0 the processor would accept from this guest.
@@ -108,6 +112,11 @@ public struct X64GuestCpuid: Sendable {
       return .zero
     }
     var r = host(leaf, subleaf)
+    let withheld = features.withheld(leaf: leaf, subleaf: subleaf)
+    r.eax &= ~withheld.eax
+    r.ebx &= ~withheld.ebx
+    r.ecx &= ~withheld.ecx
+    r.edx &= ~withheld.edx
     switch leaf {
     case 0:
       r.eax = basicLimit
