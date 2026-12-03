@@ -19,11 +19,15 @@ public enum ManagementAPI {
     /// A full Magic DNS name to enroll under instead of `name.zone`
     /// (``MeshName/validatedFQDN(_:)`` rules); unique within the mesh.
     public var dnsName: String?
+    /// The enrolling device's id in the ACS key authority. Present when
+    /// the device holds one: transport pair keys rotate hourly through
+    /// the authority from then on.
+    public var acsDevice: String?
 
     public init(
       setupKey: String? = nil, tcsToken: String? = nil, name: String,
       publicKey: WireGuardPublicKey, endpoints: [Endpoint] = [], metadata: PeerMetadata,
-      dnsName: String? = nil
+      dnsName: String? = nil, acsDevice: String? = nil
     ) {
       self.setupKey = setupKey
       self.tcsToken = tcsToken
@@ -32,6 +36,7 @@ public enum ManagementAPI {
       self.endpoints = endpoints
       self.metadata = metadata
       self.dnsName = dnsName
+      self.acsDevice = acsDevice
     }
   }
 

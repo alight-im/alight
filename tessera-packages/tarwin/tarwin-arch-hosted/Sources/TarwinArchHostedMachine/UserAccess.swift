@@ -24,6 +24,20 @@ public struct HostedUserAccess: OptionSet, Sendable {
   }
 
   var isWritableExecutable: Bool { contains(.write) && contains(.execute) }
+
+  /// Whether an access that needs this changes the page: an ordinary
+  /// store or a shadow-stack one.
+  var isStore: Bool { contains(.write) || contains(.shadowStack) }
+}
+
+/// What the hardware records about a mapped page in the tables that map
+/// it (sections 13.6 to 13.8 and 13.10 choose pages by it): that the page
+/// was reached, and that it was stored to.
+public struct HostedPageMarks: OptionSet, Sendable {
+  public let rawValue: UInt8
+  public init(rawValue: UInt8) { self.rawValue = rawValue }
+  public static let accessed = HostedPageMarks(rawValue: 1)
+  public static let dirty = HostedPageMarks(rawValue: 2)
 }
 
 struct HostedTranslation {
@@ -33,6 +47,9 @@ struct HostedTranslation {
   /// `.tagged`. Invariant: valid as long as the host page is, which the
   /// mapping's owner guarantees for `host` too.
   var tags: UnsafeMutablePointer<UInt8>? = nil
+  /// The entry's marks, in a `HostedTranslationTable`; what the entry had
+  /// when it was read, in a cache.
+  var marks: HostedPageMarks = []
 }
 
 /// One slot of a CPU's translation cache, tagged by address space so

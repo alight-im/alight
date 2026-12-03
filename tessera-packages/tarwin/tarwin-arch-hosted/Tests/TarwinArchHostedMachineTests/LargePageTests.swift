@@ -79,7 +79,10 @@ final class LargePageTests: XCTestCase {
       XCTAssertEqual(after.misses - before.misses, 2, "the first page and the one past the end")
       XCTAssertEqual(after.hits - before.hits, 3, "the other three pages")
       XCTAssertTrue(store(unit, 77, user + 3 * page + 5))
-      XCTAssertEqual(unit.translationCacheCounts.misses, after.misses)
+      XCTAssertEqual(
+        unit.translationCacheCounts.misses, after.misses + 1, "the first store marks it dirty")
+      XCTAssertTrue(store(unit, 77, user + 2 * page + 5))
+      XCTAssertEqual(unit.translationCacheCounts.misses, after.misses + 1, "once for all of it")
     }
     XCTAssertEqual((memory.page(3) + 5).load(as: UInt8.self), 77)
   }
@@ -139,6 +142,7 @@ final class LargePageTests: XCTestCase {
     machine.run(cpu: 0) {
       XCTAssertTrue(unit.install(table, identifier: 1))
       XCTAssertEqual(load(unit, user), 1)
+      XCTAssertTrue(store(unit, 1, user))
       XCTAssertEqual(unit.staleTranslationCount, 0)
 
       XCTAssertFalse(table.split(user, order: small, into: small))

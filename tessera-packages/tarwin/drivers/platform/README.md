@@ -66,6 +66,26 @@ Alarm device (`ACPI000E`): `ACPIPlatform.firmwareClocks` lists them,
 `ACPINamespaceClockFirmware.notification(in:)` picks the device's
 notifications out of the platform's changes for the clock driver.
 
+## Firmware's pins and buses
+
+`PlatformBuses` serves AML fields behind a `Connection` from the drivers
+that own the hardware (decision PD-093). `BusRegionHost` wraps the machine's
+`AMLHost`; a GPIO controller's driver attaches its `GPIOController` under the
+controller's namespace path, an I2C controller's driver its `I2CController`,
+and each detaches when it stops. A pin field then reads and drives the lines
+its `GpioIo` descriptor lists (a line firmware drives becomes an output at
+that level; pins declared input-only are never driven), and a
+GenericSerialBus field over an `I2cSerialBus` connection runs the SMBus
+protocol its `AccessAs` names as one I2C transfer: send and receive byte,
+byte, word, block, byte count, process call, block process call and raw
+bytes. A transfer the bus fails is not an AML error: firmware reads the
+reason in the buffer's status byte. Quick, and raw process call, have no
+plain I2C form and answer "unsupported protocol" without touching the bus.
+Fields of a controller that is not attached refuse, as do pins the
+controller does not have; other address spaces and other bus types go to
+the wrapped host. `ACPIPlatform.connectBus(_:space:connected:)` runs the
+controller's `_REG` so firmware knows when it may use them.
+
 ## Changes after boot
 
 `ACPIPlatform` keeps the namespace and its inventory together and follows

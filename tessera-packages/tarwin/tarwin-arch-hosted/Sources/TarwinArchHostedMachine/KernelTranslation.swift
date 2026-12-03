@@ -31,8 +31,14 @@ public final class HostedTranslationTable: @unchecked Sendable {
   private var occupancy: [[UInt64: UInt32]]
   private var mapped = 0
   private var writableExecutable = 0
+  private var accessed = 0
+  private var dirty = 0
+  /// Whether a walk of these tables leaves the marks itself (see
+  /// `HostedTranslationUnit.hardwareMarks`).
+  public let hardwareMarks: Bool
 
-  fileprivate init(pageBytes: Int, largePageOrders: [Int]) {
+  fileprivate init(pageBytes: Int, largePageOrders: [Int], hardwareMarks: Bool) {
+    self.hardwareMarks = hardwareMarks
     self.pageBytes = pageBytes
     self.largePageOrders = largePageOrders
     pageShift = UInt64(pageBytes.trailingZeroBitCount)
@@ -66,6 +72,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
     levels[level][index] = translation
     mapped += 1 << Int(shifts[level])
     if translation.access.isWritableExecutable { writableExecutable += 1 << Int(shifts[level]) }
+    count(translation.marks, by: 1 << Int(shifts[level]))
     for above in (level + 1)..<shifts.count {
       occupancy[above][(index << shifts[level]) >> shifts[above], default: 0] += 1
     }
@@ -75,6 +82,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
     guard let translation = levels[level].removeValue(forKey: index) else { return nil }
     mapped -= 1 << Int(shifts[level])
     if translation.access.isWritableExecutable { writableExecutable -= 1 << Int(shifts[level]) }
+    count(translation.marks, by: -(1 << Int(shifts[level])))
     for above in (level + 1)..<shifts.count {
       let key = (index << shifts[level]) >> shifts[above]
       if let count = occupancy[above][key] {
@@ -82,6 +90,24 @@ public final class HostedTranslationTable: @unchecked Sendable {
       }
     }
     return translation
+  }
+
+  private func count(_ marks: HostedPageMarks, by pages: Int) {
+    if marks.contains(.accessed) { accessed += pages }
+    if marks.contains(.dirty) { dirty += pages }
+  }
+
+  /// Changes the marks of an entry that exists; returns what it had.
+  @discardableResult
+  private func setMarks(_ level: Int, _ index: UInt64, _ marks: HostedPageMarks) -> HostedPageMarks {
+    guard let old = levels[level][index]?.marks else { return [] }
+    if old != marks {
+      let pages = 1 << Int(shifts[level])
+      count(old, by: -pages)
+      count(marks, by: pages)
+      levels[level][index]?.marks = marks
+    }
+    return old
   }
 
   /// Changes the access of an entry that exists.
@@ -222,7 +248,8 @@ public final class HostedTranslationTable: @unchecked Sendable {
 
   /// Replaces the large page of that order at `address` by entries that
   /// map the same memory with the same access: single pages, or large
-  /// pages of the smaller order `into`. A CPU that cached the large page
+  /// pages of the smaller order `into`, each with the marks the large page
+  /// had. A CPU that cached the large page
   /// still has it, whole, until the kernel invalidates it. False when
   /// there is no such large page or `into` is not a smaller size the
   /// tables have.
@@ -244,7 +271,8 @@ public final class HostedTranslationTable: @unchecked Sendable {
       for offset in 0..<(UInt64(1) << (shifts[block.level] - shifts[level])) {
         insert(
           level, first + offset,
-          HostedTranslation(host: whole.host + UInt(offset) * step, access: whole.access))
+          HostedTranslation(
+            host: whole.host + UInt(offset) * step, access: whole.access, marks: whole.marks))
       }
       return true
     }
@@ -254,6 +282,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
   /// one large page. False, changing nothing, unless the whole block is
   /// mapped, by smaller entries only, with one access a large page can
   /// have, onto host memory that is contiguous and aligned to the block.
+  /// The large page has every mark any of the entries had.
   /// CPUs that cached the smaller entries still have them: one that then
   /// caches the large page too holds two translations of one address,
   /// which is a conflict (`translationConflictCount`).
@@ -270,6 +299,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
         first.translation.host & ((UInt(pageBytes) << UInt(order)) - 1) == 0
       else { return false }
       var found: [(level: Int, index: UInt64)] = []
+      var whole = first.translation
       var cursor = base
       while cursor < base + size {
         guard
@@ -278,10 +308,11 @@ public final class HostedTranslationTable: @unchecked Sendable {
           entry.translation.host == first.translation.host + UInt(cursor - base) * UInt(pageBytes)
         else { return false }
         found.append((entry.level, entry.index))
+        whole.marks.formUnion(entry.translation.marks)
         cursor += 1 << shifts[entry.level]
       }
       for entry in found { _ = remove(entry.level, entry.index) }
-      insert(block.level, block.index, first.translation)
+      insert(block.level, block.index, whole)
       return true
     }
   }
@@ -295,7 +326,146 @@ public final class HostedTranslationTable: @unchecked Sendable {
       }
       mapped = 0
       writableExecutable = 0
+      accessed = 0
+      dirty = 0
     }
+  }
+
+  // MARK: Access and dirty marks
+
+  /// The marks of the entry that maps the page at `address`, a large
+  /// page having one set of marks for all of it; nil when nothing maps
+  /// the page.
+  public func marks(at address: UInt64) -> HostedPageMarks? {
+    guard let range = range(address & ~UInt64(pageBytes - 1), 1) else { return nil }
+    return lock.withLock { find(range.first)?.translation.marks }
+  }
+
+  /// Adds marks to every page of a range, as a kernel does for hardware
+  /// that leaves marking to it, or to spare the hardware a walk; false,
+  /// changing nothing, when a page of it is not mapped as a single page.
+  @discardableResult
+  public func setMarks(_ marks: HostedPageMarks, address: UInt64, pageCount: Int) -> Bool {
+    guard let range = range(address, pageCount) else { return false }
+    return lock.withLock {
+      for offset in 0..<range.count where levels[0][range.first + offset] == nil { return false }
+      for offset in 0..<range.count {
+        guard let old = levels[0][range.first + offset]?.marks else { continue }
+        setMarks(0, range.first + offset, old.union(marks))
+      }
+      return true
+    }
+  }
+
+  /// Adds marks to the large page of that order at `address`; false when
+  /// there is none.
+  @discardableResult
+  public func setMarksLarge(_ marks: HostedPageMarks, address: UInt64, order: Int) -> Bool {
+    guard let block = block(address, order) else { return false }
+    return lock.withLock {
+      guard let old = levels[block.level][block.index]?.marks else { return false }
+      setMarks(block.level, block.index, old.union(marks))
+      return true
+    }
+  }
+
+  /// Reads which pages of a range have any of `marks` into a bitmap, bit
+  /// `n` of the range in bit `n % 64` of word `n / 64`, and with `clear`
+  /// takes those marks back. A page inside a large page has the large
+  /// page's marks. Returns how many pages had one; nil, having changed
+  /// nothing, for a bad range, a bitmap too small for it, and a clearing
+  /// read that reaches into a large page (`clearMarksLarge` clears one).
+  ///
+  /// Clearing touches no CPU's translation cache. A CPU that cached a
+  /// page does not mark it accessed again, and one that cached it after
+  /// storing through it does not mark it dirty again, until the cached
+  /// translation is invalidated: clearing without invalidating loses
+  /// later accesses and stores, as on hardware.
+  public func collectMarks(
+    _ marks: HostedPageMarks, address: UInt64, pageCount: Int, clear: Bool,
+    into bitmap: UnsafeMutableBufferPointer<UInt64>
+  ) -> Int? {
+    guard let range = range(address, pageCount), bitmap.count >= (pageCount + 63) / 64 else {
+      return nil
+    }
+    return lock.withLock { () -> Int? in
+      if clear, reachesLargePage(range) { return nil }
+      for word in 0..<(pageCount + 63) / 64 { bitmap[word] = 0 }
+      // Nothing marked anywhere: nothing to read in the range either.
+      guard
+        (marks.contains(.accessed) && accessed > 0) || (marks.contains(.dirty) && dirty > 0)
+      else { return 0 }
+      var found = 0
+      for offset in 0..<range.count {
+        guard let entry = find(range.first + offset),
+          !entry.translation.marks.isDisjoint(with: marks)
+        else { continue }
+        bitmap[Int(offset / 64)] |= UInt64(1) << (offset % 64)
+        found += 1
+        if clear { setMarks(entry.level, entry.index, entry.translation.marks.subtracting(marks)) }
+      }
+      return found
+    }
+  }
+
+  /// Takes `marks` back from the large page of that order at `address`
+  /// and returns which of them it had; nil when there is none.
+  @discardableResult
+  public func clearMarksLarge(_ marks: HostedPageMarks, address: UInt64, order: Int)
+    -> HostedPageMarks?
+  {
+    guard let block = block(address, order) else { return nil }
+    return lock.withLock {
+      guard let old = levels[block.level][block.index]?.marks else { return nil }
+      setMarks(block.level, block.index, old.subtracting(marks))
+      return old.intersection(marks)
+    }
+  }
+
+  /// How many pages are marked accessed, a large page counting for all
+  /// of its.
+  public var accessedPageCount: Int { lock.withLock { accessed } }
+
+  /// How many pages are marked dirty, a large page counting for all of
+  /// its.
+  public var dirtyPageCount: Int { lock.withLock { dirty } }
+
+  /// What a walk for an access finds.
+  enum AccessWalk {
+    /// The entry, its level, its index at that level and the translation
+    /// of its first page, with the marks the access needs.
+    case entry(level: Int, index: UInt64, translation: HostedTranslation)
+    case notMapped
+    case permission
+    /// The entry allows the access and lacks a mark the access needs, in
+    /// tables whose marks the kernel keeps.
+    case unmarked
+  }
+
+  /// The hardware's walk for an access that needs `need`: the entry that
+  /// maps the page when it allows the access, marked accessed, and dirty
+  /// for a store, when the hardware marks.
+  func walk(_ page: UInt64, for need: HostedUserAccess) -> AccessWalk {
+    lock.withLock {
+      guard var found = find(page) else { return .notMapped }
+      guard found.translation.access.contains(need) else { return .permission }
+      let wanted: HostedPageMarks = need.isStore ? [.accessed, .dirty] : .accessed
+      if !found.translation.marks.isSuperset(of: wanted) {
+        guard hardwareMarks else { return .unmarked }
+        found.translation.marks.formUnion(wanted)
+        setMarks(found.level, found.index, found.translation.marks)
+      }
+      return .entry(level: found.level, index: found.index, translation: found.translation)
+    }
+  }
+
+  /// The same walk for one that caches by the page: the translation of
+  /// the page itself.
+  func walkPage(_ page: UInt64, for need: HostedUserAccess) -> (HostedTranslation?, AccessWalk) {
+    let walked = walk(page, for: need)
+    guard case .entry(let level, let index, var translation) = walked else { return (nil, walked) }
+    translation.host += UInt(page - (index << shifts[level])) * UInt(pageBytes)
+    return (translation, walked)
   }
 
   /// How many pages are mapped, a large page counting for all of its.
@@ -319,12 +489,6 @@ public final class HostedTranslationTable: @unchecked Sendable {
       translation.host += UInt(page - (found.index << shifts[found.level])) * UInt(pageBytes)
       return translation
     }
-  }
-
-  /// The entry that maps a page as the hardware reads it: its level, its
-  /// index at that level and the translation of its first page.
-  func walkEntry(_ page: UInt64) -> (level: Int, index: UInt64, translation: HostedTranslation)? {
-    lock.withLock { find(page) }
   }
 
   func entry(level: Int, index: UInt64) -> HostedTranslation? {
@@ -353,6 +517,13 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   public let identifierCount: Int
   /// Whether the unit has broadcast invalidation.
   public let hasBroadcast: Bool
+  /// Whether a CPU's walk marks the entry it reads accessed, and dirty
+  /// for a store, itself (x64; aarch64 with hardware management of the
+  /// access flag and dirty state; rv64 with Svadu). Without it an access
+  /// that needs a mark the entry lacks is refused and counted
+  /// (`markFaultCount`), and the kernel marks the entry (`setMarks`) as
+  /// it handles the fault.
+  public let hardwareMarks: Bool
   /// The large-page sizes of the unit, in pages as a power of two,
   /// ascending; empty on a unit without large pages.
   public let largePageOrders: [Int]
@@ -391,6 +562,7 @@ public final class HostedTranslationUnit: @unchecked Sendable {
     var hits: UInt64 = 0
     var misses: UInt64 = 0
     var conflicts: UInt64 = 0
+    var markFaults: UInt64 = 0
     let shifts: [UInt64]
     init(entryCount: Int, shifts: [UInt64]) {
       entries = [Entry](repeating: Entry(), count: entryCount)
@@ -452,7 +624,7 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   /// Nil for a size the unit cannot have.
   public init?(
     machine: HostedMachine, identifierBits: Int = 16, cacheEntries: Int = 256,
-    broadcast: Bool = true, largePageOrders: [Int] = []
+    broadcast: Bool = true, largePageOrders: [Int] = [], hardwareMarks: Bool = true
   ) {
     let pageBytes = hostPageBytes()
     let pageShift = pageBytes.trailingZeroBitCount
@@ -474,6 +646,7 @@ public final class HostedTranslationUnit: @unchecked Sendable {
     self.shifts = shifts
     identifierCount = 1 << identifierBits
     hasBroadcast = broadcast
+    self.hardwareMarks = hardwareMarks
     processors = (0..<machine.cpuCount).map { _ in
       Processor(entryCount: cacheEntries, shifts: shifts)
     }
@@ -481,7 +654,8 @@ public final class HostedTranslationUnit: @unchecked Sendable {
 
   /// A new, empty set of page tables, with the unit's large-page sizes.
   public func makeTable() -> HostedTranslationTable {
-    HostedTranslationTable(pageBytes: pageBytes, largePageOrders: largePageOrders)
+    HostedTranslationTable(
+      pageBytes: pageBytes, largePageOrders: largePageOrders, hardwareMarks: hardwareMarks)
   }
 
   private func current() -> Processor? {
@@ -577,7 +751,9 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   // MARK: Access
 
   /// Under the processor's lock. A cached translation without the access
-  /// asked for is walked again. The cache is probed once for each size
+  /// asked for, or read before the page was marked dirty when the access
+  /// is a store, is walked again; any other is used without a look at
+  /// the tables, so it leaves no mark. The cache is probed once for each size
   /// the unit has; translations of two sizes for the page are a conflict,
   /// which refuses the access.
   private func translate(
@@ -597,21 +773,28 @@ public final class HostedTranslationUnit: @unchecked Sendable {
         cached = entry
       }
     }
-    if let cached, cached.translation.access.contains(need) {
+    if let cached, cached.translation.access.contains(need),
+      !need.isStore || cached.translation.marks.contains(.dirty)
+    {
       processor.hits &+= 1
       let shift = shifts[Int(cached.level)]
       return cached.translation.host + UInt(page - (cached.page << shift)) * UInt(pageBytes)
     }
     processor.misses &+= 1
-    guard let table = processor.table, let walked = table.walkEntry(page),
-      walked.translation.access.contains(need)
-    else { return nil }
-    processor.entries[processor.slot(processor.identifier, walked.index, level: walked.level)] =
-      Entry(
-        valid: true, identifier: processor.identifier, level: UInt8(walked.level),
-        page: walked.index, translation: walked.translation, table: table)
-    let shift = shifts[walked.level]
-    return walked.translation.host + UInt(page - (walked.index << shift)) * UInt(pageBytes)
+    guard let table = processor.table else { return nil }
+    switch table.walk(page, for: need) {
+    case .entry(let level, let index, let translation):
+      processor.entries[processor.slot(processor.identifier, index, level: level)] =
+        Entry(
+          valid: true, identifier: processor.identifier, level: UInt8(level),
+          page: index, translation: translation, table: table)
+      return translation.host + UInt(page - (index << shifts[level])) * UInt(pageBytes)
+    case .unmarked:
+      processor.markFaults &+= 1
+      return nil
+    case .notMapped, .permission:
+      return nil
+    }
   }
 
   private func transfer(
@@ -690,6 +873,13 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   public func translationConflictCount(cpu: Int) -> UInt64? {
     guard cpu >= 0, cpu < processors.count else { return nil }
     return processors[cpu].lock.withLock { processors[cpu].conflicts }
+  }
+
+  /// How many accesses a CPU has refused because the entry lacked a mark
+  /// the access needs; always zero on a unit whose hardware marks.
+  public func markFaultCount(cpu: Int) -> UInt64? {
+    guard cpu >= 0, cpu < processors.count else { return nil }
+    return processors[cpu].lock.withLock { processors[cpu].markFaults }
   }
 
   /// How many translations a CPU has cached that the table they were read

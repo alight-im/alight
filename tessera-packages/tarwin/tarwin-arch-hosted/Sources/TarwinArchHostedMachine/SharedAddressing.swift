@@ -347,18 +347,29 @@ extension HostedIOMMU {
   private func translateShared(
     _ shared: DMASharedState, pasid: UInt32, page: UInt64, need: HostedUserAccess
   ) -> SharedWalk {
-    if let cached = shared.deviceCache?.lookup(pasid, page), cached.access.contains(need) {
+    // A store through a translation cached before the page was marked
+    // dirty is walked again, as a CPU's is.
+    func serves(_ cached: HostedTranslation) -> Bool {
+      cached.access.contains(need) && (!need.isStore || cached.marks.contains(.dirty))
+    }
+    if let cached = shared.deviceCache?.lookup(pasid, page), serves(cached) {
       return .host(cached.host)
     }
-    if let cached = shared.unitCache.lookup(pasid, page), cached.access.contains(need),
+    if let cached = shared.unitCache.lookup(pasid, page), serves(cached),
       let table = shared.unitCache.entries[shared.unitCache.slot(pasid, page)].table
     {
       shared.deviceCache?.fill(pasid, page, cached, table)
       return .host(cached.host)
     }
     guard let table = shared.bound[pasid] else { return .absent(.noPASID) }
-    guard let walked = table.walk(page) else { return .absent(.notMapped) }
-    guard walked.access.contains(need) else { return .absent(.permission) }
+    // The unit's walk marks the page as a CPU's does; in tables whose
+    // marks the kernel keeps, a missing mark is an access the tables do
+    // not give yet.
+    let walk = table.walkPage(page, for: need)
+    guard let walked = walk.0 else {
+      if case .notMapped = walk.1 { return .absent(.notMapped) }
+      return .absent(.permission)
+    }
     shared.unitCache.fill(pasid, page, walked, table)
     shared.deviceCache?.fill(pasid, page, walked, table)
     return .host(walked.host)

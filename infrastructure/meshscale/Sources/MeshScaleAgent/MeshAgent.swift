@@ -1,3 +1,4 @@
+import AlightKeysClient
 import Foundation
 import KwiftLog
 import MeshScaleCore
@@ -36,6 +37,12 @@ public struct AgentConfiguration: Sendable {
   /// public address the device can't see on its own interfaces, such as
   /// an EC2 Elastic IP. Local interface addresses are added automatically.
   public var publicEndpoints: [Endpoint]
+  /// The ACS key authority this device's credentials come from. Present
+  /// when the device holds an ACS enrollment (in the state directory):
+  /// transport pair keys rotate hourly through the authority, and the
+  /// enrollment tells the mesh which ACS device it is so every peer's
+  /// broker can pull the pair.
+  public var acsAuthorityURL: URL?
 
   public init(
     stateDir: URL, managementURL: URL, setupKey: String? = nil,
@@ -43,7 +50,8 @@ public struct AgentConfiguration: Sendable {
     dnsListen: Endpoint = Endpoint(host: "::1", port: 5354),
     socketPath: String = DaemonProtocol.defaultSocketPath,
     socketGroup: String? = nil,
-    dnsName: String? = nil, publicEndpoints: [Endpoint] = []
+    dnsName: String? = nil, publicEndpoints: [Endpoint] = [],
+    acsAuthorityURL: URL? = nil
   ) {
     self.socketGroup = socketGroup
     self.dnsName = dnsName
@@ -56,6 +64,7 @@ public struct AgentConfiguration: Sendable {
     self.listenPort = listenPort
     self.dnsListen = dnsListen
     self.socketPath = socketPath
+    self.acsAuthorityURL = acsAuthorityURL
   }
 }
 
@@ -63,6 +72,43 @@ public struct AgentConfiguration: Sendable {
 struct Identity: Codable {
   var privateKeyBase64: String
   var deviceName: String
+}
+
+extension Data {
+  /// Hex decoding for small stored secrets — pairing the base64 keys use
+  /// on the wire with a file format operators can inspect.
+  init?(hexString: String) {
+    guard hexString.count % 2 == 0, !hexString.isEmpty else { return nil }
+    var bytes = Data()
+    bytes.reserveCapacity(hexString.count / 2)
+    var index = hexString.startIndex
+    while index < hexString.endIndex {
+      let next = hexString.index(index, offsetBy: 2)
+      guard let byte = UInt8(hexString[index ..< next], radix: 16) else { return nil }
+      bytes.append(byte)
+      index = next
+    }
+    self = bytes
+  }
+}
+
+/// The device's ACS key-authority enrollment, persisted at bootstrap.
+/// The device key never leaves the device: pair keys are pulled, everything
+/// else derives locally.
+struct ACSDeviceState: Codable {
+  var device: String
+  var user: String
+  var organization: String
+  var deviceKeyHex: String
+
+  /// The live device client — derivation is local, so this costs nothing.
+  func keyDevice(authorityURL: URL) -> ACSKeyDevice? {
+    guard let key = Data(hexString: deviceKeyHex) else { return nil }
+    return ACSKeyDevice(
+      client: ACSKeyClient(baseURL: authorityURL),
+      enrollment: KeyDeviceEnrollment(
+        device: device, user: user, organization: organization, key: key))
+  }
 }
 
 /// A completed enrollment, persisted so restarts don't re-enroll.
@@ -88,6 +134,8 @@ public actor MeshAgent {
   /// The peers from the last applied map, for status rendering.
   private var lastPeerList: [Peer] = []
   private var engine: UserspaceWireGuardEngine?
+  /// The rotating pair-key broker, when the device holds ACS credentials.
+  private var broker: PairKeyBroker?
   private var dnsServer: MagicDNSServer?
   private var nameRegistry: NameRegistry?
   /// The names the system resolver was last checked for.
@@ -175,6 +223,16 @@ public actor MeshAgent {
       privateKey: privateKey, tunnel: tunnel,
       eventLoopGroup: group, listenPort: configuration.listenPort)
     self.engine = engine
+
+    // The pair-key broker: when the device carries an ACS enrollment,
+    // transport keys rotate hourly through the authority. The broker
+    // starts now and learns its peers with the first map.
+    if let authority = configuration.acsAuthorityURL,
+       let device = loadACSDevice()?.keyDevice(authorityURL: authority) {
+      let broker = PairKeyBroker(device: device, engine: engine)
+      self.broker = broker
+      await broker.start()
+    }
 
     let registry = NameRegistry()
     let upstreams = enrollment.config.dns.upstreams.map {
@@ -330,6 +388,9 @@ public actor MeshAgent {
         persistentKeepalive: 25)
     }
     try await engine.updatePeers(peers)
+    if let broker {
+      await broker.updatePeers(map.remotePeers(for: enrollment.peerID))
+    }
     await engine.updateACLs(map.acls)
     await nameRegistry?.apply(map)
     try await configureTunnel(map)
@@ -503,7 +564,7 @@ public actor MeshAgent {
       setupKey: setupKey, tcsToken: tcsToken,
       name: name ?? identity.deviceName, publicKey: privateKey.publicKey,
       endpoints: configuration.publicEndpoints, metadata: metadata,
-      dnsName: configuration.dnsName)
+      dnsName: configuration.dnsName, acsDevice: loadACSDevice()?.device)
     enrollment = Enrollment(
       peerID: response.peer.id, peerToken: response.peerToken,
       config: response.config)
@@ -603,6 +664,21 @@ public actor MeshAgent {
   }
   private var enrollmentPath: URL {
     configuration.stateDir.appending(path: "enrollment.json")
+  }
+
+  /// The device's ACS enrollment, if it was bootstrapped — `acs-device.json`
+  /// in the state directory, written by the enrollment tooling.
+  private func loadACSDevice() -> ACSDeviceState? {
+    let path = configuration.stateDir.appending(path: "acs-device.json")
+    guard FileManager.default.fileExists(atPath: path.path()) else { return nil }
+    do {
+      return try JSONDecoder().decode(ACSDeviceState.self, from: Data(contentsOf: path))
+    } catch {
+      #log(.error, "acs device state unreadable; rotating keys are off until it is fixed", in: "meshscale.agent") {
+        "error" => "\(error)"
+      }
+      return nil
+    }
   }
 
   private func loadState() throws {

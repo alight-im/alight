@@ -92,12 +92,16 @@ public struct Peer: Sendable, Hashable, Codable {
   /// plane; federated peers carry the remote mesh's ID so the merged mesh
   /// can tell where a peer is governed.
   public var origin: MeshID?
+  /// The peer's device in the ACS key authority. Present for devices that
+  /// enrolled with one: pair keys for transport rotation are brokered
+  /// against it, so maps carry it to every other peer.
+  public var acsDevice: String?
 
   public init(
     id: PeerID, name: String, publicKey: WireGuardPublicKey, address: MeshAddress,
     endpoints: [Endpoint] = [], metadata: PeerMetadata,
     advertisedRoutes: [IPPrefix] = [], enrolledAt: Date = Date(), lastSeen: Date = Date(),
-    origin: MeshID? = nil, dnsName: String? = nil
+    origin: MeshID? = nil, dnsName: String? = nil, acsDevice: String? = nil
   ) {
     self.id = id
     self.name = name
@@ -111,6 +115,7 @@ public struct Peer: Sendable, Hashable, Codable {
     self.lastSeen = lastSeen
     self.origin = origin
     self.dnsName = dnsName
+    self.acsDevice = acsDevice
   }
 
   /// The peer's Magic DNS name: its explicit `dnsName`, or its display
