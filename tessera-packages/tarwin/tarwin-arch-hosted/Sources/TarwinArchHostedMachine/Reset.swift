@@ -15,6 +15,9 @@ public enum HostedResetCause: UInt8, Equatable, Sendable {
   case software
   /// The hardware watchdog was not serviced in time (section 30.2 item 1).
   case watchdog
+  /// The platform removed power because a thermal zone reached its
+  /// shutdown temperature (section 26.4).
+  case thermal
 }
 
 /// The platform's account of one reset, as the next boot reads it.

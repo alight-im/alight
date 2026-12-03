@@ -4449,9 +4449,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   counted, so locally refused calls and the uncontended lock are shown not
   to trap. No wait sleeps there (the probe has no scheduler): each is
   satisfied or past its deadline.
+- At 2767 the target probe also runs `Channel.create`, `Channel.write`,
+  `Channel.read` and `Channel.peek` from the unprivileged process on the
+  three targets against the kernel's channel space (`TarwinIPCKernel`,
+  `TarwinChannelCalls`): a wire format message built by `MessageEncoder`
+  moves an event's handle and decodes on the other end to the same event, a
+  short buffer is told the size, an unreadable payload is refused with its
+  handle consumed, and a closed end raises `PEER_CLOSED` on the other. The
+  kernel half requires the channel and event pools empty afterwards. The
+  probe has no memory manager: messages cross through a kernel copy moved
+  with the unprivileged accessors, not pinned pages.
 - Gaps: on a target only the calls of the target probe have been made
   through this surface (handles, events, object waits and properties,
-  wait-on-address, log, time, system information), and none of its waits
+  wait-on-address, channels, log, time, system information), and none of
+  its waits
   blocks; every other row has been exercised on the host only. Rows whose
   kernel
   mechanism is a system service ("The System channel", "Grants and

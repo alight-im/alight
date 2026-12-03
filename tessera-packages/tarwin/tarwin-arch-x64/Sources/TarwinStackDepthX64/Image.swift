@@ -9,14 +9,19 @@ public struct StackFunction: Equatable, Sendable {
   /// The symbol is declared a function (`STT_FUNC`), not a bare label.
   public var declared: Bool
 
+  /// Other symbols at the function's address. An annotation may name the
+  /// function by any of them.
+  public var aliases: [String]
   public init(
-    name: String, address: UInt64, end: UInt64, effects: [StackEffect], declared: Bool = false
+    name: String, address: UInt64, end: UInt64, effects: [StackEffect], declared: Bool = false,
+    aliases: [String] = []
   ) {
     self.name = name
     self.address = address
     self.end = end
     self.effects = effects
     self.declared = declared
+    self.aliases = aliases
   }
 
   /// Decode `code`, the function's bytes starting at `address`.
@@ -38,7 +43,9 @@ public enum StackImageError: Error, Equatable {
 /// runs from its symbol to the next symbol in the section because assembly
 /// labels carry no size. `$d` mapping symbols start data and `$x` resumes
 /// code; an `STT_OBJECT` symbol is data up to the next code symbol, for
-/// assemblers that emit no mapping symbols.
+/// assemblers that emit no mapping symbols. Symbols at one address name one
+/// function; it takes the name of a function-typed symbol when there is one
+/// and keeps the others as aliases.
 public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
   func u16(_ o: Int) throws -> Int {
     guard o >= 0, o + 2 <= bytes.count else { throw StackImageError.truncated }
@@ -113,10 +120,13 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     else { continue }
     marks.append(Mark(address: address, name: text, section: section, kind: kind))
   }
-  // At one address a mapping symbol sorts first so it applies to the function.
+  // At one address a mapping symbol sorts first so it applies to the function,
+  // and a function-typed symbol before a plain label so it names it.
+  func rank(_ mark: Mark) -> Int {
+    mark.name.hasPrefix("$") ? 0 : (mark.kind == 2 ? 1 : 2)
+  }
   marks.sort {
-    ($0.section, $0.address, $0.name.hasPrefix("$") ? 0 : 1, $0.name)
-      < ($1.section, $1.address, $1.name.hasPrefix("$") ? 0 : 1, $1.name)
+    ($0.section, $0.address, rank($0), $0.name) < ($1.section, $1.address, rank($1), $1.name)
   }
 
   var functions: [StackFunction] = []
@@ -156,6 +166,7 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     } else {
       // A second name for the same address; declared if either is.
       if mark.kind == 2 { current?.declared = true }
+      if mark.name != current?.name { current?.aliases.append(mark.name) }
       objectData = false
     }
     let last = index + 1 == marks.count || marks[index + 1].section != mark.section

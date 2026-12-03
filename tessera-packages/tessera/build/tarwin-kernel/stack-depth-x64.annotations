@@ -1,0 +1,20 @@
+# Stack facts of the x64 kernel composition that the linked image does not
+# state, for tarwin-stack-depth-x64 (Tarwin section 8.3, TARWIN-K0002).
+# build-kernel.sh appends them to the entry assembly's own
+# (tarwin-arch-x64/Sources/TarwinArchX64Asm/stack-depth.annotations).
+#
+# tarwin_x64_thread_entry calls the entry its context was made with and then
+# the exit routine. The composition makes one context: the first thread's,
+# whose entry is the address ImageBoundaries.swift keeps in `virtualStage`,
+# the C-convention closure that calls bootstrapAtVirtualBase(). The symbol is
+# that closure's; the check refuses this file when the image has no such
+# symbol, so a rename cannot pass unnoticed. A composition that creates
+# further kernel threads names their entries on this line.
+calls tarwin_x64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B9EDFF18B99088B1BLLyyXCvpfiyycfU_To tarwin_kernel_thread_exit
+#
+# The memory package's AVL inserts recurse once per tree level. Their trees
+# are indexed by Int, so no tree is higher than 90 levels; the package states
+# 96 frames as the bound of every such recursion (KernelAddressSpace.swift,
+# KernelStacks.swift) and the check charges all 96.
+activations $e8TarwinMM19KernelAddressLayoutV10insertNode33_98F2BD883C12A5442E4B2B5A2B6620A3LL_4slot6probesS2i_S2iztF 96
+activations $e8TarwinMM16KernelStackTableV10insertNode33_7F89E0B93283D761473EB8F7EE7B41A8LL_4slotS2i_SitF 96

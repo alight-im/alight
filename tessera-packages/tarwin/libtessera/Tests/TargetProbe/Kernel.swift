@@ -1,13 +1,17 @@
 // Kernel half of the LibTessera target probe. It holds the storage of the
 // kernel's object space (`KernelObjectSpace`: read epoch, event pool, wait
-// tables) and one process whose handle table holds one object, and answers
+// tables), of its channel space (`KernelChannelSpace`: channel pool and
+// queues) and one process whose handle table holds one object, and answers
 // the process's system calls through the kernel's own trap decoders,
 // `dispatchCall`, call providers (handles, events, object waits, object
-// properties, wait-on-address, log, time, system information) and call
-// context (`TarwinCallKernel`). Nothing here knows which calls the process
-// makes.
+// properties, wait-on-address, channels, log, time, system information) and
+// call contexts (`TarwinCallKernel`, `TarwinIPCKernel`). Nothing here knows
+// which calls the process makes.
 import TarwinABI
 import TarwinCallKernel
+import TarwinChannelCalls
+import TarwinIPCChannels
+import TarwinIPCKernel
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
@@ -66,6 +70,11 @@ struct KernelState {
   var destroyed = 0
   let object: UnsafeMutablePointer<ObjectHeader>
   let space: UnsafeMutablePointer<KernelObjectSpace>
+  let channels: UnsafeMutablePointer<KernelChannelSpace>
+  /// Kernel copies of what a channel call takes from or gives to the
+  /// process's memory.
+  let bounceBytes: UnsafeMutableRawBufferPointer
+  let bounceNames: UnsafeMutableBufferPointer<UInt64>
   let process: UnsafeMutablePointer<ProcessCallState>
   let scratch: UnsafeMutableBufferPointer<UInt64>
   /// Where an `Object.info` record is put together before it is copied out.
@@ -85,6 +94,13 @@ enum Layout {
   static let eventCount = 2
   static let bucketCount = 4
   static let recordBytes = 16 + 64
+  /// One channel, as many as the process holds at once, so a later channel
+  /// takes the slot only after the read epoch gave it back.
+  static let channelCount = 1
+  static let channelMessages = 2
+  static let channelBytes = 512
+  /// The most handles one message carries (Tarwin section 32).
+  static let messageHandles = 64
   static var state: UnsafeMutablePointer<KernelState> {
     kernelMemory().assumingMemoryBound(to: KernelState.self)
   }
@@ -171,8 +187,19 @@ struct ProbeMachine: CallMachine {
     else { return .fault }
     return .written(UInt64(record.count))
   }
-  func destroy(_ header: UnsafePointer<ObjectHeader>) { Layout.state.pointee.destroyed += 1 }
-  func lastHandleClosed(koid: UInt64, kind: UInt32) { Layout.state.pointee.lastClosed += 1 }
+  /// A channel end goes back to the channel space; the counts are of the
+  /// objects no pool here owns.
+  func destroy(_ header: UnsafePointer<ObjectHeader>) {
+    if Layout.state.pointee.channels.pointee.destroy(header) { return }
+    Layout.state.pointee.destroyed += 1
+  }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {
+    if kind == TarwinKind.channel {
+      Layout.state.pointee.channels.pointee.lastHandleClosed(koid: koid)
+      return
+    }
+    Layout.state.pointee.lastClosed += 1
+  }
   func invalidated(process: UInt64, name: UInt64) {}
   func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
     Layout.state.pointee.publications += 1
@@ -197,6 +224,85 @@ struct ProbeMachine: CallMachine {
 }
 
 typealias ObjectContext = KernelCallContext<ProbeMachine>
+typealias ChannelContext = KernelChannelContext<ProbeMachine, ChannelWriteNoPageTransfers>
+
+/// The process's memory as the channel calls see it. This probe has no
+/// memory manager to pin the process's pages and map them in the kernel, and
+/// the kernel may not touch them directly, so a message crosses through a
+/// kernel copy of one queue's size moved with the unprivileged accessors. A
+/// span larger than that copy is refused; a channel of this probe could not
+/// hold such a message.
+struct ChannelMemory: ChannelUserInput, ChannelUserOutput {
+  var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
+
+  mutating func withCaptured(
+    names: Range<UInt64>, bytes: Range<UInt64>?,
+    _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
+  ) -> CallResult? {
+    let state = Layout.state
+    let count = names.count / 8
+    guard count <= state.pointee.bounceNames.count else { return nil }
+    let captured = UnsafeMutableBufferPointer(rebasing: state.pointee.bounceNames[..<count])
+    for index in 0..<count {
+      guard userLoad64(names.lowerBound + UInt64(index) * 8, &captured[index]) == 0 else {
+        return nil
+      }
+    }
+    guard let bytes else { return body(UnsafeBufferPointer(captured), nil) }
+    guard bytes.count <= state.pointee.bounceBytes.count else {
+      return body(UnsafeBufferPointer(captured), nil)
+    }
+    let data = UnsafeMutableRawBufferPointer(rebasing: state.pointee.bounceBytes[..<bytes.count])
+    guard
+      bytes.isEmpty
+        || copyBytesFromUser(
+          from: bytes.lowerBound, into: data, range: userRange, primitive: Unprivileged())
+    else { return body(UnsafeBufferPointer(captured), nil) }
+    return body(UnsafeBufferPointer(captured), UnsafeRawBufferPointer(data))
+  }
+
+  /// True when every byte of `span` can be stored to from the process's
+  /// mode: each is read and put back, before a message is taken off a queue.
+  private func writable(_ span: Range<UInt64>) -> Bool {
+    var address = span.lowerBound
+    while address < span.upperBound {
+      var byte: UInt8 = 0
+      guard userLoad8(address, &byte) == 0, userStore8(address, UInt64(byte)) == 0 else {
+        return false
+      }
+      address += 1
+    }
+    return true
+  }
+
+  mutating func withWritable(
+    bytes: Range<UInt64>, names: Range<UInt64>,
+    _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> CallResult
+  ) -> CallResult? {
+    let state = Layout.state
+    let count = names.count / 8
+    guard bytes.count <= state.pointee.bounceBytes.count,
+      count <= state.pointee.bounceNames.count, !bytes.overlaps(names), writable(bytes),
+      writable(names)
+    else { return nil }
+    let data = UnsafeMutableRawBufferPointer(rebasing: state.pointee.bounceBytes[..<bytes.count])
+    let installed = UnsafeMutableBufferPointer(rebasing: state.pointee.bounceNames[..<count])
+    let result = body(data, installed)
+    guard result.status == 0 else { return result }
+    // The message left its queue: what was read goes to the spans just
+    // proven writable.
+    let read = Int(result.first)
+    if read != 0 {
+      _ = copyBytesToUser(
+        to: bytes.lowerBound, from: UnsafeRawBufferPointer(rebasing: data[..<read]),
+        range: userRange, primitive: Unprivileged())
+    }
+    for index in 0..<Int(result.second) {
+      _ = userStore64(names.lowerBound + UInt64(index) * 8, installed[index])
+    }
+    return result
+  }
+}
 
 /// The log, the clock and the system's description of itself.
 struct ServiceContext: LogCallContext, TimeCallClock, SystemInfoContext {
@@ -247,7 +353,16 @@ struct ServiceContext: LogCallContext, TimeCallClock, SystemInfoContext {
 typealias Router = CallProviderRouter
 typealias Composition = UserCopyProvider<
   Router<
-    HandleCalls<ObjectContext>,
+    HandleCalls<ChannelContext>,
+    Router<
+      ChannelCreateCalls<ChannelContext>,
+      Router<
+        ChannelWriteCalls<
+          ChannelContext, ChannelMemory, KernelRetirement<ProbeMachine>,
+          ChannelWriteNoPageTransfers
+        >,
+        Router<
+          ChannelReceiveCalls<ChannelContext, ChannelMemory>,
     Router<
       EventCalls<ObjectContext>,
       Router<
@@ -264,6 +379,9 @@ typealias Composition = UserCopyProvider<
         >
       >
     >
+        >
+      >
+    >
   >, Unprivileged
 >
 
@@ -272,10 +390,23 @@ func composition() -> Composition {
   let context = KernelCallContext(
     space: UnsafePointer(state.pointee.space), process: state.pointee.process,
     machine: ProbeMachine())
+  // A close that releases a channel end is settled before the call returns,
+  // so the handle calls go through the channel context.
+  var channels = ChannelContext(
+    calls: context, channels: UnsafePointer(state.pointee.channels),
+    transfers: ChannelWriteNoPageTransfers())
   return UserCopyProvider(
     domain: Router(
-      first: HandleCalls(context: context),
+      first: HandleCalls(context: channels),
       second: Router(
+        first: ChannelCreateCalls(context: channels),
+        second: Router(
+          first: ChannelWriteCalls(
+            space: channels, memory: ChannelMemory(), lifecycle: channels.retirement(),
+            transfers: ChannelWriteNoPageTransfers()),
+          second: Router(
+            first: ChannelReceiveCalls(space: channels, memory: ChannelMemory()),
+            second: Router(
         first: EventCalls(context: context),
         second: Router(
           first: ObjectWaitCalls(context: context),
@@ -287,7 +418,7 @@ func composition() -> Composition {
                 first: LogCalls(context: ServiceContext()),
                 second: Router(
                   first: TimeCalls(clock: ServiceContext()),
-                  second: SystemInfoCalls(context: ServiceContext())))))))),
+                  second: SystemInfoCalls(context: ServiceContext()))))))))))),
     primitive: Unprivileged(), userRange: rangeBegin()..<rangeEnd())
 }
 
@@ -336,6 +467,30 @@ public func kernelStart() -> UInt64 {
   else { fail("LIBTESSERA-PROBE-FAILED object space\n") }
   space.initializeElement(at: 0, to: objects)
 
+  // The channel pool, built over that object space.
+  let channelLengths = carve(
+    &cursor, ChannelSize.self, Layout.channelCount * 2 * Layout.channelMessages)
+  for index in channelLengths.indices {
+    channelLengths.initializeElement(at: index, to: ChannelSize())
+  }
+  let channels = carve(&cursor, KernelChannelSpace.self, 1)
+  guard
+    let channelSpace = KernelChannelSpace(
+      objects: UnsafePointer(space.baseAddress!), koids: UnsafePointer(koids.baseAddress!),
+      channelSlots: carve(&cursor, ChannelSlot.self, Layout.channelCount),
+      channelHeaders: carve(&cursor, ObjectHeader.self, Layout.channelCount * 2),
+      channelPairs: carve(&cursor, ChannelPair.self, Layout.channelCount),
+      channelIndex: carve(&cursor, Int.self, 4),
+      messages: Layout.channelMessages, queueBytes: Layout.channelBytes,
+      queueLengths: channelLengths,
+      queueStorage: UnsafeMutableRawBufferPointer(
+        carve(&cursor, UInt8.self, Layout.channelCount * 2 * Layout.channelBytes)),
+      queueGrants: carve(
+        &cursor, ObjectGrant.self,
+        Layout.channelCount * 2 * Layout.channelMessages * Layout.messageHandles))
+  else { fail("LIBTESSERA-PROBE-FAILED channel space\n") }
+  channels.initializeElement(at: 0, to: channelSpace)
+
   // The job tree with its root, and the one process in it.
   let nodes = carve(&cursor, JobNode.self, 1)
   nodes.initializeElement(at: 0, to: JobNode())
@@ -376,7 +531,9 @@ public func kernelStart() -> UInt64 {
   object.initializeElement(at: 0, to: header)
   Layout.state.initialize(
     to: KernelState(
-      object: object.baseAddress!, space: space.baseAddress!, process: process,
+      object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
+      bounceBytes: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.channelBytes)),
+      bounceNames: carve(&cursor, UInt64.self, Layout.messageHandles), process: process,
       scratch: carve(&cursor, UInt64.self, Layout.scratchWords),
       record: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.recordBytes))))
 
@@ -442,6 +599,17 @@ func processTerminatedForOrigin() -> Never {
   guard space.pointee.eventCount == 0, state.pointee.publications > 0 else {
     fail("LIBTESSERA-PROBE-FAILED event state after the calls\n")
   }
+  // Both ends of every channel were closed, so each was destroyed with the
+  // messages it still held and its slot comes back the same way.
+  let channels = state.pointee.channels
+  turns = 0
+  while channels.pointee.retiredCount != 0, turns < 8 {
+    channels.pointee.reclaim()
+    turns += 1
+  }
+  guard channels.pointee.channelCount == 0, channels.pointee.pendingCount == 0,
+    channels.pointee.retiredCount == 0
+  else { fail("LIBTESSERA-PROBE-FAILED channel state after the calls\n") }
   // The process counted the calls LibTessera had to enter the kernel for;
   // the ones LibTessera answers itself must not have arrived here. The
   // last entry is the one that ended the process.

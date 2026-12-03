@@ -236,6 +236,22 @@ the code it would run on hardware in its host tests:
   `frequency(ofCPU:)` read what is really delivered, and
   `operatingPointResidency` is the hardware's count of the time at each
   point, which a kernel's run-time-per-frequency book is checked against.
+- Heat and energy (sections 26.4 and 26.5): a CPU draws its cluster's
+  delivered operating point's power while it executes, and nothing while
+  it is offline, stopped, parked for suspend, waiting for an interrupt or
+  in an idle state. `clusterPower` is what a cluster draws now and
+  `clusterEnergyMicrojoules` is the platform's meter of what it has drawn,
+  which a kernel's energy estimate (power at each point times run time at
+  it) is checked against. `installThermalZones` places zones over the
+  clusters (role, trips and polling interval: the fields of tarwin-power's
+  `ThermalZone` description); `temperature(zone:)` is the sensor, which
+  follows the power of the zone's clusters after the zone's time constant
+  and so falls when the kernel caps frequency or idles CPUs, and
+  `settledTemperature` is where it is heading. A zone that reaches its
+  shutdown temperature takes the power away: a cold reset with cause
+  `.thermal`, counted by `thermalShutdownCount`. Zones are polled; a
+  reading depends only on the machine's history, never on when it was
+  read before.
 - Kernel-maintained translation (section 18.3): a `HostedTranslationUnit`
   is the translation hardware under a kernel that does its own
   invalidation. The kernel edits `HostedTranslationTable`s (`map`,

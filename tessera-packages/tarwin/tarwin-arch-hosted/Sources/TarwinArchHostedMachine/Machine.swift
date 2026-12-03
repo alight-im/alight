@@ -122,6 +122,10 @@ final class HostedCPU: @unchecked Sendable {
   /// Asked to park for a system suspend, and parked for one.
   var parkWanted = false
   var parked = false
+  /// Waiting for an interrupt or a wake, in an idle state or not.
+  var resting = false
+  /// Whether the CPU's cluster counts it as drawing power (`Thermal.swift`).
+  var drawsPower = false
   /// The wake alarm's deadline when this CPU is its target.
   let wakeAlarm = KernelAtomicUInt64(.max)
   // Owner state.
@@ -266,6 +270,7 @@ public final class HostedMachine: @unchecked Sendable {
   let protected = HostedProtectedState()
   let deviceMemory = HostedDeviceMemoryState()
   let frequency = HostedFrequencyState()
+  let thermal = HostedThermalState()
   let tagging = HostedTagState()
   let execution = HostedExecutionState()
   let debugger = HostedDebugState()
@@ -437,6 +442,7 @@ public final class HostedMachine: @unchecked Sendable {
     }
     cpu.online = true
     cpu.parkWanted = false
+    powerStateChanged(of: cpu)
     let units = cpu.processorUnits
     cpu.monitor.unlock()
     cpu.mask = 1
@@ -477,6 +483,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.monitor.lock()
     cpu.online = false
     cpu.onlineFlag.storeSeqCst(0)
+    powerStateChanged(of: cpu)
     let calls = cpu.calls
     cpu.calls.removeAll(keepingCapacity: true)
     cpu.withdraw(Self.remoteCallVector)
@@ -614,13 +621,15 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.monitor.lock()
     while cpu.attention.loadSeqCst() == 0 {
       let deadline = min(cpu.deadline, cpu.wakeAlarm.loadAcquire())
+      if deadline != .max, counter() >= deadline { break }
+      rest(cpu)
       if deadline != .max {
-        if counter() >= deadline { break }
         if manual { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: deadline) }
       } else {
         cpu.monitor.wait()
       }
     }
+    endRest(cpu)
     cpu.monitor.unlock()
     deliver(on: cpu)
   }
@@ -746,6 +755,7 @@ public final class HostedMachine: @unchecked Sendable {
   private func park(_ cpu: HostedCPU) {
     cpu.monitor.lock()
     cpu.stopped = true
+    powerStateChanged(of: cpu)
     // A maskable request and a forced stop for the same halt are one stop.
     cpu.withdraw(Self.stopVector)
     cpu.nonMaskable.remove(Self.stopVector)
@@ -762,6 +772,7 @@ public final class HostedMachine: @unchecked Sendable {
     while !cpu.stopReleased, resetState.loadSeqCst() & Self.poweredOff == 0 { cpu.monitor.wait() }
     cpu.stopReleased = false
     cpu.stopped = false
+    powerStateChanged(of: cpu)
     // Invalidations sent while stopped skipped this CPU.
     cpu.tlb.flushAll()
     cpu.monitor.broadcast()

@@ -269,6 +269,7 @@ extension HostedMachine {
       if cause != nil { break }
       entered = true
       cpu.idle.current = index
+      rest(cpu)
       // The comparator of a state that stops the timer no longer counts.
       let wait = state.localTimerStops ? alarm : min(timer, alarm)
       if manual || wait == .max { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: wait) }
@@ -284,6 +285,7 @@ extension HostedMachine {
         if manual { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: resumedAt) }
       }
       resumedAt = max(counter(), wokeAt)
+      endRest(cpu)
       cpu.idle.current = nil
       cpu.idle.wakeStamp = nil
       if cpu.idle.table == table {
