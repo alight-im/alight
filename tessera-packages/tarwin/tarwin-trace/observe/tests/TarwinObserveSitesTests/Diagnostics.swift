@@ -1,7 +1,11 @@
 import TarwinABI
 import TarwinDevice
+import TarwinHV
+import TarwinHVCalls
+import TarwinMM
 import TarwinObserveSites
 import TarwinPanic
+import TarwinSecurity
 import TarwinSyscall
 import TarwinTrace
 import Testing
@@ -46,6 +50,9 @@ private final class Log {
   }
   func report(_ result: DispatchResult, process: UInt64, pc: UInt64) -> KernelLogWriteResult? {
     log.report(result, process: process, pc: pc, cpu: 1, at: tick)
+  }
+  func report(raised report: TarwinDiagnosticReport?) -> KernelLogWriteResult? {
+    log.report(raised: report, cpu: 0, at: tick)
   }
   func report(_ cause: PanicCause) -> KernelLogWriteResult {
     log.report(cause, cpu: UInt64(cause.cpu), at: tick)
@@ -254,4 +261,122 @@ private func reportCost(capacity: UInt64, history: Int) throws -> Double {
   #expect(
     large <= small * 4 + 400,
     "64 records at boot: \(small) ns, 65,536 after 60,000 reports: \(large) ns")
+}
+
+// Section 35: TARWIN-S0002 is reported for the page-in that invalidates the
+// image, once, about the process and the page.
+@Test func aCodePageThatFailsItsProofIsReportedOnceAboutItsProcess() throws {
+  var pager = try #require(
+    CodeImagePager(pageCount: 8, loaderAuthenticationValid: true, signerPolicyValid: true))
+  let sealedImage = pager.sealExecutable()
+  #expect(sealedImage)
+  let goodPage = pager.pageIn(2) { _ in true }
+  let good = try #require(goodPage)
+  #expect(TarwinDiagnosticReport(good, process: 0x40, page: 2) == nil)
+  let badPage = pager.pageIn(5) { _ in false }
+  let bad = try #require(badPage)
+  let report = try #require(TarwinDiagnosticReport(bad, process: 0x40, page: 5))
+  #expect(report.diagnostic == .codeSignatureFailureAtPageIn)
+  #expect(report.subject == 0x40)
+  #expect(report.detail == 5)
+  let laterPage = pager.pageIn(6) { _ in true }
+  let again = try #require(laterPage)
+  #expect(TarwinDiagnosticReport(again, process: 0x40, page: 6) == nil)
+
+  let box = try #require(Log())
+  #expect(box.report(raised: report) == .stored)
+  #expect(box.report(raised: TarwinDiagnosticReport(again, process: 0x40, page: 6)) == nil)
+  #expect(box.take().map(\.report) == [report])
+}
+
+// Section 35: TARWIN-S0003 is a request for write and execute together, and
+// only that.
+@Test func onlyAWritableAndExecutableMappingIsReportedAsOne() throws {
+  let write = MemoryCallConstants.protectionWrite
+  let execute = MemoryCallConstants.protectionExecute
+  let read = MemoryCallConstants.protectionRead
+  for bits in [read, read | write, read | execute] {
+    #expect(TarwinDiagnosticReport(mappingProtection: bits, process: 7, address: 0x1000) == nil)
+  }
+  let report = try #require(
+    TarwinDiagnosticReport(mappingProtection: read | write | execute, process: 7, address: 0x1000))
+  #expect(report.diagnostic == .writableExecutableMapping)
+  #expect(report.subject == 7)
+  #expect(report.detail == 0x1000)
+
+  // The gated writer: every rights value reported is one no page role allows.
+  for writable in [false, true] {
+    for executable in [false, true] {
+      let rights = MappingRights(writable: writable, executable: executable, user: true)
+      let reported = TarwinDiagnosticReport(refused: rights, process: 7, address: 0x2000)
+      #expect((reported != nil) == (writable && executable))
+      if reported != nil { #expect(!mappingAllowed(.anonymous, rights)) }
+    }
+  }
+}
+
+// Section 35: TARWIN-S0004 names the entitlement the process does not hold.
+@Test func aMissingEntitlementIsReportedWithTheEntitlement() throws {
+  let held = KernelEntitlements(mask: processEntitlements(1 << KernelEntitlement.driver.rawValue, .max))
+  #expect(TarwinDiagnosticReport(missing: .driver, from: held, process: 3) == nil)
+  let report = try #require(TarwinDiagnosticReport(missing: .hypervisor, from: held, process: 3))
+  #expect(report.diagnostic == .entitlementMissing)
+  #expect(report.subject == 3)
+  #expect(report.detail == KernelEntitlement.hypervisor.rawValue)
+
+  let sealed = try #require(TarwinDiagnosticReport(SealedCodeMapResult.entitlementMissing, process: 3))
+  #expect(sealed.diagnostic == .entitlementMissing)
+  #expect(sealed.detail == KernelEntitlement.dynamicTIR.rawValue)
+  for other in [SealedCodeMapResult.mapped, .notSealed, .rightsRefused, .notLocalDevice] {
+    #expect(TarwinDiagnosticReport(other, process: 3) == nil)
+  }
+}
+
+// Sections 13.10 and 35: the jetsam event of a footprint-limit termination
+// is TARWIN-S0010 about the process with the footprint it had; a
+// memory-pressure jetsam is not.
+@Test func aFootprintLimitJetsamIsReportedAndAPressureJetsamIsNot() throws {
+  let entries = UnsafeMutableBufferPointer<JetsamEvent>.allocate(capacity: 4)
+  defer { entries.deallocate() }
+  var ledger = JetsamEventLedger(entries: entries)
+  let outcome = enforceFootprintLimit(
+    PressureCandidate(koid: 0x90, band: 2, bytes: 5_000), limit: 4_000, events: &ledger,
+    terminate: { _ in true })
+  guard case .terminated(let koid, let serial) = outcome else {
+    Issue.record("the process was not jetsammed: \(outcome)")
+    return
+  }
+  let recorded = ledger.event(serial)
+  let event = try #require(recorded)
+  let report = try #require(TarwinDiagnosticReport(event))
+  #expect(report.diagnostic == .footprintLimitExceeded)
+  #expect(report.subject == koid)
+  #expect(report.detail == 5_000)
+
+  let pressureSerial = ledger.record(koid: 0x91, band: 1, bytes: 9_000, reason: .memoryPressure)
+  let pressure = try #require(pressureSerial)
+  let pressureEvent = ledger.event(pressure)
+  #expect(TarwinDiagnosticReport(try #require(pressureEvent)) == nil)
+  #expect(TarwinDiagnosticReport(JetsamEvent()) == nil)
+}
+
+// Section 35: TARWIN-H0001 is hardware that lacks what the operation needs,
+// not a refusal for authority.
+@Test func aHypervisorFeatureTheHardwareLacksIsReported() throws {
+  let lacking = admitAssignment(true, true, false, true, true)
+  let report = try #require(TarwinDiagnosticReport(lacking, process: 0x21, feature: 4))
+  #expect(report.diagnostic == .hypervisorFeatureUnavailable)
+  #expect(report.subject == 0x21)
+  #expect(report.detail == 4)
+  #expect(TarwinDiagnosticReport(admitAssignment(false, false, true, true, true), process: 0x21) == nil)
+  #expect(TarwinDiagnosticReport(admitAssignment(true, true, true, true, true), process: 0x21) == nil)
+
+  #expect(
+    TarwinDiagnosticReport(VirtualObjectCreateOutcome.featureUnavailable, process: 0x21)?
+      .diagnostic == .hypervisorFeatureUnavailable)
+  #expect(TarwinDiagnosticReport(VirtualObjectCreateOutcome.accessDenied, process: 0x21) == nil)
+
+  let box = try #require(Log())
+  #expect(box.report(raised: report) == .stored)
+  #expect(box.take().map(\.report) == [report])
 }

@@ -4,6 +4,7 @@ import GuestPlatform
 import GuestSuite
 import KCore
 import Synchronization
+import TarwinABI
 import TarwinGPU
 import TarwinObject
 import TarwinSyscall

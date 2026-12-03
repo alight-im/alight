@@ -597,4 +597,63 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("tag-checked kernel access", small: small.2, large: large.2)
     assertFlat("tag-checked kernel access, region search", small: small.3, large: large.3)
   }
+
+  func testGuestExecutionDoesNotGrowWithGuestMemoryIdentifiersOrMachineSize() throws {
+    func measure(cpus: Int, pages: Int, identifierBits: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let unit = try XCTUnwrap(
+        HostedVirtualizationUnit(machine: machine, identifierBits: identifierBits))
+      let memory = GuestPages(2)
+      let code: UInt64 = 0x10_0000
+      let data: UInt64 = 0x4000_0000
+      let size = UInt64(HostedGuestInstruction.byteCount)
+      HostedGuestInstruction.assemble(
+        [
+          .hypercall(0),
+          .branch(to: code),
+          // A loop of 1,000 stores and loads.
+          .move(register: 1, value: 1_000),
+          .store(register: 1, base: 0, offset: data, width: 8),
+          .load(register: 2, base: 0, offset: data, width: 8),
+          .add(register: 1, value: UInt64.max),
+          .branchIfNotZero(register: 1, to: code + 3 * size),
+          .hypercall(1),
+          .branch(to: code + 2 * size),
+        ], into: memory.page(0))
+      let space = unit.makeSpace()
+      XCTAssertTrue(space.map(code, host: memory.page(0), pageCount: 1, access: [.read, .execute]))
+      // The measured page is the last of many; all share one host page.
+      for index in 0..<pages {
+        let address = data - UInt64(pages - 1 - index) * UInt64(unit.pageBytes)
+        XCTAssertTrue(space.map(address, host: memory.page(1), pageCount: 1, access: [.read, .write]))
+      }
+      let identifier = UInt16(unit.identifierCount - 1)
+      let guest = HostedGuestCPU()
+      var bitmap = [UInt64](repeating: 0, count: 1)
+      return machine.run(cpu: cpus - 1) {
+        guest.setProgramCounter(code)
+        let roundTrip = nanosPerOperation(20_000) {
+          _ = unit.enter(guest, space: space, identifier: identifier)
+        }
+        guest.setProgramCounter(code + 2 * size)
+        let loop = nanosPerOperation(50) {
+          _ = unit.enter(guest, space: space, identifier: identifier)
+        } / 4_000
+        let log = nanosPerOperation(5_000) {
+          _ = unit.enter(guest, space: space, identifier: identifier, instructionBudget: 2)
+          guest.setProgramCounter(code + 2 * size)
+          _ = bitmap.withUnsafeMutableBufferPointer {
+            space.collectDirty(data, pageCount: 1, clear: true, into: $0)
+          }
+          unit.invalidateLocal(identifier: identifier, address: data, pageCount: 1)
+        }
+        return (roundTrip, loop, log)
+      }!
+    }
+    let small = try measure(cpus: 1, pages: 1, identifierBits: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, pages: 200_000, identifierBits: 16)
+    assertFlat("guest enter+hypercall exit", small: small.0, large: large.0)
+    assertFlat("guest instruction", small: small.1, large: large.1)
+    assertFlat("store+dirty collect+invalidate", small: small.2, large: large.2)
+  }
 }

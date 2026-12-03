@@ -7,7 +7,11 @@ public struct RingRecord {
 
 public enum RingStep: Equatable {
   case transferred(notifyPeer: Bool)
-  case wait, exhausted, invalidPeer, wrongSide
+  case wait, invalidPeer, wrongSide
+  /// Never produced: a ring carries any number of entries over its life
+  /// (A.4, TW-033). The case remains only until the packages that still
+  /// name it in a switch stop doing so.
+  case exhausted
 }
 
 /// Exactly one endpoint owns each local cursor (serialize concurrent
@@ -26,9 +30,20 @@ public struct RingEndpoint: ~Copyable {
   /// itself idle, so the peer has no reason to send a notification.
   private var busy = false
 
-  /// Attach while the new ring is quiescent. Never reinterpret a reset
-  /// or previously exhausted mapping as a new channel with the same peer.
+  /// Attach while the new ring is quiescent, with every index at zero.
+  /// Never reinterpret a reset mapping as a new channel with the same peer.
   public init?(fresh words: UnsafeBufferPointer<Atomic<UInt32>>, completion: Bool, producer: Bool) {
+    self.init(words, completion: completion, producer: producer, at: 0)
+  }
+
+  /// Attach to a quiescent, empty ring whose two indices both stand at
+  /// `start`. Indices are free-running, so any value is a valid position for
+  /// an empty ring; `init(fresh:)` is the one a kernel-initialized mapping
+  /// has.
+  init?(
+    _ words: UnsafeBufferPointer<Atomic<UInt32>>, completion: Bool, producer: Bool,
+    at start: UInt32
+  ) {
     guard words.count >= 1024, MemoryLayout<Atomic<UInt32>>.stride == 4,
       let base = words.baseAddress, UInt(bitPattern: base) & 63 == 0
     else { return nil }
@@ -40,7 +55,12 @@ public struct RingEndpoint: ~Copyable {
       UInt64(words.count) <= UInt64.max / 4, geometry.fits(UInt64(words.count) * 4)
     else { return nil }
     let head = Int(completion ? RingFormat.completionProducer : RingFormat.requestProducer) / 4
-    for line in 0..<4 where words[head + 16 * line].load(ordering: .acquiring) != 0 { return nil }
+    for line in 0..<4 {
+      let expected = line < 2 ? start : 0
+      if words[head + 16 * line].load(ordering: .acquiring) != expected { return nil }
+    }
+    local = start
+    lastPeer = start
     self.words = words
     self.geometry = geometry
     self.completion = completion
@@ -70,13 +90,13 @@ public struct RingEndpoint: ~Copyable {
     if value { words[idle].store(0, ordering: .sequentiallyConsistent) }
   }
 
-  /// Even after the last producer cursor was published, consumption may
-  /// advance up to it, but cannot move backwards or acknowledge future data.
+  /// Consumption may advance up to the last published index, but cannot
+  /// move backwards or acknowledge future data.
   mutating func consumedThrough(armNotification: Bool) -> UInt32? {
     guard isPortCompletionProducer, !failed else { return nil }
     // Publish idle before sampling the peer. Either this read sees its
     // advance, or its post-publication idle check observes the request.
-    if armNotification && !busy && lastPeer < local {
+    if armNotification && !busy && lastPeer != local {
       words[idle].store(1, ordering: .sequentiallyConsistent)
     }
     let seen = words[peerCursor].load(ordering: .sequentiallyConsistent)
@@ -92,7 +112,6 @@ public struct RingEndpoint: ~Copyable {
 
   fileprivate mutating func peerReady() -> RingStep? {
     if failed { return .invalidPeer }
-    if !ringCursorCanAdvance(local) { return .exhausted }
     // Pairs with the peer's publish-then-check-idle sequence. The SC
     // ordering rules out both sides observing their old values.
     for attempt in 0..<2 {
@@ -107,7 +126,7 @@ public struct RingEndpoint: ~Copyable {
         return .invalidPeer
       }
       lastPeer = seen
-      if producer ? local - seen < geometry.count : seen > local {
+      if producer ? local &- seen < geometry.count : seen != local {
         words[idle].store(0, ordering: .releasing)
         return nil
       }
@@ -119,7 +138,7 @@ public struct RingEndpoint: ~Copyable {
   }
 
   fileprivate mutating func publish() -> RingStep {
-    local += 1
+    local &+= 1
     words[cursor].store(local, ordering: .sequentiallyConsistent)
     return .transferred(notifyPeer: words[peerIdle].load(ordering: .sequentiallyConsistent) != 0)
   }
@@ -152,7 +171,11 @@ public struct RingEndpoint: ~Copyable {
   }
 }
 
-public enum SubmissionStop { case idle, capacity, budget, invalidPeer, exhausted }
+public enum SubmissionStop {
+  case idle, capacity, budget, invalidPeer
+  /// Never produced; see `RingStep.exhausted`.
+  case exhausted
+}
 
 public struct SubmissionBatch {
   public let count: UInt32
@@ -166,7 +189,12 @@ public struct PortSubmissions: ~Copyable {
   private var endpoint: RingEndpoint
   private var held: RingRecord?
   public init?(fresh words: UnsafeBufferPointer<Atomic<UInt32>>) {
-    guard let ep = RingEndpoint(fresh: words, completion: false, producer: false),
+    self.init(words, at: 0)
+  }
+
+  /// See `RingEndpoint.init(_:completion:producer:at:)`.
+  init?(_ words: UnsafeBufferPointer<Atomic<UInt32>>, at start: UInt32) {
+    guard let ep = RingEndpoint(words, completion: false, producer: false, at: start),
       ep.isPortRequestReader
     else { return nil }
     endpoint = ep
@@ -200,7 +228,6 @@ public struct PortSubmissions: ~Copyable {
         let stop: SubmissionStop
         switch step {
         case .wait: stop = .idle
-        case .exhausted: stop = .exhausted
         default: stop = .invalidPeer
         }
         return SubmissionBatch(count: count, notifyPeer: wake, stop: stop)

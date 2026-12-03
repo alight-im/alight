@@ -8,6 +8,16 @@ public enum HostedImageError: Error, Equatable {
   case invalidRelocations
   case invalidTrapRewrite
   case rollbackFailed
+  /// The image carries no build identifier its bytes hash to, so its code
+  /// cannot be verified page by page.
+  case notSigned
+  /// A code page did not verify against the image's build identifier. The
+  /// instance is invalid; terminate with `CodeSignatureInvalid`.
+  case codeSignatureInvalid
+  /// The protected code-signing records could not name the image or make
+  /// it executable: the table is full, the gate refused the store, or the
+  /// calling thread executes for no CPU of the machine.
+  case codeSigningUnavailable
 }
 
 public enum HostedImagePlacement {

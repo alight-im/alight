@@ -431,7 +431,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   packages).
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
   role yet; the hosted loader still carries its own sealed-code model
-  (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift:34`).
+  (`HostedImageCache.entry` in
+  `tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift`),
+  though with `HostedImageLoader(space:cache:codeSigning:)` the bytes it
+  seals are the ones protected page-in prepared (LD-124).
   §7.6 ("The direct
   map, the allocator's regions and the per-CPU areas are randomized
   separately at startup"; also §13.14): the linked kernel draws four
@@ -845,8 +848,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   which also maps it, `:31`) and the hosted kernel; no source of
   `tarwin-task`, `tarwin-mm` or `tarwin-loader` maps the page when a
   process is made.
-- **Gap, §10.5 and Appendix A.4:** a port's ring pair stops for good after
-  2^32 - 1 submissions or completions (IP-044; see §37, TW-033).
+- §10.5 and Appendix A.4: a port's ring pair carries any number of
+  submissions and completions; its indices wrap (IP-059, TW-033;
+  `tarwin-ipc/tests/TarwinIPCTests/RingIndexWrapTests.swift` runs the
+  endpoint, the submission reader and the completion port across 2^32).
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -1531,8 +1536,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   transfers, and both are constructed only in the package's tests, there
   with `ChannelWriteNoPageTransfers`
   (`kernel/Tests/TarwinIPCKernelTests/ChannelSpaceTests.swift:16`).
-  Appendix A.4: IP-044 and `ringCursorCanAdvance` are unchanged since
-  TW-033 (see §37).
+  Appendix A.4: indices wrap as TW-033 defines (IP-059, which withdraws
+  IP-044; see §37).
 
 ### §17 Time and timers — Mechanism
 
@@ -1631,6 +1636,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   back, and the hart, started through `tarwin_rv64_secondary_entry`, is
   then stopped in firmware. To verify: the scheduler and the
   shootdown path posting to these queues in a linked kernel.
+  `tarwin-arch-aarch64/tests/ShootdownProbe/run.sh` proves the broadcast
+  on two QEMU CPUs that entered one address space under one ASID from the
+  generation allocator (decision AA-055): CPU 0 edits a leaf, and CPU 1,
+  asked through a mailbox, reads the address. After a local `tlbi vale1`
+  CPU 1 still reads the old frame, which is the control; after the
+  `ArmLiveEditSequence` or an `ArmTlbiInvalidationPlan` alone (single page,
+  and the range form where ID_AA64ISAR0_EL1 reports it) CPU 1 reads the new
+  frame, takes a permission fault on a page made read-only that it had just
+  written, and a translation fault on a page unmapped.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Error classification per architecture
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`,
@@ -2242,10 +2256,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   once, and check that the host refuses a write to the pages outside the
   gate. Page-in of signed code runs against those records in
   `tarwin-loader/hosted/TarwinLoaderProtected` (`HostedProtectedData.pageIn`,
-  LD-123), tested from four CPUs with one handed a modified page. Not yet
-  composed: the hosted kernel (`tessera/build/tarwin-hosted`) does not
-  construct it, and `HostedImageLoader` maps whole verified segments
-  without it.
+  LD-123), tested from four CPUs with one handed a modified page.
+  `HostedImageLoader(space:cache:codeSigning:)` (LD-124) names every image
+  it loads in those records, maps only executable bytes that page-in
+  prepared, and unloads the instance when the last loader holding it is
+  closed (`ProtectedLoadTests`, `ProtectedLoadBenchmarks`). It pages an
+  image's code in once, when the instance is made, since the hosted loader
+  maps eagerly and keeps the pages resident. Not yet composed: the hosted
+  kernel (`tessera/build/tarwin-hosted`) does not construct the protected
+  data and still uses `HostedImageLoader(space:cache:)`, which maps
+  verified segments without it.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
@@ -2593,9 +2613,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `PMEVCNTR`, `perfevtsel`, `hpmcounter`, `PEBS`, `PMSCR`, `IBS`), so a
     session has nothing to count or sample with on any target.
   - §28.4 rule 2 ("and to the firmware's persistent error store where one
-    exists"): `PanicCoordinator.swift:31` has the `ramAndFirmware` case, but
-    no source writes ACPI ERST, a UEFI variable or another firmware store
-    (terms searched: `ERST`, `CPER`, `errorStore`, `persistentError`).
+    exists"): the store is ACPI's Error Record Serialization
+    Table: a bounded instruction interpreter, the panic record framed as a
+    CPER section, and collection and clearing at the next boot
+    (`tarwin-trace/Sources/TarwinTrace/FirmwareErrorStore.swift`, OB-048),
+    tested against a simulated store. No composition supplies an
+    `ErstPlatform` (the table, register and physical-memory access), so no
+    booted image writes a firmware store, and nothing has run against real
+    firmware.
   - §28.5 ("Release images contain no kernel debugger"): the image build
     has one kind of image and lists `TarwinDebugImage` among its modules
     (`tessera/build/tarwin-kernel/build-kernel.sh:101`). Nothing in the
@@ -3026,8 +3051,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `DispatchResult.terminateBadOrigin` to `TARWIN-S0001`; `PanicCause` to its
   `TARWIN-P` code; OB-046). **Gap:** no booted image constructs a
   `KernelLog`, so the trap path, the device restart path and the panic path
-  do not call these yet; `TARWIN-S0002` to `-S0010` and `-H0001` have no
-  adapter.
+  do not call these yet. `TARWIN-S0002`, `-S0003`, `-S0004`, `-S0010` and
+  `-H0001` are reported from the security, memory and hypervisor packages'
+  outcomes in
+  `tarwin-trace/observe/Sources/TarwinObserveSites/SecurityDiagnostics.swift`
+  (OB-049), with the same gap: the page-in, mapping, entitlement, jetsam
+  and hypervisor paths of a booted image do not call them.
 - Read at 2464, **Gap:** this holds for every run-time code, not only the
   `D` ones. `TarwinDiagnosticReport` and `KernelLogProducer.report`
   (`tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift:33`, `:133`)
@@ -3105,24 +3134,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   version and the eight index and idle offsets
   `tarwin-ipc/Sources/TarwinIPC/Ring.swift:3`, entries at 4,096 `:13`,
   entry size 64 or 128 `:23`.
-- **Gap, A.4 ("Indices are free-running 32-bit counters ... wraps modulo
-  2^32", TW-033, corrected at 2550):** `tarwin-ipc` ends a ring at the last
-  index instead. `ringCursorCanAdvance`
-  (`tarwin-ipc/Sources/TarwinIPC/Ring.swift:66`) is false at `UInt32.max`,
-  `RingEndpoint` then answers `exhausted` for every later attempt
-  (`RingEndpoint.swift:95`), and the peer checks compare indices as plain
-  integers (`ringProducerValid` `Ring.swift:51`, `ringConsumerValid`
-  `:58`), so a wrapped index is an invalid peer (IP-044). Nothing makes a
-  new ring: the HID and USB drivers fail the session
-  (`drivers/input/Sources/HIDInput/InputRing.swift:117`,
-  `drivers/usb/Sources/UsbDeviceRing/Session.swift:105`) and LibTessera's
-  port ring returns an error
-  (`libtessera/app/Backend/Tarwin/ring-backend/Sources/LibTesseraPortRings/NativePortRing.swift:38`).
-  A queue at one million entries a second stops after 72 minutes; a port
-  at 100,000 operations a second after 12 hours. The text IP-044 read
-  ("Indices increase without wrapping") did not say what happens at 2^32;
-  it now does. To do in `tarwin-ipc`: compare by 32-bit difference and
-  remove the exhausted state.
+- A.4 ("Indices are free-running 32-bit counters ... wraps modulo 2^32",
+  TW-033): `tarwin-ipc` compares indices by 32-bit difference
+  (`ringProducerValid`, `ringConsumerValid` in
+  `tarwin-ipc/Sources/TarwinIPC/Ring.swift`; the endpoint in
+  `RingEndpoint.swift`; packet retirement in `CompletionPort.swift`,
+  `acknowledgeConsumed`) and has no terminal state (IP-059, host evidence
+  `tarwin-ipc/tests/TarwinIPCTests/RingIndexWrapTests.swift`). **Gap:** the
+  `exhausted` cases of `RingStep` and `SubmissionStop` are never produced
+  but stay declared until their last users stop naming them
+  (`drivers/input/Sources/HIDInput/InputRing.swift`,
+  `drivers/usb/Sources/UsbDeviceRing/Session.swift`,
+  `conformance/Sources/RingFuzz/Engine.swift`,
+  `libtessera/app/Backend/Tarwin/ring-backend/Sources/LibTesseraPortRings/NativePortRing.swift`).
 - A.2: the regions are `userRegion`
   (`tarwin-mm/Sources/TarwinMM/Mapping.swift:5`); image placement is
   `ImagePlacementSpace`

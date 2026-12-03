@@ -61,8 +61,7 @@ struct OwnedPortRings: ~Copyable {
       switch queue.publishNext(to: &completion, rearm: { notify(.rearm(port, $0)) }) {
       case .transferred(let notify): wake = wake || notify
       case .wait, nil: return 0
-      case .exhausted: return 33
-      case .wrongSide, .invalidPeer: return 23
+      case .wrongSide, .invalidPeer, .exhausted: return 23
       }
     }
     if queue.available > 0 { notify(.scheduleTurn(port)) }
@@ -98,8 +97,7 @@ struct OwnedPortRings: ~Copyable {
     consumed = submit.count
     if submit.notifyPeer { work.portEvent(.notifyPeer(port, completion: false)) }
     switch submit.stop {
-    case .invalidPeer: return .error(23)
-    case .exhausted: return .error(33)
+    case .invalidPeer, .exhausted: return .error(23)
     case .budget: work.portEvent(.scheduleTurn(port))
     case .capacity, .idle: break
     }
