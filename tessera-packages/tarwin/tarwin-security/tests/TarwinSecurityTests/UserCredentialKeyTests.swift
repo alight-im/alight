@@ -173,6 +173,106 @@ final class UserKeyEnrollmentTests: XCTestCase {
       enroll(key, [1], [UInt8](0..<16), 10, &fixture.keyring, byteCount: count))
   }
 
+  func testEnrollmentRefusesOverlappingSaltBeforeWriting() {
+    let fixture = makeKeyring()
+    let key = installKey(fixture)
+    let count = userKeyEnrollmentByteCount(.authentication)
+    var backing = [UInt8](repeating: 0x5a, count: count + 8)
+    for index in 0..<userCredentialSaltBytes { backing[index] = UInt8(index) }
+    let before = backing
+    let result = backing.withUnsafeMutableBytes { whole in
+      let salt = UnsafeRawBufferPointer(rebasing: whole[0..<userCredentialSaltBytes])
+      let output = UnsafeMutableRawBufferPointer(rebasing: whole[8..<(8 + count)])
+      return [9, 8, 7].withUnsafeBytes { credential in
+        TarwinSecurityService.enrollUserKey(
+          key, credential: credential, salt: salt, iterations: 1000,
+          keyring: &fixture.keyring, into: output)
+      }
+    }
+    XCTAssertFalse(result)
+    XCTAssertEqual(backing, before)
+  }
+
+  func testEnrollmentRefusesOverlappingCredentialBeforeWriting() {
+    let fixture = makeKeyring()
+    let key = installKey(fixture)
+    let count = userKeyEnrollmentByteCount(.authentication)
+    var backing = [UInt8](repeating: 0x5a, count: count + 8)
+    for index in 0..<16 { backing[index] = UInt8(index + 1) }
+    let before = backing
+    let salt = [UInt8](0..<16)
+    let result = backing.withUnsafeMutableBytes { whole in
+      let credential = UnsafeRawBufferPointer(rebasing: whole[0..<16])
+      let output = UnsafeMutableRawBufferPointer(rebasing: whole[8..<(8 + count)])
+      return salt.withUnsafeBytes { salt in
+        TarwinSecurityService.enrollUserKey(
+          key, credential: credential, salt: salt, iterations: 1000,
+          keyring: &fixture.keyring, into: output)
+      }
+    }
+    XCTAssertFalse(result)
+    XCTAssertEqual(backing, before)
+  }
+
+  func testEnrollmentRefusesOutputOverlappingKeyringStorageBeforeWriting() {
+    let fixture = makeKeyring()
+    let key = installKey(fixture)
+    let count = userKeyEnrollmentByteCount(.authentication)
+    let backingBytes = fixture.storage.count * MemoryLayout<KeyringSlot>.stride
+    let backing = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(fixture.storage.baseAddress!), count: backingBytes)
+    let output = UnsafeMutableRawBufferPointer(rebasing: backing[0..<count])
+    let before = Array(UnsafeRawBufferPointer(output))
+    let credential = [9, 8, 7]
+    let salt = [UInt8](0..<16)
+    let result = credential.withUnsafeBytes { credential in
+      salt.withUnsafeBytes { salt in
+        TarwinSecurityService.enrollUserKey(
+          key, credential: credential, salt: salt, iterations: 1000,
+          keyring: &fixture.keyring, into: output)
+      }
+    }
+    XCTAssertFalse(result)
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(output)), before)
+  }
+
+  func testEnrollmentAdmitsEndToStartSaltAndOutput() {
+    let fixture = makeKeyring()
+    let key = installKey(fixture)
+    let count = userKeyEnrollmentByteCount(.authentication)
+    var backing = [UInt8](repeating: 0, count: userCredentialSaltBytes + count)
+    for index in 0..<userCredentialSaltBytes { backing[index] = UInt8(index) }
+    let result = backing.withUnsafeMutableBytes { whole in
+      let salt = UnsafeRawBufferPointer(rebasing: whole[0..<userCredentialSaltBytes])
+      let output = UnsafeMutableRawBufferPointer(
+        rebasing: whole[userCredentialSaltBytes..<(userCredentialSaltBytes + count)])
+      return [9, 8, 7].withUnsafeBytes { credential in
+        TarwinSecurityService.enrollUserKey(
+          key, credential: credential, salt: salt, iterations: 1000,
+          keyring: &fixture.keyring, into: output)
+      }
+    }
+    XCTAssertTrue(result)
+  }
+
+  func testEnrollmentSetupFailureWritesNothing() {
+    let fixture = UserKeyringFixture(capacity: 1)
+    let key = installKey(fixture)
+    let count = userKeyEnrollmentByteCount(.authentication)
+    var output = [UInt8](repeating: 0xa5, count: count)
+    let result = [9, 8, 7].withUnsafeBytes { credential in
+      [UInt8](0..<16).withUnsafeBytes { salt in
+        output.withUnsafeMutableBytes { output in
+          TarwinSecurityService.enrollUserKey(
+            key, credential: credential, salt: salt, iterations: 1000,
+            keyring: &fixture.keyring, into: output)
+        }
+      }
+    }
+    XCTAssertFalse(result)
+    XCTAssertEqual(output, [UInt8](repeating: 0xa5, count: count))
+  }
+
   func testFactsRejectsMalformedRecordsWithoutStretching() {
     let fixture = makeKeyring()
     let key = installKey(fixture)

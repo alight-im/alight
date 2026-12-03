@@ -430,6 +430,21 @@ final class KeyringTests: XCTestCase {
     XCTAssertEqual(fixture.keyring.liveCount, live, "a refused unwrap holds no slot")
   }
 
+  func testKeyringWrapRefusesOutputOverlappingBackingBeforeWriting() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let wrapper = fixture.derive(root, [1], .wrapping)!
+    let mac = fixture.derive(root, [2], .authentication)!
+    let count = KernelKeyring.wrappedByteCount(.authentication)
+    let backingBytes = fixture.storage.count * MemoryLayout<KeyringSlot>.stride
+    let backing = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(fixture.storage.baseAddress!), count: backingBytes)
+    let output = UnsafeMutableRawBufferPointer(rebasing: backing[0..<count])
+    let before = Array(UnsafeRawBufferPointer(output))
+    XCTAssertFalse(fixture.keyring.wrap(mac, under: wrapper, into: output))
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(output)), before)
+  }
+
   func testStoragePairWrapsAndItsHalvesAreIndependent() {
     let fixture = KeyringFixture()
     let root = fixture.install(rootBytes, .derivation)!

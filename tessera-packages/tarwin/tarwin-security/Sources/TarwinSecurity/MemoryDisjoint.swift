@@ -25,7 +25,7 @@ func memoryRegionsDisjoint(
 }
 
 /// Whether every byte `output` may write is outside `input`.
-func outputDisjoint(
+public func outputDisjoint(
   from input: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer
 ) -> Bool {
   memoryRegionsDisjoint(
