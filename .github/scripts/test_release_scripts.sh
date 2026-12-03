@@ -528,6 +528,15 @@ mkdir -p "$fakebin" "$work/fakepkg"
 printf '// fixture\n' > "$work/fakepkg/Package.swift"
 cat > "$fakebin/swift" <<'EOF'
 #!/bin/bash
+# The validation script must force a portable console transcript before
+# trusting it as evidence. Emit no summary at all when that controlled
+# environment is missing, which the parser correctly rejects.
+if [ "${NO_COLOR:-}" != 1 ] || [ "${TERM:-}" != dumb ] ||
+    [ "${SWT_SF_SYMBOLS_ENABLED:-}" != 0 ] ||
+    [ "${SWT_ENABLE_EXPERIMENTAL_CONSOLE_OUTPUT:-}" != 0 ]; then
+    echo "uncontrolled Swift Testing console environment"
+    exit 0
+fi
 cat "$FAKE_TEST_LOG"
 exit "${FAKE_TEST_STATUS:-0}"
 EOF
@@ -557,7 +566,7 @@ run_validation() {
 mkdir -p "$work/logs"
 cat > "$work/logs/testing-pass" <<'EOF'
 ◇ Test run started.
-✔ Test run with 7 tests passed after 0.003 seconds.
+✔ Test run with 7 tests in 1 suite passed after 0.003 seconds.
 EOF
 run_validation testing-pass "Swift Testing passing run accepted" 0
 
@@ -571,17 +580,48 @@ expect_in "zero match says so" "matched zero tests"
 cat > "$work/logs/testing-skipped" <<'EOF'
 ◇ Test run started.
 ➜ Test something() skipped
-✔ Test run with 7 tests passed after 0.003 seconds.
+✔ Test run with 7 tests in 1 suite passed after 0.003 seconds.
 EOF
 run_validation testing-skipped "skipped test rejected" 1
-expect_in "skip refusal says skipped" "skipped at least one"
+expect_in "skip refusal says skipped" "skipped or cancelled"
+
+cat > "$work/logs/testing-skipped-suite" <<'EOF'
+◇ Test run started.
+➜ Suite ReleaseContractTests skipped: "fixture skip"
+✔ Test run with 7 tests in 1 suite passed after 0.003 seconds.
+EOF
+run_validation testing-skipped-suite "skipped suite rejected" 1
+expect_in "suite refusal says skipped" "skipped or cancelled"
+
+cat > "$work/logs/testing-cancelled" <<'EOF'
+◇ Test run started.
+➜ Test networkProbe() was cancelled after 0.003 seconds.
+✔ Test run with 7 tests in 1 suite passed after 0.003 seconds.
+EOF
+run_validation testing-cancelled "cancelled test rejected" 1
+expect_in "cancellation refusal says cancelled" "skipped or cancelled"
 
 cat > "$work/logs/testing-known" <<'EOF'
 ◇ Test run started.
-━ Test broken() known issue
-✔ Test run with 7 tests passed after 0.003 seconds.
+━ Test broken() passed after 0.001 seconds with 1 known issue.
+✔ Test run with 7 tests in 1 suite passed after 0.003 seconds.
 EOF
 run_validation testing-known "known issue rejected" 1
+
+cat > "$work/logs/testing-known-suite" <<'EOF'
+◇ Test run started.
+━ Suite ReleaseContractTests passed after 0.001 seconds with 2 known issues.
+✔ Test run with 7 tests in 1 suite passed after 0.003 seconds.
+EOF
+run_validation testing-known-suite "suite known issue rejected" 1
+
+cat > "$work/logs/testing-warning" <<'EOF'
+◇ Test run started.
+⚠︎ Test probe() recorded a warning at probe.swift:4:3: Expectation failed.
+✔ Test run with 7 tests in 1 suite passed after 0.003 seconds with 1 warning.
+EOF
+run_validation testing-warning "warning issue rejected" 1
+expect_in "warning refusal says so" "warning issue"
 
 cat > "$work/logs/xctest-pass" <<'EOF'
 Test Suite 'All tests' passed.
