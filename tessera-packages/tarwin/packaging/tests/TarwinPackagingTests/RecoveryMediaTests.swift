@@ -1618,6 +1618,71 @@ final class RecoveryMediaTests: XCTestCase {
     }
   }
 
+  func testMacOSDiskImageAttachesOnTheHost() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let image = parent.appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    let staged = try stageMacOSDiskImageFixture(
+      fixture: fixture, input: input, release: release, output: image)
+
+    let hdiutil = "/usr/bin/hdiutil"
+    guard FileManager.default.fileExists(atPath: hdiutil) else {
+      throw XCTSkip("hdiutil is unavailable on this host")
+    }
+    // The host is the consumer this artifact exists for: `verify` makes macOS
+    // check every UDIF checksum over the image bytes, and attaching mounts the
+    // MBR-partitioned FAT volume exactly as an operator's Mac would.
+    try runHostTool(hdiutil, arguments: ["verify", image.path])
+    let mount = parent.appendingPathComponent("mount")
+    try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: false)
+    try runHostTool(
+      hdiutil,
+      arguments: ["attach", "-readonly", "-nobrowse", "-mountpoint", mount.path, image.path])
+    defer {
+      let detach = Process()
+      detach.executableURL = URL(fileURLWithPath: hdiutil)
+      detach.arguments = ["detach", mount.path, "-quiet"]
+      try? detach.run()
+      detach.waitUntilExit()
+    }
+
+    let entries = try FileManager.default.contentsOfDirectory(atPath: mount.path)
+    var sizes: [String: UInt64] = [:]
+    for entry in entries {
+      let attributes = try FileManager.default.attributesOfItem(
+        atPath: mount.appendingPathComponent(entry).path)
+      sizes[entry.lowercased()] = (attributes[.size] as? NSNumber)?.uint64Value
+    }
+    let expected = zip(
+      trainReleaseLayoutObjectNames, staged.release.inventory.objectsInCanonicalOrder)
+    for (name, object) in expected {
+      XCTAssertEqual(sizes[name], object.size, "mounted \(name) size")
+    }
+    XCTAssertEqual(sizes.count, staged.release.inventory.objectsInCanonicalOrder.count + 1)
+  }
+
+  private func runHostTool(_ tool: String, arguments: [String]) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: tool)
+    process.arguments = arguments
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+      let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+      XCTFail("\(tool) \(arguments) failed with \(process.terminationStatus): \(output)")
+      throw FixtureFailure.invalid
+    }
+  }
+
   func testMacOSDiskImageStagingAndValidationBenchmark() throws {
     let fixture = try preparePackage(imageSectors: 128)
     defer { remove(fixture) }
