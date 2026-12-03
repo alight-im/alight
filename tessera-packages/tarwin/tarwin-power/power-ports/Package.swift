@@ -3,8 +3,8 @@ import PackageDescription
 
 // The idle states of Tarwin.md sections 26.1 and 12.7 over each
 // architecture's own way in: the wait instruction and PSCI `CPU_SUSPEND` on
-// aarch64, MONITOR/MWAIT on x64, the wait instruction and SBI
-// `hart_suspend` on rv64. It is a package of its own because it joins
+// aarch64, MONITOR/MWAIT, HLT and the ACPI processor-control ports on x64,
+// the wait instruction and SBI `hart_suspend` on rv64. It is a package of its own because it joins
 // TarwinPower's `IdleEntryPort` to the architecture packages, which neither
 // side depends on. What a port admits and how it reads the architecture's
 // answer are plain functions and are tested hosted; the ports themselves
@@ -21,9 +21,13 @@ let package = Package(
     .package(path: "../../tarwin-arch-rv64"),
   ],
   targets: [
+    // HLT and the processor-control port read, which Swift cannot state:
+    // empty in a hosted build.
+    .target(name: "TarwinPowerPortsX64Asm", dependencies: []),
     .target(
       name: "TarwinPowerPorts",
       dependencies: [
+        "TarwinPowerPortsX64Asm",
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
         .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),

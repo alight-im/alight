@@ -13,7 +13,7 @@ public struct UsageError: Error, Sendable {
 ///            [--kernel <path>] [--initrd <path>] [--cmdline <s>]
 ///            [--boot-set <path>]
 ///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
-///            [--net nat|none|tap]
+///            [--net nat|none|tap] [--cpu-features <group>,...|none]
 ///            [--snapshots <dir>] [--restore <id>]
 public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
@@ -43,6 +43,9 @@ public struct RunSpec: Equatable, Sendable {
   /// Guest disks in attach order — boot first, as the runtime emits them.
   public var volumes: [URL]
   public var network: Network
+  /// The processor feature groups the guest has, by name; nil: all the
+  /// host has, empty: the base instruction set alone.
+  public var cpuFeatures: [String]?
   /// The machine's snapshot directory (§24.4). With it, the running
   /// machine takes a snapshot there each time the process is sent SIGUSR2.
   public var snapshots: URL?
@@ -74,7 +77,7 @@ public let usage = """
              [--kernel <path>] [--initrd <path>] [--cmdline <s>]
              [--boot-set <path>]
              [--ip <addr>] [--volume <img>]... [--rootfs <img>]
-             [--net nat|none|tap]
+             [--net nat|none|tap] [--cpu-features <group>,...|none]
              [--snapshots <dir>] [--restore <id>]
     tvmm --version
 
@@ -150,6 +153,9 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
       throw UsageError("--net must be nat, none or tap (got '\(net)')")
     }
     spec.network = mode
+  }
+  if let features = value(args, "--cpu-features") {
+    spec.cpuFeatures = features == "none" ? [] : features.split(separator: ",").map(String.init)
   }
   spec.snapshots = value(args, "--snapshots").map { URL(fileURLWithPath: $0) }
   if let restore = value(args, "--restore") {

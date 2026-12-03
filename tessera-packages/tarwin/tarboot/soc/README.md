@@ -7,6 +7,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 - `Boot.swift`: the boot sequence, start to section 6.6 transfer, the same
   for every architecture. The kernel is handed a copy of the chain's device
   tree with the boot set's overlays merged (section 6.3, decision BO-070).
+- `rv64/Integrity.S`: what a hart can tell about landing pads and shadow
+  stacks in supervisor mode (section 5.1, decision BO-076); also assembled
+  into the UEFI application.
 - `aarch64/`, `rv64/`: `Entry.S` and `payload.ld` (image header, reset path,
   register and device access, kernel entry; decisions BO-055, BO-068) and
   `Main.swift` (processor admission, the hold on the other processors, the
@@ -18,8 +21,10 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   strict alignment: with the MMU off an unaligned access faults (decision
   BO-063).
 - `qemu/run.sh`: boots the image on QEMU `virt` against swtpm (aarch64 at
-  EL2; with `TARBOOT_ARCH=rv64` the rv64 image after QEMU's OpenSBI, QEMU
-  10.1 or later), with `qemu/soc_chain.py` playing the SoC chain and the
+  EL2; with `TARBOOT_ARCH=rv64` the rv64 image after SBI firmware, QEMU
+  10.1 or later; `TARBOOT_SBI` names the firmware image, which has to grant
+  landing pads and shadow stacks to supervisor mode, as OpenSBI does from
+  1.7, or tarboot refuses the machine, decision BO-076), with `qemu/soc_chain.py` playing the SoC chain and the
   factory (decisions BO-051, BO-053, BO-054, BO-068). `boot.sh`,
   `slots.sh` and `tarwin.sh` follow `TARBOOT_ARCH`.
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3

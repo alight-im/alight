@@ -21,6 +21,9 @@ import TarwinBoot
 public struct HostMachineConfiguration {
   public var memoryBytes: UInt64
   public var cpus = 1
+  /// The processor feature groups the guest has, of those the host has
+  /// (§24.2, VM-052); nil: every group the host has.
+  public var cpuFeatures: TvmmX64Features?
   /// Disk image paths, in attach order.
   public var disks: [String] = []
   /// The guest's network attachment (nil: no network device).
@@ -178,14 +181,30 @@ enum HostMachine {
     guard configuration.disks.count <= entropySlot - 2 else {
       return .failure(.configuration("at most \(entropySlot - 2) disks"))
     }
-    // The guest's CPUs are threads of this process: their number is not
-    // bound by the host's, so the host is described as the guest sees it.
+    // The guest has at most the host's processors and of their features
+    // those the configuration selects (§24.2, VM-052). Each vCPU is a core
+    // of one socket, as the host's processors are taken to be.
     let count = configuration.cpus
+    let hostCount = gate.hostCpuCount
+    let hostFeatures = TvmmX64Features(rawValue: gate.hostCpuFeatures)
+    guard count <= hostCount else {
+      return .failure(.configuration("this host has \(hostCount) processors for vCPUs"))
+    }
+    let features = configuration.cpuFeatures ?? hostFeatures
+    guard TvmmX64Features(word: features.rawValue) != nil else {
+      return .failure(.configuration("a processor feature without the one it needs"))
+    }
+    guard hostFeatures.contains(features) else {
+      return .failure(.configuration("a processor feature this host does not have"))
+    }
     guard
       let geometry = MachineCpuGeometry(sockets: 1, coresPerSocket: count, threadsPerCore: 1),
+      let hostGeometry = MachineCpuGeometry(
+        sockets: 1, coresPerSocket: hostCount, threadsPerCore: 1),
       let topology = MachineCpuTopology(
-        architecture: .x64, hostCount: count, hostGeometry: geometry, hostCommonFeatures: 0,
-        geometry: geometry, bootCount: count, selectedFeatures: 0),
+        architecture: .x64, hostCount: hostCount, hostGeometry: hostGeometry,
+        hostCommonFeatures: hostFeatures.rawValue, geometry: geometry, bootCount: count,
+        selectedFeatures: features.rawValue),
       let power = TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604),
       let bridge = VirtioPCIBridge(aperture: pciMemory)
     else { return .failure(.host) }
@@ -194,7 +213,8 @@ enum HostMachine {
     let machineHandle: UInt64
     switch hypervisor.createMachine(
       TvmmMachineConfiguration(
-        architecture: .x64, addressBits: 48, cpuFeatures: 0, nested: false, confidential: false))
+        architecture: .x64, addressBits: 48, cpuFeatures: features.rawValue, nested: false,
+        confidential: false))
     {
     case .failure(let error): return .failure(.hypervisor(error))
     case .success(let handle): machineHandle = handle
@@ -303,7 +323,7 @@ enum HostMachine {
       let shape = TvmmSnapshotShape(
         memoryBytes: ramAperture.length, pageShift: 12, cpuCount: count,
         requiredDevices: functions.reduce(0) { $0 | UInt64(1) << UInt64($1.slot) },
-        disks: captured)
+        disks: captured, cpuFeatures: features.rawValue)
     else { return .failure(.host) }
 
     // The boot image, unless the machine starts from a snapshot.

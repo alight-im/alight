@@ -23,7 +23,10 @@
 # `$TARBOOT_INSPECT <QEMU monitor socket>` examines it before it is stopped,
 # and run.sh exits with that command's status.
 # Needs qemu-system-aarch64 (8.2 or later) or qemu-system-riscv64 (10.1 or
-# later, for the RVA23 extensions; QEMU names another binary), swtpm
+# later, for the RVA23 extensions; QEMU names another binary; TARBOOT_SBI
+# names the SBI firmware image, which has to offer landing pads and shadow
+# stacks through the firmware-features extension, as OpenSBI does from 1.7:
+# with firmware that does not, tarboot refuses the machine), swtpm
 # and python3 on PATH, and the Embedded Swift toolchain build.sh uses.
 # TARBOOT_PREBUILT=1 uses the payload already built in <work directory>/build
 # instead of building it.
@@ -43,7 +46,8 @@ case $arch in
     # svade is the profile's A/D-bit behavior; QEMU's `max` otherwise picks
     # Svadu, which a tree then names instead.
     qemu=${QEMU:-qemu-system-riscv64} ram=0x80000000
-    board="-machine virt,aia=aplic-imsic,iommu-sys=on -cpu max,svadu=off,svade=on" ;;
+    board="-machine virt,aia=aplic-imsic,iommu-sys=on -cpu max,svadu=off,svade=on
+      ${TARBOOT_SBI:+-bios $TARBOOT_SBI}" ;;
   *) echo "run.sh: no raw payload for $arch" >&2; exit 2 ;;
 esac
 chain="python3 $here/soc_chain.py"
