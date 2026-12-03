@@ -703,6 +703,9 @@ public struct TcpConnection: ~Copyable {
   public private(set) var fastOpenAcceptedBytes = 0
   /// Accepted SYN payload not yet read by the application or session.
   private var fastOpenReceiveRemaining = 0
+  /// Bytes of the accepted Fast Open prefix a session adoption would take:
+  /// the preflight a destructive transfer needs before anything commits.
+  var fastOpenPrefixBytes: Int { fastOpenReceiveRemaining }
   /// RFC 1191/4443 PMTUD: a discovered ceiling on the effective MSS, only
   /// ever tightened by ICMP too-big errors. Raising requires fresh probing,
   /// which is caller policy — nothing here inflates the ceiling back.

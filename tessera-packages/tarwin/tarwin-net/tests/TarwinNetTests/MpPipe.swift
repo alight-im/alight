@@ -313,6 +313,16 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 50)
   }
 
+  func testAdoptReceiveBufferBeyondCreationMemoryIsRefused() {
+    var pipe = MpPipe(
+      session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1),
+      receiveBufferLimit: 64)
+    XCTAssertFalse(pipe.adoptReceiveBufferLimit(128))
+    XCTAssertEqual(pipe.receiveBufferLimit, 64)
+    XCTAssertTrue(pipe.adoptReceiveBufferLimit(32))
+    XCTAssertEqual(pipe.receiveBufferLimit, 32)
+  }
+
   func testReceiveBufferBackpressuresWholeMappingsUntilRead() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = MpPipe(
