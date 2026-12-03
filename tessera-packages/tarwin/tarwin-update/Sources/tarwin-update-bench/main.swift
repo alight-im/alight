@@ -1,10 +1,12 @@
 import enum Tarboot.BootSignerClass
 import TarbootSet
+import TarwinArchHostedMachine
 import TarwinBoot
 import struct TarwinSecurity.RevocationWireList
 import TarwinTrainSigning
 import TarwinUpdate
 import TarwinUpdateAuthority
+import TarwinUpdateHosted
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
 // at two sizes, so growth with data shows directly: per-byte and
@@ -606,4 +608,105 @@ do {
     }
   }
   work.deallocate()
+}
+
+// Soft reboot on the hosted machine (UP-034), from the boot set in its slot
+// to the entered kernel accepting its entry: load into the kept memory,
+// measure, place the kernel and compose the handoff, jump, then the
+// arrival's checks. Every step is a pass over the boot set, so the cost per
+// MiB must not rise with its size; the map work is fixed.
+struct BenchLifecycle: SoftRebootLifecycle {
+  mutating func deliverTermination(deadline: UInt64) {}
+  func applicationsPending() -> Bool { false }
+  mutating func waitForApplications(until deadline: UInt64) {}
+  mutating func stopProcesses() {}
+}
+struct BenchDevices: SoftRebootDevices {
+  mutating func quiesceDevices() -> Bool { true }
+}
+struct BenchBootSets: BootSetStore {
+  let archive: [UInt8]
+  mutating func write(_ bootSet: BootSetObjects, slot: BootSlot) -> Bool { false }
+  mutating func read(slot: BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool {
+    archive.withUnsafeBytes { archive in
+      body(BootSetObjects(archive: archive, signature: UnsafeRawBufferPointer(rebasing: archive[0..<64])))
+    }
+  }
+}
+
+for megabytes in [2, 24] {
+  let archive = try! packBootSetArchive([
+    BootSetMember(
+      path: "kernel", bytes: (0..<megabytes << 20).map { UInt8(truncatingIfNeeded: $0 &* 29) }),
+    BootSetMember(path: "boot.json", bytes: Array("{}".utf8)),
+    BootSetMember(path: "tessera.init", bytes: [1]),
+    BootSetMember(path: "devicekit.manager", bytes: [2]),
+    BootSetMember(path: "LibTessera", bytes: [3]),
+    BootSetMember(path: "system.trfs.root", bytes: [UInt8](repeating: 7, count: 32)),
+  ])
+  let digest = archive.withUnsafeBytes { SHA256.hash($0) }
+  let base: UInt64 = 0x10_0000
+  let reserved = PhysicalExtent(base: 0x40_0000, length: 0x3c0_0000)
+  var oldMap = [UInt8](repeating: 0, count: 5 * 32)
+  for (i, entry) in [
+    (UInt64(0), UInt64(0x10_0000), UInt32(1)), (0x10_0000, 0x10_0000, 1), (0x20_0000, 0x2000, 8),
+    (0x20_2000, 0xe000, 7), (0x21_0000, 0x3df_0000, 0),
+  ].enumerated() {
+    oldMap.withUnsafeMutableBytes {
+      $0.storeBytes(of: entry.0.littleEndian, toByteOffset: i * 32, as: UInt64.self)
+      $0.storeBytes(of: entry.1.littleEndian, toByteOffset: i * 32 + 8, as: UInt64.self)
+      $0.storeBytes(of: entry.2.littleEndian, toByteOffset: i * 32 + 16, as: UInt32.self)
+    }
+  }
+  var carried = emptyBootInfo()
+  carried.year = 26
+  carried.month = 11
+  carried.week = 1
+  carried.rsdp = 0xe_0000
+  carried.mapAddress = 0x20_1000
+  carried.mapCount = 5
+  carried.logAddress = 0x1f_0000
+  carried.logSize = UInt64(logHeader.count)
+  let producer = [TarwinTrainVersion(year: 26, month: 11, week: 1)!]
+  measure("hosted soft reboot, \(megabytes) MiB boot set", units: megabytes, unit: "MiB") {
+    let domain = HostedResetDomain(reservedBytes: 0x3f0_0000)!
+    let memory = HostedPhysicalMemory(domain: domain, base: base)!
+    memory.bytes(PhysicalExtent(base: 0x20_1000, length: UInt64(oldMap.count)))!.copyBytes(from: oldMap)
+    memory.bytes(PhysicalExtent(base: 0x1f_0000, length: UInt64(logHeader.count)))!
+      .copyBytes(from: logHeader)
+    let machine = HostedMachine(cpuCount: 1, counter: .manual(start: 1), resetDomain: domain)!
+    var pcr = InlineArray<32, UInt8>(repeating: 0)
+    let entered = machine.run(cpu: 0) { () -> Bool in
+      var platform = HostedSoftRebootPlatform(
+        machine: machine, memory: memory, reserved: reserved, carried: carried,
+        ownImage: PhysicalExtent(base: 0x10_0000, length: 0x8_0000), pageSize: 4096,
+        bootSetSize: UInt64(archive.count), logCapacity: 4096, port: BenchTpm(),
+        initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0),
+        lifecycle: BenchLifecycle(), devices: BenchDevices(),
+        store: BenchBootSets(archive: archive))!
+      let started = platform.now()
+      guard let loaded = platform.loadBootSet(slot: .b),
+        platform.extendPCR12(bootSet: loaded.archive, digest: digest)
+      else { return false }
+      platform.maskInterrupts()
+      guard platform.parkSecondaryCPUs(),
+        let handoff = platform.prepareHandoff(bootSet: loaded.archive),
+        let info = softRebootBootInfo(
+          carried: carried, producer: producer[0], slot: .b, bootSetSize: UInt64(archive.count),
+          handoff: handoff)
+      else { return false }
+      for offset in 0..<4096 { handoff.block[offset] = bootInfoByte(info, offset: UInt64(offset)) }
+      platform.enterKernel(blockAddress: handoff.blockAddress, quiesceStarted: started)
+      for i in 0..<32 { pcr[i] = platform.measurements.port.pcr[i] }
+      return platform.refusal == nil
+    }
+    precondition(entered == true)
+    let result = producer.withUnsafeBufferPointer {
+      acceptHostedSoftReboot(
+        memory: memory, currentTrain: producer[0], trainHistory: $0, softRebootPCR: pcr,
+        initialPCR: .init(repeating: 0))
+    }
+    guard case .accepted(let arrival) = result else { preconditionFailure("\(result)") }
+    return arrival.kernel.length
+  }
 }

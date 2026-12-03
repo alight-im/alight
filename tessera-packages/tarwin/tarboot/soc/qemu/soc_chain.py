@@ -9,7 +9,7 @@ machine only loads a kernel and a tree, so the harness does the rest:
   soc_chain.py provision <swtpm data socket> <active slot: a|b> [soc|uefi]
   soc_chain.py root <BOOT.SIG> <output DER>
   soc_chain.py revocations <year> <month> <week> <output>
-  soc_chain.py tree <input dtb> <output dtb> <property>=<value>...
+  soc_chain.py tree <input dtb> <output dtb> <aarch64|rv64> <property>=<value>...
 
 `tree` values: `flag`, `cells:<u32>,...`, `u64:<n>,...`.
 """
@@ -136,9 +136,32 @@ def lift_tpm(root):
     sys.exit("soc_chain.py: the tree has no TPM under the platform bus")
 
 
-def tree(source, destination, assignments):
+def lift_serial(root):
+    """QEMU's rv64 machine hangs its 16550 under /soc, which maps addresses
+    one to one; tarboot looks for the console at the root."""
+    bus = root.child("soc")
+    for device in list(bus.children if bus else []):
+        if b"ns16550a" in (device.prop("compatible") or b"").split(b"\0"):
+            bus.children.remove(device)
+            root.children.append(device)
+
+
+def name_profile(root):
+    """A chain names what its harts conform to. QEMU 10.1's `max` hart
+    implements the privileged architecture 1.13 that RVA23S64 requires but
+    its tree has no `ss1p13` name for it; the chain adds the name."""
+    for hart in root.child("cpus").children:
+        extensions = hart.prop("riscv,isa-extensions")
+        if extensions is not None and b"ss1p13" not in extensions.split(b"\0"):
+            hart.set("riscv,isa-extensions", extensions + b"ss1p13\0")
+
+
+def tree(source, destination, arch, assignments):
     root, reserved, cpu = parse_tree(open(source, "rb").read())
     lift_tpm(root)
+    if arch == "rv64":
+        lift_serial(root)
+        name_profile(root)
     chosen = root.child("chosen")
     if chosen is None:
         chosen = Node("chosen")
@@ -294,6 +317,6 @@ if __name__ == "__main__":
     elif command == "revocations":
         revocations(*arguments)
     elif command == "tree":
-        tree(arguments[0], arguments[1], arguments[2:])
+        tree(arguments[0], arguments[1], arguments[2], arguments[3:])
     else:
         sys.exit(__doc__)

@@ -40,8 +40,26 @@ func runDefaultsAndExtras() throws {
 }
 
 @Test
+func runTakesATesseraGuestByItsBootSet() throws {
+  let command = try parseCommandLine([
+    "run", "--instance", "t1", "--vcpus", "1", "--memory-mib", "128", "--dir", "/tmp/t1",
+    "--kernel", "/img/tarwin-kernel.img", "--boot-set", "/img/boot.set",
+  ])
+  guard case .run(let spec) = command else { Issue.record("expected run"); return }
+  #expect(spec.kernel?.path == "/img/tarwin-kernel.img")
+  #expect(spec.bootSet?.path == "/img/boot.set")
+}
+
+@Test
 func runRejectsBadInvocations() throws {
   for argv in [
+    // A boot set without a kernel, or with Linux boot inputs.
+    ["run", "--instance", "i", "--vcpus", "1", "--memory-mib", "512", "--dir", "/d",
+     "--boot-set", "/b"],
+    ["run", "--instance", "i", "--vcpus", "1", "--memory-mib", "512", "--dir", "/d",
+     "--kernel", "/k", "--boot-set", "/b", "--initrd", "/r"],
+    ["run", "--instance", "i", "--vcpus", "1", "--memory-mib", "512", "--dir", "/d",
+     "--kernel", "/k", "--boot-set", "/b", "--cmdline", "x"],
     ["run", "--vcpus", "1", "--memory-mib", "512", "--dir", "/d"],
     ["run", "--instance", "i", "--vcpus", "1", "--memory-mib", "512"],
     ["run", "--instance", "i", "--vcpus", "0", "--memory-mib", "512", "--dir", "/d"],

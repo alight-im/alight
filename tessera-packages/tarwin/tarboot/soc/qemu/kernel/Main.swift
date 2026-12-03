@@ -11,41 +11,110 @@ import TarwinBoot
 // host tests. It is not Tarwin and starts nothing.
 //
 // It checks, and prints one line each for:
-//   - the section 6.6 entry state: EL2, MMU off, interrupts masked;
-//   - x0: a boot information block the kernel-side reader accepts, with a
+//   - the section 6.6 entry state: on aarch64 EL2, MMU off, interrupts
+//     masked; on rv64 HS-mode, satp = 0, interrupts disabled, a0 = hart ID;
+//   - the block register (x0, a1): a boot information block the kernel-side reader accepts, with a
 //     memory map that covers the block, the map, the boot set and the kernel;
 //   - placement: the block's physical base is where this code runs, and its
 //     virtual base is what tarboot slid the image's one relocated slot by;
 //   - the 512-bit entropy seed is present, the event log is present, and the
 //     boot set is still where the block says;
-//   - every other CPU is held off by PSCI.
+//   - every other CPU is held off by PSCI, or stopped through SBI HSM.
 // then "BOOT-TEST PASS" or "BOOT-TEST FAIL", and powers the machine off.
 
+@_silgen_name("tarboot_stop")
+func stopProcessor() -> Never
+
+#if arch(arm64)
 @_silgen_name("boottest_smc")
 func secureMonitorCall(_ function: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64
 @_silgen_name("boottest_mpidr")
 func ownHardwareID() -> UInt64
-@_silgen_name("tarboot_stop")
-func stopProcessor() -> Never
 
 func powerOff() -> Never {
   _ = secureMonitorCall(0x8400_0008, 0, 0, 0)  // PSCI SYSTEM_OFF
   stopProcessor()
 }
 
+/// Section 6.6 on aarch64, one condition at a time. The words are
+/// CurrentEL, SCTLR_EL2 and DAIF as they were at the first instruction.
+let entryConditions = 3
+func entryCondition(
+  _ index: Int, _ currentEL: UInt64, _ sctlr: UInt64, _ daif: UInt64
+) -> (Bool, StaticString) {
+  switch index {
+  case 0: return ((currentEL >> 2) & 3 == 2, "entered at EL2")
+  case 1: return (sctlr & 1 == 0, "MMU off")
+  default: return (daif & 0x3c0 == 0x3c0, "interrupts masked")
+  }
+}
+
+/// PSCI AFFINITY_INFO: 0 on, 1 off, 2 pending; an absent CPU is an error
+/// code. Section 6.6 has every CPU but this one off.
+func otherProcessors(_ entryWord: UInt64) -> (held: UInt64, running: UInt64) {
+  let own = ownHardwareID() & 0xff_00ff_ffff
+  var held: UInt64 = 0
+  var running: UInt64 = 0
+  for candidate in UInt64(0)..<64 where candidate != own {
+    let state = secureMonitorCall(0xc400_0004, candidate, 0, 0)
+    if state == 1 { held += 1 } else if state == 0 || state == 2 { running += 1 }
+  }
+  return (held, running)
+}
+var otherProcessorsHeld: StaticString { "every other CPU held by PSCI" }
+#elseif arch(riscv64)
+/// One SBI call; returns the value, or all ones on an SBI error.
+@_silgen_name("boottest_sbi")
+func sbiCall(_ ext: UInt64, _ function: UInt64, _ a: UInt64, _ b: UInt64) -> UInt64
+@_silgen_name("boottest_hypervisor_mode")
+func hypervisorMode() -> UInt64
+
+func powerOff() -> Never {
+  _ = sbiCall(0x5352_5354, 0, 0, 0)  // SBI SRST: shutdown
+  stopProcessor()
+}
+
+/// Section 6.6 on rv64, one condition at a time. The words are satp,
+/// sstatus and a0 as they were at the first instruction.
+let entryConditions = 4
+func entryCondition(
+  _ index: Int, _ satp: UInt64, _ sstatus: UInt64, _ hart: UInt64
+) -> (Bool, StaticString) {
+  switch index {
+  case 0: return (hypervisorMode() != 0, "entered in HS-mode")
+  case 1: return (satp == 0, "satp = 0")
+  case 2: return (sstatus & 2 == 0, "interrupts disabled")
+  // HSM reports a hart started only under its own ID.
+  default: return (sbiCall(0x48_534d, 2, hart, 0) == 0, "a0 is this hart's ID")
+  }
+}
+
+/// SBI HSM hart_get_status: 0 started, 1 stopped, others in transit; an
+/// absent hart is an error. Section 6.6 has every hart but this one stopped.
+func otherProcessors(_ hart: UInt64) -> (held: UInt64, running: UInt64) {
+  var held: UInt64 = 0
+  var running: UInt64 = 0
+  for candidate in UInt64(0)..<64 where candidate != hart {
+    let state = sbiCall(0x48_534d, 2, candidate, 0)
+    if state == 1 { held += 1 } else if state != .max { running += 1 }
+  }
+  return (held, running)
+}
+var otherProcessorsHeld: StaticString { "every other hart stopped through SBI HSM" }
+#endif
+
 func bytes(_ address: UInt64, _ count: UInt64) -> UnsafeRawBufferPointer {
   UnsafeRawBufferPointer(
     start: UnsafeRawPointer(bitPattern: UInt(address)), count: Int(count))
 }
 
-/// The PL011 a device tree names (a raw payload's handoff).
-func treeConsoleBase(_ address: UInt64) -> UInt64? {
+/// The serial port a device tree names (a raw payload's handoff).
+func treeConsole(_ address: UInt64) -> Console {
   let header = PhysicalBytes(base: address, count: 8)
   let treeBytes =
     UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
     | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
-  return socDeviceWindow(PhysicalBytes(base: address, count: treeBytes), compatible: "arm,pl011")?
-    .base
+  return Console(PhysicalBytes(base: address, count: treeBytes))
 }
 
 /// The PL011 that ACPI's SPCR names as the console (the UEFI application's
@@ -77,7 +146,7 @@ func tableConsoleBase(rsdp: UInt64) -> UInt64? {
 
 @_cdecl("boottest_main")
 public func bootTestMain(
-  _ tbib: UInt64, _ currentEL: UInt64, _ sctlr: UInt64, _ daif: UInt64,
+  _ tbib: UInt64, _ entry0: UInt64, _ entry1: UInt64, _ entry2: UInt64,
   _ physicalBase: UInt64, _ slidBase: UInt64
 ) -> Never {
   // Without a block there is no firmware description and so no console to
@@ -88,9 +157,9 @@ public func bootTestMain(
   let block = bytes(tbib, 4096)
   for index in 0..<4096 { _ = acceptBootByte(&decoder, byte: block[index]) }
   guard let claimed = decoder.decoded else { stopProcessor() }
-  let console = Console(
-    base: claimed.deviceTree != 0
-      ? treeConsoleBase(claimed.deviceTree) : tableConsoleBase(rsdp: claimed.rsdp))
+  let console =
+    claimed.deviceTree != 0
+    ? treeConsole(claimed.deviceTree) : Console(base: tableConsoleBase(rsdp: claimed.rsdp))
   console.line("boot-test kernel: entered")
 
   var failures = 0
@@ -107,14 +176,15 @@ public func bootTestMain(
     console.line("")
   }
 
-  check((currentEL >> 2) & 3 == 2, "entered at EL2")
-  check(sctlr & 1 == 0, "MMU off")
-  check(daif & 0x3c0 == 0x3c0, "interrupts masked")
+  for index in 0..<entryConditions {
+    let condition = entryCondition(index, entry0, entry1, entry2)
+    check(condition.0, condition.1)
+  }
 
   let info = readHandoff(
     block: block, at: tbib, map: bytes(claimed.mapAddress, claimed.mapCount * 32),
     at: claimed.mapAddress)
-  check(info != nil, "x0 is a boot information block the kernel reader accepts")
+  check(info != nil, "the entry register names a boot information block the kernel reader accepts")
   if info == nil {
     // What the reader refused, for whoever has to find out why.
     value("block", tbib)
@@ -153,17 +223,9 @@ public func bootTestMain(
     console.line("")
   }
 
-  // PSCI AFFINITY_INFO: 0 on, 1 off, 2 pending; an absent CPU is an error
-  // code. Section 6.6 has every CPU but this one off.
-  let own = ownHardwareID() & 0xff_00ff_ffff
-  var held: UInt64 = 0
-  var running: UInt64 = 0
-  for candidate in UInt64(0)..<64 where candidate != own {
-    let state = secureMonitorCall(0xc400_0004, candidate, 0, 0)
-    if state == 1 { held += 1 } else if state == 0 || state == 2 { running += 1 }
-  }
-  value("held-cpus", held)
-  check(running == 0, "every other CPU held by PSCI")
+  let others = otherProcessors(entry2)
+  value("held-cpus", others.held)
+  check(others.running == 0, otherProcessorsHeld)
 
   console.line(failures == 0 ? "BOOT-TEST PASS" : "BOOT-TEST FAIL")
   powerOff()

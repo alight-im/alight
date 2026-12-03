@@ -11,7 +11,8 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"),
-    .package(path: "../tarwin-syscall"),
+    .package(path: "../tarwin-syscall"), .package(path: "../tarboot"),
+    .package(path: "../tarwin-image"),
   ],
   targets: [
     .target(name: "AndroidWire"),
@@ -29,12 +30,22 @@ let package = Package(
     // cloud-init seed builder. Kept out of TVMM so the device models stay
     // Foundation-free for the kernel profile.
     .target(name: "TVMMHost"),
+    // A Tessera guest's direct boot: the kernel image placed and relocated
+    // by tarboot's loader, and the machine's extents laid out around it.
+    .target(
+      name: "TVMMTarwin",
+      dependencies: [
+        "TVMM", .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinImage", package: "tarwin-image"),
+      ]),
     // tvmm on a Linux host: the §23.3 call gate answered by KVM, and the
     // embedder that gives the machine runtime memory, threads and devices.
     .target(
       name: "TVMMLinux",
       dependencies: [
-        "TVMM", "TVMMHost", .product(name: "TarwinABI", package: "tarwin-syscall"),
+        "TVMM", "TVMMHost", "TVMMTarwin", .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
     // `Sources/tvmm` would collide with `Sources/TVMM` on case-insensitive
@@ -44,7 +55,7 @@ let package = Package(
     .testTarget(
       name: "TVMMTests",
       dependencies: [
-        "TVMM", "AndroidAgent", "AndroidWire", "TVMMHost", "TVMMLinux",
+        "TVMM", "AndroidAgent", "AndroidWire", "TVMMHost", "TVMMLinux", "TVMMTarwin",
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ],

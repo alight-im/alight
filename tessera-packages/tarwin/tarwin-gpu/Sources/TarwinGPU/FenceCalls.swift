@@ -203,6 +203,19 @@ public struct KernelFences: @unchecked Sendable {
   /// Fences that exist: created and not yet recycled.
   public var count: Int { s.state.pointee.live.load(ordering: .acquiring) }
 
+  /// How many fences the pool holds at most, and how many device slots it
+  /// keeps a chain for.
+  public var capacity: Int { s.slots.count }
+  public var ownerCount: Int { s.owners.count }
+  /// How many thread slots can sleep.
+  public var threadCount: Int { s.sleeps.count }
+  /// The pool slot of a fence's header, or nil when the header is not in the
+  /// pool's storage. The address is compared, never followed.
+  public func index(of header: UnsafePointer<ObjectHeader>) -> Int? { slot(of: header) }
+  /// The header stored in pool slot `index`, which the caller knows to be
+  /// below `capacity`.
+  public func header(at index: Int) -> UnsafePointer<ObjectHeader> { header(index) }
+
   private func slot(of header: UnsafePointer<ObjectHeader>) -> Int? {
     let first = UInt(bitPattern: s.headers.baseAddress!), at = UInt(bitPattern: header)
     let stride = UInt(MemoryLayout<ObjectHeader>.stride)

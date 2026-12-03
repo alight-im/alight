@@ -29,6 +29,6 @@ SECTIONS
   ASSERT(_start == 0x4000, "Entry.S computes the image base from _start at 0x4000")
   /DISCARD/ : {
     *(.comment) *(.note .note.*) *(.eh_frame .eh_frame_hdr) *(.interp) *(.swift_modhash)
-    *(.ARM.attributes)
+    *(.ARM.attributes) *(.riscv.attributes)
   }
 }

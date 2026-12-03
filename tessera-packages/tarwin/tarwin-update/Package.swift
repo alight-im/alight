@@ -7,10 +7,12 @@ let package = Package(
   products: [
     .library(name: "TarwinUpdate", targets: ["TarwinUpdate"]),
     .library(name: "TarwinUpdateAuthority", targets: ["TarwinUpdateAuthority"]),
+    .library(name: "TarwinUpdateHosted", targets: ["TarwinUpdateHosted"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
     .package(path: "../tarboot"), .package(path: "../tarwin-security"),
+    .package(path: "../tarwin-arch-hosted"),
   ],
   targets: [
     .target(
@@ -24,6 +26,14 @@ let package = Package(
         .product(name: "KCore", package: "kcore"), .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
+    // Hosted: soft reboot on the hosted machine, and its arrival.
+    .target(
+      name: "TarwinUpdateHosted",
+      dependencies: [
+        "TarwinUpdate", "TarwinUpdateAuthority",
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+      ]),
     // Hosted: signs a train with a platform key.
     .target(
       name: "TarwinTrainSigning",
@@ -35,7 +45,8 @@ let package = Package(
     .executableTarget(
       name: "tarwin-update-bench",
       dependencies: [
-        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
+        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"), .product(name: "TarwinBoot", package: "tarwin-boot")]),
     // Hosted: reads the generated system-call table and digests it.
@@ -57,6 +68,8 @@ let package = Package(
       name: "TarwinUpdateTests",
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
+        "TarwinUpdateHosted",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
