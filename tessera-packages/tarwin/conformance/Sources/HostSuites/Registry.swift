@@ -1265,6 +1265,35 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.aarch64.cache-maintenance", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/CacheMaintenanceProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.system-reset", suite: "power",
+    path: "tarwin-arch-aarch64/tests/SystemResetProbe/run.sh",
+    relatedCases: ["boot.soft-reboot"],
+    additionalSuites: ["platform", "boot-update"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.user-counter", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/UserCounterProbe/run.sh",
+    relatedCases: ["trace.monotonic"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.user-guarded-control", suite: "security",
+    path: "tarwin-arch-aarch64/tests/UserGuardedControlProbe/run.sh",
+    relatedCases: ["security.control-flow"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.hardware-access", suite: "memory",
+    path: "tarwin-arch-aarch64/tests/HardwareAccessProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.rv64.guest-entry", suite: "hypervisor",
     path: "tarwin-arch-rv64/tests/GuestEntryProbe/run.sh",
     relatedCases: ["hv.hs-gstage"],
@@ -1382,6 +1411,42 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.x64.user-control-flow", suite: "security",
+    path: "tarwin-arch-x64/tests/UserControlFlowProbe/run.sh",
+    relatedCases: ["security.control-flow", "security.shadow-stack"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.apx-context", suite: "scheduling",
+    path: "tarwin-arch-x64/tests/APXContextProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point", "sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.processor-admission", suite: "security",
+    path: "tarwin-arch-x64/tests/ProcessorAdmissionProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.supervisor-protection-keys", suite: "security",
+    path: "tarwin-arch-x64/tests/SupervisorProtectionKeysProbe/run.sh",
+    relatedCases: ["security.gated-writer"],
+    additionalSuites: ["platform", "memory"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.user-protection-keys", suite: "security",
+    path: "tarwin-arch-x64/tests/UserProtectionKeysProbe/run.sh",
+    relatedCases: ["security.user-memory"],
+    additionalSuites: ["platform", "memory"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.amx-lazy-state", suite: "scheduling",
+    path: "tarwin-arch-x64/tests/AMXLazyStateProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point", "sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.boot.firmware", suite: "boot-update",
     path: "tarboot/tests/FirmwareProbe/run.sh",
     relatedCases: ["boot.ab-fallback", "boot.rollback", "security.measured-firmware"],
@@ -1395,6 +1460,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.boot.rv64-transfer", suite: "boot-update",
     path: "tarboot/tests/RV64TransferProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu], takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "probe.boot.aarch64-transfer", suite: "boot-update",
+    path: "tarboot/tests/AArch64TransferProbe/run.sh",
     relatedCases: ["security.cpu-admission"],
     additionalSuites: ["platform"],
     requirements: [.qemu], takesWorkDirectory: true),
@@ -1569,8 +1640,46 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.rv64.cache-maintenance", suite: "platform",
+    path: "tarwin-arch-rv64/tests/CacheMaintenanceProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.instruction-cache", suite: "platform",
+    path: "tarwin-arch-rv64/tests/InstructionCacheProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.cache-zero", suite: "platform",
+    path: "tarwin-arch-rv64/tests/CacheZeroProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.system-reset", suite: "power",
+    path: "tarwin-arch-rv64/tests/SystemResetProbe/run.sh",
+    relatedCases: ["boot.soft-reboot"],
+    additionalSuites: ["platform", "boot-update"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.timer-counter", suite: "scheduling",
+    path: "tarwin-arch-rv64/tests/TimerCounterProbe/run.sh",
+    relatedCases: ["trace.monotonic"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.stage-two-invalidation", suite: "hypervisor",
+    path: "tarwin-arch-rv64/tests/StageTwoInvalidationProbe/run.sh",
+    relatedCases: ["hv.hs-gstage"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.trace.aarch64-counters", suite: "probes",
     path: "tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh",
+    relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.trace.rv64-counters", suite: "probes",
+    path: "tarwin-trace/counters/tests/Rv64CounterProbe/run.sh",
     relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
@@ -2023,6 +2132,21 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.power.rv64-idle", suite: "power",
     path: "tarwin-power/power-ports/tests/Rv64IdleProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.power.x64-mwait-idle", suite: "power",
+    path: "tarwin-power/power-ports/tests/MwaitIdleProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.power.aarch64-performance", suite: "power",
+    path: "tarwin-power/power-ports/tests/Aarch64PerformanceProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.power.rv64-performance", suite: "power",
+    path: "tarwin-power/power-ports/tests/Rv64PerformanceProbe/run.sh",
     relatedCases: ["power.10000-cycles", "power.wake"],
     additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
 ]
