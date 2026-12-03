@@ -9,7 +9,8 @@
 # Output: <output-directory>/tarwin-kernel-<arch>.elf  (intermediate link)
 #         <output-directory>/tarwin-kernel-<arch>.img  (unsigned kernel image)
 #
-# Tools are found on PATH (SWIFTC, CLANG and LLD override them). Objects are
+# Tools are found on PATH (SWIFTC, CLANG and LLD override them;
+# TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name built tools). Objects are
 # reused when no source of their module or of an earlier module changed.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -211,6 +212,31 @@ echo "LINK $arch"
     --no-undefined --no-allow-shlib-undefined --build-id=none \
     --defsym PAGE="$page" -e "$entry" -T "$here/kernel.ld" \
     "$obj/Entry.o" $objects -o "$out/tarwin-kernel-$arch.elf"
+
+# Tarwin §8.3: the deepest call path of the linked image, from every entry
+# the processor or the entry assembly gives control to, may use at most 80%
+# of a kernel stack (TARWIN-K0002). The architecture package's tool reads
+# frames and calls from the image itself; what the instructions cannot state
+# is in the entry assembly's annotation file and in the composition's, and
+# an indirect call, an unbounded cycle or an annotation naming a symbol the
+# image lacks fails the build as an over-deep path does.
+if [ -f "$here/stack-depth-$arch.annotations" ]; then
+    echo "STACK $arch"
+    depth=${TARWIN_STACK_DEPTH:-}
+    if [ -z "$depth" ]; then
+        "$nice" -n 10 swift build -j 2 --package-path "$tarwin/$archdir" \
+            --product "tarwin-stack-depth-$arch" >&2
+        depth="$(swift build --package-path "$tarwin/$archdir" --show-bin-path)/tarwin-stack-depth-$arch"
+    fi
+    cat "$tarwin/$archdir/Sources/${archmodule}Asm/stack-depth.annotations" \
+        "$here/stack-depth-$arch.annotations" > "$obj/stack-depth.annotations"
+    "$depth" "$out/tarwin-kernel-$arch.elf" --annotations "$obj/stack-depth.annotations"
+else
+    # The composition has stated its stack facts for aarch64 only: the x64
+    # and rv64 tools do not yet prove the compiler's jump tables from the
+    # image, so they cannot certify a whole kernel.
+    echo "build-kernel: $arch stack depth NOT CHECKED (TARWIN-K0002): no stack-depth-$arch.annotations" >&2
+fi
 
 # Indirect-branch tracking runs without NOTRACK: an untracked indirect jump
 # anywhere in the image would be a control-protection fault when taken.

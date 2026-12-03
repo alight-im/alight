@@ -4,25 +4,50 @@ import PackageDescription
 let package = Package(
   name: "TarwinUpdate",
   platforms: [.macOS(.v26)],
-  products: [.library(name: "TarwinUpdate", targets: ["TarwinUpdate"])],
+  products: [
+    .library(name: "TarwinUpdate", targets: ["TarwinUpdate"]),
+    .library(name: "TarwinUpdateAuthority", targets: ["TarwinUpdateAuthority"]),
+  ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
-    .package(path: "../tarboot"),
+    .package(path: "../tarboot"), .package(path: "../tarwin-security"),
   ],
   targets: [
     .target(
       name: "TarwinUpdate",
       dependencies: [.product(name: "TarwinBoot", package: "tarwin-boot")]),
+    // The platform's `TrainAuthority`: `tarboot`'s own verification.
+    .target(
+      name: "TarwinUpdateAuthority",
+      dependencies: [
+        "TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "KCore", package: "kcore"), .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ]),
+    // Hosted: signs a train with a platform key.
+    .target(
+      name: "TarwinTrainSigning",
+      dependencies: [
+        "TarwinUpdate", "TarwinUpdateAuthority", .product(name: "KCore", package: "kcore"),
+        .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ]),
     .executableTarget(
       name: "tarwin-update-bench",
-      dependencies: ["TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot")]),
+      dependencies: [
+        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
+        .product(name: "TarbootSet", package: "tarboot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"), .product(name: "TarwinBoot", package: "tarwin-boot")]),
     .executableTarget(
       name: "tarwin-changes-check",
       dependencies: ["TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot")]),
     .testTarget(
       name: "TarwinUpdateTests",
       dependencies: [
-        "TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot"),
+        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
+        .product(name: "TarbootSet", package: "tarboot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TRFS", package: "trfs"), .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinFAT", package: "trfs"), .product(name: "Tarboot", package: "tarboot"),
       ],

@@ -36,6 +36,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinSched tarwin-sched/Sources/TarwinSched
     compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
     compile_module TarwinIPCChannels tarwin-ipc/Sources/TarwinIPCChannels
+    compile_module TarwinIPCObservers tarwin-ipc/Sources/TarwinIPCObservers
     compile_module TarwinObjectCalls tarwin-syscall/providers/Sources/TarwinObjectCalls
     compile_module TarwinSyncCalls tarwin-syscall/providers/Sources/TarwinSyncCalls
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls

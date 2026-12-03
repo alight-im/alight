@@ -23,6 +23,8 @@ is a generic protocol.
 | `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, and the routine that copies it to its page. |
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
+| `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
+| `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. |
 | `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
 | `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads, verifies, measures and enters the kernel of a boot set, which checks how it was entered. |
@@ -46,7 +48,8 @@ nice -n 10 swift run -j 2 tarwin-changes-check 26.11.1
 
 The library also compiles freestanding for the three reference ISAs with the
 flags of `../conformance/check-embedded.sh` (Embedded Swift, `-no-allocations`),
-after `KCore` and `TarwinBoot`.
+after `KCore` and `TarwinBoot`; `TarwinUpdateAuthority` does too, after
+`TarwinSecurity`, `Tarboot` and `TarwinUpdate`.
 
 `tests/SoftRebootProbe/run.sh [aarch64] [x64] [rv64]` builds both kernels as
 kernel code and runs the soft reboot under QEMU (needs `clang`, `ld.lld`,

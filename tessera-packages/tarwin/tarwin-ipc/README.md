@@ -75,6 +75,28 @@ sh check-embedded.sh
 read, both closes) through the calls with 16 and with 16,384 other channels
 open, and fails when the second costs more.
 
+## The kernel's ports
+
+`KernelPortSpace` and `KernelPortContext`, in the same package, do for
+completion ports what the two types above do for channels: a fixed pool, a
+port found by header address or koid, deferred close, slots reused after the
+read epoch. `PortCalls` and `PortWaitCalls` compose over the context, with
+`waiter()` as the wait scheduler. A thread sleeping in `Port.wait` is
+cancelled when the name it waits through is closed, and each completion
+wakes one sleeper, the longest waiting. The kernel's machine conforms to
+`PortCallMachine`, which is how the owners of the operations that complete
+on ports are reached. Ring-backed ports are not created through this
+context yet.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.PortSpaceTests'
+```
+
+`PortSpaceBenchmarkTests` measures a port's whole life (create, post, wait,
+close) and a post and wait on a standing port with 16 and with 16,384 other
+ports open, and fails when the second costs more.
+
 ## Checking a change
 
 Run the tests of what you changed, with capped parallelism:

@@ -50,7 +50,9 @@ public enum SplitPortEnterCalls {
       case .error(let code): return .completed(enterError(code))
       case .ready: return .completed(CallResult())
       case .wouldSleep:
-        guard let ticket = scheduler.enrollWaiter(on: entry.header, deadline: deadline, now: now)
+        guard
+          let ticket = scheduler.enrollWaiter(
+            named: name, on: entry.header, deadline: deadline, now: now)
         else { return .completed(enterError(30)) }
         return .blocked(ticket)
       }

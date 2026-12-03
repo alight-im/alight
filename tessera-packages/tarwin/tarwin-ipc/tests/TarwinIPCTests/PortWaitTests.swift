@@ -129,6 +129,8 @@ private final class WaitScheduler: PortWaitScheduler {
     if end == .woken { beforeWake?() }
     return end
   }
+  var passed: [Ticket] = []
+  func passWake(_ ticket: Ticket) { passed.append(ticket) }
 }
 
 final class PortWaitTests: XCTestCase {
@@ -243,6 +245,34 @@ final class PortWaitTests: XCTestCase {
     XCTAssertEqual(result.first, 1)
     XCTAssertEqual(out.u64(0), 91)
     XCTAssertEqual(scheduler.parked.count, 1)
+    XCTAssertTrue(scheduler.passed.isEmpty)
+  }
+
+  /// A waiter woken for a completion that then fails without taking it hands
+  /// the wake on, so the completion is not left to sleeping waiters.
+  func testAWokenWaiterThatTakesNothingPassesTheWakeOn() {
+    let f = WaitPortFixture()
+    let out = WaitOutput()
+    let scheduler = WaitScheduler()
+    let name = f.publishedPort()
+    scheduler.beforeWake = {
+      f.post(key: 92)
+      out.permit = false
+    }
+    var provider = PortWaitCalls(space: f, memory: out, scheduler: scheduler)
+    let result = [name, 0x4000, 1, UInt64.max].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.portWait, words: $0)
+    }
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertEqual(scheduler.passed, scheduler.parked)
+    // The completion is still the port's.
+    out.permit = true
+    scheduler.beforeWake = nil
+    let again = [name, 0x4000, 1, UInt64(0)].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.portWait, words: $0)
+    }
+    XCTAssertEqual(again.first, 1)
+    XCTAssertEqual(out.u64(0), 92)
   }
 
   func testParkTerminalResultsAndEnrollmentLimit() {

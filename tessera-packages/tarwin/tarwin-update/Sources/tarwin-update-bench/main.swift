@@ -1,5 +1,10 @@
+import enum Tarboot.BootSignerClass
+import TarbootSet
 import TarwinBoot
+import struct TarwinSecurity.RevocationWireList
+import TarwinTrainSigning
 import TarwinUpdate
+import TarwinUpdateAuthority
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
 // at two sizes, so growth with data shows directly: per-byte and
@@ -502,4 +507,73 @@ for (megabytes, volume, others) in [(4, 64, 0), (64, 1024, 0), (64, 1024, 20_000
   }
   scratch.deallocate()
   image.deallocate()
+}
+
+// The platform authority (UP-029): the manifest check is a fixed cost, and
+// authenticating a boot set costs with its bytes and nothing else.
+struct BenchRoots: EnrolledSigningRoots {
+  let root: [UInt8]
+  func signerClass(ofRoot candidate: UnsafeRawBufferPointer) -> BootSignerClass? {
+    candidate.elementsEqual(root) ? .tesseraRelease : nil
+  }
+}
+
+do {
+  let signer = TrainSigningIdentity(
+    rootSeed: [UInt8](repeating: 1, count: 32), ed25519Seed: [UInt8](repeating: 2, count: 32),
+    mldsa65Seed: [UInt8](repeating: 3, count: 32), rootName: "Bench root",
+    signerName: "Bench signer", serial: [9], notBefore: 1_799_000_000, notAfter: 1_801_000_000)!
+  var revocations = [UInt8](repeating: 0, count: 20)
+  revocations.replaceSubrange(0..<7, with: [0x54, 0x52, 0x56, 0x31, 26, 11, 1])
+  let driver = Array("drivers/nvme".utf8)
+  let manifestBytes = [UInt8](repeating: 0x33, count: trainManifestBytes)
+  let manifestSignature = signer.sign(manifest: manifestBytes)!
+  let work = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: platformTrainAuthorityWorkBytes(signatureBytes: manifestSignature.count),
+    alignment: 8)
+  revocations.withUnsafeBytes { list in
+    driver.withUnsafeBytes { name in
+      withUnsafePointer(to: name) { names in
+        let authority = PlatformTrainAuthority(
+          roots: BenchRoots(root: signer.root), trust: .certified,
+          revocations: RevocationWireList(list)!, now: 1_800_000_000, securityFloor: 0,
+          bootDrivers: UnsafeBufferPointer(start: names, count: 1), work: work)!
+        measure("platform authority: manifest signature", units: 1, unit: "manifest") {
+          let ok = manifestBytes.withUnsafeBytes { manifest in
+            manifestSignature.withUnsafeBytes {
+              authority.manifestAuthentic(manifest, signature: $0)
+            }
+          }
+          precondition(ok)
+          return 1
+        }
+        for megabytes in [4, 64] {
+          let configuration = Array(
+            "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":3,\"slot\":\"B\"}".utf8)
+          let archive = try! packBootSetArchive([
+            BootSetMember(
+              path: "kernel",
+              bytes: (0..<megabytes << 20).map { UInt8(truncatingIfNeeded: $0 &* 13) }),
+            BootSetMember(path: "boot.json", bytes: configuration),
+            BootSetMember(path: "tessera.init", bytes: [1]),
+            BootSetMember(path: "devicekit.manager", bytes: [2]),
+            BootSetMember(path: "LibTessera", bytes: [3]),
+            BootSetMember(path: "system.trfs.root", bytes: [UInt8](repeating: 7, count: 32)),
+            BootSetMember(path: "drivers/nvme", bytes: [4]),
+          ])
+          let signature = signer.sign(bootSet: archive)!
+          measure("platform authority: boot set \(megabytes) MiB", units: megabytes, unit: "MiB") {
+            let claims = archive.withUnsafeBytes { archive in
+              signature.withUnsafeBytes {
+                authority.authenticateBootSet(BootSetObjects(archive: archive, signature: $0))
+              }
+            }
+            precondition(claims?.slot == .b)
+            return claims!.securityVersion
+          }
+        }
+      }
+    }
+  }
+  work.deallocate()
 }

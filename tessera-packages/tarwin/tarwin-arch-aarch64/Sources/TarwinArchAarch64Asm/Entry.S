@@ -104,6 +104,7 @@ tarwin_aarch64_pac_key_storage:
 .section .text.tarwin_entry, "ax", %progbits
 .balign 16
 .globl tarwin_aarch64_kernel_entry
+.type tarwin_aarch64_kernel_entry, %function
 tarwin_aarch64_kernel_entry:
     bti c
     /* Section 6.6 is a state contract, not a hint.  Validate every part the
@@ -262,6 +263,7 @@ tarwin_aarch64_install_cfi:
  */
 .balign 16
 .globl tarwin_aarch64_secondary_entry
+.type tarwin_aarch64_secondary_entry, %function
 tarwin_aarch64_secondary_entry:
     bti c
     msr daifset, #0xf

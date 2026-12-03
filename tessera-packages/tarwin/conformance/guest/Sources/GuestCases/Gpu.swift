@@ -902,9 +902,255 @@ private func fenceAcrossProcessors(_ context: inout CaseContext) {
   storage.free()
 }
 
+// The fence system calls. The waiters are threads blocked on other
+// processors in `Fence.wait`, entered in register form through the call
+// provider; this processor is the driver, in `Fence.signal`, and the device
+// layer revoking the driver's slot. The scheduler behind the calls is the
+// one this image has: a blocked thread keeps its processor and leaves the
+// wait only when the pool names it ready.
+private let fenceCallBlocked = UnsafeMutableBufferPointer<KernelAtomicUInt32>.allocate(
+  capacity: 64)
+private let fenceCallBoost = KernelAtomicUInt32(0)
+private let fenceCallDestroyed = KernelAtomicUInt32(0)
+
+private struct GuestFenceMachine: FenceMachine {
+  let fences: KernelFences
+  let threadSlot: Int
+  let waitPriority: UInt32
+  func critical<R>(_ body: () -> R) -> R { body() }
+  func withHandleEpoch<R: ~Copyable>(_ body: () -> R) -> R { body() }
+  func blocked(thread slot: Int) { fenceCallBlocked[slot].storeRelease(1) }
+  func ready(thread slot: Int) { fenceCallBlocked[slot].storeRelease(0) }
+  func donate(fence koid: UInt64, priority: UInt32) { fenceCallBoost.storeRelease(priority) }
+  func park(thread slot: Int) {
+    while fenceCallBlocked[slot].loadAcquire() != 0 { guestRelax() }
+  }
+  func retire(_ header: UnsafePointer<ObjectHeader>) {
+    if fences.destroyed(header, machine: self), fences.recycle(header, machine: self) {
+      _ = fenceCallDestroyed.wrappingAddRelease(1)
+    }
+  }
+}
+
+private func fenceCallsAcrossProcessors(_ context: inout CaseContext) {
+  let waiters = context.actors &- 1
+  guard waiters >= 1, context.actors <= fenceCallBlocked.count else {
+    return context.fail("a blocked waiter needs a second processor")
+  }
+  let ids = UnsafeMutablePointer<KoidSource>.allocate(capacity: 1)
+  ids.initialize(to: KoidSource())
+  let state = UnsafeMutablePointer<FencePoolState>.allocate(capacity: 1)
+  let slots = UnsafeMutableBufferPointer<FenceSlot>.allocate(capacity: 2)
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 2)
+  var perFence = 2
+  while perFence < waiters { perFence &*= 2 }
+  let waits = UnsafeMutableBufferPointer<FenceWait>.allocate(capacity: 2 &* perFence)
+  let priorities = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2 &* perFence)
+  let index = UnsafeMutableBufferPointer<FenceWaitIndex>.allocate(capacity: 4 &* perFence)
+  let owners = UnsafeMutableBufferPointer<FenceOwner>.allocate(capacity: 1)
+  var threads = 2
+  while threads < context.actors { threads &*= 2 }
+  let sleeps = UnsafeMutableBufferPointer<FenceSleep>.allocate(capacity: threads)
+  let sleepIndex = UnsafeMutableBufferPointer<Int>.allocate(capacity: 2 &* threads)
+  let word = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
+  word.initialize(to: Atomic(0))
+  let driverCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+  let clientCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+  let status = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: context.actors)
+  let shown = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: context.actors)
+  var slot = 0
+  while slot < fenceCallBlocked.count {
+    (fenceCallBlocked.baseAddress! + slot).initialize(to: KernelAtomicUInt32(0))
+    slot &+= 1
+  }
+  fenceCallBoost.storeRelease(0)
+  fenceCallDestroyed.storeRelease(0)
+  defer {
+    driverCells.deinitialize()
+    driverCells.deallocate()
+    clientCells.deinitialize()
+    clientCells.deallocate()
+    status.deallocate()
+    shown.deallocate()
+    word.deallocate()
+    sleepIndex.deallocate()
+    sleeps.deallocate()
+    owners.deallocate()
+    index.deallocate()
+    priorities.deallocate()
+    waits.deallocate()
+    headers.deallocate()
+    slots.deallocate()
+    state.deallocate()
+    ids.deallocate()
+  }
+  guard
+    let fences = KernelFences(
+      koids: ids,
+      storage: FencePoolStorage(
+        state: state, slots: slots, headers: headers, waiters: waits, priorities: priorities,
+        waiterIndex: index, owners: owners, sleeps: sleeps, sleepIndex: sleepIndex)),
+    var driver = HandleTable(storage: driverCells, salt: 29),
+    var client = HandleTable(storage: clientCells, salt: 31)
+  else { return context.fail("the fence pool could not be built") }
+  let me = GuestFenceMachine(fences: fences, threadSlot: 0, waitPriority: 0)
+  guard fences.open(owner: 0, machine: me),
+    let header = fences.create(
+      owner: 0, job: 2, rights: 195, word: word, initialValue: 0, machine: me),
+    let signalName = installed(driver.install(header, rights: 195)),
+    let waitName = installed(client.install(header, rights: 128))
+  else { return context.fail("the driver's fence could not be made") }
+  context.expect(header.pointee.release() == .stillLive, "the handles hold the fence")
+  let driverView = driver.reader
+  let clientView = client.reader
+
+  /// One system call in register form, as the dispatcher delivers it.
+  func call(_ number: UInt64, _ name: UInt64, _ value: UInt64, _ view: HandleReadView, actor: Int)
+    -> UInt64
+  {
+    var calls = FenceCalls(
+      KernelFenceContext(
+        fences: fences, table: view,
+        machine: GuestFenceMachine(
+          fences: fences, threadSlot: actor, waitPriority: UInt32(actor))))
+    guard calls.argumentCount(for: number) == 2 else { return .max }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+    defer { words.deallocate() }
+    words[0] = name
+    words[1] = value
+    return calls.invoke(number: number, words: UnsafeBufferPointer(words)).status
+  }
+  func code(_ status: UInt64) -> UInt32 { UInt32(truncatingIfNeeded: status) }
+
+  context.expect(
+    code(call(TarwinCall.fenceSignal, waitName, 5, clientView, actor: 0)) == 4
+      && word.pointee.load(ordering: .acquiring) == 0,
+    "a client holding only Wait cannot signal the driver's fence")
+  context.expect(
+    call(TarwinCall.fenceWait, waitName, 0, clientView, actor: 0) == 0,
+    "a wait for a value already reached returns without sleeping")
+
+  let rounds = 200
+  var round = 0
+  var base: UInt64 = 0
+  var signalled = true
+  var ordered = true
+  var donated = true
+  var cancelled = true
+  var removed = true
+  var broken = false
+  while round < rounds, !broken {
+    let final = round == rounds &- 1
+    let roundBase = base
+    slot = 0
+    while slot < context.actors {
+      status[slot] = .max
+      shown[slot] = 0
+      slot &+= 1
+    }
+    guestConcurrently(actors: context.actors) { actor in
+      if actor != 0 {
+        // A client thread: blocked in the call until its value is signalled,
+        // its wait cancelled or the driver's slot revoked.
+        let target = roundBase &+ UInt64(actor) &* 10
+        let result = call(TarwinCall.fenceWait, waitName, target, clientView, actor: actor)
+        shown[actor] = word.pointee.load(ordering: .acquiring)
+        status[actor] = result
+        return
+      }
+      var w = 1
+      while w <= waiters {
+        if !spin({ fences.sleeping(thread: w) }) {
+          broken = true
+          return
+        }
+        w &+= 1
+      }
+      if !spin({ fenceCallBoost.loadAcquire() == UInt32(waiters) }) { donated = false }
+      var cancelSlot = -1
+      if waiters >= 3 {
+        cancelSlot = waiters
+        if !fences.cancel(thread: cancelSlot, machine: me) { cancelled = false }
+        if fenceCallBoost.loadAcquire() != UInt32(waiters &- 1) { donated = false }
+      }
+      let keep = final && waiters >= 2 ? (cancelSlot < 0 ? waiters : waiters &- 1) : -1
+      w = 1
+      while w <= waiters {
+        if w == cancelSlot || w == keep {
+          w &+= 1
+          continue
+        }
+        let value = roundBase &+ UInt64(w) &* 10
+        // One below the target wakes nobody new.
+        let early = call(TarwinCall.fenceSignal, signalName, value &- 1, driverView, actor: 0)
+        let stillAsleep = fences.sleeping(thread: w)
+        let reply = call(TarwinCall.fenceSignal, signalName, value, driverView, actor: 0)
+        var later = w &+ 1
+        while later <= waiters {
+          if later != cancelSlot, !fences.sleeping(thread: later) { ordered = false }
+          later &+= 1
+        }
+        if early != 0 || !stillAsleep || reply != 0 || fences.sleeping(thread: w) {
+          signalled = false
+        }
+        w &+= 1
+      }
+      if keep >= 0 {
+        // The driver's slot is revoked with a client still blocked.
+        fences.disconnect(owner: 0, machine: me)
+      }
+    }
+    var w = 1
+    while w <= waiters {
+      let expected: UInt32 =
+        waiters >= 3 && w == waiters
+        ? 26 : (final && waiters >= 2 && w == (waiters >= 3 ? waiters &- 1 : waiters) ? 70 : 0)
+      if expected == 26 {
+        if code(status[w]) != 26 { cancelled = false }
+      } else if expected == 70 {
+        if code(status[w]) != 70 { removed = false }
+      } else if status[w] != 0 || shown[w] < roundBase &+ UInt64(w) &* 10 {
+        signalled = false
+      }
+      w &+= 1
+    }
+    base = roundBase &+ UInt64(waiters &+ 1) &* 10
+    round &+= 1
+  }
+  context.expect(!broken && round == rounds, "every round of blocked calls ran")
+  context.expect(
+    signalled,
+    "a thread blocked in Fence.wait returns success at its value, not before, with the word there")
+  context.expect(ordered, "a Fence.signal wakes no thread waiting for a later value")
+  context.expect(
+    donated, "the blocked callers' highest QoS reaches the driver's completion side")
+  context.expect(cancelled, "a cancelled Fence.wait returns Cancelled to its blocked thread")
+  context.expect(removed, "revoking the driver's slot returns DeviceLost to the blocked thread")
+  context.capture.note("threads blocked in Fence.wait on other processors", UInt64(waiters))
+  context.capture.note("rounds of blocked calls", UInt64(round))
+
+  if waiters < 2 { fences.disconnect(owner: 0, machine: me) }
+  context.expect(
+    code(call(TarwinCall.fenceWait, waitName, .max, clientView, actor: 0)) == 70
+      && code(call(TarwinCall.fenceSignal, signalName, .max, driverView, actor: 0)) == 70,
+    "after revocation the fence refuses both calls")
+  context.expect(
+    fences.create(owner: 0, job: 2, rights: 195, word: word, initialValue: 0, machine: me) == nil,
+    "a revoked slot makes no more fences")
+  context.expect(
+    client.close(waitName, retire: { me.retire($0) }) && fenceCallDestroyed.loadAcquire() == 0
+      && driver.close(signalName, retire: { me.retire($0) })
+      && fenceCallDestroyed.loadAcquire() == 1 && fences.count == 0,
+    "the fence is destroyed with its last handle, once, and its slot returns to the pool")
+  context.expect(
+    code(call(TarwinCall.fenceWait, waitName, 0, clientView, actor: 0)) == 2,
+    "a closed handle names no fence")
+}
+
 private func fences(_ context: inout CaseContext) {
   fenceExportAndLifetime(&context)
   fenceAcrossProcessors(&context)
+  fenceCallsAcrossProcessors(&context)
 }
 
 // MARK: - gpu.address-spaces
