@@ -25,6 +25,12 @@ public enum KernelBlockOperation: UInt8, Sendable {
   case flush = 3
   case discard = 4
   case writeZeroes = 5
+  /// A write that must be durable before it completes.
+  case forcedWrite = 6
+  /// A zone management command (open, close, finish, reset).
+  case zone = 7
+  /// A write that is applied entirely or not at all.
+  case atomicWrite = 8
 }
 public enum KernelNetworkDirection: UInt8, Sendable {
   case ingress = 1
@@ -35,8 +41,9 @@ public enum KernelEvent: Equatable, Sendable {
   /// The CPU stopped running `previousThread` and runs `nextThread`; zero is
   /// the CPU's idle thread. subject: next, value: previous.
   case contextSwitch(previousThread: UInt64, nextThread: UInt64)
-  /// `thread` became runnable. `wakerThread` is zero when an interrupt or a
-  /// timer woke it. subject: thread, value: waker.
+  /// `thread` became runnable. `wakerThread` is zero when no thread is
+  /// identified as the waker: an interrupt or a timer woke it, or the site
+  /// reporting the wake-up does not know. subject: thread, value: waker.
   case wakeUp(thread: UInt64, wakerThread: UInt64)
   /// subject: interrupt number, value: phase.
   case interrupt(number: UInt64, phase: KernelEventPhase)
@@ -211,6 +218,10 @@ public struct KernelTraceGate: ~Copyable, Sendable {
 
 public enum KernelTraceEmitResult: Equatable, Sendable {
   case disabled, invalid, wrongCPU, nonMonotonic, full, stored
+  /// The ring was already being written: by an interrupt that arrived inside
+  /// an emission on the same CPU, or by another CPU acting on this CPU's
+  /// queue. The event is counted as lost; the ring is untouched.
+  case reentered
 }
 
 extension KernelTraceProducer {

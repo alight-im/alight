@@ -180,6 +180,9 @@ public struct KernelTraceProducer: ~Copyable {
   public var capacity: UInt64 { producer.capacity }
   public var produced: UInt64 { producer.produced }
   public var dropped: UInt64 { producer.dropped }
+  /// Monotonic time of the newest record this ring holds; zero before the
+  /// first. No later record may carry an earlier time.
+  public var newestMonotonicNanos: UInt64 { newest }
 
   public init?(cpu: UInt64, capacity: UInt64) {
     guard cpu < 4096, capacity >= 64, capacity <= 65_536,

@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -8,7 +8,11 @@ let package = Package(
     .executable(name: "object-coverage", targets: ["object-coverage"]),
   ],
   targets: [
-    .target(name: "TarwinObject"),
+    .target(
+      name: "TarwinObject",
+      // Tarwin section 8.1 rule 1: every unsafe construct is written `unsafe`
+      // (decision OC-003); tests/check-kernel-profile.sh refuses a warning.
+      swiftSettings: [.strictMemorySafety()]),
     .target(name: "TarwinObjectCoverage", dependencies: ["TarwinObject"]),
     .executableTarget(name: "object-coverage", dependencies: ["TarwinObjectCoverage"]),
     .testTarget(

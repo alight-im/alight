@@ -80,7 +80,9 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         tarwin-block/Sources/TarwinBlockWire tarwin-block/Sources/TarwinBlock \
         tarwin-net/Sources/TarwinNetWire tarwin-net/Sources/TarwinNet \
         tarwin-gpu/Sources/TarwinGPU tarwin-power/Sources/TarwinPower \
-        trfs/Sources/TarwinFsWire trfs/Sources/TRFS trfs/Sources/TRFSBlock; do
+        trfs/Sources/TarwinFsWire trfs/Sources/TRFS trfs/Sources/TRFSBlock \
+        tarwin-trace/observe/Sources/TarwinObserve \
+        tarwin-trace/observe/Sources/TarwinObserveSites; do
         module=${path##*/}
         echo "COMPILE $target:$module"
         if ! compile "$@" -module-name "$module" -I "$dir" -emit-module -emit-module-path "$dir/$module.swiftmodule" \

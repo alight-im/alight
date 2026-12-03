@@ -178,6 +178,9 @@ private let exportedKernelEvents: [KernelEvent] = [
   .block(device: 2, request: 9, operation: .flush, phase: .request),
   .block(device: 2, request: 9, operation: .discard, phase: .request),
   .block(device: 2, request: 9, operation: .writeZeroes, phase: .request),
+  .block(device: 2, request: 9, operation: .forcedWrite, phase: .request),
+  .block(device: 2, request: 9, operation: .zone, phase: .request),
+  .block(device: 2, request: 9, operation: .atomicWrite, phase: .request),
   .network(interface: 1, direction: .ingress, transportProtocol: 6, byteCount: 1500),
   .network(interface: 1, direction: .egress, transportProtocol: 6, byteCount: 1500),
   .fenceSignal(fence: 8, status: 0),
@@ -230,4 +233,69 @@ private let exportedKernelEvents: [KernelEvent] = [
       return true
     }, releaseTail: { _ in Issue.record("advanced past a malformed kernel event") })
   #expect(result == .invalid && drain.consumed == 0)
+}
+
+// Section 28.2 end to end: kernel emit sites write the shared per-CPU ring
+// memory, and the trace service drains the mapped region to Perfetto packets
+// without any other channel between the two.
+@Test func eventsEmittedIntoSharedRingMemoryDrainToTheirPerfettoPackets() throws {
+  let bytes = try #require(KernelTraceRings.storageBytes(cpus: 2, capacity: 64))
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: Int(bytes), alignment: 4096)
+  defer { storage.deallocate() }
+  guard let rings = KernelTraceRings(storage: storage, cpus: 2, capacity: 64) else {
+    Issue.record("rings")
+    return
+  }
+  for kind in [TraceKind.contextSwitch, .block, .wake] { _ = rings.gate.set(kind, enabled: true) }
+  let emitted: [(UInt64, TraceKind, KernelEvent)] = [
+    (0, .wake, .wakeUp(thread: 8, wakerThread: 0)),
+    (1, .block, .block(device: 3, request: 70, operation: .atomicWrite, phase: .request)),
+    (0, .contextSwitch, .contextSwitch(previousThread: 0, nextThread: 8)),
+    (1, .block, .block(device: 3, request: 70, operation: .atomicWrite, phase: .completion)),
+    (1, .block, .block(device: 3, request: 71, operation: .zone, phase: .request)),
+    (1, .block, .block(device: 3, request: 72, operation: .forcedWrite, phase: .request)),
+  ]
+  var results = [KernelTraceEmitResult]()
+  for (index, (cpu, kind, event)) in emitted.enumerated() {
+    results.append(rings.emit(kind, cpu: cpu, at: { 5_000 + UInt64(index) }, event: { event }))
+  }
+  #expect(results.allSatisfy { $0 == .stored })
+  for cpu in 0..<2 as Range<UInt64> {
+    let region = rings.ringRegion(cpu: cpu)
+    let view = try #require(region.flatMap { KernelTraceRingView(mapping: $0) })
+    guard var drain = TraceDrain(source: .kernelCPU, capacity: view.capacity, track: 20 + cpu)
+    else {
+      Issue.record("drain")
+      return
+    }
+    var packets = [[UInt8]]()
+    while true {
+      let step = drain.stepKernel(
+        head: view.head(), copyByte: { view.copyByte($0, $1) },
+        sink: {
+          packets.append($0)
+          return true
+        }, releaseTail: { view.releaseTail($0) })
+      if step != .progress {
+        #expect(step == .empty)
+        break
+      }
+    }
+    var expected = [[UInt8]]()
+    for (index, (owner, _, event)) in emitted.enumerated() where owner == cpu {
+      let (name, fields) = kernelEventDescription(event)
+      expected.append(
+        perfettoEvent(
+          20 + cpu, 5_000 + UInt64(index), .instant, "kernel", name, 0, annotations: fields))
+    }
+    #expect(packets == expected)
+    // Everything drained was released back to the kernel.
+    let consumed = drain.consumed
+    #expect(consumed == view.head())
+  }
+  // The three block operations added for the block layer keep distinct names.
+  let names = [KernelBlockOperation.atomicWrite, .zone, .forcedWrite, .write].map {
+    kernelEventDescription(.block(device: 1, request: 1, operation: $0, phase: .request)).0
+  }
+  #expect(Set(names).count == 4)
 }

@@ -5,10 +5,12 @@ public enum HandleLayout {
   public static let lastGeneration: UInt64 = 0xf_ffff_ffff
 }
 
+@_semantics("tarwin.context.any")
 public func handleIndex(_ value: UInt64) -> UInt32 {
   return UInt32(value & HandleLayout.indexMask)
 }
 
+@_semantics("tarwin.context.any")
 public func objectKindAllocated(_ kind: UInt32) -> Bool {
   return (kind >= TarwinKind.port && kind <= TarwinKind.presence)
     || (kind >= TarwinKind.interrupt && kind <= TarwinKind.fence)
@@ -30,12 +32,14 @@ public struct HandleSlot {
   public internal(set) var rights: UInt64
   public internal(set) var kind: UInt32
 
+  @_semantics("tarwin.context.any")
   public func name(_ salt: UInt8, _ index: UInt32) -> UInt64 {
     if index >= HandleLayout.maximumSlots || koid == 0 { return 0 }
     if generation == 0 || generation > HandleLayout.lastGeneration { return 0 }
     return (UInt64(salt) << 56) | (generation << 20) | UInt64(index)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func install(
     _ newKoid: UInt64, _ newKind: UInt32, _ grant: UInt64, _ ceiling: UInt64
   ) -> Bool {
@@ -49,6 +53,7 @@ public struct HandleSlot {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public func check(
     _ value: UInt64, _ salt: UInt8, _ index: UInt32, _ expected: UInt32, _ need: UInt64
   ) -> HandleCheck {
@@ -60,6 +65,7 @@ public struct HandleSlot {
 
   // Returns the released object ID, to be dropped after publishing the
   // invalidation. The terminal generation retires rather than reviving a name.
+  @_semantics("tarwin.context.any")
   public mutating func revoke() -> UInt64 {
     let old = koid
     if old != 0 {
@@ -72,12 +78,14 @@ public struct HandleSlot {
   }
 }
 
+@_semantics("tarwin.context.any")
 public func unusedHandleSlot() -> HandleSlot {
   return HandleSlot(generation: 1, koid: 0, rights: 0, kind: 0)
 }
 
 // RIGHTS_SAME is a sentinel for duplicate only; replacement never expands
 // rights and does not require Duplicate.
+@_semantics("tarwin.context.any")
 public func handleMayDerive(_ source: UInt64, _ requested: UInt64, _ duplicate: Bool) -> Bool {
   if duplicate && (source & 1) == 0 { return false }
   if requested == 0xffff_ffff_ffff_ffff { return duplicate }

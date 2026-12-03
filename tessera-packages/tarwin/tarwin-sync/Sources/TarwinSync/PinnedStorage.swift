@@ -2,9 +2,13 @@
 /// one cell, allocated, initialized and pinned by the caller, who keeps it
 /// alive and touches it only through the primitive for as long as the
 /// primitive exists. Tarwin section 8.1 rule 1: the unsafe pointer enters
-/// here once, and every later access is bounds-checked, so the primitives
-/// built on these types contain no unsafe code of their own. Mutual exclusion
-/// between accesses is each primitive's own lock or atomic protocol.
+/// here once, so the primitives built on these types contain no unsafe code
+/// of their own. A primitive indexes its slab only with a slot it took from
+/// its own links (after testing the end mark) or with a caller's index it has
+/// compared with `count`; the accessor asserts that, which checks it in every
+/// debug build and costs the kernel's optimized build nothing. Mutual
+/// exclusion between accesses is each primitive's own lock or atomic
+/// protocol.
 @safe
 struct PinnedSlab<Element: ~Copyable>: @unchecked Sendable {
   private let base: UnsafeMutablePointer<Element>
@@ -24,18 +28,22 @@ struct PinnedSlab<Element: ~Copyable>: @unchecked Sendable {
   }
 
   subscript(index: Int) -> Element {
-    // Invariant: `index` was just checked against the slab's bounds, and the
-    // slab is initialized and alive by the initializer's contract.
+    // Invariant: `index` is a slot of this slab (the owning primitive's
+    // obligation, stated on the type and asserted here), and the slab is
+    // initialized and alive by the initializer's contract.
     @_semantics("tarwin.context.any")
+    @inline(__always)
     unsafeAddress {
-      precondition(index >= 0 && index < count)
+      assert(UInt(bitPattern: index) < UInt(bitPattern: count))
       return unsafe UnsafePointer(base + index)
     }
-    // Invariant: `index` was just checked against the slab's bounds, and the
-    // slab is initialized and alive by the initializer's contract.
+    // Invariant: `index` is a slot of this slab (the owning primitive's
+    // obligation, stated on the type and asserted here), and the slab is
+    // initialized and alive by the initializer's contract.
     @_semantics("tarwin.context.any")
+    @inline(__always)
     nonmutating unsafeMutableAddress {
-      precondition(index >= 0 && index < count)
+      assert(UInt(bitPattern: index) < UInt(bitPattern: count))
       return unsafe base + index
     }
   }
@@ -54,10 +62,12 @@ struct PinnedCell<Element: ~Copyable>: @unchecked Sendable {
     // Invariant: The cell is initialized and alive by the initializer's
     // contract.
     @_semantics("tarwin.context.any")
+    @inline(__always)
     unsafeAddress { unsafe UnsafePointer(base) }
     // Invariant: The cell is initialized and alive by the initializer's
     // contract.
     @_semantics("tarwin.context.any")
+    @inline(__always)
     nonmutating unsafeMutableAddress { unsafe base }
   }
 }

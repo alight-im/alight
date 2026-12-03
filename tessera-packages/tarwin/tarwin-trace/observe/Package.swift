@@ -1,0 +1,67 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+// The kernel's observation points: one place where a kernel path reports an
+// event to the per-CPU trace rings (section 28.2) and to the probes attached
+// to that event's hook (section 27.3). `TarwinObserve` depends only on the
+// trace and probe packages; `TarwinObserveSites` adapts the event types the
+// scheduler, block, file-system and power packages already raise.
+let package = Package(
+  name: "TarwinObserve",
+  platforms: [.macOS("26.0")],
+  products: [
+    .library(name: "TarwinObserve", targets: ["TarwinObserve"]),
+    .library(name: "TarwinObserveSites", targets: ["TarwinObserveSites"]),
+  ],
+  dependencies: [
+    .package(path: ".."),
+    .package(path: "../../tarwin-probe"),
+    .package(path: "../../tarwin-sched"),
+    .package(path: "../../tarwin-block"),
+    .package(path: "../../tarwin-power"),
+    .package(path: "../../trfs"),
+  ],
+  targets: [
+    .target(
+      name: "TarwinObserve",
+      dependencies: [
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+      ]),
+    .target(
+      name: "TarwinObserveSites",
+      dependencies: [
+        "TarwinObserve",
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinBlock", package: "tarwin-block"),
+        .product(name: "TarwinBlockWire", package: "tarwin-block"),
+        .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TRFS", package: "trfs"),
+        .product(name: "TarwinFsWire", package: "trfs"),
+      ]),
+    .testTarget(
+      name: "TarwinObserveTests",
+      dependencies: [
+        "TarwinObserve",
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+      ],
+      path: "tests/TarwinObserveTests"),
+    .testTarget(
+      name: "TarwinObserveSitesTests",
+      dependencies: [
+        "TarwinObserve", "TarwinObserveSites",
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinBlock", package: "tarwin-block"),
+        .product(name: "TarwinBlockWire", package: "tarwin-block"),
+        .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TRFS", package: "trfs"),
+        .product(name: "TarwinFsWire", package: "trfs"),
+      ],
+      path: "tests/TarwinObserveSitesTests"),
+  ]
+)

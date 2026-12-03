@@ -8,6 +8,7 @@ public enum FramePointerLayout: Equatable, Sendable {
   /// saved frame pointer at -16 and return address at -8.
   case canonicalFrameAddress
 
+  @_semantics("tarwin.context.any")
   fileprivate func recordRange(framePointer: UInt64) -> Range<UInt64>? {
     switch self {
     case .recordAtPointer:
@@ -19,6 +20,7 @@ public enum FramePointerLayout: Equatable, Sendable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   fileprivate func slots(framePointer: UInt64) -> (previous: UInt64, returnAddress: UInt64) {
     switch self {
     case .recordAtPointer:
@@ -47,13 +49,17 @@ public enum FrameBacktraceEnd: Equatable, Sendable {
 public struct FrameBacktrace: Equatable, Sendable {
   public let count: Int
   public let end: FrameBacktraceEnd
+  @_semantics("tarwin.context.any")
   public init(count: Int, end: FrameBacktraceEnd) {
     self.count = count
     self.end = end
   }
-  public var complete: Bool { end == .clean }
+  public var complete: Bool {
+    @_semantics("tarwin.context.any") get { end == .clean }
+  }
 }
 
+@_semantics("tarwin.context.any")
 private func userContains(bytes range: Range<UInt64>, userRange: Range<UInt64>) -> Bool {
   range.lowerBound >= userRange.lowerBound && range.upperBound <= userRange.upperBound
     && range.lowerBound < range.upperBound
@@ -69,6 +75,9 @@ private func userContains(bytes range: Range<UInt64>, userRange: Range<UInt64>) 
 /// The output receives a validated prefix. Collection stops at the first
 /// malformed or unreadable link because following attacker-controlled memory
 /// further would manufacture evidence rather than report it.
+// Invariant: `count` was just checked to be below `output.count`, the
+// caller's writable buffer.
+@_semantics("tarwin.context.any")
 public func collectFramePointerBacktrace(
   layout: FramePointerLayout,
   initialFramePointer: UInt64,
@@ -99,7 +108,7 @@ public func collectFramePointerBacktrace(
       pc >= userRange.lowerBound && pc < userRange.upperBound
     else { return FrameBacktrace(count: count, end: .invalidReturnAddress) }
 
-    output[count] = pc
+    unsafe output[count] = pc
     count += 1
 
     if previous == 0 { return FrameBacktrace(count: count, end: .clean) }

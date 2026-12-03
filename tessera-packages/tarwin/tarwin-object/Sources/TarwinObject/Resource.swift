@@ -26,6 +26,7 @@ public enum ResourceRegistration {
 public struct ResourceSlot {
   fileprivate var kind: TarwinResourceKind?
   fileprivate var koid: UInt64 = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -34,23 +35,33 @@ public struct ResourceSlot {
 /// only; object references and destruction remain with the normal object
 /// lifetime path, which must call remove when the final reference is dropped.
 public struct ResourceDirectory: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<ResourceSlot>
+  private let slots: PinnedSlab<ResourceSlot>
   private var sealed = false
 
   /// Resource handles must be passable from tessera.init to their one service
   /// but must not be duplicable. Authority comes from the singleton kind; no
   /// read/write bit substitutes for it.
-  public static var maximumRights: UInt64 { TarwinRights.transfer | TarwinRights.inspect }
+  public static var maximumRights: UInt64 {
+    @_semantics("tarwin.context.any") get { TarwinRights.transfer | TarwinRights.inspect }
+  }
 
+  // Invariant: The caller's promise, taken once (see the type's comment): the
+  // storage is pinned, reached only through this value and stays alive for as
+  // long as it exists.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(slots: UnsafeMutableBufferPointer<ResourceSlot>) {
     guard slots.count >= TarwinResourceKind.kindCount else { return nil }
-    for slot in slots where slot.kind != nil || slot.koid != 0 { return nil }
+    let slots = unsafe PinnedSlab(slots)
+    for i in slots.indices where slots[i].kind != nil || slots[i].koid != 0 { return nil }
     self.slots = slots
   }
 
-  public var isSealed: Bool { sealed }
+  public var isSealed: Bool {
+    @_semantics("tarwin.context.any") get { sealed }
+  }
 
   /// Create registrations only before sealing at the end of kernel boot.
+  @_semantics("tarwin.context.any")
   public mutating func register(
     _ header: borrowing ObjectHeader, kind: TarwinResourceKind
   ) -> ResourceRegistration {
@@ -68,20 +79,24 @@ public struct ResourceDirectory: ~Copyable {
     return .created
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func seal() { sealed = true }
 
+  @_semantics("tarwin.context.any")
   public func kind(of header: borrowing ObjectHeader) -> TarwinResourceKind? {
     guard header.kind == TarwinKind.resource else { return nil }
-    for slot in slots where slot.koid == header.koid { return slot.kind }
+    for i in slots.indices where slots[i].koid == header.koid { return slots[i].kind }
     return nil
   }
 
   /// Authority check used by privileged syscall providers after type/rights
   /// resolution. The object identity is the authority; user integers are not.
+  @_semantics("tarwin.context.any")
   public func authorizes(_ header: borrowing ObjectHeader, kind required: TarwinResourceKind) -> Bool {
     kind(of: header) == required
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func remove(_ header: borrowing ObjectHeader) -> Bool {
     for i in slots.indices where slots[i].koid == header.koid {
       slots[i] = ResourceSlot()
