@@ -1274,7 +1274,7 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | Grants and presence (section 14) | The Presence service; `Presence` handles are kernel objects whose rights never include `Transfer` or `Duplicate` |
 | Network (section 15) | Kernel endpoints (section 21) |
 | Device streams (section 16) | `Stream` objects: kernel-mediated rings between the service or driver producing the stream and the client, with rights and `OVERRUN` signaling enforced by the kernel |
-| GPU and fences (section 17) | `GpuDevice` objects bound to the GPU driver's context channel, and kernel fences (section 22) |
+| GPU devices, buffers and fences (section 17) | LibTessera has none; they are DeviceKit's. Tarwin's part is below DeviceKit: GPU memory, `Fence` objects backing DeviceKit timeline tokens, and doorbells (section 22) |
 | Power and thermal (section 18) | `WakeLock` objects, thermal and power state (section 26) |
 | Random (section 19) | A kernel ChaCha20 generator seeded from the hardware source and the boot seed and reseeded continuously; LibTessera keeps per-thread generators seeded from it and reseeds them when the kernel reports a virtual-machine generation change (snapshot restore) |
 | Diagnostics (section 20) | Logging, tracing and crash reporting (section 28) |
@@ -1525,4 +1525,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-028 | A stack-protector failure in the kernel panics with `TARWIN-P0003` | Section 25.2 requires the stack protector and section 30.1 a code for every kernel trap; a corrupted frame is memory corruption |
 | TW-029 | `tessera.network.raw` is a kernel-enforced entitlement: raw and ICMP `Endpoint.create` requires it, and only system images carry it | LibTessera's endpoint section names `tessera.network.raw` (raw and ICMP, system only) but section 21.3 and the "complete list" of section 25.4 omitted it, so the kernel enforced an entitlement its own specification did not have |
 | TW-030 | The image region of the user address space is `2^32` to `2^43`; heap spans, stacks and mappings take `2^43` to `2^46` | Section 13.9 requires 28 bits of entropy for images: 2^28 page-aligned positions span 2^42 bytes with 16 KiB pages and 2^40 bytes with 4 KiB pages, and neither fits the `2^32` to `2^40` region Appendix A.2 gave. `2^43` holds them with room for the images; the 30 bits of stacks and heap spans (2^44 bytes at 16 KiB) still fit above it |
+| TW-031 | The kernel has no `GpuDevice` object; section 31's row for GPU devices, buffers and fences names what section 22 provides to DeviceKit | LibTessera's section 17 states that LibTessera has no GPU type and no fence type, section 22.2 says the same of fences, and section 9.1's table of object types has no `GpuDevice`; the row of section 31 was the only place that named one |
 

@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2464** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2471** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -19,7 +19,8 @@ sections 29 and 30; section 6 was re-cited at 2453; sections 7, 23 and 24
 were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
-row at 2464, and the change of
+row at 2464, section 31 at 2465, the change of 2466 was folded into
+section 30, the package layering of section 36.1 was rechecked at 2471, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1528,6 +1529,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   AH-014), and a hardware watchdog with the member shapes of
   `PlatformWatchdog` (`Watchdog.swift`, AH-015). It does not conform to
   `PanicPlatform`; nothing joins it to `PanicCoordinator` yet.
+- At 2466: the hosted machine resets (`reset(_:)`,
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Reset.swift:148`,
+  AH-019); a `HostedResetDomain` (`:37`) keeps a reserved memory region
+  across a warm reset and zeroes it on a cold one, which is where §30.1's
+  panic record would survive; `HostedPanicHardware` (`:186`, AH-020) has
+  the members of `PanicPlatform` that need only the machine. **Gap:**
+  neither type is named outside `tarwin-arch-hosted`, so the statement
+  above stands: no hosted kernel panics through `PanicCoordinator`.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -1548,9 +1557,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-syscall/tests/UserTrapProbe`, see §10). Rows whose kernel
   mechanism is a system service ("The System channel", "Grants and
   presence", "Namespace" service side) have the client methods only; the
-  Launcher, Namespace and Presence services do not exist. To verify, row by
-  row: that each method's call has a kernel provider rather than only a
-  decoder (`Stream` objects and `GpuDevice` in particular).
+  Launcher, Namespace and Presence services do not exist.
+- Read at 2465. "Device streams": the provider is `StreamCalls`
+  (`tarwin-syscall/providers/Sources/TarwinKernelCalls/StreamCalls.swift:45`)
+  over a `StreamContext` protocol (`:28`). **Gap:** nothing conforms to
+  `StreamContext` outside tests, so no kernel `Stream` object or
+  kernel-mediated ring stands behind the calls. "GPU": the specification
+  was corrected (TW-031). The row named a `GpuDevice` object that
+  LibTessera's section 17 ("LibTessera has none"), §9.1's type table and
+  §22 do not have; `libtessera/Sources/LibTesseraNative` rightly has no
+  GPU or fence method (only the object-type code, `Types.swift:94`), and
+  the kernel side is `tarwin-gpu` (see §22).
 - At 2436: `Thread.spawn` is composed in the library from `Memory.reserve`,
   `Memory.create`, two fixed maps and the train-private `Thread.create` and
   `Thread.start` (`libtessera/Sources/LibTesseraNative/ThreadCreation.swift`,
@@ -1635,10 +1652,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`check-power-guest.sh`). That is emulator evidence about the packages
   linked into a test guest, not the kernel image of
   `tessera/build/tarwin-kernel`, and not a suite pass. No on-target case
-  exists for the Boot, Loader and code signing, Devices, Storage
+  exists for the System calls, Loader and code signing, Security (probes
+  outside the guest, see §25), Devices, Storage
   (`check-storage-guest.sh` reads a read-only virtual disk only), Network,
-  Hypervisor, Security (probes outside the guest, see §25), Probes and
-  tracing, and Stress and fault injection suites.
+  Hypervisor (`check-guest-entry.sh` runs the stage-two entry diagnostics
+  of `tarwin-hv/tests/StageTwoHarness` under emulation; no guest boot),
+  and Boot and update suites (the suite names are
+  those of §34.1's table, re-read at 2468; the scripts present are the
+  `check-*-guest.sh` files of `conformance/`). At 2469 the guest gained
+  three Probes cases (`probes.verifier-positive`,
+  `probes.verifier-negative`, `probes.hooks`,
+  `conformance/guest/Sources/GuestCases/Probes.swift:543`, run by
+  `check-probes-guest.sh`): the same kind of emulator evidence, and
+  §34.1's "overhead" for Probes has no case.
   §34.2: no gate has been measured against Linux.
 
 ### §35 Diagnostics — Partial
@@ -1678,11 +1704,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   target (`tarwin-mm/Package.swift:8`, `:10`). The other upward references
   are test-only: `tarwin-hv` to `tvmm` (`tarwin-hv/Package.swift:13`,
   stated there) and `tarwin-power` to `tarwin-trace` (test target
-  `TarwinPowerCallsTests`).
+  `TarwinPowerCallsTests`). Rechecked on every `Package.swift` at 2471: unchanged
+  (`tarwin-mm/Package.swift:8`, `:10`; `tarwin-power/Package.swift:37` is
+  in the test target).
 - Packages the table did not name, with what each depends on:
-  `tarwin-panic` (kcore), `tarwin-update` (`tarwin-boot`), `tarwin-image`
+  `tarwin-panic` (kcore), `tarwin-update` (`tarwin-boot`; `trfs` only in
+  its test target, `tarwin-update/Package.swift:20`), `tarwin-image`
   (`tarboot`, `tarwin-boot`, `tarwin-loader`, `tarwin-security`),
-  `tarwin-task` (none of the kernel packages), `tarwin-arch-hosted`
+  `tarwin-task` (none of the kernel packages; on macOS the hosted gate
+  `tarwin-syscall/hosted`, `tarwin-task/Package.swift:51`), `tarwin-arch-hosted`
   (kcore), the composition `tessera/build/tarwin-kernel` (all of them) and
   the user-space `drivers/`. §36.1 now states the rule for such packages
   (decision TW-024).
@@ -1805,6 +1835,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2443 | §30.1, §35, Appendix B | A kernel stack-protector failure panics with `TARWIN-P0003` (TW-028); neither section named its code |
 | 2461 | §21.3 rule 1, §25.4, Appendix B | `tessera.network.raw` (raw and ICMP endpoints, system images only) added to the endpoint rule and to the list of kernel-enforced entitlements (TW-029); LibTessera named it and `tarwin-net` enforced it (EX-114), but the "complete list" did not have it |
 | 2462 | Appendix A.2, Appendix B | Image region `2^32` to `2^43`, heap spans, stacks and mappings `2^43` to `2^46` (TW-030); the region to `2^40` could not hold the 28 bits of image entropy of §13.9 at either page size |
+| 2465 | §31, Appendix B | The row "GPU and fences" no longer names a `GpuDevice` object; it states that LibTessera has no GPU or fence type and that Tarwin's part is section 22 (TW-031) |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification

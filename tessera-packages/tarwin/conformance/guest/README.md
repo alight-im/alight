@@ -15,6 +15,7 @@ sh conformance/check-objects-ipc-guest.sh
 sh conformance/check-scheduling-guest.sh
 sh conformance/check-allocator-guest.sh
 sh conformance/check-memory-guest.sh
+sh conformance/check-probes-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 ```
@@ -25,6 +26,12 @@ with the Embedded standard libraries, `clang`, `ld.lld` and `nice` on `PATH`
 takes a few minutes per architecture; set `TARWIN_GUEST_CACHE` to a directory
 to keep them between builds.
 
+Each kernel module is compiled without implicit allocation, as the
+freestanding compile gate (`check-embedded.sh`) requires. A module that does
+not compile that way is reported, compiled over the guest's heap instead, and
+named again on the build's last line (`NOT allocation-free`), so the other
+packages' cases still run on target while the compile gate fails for it.
+
 ## Layout
 
 | Path | Holds |
@@ -33,7 +40,7 @@ to keep them between builds.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait and processor parking the power case uses. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases and `Memory.swift` the Memory cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases and `Probes.swift` the Probes cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -155,6 +162,21 @@ these cases is the kernel's fault resolution over frames the case owns, not a
 CPU exception; the file pager is the case's own page cache, the swap device
 is a buffer, and no IOMMU is programmed. The §34.2 fault-latency budgets have
 no case.
+
+The Probes cases run the kernel's side of probe verification and hook
+dispatch:
+
+| Key | What the machine does |
+| --- | --- |
+| `probes.verifier-positive` | Sequences, branches and bounded loops are costed conservatively and admitted up to exactly the kernel's instruction bound, alone and nested. A probe at the bound attaches; its image and each declared map are pinned before the hook is published and released only after the hook has drained. Maps of every kind that exactly fit the quota are valid. |
+| `probes.verifier-negative` | One instruction past the bound, an overflowing cost, or a refused part inside any sequence, branch or loop is refused. Attach is refused without the Probe resource, past the bound, with no cost, for another hook, with a map that differs from the declaration, the same object twice, or past the quota, when verification or publication fails, and over a live probe; every refusal leaves nothing pinned. |
+| `probes.hooks` | Observing hooks write maps and rings and return no verdict; a packet filter must answer pass, drop, redirect to a resolved endpoint or mark; an endpoint filter pass or drop. The runtime completes a probe at exactly its verified cost and rejects one instruction more, a backwards meter and a verdict its hook may not give. A hook point is claimed by one image, armed within the bound, entered with the site's context, counts rejected hits, drops the packet on any of them, and is not released while a hit is inside. |
+
+The compiler's verifier, which reads probe source and proves loop bounds, is
+not part of the image, and no signed native probe is loaded: the probe entry
+is a closure of the case and the instruction meter is the case's counter.
+`probes.signed-native`, `probes.resource`, `probes.maps-and-rings`,
+`probes.helper-isolation` and the per-hook `probes.hook.*` keys have no case.
 
 ## Adding a case
 

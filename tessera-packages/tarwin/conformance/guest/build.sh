@@ -77,6 +77,7 @@ drivers/tvgpu/Sources/TvGpuGuest
 ../ember/Sources/EmberTvGpu
 "
 
+allocating=
 for arch in "$@"; do
     case $arch in
         aarch64)
@@ -111,11 +112,24 @@ for arch in "$@"; do
         built="$dir/$module.swiftmodule"
         if [ -z "$stale" ] && [ -f "$built" ] \
             && [ -z "$(find "$root/$path" "$here/build.sh" -newer "$built" -print -quit)" ]; then
+            [ ! -f "$dir/$module.allocates" ] || allocating="$allocating $arch:$module"
             continue
         fi
         stale=yes
-        compile -O -no-allocations -module-name "$module" -emit-module \
-            -emit-module-path "$built" "$root/$path"/*.swift
+        rm -f "$dir/$module.allocates"
+        # A kernel module must compile without implicit allocation; the
+        # freestanding compile gate (check-embedded.sh) fails a module that
+        # does not. Here such a module is named and compiled over the guest's
+        # heap, so one package's defect does not stop every other package's
+        # cases from running on target.
+        if ! compile -O -no-allocations -module-name "$module" -emit-module \
+            -emit-module-path "$built" "$root/$path"/*.swift 2> "$dir/$module.strict.log"; then
+            cat "$dir/$module.strict.log" >&2
+            compile -O -module-name "$module" -emit-module \
+                -emit-module-path "$built" "$root/$path"/*.swift
+            : > "$dir/$module.allocates"
+            allocating="$allocating $arch:$module"
+        fi
     done
     # The memory routines are byte loops; loop-idiom recognition would turn
     # each into a call to itself.
@@ -138,3 +152,6 @@ for arch in "$@"; do
     mv "$images/.$build.$arch.elf.tmp" "$images/$build.$arch.elf"
     echo "conformance guest: $images/$build.$arch.elf"
 done
+if [ -n "$allocating" ]; then
+    echo "conformance guest: NOT allocation-free, compiled over the guest heap:$allocating" >&2
+fi
