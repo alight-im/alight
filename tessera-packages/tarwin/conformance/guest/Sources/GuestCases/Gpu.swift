@@ -922,7 +922,9 @@ private struct GuestFenceMachine: FenceMachine {
   func withHandleEpoch<R: ~Copyable>(_ body: () -> R) -> R { body() }
   func blocked(thread slot: Int) { fenceCallBlocked[slot].storeRelease(1) }
   func ready(thread slot: Int) { fenceCallBlocked[slot].storeRelease(0) }
-  func donate(fence koid: UInt64, priority: UInt32) { fenceCallBoost.storeRelease(priority) }
+  func donate(fence koid: UInt64, index: Int, priority: UInt32) {
+    fenceCallBoost.storeRelease(priority)
+  }
   func signaled(fence koid: UInt64, value: UInt64) {
     fenceCallSignalValue.storeRelease(UInt32(truncatingIfNeeded: value))
     _ = fenceCallSignals.wrappingAddRelease(1)
