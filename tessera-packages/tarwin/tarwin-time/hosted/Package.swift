@@ -13,6 +13,10 @@ let package = Package(
   dependencies: [
     .package(path: ".."),
     .package(path: "../../tarwin-arch-hosted"),
+    // Tests only: the kernel's timer objects, slept through here.
+    .package(path: "../../tarwin-ipc"),
+    .package(path: "../../tarwin-object"),
+    .package(path: "../../tarwin-syscall"),
   ],
   targets: [
     .target(
@@ -21,6 +25,15 @@ let package = Package(
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
       ]),
-    .testTarget(name: "TarwinTimeHostedTests", dependencies: ["TarwinTimeHosted"]),
+    .testTarget(
+      name: "TarwinTimeHostedTests",
+      dependencies: [
+        "TarwinTimeHosted",
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+      ]),
   ],
   swiftLanguageModes: [.v6])

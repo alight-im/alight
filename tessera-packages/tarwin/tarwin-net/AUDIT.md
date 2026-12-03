@@ -387,11 +387,13 @@ a shared pool of queried sources and packets written into the caller's
 buffer, NET-052) and `NdRuntime` (`NeighborRuntime`: one interface's
 neighbor cache and address table driven together, with the router
 solicitation exchange held inline and every frame written into the
-owner's buffer, NET-053).
+owner's buffer, NET-053) and `MptcpData` (`MpSendStream` and
+`MpReceiveStream`: the MPTCP data planes over a ring and words the owner
+supplies, NET-054).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (send and
-receive queues), the MPTCP session, the Ethernet link and the endpoint
+receive queues), the MPTCP session, scheduler and pipe, the Ethernet link and the endpoint
 mailboxes. They reach converted code through
 `LegacyArrayForms.swift`.

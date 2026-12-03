@@ -3641,6 +3641,37 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-power` (`HostedSuspendPlatform.parkBootCPU`) does not call
   `sleep`, and no system call carries the time service's `Clock`
   operations (open question 20). The native kernel calibrates nothing.
+- §17.2 rule 2 at 4518 (TS-130; `TimerObjectSleepTests` run here, 3
+  tests passed). The wake plan of a system sleep now covers timer
+  objects. `SystemSleepTimers`
+  (`tarwin-time/Sources/TarwinTime/SleepTimers.swift:27`) folds every
+  `OneShotTimers` queue (`include`, `:39`) and every table of timer
+  objects (`includeTimerObjects`, `:54`, from the table's `nextWakeBoot`
+  and `monotonicWakeSources`) into the one `TimerWakePlan` and
+  `TimerSleepAdmission` that `SystemSleep.admit` of `tarwin-power`
+  takes; `TimerWakePlan.atMonotonic` (`:7`) is the plan a running CPU
+  programs its timer from, given a table's `nextDeadline`. On the hosted
+  machine `HostedTimekeeper.sleep(authorizedBy:timers:park:afterWake:)`
+  (`tarwin-time/hosted/Sources/TarwinTimeHosted/Timekeeper.swift`) makes
+  the fold with the clocks held, refuses a sleep over a Monotonic wake
+  source or a wake already owed, and gives `park` the counter value for
+  the machine's wake alarm.
+  `tarwin-time/hosted/Tests/TarwinTimeHostedTests/TimerObjectSleepTests.swift`
+  runs it over the real `TimerTable` of `tarwin-ipc`: a Boot wake
+  source's window end is where the sleep ends, a Boot timer that is no
+  wake source and falls inside the sleep does not end it and is due at
+  the first turn after, a Monotonic timer is as far off after the sleep
+  as before, and a queue and a table share one alarm. This closes, for
+  the fold and for the hosted timekeeper, "Nothing carries a timer
+  object's deadline to the wake plan of §26.2" of the 2839 re-read.
+  **Gaps that remain:** `HostedTimekeeper` is still constructed by tests
+  only; the suspend path of `tarwin-power`
+  (`TarwinPowerHosted/HostedSuspendPlatform.swift`) and the hosted
+  kernel build no `SystemSleepTimers`, and the native kernel has no
+  sleep path that reads `KernelTimerSpace.nextWakeBoot`. The test's
+  table is one `TimerTable`, not the sharded `KernelTimerSpace`, whose
+  two words are the same over every shard. Class slack (open question
+  19) and the `Clock` calls (open question 20) are unchanged.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
