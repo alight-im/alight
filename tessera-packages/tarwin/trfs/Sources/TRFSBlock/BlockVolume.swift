@@ -76,6 +76,33 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
     return channel.pointee.run(command) == .ok
   }
 
+  /// One forced-unit-access write where the device has the command; a write
+  /// and a flush where it does not.
+  public func transferDurable(_ block: UInt64, physical: UInt64, count: Int) -> Int? {
+    guard channel.pointee.limits.fua else {
+      guard let done = transfer(block, physical: physical, count: count, read: false), flush()
+      else { return nil }
+      return done
+    }
+    guard count == 4096, block < blocks else { return nil }
+    let command = BlockCommand(
+      op: .fua, lba: first + block * ratio, blocks: ratio,
+      qos: channel.pointee.link.issuer() ?? qos, queue: queue)
+    return channel.pointee.run(command, data: physical, bytes: count) == .ok ? count : nil
+  }
+
+  /// One discard of whole sectors inside the partition. Nothing is granted
+  /// to the driver. A device without the command is not asked.
+  public func discard(_ block: UInt64, count: UInt64) -> Bool {
+    guard count != 0, block < blocks, count <= blocks - block, channel.pointee.limits.discard,
+      !channel.pointee.removed
+    else { return false }
+    let command = BlockCommand(
+      op: .discard, lba: first + block * ratio, blocks: count * ratio,
+      qos: channel.pointee.link.issuer() ?? qos, queue: queue)
+    return channel.pointee.run(command) == .ok
+  }
+
   public func erase(_ bytes: UnsafeMutableRawBufferPointer) {
     for index in 0..<bytes.count { bytes[index] = 0 }
   }
@@ -116,4 +143,13 @@ public struct TrfsPlainBlockMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
   }
 
   public func flush() -> Bool { io.flush() }
+
+  public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard block < blocks, apart(bytes) else { return false }
+    stage.bytes.copyMemory(from: bytes)
+    return io.transferDurable(block, physical: stage.physical, count: 4096) == 4096
+  }
+  @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {
+    io.discard(first, count: count)
+  }
 }

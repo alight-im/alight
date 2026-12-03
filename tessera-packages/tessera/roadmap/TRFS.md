@@ -65,6 +65,11 @@ implicit. Never wrap generation or allocate past the partition.
 2. Flush all appended sectors to stable storage.
 3. Write the complete other anchor, flush it, then acknowledge the operation.
    A failed or uncertain publication fences the writer until remount.
+   One forced-unit-access write of the anchor is its write and flush.
+
+A formatter may discard every sector after the anchors before it writes the
+first anchor. No sector a snapshot names is ever discarded. A failed discard
+is not an error.
 
 Mount reads **both** anchors. An I/O failure is not a zero or torn anchor.
 Ignore blank anchors and checksum-invalid torn anchors; a checksum-valid
@@ -235,6 +240,8 @@ volume extent sectors pass through the volume's media like any other sector.
 The swap file is one such file: fixed-length slots in sector order, a slot's
 position computed from its number. A boot opens the extent the last boot
 reserved when it is long enough, so swap does not spend sectors per boot.
+Nothing in it outlives a boot, so a writable mount may discard the whole
+extent before the boot's first write to it.
 Readers that do not understand tag 5 must reject it rather than skip it.
 
 ## Snapshots, clone and pager

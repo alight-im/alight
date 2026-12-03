@@ -38,6 +38,17 @@ public struct TrfsSwapStore {
     self.staging = staging
   }
 
+  /// Tell the device that no slot holds a frame. Called once per boot,
+  /// before the first frame is written: what the last boot left in the
+  /// extent is unreadable to this one, and a device that knows the sectors
+  /// are free neither keeps nor moves them. Advisory; frames are not
+  /// discarded one by one as slots are retired, which would put a device
+  /// command on every page-in.
+  @discardableResult
+  public func discardAll<M: TrfsMedia>(on volume: borrowing TrfsVolume<M>) -> Bool {
+    volume.discardExtent(extent)
+  }
+
   /// Where the caller builds the ciphertext of `slot` before `commit`, in the
   /// shape of the memory manager's `SwapFrameSink`.
   public func stage(_ slot: Int) -> UnsafeMutableBufferPointer<UInt8>? {

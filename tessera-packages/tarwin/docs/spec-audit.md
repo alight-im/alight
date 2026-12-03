@@ -7937,14 +7937,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     mass storage read, write, flush, forced-unit-access and discard;
     virtio-blk read, write, flush, discard and write-zeroes, with
     forced-unit-access stated unsupported (`Service.swift:97`).
-  - **Gap, §20.1 ("The block layer issues reads, writes, flushes,
-    forced-unit-access writes, discards, write-zeroes"):** the one
-    issuer of block commands in a kernel package is `TrfsBlockIO`
-    (`trfs/Sources/TRFSBlock/BlockVolume.swift:65`, `:74`), which
-    issues reads, writes and flushes. Nothing issues a
-    forced-unit-access write, a discard or a write-zeroes outside tests
-    and the host harness (`BlockQTest/main.swift:338`), so a volume
-    never tells its device that sectors are free.
+  - §20.1 ("The block layer issues reads, writes, flushes,
+    forced-unit-access writes, discards, write-zeroes"), ST-068: the
+    one issuer of block commands in a kernel package is `TrfsBlockIO`.
+    It issues reads, writes and flushes (`transfer`, `flush`,
+    `trfs/Sources/TRFSBlock/BlockVolume.swift`), one forced-unit-access
+    write per published anchor on a device that states it
+    (`transferDurable`, `:81`; called by `TrfsVolume.publish`,
+    `trfs/Sources/TRFS/SnapshotVolume.swift:213`) and discards
+    (`discard`, `:96`): of every sector after the anchors at format
+    (`SnapshotVolume.swift:228`) and of the swap extent once per boot
+    (`TrfsSwapStore.discardAll`, `trfs/Sources/TRFS/SwapFile.swift:48`).
+    Held by `testAnAnchorIsOneForcedUnitAccessWriteWhereTheDeviceHasOne`,
+    `testFormatAndTheSwapExtentTellTheDeviceWhatIsFree` and
+    `testPowerCutWithForcedUnitAccessAnchorsRemountsTheLastAcknowledgedState`
+    (`trfs/tests/TRFSBlockTests/BlockVolume.swift`), run at 7683.
+    - **Gap:** no kernel package issues a write-zeroes; ST-068 (f)
+      states why TRFS 1 has no use for one. `discardAll` has no caller
+      outside tests, because no kernel image mounts a volume or opens
+      its swap extent (the composition gap of this section).
   - §20.2 ("`Background` I/O is throttled to a share of device
     bandwidth that rises when the device is idle and falls when
     foreground I/O is pending"): the share is measured over contended
