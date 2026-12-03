@@ -116,6 +116,7 @@ public actor ReplicationNode {
     if let snapshot { members = snapshot.members }
     let entries = try await log.entries(after: snapshot?.index ?? .zero)
     lastIndex = entries.last?.index ?? snapshot?.index ?? .zero
+    members = entries.last(where: { $0.members != nil })?.members ?? members
     commitIndex = try await readAppliedIndex()
     appliedIndex = commitIndex
 
@@ -380,6 +381,9 @@ public actor ReplicationNode {
     }
 
     var expectedIndex = try Self.incremented(previousIndex)
+    let lastIndexBeforeAppend = lastIndex
+    var truncated = false
+    var entriesToAppend: [ReplicationEntry] = []
     for incomingEntry in entries {
       guard incomingEntry.index == expectedIndex else {
         throw KwiftDBError.invalidEncoding("append entries are not contiguous")
@@ -387,16 +391,30 @@ public actor ReplicationNode {
       expectedIndex = try Self.incremented(expectedIndex)
       if let local = try await log.entry(at: incomingEntry.index) {
         if local.term != incomingEntry.term {
+          truncated = true
+          try await log.append(contentsOf: entriesToAppend)
+          entriesToAppend.removeAll(keepingCapacity: true)
           try await log.truncate(from: incomingEntry.index)
-          try await log.append(incomingEntry)
+          entriesToAppend.append(incomingEntry)
         }
       } else if incomingEntry.index > (snapshot?.index ?? .zero) {
-        try await log.append(incomingEntry)
+        entriesToAppend.append(incomingEntry)
       }
     }
-    let retained = try await log.entries(after: snapshot?.index ?? .zero)
-    lastIndex = retained.last?.index ?? snapshot?.index ?? .zero
-    members = retained.last(where: { $0.members != nil })?.members ?? snapshot?.members ?? group.members
+    try await log.append(contentsOf: entriesToAppend)
+    if truncated {
+      // A conflict can remove the entry that carried the current membership.
+      // Only that rare path needs the retained log's membership history; a
+      // heartbeat or ordinary contiguous append must not reread the whole log.
+      let retained = try await log.entries(after: snapshot?.index ?? .zero)
+      lastIndex = retained.last?.index ?? snapshot?.index ?? .zero
+      members = retained.last(where: { $0.members != nil })?.members ?? snapshot?.members ?? group.members
+    } else if let accepted = entries.last {
+      if accepted.index > lastIndex { lastIndex = accepted.index }
+      for entry in entries where entry.index > lastIndexBeforeAppend && entry.index > (snapshot?.index ?? .zero) {
+        if let changedMembers = entry.members { members = changedMembers }
+      }
+    }
     let acceptedIndex = entries.last?.index ?? previousIndex
     let upperCommit = leaderCommit < acceptedIndex ? leaderCommit : acceptedIndex
     if upperCommit > commitIndex { commitIndex = upperCommit; try await applyCommittedEntries() }
