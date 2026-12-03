@@ -19,12 +19,6 @@ public protocol SoftRebootLifecycle {
   mutating func stopProcesses()
 }
 
-/// DeviceKit as soft reboot uses it (step 3).
-public protocol SoftRebootDevices {
-  /// Quiesce every device; false when one would not stop.
-  mutating func quiesceDevices() -> Bool
-}
-
 /// The hosted machine's physical memory: the region of its reset domain,
 /// which a jump into the next kernel leaves as it is, at physical address
 /// `base`.
@@ -74,8 +68,9 @@ final class HeldSignature {
 
 /// `SoftRebootPlatform` on a hosted machine.
 public struct HostedSoftRebootPlatform<
-  Lifecycle: SoftRebootLifecycle, Devices: SoftRebootDevices, Store: BootSetStore, Port: TpmPort
->: SoftRebootPlatform {
+  Lifecycle: SoftRebootLifecycle, Devices: SoftRebootDevices & ~Copyable, Store: BootSetStore,
+  Port: TpmPort
+>: SoftRebootPlatform, ~Copyable {
   public var hardware: HostedSoftRebootHardware
   public let memory: HostedPhysicalMemory
   public let layout: SoftRebootLayout
@@ -327,3 +322,5 @@ public func acceptHostedSoftReboot(
       softRebootPCR: softRebootPCR, initialPCR: initialPCR)
   }
 }
+
+extension HostedSoftRebootPlatform: Copyable where Devices: Copyable {}

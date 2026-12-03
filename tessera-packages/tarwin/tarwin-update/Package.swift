@@ -8,11 +8,13 @@ let package = Package(
     .library(name: "TarwinUpdate", targets: ["TarwinUpdate"]),
     .library(name: "TarwinUpdateAuthority", targets: ["TarwinUpdateAuthority"]),
     .library(name: "TarwinUpdateHosted", targets: ["TarwinUpdateHosted"]),
+    .library(name: "TarwinUpdateDevices", targets: ["TarwinUpdateDevices"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
     .package(path: "../tarboot"), .package(path: "../tarwin-security"),
-    .package(path: "../tarwin-arch-hosted"),
+    .package(path: "../tarwin-arch-hosted"), .package(path: "../tarwin-device"),
+    .package(path: "../tarwin-power"),
   ],
   targets: [
     // SHA-256 and the system-call table digest, apart so that the build step
@@ -50,6 +52,15 @@ let package = Package(
         .product(name: "KCore", package: "kcore"), .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
+    // §29.3 step 3: DeviceKit's quiesce of every device, over the device
+    // registry and the restart transition of the power plane.
+    .target(
+      name: "TarwinUpdateDevices",
+      dependencies: [
+        "TarwinUpdate", .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinPowerDevices", package: "tarwin-power"),
+      ]),
     // Hosted: soft reboot on the hosted machine, and its arrival.
     .target(
       name: "TarwinUpdateHosted",
@@ -70,6 +81,9 @@ let package = Package(
       name: "tarwin-update-bench",
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
+        "TarwinUpdateDevices", .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinPowerDevices", package: "tarwin-power"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"), .product(name: "TarwinBoot", package: "tarwin-boot")]),
@@ -93,7 +107,10 @@ let package = Package(
       name: "TarwinUpdateTests",
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
-        "TarwinUpdateHosted",
+        "TarwinUpdateHosted", "TarwinUpdateDevices",
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinPowerDevices", package: "tarwin-power"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
