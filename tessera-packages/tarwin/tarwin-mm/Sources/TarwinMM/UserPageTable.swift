@@ -158,7 +158,8 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
   private var entries: Int { 1 << format.indexBits }
   /// Entries of the root that belong to user space. On x64 and rv64 the
   /// rest of the root is the kernel's half, which the composition fills
-  /// and this type never reads, changes or releases.
+  /// through `adoptKernelHalf` and this type never reads, changes or
+  /// releases.
   private var rootEntries: Int {
     1 << (format.userBits - format.pageShift - format.indexBits * (format.levels - 1))
   }
@@ -834,6 +835,37 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
     leaf.physical += (address & (extent - 1)) & ~(pageSize - 1)
     let size = decoded.grouped ? extent * UInt64(format.groupEntries(depth: found.depth)) : extent
     return TranslationLookup(leaf: leaf, size: size)
+  }
+
+  // MARK: The kernel's half
+
+  /// Entries of the root above the user range: the kernel's half on x64
+  /// and rv64, where one root translates both. Zero on aarch64, whose user
+  /// root translates user addresses only.
+  public var kernelRootEntries: Int { entries - rootEntries }
+
+  /// Give the root the kernel's half: entry `rootEntries + i` becomes
+  /// `entry(i)`, the same position of the kernel's template root, for
+  /// every `i` below `kernelRootEntries`. The composition calls this once,
+  /// before the root is installed on any processor, with the entries of a
+  /// template whose top-level tables no longer change (a kernel table
+  /// added below them is then seen through every root). The entries are
+  /// stored as given, through the table memory's writer, and are never
+  /// read back, changed or released by this type. False is the writer's
+  /// refusal: the root must not be installed.
+  public mutating func adoptKernelHalf<Memory: TranslationTableMemory & ~Copyable>(
+    memory: inout Memory, entry: (Int) -> UInt64
+  ) -> Bool {
+    lastLoads = 0
+    lastStores = 0
+    var position = 0
+    while position < kernelRootEntries {
+      guard store(&memory, root, rootEntries + position, rootDepth, entry(position)) else {
+        return false
+      }
+      position += 1
+    }
+    return true
   }
 
   // MARK: Teardown
