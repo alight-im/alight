@@ -1,8 +1,9 @@
 // §24.1: tvmm on Tarwin's own hypervisor. This is the native backend the
 // machine runtime's `TvmmCpuBackend` boundary was drawn for: one vCPU handle
 // driven through the §23.3 calls, its fixed exit record decoded into
-// `TvmmCpuExit`, and each completion expressed in the three register sets
-// the kernel defines (integer bank, program state, exit completion).
+// `TvmmCpuExit`, and each completion expressed in the register sets the
+// kernel defines (integer bank, program state, exit completion, and on x64
+// the system state).
 //
 // `TvmmHypervisorPort` is the system-call binding. On Tarwin it is LibTessera's
 // five `VirtualCpu` calls; hosted tests pass a model of the kernel's side of
@@ -14,6 +15,9 @@ public enum TvmmRegisterSet {
   public static let program: UInt64 = 1
   /// One word: the value the stopped load, port input or register read returns.
   public static let completion: UInt64 = 2
+  /// x64 only, 24 words: control registers, EFER, descriptor tables and
+  /// segments (`TvmmX64SystemState`).
+  public static let system: UInt64 = 3
 }
 
 /// The §23.3 `VirtualCpu` calls for one process. Every method is one system
@@ -195,6 +199,26 @@ public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
     }
   }
 
+  /// The x64 system state of the stopped vCPU, for a snapshot. Nil on other
+  /// architectures or when the call fails.
+  public func systemState() -> TvmmX64SystemState? {
+    guard architecture == .x64 else { return nil }
+    var words = [UInt64](repeating: 0, count: TvmmX64SystemState.wordCount)
+    let ok = words.withUnsafeMutableBufferPointer {
+      port.registers(cpu: handle, set: TvmmRegisterSet.system, into: $0)
+    }
+    return ok ? TvmmX64SystemState(words: words) : nil
+  }
+
+  /// Replace the x64 system state of the stopped vCPU. The kernel refuses
+  /// any state the processor would refuse at entry, changing nothing.
+  public func setSystemState(_ state: TvmmX64SystemState) -> Bool {
+    guard architecture == .x64 else { return false }
+    return state.words.withUnsafeBufferPointer {
+      port.setRegisters(cpu: handle, set: TvmmRegisterSet.system, from: $0)
+    }
+  }
+
   private func enter(entry: UInt64, arguments: [(Int, UInt64)]) -> Bool {
     guard !started, loadBank() else { return false }
     let saved = bank
@@ -227,11 +251,19 @@ public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
     return true
   }
 
-  public func prepareInitialBoot(entry: UInt64, state: TarwinBootEntryState) -> Bool {
-    switch (architecture, state) {
-    case (.aarch64, .aarch64(let x0)): return enter(entry: entry, arguments: [(0, x0)])
-    case (.x64, .x64(let rdi)): return enter(entry: entry, arguments: [(7, rdi)])
-    case (.rv64, .rv64(let a0, let a1)): return enter(entry: entry, arguments: [(10, a0), (11, a1)])
+  public func prepareInitialBoot(
+    entry: UInt64, state: TarwinBootEntryState, system: TvmmX64SystemState?
+  ) -> Bool {
+    switch (architecture, state, system) {
+    case (.aarch64, .aarch64(let x0), nil): return enter(entry: entry, arguments: [(0, x0)])
+    case (.x64, .x64(let rdi), let system?):
+      // Mode first: the kernel checks the entry address against the mode
+      // the vCPU is in, and a 64-bit entry is not valid in the reset state.
+      // A failure past this point leaves a CPU that is not started.
+      guard !started, setSystemState(system) else { return false }
+      return enter(entry: entry, arguments: [(7, rdi)])
+    case (.rv64, .rv64(let a0, let a1), nil):
+      return enter(entry: entry, arguments: [(10, a0), (11, a1)])
     default: return false
     }
   }

@@ -192,9 +192,13 @@ The goals are measured by section 34.2; see §34.
   `memset`, `memcmp`, `bcmp`) are the kernel's own on aarch64,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Memory.S` (decision
   AR-045), run on QEMU with alignment checking on by
-  `tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh`. To do: x64 and rv64
-  have no such routines yet; the stage-0 build and three probes carry their
-  own Swift copies.
+  `tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh`; x64 and rv64 have
+  the same five in `tarwin-arch-x64/Sources/TarwinArchX64Asm/Memory.S`
+  (decision AX-044) and `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Memory.S`
+  (decision AR-047), each run on QEMU by its package's
+  `tests/MemoryRoutinesProbe/run.sh`. To do: the stage-0 build, the
+  conformance guest and three probes still carry their own Swift copies
+  instead of linking these.
 - §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`;
   `kcore/Sources/KCore/PerCPU.swift`.
 
@@ -250,10 +254,15 @@ The goals are measured by section 34.2; see §34.
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
   "same job or idle" at selection (`BootstrapCPU.admitToCore`, TS-101);
   wake placement prefers a same-job core (`Placement.swift:38`).
-- Gaps: §12.11 targets are unmeasured (no target run). No kernel
-  composition yet attaches sibling queues to an isolated core from the
-  hardening flag (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:108`)
-  and the firmware topology.
+  `tarwin-sched/Sources/TarwinSched/CoreTopology.swift:71` attaches the
+  sibling queues of every multithreaded core of a leaking model from the
+  firmware topology and the hardening decision, and settles one core per
+  scheduler operation (TS-102).
+- Gaps: §12.11 targets are unmeasured (no target run). The boot path does
+  not call `SchedulerCoreTopology.build` yet: it has to pass the required
+  `coreScheduling` mitigation
+  (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
+  CPU's `vulnerableToSiblingLeak` to it.
 
 ### §13 Virtual memory — Mechanism
 
@@ -305,6 +314,9 @@ The goals are measured by section 34.2; see §34.
 - §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
   A request queued from a CPU other than the parked server's wakes it through
   `tarwin-ipc/Sources/TarwinIPCChannels/ServiceParking.swift` (IP-049).
+  A queued blocking call raises the server that received it to the caller's
+  class (§12.2 rule 3) through
+  `tarwin-ipc/Sources/TarwinIPCChannels/QueuedServiceWaits.swift` (IP-050).
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
 
 ### §17 Time and timers — Mechanism
@@ -400,7 +412,8 @@ The goals are measured by section 34.2; see §34.
   work-interval deadlines (`Presentation.swift`). Ember.md contract pieces
   the kernel side owns: output protection (`OutputProtection.swift`),
   program admission (`Program.swift`), recovery and epochs
-  (`Recovery.swift`).
+  (`Recovery.swift`), counter access, capture and debugging rules
+  (`Observability.swift`, GP-042).
 - Gap: the donation and deadline paths run against a host scheduler
   observer, not blocked kernel threads on a target.
 - Evidence on a target: a mock VM only (coverage.md).
@@ -437,14 +450,18 @@ The goals are measured by section 34.2; see §34.
   `Pmem`, `Iommu`, `Audio`, `Rtc`). §24.4: `Checkpoint.swift:43`,
   `MigrationWire.swift:3`.
 - §24.1: `tvmm/Sources/TVMM/NativeHypervisor.swift` is the vCPU backend over
-  §23.3's calls (exit-record decode, register sets 0 to 2, per-vCPU run loop
+  §23.3's calls (exit-record decode, register sets 0 to 3, per-vCPU run loop
   into `TvmmMachineRuntime.service`), tested against a model of the kernel's
   side of the contract.
+- §24.2 direct boot on x64: `tvmm/Sources/TVMM/X64BootEnvironment.swift`
+  composes the §6.6 entry state (descriptor table, exact identity map,
+  register set 3); `DirectBootInstall.swift` installs it and
+  `NativeHypervisor.swift` programs it before the entry address.
 - Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
   (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); the native backend's
   `TvmmHypervisorPort` has no LibTessera binding and no guest has run through
-  it on Tarwin (§24.1); the native backend does not yet program the
-  x64 system state (register set 3) for a direct boot; §24.2's UEFI firmware with Secure Boot for other guests
+  it on Tarwin (§24.1); x64 application processors are not yet started
+  through the in-kernel local APIC's INIT/SIPI path; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.
 
@@ -456,7 +473,9 @@ The goals are measured by section 34.2; see §34.
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
 - §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`.
-  §25.7: `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`.
+  §25.7: key objects `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`;
+  in-kernel keyring and its operations
+  `tarwin-security/Sources/TarwinSecurity/Keyring.swift:60`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
 - Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
