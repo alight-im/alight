@@ -575,6 +575,12 @@ if have nice; then
     run_embedded_script "$root/tarwin-sync/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-ipc/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-ipc/kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    # Large-message copy-on-write transfers are kernel composition code
+    # beside the IPC core: the gate compiles TarwinIPCLarge with the memory
+    # and syscall provider modules it joins, allocation-free for every
+    # kernel target, so the split composition cannot regress to host-only
+    # type-checking while the core IPC objects remain freestanding.
+    run_embedded_script "$root/tarwin-ipc/large/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-ipc/ring-memory/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-ipc/services/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-mm/calls/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
