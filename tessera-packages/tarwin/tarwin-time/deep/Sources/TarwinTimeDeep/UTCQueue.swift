@@ -485,8 +485,8 @@ public struct DeepUTCTimerQueue: ~Copyable {
   // comparator underneath the interrupted mutation, which then resumes
   // with stale state. The unmasked forms remain for callers that already
   // hold outer interrupt exclusion; remote-CPU mutation remains governed
-  // by the lane's remote-kick evidence because one CPU's mask never
-  // excludes another CPU.
+  // by the lane's serialized `AndRemoteNeed` evidence because one CPU's
+  // mask never excludes another CPU.
 
   /// Interrupt-safe form of `armAndReplan`: `mask` runs before the queue
   /// mutation and `restore` runs with the exact ticket only after the

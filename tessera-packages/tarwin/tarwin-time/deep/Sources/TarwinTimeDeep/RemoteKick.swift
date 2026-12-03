@@ -91,6 +91,141 @@ public func deepRemoteComparatorNeed(
   return DeepRemoteComparatorNeed(action: .none, uncertain: uncertain)
 }
 
+/// The outcome of one mutation plus the remote-kick evidence serialized with
+/// it. `need` is nil exactly when the mutation itself was refused before lane
+/// state changed; a successful mutation is always accompanied by evidence
+/// sampled from that same serialized lane state.
+public struct DeepTimerRemoteResult<Mutation> {
+  public let mutation: Mutation
+  public let need: DeepRemoteComparatorNeed?
+
+  @_semantics("tarwin.context.any")
+  public init(mutation: Mutation, need: DeepRemoteComparatorNeed?) {
+    self.mutation = mutation
+    self.need = need
+  }
+}
+
+extension DeepTimerLane {
+  @_semantics("tarwin.context.any")
+  private mutating func remoteMutation<Mutation>(
+    _ mutation: Mutation, accepted: Bool, clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Mutation> {
+    guard accepted else { return DeepTimerRemoteResult(mutation: mutation, need: nil) }
+    return DeepTimerRemoteResult(
+      mutation: mutation,
+      need: deepRemoteComparatorNeed(clock: clock, lane: self, counter: counter))
+  }
+
+  /// Arm a one-shot timer from a CPU other than the lane owner and produce
+  /// the kick evidence in the same serialized operation. The mutation itself
+  /// is exactly `arm`; the caller sends the lane owner's timer kick only when
+  /// `need.requiresKick` is true. This composite closes the race in which a
+  /// publisher drops its lane serialization between mutation and evidence
+  /// and another mutation makes the sampled answer describe a different
+  /// center state.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndRemoteNeed(
+    on domain: DeepDeadlineDomain, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<DeepTimerKey?> {
+    let key = arm(
+      on: domain, deadline: deadline, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    return remoteMutation(key, accepted: key != nil, clock: clock, counter: counter)
+  }
+
+  /// Arm a periodic timer from a foreign CPU with the mutation and kick
+  /// evidence serialized together.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndRemoteNeed(
+    on domain: DeepDeadlineDomain, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, tolerance: TimerTolerance,
+    slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<DeepTimerKey?> {
+    let key = armPeriodic(
+      on: domain, first: first, period: period, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    return remoteMutation(key, accepted: key != nil, clock: clock, counter: counter)
+  }
+
+  /// Rearm a live timer from a foreign CPU with exact post-mutation kick
+  /// evidence. Failure leaves the lane and returns no evidence, exactly as
+  /// the local composite forms return no comparator update.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndRemoteNeed(
+    _ key: DeepTimerKey, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    let changed = rearm(
+      key, deadline: deadline, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    return remoteMutation(changed, accepted: changed, clock: clock, counter: counter)
+  }
+
+  /// Replace a live arming with a periodic phase from a foreign CPU and keep
+  /// the resulting center root and comparator belief inside the same
+  /// serialization as the mutation.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndRemoteNeed(
+    _ key: DeepTimerKey, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, tolerance: TimerTolerance,
+    slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    let changed = rearmPeriodic(
+      key, first: first, period: period, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    return remoteMutation(changed, accepted: changed, clock: clock, counter: counter)
+  }
+
+  /// Cancel a live timer from a foreign CPU and produce exact post-cancel
+  /// kick evidence. Removing the earliest timer ordinarily does not kick:
+  /// the owner's already earlier interrupt is harmless and replans then.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndRemoteNeed(
+    _ key: DeepTimerKey, clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    let changed = cancel(key, clock: clock, counter: counter)
+    return remoteMutation(changed, accepted: changed, clock: clock, counter: counter)
+  }
+
+  /// Change a timer's system-wake mark from a foreign CPU with serialized
+  /// post-mutation comparator evidence. The mark does not loosen the awake
+  /// window, but uncertainty introduced through the republication still
+  /// correctly requires a kick.
+  @_semantics("tarwin.context.any")
+  public mutating func setWakeSourceAndRemoteNeed(
+    _ key: DeepTimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    let changed = setWakeSource(key, marked, clock: clock, counter: counter)
+    return remoteMutation(changed, accepted: changed, clock: clock, counter: counter)
+  }
+
+  /// Publish another subsystem's coalesced window from a foreign CPU and
+  /// produce the lane owner's kick evidence before the serialized operation
+  /// ends. Wrong or dead keys fail closed without evidence.
+  @_semantics("tarwin.context.any")
+  public mutating func publishDeadlineSourceAndRemoteNeed(
+    _ key: DeepDeadlineKey, publication: DeepDeadlinePublication,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    let changed = publishDeadlineSource(key, publication: publication)
+    return remoteMutation(changed, accepted: changed, clock: clock, counter: counter)
+  }
+
+  /// Withdraw another subsystem's registration from a foreign CPU with the
+  /// exact post-withdrawal center state determining whether the owner must
+  /// be kicked. Removal cannot make a concrete deadline earlier, so this is
+  /// ordinarily quiet; uncertainty and clock failure remain explicit.
+  @_semantics("tarwin.context.any")
+  public mutating func unregisterDeadlineSourceAndRemoteNeed(
+    _ key: DeepDeadlineKey, clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    let changed = unregisterDeadlineSource(key)
+    return remoteMutation(changed, accepted: changed, clock: clock, counter: counter)
+  }
+}
+
 /// The timer wake evidence an idle governor may use for this lane.
 ///
 /// Uncertainty dominates every concrete window here. Comparator programming
