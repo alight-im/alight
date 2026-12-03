@@ -203,6 +203,17 @@ the code it would run on hardware in its host tests:
   stated amount of work, and a counter with a period raises the
   non-maskable `.performance` interrupt each time it passes it
   (`takePerformanceOverflow` says which counter and where it ran).
+- The performance monitoring unit as registers (section 28.3,
+  `PerformanceUnit.swift`): `installPerformanceUnit` says what a CPU's unit
+  is (counters of 8 to 64 bits, what each can count, whether overflow
+  interrupts, a statistical profiling extension or none), and
+  `HostedPerformanceUnit` drives the calling CPU's with the members of
+  `CounterHardware` in tarwin-trace: `claim` a counter outside a busy set,
+  `start` it from a loaded value, `stop`, `read`, `release`, and
+  `overflowed` for the counters that wrapped. `detachSampling` hands a
+  session's sampling to the extension, which records where each sampled
+  instruction was (`sampled`, `takeSample`, `HostedPreciseSample`) in a
+  buffer that drops, and counts, what it cannot hold.
 - CPU idle states (sections 12.7 and 26.1): `installIdleStates` gives CPUs
   a table of states with tarwin-power's fields (entry and wake latency,
   minimum residency, whether the local timer stops, whether context is
@@ -312,7 +323,9 @@ the code it would run on hardware in its host tests:
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
 `UserCopyPrimitive`, `PlatformWatchdog`, the hardware members of `PanicPlatform`,
 `SuspendPlatform` and `SoftRebootPlatform`) are matched member for member without importing them,
-so the conformance is an empty extension in the higher package. Choices
+so the conformance is an empty extension in the higher package
+(`CounterHardware` takes a wrapper that converts its selection and its
+sample, which are tarwin-trace's own types). Choices
 the specification leaves open are rows `AH-001` onward in
 `../docs/decisions.md`.
 

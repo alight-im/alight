@@ -141,6 +141,8 @@ final class HostedCPU: @unchecked Sendable {
   /// 0 until the CPU has been online, 1 no, 2 yes.
   let siblingLeak = KernelAtomicUInt32(0)
   var performance = HostedCPUPerformanceState()
+  /// What the CPU's performance monitoring unit is; under `monitor`.
+  var performanceUnit = HostedPerformanceUnitDescription.standard
   /// The writable alias onto protected data this CPU has open (section 25.2.1).
   var protectedAlias: HostedOpenAlias?
   /// The CPU's idle states and residency counts (section 12.7), under `monitor`.
@@ -684,7 +686,7 @@ public final class HostedMachine: @unchecked Sendable {
       handle(HostedInterrupt(source: .wakeAlarm, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
     case Self.performanceVector:
       // Withdrawn overflows leave nothing to report.
-      guard cpu.performance.pending != 0 else { return }
+      guard performanceInterruptAsserted(on: cpu) else { return }
       handle(HostedInterrupt(source: .performance, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
     case Self.parkVector:
       handle(HostedInterrupt(source: .park, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))

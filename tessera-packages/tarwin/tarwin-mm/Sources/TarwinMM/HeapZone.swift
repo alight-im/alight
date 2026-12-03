@@ -228,23 +228,31 @@ public struct HeapArena: ~Copyable {
 
   /// Insert `new` under the exact-key AVL tree. Equal keys do not join the
   /// tree; the permanent representative owns their separate ready-availability
-  /// chain. Metadata capacity is at most 4096, whose AVL height is under 20;
-  /// recursion is therefore statically bounded.
+  /// chain. The way down is kept in a `TreePath`; nothing recurses.
   private mutating func insertZone(_ root: Int, new: Int) -> Int {
-    let order = zoneOrder(
-      typeID: slabs[new].typeID, sizeClass: Int(slabs[new].sizeClass), slab: root)
-    if order == 0 {
-      slabs[new].zoneOwner = root
-      return root
+    let typeID = slabs[new].typeID
+    let sizeClass = Int(slabs[new].sizeClass)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      let order = zoneOrder(typeID: typeID, sizeClass: sizeClass, slab: node)
+      if order == 0 {
+        slabs[new].zoneOwner = node
+        return root
+      }
+      path.push(node)
+      node = order < 0 ? slabs[node].zoneLeft : slabs[node].zoneRight
     }
-    if order < 0 {
-      let left = slabs[root].zoneLeft
-      if left < 0 { slabs[root].zoneLeft = new } else { slabs[root].zoneLeft = insertZone(left, new: new) }
-    } else {
-      let right = slabs[root].zoneRight
-      if right < 0 { slabs[root].zoneRight = new } else { slabs[root].zoneRight = insertZone(right, new: new) }
+    var subtree = new
+    while let parent = path.pop() {
+      if zoneOrder(typeID: typeID, sizeClass: sizeClass, slab: parent) < 0 {
+        slabs[parent].zoneLeft = subtree
+      } else {
+        slabs[parent].zoneRight = subtree
+      }
+      subtree = rebalanceZone(parent)
     }
-    return rebalanceZone(root)
+    return subtree
   }
 
   /// Find the representative slab for an exact type/size key. The AVL height

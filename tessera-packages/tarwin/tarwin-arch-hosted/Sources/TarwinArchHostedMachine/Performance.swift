@@ -5,6 +5,9 @@ public enum HostedPerformanceEvent: UInt8, Equatable, Sendable {
   case cycles = 0
   case instructions = 1
   case branches = 2
+  case branchMisses = 3
+  case cacheReferences = 4
+  case cacheMisses = 5
 }
 
 /// Work a CPU executed, in the events its counters can count. Host code
@@ -14,11 +17,33 @@ public struct HostedExecution: Equatable, Sendable {
   public var instructions: UInt64
   public var cycles: UInt64
   public var branches: UInt64
+  public var branchMisses: UInt64
+  public var cacheReferences: UInt64
+  public var cacheMisses: UInt64
+  /// The address of the first instruction of the stretch, the rest
+  /// following `HostedMachine.instructionBytes` apart; zero when the code
+  /// under test does not say. Only a statistical profiling extension
+  /// (`PerformanceUnit.swift`) looks at it.
+  public var pc: UInt64
+  /// The data address the instructions of the stretch touch and how long
+  /// each takes, in cycles; zero for none.
+  public var dataAddress: UInt64
+  public var latency: UInt64
 
-  public init(instructions: UInt64 = 0, cycles: UInt64 = 0, branches: UInt64 = 0) {
+  public init(
+    instructions: UInt64 = 0, cycles: UInt64 = 0, branches: UInt64 = 0, branchMisses: UInt64 = 0,
+    cacheReferences: UInt64 = 0, cacheMisses: UInt64 = 0, pc: UInt64 = 0, dataAddress: UInt64 = 0,
+    latency: UInt64 = 0
+  ) {
     self.instructions = instructions
     self.cycles = cycles
     self.branches = branches
+    self.branchMisses = branchMisses
+    self.cacheReferences = cacheReferences
+    self.cacheMisses = cacheMisses
+    self.pc = pc
+    self.dataAddress = dataAddress
+    self.latency = latency
   }
 
   func count(of event: HostedPerformanceEvent) -> UInt64 {
@@ -26,6 +51,9 @@ public struct HostedExecution: Equatable, Sendable {
     case .cycles: return cycles
     case .instructions: return instructions
     case .branches: return branches
+    case .branchMisses: return branchMisses
+    case .cacheReferences: return cacheReferences
+    case .cacheMisses: return cacheMisses
     }
   }
 }
@@ -88,6 +116,8 @@ struct HostedCPUPerformanceState {
   /// Bit per counter in use, and per counter with an overflow not taken.
   var used: UInt32 = 0
   var pending: UInt32 = 0
+  /// The same counters driven as registers (`PerformanceUnit.swift`).
+  var unit = HostedCPUCounterRegisters()
 }
 
 extension HostedMachine {
@@ -114,7 +144,7 @@ extension HostedMachine {
     overflowEvery period: UInt64 = 0
   ) -> HostedPerformanceCounter? {
     guard let cpu = current(), user || kernel else { return nil }
-    let free = ~cpu.performance.used & (1 << UInt32(Self.performanceCountersPerCPU) - 1)
+    let free = ~cpu.performance.used & cpu.monitor.withLock { cpu.performanceUnit.countersAble(event) }
     guard free != 0 else { return nil }
     let index = free.trailingZeroBitCount
     cpu.performance.generations += 1
@@ -152,7 +182,7 @@ extension HostedMachine {
     cpu.performance.counters[index] = .init()
     cpu.performance.used &= ~(1 << UInt32(index))
     cpu.performance.pending &= ~(1 << UInt32(index))
-    if cpu.performance.pending == 0 { withdrawPerformanceInterrupt(from: cpu) }
+    withdrawPerformanceInterruptIfIdle(from: cpu)
     return value
   }
 
@@ -167,8 +197,8 @@ extension HostedMachine {
   /// is already inside a non-maskable handler.
   public func execute(_ work: HostedExecution, origin: HostedExceptionOrigin) {
     guard let cpu = current() else { return }
-    var remaining = cpu.performance.used
-    var overflowed = false
+    var remaining = cpu.performance.used & ~cpu.performance.unit.claimed
+    var overflowed = cpu.performance.unit.claimed != 0 && advanceCounterRegisters(of: cpu, work, origin: origin)
     while remaining != 0 {
       let index = remaining.trailingZeroBitCount
       remaining &= remaining - 1
@@ -210,7 +240,14 @@ extension HostedMachine {
       periods: counter.pendingPeriods, origin: counter.pendingOrigin)
   }
 
-  private func withdrawPerformanceInterrupt(from cpu: HostedCPU) {
+  /// Whether anything of the CPU's unit still asserts the profiling
+  /// interrupt.
+  func performanceInterruptAsserted(on cpu: HostedCPU) -> Bool {
+    cpu.performance.pending != 0 || cpu.performance.unit.asserting
+  }
+
+  func withdrawPerformanceInterruptIfIdle(from cpu: HostedCPU) {
+    guard !performanceInterruptAsserted(on: cpu) else { return }
     cpu.monitor.lock()
     cpu.nonMaskable.remove(Self.performanceVector)
     cpu.monitor.unlock()
@@ -223,6 +260,7 @@ extension HostedMachine {
     for index in 0..<Self.performanceCountersPerCPU { cpu.performance.counters[index] = .init() }
     cpu.performance.used = 0
     cpu.performance.pending = 0
-    withdrawPerformanceInterrupt(from: cpu)
+    cpu.performance.unit.reset()
+    withdrawPerformanceInterruptIfIdle(from: cpu)
   }
 }
