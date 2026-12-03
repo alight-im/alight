@@ -73,7 +73,8 @@ public actor PeerRegistry {
   public func enroll(
     setupKey secret: String?, trusted: Bool = false,
     name: String, publicKey: WireGuardPublicKey, endpoints: [Endpoint],
-    metadata: PeerMetadata, dnsName requestedName: String? = nil
+    metadata: PeerMetadata, dnsName requestedName: String? = nil,
+    acsDevice: String? = nil
   ) throws -> (peer: Peer, peerToken: String) {
     var dnsName: String?
     if let requestedName {
@@ -98,6 +99,7 @@ public actor PeerRegistry {
       peer.dnsName = dnsName
       peer.endpoints = endpoints
       peer.metadata = metadata
+      peer.acsDevice = acsDevice
       peer.lastSeen = Date()
       peers[peer.id] = peer
       bump()
@@ -108,7 +110,7 @@ public actor PeerRegistry {
     }
     let peer = Peer(
       id: PeerID(), name: name, publicKey: publicKey, address: address,
-      endpoints: endpoints, metadata: metadata, dnsName: dnsName)
+      endpoints: endpoints, metadata: metadata, dnsName: dnsName, acsDevice: acsDevice)
     peers[peer.id] = peer
     bump()
     return (peer, issueToken(for: peer.id))

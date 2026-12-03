@@ -39,6 +39,43 @@ public actor UserspaceWireGuardEngine {
   /// Longest-prefix routing table over the pool and advertised routes.
   private var routes: [(prefix: IPPrefix, peer: WireGuardPublicKey)] = []
   private var acls: [ACL] = [.allowAll]
+  /// Rotating preshared keys by peer and hour. The pair-key broker keeps
+  /// this warm for the current hour and the next; a responding handshake
+  /// answers with the key of the hour the initiation's own timestamp falls
+  /// in, so rotation boundaries never drop a handshake. A peer absent here
+  /// uses its config's one static key, the classic WireGuard shape.
+  private var rotatingKeys: [WireGuardPublicKey: [UInt64: PresharedKey]] = [:]
+
+  /// Replace a peer's rotating keys. Only the live hours are kept — the
+  /// acceptance window plus the next one, pre-distributed so the boundary
+  /// never interrupts traffic — so the table never grows.
+  public func updateRotatingKeys(_ keys: [UInt64: PresharedKey], for peer: WireGuardPublicKey) {
+    let window = KeyRotation.acceptanceWindow()
+    rotatingKeys[peer] = keys.filter {
+      window.contains($0.key) || $0.key == window.upperBound + 1
+    }
+  }
+
+  /// Forget a peer's rotating keys (it left the map).
+  public func clearRotatingKeys(for peer: WireGuardPublicKey) {
+    rotatingKeys[peer] = nil
+  }
+
+  /// The key a responding handshake uses for this initiation: the one
+  /// belonging to the hour the initiation's own timestamp falls in,
+  /// provided that hour is inside the acceptance window — anything else
+  /// is a replay or a clock too broken to peer with, and the handshake
+  /// must fail rather than answer with the wrong hour's key.
+  func responderKey(for peer: WireGuardPublicKey, timestamp: Data) throws -> PresharedKey? {
+    guard let hours = rotatingKeys[peer] else { return nil }
+    guard let hour = KeyRotation.hour(ofTimestamp: timestamp),
+      KeyRotation.acceptanceWindow().contains(hour),
+      let key = hours[hour]
+    else {
+      throw MeshScaleError.cryptographicFailure("initiation hour outside the rotation window")
+    }
+    return key
+  }
   private let eventContinuation: AsyncStream<EngineEvent>.Continuation
   private var lifecycleTask: Task<Void, Never>?
 
@@ -196,10 +233,13 @@ public actor UserspaceWireGuardEngine {
     var attemptedInitiator: WireGuardPublicKey?
     do {
       let result = try ResponderHandshake(localStatic: privateKey)
-        .consume(initiation) { initiator in
+        .consume(initiation) { initiator, timestamp in
           attemptedInitiator = initiator
           guard let config = configs[initiator] else {
             throw MeshScaleError.unauthorized("unenrolled initiator key")
+          }
+          if rotatingKeys[initiator] != nil {
+            return try responderKey(for: initiator, timestamp: timestamp)
           }
           return config.presharedKey
         }
@@ -316,8 +356,14 @@ public actor UserspaceWireGuardEngine {
     for publicKey: WireGuardPublicKey, at endpoints: [Endpoint],
     presharedKey: PresharedKey?
   ) async {
+    // A rotating table entry wins over the config's static key: the
+    // initiation is stamped now, so the current hour's key is the one the
+    // responder — reading the hour back out of the timestamp — answers
+    // with. The static config key is the fallback for peers outside the
+    // rotating fleet.
+    let effective = rotatingKeys[publicKey]?[KeyRotation.hour()] ?? presharedKey
     var handshake = InitiatorHandshake(
-      localStatic: privateKey, remoteStatic: publicKey, presharedKey: presharedKey)
+      localStatic: privateKey, remoteStatic: publicKey, presharedKey: effective)
     do {
       let initiation = try handshake.makeInitiation()
       pending[handshake.localIndex] = (peer: publicKey, handshake: handshake)

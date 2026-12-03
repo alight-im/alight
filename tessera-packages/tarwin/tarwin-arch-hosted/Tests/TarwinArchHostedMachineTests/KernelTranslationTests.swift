@@ -108,11 +108,12 @@ final class KernelTranslationTests: XCTestCase {
     let memory = NumberedPages(1)
     let table = unit.makeTable()
     XCTAssertTrue(table.map(user, host: memory.page(0), pageCount: 1, access: [.read, .write]))
-    // CPUs 0 and 1 cache the page; CPU 2 never touches it.
+    // CPUs 0 and 1 cache the page, having stored to it; CPU 2 never
+    // touches it.
     for cpu in 0..<3 {
       machine.run(cpu: cpu) {
         XCTAssertTrue(unit.install(table, identifier: 5))
-        if cpu < 2 { XCTAssertEqual(load(unit, user), 1) }
+        if cpu < 2 { XCTAssertTrue(store(unit, 1, user)) }
       }
     }
     XCTAssertEqual(table.unmap(user, pageCount: 1), 1)

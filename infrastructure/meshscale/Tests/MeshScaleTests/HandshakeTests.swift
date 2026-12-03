@@ -26,7 +26,7 @@ struct HandshakeTests {
     let initiation = try initiator.makeInitiation()
     let responder = ResponderHandshake(localStatic: bob)
     var claimedInitiator: WireGuardPublicKey?
-    let responded = try responder.consume(initiation) { publicKey in
+    let responded = try responder.consume(initiation) { publicKey, _ in
       claimedInitiator = publicKey
       return nil
     }
@@ -45,7 +45,7 @@ struct HandshakeTests {
     var initiator = InitiatorHandshake(
       localStatic: alice, remoteStatic: bob.publicKey, presharedKey: nil)
     let responded = try ResponderHandshake(localStatic: bob)
-      .consume(try initiator.makeInitiation()) { _ in nil }
+      .consume(try initiator.makeInitiation()) { _, _ in nil }
     let bytes = responded.response.serialize()
     #expect(bytes.count == WireGuardMessage.responseLength)
     let parsed = try #require(HandshakeResponse(parsing: bytes))
@@ -70,7 +70,7 @@ struct HandshakeTests {
       localStatic: alice, remoteStatic: bob.publicKey, presharedKey: nil)
     let initiation = try initiator.makeInitiation()
     let responder = ResponderHandshake(localStatic: bob)
-    let responded = try responder.consume(initiation) { _ in nil }
+    let responded = try responder.consume(initiation) { _, _ in nil }
     let finished = try initiator.consume(responded.response)
 
     var aliceSession = TransportSession(
@@ -99,7 +99,7 @@ struct HandshakeTests {
     let tampered = try #require(HandshakeInitiation(parsing: raw))
     let responder = ResponderHandshake(localStatic: bob)
     #expect(throws: (any Error).self) {
-      try responder.consume(tampered) { _ in nil }
+      try responder.consume(tampered) { _, _ in nil }
     }
   }
 
@@ -109,7 +109,7 @@ struct HandshakeTests {
       localStatic: alice, remoteStatic: bob.publicKey, presharedKey: psk)
     let initiation = try initiator.makeInitiation()
     let responder = ResponderHandshake(localStatic: bob)
-    let responded = try responder.consume(initiation) { _ in nil }
+    let responded = try responder.consume(initiation) { _, _ in nil }
     #expect(throws: (any Error).self) {
       try initiator.consume(responded.response)
     }

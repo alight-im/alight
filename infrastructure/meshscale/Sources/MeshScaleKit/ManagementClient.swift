@@ -21,13 +21,14 @@ public struct ManagementClient: Sendable {
   public func enroll(
     setupKey: String? = nil, tcsToken: String? = nil,
     name: String, publicKey: WireGuardPublicKey,
-    endpoints: [Endpoint] = [], metadata: PeerMetadata, dnsName: String? = nil
+    endpoints: [Endpoint] = [], metadata: PeerMetadata, dnsName: String? = nil,
+    acsDevice: String? = nil
   ) async throws -> ManagementAPI.EnrollResponse {
     try await call(
       "POST", "v1/enroll", body: ManagementAPI.EnrollRequest(
         setupKey: setupKey, tcsToken: tcsToken, name: name,
         publicKey: publicKey, endpoints: endpoints, metadata: metadata,
-        dnsName: dnsName),
+        dnsName: dnsName, acsDevice: acsDevice),
       authenticated: false)
   }
 
