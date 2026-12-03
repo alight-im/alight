@@ -57,6 +57,59 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
+  func testComposingInPlaceGivesTheSameCoordinatorAndRefusesTheSameTopologies() throws {
+    typealias Coordinator = SchedulerSMPCoordinator<SMPMachine>
+    let policy = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 100_000_000, utility: 150_000_000, normal: 200_000_000,
+      initiated: 250_000_000, interactive: 400_000_000, deadline: 900_000_000))
+    let storage = UnsafeMutablePointer<Coordinator>.allocate(capacity: 1)
+    defer { storage.deallocate() }
+
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10, efficiency: true),
+      SMPTopology(cluster: 1, energy: 30),
+      SMPTopology(cluster: 1, energy: 30),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.utility))
+    XCTAssertTrue(fixture.heart(2).pointee.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(2).pointee.wake(2, now: 0), .leftIdle(to: 2))
+    let cpus = UnsafeBufferPointer(rebasing: fixture.references[..<fixture.count])
+    XCTAssertTrue(Coordinator.compose(at: storage, cpus: cpus, board: fixture.placement.board))
+    fixture.withCoordinator { onStack in
+      XCTAssertEqual(storage.pointee.count, onStack.count)
+      XCTAssertEqual(storage.pointee.hasEfficiencyCores, onStack.hasEfficiencyCores)
+      XCTAssertTrue(storage.pointee.hasEfficiencyCores)
+      for cluster: UInt32 in 0..<3 {
+        XCTAssertEqual(
+          storage.pointee.runningFrequencyBoost(cluster: cluster, now: 0, policy: policy),
+          onStack.runningFrequencyBoost(cluster: cluster, now: 0, policy: policy))
+      }
+      for cpu in 0..<fixture.count {
+        XCTAssertEqual(storage.pointee.publishedLoad(cpu: cpu), onStack.publishedLoad(cpu: cpu))
+      }
+    }
+    XCTAssertEqual(
+      storage.pointee.runningFrequencyBoost(cluster: 1, now: 0, policy: policy), 400_000_000)
+    storage.deinitialize(count: 1)
+
+    // A topology the initializer refuses is refused in place, and the
+    // storage is left for the caller to use again.
+    fixture.references[0] = SchedulerCPUReference(
+      heart: fixture.heart(0), cluster: 2, features: .max, capacity: 1_000, energy: 10,
+      efficiency: true, isolatedSiblings: false)
+    XCTAssertFalse(Coordinator.compose(at: storage, cpus: cpus, board: fixture.placement.board))
+    if let onStack = Coordinator(cpus: cpus, board: fixture.placement.board) {
+      XCTFail("the initializer accepted \(onStack.count) CPUs the in-place composition refused")
+    }
+    fixture.references[0] = SchedulerCPUReference(
+      heart: fixture.heart(0), cluster: 0, features: .max, capacity: 1_000, energy: 10,
+      efficiency: true, isolatedSiblings: false)
+    XCTAssertTrue(Coordinator.compose(at: storage, cpus: cpus, board: fixture.placement.board))
+    XCTAssertEqual(storage.pointee.count, 3)
+    storage.deinitialize(count: 1)
+  }
+
   func testClusterFrequencyGovernorCompositionAppliesRunningQoSBoost() throws {
     let fixture = SMPFixture([
       SMPTopology(cluster: 0, energy: 10),

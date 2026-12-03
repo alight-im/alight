@@ -18,6 +18,9 @@ struct CounterSlot {
   var base: UInt64 = 0
   var period: UInt64 = 0
   var mask: UInt64 = 0
+  /// A statistical profiling extension samples for the session, apart from
+  /// the counter, which then only counts.
+  var detached = false
 }
 
 public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
@@ -76,11 +79,20 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
       sessions.unhold(held.index)
       return
     }
-    let value = startValue(width: width, period: selection.period, record: held.index)
+    // §28.3: a statistical profiling extension samples where there is one.
+    // The period it is given runs on from the session's count, as the
+    // counter's would.
+    let detached =
+      selection.period != 0
+      && hardware.detachSampling(
+        slot, selection,
+        remaining: selection.period - sessions.counted(held.index) % selection.period)
+    let value = startValue(
+      width: width, period: detached ? 0 : selection.period, record: held.index)
     slots[Int(slot)] = CounterSlot(
       record: held.index + 1, key: key, token: held.token, base: value,
       period: selection.period,
-      mask: width >= 64 ? ~UInt64(0) : (1 << UInt64(width)) - 1)
+      mask: width >= 64 ? ~UInt64(0) : (1 << UInt64(width)) - 1, detached: detached)
     busy |= 1 << UInt64(slot)
     if pin { pinned |= 1 << UInt64(slot) }
     hardware.start(slot, value: value, interrupt: hardware.overflowInterrupt)
@@ -96,6 +108,7 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
   }
 
   mutating func scheduleOut(_ slot: Int) {
+    if slots[slot].detached { hardware.endSampling(UInt8(slot)) }
     hardware.stop(UInt8(slot))
     fold(slot)
     hardware.release(UInt8(slot))
@@ -194,10 +207,25 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
     }
   }
 
-  /// The unit's overflow interrupt. Each overflowed counter is folded and
-  /// started again; for a session with a period `sample` is called with its
-  /// token while the interrupted context is still the one to record.
-  public mutating func overflow(_ sample: (UInt64) -> Void) {
+  /// The unit's interrupts: a counter's overflow and a statistical
+  /// profiling extension's. Each overflowed counter is folded and started
+  /// again. For every sample of a session with a period, `sample` is called
+  /// with its token while the interrupted context is still the one to
+  /// record, and with what the extension recorded about the sampled
+  /// operation when one sampled it (nil: the sample is the interrupted
+  /// context itself).
+  public mutating func overflow(_ sample: (UInt64, PreciseSample?) -> Void) {
+    var recorded = hardware.sampled() & busy
+    while recorded != 0 {
+      let slot = recorded.trailingZeroBitCount
+      recorded &= recorded - 1
+      let state = slots[slot]
+      guard state.detached else { continue }
+      while let precise = hardware.takeSample(UInt8(slot)) {
+        sessions.sampled(state.record - 1)
+        sample(state.token, precise)
+      }
+    }
     var remaining = hardware.overflowed() & busy
     while remaining != 0 {
       let slot = remaining.trailingZeroBitCount
@@ -206,11 +234,12 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
       fold(slot)
       let state = slots[slot]
       let value = startValue(
-        width: hardware.width(UInt8(slot)), period: state.period, record: state.record - 1)
+        width: hardware.width(UInt8(slot)), period: state.detached ? 0 : state.period,
+        record: state.record - 1)
       slots[slot].base = value
-      if state.period != 0 {
+      if state.period != 0 && !state.detached {
         sessions.sampled(state.record - 1)
-        sample(state.token)
+        sample(state.token, nil)
       }
       hardware.start(UInt8(slot), value: value, interrupt: true)
     }

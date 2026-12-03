@@ -7,11 +7,13 @@ and tablets that firmware describes as `PNP0C50` (ACPI) or `hid-over-i2c`
 bus-independent HID driver (`drivers/input`), so it gets the same report
 descriptor parsing, report checking and ring records as a USB one.
 
-- `I2CBus` is the device side of the `I2C` family (DeviceKit.md 10.3) as
-  this driver uses it: `I2CDeviceEndpoint.transfer(write:readLength:)` is
-  one transaction with the device the endpoint is scoped to. A controller
-  driver implements it; the driver gets it with
-  `connect(node: provider, as: I2CFamily.self)`.
+- `I2CBus` is the `I2C` family (DeviceKit.md 10.3). For the driver of a
+  device, `I2CDeviceEndpoint.transfer(write:readLength:)` is one transaction
+  with the device the endpoint is scoped to; the driver gets it with
+  `connect(node: provider, as: I2CFamily.self)`. A controller's driver
+  registers an `I2CController`, which carries a transaction to any
+  `I2CTarget` on its bus; `I2CScopedDevice` narrows one to the single
+  address firmware gave a device.
 - `I2CHIDDescriptor` is the 30-byte HID descriptor of protocol 1.0, checked
   before anything in it is used. `I2CHIDTransport` is the protocol on the
   bus: RESET, SET_POWER, GET_REPORT, SET_REPORT, the output register, and
@@ -47,6 +49,6 @@ report costs one bus transaction however many came before.
 
     nice -n 10 swift test -j 2 --filter I2CHIDTests
 
-Not here: an I2C controller driver (the provider of `I2CBus`), and the
+Not here: an I2C controller driver (`drivers/i2c-designware` is one), and the
 optional GET_IDLE, SET_IDLE, GET_PROTOCOL and SET_PROTOCOL requests, which
 the driver does not need.

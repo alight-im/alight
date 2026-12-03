@@ -18,6 +18,7 @@ final class ArmModel: ArmPmuRegisters {
   var cycleFilter: UInt64 = 0
   var userEnable: UInt64 = 0xf
   var events: Set<UInt64>
+  let profiling = ArmProfilingModel()
 
   init(version: UInt64 = 1, count: Int = 4, events: Set<UInt64> = [0x08, 0x11, 0x03, 0x04, 0x10, 0x0c]) {
     self.version = version
@@ -39,7 +40,7 @@ final class ArmModel: ArmPmuRegisters {
 
   func read(_ register: ArmPmuRegister) -> UInt64 {
     switch register {
-    case .debugFeatures: return version << 8
+    case .debugFeatures: return version << 8 | (profiling.present ? 1 << 32 : 0)
     case .control: return control & 0xc1 | UInt64(count) << 11
     case .enableSet, .enableClear: return enabled
     case .overflowClear: return overflow
@@ -52,8 +53,11 @@ final class ArmModel: ArmPmuRegisters {
     case .commonEvents0: return identification(0..<32, high: 0x4000..<0x4020)
     case .commonEvents1: return identification(32..<64, high: 0x4020..<0x4040)
     case .userEnable: return userEnable
+    default: return profiling.read(register)
     }
   }
+
+  func synchronizeProfiling() { profiling.synchronized = true }
 
   func write(_ register: ArmPmuRegister, _ value: UInt64) {
     let implemented: UInt64 = (1 << UInt64(count)) - 1 | 1 << 31
@@ -78,6 +82,7 @@ final class ArmModel: ArmPmuRegisters {
     case .cycleCount: cycles = value
     case .cycleFilter: cycleFilter = value
     case .userEnable: userEnable = value
+    default: profiling.write(register, value)
     }
   }
 
@@ -111,6 +116,107 @@ final class ArmModel: ArmPmuRegisters {
       let (sum, wrapped) = cycles.addingReportingOverflow(amount)
       cycles = sum
       if wrapped { overflow |= 1 << 31 }
+    }
+    return interruptLine
+  }
+}
+
+/// The Statistical Profiling Extension as the Arm ARM describes it (D14,
+/// D15): an interval counter of operations, and records written as packets
+/// through the buffer pointer until the buffer is full.
+final class ArmProfilingModel {
+  var present = false
+  var owned = true
+  /// Whether every record is padded to the largest size.
+  var padded = true
+  /// Whether the buffer reports full only when a record did not fit
+  /// (otherwise as soon as a largest record would not).
+  var greedy = false
+  var timestamps = false
+  let maximum: UInt64 = 64
+  var control: UInt64 = 0
+  var count: UInt64 = 0
+  var interval: UInt64 = 0
+  var filter: UInt64 = 0
+  var limit: UInt64 = 0
+  var pointer: UInt64 = 0
+  var status: UInt64 = 0
+  var synchronized = true
+  var written = 0
+
+  var interruptLine: Bool { status & (1 << 17) != 0 }
+
+  func read(_ register: ArmPmuRegister) -> UInt64 {
+    switch register {
+    case .profilingControl: return control
+    case .profilingCount: return count
+    case .profilingInterval: return interval
+    case .profilingFilter: return filter
+    // MaxSize 64 bytes, minimum interval 1024.
+    case .profilingFeatures: return 6 << 12 | 4 << 8
+    case .bufferLimit: return limit
+    case .bufferPointer:
+      if !synchronized { Issue.record("the buffer pointer read while records may still be written") }
+      return pointer
+    case .bufferStatus: return status
+    case .bufferFeatures: return owned ? 0 : 1 << 4
+    default:
+      Issue.record("not a profiling register")
+      return 0
+    }
+  }
+
+  func write(_ register: ArmPmuRegister, _ value: UInt64) {
+    if !present { Issue.record("a profiling register written on a CPU without the extension") }
+    switch register {
+    case .profilingControl: control = value
+    case .profilingCount: count = value
+    case .profilingInterval:
+      if value & 0xff != 0 { Issue.record("reserved interval bits written") }
+      interval = value
+    case .profilingFilter: filter = value
+    case .bufferLimit: limit = value
+    case .bufferPointer: pointer = value
+    case .bufferStatus: status = value
+    default: Issue.record("write to a read-only profiling register")
+    }
+  }
+
+  /// One operation at an exception level. True when the buffer's
+  /// interrupt is asserted afterwards.
+  @discardableResult
+  func operate(pc: UInt64, level: Int, address: UInt64 = 0, latency: UInt16 = 0) -> Bool {
+    guard present, limit & 1 != 0, control & (level == 0 ? 1 : 2) != 0, !interruptLine else {
+      return interruptLine
+    }
+    synchronized = false
+    if count > 1 {
+      count -= 1
+      return false
+    }
+    count = interval
+    var record: [UInt8] = [0xb0]
+    let low = pc & ((1 << 56) - 1) | UInt64(level) << 61
+    record += (0..<8).map { UInt8(truncatingIfNeeded: low >> (8 * $0)) }
+    if address != 0 {
+      record.append(0xb2)
+      record += (0..<8).map { UInt8(truncatingIfNeeded: address >> (8 * $0)) }
+    }
+    if latency != 0 { record += [0x98, UInt8(latency & 0xff), UInt8(latency >> 8)] }
+    // An operation type and an events packet, which say nothing a sample
+    // record carries.
+    record += [0x49, 0x00, 0x52, 0x02, 0x00]
+    if timestamps { record += [0x71, 1, 2, 3, 4, 5, 6, 7, 8] } else { record.append(0x01) }
+    if padded { record += [UInt8](repeating: 0, count: Int(maximum) - record.count) }
+    let end = limit & ~0xfff
+    let room = Int(end - pointer)
+    let fits = min(room, record.count)
+    let target = UnsafeMutableRawPointer(bitPattern: UInt(pointer))!
+    for index in 0..<fits { target.storeBytes(of: record[index], toByteOffset: index, as: UInt8.self) }
+    pointer += UInt64(fits)
+    if fits == record.count { written += 1 }
+    if fits < record.count || (!greedy && end - pointer < maximum) || end == pointer {
+      status |= 1 << 17
     }
     return interruptLine
   }
@@ -207,7 +313,7 @@ func armEventCountersKeepExactTotalsAcrossWrapsAndSample(version: UInt64) throws
   var total: UInt64 = 0
   for _ in 0..<40 {
     let step: UInt64 = 1 << 29
-    if model.happen(0x08, step, level: 0) { cpu.overflow { _ in samples += 1 } }
+    if model.happen(0x08, step, level: 0) { cpu.overflow { _, _ in samples += 1 } }
     #expect(!model.interruptLine)
     model.happen(0x11, 5, level: 0)
     total += step

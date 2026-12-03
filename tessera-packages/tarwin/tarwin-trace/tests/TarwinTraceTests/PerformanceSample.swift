@@ -136,3 +136,40 @@ import Testing
   tampered[4] = 129
   #expect(parsePerformanceSample(written, { tampered[Int($0)] }) == nil)
 }
+
+@Test func theSampledInstructionLeadsTheChainAndCountsTowardsItsBound() throws {
+  var bytes = [UInt8](repeating: 0, count: Int(PerformanceSampleLayout.recordBytes))
+  func write(frames: UInt64) -> UInt64 {
+    var left = frames
+    return writePerformanceSample(
+      9, 4, backend: .armSPE, sampledPC: 0xffff_8000_0000_1234, firstFrame: 0x100,
+      frameStep: {
+        guard left > 0 else { return nil }
+        left -= 1
+        return (next: $0 + 16, pc: 0x5000 + $0)
+      },
+      shadowPC: { _ in nil },
+      capacity: UInt64(bytes.count),
+      write: { at, byte in
+        bytes[Int(at)] = byte
+        return true
+      })
+  }
+  func pc(_ header: PerformanceSampleHeader, _ index: UInt64) -> UInt64 {
+    (0..<8).reduce(0) { $0 | UInt64(bytes[Int(header.frameOffset + index * 8) + $1]) << (8 * UInt64($1)) }
+  }
+  let written = write(frames: 2)
+  let parsed = try #require(parsePerformanceSample(written, { bytes[Int($0)] }))
+  #expect(parsed.backend == .armSPE && parsed.frameCount == 3 && parsed.shadowCount == 0)
+  #expect(pc(parsed, 0) == 0xffff_8000_0000_1234)
+  #expect(pc(parsed, 1) == 0x5100 && pc(parsed, 2) == 0x5110)
+  // A sample with no caller at all is still a sample of that instruction.
+  let alone = write(frames: 0)
+  let single = try #require(parsePerformanceSample(alone, { bytes[Int($0)] }))
+  #expect(single.frameCount == 1 && pc(single, 0) == 0xffff_8000_0000_1234)
+  // The chain keeps its bound with the sampled instruction in it.
+  let full = write(frames: 1_000)
+  let longest = try #require(parsePerformanceSample(full, { bytes[Int($0)] }))
+  #expect(longest.frameCount == PerformanceSampleLayout.callersPerChain)
+  #expect(pc(longest, 0) == 0xffff_8000_0000_1234)
+}

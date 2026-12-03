@@ -99,7 +99,19 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
     state = Mutex(initial)
   }
 
+  private init(state: State) { self.state = Mutex(state) }
+
   // MARK: The test's side
+
+  /// A second device in the state this one is in. What it is asked does not
+  /// happen to this one: a model of the wire uses it to learn what the
+  /// device would put on the bus before the transaction is over.
+  public func fork() -> SimulatedI2CHIDDevice {
+    SimulatedI2CHIDDevice(state: state.withLock { $0 })
+  }
+
+  /// Whether the device acknowledges its address.
+  public var answersAddress: Bool { state.withLock { !$0.removed && !$0.silent } }
 
   /// Whether the device holds its interrupt line up.
   public var interruptAsserted: Bool {

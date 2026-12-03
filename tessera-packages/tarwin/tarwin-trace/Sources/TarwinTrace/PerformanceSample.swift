@@ -11,11 +11,13 @@ public enum PerformanceSampleBackend: UInt8, Sendable {
   case amdIBS = 5
 }
 
-/// Architectural sampling sources present on this machine or hardware thread.
-/// The composition reports presence; it does not choose a preferred backend
-/// itself. When a statistical extension is present it is the required source:
-/// section 28.3 does not permit silently falling back to a frame chain on
-/// hardware with SPE, PEBS or IBS.
+/// The sampling sources behind one sample. The composition reports them; it
+/// does not choose a preferred backend itself. When a statistical extension
+/// recorded the sample it is the required source: section 28.3 does not
+/// permit writing such a sample as a plain frame chain. A sample the
+/// counter's interrupt took, because the extension cannot sample the
+/// session's event or samples for another session, reports no extension
+/// (decision OB-059).
 public struct PerformanceSamplingCapabilities: Sendable {
   public let framePointer: Bool
   public let shadowStack: Bool
@@ -159,8 +161,13 @@ func writeSampleInteger(
 // even if a hardware extension reports nonsense. PCs are written before the
 // fixed header, so a caller publishing only on success never exposes a partial
 // chain as a sample.
+// sampledPC, when not zero, is the instruction the sample is of and leads the
+// frame chain: the address a statistical profiling extension recorded for the
+// sampled operation, or the interrupted PC where the counter's interrupt is
+// the sample. The callers the frame pointers give follow it.
 public func writePerformanceSample(
   _ monotonicNanos: UInt64, _ target: UInt64, backend: PerformanceSampleBackend,
+  sampledPC: UInt64 = 0,
   firstFrame: UInt64,
   frameStep: (UInt64) -> (next: UInt64, pc: UInt64)?,
   shadowPC: (UInt64) -> UInt64?,
@@ -173,6 +180,11 @@ public func writePerformanceSample(
   var framePCs: UInt64 = 0
   var output = PerformanceSampleLayout.headerBytes
   var frame = firstFrame
+  if sampledPC != 0 {
+    if !writeSampleInteger(output, sampledPC, 8, write) { return 0 }
+    output += 8
+    framePCs = 1
+  }
   while framePCs < PerformanceSampleLayout.callersPerChain {
     if frame == 0 { break }
     guard let stepped = frameStep(frame), stepped.pc != 0 else { break }
@@ -212,6 +224,7 @@ public func writePerformanceSessionSample(
   targetInScope: (CounterScope, UInt64, UInt64) -> Bool,
   backend: PerformanceSampleBackend,
   capabilities: PerformanceSamplingCapabilities,
+  sampledPC: UInt64 = 0,
   firstFrame: UInt64,
   frameStep: (UInt64) -> (next: UInt64, pc: UInt64)?,
   shadowPC: (UInt64) -> UInt64?,
@@ -223,7 +236,7 @@ public func writePerformanceSessionSample(
     targetInScope(session.scope, session.target, target)
   else { return nil }
   let written = writePerformanceSample(
-    monotonicNanos, target, backend: backend, firstFrame: firstFrame,
+    monotonicNanos, target, backend: backend, sampledPC: sampledPC, firstFrame: firstFrame,
     frameStep: frameStep, shadowPC: shadowPC, capacity: capacity, write: write)
   return written == 0 ? nil : written
 }

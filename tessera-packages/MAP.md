@@ -73,7 +73,8 @@ services, drivers, tools and apps.
 | `tarwin/drivers/usb/` | The xHCI host controller driver with the USB core (enumeration, configuration, hubs, alternate settings, control, bulk, interrupt and isochronous transfers), the `UsbDevice` ring transport for class drivers in other processes, the USB HID binding to the input driver, and `UsbSimulation`, a register-level Swift model of an xHCI controller and USB devices for simulation tests and fuzzing |
 | `tarwin/drivers/platform/` | Platform device enumeration: device-tree and ACPI namespace (AML interpreter) composition into DeviceKit platform nodes with their resources |
 | `tarwin/drivers/ps2/` | The PC keyboard controller (8042) driver: PS/2 keyboards and mice translated to HID for the input driver, with hot-plug, lights and wake from sleep |
-| `tarwin/drivers/i2c-hid/` | The generic HID over I2C class driver (touchpads, touch screens, keyboards behind `PNP0C50` / `hid-over-i2c`) on the input driver, the device side of the `I2C` family it uses, and `I2CHIDSimulation`, a transaction-level Swift model of such a device for simulation tests and fuzzing |
+| `tarwin/drivers/i2c-hid/` | The generic HID over I2C class driver (touchpads, touch screens, keyboards behind `PNP0C50` / `hid-over-i2c`) on the input driver, the `I2C` family (`I2CBus`) for device and controller drivers, and `I2CHIDSimulation`, a transaction-level Swift model of such a device for simulation tests and fuzzing |
+| `tarwin/drivers/i2c-designware/` | The Synopsys DesignWare I2C controller driver (ACPI, device-tree and Intel chipset PCI functions), which provides the `I2C` family, and `DesignWareI2CSimulation`, a register-level Swift model of the controller and devices on its wire for simulation tests |
 
 ## Command-line tools
 

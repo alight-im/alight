@@ -172,7 +172,7 @@ func rvSessionsCountTheirModesAndNeverMachineMode(sscofpmf: Bool) throws {
   let counting = cpu.start(.thread, target: 4, try selection(.cycles))
   var samples = 0
   for _ in 0..<30 {
-    if model.happen(1, 50_000, .user) { cpu.overflow { _ in samples += 1 } }
+    if model.happen(1, 50_000, .user) { cpu.overflow { _, _ in samples += 1 } }
     #expect(!model.pending && model.overflowFlags == 0)
   }
   #expect(samples == 15)

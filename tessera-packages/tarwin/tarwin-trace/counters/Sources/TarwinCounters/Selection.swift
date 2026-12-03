@@ -106,4 +106,69 @@ public protocol CounterHardware: ~Copyable {
   mutating func overflowed() -> UInt64
   /// Give a claimed, stopped counter back.
   mutating func release(_ slot: UInt8)
+
+  // Statistical profiling (§28.3: Arm SPE, Intel PEBS, AMD IBS, "used
+  // where present"). A unit without one keeps the defaults below.
+
+  /// Hand the sampling of the session on `slot` (claimed, not yet started)
+  /// to an extension that samples by itself, apart from the counter, with
+  /// `remaining` events left of the session's current period. True when the
+  /// extension took it: the counter then only counts, and the samples come
+  /// through `sampled` and `takeSample`. False when there is no such
+  /// extension, it cannot sample this selection or it is taken; the
+  /// counter's overflow is then the sample.
+  mutating func detachSampling(
+    _ slot: UInt8, _ selection: CounterSelection, remaining: UInt64
+  ) -> Bool
+  /// Stop what `detachSampling` started for `slot`. Samples recorded and
+  /// not taken are lost.
+  mutating func endSampling(_ slot: UInt8)
+  /// The slots whose detached extension has recorded samples, acknowledged
+  /// so that its interrupt is no longer asserted.
+  mutating func sampled() -> UInt64
+  /// The next sample the unit's extension recorded for `slot`, after
+  /// `sampled` named the slot; nil when there is none left, which lets the
+  /// extension sample again.
+  mutating func takeSample(_ slot: UInt8) -> PreciseSample?
+}
+
+/// Which extension recorded a sample. The numbers are those of the sample
+/// record's backend field.
+public enum PreciseSource: UInt8, Sendable {
+  case armSPE = 3
+  case intelPEBS = 4
+  case amdIBS = 5
+}
+
+/// What a statistical profiling extension recorded about one sampled
+/// operation: where it was, not where the interrupt found the CPU.
+public struct PreciseSample: Sendable, Equatable {
+  public let source: PreciseSource
+  /// The address of the sampled instruction.
+  public let pc: UInt64
+  /// Whether it ran in the kernel.
+  public let kernel: Bool
+  /// The virtual address of the data it read or wrote, zero when it
+  /// touched none or the extension did not record it.
+  public let address: UInt64
+  /// How long the operation took, in the extension's own unit (cycles),
+  /// zero when not recorded.
+  public let latency: UInt64
+
+  public init(source: PreciseSource, pc: UInt64, kernel: Bool, address: UInt64 = 0, latency: UInt64 = 0) {
+    self.source = source
+    self.pc = pc
+    self.kernel = kernel
+    self.address = address
+    self.latency = latency
+  }
+}
+
+extension CounterHardware where Self: ~Copyable {
+  public mutating func detachSampling(
+    _ slot: UInt8, _ selection: CounterSelection, remaining: UInt64
+  ) -> Bool { false }
+  public mutating func endSampling(_ slot: UInt8) {}
+  public mutating func sampled() -> UInt64 { 0 }
+  public mutating func takeSample(_ slot: UInt8) -> PreciseSample? { nil }
 }

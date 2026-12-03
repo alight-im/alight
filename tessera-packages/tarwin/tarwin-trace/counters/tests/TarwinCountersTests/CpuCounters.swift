@@ -100,7 +100,7 @@ import Testing
   // Eight times the counter's range, in steps that never skip a wrap.
   for _ in 0..<64 {
     let step: UInt64 = 1 << 29
-    if unit.run(step, .user) { cpu.overflow { _ in samples += 1 } }
+    if unit.run(step, .user) { cpu.overflow { _, _ in samples += 1 } }
     expected += step
   }
   #expect(cpu.read(token) == expected)
@@ -117,7 +117,7 @@ import Testing
   var sampled: [UInt64] = []
   for _ in 0..<50 {
     // The interrupt arrives 37 events late, as a real one does.
-    if unit.run(5_037, .user) { cpu.overflow { sampled.append($0) } }
+    if unit.run(5_037, .user) { cpu.overflow { token, _ in sampled.append(token) } }
   }
   let events: UInt64 = 50 * 5_037
   #expect(cpu.read(token) == events)
@@ -177,7 +177,7 @@ import Testing
   // once a period of its own events.
   for _ in 0..<1_000 {
     cpu.switched(thread: 1, process: 1)
-    if unit.run(100, .user) { cpu.overflow { _ in samples += 1 } }
+    if unit.run(100, .user) { cpu.overflow { _, _ in samples += 1 } }
     cpu.switched(thread: 2, process: 1)
     unit.run(100, .user)
   }

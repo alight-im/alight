@@ -24,6 +24,18 @@
     \action 12, pmceid0_el0, 0
     \action 13, pmceid1_el0, 0
     \action 14, pmuserenr_el0, 1
+    /* The Statistical Profiling Extension, by encoding: PMSCR_EL1,
+     * PMSICR_EL1, PMSIRR_EL1, PMSFCR_EL1, PMSIDR_EL1, PMBLIMITR_EL1,
+     * PMBPTR_EL1, PMBSR_EL1, PMBIDR_EL1. */
+    \action 15, s3_0_c9_c9_0, 1
+    \action 16, s3_0_c9_c9_2, 1
+    \action 17, s3_0_c9_c9_3, 1
+    \action 18, s3_0_c9_c9_4, 1
+    \action 19, s3_0_c9_c9_7, 0
+    \action 20, s3_0_c9_c10_0, 1
+    \action 21, s3_0_c9_c10_1, 1
+    \action 22, s3_0_c9_c10_3, 1
+    \action 23, s3_0_c9_c10_7, 0
 .endm
 
 .macro read_one number, register, writable
@@ -67,5 +79,18 @@ tarwin_counters_arm_write:
     pmu_registers write_one
     ret
 .size tarwin_counters_arm_write, . - tarwin_counters_arm_write
+
+/* void tarwin_counters_arm_profile_sync(void)   PSB CSYNC, then the
+ * barrier that makes the profiling buffer's contents visible. */
+.balign 16
+.globl tarwin_counters_arm_profile_sync
+.type tarwin_counters_arm_profile_sync, %function
+tarwin_counters_arm_profile_sync:
+    bti c
+    hint #17
+    dsb nsh
+    isb
+    ret
+.size tarwin_counters_arm_profile_sync, . - tarwin_counters_arm_profile_sync
 
 #endif
