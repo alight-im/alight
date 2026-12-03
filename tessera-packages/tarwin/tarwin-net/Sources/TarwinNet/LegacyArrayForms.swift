@@ -3695,6 +3695,17 @@ struct TcpFlightQueue {
     }
   }
 
+  /// Run `body` over the owned payload of flight `index`, in at most two
+  /// pieces; nil when the flight owns no payload.
+  func withPayload<R>(_ index: Int, _ body: (PacketBytes, PacketBytes) -> R) -> R? {
+    reading { ring in
+      guard let flight = ring.flight(index),
+        let held = ring.payload(index, from: 0, flight.ownedBytes)
+      else { return nil }
+      return body(held.first, held.second)
+    }
+  }
+
   /// Give storage back once what is left is a small part of it.
   private mutating func shrink() {
     let bytes =

@@ -422,7 +422,10 @@ found by bisection and dropped from the head, NET-065) and
 per kind of event with its own capacity, control options held as wired,
 NET-066) and `TcpReferenceHolds` (the pinned sources a stream still
 holds, in the order given, indexed by source so a withdrawal costs the
-same however many are held, NET-067).
+same however many are held, NET-067) and `TcpOptionSpace` (the forty
+bytes of a segment's options held inline while the connection puts them
+together, the MPTCP option written whole or not at all, and the checksum
+of a mapping over a payload in two pieces, NET-068).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
@@ -430,9 +433,9 @@ connections, mailboxes and queued packets), the connection (its receive
 queues and its state machine; the payload it has not sent and the flights
 it has, the mappings it has bound, the events it reports to its MPTCP
 session and the sources it holds are converted structures it reaches
-through growing wrappers, and it
-still builds each segment as an array through the wrapper of the
-converted writer), the MPTCP pipe, the Ethernet link and the endpoint
+through growing wrappers; it writes each segment, options and all,
+through the converted writers (NET-068), into an array it still makes for
+each one, and takes payload and hands segments on as arrays), the MPTCP pipe, the Ethernet link and the endpoint
 mailboxes (they hold received messages and packets to send through the
 converted rings; the mailbox classes themselves, which own and grow the
 rings' storage, are not converted).
