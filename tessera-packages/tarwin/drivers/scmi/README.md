@@ -32,7 +32,8 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   resource is (its name, long names included, its rates, levels or pin
   associations, which may come in several answers) is asked when first
   wanted and kept; pin-group membership is inverted once for per-pin
-  answers. Statuses become
+  answers, and a state's firmware handle is indexed rather than found by
+  scanning the states. Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
 - `SCMIDriver` is the DeviceKit `Driver`: it matches `arm,scmi` and
@@ -55,8 +56,8 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
 families, with a seeded run of every operation checked against what the
 test keeps; `DriverTests` the lifecycle and the channel against a platform
 that misbehaves; `ScaleTests` what each operation costs the platform, the
-same with 2 and with 60,000 resources of each kind (counts asserted, times
-printed).
+same with 2 and with 60,000 resources of each kind, pin-control operations
+included (counts asserted, times printed).
 
     swift test --filter SCMITests
 

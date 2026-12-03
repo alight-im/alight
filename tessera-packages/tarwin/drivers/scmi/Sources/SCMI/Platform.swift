@@ -163,6 +163,9 @@ struct SCMIPlatform: Sendable {
   /// Group membership inverted once, the first time a per-pin answer needs
   /// it. Associations are immutable, so later pin operations do not scan.
   private var groupsByPin: [Int: [Int]]?
+  /// Firmware handles are lookup keys, not ordering evidence: resolving a
+  /// consumer's state is an index lookup rather than a scan of every state.
+  private var pinStatesByFirmwareHandle: [UInt32: Int] = [:]
   /// Selected pin-control state by held pin. The manager's family contract
   /// is enforced locally even when a platform has no ownership commands.
   private var pinHolders: [Int: Int] = [:]
@@ -846,7 +849,8 @@ struct SCMIPlatform: Sendable {
   mutating func installPinStates(_ states: [SCMIPinControlStateDescription]) throws(DriverError) {
     guard pinControl != nil else { throw .unsupported("the platform has no pin control") }
     var handles: Set<UInt32> = []
-    for state in states {
+    var indexed: [UInt32: Int] = [:]
+    for (index, state) in states.enumerated() {
       guard !state.pins.isEmpty || !state.groups.isEmpty else {
         throw .invalidRequest("a pin-control state names no pins or groups")
       }
@@ -862,9 +866,11 @@ struct SCMIPlatform: Sendable {
         guard handles.insert(handle).inserted else {
           throw .invalidRequest("two pin-control states use one firmware handle")
         }
+        indexed[handle] = index
       }
     }
     pinStates = states
+    pinStatesByFirmwareHandle = indexed
   }
 
   mutating func describePinState(state: Int) throws(DriverError) -> PinStateDescription {
@@ -878,7 +884,7 @@ struct SCMIPlatform: Sendable {
   }
 
   func pinState(firmwareHandle: UInt32) throws(DriverError) -> Int {
-    guard let state = pinStates.firstIndex(where: { $0.firmwareHandle == firmwareHandle }) else {
+    guard let state = pinStatesByFirmwareHandle[firmwareHandle] else {
       throw .invalidRequest("the controller has no such pin-control state")
     }
     return state
