@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2548** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2550** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -35,7 +35,9 @@ recounted at 2531; sections 8 and 11 were re-read clause by clause at
 were folded into sections 8, 21 and 30 at 2538; section 13 was re-read
 clause by clause, caller by caller, at 2541, which added open question
 11; the changes of 2543, 2545 and 2547 were folded into sections 13, 34
-and 25 at 2548). Line numbers
+and 25 at 2548; at 2550 section 10 was re-read clause by clause, the
+change of 2550 was folded into sections 13 and 25, which added open
+question 12, and the specification gained TW-033). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -652,6 +654,78 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `NamespaceContext`, `ObjectWaitAsyncContext`, `PresenceContext`,
   `RandomCallContext`, `StreamContext`, `SystemInfoContext`,
   `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`.
+- Re-read clause by clause at 2550. Present and unchanged: §10.2 the three
+  register conventions (`Arm64Trap.swift`, `X64Trap.swift`,
+  `Rv64Trap.swift`), rule 1 `syscallStatus` (`Entry.swift:26`), rule 2 the
+  argument block (`Dispatch.swift:138`, `syscallTailBytes`
+  `Entry.swift:13`), rule 4: `call-index` sorts the names of
+  16-libtessera.md section 23 and writes one generated file to both sides
+  (`tarwin-syscall/Sources/CallIndex/Driver.swift:26`); the kernel's
+  `CallNumbers.swift` and
+  `libtessera/app/Backend/Tarwin/CallNumbers.swift` are byte for byte the
+  same at 2550 (compared here, 174 numbers). The tool is run by hand
+  (`swift run call-index`, `--check` in the host suites,
+  `conformance/Sources/HostSuites/Registry.swift:268`), not by a build.
+  §10.4 time page: sequence word, clock parameters and UTC words
+  (`tarwin-time/Sources/TarwinTime/TimePage.swift:5`), at the first page
+  of the top 2^36 bytes of the user range (`:83`, Appendix A.2). §10.5
+  rule 1 and rule 4: 64-byte records and 64 to 65,536 entries
+  (`tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:58`, `:209`),
+  completions held in the port's slab while the ring is full
+  (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:74`, state `held`).
+- **Gap, §10.1 ("The loader records the address range of LibTessera's code
+  in each process"):** the loader computes the range
+  (`tarwin-loader/Sources/TarwinLoader/SystemCallRange.swift:22`) and stores
+  it in `ImageLoadRegistration.systemCallRange`
+  (`ImageLoadRegistration.swift:13`), which no source reads. The launch
+  contract has a field for it
+  (`tarwin-task/Sources/TarwinTaskCore/LaunchContract.swift:42`,
+  `SyscallRange`, `:123`), and no source outside the tests constructs a
+  `SyscallRange` or a launch contract. The dispatcher takes the range as an
+  argument (`libraryCode`, `Dispatch.swift:117`); the callers that pass one
+  are the user-trap probe, the W1 bootstrap and the hosted kernel, each
+  with a range of its own making. So no path carries the loader's range to
+  the trap entry.
+- **Gap, §10.1 ("terminates the process with `TARWIN-S0001`"):** the
+  dispatcher answers `terminateBadOrigin` and
+  `tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift:111` turns that answer into the
+  log entry, but nothing calls that function, and the only code that acts
+  on the answer is the probe, the W1 bootstrap (stops,
+  `tessera/build/tarwin/Sources/TarwinW1Bootstrap/TrapDispatch.swift:67`)
+  and the hosted kernel
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:672`).
+- **Gap, §10.3 ("only through copy routines that use unprivileged loads and
+  stores"):** the routines exist twice and are not joined. Each
+  architecture package has fault-recoverable copies (`armCopyFromUser`
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/UserCopy.swift:194` over
+  `ldtr`/`sttr`, `x64CopyFromUser`
+  `tarwin-arch-x64/Sources/TarwinArchX64/UserCopy.swift:230` over
+  `stac`/`clac`, `rvCopyFromUser`
+  `tarwin-arch-rv64/Sources/TarwinArchRv64/UserCopy.swift:254` over
+  `sstatus.SUM`); their only callers are their host tests and
+  `tarboot/tests/VHEProbe/Probe.swift`. The system-call layer copies through
+  `UserCopyPrimitive` (`tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift:9`),
+  to which only tests and probes conform: the user-trap probe's
+  `Unprivileged` (`tests/UserTrapProbe/Kernel.swift:37`) wraps accessors of
+  the probe's own assembly, not the architecture packages'. So the
+  architecture routines have never served a system call, and
+  `copyBytesFromUser` is called from one package source
+  (`providers/Sources/TarwinCallKernel/CallContext.swift`). The other call
+  layers reach user memory through boundary protocols of their own
+  (`PortWaitUserOutput`, `ChannelUserInput`, `ChannelUserOutput`,
+  `PowerCallUserMemory`) with no conformer over either routine. The tag
+  check of the same sentence is the §13.11 gap.
+- **Gap, §10.2 rule 4 ("generated ... by the build"):** see above; a stale
+  table fails a host suite, not a build.
+- **Gap, §10.4 ("mapped into every process"):** `PublishedClocks`
+  (`tarwin-time/Sources/TarwinTime/PublishedClocks.swift:12`) is
+  constructed only by the W1 bootstrap
+  (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ClockPage.swift:49`,
+  which also maps it, `:31`) and the hosted kernel; no source of
+  `tarwin-task`, `tarwin-mm` or `tarwin-loader` maps the page when a
+  process is made.
+- **Gap, §10.5 and Appendix A.4:** a port's ring pair stops for good after
+  2^32 - 1 submissions or completions (IP-044; see §37, TW-033).
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -1052,6 +1126,41 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`Pressure.swift:276`) is called only by the conformance guest. The
   per-device-class limit "set by system policy" has no source: the limit is
   a parameter.
+- §13.14 ("maps its code read-execute with BTI or IBT landing pads"),
+  landed at 2550 (IM-016). Every module of the linked kernel is compiled
+  with the architecture's pads
+  (`tessera/build/tarwin-kernel/build-kernel.sh:41` aarch64
+  `-mbranch-protection=bti`, `:51` x64 `-fcf-protection=branch` with jump
+  tables off, `:60` rv64 Zicfilp), and `tarwin-image-link --landing-pads
+  required` refuses an image in which a relocated pointer into the code
+  does not name a pad
+  (`tarwin-image/Sources/TarwinImageLink/KernelImageLinker.swift:115`,
+  `:371`; the trap entry and the code boundary are excepted,
+  `build-kernel.sh:232`). Enforcement: aarch64 maps every executable leaf
+  of the image as a guarded page
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:52`);
+  x64 sets `IA32_S_CET.ENDBR_EN` where CPUID reports indirect-branch
+  tracking (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:606`), and
+  the build refuses an image with a NOTRACK branch (`build-kernel.sh:217`).
+  What remains:
+  - rv64 does not turn its own pads on. Supervisor landing pads are
+    enabled by `menvcfg.LPE`, a machine-mode register; the kernel entry
+    sets only `senvcfg` for user code
+    (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:114`) and relies
+    on whatever entered it. Under QEMU that is the staging prologue of
+    `tarwin-image-stage --machine-entry`
+    (`tarwin-image/Sources/tarwin-image-stage/main.swift:206`); `tarboot`
+    has no code for it and the kernel has no check that the pads are
+    enforced. §6.7 says each CPU "enables its security features (...
+    Zicfiss and Zicfilp ...)" and §5.1 requires SBI 2.0, which has no
+    call for this: open question 12.
+  - x64 enforcement has not run: the emulator the boot check uses does
+    not have CET, and `ENDBR_EN` is skipped, not refused, on a processor
+    without it although §5.1 makes indirect-branch tracking in supervisor
+    mode required.
+  - The link check sees code addresses stored in data. An address formed
+    relative to the program counter in hand-written assembly has no
+    relocation and is not checked.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -1858,9 +1967,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `installKernelStackGuard`, and the panic package does not define
   `tarwin_stack_check_failed`; the probe and guest build scripts still pass
   `-Xfrontend -disable-stack-protector` (for example
-  `conformance/e2e/build-guest.sh`). The linked kernel also leaves
-  forward-edge protection of its own code off (x64 CET, aarch64 BTI guarded
-  pages, rv64 landing pads: its README), against §25.2; the compile-service role of §25.3 rule 1 is
+  `conformance/e2e/build-guest.sh`). Since 2550 the linked kernel has
+  forward-edge protection of its own code (IM-016; what remains is under
+  §13.14 above: rv64 enabling, x64 not run), but x64 supervisor shadow
+  stacks are still not activated (its README), against §25.2; the compile-service role of §25.3 rule 1 is
   not wired into process start (see §7).
 
 ### §26 Power and thermal management — Mechanism
@@ -2514,6 +2624,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   version and the eight index and idle offsets
   `tarwin-ipc/Sources/TarwinIPC/Ring.swift:3`, entries at 4,096 `:13`,
   entry size 64 or 128 `:23`.
+- **Gap, A.4 ("Indices are free-running 32-bit counters ... wraps modulo
+  2^32", TW-033, corrected at 2550):** `tarwin-ipc` ends a ring at the last
+  index instead. `ringCursorCanAdvance`
+  (`tarwin-ipc/Sources/TarwinIPC/Ring.swift:66`) is false at `UInt32.max`,
+  `RingEndpoint` then answers `exhausted` for every later attempt
+  (`RingEndpoint.swift:95`), and the peer checks compare indices as plain
+  integers (`ringProducerValid` `Ring.swift:51`, `ringConsumerValid`
+  `:58`), so a wrapped index is an invalid peer (IP-044). Nothing makes a
+  new ring: the HID and USB drivers fail the session
+  (`drivers/input/Sources/HIDInput/InputRing.swift:117`,
+  `drivers/usb/Sources/UsbDeviceRing/Session.swift:105`) and LibTessera's
+  port ring returns an error
+  (`libtessera/app/Backend/Tarwin/ring-backend/Sources/LibTesseraPortRings/NativePortRing.swift:38`).
+  A queue at one million entries a second stops after 72 minutes; a port
+  at 100,000 operations a second after 12 hours. The text IP-044 read
+  ("Indices increase without wrapping") did not say what happens at 2^32;
+  it now does. To do in `tarwin-ipc`: compare by 32-bit difference and
+  remove the exhausted state.
 - A.2: the regions are `userRegion`
   (`tarwin-mm/Sources/TarwinMM/Mapping.swift:5`); image placement is
   `ImagePlacementSpace`
@@ -2610,6 +2738,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2462 | Appendix A.2, Appendix B | Image region `2^32` to `2^43`, heap spans, stacks and mappings `2^43` to `2^46` (TW-030); the region to `2^40` could not hold the 28 bits of image entropy of §13.9 at either page size |
 | 2465 | §31, Appendix B | The row "GPU and fences" no longer names a `GpuDevice` object; it states that LibTessera has no GPU or fence type and that Tarwin's part is section 22 (TW-031) |
 | 2524 | §13.3, §25.4, Appendix B | `tessera.driver` added to the list of kernel-enforced entitlements: `Contiguous` memory objects and cache policy, images of profile `system` or `driver` only (TW-032); LibTessera required it for both operations and `tarwin-mm` enforced it (MM-068), but the "complete list" did not have it |
+| 2550 | Appendix A.4, Appendix B | Ring indices are free-running 32-bit counters that wrap modulo 2^32; a ring has no limit on the entries it carries (TW-033). "Indices increase without wrapping" did not say what a `u32` index does after 2^32 entries, and `tarwin-ipc` had read it as the end of the ring (IP-044) |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification
@@ -2695,5 +2824,22 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    kernel rule and needs no entropy in a process before its first stack
    exists, but the two decisions have to be reconciled by their owners
    first.
+12. Who turns on rv64 supervisor landing pads and shadow stacks. §5.1
+   requires "Zicfiss and Zicfilp in supervisor mode" and SBI 2.0; §6.7 says
+   each CPU enables them "before it runs any other kernel code"; §6.6
+   gives the rv64 entry state without them. Both are switched by
+   machine-mode state (`menvcfg.LPE` and `menvcfg.SSE`), which a
+   supervisor cannot write, and SBI 2.0 has no call that asks for them
+   (the firmware-features extension that does is SBI 3.0). So the kernel
+   cannot do what §6.7 says on the required baseline, and a hart started
+   through SBI HSM gets whatever the firmware chose. IM-016 has the
+   handoff enable them, which only the QEMU staging prologue does (§13
+   above). Open: whether §5.1 requires SBI 3.0 with the firmware-features
+   extension (the kernel asks, per hart, and refuses to boot when
+   refused), or §6.6 adds "supervisor landing pads and shadow stacks
+   enabled" to the rv64 entry state and to every hart `tarboot` or the
+   firmware starts. Not changed in the specification: the first changes
+   the hardware baseline (TW-011), the second the boot contract of every
+   rv64 platform.
 
 End of the audit.
