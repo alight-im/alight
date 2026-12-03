@@ -1,13 +1,16 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
+// Layer 1 (Tarwin section 36.1): depends on kcore only. The memory system
+// calls, which need the object and call layers, are the nested package
+// `calls` (decision MM-194).
 let package = Package(
   name: "TarwinMM",
   platforms: [.macOS(.v13)],
   products: [.library(name: "TarwinMM", targets: ["TarwinMM"])],
-  dependencies: [.package(path: "../kcore"), .package(path: "../tarwin-syscall"), .package(path: "../tarwin-object")],
+  dependencies: [.package(path: "../kcore")],
   targets: [
-    .target(name: "TarwinMM", dependencies: [.product(name: "KCore", package: "kcore"), .product(name: "TarwinSyscall", package: "tarwin-syscall"), .product(name: "TarwinABI", package: "tarwin-syscall"), .product(name: "TarwinObject", package: "tarwin-object")]),
+    .target(name: "TarwinMM", dependencies: [.product(name: "KCore", package: "kcore")]),
     .testTarget(name: "TarwinMMTests", dependencies: ["TarwinMM"], path: "tests/TarwinMMTests"),
   ]
 )

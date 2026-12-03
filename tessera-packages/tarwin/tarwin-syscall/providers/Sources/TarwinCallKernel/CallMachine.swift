@@ -38,7 +38,11 @@ public protocol CallMachine {
   /// moved or ready, and apply priority donation. Runs under a wait table's
   /// bucket lock; it must not sleep, fault or re-enter the table.
   @_semantics("tarwin.context.any") func schedule(_ event: AddressChange, deadline: UInt64)
-  /// Switch away from the calling thread until its ticket completes.
+  /// Switch away from the calling thread until its ticket completes. When
+  /// the ticket's deadline passes first, the timer completes it with
+  /// `KernelObjectSpace.expire`. A thread `stop` has named does not sleep:
+  /// before switching away, with the scheduler's lock held, a thread that is
+  /// to stop has its own sleep ended with `KernelObjectSpace.interrupt`.
   func park(_ ticket: SleepTicket) -> WaitEnd
 
   /// The last reference to an object the call layer does not implement has
@@ -79,7 +83,11 @@ public protocol CallMachine {
   /// and, once nothing uses its stacks, call `KernelTaskSpace.threadStopped`
   /// (Tarwin §11.5). Runs under the process's lock and the job-tree lock; it
   /// only queues that work. A thread killed and then caught by its process's
-  /// exit is named twice: the second request changes nothing.
+  /// exit is named twice: the second request changes nothing. A thread
+  /// asleep in a wait table would never reach its return to user mode: the
+  /// queued work marks it under the scheduler's lock and then calls
+  /// `KernelObjectSpace.interrupt` with its wait slot, and `park` reads the
+  /// mark, so one of the two always ends the sleep.
   @_semantics("tarwin.context.any")
   func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>)
   /// The calling thread asked to exit with `code`: it does not return to user
@@ -125,4 +133,23 @@ public protocol CallMachine {
     _ policy: ThreadPolicy, toThread thread: UInt64,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadApplyResult
+}
+
+/// What `Thread.yield`, `Thread.sleep`, `Thread.tlsBase` and
+/// `Thread.setTlsBase` need beyond `CallMachine`: the scheduler's yield and
+/// the calling thread's saved thread-pointer register. `KernelTaskContext`
+/// conforms to `ThreadControlContext` over a machine that has them.
+public protocol ThreadControlMachine: CallMachine {
+  /// Let the other runnable threads of the calling thread's class run
+  /// before it runs again (Tarwin §12); returns at once when there is none.
+  func yield()
+  /// The thread-pointer register the calling thread returns to user mode
+  /// with (`TPIDR_EL0`, the FS base, `tp`): set to the thread control block
+  /// at creation and preserved per thread (Tarwin §11.3 rule 4).
+  var threadPointer: UInt64 { get }
+  /// Replace it, in the saved frame and for every later switch to the
+  /// thread. The value is the program's own and is not interpreted; an
+  /// address the register cannot hold never reaches this (the call layer
+  /// refuses one outside `userRange`).
+  func setThreadPointer(_ value: UInt64)
 }

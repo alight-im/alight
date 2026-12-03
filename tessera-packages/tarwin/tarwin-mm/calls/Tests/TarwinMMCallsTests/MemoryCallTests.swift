@@ -2,6 +2,7 @@ import TarwinABI
 import TarwinObject
 import TarwinSyscall
 @testable import TarwinMM
+@testable import TarwinMMCalls
 import XCTest
 
 /// Harness context: real object headers and a real handle table, user
@@ -2835,5 +2836,14 @@ extension MemoryCallTests {
       context.memory.objects.write(object, offset: 0, from: $0)
     })
     XCTAssertNotNil(context.memory.reclaimStep(device: .laptop, coldThreshold: 0))
+  }
+}
+
+private struct TestTable: MatchTable {
+  var slots = [UInt16](repeating: 0, count: 4096)
+  mutating func clear() { slots = Array(repeating: 0, count: 4096) }
+  func previous(_ bucket: UInt16) -> UInt16 { slots[Int(bucket)] }
+  mutating func record(_ bucket: UInt16, positionPlusOne: UInt16) {
+    slots[Int(bucket)] = positionPlusOne
   }
 }

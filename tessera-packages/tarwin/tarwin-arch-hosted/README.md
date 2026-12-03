@@ -186,6 +186,16 @@ the code it would run on hardware in its host tests:
   or an identifier reused without a flush reaches the old page;
   `staleTranslationCount` is what a test asserts on before a page is
   reused. `HostedAddressSpace` remains the space that invalidates itself.
+- Large pages (section 13.2): a unit made with `largePageOrders` has them
+  (`largePageOrders(forPageBytes:)` gives the section's sizes). A table
+  holds one as a single entry (`mapLarge`, `unmapLarge`, `protectLarge`),
+  aligned in user and host memory, and never changes part of it: `split`
+  turns it into pages or smaller large pages, `merge` turns a whole,
+  contiguous, uniform block into one. A CPU caches a large page as one
+  translation, which an invalidation of any page inside it drops; after a
+  split it still has the whole of it, and after a merge a CPU holding both
+  sizes for an address refuses the access (`translationConflictCount`)
+  until the kernel has invalidated.
 - The IOMMU (sections 5.2 and 19.4): a `HostedIOMMU` holds domains
   (`createDomain`, `map`, `unmap`) and the devices attached to them. A
   device model does its DMA through `deviceRead` and `deviceWrite`, which

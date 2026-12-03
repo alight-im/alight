@@ -1604,3 +1604,23 @@ private struct ContiguousLargePagePager {
     size: size, floor: ordinaryMappingRegionEnd - page, ceiling: ordinaryMappingRegionEnd)
   #expect(beyond == nil)
 }
+
+/// §32 "Mappings per process": an address space cannot be given room for more
+/// mapping records than one process may hold.
+@Test func anAddressSpaceCannotHoldMoreMappingsThanAProcessMay() {
+  var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+  reservationSlots.withUnsafeMutableBufferPointer { reservations in
+    for (count, admitted) in [(64, true), (maximumMappingsPerProcess + 1, false)] {
+      // The refusal precedes any write to the records, so the oversized
+      // storage is never touched.
+      let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: count)
+      defer { mappings.deallocate() }
+      var index = UserAddressSpaceIndex()
+      let made =
+        UserAddressSpace(
+          mappings: mappings, reservations: reservations, index: &index,
+          architecture: .x64, userBits: 47) != nil
+      #expect(made == admitted)
+    }
+  }
+}

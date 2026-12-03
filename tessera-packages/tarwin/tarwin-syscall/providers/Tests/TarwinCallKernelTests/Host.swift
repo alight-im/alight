@@ -24,6 +24,15 @@ final class Host: @unchecked Sendable {
   private var ends: [WaitEnd?]
   private var blockedTickets: [SleepTicket?]
   private var deadlines: [UInt64]
+  /// The scheduler's mark that a slot's thread must stop, and which slot a
+  /// thread runs on.
+  private var stopping: [Bool]
+  private var slotOfThread: [UInt64: Int] = [:]
+  private var threadPointers: [UInt64]
+  private(set) var yields = 0
+  /// For measuring: the timer (`.timeout`) or a stop (`.cancelled`) arrives
+  /// the moment a thread parks, so a sleep costs no host sleep.
+  var endsSleepsAtOnce: WaitEnd?
   private(set) var destroyed: [UInt64] = []
   private(set) var lastClosed: [UInt64] = []
   private(set) var invalidatedNames: [UInt64] = []
@@ -65,6 +74,8 @@ final class Host: @unchecked Sendable {
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
     deadlines = Array(repeating: .max, count: threads)
+    stopping = Array(repeating: false, count: threads)
+    threadPointers = Array(repeating: 0, count: threads)
     wordCount = userWords
     words = .allocate(capacity: userWords)
     words.initialize(repeating: 0, count: userWords)
@@ -153,8 +164,43 @@ final class Host: @unchecked Sendable {
     return header.pointee.koid
   }
 
-  func machine(_ thread: Int, objectWait: Bool = false) -> Machine {
-    Machine(host: self, threadSlot: thread, cpuSlot: thread, objectWait: objectWait)
+  func machine(_ thread: Int) -> Machine {
+    Machine(host: self, threadSlot: thread, cpuSlot: thread)
+  }
+
+  /// The scheduler's knowledge that thread `koid` runs on wait slot `slot`.
+  func run(_ koid: UInt64, on slot: Int) {
+    condition.lock()
+    slotOfThread[koid] = slot
+    stopping[slot] = false
+    condition.unlock()
+  }
+
+  /// `CallMachine.stop`: mark the thread, then end the sleep it may be in.
+  fileprivate func stop(_ thread: UInt64, of process: UInt64) {
+    condition.lock()
+    stops.append((thread, process))
+    let slot = slotOfThread[thread]
+    if let slot { stopping[slot] = true }
+    condition.unlock()
+    if let slot { space.pointee.interrupt(slot: slot, machine: machine(slot)) }
+  }
+
+  fileprivate func threadPointer(_ slot: Int) -> UInt64 {
+    condition.lock()
+    defer { condition.unlock() }
+    return threadPointers[slot]
+  }
+
+  /// A late timer: the deadline event of a sleep that may be over.
+  func fire(_ ticket: SleepTicket) -> Bool {
+    space.pointee.expire(ticket, machine: machine(ticket.slot))
+  }
+
+  func blockedTicket(_ thread: Int) -> SleepTicket? {
+    condition.lock()
+    defer { condition.unlock() }
+    return blockedTickets[thread]
   }
 
   func taskContext(_ process: UnsafeMutablePointer<ProcessCallState>, thread: UInt64 = 0, slot: Int = 0)
@@ -163,12 +209,10 @@ final class Host: @unchecked Sendable {
     KernelTaskContext(tasks: tasks, process: process, thread: thread, machine: machine(slot))
   }
 
-  func context(_ process: UnsafeMutablePointer<ProcessCallState>, thread: Int, objectWait: Bool = false)
+  func context(_ process: UnsafeMutablePointer<ProcessCallState>, thread: Int)
     -> KernelCallContext<Machine>
   {
-    KernelCallContext(
-      space: UnsafePointer(space), process: process,
-      machine: Machine(host: self, threadSlot: thread, cpuSlot: thread, objectWait: objectWait))
+    KernelCallContext(space: UnsafePointer(space), process: process, machine: machine(thread))
   }
 
   func isBlocked(_ thread: Int) -> Bool {
@@ -255,12 +299,21 @@ final class Host: @unchecked Sendable {
     condition.unlock()
   }
 
-  fileprivate func park(_ ticket: SleepTicket, queue: UnsafePointer<AddressQueue>) -> WaitEnd {
+  fileprivate func park(_ ticket: SleepTicket) -> WaitEnd {
     condition.lock()
     while ends[ticket.slot] == nil {
       let deadline = deadlines[ticket.slot]
       let now = DispatchTime.now().uptimeNanoseconds
-      if deadline == .max {
+      if stopping[ticket.slot] || endsSleepsAtOnce == .cancelled {
+        // A thread told to stop does not sleep.
+        condition.unlock()
+        space.pointee.interrupt(slot: ticket.slot, machine: machine(ticket.slot))
+        condition.lock()
+      } else if endsSleepsAtOnce == .timeout {
+        condition.unlock()
+        space.pointee.expire(ticket, machine: machine(ticket.slot))
+        condition.lock()
+      } else if deadline == .max {
         condition.wait()
       } else if now < deadline {
         _ = condition.wait(until: Date(timeIntervalSinceNow: Double(deadline - now) / 1e9))
@@ -268,8 +321,7 @@ final class Host: @unchecked Sendable {
         // The timer: expiry goes through the wait table, which decides
         // whether the deadline or a wake came first.
         condition.unlock()
-        _ = queue.pointee.finish(
-          ticket, reason: .timeout, change: { self.schedule($0, deadline: .max) })
+        space.pointee.expire(ticket, machine: machine(ticket.slot))
         condition.lock()
       }
     }
@@ -324,13 +376,13 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: CallMachine {
+  struct Machine: ThreadControlMachine {
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
-    /// Which wait table this thread's call sleeps in; a kernel knows it from
-    /// the call it dispatched.
-    let objectWait: Bool
+    func yield() { host.record { $0.yields += 1 } }
+    var threadPointer: UInt64 { host.threadPointer(threadSlot) }
+    func setThreadPointer(_ value: UInt64) { host.record { $0.threadPointers[threadSlot] = value } }
     var copy: Copy { Copy(host: host) }
     var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
     func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R? {
@@ -345,9 +397,7 @@ final class Host: @unchecked Sendable {
       host.schedule(event, deadline: deadline)
     }
     func park(_ ticket: SleepTicket) -> WaitEnd {
-      host.park(
-        ticket,
-        queue: objectWait ? host.space.pointee.objectWaits : host.space.pointee.addressWaits)
+      host.park(ticket)
     }
     /// The owner of every other object here answers version 1 of its topic
     /// with the object's koid.
@@ -375,8 +425,7 @@ final class Host: @unchecked Sendable {
       host.record { $0.kicked.append(koid) }
     }
     func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
-      let koid = process.pointee.koid
-      host.record { $0.stops.append((thread, koid)) }
+      host.stop(thread, of: process.pointee.koid)
     }
     func exitCurrentThread(code: Int64) { host.record { $0.exits.append(code) } }
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {

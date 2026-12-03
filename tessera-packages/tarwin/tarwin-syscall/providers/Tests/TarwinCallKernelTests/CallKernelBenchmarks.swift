@@ -63,7 +63,7 @@ final class CallKernelBenchmarks: XCTestCase {
     var costs: [Double] = []
     for live in [1_000, 100_000] {
       let (host, process) = populated(live)
-      var kernel = calls(host, process, objectWait: true)
+      var kernel = calls(host, process)
       let name = kernel.call(TarwinCall.eventCreate, [0]).first
       let rounds = 50_000
       costs.append(

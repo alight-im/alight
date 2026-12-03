@@ -455,6 +455,62 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("address-space switch", small: small.2, large: large.2)
   }
 
+  func testLargePagesDoNotGrowWithTablesOrMachineSize() throws {
+    let order = 4
+    func measure(cpus: Int, pages: Int, largePages: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let unit = try XCTUnwrap(
+        HostedTranslationUnit(machine: machine, broadcast: false, largePageOrders: [order, 8]))
+      let pageBytes = unit.pageBytes
+      let blockBytes = pageBytes << order
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: blockBytes, alignment: blockBytes)
+      defer { memory.deallocate() }
+      let table = unit.makeTable()
+      // Single pages and large pages onto the same host block: the
+      // tables are what grows.
+      let pageBase: UInt64 = 0x1_0000_0000
+      for page in 0..<pages {
+        XCTAssertTrue(
+          table.map(pageBase + UInt64(page * pageBytes), host: memory, pageCount: 1, access: .read))
+      }
+      let base: UInt64 = 0x10_0000_0000
+      for block in 0..<largePages {
+        XCTAssertTrue(
+          table.mapLarge(
+            base + UInt64(block * blockBytes), host: memory, order: order, access: [.read, .write]))
+      }
+      let top = base + UInt64((largePages - 1) * blockBytes)
+      let free = base + UInt64(largePages * blockBytes)
+      return machine.run(cpu: cpus - 1) {
+        var word: UInt64 = 0
+        XCTAssertTrue(unit.install(table, identifier: 1))
+        let hit = nanosPerOperation(200_000) {
+          _ = withUnsafeMutableBytes(of: &word) { unit.copyIn(from: top + 8, to: $0) }
+        }
+        let walk = nanosPerOperation(100_000) {
+          _ = unit.invalidateLocal(identifier: 1, address: top, pageCount: 1)
+          _ = withUnsafeMutableBytes(of: &word) { unit.copyIn(from: top + 8, to: $0) }
+        }
+        let mapping = nanosPerOperation(100_000) {
+          _ = table.mapLarge(free, host: memory, order: order, access: .read)
+          _ = table.unmapLarge(free, order: order)
+        }
+        // The cost of a split and a merge is the block's own page count.
+        let splitting = nanosPerOperation(20_000) {
+          _ = table.split(top, order: order)
+          _ = table.merge(top, order: order)
+        }
+        return (hit, walk, mapping, splitting)
+      }!
+    }
+    let small = try measure(cpus: 1, pages: 1, largePages: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, pages: 200_000, largePages: 20_000)
+    assertFlat("large-page load, cached", small: small.0, large: large.0)
+    assertFlat("large-page load, walked", small: small.1, large: large.1)
+    assertFlat("large-page map+unmap", small: small.2, large: large.2)
+    assertFlat("large-page split+merge", small: small.3, large: large.3)
+  }
+
   func testCountedExecutionDoesNotGrowWithMachineSize() throws {
     func measure(cpus: Int) throws -> (Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))

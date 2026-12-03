@@ -38,9 +38,14 @@ public struct AddressSleeper: ~Copyable {
   public init() {}
 }
 
+/// One sleep of one thread slot in one table. A ticket of another table,
+/// or of an earlier sleep of the same slot, is equal to no live ticket and
+/// completes nothing.
 public struct SleepTicket: Equatable, Sendable {
   public let slot: Int
   fileprivate let serial: UInt64
+  // The table that issued the ticket: the address of its bucket storage.
+  fileprivate let table: UInt
 }
 
 public enum WaitEnd { case woken, timeout, cancelled }
@@ -70,6 +75,9 @@ public struct AddressQueue: ~Copyable {
   private let buckets: PinnedSlab<AddressBucket>
   private let sleepers: PinnedSlab<AddressSleeper>
   private let pageBytes: UInt32
+  // What this table's tickets carry: the address of its pinned buckets,
+  // which no other table has.
+  private let identity: UInt
   // Invariant: The caller's promise, taken once (see the type's comment):
   // the storage is initialized, pinned and reached only through this value
   // for as long as it exists.
@@ -78,6 +86,7 @@ public struct AddressQueue: ~Copyable {
     buckets: UnsafeMutableBufferPointer<AddressBucket>,
     sleepers: UnsafeMutableBufferPointer<AddressSleeper>, pageBytes: UInt32
   ) {
+    let identity = UInt(bitPattern: buckets.baseAddress)
     guard let buckets = unsafe PinnedSlab(buckets), let sleepers = unsafe PinnedSlab(sleepers),
       pageBytes == 4096 || pageBytes == 16384
     else {
@@ -86,7 +95,12 @@ public struct AddressQueue: ~Copyable {
     self.buckets = buckets
     self.sleepers = sleepers
     self.pageBytes = pageBytes
+    self.identity = identity
   }
+
+  /// Whether `ticket` was issued by this table.
+  @_semantics("tarwin.context.any")
+  public func issued(_ ticket: SleepTicket) -> Bool { ticket.table == identity }
 
   @_semantics("tarwin.context.any")
   private func bucket(_ key: WaitAddress) -> Int { Int(key.bucketHash() % UInt64(buckets.count)) }
@@ -141,7 +155,7 @@ public struct AddressQueue: ~Copyable {
       return .badState
     }
     sleepers[slot].serial += 1
-    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
+    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial, table: identity)
     sleepers[slot].key = key
     sleepers[slot].owner = owner
     sleepers[slot].objectMask = 0
@@ -149,6 +163,44 @@ public struct AddressQueue: ~Copyable {
     sleepers[slot].width = UInt8(width)
     append(slot, b)
     change(.block(ticket, key: key, owner: owner))
+    return .blocked(ticket)
+  }
+
+  /// Put thread `slot` to sleep until `deadline` with nothing to wake it: it
+  /// ends by `finish`, as a timeout when its timer fires or as a
+  /// cancellation. The sleeper is queued under a key of its own that is no
+  /// word's (its offset is odd, which `wake`, `requeue` and `arm` refuse), so
+  /// sleepers share no chain with each other or with a wait word and no
+  /// wake by address reaches them. `now` is sampled under the key lock.
+  @_semantics("tarwin.context.any")
+  public func armSleep(
+    slot: Int, deadline: UInt64, now: () -> UInt64, change: (AddressChange) -> Void
+  ) -> ArmResult {
+    guard sleepers.indices.contains(slot) else { return .invalidArgument }
+    let key = WaitAddress(frame: UInt64(slot), offset: 1)
+    let b = bucket(key)
+    buckets[b].acquire()
+    defer { buckets[b].release() }
+    guard deadline == .max || now() < deadline else { return .timeout }
+    guard
+      sleepers[slot].bucket.compareExchange(
+        expected: -1, desired: b,
+        ordering: .acquiringAndReleasing
+      ).exchanged
+    else { return .badState }
+    guard sleepers[slot].serial != .max else {
+      sleepers[slot].bucket.store(-1, ordering: .releasing)
+      return .badState
+    }
+    sleepers[slot].serial += 1
+    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial, table: identity)
+    sleepers[slot].key = key
+    sleepers[slot].owner = 0
+    sleepers[slot].objectMask = 0
+    sleepers[slot].objectWakeSignals.store(0, ordering: .releasing)
+    sleepers[slot].width = 8
+    append(slot, b)
+    change(.block(ticket, key: key, owner: 0))
     return .blocked(ticket)
   }
 
@@ -182,7 +234,7 @@ public struct AddressQueue: ~Copyable {
       return .badState
     }
     sleepers[slot].serial += 1
-    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
+    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial, table: identity)
     sleepers[slot].key = key
     sleepers[slot].owner = 0
     sleepers[slot].objectMask = objectMask
@@ -221,7 +273,7 @@ public struct AddressQueue: ~Copyable {
 
   @_semantics("tarwin.context.any")
   private func ready(_ slot: Int, _ b: Int, _ reason: WaitEnd, _ change: (AddressChange) -> Void) {
-    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
+    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial, table: identity)
     unlink(slot, b)
     change(.ready(ticket, from: sleepers[slot].key, owner: sleepers[slot].owner, reason: reason))
     if reason != .woken { sleepers[slot].objectWakeSignals.store(0, ordering: .releasing) }
@@ -235,18 +287,19 @@ public struct AddressQueue: ~Copyable {
   /// publication; callers must not substitute a later, racier object sample.
   @_semantics("tarwin.context.any")
   public func objectWakeSnapshot(_ ticket: SleepTicket) -> UInt32? {
-    guard sleepers.indices.contains(ticket.slot) else { return nil }
+    guard ticket.table == identity, sleepers.indices.contains(ticket.slot) else { return nil }
     let snapshot = sleepers[ticket.slot].objectWakeSignals.load(ordering: .acquiring)
     guard sleepers[ticket.slot].serial == ticket.serial, snapshot != 0 else { return nil }
     return snapshot
   }
 
-  /// A stale timeout can neither remove a successor nor lose a requeued waiter.
+  /// A stale timeout can neither remove a successor nor lose a requeued waiter,
+  /// and a ticket of another table completes nothing here.
   @_semantics("tarwin.context.any")
   public func finish(_ ticket: SleepTicket, reason: WaitEnd, change: (AddressChange) -> Void)
     -> Bool
   {
-    guard sleepers.indices.contains(ticket.slot) else { return false }
+    guard ticket.table == identity, sleepers.indices.contains(ticket.slot) else { return false }
     while true {
       let b = sleepers[ticket.slot].bucket.load(ordering: .acquiring)
       if b == -1 { return false }
@@ -384,7 +437,7 @@ public struct AddressQueue: ~Copyable {
         sleepers[i].bucket.store(b, ordering: .releasing)
         change(
           .move(
-            SleepTicket(slot: i, serial: sleepers[i].serial), from: from, to: to, oldOwner: old,
+            SleepTicket(slot: i, serial: sleepers[i].serial, table: identity), from: from, to: to, oldOwner: old,
             newOwner: owner))
         moved += 1
       }

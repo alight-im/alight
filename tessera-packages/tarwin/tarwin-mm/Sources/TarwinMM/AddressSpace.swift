@@ -151,6 +151,12 @@ public struct MappingInfo: Equatable, Sendable {
   public let object: MemoryObjectHandle
 }
 
+/// §32: the mappings one process may hold. An address space is given the
+/// storage for its mapping records, so the limit is a bound on that storage:
+/// storage for more is an invalid configuration, and a process that fills
+/// what it was given is refused the next mapping as resource exhaustion.
+public let maximumMappingsPerProcess = 1_048_576
+
 /// Fixed-capacity user address-space map. The records are policy and fault
 /// routing metadata; architecture packages own the page-table writes and TLB
 /// invalidation after a successful decision here.
@@ -168,8 +174,8 @@ public struct UserAddressSpace: ~Copyable {
     index: UnsafeMutablePointer<UserAddressSpaceIndex>,
     architecture: MemoryArchitecture, userBits: UInt8
   ) {
-    guard !mappings.isEmpty, !reservations.isEmpty,
-      validUserAddressWidth(architecture, userBits: userBits)
+    guard !mappings.isEmpty, mappings.count <= maximumMappingsPerProcess,
+      !reservations.isEmpty, validUserAddressWidth(architecture, userBits: userBits)
     else { return nil }
     let pageSize: UInt64 = architecture == .aarch64 ? 16384 : 4096
     for i in mappings.indices { mappings[i] = MappingRecord() }

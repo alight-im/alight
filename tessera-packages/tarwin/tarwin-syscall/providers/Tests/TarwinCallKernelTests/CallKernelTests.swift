@@ -20,10 +20,9 @@ typealias Composed = CallProviderRouter<
 /// The providers composed over the kernel context the way a kernel composes
 /// them, for one call of one thread.
 func calls(
-  _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0,
-  objectWait: Bool = false
+  _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0
 ) -> Composed {
-  let context = host.context(process, thread: thread, objectWait: objectWait)
+  let context = host.context(process, thread: thread)
   return CallProviderRouter(
     first: HandleCalls(context: context),
     second: CallProviderRouter(
@@ -70,7 +69,7 @@ final class CallKernelTests: XCTestCase {
   func testAnEventLivesAndDiesThroughTheCalls() {
     let host = Host(events: 4)
     let process = host.process(handles: 8)
-    var kernel = calls(host, process, objectWait: true)
+    var kernel = calls(host, process)
 
     let created = kernel.call(TarwinCall.eventCreate, [0])
     XCTAssertEqual(created.status, 0)
@@ -106,7 +105,7 @@ final class CallKernelTests: XCTestCase {
     XCTAssertEqual(pair.status, 0)
 
     let sleeper = Running {
-      var kernel = calls(host, process, thread: 1, objectWait: true)
+      var kernel = calls(host, process, thread: 1)
       return kernel.call(TarwinCall.objectWait, [pair.second, UInt64(TarwinSignal.peerClosed), .max])
     }
     waitUntil { host.isBlocked(1) }
@@ -133,11 +132,11 @@ final class CallKernelTests: XCTestCase {
     let name = kernel.call(TarwinCall.eventCreate, [0]).first
 
     let first = Running {
-      var kernel = calls(host, process, thread: 1, objectWait: true)
+      var kernel = calls(host, process, thread: 1)
       return kernel.call(TarwinCall.objectWait, [name, UInt64(TarwinSignal.signaled), .max])
     }
     let other = Running {
-      var kernel = calls(host, process, thread: 2, objectWait: true)
+      var kernel = calls(host, process, thread: 2)
       return kernel.call(TarwinCall.objectWait, [name, UInt64(TarwinSignal.user0), .max])
     }
     waitUntil { host.isBlocked(1) && host.isBlocked(2) }
@@ -162,11 +161,11 @@ final class CallKernelTests: XCTestCase {
     XCTAssertEqual(copy.status, 0)
 
     let sleeper = Running {
-      var kernel = calls(host, process, thread: 3, objectWait: true)
+      var kernel = calls(host, process, thread: 3)
       return kernel.call(TarwinCall.objectWait, [name, UInt64(TarwinSignal.signaled), .max])
     }
     let bystander = Running {
-      var kernel = calls(host, process, thread: 4, objectWait: true)
+      var kernel = calls(host, process, thread: 4)
       return kernel.call(TarwinCall.objectWait, [copy.first, UInt64(TarwinSignal.signaled), .max])
     }
     waitUntil { host.isBlocked(3) && host.isBlocked(4) }
@@ -187,7 +186,7 @@ final class CallKernelTests: XCTestCase {
   func testASleepingWaitTimesOut() {
     let host = Host(events: 2)
     let process = host.process(handles: 4)
-    var kernel = calls(host, process, objectWait: true)
+    var kernel = calls(host, process)
     let name = kernel.call(TarwinCall.eventCreate, [0]).first
     let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000
     XCTAssertEqual(
@@ -266,7 +265,7 @@ final class CallKernelTests: XCTestCase {
         source: host.koids.pointee, ownerJob: 1, kind: TarwinKind.node,
         maximumRights: TarwinRights.defaultCreated)!)
     let koid = node.pointee.koid
-    let machine = Host.Machine(host: host, threadSlot: 0, cpuSlot: 0, objectWait: false)
+    let machine = Host.Machine(host: host, threadSlot: 0, cpuSlot: 0)
     let name = process.pointee.withTable(space: UnsafePointer(host.space), machine: machine) {
       table, retirement -> UInt64 in
       guard case .installed(let name) = table.install(UnsafePointer(node), rights: TarwinRights.defaultCreated)
@@ -292,7 +291,7 @@ final class CallKernelTests: XCTestCase {
     let process = host.process(handles: 64)
     let workers = (0..<4).map { worker in
       Running { () -> Int in
-        var kernel = calls(host, process, thread: worker, objectWait: true)
+        var kernel = calls(host, process, thread: worker)
         var wrong = 0
         for round in 0..<4000 {
           let pair = round % 2 == 0
