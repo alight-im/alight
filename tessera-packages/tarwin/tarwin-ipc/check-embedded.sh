@@ -32,5 +32,6 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
     compile_module TarwinIPCChannels tarwin-ipc/Sources/TarwinIPCChannels
     compile_module TarwinIPCObservers tarwin-ipc/Sources/TarwinIPCObservers
+    compile_module TarwinIPCRoundTrip tarwin-ipc/Sources/TarwinIPCRoundTrip
     echo "Compiled tarwin-ipc components: $target"
 done

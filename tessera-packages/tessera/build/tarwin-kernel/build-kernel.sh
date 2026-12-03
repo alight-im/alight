@@ -70,9 +70,10 @@ case $arch in
         # not become a jump table: the image then holds no indirect jump
         # whose targets the stack-depth check would have to be told. (The
         # RISC-V backend sets the minimum table size itself, so the x64
-        # spelling has no effect here; a maximum of zero does.) As on x64, a
-        # call that does not return is followed by a trap.
-        forward="-Xcc -fcf-protection=branch -Xcc -march=rv64imac_zicfilp1p0 -Xcc -mabi=lp64 -Xcc -menable-experimental-extensions -Xllvm -max-jump-table-size=0 -Xllvm -trap-unreachable"
+        # spelling has no effect here; its own option does. A maximum size
+        # of zero is not enough: a function optimized for size ignores it.)
+        # As on x64, a call that does not return is followed by a trap.
+        forward="-Xcc -fcf-protection=branch -Xcc -march=rv64imac_zicfilp1p0 -Xcc -mabi=lp64 -Xcc -menable-experimental-extensions -Xllvm -riscv-min-jump-table-entries=2147483647 -Xllvm -max-jump-table-size=0 -Xllvm -trap-unreachable"
         vector=tarwin_rv64_trap_entry
         emulation=elf64lriscv; page=4096
         archdir=tarwin-arch-rv64; archmodule=TarwinArchRv64
