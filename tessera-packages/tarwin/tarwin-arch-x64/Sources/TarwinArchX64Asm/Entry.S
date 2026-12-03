@@ -1347,7 +1347,25 @@ tarwin_x64_exception_common:
     mov 48(%r12), %rax            /* error */
     mov %rax, TARWIN_X64_FRAME_ERROR(%rsp)
     mov 56(%r12), %rax            /* RIP */
-    mov %rax, TARWIN_X64_FRAME_RIP(%rsp)
+    /* An idle wait that takes its interrupt enables interrupts with STI
+     * directly before HLT or MWAIT, and STI holds maskable interrupts off
+     * for one instruction, so the interrupt that ends the wait arrives
+     * inside it.  An NMI, a machine check or a debug trap is not held off
+     * on every processor: it can arrive on the wait instruction itself,
+     * and its return ends the hold, so the interrupt the wait was for is
+     * taken before the wait and the wait then sleeps with nothing left to
+     * end it.  Whatever arrives exactly on the wait instruction therefore
+     * resumes after it: the wait ends early, which every caller allows.
+     */
+    lea tarwin_x64_halt_wait_halt(%rip), %r13
+    cmp %r13, %rax
+    jne 30f
+    lea tarwin_x64_halt_wait_resume(%rip), %rax
+30: lea tarwin_x64_monitor_wait_taken(%rip), %r13
+    cmp %r13, %rax
+    jne 31f
+    lea tarwin_x64_monitor_wait_resume(%rip), %rax
+31: mov %rax, TARWIN_X64_FRAME_RIP(%rsp)
     mov 64(%r12), %rax            /* CS */
     mov %rax, TARWIN_X64_FRAME_CS(%rsp)
     mov 72(%r12), %rax            /* RFLAGS */
@@ -1440,6 +1458,28 @@ tarwin_x64_exception_common:
     cli
 8:
 
+    /* A return into kernel code under supervisor shadow stacks: the
+     * processor pushed CS, the interrupted instruction's linear address and
+     * the old SSP on the interrupted thread's shadow stack, and IRET
+     * compares the address with the one it is given (#CP on a mismatch).
+     * Where the frame resumes somewhere else (a user-copy fixup, an idle
+     * wait skipped above, a resume address the composition stored), the
+     * shadow word is rewritten to match, with WRSS.  SSP is back where
+     * delivery left it: every call made since has returned, and thread work
+     * runs on this thread's own shadow stack.  RDSSP leaves rax zero while
+     * shadow stacks are off.
+     */
+    cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
+    jne 32f
+    xor %eax, %eax
+    rdsspq %rax
+    test %rax, %rax
+    je 32f
+    mov TARWIN_X64_FRAME_RIP(%rsp), %rcx
+    cmp 8(%rax), %rcx
+    je 32f
+    wrssq %rcx, 8(%rax)
+32:
     /* Construct the architectural IRET frame in the tail of our frame before
      * any register restore can overwrite the source values.
      */
@@ -2157,11 +2197,121 @@ tarwin_x64_monitor_wait:
     mov $2, %eax
     ret
 3:  sti
+.globl tarwin_x64_monitor_wait_taken
+tarwin_x64_monitor_wait_taken:
     mwait
+.globl tarwin_x64_monitor_wait_resume
+tarwin_x64_monitor_wait_resume:
     cli
     mov $2, %eax
     ret
 2:  mov $1, %eax
+    ret
+/* Idle without MONITOR and MWAIT (Tarwin sections 12.7 and 26.1; decision
+ * AX-056).
+ *
+ * u64 tarwin_x64_halt_wait(flags)
+ *
+ * The caller has RFLAGS.IF clear.  STI is the instruction directly before
+ * HLT, so maskable interrupts are recognized only once the CPU has halted
+ * and one that was already pending ends the halt at once; CLI follows, so
+ * the caller gets IF back clear with the interrupt handled.  Bit 1 of
+ * `flags` overwrites the CPU's buffers (VERW) first.  The common entry
+ * resumes anything that arrives exactly on the HLT after it.  Returns 2.
+ */
+.globl tarwin_x64_halt_wait
+.type tarwin_x64_halt_wait, @function
+tarwin_x64_halt_wait:
+    test $2, %edi
+    jz 1f
+    mov %ss, %eax
+    push %rax                      /* a selector for VERW to name */
+    verw (%rsp)
+    pop %rax
+1:  sti
+.globl tarwin_x64_halt_wait_halt
+tarwin_x64_halt_wait_halt:
+    hlt
+.globl tarwin_x64_halt_wait_resume
+tarwin_x64_halt_wait_resume:
+    cli
+    mov $2, %eax
+    ret
+/* u64 tarwin_x64_port_wait(port, flags, settle)
+ *
+ * An ACPI processor idle state entered by reading a byte from a system I/O
+ * port (the `_CST` SystemIO form, and the FADT's P_LVL2 and P_LVL3): the
+ * chipset stops the CPU's clock on the read and starts it on the next
+ * interrupt, whether RFLAGS.IF lets the CPU take it or not.  The caller
+ * has IF clear and keeps it clear, so the interrupt that ends the state is
+ * taken where the caller enables interrupts.  The chipset may assert the
+ * stop some time after the read completes; bit 2 of `flags` follows it
+ * with a 32-bit read of the port `settle`, a register whose read has no
+ * effect (the ACPI power-management timer), so that nothing the caller
+ * does next runs before the CPU has stopped.  Bit 1 overwrites the CPU's
+ * buffers (VERW) first.  Returns 2.
+ */
+.globl tarwin_x64_port_wait
+.type tarwin_x64_port_wait, @function
+tarwin_x64_port_wait:
+    mov %edx, %ecx
+    test $2, %esi
+    jz 1f
+    mov %ss, %eax
+    push %rax                      /* a selector for VERW to name */
+    verw (%rsp)
+    pop %rax
+1:  mov %edi, %edx
+    in %dx, %al
+    test $4, %esi
+    jz 2f
+    mov %ecx, %edx
+    in %dx, %eax
+2:  mov $2, %eax
+    ret
+/* System I/O ports.  rdi is the port; the value read is zero-extended and
+ * the value written is the low bits of rsi.
+ */
+.globl tarwin_x64_port_in8
+.type tarwin_x64_port_in8, @function
+tarwin_x64_port_in8:
+    mov %edi, %edx
+    xor %eax, %eax
+    in %dx, %al
+    ret
+.globl tarwin_x64_port_in16
+.type tarwin_x64_port_in16, @function
+tarwin_x64_port_in16:
+    mov %edi, %edx
+    xor %eax, %eax
+    in %dx, %ax
+    ret
+.globl tarwin_x64_port_in32
+.type tarwin_x64_port_in32, @function
+tarwin_x64_port_in32:
+    mov %edi, %edx
+    in %dx, %eax
+    ret
+.globl tarwin_x64_port_out8
+.type tarwin_x64_port_out8, @function
+tarwin_x64_port_out8:
+    mov %edi, %edx
+    mov %esi, %eax
+    out %al, %dx
+    ret
+.globl tarwin_x64_port_out16
+.type tarwin_x64_port_out16, @function
+tarwin_x64_port_out16:
+    mov %edi, %edx
+    mov %esi, %eax
+    out %ax, %dx
+    ret
+.globl tarwin_x64_port_out32
+.type tarwin_x64_port_out32, @function
+tarwin_x64_port_out32:
+    mov %edi, %edx
+    mov %esi, %eax
+    out %eax, %dx
     ret
 /* u64 tarwin_x64_wake_word_load(word); u64 tarwin_x64_wake_word_signal(word)
  * The word a CPU monitors while it waits: any CPU advances it with one

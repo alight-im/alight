@@ -100,6 +100,18 @@ for symbol in \
   tarwin_x64_mmio_store64 \
   tarwin_x64_mmio_order \
   tarwin_x64_monitor_wait \
+  tarwin_x64_monitor_wait_taken \
+  tarwin_x64_monitor_wait_resume \
+  tarwin_x64_halt_wait \
+  tarwin_x64_halt_wait_halt \
+  tarwin_x64_halt_wait_resume \
+  tarwin_x64_port_wait \
+  tarwin_x64_port_in8 \
+  tarwin_x64_port_in16 \
+  tarwin_x64_port_in32 \
+  tarwin_x64_port_out8 \
+  tarwin_x64_port_out16 \
+  tarwin_x64_port_out32 \
   tarwin_x64_wake_word_load \
   tarwin_x64_wake_word_signal; do
   grep -q " $symbol\$" "$defined"
@@ -293,12 +305,40 @@ PY
 # the wake word is compared, so a store between the two ends the wait; where
 # interrupts are taken, STI is the instruction directly before MWAIT, so none
 # is recognized between the comparison and the wait, and CLI directly after.
-llvm-objdump -d --no-show-raw-insn "$out/Entry.o" |
-  sed -n '/<tarwin_x64_monitor_wait>:/,/<tarwin_x64_wake_word_load>:/p' |
-  awk '{print $2}' >"$out/wait"
+# The labels inside a routine are lines of their own in the disassembly; the
+# checks below read instructions only.
+routine() {
+  llvm-objdump -d --no-show-raw-insn "$out/Entry.o" |
+    sed -n "/<$1>:/,/<$2>:/p" | grep -v '>:$' | awk 'NF {print $2}'
+}
+routine tarwin_x64_monitor_wait tarwin_x64_halt_wait >"$out/wait"
 test "$(grep -c '^monitor' "$out/wait")" -eq 1
 test "$(grep -c '^mwait' "$out/wait")" -eq 2
 test "$(grep -n '^monitor' "$out/wait" | cut -d: -f1)" -lt "$(grep -n '^cmp' "$out/wait" | head -n 1 | cut -d: -f1)"
 grep -A2 '^sti' "$out/wait" | tr '\n' ' ' | grep -q '^sti mwait cli '
 test "$(grep -c '^sti' "$out/wait")" -eq 1
+
+# The halt wait (decision AX-056): STI is the instruction directly before
+# HLT, so an interrupt that is pending is recognized on the HLT and not
+# before it, and CLI directly after. The port wait never enables interrupts.
+routine tarwin_x64_halt_wait tarwin_x64_port_wait >"$out/halt"
+grep -A2 '^sti' "$out/halt" | tr '\n' ' ' | grep -q '^sti hlt cli '
+test "$(grep -c '^sti' "$out/halt")" -eq 1
+test "$(grep -c '^hlt' "$out/halt")" -eq 1
+routine tarwin_x64_port_wait tarwin_x64_port_in8 >"$out/port"
+! grep -q '^sti' "$out/port"
+grep -q '^in' "$out/port"
+
+# The labels the exception entry compares a saved RIP with are the wait
+# instructions themselves and the instructions directly after them.
+llvm-objdump -d --no-show-raw-insn "$out/Entry.o" >"$out/all"
+grep -A1 '<tarwin_x64_halt_wait_halt>:$' "$out/all" | tail -n 1 | awk '{print $2}' | grep -qx hlt
+grep -A1 '<tarwin_x64_monitor_wait_taken>:$' "$out/all" | tail -n 1 | awk '{print $2}' | grep -qx mwait
+grep -A1 '<tarwin_x64_halt_wait_resume>:$' "$out/all" | tail -n 1 | awk '{print $2}' | grep -qx cli
+grep -A1 '<tarwin_x64_monitor_wait_resume>:$' "$out/all" | tail -n 1 | awk '{print $2}' | grep -qx cli
+# A kernel frame whose RIP was moved returns under a shadow stack: the exit
+# reads the shadow stack pointer and rewrites the return address it holds.
+routine tarwin_x64_exception_common tarwin_x64_entry_speculation >"$out/common"
+grep -q '^rdsspq' "$out/common"
+grep -q '^wrssq' "$out/common"
 echo "x64 entry assembly: cross-assembled and link boundary checked"

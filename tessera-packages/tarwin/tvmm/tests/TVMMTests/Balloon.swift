@@ -293,3 +293,135 @@ private func balloonScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64) ->
   print("balloon transfer batch times (ns per 500): \(times)")
   #expect(balloonScaleBatchesAreConstant(times, floor: 250_000))
 }
+
+/// A balloon whose driver has negotiated free-page reporting and enabled
+/// the inflate queue and `reporting` as its reporting queue.
+private func startBalloon(
+  _ device: VirtioBalloon, base: UInt64, reporting: UInt64
+) throws -> VirtioPCIBridge {
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0x25))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0))
+  try #require(put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  try #require(put(22, 2, reporting))
+  try #require(put(32, 8, 192) && put(40, 8, 256) && put(48, 8, 320))
+  try #require(put(28, 2, 1))
+  return bridge
+}
+
+/// The reporting queue is the driver's third queue when the driver numbers
+/// the queues this configuration has (as Linux does), and then the fifth
+/// is not a second one; reports on it reach the memory service (VM-053).
+@Test func virtioBalloonTakesReportsOnTheQueueTheDriverNumbersThird() throws {
+  let host = BalloonPort()
+  let device = try #require(VirtioBalloon(queueSize: 4, vectors: 8, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try startBalloon(device, base: base, reporting: 2)
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  #expect(host.pinQueues == [0, 2])
+  // Neither the fifth queue nor the one between them can be enabled now.
+  for other: UInt64 in [3, 4] {
+    try #require(put(22, 2, other))
+    try #require(put(32, 8, 384) && put(40, 8, 448) && put(48, 8, 512))
+    #expect(!put(28, 2, 1))
+  }
+  try #require(put(20, 1, 15))
+
+  host.put(192, 8192, 8)
+  host.put(200, 4096, 4)
+  host.put(204, 2, 2)
+  host.put(258, 1, 1)
+  // The queue's notification: its own offset in the notify region.
+  try #require(put(22, 2, 2))
+  let offset = UInt64(try #require(bridge.read(address: base + 30, width: 2)))
+  #expect(put(4096 + offset * 4, 2, 2))
+  try #require(host.discards.count == 1)
+  #expect(host.discards[0].count == 1)
+  #expect(host.discards[0][0].0 == 8192 && host.discards[0][0].1 == 4096)
+  #expect(host.load16Acquire(322) == 1)
+}
+
+/// A stopped balloon's record puts a new device where the first stood
+/// (§24.4): the same queues, the size asked and the size the driver said,
+/// and a report the guest made before the record is served after it.
+@Test func virtioBalloonStoppedStateRestoresQueuesAndSizes() throws {
+  let host = BalloonPort()
+  let device = try #require(VirtioBalloon(queueSize: 4, vectors: 8, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try startBalloon(device, base: base, reporting: 2)
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(put(20, 1, 15))
+  #expect(device.setTargetPages(3))
+  // The driver says it holds two pages.
+  try #require(put(260, 4, 2))
+  // A report the memory service is not ready for stays on its queue.
+  host.put(192, 8192, 8)
+  host.put(200, 4096, 4)
+  host.put(204, 2, 2)
+  host.put(258, 1, 1)
+  host.discardReady = false
+  try #require(put(22, 2, 2))
+  let offset = UInt64(try #require(bridge.read(address: base + 30, width: 2)))
+  #expect(put(4096 + offset * 4, 2, 2))
+  #expect(host.discards.isEmpty)
+  let record = try #require(device.function.stoppedState())
+
+  let restoredHost = BalloonPort()
+  restoredHost.bytes = host.bytes
+  let restored = try #require(VirtioBalloon(queueSize: 4, vectors: 8, host: restoredHost))
+  try #require(restored.function.restoreStoppedState(record))
+  #expect(restoredHost.pinQueues == [0, 2] && restoredHost.master)
+  #expect(restored.targetPages == 3 && restored.actualPages == 2)
+  #expect(restored.function.read(256, 4) == 3 && restored.function.read(260, 4) == 2)
+  #expect(restored.resume(queue: 2))
+  try #require(restoredHost.discards.count == 1)
+  #expect(restoredHost.discards[0][0].0 == 8192 && restoredHost.discards[0][0].1 == 4096)
+  #expect(restoredHost.load16Acquire(322) == 1)
+
+  // A record cut short is refused, and so is one for a device a guest
+  // has already started.
+  let other = try #require(VirtioBalloon(queueSize: 4, vectors: 8, host: BalloonPort()))
+  #expect(!other.function.restoreStoppedState(Array(record.dropLast())))
+  #expect(!restored.function.restoreStoppedState(record))
+}
+
+/// What the host asks of the balloon is the host's: a driver that resets
+/// the device, as a guest restarting does, finds the same size asked and
+/// holds nothing.
+@Test func virtioBalloonTargetOutlivesADriverReset() throws {
+  let host = BalloonPort()
+  let device = try #require(VirtioBalloon(queueSize: 4, vectors: 8, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try startBalloon(device, base: base, reporting: 4)
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(put(20, 1, 15))
+  #expect(device.setTargetPages(5))
+  try #require(put(260, 4, 5))
+  try #require(put(20, 1, 0))
+  #expect(host.resetCount >= 1)
+  #expect(device.function.read(256, 4) == 5 && device.function.read(260, 4) == 0)
+  // The driver that comes next may number its queues the other way.
+  _ = try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0x25))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 2))
+  try #require(put(32, 8, 192) && put(40, 8, 256) && put(48, 8, 320))
+  #expect(put(28, 2, 1))
+}
