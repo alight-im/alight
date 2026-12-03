@@ -174,4 +174,152 @@ final class AcpiRoutingTests: XCTestCase {
     XCTAssertLessThan(many, few * 4 + 50_000_000)
     XCTAssertLessThan(later, first * 3 + 50_000_000)
   }
+
+  // MARK: Programming interrupt links
+
+  private func links() -> TestAcpi {
+    var acpi = acpiLoaded(acpiLinksTable)
+    _ = acpi.initialize()
+    return acpi
+  }
+
+  private func programmed(
+    _ acpi: inout TestAcpi, _ path: String, _ load: inout AcpiInterruptLoad
+  ) throws -> AcpiPciRouting? {
+    let node = try XCTUnwrap(acpi.lookup(acpiText(path)))
+    return try acpi.interruptRouting(of: node, programming: &load).get()
+  }
+
+  private func integer(_ acpi: inout TestAcpi, _ path: String) throws -> UInt64 {
+    let node = try XCTUnwrap(acpi.lookup(acpiText(path)))
+    guard case .success(.integer(let value)) = acpi.evaluate(node) else {
+      XCTFail(path)
+      return .max
+    }
+    return value
+  }
+
+  func testDisabledLinksAreSetToTheLeastLoadedInterruptTheyOffer() throws {
+    var acpi = links()
+    // Read only, the table routes just the hardwired pin and the link
+    // firmware enabled, and no link is touched.
+    let read = try XCTUnwrap(routing(&acpi, "\\_SB.PCI0"))
+    XCTAssertEqual(read.routes.compactMap { $0.interrupt?.number }, [5, 11])
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKA.SETS"), 0)
+
+    var load = AcpiInterruptLoad()
+    let root = try XCTUnwrap(programmed(&acpi, "\\_SB.PCI0", &load))
+    // Interrupts 5 and 11 already carry a pin each when the links are
+    // chosen, although the hardwired entry comes after the first link.
+    XCTAssertEqual(root.route(device: 1, pin: 0)?.interrupt, wired(10))
+    XCTAssertEqual(root.route(device: 2, pin: 0)?.interrupt, wired(10), "one link, one setting")
+    // 10 now carries two pins: the next link takes the earliest of the
+    // equally loaded 5 and 11.
+    XCTAssertEqual(root.route(device: 1, pin: 1)?.interrupt, wired(5))
+    // A link offering global system interrupts keeps their signalling.
+    XCTAssertEqual(
+      root.route(device: 3, pin: 0)?.interrupt,
+      AcpiInterruptResource(
+        number: 0x14, levelTriggered: true, activeLow: false, shared: true, wakeCapable: false))
+    // The route is what firmware reports after the setting, not what was
+    // asked for.
+    XCTAssertEqual(root.route(device: 7, pin: 0)?.interrupt?.number, 7)
+    // A link that stays disabled and one that offers nothing deliver
+    // nothing.
+    for device in [UInt8(4), 5] {
+      let route = try XCTUnwrap(root.route(device: device, pin: 0))
+      XCTAssertNil(route.interrupt, "device \(device)")
+    }
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKN.SETS"), 0)
+    // The link firmware enabled was left alone.
+    XCTAssertEqual(root.route(device: 6, pin: 0)?.interrupt, wired(11))
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKE.SETS"), 0)
+    // Each link was set once, and every routed pin is in the load.
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKA.SETS"), 1)
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKB.SETS"), 1)
+    XCTAssertEqual(load.pins(on: 10), 2)
+    XCTAssertEqual(load.pins(on: 5), 2)
+    XCTAssertEqual(load.pins(on: 11), 1)
+    XCTAssertEqual(load.pins(on: 0x14), 1)
+    XCTAssertEqual(load.pins(on: 7), 1)
+
+    // The settings hold: a plain read now gives the same routing, and
+    // programming again changes nothing.
+    XCTAssertEqual(try routing(&acpi, "\\_SB.PCI0"), root)
+    var again = AcpiInterruptLoad()
+    XCTAssertEqual(try programmed(&acpi, "\\_SB.PCI0", &again), root)
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKA.SETS"), 1)
+  }
+
+  func testLoadCarriesAcrossBridges() throws {
+    // Alone, the second bridge's link takes the first interrupt offered.
+    var alone = links()
+    var none = AcpiInterruptLoad()
+    let first = try XCTUnwrap(programmed(&alone, "\\_SB.PCI1", &none))
+    XCTAssertEqual(first.route(device: 1, pin: 0)?.interrupt, wired(5))
+
+    // After the root's pins, and one more user the caller knows of on 11,
+    // 5 and 10 carry two each and 11 two: the earliest still wins, so make
+    // 5 the busiest and the link moves off it.
+    var acpi = links()
+    var load = AcpiInterruptLoad()
+    _ = try programmed(&acpi, "\\_SB.PCI0", &load)
+    load.add(5)
+    let second = try XCTUnwrap(programmed(&acpi, "\\_SB.PCI1", &load))
+    XCTAssertEqual(second.route(device: 1, pin: 0)?.interrupt, wired(11))
+    XCTAssertEqual(load.pins(on: 11), 2)
+  }
+
+  func testNothingIsSetFromATableThatIsRefused() throws {
+    var acpi = links()
+    var load = AcpiInterruptLoad()
+    load.add(9)
+    let before = load
+    // A malformed entry, or one naming a second interrupt of a link that
+    // can only be set to one, after an entry through a disabled link.
+    for name in ["BAD0", "BAD2"] {
+      let bad = try XCTUnwrap(acpi.lookup(acpiText("\\_SB." + name)))
+      guard case .failure = acpi.interruptRouting(of: bad, programming: &load) else {
+        return XCTFail("\(name) was routed")
+      }
+    }
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKD.SETS"), 0)
+    XCTAssertEqual(try integer(&acpi, "\\_SB.LNKD._STA") & 2, 0)
+    XCTAssertEqual(load, before)
+
+    // A link whose setting method fails fails the routing and counts
+    // nothing; the interpreter goes on working.
+    let failing = try XCTUnwrap(acpi.lookup(acpiText("\\_SB.BAD1")))
+    guard case .failure = acpi.interruptRouting(of: failing, programming: &load) else {
+      return XCTFail("failed _SRS was routed")
+    }
+    XCTAssertEqual(load, before)
+    XCTAssertNotNil(try programmed(&acpi, "\\_SB.PCI1", &load))
+  }
+
+  /// Choosing a link's interrupt does not cost more as the number of
+  /// interrupts already in use grows.
+  func testProgrammingBenchmarkIsFlatInInterruptsInUse() throws {
+    func measure(inUse: UInt32) throws -> UInt64 {
+      var acpi = links()
+      var load = AcpiInterruptLoad()
+      for interrupt in 0..<inUse { load.add(0x1000 + interrupt) }
+      let disable = try XCTUnwrap(acpi.lookup(acpiText("\\_SB.LNKC._DIS")))
+      var best = UInt64.max
+      for _ in 0..<3 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<300 {
+          let table = try XCTUnwrap(programmed(&acpi, "\\_SB.PCI1", &load))
+          XCTAssertNotNil(table.route(device: 1, pin: 0)?.interrupt)
+          _ = acpi.evaluate(disable)
+        }
+        best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+      }
+      return best
+    }
+    let few = try measure(inUse: 16)
+    let many = try measure(inUse: 200_000)
+    print("acpi link programming benchmark: 300 links \(few) ns with 16 interrupts in use, \(many) ns with 200000")
+    XCTAssertLessThan(many, few * 3 + 50_000_000)
+  }
 }

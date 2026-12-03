@@ -178,3 +178,43 @@ public func acpiResources(_ bytes: [UInt8]) -> [AcpiResource]? {
   }
   return end == nil ? nil : resources
 }
+
+/// The setting that selects one interrupt of a possible-resources template
+/// (`_PRS`): `choice` counts the template's interrupts in the order
+/// `acpiResources` lists them. The result is the chosen interrupt's own
+/// descriptor, narrowed to that interrupt with its signalling unchanged,
+/// and an end tag: the form firmware's `_SRS` reads, since it decodes the
+/// same descriptor kind its `_PRS` offers. Nil when the template is
+/// malformed or has no such interrupt.
+func acpiInterruptSetting(_ bytes: [UInt8], choice: Int) -> [UInt8]? {
+  var seen = 0
+  var setting: [UInt8]? = nil
+  let end = acpiResourceWalk(bytes) { tag, body in
+    guard setting == nil else { return true }
+    let at = body.lowerBound
+    if tag & 0x80 == 0, tag >> 3 == 0x04 {
+      guard body.count == 2 || body.count == 3 else { return false }
+      let mask = UInt16(bytes[at]) | UInt16(bytes[at + 1]) << 8
+      for line in 0..<16 where mask >> UInt16(line) & 1 != 0 {
+        if seen == choice {
+          let one = UInt16(1) << UInt16(line)
+          var out = [tag, UInt8(truncatingIfNeeded: one), UInt8(truncatingIfNeeded: one >> 8)]
+          if body.count == 3 { out.append(bytes[at + 2]) }
+          setting = out + [0x79, 0x00]
+        }
+        seen += 1
+      }
+    } else if tag == 0x89 {
+      guard body.count >= 2 else { return false }
+      let count = Int(bytes[at + 1])
+      guard count > 0, body.count >= 2 + 4 * count else { return false }
+      if choice >= seen, choice - seen < count {
+        let number = at + 2 + 4 * (choice - seen)
+        setting = [0x89, 0x06, 0x00, bytes[at], 0x01] + bytes[number..<(number + 4)] + [0x79, 0x00]
+      }
+      seen += count
+    }
+    return true
+  }
+  return end == nil ? nil : setting
+}

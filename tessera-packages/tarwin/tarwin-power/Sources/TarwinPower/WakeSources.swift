@@ -83,6 +83,12 @@ public struct WakeSource: Equatable {
   public let kind: WakeSourceKind
   public let pattern: WakePattern?
   public internal(set) var enabled: Bool
+  /// The power service's wake-event selection (DeviceKit.md section 16.4),
+  /// independent of the owner's `enabled`: a source is armed only when both
+  /// hold, so neither side can turn on what the other turned off.
+  public internal(set) var selected: Bool = true
+  /// Whether a sleep arms this source.
+  public var arms: Bool { enabled && selected }
 
   public init(
     id: UInt64, owner: UInt64, device: UInt64, kind: WakeSourceKind,
@@ -329,6 +335,17 @@ public struct WakeSourceRegistry: ~Copyable {
     return true
   }
 
+  /// Select or deselect a source for future sleeps on behalf of the power
+  /// service. Like `setEnabled`, it is refused while the source is armed.
+  public mutating func setSelected(id: UInt64, selected: Bool) -> Bool {
+    guard let slot = liveSlot(id), var source = slots[slot].source,
+      slots[slot].armedToken == 0
+    else { return false }
+    source.selected = selected
+    slots[slot].source = source
+    return true
+  }
+
   public func source(id: UInt64) -> WakeSource? {
     guard let slot = liveSlot(id) else { return nil }
     return slots[slot].source
@@ -398,7 +415,7 @@ public struct WakeSourceRegistry: ~Copyable {
         failed = true
         continue
       }
-      guard source.enabled else { continue }
+      guard source.arms else { continue }
       if arm(source, token) {
         slots[current].armedToken = token
         scratch[armed] = source.id
@@ -455,7 +472,7 @@ public struct WakeSourceRegistry: ~Copyable {
   /// side; only the trusted controller for the source may use the returned
   /// event to signal the suspend gate.
   public func activate(id: UInt64, rawPacket: UnsafeBufferPointer<UInt8>? = nil) -> WakeEvent? {
-    guard let slot = liveSlot(id), let source = slots[slot].source, source.enabled
+    guard let slot = liveSlot(id), let source = slots[slot].source, source.arms
     else { return nil }
     switch source.kind {
     case .interrupt:

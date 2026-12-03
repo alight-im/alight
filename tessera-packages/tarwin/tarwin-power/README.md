@@ -75,3 +75,40 @@ context with synthetic operating points and reports, not physical power
 measurements. Run
 `SWIFTC=swiftc sh check-energy-profile.sh` for the nonallocating three-ISA
 object check.
+
+## The Power resource's policy
+
+The `TarwinPowerPolicy` product is the kernel side of what the `Power`
+resource grants its holder, the power service (Tarwin §9.4): system sleep,
+restart and shutdown, CPU and device power policy, and the dedicated polling
+CPUs of §10.5 rule 2. Make a `PowerAuthority` from the resource object the
+caller presented and the kernel's `ResourceDirectory`; it exists only for the
+registered resource of kind `Power`, and every operation the power service
+asks for takes one.
+
+Pin one `PowerResourcePolicy` over one `PollingAllowanceSlot` per CPU and a
+power-of-two bucket table at least that large. `allowPolling` records that a
+system-service process may have one CPU poll its rings; `withdrawPolling`,
+`processExited` and `cpuOffline` end the allowance and return what the caller
+then revokes in tarwin-ipc's `RingPollDirectory`. Hand
+`DedicatedPollingPolicy(pinned:)` to `grantRingPolling` as its
+`RingPollingPolicy`. Every one of these is constant-time whatever the number
+of CPUs.
+
+`admitSleep`, `suspend`, `recoverSleep`, `shutdown` and `recoverShutdown` run
+`SystemSleep` and `SystemShutdown` one transition at a time (`transition`
+says which). While one is in progress no CPU may poll: call
+`suspendRingPolling` after admission until it returns zero (a CPU with polled
+rings first hands them back on its own next pass), and `resumeRingPolling`
+once the policy is running again. `selectWakeSource` is the power service's
+choice among the wake sources drivers registered, `revokeWakeLock` ends a
+process's assertion, and `setFrequencyCeiling` puts a ceiling on a cluster's
+`ClusterGovernor` that can lower, and never raise, what the thermal band
+allows.
+
+Run `swift test --filter TarwinPowerPolicyTests` (the tests drive the real
+`RingPollDirectory`, `ResourceDirectory`, `SystemSleep` and `SystemShutdown`,
+and measure the polling operations on 16 and 4,096 CPUs) and
+`sh check-policy-profile.sh` for the non-allocating Embedded build on the
+three ISAs. No system call reaches these operations yet: Tarwin §10 assigns
+none (spec-audit open question 9), and no kernel composition pins the policy.
