@@ -25,6 +25,7 @@ private final class TimerFixture: TimerCaller, SignalPorts {
   var process: UInt64 = 7
   var wakeEntitled = false
   var wakes: [(UInt64, Int)] = []
+  var portGone = false
   let portKoid: UInt64
 
   init?() {
@@ -74,6 +75,7 @@ private final class TimerFixture: TimerCaller, SignalPorts {
     return body(UnsafePointer(headers + minted - 1), &timers, &table)
   }
   func withTimers<R>(
+    source: UInt64,
     _ body: (UInt64, borrowing HandleTable, inout TimerTable, inout TimerFixture, UInt64) -> R
   ) -> R {
     var this = self
@@ -96,7 +98,7 @@ private final class TimerFixture: TimerCaller, SignalPorts {
   }
 
   func withPort<R>(_ id: UInt64, _ body: (inout CompletionPort) -> R) -> R? {
-    id == portKoid ? body(&queue) : nil
+    id == portKoid && !portGone ? body(&queue) : nil
   }
   func wake(port: UInt64, count: Int) { wakes.append((port, count)) }
 
@@ -319,6 +321,70 @@ final class TimerTests: XCTestCase {
     guard let fired = f.take() else { return XCTFail() }
     XCTAssertEqual(fired.error, 0)
     XCTAssertEqual(fired.key, 8)
+  }
+
+  /// `Port.cancel` on the key of an armed timer completes the arming as
+  /// Cancelled when its owner is told, long before the deadline, and the
+  /// timer can be armed again.
+  func testPortCancelCompletesAnArmingBeforeItsDeadline() {
+    let f = TimerFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.create(&calls)
+    let port = f.installPort()
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSet, [timer, 1_000_000, 0, 0, port, 4]).status, 0)
+    var scheduled: [PortOperation] = []
+    XCTAssertEqual(f.queue.cancel(key: 4) { scheduled.append($0) }, 1)
+    XCTAssertEqual(scheduled.count, 1)
+    XCTAssertNil(f.take())
+    var ports = f
+    for operation in scheduled { f.timers.cancelled(operation, at: f.now, ports: &ports) }
+    guard let cancelled = f.take() else { return XCTFail("the cancellation was not completed") }
+    XCTAssertEqual([cancelled.key, UInt64(cancelled.error), UInt64(cancelled.kind)], [4, 26, 2])
+    XCTAssertNil(f.timers.nextDeadline)
+    // Told again, or told about an arming that is gone, nothing happens.
+    for operation in scheduled { f.timers.cancelled(operation, at: f.now, ports: &ports) }
+    XCTAssertNil(f.take())
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.timerCancel, [timer]).first, 0)
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSet, [timer, 1100, 0, 0, port, 5]).status, 0)
+    // The stale report does not reach the new arming.
+    for operation in scheduled { f.timers.cancelled(operation, at: f.now, ports: &ports) }
+    f.fireDue(1100)
+    guard let fired = f.take() else { return XCTFail("the new arming did not fire") }
+    XCTAssertEqual([fired.key, UInt64(fired.error)], [5, 0])
+  }
+
+  /// A periodic arming `Port.cancel` reached completes as Cancelled at its
+  /// next turn even when its owner was never told, and stops.
+  func testPeriodicArmingCancelledOnThePortEndsWithCancelled() {
+    let f = TimerFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.create(&calls)
+    let port = f.installPort()
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSetPeriodic, [timer, 1100, 10, 0, 0, port, 6]).status, 0)
+    XCTAssertEqual(f.queue.cancel(key: 6) { _ in }, 1)
+    f.fireDue(1100)
+    guard let cancelled = f.take() else { return XCTFail("the cancellation was not completed") }
+    XCTAssertEqual([cancelled.key, UInt64(cancelled.error)], [6, 26])
+    XCTAssertNil(f.timers.nextDeadline)
+    f.fireDue(5000)
+    XCTAssertNil(f.take())
+  }
+
+  /// A periodic timer whose port is gone stops at its next turn instead of
+  /// being programmed for ever.
+  func testPeriodicArmingStopsWhenItsPortIsGone() {
+    let f = TimerFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.create(&calls)
+    let port = f.installPort()
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSetPeriodic, [timer, 1100, 10, 0, 0, port, 6]).status, 0)
+    f.portGone = true
+    f.fireDue(1100)
+    XCTAssertNil(f.timers.nextDeadline)
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.timerCancel, [timer]).first, 0)
   }
 
   func testPeriodicCountsExpirationsBehindAndAhead() {

@@ -16,12 +16,15 @@ public protocol TimerCaller {
     clock: UInt64,
     _ body: (UnsafePointer<ObjectHeader>, inout TimerTable, inout HandleTable) -> CallResult
   ) -> CallResult
-  /// Hold the caller's table writer lock, the timer table lock and the clock
-  /// across the body. The first operand is the caller process's KOID, the
+  /// Hold the caller's table writer lock, the lock of the timer table that
+  /// holds the timer `source` names in that table, and the clock across the
+  /// body. A name that is no timer still runs the body, on any table, so
+  /// that the body reports what is wrong with it. The first operand is the caller process's KOID, the
   /// last the kernel Monotonic time. The table itself places a Boottime
   /// timer on the Boot clock, from the time slept the kernel reports to it
   /// on resume (`TimerTable.systemSlept(for:)`).
   mutating func withTimers<R>(
+    source: UInt64,
     _ body: (UInt64, borrowing HandleTable, inout TimerTable, inout Ports, UInt64) -> R
   ) -> R
   /// tessera.power.wake, intersected with the job ceiling.
@@ -78,7 +81,7 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
         }
       }
     case TarwinCall.timerCancel:
-      let outcome = context.withTimers { process, table, timers, ports, now in
+      let outcome = context.withTimers(source: words[0]) { process, table, timers, ports, now in
         var object: UInt64 = 0
         switch table.reader.pinWithinEpoch(words[0], kind: TarwinKind.timer, need: 8) {
         case .invalidHandle: return CancelOutcome.invalidHandle
@@ -111,7 +114,7 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
       // Only the Wake flag exists; period zero would fire unboundedly often.
       guard options & ~1 == 0, !periodic || slackOrPeriod != 0 else { return timerError(1) }
       let wakeEntitled = context.wakeEntitled
-      let arm = context.withTimers { process, table, timers, ports, now in
+      let arm = context.withTimers(source: words[0]) { process, table, timers, ports, now in
         timers.arm(
           process: process, source: words[0], first: first,
           period: periodic ? slackOrPeriod : 0, slack: slack,

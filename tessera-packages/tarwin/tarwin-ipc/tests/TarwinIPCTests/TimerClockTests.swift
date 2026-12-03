@@ -518,6 +518,7 @@ private final class CallFixture: TimerCaller, SignalPorts {
     return body(UnsafePointer(headers + minted - 1), &timers, &table)
   }
   func withTimers<R>(
+    source: UInt64,
     _ body: (UInt64, borrowing HandleTable, inout TimerTable, inout CallFixture, UInt64) -> R
   ) -> R {
     var this = self

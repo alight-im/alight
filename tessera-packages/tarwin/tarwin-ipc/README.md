@@ -126,9 +126,9 @@ does. The context settles before `Object.waitAsync` returns; a kernel calls
 `settle` on its way out of every other call and from its timer tick while
 `pendingCount` is nonzero.
 
-Signal waits submitted through a port's ring, cancellation of an observer
-when the name it was armed through is closed, and timer objects are not in
-the native kernel yet.
+Signal waits submitted through a port's ring and cancellation of an observer
+when the name it was armed through is closed are not in the native kernel
+yet.
 
 ```sh
 cd kernel
@@ -193,6 +193,54 @@ makes every Boot timer whose deadline passed during the sleep due. Before a
 sleep it sets the wake alarm to `nextWakeBoot` (a Boot instant; nil when no
 timer needs the system woken) and refuses the sleep while
 `monotonicWakeSources` is nonzero (decisions IP-071, TS-088).
+
+`Port.cancel` on the key of an armed timer reaches the table through
+`cancelled(_:at:ports:)`, which withdraws the arming and completes it as
+Cancelled at once rather than at its deadline. A periodic timer whose port is
+gone stops at its next turn.
+
+## The kernel's timer objects
+
+`KernelTimerSpace` and `KernelTimerContext`, in the kernel package, own the
+native kernel's timer objects (section 17.2). Timer objects come from a fixed
+pool. Their deadlines are kept in shards, each one `TimerTable` behind its
+own lock; a kernel makes one shard per CPU. A timer joins the shard of the
+CPU that created it (the next one with room when that shard is full) and
+stays there. `TimerCalls` composes over the context for `Timer.create`,
+`Timer.set`, `Timer.setPeriodic` and `Timer.cancel`; the context finds a
+timer's shard from the handle name.
+
+Each CPU programs its architectural timer for `nextDeadline(shard:)` of its
+own shard, which is one atomic load, and calls `fire(shard:)` when it is
+reached. When a call leaves a shard owing a fire sooner than before, the
+machine's `timerDeadlineChanged(shard:deadline:)` is called after the locks
+are dropped so the kernel has that CPU program its timer again. The machine
+(`TimerCallMachine`) also answers `wakeEntitled`: whether the calling process
+holds `tessera.power.wake`.
+
+The kernel's machine routes `destroy` of a timer's header to
+`KernelTimerSpace.destroy` and `cancelOperation` to `cancelled`. Both only
+queue the timer, whatever lock they are called under. `settle` then completes
+a cancelled arming, and for a destroyed timer withdraws its arming (which
+completes as Cancelled), removes the object and retires its slot; `reclaim`
+returns retired slots to the pool after the object space's read epoch. The
+context settles on the way out of every timer call; a kernel calls `settle`
+and `reclaim` from its timer tick while `pendingCount` or `retiredCount` is
+nonzero. `systemSlept(for:)`, `nextWakeBoot` and `monotonicWakeSources` cover
+every shard for suspend and resume.
+
+Timers armed through a port's submission ring are not in the native kernel
+yet.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.TimerSpaceTests'
+```
+
+`TimerSpaceBenchmarkTests` measures a timer's whole life (create, set, fire,
+wait, close), set, fire and wait on a standing timer, and set, cancel and
+wait on it, with 16 and with 16,384 other timers armed in the same shard, and
+fails when the second costs more.
 
 ## Checking a change
 
