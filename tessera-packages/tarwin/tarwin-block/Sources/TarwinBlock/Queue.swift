@@ -206,7 +206,11 @@ public struct BlockQueue: ~Copyable {
       id: slots[index].id, state: slots[index].state, replay: slots[index].replay)
   }
 
-  func accepts(_ cmd: BlockCommand) -> Bool {
+  /// Whether `enqueue` would take `cmd` now: the device is online, a slot
+  /// is empty and the device supports the operation's shape. A client that
+  /// must grant DMA before it enqueues asks first, so that a refusal costs
+  /// no grant.
+  public func accepts(_ cmd: BlockCommand) -> Bool {
     if offline || cmd.queue >= queueCount || depth == 0 || count >= pendingLimit
       || lastId == 0xffff_ffff_ffff_ffff
     {
