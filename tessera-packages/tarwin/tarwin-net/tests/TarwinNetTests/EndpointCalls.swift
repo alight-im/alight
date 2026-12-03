@@ -72,6 +72,8 @@ private final class MockContext: EndpointCallContext {
   }
 
   func callerEntitlements() -> UInt64 { entitlements }
+  var background = false
+  func callerIsBackground() -> Bool { background }
 
   func copyIn(address: UInt64, bytes: Int) -> [UInt8]? {
     var out: [UInt8] = []
@@ -4054,5 +4056,127 @@ final class EndpointV6Tests: XCTestCase {
     }
     XCTAssertEqual(completion.error, 0)
     XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(payload.count)), payload)
+  }
+}
+
+/// Tarwin §21.5: endpoint traffic carries the QoS of the thread that created
+/// the endpoint.
+final class EndpointQosTests: XCTestCase {
+  private func netAddress(_ port: UInt16) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    out[8] = 127
+    out[11] = 1
+    return out
+  }
+
+  private func vector(_ address: UInt64, _ length: Int) -> [UInt8] {
+    var out = [UInt8]()
+    for word in [address, UInt64(length)] {
+      for shift in stride(from: 0, to: 64, by: 8) { out.append(UInt8(word >> UInt64(shift) & 0xff)) }
+    }
+    out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    return out
+  }
+
+  /// IPv4 without options: the transport source port of a frame.
+  private func sourcePort(_ frame: [UInt8]) -> UInt16 { UInt16(frame[20]) << 8 | UInt16(frame[21]) }
+
+  func testStreamsCarryTheQosOfTheThreadThatCreatedTheirEndpoint() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    // A Background thread creates the listening endpoint.
+    ctx.background = true
+    let server = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(80)
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [server.first, 0x1000]).status, 0)
+    // Every later call comes from a thread of another class: only creation counts.
+    ctx.background = false
+    XCTAssertEqual(invoke(TarwinCall.endpointListen, [server.first, 8]).status, 0)
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+    _ = invoke(TarwinCall.endpointAccept, [server.first, 0x3000, 55, 77])
+    let client = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(80)
+    XCTAssertEqual(invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98]).status, 0)
+    var fromListener = 0
+    var fromClient = 0
+    for tick: UInt64 in 1...15 {
+      ctx.worker.runPass(at: tick)
+      for egress in ctx.worker.drainDriver() {
+        if sourcePort(egress.bytes) == 80 {
+          fromListener += 1
+          XCTAssertTrue(egress.background, "the listener's side was created by a Background thread")
+        } else {
+          fromClient += 1
+          XCTAssertFalse(egress.background, "the client endpoint was not")
+        }
+        _ = ctx.worker.pump.publishLoopback(egress.bytes)
+      }
+    }
+    XCTAssertGreaterThan(fromListener, 0)
+    XCTAssertGreaterThan(fromClient, 0)
+    XCTAssertEqual(ctx.completions.filter { $0.error == 0 }.count, 2)
+    // The accepted endpoint continues the stream its listener established.
+    guard let child = ctx.lastChildKoid, let clientKoid = ctx.koidByHandle[client.first] else {
+      return XCTFail("no accepted endpoint")
+    }
+    XCTAssertTrue(ctx.worker.endpointIsBackground(child))
+    XCTAssertFalse(ctx.worker.endpointIsBackground(clientKoid))
+    // Data the accepted stream sends is marked; the client's is not.
+    let payload = Array("yield".utf8)
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector(0x7000, payload.count)
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [ctx.lastChildHandle, 0x7200, 1, 0, 55, 201]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [client.first, 0x7200, 1, 0, 55, 202]).status, 0)
+    var data = [Bool: Int]()
+    for tick: UInt64 in 16...30 {
+      ctx.worker.runPass(at: tick)
+      for egress in ctx.worker.drainDriver() {
+        XCTAssertEqual(egress.background, sourcePort(egress.bytes) == 80)
+        data[egress.background, default: 0] += 1
+        _ = ctx.worker.pump.publishLoopback(egress.bytes)
+      }
+    }
+    XCTAssertGreaterThan(data[true] ?? 0, 0)
+    XCTAssertGreaterThan(data[false] ?? 0, 0)
+  }
+
+  func testDatagramsCarryTheQosOfTheThreadThatCreatedTheirEndpoint() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    ctx.background = true
+    let quiet = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.background = false
+    let eager = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(9091)
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [quiet.first, 0x1000]).status, 0)
+    ctx.userMemory[0x1100] = netAddress(9092)
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [eager.first, 0x1100]).status, 0)
+    let payload = Array("datagram".utf8)
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector(0x7000, payload.count)
+    ctx.userMemory[0x2000] = netAddress(9090)
+    // The sending thread's class is not the endpoint's: swap them.
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [quiet.first, 0x7200, 1, 0x2000, 0, 55, 1]).status, 0)
+    ctx.background = true
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [eager.first, 0x7200, 1, 0x2000, 0, 55, 2]).status, 0)
+    var seen = [UInt16: Bool]()
+    for tick: UInt64 in 1...5 {
+      ctx.worker.runPass(at: tick)
+      for egress in ctx.worker.drainDriver() { seen[sourcePort(egress.bytes)] = egress.background }
+    }
+    XCTAssertEqual(seen[9091], true)
+    XCTAssertEqual(seen[9092], false)
   }
 }

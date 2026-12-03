@@ -595,14 +595,25 @@ public final class NetWorker {
   /// DualStack flag remains authoritative.
   private var ipv6OnlyOverrides: [UInt64: Bool] = [:]
 
+  /// Endpoints a `Background` thread created (§21.5). Everything such an
+  /// endpoint sends is marked, so the transmit queue serves it after other
+  /// traffic while the link is congested.
+  private var backgroundEndpoints: Set<UInt64> = []
+
+  /// Whether the endpoint's traffic carries the `Background` mark.
+  public func endpointIsBackground(_ koid: UInt64) -> Bool { backgroundEndpoints.contains(koid) }
+
+  /// `background` is whether the creating thread's QoS class is
+  /// `Background` (§21.5); the endpoint keeps it for its lifetime.
   @discardableResult
   public func createEndpoint(
     koid: UInt64, family: UInt32 = 0, proto: UInt32 = 0, dualStack: Bool = false,
-    application: UInt64 = 0
+    application: UInt64 = 0, background: Bool = false
   ) -> Bool {
     guard endpoints[koid] == nil else { return false }
     endpoints[koid] = .unbound
     applicationPolicy.attribute(koid, to: application)
+    if background { backgroundEndpoints.insert(koid) }
     endpointMeta[koid] = EndpointMeta(
       family: family, proto: proto, dualStack: family == 1 && proto <= 1 && dualStack)
     markSignalDirty(koid)
@@ -836,6 +847,7 @@ public final class NetWorker {
     dirtySignalEndpoints.remove(koid)
     endpoints[koid] = nil
     endpointMeta[koid] = nil
+    backgroundEndpoints.remove(koid)
     applicationPolicy.forget(koid)
     if let tuple = boundTuples.removeValue(forKey: koid) {
       unclaimPort(koid, local: tuple.local, port: tuple.port)
@@ -1000,12 +1012,16 @@ public final class NetWorker {
       listenerEndpointById.removeValue(forKey: old)
     }
     endpoints[koid] = binding
+    let background = backgroundEndpoints.contains(koid)
     if case .stream(let connection, let session) = binding {
       streamEndpointByConnection[connection] = koid
       if let session { streamEndpointBySession[session] = koid }
+      pump.setBackground(connection, background)
     }
     if case .listener(let listener) = binding {
       listenerEndpointById[listener] = koid
+      pump.setBackground(listener, background)
+      if let shadow = listenerAlternates[listener] { pump.setBackground(shadow, background) }
     }
     markSignalDirty(koid)
   }
@@ -1020,6 +1036,13 @@ public final class NetWorker {
       if let application = applicationPolicy.applicationOfEndpoint[listener] {
         applicationPolicy.forget(koid)
         applicationPolicy.attribute(koid, to: application)
+      }
+      // It was established, and has been sending, under the listener's
+      // QoS (§21.5); the accepted object continues it (decision NET-044).
+      if backgroundEndpoints.contains(listener) {
+        backgroundEndpoints.insert(koid)
+      } else {
+        backgroundEndpoints.remove(koid)
       }
       if let receive = streamReceiveBuffers[listener] { streamReceiveBuffers[koid] = receive }
       if let send = streamSendBuffers[listener] {
@@ -1470,6 +1493,10 @@ public final class NetWorker {
     }
     endpoints[koid] = .listener(id)
     listenerEndpointById[id] = koid
+    if backgroundEndpoints.contains(koid) {
+      pump.setBackground(id, true)
+      if let shadow = listenerAlternates[id] { pump.setBackground(shadow, true) }
+    }
     markSignalDirty(koid)
     return nil
   }
@@ -2222,7 +2249,7 @@ public final class NetWorker {
   @discardableResult
   public func sendDatagramTo(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
-    hops: UInt8, at now: UInt64, background: Bool = false, countApplicationBytes: Bool = true
+    hops: UInt8, at now: UInt64, countApplicationBytes: Bool = true
   ) -> EndpointError? {
     guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .datagram? = endpoints[koid] else {
@@ -2256,7 +2283,8 @@ public final class NetWorker {
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
       mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
-    guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
+    guard case .packet = pump.sendDatagram(route, payload, at: now,
+      background: backgroundEndpoints.contains(koid),
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
     if countApplicationBytes { mailbox.noteSent(bytes: payload.count) }
@@ -2273,7 +2301,7 @@ public final class NetWorker {
   @discardableResult
   public func sendDatagramReferenced(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payloadBytes: Int,
-    hops: UInt8, at now: UInt64, background: Bool = false,
+    hops: UInt8, at now: UInt64,
     checksum: () -> UInt32?,
     pin: ([UInt8]) -> TransmitScatterPin?,
     releasePin: @escaping (UInt64) -> Void,
@@ -2363,7 +2391,7 @@ public final class NetWorker {
     let packet = TxPacket(
       process: mailbox.binding.process, flow: schedule.flow, memory: scatter.memory,
       offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
-      background: background, offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
+      background: backgroundEndpoints.contains(koid), offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
       scatterVectors: UInt32(scatter.vectors.count))
     referencedTransmitVectorLists.lists[scatter.token] = scatter.vectors
     let vectorLists = referencedTransmitVectorLists
@@ -2388,7 +2416,7 @@ public final class NetWorker {
   @discardableResult
   public func sendDatagramMore(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
-    hops: UInt8, more: Bool, at now: UInt64, background: Bool = false
+    hops: UInt8, more: Bool, at now: UInt64
   ) -> EndpointError? {
     guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .datagram? = endpoints[koid] else {
@@ -2415,7 +2443,7 @@ public final class NetWorker {
     }
     let result = sendDatagramTo(
       koid, destination: destination, destinationPort: destinationPort, payload: emit,
-      hops: hops, at: now, background: background, countApplicationBytes: false)
+      hops: hops, at: now, countApplicationBytes: false)
     if result == nil { mailbox.noteSent(bytes: payload.count) }
     return result
   }
@@ -2500,7 +2528,7 @@ public final class NetWorker {
   @discardableResult
   public func sendRawTo(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
-    hops: UInt8, at now: UInt64, background: Bool = false
+    hops: UInt8, at now: UInt64
   ) -> EndpointError? {
     guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .raw? = endpoints[koid] else {
@@ -2542,7 +2570,7 @@ public final class NetWorker {
       transportProtocol: transportProtocol, bytes: packet.count, at: now)
     _ = publishEgressWithProvenance(
       NetEgress(connection: 0, bytes: packet, notBefore: schedule.notBefore,
-        flow: schedule.flow, background: background), checksumSeed: false)
+        flow: schedule.flow, background: backgroundEndpoints.contains(koid)), checksumSeed: false)
     mailbox.noteSent(bytes: payload.count)
     return nil
   }

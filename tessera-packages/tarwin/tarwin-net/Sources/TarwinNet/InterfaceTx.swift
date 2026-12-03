@@ -65,6 +65,11 @@ public struct InterfaceTxQueue: ~Copyable {
   /// is constant-time: a runtime wake-up question must not scan the flow slab
   /// once per pass in addition to the scheduler's per-packet work.
   private var earliestWaiting: UInt64?
+  /// The link is congested (§21.5): the wire refused a packet that was due,
+  /// and due packets have waited since. While it holds, a `Background`
+  /// packet is sent only when no other packet is due. It clears when a
+  /// dispatch finds nothing due.
+  public private(set) var backlogged = false
 
   public init(
     packets: UnsafeMutableBufferPointer<TxSlot>, flows: UnsafeMutableBufferPointer<TxFlow>
@@ -122,6 +127,9 @@ public struct InterfaceTxQueue: ~Copyable {
 
   /// publish maps this pin into the current domain and commits its descriptor
   /// atomically; false means nothing was published (including ring-full).
+  /// The queue knows its own congestion from refused publications
+  /// (`backlogged`); `congested` is for congestion the caller learned
+  /// elsewhere, and either one makes `Background` packets yield.
   public mutating func dispatch(
     now: UInt64, congested: Bool,
     publish: (UInt64, UInt64, UInt64, UInt32) -> Bool
@@ -133,6 +141,7 @@ public struct InterfaceTxQueue: ~Copyable {
     publish: (UInt64, UInt64, UInt64, UInt32) -> Bool
   ) -> Bool {
     guard phase == .running else { return false }
+    let congested = congested || backlogged
     var chosen = -1
     var waiting: UInt64?
     var waitingCount = 0
@@ -170,9 +179,14 @@ public struct InterfaceTxQueue: ~Copyable {
     // the wake cache exact here rather than adding a second slab walk when
     // composition asks when it must run again.
     earliestWaiting = waiting
-    guard chosen >= 0, let p = packets[chosen].request,
-      publish(epoch, packets[chosen].key, packets[chosen].pin, p.bytes)
-    else { return false }
+    guard chosen >= 0, let p = packets[chosen].request else {
+      backlogged = false
+      return false
+    }
+    guard publish(epoch, packets[chosen].key, packets[chosen].pin, p.bytes) else {
+      backlogged = true
+      return false
+    }
     let f = packets[chosen].owner
     virtualTime = max(virtualTime, packets[chosen].finish)
     flows[f].head = packets[chosen].next

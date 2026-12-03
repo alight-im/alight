@@ -96,13 +96,14 @@ private func blockingCallError(_ status: ChannelStatus) -> UInt32 {
 /// home (IP-048): inline into the caller's output, or through the caller's
 /// end of the channel. Every function runs inside the service lock section of
 /// the pair, with the handle tables it is given write-locked.
-public enum BlockingChannelCall<CPU: DirectSwitchCPU> {
+public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
   /// Send the request and say how the caller waits. `caller` is the calling
   /// thread, `sender` its process's table and `receiver` the server
   /// process's. The request's transaction is read from its header.
   ///
   /// Room for the blocked caller is checked before anything is sent, so a
-  /// queued request always has its waiter recorded.
+  /// queued request always has its waiter recorded. With `direct` false the
+  /// request is queued even when a receiver is parked on this CPU.
   public static func start(
     service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
     caller: UInt64, deadline: UInt64, now: UInt64,
@@ -112,7 +113,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU> {
     message: ServiceMessage, output: BlockingCallOutput,
     sender: inout HandleTable, receiver: inout HandleTable,
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
-    notify: (UnsafePointer<ObjectHeader>) -> Void
+    notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
     guard caller != 0, message.bytes.count >= 24 else { return .failed(code: 1) }
     let transaction = blockingCallWord(message.bytes)
@@ -127,7 +128,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU> {
       deadline: deadline, now: now, cpu: &cpu, waiters: &waiters, message: message,
       replyTo: output.area(table: sender), sender: &sender, receiver: &receiver,
       invalidate: invalidate, retire: retire, notify: notify,
-      parking: &parking, on: cpuIndex)
+      parking: &parking, on: cpuIndex, direct: direct)
     switch submission {
     case .direct:
       return .switched(transaction: transaction)

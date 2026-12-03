@@ -15,6 +15,7 @@ let package = Package(
     .package(name: "TarwinChannelCalls", path: "../../tarwin-syscall/channel-calls"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
+    .package(path: "../../tarwin-sched"),
   ],
   targets: [
     .target(
@@ -32,11 +33,13 @@ let package = Package(
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinIPCKernelTests",
       dependencies: [
         "TarwinIPCKernel",
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
       ]),
   ])

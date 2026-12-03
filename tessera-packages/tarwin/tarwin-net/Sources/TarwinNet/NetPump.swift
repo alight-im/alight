@@ -18,9 +18,11 @@ public struct NetEgress: Equatable {
   public let notBefore: UInt64
   /// 5-tuple flow identity for the fair queue.
   public let flow: UInt64
-  /// QoS background marking (§21.5): flows created by background threads
-  /// yield on congested links. Attribution is composition policy, plumbed
-  /// through at connection insertion.
+  /// QoS background marking (§21.5): traffic of an endpoint a `Background`
+  /// thread created yields on congested links. The worker marks the
+  /// endpoint's connection or listener (`NetPump.setBackground`); streams
+  /// a marked listener establishes and subflows joining a marked session
+  /// inherit the mark.
   public let background: Bool
   /// TCP payload bytes in each hardware-emitted segment when `bytes` is a
   /// TSO superframe; zero for an ordinary packet. The transport keeps its
@@ -363,6 +365,18 @@ public final class NetPump {
     rearm(id)
     return id
   }
+
+  /// Mark or unmark a connection's or a listener's traffic as `Background`
+  /// (§21.5). A listener's mark covers its own handshake output and is
+  /// inherited by every stream it establishes afterwards.
+  public func setBackground(_ id: UInt64, _ on: Bool) {
+    let live =
+      NetPump.isListener(id) ? listeners[id] != nil : table.withConnection(id, { _ in true }) == true
+    if on && live { background.insert(id) } else { background.remove(id) }
+  }
+
+  /// Whether a connection's or a listener's traffic is marked `Background`.
+  public func isBackground(_ id: UInt64) -> Bool { background.contains(id) }
 
   /// Connections the table holds, in any state.
   public var connectionCount: Int { table.count }
@@ -1030,7 +1044,10 @@ public final class NetPump {
       multipathJoin: machine)
     else { return nil }
     conn.delayedAcknowledgementDelay = delayedAcknowledgementDelay
-    guard let id = add(consume conn) else { return nil }
+    // A subflow carries its session's endpoint traffic, so it carries the
+    // endpoint's QoS mark (§21.5); every subflow of a session has the same.
+    let marked = box.subflows.first.map { background.contains($0.connection) } ?? false
+    guard let id = add(consume conn, background: marked) else { return nil }
     pendingJoinSessions[id] = session
     return id
   }
@@ -1325,6 +1342,7 @@ public final class NetPump {
     listenerPrevious.removeValue(forKey: id)
     listeners[id] = nil
     pacers[id] = nil
+    background.remove(id)
     timers.disarm(id)
   }
 
@@ -1352,7 +1370,7 @@ public final class NetPump {
   public func pumpListener(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
     guard let box = listeners[id] else { return false }
     box.listener.pump(at: now) { path, bytes in
-      self.emitPacket(id, now, self.flow(of: path), false, bytes, publish)
+      self.emitPacket(id, now, self.flow(of: path), self.background.contains(id), bytes, publish)
     }
     applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
     rearmListener(id)
@@ -1405,7 +1423,7 @@ public final class NetPump {
         initial: { initialForPath?(path) ?? initial() },
         canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
         emit: { p, bytes in
-          self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
+          self.emitPacket(id, now, self.flow(of: p), self.background.contains(id), bytes, publish)
         },
         multipathTokenInUse: { token in
           multipathTokens.contains(token)
@@ -1430,6 +1448,7 @@ public final class NetPump {
         if let connectionId = table.insert(consume connection) {
           signalObjects.insert(.connection(connectionId))
           pacers[connectionId] = FlowPacer()
+          if background.contains(id) { background.insert(connectionId) }
           states[connectionId] = table.withConnection(connectionId) { $0.state }
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
           let joined = table.withConnection(connectionId) {

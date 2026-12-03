@@ -99,6 +99,12 @@ public struct ServiceBindingTable: ~Copyable {
     return nil
   }
 
+  /// The slot holding an endpoint's binding, below `capacity`: where an owner
+  /// keeps its own per-binding state. Stable until the endpoint is unbound.
+  public func slot(endpoint: UInt64) -> Int? {
+    endpoint == 0 ? nil : index(ofEndpoint: endpoint)
+  }
+
   /// Return the live binding for exactly this pair and end. Because object
   /// koids are never reused, matching the endpoint also rejects a witness
   /// presented for the opposite end or another channel pair.
