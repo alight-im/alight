@@ -38,6 +38,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
 | `Streams.swift` | Devices and streams |
 | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
+| `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; `StreamInfo`; the slot and packet of a stream completion |
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the fifteen train-private device calls for slots, register ranges, DMA buffers, interrupt completion and fences |
 | `Power.swift` | Power record, the power page, wake locks |
 | `Random.swift` | Per-thread generators with reseed on a generation change |
@@ -82,6 +83,15 @@ over its handle table, write filter and power and reset controllers. For
 interrupt inventory, vector allocation, the IOMMU domain, doorbell grants,
 DMA buffers and firmware calls the provider decodes the words and the test
 answers its locked query, whose type is opaque outside `TarwinDevice`.
+`StreamKernelTests` runs both ends of a stream through the kernel's Stream
+objects and its providers for the client's and the device end's calls
+(`TarwinStreamKernel`): a slot's way from the client to the device and
+back, an output packet, each end's authority and each slot's owner, a
+reported gap and `overrun`, a restarted driver's slots, a refused and an
+accepted reconfiguration, the ring `Stream.create` accepts, and what each
+end learns when the other closes. The test answers for the Memory owner
+(whether a buffer is long enough for a slot) and holds the completion
+port's queue, since no kernel composition links the stream space.
 `PortKernelTests` creates plain and ring-backed ports in the kernel's port
 pool (`TarwinIPCKernel`), posts to them, waits and sleeps on them, and
 submits operations through the rings in a Memory object: completions of
@@ -201,8 +211,9 @@ machine's counter and a clock read through the time page, a generation
 check and a random draw, serving a
 call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
-and the device calls, with an interrupt inventory and a vector allocation
-from one handle to 2048).
+the device calls, with an interrupt inventory and a vector allocation
+from one handle to 2048, and the device end of a stream, with a ring of
+two slots and of thirty-two).
 
-Choices made where the specification is silent are LT-001 to LT-032 in
+Choices made where the specification is silent are LT-001 to LT-033 in
 `../docs/decisions.md`.

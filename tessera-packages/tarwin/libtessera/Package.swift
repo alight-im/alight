@@ -26,6 +26,9 @@ let package = Package(
     .package(name: "TarwinDevice", path: "../tarwin-device"),
     .package(name: "TarwinGPU", path: "../tarwin-gpu"),
     .package(name: "TarwinProviders", path: "../tarwin-syscall/providers"),
+    // Tests only: both ends of a stream are run against the kernel's Stream
+    // objects and its providers for the client's and the device end's calls.
+    .package(name: "TarwinStreamKernel", path: "../tarwin-syscall/streams"),
     .package(name: "TarwinChannelCalls", path: "../tarwin-syscall/channel-calls"),
     .package(name: "TarwinRandom", path: "../tarwin-security/random"),
     .package(name: "LibTesseraTarwin", path: "../../libtessera/app/Backend/Tarwin"),
@@ -75,6 +78,8 @@ let package = Package(
         .product(name: "TarwinHVCalls", package: "tarwin-hv"),
         .product(name: "TarwinDevice", package: "TarwinDevice"),
         .product(name: "TarwinGPU", package: "TarwinGPU"),
+        .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
+        .product(name: "TarwinStreamKernel", package: "TarwinStreamKernel"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),

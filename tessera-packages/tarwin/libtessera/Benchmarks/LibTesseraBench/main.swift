@@ -519,4 +519,70 @@ do {
   decoded &+= seen &+ device.gate.entries
 }
 
+// The device end of a stream (section 31 row "Device streams", LT-033). The
+// gate answers `Stream.next` with a slot as the kernel writes one. What is
+// measured is the library's cost for one buffer's turn through the device
+// end, and that making a stream costs the same for a ring of two slots and
+// of thirty-two, since the kernel reads the caller's handle words in place.
+struct StreamBenchGate: NativeGate {
+  let isa = CallISA.aarch64
+  var entries: UInt64 = 0
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    entries &+= 1
+    if number == TarwinCall.streamNext {
+      let record = UnsafeMutablePointer<UInt64>(bitPattern: UInt(registers[1]))!
+      record[0] = (1 | (entries & 31) << 32).littleEndian
+      record[1] = entries.littleEndian
+      record[2] = (entries &* 1000).littleEndian
+      record[3] = UInt64(480).littleEndian
+      record[4] = entries.littleEndian
+      return CallResult(first: 1)
+    }
+    return CallResult(first: registers[0] &+ entries, second: entries)
+  }
+}
+
+do {
+  var stream = LibTessera(gate: StreamBenchGate())
+  var seen: UInt64 = 0
+  let end = Handle(raw: 12)
+  measure("stream event taken", iterations: iterations) { _ in
+    if case .slot(let index, let packet)? = try? stream.streamNext(end) {
+      seen &+= UInt64(index) &+ packet.timestamp
+    }
+  }
+  measure("stream slot returned", iterations: iterations) { i in
+    try? stream.streamComplete(
+      end, index: UInt32(i & 31), packet: StreamPacket(timestamp: UInt64(i), length: 480))
+  }
+  measure("stream buffer's turn (next and complete)", iterations: iterations) { _ in
+    if case .slot(let index, let packet)? = try? stream.streamNext(end) {
+      try? stream.streamComplete(end, index: index, packet: packet)
+      seen &+= UInt64(index)
+    }
+  }
+  measure("stream loss reported", iterations: iterations) { i in
+    try? stream.streamLost(end, count: UInt64(i | 1))
+  }
+  for count in [2, 32] {
+    let ring = [Handle](repeating: Handle(raw: 9), count: count)
+    let descriptor = StreamDescriptor(
+      deviceClass: .audioOutput, deviceId: 1, bufferCount: UInt32(count), bufferSize: 4096)
+    ring.withUnsafeBufferPointer { ring in
+      measure("stream of \(count) slots made", iterations: iterations) { _ in
+        if let ends = try? stream.streamCreate(descriptor, buffers: ring) {
+          seen &+= ends.device.raw
+        }
+      }
+      measure("stream of \(count) slots reconfigured", iterations: iterations) { _ in
+        try? stream.streamConfigure(end, descriptor: descriptor, buffers: ring)
+      }
+    }
+  }
+  measure("stream information", iterations: iterations) { _ in
+    if let info = try? stream.streamInfo(end) { seen &+= info.delivered }
+  }
+  decoded &+= seen &+ stream.gate.entries
+}
+
 print("checksum \(tessera.gate.sum &+ decoded)")
