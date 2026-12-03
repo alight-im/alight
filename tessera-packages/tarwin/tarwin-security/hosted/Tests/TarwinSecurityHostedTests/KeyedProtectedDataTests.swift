@@ -23,7 +23,7 @@ final class KeyedProtectedDataTests: XCTestCase {
         resources: keyedResourceLayout, pageTablePageCount: tables))
   }
 
-  private func acceptsHardware<H: ProtectionKeyHardware>(_ hardware: H) -> Int {
+  private func acceptsHardware<H: ProtectionKeyActivationHardware>(_ hardware: H) -> Int {
     hardware.cpuCount
   }
 
@@ -31,6 +31,23 @@ final class KeyedProtectedDataTests: XCTestCase {
     let data = try data()
     XCTAssertEqual(acceptsHardware(data.protectionKey), data.machine.cpuCount)
     XCTAssertFalse(data.closeKeyOnCurrentCPU(), "no CPU has a key register")
+  }
+
+  func testProtectionKeyAdmissionInstallsExactlyOnceOnEveryHostedCPU() throws {
+    let data = try data(cpus: 2)
+    XCTAssertFalse(data.protectionKeyMachineAdmitted)
+    for cpu in 0..<data.machine.cpuCount {
+      data.machine.run(cpu: cpu) {
+        XCTAssertTrue(data.machine.interruptsMasked)
+        XCTAssertEqual(data.admitProtectionKeyOnCurrentCPU(), .admitted)
+        XCTAssertEqual(data.admitProtectionKeyOnCurrentCPU(), .alreadyClaimed)
+        XCTAssertTrue(data.machine.interruptsMasked)
+        XCTAssertEqual(
+          data.machine.protectionKeyRegister?.rights(of: data.protectionKey.key), .readOnly)
+      }
+    }
+    XCTAssertTrue(data.protectionKeyMachineAdmitted)
+    XCTAssertFalse(data.protectionKeyMachineFailed)
   }
 
   func testKeyedRecordsChangeOnlyThroughTheGate() throws {

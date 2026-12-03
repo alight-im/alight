@@ -137,7 +137,7 @@
   /// `install()` enables CR4.PKS on the calling CPU and leaves this key
   /// closed. It is part of per-CPU security initialization before user code
   /// runs, not a runtime operation.
-  public struct X64ProtectionKey<CPUs: ProtectedPortCPUs>: ProtectionKeyHardware {
+  public struct X64ProtectionKey<CPUs: ProtectedPortCPUs>: ProtectionKeyActivationHardware {
     private let cpus: CPUs
     private let mask = X64InterruptFlagMask()
     private let key: UInt8
@@ -189,6 +189,10 @@
       }
       return closeWrites()
     }
+
+    /// The activation operation of `ProtectionKeyActivationHardware`: the
+    /// same ordered CR4.PKS enablement and key-closing proof as `install`.
+    public func installWritesClosed() -> Bool { install() }
 
     public func openWrites() -> Bool {
       guard
