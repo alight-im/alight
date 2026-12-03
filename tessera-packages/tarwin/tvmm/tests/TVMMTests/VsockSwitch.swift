@@ -327,6 +327,44 @@ private func pattern(_ count: Int, _ seed: UInt8) -> [UInt8] {
   #expect(stream.closed && guest.net.connectionCount == 0)
 }
 
+/// A host that wrote and closed while the guest had no credit left: the
+/// guest still gets every byte and then an orderly end, not a reset.
+@Test func hostThatClosesWithBytesUnreadLosesNoneOfThem() throws {
+  let guest = Guest()
+  guest.bufferSize = 1000
+  let (number, stream) = try guest.connect(from: 1030, to: 80)
+  let body = pattern(3500, 9)
+  stream.toGuest = body
+  var received: [UInt8] = []
+  while let packet = try guest.next() { received += packet.payload }
+  #expect(received.count == 1000)
+  // The host closes: the stream hangs up with the rest unread.
+  stream.ended = true
+  guest.net.streamReady(number, readable: false, writable: false, failed: true)
+  #expect(try guest.next() == nil)
+  #expect(!stream.closed)
+  var operations: [Int] = []
+  while received.count < body.count || operations.isEmpty {
+    guest.forwarded = UInt32(received.count)
+    guest.send(6, from: 1030, to: 80)
+    var progressed = false
+    while let packet = try guest.next() {
+      progressed = true
+      if packet.operation == 5 { received += packet.payload } else {
+        operations.append(packet.operation)
+      }
+    }
+    try #require(progressed)
+  }
+  #expect(received == body)
+  // Shutdown of the host's sending, and no reset.
+  #expect(operations == [4])
+  // A stream that hangs up with nothing more to give is gone.
+  guest.net.streamReady(number, readable: false, writable: false, failed: true)
+  #expect(try guest.next()?.operation == 3)
+  #expect(stream.closed)
+}
+
 @Test func failedStreamAndGuestResetEndTheConnection() throws {
   let guest = Guest()
   let (first, stream) = try guest.connect(from: 1030, to: 80)
