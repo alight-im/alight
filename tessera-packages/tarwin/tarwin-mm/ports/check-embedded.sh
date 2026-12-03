@@ -1,9 +1,10 @@
 #!/bin/sh
 # Compile TarwinMMPorts as freestanding Embedded Swift with heap allocation
-# disabled and strict memory safety, for every Tarwin target. The aarch64
-# bindings are kernel code only, so a hosted build does not compile them;
-# this does. It does not link or boot: `tests/TaggedHeapProbe/run.sh` runs
-# the tagged heap on a machine that enforces tags.
+# disabled and strict memory safety, for every Tarwin target, each over its
+# own architecture package. The aarch64 heap binding is kernel code only, so
+# a hosted build does not compile it; this does. It does not link or boot:
+# `tests/TaggedHeapProbe/run.sh` runs the tagged heap on a machine that
+# enforces tags.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -35,6 +36,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     case $target in
         aarch64-*)
             compile_module TarwinArchAarch64 tarwin-arch-aarch64/Sources/TarwinArchAarch64 ;;
+        x86_64-*)
+            compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64 ;;
+        riscv64-*)
+            compile_module TarwinArchRv64 tarwin-arch-rv64/Sources/TarwinArchRv64 ;;
     esac
     compile_module TarwinMMPorts tarwin-mm/ports/Sources/TarwinMMPorts -strict-memory-safety
     if grep -F 'StrictMemorySafety' "$dir/TarwinMMPorts.log" >/dev/null; then

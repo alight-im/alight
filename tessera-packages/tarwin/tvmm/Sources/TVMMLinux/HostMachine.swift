@@ -244,8 +244,9 @@ enum HostMachine {
       disks.append(disk)
     }
 
-    // One queue pair: Linux takes more only with a control queue to say
-    // how many it uses, which the model does not have yet.
+    // A queue pair for each processor the guest has, which is as many as
+    // it can use at once (VM-049); the guest says how many it takes.
+    let pairs = min(count, VirtioNet.pairLimit)
     var link: NatLink?
     defer { link?.stop() }
     if let network = configuration.network {
@@ -254,10 +255,10 @@ enum HostMachine {
           configuration: network.nat, memory: ram, lane: lane,
           deliver: deliver(slot: networkSlot)),
         let device = VirtioNet(
-          queueSize: queueSize, vectors: 3,
+          queueSize: queueSize, vectors: UInt16(pairs * 2 + 2),
           profile: VirtioNetProfile(
-            mac: network.mac, mtu: UInt64(network.nat.mtu), pairs: 1, checksum: true, tso4: true,
-            tso6: false),
+            mac: network.mac, mtu: UInt64(network.nat.mtu), pairs: pairs, checksum: true,
+            tso4: true, tso6: false),
           host: made)
       else { return .failure(.network) }
       link = made

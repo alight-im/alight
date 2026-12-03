@@ -106,12 +106,14 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
   let survey = visitHarts(
     firmware: firmware, tables: tables, regions: snapshot, inventory: inventory, words: words,
     evidence: evidence
-  ) { processor, words in
-    guard let admitted = admitRV64ProcessorEvidence(words) else {
+  ) { processor, words, interrupts in
+    guard let admitted = admitRV64ProcessorEvidence(words, interrupts: interrupts) else {
       return "a hart's evidence is not a discovery snapshot"
     }
     line("RV64-PROBE hart=", processor.hardwareID)
     for index in 1..<words.count { line("RV64-PROBE evidence=", words[index]) }
+    line("RV64-PROBE interrupt-file=", interrupts.interruptFile ? 1 : 0)
+    line("RV64-PROBE wired-domain=", interrupts.wiredDomain ? 1 : 0)
     serial("RV64-PROBE shortfall: ")
     serial(admitted.mandatory ? "none" : hartShortfall(admitted))
     serial("\r\n")

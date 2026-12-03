@@ -1,4 +1,5 @@
 import Tarboot
+import TarwinBoot
 import Testing
 
 // AR-011's fixed discovery positions. The extension list is a wire contract:
@@ -26,8 +27,11 @@ private func rvBootSnapshot() -> [UInt64] {
   return snapshot
 }
 
-private func rvAdmission(_ words: [UInt64]) -> RV64ProcessorAdmission? {
-  words.withUnsafeBufferPointer { admitRV64ProcessorEvidence($0) }
+private func rvAdmission(
+  _ words: [UInt64],
+  interrupts: RV64InterruptEvidence = RV64InterruptEvidence(interruptFile: true, wiredDomain: true)
+) -> RV64ProcessorAdmission? {
+  words.withUnsafeBufferPointer { admitRV64ProcessorEvidence($0, interrupts: interrupts) }
 }
 
 @Test func rv64BootAdmissionRequiresEveryMandatoryFact() {
@@ -56,6 +60,27 @@ private func rvAdmission(_ words: [UInt64]) -> RV64ProcessorAdmission? {
   var unalignedVectorLength = snapshot
   unalignedVectorLength[6] = 24
   #expect(rvAdmission(unalignedVectorLength)?.mandatory == false)
+}
+
+@Test func rv64BootAdmissionNeedsTheInterruptFileAndTheWiredDomainBesideSsaia() {
+  let snapshot = rvBootSnapshot()
+  // The extension alone, on a platform without the two controllers.
+  let bare = rvAdmission(snapshot, interrupts: .none)
+  #expect(bare?.mandatory == false && bare?.aia == false && bare?.supervisorAIA == true)
+  let fileOnly = rvAdmission(
+    snapshot, interrupts: RV64InterruptEvidence(interruptFile: true, wiredDomain: false))
+  #expect(fileOnly?.mandatory == false && fileOnly?.interruptFile == true)
+  #expect(fileOnly?.wiredDomain == false)
+  // A domain cannot stand without a file to deliver to.
+  let domainOnly = rvAdmission(
+    snapshot, interrupts: RV64InterruptEvidence(interruptFile: false, wiredDomain: true))
+  #expect(domainOnly?.mandatory == false && domainOnly?.wiredDomain == false)
+  // The controllers without the extension.
+  var noExtension = snapshot
+  noExtension[1] &= ~(UInt64(1) << 52)
+  let controllers = rvAdmission(noExtension)
+  #expect(controllers?.mandatory == false && controllers?.aia == false)
+  #expect(rvAdmission(snapshot)?.aia == true)
 }
 
 @Test func rv64BootAdmissionRejectsMalformedSnapshots() {

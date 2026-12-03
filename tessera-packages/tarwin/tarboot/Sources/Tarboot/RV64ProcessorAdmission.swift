@@ -1,3 +1,5 @@
+import TarwinBoot
+
 /// Boot-time decoding of the rv64 extension-discovery evidence required by
 /// section 5.1. The kernel's rv64 architecture package owns runtime use of
 /// the same discovery contract; tarboot carries this no-allocation admission
@@ -13,6 +15,12 @@
 /// - word 4: exact `sbi_get_spec_version` return, zero-extended
 /// - word 5: mmu-type bitmask, bit 0 Sv48 and bit 1 Sv57
 /// - word 6: architectural `vlenb` byte count
+///
+/// The snapshot says what the hart implements. Whether the platform gives
+/// the hart an IMSIC interrupt file and an APLIC that delivers to it is not
+/// a property of the hart's instruction set and has no word in the snapshot:
+/// it is `RV64InterruptEvidence`, read from the same platform description
+/// (decision BO-072).
 ///
 /// This function establishes no SMP-wide uniformity by itself.
 public struct RV64ProcessorAdmission: Equatable, Sendable {
@@ -38,14 +46,19 @@ public struct RV64ProcessorAdmission: Equatable, Sendable {
   public let sv48: Bool
   public let shadowStack: Bool
   public let landingPad: Bool
+  /// All of section 5.1's "AIA (Ssaia, IMSIC, APLIC)": the three below.
   public let aia: Bool
+  public let supervisorAIA: Bool
+  public let interruptFile: Bool
+  public let wiredDomain: Bool
   public let sbi2: Bool
 
   public init(
     mandatory: Bool, optionalFeatures: UInt64, vectorLengthBytes: UInt64,
     profileBaseline: Bool, supervisorProfile: Bool, hypervisor: Bool,
     sstc: Bool, svpbmt: Bool, svinval: Bool, svnapot: Bool, sv48: Bool,
-    shadowStack: Bool, landingPad: Bool, aia: Bool, sbi2: Bool
+    shadowStack: Bool, landingPad: Bool, supervisorAIA: Bool, interruptFile: Bool,
+    wiredDomain: Bool, sbi2: Bool
   ) {
     self.mandatory = mandatory
     self.optionalFeatures = optionalFeatures
@@ -60,7 +73,10 @@ public struct RV64ProcessorAdmission: Equatable, Sendable {
     self.sv48 = sv48
     self.shadowStack = shadowStack
     self.landingPad = landingPad
-    self.aia = aia
+    self.supervisorAIA = supervisorAIA
+    self.interruptFile = interruptFile
+    self.wiredDomain = wiredDomain
+    self.aia = supervisorAIA && interruptFile && wiredDomain
     self.sbi2 = sbi2
   }
 }
@@ -144,10 +160,11 @@ private enum RvBootExtensionBit {
   static let svinval: UInt64 = 75
 }
 
-/// Admit one hart's fixed rv64 discovery snapshot. Presence bits outside the
+/// Admit one hart's fixed rv64 discovery snapshot together with the
+/// platform's interrupt evidence for that hart. Presence bits outside the
 /// three-word discovery extent cannot satisfy any mandatory or optional fact.
 public func admitRV64ProcessorEvidence(
-  _ raw: UnsafeBufferPointer<UInt64>
+  _ raw: UnsafeBufferPointer<UInt64>, interrupts: RV64InterruptEvidence
 ) -> RV64ProcessorAdmission? {
   guard raw.count >= 7, raw[0] == 1 else { return nil }
   func has(_ bit: UInt64) -> Bool {
@@ -193,7 +210,7 @@ public func admitRV64ProcessorEvidence(
   let sv48 = raw[5] & 1 != 0
   let shadowStack = has(Bit.zicfiss)
   let landingPad = has(Bit.zicfilp)
-  let aia = has(Bit.ssaia)
+  let aia = has(Bit.ssaia) && interrupts.interruptFile && interrupts.wiredDomain
   let sbiMajor = (raw[4] >> 24) & 0x7f
   let sbi2 = sbiMajor >= 2
   let vectorLength = raw[6]
@@ -218,5 +235,6 @@ public func admitRV64ProcessorEvidence(
     profileBaseline: profileBaseline, supervisorProfile: supervisorProfile,
     hypervisor: hypervisor, sstc: sstc, svpbmt: svpbmt, svinval: svinval,
     svnapot: svnapot, sv48: sv48, shadowStack: shadowStack,
-    landingPad: landingPad, aia: aia, sbi2: sbi2)
+    landingPad: landingPad, supervisorAIA: has(Bit.ssaia),
+    interruptFile: interrupts.interruptFile, wiredDomain: interrupts.wiredDomain, sbi2: sbi2)
 }
