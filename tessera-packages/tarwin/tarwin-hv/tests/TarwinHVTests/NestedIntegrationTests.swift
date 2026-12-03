@@ -684,4 +684,47 @@ final class NestedIntegrationTests: XCTestCase {
       XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.executed * 8), 1)
     }
   }
+
+  /// The same hardware-outer composition over AArch64's real 16 KiB
+  /// stage-two radix tables. The split RX/RW mappings are required by the
+  /// format itself, so this also proves that inner instruction fetch uses
+  /// the executable granule while control writeback uses the writable one.
+  func testHardwareOuterComposesThroughArmStageTwoTables() {
+    guard let machine = PhysicalMachine(),
+      var tables = machine.makeArmTables()
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let ram = PhysicalMachine.ramPA
+    guard tables.install(ipa: 0, bytes: 0x8000, pinnedPA: ram, permissions: 5),
+      tables.install(ipa: 0x8000, bytes: 0x4000, pinnedPA: ram + 0x8000, permissions: 3)
+    else {
+      XCTFail("stage-two construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+    machine.writeInstruction(ram + 0x4000, .hypercall(3))
+    writeControl(
+      machine, architecture: .aarch64,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000, ipa: 0x8000)
+
+    var cpu = ScriptedOuterCPU()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterHardwareCoordinator(
+      architecture: .aarch64, registerPageBase: 0x8000, registerPageBytes: 16_384)
+    let result = coordinator.run(
+      cpu: &cpu, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertTrue(cpu.nestedEntryCompleted)
+    let page = ram + 0x8000
+    XCTAssertEqual(
+      machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.programCounter * 8), 0x4010)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.executed * 8), 1)
+  }
 }
