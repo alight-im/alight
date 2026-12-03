@@ -18,16 +18,16 @@ final class HostedZoneLoopbackTests: XCTestCase {
 
   private func serveOne(
     _ queue: inout BlockQueue, service: HostedBlockService, rings: inout LoopbackRings,
-    memory: LoopbackMemory
+    memory: LoopbackMemory, lane: UInt32 = 0
   ) -> (id: UInt64, status: BlockStatus)? {
     for _ in 0..<64 {
       _ = service.pump(
-        epoch: queue.epoch, queue: 0, requests: &rings.requestReader,
+        epoch: queue.epoch, queue: lane, requests: &rings.requestReader,
         replies: &rings.replyWriter, map: memory.map)
       var record = RingRecord()
       guard case .transferred = rings.replyReader.pop(into: &record) else { continue }
       var accepted: (UInt64, BlockStatus)?
-      let finished = queue.finish(queue: 0, record: record) { id, status in
+      let finished = queue.finish(queue: lane, record: record) { id, status in
         accepted = (id, status)
       }
       return finished ? accepted : (0, .media)
@@ -182,6 +182,80 @@ final class HostedZoneLoopbackTests: XCTestCase {
       return XCTFail("the second zoned write did not reach the ring")
     }
     let secondResult = serveOne(&queue, service: service, rings: &rings, memory: memory)
+    XCTAssertEqual(secondResult?.id, second)
+    XCTAssertEqual(secondResult?.status, .ok)
+    XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 2)
+
+    let onDisk = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: HostedBlockDevice.blockBytes * 2, alignment: 4096)
+    defer { onDisk.deallocate() }
+    XCTAssertTrue(device.read(0, into: onDisk))
+    XCTAssertEqual(Array(onDisk.prefix(HostedBlockDevice.blockBytes)), Array(firstGrant.data))
+    XCTAssertEqual(Array(onDisk.suffix(HostedBlockDevice.blockBytes)), Array(secondGrant.data))
+  }
+
+  /// Hardware queues have independent ring pairs and workers, but the zone
+  /// write pointer is device-wide media state. A later write in the same zone
+  /// must not reach its own queue's wire before the earlier one completes,
+  /// even when it is more urgent and its queue is otherwise empty.
+  func testZonedWritePointerOrdersWritesAcrossHardwareQueues() throws {
+    let ringMemory0 = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
+    defer { ringMemory0.deallocate() }
+    let ringMemory1 = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
+    defer { ringMemory1.deallocate() }
+    guard var rings0 = LoopbackRings(memory: ringMemory0),
+      var rings1 = LoopbackRings(memory: ringMemory1)
+    else { return XCTFail("ring mapping rejected") }
+    let memory = LoopbackMemory()
+    let device = try HostedBlockDevice.create(path: dir + "/zoned-mq-order.img", blocks: 8, zoneBlocks: 4)
+    let service0 = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let service1 = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let slots = makeSlots(8)
+    defer {
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var queue = BlockQueue(
+      limits: schedulerLimits(device), queueCount: 2, pendingLimit: 8, depth: 1, slots: slots)!
+
+    func grant(_ seed: UInt8) -> (list: UInt64, data: UnsafeMutableRawBufferPointer) {
+      let data = memory.allocate(bytes: HostedBlockDevice.blockBytes)
+      data.initializeMemory(as: UInt8.self, repeating: seed)
+      let address = UInt64(UInt(bitPattern: data.baseAddress!))
+      return (memory.vectorList([(address: address, bytes: UInt32(HostedBlockDevice.blockBytes))]), data)
+    }
+    let firstGrant = grant(0x41)
+    let secondGrant = grant(0x82)
+    let first = queue.enqueue(
+      BlockCommand(op: .write, lba: 0, blocks: 1, qos: .standard, queue: 0))
+    let second = queue.enqueue(
+      BlockCommand(op: .write, lba: 1, blocks: 1, qos: .deadline, queue: 1))
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(second, 0)
+    let grants = [first: firstGrant.list, second: secondGrant.list]
+    func payload(_ id: UInt64, _: UInt64) -> BlockPayload? {
+      grants[id].map { BlockPayload(list: $0, vectors: 1) }
+    }
+
+    // Queue 1 is empty and the second write is Deadline work, yet it is not
+    // independent: both writes share the zone's one write pointer.
+    XCTAssertEqual(
+      queue.publish(queue: 1, payload: payload, ring: &rings1.requestWriter), .idle)
+    guard case .ring(.transferred) = queue.publish(
+      queue: 0, payload: payload, ring: &rings0.requestWriter)
+    else { return XCTFail("the first zoned write did not reach queue 0") }
+    XCTAssertEqual(
+      queue.publish(queue: 1, payload: payload, ring: &rings1.requestWriter), .idle)
+
+    let firstResult = serveOne(
+      &queue, service: service0, rings: &rings0, memory: memory, lane: 0)
+    XCTAssertEqual(firstResult?.id, first)
+    XCTAssertEqual(firstResult?.status, .ok)
+    guard case .ring(.transferred) = queue.publish(
+      queue: 1, payload: payload, ring: &rings1.requestWriter)
+    else { return XCTFail("the second zoned write did not reach queue 1") }
+    let secondResult = serveOne(
+      &queue, service: service1, rings: &rings1, memory: memory, lane: 1)
     XCTAssertEqual(secondResult?.id, second)
     XCTAssertEqual(secondResult?.status, .ok)
     XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 2)
