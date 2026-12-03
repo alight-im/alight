@@ -45,7 +45,13 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     for suite in entry.additionalSuites { #expect(hostSuiteNames.contains(suite)) }
     #expect(!entry.packagePath.isEmpty)
     #expect(!entry.filter.isEmpty)
-    #expect(!entry.relatedCases.isEmpty)
+    if entry.suite == "harness" {
+      // Harness self-validation is not evidence for any acceptance case;
+      // inventing traceability here would misrepresent what passed.
+      #expect(entry.relatedCases.isEmpty, Comment(rawValue: entry.id))
+    } else {
+      #expect(!entry.relatedCases.isEmpty, Comment(rawValue: entry.id))
+    }
     #expect(Set(entry.relatedCases).count == entry.relatedCases.count)
   }
   for suite in hostSuiteNames {
@@ -440,12 +446,25 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   #expect(required.isSubset(of: Set(entries.flatMap(\.relatedCases))))
 }
 
-@Test func registryCoversEverySubsystemSwiftPMTestTarget() throws {
+@Test func harnessSelfTestsAreWiredWithoutAcceptanceTraceability() {
   let root = tarwinRoot()
-  let harnessSelfTests: Set<String> = [
-    "AcceptanceTests", "GuestEvidenceTests", "HostSuitesTests", "ProcessControlTests",
-    "QemuMatrixTests", "QemuSuiteAdapterTests",
+  let ids = [
+    "harness.acceptance", "harness.host-suites", "harness.guest-evidence",
+    "harness.process-control", "harness.qemu-matrix", "harness.qemu-suite-adapter",
   ]
+  #expect(ids.map { hostWiringProjection($0, root: root) } == [
+    ["harness.acceptance", "swift-test", "harness", "conformance", "AcceptanceTests", "", "", "", "present"],
+    ["harness.host-suites", "swift-test", "harness", "conformance", "HostSuitesTests", "", "", "", "present"],
+    ["harness.guest-evidence", "swift-test", "harness", "conformance", "GuestEvidenceTests", "", "", "", "present"],
+    ["harness.process-control", "swift-test", "harness", "conformance", "ProcessControlTests", "", "", "", "present"],
+    ["harness.qemu-matrix", "swift-test", "harness", "conformance", "QemuMatrixTests", "", "", "", "present"],
+    ["harness.qemu-suite-adapter", "swift-test", "harness", "conformance", "QemuSuiteAdapterTests", "", "", "", "present"],
+  ])
+  #expect(Set(hostSuiteEntries(suite: "harness").map(\.id)) == Set(ids))
+}
+
+@Test func registryCoversEverySwiftPMTestTarget() throws {
+  let root = tarwinRoot()
   // Coverage is package,target pair exact. Two packages may use the same
   // conventional test-target name; wiring one must never make the other
   // disappear from the backlog.
@@ -467,7 +486,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     for match in expression.matches(in: text, range: range) {
       guard let nameRange = Range(match.range(at: 1), in: text) else { continue }
       let name = String(text[nameRange])
-      if !wired.contains(package + ":" + name), !harnessSelfTests.contains(name) {
+      if !wired.contains(package + ":" + name) {
         missing.append(package + ":" + name)
       }
     }
