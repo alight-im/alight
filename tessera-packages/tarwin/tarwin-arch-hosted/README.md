@@ -376,6 +376,29 @@ the code it would run on hardware in its host tests:
   and `nextPending` are the kernel's for its emulated controller and for
   saving a guest. A unit without direct injection has list registers
   only.
+- PCI Express hierarchy (sections 19.1, 19.2 and 19.6, `PCIExpress.swift`,
+  `PCIExpressMemory.swift`): `HostedPCIHostBridge` is one segment with its
+  ECAM configuration space (`configuration`, mapped with `mapDeviceMemory`)
+  and its memory aperture (`memoryWindow`). A test builds what is on it:
+  root ports, integrated endpoints, switches and cards with base address
+  registers backed by `HostedDeviceRegisters`, MSI, MSI-X and an interrupt
+  pin. The kernel's side is what hardware gives it: functions answer only
+  on buses the ports above them were numbered for, an absent function
+  reads as all ones, base address registers are sized and placed through
+  configuration space and decode only inside the windows of the ports
+  above them, with memory space enabled, in D0. `HostedPCIFunction.
+  signalMessage` sends an MSI or MSI-X message through the machine's
+  message vectors under the function's own remapping slot (`messageSlot`),
+  held as a pending bit while masked; `setInterruptPin` drives the wired
+  line. Function-level reset, secondary bus reset, D3hot to D0 and a
+  slot's power controller take a function's state and make it unreachable
+  for the recovery time (`HostedPCITiming`, counted in
+  `prematureAccessCount`). `insert`, `insertSwitch` and `remove(below:)`
+  are hot-plug and surprise removal: the slot's status latches presence
+  and link changes and its port interrupts, and a removed card answers
+  nothing, decodes nothing and can send nothing.
+  `HostedPCIConfigurationAccess` has the members of tarwin-device's
+  `PciEnumerationAccess`.
 - Serial port (sections 4, 6 and 28.5, `SerialPort.swift`): a 16550A
   behind eight byte-wide registers, mapped with `mapDeviceMemory` like any
   device: the UART behind a debug image's early console and behind the
