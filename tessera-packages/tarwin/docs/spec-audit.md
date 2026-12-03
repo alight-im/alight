@@ -1,4 +1,80 @@
 # Tarwin specification audit
+Round 161, first increment, at 17985: fold the Tarwin-affecting landed changes
+of 17966 to 17985. They are 17967 (the tvgpu hosted Metal machine proves exact
+power-loss failure ownership: a ringed command the pump never consumed receives
+exactly one failure receipt with the command's exact identity, exactly one
+interrupt edge, untouched target bytes, a faulting doorbell and wire-visible
+quarantine, and for a rendered-but-unreleased frame the exact failure follows
+the published rendered receipt in FIFO order while the command ringed behind
+the terminal frame never executes or produces a receipt; section 22),
+17968 (mirror-discovery packaging fixtures are built from real linked kernel
+images: metadata derivation reads the kernel architecture from the kernel
+members, so the discovery chain cannot be exercised with placeholder bytes;
+sections 29 and 36),
+17970 (TarwinArchive serves the PAX extended-header and GNU long-name
+extensions rather than refusing the archives default writer formats produce: a
+per-file `x` entry's records are validated exactly and its `path`, `linkpath`
+and `size` override the header's name, link target and length for the one entry
+that follows, a GNU.sparse keyword rejects the mount because it changes how the
+file's bytes are laid out, a global `g` entry is consumed and ignored, GNU
+`L`/`K` entries supply long names and link targets, and the size field accepts
+positive base-256 binary big-endian when its first byte's high bit is set;
+section 20),
+17971 (release automation refuses releases of commits outside the mainline:
+`check_release_commit.sh` answers reachability through GitHub's compare
+endpoint, accepting identical or ahead and refusing behind or diverged,
+retrying once and failing closed when the API cannot answer, wired into both
+the plan job before the build matrix and the publication re-check beside the
+tag; section 36),
+17972 (the Metal guest-relay conformance script requires positive evidence
+rather than exit status alone: the pixel-exact pass line of both operations and
+the guest-relay device line must be present in the captured transcript, and no
+line may report the run NOT VERIFIED, so a boot that exits zero without
+relaying both passes fails exactly as a refused run does; sections 22 and 34),
+17973 (the hosted Mach message transport sends complex send-once replies: port
+and out-of-line-memory descriptors travel in the same order the receiver adopts
+them, local validation of an answer never spends the right before Mach is
+invoked, and a failed answer, cancellation or destruction still releases the
+right exactly once even under concurrent attempts; sections 10 and 16),
+17974 (aarch64 user-process key material becomes process state only as one
+nonzero ten-word bank: generation writes the five pairs into the caller-pinned
+bank and proves at least one word nonzero before the child may be claimed, and
+the canonical `ArmProcessKeys.bindUserFrame` repeats the owning-process,
+pinned-root, runnable-thread, dispatch-gate and live-generation proofs before
+writing only the pinned bank's kernel address into the frame, never key
+material, decision SE-092; sections 7 and 25),
+17975 (debug-image memory-map validation accepts a region ending exactly at the
+top of the address space: the end-of-region arithmetic no longer overflows at
+the last byte of the address space, while one byte further remains no memory
+map; section 28),
+17978 (the root platform gate wires the kernel-profile preflight checker suite
+in beside the firmware and stage-0 suites: the checker accepts exactly
+kernel/tessera modules with nounwind native bodies, non-empty instructions and
+the feature-free base bodies of assembly variant sets, refusing wrong profiles,
+platforms, module names and degenerate bodies; sections 6 and 34),
+17980 (the SoC boot chain boots with a platform-shaped memory inventory: the
+QEMU SoC chain describes RAM as more than 64 contiguous banks rather than one
+large reg entry, and the raw-payload memory-map scratch is sized from the
+discovered inventory instead of a fixed small machine shape, so every boot
+exercises the inventory shape real platforms produce; section 6),
+17983 (the x64 supervisor protection-key probe executes real keyed supervisor
+leaves, IA32_PKRS writes and the production x64 exception-entry and
+frame-return objects in QEMU, measuring write-disable and access-disable
+enforcement plus the exact gated-writer key-opening shape; sections 8 and 25).
+
+Sequences 17966, 17969, 17976, 17977, 17981, 17982 and 17984 are KiOS
+implementation work with no Tarwin implementation change in their landed paths.
+Sequence 17979 is the previous Tarwin documentation audit fold itself. Sequence
+17985 merged the already-landed SCMI pin-control content of 17943 with no
+remaining diff. Sequences after 17985 remain unaudited. Run here: nothing;
+every fold is read-only source evidence. No status word changed. No
+specification text changed; the coverage evidence update and the
+implementation-decision copies are recorded in their own files.
+
+Decision-log integrity in this increment: SE-092 is copied verbatim from
+`tarwin-security/decisions.md`. The central ledger's remaining duplicate
+identifiers AR-045, RC-014 and SY-001 still require implementer renumbering.
+
 Round 160, first increment, at 17965: fold the Tarwin-affecting landed
 changes of 17943 to 17965. They are 17943 (the SCMI driver implements pin
 control: `SCMIPlatform` carries the pin-control protocol beside base, clock,
