@@ -85,6 +85,9 @@ extension XHCIController {
       let arm = wanted && slot.configuration?.remoteWakeup == true
       if arm { try setRemoteWake(slot, true) }
       do throws(DriverError) {
+        // The link is taken out of its light sleep states first: it goes
+        // to U3 from U0, and nothing may move it while it is suspended.
+        try pauseLinkPower(slot)
         for dci in slot.rings.keys.sorted() where !slot.halted.contains(dci) {
           try quiesce(slot, dci: dci)
         }
@@ -92,6 +95,7 @@ extension XHCIController {
       } catch {
         // The device stays awake: take back what it was told.
         if arm, !dead, slots[id] != nil { try? setRemoteWake(slot, false) }
+        if !dead, slots[id] != nil { resumeLinkPower(slot) }
         throw error
       }
       slot.suspended = true
@@ -251,6 +255,7 @@ extension XHCIController {
         guard !dead else { throw error }
       }
     }
+    if !dead { resumeLinkPower(slot) }
     // A hub's ports may have changed while nothing was listening.
     if slot.hub != nil { hubsToScan.insert(slot.id) }
   }

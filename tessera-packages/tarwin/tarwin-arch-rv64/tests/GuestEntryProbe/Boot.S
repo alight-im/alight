@@ -14,7 +14,8 @@
  * After each run the probe checks the guest registers, pc and cause the
  * routine reported, that every callee-saved host register, gp, tp, sp,
  * stvec, sstatus and sscratch came back, and that no guest value is left
- * in a caller-saved register.  The first round trip is counted in retired
+ * in a caller-saved register.  The second run takes the section 25.8
+ * predictor overwrite at entry and exit.  The first round trip is counted in retired
  * instructions and held to a bound.  UART and the SBI calls are the
  * harness's reporting and timer path, not kernel functionality.
  */
@@ -46,7 +47,7 @@
     li s\n, 0x5e00 + \n
 .endr
     li gp, 0x6970
-    li tp, 0x7470
+    la tp, per_cpu
     la t0, saved_sp
     sd sp, 0(t0)
     csrr t1, stvec
@@ -69,7 +70,7 @@
 .endr
     li t0, 0x6970
     FAIL_UNLESS_EQ gp, t0, \code + 2
-    li t0, 0x7470
+    la t0, per_cpu
     FAIL_UNLESS_EQ tp, t0, \code + 2
     la t0, saved_sp
     ld t1, 0(t0)
@@ -171,7 +172,13 @@ _start:
     j fail
 1:
     /* 2. Asynchronous exit: step over the call, arm the timer, and let
-       the interrupt end the guest's spin. */
+       the interrupt end the guest's spin. The first run had a control
+       block whose speculation word says nothing is needed; this one runs
+       both overwrites of section 25.8, 256 branch-history iterations and
+       64 return-stack entries, and must come back exactly the same. */
+    la t0, per_cpu
+    li t1, 256 | 64 << 16
+    sd t1, 88(t0)
     la a0, state
     ld t0, STATE_PC(a0)
     addi t0, t0, 4
@@ -312,6 +319,9 @@ newline: .asciz "\n"
 state: .zero 39 * 8
 saved_sp: .zero 24
 round_trip: .zero 8
+/* The hart's control block; only the speculation word at offset 88 is read. */
+.balign 16
+per_cpu: .zero 96
 decimal: .zero 24
 decimal_end: .zero 8
 .balign 16

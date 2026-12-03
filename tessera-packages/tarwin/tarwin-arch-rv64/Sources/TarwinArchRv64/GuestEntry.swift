@@ -34,6 +34,9 @@ public enum RvGuestRunWord: Int, Sendable {
   /// CSRs and the delegation and interrupt state; floating-point, vector and
   /// shadow-stack state are the caller's to switch around the call. `state`
   /// is laid out as `RvGuestRunWord` describes and is updated at the exit.
+  /// tp holds this hart's installed control block: the entry and the exit
+  /// each run the predictor overwrite its speculation word names (Tarwin
+  /// section 25.8, guest to host).
   /// Returns false, running nothing, when `RvGuestRunWord.admits` refuses it.
   // Invariant: The guard proved the block holds exactly
   // `RvGuestRunWord.count` words before the hstatus word, whose index is

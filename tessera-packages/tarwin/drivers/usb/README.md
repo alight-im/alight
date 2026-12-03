@@ -66,7 +66,26 @@ while asleep, and resumes the devices it had suspended. A controller
 that did not keep its state is brought up from reset: every device is
 reported `detached` and the next `service()` enumerates the bus again.
 
-Not implemented: bulk streams and link power management (U1/U2, L1).
+Link power management (`LinkPower.swift`) is the light sleep a link takes
+by itself between transfers. At enumeration the core reads the BOS
+descriptor of a device that has one (`UsbLinkCapabilities`). A SuperSpeed
+device whose path can afford it gets U1 and U2: the path's exit latencies
+are worked out through every hub above it (`Usb3LinkParameters`), the
+device is told them (SET_SEL), the controller is told the longest the
+device may take to answer, the port (root or hub) gets its inactivity
+timeouts, and the device is allowed to ask for the states itself
+(`Usb3LinkPlan`). A state is left off when the device or a hub above it
+gives no exit latency for it, or when a periodic endpoint is served as
+often as the path takes to wake. A USB 2 device that takes L1, directly
+on a root port with hardware LPM, gets hardware L1 with the exit time in
+the encoding the port speaks (`Usb2LinkPlan`). What a root port does not
+hold when read back is not claimed: `UsbDeviceInfo.linkPower` and
+`linkPower(slot:)` say what is in force, and `setLinkPowerManagement`
+lets a class driver that cannot afford the latency switch it off. It is
+off while a device is suspended, comes back with the resume, and is
+planned again when `setInterface` changes the endpoints (PD-032).
+
+Not implemented: bulk streams.
 
 ## UsbDeviceRing
 
@@ -139,6 +158,16 @@ and `testInterruptCostStaysFlat`. `DriverTests` run `XHCIHostDriver` through
 a `DriverContext` on the same machine: publication, a class driver's
 session, unplugging, sleep and wake, stop and removal.
 `HostileControllerTests` feed bring-up arbitrary registers and memory.
+
+`LinkPowerTests` check the plans against worked paths and, on QEMU, that a
+SuperSpeed disk gets its sleep states, loses them while suspended or when
+asked, and leaves nothing on its port; the benchmark is
+`testSwitchingCostStaysFlat`. QEMU's controller holds no port timeouts and
+reports no exit latency, so that test puts a register wrapper in front of
+it that does both, and another test checks that on QEMU as it is nothing
+is claimed. QEMU has no USB 2 device with a BOS descriptor, no port with
+hardware LPM and no USB 3 hub, so the L1 register sequence and the hub
+port timeouts are written to the specifications but not exercised.
 
 QEMU's hub is a USB 1.1 hub, so USB 3 hubs and transaction translators are
 written to the specifications but not exercised by these tests. QEMU has

@@ -277,13 +277,14 @@ extension XHCIController {
           device: descriptor, speed: speed, portPath: portPath, serial: serial)
       else { throw .hardware(0, "device identity cannot be published") }
       let isHub = descriptor.deviceClass == 9
+      if isHub { try startHub(slot, configuration) }
+      try startLinkPower(slot, descriptor)
       let info = UsbDeviceInfo(
         slot: id, portPath: portPath, speed: speed, descriptor: descriptor,
         configuration: configuration, configurationBytes: raw[configuration.configurationValue]!,
-        isHub: isHub, node: node,
+        isHub: isHub, linkPower: slot.link.enabled, node: node,
         interfaces: usbInterfaceNodeDescriptions(
           device: descriptor, speed: speed, configuration: configuration))
-      if isHub { try startHub(slot, configuration) }
       slot.published = true
       events.append(.attached(info))
       if isHub { hubsToScan.insert(id) }
@@ -394,6 +395,7 @@ extension XHCIController {
   func remove(_ slot: Slot) throws(DriverError) {
     slots[slot.id] = nil
     hubsToScan.remove(slot.id)
+    forgetLinkPower(slot)
     for dci in slot.pending.keys.sorted() { try discard(slot, dci: dci, status: .deviceRemoved) }
     // The device may already be gone; the slot is disabled either way.
     try run(TRB(type: TRBType.disableSlot, flags: UInt32(slot.id) << 24))

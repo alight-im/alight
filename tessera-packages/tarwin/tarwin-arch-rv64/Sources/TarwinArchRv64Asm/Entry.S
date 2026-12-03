@@ -89,6 +89,44 @@
 .equ TARWIN_RV64_PERCPU_KERNEL_SSP, 64
 .equ TARWIN_RV64_PERCPU_THREAD_WORK, 72
 .equ TARWIN_RV64_PERCPU_THREAD_STACK_TOP, 80
+.equ TARWIN_RV64_PERCPU_SPECULATION, 88
+
+/* Tarwin sections 18.4 and 25.8: overwrite the branch predictor state that
+   code on the other side of a protection boundary trained, as the word at
+   TARWIN_RV64_PERCPU_SPECULATION says (RvEntrySpeculationControl: bits 15:0
+   branch-history iterations, bits 31:16 return-stack depth, zero for a hart
+   that needs nothing). RISC-V has no predictor barrier instruction, so both
+   forms are instruction sequences (decision AR-056).
+
+   Branch history: each iteration takes two branches, the jump and the loop
+   branch, and so shifts two entries of this code's own into the history.
+
+   Return stack: each iteration is a call that is never returned from, so
+   every return prediction the other side left is replaced by the address
+   after the call, which holds a jump to itself: a return that mispredicts
+   through a stale entry runs nothing else until it resolves. The call links
+   through ra and pushes nothing on the Zicfiss shadow stack, which only
+   sspush writes.
+
+   tp is the per-CPU base. Clobbers ra, t4 and t5. */
+.macro TARWIN_RV64_PREDICTOR_OVERWRITE
+    ld t4, TARWIN_RV64_PERCPU_SPECULATION(tp)
+    beqz t4, 96f
+    slli t5, t4, 48
+    srli t5, t5, 48
+    beqz t5, 92f
+90: j 91f
+91: addi t5, t5, -1
+    bnez t5, 90b
+92: slli t5, t4, 32
+    srli t5, t5, 48
+    beqz t5, 96f
+93: jal ra, 95f
+94: j 94b
+95: addi t5, t5, -1
+    bnez t5, 93b
+96:
+.endm
 
 .section .text.tarwin_rv64_entry,"ax",@progbits
 .balign 16
@@ -355,6 +393,22 @@ tarwin_rv64_context_switch:
     ret
 8:  unimp
 
+/* context_switch_process(save, restore): the context switch between threads
+   of processes that do not share a job (Tarwin section 25.8). The outgoing
+   process trained this hart's predictors; they are overwritten as at an
+   entry from user mode before any state of the incoming thread is loaded,
+   and the return that ends the switch then predicts through an entry this
+   code wrote. tp is the per-CPU base, as everywhere in the kernel. */
+.globl tarwin_rv64_context_switch_process
+.type tarwin_rv64_context_switch_process,@function
+tarwin_rv64_context_switch_process:
+    lpad 0
+    mv t6, ra
+    TARWIN_RV64_PREDICTOR_OVERWRITE
+    mv ra, t6
+    j tarwin_rv64_context_switch
+.size tarwin_rv64_context_switch_process, . - tarwin_rv64_context_switch_process
+
 /* Direct-vector trap entry. stvec points here with vector mode zero. The
    per-CPU invariant is tp=per-CPU base and sscratch=0 while in the kernel;
    while user runs sscratch is the per-CPU base. */
@@ -466,6 +520,13 @@ tarwin_rv64_trap_entry:
 .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     fsd f\n, TARWIN_RV64_FRAME_F0 + 8*\n(sp)
 .endr
+    /* An entry from user mode overwrites what user code trained before the
+       first indirect branch or return of the kernel: everything above is
+       straight-line code and direct branches. ra, t4 and t5 are in the
+       frame; t6 is still the user flag. */
+    beqz t6, 97f
+    TARWIN_RV64_PREDICTOR_OVERWRITE
+97:
     mv a0, sp
     call tarwin_rv64_exception_dispatch
 
@@ -1480,7 +1541,9 @@ tarwin_rv64_mmio_order:
  * the kernel invariant sscratch = 0, restores every callee-saved register,
  * gp and tp, and clears the remaining registers that held guest values.
  * Floating-point, vector and shadow-stack state are the hypervisor's to
- * switch around the call.
+ * switch around the call.  tp is the per-CPU base: the predictor overwrite
+ * its speculation word names (Tarwin section 25.8) runs before the entry's
+ * sret and again at the exit.
  */
 .equ TARWIN_RV64_GUEST_PC, 256
 .equ TARWIN_RV64_GUEST_HSTATUS, 264
@@ -1531,6 +1594,10 @@ tarwin_rv64_guest_run:
     csrrw t0, stvec, t0
     sd t0, TARWIN_RV64_GUEST_FRAME_STVEC(sp)
     csrw sscratch, sp
+    /* Section 25.8, host to guest: the guest must not predict through what
+       the host's own branches left. ra is in the frame and every register
+       the overwrite uses is loaded with the guest's value below. */
+    TARWIN_RV64_PREDICTOR_OVERWRITE
     mv t6, a0
     ld x1, 8(t6)
     ld x2, 16(t6)
@@ -1621,9 +1688,14 @@ tarwin_rv64_guest_run:
     csrw stvec, t0
     ld t0, TARWIN_RV64_GUEST_FRAME_SSTATUS(sp)
     csrw sstatus, t0
+    /* Section 25.8, guest to host: everything since the exit vector is
+       straight-line code, so the overwrite precedes the first return or
+       indirect branch the host makes after the guest trained the
+       predictors. It needs the host's tp and runs before ra is reloaded. */
+    ld tp, 16(sp)
+    TARWIN_RV64_PREDICTOR_OVERWRITE
     ld ra, 0(sp)
     ld gp, 8(sp)
-    ld tp, 16(sp)
     ld s0, 24(sp)
     ld s1, 32(sp)
     ld s2, 40(sp)

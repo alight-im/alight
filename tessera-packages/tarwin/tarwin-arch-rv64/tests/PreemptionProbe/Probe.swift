@@ -141,7 +141,13 @@ func yield() {
   current = to
   guard unsafe rv64PublishThreadStackTop(threadStackTop(to)) else { fail(0x30) }
   startTimer()
-  unsafe switchRv64MachineContext(save: contextAddress(from), restore: contextAddress(to))
+  // The user thread is a process of its own job and the kernel threads have
+  // none, so a switch to or from it is the section 25.8 boundary and takes
+  // the predictor overwrite this hart's control block names; switches among
+  // kernel threads take the plain form.
+  unsafe switchRv64MachineContextBetweenJobs(
+    save: contextAddress(from), restore: contextAddress(to),
+    fromJob: from == userThread ? 2 : 1, toJob: to == userThread ? 2 : 1)
 }
 
 /// Runs on the interrupted thread's kernel stack, off the exception stack.
@@ -317,5 +323,11 @@ func main() -> UInt64 {
   guard userPreemptions != 0 else { return 0x13 }
   guard current == 0, runsOnStack(top: threadStackTop(0)) else { return 0x14 }
   guard load(perCPU, Rv64PerCPULayout.exceptionNesting) == 0 else { return 0x15 }
+  // Every user entry and every switch across the job boundary above ran
+  // under the form a hart gets before its admission is published, and the
+  // word is still that one.
+  guard
+    load(perCPU, Rv64PerCPULayout.speculation) == RvEntrySpeculationControl.unidentified.rawValue
+  else { return 0x18 }
   return 0
 }
