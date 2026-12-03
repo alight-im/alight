@@ -2,14 +2,15 @@
 import PackageDescription
 
 // The kernel's protected data (Tarwin.md section 25.2) on the hosted
-// machine: the record tables of TarwinSecurity over the hosted port's
-// protected pages, written only through the gated writer.
+// machine: TarwinSecurityKernel's protected data over the hosted port's
+// protected pages.
 let package = Package(
   name: "TarwinSecurityHosted",
   platforms: [.macOS(.v15)],
   products: [.library(name: "TarwinSecurityHosted", targets: ["TarwinSecurityHosted"])],
   dependencies: [
     .package(path: ".."),
+    .package(name: "TarwinSecurityKernel", path: "../security-kernel"),
     .package(path: "../../tarwin-arch-hosted"),
     .package(path: "../../kcore"),
   ],
@@ -18,6 +19,7 @@ let package = Package(
       name: "TarwinSecurityHosted",
       dependencies: [
         .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinSecurityKernel", package: "TarwinSecurityKernel"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "KCore", package: "kcore"),
       ]),

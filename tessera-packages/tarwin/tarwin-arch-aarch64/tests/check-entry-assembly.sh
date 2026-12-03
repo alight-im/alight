@@ -156,7 +156,12 @@ llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x12,[[:space:]]*\[(x9|
 # opt-in GCS switch form may read or write that architected register; the
 # ordinary form must remain usable on hardware without FEAT_GCS.
 test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcspr_el2')" -ge 4
-llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcscr_el2' | grep -qx 2
+# GCSCR_EL2 has its two accessors and, in the suspend path, one save and one
+# restore behind the block's guarded-control-stack bank bit.
+llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcscr_el2' | grep -qx 4
+suspend=$(llvm-objdump -d "$out/Entry.o" \
+  | sed -n '/<tarwin_aarch64_cpu_suspend>:/,/<tarwin_aarch64_suspend_resume_entry_address>:/p')
+test "$(printf '%s\n' "$suspend" | grep -cEi '(mrs|msr).*gcscr_el2')" -eq 2
 llvm-objdump -d "$out/Entry.o" | grep -cEi '[[:space:]]gcsb[[:space:]]+dsync' | grep -qx 2
 llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x13,[[:space:]]*\[x0,[[:space:]]*#0x78\]'
 llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x13,[[:space:]]*\[x1,[[:space:]]*#0x78\]'

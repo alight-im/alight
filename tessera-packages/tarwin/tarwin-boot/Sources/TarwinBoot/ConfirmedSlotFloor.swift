@@ -12,10 +12,10 @@
 public func advanceConfirmedSlotSecurityFloor<P: TpmPort>(
   _ port: inout P, slot: SlotState, authenticated: Bool, version: UInt64,
   index: UInt32, name: UnsafeRawBufferPointer, platformAuthorization: UnsafeRawBufferPointer,
-  incrementBudget: UInt64
+  incrementBudget: UInt64, writer: TPMCounterWriter = .platformHierarchy
 ) -> Bool {
   guard slot.tries <= 3, slot.confirmed, authenticated else { return false }
   return advanceTPMSecurityFloor(
     &port, index: index, name: name, platformAuthorization: platformAuthorization,
-    confirmedVersion: version, incrementBudget: incrementBudget)
+    confirmedVersion: version, incrementBudget: incrementBudget, writer: writer)
 }

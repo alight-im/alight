@@ -208,7 +208,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// counter; the composition reads the floor itself and, when protected state
   /// shows the admitted slot confirmed, raises the counter to the admitted
   /// version (at most `floorIncrementBudget` increments, authorized by
-  /// `platformAuthorization`) before measurement. Recovery raises nothing.
+  /// `platformAuthorization` or, with `securityFloorWriter` `.indexUntilLocked`,
+  /// by the index, which is then write-locked for this boot) before measurement. Recovery raises nothing.
   /// `eventLogPages` is installation policy: capture either covers the complete
   /// pre-exit log plus final-events suffix or the boot fails; no truncated log
   /// is published. `processorHold` is invoked only after successful firmware
@@ -239,6 +240,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     securityFloorIndex: UInt32,
     securityFloorName: UnsafeRawBufferPointer,
     platformAuthorization: UnsafeRawBufferPointer,
+    securityFloorWriter: TPMCounterWriter = .platformHierarchy,
     floorIncrementBudget: UInt64,
     driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
     authenticationScratch: UnsafeMutableRawBufferPointer,
@@ -324,7 +326,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     // Section 6.5 rule 3: the floor is the pinned TPM counter, read here and
     // never supplied by the caller; an unreadable counter is no floor at all.
     let securityFloor = firmware.securityVersionFloor(
-      index: securityFloorIndex, name: securityFloorName)
+      index: securityFloorIndex, name: securityFloorName, writer: securityFloorWriter)
 
     var ownedKernel: UEFIKernelReservation?
     let preparation = prepareMeasuredKernelBoot(
@@ -349,19 +351,28 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       kernelAdmission: kernelAdmission,
       afterAdmission: { admission in
         // A slot the previous boot confirmed raises the counter to its
-        // version now, before anything is measured or installed.
-        guard case .normal(let slot, let bootSet) = admission else { return true }
-        guard let current = protectedStore.read(), current.active == slot.rawValue,
-          current.a.tries <= 3, current.b.tries <= 3
-        else { return false }
-        let state = slot == .a ? current.a : current.b
-        guard state.confirmed else { return true }
-        return firmware.advanceConfirmedSecurityFloor(
-          slot: state, authenticated: true,
-          version: bootSet.configuration.securityVersion,
-          index: securityFloorIndex, name: securityFloorName,
-          platformAuthorization: platformAuthorization,
-          incrementBudget: floorIncrementBudget)
+        // version now, before anything is measured or installed. A counter
+        // the index itself may write is then closed for the rest of this
+        // boot, whichever set boots.
+        var raised = true
+        if case .normal(let slot, let bootSet) = admission {
+          guard let current = protectedStore.read(), current.active == slot.rawValue,
+            current.a.tries <= 3, current.b.tries <= 3
+          else { return false }
+          let state = slot == .a ? current.a : current.b
+          if state.confirmed {
+            raised = firmware.advanceConfirmedSecurityFloor(
+              slot: state, authenticated: true,
+              version: bootSet.configuration.securityVersion,
+              index: securityFloorIndex, name: securityFloorName,
+              platformAuthorization: platformAuthorization,
+              incrementBudget: floorIncrementBudget, writer: securityFloorWriter)
+          }
+        }
+        guard raised else { return false }
+        return securityFloorWriter == .platformHierarchy
+          || firmware.lockSecurityVersionFloor(
+            index: securityFloorIndex, name: securityFloorName)
       },
       reserveKernel: { geometry in
         guard

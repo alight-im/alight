@@ -5,8 +5,13 @@
 #
 #   run.sh <release root DER> <work directory> [<ESP file>...] [-- <seconds>]
 #
-# Each ESP file is copied to \EFI\TARWIN\ (a boot set `BOOT-A.TIR` and its
-# `BOOT-A.SIG`, for instance). Prints the serial console.
+# Each ESP file is copied to \EFI\TARWIN\ under its own name, or under
+# <name> when given as <name>=<file> (a boot set `BOOT-A.TIR` and its
+# `BOOT-A.SIG`, for instance); `BOOT-RECOVERY.*` go to the same folder of a
+# second disk, the recovery volume. Prints the serial console.
+#
+# Each run manufactures a new TPM with slot A active, unless TARBOOT_TPM=keep
+# continues with the TPM the last run left in <work directory>.
 #
 # When the variable store enforces Secure Boot, SECURE_BOOT_KEY and
 # SECURE_BOOT_CERT name a PEM key and certificate enrolled in its `db`; the
@@ -20,7 +25,9 @@
 # EDK II on QEMU `virt` for its UEFI 2.70 and ACPI 6.3 (TARWIN-B0004).
 # TARBOOT_PREBUILT=1 uses the tarboot.efi already in <work directory>/build.
 #
-# The machine runs until the kernel powers it off or <seconds> pass.
+# The machine runs, across any restarts tarboot asks for, until the kernel
+# powers it off, tarboot hands back to firmware (`tarboot: stopped`) or
+# <seconds> pass.
 #
 # EDK2_CODE and EDK2_VARS name the firmware code image and a variable store
 # template (64 MiB pflash images, as distributions ship for `virt`). Needs
@@ -36,8 +43,10 @@ vars=${EDK2_VARS:?set EDK2_VARS to an EDK II variable store template}
 here=$(cd "$(dirname "$0")" && pwd)
 qemu=${QEMU:-qemu-system-aarch64}
 chain="python3 $here/../../soc/qemu/soc_chain.py"
+soc=$here/../../soc/qemu
 seconds=60
 mkdir -p "$work"
+tpm_offline() { (here=$soc && . "$soc/tpm.sh" && tpm_offline "$@"); }
 $chain revocations 26 11 1 "$work/revocations"
 [ "${TARBOOT_PREBUILT:-}" = 1 ] ||
   TARBOOT_RELEASE_ROOT=$root TARBOOT_REVOCATIONS=$work/revocations \
@@ -65,20 +74,36 @@ if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ]; then
 else
   install "$work/build/tarboot.efi" tarboot ::/EFI/BOOT/BOOTAA64.EFI
 fi
+recovery=
+rm -f "$work/recovery.img"
 while [ $# -gt 0 ]; do
   if [ "$1" = -- ]; then seconds=${2:?$usage}; break; fi
-  mcopy -i "$work/esp.img" "$1" "::/EFI/TARWIN/$(basename "$1")"
+  case $1 in
+    *=*) file=${1#*=} name=${1%%=*} ;;
+    *) file=$1 name=$(basename "$1") ;;
+  esac
+  case $name in
+    BOOT-RECOVERY.*)
+      # tarboot reads the recovery set from a volume other than the one it
+      # was started from: a second disk.
+      if [ -z "$recovery" ]; then
+        truncate -s 1G "$work/recovery.img"
+        mformat -i "$work/recovery.img" -F ::
+        mmd -i "$work/recovery.img" ::/EFI ::/EFI/TARWIN
+        recovery="-drive if=none,id=recovery,format=raw,file=$work/recovery.img
+          -device nvme,drive=recovery,serial=tarwin1"
+      fi
+      mcopy -i "$work/recovery.img" "$file" "::/EFI/TARWIN/$name" ;;
+    *) mcopy -i "$work/esp.img" "$file" "::/EFI/TARWIN/$name" ;;
+  esac
   shift
 done
 
 # Factory: a TPM with Tarwin's two NV indices, slot A active.
-rm -rf "$work/tpm" && mkdir -p "$work/tpm"
-swtpm socket --tpm2 --tpmstate dir="$work/tpm" --server type=unixio,path="$work/tpm.data" \
-  --flags not-need-init --daemon --pid file="$work/tpm.pid"
-while [ ! -S "$work/tpm.data" ]; do sleep 0.1; done
-$chain provision "$work/tpm.data" a
-kill "$(cat "$work/tpm.pid")" 2>/dev/null || true
-while kill -0 "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null; do sleep 0.1; done
+if [ "${TARBOOT_TPM:-}" != keep ]; then
+  rm -rf "$work/tpm" && mkdir -p "$work/tpm"
+  tpm_offline "$work" provision a uefi
+fi
 rm -f "$work/tpm.ctrl"
 swtpm socket --tpm2 --tpmstate dir="$work/tpm" --ctrl type=unixio,path="$work/tpm.ctrl" \
   --daemon --pid file="$work/tpm.pid"
@@ -90,8 +115,8 @@ trap 'kill "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 # IDs of absent buses go to the ITS directly, which tarboot counts as devices
 # outside the IOMMU (decisions BO-056, BO-066).
 cp "$vars" "$work/vars.fd"
-rm -f "$work/console"
-timeout "$seconds" "$qemu" \
+rm -f "$work/console" && : > "$work/console"
+"$qemu" \
   -machine virt,virtualization=on,gic-version=3,iommu=smmuv3 -cpu max -smp 2 -m "${GUEST_MEMORY:-16G}" \
   -display none -monitor none -serial file:"$work/console" \
   -drive if=pflash,format=raw,readonly=on,file="$code" \
@@ -99,6 +124,17 @@ timeout "$seconds" "$qemu" \
   -chardev socket,id=tpm,path="$work/tpm.ctrl" -tpmdev emulator,id=tpm0,chardev=tpm \
   -device tpm-tis-device,tpmdev=tpm0 \
   -drive if=none,id=boot,format=raw,file="$work/esp.img" \
-  -device nvme,drive=boot,serial=tarwin0 -device virtio-rng-pci \
-  -device pcie-root-port,id=spare,bus-reserve=254 || true
+  -device nvme,drive=boot,serial=tarwin0 -device virtio-rng-pci $recovery \
+  -device pcie-root-port,id=spare,bus-reserve=254 >"$work/qemu.log" 2>&1 &
+machine_pid=$!
+# The kernel powers the machine off; a tarboot that hands back to firmware
+# says so, and firmware then idles or tries other boot options.
+waited=0
+while kill -0 $machine_pid 2>/dev/null && [ $waited -lt "$seconds" ] &&
+  ! grep -q '^tarboot: stopped' "$work/console"; do
+  sleep 1
+  waited=$((waited + 1))
+done
+kill $machine_pid 2>/dev/null || true
+wait $machine_pid 2>/dev/null || true
 cat "$work/console"
