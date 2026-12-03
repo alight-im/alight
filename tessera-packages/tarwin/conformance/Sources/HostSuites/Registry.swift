@@ -678,7 +678,13 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "integration.qemu-probes-guest", suite: "probes",
     path: "conformance/check-probes-guest.sh",
-    relatedCases: ["probes.verifier-positive", "probes.verifier-negative", "probes.hooks"],
+    relatedCases: [
+      "probes.verifier-positive", "probes.verifier-negative", "probes.hooks",
+      "probes.maps-and-rings", "probes.helper-isolation", "probes.hook.tracepoint",
+      "probes.hook.function", "probes.hook.scheduler", "probes.hook.syscall",
+      "probes.hook.block-file", "probes.hook.packet", "probes.hook.endpoint",
+      "probes.hook.audit",
+    ],
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "integration.qemu-loader-guest", suite: "loader-signing",

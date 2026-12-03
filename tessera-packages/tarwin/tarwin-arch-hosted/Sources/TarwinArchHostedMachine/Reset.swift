@@ -53,6 +53,10 @@ public final class HostedResetDomain: @unchecked Sendable {
   /// The platform's root of trust (`RootOfTrust.swift`, section 5.2): a
   /// reset restarts it and its non-volatile state outlives every machine.
   public let rootOfTrust = HostedTPM()
+  /// The firmware error store (`FirmwareErrorStore.swift`), once installed,
+  /// and the counter of the machine now booted, which is its time.
+  var errorStoreSlot: HostedFirmwareErrorStore?
+  var machineClock: HostedCounterState?
   var entries: UInt64 = 0
   var entry: HostedKernelEntry?
   var carriedWatchdog: HostedCarriedWatchdog?
@@ -156,6 +160,7 @@ public final class HostedResetDomain: @unchecked Sendable {
     entry = nil
     carriedWatchdog = nil
     rootOfTrust.platformReset()
+    errorStoreSlot?.platformReset(at: counter, cold: kind == .cold)
     if kind == .cold, let region { region.initializeMemory(as: UInt8.self, repeating: 0, count: reservedBytes) }
     // The real-time clock is battery-backed: it counts on through either.
     settleRealTime(at: counter)
