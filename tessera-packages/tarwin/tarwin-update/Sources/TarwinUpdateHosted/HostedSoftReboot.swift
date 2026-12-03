@@ -250,6 +250,31 @@ public struct HostedSoftRebootPlatform<
   }
 }
 
+/// The two ways a hosted machine leaves its kernel through firmware
+/// (UP-050): both are the machine's warm reset, which keeps the reserved
+/// memory and the slot state for the boot that follows.
+extension HostedSoftRebootPlatform: TrainSwitchPlatform where Devices: ~Copyable {
+  public mutating func restartThroughFirmware() -> FirmwareRestart {
+    guard devices.quiesceDevices() else { return devices.resumeDevices() ? .refused : .stopped }
+    // After the devices: the DeviceKit manager that stopped them is a
+    // process.
+    lifecycle.stopProcesses()
+    if hardware.machine.reset(.warm) {
+      signature.drop()
+      return .accepted
+    }
+    // The machine had already reset; nothing here stopped it.
+    let processes = lifecycle.resumeProcesses()
+    let devices = devices.resumeDevices()
+    return processes && devices ? .refused : .stopped
+  }
+
+  public mutating func resetMachine() {
+    signature.drop()
+    hardware.machine.reset(.warm)
+  }
+}
+
 /// Why a kernel does not accept the way it was entered.
 public enum HostedSoftRebootArrivalRefusal: Equatable, Sendable {
   /// The boot came through firmware, or the entry was already read.

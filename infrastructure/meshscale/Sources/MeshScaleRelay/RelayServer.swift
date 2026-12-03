@@ -1,3 +1,4 @@
+import Crypto
 import Foundation
 import KwiftLog
 import MeshScaleCore
@@ -41,15 +42,37 @@ public final class RelayServer: @unchecked Sendable {
   ) async {
     switch frame {
     case .hello(let peerID, let publicKey):
-      await registry.register(
-        peerID, publicKey: publicKey, channel: channel)
+      // Claims are cheap; binding waits for proof of possession, exactly
+      // as signal registration does — the same attack lives here.
+      let (challenge, ephemeral) = PossessionProof.makeChallenge()
+      await registry.beginPending(
+        peerID, publicKey: publicKey, channel: channel,
+        challenge: challenge, ephemeral: ephemeral)
       channel.closeFuture.whenComplete { _ in
-        Task { await registry.unregister(peerID) }
+        Task { await registry.unregister(peerID, channel: channel) }
       }
+      await write(
+        .challenge(
+          ephemeralPublicKey: challenge.ephemeralPublicKey, nonce: challenge.nonce),
+        on: channel)
       #log(.debug, "peer bound to relay", in: "meshscale.relay") {
         "peer" => peerID.rawValue
       }
+    case .proof(let mac):
+      do {
+        if try await registry.prove(mac, on: channel) {
+          #log(.debug, "relay peer proved its key", in: "meshscale.relay") {}
+        } else {
+          await write(.error("proof did not verify"), on: channel)
+        }
+      } catch {
+        await write(.error("proof did not verify"), on: channel)
+      }
     case .packet(let to, let data):
+      guard await registry.isProven(channel) else {
+        await write(.error("prove your key first"), on: channel)
+        return
+      }
       guard let sender = await registry.peerID(for: channel) else {
         await write(.error("send hello first"), on: channel)
         return
@@ -67,7 +90,7 @@ public final class RelayServer: @unchecked Sendable {
       }
     case .ping:
       await write(.pong, on: channel)
-    case .delivered, .pong, .error:
+    case .delivered, .pong, .error, .challenge:
       // Server never receives these.
       break
     }
@@ -83,6 +106,11 @@ public final class RelayServer: @unchecked Sendable {
     }
   }
 
+  /// Whether a key holds a proven binding — the test seam.
+  func bindingExists(for publicKey: WireGuardPublicKey) async -> Bool {
+    await registry.bindingExists(for: publicKey)
+  }
+
   /// Returns when the listener closes — what the daemon waits on.
   public func waitUntilClosed() async throws {
     try await channel?.closeFuture.get()
@@ -93,20 +121,56 @@ public final class RelayServer: @unchecked Sendable {
   }
 }
 
-/// The relay's bound-peer table.
+/// The relay's bound-peer table. A connection is pending from `hello`
+/// until its proof verifies; only proven peers send or receive packets.
 actor RelayRegistry {
   private var channelsByPeer: [PeerID: any Channel] = [:]
   private var peersByChannel: [ObjectIdentifier: (PeerID, WireGuardPublicKey)] = [:]
+  private var pending: [ObjectIdentifier:
+    (peerID: PeerID, publicKey: WireGuardPublicKey,
+     challenge: PossessionProof.Challenge,
+     ephemeral: Curve25519.KeyAgreement.PrivateKey)] = [:]
+  private var proven: Set<ObjectIdentifier> = []
 
-  func register(_ peerID: PeerID, publicKey: WireGuardPublicKey, channel: any Channel) {
-    channelsByPeer[peerID] = channel
-    peersByChannel[ObjectIdentifier(channel)] = (peerID, publicKey)
+  func beginPending(
+    _ peerID: PeerID, publicKey: WireGuardPublicKey, channel: any Channel,
+    challenge: PossessionProof.Challenge,
+    ephemeral: Curve25519.KeyAgreement.PrivateKey
+  ) {
+    pending[ObjectIdentifier(channel)] = (peerID, publicKey, challenge, ephemeral)
   }
 
-  func unregister(_ peerID: PeerID) {
-    if let channel = channelsByPeer.removeValue(forKey: peerID) {
-      peersByChannel.removeValue(forKey: ObjectIdentifier(channel))
+  /// Verifies a connection's proof. On success the peer is bound and the
+  /// answer is `true`; a wrong proof answers `false` and the connection
+  /// routes nothing.
+  func prove(_ proof: Data, on channel: any Channel) throws -> Bool {
+    let id = ObjectIdentifier(channel)
+    guard let entry = pending[id] else { return false }
+    guard try PossessionProof.verify(
+      proof, challenge: entry.challenge,
+      ephemeral: entry.ephemeral, claimedPublicKey: entry.publicKey)
+    else { return false }
+    pending[id] = nil
+    proven.insert(id)
+    channelsByPeer[entry.peerID] = channel
+    peersByChannel[id] = (entry.peerID, entry.publicKey)
+    return true
+  }
+
+  func isProven(_ channel: any Channel) -> Bool {
+    proven.contains(ObjectIdentifier(channel))
+  }
+
+  /// A closing channel gives up only what IT holds — an impostor's
+  /// dropped connection never evicts the real peer.
+  func unregister(_ peerID: PeerID, channel: any Channel) {
+    let id = ObjectIdentifier(channel)
+    if let registered = channelsByPeer[peerID], ObjectIdentifier(registered) == id {
+      channelsByPeer.removeValue(forKey: peerID)
+      peersByChannel.removeValue(forKey: id)
     }
+    pending[id] = nil
+    proven.remove(id)
   }
 
   func channel(for peerID: PeerID) -> (any Channel)? {
@@ -115,5 +179,9 @@ actor RelayRegistry {
 
   func peerID(for channel: any Channel) -> PeerID? {
     peersByChannel[ObjectIdentifier(channel)]?.0
+  }
+
+  func bindingExists(for publicKey: WireGuardPublicKey) -> Bool {
+    peersByChannel.values.contains { $0.1 == publicKey }
   }
 }

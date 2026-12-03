@@ -262,19 +262,10 @@ public func softReboot<
   else { return .aborted(.notEligible) }
   guard terminationBudget != 0 else { return .aborted(.noTerminationBudget) }
   // Nothing is asked of applications unless the slot is armed for this boot.
-  guard let configuration = slots.read(), configuration.active == target.rawValue else {
-    return .aborted(.slotNotArmed)
-  }
-  let armed = target == .a ? configuration.a : configuration.b
-  guard armed.confirmed || armed.tries != 0 else { return .aborted(.slotNotArmed) }
+  guard slotIsArmed(target, &slots) else { return .aborted(.slotNotArmed) }
 
   // Step 1: applications save state.
-  let start = platform.now()
-  let deadline = start > UInt64.max - terminationBudget ? UInt64.max : start + terminationBudget
-  platform.deliverTermination(deadline: deadline)
-  while platform.applicationsPending() && platform.now() < deadline {
-    platform.waitForApplications(until: deadline)
-  }
+  terminateApplications(&platform, budget: terminationBudget)
 
   // Step 2: load into reserved memory, verify the copy that will run and
   // its kernel image, measure.

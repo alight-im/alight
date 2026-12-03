@@ -10,6 +10,7 @@ import NIOPosix
 /// delivered WireGuard datagrams feed straight into the engine.
 public actor RelayClient {
   private let endpoint: Endpoint
+  private var privateKey: WireGuardPrivateKey?
   private var channel: (any Channel)?
   private let deliveryContinuation:
     AsyncStream<(from: PeerID, data: Data)>.Continuation
@@ -26,10 +27,13 @@ public actor RelayClient {
   }
 
   /// Connects and binds as `peerID` / `publicKey`.
+  /// Connects and binds as `peerID` — proving possession of `privateKey`
+  /// when the server challenges, as it does before routing anything.
   public func connect(
-    on group: any EventLoopGroup, peerID: PeerID, publicKey: WireGuardPublicKey
+    on group: any EventLoopGroup, peerID: PeerID, privateKey: WireGuardPrivateKey
   ) async throws {
     let client = self
+    self.privateKey = privateKey
     let connected = try await ClientBootstrap(group: group)
       .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
       .connect(host: endpoint.host, port: endpoint.port)
@@ -38,7 +42,7 @@ public actor RelayClient {
       Task { await client.receive(frame) }
     }.get()
     channel = connected
-    try await RelayCodec.write(.hello(peerID: peerID, publicKey: publicKey), on: connected)
+    try await RelayCodec.write(.hello(peerID: peerID, publicKey: privateKey.publicKey), on: connected)
     keepaliveTask = Task { [weak self] in
       while !Task.isCancelled {
         do {
@@ -70,7 +74,21 @@ public actor RelayClient {
       #log(.notice, "relay server reported error", in: "meshscale.relay") {
         "error" => message
       }
-    case .pong, .hello, .packet, .ping:
+    case .challenge(let ephemeralPublicKey, let nonce):
+      guard let privateKey, let channel else { return }
+      Task {
+        do {
+          let answer = try PossessionProof.answer(
+            PossessionProof.Challenge(ephemeralPublicKey: ephemeralPublicKey, nonce: nonce),
+            proving: privateKey)
+          try await RelayCodec.write(.proof(answer), on: channel)
+        } catch {
+          #log(.notice, "could not answer the relay challenge", in: "meshscale.relay") {
+            "error" => "\(error)"
+          }
+        }
+      }
+    case .pong, .hello, .packet, .ping, .proof:
       break
     }
   }

@@ -406,4 +406,72 @@ private final class Manager: DeviceManagerLink {
     // The slot stays armed for the boot through firmware.
     #expect(selectProtectedBootSlot(&system.world.slots, recoveryRequested: false) == .slot(.b))
   }
+
+  // UP-050: the restart through firmware on the hosted machine, with this
+  // device step.
+
+  private func switchThroughFirmware(
+    _ system: HostedSystem, _ kernel: Kernel, _ manager: Manager,
+    finished: (borrowing SoftRebootDeviceKit<Manager>) -> Void
+  ) throws -> TrainSwitch {
+    let fixture = system.device.fixture
+    let carried = system.carried
+    return try system.run(
+      devices: { kernel.deviceKit(manager, suspend: 1_000_000) }, finished: finished
+    ) { authority, slots, platform in
+      switchToInstalledTrain(
+        .installed(slot: .b, path: .fullReboot), manifest: fixture.decoded,
+        running: fixture.running, carried: carried, terminationBudget: 100_000_000,
+        authority: authority, slots: &slots, platform: &platform)
+    }
+  }
+
+  @Test func aRestartThroughFirmwareStopsEveryDeviceInOrderAndResetsTheMachine() throws {
+    let system = try HostedSystem()
+    defer { system.shutDown() }
+    let kernel = Kernel(tree())
+    let manager = Manager()
+    manager.machine = system.machine
+    var resetWhenAsked = false
+    manager.arrived = { _ in resetWhenAsked = resetWhenAsked || system.machine.isReset }
+    var end: SoftRebootQuiesceEnd?
+    #expect(try switchThroughFirmware(system, kernel, manager) { end = $0.end } == .restarting(.train))
+    #expect(end == .quiesced && !resetWhenAsked)
+    let stopped = manager.devices(.suspend)
+    #expect(Set(stopped) == Set((1...4).map { kernel.id($0) }) && stopped.count == 4)
+    #expect(stopped.firstIndex(of: kernel.id(3))! < stopped.firstIndex(of: kernel.id(1))!)
+    #expect(manager.posted.allSatisfy { $0.kind == .suspend && $0.reason == .restart })
+    // Applications saved state and every process was stopped first.
+    #expect(system.lifecycle?.pending == 0 && system.lifecycle?.stopped == true)
+    // The machine went through firmware, not into the next kernel, and
+    // `tarboot` finds the slot armed with every try.
+    #expect(system.machine.isReset && !system.machine.hasEnteredNextKernel)
+    #expect(system.domain.kernelEntryCount == 0)
+    let reset = try #require(system.domain.takeResetIndication())
+    #expect(reset.kind == .warm && reset.cause == .software && reset.cpu == 0)
+    #expect(system.tpm.pcrs[12] == [UInt8](repeating: 0, count: 32))
+    let slots = try #require(system.world.slots.configuration)
+    #expect(slots.active == BootSlot.b.rawValue && slots.b.tries == 3)
+    guard case .refused(.noEntry) = system.arrive() else {
+      Issue.record("a boot through firmware was taken for a soft reboot")
+      return
+    }
+  }
+
+  @Test func aDriverThatWillNotLetGoRefusesTheRestartAndTheSystemGoesOn() throws {
+    let system = try HostedSystem()
+    defer { system.shutDown() }
+    let kernel = Kernel(tree())
+    let manager = Manager()
+    manager.machine = system.machine
+    manager.behaviour[kernel.id(1)] = .refuses
+    var down = -1
+    #expect(
+      try switchThroughFirmware(system, kernel, manager) { down = $0.devicesDown }
+        == .stayed(.restartRefused))
+    #expect(down == 0 && manager.devices(.resume).count == 3)
+    #expect(!system.machine.isReset && system.domain.takeResetIndication() == nil)
+    #expect(system.lifecycle?.stopped == false)
+    #expect(selectProtectedBootSlot(&system.world.slots, recoveryRequested: false) == .slot(.b))
+  }
 }

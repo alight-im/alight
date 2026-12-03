@@ -177,7 +177,26 @@ final class HostedSystem {
     parkBound: UInt64 = 5_000_000_000, devices make: () -> D?, finished: (borrowing D) -> Void
   ) throws -> SoftRebootOutcome {
     let fixture = device.fixture
-    let outcome = machine.run(cpu: 0) { () -> SoftRebootOutcome? in
+    let carried = self.carried
+    return try run(parkBound: parkBound, devices: make, finished: finished) {
+      authority, slots, platform in
+      softReboot(
+        manifest: fixture.decoded, path: .softReboot, target: .b, running: fixture.running,
+        carried: carried, terminationBudget: 100_000_000, authority: authority,
+        slots: &slots, platform: &platform)
+    }
+  }
+
+  /// `operation` on CPU 0 with the platform of this system.
+  func run<D: SoftRebootDevices & ~Copyable, R>(
+    parkBound: UInt64 = 5_000_000_000, devices make: () -> D?, finished: (borrowing D) -> Void,
+    _ operation: (
+      borrowing PlatformTrainAuthority<Roots>, inout ModelSlots,
+      inout HostedSoftRebootPlatform<HostedApplications, D, ModelBootSets, ModelTpm>
+    ) -> R
+  ) throws -> R {
+    let fixture = device.fixture
+    let outcome = machine.run(cpu: 0) { () -> R? in
       machine.restoreInterrupts(0)
       guard let devices = make(),
         var platform = HostedSoftRebootPlatform(
@@ -193,10 +212,7 @@ final class HostedSystem {
           store: world.bootSets, parkBound: parkBound)
       else { return nil }
       let outcome = device.withAuthority { authority in
-        softReboot(
-          manifest: fixture.decoded, path: .softReboot, target: .b, running: fixture.running,
-          carried: carried, terminationBudget: 100_000_000, authority: authority,
-          slots: &world.slots, platform: &platform)
+        operation(authority, &world.slots, &platform)
       }
       tpm = platform.measurements.port
       lifecycle = platform.lifecycle

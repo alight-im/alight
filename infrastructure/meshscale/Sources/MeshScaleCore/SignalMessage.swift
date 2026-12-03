@@ -12,6 +12,11 @@ public struct SignalMessage: Sendable, Codable {
     case envelope
     /// Server → client diagnostics.
     case error
+    /// Server → client: prove the key `hello` claimed. Registration is
+    /// pending until the proof verifies.
+    case challenge
+    /// Client → server: the proof answer.
+    case proof
   }
 
   public var kind: Kind
@@ -22,6 +27,10 @@ public struct SignalMessage: Sendable, Codable {
   public var envelope: SignalEnvelope?
   /// `error`: human-readable text.
   public var message: String?
+  /// `challenge`: the server's ephemeral key and nonce.
+  public var challenge: PossessionProof.Challenge?
+  /// `proof`: the client's answer.
+  public var proof: Data?
 
   public static func hello(peerID: PeerID, publicKey: WireGuardPublicKey) -> SignalMessage {
     SignalMessage(kind: .hello, peerID: peerID, publicKey: publicKey)
@@ -35,14 +44,25 @@ public struct SignalMessage: Sendable, Codable {
     SignalMessage(kind: .error, message: message)
   }
 
+  public static func challenge(_ challenge: PossessionProof.Challenge) -> SignalMessage {
+    SignalMessage(kind: .challenge, challenge: challenge)
+  }
+
+  public static func proof(_ mac: Data) -> SignalMessage {
+    SignalMessage(kind: .proof, proof: mac)
+  }
+
   private init(
     kind: Kind, peerID: PeerID? = nil, publicKey: WireGuardPublicKey? = nil,
-    envelope: SignalEnvelope? = nil, message: String? = nil
+    envelope: SignalEnvelope? = nil, message: String? = nil,
+    challenge: PossessionProof.Challenge? = nil, proof: Data? = nil
   ) {
     self.kind = kind
     self.peerID = peerID
     self.publicKey = publicKey
     self.envelope = envelope
     self.message = message
+    self.challenge = challenge
+    self.proof = proof
   }
 }

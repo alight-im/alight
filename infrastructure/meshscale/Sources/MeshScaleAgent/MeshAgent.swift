@@ -252,14 +252,14 @@ public actor MeshAgent {
     let signal = SignalClient(
       endpoint: try Self.parseEndpoint(enrollment.config.signalURL, what: "signal url"))
     try await signal.connect(
-      on: group, peerID: enrollment.peerID, publicKey: privateKey.publicKey)
+      on: group, peerID: enrollment.peerID, privateKey: privateKey)
     self.signal = signal
 
     if let relayURL = enrollment.config.relayURL {
       let relay = RelayClient(
         endpoint: try Self.parseEndpoint(relayURL, what: "relay url"))
       try await relay.connect(
-        on: group, peerID: enrollment.peerID, publicKey: privateKey.publicKey)
+        on: group, peerID: enrollment.peerID, privateKey: privateKey)
       self.relay = relay
     }
 
