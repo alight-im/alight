@@ -20,6 +20,15 @@ public enum BootSetCompositionRejection: Error, Equatable, Sendable {
   /// Production composition was asked for signed native images and this
   /// member carries no valid hybrid signature proof.
   case unsignedImage(String)
+  /// A member file was not a readable regular file of the size its metadata
+  /// first reported while the file-backed producer streamed it.
+  case memberUnreadable(file: String, archivePath: String)
+  /// The file-backed archive could not be written, flushed, validated or
+  /// installed at its destination. No partial archive is left behind.
+  case archiveUnwritable(String)
+  /// The just-written file-backed archive could not be opened or streamed
+  /// for the verification pass composition requires before installation.
+  case archiveUnreadable(String)
 }
 
 /// A boot-set archive and the verification established before it was emitted.
@@ -37,6 +46,22 @@ private func requireSigned(
   _ image: ImageVerification, member: String
 ) throws(BootSetCompositionRejection) {
   if !image.signed { throw .unsignedImage(member) }
+}
+
+/// Enforce the production signature requirement over an already verified
+/// boot set. The in-memory and file-backed composition forms share exactly
+/// this proof so neither boundary admits an unsigned production member the
+/// other refuses.
+public func requireBootSetCompositionSignatures(
+  _ verification: BootSetVerification, driverNames: [String]
+) throws(BootSetCompositionRejection) {
+  try requireSigned(verification.kernel, member: "kernel")
+  try requireSigned(verification.initProcess, member: "tessera.init")
+  try requireSigned(verification.deviceKitManager, member: "devicekit.manager")
+  try requireSigned(verification.libTessera, member: "LibTessera")
+  for (driver, name) in zip(verification.drivers, driverNames) {
+    try requireSigned(driver, member: name)
+  }
 }
 
 /// Pack and prove one complete boot set.
@@ -67,13 +92,7 @@ public func composeBootSetArtifact(
   }
 
   if requiringSignatures {
-    try requireSigned(verification.kernel, member: "kernel")
-    try requireSigned(verification.initProcess, member: "tessera.init")
-    try requireSigned(verification.deviceKitManager, member: "devicekit.manager")
-    try requireSigned(verification.libTessera, member: "LibTessera")
-    for (driver, name) in zip(verification.drivers, driverNames) {
-      try requireSigned(driver, member: name)
-    }
+    try requireBootSetCompositionSignatures(verification, driverNames: driverNames)
   }
 
   return BootSetComposition(archive: archive, verification: verification)
