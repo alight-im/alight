@@ -92,6 +92,17 @@ the code it would run on hardware in its host tests:
   one zeroes, and the reset indication the next boot (a new machine on the
   same domain) reads once. A watchdog expiry is such a reset.
   `HostedPanicHardware` is the hardware half of `PanicPlatform`.
+- Soft reboot (section 29.3 step 3, `SoftReboot.swift`):
+  `enterKernel(blockAddress:quiesceStarted:)` jumps into the next kernel
+  without a reset. It is refused, with the reason, unless ordinary
+  interrupts are masked on the calling CPU and every other CPU is parked,
+  stopped or offline. The machine is then over, but nothing went through
+  firmware: memory is untouched, no reset is indicated, the counter is not
+  reset and an armed watchdog goes on counting. The next kernel is a new
+  machine on the same `HostedResetDomain`, which reads the
+  `HostedKernelEntry` once (`takeKernelEntry`) and starts the held CPUs
+  itself. `HostedSoftRebootHardware` is the hardware half of
+  `SoftRebootPlatform` in tarwin-update.
 - System suspend (sections 26.1 and 26.2): `parkSecondaryCPUs` parks
   every other running CPU in its deepest idle state, where it executes
   nothing and takes no interrupt until `resumeSecondaryCPUs`;
@@ -299,7 +310,8 @@ the code it would run on hardware in its host tests:
   a shadow stack, so both are reported as not offered.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
-`UserCopyPrimitive`, `PlatformWatchdog`, the hardware members of `PanicPlatform`) are matched member for member without importing them,
+`UserCopyPrimitive`, `PlatformWatchdog`, the hardware members of `PanicPlatform`,
+`SuspendPlatform` and `SoftRebootPlatform`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package. Choices
 the specification leaves open are rows `AH-001` onward in
 `../docs/decisions.md`.
