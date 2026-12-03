@@ -235,6 +235,103 @@ final class NativeExecutableSegmentTests: XCTestCase {
     XCTAssertEqual(pageIn(pristine, generation: other.generation), .notExecutable)
   }
 
+  private struct NotNamed: Error {}
+
+  /// The protected pages of a record table: read directly, written only
+  /// while the gate holds the alias open.
+  private final class TablePages: ProtectedRecordPages {
+    var words: [UInt64]
+    var aliasOpen = false
+    var gateFails = false
+    init(_ count: Int) { words = [UInt64](repeating: 0, count: count) }
+    func load(_ index: Int) -> UInt64 { words[index] }
+    func maskInterrupts() {}
+    func openAlias(forWord index: Int) -> Bool {
+      aliasOpen = !gateFails
+      return aliasOpen
+    }
+    func store(_ index: Int, _ value: UInt64) -> Bool {
+      guard aliasOpen else { return false }
+      words[index] = value
+      return true
+    }
+    func closeAlias() -> Bool {
+      aliasOpen = false
+      return true
+    }
+    func unmaskInterrupts(_ state: Void) {}
+  }
+
+  /// Sections 7.2 and 25.3: an image instance is named in the kernel's
+  /// code-signing table when admitted, executes only once marked, is
+  /// invalidated for good at the first bad page, and a later image in the
+  /// same slot is a different instance.
+  func testImageInstanceLifecycleThroughTheCodeSigningTable() throws {
+    let file = try fixture()
+    let (segment, nodes, _) = try segment(file)
+    let offset = Int(try XCTUnwrap(segment.fileOffset(pageRVA: segment.rva)))
+    var witnessBytes = [UInt8](repeating: 0, count: 4096)
+    let witnessCount = try nodes.withUnsafeBufferPointer { nodeBytes in
+      try witnessBytes.withUnsafeMutableBytes { output in
+        try XCTUnwrap(segment.witnesses(pageRVA: segment.rva, nodes: nodeBytes, into: output))
+      }
+    }
+    let pristine = Array(file[offset..<offset + Int(segment.pageSize)])
+    var tampered = pristine
+    tampered[0] ^= 1
+
+    let links = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 1)
+    defer { links.deallocate() }
+    guard var table = ProtectedCodeSigningTable(links: links) else { return XCTFail("no table") }
+    let pages = TablePages(table.wordCount)
+    var writer = GatedWriter()
+    func pageIn(_ bytes: [UInt8], _ reference: CodeSigningReference) -> ProtectedCodePageResult {
+      var frame = bytes
+      return frame.withUnsafeMutableBufferPointer { mutableFrame in
+        witnessBytes.withUnsafeBufferPointer { all in
+          segment.prepareProtected(
+            pageRVA: segment.rva, frame: mutableFrame,
+            witnesses: UnsafeBufferPointer(start: all.baseAddress, count: witnessCount),
+            reference: reference, table: table, writer: &writer, pages: pages)
+        }
+      }
+    }
+    func named() throws -> CodeSigningReference {
+      guard case .named(let reference) = table.name(
+        image: segment, train: 26, writer: &writer, pages: pages)
+      else { throw NotNamed() }
+      return reference
+    }
+
+    let first = try named()
+    // Admitted but still loading: nothing is published.
+    XCTAssertEqual(pageIn(pristine, first), .notExecutable)
+    XCTAssertEqual(table.markExecutable(first, writer: &writer, pages: pages), .written)
+    XCTAssertEqual(pageIn(pristine, first), .prepared)
+
+    // The gate cannot open: the page is refused and the failure reported.
+    pages.gateFails = true
+    XCTAssertEqual(
+      pageIn(tampered, first), .invalidatedUnrecorded(.codeSignatureInvalid, .aliasOpenFailed))
+    pages.gateFails = false
+    XCTAssertEqual(pageIn(tampered, first), .invalidated(.codeSignatureInvalid))
+    // Permanent for this instance, intact pages included.
+    XCTAssertEqual(pageIn(pristine, first), .notExecutable)
+    XCTAssertEqual(table.markExecutable(first, writer: &writer, pages: pages), .invalid)
+    XCTAssertEqual(pageIn(pristine, first), .notExecutable)
+
+    // Unloaded and loaded again: the new instance runs, the old reference
+    // still names nothing.
+    XCTAssertEqual(table.unload(first, writer: &writer, pages: pages), .written)
+    let second = try named()
+    XCTAssertEqual(second.slot, first.slot)
+    XCTAssertEqual(table.markExecutable(second, writer: &writer, pages: pages), .written)
+    XCTAssertEqual(pageIn(pristine, second), .prepared)
+    XCTAssertEqual(pageIn(pristine, first), .notExecutable)
+    XCTAssertEqual(table.unload(first, writer: &writer, pages: pages), .invalid)
+    XCTAssertEqual(pageIn(pristine, second), .prepared)
+  }
+
   func testWitnessesRefuseNonFaultPagesWithoutWritingOutput() throws {
     let file = try fixture()
     let (segment, nodes, _) = try segment(file)
