@@ -585,4 +585,77 @@ do {
   decoded &+= seen &+ stream.gate.entries
 }
 
+// Performance sessions and probes (sections 28.3 and 27.4; LT-034, LT-035).
+// A session read is one register call. A sample record is decoded in place,
+// linear in the addresses it carries, up to the 256 of the longest record.
+// An attachment checks its map list before trapping, at most 64 maps. A
+// probe ring is drained with no call at all, at the same cost per record
+// whatever the ring's capacity.
+do {
+  let session = Handle(raw: 21)
+  measure("performance session read", iterations: iterations) { _ in
+    if let count = try? tessera.performanceSessionRead(session) { decoded &+= count }
+  }
+  measure("performance session start", iterations: iterations) { i in
+    try? tessera.performanceSessionStart(
+      session, CounterSelection(event: .instructions, period: UInt64(4096 + i & 1023)))
+  }
+  for addresses in [2, 256] {
+    var record = [UInt8](repeating: 0, count: 24 + addresses * 8)
+    record[0] = 1
+    record[1] = 1
+    record[4] = UInt8(addresses / 2 & 255)
+    record[6] = UInt8(addresses / 2 & 255)
+    record[16] = 9
+    for index in 0..<addresses { record[24 + index * 8 + 1] = UInt8(index & 255) | 1 }
+    record.withUnsafeBytes { bytes in
+      measure("sample record of \(addresses) addresses decoded", iterations: 500_000) { i in
+        if let sample = PerformanceSample(bytes) {
+          decoded &+= sample.frame(i % sample.frameCount) ?? 0
+        }
+      }
+    }
+  }
+  let image = [UInt8](repeating: 1, count: 4096)
+  for count in [0, ProbeLimits.maps] {
+    let maps = (0..<count).map { Handle(raw: UInt64($0) + 100) }
+    image.withUnsafeBytes { image in
+      maps.withUnsafeBufferPointer { maps in
+        measure("probe attach, \(count) maps", iterations: 500_000) { i in
+          if let probe = try? tessera.probeAttach(
+            probe: Handle(raw: 5), image: image, hook: .scheduler, point: UInt64(i) | 1,
+            maps: maps)
+          {
+            decoded &+= probe.raw
+          }
+        }
+      }
+    }
+  }
+  for capacity in [64, 65_536] {
+    let slots = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity * 64, alignment: 64)
+    slots.initializeMemory(as: UInt8.self, repeating: 7)
+    let head = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
+    head.initialize(to: Atomic(0))
+    let tail = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
+    tail.initialize(to: Atomic(0))
+    if var reader = ProbeRingReader(
+      capacity: UInt64(capacity), recordBytes: 64, slots: UnsafeRawBufferPointer(slots),
+      head: head, tail: tail)
+    {
+      var out = [UInt8](repeating: 0, count: 64)
+      out.withUnsafeMutableBytes { out in
+        measure("probe ring record read (\(capacity) slots)", iterations: iterations) { i in
+          // The producer stays one record ahead.
+          head.pointee.store(UInt64(i) + 1, ordering: .releasing)
+          if reader.next(into: out) == .record { decoded &+= UInt64(out[0]) }
+        }
+      }
+    }
+    slots.deallocate()
+    head.deallocate()
+    tail.deallocate()
+  }
+}
+
 print("checksum \(tessera.gate.sum &+ decoded)")

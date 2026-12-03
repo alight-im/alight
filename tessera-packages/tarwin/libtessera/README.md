@@ -43,6 +43,8 @@ the A.3 argument block), enters once, and decodes the result.
 | `Power.swift` | Power record, the power page, wake locks |
 | `Random.swift` | Per-thread generators with reseed on a generation change |
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
+| `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
+| `Probes.swift` | `Probe.attach` (section 27.4, LT-035) for the services holding the `Probe` resource, and `ProbeRingReader`, the no-trap reading end of a probe's ring map |
 | `Diagnostics.swift` | Log, trace, crash reporter, debug, `System.info` |
 
 ## Tests
@@ -75,6 +77,17 @@ kernel's providers for them (`TarwinHVCalls`) over its handle table, exit
 wire, register banks, exit completion and idle-aware run (`TarwinHV`); the
 guest and stage-two hardware are a script of exits and a set of dirty pages
 (`HypervisorKernel.swift`).
+`PerformanceSessionKernelTests` and `ProbeKernelTests` run the four session
+calls and `Probe.attach` over the kernel's handle table and resource
+directory, its session objects (`TarwinTrace`), its counter scheduling
+(`TarwinCounters`, `TarwinCounterCalls`) and its attachment authority,
+image parser and manifest matching (`TarwinProbe`). The kernel has no
+provider that decodes these five calls yet, so the decoding in
+`InstrumentKernel.swift` is the test's, as are a counter unit that advances
+when a test says so and a signature check that accepts the images a test
+signed. `PerformanceSample` is compared with the kernel's sample writer and
+parser, and `ProbeRingReader` with the kernel's ring map and its own
+consumer.
 `DeviceKernelTests` drives the fifteen device calls through the kernel's
 providers for them (`TarwinDevice`, `TarwinGPU.FenceCalls`). Register ranges
 are listed and mapped over the kernel's job tree, handle table and hardware
@@ -212,8 +225,11 @@ check and a random draw, serving a
 call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
-from one handle to 2048, and the device end of a stream, with a ring of
-two slots and of thirty-two).
+from one handle to 2048, the device end of a stream, with a ring of
+two slots and of thirty-two, a performance session read and start, a
+sample record of 2 and of 256 addresses, a probe attachment with no maps
+and with 64, and a probe ring record read from a ring of 64 slots and of
+65,536).
 
-Choices made where the specification is silent are LT-001 to LT-033 in
+Choices made where the specification is silent are LT-001 to LT-035 in
 `../docs/decisions.md`.
