@@ -58,7 +58,7 @@ private func makeMaterial(der: [UInt8], keySeed: UInt8 = 1) -> PlatformKeyMateri
       }
     }
   }
-  _ = transcriptWritten
+  guard transcriptWritten else { return nil }
 
   var edSignature = [UInt8](repeating: 0, count: 64)
   let edSigned = edSeed.withUnsafeBytes { seed in
@@ -208,6 +208,79 @@ final class PlatformKeyEnrollmentTests: XCTestCase {
     XCTAssertNil(platformKeyEnrollmentTranscriptByteCount(derBytes: 0))
     XCTAssertNil(
       platformKeyEnrollmentTranscriptByteCount(derBytes: platformKeyEnrollmentMaximumDERBytes + 1))
+  }
+
+  func testTranscriptConstructionRefusesBadShapeBeforeWriting() throws {
+    let der = makeRootDER(3, count: 64)
+    let material = try XCTUnwrap(makeMaterial(der: der))
+    let needed = try XCTUnwrap(platformKeyEnrollmentTranscriptByteCount(derBytes: der.count))
+    var short = [UInt8](repeating: 0xAA, count: needed - 1)
+    let shortResult = der.withUnsafeBytes { derBytes in
+      material.ed25519PublicKey.withUnsafeBytes { edKey in
+        material.mldsaPublicKey.withUnsafeBytes { pqKey in
+          short.withUnsafeMutableBytes { output in
+            writePlatformKeyEnrollmentTranscript(
+              rootDER: derBytes, ed25519PublicKey: edKey, mldsaPublicKey: pqKey, into: output)
+          }
+        }
+      }
+    }
+    XCTAssertFalse(shortResult)
+    XCTAssertEqual(short, [UInt8](repeating: 0xAA, count: needed - 1))
+
+    var output = [UInt8](repeating: 0xAA, count: needed)
+    let badKeyResult = der.withUnsafeBytes { derBytes in
+      material.mldsaPublicKey.withUnsafeBytes { pqKey in
+        output.withUnsafeMutableBytes { outputBytes in
+          writePlatformKeyEnrollmentTranscript(
+            rootDER: derBytes, ed25519PublicKey: UnsafeRawBufferPointer(start: nil, count: 0),
+            mldsaPublicKey: pqKey, into: outputBytes)
+        }
+      }
+    }
+    XCTAssertFalse(badKeyResult)
+    XCTAssertEqual(output, [UInt8](repeating: 0xAA, count: needed))
+  }
+
+  func testTranscriptConstructionRefusesOverlappingInputBeforeWriting() throws {
+    let der = makeRootDER(3, count: 64)
+    let material = try XCTUnwrap(makeMaterial(der: der))
+    let needed = try XCTUnwrap(platformKeyEnrollmentTranscriptByteCount(derBytes: der.count))
+    var backing = [UInt8](repeating: 0xAA, count: needed + 64)
+    backing.replaceSubrange(0..<64, with: der)
+    let before = backing
+    let result = backing.withUnsafeMutableBytes { whole in
+      let derInput = UnsafeRawBufferPointer(rebasing: whole[0..<64])
+      let output = UnsafeMutableRawBufferPointer(rebasing: whole[32..<(32 + needed)])
+      return material.ed25519PublicKey.withUnsafeBytes { edKey in
+        material.mldsaPublicKey.withUnsafeBytes { pqKey in
+          writePlatformKeyEnrollmentTranscript(
+            rootDER: derInput, ed25519PublicKey: edKey, mldsaPublicKey: pqKey, into: output)
+        }
+      }
+    }
+    XCTAssertFalse(result)
+    XCTAssertEqual(backing, before)
+  }
+
+  func testTranscriptConstructionAdmitsEndToStartInputAndOutput() throws {
+    let der = makeRootDER(3, count: 64)
+    let material = try XCTUnwrap(makeMaterial(der: der))
+    let needed = try XCTUnwrap(platformKeyEnrollmentTranscriptByteCount(derBytes: der.count))
+    var backing = [UInt8](repeating: 0xAA, count: needed + 64)
+    backing.replaceSubrange(0..<64, with: der)
+    let result = backing.withUnsafeMutableBytes { whole in
+      let derInput = UnsafeRawBufferPointer(rebasing: whole[0..<64])
+      let output = UnsafeMutableRawBufferPointer(rebasing: whole[64..<(64 + needed)])
+      return material.ed25519PublicKey.withUnsafeBytes { edKey in
+        material.mldsaPublicKey.withUnsafeBytes { pqKey in
+          writePlatformKeyEnrollmentTranscript(
+            rootDER: derInput, ed25519PublicKey: edKey, mldsaPublicKey: pqKey, into: output)
+        }
+      }
+    }
+    XCTAssertTrue(result)
+    XCTAssertEqual(Array(backing[(64 + needed - 64)..<(64 + needed)]), der)
   }
 
   func testOverlappingInputAndOutputRefusesBeforeWriting() throws {
