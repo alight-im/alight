@@ -63,6 +63,9 @@ let frameSP = 18
 let frameMark = 1
 let stallMark: UInt64 = 0x5441_5257_4e49_0002
 let forcedStopName: StaticString = "NMI"
+let frameLayout: FrameRecordLayout = .atFramePointer
+/// How long after its last service the watchdog resets the machine.
+var watchdogResetNanoseconds: UInt64 { WatchdogPolicy.standard.timeoutNanoseconds }
 
 // What this boot measured, kept in the arena, which the image does not
 // occupy: the counter's rate and the local APIC timer's counts per tick.
