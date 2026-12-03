@@ -69,4 +69,18 @@ extension ProbeHelperFrames {
     _ = frame.pointee.fault()
     return UnsafeMutableRawPointer(state)
   }
+
+  /// The same question for a dispatcher that knows which image the hit
+  /// current on `cpu` entered: nil unless `programCounter` lies in that
+  /// image's text, `[textBase, textBase + textBytes)`.
+  @inlinable
+  public func trapped(
+    programCounter: UInt64, cpu: UInt64, textBase: UInt64, textBytes: UInt64
+  ) -> UnsafeMutableRawPointer? {
+    guard programCounter >= textBase, programCounter - textBase < textBytes,
+      let frame = current(cpu: cpu), let state = frame.pointee.entryState
+    else { return nil }
+    _ = frame.pointee.fault()
+    return UnsafeMutableRawPointer(state)
+  }
 }

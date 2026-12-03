@@ -21,8 +21,12 @@ nonisolated(unsafe) var hostFrames: UnsafeMutablePointer<ProbeHelperFrames>? = n
 /// When set, the port reports no running hit.
 nonisolated(unsafe) var hostFramesHidden = false
 
+/// When set, hits run through this dispatcher and it reports the frame.
+nonisolated(unsafe) var hostDispatcher: UnsafeMutablePointer<ProbeDispatcher>? = nil
+
 @_cdecl("tarwin_probe_current_frame")
 func hostCurrentFrame() -> UnsafeMutableRawPointer? {
+  if let hostDispatcher { return hostDispatcher.pointee.currentFrame(cpu: 0) }
   guard !hostFramesHidden, let frames = hostFrames,
     let frame = frames.pointee.current(cpu: 0)
   else { return nil }
