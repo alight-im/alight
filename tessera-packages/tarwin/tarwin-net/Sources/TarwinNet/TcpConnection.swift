@@ -170,31 +170,7 @@ public enum TcpState: Equatable {
     timeWait,
     closed, reset, timedOut
 }
-private struct Flight {
-  var sequence: UInt32, data: [UInt8], flags: UInt8, deadline: UInt64, first: UInt64,
-    retries: Int = 0
-  var lastSent: UInt64, stamp: UInt32?
-  var probed = false
-  var sacked = false
-  /// BBRv3 rate-sample stamps at first transmission: the connection's
-  /// delivery counter then, and whether the send drained the application
-  /// bubble (BBR never raises its bandwidth estimate on bubble samples).
-  var deliveredAtFirst: UInt64 = 0
-  var appLimited = false
-  /// RACK declared this flight lost; a retransmission is owed.
-  var lost = false
-  /// Retained TCP Fast Open suffix whose post-handshake transmission has not
-  /// yet been segmented onto the wire. The sequence range was committed in
-  /// the SYN, so emitting it is continuation, not fresh admission.
-  var fastOpenContinuation = false
-  /// Payload held as a range of a pinned source instead of `data`, which
-  /// is then empty.
-  var reference: TcpReference?
-  /// Payload bytes, owned or referenced.
-  var payloadBytes: Int { data.count + (reference?.count ?? 0) }
-  /// Sequence space occupied: payload plus one each for SYN and FIN.
-  var length: Int { payloadBytes + (flags & 3 != 0 ? 1 : 0) }
-}
+private typealias Flight = TcpFlight
 private enum DeferredSend {
   case byte(UInt8)
   /// One byte of a pinned source, held for a zero-window probe.
@@ -257,7 +233,7 @@ public struct TcpConnection: ~Copyable {
   private let capacity: Int, retryLimit: Int
   private var next: UInt32, una: UInt32, wl1: UInt32 = 0, wl2: UInt32 = 0, peerWindow = 0,
     peerMss = 0
-  private var rx: TcpReceiveWindow, flights: [Flight] = [], ackPending = false, clock: UInt64 = 0,
+  private var rx: TcpReceiveWindow, flights = TcpFlightQueue(), ackPending = false, clock: UInt64 = 0,
     expires: UInt64 = 0
   /// A previously attempted ACK was rejected by the egress queue.
   private var ackRetryPending = false
@@ -645,7 +621,7 @@ public struct TcpConnection: ~Copyable {
     if earlySynReceived {
       crossed = peer
       var synAck = Flight(
-        sequence: una, data: [], flags: 18, deadline: tcpLater(now, rto), first: now,
+        sequence: una, flags: 18, deadline: tcpLater(now, rto), first: now,
         lastSent: now, stamp: localTimestamp)
       synAck.deliveredAtFirst = deliveredTotal
       flights.append(synAck)
@@ -879,10 +855,10 @@ public struct TcpConnection: ~Copyable {
       guard mapping.dsn == mpSendIdsn &+ 1, !mapping.fin else { return nil }
       coveredLength = Int(mapping.length)
       if coveredLength != data.count {
-        guard let original = flights.first(where: { $0.sequence == seq }),
-          original.data.count == coveredLength
+        guard let original = flights.index(ofSequence: seq),
+          flights[original].ownedBytes == coveredLength
         else { return nil }
-        covered = original.data
+        covered = flights.data(original)
       }
     } else if mpExternalMappings {
       return nil
@@ -1084,10 +1060,10 @@ public struct TcpConnection: ~Copyable {
     // partial payload carried by this segment.
     var checksumPayload = payload
     if mapping, let entry, payloadBytes < length - (entry.fin ? 1 : 0),
-      let original = flights.first(where: { $0.sequence == seq }),
-      original.data.count == length - (entry.fin ? 1 : 0)
+      let original = flights.index(ofSequence: seq),
+      flights[original].ownedBytes == length - (entry.fin ? 1 : 0)
     {
-      checksumPayload = original.data
+      checksumPayload = flights.data(original)
     }
     let checksum: UInt16? =
       mpChecksum && mapping
@@ -1592,9 +1568,9 @@ public struct TcpConnection: ~Copyable {
   /// The unacknowledged portion of a TFO SYN becomes ordinary mapped data.
   var fastOpenMappingCandidate: (sequence: UInt32, payload: [UInt8])? {
     guard multipath != nil, fastOpenDataBytes > fastOpenAcceptedBytes,
-      let flight = flights.first, flight.sequence == mpSendBase, !flight.data.isEmpty
+      let flight = flights.first, flight.sequence == mpSendBase, flight.ownedBytes > 0
     else { return nil }
-    return (flight.sequence, flight.data)
+    return (flight.sequence, flights.data(0))
   }
   mutating func bindFastOpenMapping(dsn: UInt64) -> Bool {
     guard mpExternalMappings, mpMappings.isEmpty, let flight = fastOpenMappingCandidate else { return false }
@@ -1976,12 +1952,12 @@ public struct TcpConnection: ~Copyable {
     let firstCapable = firstCapableData(seq: next, data: bytes) != nil
     guard publish(next, flags, bytes, emit, reference: reference) else { return false }
     var flight = Flight(
-      sequence: next, data: bytes, flags: flags, deadline: tcpLater(now, rto), first: now,
+      sequence: next, flags: flags, deadline: tcpLater(now, rto), first: now,
       lastSent: now, stamp: localTimestamp)
     flight.reference = reference
     flight.deliveredAtFirst = deliveredTotal
     flight.appLimited = output.isEmpty
-    flights.append(flight)
+    flights.append(flight, data: bytes)
     if mpSendIdsn != 0, (!bytes.isEmpty || reference != nil || flags & 1 != 0), flags & 2 == 0,
       !mpMappings.contains(where: { $0.ssn == next })
     {
@@ -2056,13 +2032,13 @@ public struct TcpConnection: ~Copyable {
       let count = min(segment, total - offset)
       var flight = Flight(
         sequence: next &+ UInt32(offset),
-        data: reference == nil ? Array(bytes[offset..<offset + count]) : [],
         flags: 0x18, deadline: tcpLater(now, rto), first: now, lastSent: now,
         stamp: localTimestamp)
       flight.reference = reference?.dropFirst(offset).prefix(count)
       flight.deliveredAtFirst = deliveredTotal
       flight.appLimited = offset + count == total
-      flights.append(flight)
+      flights.append(
+        flight, data: reference == nil ? Array(bytes[offset..<offset + count]) : [])
       offset += count
     }
     next = next &+ UInt32(total)
@@ -2215,7 +2191,8 @@ public struct TcpConnection: ~Copyable {
     }
   }
   private mutating func establish(
-    _ p: TcpSegment, una acknowledged: UInt32? = nil, retainedFlight: Flight? = nil,
+    _ p: TcpSegment, una acknowledged: UInt32? = nil,
+    retainedFlight: (flight: Flight, data: [UInt8])? = nil,
     fastOpenDelivered: Int = 0, preserveFlightsForAcknowledgment: Bool = false
   ) {
     if let f = flights.first, f.retries > 0 { rto = max(rto, 3_000_000_000) }
@@ -2227,7 +2204,7 @@ public struct TcpConnection: ~Copyable {
       flights.removeAll()
     }
     if let retainedFlight {
-      flights.append(retainedFlight)
+      flights.append(retainedFlight.flight, data: retainedFlight.data)
       retransmitNeeded = true
     }
     deliveredTotal &+= UInt64(fastOpenDelivered)
@@ -2295,23 +2272,22 @@ public struct TcpConnection: ~Copyable {
         }
         if let echo = p.options.timestampEcho { latestTimestampEcho = echo }
         acknowledged(f, p.options.timestampEcho, now)
-        var retained: Flight?
+        var retained: (flight: Flight, data: [UInt8])?
         var fastOpenDelivered = 0
         if f.flags & 2 != 0 {
           let dataStart = f.sequence &+ 1
-          fastOpenDelivered = max(0, min(f.data.count, delta(p.ack, dataStart)))
+          fastOpenDelivered = max(0, min(f.ownedBytes, delta(p.ack, dataStart)))
           fastOpenAcceptedBytes = fastOpenDelivered
           mpSendBase = mpSendBase &+ UInt32(fastOpenDelivered)
-          if fastOpenDelivered < f.data.count {
+          if fastOpenDelivered < f.ownedBytes {
             var g = f
             g.sequence = p.ack
-            g.data = Array(f.data.dropFirst(fastOpenDelivered))
             g.flags = 0x18
             g.deadline = tcpLater(now, rto)
             g.lost = false
             g.sacked = false
             g.fastOpenContinuation = true
-            retained = g
+            retained = (g, flights.data(0, from: fastOpenDelivered))
           }
         }
         fastOpenCookieReceived = p.options.fastOpenCookie
@@ -2648,11 +2624,9 @@ public struct TcpConnection: ~Copyable {
           if trim > 0 {
             var g = f
             if let range = g.reference {
-              let acked = min(trim, range.count)
-              g.reference = range.dropFirst(acked)
-              referenceAcknowledged(range.source, bytes: acked)
+              referenceAcknowledged(range.source, bytes: min(trim, range.count))
             }
-            g.data.removeFirst(min(trim, g.data.count))
+            flights.trimFirst(min(trim, f.payloadBytes))
             g.sequence = una
             g.deadline = tcpLater(now, rto)
             if !g.sacked {
@@ -2680,21 +2654,24 @@ public struct TcpConnection: ~Copyable {
     if !p.options.sacks.isEmpty, !flights.isEmpty {
       // RFC 8985 step 1: SACK blocks are deliveries. First block is the
       // most recent; all of them mark sequence space proven received.
+      // Strict interior overlap: a block marks the flights it covers some
+      // of, found by sequence number; the flights it does not reach are
+      // not read.
+      var delivered: UInt64 = 0
+      var deliveredEnd = rackDelivered
+      var advanced = rackAdvanced
+      var newest: Flight?
       for block in p.options.sacks {
-        for i in flights.indices {
-          let f = flights[i]
-          let end = f.sequence &+ UInt32(f.length)
-          // Strict interior overlap: the block covers some of this flight.
-          if delta(f.sequence, block.right) < 0, delta(end, block.left) > 0 {
-            if !flights[i].sacked {
-              flights[i].sacked = true
-              deliveredTotal &+= UInt64(f.length)
-              rackDeliver(f)
-              recordDelivery(f, now: now)
-            }
-          }
+        flights.acknowledgeSelectively(left: block.left, right: block.right) { f in
+          delivered &+= UInt64(f.length)
+          Self.rackDeliver(f, delivered: &deliveredEnd, advanced: &advanced)
+          newest = f
         }
       }
+      deliveredTotal &+= delivered
+      rackDelivered = deliveredEnd
+      rackAdvanced = advanced
+      if let newest { recordDelivery(newest, now: now) }
     }
     rackScan(now)
     if advance > 0 {
@@ -2787,12 +2764,15 @@ public struct TcpConnection: ~Copyable {
   }
 
   private mutating func rackDeliver(_ f: Flight) {
+    Self.rackDeliver(f, delivered: &rackDelivered, advanced: &rackAdvanced)
+  }
+  private static func rackDeliver(_ f: Flight, delivered: inout UInt32, advanced: inout UInt64) {
     let end = f.sequence &+ UInt32(f.length)
-    if delta(end, rackDelivered) > 0 {
-      rackDelivered = end
-      rackAdvanced = f.lastSent
-    } else if end == rackDelivered, f.lastSent > rackAdvanced {
-      rackAdvanced = f.lastSent
+    if delta(end, delivered) > 0 {
+      delivered = end
+      advanced = f.lastSent
+    } else if end == delivered, f.lastSent > advanced {
+      advanced = f.lastSent
     }
   }
   /// RFC 8985 step 3-4: a flight is lost when a flight sent after it has
@@ -2803,26 +2783,22 @@ public struct TcpConnection: ~Copyable {
   private mutating func rackScan(_ now: UInt64) {
     guard minRtt > 0, !flights.isEmpty else { return }
     let reoWnd = minRtt / 4
-    for i in flights.indices {
-      let f = flights[i]
-      if f.sacked || f.lost { continue }
-      // RFC 8985 step 3 ordering: strictly earlier transmission, or the
-      // same transmission instant with strictly earlier sequence space.
-      // Batched sends share a timestamp and stay distinguishable.
-      let end = f.sequence &+ UInt32(f.length)
-      let before = f.lastSent < rackAdvanced
-        || (f.lastSent == rackAdvanced && delta(end, rackDelivered) < 0)
-      guard before, now >= f.lastSent, now - f.lastSent > reoWnd else { continue }
-      flights[i].lost = true
-      newlyLost &+= UInt64(f.length)
-      if recoveryPoint == 0 {
-        if prague != nil {
-          prague?.onLoss()
-        } else if bbr == nil {
-          cubic.congestion(now: now)
-        }
-        recoveryPoint = next
+    // RFC 8985 step 3 ordering: strictly earlier transmission, or the
+    // same transmission instant with strictly earlier sequence space.
+    // Batched sends share a timestamp and stay distinguishable. The
+    // flights are kept in send order, so only those sent no later than
+    // the delivered one are read.
+    let lost = flights.markLost(
+      sentBefore: rackAdvanced, deliveredEnd: rackDelivered, now: now, window: reoWnd)
+    guard lost > 0 else { return }
+    newlyLost &+= UInt64(lost)
+    if recoveryPoint == 0 {
+      if prague != nil {
+        prague?.onLoss()
+      } else if bbr == nil {
+        cubic.congestion(now: now)
       }
+      recoveryPoint = next
     }
   }
   // Keep the timer independent of loss recovery. A responsive receiver may
@@ -2914,9 +2890,7 @@ public struct TcpConnection: ~Copyable {
   /// Bytes still consuming congestion-window budget: outstanding flights
   /// minus what SACK proved delivered and what RACK declared lost.
   var congestionInflight: Int {
-    var n = 0
-    for f in flights where !f.sacked && !f.lost { n += f.length }
-    return n
+    flights.outstanding
   }
   /// RFC 9438 admission: the lesser of the peer window and the congestion
   /// window bounds what may be outstanding, minus what already is.
@@ -3007,7 +2981,7 @@ public struct TcpConnection: ~Copyable {
   /// Bytes that fail this test stay kernel-owned in `output`; they are not
   /// rejected back to the endpoint after acceptance.
   private var hasUnacknowledgedPayload: Bool {
-    flights.contains { $0.payloadBytes > 0 }
+    flights.payloadBytes > 0
   }
   private func nagleEmission(_ bytes: Int) -> Int {
     guard bytes > 0, corkSmallWrites, hasUnacknowledgedPayload else { return bytes }
@@ -3113,19 +3087,7 @@ public struct TcpConnection: ~Copyable {
         readable = false
       }
     }
-    var i = flights.startIndex
-    while readable, i < flights.endIndex {
-      if let range = flights[i].reference, range.source == source {
-        if let copy = read(range.offset, range.count), copy.count == range.count {
-          flights[i].data = copy
-          flights[i].reference = nil
-        } else {
-          readable = false
-        }
-      }
-      i += 1
-    }
-    guard readable else { return false }
+    guard readable, flights.adopt(source, read: read) else { return false }
     referenceHolds.remove(at: index)
     referenceSink?.released.append((source, false))
     return true
@@ -3136,9 +3098,10 @@ public struct TcpConnection: ~Copyable {
   /// checksum, while the immutable binding lets later contiguous fragments
   /// complete the same mapping. Clearing FIN on a truncated frame preserves
   /// TCP sequence-space truth; the final fragment carries it.
-  private func retransmissionFrame(_ f: Flight) -> (
+  private func retransmissionFrame(_ index: Int) -> (
     flags: UInt8, data: [UInt8], reference: TcpReference?
   )? {
+    let f = flights[index]
     guard f.flags & 2 == 0 else { return (f.flags, [], nil) }
     guard f.payloadBytes > 0 else { return (f.flags, [], nil) }
     let limit = outputLimit
@@ -3149,10 +3112,10 @@ public struct TcpConnection: ~Copyable {
       if count < range.count { flags &= ~1 }
       return (flags, [], range.prefix(count))
     }
-    let count = min(f.data.count, limit)
+    let count = min(f.ownedBytes, limit)
     var flags = f.flags
-    if count < f.data.count { flags &= ~1 }
-    return (flags, Array(f.data.prefix(count)), nil)
+    if count < f.ownedBytes { flags &= ~1 }
+    return (flags, flights.data(index, count: count), nil)
   }
 
   /// Drain kernel-owned output as wire transmissions permit. Returning false
@@ -3329,7 +3292,7 @@ public struct TcpConnection: ~Copyable {
         // Never resend an entire old flight through a newly closed window.
         guard
           publish(
-            f.sequence, f.flags, Array(f.data.prefix(1)), emit, reference: f.reference?.prefix(1))
+            f.sequence, f.flags, flights.data(0, count: 1), emit, reference: f.reference?.prefix(1))
         else { return false }
       } else if !sendDeferred(now, emit) {
         return false
@@ -3358,18 +3321,19 @@ public struct TcpConnection: ~Copyable {
         var offset = 0
         var emitted = false
         var firstCapable = false
-        while offset < f.data.count {
+        let continuation = flights.data(0)
+        while offset < continuation.count {
           guard outputLimit > 0 else {
             flights[0] = f
             ackPending = firstCapable
             return emitted
           }
-          let count = min(outputLimit, f.data.count - offset)
+          let count = min(outputLimit, continuation.count - offset)
           let end = offset + count
           var flags = f.flags
-          if end < f.data.count { flags &= ~1 }
+          if end < continuation.count { flags &= ~1 }
           let sequence = f.sequence &+ UInt32(offset)
-          let chunk = Array(f.data[offset..<end])
+          let chunk = Array(continuation[offset..<end])
           if firstCapableData(seq: sequence, data: chunk) != nil { firstCapable = true }
           guard publish(sequence, flags, chunk, emit) else {
             // A publisher refusal after earlier chunks leaves the marker set;
@@ -3391,7 +3355,7 @@ public struct TcpConnection: ~Copyable {
         ackPending = firstCapable
         return emitted
       }
-      guard let frame = retransmissionFrame(f) else {
+      guard let frame = retransmissionFrame(0) else {
         retransmitNeeded = false
         return pumpTail(at: now, emit: emit)
       }
@@ -3407,11 +3371,11 @@ public struct TcpConnection: ~Copyable {
     // budget as they retransmit, so the same admission math bounds repair
     // and new data. Sequence order is flight order.
     var rackProgress = false
-    for i in flights.indices {
+    var repair = flights.firstLost()
+    while let i = repair {
       let f = flights[i]
-      if !f.lost { continue }
       if f.length > sendAllowance { break }
-      guard let frame = retransmissionFrame(f),
+      guard let frame = retransmissionFrame(i),
         publish(f.sequence, frame.flags, frame.data, emit, reference: frame.reference)
       else { return rackProgress }
       var g = f
@@ -3420,6 +3384,7 @@ public struct TcpConnection: ~Copyable {
       g.deadline = tcpLater(now, rto)
       flights[i] = g
       rackProgress = true
+      repair = flights.firstLost(from: i + 1)
     }
     if rackProgress { return true }
     if let probe = probeDeadline, now >= probe, persist == nil, !flights.isEmpty,
@@ -3431,7 +3396,7 @@ public struct TcpConnection: ~Copyable {
       // force an acknowledgment that feeds RACK.
       probeDeadline = nil
       if output.isEmpty || sendAllowance <= 0 {
-        guard let last = flights.last, let frame = retransmissionFrame(last),
+        guard let last = flights.last, let frame = retransmissionFrame(flights.count - 1),
           publish(last.sequence, frame.flags, frame.data, emit, reference: frame.reference)
         else { return false }
         var g = last
@@ -3454,7 +3419,7 @@ public struct TcpConnection: ~Copyable {
       // cookie options. The original data remains sequence-space committed
       // in the flight and falls back to post-handshake retransmission.
       let frame =
-        synResend ? (flags: f.flags, data: [UInt8](), reference: nil) : retransmissionFrame(f)
+        synResend ? (flags: f.flags, data: [UInt8](), reference: nil) : retransmissionFrame(0)
       guard let frame,
         publish(
           f.sequence, frame.flags, frame.data, emit, omitFastOpen: synResend,

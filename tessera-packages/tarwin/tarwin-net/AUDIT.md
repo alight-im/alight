@@ -407,12 +407,17 @@ the selected packets a tunnel endpoint holds for its application, with
 their offloaded checksums finished in the held bytes, NET-061) and
 `TcpOutput` (`TcpOutputRing`: a stream's untransmitted payload, owned
 bytes in a byte ring and ranges of pinned sources in records, with the
-in-place adoption of a withdrawn source, NET-062).
+in-place adoption of a withdrawn source, NET-062) and `TcpFlights`
+(`TcpFlight`, `TcpFlightRing`: the segments a stream has sent and holds
+until they are acknowledged, with the sequence space outstanding counted,
+selective acknowledgments found by bisection and loss by time decided
+along a list in order of sending, NET-063).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets), the connection (send and
-receive queues), the MPTCP pipe, the Ethernet link and the endpoint
+connections, mailboxes and queued packets), the connection (its receive
+queues and its state machine; the payload it has not sent and the flights
+it has are converted rings it reaches through growing wrappers), the MPTCP pipe, the Ethernet link and the endpoint
 mailboxes (they hold received messages and packets to send through the
 converted rings; the mailbox classes themselves, which own and grow the
 rings' storage, are not converted).

@@ -2044,4 +2044,66 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("firmware tree, per CPU", small: small.perCPU, large: large.perCPU)
     assertFlat("firmware tree, per device", small: small.perDevice, large: large.perDevice)
   }
+
+  /// Section 5.2: writing the ACPI tables costs the same for each CPU and
+  /// each device they describe however many of them the machine has.
+  func testACPITableCostPerItemDoesNotGrowWithTheMachine() throws {
+    func measure(cpus: Int, devices: Int) throws -> (perCPU: Double, perDevice: Double) {
+      let machine = try XCTUnwrap(
+        HostedMachine(cpuCount: cpus, lineCount: 64, counter: .manual(start: 0)))
+      let clusters = cpus / 4
+      for cluster in 0..<clusters {
+        var states = [HostedIdleState.architectural]
+        for depth in 1...7 {
+          let latency = UInt64(depth * 10_000 + cluster)
+          states.append(
+            try XCTUnwrap(
+              HostedIdleState(
+                entryLatency: latency, wakeLatency: latency * 2, minResidency: latency * 10,
+                localTimerStops: depth > 3, losesContext: depth > 5)))
+        }
+        XCTAssertTrue(machine.installIdleStates(states, cpus: cluster * 4..<cluster * 4 + 4))
+      }
+      XCTAssertTrue(machine.installCores(threadsPerCore: 2))
+      XCTAssertTrue(
+        machine.installClusters(
+          try (0..<clusters).map { cluster in
+            HostedClusterDescription(
+              cpus: cluster * 4..<cluster * 4 + 4,
+              points: [
+                try XCTUnwrap(
+                  HostedOperatingPoint(
+                    hz: 1_000_000_000, capacity: UInt32(64 + cluster % 4), powerMicrowatts: 10_000))
+              ], transitionLatency: 50_000)
+          }))
+      let memory = try XCTUnwrap(HostedFirmwareRange(base: 0x1_0000_0000, byteCount: 1 << 32))
+      let reserved = try XCTUnwrap(HostedFirmwareRange(base: 0x1_0000_0000, byteCount: 256 << 20))
+      func board(_ count: Int) throws -> HostedFirmwareDescription {
+        HostedFirmwareDescription(
+          memory: [memory], reserved: [reserved],
+          devices: try (0..<count).map { index in
+            HostedFirmwareDevice(
+              name: "device", compatible: ["tessera,hosted-device"],
+              registers: try XCTUnwrap(
+                HostedFirmwareRange(base: 0x1000_0000 + UInt64(index) << 12, byteCount: 0x1000)),
+              line: index % 64)
+          })
+      }
+      let bare = try board(0)
+      let full = try board(devices)
+      var failures = 0
+      let withoutDevices = nanosPerOperation(3) {
+        if machine.acpiTables(bare, at: reserved.base) == nil { failures += 1 }
+      }
+      let withDevices = nanosPerOperation(3) {
+        if machine.acpiTables(full, at: reserved.base) == nil { failures += 1 }
+      }
+      XCTAssertEqual(failures, 0)
+      return (withoutDevices / Double(cpus), max(0, withDevices - withoutDevices) / Double(devices))
+    }
+    let small = try measure(cpus: 8, devices: 64)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, devices: 8_192)
+    assertFlat("ACPI tables, per CPU", small: small.perCPU, large: large.perCPU)
+    assertFlat("ACPI tables, per device", small: small.perDevice, large: large.perDevice)
+  }
 }

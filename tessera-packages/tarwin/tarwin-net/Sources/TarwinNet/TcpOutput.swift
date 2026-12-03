@@ -20,6 +20,43 @@ public struct TcpReference: Equatable, Sendable {
   }
 }
 
+/// Move `length` bytes of the byte ring `bytes`, whose oldest byte is at
+/// `head`, from the logical offset `from` to `to`. Both ranges lie inside
+/// the ring's length in logical bytes (the caller checked the room). The
+/// ranges may overlap; each byte is copied once.
+func slideRingBytes(
+  _ bytes: UnsafeMutableRawBufferPointer, head: Int, from: Int, to: Int, _ length: Int
+) {
+  guard length > 0, from != to, let base = bytes.baseAddress else { return }
+  let capacity = bytes.count
+  var left = length
+  // Invariant: both ranges lie inside `capacity` logical bytes, so every
+  // chunk below is inside `bytes`, and distinct logical offsets are
+  // distinct bytes. Moving up copies the last chunk first and moving down
+  // the first, so no byte is overwritten before it is read; a chunk and
+  // its target may overlap, which `copyMemory` allows.
+  if to > from {
+    while left > 0 {
+      let s = (head + from + left - 1) % capacity
+      let d = (head + to + left - 1) % capacity
+      let chunk = min(left, min(s + 1, d + 1))
+      base.advanced(by: d + 1 - chunk).copyMemory(
+        from: base.advanced(by: s + 1 - chunk), byteCount: chunk)
+      left -= chunk
+    }
+  } else {
+    var done = 0
+    while left > 0 {
+      let s = (head + from + done) % capacity
+      let d = (head + to + done) % capacity
+      let chunk = min(left, min(capacity - s, capacity - d))
+      base.advanced(by: d).copyMemory(from: base.advanced(by: s), byteCount: chunk)
+      done += chunk
+      left -= chunk
+    }
+  }
+}
+
 /// A stream's payload that has not been transmitted, in order: bytes the
 /// kernel owns and ranges of pinned sources (Tarwin §21.2). The owned bytes
 /// are one byte ring and the ranges one ring of records, both in storage
@@ -219,36 +256,7 @@ public struct TcpOutputRing {
   /// Move `length` owned bytes from the logical offset `from` to `to`.
   /// The ranges may overlap; each byte is copied once.
   private func slide(from: Int, to: Int, _ length: Int) {
-    guard length > 0, from != to, let base = bytes.baseAddress else { return }
-    let capacity = byteCapacity
-    let head = Int(words[4])
-    var left = length
-    // Invariant: both ranges lie inside `byteCapacity` logical bytes
-    // (callers check the room), so every chunk below is inside `bytes`,
-    // and distinct logical offsets are distinct bytes. Moving up copies
-    // the last chunk first and moving down the first, so no byte is
-    // overwritten before it is read; a chunk and its target may overlap,
-    // which `copyMemory` allows.
-    if to > from {
-      while left > 0 {
-        let s = (head + from + left - 1) % capacity
-        let d = (head + to + left - 1) % capacity
-        let chunk = min(left, min(s + 1, d + 1))
-        base.advanced(by: d + 1 - chunk).copyMemory(
-          from: base.advanced(by: s + 1 - chunk), byteCount: chunk)
-        left -= chunk
-      }
-    } else {
-      var done = 0
-      while left > 0 {
-        let s = (head + from + done) % capacity
-        let d = (head + to + done) % capacity
-        let chunk = min(left, min(capacity - s, capacity - d))
-        base.advanced(by: d).copyMemory(from: base.advanced(by: s), byteCount: chunk)
-        done += chunk
-        left -= chunk
-      }
-    }
+    slideRingBytes(bytes, head: Int(words[4]), from: from, to: to, length)
   }
 
   /// Open (`open`) or close a gap in the owned bytes at every queued range
