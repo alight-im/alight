@@ -4,7 +4,7 @@ import TarwinBoot
 import TarwinSecurity
 
 // tarboot as a raw payload for SoC boot chains (Tarwin.md sections 5.2 and
-// 6.2; decisions BO-051, BO-053, BO-054, BO-055, BO-068).
+// 6.2; decisions BO-051, BO-053, BO-054, BO-055, BO-068, BO-080).
 //
 // Order: console; chain declarations; memory; root of trust and entropy;
 // every CPU; platform admission; protected slot selection; signature;
@@ -61,8 +61,6 @@ struct Arena {
     return raw.bindMemory(to: T.self)
   }
 }
-
-typealias PayloadTPM = TPMFIFO<TISWindow>
 
 func physical(_ span: SoCMemorySpan) -> UnsafeRawBufferPointer {
   PhysicalBytes(base: span.base, count: span.length).raw
@@ -190,18 +188,9 @@ public func payloadMain(
   var memoryBytes: UInt64 = 0
   for index in 0..<inventory.bankCount { memoryBytes += banks[index].length }
 
-  guard let tpmWindow = socDeviceWindow(tree, compatible: "tcg,tpm-tis-mmio"),
-    let tpmScratch = arenaState.pointee.bytes(4096),
-    let tpmStorage = arenaState.pointee.array(PayloadTPM.self, 1),
-    let opened = PayloadTPM(
-      registers: TISWindow(base: tpmWindow.base), scratch: tpmScratch, pollLimit: 20_000_000)
-  else { refuseMachine(console, "no TPM 2.0 root of trust") }
-  tpmStorage.initializeElement(at: 0, to: opened)
-  guard let tpm = tpmStorage.baseAddress, startSoCTPM(&tpm.pointee) else {
-    refuseMachine(console, "the TPM did not start")
-  }
+  let root = PayloadRoot.open(tree, console, arenaState)
   var sample = InlineArray<32, UInt8>(repeating: 0)
-  let entropySource = readTPMEntropy32(&tpm.pointee, into: &sample)
+  let entropySource = root.entropy32(into: &sample)
 
   // Section 5.1: every CPU is admitted from its own evidence.
   let processors = admitMachineProcessors(tree, console, arenaState)
@@ -216,11 +205,8 @@ public func payloadMain(
   console.line("tarboot: platform admitted")
 
   // Section 6.5: protected slot selection, with the try already spent.
-  let noAuthorization = UnsafeRawBufferPointer(start: UnsafeRawPointer(tpm), count: 0)
-  guard let slotBytes = SoCProtectedSlotBytes(port: tpm, authorization: noAuthorization),
-    let objects = socBootObjects(tree)
+  guard var store = root.slotStore(), let objects = socBootObjects(tree)
   else { halt(console, "protected slot state or boot objects unavailable") }
-  var store = EncodedProtectedSlotStore(backend: slotBytes)
   let before = store.read()
   // Section 6.2 rule 3: the key combination, which the chain reads from the
   // device's keys (decision BO-078), selects recovery whatever the slot
@@ -237,10 +223,7 @@ public func payloadMain(
   let archive = physical(object.archive)
   let signature = physical(object.signature)
 
-  guard var floorName = socSecurityFloorNVName() else { halt(console, "no counter name") }
-  let securityFloor = withUnsafeBytes(of: &floorName) { name in
-    readTPMSecurityFloor(&tpm.pointee, index: socSecurityFloorNVIndex, name: name)
-  }
+  let securityFloor = root.securityFloor()
 
   // Boot information the kernel receives; preparation fills the rest.
   var info = emptyBootInfo()
@@ -270,7 +253,7 @@ public func payloadMain(
     standardInstallation: false)
   guard let seed = arenaState.pointee.bytes(64) else { halt(console, "out of working memory") }
   for half in 0..<2 {
-    guard readTPMEntropy32(&tpm.pointee, into: &sample) else {
+    guard root.entropy32(into: &sample) else {
       halt(console, "no boot entropy")
     }
     for index in 0..<32 { seed[half * 32 + index] = sample[index] }
@@ -373,7 +356,7 @@ public func payloadMain(
     layout: layout,
     cuts: cuts,
     entropyWord: {
-      guard readTPMEntropy32(&tpm.pointee, into: &sample) else { return nil }
+      guard root.entropy32(into: &sample) else { return nil }
       var word: UInt64 = 0
       for index in 0..<8 { word |= UInt64(sample[index]) << UInt64(8 * index) }
       return word
@@ -407,9 +390,9 @@ public func payloadMain(
       return signer != nil
     },
     measure: { bootSet, configuration in
-      measureSoCBootSet(
-        &tpm.pointee, state: &logState, log: log, bootSet: bootSet,
-        configuration: configuration, developerMode: developerMode)
+      root.measure(
+        state: &logState, log: log, bootSet: bootSet, configuration: configuration,
+        developerMode: developerMode)
     },
     machine: payloadMachine,
     currentTrain: train,
@@ -431,13 +414,7 @@ public func payloadMain(
       return sameSignerClass(kernelSigner, signer)
     },
     afterAdmission: { admission in
-      withUnsafeBytes(of: &floorName) { name in
-        confirmedBootFloorAdvancePermitsBoot(
-          advanceConfirmedBootFloor(
-            for: admission, store: &store, port: &tpm.pointee,
-            index: socSecurityFloorNVIndex, name: name,
-            platformAuthorization: noAuthorization, incrementBudget: 4096))
-      }
+      root.advanceFloor(for: admission, store: &store)
     },
     standardInstallation: { bootIsStandardInstallation(signer: signer) },
     overlayScratch: overlayScratch)
@@ -445,10 +422,7 @@ public func payloadMain(
   guard case .prepared(let boot) = preparation else {
     refusePreparation(console, preparation, &store, selection)
   }
-  // Nothing after tarboot may advance the counter or redefine the indices.
-  guard lockSoCPlatformHierarchy(&tpm.pointee) else {
-    halt(console, "the TPM platform hierarchy could not be closed")
-  }
+  guard root.close() else { halt(console, "the root of trust could not be closed") }
   console.line("tarboot: kernel measured and installed")
 
   // Section 6.6: prove the live entry state, then leave.

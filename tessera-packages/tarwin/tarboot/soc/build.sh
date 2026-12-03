@@ -47,7 +47,7 @@ module Tarboot -no-allocations "$here"/../Sources/Tarboot/*.swift \
   "$here"/../Sources/Tarboot/BootLoader/*.swift "$here"/../Sources/Tarboot/Signing/*.swift
 # shellcheck disable=SC2086
 nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootPayload -c \
-  -o "$out/payload.o" "$here/Runtime.swift" "$here/Console.swift" "$here/Boot.swift" "$here/$arch/Main.swift"
+  -o "$out/payload.o" "$here/Runtime.swift" "$here/Console.swift" "$here/RootOfTrust.swift" "$here/Boot.swift" "$here/$arch/Main.swift"
 # shellcheck disable=SC2086
 clang -target "$asmtriple" $assemble -c "$here/$arch/Entry.S" -o "$out/entry.o"
 ld.lld -pie -z norelro -z max-page-size=4096 --no-dynamic-linker -T "$here/$arch/payload.ld" \

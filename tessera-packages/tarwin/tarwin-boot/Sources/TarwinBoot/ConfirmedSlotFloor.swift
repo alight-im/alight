@@ -19,3 +19,20 @@ public func advanceConfirmedSlotSecurityFloor<P: TpmPort>(
     &port, index: index, name: name, platformAuthorization: platformAuthorization,
     confirmedVersion: version, incrementBudget: incrementBudget, writer: writer)
 }
+
+/// `advanceConfirmedSlotSecurityFloor` where the floor is a monotonic
+/// counter of a SoC secure element (decision BO-080). The counter is read
+/// first: one already at `version` needs no write, and one past it is a
+/// boot set that should have been refused, so nothing is written either.
+///
+/// A false result after an attempted advance does not prove the counter
+/// was unchanged. Read it again before any retry.
+public func advanceConfirmedSlotSecurityFloor<R: SecureElementRegisters>(
+  secureElement element: inout SecureElementMailbox<R>, counter: UInt32, slot: SlotState,
+  authenticated: Bool, version: UInt64
+) -> Bool {
+  guard slot.tries <= 3, slot.confirmed, authenticated,
+    let floor = element.counter(counter), floor <= version
+  else { return false }
+  return floor == version || element.advanceCounter(counter, to: version)
+}
