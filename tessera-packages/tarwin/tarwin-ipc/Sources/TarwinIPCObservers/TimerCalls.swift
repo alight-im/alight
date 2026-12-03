@@ -18,7 +18,9 @@ public protocol TimerCaller {
   ) -> CallResult
   /// Hold the caller's table writer lock, the timer table lock and the clock
   /// across the body. The first operand is the caller process's KOID, the
-  /// last the kernel monotonic time.
+  /// last the kernel Monotonic time. The table itself places a Boottime
+  /// timer on the Boot clock, from the time slept the kernel reports to it
+  /// on resume (`TimerTable.systemSlept(for:)`).
   mutating func withTimers<R>(
     _ body: (UInt64, borrowing HandleTable, inout TimerTable, inout Ports, UInt64) -> R
   ) -> R
@@ -65,9 +67,9 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
     switch number {
     case TarwinCall.timerCreate:
       // Clock must be Monotonic (0) or Boottime (1).
-      guard words[0] <= 1 else { return timerError(1) }
+      guard let clock = TimerClock(rawValue: words[0]) else { return timerError(1) }
       return context.withNewTimer(clock: words[0]) { header, timers, table in
-        guard timers.register(header.pointee.koid) else { return timerError(30) }
+        guard timers.register(header.pointee.koid, clock: clock) else { return timerError(30) }
         switch table.install(header, rights: TarwinRights.defaultCreated) {
         case .installed(let name): return CallResult(first: name)
         default:

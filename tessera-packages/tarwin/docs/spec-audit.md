@@ -140,6 +140,24 @@ an enforcing Secure Boot on aarch64; an ACPI `Thermal` driver exists),
 and the entries the changes of 3050, 3074, 3077 and 3115 wrote in
 sections 20, 5 with 6, 31 and 15, and the change of 3552 in sections 7
 and 25, were read against their sources and stand as written.
+At 3607 section 9 was re-read clause by clause, caller by caller (the
+kernel call context now creates jobs, processes, threads, events,
+channels, ports, device slots and fences as objects and checks the
+`Launch` and `DeviceRoot` resources, but no source constructs the
+resource registry or gives it to the task space; the observer set and
+the in-flight operation set of `tarwin-object` are constructed by
+nothing, the observers in use are those of `tarwin-ipc`, and
+`Object.waitAsync` has no context in the kernel call context; the five
+object types without a creator are unchanged), the changes of 3575 and
+3578 were folded into sections 17 and 29, the record of section 33
+rule 6 was brought up to date (the zero bytes of `TARWIN-CHANGES.md`
+went with the change of 3605), and the entries the changes of 3581 and
+3605 wrote in sections 21 and 26 were read against their sources and
+stand as written.
+The changes of 3610 and 3621 (fuzz harnesses for ACPI
+and PCI configuration space; the Clock, Regulator, Reset and PowerDomain
+driver families with an SCMI driver) landed while this round was
+written and were not read in it.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1126,6 +1144,152 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   §9.5: see §25 (the entitlement functions are not called outside tests).
   §9.6: `SignalObserverSet` (`SignalObservers.swift:85`), one-shot and
   repeating modes (`:4`).
+- Re-read clause by clause at 3607, caller by caller (searches outside
+  tests, benchmarks and `conformance/`; files without a folder are in
+  `tarwin-object/Sources/TarwinObject/`). Since 2481 the kernel call
+  context exists (`tarwin-syscall/providers/Sources/TarwinCallKernel`,
+  with `tarwin-ipc/kernel`, `tarwin-device/kernel` and
+  `tarwin-gpu/gpu-kernel` over it), and it is a second maker of
+  objects beside the hosted kernel. The linked kernel
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel`) still names none
+  of `ObjectHeader`, `HandleTable`, `KoidSource` or `ResourceDirectory`.
+  - §9.1. Headers are now also constructed by the kernel call context:
+    events and event pairs (`TarwinCallKernel/ObjectSpace.swift:232`,
+    `:241`), the root job, jobs and processes (`TaskSpace.swift:146`,
+    `:336`, `:493`), threads (`ThreadSpace.swift:130`), channels and
+    ports (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelChannelSpace.swift:309`,
+    `KernelPortSpace.swift:224`), device slots and register ranges
+    (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceSpace.swift:310`,
+    `:329`) and fences (`tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift:343`).
+    **Gap ("a kernel object identifier ... unique for the boot"):** a
+    `KoidSource` is constructed by the hosted kernel only
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:27`);
+    the spaces above take theirs from whoever composes them, and nothing
+    does outside tests. **Gap ("its signal state and observers"):** the
+    header holds the signal word (`ObjectHeader.swift:39`) and no
+    observers; see §9.6. **Gap ("destruction cancels in-flight
+    operations, which complete with `Cancelled`"):**
+    `ObjectOperationCancellationSet` (`OperationCancellation.swift:83`)
+    is named by no source but its own file. The kernel call context
+    passes the event on instead (`CallMachine.invalidated(process:name:)`,
+    `TarwinCallKernel/CallMachine.swift:68`), and `CallMachine` has no
+    conformer outside tests and the LibTessera target probe; the hosted
+    kernel cancels network operations only
+    (`tarwin-net/Sources/TarwinNet/NetWorker.swift:880`, `:986`).
+  - §9.2. Repeated per type: `TarwinKind.stream` (14), `.wakeLock`
+    (15), `.ring` (29), `.workInterval` (30) and `.performanceSession`
+    (31) are still named by no source but `ObjectKind.swift`, and no
+    source passes those codes as a literal `kind:`. The other types
+    each have a source that names them: 1 to 13 and 16 in the call
+    providers, `tarwin-ipc`, `tarwin-net`, `trfs` and the hosted
+    kernel; 19 to 23 in `tarwin-device`; 24 and 25 in
+    `tarwin-hv/Sources/TarwinHVCalls`; 26 in `tarwin-probe`; 27 in
+    `Resource.swift`, `KernelDeviceContext.swift` and
+    `ProcessCreation.swift`; 28 in `tarwin-ipc/Sources/TarwinIPCChannels`;
+    32 in `tarwin-gpu`. A `VirtualMachine`, `VirtualCpu`, `Probe`,
+    `Interrupt`, `DmaBuffer`, `IommuDomain` or `Resource` header is
+    constructed by no source outside tests, the conformance programs
+    and a driver test tool (`drivers/virtio/Tools/BlockQTest`): those
+    types are checked on handles, and nothing makes the object.
+  - §9.3 rule 1. The expression is `Handle.swift:39` and
+    `HandleTable.swift:299`. The salt gap stands for the hosted kernel
+    (`Kernel.swift:244`, `LaunchExecution.swift:38`, `:231`, the process
+    counter). The kernel call context takes it with the image the
+    machine prepares (`ProcessImage.salt`,
+    `TarwinCallKernel/ProcessCreation.swift:21`, "drawn from the
+    kernel's entropy source"; passed on at `:200`), so the rule holds
+    there when a machine supplies a random byte; no machine exists
+    outside tests. Not in the specification and not in
+    [decisions](decisions.md): an entry whose 36-bit generation is used
+    up is retired and never named again (`HandleTable.swift:404`,
+    `:482`; `Handle.swift:38`), which keeps "never reused" names at the
+    cost of the slot.
+  - §9.3 rule 2. In the kernel call context a handle is resolved by
+    `pinWithinEpoch(name, kind:need:)` with the type and the rights the
+    call needs, and the three errors are told apart (for example
+    `TarwinCallKernel/CallContext.swift:369` to `:374`,
+    `ProcessCreation.swift:89` to `:93`). Not checked call by call
+    here; section 10's entry lists the calls without a provider.
+  - §9.3 rule 3. `JobPolicy.handlesPerProcess` and its default
+    (`JobTree.swift:6`, `:79`), refused above 1,048,576 at `:42` and at
+    `Job.setPolicy` (`tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:68`).
+    The table's storage comes with the prepared image
+    (`ProcessStorage`), so its size is the machine's.
+  - §9.3 rule 4. As recorded.
+  - §9.4. Two more kinds are checked through `ResourceDirectory`:
+    `Launch` at `Process.create`
+    (`TarwinCallKernel/ProcessCreation.swift:96`, `proveLaunch`) and
+    `DeviceRoot` at the device-slot calls
+    (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceSpace.swift:208`);
+    `Power` has an authority type
+    (`tarwin-power/Sources/TarwinPowerPolicy/Authority.swift:11`). That
+    makes six of ten: `Namespace`, `Clock`, `Security` and `Hypervisor`
+    are checked by nothing. **Gap ("Resources are created by the kernel
+    at boot and given to `tessera.init`"):** unchanged, and now with a
+    second half. `ResourceDirectory(slots:)` is called by no source
+    outside tests, `KernelTaskSpace.bind(resources:)`
+    (`TaskSpace.swift:203`) has no caller, so in every composition
+    `Process.create` answers `AccessDenied` (`ProcessCreation.swift:82`:
+    "any resource before the registry is bound"). The protected copy of
+    the same registry (`ProtectedResourceDirectory`,
+    `tarwin-security/Sources/TarwinSecurity/ProtectedRecordTables.swift:391`;
+    `createResource`, `sealResources`,
+    `tarwin-security/security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift:284`,
+    `:292`) records kind, object and rights in gated pages; nothing
+    calls it outside tests, and no source consults both, so which of
+    the two registries answers a check is not composed.
+  - §9.5. The entry above ("not called outside tests") is out of date.
+    The intersection is `ProcessExecution.effectiveEntitlements`
+    (`ProcessExecution.swift:264`), and it is asked at thread creation
+    for `tessera.scheduling.realtime`
+    (`TarwinCallKernel/ThreadSpace.swift:322`), at endpoint creation
+    for the network entitlements
+    (`tarwin-net/Sources/TarwinNet/EndpointCalls.swift:13`,
+    `NetWorker.swift:1288`), at the driver memory calls
+    (`tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift:17`,
+    `:299`, `:1032`) and for Ember
+    (`tarwin-gpu/Sources/TarwinGPU/Context.swift:54`). **Gap:**
+    `TarwinEntitlement.tirDynamic` and `.hypervisor` are named by no
+    source but `Entitlements.swift`: nothing checks "dynamic code
+    (`tessera.tir.dynamic`)" or "virtualization (`tessera.hypervisor`)"
+    at a call (`virtualMachineCreationPermitted`,
+    `tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift:21`,
+    has no caller). `Process.create` narrows the executable's
+    entitlements by a word of the request
+    (`ProcessCreation.swift:202`), which the section does not mention
+    and which can only remove. See §25 for where the executable's set
+    comes from.
+  - §9.6. Two observer sets exist. The one this entry cited,
+    `SignalObserverSet` (`SignalObservers.swift:85`), is constructed
+    only by the coverage tool
+    (`tarwin-object/Sources/TarwinObjectCoverage/Coverage.swift:105`).
+    The one in use is `SignalObservers`
+    (`tarwin-ipc/Sources/TarwinIPCObservers/SignalObservers.swift:42`,
+    "One FIFO beside each observable header", one-shot and repeating,
+    delivered in arming order), held in a `SignalRegistry` that the
+    hosted kernel alone constructs
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:108`);
+    so "Observers are kept in the object" is met by a table keyed by
+    the object, an unrecorded choice. `Object.wait`: the provider is
+    `ObjectWaitCalls`
+    (`tarwin-syscall/providers/Sources/TarwinKernelCalls/ObjectWaitCalls.swift:37`),
+    with contexts in the hosted kernel
+    (`TarwindKernel/Calls.swift:261`) and in the kernel call context
+    (`TarwinCallKernel/CallContext.swift:355`), where sleepers wait on
+    an address queue keyed by the object and are woken on a signal
+    change (`wakeObjectWaiters`). **Gap, `Object.waitAsync` in the
+    kernel call context:** two providers answer call 80,
+    `WaitAsyncCalls` (`tarwin-ipc/Sources/TarwinIPCObservers/WaitAsyncCalls.swift:16`,
+    context `SignalCaller`, implemented by the hosted kernel,
+    `TarwindKernel/TimerIntegration.swift:73`) and
+    `ObjectWaitAsyncCalls`
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/ObjectWaitAsyncCalls.swift:36`,
+    context `ObjectWaitAsyncContext`), and the second has no conformer
+    at all. In the kernel call context a signal change ends at
+    `CallMachine.signalsChanged` (`CallMachine.swift:73`: "deliver its
+    asynchronous observers in arming order"), which nothing implements
+    outside tests.
+  - Status stays Mechanism.
 
 ### §10 System calls — Mechanism
 
@@ -2615,6 +2779,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `Time.realtimeDetails`) by no source.
   - Status changed from Mechanism to Partial: rule 1's class slack and
     rule 2's wake timers are not behind the timer calls in any form.
+- §17.1 at 3575 (AH-044, folded at 3607; read, tests not run). The
+  hosted machine can now be given what a calibration checks against:
+  the frequency firmware reports for the counter, right, wrong or
+  absent; a second reference that wraps, has its own error and takes
+  time to read; a per-CPU counter skew; and a real-time clock in the
+  reset domain that survives resets and soft reboot
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/TimeHardware.swift:14`
+  `HostedReferenceTimer`, `:86` `installTimeHardware`, `:139`
+  `readCounter`, `:212` `passTime`). **Gap that remains:** no source
+  outside `tarwin-arch-hosted` and its tests names any of these, so
+  `BootCounterRate` and the cross-CPU rendezvous of `tarwin-time` are
+  still not run against them, and the calibration gap above stands as
+  written.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -2926,8 +3103,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `MmioRange.map` run from a handle name to the composition's
   `DeviceCallMachine.mapRegisters`
   (`kernel/Tests/TarwinDeviceKernelTests/MmioRangeTests.swift`).
-  Still open: `InterruptsCallContext`,
-  `SlotDomainCallContext`, `FirmwareCallContext`, `DmaCreateContext` and
+  Narrowed by DV-098: the slot object carries its `IommuDomain` and the
+  space pools `DmaBuffer` objects; `KernelDeviceContext` conforms to
+  `SlotDomainCallContext` and `DmaCreateContext`, so
+  `DeviceSlot.iommuDomain` and `DmaBuffer.create` run from a handle name to
+  the composition's `DeviceDmaHardware`, and closing a buffer or revoking
+  the group retires the mappings before unpinning and before reset
+  (`kernel/Tests/TarwinDeviceKernelTests/DmaTests.swift`). The model
+  behind those tests is the test board's, not an IOMMU.
+  Still open: `InterruptsCallContext`, `FirmwareCallContext` and
   `DoorbellCallContext` have no kernel conformer; the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
   `teardown`, `isolate`) is supplied only by the package's tests; no linked kernel
@@ -5134,6 +5318,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   digest of the table before it, and a kernel built from main in that
   interval reports a digest that does not describe the table it serves;
   §29.2's comparison would then judge a train against the wrong value.
+  Closed at 3578 (UP-037, folded at 3607; read, not built): the value
+  is no longer a checked-in file. A build-tool plugin
+  (`tarwin-update/Plugins/CallTableDigest/plugin.swift`, named by the
+  `TarwinUpdate` target, `Package.swift:24`) runs
+  `tarwin-call-table-digest` on `CallNumbers.swift` in every build, and
+  the hasher moved to `TarwinUpdateDigest` so the tool does not depend
+  on the module it generates for; `RunningCallTable.swift` is gone. A
+  freestanding compile has to run the tool itself, as
+  `tests/SoftRebootProbe/build.sh` does. `runningSystemCallTable` is
+  read by `TarwinUpdateAuthority/RunningKernel.swift:78` and the probe
+  train tool only: the gap that no kernel calls `runningSystem` stands,
+  and `tessera/build/tarwin-kernel` does not compile `TarwinUpdate`.
 - §29.1 folded at 3028 (UP-035, the change of 2918; read, tests not
   run). A train downloaded while another waits for its reboot no
   longer has to be refused: `PendingTrainPolicy`
@@ -5739,6 +5935,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     file is the packages' record, not this audit's; both are for its
     writers to repair. The zero bytes make text tools treat the file
     as binary.
+  - Rule 6 at 3607: the zero bytes are gone. The file had them up to
+    sequence 3604 and has none from 3605 (counted at 3575, 3605 and
+    3607); the entry has 9 headings at the same lines and the file is
+    text again. The joined paragraphs of line 51 are still there.
   - Rule 6 cites "the headings of TIR.md section 24.8". `TIR.md` is not
     in the roadmap folder (open question 1), so the five headings the
     checker takes from it (`ChangeLog.swift`, `ChangeLogHeading`)

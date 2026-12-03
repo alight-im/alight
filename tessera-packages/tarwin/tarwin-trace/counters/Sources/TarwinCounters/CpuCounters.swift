@@ -62,19 +62,25 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
 
   mutating func scheduleIn(_ held: CounterSessions.Held, key: UInt64, pin: Bool) {
     let selection = held.selection
-    guard let slot = hardware.claim(selection, busy: busy), slot < 64, slot < hardware.slots,
-      busy & (1 << UInt64(slot)) == 0
-    else {
-      sessions.missed(held.index)
-      sessions.unhold(held.index)
-      return
+    // The unit chooses by event; whether the counter it chose can hold this
+    // session is decided here, and a counter that cannot is passed over
+    // for the unit's next choice. Without an overflow interrupt nothing
+    // samples, and a narrow counter would wrap unseen.
+    var passed = busy
+    var chosen: (slot: UInt8, width: UInt8)?
+    while chosen == nil, let slot = hardware.claim(selection, busy: passed) {
+      guard slot < 64, slot < hardware.slots, passed & (1 << UInt64(slot)) == 0 else { break }
+      let width = hardware.width(slot)
+      if width >= 32 && width <= 64
+        && (hardware.overflowInterrupt || (selection.period == 0 && width >= 64))
+      {
+        chosen = (slot, width)
+      } else {
+        hardware.release(slot)
+        passed |= 1 << UInt64(slot)
+      }
     }
-    let width = hardware.width(slot)
-    // Without an overflow interrupt nothing samples, and a narrow counter
-    // would wrap unseen.
-    if width < 32 || width > 64 || (!hardware.overflowInterrupt && (selection.period != 0 || width < 64))
-    {
-      hardware.release(slot)
+    guard let (slot, width) = chosen else {
       sessions.missed(held.index)
       sessions.unhold(held.index)
       return

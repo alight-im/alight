@@ -15,6 +15,10 @@ public protocol DeviceCallMachine: CallMachine {
   /// the same associated type.
   associatedtype Hardware: DevicePowerHardware & DeviceResetHardware
   associatedtype Teardown: GroupTeardown
+  /// Memory pinning and the translation unit of a group's domain (Tarwin
+  /// §19.4). A machine that names none has no DMA: its slots carry no
+  /// domain.
+  associatedtype Dma: DeviceDmaHardware = NoDeviceDma
 
   /// The filtered configuration space of `node` (Tarwin §19.2), or nil when
   /// the device has none.
@@ -43,14 +47,36 @@ public protocol DeviceCallMachine: CallMachine {
   func isolate(group: UInt64, epoch: UInt64) -> Bool
   /// The teardown of a revoked group: mask and drain its interrupts, revoke
   /// its register mappings, retire its DMA, reset it (Tarwin §19.6 step 1).
+  /// On a machine with DMA, `retireDma` stops the group's devices from
+  /// issuing requests and drains those in flight; the device space then
+  /// retires the domain's mappings through `dma()` before `reset` runs.
   func teardown() -> Teardown
+  /// The DMA hardware, a handle used for one call like the others.
+  func dma() -> Dma
   /// Append a configuration access to the device recordings of its lease
   /// (Tarwin §33). Called outside the device lock.
   func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload)
 }
 
+/// A machine that maps no device registers: every `MmioRange.map` is
+/// refused. A machine that maps them implements both members.
+extension DeviceCallMachine {
+  @_semantics("tarwin.context.any")
+  public var registerPageBytes: UInt64 { 0 }
+  @_semantics("tarwin.context.any")
+  public func mapRegisters(
+    lease: GroupLease, process: UnsafePointer<ObjectHeader>, base: UInt64, bytes: UInt64,
+    cache: DeviceCache
+  ) -> MmioMapOutcome { .unsupported }
+}
+
+extension DeviceCallMachine where Dma == NoDeviceDma {
+  @_semantics("tarwin.context.any")
+  public func dma() -> NoDeviceDma { NoDeviceDma() }
+}
+
 @_semantics("tarwin.context.any")
-private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 5)) }
+func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 5)) }
 
 /// The kernel's side of the `DeviceSlot` providers of TarwinDevice: it
 /// resolves a slot name in the calling process's table inside the object
@@ -61,8 +87,11 @@ private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallS
 ///     DevicePowerCall(devices)
 ///     DeviceResetCall(devices)
 ///     MmioCalls(devices)
+///     SlotDomainCall(devices)
+///     DmaCreateCall(devices)
 ///
-/// The kernel's `CallMachine` routes a `DeviceSlot` to the space: `destroy`
+/// The kernel's `CallMachine` routes a `DeviceSlot`, `MmioRange`,
+/// `IommuDomain` and `DmaBuffer` to the space: `destroy`
 /// to `KernelDeviceSpace.destroy` and `lastHandleClosed` to
 /// `KernelDeviceSpace.lastHandleClosed`. The revocation those queue is
 /// carried out by the next device call and by `settle` from the timer tick.
@@ -93,8 +122,9 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
   public func settle() -> Int {
     guard unsafe devices.pointee.pendingCount != 0 else { return 0 }
     var teardown = calls.machine.teardown()
+    var dma = calls.machine.dma()
     return unsafe devices.pointee.settle(
-      limit: settleLimit, cpu: calls.machine.cpuSlot, teardown: &teardown)
+      limit: settleLimit, cpu: calls.machine.cpuSlot, teardown: &teardown, dma: &dma)
   }
 
   /// Create the `DeviceSlot` of the registry node `node` for a driver
@@ -145,7 +175,8 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
     let job = unsafe calls.process.pointee.job
     var made = unsafe devices.pointee.createSlot(
       authority, node: node, process: process, ownerJob: job,
-      isolate: { machine.isolate(group: $0, epoch: $1) })
+      isolate: { machine.isolate(group: $0, epoch: $1) },
+      geometry: { machine.dma().geometry(group: $0, epoch: $1) })
     if made == .exhausted {
       // The pool may only be waiting for readers to leave: one call starts
       // a grace period, the next ends it.
@@ -153,7 +184,8 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
       unsafe devices.pointee.reclaim()
       unsafe made = devices.pointee.createSlot(
         authority, node: node, process: process, ownerJob: job,
-        isolate: { machine.isolate(group: $0, epoch: $1) })
+        isolate: { machine.isolate(group: $0, epoch: $1) },
+      geometry: { machine.dma().geometry(group: $0, epoch: $1) })
     }
     let slot: Int
     switch made {

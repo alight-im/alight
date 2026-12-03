@@ -1,0 +1,122 @@
+import TarwinArchHostedMachine
+import TarwinCounters
+
+// §28.3 for a whole hosted machine: the session table and one
+// `CpuCounters` per CPU. Each entry point runs on the calling CPU with
+// ordinary interrupts masked, as `CpuCounters` requires; a CPU's counter
+// set is touched by no other host thread.
+
+/// One CPU's counter set. Only the host thread executing for the CPU
+/// reads or writes it.
+final class HostedCpuCounterSet {
+  var counters: CpuCounters<HostedCounterUnit>
+  /// A method of `counters` is running on the CPU.
+  var active = false
+
+  init(machine: HostedMachine, sessions: CounterSessions) {
+    counters = CpuCounters(hardware: HostedCounterUnit(machine: machine), sessions: sessions)
+  }
+}
+
+/// The performance counters of a hosted machine.
+///
+/// The composing kernel calls `switched` at each context switch, `tick`
+/// from its timer tick and `interrupt` from the machine's interrupt
+/// handler for `HostedInterruptSource.performance`, each on the CPU
+/// concerned. `start`, `read` and `stop` are the session calls of the
+/// thread running on the calling CPU.
+public final class HostedCounters: @unchecked Sendable {
+  public typealias SampleSink = @Sendable (_ cpu: Int, _ token: UInt64, _ precise: PreciseSample?) -> Void
+
+  public let machine: HostedMachine
+  public let sessions: CounterSessions
+  private let region: UnsafeMutableRawBufferPointer
+  private let sets: [HostedCpuCounterSet]
+  private let sink: SampleSink
+
+  /// Nil when `capacity` is not one the session table takes. `sample` is
+  /// called on the sampled CPU, inside its profiling interrupt, once for
+  /// every sample of a session with a period.
+  public init?(machine: HostedMachine, capacity: UInt64, sample: @escaping SampleSink) {
+    guard let bytes = CounterSessions.regionBytes(capacity: capacity), bytes <= UInt64(Int.max)
+    else { return nil }
+    let region = UnsafeMutableRawBufferPointer.allocate(byteCount: Int(bytes), alignment: 64)
+    guard let sessions = CounterSessions(region: region, capacity: capacity) else {
+      region.deallocate()
+      return nil
+    }
+    self.machine = machine
+    self.region = region
+    self.sessions = sessions
+    sink = sample
+    sets = (0..<machine.cpuCount).map { _ in HostedCpuCounterSet(machine: machine, sessions: sessions) }
+  }
+
+  deinit { region.deallocate() }
+
+  /// Runs `body` on the calling CPU's counters with ordinary interrupts
+  /// masked. The profiling interrupt is non-maskable, but the hosted CPU
+  /// takes interrupts only at its delivery points and `body` has none, so
+  /// the interrupt never finds the counters held; one pending is delivered
+  /// when the mask is restored. Nil on a thread that executes for no CPU
+  /// and for a sample sink calling back into the counters.
+  private func onCurrent<R>(_ body: (inout CpuCounters<HostedCounterUnit>) -> R) -> R? {
+    guard let cpu = machine.currentCPU else { return nil }
+    let set = sets[cpu]
+    guard !set.active else { return nil }
+    let mask = machine.maskInterrupts()
+    set.active = true
+    let result = body(&set.counters)
+    set.active = false
+    machine.restoreInterrupts(mask)
+    return result
+  }
+
+  /// The context switch on the calling CPU: `thread` of `process` runs
+  /// there from now on (zero and zero for the idle thread).
+  public func switched(thread: UInt64, process: UInt64) {
+    _ = onCurrent { $0.switched(thread: thread, process: process) }
+  }
+
+  /// The calling CPU's timer tick.
+  public func tick() { _ = onCurrent { $0.reap() } }
+
+  /// The calling CPU's profiling interrupt.
+  public func interrupt() {
+    guard let cpu = machine.currentCPU else { return }
+    let set = sets[cpu]
+    guard !set.active else { return }
+    set.active = true
+    set.counters.overflow { token, precise in sink(cpu, token, precise) }
+    set.active = false
+  }
+
+  /// Starts a session; zero when it cannot be started. A system session
+  /// counts on the other CPUs from their next tick or switch.
+  public func start(_ scope: CounterTargetScope, target: UInt64, _ selection: CounterSelection) -> UInt64 {
+    onCurrent { $0.start(scope, target: target, selection) } ?? 0
+  }
+
+  /// The session's count so far, up to date for the calling CPU.
+  public func read(_ token: UInt64) -> UInt64? { onCurrent { $0.read(token) } ?? nil }
+
+  /// Stops a session and returns its total. The CPUs still counting for
+  /// it are told with a remote call and waited for; the calling CPU's
+  /// counters are not held during the wait, so two CPUs stopping sessions
+  /// at once serve each other's calls. Nil when the token names no
+  /// session, or when a CPU that could not run the call (offline, stopped
+  /// or parked) still holds a counter: a later `stop` finishes it.
+  public func stop(_ token: UInt64) -> UInt64? {
+    guard machine.currentCPU != nil else { return nil }
+    if let total = onCurrent({ $0.stop(token, elsewhere: {}) }) ?? nil { return total }
+    guard sessions.isStopping(token) else { return nil }
+    machine.remoteCallAll(wait: true) { [self] _ in tick() }
+    return onCurrent { $0.stop(token, elsewhere: {}) } ?? nil
+  }
+
+  /// Counters of the calling CPU holding a session now.
+  public var scheduledCount: UInt64 { onCurrent { $0.scheduledCount } ?? 0 }
+
+  /// Samples the calling CPU's profiling extension could not record.
+  public var lostSamples: UInt64 { onCurrent { $0.hardware.lostSamples } ?? 0 }
+}

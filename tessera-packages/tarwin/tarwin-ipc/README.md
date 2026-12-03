@@ -151,6 +151,17 @@ nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ServiceContext'
 and a close that crosses CPUs with 16 and with 16,384 other services bound
 with callers blocked on them, and fails when the second costs more.
 
+## Timer objects and system sleep
+
+A timer object is on the clock `Timer.create` names (section 17.1). The kernel
+drives `TimerTable` with Monotonic instants: it programs the CPU timer for
+`nextDeadline` and calls `fireDue` then. On resume from a system sleep it
+calls `systemSlept(for:)` with the time slept before its next `fireDue`, which
+makes every Boot timer whose deadline passed during the sleep due. Before a
+sleep it sets the wake alarm to `nextWakeBoot` (a Boot instant; nil when no
+timer needs the system woken) and refuses the sleep while
+`monotonicWakeSources` is nonzero (decisions IP-071, TS-088).
+
 ## Checking a change
 
 Run the tests of what you changed, with capped parallelism:

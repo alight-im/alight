@@ -104,6 +104,24 @@ final class MmioRangeTests: XCTestCase {
     XCTAssertEqual(host.board.mappings.count, 1)
   }
 
+  func testASpaceWithoutRangeStorageListsNoRegions() {
+    let host = Host(slots: 4, registerRanges: false)
+    XCTAssertTrue(host.plug([card(1, group: 7)]))
+    var driver = DeviceKernel(host, host.process(handles: 8))
+    let slot = driver.slot(host.node(1))
+    let listed = driver.call(TarwinCall.deviceSlotMmioRanges, [slot, Host.userBase, 3])
+    XCTAssertEqual(listed.status, 0)
+    XCTAssertEqual(listed.first, 0)
+    XCTAssertEqual(listed.second, 0)
+    XCTAssertTrue(host.board.mappings.isEmpty)
+    // The slot still works and is torn down whole.
+    XCTAssertEqual(driver.read(slot, 0).status, 0)
+    driver.close(slot)
+    host.settleAll()
+    XCTAssertEqual(host.board.teardown.last, "reset-7")
+    XCTAssertEqual(host.devices.pointee.pendingCount, 0)
+  }
+
   func testTheListingIsAllOrNothing() {
     let host = Host(slots: 4)
     XCTAssertTrue(host.plug([card(1, group: 7)]))
