@@ -94,6 +94,72 @@ final class WalkerTests: XCTestCase {
     XCTAssertTrue(leaf & (1 << 6) == 0)
   }
 
+  func testX64SoftwareManagedAccessStateFaultsBeforeUse() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let pt: UInt64 = 0x13000
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x3456
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    let addresses = [
+      root + index(3) * 8,
+      pdpt + index(2) * 8,
+      pd + index(1) * 8,
+      pt + index(0) * 8,
+    ]
+    _ = memory.store64(addresses[0], x64Entry(pdpt))
+    _ = memory.store64(addresses[1], x64Entry(pd))
+    _ = memory.store64(addresses[2], x64Entry(pt))
+    _ = memory.store64(addresses[3], x64Entry(data))
+
+    let walker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(accessAndDirtyBits: false))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1AccessState(va, .read)))
+
+    // Accessed state is hierarchical on x64: the guest hypervisor's software
+    // walk must mark every table entry before the address can be used.
+    for slot in 0..<3 {
+      _ = memory.store64(addresses[slot], memory.readWord(addresses[slot]) | 1 << 5)
+    }
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1AccessState(va, .read)))
+
+    _ = memory.store64(addresses[3], memory.readWord(addresses[3]) | 1 << 5)
+    guard case .translated = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+      privilege: .user, stage2: stage2, memory: memory)
+    else {
+      XCTFail("a fully accessed read did not translate")
+      return
+    }
+
+    // A write additionally needs the leaf's dirty state when the hardware
+    // update contract is off. Software-state faults never mutate the tables.
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1AccessState(va, .write)))
+    XCTAssertTrue(memory.readWord(addresses[3]) & (1 << 6) == 0)
+    _ = memory.store64(addresses[3], memory.readWord(addresses[3]) | 1 << 6)
+    guard case .translated = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+      privilege: .user, stage2: stage2, memory: memory)
+    else {
+      XCTFail("a fully accessed dirty write did not translate")
+      return
+    }
+  }
+
   private func makeX64LargeLeafWalk(
     _ memory: FlatMemory, root: UInt64, pdpt: UInt64, pd: UInt64, leaf: UInt64, va: UInt64
   ) {
