@@ -80,7 +80,10 @@ the one place the class is chosen:
   mediated client work immediately: a condemned process must not look like
   ordinary runnable level state while teardown is still draining. The bit
   is one-way until the exact removal, because a terminate standing never
-  returns to run. `BlockQosProcessThreading` joins that projection to the
+  returns to run. Fixed-capacity refusal of a new projection sets `didOverflow`
+  as permanent boot-capacity evidence: lifecycle's consumer publication has no
+  failure result, so the fact must not disappear into a dropped Boolean.
+  `BlockQosProcessThreading` joins that projection to the
   composition's atomic execution snapshot (`BlockQosExecutionContext`: the
   running thread's effective class and process identity) and is the
   production `BlockQosThreading` adapter. It reads both sides fresh at every
@@ -93,6 +96,11 @@ wrapping into a low class or faulting submission; the ceiling then applies
 as always. The enforcement path allocates nothing: every answer is a
 function of the machine's state at the moment of submission, and the only
 stateful projection is fixed caller-pinned process-ceiling storage.
+
+`lifecycle-consumer` (`TarwinBlockQosLifecycle`) is the lifecycle-worker edge:
+its fanout consumer publishes each scheduler/I/O policy and exact process
+removal both to this block projection and to the composition's downstream
+lifecycle consumer, normally the shared scheduler/I/O policy projection.
 
 `kernel` (`TarwinBlockQosKernel`) binds that projection to the native
 kernel. `BlockQosKernelExecution` reads the running thread's effective class

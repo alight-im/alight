@@ -223,6 +223,7 @@ final class StandingConsumerTests: XCTestCase {
     XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.interactive, process: 1 << 20))
 
     XCTAssertFalse(unsafe threading.applyStanding(of: process, tasks: fixture.tasks))
+    XCTAssertTrue(threading.didOverflow)
     XCTAssertNil(threading.threadReport())
   }
 }
