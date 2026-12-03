@@ -549,6 +549,25 @@ rows of `decisions.md` were compared by script between 6045 and 6174:
 none was lost, and AH-054 and BO-075 were added. No other change to
 `tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
 between 6046 and 6174.
+At 6370 section 26, last re-read at 2719, was re-read clause by
+clause, caller by caller (no gap closed; new observations: no target
+port programs a cluster frequency, no source enters a system suspend
+state on a target, no network driver takes a wake pattern, and
+`TarwinPower` is linked into the kernel and imported by none of its
+sources). The changes of 6201 (IP-077, the call space), 6210 (ten
+host-suite entries), 6213 (NET-057, the datagram receive forms), 6253
+(LibTessera's timers over the kernel timer space), 6268 (DV-106, the
+classifier of PCI configuration registers, which closes the defect of
+FZ-019 and puts DV-102 and DV-103 back), 6289 (AH-055 and AH-056, the
+hosted machine's confidential guests and nested virtualization) and
+6358 (UP-044, the stop of every process) were folded into sections
+16, 34, 21, 31, 19, 23 and 29. The entries the changes of 6187
+(LD-138, section 7), 6198 (PD-072, section 19) and 6310 (MM-212 to
+MM-214, section 13) wrote were found in place. The rows of
+`decisions.md` were compared by script between 6174 and 6370: none
+was lost and fourteen were added (AH-055, AH-056, DV-102, DV-103,
+DV-106, IP-077, LD-138, MM-212, MM-213, MM-214, NET-057, PD-072,
+UP-043, UP-044); section 38 was recounted.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -583,7 +602,8 @@ removed DV-102 and DV-103, which main at 5363 does not have although
 `TARWIN-CHANGES.md:296` and `tarwin-device/README.md:306` cite them
 (`cairn cat tessera tessera-packages/tarwin/docs/decisions.md --at 5319`
 has both rows). Every other identifier of the file's rows from 5259 to
-5338 is still there (compared by script).
+5338 is still there (compared by script). The change of 6268 put
+DV-102 and DV-103 back; both are rows of the file at 6370.
 The file
 ends with the line "End of the audit."; a copy that does not is cut.
 
@@ -5205,6 +5225,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `Port.cancel` or closes its handle name; the cancelled path is
     tested on the queue alone
     (`PortDeferredWorkTests.testCancelledWorkIsNotCarriedOut`).
+- Folded at 6370 (IP-077, the change of 6201; read, `CallSpaceTests`
+  run: 10 passed), §16.5 with §10.5's `callChannel`. The gap the
+  IP-076 entry above records ("`Channel.call` records … are not
+  parked") has its store: `KernelCallSpace`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelCallSpace.swift:54`)
+  holds a fixed pool of `ChannelCallTable`s bound one per channel end,
+  with a heap keyed by each table's earliest deadline (`nextDeadline`,
+  `:133`); `begin` (`:263`), `activate` (`:291`), `abandon` (`:301`),
+  `match` (`:319`), `cancel` (`:331`), `takeExpired` (`:340`),
+  `takeClosed` (`:350`) and `expire(now:limit:ended:)` (`:367`) are the
+  operations a call path needs. **Gap that stands:** the space is named
+  only by its own tests (`CallSpaceTests.swift`,
+  `CallSpaceBenchmarkTests.swift`); nothing in
+  `tarwin-ipc/kernel/Sources` implements `callChannel` over it, no
+  timer path calls `expire`, and `TarwinIPCKernel` is still not in the
+  linked kernel's module list
+  (`tessera/build/tarwin-kernel/build-kernel.sh:111`–`:157`). §16.5's
+  "the caller blocks until the matching reply, the deadline, or the
+  peer's closure" is therefore still not something a thread of a kernel
+  does.
 
 ### §17 Time and timers — Partial
 
@@ -6868,6 +6908,50 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     reads the model, and the hosted kernel
     (`tessera/build/tarwin-hosted`) does not construct a bridge. The
     model is the hardware half; the status of §19 does not change.
+- Folded at 6370 (DV-106 and the closing of FZ-019, the change of 6268;
+  read, `PciConfigClassification` tests run: 10 passed), §19.2 ("the
+  kernel exposes it **filtered**") and §19.1.
+  - **The defect of FZ-019 is closed.** The entries above ("§19.1 at
+    3633, found by the fuzzer" and "the defect of FZ-019: read again,
+    still present") are superseded. `probePciFunction`
+    (`tarwin-device/Sources/TarwinFirmware/PciEvidence.swift:133`) no
+    longer walks the extended capability list itself: it calls
+    `PciConfigWriteFilter.scanSecurityCapabilities`
+    (`tarwin-device/Sources/TarwinDevice/PciConfigWriteFilter.swift:233`)
+    at `PciEvidence.swift:244`. The scan visits at most 64 capabilities,
+    keeps a bitmap of visited dwords, refuses a next pointer outside
+    `0x100...0xffc` or unaligned, and admits a security capability only
+    through `PciConfigSecurityCapability.init?(kind:offset:)` (`:38`),
+    which refuses an offset above `0xff8`; the `offset + 4` the probe
+    then reads and writes for ACS (`PciEvidence.swift:251`–`:255`) is
+    therefore inside the 4 KiB space. A chain the scan refuses gives
+    `security = nil`, no ACS evidence, and so no filter for the
+    function.
+  - The function's ACS, ATS, PRI and PASID capabilities are now in its
+    evidence (`PciFunctionEvidence.securityCapabilities`,
+    `PciEvidence.swift:89`), which supersedes the sentence of the §19.2
+    entry above that the evidence "carries the place of no ATS, PRI or
+    PASID capability", and `scanSecurityCapabilities` has this caller.
+  - `PciConfigClassifier`
+    (`tarwin-device/Sources/TarwinDevice/PciConfigClassification.swift:33`,
+    `classify` at `:74`) derives a function's writable registers from
+    its configuration space (the command register's bits `0x0557`, the
+    Device Control bits `0x791f`, Device Control 2 `0x041f`, MSI, MSI-X
+    and power management), and
+    `FilteredSlotConfigSpace.init?(classifying:extendedSpace:storage:)`
+    (`:236`) builds the filtered view from it.
+  - **Gap that stands, §19.2.** The only callers of the `classifying:`
+    initializer are tests
+    (`tarwin-device/kernel/Tests/TarwinDeviceKernelTests/Board.swift:242`,
+    `tarwin-device/tests/TarwinDeviceTests/PciConfigClassification.swift:92`).
+    No kernel composition classifies a function it enumerated, so no
+    driver host of a kernel has a filtered configuration space; the
+    part of the §19.2 entry above that says so ("No source outside the
+    tests constructs one") stands with the constructor now present.
+- **The rows DV-102 and DV-103 are back** (the change of 6268;
+  `docs/decisions.md:1867`, `:1868` at 6370). The entry above headed
+  "The decisions are not on main" is superseded, and what it copied
+  from the file at 5319 is now what the rows say.
 
 ### §20 Storage — Partial
 
@@ -7679,6 +7763,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §21.6. No target of the table is measured on a reference machine
     (`tarwin-net/AUDIT.md`: "remains unmeasured on reference
     hardware").
+- Folded at 6370 (NET-057, the change of 6213; read, `MessageRing`
+  tests run: 10 passed), §21.1 and §21.5. The datagram receive path has
+  fixed forms: `MessageRing`
+  (`tarwin-net/Sources/TarwinNet/MessageRing.swift:57`),
+  `DirectReceiveList` (`:268`), `admitMessage` (`:481`),
+  `DatagramGroups` (`Receive.swift:37`), `ReceivePosts` (`:121`) and
+  `DatagramBinding` (`:210`). `tarwin-net/check-kernel-profile.sh` now
+  names 47 of the module's 77 files (it added `Receive` and
+  `MessageRing`), which supersedes the "45 of the module's 76 files"
+  of the entry above. **Gap that stands:** `UdpEndpoint`,
+  `DatagramPeer` and `MessageQueue` are still the growing forms of
+  `LegacyArrayForms.swift` and `UdpMailbox.swift`, 30 files of the
+  module are outside the kernel-profile check, and
+  `tessera/build/tarwin-kernel/README.md:88`–`:90` still names
+  `TarwinNet` as the one module excluded from the linked kernel for
+  failing that compile; nothing of this section runs in a kernel.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -8260,6 +8360,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   nested translation" closure of `Assignment.swift` is still supplied
   by nothing, so what the entries above record of §23.5 stands, with
   the model that closure would drive now present.
+- Folded at 6370 (AH-055 and AH-056, the change of 6289; read,
+  `ConfidentialGuestTests` and `NestedVirtualizationTests` run: 14
+  passed), §23.6. The hosted machine now models both optional
+  features. Confidential guests: `HostedConfidentialGuest`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/ConfidentialGuests.swift:56`)
+  with `populate` (`:132`), `reclaim` (`:165`), `makeCPU(entry:)`
+  (`:183`), `activate` (`:198`), the unit's `makeConfidentialGuest`
+  (`:316`) and `verifyAttestationReport` (`:326`) over a 104-byte
+  `HostedAttestationReport` (`:28`). Nested virtualization, on the
+  model of FEAT_NV2: `setNestedVirtualization(_:registerPage:)`
+  (`Virtualization.swift:707`) redirects the guest's hypervisor
+  registers to a page and its guest entry leaves with
+  `HostedGuestExit.nestedEntry` (`:366`). **Gap that stands:** no
+  source outside `tarwin-arch-hosted` and its tests names
+  `makeConfidentialGuest`, `setNestedVirtualization`, `nestedEntry` or
+  `HostedConfidentialGuest`. `tarwin-hv` still has only the admission
+  of `configuration.nested` and `configuration.confidential`
+  (`tarwin-hv/Sources/TarwinHV/Guest.swift:79`–`:102`): it creates no
+  realm, shadows no control structure, and has no call by which a
+  guest obtains an attestation report (§23.6 rule 2, "with attestation
+  reports available to the guest"). The entry above stands, with a
+  machine the missing code could be tested on.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -9195,6 +9317,112 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     row does not require MONITOR and MWAIT.
   - The four decisions are in `tarwin-power/decisions.md` and not in
     `docs/decisions.md` (§1.4 rule 1; section 38).
+- **Section re-read at 6370** (last at 2719), clause by clause, caller
+  by caller; read, tests not run. Every operation named below was
+  searched for outside `tarwin-power` and outside tests and benchmarks.
+  No gap of the entries above is closed; the status stays Mechanism.
+  - **What changed since 2719.** `tarwin-power/Sources/TarwinPower` is
+    in the linked kernel's module list
+    (`tessera/build/tarwin-kernel/build-kernel.sh:153`), so the module
+    is compiled for the kernel profile and linked. No source of the
+    composition (`tessera/build/tarwin-kernel/Sources/TarwinKernel`)
+    imports it: the kernel that boots names no type of this section.
+    `TarwinPowerPorts`, `TarwinPowerKernel` and `TarwinPowerPolicy`
+    are named outside the package only by the host-suite registry
+    (`conformance/Sources/HostSuites/Registry.swift`).
+  - §26.1 ("Suspend-to-idle … CPUs in their deepest idle state,
+    devices in low-power states, memory in self-refresh, wake on
+    configured interrupts"). `SuspendPlatform` has two kinds of
+    conformer: the conformance guest
+    (`conformance/guest/Sources/GuestCases/Power.swift`,
+    `PowerWake.swift`) and the hosted machine
+    (`tarwin-arch-hosted/.../Suspend.swift`). `planSuspend`,
+    `KernelPowerSpace`, `KernelPowerContext` and `PowerCallMachine`
+    have no caller outside the package. **Gap, new observation:** no
+    source issues PSCI `SYSTEM_SUSPEND` (only the function identifiers
+    are declared,
+    `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCIStart.swift:39`–`:40`),
+    no x64 source enters S0ix or programs a platform's low-power idle,
+    and memory self-refresh exists only in the hosted machine and as
+    `prepareMemorySelfRefresh` of the conformance guest. "Connected
+    standby … on mobile devices": `connectedStandbySupported` has no
+    reader outside the package. "Tarwin does not hibernate": no source
+    writes memory to storage for a power state; conformant by absence.
+  - §26.2 ("interrupts from devices DeviceKit marks wake-capable,
+    timers flagged as wake sources, and network packets matching
+    registered wake patterns"). Timers: the kernel timer space carries
+    the flag and the entitlement (`wakeEntitled`,
+    `tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelRingObjects.swift:146`;
+    `systemSlept(for:)`, `KernelTimerSpace.swift:303`), and neither has
+    a caller in a kernel composition (section 17). Devices: the USB
+    host driver suspends its controller with a wake policy
+    (`drivers/usb/Sources/UsbHostDriver/Driver.swift:385`,
+    `drivers/usb/Sources/UsbHost/Power.swift:272`), which is the one
+    driver-side wake arming under `drivers/`. **Gap, new observation:**
+    `registerPattern` and `WakePattern` are named outside the package
+    only by the conformance guest (`GuestCases/PowerWake.swift`); no
+    source of `drivers/usb-net`, `drivers/virtio`, `tarwin-net` or
+    `tarwin-device` carries a wake pattern to a network device, so
+    "network packets matching registered wake patterns" stops at the
+    registry. `WakeLock` ("each is attributed to its process, and the
+    power service sees who holds what"): `forEachHolder` and
+    `activate(id:` are called outside the package only by the
+    conformance guest; no power service exists to see them
+    (`grantRingPolling` is still only defined, in
+    `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift`).
+  - §26.3 ("the kernel asks DeviceKit to suspend devices in dependency
+    order and resumes them in reverse order"). `SystemShutdown`,
+    `DeviceManagerLink` and `DevicePowerPlane` have one new user
+    outside the package and the conformance guest:
+    `tarwin-update/Sources/TarwinUpdateDevices/DeviceQuiesce.swift`
+    (the soft reboot's quiesce, section 29). The suspend path itself
+    is still driven only by the conformance guest and the hosted
+    machine.
+  - §26.4 rule 1 ("Thermal zones come from firmware tables and from
+    sensor drivers. The kernel's thermal policy caps cluster
+    frequencies, then restricts `Background` and `Utility` work, then
+    caps `UserInitiated`"). `acpiThermalZones`,
+    `acpiThermalTemperature` and `deviceTreeThermalZones` have no
+    caller outside the package. A driver of the Thermal family now
+    exists, `drivers/acpi-thermal` (section 19), which supersedes "no
+    driver of that family under `drivers/`" above; it imports nothing
+    of `TarwinPower`, and no path carries a zone reading from a driver
+    host to the kernel's registry. **Gap, new observation:** the first
+    step of the order has no actuator on a target.
+    `SchedulerFrequencyHardware`
+    (`tarwin-sched/Sources/TarwinSched/FrequencyControl.swift:12`) has
+    one conformer, `HostedFrequencyHardware`
+    (`tarwin-sched/hosted/Sources/TarwinSchedHosted/HostedScheduling.swift:13`);
+    no source programs an operating point on aarch64, x64 or rv64, and
+    `tarwin-power/power-ports` has idle ports only (`ArmIdlePort`,
+    `RvIdlePort`, `X64IdlePort`). `acpiPerformanceStates`,
+    `acpiPerformanceLimit` and `deviceTreeOperatingPoints` have no
+    caller outside the package. `ClusterGovernor` is used outside it
+    by the conformance guest and by
+    `tarwin-sched/hosted/Sources/TarwinSchedHosted/ThermalFrequency.swift`.
+  - §26.4 rule 2 ("Processes see the thermal state (`Nominal`, `Fair`,
+    `Serious`, `Critical`) through LibTessera"). The four names agree:
+    `ThermalLevel` (`tarwin-power/Sources/TarwinPower/Thermal.swift:2`–`:5`)
+    and LibTessera's reader, which accepts `thermalLevel <= 3`
+    (`libtessera/Sources/LibTesseraNative/Power.swift:9`, `:33`). The
+    `PowerPage` it reads is written outside the package by the
+    conformance guest and by `drivers/mac-power`; no kernel
+    composition maps it into a process.
+  - §26.4 rule 3 ("Skin-temperature targets apply to handheld
+    devices, including when they are docked and driving a display").
+    `handheld` and the chassis kind are named outside the package only
+    by the conformance guest (`GuestCases/PowerThermal.swift`); no
+    firmware decoder or DeviceKit source sets a machine's chassis.
+  - §26.5 ("CPU energy from the energy model and its run time per
+    frequency, plus GPU, display and radio energy reported by
+    drivers. The power service exposes it"). `switchCPU`,
+    `bindCounter`, `sampleActiveAccounts`, `CPUEnergyModelSet` and
+    `EnergySource` have no caller outside the package: the scheduler's
+    context switch does not account run time per frequency, no driver
+    reports a component's energy, and there is no power service.
+  - Decisions. `tarwin-power/decisions.md` has 94 rows (PW-001 to
+    PW-094) and `docs/decisions.md` has 48 of them: PW-049 to PW-094
+    are only in the package file (§1.4 rule 1; section 38).
 
 ### §27 Probes — Partial
 
@@ -10294,6 +10522,37 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - UP-043 is a row of `tarwin-update/decisions.md:50` and not of
     `docs/decisions.md`, whose last update row is UP-042 (§1.4 rule 1;
     the count in the section 1 entry was made at 3717).
+- Folded at 6370 (UP-044, the change of 6358; read, `ProcessStopTests`
+  run: 11 passed), §29.3 step 3 ("the kernel stops every process").
+  The step has an implementation of its own: the protocol
+  `SoftRebootProcesses`
+  (`tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:97`) and
+  `SoftRebootJobStop`
+  (`tarwin-update/Sources/TarwinUpdateProcesses/ProcessStop.swift:30`),
+  whose `stopProcesses` (`:55`) freezes the root job through
+  `tarwin-task`'s `JobFreezeController` and whose
+  `resumeProcesses(releaseStop:)` (`:63`) thaws it. `softReboot` runs
+  step 3 in the specification's order (`SoftReboot.swift:263`–`:265`:
+  `quiesceDevices`, `stopProcesses`, `maskInterrupts`, then parking at
+  `:266`). **Gaps:**
+  - `SoftRebootJobStop` is constructed only by the benchmark
+    (`tarwin-update/Sources/tarwin-update-bench/main.swift:1126`,
+    `:1135`) and tests. `JobTable` and `JobFreezeController` are
+    constructed outside tests only by that benchmark and by
+    `conformance/guest/Sources/GuestCases/Limits.swift`; no kernel
+    composition has a job tree to freeze, so no process of a kernel is
+    stopped by this step.
+  - `softReboot` returns `fullRebootRequired(.parking)`,
+    `(.placement)` or `(.bootBlock)` after the stop without calling
+    `resumeProcesses` (`:266`–`:275`); UP-044 leaves the resume to the
+    caller, and the only callers of `resumeProcesses` are the
+    benchmark (`main.swift:1142`) and tests. Which component resumes
+    the processes for the shutdown in order is open question 33.
+- UP-043 is now a row of `docs/decisions.md` (`:1549` at 6370), as is
+  UP-044 (`:1550`); the sentence above that it is only in
+  `tarwin-update/decisions.md` is superseded. Every row of
+  `tarwin-update/decisions.md` is in the central file (compared by
+  script).
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -11230,6 +11489,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and its boot code does not grant the unprivileged mode the counter
   (`CNTKCTL_EL1.EL0VCTEN`, `scounteren.TM`), so the counter has not
   been read from a process on a target.
+- Folded at 6370 (the change of 6253; read, tests not run), the Time
+  row with §17.2.
+  `libtessera/Tests/LibTesseraNativeTests/TimerKernelTests.swift`
+  drives LibTessera's `TimerCalls` over the kernel's own timer space
+  (`TarwinIPCKernel.KernelTimerSpace`), with the test as the clock and
+  as each CPU's timer interrupt. It shows the two sides agree on the
+  call's form. It is a composition made by a test: the linked kernel
+  still does not list `TarwinIPCKernel`, so the gap of the Time row
+  stands.
 
 ### §32 Limits — Partial
 
@@ -11696,6 +11964,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the status: the case runs package code the guest composes, not a
   kernel, and the suite of section 19 still has no run on a booted
   kernel.
+- Folded at 6370 (the change of 6210; read, not run), §34.1. The
+  host-suite registry (`conformance/Sources/HostSuites/Registry.swift`)
+  went from 251 to 261 entries, 95 of them scripts. Added:
+  `fuzz.nvme`, `fuzz.tvmm`, `memory.ports`, `power.hosted-clocks`,
+  `power.ports`, `syscall.streams`, `probe.aarch64.lpa2-translation`,
+  `probe.rv64.shootdown`, `probe.x64.shootdown` and
+  `probe.time.x64-reference-timer`. Checked by script at 6370: every
+  package under `tessera-packages/tarwin` that has a test target is
+  registered, and one probe script is not:
+  `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh` (added by the
+  change of 6310, after the registry's). These are still host suites
+  and probes of package code; the status of the section, no suite run
+  on a booted kernel, does not change.
 
 ### §35 Diagnostics — Partial
 
@@ -11883,6 +12164,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   identifier, is therefore citing a package file or an ambiguous row.
   The records are their writers' to merge; `docs/decisions.md` is not
   this audit's file.
+- **Recounted by script at 6370.** `docs/decisions.md` has 1,841
+  distinct identifiers. 218 decisions of package files are in no row
+  of it: all 55 of `tarwin-panic/decisions.md`, all 20 of
+  `tarwin-sync`, all 3 of `tarwin-task`, 46 of the 94 of
+  `tarwin-power` (PW-049 to PW-094), 39 of the 46 of `tarwin-syscall`,
+  35 of the 60 of `tarwin-trace`, 19 of the 20 of `tarwin-object` and
+  one of the 40 of `tarwin-probe` (PR-046); `tarwin-update` repeats
+  all 44 of its rows centrally. The same four identifiers are on two
+  rows each (AR-045 at `:1305` and `:1307`, EX-106 at `:560` and
+  `:578`, SY-001 at `:259` and `:315`, SY-005 at `:512` and `:514`).
+  The count of 176 above was 3717's.
 
 ## Boundary protocols and what conforms to them
 
@@ -12446,8 +12738,8 @@ is the later reading.
    requests the kernel's block and network paths kept, no rule says
    whether they wait for the next matching driver (and are resubmitted
    to it), or complete, with what status, when there is none.
-   `tarwin-device` chose (DV-103, point 2, a row main no longer has:
-   see section 19) that the manager's kernel path calls `abandon`,
+   `tarwin-device` chose (DV-103, point 2, a row main has again at
+   6370: see section 19) that the manager's kernel path calls `abandon`,
    which completes the kept requests with the data path's unavailable
    error and forgets the group, so a later driver starts with nothing
    to replay. Not changed in the specification: whether a different
@@ -12469,7 +12761,9 @@ is the later reading.
    29). Not changed in the specification: whether such a failure must
    undo the earlier parts of step 3 so that the shutdown of section
    26.3 can run in order, or may reset the machine as it stands, is
-   an addition to §29.3, not a correction.
+   an addition to §29.3, not a correction. UP-044 (at 6370) adds the
+   means, `resumeProcesses`, and leaves the call to whoever asked for
+   the soft reboot; the specification still names no such caller.
 34. Where the slot state is kept on a UEFI machine. §6.5 rule 1 has
    "The slot state in a protected firmware variable (or the SoC's
    equivalent)", and rule 3 keeps the anti-rollback counter "in the
