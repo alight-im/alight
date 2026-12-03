@@ -35,6 +35,20 @@ set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$here/toolchain.sh"
 
+# The run stays in the tree it started on. A tree on a file system that is
+# taken away and mounted again under the run (a Cairn workspace whose daemon
+# restarts) fails every producer reading it at that moment, and such a
+# failure says nothing about the tree: the directory held here stops
+# answering then, and the run ends without a verdict.
+cd "$here"
+tree_held() {
+    ls . >/dev/null 2>&1 && [[ -r $here/boundaries.tsv ]] && return 0
+    echo "run.sh: the source tree went away during the run; nothing it produced or failed to produce since is a verdict" >&2
+    exit 2
+}
+# Every verdict is given here, and only on a tree that was there throughout.
+verdict() { tree_held; "$evaluator" "$@" || status=1; }
+
 record=()
 keep=0
 architectures=()
@@ -117,8 +131,8 @@ boot() {
     # says how far it got.
     [[ $code_status == 0 ]] || echo "$arch $configuration: QEMU ended with status $code_status (124 is the time limit)"
 
-    "$evaluator" evaluate "$arch" "$configuration" "$directory/console.log" "$here/boundaries.tsv" \
-        ${record[@]+"${record[@]}"} || status=1
+    verdict evaluate "$arch" "$configuration" "$directory/console.log" "$here/boundaries.tsv" \
+        ${record[@]+"${record[@]}"}
 }
 
 # Assemble the architecture's signed W0 boot set; false when the tree's
@@ -130,6 +144,7 @@ boot_set() {
     bash "$here/assemble-boot-set.sh" "$arch" "$work/$arch-boot-set" "$tools" \
         >"$work/$arch-boot-set.log" 2>&1 || code=$?
     [[ $code == 0 ]] && return 0
+    tree_held
     rm -rf "$work/$arch-boot-set"
     if [[ $code == 3 ]]; then
         echo "$arch: no kernel image producer"
@@ -141,8 +156,8 @@ boot_set() {
 }
 
 kernel_entry() {  # <architecture> <outcome>
-    "$evaluator" kernel-entry "$1" signed-w0 "$2" "$here/boundaries.tsv" \
-        ${record[@]+"${record[@]}"} || status=1
+    verdict kernel-entry "$1" signed-w0 "$2" "$here/boundaries.tsv" \
+        ${record[@]+"${record[@]}"}
 }
 
 # Boot the signed set through tarboot's kernel-entering diagnostic image. Its
@@ -201,8 +216,8 @@ compose() {
 staged_kernel() {
     local arch=$1 stager line stage=none exceptions=0
     if [[ $composition == kernel-unbuildable ]]; then
-        "$evaluator" staged-kernel "$arch" staged-kernel "$composition" none 0 \
-            "$here/boundaries.tsv" ${record[@]+"${record[@]}"} || status=1
+        verdict staged-kernel "$arch" staged-kernel "$composition" none 0 \
+            "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
         return
     fi
     run swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
@@ -222,12 +237,12 @@ staged_kernel() {
     else
         cat "$work/$arch-staged-kernel.log" >&2
     fi
-    "$evaluator" staged-kernel "$arch" staged-kernel "$composition" "$stage" "$exceptions" \
-        "$here/boundaries.tsv" ${record[@]+"${record[@]}"} || status=1
+    verdict staged-kernel "$arch" staged-kernel "$composition" "$stage" "$exceptions" \
+        "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
 }
 
 tarboot_result() {  # <architecture> <configuration> <build outcome> <console|-> <kernel stage> [--left-memory]
-    "$evaluator" tarboot "${@:1:5}" "$here/boundaries.tsv" ${record[@]+"${record[@]}"} "${@:6}" || status=1
+    verdict tarboot "${@:1:5}" "$here/boundaries.tsv" ${record[@]+"${record[@]}"} "${@:6}"
 }
 
 # Wait for a tarboot image started by its owner's runner (process <runner>,
@@ -487,4 +502,5 @@ for arch in "${architectures[@]}"; do
             done;;
     esac
 done
+tree_held
 exit $status
