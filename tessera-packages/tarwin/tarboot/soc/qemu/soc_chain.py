@@ -6,7 +6,7 @@ describes all of it in the device tree (decisions BO-051, BO-053), on a
 device whose TPM was provisioned at manufacture (BO-054). QEMU's `virt`
 machine only loads a kernel and a tree, so the harness does the rest:
 
-  soc_chain.py provision <swtpm data socket> <active slot: a|b>
+  soc_chain.py provision <swtpm data socket> <active slot: a|b> [soc|uefi]
   soc_chain.py root <BOOT.SIG> <output DER>
   soc_chain.py revocations <year> <month> <week> <output>
   soc_chain.py tree <input dtb> <output dtb> <property>=<value>...
@@ -163,6 +163,7 @@ PLATFORM = 0x4000000C
 SLOT_INDEX, FLOOR_INDEX = 0x01505401, 0x01505402
 PLATFORMCREATE, NO_DA, AUTHREAD = 1 << 30, 1 << 25, 1 << 18
 WRITEALL, AUTHWRITE, PPWRITE, COUNTER = 1 << 12, 1 << 2, 1 << 0, 1 << 4
+WRITE_STCLEAR = 1 << 14
 PASSWORD = struct.pack(">IIHBH", 9, 0x40000009, 0, 0, 0)  # one empty password session
 
 
@@ -191,18 +192,24 @@ def define(tpm, index, attributes, size):
                 + struct.pack(">H", 0) + struct.pack(">H", len(public)) + public)
 
 
-def provision(path, active):
+def provision(path, active, loader="soc"):
+    """Define Tarwin's two NV indices. The counter is written by the platform
+    hierarchy for the raw payload (`soc`), and by its own password until
+    write-locked for the UEFI application (`uefi`): firmware closes the
+    platform hierarchy before it starts one (decision BO-067)."""
     tpm = TPM(path)
     tpm.command(0x8001, 0x144, struct.pack(">H", 0), accept=(0, 0x100))
     define(tpm, SLOT_INDEX, PLATFORMCREATE | NO_DA | AUTHREAD | WRITEALL | AUTHWRITE, 16)
-    define(tpm, FLOOR_INDEX, PLATFORMCREATE | NO_DA | AUTHREAD | COUNTER | PPWRITE, 8)
+    writer = PPWRITE if loader == "soc" else AUTHWRITE | WRITE_STCLEAR
+    define(tpm, FLOOR_INDEX, PLATFORMCREATE | NO_DA | AUTHREAD | COUNTER | writer, 8)
     # Revision 1 slot variable: active slot, three tries each, none confirmed.
     slot = b"TSLT" + bytes([1, 0 if active == "a" else 1, 3, 0, 3, 0, 0, 0])
     slot += struct.pack("<I", zlib.crc32(slot))
     tpm.command(0x8002, 0x137, struct.pack(">II", SLOT_INDEX, SLOT_INDEX) + PASSWORD
                 + struct.pack(">H", 16) + slot + struct.pack(">H", 0))
     # A counter index reads only after its first increment.
-    tpm.command(0x8002, 0x134, struct.pack(">II", PLATFORM, FLOOR_INDEX) + PASSWORD)
+    tpm.command(0x8002, 0x134, struct.pack(
+        ">II", PLATFORM if loader == "soc" else FLOOR_INDEX, FLOOR_INDEX) + PASSWORD)
     tpm.command(0x8001, 0x145, struct.pack(">H", 0))  # orderly shutdown
 
 

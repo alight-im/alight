@@ -204,9 +204,21 @@ public enum FirmwareExit {
     /// Index and SHA-256 Name digest are trusted installation policy, never
     /// archive or ESP input. Missing counters never imply a zero floor.
     @available(macOS 26, *)
-    @unsafe public func securityVersionFloor(index:UInt32,name:UnsafeRawBufferPointer)->UInt64? {
-      guard let locate, let tcg=FirmwareTCG.open(locate) else { return nil }
-      return tcg.securityFloor(index:index,name:name)
+    @unsafe public func securityVersionFloor(
+      index: UInt32, name: UnsafeRawBufferPointer, writer: TPMCounterWriter = .platformHierarchy
+    ) -> UInt64? {
+      guard let locate, let tcg = FirmwareTCG.open(locate) else { return nil }
+      return tcg.securityFloor(index: index, name: name, writer: writer)
+    }
+
+    /// Write-lock an `indexUntilLocked` counter until the TPM restarts, so
+    /// only the loader of each boot can raise it. Use before firmware exit.
+    @available(macOS 26, *)
+    @unsafe public func lockSecurityVersionFloor(index: UInt32, name: UnsafeRawBufferPointer)
+      -> Bool
+    {
+      guard let locate, let tcg = FirmwareTCG.open(locate) else { return false }
+      return tcg.lockFloor(index: index, name: name)
     }
 
     /// Advance only for the independently authenticated, confirmed boot set.
@@ -219,13 +231,14 @@ public enum FirmwareExit {
     @unsafe public func advanceConfirmedSecurityFloor(
       slot: SlotState, authenticated: Bool, version: UInt64, index: UInt32,
       name: UnsafeRawBufferPointer, platformAuthorization: UnsafeRawBufferPointer,
-      incrementBudget: UInt64
+      incrementBudget: UInt64, writer: TPMCounterWriter = .platformHierarchy
     ) -> Bool {
       guard slot.confirmed, slot.tries <= 3, authenticated,
         let locate, let tcg = FirmwareTCG.open(locate) else { return false }
       return tcg.advanceConfirmedFloor(
         slot: slot, authenticated: authenticated, version: version, index: index,
-        name: name, authorization: platformAuthorization, budget: incrementBudget)
+        name: name, authorization: platformAuthorization, budget: incrementBudget,
+        writer: writer)
     }
 
     /// Open the provisioned TPM protected-slot variable as canonical typed

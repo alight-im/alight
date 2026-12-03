@@ -145,6 +145,28 @@ func copied(_ name: some Any, into arena: inout Arena) -> UnsafeRawBufferPointer
 
 @_cdecl("efi_main")
 public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
+  let status = boot(image, system)
+  // Only a boot that did not leave firmware comes back here: say that
+  // tarboot is done before firmware moves to its next boot option.
+  guard let image, let system else { return status }
+  // Whatever firmware starts next must not be able to raise the
+  // anti-rollback counter (decision BO-067). Without a TPM or the index
+  // there is nothing to close.
+  if let firmware = FirmwareBootServices(image: image, system: system),
+    var name = firmwareSecurityFloorNVName()
+  {
+    _ = withUnsafeBytes(of: &name) {
+      firmware.lockSecurityVersionFloor(index: socSecurityFloorNVIndex, name: $0)
+    }
+  }
+  Console(system: system).line("tarboot: stopped")
+  return status
+}
+
+/// The boot sequence. Returns, with the status for firmware, only while boot
+/// services are still up; past ExitBootServices it ends in the kernel or
+/// stops the processor.
+func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
   guard let image, let system, let firmware = FirmwareBootServices(image: image, system: system)
   else { return efiUnsupported }
   let console = Console(system: system)
@@ -159,7 +181,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
     let identify = arena.bytes(8192, alignment: 4096),
     let seedProbe = arena.bytes(64),
     let inventoryScratch = arena.array(FirmwareProcessor.self, 4096),
-    let slotName = socProtectedSlotNVName(), let floorName = socSecurityFloorNVName(),
+    let slotName = socProtectedSlotNVName(), let floorName = firmwareSecurityFloorNVName(),
     let slotNameBytes = copied(slotName, into: &arena),
     let floorNameBytes = copied(floorName, into: &arena)
   else { return efiUnsupported }
@@ -177,8 +199,10 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
   guard let acpi = firmwareACPIVersion(tables, in: snapshot) else {
     return refuseMachine(console, "no ACPI version")
   }
+  // Firmware closed the platform hierarchy before starting this application:
+  // the counter is the index its own password writes (decision BO-067).
   let floor = firmware.securityVersionFloor(
-    index: socSecurityFloorNVIndex, name: floorNameBytes)
+    index: socSecurityFloorNVIndex, name: floorNameBytes, writer: .indexUntilLocked)
   let opened = firmware.protectedSlotStore(
     index: socProtectedSlotNVIndex, name: slotNameBytes, authorization: none)
   let entropy = firmware.readBootSeed(into: seedProbe, scratch: map)
@@ -309,6 +333,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
       securityFloorIndex: socSecurityFloorNVIndex,
       securityFloorName: floorNameBytes,
       platformAuthorization: none,
+      securityFloorWriter: .indexUntilLocked,
       floorIncrementBudget: 4096,
       driverNames: UnsafeBufferPointer(driverName),
       authenticationScratch: scratch,

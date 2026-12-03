@@ -107,3 +107,58 @@ private struct CounterPort: TpmPort {
   let (noRoom, noRoomPort) = run([], password: [UInt8](repeating: 1, count: 34))
   #expect(!noRoom && noRoomPort.commands.isEmpty)
 }
+
+@Test func indexWrittenCounterAdvancesByItsOwnPasswordAndLocks() {
+  let name = (0..<32).map(UInt8.init)
+  func pub(_ attributes: [UInt8]) -> [UInt8] {
+    [128,1,0,0,0,62,0,0,0,0,0,14,1,128,240,1,0,11] + attributes + [0,0,0,8,0,34,0,11] + name
+  }
+  let open = pub([98,4,64,20])
+  let locked = pub([98,4,72,20])
+  let platform = pub([98,4,0,17])
+  func value(_ floor: UInt8) -> [UInt8] {
+    [128,2,0,0,0,29,0,0,0,0,0,0,0,10,0,8,0,0,0,0,0,0,0,floor,0,0,1,0,0]
+  }
+  let success: [UInt8] = [128,2,0,0,0,19,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  func advance(_ replies: [[UInt8]], writer: TPMCounterWriter, password: [UInt8] = [])
+    -> (Bool, [[UInt8]])
+  {
+    var port = CounterPort(replies: replies)
+    let result = name.withUnsafeBytes { n in
+      password.withUnsafeBytes { p in
+        advanceTPMSecurityFloor(
+          &port, index: 0x0180_f001, name: n, platformAuthorization: p,
+          confirmedVersion: 6, incrementBudget: 4, writer: writer)
+      }
+    }
+    return (result, port.commands)
+  }
+  // The index authorizes its own increment; the platform hierarchy is not named.
+  let (ok, commands) = advance([open, value(5), success, open, value(6)], writer: .indexUntilLocked)
+  #expect(ok && commands.count == 5)
+  #expect(commands[2][10..<18] == [1,128,240,1,1,128,240,1])
+  // Each kind of index is refused by a loader expecting the other, and the
+  // index writer takes no platform authorization.
+  #expect(advance([platform], writer: .indexUntilLocked) == (false, [[128,1,0,0,0,14,0,0,1,105,1,128,240,1]]))
+  #expect(!advance([open], writer: .platformHierarchy).0)
+  #expect(advance([], writer: .indexUntilLocked, password: [1]).1.isEmpty)
+
+  func lock(_ replies: [[UInt8]]) -> (Bool, [[UInt8]]) {
+    var port = CounterPort(replies: replies)
+    let result = name.withUnsafeBytes { lockTPMSecurityFloor(&port, index: 0x0180_f001, name: $0) }
+    return (result, port.commands)
+  }
+  let (lockedNow, lockCommands) = lock([open, value(6), success, locked])
+  #expect(lockedNow && lockCommands.count == 4)
+  #expect(lockCommands[2][6..<18] == [0,0,1,56,1,128,240,1,1,128,240,1])
+  // Locked only when the TPM then reports it so; a platform-written counter
+  // has no lock to take.
+  #expect(!lock([open, value(6), success, open]).0)
+  #expect(!lock([open, value(6), []]).0)
+  #expect(lock([platform]) == (false, [[128,1,0,0,0,14,0,0,1,105,1,128,240,1]]))
+  // A locked counter still reads for a caller that pinned the locked Name.
+  var port = CounterPort(replies: [locked, value(6)])
+  #expect(name.withUnsafeBytes {
+    readTPMSecurityFloor(&port, index: 0x0180_f001, name: $0, writer: .indexUntilLocked)
+  } == 6)
+}

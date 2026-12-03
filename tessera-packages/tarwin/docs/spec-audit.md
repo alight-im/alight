@@ -463,8 +463,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   read from the EFI system partition, exits boot services, leaves firmware's
   translation and transfers under section 6.6 to the test kernel, which
   passes the same checks as on the raw payload, twice at different
-  placements. Not run on that path: the composed Tarwin kernel, slot
-  fallback, and firmware that meets section 5.2 by itself.
+  placements. `uefi/qemu/slots.sh` runs section 6.5 on the same path
+  (decision BO-067): tries and fallback to the other slot across the cold
+  restarts tarboot asks firmware for, a confirmed boot raising the TPM
+  counter, a set below the counter refused, recovery from the recovery
+  volume by fallback and by request, and tarboot handing back to firmware
+  when nothing is bootable. Not run on that path: the composed Tarwin
+  kernel, and firmware that meets section 5.2 by itself.
   Gaps: no PE32+ application for x64 or
   rv64; UFS boot storage is not read on UEFI; no raw payload for rv64.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
@@ -2533,10 +2538,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   prepared, and unloads the instance when the last loader holding it is
   closed (`ProtectedLoadTests`, `ProtectedLoadBenchmarks`). It pages an
   image's code in once, when the instance is made, since the hosted loader
-  maps eagerly and keeps the pages resident. Not yet composed: the hosted
-  kernel (`tessera/build/tarwin-hosted`) does not construct the protected
-  data and still uses `HostedImageLoader(space:cache:)`, which maps
-  verified segments without it.
+  maps eagerly and keeps the pages resident. The composition itself is
+  machine-generic and can enter a kernel image: `KernelProtectedData<Port>`
+  (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift`,
+  SE-059) over a `ProtectedMemoryPort`, allocation-free Embedded Swift for
+  the three targets (`security-kernel/check-embedded.sh`);
+  `HostedProtectedData` is that type over the hosted port. Page-in and
+  image naming over it are in
+  `tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel/ProtectedPageIn.swift`
+  (LD-125), and `recordProcess`
+  (`loader-kernel/Sources/TarwinLoaderKernel/ProcessEntitlements.swift`,
+  LD-126) stores the entitlements the loader admitted as the process's
+  protected record and returns the word process creation takes. Not yet
+  composed: no architecture package implements `ProtectedMemoryPort` for
+  real hardware (the x64 PKS and Arm alias primitives exist, the port over
+  them does not), the linked kernel constructs no `KernelProtectedData`,
+  no process-creation path calls `recordProcess`, and the hosted kernel
+  (`tessera/build/tarwin-hosted`) does not construct the protected data
+  and still uses `HostedImageLoader(space:cache:)`, which maps verified
+  segments without it.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
@@ -2689,9 +2709,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-power/Sources/TarwinPowerFirmware`, PW-060 to PW-062), tested
   on encoded trees. Gap: nothing decodes ACPI `_LPI`, `_CST` or thermal
   objects into those values, no kernel composition calls the devicetree
-  decoders with the boot tree, and no architecture port enters a state
-  other than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
-  MWAIT entry with context save and restore are not written).
+  decoders with the boot tree, and the x64 and rv64 ports enter no state
+  other than the architectural wait (SBI `hart_suspend` and MWAIT entry
+  with context save and restore are not written). aarch64 has the entry:
+  PSCI `CPU_SUSPEND` with context save and restore,
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCISuspend.swift`
+  (`ArmPSCIClient.enterIdle`; AA-056;
+  `tests/FirmwareIdleProbe/run.sh`). Gap: no idle loop calls it; the
+  linked kernel still idles in `wfi`.
   The hosted machine does enter states: `installIdleStates`,
   `enterIdleState` and `enterSelectedIdleState` in
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`

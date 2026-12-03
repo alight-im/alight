@@ -1,0 +1,7 @@
+# Composition facts of the firmware-idle probe for tests/check-stack-depth.sh.
+# The probe's EL2 boot code loads SP with its own stack top before any push;
+# the EL3 code before it uses no stack.
+frame el2_start 0
+# The probe starts no thread; the entry it links for one leads to its failure
+# exit, the symbol the link gives tarwin_kernel_thread_exit.
+calls tarwin_aarch64_thread_entry probe_fail

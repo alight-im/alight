@@ -61,6 +61,15 @@ public func socSecurityFloorNVName() -> InlineArray<32, UInt8>? {
   tpmNVIndexName(index: socSecurityFloorNVIndex, attributes: 0x6204_0011, dataBytes: 8)
 }
 
+/// Name of the anti-rollback counter index at `socSecurityFloorNVIndex` on a
+/// machine whose firmware closes the platform hierarchy before the loader
+/// runs: written by its own empty password until write-locked for the boot
+/// (`TPMCounterWriter.indexUntilLocked`, decision BO-067).
+@available(macOS 26, *)
+public func firmwareSecurityFloorNVName() -> InlineArray<32, UInt8>? {
+  tpmNVIndexName(index: socSecurityFloorNVIndex, attributes: 0x6204_4014, dataBytes: 8)
+}
+
 /// Bring the TPM to the started state for this boot. A SoC chain that
 /// measured the payload has already issued TPM2_Startup and the TPM answers
 /// TPM_RC_INITIALIZE; a chain without measurement leaves it to the payload.
