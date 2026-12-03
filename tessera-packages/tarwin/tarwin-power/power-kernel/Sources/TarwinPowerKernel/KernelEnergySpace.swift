@@ -3,8 +3,9 @@ import TarwinSync
 
 /// The process-energy ledger and the kernel object identifiers of its
 /// accounts, in storage the composition pins for the kernel's life. Reached
-/// only through the space, under its lock. `koids` has exactly as many
-/// slots as the ledger has accounts; while an account is open its slot
+/// only through the space, under its lock. The failable initializer accepts
+/// `koids` only when it has exactly as many slots as the ledger has accounts;
+/// while an account is open its slot
 /// holds the koid the composition opened it with, and attribution never
 /// depends on a later process-table lookup.
 // Invariant: the caller's pinning promise above, taken once; the buffer is
@@ -13,7 +14,13 @@ import TarwinSync
 public struct KernelEnergyState: ~Copyable {
   var ledger: EnergyLedger
   let koids: UnsafeMutableBufferPointer<UInt64>
-  public init(ledger: consuming EnergyLedger, koids: UnsafeMutableBufferPointer<UInt64>) {
+  /// Nil unless the attribution table has exactly one slot for every account
+  /// the ledger can hold. A shorter table could otherwise be indexed by a
+  /// valid account slot; a longer one would hide the composition mistake.
+  public init?(
+    ledger: consuming EnergyLedger, koids: UnsafeMutableBufferPointer<UInt64>
+  ) {
+    guard koids.count == ledger.accountCapacity else { return nil }
     self.ledger = ledger
     self.koids = koids
   }
