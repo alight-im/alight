@@ -385,7 +385,7 @@ public final class NetWorker {
   private func captureInTunnel(
     _ egress: NetEgress, koid: UInt64, checksumSeed: Bool
   ) -> TunnelCaptureResult {
-    guard var tunnel = tunnels[koid] else { return .unavailable }
+    guard tunnels[koid] != nil else { return .unavailable }
     var batch = [egress]
     if egress.tcpSegmentSize > 0 {
       // Tunnel endpoints consume real inner IP packets, not a link-layer
@@ -401,20 +401,21 @@ public final class NetWorker {
           flow: egress.flow, background: egress.background, packetMark: egress.packetMark)
       }
     }
-    guard tunnel.canEnqueueAll(batch) else { return .backpressure }
+    guard tunnels[koid]?.canEnqueueAll(batch) == true else { return .backpressure }
     // Room is settled first, so a retried publication never runs the
     // endpoint's filters twice over the same packet.
     let filtered = endpointFilters.chains[koid] != nil
     for packet in batch {
       if filtered, !endpointFilterAdmits(koid, packet.bytes, flow: packet.flow) { continue }
       let segmentedExpansion = batch.count > 1
-      guard tunnel.enqueue(
-        packet,
-        finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
-        finishUdpChecksum: checksumSeed && pump.udpChecksumOffload)
+      // Held where it is: room for the whole batch was settled above.
+      guard
+        tunnels[koid]?.enqueue(
+          packet,
+          finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
+          finishUdpChecksum: checksumSeed && pump.udpChecksumOffload) == true
       else { return .backpressure }
     }
-    tunnels[koid] = tunnel
     markSignalDirty(koid)
     return .captured
   }
@@ -676,6 +677,11 @@ public final class NetWorker {
     guard let tunnel = NetworkTunnel(packetLimit: packetLimit, byteLimit: byteLimit) else {
       return .invalidTuple
     }
+    if tunnels.isEmpty {
+      // No tunnel, so no route: key the selection index afresh.
+      func word() -> UInt64 { UInt64(entropy().0) << 32 | UInt64(entropy().0) }
+      tunnelRoutes = NetworkTunnelTable(key: (word(), word()))
+    }
     endpoints[koid] = .tunnel
     tunnels[koid] = tunnel
     markSignalDirty(koid)
@@ -711,9 +717,9 @@ public final class NetWorker {
   /// values preserve departure time, flow identity and background marking —
   /// ring serialization must not discard that scheduling metadata.
   public func drainTunnel(koid: UInt64, maxPackets: Int) -> [NetEgress]? {
-    guard case .tunnel? = endpoints[koid], var tunnel = tunnels[koid] else { return nil }
-    let out = tunnel.drain(maxPackets: maxPackets)
-    tunnels[koid] = tunnel
+    guard case .tunnel? = endpoints[koid],
+      let out = tunnels[koid]?.drain(maxPackets: maxPackets)
+    else { return nil }
     markSignalDirty(koid)
     return out
   }
@@ -725,12 +731,15 @@ public final class NetWorker {
   /// rules rather than a second, divergent validator here.
   @discardableResult
   public func injectTunnel(koid: UInt64, frame: [UInt8]) -> Bool {
-    guard case .tunnel? = endpoints[koid], var tunnel = tunnels[koid] else { return false }
-    guard tunnel.reserveInjection(bytes: frame.count) else { return false }
+    guard case .tunnel? = endpoints[koid],
+      tunnels[koid]?.reserveInjection(bytes: frame.count) == true
+    else { return false }
     // Queue zero is always inside the registered shape: tunnel injection is
     // software input, and RSS reclassification chooses the logical lane.
-    guard deliver(frame, queue: 0, tunnelSource: koid) else { return false }
-    tunnels[koid] = tunnel
+    guard deliver(frame, queue: 0, tunnelSource: koid) else {
+      tunnels[koid]?.cancelInjection(bytes: frame.count)
+      return false
+    }
     markSignalDirty(koid)
     return true
   }
@@ -3153,9 +3162,8 @@ public final class NetWorker {
       // Leaving RSS staging ends the kernel-memory reservation a tunnel
       // injection made at submission. The frame is now a pass-local copy
       // whose lifetime is bounded by this serialized iteration.
-      if let source = input.tunnel, var tunnel = tunnels[source] {
-        tunnel.completeInjection(bytes: frame.count)
-        tunnels[source] = tunnel
+      if let source = input.tunnel, tunnels[source] != nil {
+        tunnels[source]?.completeInjection(bytes: frame.count)
         markSignalDirty(source)
       }
       // Packet-filter probes are the first network consumer of an ingress

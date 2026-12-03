@@ -151,3 +151,15 @@ extension EnergyLedger {
     }
   }
 }
+
+extension EnergyRunBook {
+  /// `switchCPU` with the validated firmware model.
+  public func switchCPU(
+    _ cpu: Int, at now: UInt64, to next: EnergyAccount?, frequencyHz: UInt64,
+    energyModels: borrowing CPUEnergyModelSet
+  ) -> Bool {
+    switchCPU(cpu, at: now, to: next, frequencyHz: frequencyHz) { index, hz in
+      energyModels.powerMicrowatts(cpu: index, frequencyHz: hz)
+    }
+  }
+}
