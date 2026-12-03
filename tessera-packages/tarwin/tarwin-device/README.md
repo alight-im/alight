@@ -302,6 +302,36 @@ other slots each holding a grant.
 
 `DeviceRestartCoordinator` is the kernel-side ordering machine for Tarwin.md §19.6. The block and network implementations retain the requests; the coordinator proves that outstanding work is preserved, interrupts are quiesced, MMIO is revoked, DMA is retired and the device is reset before a replacement slot is admitted. Every platform step is idempotent and an uncertain result leaves the group fenced at that step for retry. A replacement must present the same IOMMU group and a strictly newer slot epoch. Replay restores ordered block work before network queues resume; only then do user-space streams receive one `OVERRUN` gap. Storage, network, display, audio and input downtimes are measured against their §19.6/DeviceKit budgets without converting a late restart into an application error. Termination and watchdog restarts produce one typed TARWIN-D0002 event; a restart caused by DMA outside the domain produces TARWIN-D0003 with the fenced group and epoch. Surprise removal instead completes every pending operation with `DeviceRemoved` and permanently rejects replacement for that coordinator. The device suite injects an uncertain acknowledgement at each teardown and resume primitive and proves only that primitive is retried: no earlier destructive operation repeats, no replacement is admitted early, and recovery does not become an application error. The data-path replay itself is supplied by `tarwin-block` and `tarwin-net`; physical reset timing remains hardware integration evidence.
 
+Over the native kernel's device space the sequencing is `KernelDeviceRestarts`
+(`tarwin-device/kernel`, DV-102, DV-103): one coordinator per leased group in
+caller-pinned records, found by group or by node through chained indexes. A
+composing kernel:
+
+- conforms a type to `DeviceRestartHardware` (the block, network and stream
+  data paths by group, the clock, the diagnostic and budget sinks);
+- admits every lease from `DeviceCallMachine.slotCreated(lease:koid:)` with
+  `admit(_:koid:budget:hardware:)`; the lease after a failed one is the
+  replacement and its admission replays block requests, resumes network
+  queues and signals the stream gap;
+- returns `RestartTeardown(restarts:inner:hardware:)` from
+  `DeviceCallMachine.teardown()`, so a tracked group's requests are kept
+  before its interrupts are masked and the registry's order then runs;
+- commits reconciliations with
+  `KernelDeviceSpace.commit(restarts:teardown:hardware:)`, which completes a
+  departed device's pending operations with `DeviceRemoved`;
+- calls `poll(limit:hardware:)` from the tick that calls `settle` while
+  `waitingCount` is nonzero (a replacement whose data path was not ready);
+- calls `fail(group:failure:)` for a watchdog declaration or a DMA fault and,
+  for the fault, `KernelDeviceSpace.withdraw(koid:)` with the koid it
+  returns; `abandon(group:hardware:)` when DeviceKit gives the node up, and
+  `release(group:)` before stopping a driver on purpose.
+
+`RestartTests` runs the sequences over the real task, handle and device
+tables; `DeviceSpaceBenchmarkTests` holds a whole restart and a failure
+declaration flat beside 4,000 tracked groups. Limits: nothing composes it
+with `tarwin-block` or `tarwin-net` yet, and no restart time has been
+measured on hardware.
+
 ## Driver rings
 
 A fresh pinned, cache-coherent Memory mapping contains the A.4 ring pair. Initialize it before sharing, then open exactly one lane per direction and role. The mapping is initialized as atomic words and attaches TarwinIPC RingEndpoint directly: that shared implementation owns geometry validation, private cursors, record snapshots and the idle handshake. Use a latched Event so a notification just before sleeping is retained. Any impossible peer cursor poisons the lane. Reattach only to a **new**, quiesced epoch, never reset a live ring. Device-specific records, object grants and process mappings remain the subsystem's responsibility.

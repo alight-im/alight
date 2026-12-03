@@ -76,6 +76,78 @@ final class DeviceSpaceBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large.life, small.life * 4)
   }
 
+  /// Nanoseconds for one whole transparent restart (Tarwin §19.6): the
+  /// lease ends, the data paths keep their requests, the group is torn down,
+  /// the replacement's lease replays them; and for one failure declaration,
+  /// while `population` other groups are tracked by the restart table.
+  private func measureRestart(population: Int) -> (restart: Double, declare: Double) {
+    let host = Host(slots: population + 8, devices: population + 8)
+    host.restartBudget = .storage
+    XCTAssertTrue(
+      host.plug((1...population + 1).map { function(UInt16($0), group: UInt64($0)) }))
+    var driver = DeviceKernel(host, host.process(handles: population + 16))
+    for id in 1...population { _ = driver.slot(host.node(UInt16(id))) }
+    let cycled = host.node(UInt16(population + 1))
+    let group = UInt64(population + 1)
+    var slot = driver.slot(cycled)
+    XCTAssertEqual(host.restarts.pointee.trackedCount, population + 1)
+    let batches = 20
+    let rounds = 500
+    var restart = UInt64.max
+    var declare = UInt64.max
+    for _ in 0..<batches {
+      var start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard driver.call(TarwinCall.handleClose, [slot]).status == 0 else {
+          XCTFail("the close failed")
+          return (.infinity, .infinity)
+        }
+        let made = driver.devices.createSlot(root: driver.root, node: cycled, driver: driver.me)
+        guard made.status == 0 else {
+          XCTFail("the replacement was refused")
+          return (.infinity, .infinity)
+        }
+        slot = made.first
+      }
+      restart = min(restart, Self.nanoseconds() - start)
+      guard host.board.restartReports.count == rounds else {
+        XCTFail("a restart did not replay")
+        return (.infinity, .infinity)
+      }
+      start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard host.restarts.pointee.fail(group: group, failure: .terminated) != 0 else {
+          XCTFail("the group is not tracked")
+          return (.infinity, .infinity)
+        }
+      }
+      declare = min(declare, Self.nanoseconds() - start)
+      host.board.note {
+        $0.teardown.removeAll(keepingCapacity: true)
+        $0.isolated.removeAll(keepingCapacity: true)
+        $0.recorded.removeAll(keepingCapacity: true)
+        $0.diagnostics.removeAll(keepingCapacity: true)
+        $0.restartReports.removeAll(keepingCapacity: true)
+        $0.admissions.removeAll(keepingCapacity: true)
+      }
+    }
+    return (Double(restart) / Double(rounds), Double(declare) / Double(rounds))
+  }
+
+  func testARestartCostsTheSameHoweverManyGroupsAreTracked() {
+    _ = measureRestart(population: 16)
+    let small = measureRestart(population: 16)
+    let large = measureRestart(population: 4_000)
+    print(
+      "KernelDeviceRestarts restart: \(small.restart) ns at 16 groups, \(large.restart) ns at 4000"
+    )
+    print(
+      "KernelDeviceRestarts declare: \(small.declare) ns at 16 groups, \(large.declare) ns at 4000"
+    )
+    XCTAssertLessThan(large.restart, small.restart * 4)
+    XCTAssertLessThan(large.declare, small.declare * 4)
+  }
+
   /// Nanoseconds for one `MmioRange.map`, and for one listing of a slot's
   /// three ranges with the handles closed again, while `population` other
   /// devices with register regions are assigned.

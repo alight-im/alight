@@ -22,7 +22,8 @@ public struct HostedCalibrationPolicy: Sendable {
 public enum HostedTimeFailure: Error, Equatable, Sendable {
   /// The caller executes for no CPU of the machine.
   case notOnCPU
-  /// Firmware reports no frequency for the counter.
+  /// Firmware reports no frequency for the counter and the machine has no
+  /// second reference to measure it against.
   case noReportedFrequency
   /// The second reference could not be read, or cannot be followed.
   case referenceUnreadable
@@ -45,11 +46,11 @@ extension HostedMachine {
     while counter() < end { hostedSpinPause() }
   }
 
-  /// The boot calibration of section 17.1: the counter's frequency as
-  /// firmware reports it, accepted only when the second reference agrees
-  /// over the whole interval the counter may have covered, where the
-  /// machine has a second reference. The frequency is never derived from
-  /// the measurement. Called on the boot CPU before any clock is published.
+  /// The boot calibration of section 17.1 (`calibrateCounter`) on this
+  /// machine's time hardware: the counter's frequency as firmware reports
+  /// it, accepted only when the second reference agrees, where the machine
+  /// has one; measured against that reference where firmware reports
+  /// nothing. Called on the boot CPU before any clock is published.
   ///
   /// `wait` lets that many counter ticks pass; it is called a bounded
   /// number of times, each for less than a wrap of the reference.
@@ -57,55 +58,50 @@ extension HostedMachine {
     policy: HostedCalibrationPolicy = HostedCalibrationPolicy(),
     wait: (UInt64) -> Void
   ) -> Result<UInt64, HostedTimeFailure> {
+    bootCounter(policy: policy, wait: wait).map(\.frequency)
+  }
+
+  /// `bootCounterFrequency` with what stands behind the frequency.
+  public func bootCounter(
+    policy: HostedCalibrationPolicy = HostedCalibrationPolicy(),
+    wait: (UInt64) -> Void
+  ) -> Result<CalibratedCounter, HostedTimeFailure> {
     guard currentCPU != nil else { return .failure(.notOnCPU) }
-    guard let reported = advertisedCounterFrequency else { return .failure(.noReportedFrequency) }
-    guard let timer = referenceTimer else { return .success(reported) }
-    guard policy.minimumNS != 0, policy.tolerancePPM < 1_000_000 else { return .failure(.policy) }
+    let reported = advertisedCounterFrequency
+    let timer = referenceTimer
+    // The wait is counted in counter ticks: at the reported frequency, or,
+    // for a machine that reports none, at the one the host gave it. A wait
+    // is not evidence.
+    let result = withoutActuallyEscaping(wait) { wait in
+      var hardware = Hardware(
+        machine: self, waitFrequency: reported ?? counterFrequency, wait: wait)
+      return calibrateCounter(
+        report: reported.map { .exact($0) } ?? .none,
+        reference: timer.flatMap {
+          ReferenceTimerDescription(frequency: $0.frequency, bits: UInt64($0.bits))
+        },
+        policy: CalibrationPolicy(minimumNS: policy.minimumNS, tolerancePPM: policy.tolerancePPM),
+        hardware: &hardware)
+    }
+    return result.mapError { failure in
+      switch failure {
+      case .noFrequency: .noReportedFrequency
+      case .referenceUnreadable: .referenceUnreadable
+      case .notCorroborated: .notCorroborated
+      case .policy: .policy
+      }
+    }
+  }
+}
 
-    func read() -> (before: UInt64, count: UInt64, after: UInt64)? {
-      guard let before = readCounter(), let count = readReferenceTimer(), let after = readCounter()
-      else { return nil }
-      return (before, count, after)
-    }
-    guard let start = read(),
-      var reference = ReferenceCounter(
-        frequency: timer.frequency, bits: UInt64(timer.bits), first: start.count),
-      let first = CounterCrossStamp(before: start.before, referenceNS: 0, after: start.after)
-    else { return .failure(.referenceUnreadable) }
+private struct Hardware: CalibrationHardware, ~Copyable {
+  let machine: HostedMachine
+  let waitFrequency: UInt64
+  let wait: (UInt64) -> Void
 
-    // A quarter of a wrap between reads, so a read that comes late still
-    // comes before the reference wraps; the step is counted in counter
-    // ticks at the reported frequency, which is all a boot has.
-    let quarterWrap = (reference.wrapNS ?? .max) / 4
-    let stepNS = min(policy.minimumNS, quarterWrap)
-    guard stepNS != 0, let step = deadlineTicks(stepNS, frequency: reported), step != 0 else {
-      return .failure(.referenceUnreadable)
-    }
-    // Twice the reads an honest counter needs, and a few: a counter far
-    // faster than reported ends the loop by the bound, not by the reference.
-    let (reads, overflow) = (policy.minimumNS / stepNS).multipliedReportingOverflow(by: 2)
-    guard !overflow, reads <= 1 << 20 else { return .failure(.policy) }
-    var last = first
-    var remaining = reads + 4
-    while last.referenceNS < policy.minimumNS {
-      guard remaining != 0 else { return .failure(.notCorroborated) }
-      remaining -= 1
-      wait(step)
-      guard let next = read(), let ns = reference.advance(to: next.count),
-        let stamp = CounterCrossStamp(before: next.before, referenceNS: ns, after: next.after)
-      else { return .failure(.referenceUnreadable) }
-      last = stamp
-    }
-    // The reference resolves one count at each end; the rest of the budget
-    // is the tolerance over the time compared.
-    let (scaled, scaledOverflow) = last.referenceNS.multipliedReportingOverflow(by: policy.tolerancePPM)
-    guard !scaledOverflow else { return .failure(.policy) }
-    let budget = scaled / 1_000_000 + 2 * reference.resolutionNS
-    guard
-      let rate = BootCounterRate(
-        advertisedHz: reported, first: first, last: last, minimumNS: policy.minimumNS,
-        maximumErrorNS: budget)
-    else { return .failure(.notCorroborated) }
-    return .success(rate.frequency)
+  mutating func readCounter() -> UInt64? { machine.readCounter() }
+  mutating func readReference() -> UInt64? { machine.readReferenceTimer() }
+  mutating func wait(nanoseconds: UInt64) {
+    if let ticks = deadlineTicks(nanoseconds, frequency: waitFrequency), ticks != 0 { wait(ticks) }
   }
 }

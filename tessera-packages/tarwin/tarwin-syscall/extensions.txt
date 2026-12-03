@@ -47,3 +47,11 @@ Fence.signal
 @0x10200
 Process.create
 Process.start
+# §31 (LibTessera §16): the device end of a Stream, held by the service or
+# driver producing or consuming its data
+@0x10300
+Stream.create
+Stream.next
+Stream.complete
+Stream.lost
+Stream.configure

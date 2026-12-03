@@ -5,6 +5,7 @@ import HypervisorFuzz
 import ImageFuzz
 import InputFuzz
 import NetFuzz
+import NvmeFuzz
 import RingPeerFuzz
 import HardeningFuzz
 import PanicFuzz
@@ -24,5 +25,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(UpdateFuzz.self), FuzzDriver(AcpiFuzz.self), FuzzDriver(PciConfigFuzz.self),
     FuzzDriver(HidFuzz.self), FuzzDriver(InputRingFuzz.self), FuzzDriver(VirtioGuestFuzz.self),
     FuzzDriver(UsbDescriptorFuzz.self), FuzzDriver(UsbStorageFuzz.self), FuzzDriver(UsbNetBlocksFuzz.self),
+    FuzzDriver(NvmeControllerFuzz.self),
   ]
 }

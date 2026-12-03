@@ -66,11 +66,37 @@ final class HostedTimekeeperTests: XCTestCase {
     XCTAssertEqual(try boot(alone).get().frequency, 990_000_000)
   }
 
-  func testAMachineWhoseFirmwareReportsNoFrequencyHasNoClock() throws {
-    let timer = try XCTUnwrap(HostedReferenceTimer(frequency: 1_000_000))
-    let machine = try makeMachine(
-      HostedTimeHardware(advertisedCounterFrequency: nil, reference: timer))
-    XCTAssertEqual(failure(boot(machine)), .noReportedFrequency)
+  func testAMachineWhoseFirmwareReportsNoFrequencyIsMeasuredAgainstItsSecondReference() throws {
+    // Nothing reported and nothing to measure against: no clock.
+    let alone = try makeMachine(HostedTimeHardware(advertisedCounterFrequency: nil))
+    XCTAssertEqual(failure(boot(alone)), .noReportedFrequency)
+
+    // With a second reference the counter is measured against it, and the
+    // clocks then count the counter as closely as the reference allowed.
+    let policy = HostedCalibrationPolicy()
+    for error in [0 as Int64, 200_000, -200_000] {
+      let timer = try XCTUnwrap(
+        HostedReferenceTimer(frequency: 3_579_545, bits: 24, errorPartsPerBillion: error, readTicks: 900))
+      let machine = try makeMachine(
+        HostedTimeHardware(advertisedCounterFrequency: nil, reference: timer))
+      let found = try XCTUnwrap(
+        machine.run(cpu: 0) { machine.bootCounter(wait: { machine.advanceCounter(by: $0) }) }
+      ).get()
+      guard case .measured = found.evidence else { return XCTFail("\(found.evidence)") }
+      let truth = machine.counterFrequency
+      let off = (found.frequency > truth ? found.frequency - truth : truth - found.frequency)
+      XCTAssertLessThanOrEqual(
+        off * 1_000_000 / truth, policy.tolerancePPM + UInt64(error.magnitude) / 1_000,
+        "reference off by \(error) ppb")
+      let keeper = try boot(machine).get()
+      machine.run(cpu: 0) {
+        let first = keeper.now()
+        machine.advanceCounter(by: 100 * second)
+        let passed = (keeper.now()?.monotonic ?? 0) - (first?.monotonic ?? 0)
+        let wrong = passed > 100 * second ? passed - 100 * second : 100 * second - passed
+        XCTAssertLessThanOrEqual(wrong, 100 * second / 1_000_000 * (policy.tolerancePPM + 200))
+      }
+    }
   }
 
   func testAReferenceWithinToleranceCorroboratesAndOneFarOffDoesNot() throws {

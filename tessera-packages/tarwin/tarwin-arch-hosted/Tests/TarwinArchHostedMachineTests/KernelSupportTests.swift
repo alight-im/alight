@@ -334,6 +334,18 @@ final class ContextTests: XCTestCase {
   }
 }
 
+/// The members of tarwin-syscall's `UserCopyPrimitive`, which the port
+/// matches without importing it.
+protocol UserCopyPrimitiveShape {
+  func loadUserByte(from address: UInt64) -> UInt8?
+  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool
+  func loadUserWord(from address: UInt64) -> UInt64?
+  func storeUserWord(_ value: UInt64, to address: UInt64) -> Bool
+  func loadUserBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool
+  func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool
+}
+extension HostedUserCopy: UserCopyPrimitiveShape {}
+
 final class UserAccessTests: XCTestCase {
   private func pages(_ count: Int) -> UnsafeMutableRawPointer {
     let page = hostPageBytes()
@@ -399,6 +411,82 @@ final class UserAccessTests: XCTestCase {
     }
     let other = try XCTUnwrap(HostedMachine(cpuCount: 1))
     other.run(cpu: 0) { XCTAssertFalse(other.activate(space), "a space belongs to its machine") }
+  }
+
+  /// The bulk members of the system-call layer's boundary do what its
+  /// single accesses do, byte for byte, at every alignment and across
+  /// pages, and fail where they fail.
+  func testBulkBoundaryCopiesAgreeWithSingleAccesses() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let space = HostedAddressSpace(machine: machine)
+    let page = UInt64(space.pageBytes)
+    let memory = pages(4)
+    defer { memory.deallocate() }
+    let base: UInt64 = 0x40000
+    XCTAssertTrue(space.map(UInt(base), host: memory, pageCount: 3, access: [.read, .write]))
+    XCTAssertTrue(
+      space.map(UInt(base + 3 * page), host: memory + 3 * Int(page), pageCount: 1, access: [.read]))
+    let copy = HostedUserCopy(machine: machine)
+    func viaSingles(_ address: UInt64, _ count: Int) -> [UInt8]? {
+      var bytes: [UInt8] = []
+      for index in 0..<count {
+        guard let byte = copy.loadUserByte(from: address + UInt64(index)) else { return nil }
+        bytes.append(byte)
+      }
+      return bytes
+    }
+    var empty = [UInt8]()
+    XCTAssertFalse(
+      [1 as UInt8].withUnsafeBytes { copy.storeUserBytes($0, to: base) }, "no CPU")
+    machine.run(cpu: 0) {
+      XCTAssertTrue(machine.activate(space))
+      for (start, count) in [
+        (base, 1), (base + 1, 7), (base + 5, 16), (base + page - 3, 9), (base + 8, Int(page)),
+        (base + page - 1, Int(page) + 2), (base, 3 * Int(page)),
+      ] {
+        let source = (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ Int(start)) }
+        XCTAssertTrue(source.withUnsafeBytes { copy.storeUserBytes($0, to: start) })
+        XCTAssertEqual(viaSingles(start, count), source)
+        var back = [UInt8](repeating: 0, count: count)
+        XCTAssertTrue(back.withUnsafeMutableBytes { copy.loadUserBytes(from: start, into: $0) })
+        XCTAssertEqual(back, source)
+      }
+      // Nothing to copy succeeds anywhere, as the single accesses never run.
+      XCTAssertTrue(empty.withUnsafeMutableBytes { copy.loadUserBytes(from: 0, into: $0) })
+      XCTAssertTrue(empty.withUnsafeBytes { copy.storeUserBytes($0, to: 0) })
+
+      // A load that reaches the read-only page succeeds; one that runs off
+      // the mapping, out of the user half or around the address space fails.
+      var back = [UInt8](repeating: 0, count: 64)
+      XCTAssertTrue(back.withUnsafeMutableBytes { copy.loadUserBytes(from: base + 3 * page - 32, into: $0) })
+      XCTAssertFalse(back.withUnsafeMutableBytes { copy.loadUserBytes(from: base + 4 * page - 32, into: $0) })
+      XCTAssertFalse(back.withUnsafeMutableBytes { copy.loadUserBytes(from: base - 1, into: $0) })
+      XCTAssertFalse(
+        back.withUnsafeMutableBytes {
+          copy.loadUserBytes(from: UInt64(HostedAddressSpace.userLimit) - 8, into: $0)
+        })
+      XCTAssertFalse(back.withUnsafeMutableBytes { copy.loadUserBytes(from: UInt64.max - 8, into: $0) })
+
+      // A store that reaches the read-only page fails there: the page
+      // before it was written, as by a hardware copy, and the read-only
+      // page was not.
+      let before = viaSingles(base + 3 * page, 32)
+      let source = [UInt8](repeating: 0xEE, count: 64)
+      XCTAssertFalse(source.withUnsafeBytes { copy.storeUserBytes($0, to: base + 3 * page - 32) })
+      XCTAssertEqual(viaSingles(base + 3 * page - 32, 32), [UInt8](repeating: 0xEE, count: 32))
+      XCTAssertEqual(viaSingles(base + 3 * page, 32), before)
+      // The all-or-nothing store leaves the writable page alone too.
+      let other = [UInt8](repeating: 0x11, count: 64)
+      XCTAssertFalse(other.withUnsafeBytes { copy.copyOut($0, to: base + 3 * page - 32) })
+      XCTAssertEqual(viaSingles(base + 3 * page - 32, 32), [UInt8](repeating: 0xEE, count: 32))
+
+      // Protection changes are seen by the next copy.
+      XCTAssertNotNil(space.unmap(UInt(base + page), pageCount: 1))
+      XCTAssertFalse(back.withUnsafeMutableBytes { copy.loadUserBytes(from: base + page - 8, into: $0) })
+      XCTAssertFalse(source.withUnsafeBytes { copy.storeUserBytes($0, to: base + page - 8) })
+      machine.activate(nil)
+      XCTAssertFalse(back.withUnsafeMutableBytes { copy.loadUserBytes(from: base, into: $0) })
+    }
   }
 
   func testSpacesAreIsolatedAndSwitchingKeepsCachedTranslations() throws {

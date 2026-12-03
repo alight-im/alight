@@ -74,6 +74,16 @@ public protocol DeviceCallMachine: CallMachine {
   /// Append a configuration access to the device recordings of its lease
   /// (Tarwin §33). Called outside the device lock.
   func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload)
+  /// A slot object now stands for `lease`; `koid` is the object's. A
+  /// machine with transparent driver restart (Tarwin §19.6) admits the
+  /// lease to its `KernelDeviceRestarts` here. Called outside the device
+  /// lock, before the creator's handle is installed.
+  func slotCreated(lease: GroupLease, koid: UInt64)
+}
+
+extension DeviceCallMachine {
+  @_semantics("tarwin.context.any")
+  public func slotCreated(lease: GroupLease, koid: UInt64) {}
 }
 
 /// A machine that maps no device registers: every `MmioRange.map` is
@@ -230,6 +240,9 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
     case .refused: return failure(22)
     }
     let header = unsafe devices.pointee.header(of: slot)
+    if let lease = unsafe devices.pointee.lease(of: header) {
+      unsafe machine.slotCreated(lease: lease, koid: header.pointee.koid)
+    }
     let result = calls.withWriter { table, lifecycle -> CallResult in
       let result: CallResult
       switch unsafe table.install(header, rights: KernelDeviceSpace.slotRights) {
