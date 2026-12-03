@@ -3749,10 +3749,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   an x64 host's own CPU under KVM: the model has a mitigation-table row,
   admission refuses it without index masking, a bounds-check-bypass attack
   recovers a secret through an unmasked table read and nothing through the
-  masked one. One model per run (observed here: Intel family 6 model 94);
-  no run on any other supported model, none on aarch64 or rv64, and no
-  attack on the branch-target, return, store-bypass or sibling-thread
-  classes. When the control attack is not observable the case is `not-run`.
+  masked one, and (SE-062) a branch-target injection across a switch
+  recovers a secret from a victim whose switch did nothing and nothing from
+  one whose switch wrote the prediction barrier. One model per run
+  (observed here: Intel family 6 model 94: 16 of 16 bytes without the
+  barrier, none with it); no run on any other supported model, none on
+  aarch64 or rv64, and no attack on the user-to-kernel, return,
+  store-bypass, guest or sibling-thread classes. When a control attack is
+  not observable the case is `not-run`. **Gap:** under KVM on that machine
+  a write of zero to `IA32_PRED_CMD` ends the attack as the barrier does
+  (the row is `not-attributed`), so the barrier bit has not been told apart
+  from the hypervisor exit that carries it; and attacker and victim are two
+  uses of one branch in one guest, not two processes switched by the
+  kernel.
 - Gaps: no kernel path yet keeps its state in the protected records of
   §25.2: process start does not allocate a code-signing or entitlement
   record, and `tarwin-object`'s `ResourceDirectory` and entitlement masks

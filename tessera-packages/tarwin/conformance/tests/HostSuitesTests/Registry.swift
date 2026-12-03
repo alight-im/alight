@@ -62,15 +62,22 @@ private func tarwinRoot() -> URL {
       let script = root.appendingPathComponent(path)
       #expect(FileManager.default.fileExists(atPath: script.path), Comment(rawValue: entry.id))
       let text = try String(contentsOf: script, encoding: .utf8)
-      #expect(text.hasPrefix("#!/bin/sh\n"), Comment(rawValue: entry.id))
-      #expect(text.contains("nice"), Comment(rawValue: entry.id))
+      if path.hasPrefix("conformance/") {
+        // The harness's own scripts are POSIX shell and lower the priority
+        // of what they build and run themselves.
+        #expect(text.hasPrefix("#!/bin/sh\n"), Comment(rawValue: entry.id))
+        #expect(text.contains("nice"), Comment(rawValue: entry.id))
+      } else {
+        // A package's probe names its shell; the runner lowers its priority.
+        #expect(text.hasPrefix("#!"), Comment(rawValue: entry.id))
+      }
     }
   }
 }
 
 @Test func qemuIntegrationScriptsAreRegisteredAsScriptsNotSwiftFilters() {
   let scripts = hostSuiteEntries.filter {
-    if case .script = $0.execution { return true }
+    if case .script(let path) = $0.execution { return path.hasPrefix("conformance/") }
     return false
   }
   #expect(Set(scripts.map(\.id)) == [
@@ -232,4 +239,73 @@ private func tarwinRoot() -> URL {
   #expect(swiftTestHasSkippedTests(in: "Test Case '-[FATTests.Volume testExternal]' skipped (0.001 seconds)."))
   #expect(!swiftTestHasSkippedTests(in: "✔ Test run with 2 tests in 0 suites passed after 0.1 seconds."))
   #expect(!swiftTestHasSkippedTests(in: "✔ Test logFilterSkipsWork() passed after 0.001 seconds."))
+}
+
+// A package's on-target probe is a `run.sh` beside its sources under the
+// package's test folder. Every one is an entry of its own, or is run by a
+// conformance script that is, so a probe a package adds cannot stay outside
+// the runner.
+@Test func registryCoversEveryOnTargetProbeScript() throws {
+  let root = tarwinRoot()
+  var wired: Set<String> = []
+  for entry in hostSuiteEntries {
+    guard case .script(let path) = entry.execution else { continue }
+    wired.insert(path)
+    guard path.hasPrefix("conformance/") else { continue }
+    // What a conformance script runs is wired through it.
+    let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    let expression = try NSRegularExpression(pattern: "([A-Za-z0-9-]+/[Tt]ests/[A-Za-z0-9]+)(/run\\.sh)?")
+    for match in expression.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) {
+      guard let range = Range(match.range(at: 1), in: text) else { continue }
+      wired.insert(String(text[range]) + "/run.sh")
+    }
+  }
+  var missing: [String] = []
+  guard
+    let enumerator = FileManager.default.enumerator(
+      at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+  else {
+    Issue.record("cannot enumerate tarwin packages")
+    return
+  }
+  for case let script as URL in enumerator where script.lastPathComponent == "run.sh" {
+    let path = script.path.replacingOccurrences(of: root.path + "/", with: "")
+    let folders = path.split(separator: "/").dropLast(2)
+    guard !path.hasPrefix("conformance/"), let folder = folders.last,
+      folder == "tests" || folder == "Tests"
+    else { continue }
+    if !wired.contains(path) { missing.append(path) }
+  }
+  #expect(missing.isEmpty, Comment(rawValue: missing.sorted().joined(separator: ",")))
+}
+
+@Test func scriptShellFollowsTheScriptsFirstLine() {
+  #expect(hostScriptShell(firstLine: "#!/bin/sh") == "sh")
+  #expect(hostScriptShell(firstLine: "#!/bin/bash") == "bash")
+  #expect(hostScriptShell(firstLine: "#!/usr/bin/env bash") == "bash")
+  #expect(hostScriptShell(firstLine: "#! /usr/bin/env -S bash -eu") == "bash")
+  #expect(hostScriptShell(firstLine: "set -eu") == "sh")
+  #expect(hostScriptShell(firstLine: "#!/opt/tools/bashful") == "sh")
+  #expect(hostScriptShell(firstLine: "") == "sh")
+}
+
+@Test func packageProbesAreScriptEntriesOfTheirOwnPackage() {
+  for entry in hostSuiteEntries {
+    guard case .script(let path) = entry.execution, !path.hasPrefix("conformance/") else { continue }
+    #expect(path.hasSuffix("/run.sh"), Comment(rawValue: entry.id))
+    #expect(entry.packagePath != "conformance", Comment(rawValue: entry.id))
+  }
+}
+
+@Test func scriptEnvironmentIsWhatTheScriptRefusesToRunWithout() {
+  let text = """
+    #!/bin/sh
+    swiftc=${TOOL:?set TOOL}
+    arch=${1:?architecture}
+    out=${OUT:-build}
+    fw="${FIRMWARE_DIR?}" again=${TOOL:?}
+    echo "${plain} $HOME ${#TOOL}"
+    """
+  #expect(hostScriptRequiredEnvironment(text) == ["TOOL", "FIRMWARE_DIR"])
+  #expect(hostScriptRequiredEnvironment("echo ${").isEmpty)
 }

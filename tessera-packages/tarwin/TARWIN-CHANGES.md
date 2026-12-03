@@ -218,3 +218,12 @@ ree range of 16 and add it to this paragraph's successor.
 **Kernel MMIO ranges:** `TarwinDeviceKernel` now publishes a slot's register regions (decision DV-097). A slot object carries one `MmioRange` object per enumerated region; `DeviceSlot.mmioRanges` installs handles to them and `MmioRange.map` maps part of one into the calling driver through the composition's `DeviceCallMachine.mapRegisters`, under the device lock so that group revocation removes the mapping or the call is refused. A range handle that outlives its slot answers `DeviceLost`. `KernelDeviceSpace.init` takes a new `rangeHeaders` slab, and `DeviceCallMachine` gained `registerPageBytes` and `mapRegisters`. In `TarwinDevice`, `SlotMmioInventory` holds its ranges inline and the two MMIO queries have entry points that take a handle table directly. The interrupt, DMA, domain, doorbell and firmware operations still have no kernel context.
 
 **CPU energy model from the devicetree:** `TarwinPowerFirmware` gained `deviceTreeOperatingPoints` (§26.5, §12.7; decisions PW-072 to PW-075): it reads the `operating-points-v2` tables and each CPU's handle, `dynamic-power-coefficient` and `capacity-dmips-mhz` into the tables `CPUEnergyModelSet` takes, with a point's power from `opp-microwatt` or the binding's dynamic power, and gives the scheduler each CPU's capacity evidence and firmware power states (`firmwareCapacity`, `deviceTreeSchedulerPowerStates`). The target now depends on `TarwinSched`. No kernel composition calls it yet, and ACPI machines (`_CPC`, `_PSS`) have no decoder.
+
+**Process-switch branch-target attack in the speculation probe (SE-062):**
+`tarwin-security/tests/SpeculationExecutionProbe` gains the suite
+`speculation-predictor-barrier`: on a machine whose speculation policy owes
+the barrier between processes, an attacker trains an indirect branch and a
+victim taking it after a switch gives a secret up; with the switch writing
+`IA32_PRED_CMD` bit 0 it gives up nothing. Two control switches report
+whether the barrier bit or merely the register write ended the attack; the
+second prints `not-attributed` where a hypervisor's exit does it alone.
