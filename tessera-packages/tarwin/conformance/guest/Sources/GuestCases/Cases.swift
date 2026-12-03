@@ -9,6 +9,7 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: synchronousIPCCases())
   cases.append(contentsOf: schedulingCases())
   cases.append(contentsOf: allocatorCases())
+  cases.append(contentsOf: memoryCases())
   cases.append(contentsOf: gpuCases())
   cases.append(contentsOf: powerCases())
   return cases

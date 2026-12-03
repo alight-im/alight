@@ -14,6 +14,7 @@ sh conformance/check-limits-guest.sh
 sh conformance/check-objects-ipc-guest.sh
 sh conformance/check-scheduling-guest.sh
 sh conformance/check-allocator-guest.sh
+sh conformance/check-memory-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 ```
@@ -32,7 +33,7 @@ to keep them between builds.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait and processor parking the power case uses. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases and `Allocator.swift` the Allocator cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases and `Memory.swift` the Memory cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -133,6 +134,26 @@ timer did not cause, and the Boot time spent parking, idling and resuming. An
 emulated machine has no memory controller to put into self-refresh, no device
 power states beyond the serial port and no drain to measure, so the case says
 nothing about those; `power.wake` and `power.thermal` have no case yet.
+
+The Memory cases run the kernel's memory-object space, compressor, swap
+ledger, pressure policy, address space and shared-virtual-addressing table
+over frames the case fills with a non-zero pattern first:
+
+| Key | What the machine does |
+| --- | --- |
+| `memory.cow` | A never-written page reads as zero. A clone reads its parent's bytes without copying a page; a write through either side, or through a clone of the clone, is invisible to the others and copies only the written page. Destroying a clone leaves the parent intact. |
+| `memory.file` | A file object without its pager binding is refused. A read fault takes one read lease on the cache page; a private mapping's write goes to its own copy and never reaches the cache; a shared write upgrades the lease and lands in the cache page; destruction returns every lease, the written one as dirty. |
+| `memory.compression-swap` | The reclaim codec and the compactor codec each shrink a page with its tag bytes and restore it exactly; a truncated block and the other codec's frame are refused. The swap cipher restores bytes only under the same key and nonce. A page goes resident → compressed → swap → resident with its bytes intact, a clone sharing the block follows it, the swap image does not hold the compressed block in the clear, and another boot's key does not recover the page. Phones, tablets, consoles and home devices never swap. |
+| `memory.purge-jetsam` | A purge discards only an unpinned volatile object's pages, frees their frames, and the loss is reported when the object leaves the volatile state. Reclaim is purge, then compression, then swap. The victim is the lowest band, largest footprint, never a system-critical process; with no victim at the critical threshold the kernel panics. A footprint past its limit terminates that process and records a jetsam event; with no room for the event nothing is terminated. |
+| `memory.large-pages` | For each large-page form of the running architecture: an aligned, fully populated, uniform extent inside the mapping is promoted, and a partial, misaligned, mixed-permission or outside extent is not. Another architecture's forms do not exist. |
+| `memory.tags` | Per-granule tags read back, a granule outside the page is refused, and tags travel with the page through compression, swap and a clone; retagging the clone leaves the original. Tag-check mode is synchronous for system processes, drivers and development builds, asymmetric for applications. |
+| `memory.sva` | A device bound to a process by PASID is served a page request with exactly the CPU mapping's permissions: a write to a read-only mapping, an execute on data, an unmapped address, another process, PASID or device are refused. A failed device invalidation keeps the binding; a successful unbind invalidates exactly that device and PASID. |
+
+No process, page table or pager service is part of the image: a fault in
+these cases is the kernel's fault resolution over frames the case owns, not a
+CPU exception; the file pager is the case's own page cache, the swap device
+is a buffer, and no IOMMU is programmed. The §34.2 fault-latency budgets have
+no case.
 
 ## Adding a case
 

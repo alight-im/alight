@@ -252,6 +252,53 @@ final class LockupTests: XCTestCase {
     XCTAssertEqual(failures.pointee.loadAcquire(), 0)
   }
 
+  /// The one call a timer interrupt makes covers both duties: the CPU's own
+  /// scheduling stall, and its neighbour's missing interrupts.
+  func testTheTimerInterruptEntryFindsBothKindsOfLockup() {
+    let rig = Rig(cpus: 2)
+    rig.d.cpuOnline(0, now: 0)
+    rig.d.cpuOnline(1, now: 0)
+    let soft = LockupThresholds.specified.softNanoseconds
+    let hard = LockupThresholds.specified.hardNanoseconds
+    // Both CPUs tick and schedule: healthy.
+    var now: UInt64 = 0
+    while now < 3 * hard {
+      now += 1_000_000_000
+      for cpu in [0, 1] as [UInt32] {
+        rig.d.noteScheduled(cpu: cpu, now: now)
+        XCTAssertEqual(rig.d.timerInterrupt(cpu: cpu, now: now), .healthy)
+      }
+    }
+    // CPU 1 stops taking interrupts altogether; CPU 0 keeps scheduling.
+    let stalled = now
+    var found: LockupReport?
+    while found == nil, now < stalled + 2 * hard {
+      now += 1_000_000_000
+      rig.d.noteScheduled(cpu: 0, now: now)
+      if case .panic(let report) = rig.d.timerInterrupt(cpu: 0, now: now) { found = report }
+    }
+    XCTAssertEqual(found?.kind, .hard)
+    XCTAssertEqual(found?.cpu, 1)
+    XCTAssertEqual(found?.observer, 0)
+    XCTAssertEqual(now - stalled, hard)
+
+    // A CPU that takes its ticks but never schedules finds itself.
+    let other = Rig(cpus: 2)
+    other.d.cpuOnline(0, now: 0)
+    other.d.cpuOnline(1, now: 0)
+    now = 0
+    var own: LockupReport?
+    while own == nil, now < 2 * soft {
+      now += 1_000_000_000
+      other.d.noteScheduled(cpu: 1, now: now)
+      XCTAssertEqual(other.d.timerInterrupt(cpu: 1, now: now), .healthy)
+      if case .panic(let report) = other.d.timerInterrupt(cpu: 0, now: now) { own = report }
+    }
+    XCTAssertEqual(own?.kind, .soft)
+    XCTAssertEqual(own?.cpu, 0)
+    XCTAssertEqual(now, soft)
+  }
+
   // MARK: Scale
 
   /// The tick path at the CPU limit: stamp, self-check and neighbour check
