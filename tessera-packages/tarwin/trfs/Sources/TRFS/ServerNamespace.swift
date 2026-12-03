@@ -238,9 +238,11 @@ extension ServerVolume {
   }
 
   /// Open a file `Node` into a `File` (`TrfsNamespace.openFile`).
-  public mutating func openFile(node: TrfsNodeCapability, mode: UInt64)
-    -> Result<TrfsFileCapability, TrfsNamespaceError>
-  {
+  /// `isUnmapped` says whether no mapping holds bytes of the file in the
+  /// range: a truncating open does not cut a file under its mappings.
+  public mutating func openFile(
+    node: TrfsNodeCapability, mode: UInt64, isUnmapped: (Range<UInt64>) -> Bool = { _ in true }
+  ) -> Result<TrfsFileCapability, TrfsNamespaceError> {
     if let error = rules.valid(node: node) { return .failure(error) }
     let changing = TrfsOpenMode.write | TrfsOpenMode.append | TrfsOpenMode.truncate
     guard mode & ~TrfsOpenMode.mask == 0, mode & (TrfsOpenMode.read | changing) != 0 else {
@@ -259,11 +261,14 @@ extension ServerVolume {
       case .symlink: return .failure(.notFound)
       }
     }
-    if mode & TrfsOpenMode.truncate != 0, let failure = resize(node.object, to: 0) {
-      return .failure(error(failure))
+    if mode & TrfsOpenMode.truncate != 0 {
+      guard isUnmapped(0..<UInt64.max) else { return .failure(.busy) }
+      if let failure = resize(node.object, to: 0) { return .failure(error(failure)) }
     }
-    // A server volume's file data has no pager: its File carries no Map.
+    // Map: the kernel caches the file's data in memory objects (Tarwin
+    // section 20.5), which the mount's page store fills from the server.
     var rights = TrfsRights.duplicate | TrfsRights.transfer | TrfsRights.wait | TrfsRights.inspect
+      | TrfsRights.map
     if mode & TrfsOpenMode.read != 0 { rights |= TrfsRights.read }
     if mode & changing != 0 { rights |= TrfsRights.write }
     return .success(
@@ -303,9 +308,14 @@ extension ServerVolume {
     }
   }
 
-  public mutating func resizeFile(file: TrfsFileCapability, size: UInt64) -> TrfsNamespaceError? {
+  /// `isUnmapped` says whether no mapping holds bytes of the file in the
+  /// range: a file is not cut below what a mapping of it reaches.
+  public mutating func resizeFile(
+    file: TrfsFileCapability, size: UInt64, isUnmapped: (Range<UInt64>) -> Bool = { _ in true }
+  ) -> TrfsNamespaceError? {
     if let error = rules.valid(file: file) { return error }
     guard file.rights & TrfsRights.write != 0 else { return .accessDenied }
+    guard size == .max || isUnmapped(size..<UInt64.max) else { return .busy }
     return resize(file.object, to: size).map { error($0) }
   }
 

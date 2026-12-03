@@ -130,7 +130,13 @@ extension KernelFileContext {
         // no timestamp or attribute bit to set.
         return .failed(FileCode.unsupported)
       default:
-        switch unsafe mount.volume.openFile(node: base.node, mode: words[1]) {
+        let opened = unsafe mount.volume.openFile(
+          node: base.node, mode: words[1],
+          isUnmapped: {
+            unsafe context.memory.pointee.isUnmapped(
+              volume: view.volume, mount: view.mount, object: view.object, above: $0.lowerBound)
+          })
+        switch opened {
         case .failure(let error): return .failed(error)
         case .success(let file):
           if file.mode & TrfsOpenMode.truncate != 0 { context.modified(view) }
@@ -367,9 +373,13 @@ extension KernelFileContext {
       case TarwinCall.fileSync:
         return mount.volume.syncFile(file: found.file).map { .failed($0) } ?? FileAnswer()
       case TarwinCall.fileResize:
-        if let error = unsafe mount.volume.resizeFile(file: found.file, size: words[1]) {
-          return .failed(error)
-        }
+        let error = unsafe mount.volume.resizeFile(
+          file: found.file, size: words[1],
+          isUnmapped: {
+            unsafe context.memory.pointee.isUnmapped(
+              volume: view.volume, mount: view.mount, object: view.object, above: $0.lowerBound)
+          })
+        if let error { return .failed(error) }
         context.modified(view)
         return FileAnswer()
       default: return .failed(FileCode.unsupported)

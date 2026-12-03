@@ -28,7 +28,19 @@ extension KernelFileContext {
         volume: view.volume, mount: view.mount, object: view.object, root: root, size: size,
         writable: view.rights & TarwinRights.write != 0)
     }
-    return made ?? nil
+    if let made { return made }
+    // A file of a file-system server's volume (section 20.5): its size is
+    // what the server says now, and its pages come from the server.
+    let served = calls.machine.withServer(volume: view.volume, mount: view.mount) {
+      mount -> FileMemory? in
+      guard case .success(let found) = mount.volume.attributes(of: view.object),
+        found.type == .file
+      else { return nil }
+      return unsafe memory.pointee.acquire(
+        volume: view.volume, mount: view.mount, object: view.object, root: nil, size: found.size,
+        writable: view.rights & TarwinRights.write != 0)
+    }
+    return served ?? nil
   }
 
   /// Give back one acquisition, under the pager's lock and with no mount

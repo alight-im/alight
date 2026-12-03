@@ -18,7 +18,8 @@ public protocol FileFrames {
 /// The store behind the TRFS pager in the kernel (Tarwin section 20.3): it
 /// fills a cached page from the file version its identity names and writes
 /// a changed page back into the file, on whichever mounted volume the file
-/// is.
+/// is. A file of a file-system server's volume is cached the same way
+/// (section 20.5): its pages are read from and written to the server.
 ///
 /// The pager calls it under the pager's lock, and it takes the mount for
 /// each page it reads or writes: the order is pager, then mount. A file
@@ -60,6 +61,36 @@ public struct KernelFilePageStore<M: FileCallMachine, Frames: FileFrames>: TrfsP
       valid == min(version.size - offset, UInt64(page.count))
     else { return false }
     let count = Int(valid)
+    guard let root = version.root else {
+      // A server's file: the bytes the server has now. Where its file has
+      // become shorter than the version, the bytes it no longer has are
+      // zeros; a request it fails leaves nothing in the frame.
+      let read = machine.withServer(volume: version.volume, mount: version.mount) {
+        mount -> Bool in
+        // A read is short at the file's end, or where a later request of
+        // it failed: the next one tells which.
+        var got = 0
+        while got < count {
+          let part = unsafe UnsafeMutableRawBufferPointer(rebasing: page[got..<count])
+          guard case .success(let more) = unsafe mount.volume.read(
+            version.object, at: offset + UInt64(got), into: part)
+          else { return false }
+          if more == 0 { break }
+          got += more
+        }
+        // The rest of the frame, past the file's end too, is zeros.
+        if got < page.count {
+          unsafe UnsafeMutableRawBufferPointer(rebasing: page[got...]).initializeMemory(
+            as: UInt8.self, repeating: 0)
+        }
+        return true
+      }
+      guard read == true else {
+        unsafe page.initializeMemory(as: UInt8.self, repeating: 0)
+        return false
+      }
+      return true
+    }
     let read = machine.withMount(volume: version.volume, mount: version.mount) { mount -> Bool in
       var at = 0
       while at < count {
@@ -68,7 +99,7 @@ public struct KernelFilePageStore<M: FileCallMachine, Frames: FileFrames>: TrfsP
         // may have grown past the version's end; never less than its bytes.
         guard
           let got = unsafe mount.volume.readPage(
-            version.object, index: (offset + UInt64(at)) / 4096, in: version.root, into: part),
+            version.object, index: (offset + UInt64(at)) / 4096, in: root, into: part),
           got >= min(4096, count - at)
         else { return false }
         at += 4096
@@ -93,6 +124,24 @@ public struct KernelFilePageStore<M: FileCallMachine, Frames: FileFrames>: TrfsP
       as: UInt8.self, repeating: 0)
   }
 
+  /// A mapping's page reached the file: its watches hear of the change.
+  // Invariant: `files` is the pinned storage the initializer was promised.
+  private static func changed(
+    _ machine: M, _ files: UnsafePointer<KernelFileSpace>, _ version: FileMemoryVersion
+  ) {
+    let none = unsafe UnsafeBufferPointer<UInt8>(start: nil, count: 0)
+    unsafe files.pointee.post(
+      volume: version.volume, mount: version.mount, object: version.object,
+      event: TrfsWatchMask.modified, node: version.object, cookie: 0, name: none,
+      recursiveOnly: false,
+      notify: { header in
+        _ = unsafe wakeObjectWaiters(
+          files.pointee.objects.pointee.objectWaits, object: header,
+          change: { machine.schedule($0, deadline: .max) })
+        unsafe machine.signalsChanged(header)
+      })
+  }
+
   /// Write a changed page into the file as it is now. The bytes go where
   /// the file still has them: a page past the end of a file that was cut
   /// since has nothing to write.
@@ -109,6 +158,25 @@ public struct KernelFilePageStore<M: FileCallMachine, Frames: FileFrames>: TrfsP
     let machine = self.machine
     let files = unsafe self.files
     let memory = unsafe self.memory
+    guard version.root != nil else {
+      // A server's file: the page goes where the server's file still has
+      // bytes, as on a TRFS volume, and never makes the file longer.
+      let wrote = machine.withServer(volume: version.volume, mount: version.mount) {
+        mount -> Bool in
+        guard case .success(let found) = mount.volume.attributes(of: version.object),
+          found.type == .file
+        else { return false }
+        guard offset < found.size else { return true }
+        let count = Int(min(valid, found.size - offset))
+        let bytes = unsafe UnsafeRawBufferPointer(rebasing: page[0..<count])
+        guard case .success(count) = unsafe mount.volume.write(
+          version.object, at: offset, from: bytes)
+        else { return false }
+        unsafe Self.changed(machine, files, version)
+        return true
+      }
+      return wrote == true
+    }
     let wrote = machine.withMount(volume: version.volume, mount: version.mount) { mount -> Bool in
       guard let head = mount.volume.snapshot,
         let size = mount.volume.length(version.object, in: head)
@@ -123,17 +191,7 @@ public struct KernelFilePageStore<M: FileCallMachine, Frames: FileFrames>: TrfsP
         let next = mount.volume.snapshot
       else { return false }
       unsafe memory.pointee.wroteBack(object, root: next)
-      let none = unsafe UnsafeBufferPointer<UInt8>(start: nil, count: 0)
-      unsafe files.pointee.post(
-        volume: version.volume, mount: version.mount, object: version.object,
-        event: TrfsWatchMask.modified, node: version.object, cookie: 0, name: none,
-        recursiveOnly: false,
-        notify: { header in
-          _ = unsafe wakeObjectWaiters(
-            files.pointee.objects.pointee.objectWaits, object: header,
-            change: { machine.schedule($0, deadline: .max) })
-          unsafe machine.signalsChanged(header)
-        })
+      unsafe Self.changed(machine, files, version)
       return true
     }
     return wrote == true
