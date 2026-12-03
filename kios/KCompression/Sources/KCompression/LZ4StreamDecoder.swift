@@ -232,6 +232,9 @@ final class LZ4StreamDecoder {
                 let w = window.baseAddress!
                 let s = staging.baseAddress!
                 while true {
+                    // Its copies stay inside the first 64 KiB of the block buffer, where what
+                    // they write past the block's end can be put back afterwards.
+                    LZ4FastSequences.decode(s, &src, sourceEnd, w, &dst, 2 * Self.blockLimit, history: 0)
                     let token = Int(s[src])
                     src += 1
                     var literals = token >> 4
@@ -289,11 +292,11 @@ final class LZ4StreamDecoder {
             }
         }
         guard let produced else { return nil }
-        // Whatever a whole-word copy wrote past the block's last byte is put back. When a block
-        // is decoded the history still equals the first 64 KiB of the block buffer (it was copied
-        // from there after the previous block), so the bytes are restored from the history.
+        // Whatever a copy wrote past the block's last byte is put back. When a block is decoded
+        // the history still equals the first 64 KiB of the block buffer (it was copied from
+        // there after the previous block), so the bytes are restored from the history.
         let end = Self.blockLimit + produced
-        let spilled = min(Self.wordSize, 2 * Self.blockLimit - end)
+        let spilled = min(max(Self.wordSize, LZ4FastSequences.overshoot), 2 * Self.blockLimit - end)
         if spilled > 0 {
             window.withUnsafeMutableBufferPointer {
                 guard let base = $0.baseAddress else { return }

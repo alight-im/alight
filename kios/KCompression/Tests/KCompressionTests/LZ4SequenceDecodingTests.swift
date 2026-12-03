@@ -2,9 +2,9 @@ import XCTest
 
 @testable import KCompression
 
-/// Both LZ4 block decoders produce what decoding one byte at a time produces, for every match
-/// offset and length their word-at-a-time paths treat differently, with the destination
-/// exactly as large as the output and with it cut short.
+/// The LZ4 block decoders (raw block, frame buffer and incremental frame) produce what decoding
+/// one byte at a time produces, for every match offset and length their word-at-a-time paths
+/// treat differently, with the destination exactly as large as the output and with it cut short.
 final class LZ4SequenceDecodingTests: XCTestCase {
     private struct Sequence {
         var literals: [UInt8]
@@ -85,10 +85,36 @@ final class LZ4SequenceDecodingTests: XCTestCase {
         return Array(output.prefix(count))
     }
 
+    /// The frame through the incremental decoder, taking its output `chunk` bytes at a time.
+    private func decodedStream(_ frame: [UInt8], chunk: Int) -> [UInt8]? {
+        let decoder = LZ4StreamDecoder()
+        var output = [UInt8]()
+        var piece = [UInt8](repeating: 0xA5, count: chunk)
+        return frame.withUnsafeBufferPointer { input -> [UInt8]? in
+            var nextIn = input.baseAddress!
+            var availableIn = input.count
+            while true {
+                var availableOut = chunk
+                let result = piece.withUnsafeMutableBufferPointer { buffer in
+                    var nextOut = buffer.baseAddress!
+                    return decoder.process(
+                        availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
+                }
+                output += piece.prefix(chunk - availableOut)
+                switch result {
+                case .end: return output
+                case .error: return nil
+                case .ok: if availableOut == chunk { return nil }
+                }
+            }
+        }
+    }
+
     private func check(_ sequences: [Sequence], closingLiterals: [UInt8], _ label: String) throws {
         let expected = decodedByteByByte(sequences, closingLiterals: closingLiterals)
         let block = block(sequences, closingLiterals: closingLiterals)
         let frame = frame(block, decodedCount: expected.count)
+        XCTAssertEqual(decodedStream(frame, chunk: 1000), expected, "stream, \(label)")
         for capacity in [expected.count, expected.count - 1, expected.count * 2 / 3, expected.count / 3] where capacity > 0 {
             let wanted = Array(expected.prefix(capacity))
             let raw = try KCompressionLZ4.decodeBlock(block[...], outputCapacity: capacity)
