@@ -195,7 +195,7 @@ public struct UsbHIDDriver: ~Copyable {
       }
     case .deviceRemoved: return .failure(.deviceRemoved)
     case .cancelled: return .success(false)
-    case .stalled, .transactionError, .babble, .controller, .timedOut:
+    case .stalled, .transactionError, .babble, .controller, .timedOut, .missed:
       if case .failure(let error) = controller.clearHalt(slot: slot, endpoint: endpoint) {
         return .failure(error)
       }

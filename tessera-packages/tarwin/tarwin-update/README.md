@@ -10,7 +10,8 @@ is a generic protocol.
 | `Sources/TarwinUpdate/Versioning.swift` | §33: train ordering and `YY.M.W` text, the 52-train boot-block window and admission, the twelve-version Driver API window and blocking-driver report, LibTessera/system-call admission, hypervisor-domain availability. |
 | `Sources/TarwinUpdate/ChangeLog.swift` | §33.6: validator for `TARWIN-CHANGES.md`. |
 | `Sources/TarwinUpdate/TrainManifest.swift` | The signed train manifest (`TTRN`). |
-| `Sources/TarwinUpdate/SystemDelta.swift` | The system image delta (`TDLT`): reader and writer. |
+| `Sources/TarwinUpdate/SystemDelta.swift` | The system image delta (`TDLT`): the sectors a train appended to the system volume; reader and writer. |
+| `Sources/TarwinUpdate/SystemVolume.swift` | The slot system volumes on TRFS media: snapshot selection, delta application published by the anchor, and the release-side delta packer. |
 | `Sources/TarwinUpdate/TrainInstall.swift` | §29.1: verify, apply to the inactive slot, arm. |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |
@@ -22,6 +23,9 @@ Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift` and `SoftReboot.swift`.
 `SoftRebootPlatform.extendPCR12` is satisfied by TarwinBoot's
 `measureSoftRebootBootSet`; slot state uses TarwinBoot's `ProtectedSlotStore`.
+`SectorMedia` has the member shapes of TRFS's `TrfsMedia`, so a block device
+that serves a TRFS volume serves `TrfsSlotVolumes` with an empty conformance;
+the tests run installation against the real `TrfsVolume`.
 Choices where the specification is silent are in [`decisions.md`](decisions.md).
 
 ```

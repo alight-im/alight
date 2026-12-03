@@ -5,7 +5,7 @@
 
 /// The architectural identity of one CPU model, exactly as the architecture
 /// packages read it from the CPU.
-public enum CpuModelIdentifier: Equatable {
+public enum CpuModelIdentifier: Equatable, Sendable {
   /// x64: vendor (GenuineIntel/AuthenticAMD discriminator), family, model,
   /// stepping from CPUID leaf 1.
   case x64(vendor: UInt32, family: UInt32, model: UInt32, stepping: UInt32)
@@ -33,7 +33,10 @@ public struct CpuMitigationRow {
   public let armPart: UInt16?
   public let armVariant: UInt8?
   public let armRevision: UInt8?
-  /// rv64 match fields.
+  /// rv64 match fields; a nil architecture or implementation matches every
+  /// value, so one row can cover a vendor's line or, for vendor zero, the
+  /// non-commercial implementations the privileged architecture assigns no
+  /// identity to.
   public let rvVendor: UInt64?
   public let rvArchitecture: UInt64?
   public let rvImplementation: UInt64?
@@ -85,9 +88,9 @@ public struct CpuMitigationRow {
       if let pin = armRevision, pin != revision { return false }
       return true
     case let .rv64(vendor, arch, implementation):
-      guard architecture == .rv64, let v = rvVendor, v == vendor,
-        let a = rvArchitecture, a == arch, let imp = rvImplementation, imp == implementation
-      else { return false }
+      guard architecture == .rv64, let v = rvVendor, v == vendor else { return false }
+      if let pin = rvArchitecture, pin != arch { return false }
+      if let pin = rvImplementation, pin != implementation { return false }
       return true
     }
   }
@@ -162,10 +165,20 @@ public struct CpuMitigationTable {
   }
 }
 
-/// The seed rows of train 26.11.1. Where public vendor documentation does not
-/// pin a model's exact needs, the row carries the full user-to-kernel set —
-/// safest first — because omitting a needed mitigation is a security hole
-/// while an unneeded one is only measurable, never invisible, overhead.
+/// The seed rows of train 26.11.1. A row says which mitigation classes a
+/// model requires; how a class is carried out on that model (a hardware
+/// control, an entry sequence, a firmware call, or nothing because the CPU
+/// enumerates immunity) is resolved per CPU by the architecture package from
+/// the CPU's own registers. Every row therefore carries the full boundary
+/// set: omitting a class is a security hole, while a class the hardware
+/// already satisfies costs nothing. The table lists every model the
+/// architecture packages' own model tables can mitigate, so a CPU those
+/// packages accept is never refused here for want of a row.
+///
+/// `vulnerableToSiblingLeak` is set for every model that runs more than one
+/// hardware thread per core, and for rows that cover models whose threading
+/// is not known. Core scheduling constrains nothing on a core with one
+/// thread, so the conservative value is free there.
 public func seedMitigationTable(train: UInt32) -> CpuMitigationTable {
   let fullUserBoundary = SpeculativeMitigations(
     rawValue: SpeculativeMitigations.branchHistoryClearOnEntry.rawValue
@@ -184,43 +197,90 @@ public func seedMitigationTable(train: UInt32) -> CpuMitigationTable {
     // a row and admit a CPU whose mitigation rule disappeared.
     precondition(table.append(row), "CPU mitigation seed exceeds fixed table capacity")
   }
-  // x64: pre-2018 Intel family 6 cores carry every documented cross-boundary
-  // leak class; sibling leaks apply on hyper-threaded parts. Model numbers
-  // below 0x8E cover the lines public advisories name most often; each row
-  // is tightened by later trains as vendor data lands.
+  func x64(_ vendor: UInt32, family: UInt32) {
+    appendSeed(
+      CpuMitigationRow(
+        architecture: .x64,
+        x64Vendor: vendor, x64Family: family, x64ModelLow: 0, x64ModelHigh: 0xFF,
+        required: fullBoundary, vulnerableToSiblingLeak: true))
+  }
+  func arm(_ implementer: UInt8, _ part: UInt16, threaded: Bool = false) {
+    appendSeed(
+      CpuMitigationRow(
+        architecture: .aarch64,
+        armImplementer: implementer, armPart: part,
+        required: fullBoundary, vulnerableToSiblingLeak: threaded))
+  }
+
+  // x64. Intel family 6 is every Core, Xeon and Atom line since 2006; the
+  // per-model differences (which branch-history sequence, whether IBRS is
+  // always on) are enumerated by the CPU and resolved by the architecture
+  // package. Most of the family is hyper-threaded.
+  x64(x64VendorIntel, family: 6)
+  // AMD Zen through Zen 2 (0x17), Zen 3 and Zen 4 (0x19), Zen 5 (0x1A); all
+  // have two threads per core.
+  x64(x64VendorAMD, family: 0x17)
+  x64(x64VendorAMD, family: 0x19)
+  x64(x64VendorAMD, family: 0x1A)
+
+  // aarch64, implementer 0x41 (Arm). The three Arm-designed cores with two
+  // threads per core come first.
+  arm(0x41, 0xD06, threaded: true)  // Cortex-A65
+  arm(0x41, 0xD43, threaded: true)  // Cortex-A65AE
+  arm(0x41, 0xD4A, threaded: true)  // Neoverse E1
+  // Single-threaded Arm-designed cores.
+  arm(0x41, 0xD05)  // Cortex-A55
+  arm(0x41, 0xD07)  // Cortex-A57
+  arm(0x41, 0xD08)  // Cortex-A72
+  arm(0x41, 0xD0A)  // Cortex-A75
+  arm(0x41, 0xD0B)  // Cortex-A76
+  arm(0x41, 0xD0E)  // Cortex-A76AE
+  arm(0x41, 0xD0D)  // Cortex-A77
+  arm(0x41, 0xD41)  // Cortex-A78
+  arm(0x41, 0xD42)  // Cortex-A78AE
+  arm(0x41, 0xD4B)  // Cortex-A78C
+  arm(0x41, 0xD46)  // Cortex-A510
+  arm(0x41, 0xD80)  // Cortex-A520
+  arm(0x41, 0xD47)  // Cortex-A710
+  arm(0x41, 0xD4D)  // Cortex-A715
+  arm(0x41, 0xD81)  // Cortex-A720
+  arm(0x41, 0xD87)  // Cortex-A725
+  arm(0x41, 0xD44)  // Cortex-X1
+  arm(0x41, 0xD4C)  // Cortex-X1C
+  arm(0x41, 0xD48)  // Cortex-X2
+  arm(0x41, 0xD4E)  // Cortex-X3
+  arm(0x41, 0xD82)  // Cortex-X4
+  arm(0x41, 0xD85)  // Cortex-X925
+  arm(0x41, 0xD0C)  // Neoverse N1
+  arm(0x41, 0xD49)  // Neoverse N2
+  arm(0x41, 0xD8E)  // Neoverse N3
+  arm(0x41, 0xD40)  // Neoverse V1
+  arm(0x41, 0xD4F)  // Neoverse V2
+  arm(0x41, 0xD84)  // Neoverse V3
+  arm(0x41, 0xD83)  // Neoverse V3AE
+  // Implementer 0x51 (Qualcomm).
+  arm(0x51, 0x804)  // Kryo 4xx Gold
+  arm(0x51, 0x805)  // Kryo 4xx Silver
+  arm(0x51, 0x001)  // Oryon
+  // Implementer 0xC0 (Ampere).
+  arm(0xC0, 0xAC3)  // Ampere-1
+  arm(0xC0, 0xAC4)  // Ampere-1A
+  // Implementer 0x00 is reserved for software models. Part 0x051 is the
+  // QEMU `max` CPU, which the emulator suites boot. It does not speculate,
+  // but the kernel under test runs the same paths as on hardware, so the row
+  // asks for everything, core scheduling included.
+  arm(0x00, 0x051, threaded: true)
+
+  // rv64. No commercial part with the mandatory column of section 5 has
+  // published speculation guidance, so no vendor has a row and its CPUs are
+  // unsupported until one lands. Vendor zero is what the privileged
+  // architecture gives non-commercial implementations, which report no
+  // usable architecture or implementation identity (QEMU encodes its own
+  // version there): the row matches all of them and asks for everything.
   appendSeed(
     CpuMitigationRow(
-      architecture: .x64,
-      x64Vendor: x64VendorIntel, x64Family: 6, x64ModelLow: 0, x64ModelHigh: 0x8D,
+      architecture: .rv64, rvVendor: 0,
       required: fullBoundary, vulnerableToSiblingLeak: true))
-  // Later Intel cores keep the boundary set; the silicon fixes of recent
-  // years are model-specific and rows land only with documentation.
-  appendSeed(
-    CpuMitigationRow(
-      architecture: .x64,
-      x64Vendor: x64VendorIntel, x64Family: 6, x64ModelLow: 0x8E, x64ModelHigh: 0xFF,
-      required: fullBoundary, vulnerableToSiblingLeak: true))
-  appendSeed(
-    CpuMitigationRow(
-      architecture: .x64,
-      x64Vendor: x64VendorAMD, x64Family: 0x17, x64ModelLow: 0, x64ModelHigh: 0xFF,
-      required: fullBoundary, vulnerableToSiblingLeak: true))
-  appendSeed(
-    CpuMitigationRow(
-      architecture: .x64,
-      x64Vendor: x64VendorAMD, x64Family: 0x19, x64ModelLow: 0, x64ModelHigh: 0xFF,
-      required: fullBoundary, vulnerableToSiblingLeak: true))
-  // aarch64: implementer 0x41 is Arm. Cortex-A76-class parts (part 0xD0B)
-  // and later are vulnerable to cross-sibling predictor leaks on
-  // simultaneous-multithreading implementations only where the implementer
-  // documents them; big cores are single-threaded, so the row is clear.
-  appendSeed(
-    CpuMitigationRow(
-      architecture: .aarch64,
-      armImplementer: 0x41, armPart: 0xD0B,
-      required: fullBoundary, vulnerableToSiblingLeak: false))
-  // rv64 rows land per implementation; the seed covers no commercial part,
-  // so an unlisted rv64 CPU is unsupported until its row arrives.
   return table
 }
 

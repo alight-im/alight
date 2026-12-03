@@ -6,6 +6,7 @@ let package = Package(
   products: [
     .library(name: "UsbHost", targets: ["UsbHost"]),
     .library(name: "UsbHID", targets: ["UsbHID"]),
+    .library(name: "UsbDeviceRing", targets: ["UsbDeviceRing"]),
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
@@ -22,10 +23,16 @@ let package = Package(
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ]),
+    .target(
+      name: "UsbDeviceRing",
+      dependencies: [
+        "UsbHost", .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+      ]),
     .testTarget(
       name: "UsbHostTests",
       dependencies: [
-        "UsbHost", "UsbHID", .product(name: "HIDInput", package: "input"),
+        "UsbHost", "UsbHID", "UsbDeviceRing", .product(name: "HIDInput", package: "input"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/UsbHostTests"),
   ])

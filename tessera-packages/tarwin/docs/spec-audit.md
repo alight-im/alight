@@ -334,7 +334,10 @@ The goals are measured by section 34.2; see §34.
 - §10.3: `tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift`.
 - §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
 - §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
-  `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:94`.
+  turn `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:110`, the
+  dedicated CPU's pass and Power-policy admission
+  `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift:71`, which ports
+  a CPU polls `tarwin-ipc/Sources/TarwinIPC/RingPollDirectory.swift:108`.
 - On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
   unprivileged process under QEMU on aarch64, x64 and rv64; its system
   calls reach the trap decoders, `dispatchCall`, `HandleCalls` and
@@ -861,6 +864,13 @@ The goals are measured by section 34.2; see §34.
   `tarwin-security/Sources/TarwinSecurity/MLDSA65Signing.swift:1`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
+  The model table's class half `tarwin-security/Sources/TarwinSecurity/CpuMitigationTable.swift`
+  covers every model the aarch64 and x64 entry-sequence halves know
+  (SE-050), held together by
+  `conformance/tests/SecurityConformanceTests/SpeculationModels.swift`.
+  Machine-wide admission against the table
+  `tarwin-security/Sources/TarwinSecurity/SpeculationAdmission.swift`
+  (SE-051; no boot path calls it yet).
 - §25.2, §34.1 "Security" on target:
   `tarwin-security/tests/SecurityExecutionProbe/run.sh` runs the freestanding
   security module in a bare-metal guest for each ISA with the hardware

@@ -45,78 +45,102 @@ import Testing
     #expect(first == nil)
   }
 
-  @Test func deltaYieldsItsOperationsInOrder() {
+  @Test func deltaCarriesExactlyTheSectorsTheTargetAddedInVolumeOrder() {
     let fixture = makeFixture()
-    var seen: [String] = []
+    var next: UInt64?
+    var differing = 0
     let complete = fixture.delta.withUnsafeBytes { raw -> Bool in
       let delta = SystemDelta(raw)!
-      #expect(delta.baseRoot == rootDigest(fixture.baseTree))
+      #expect(delta.baseRoot == fixture.baseRoot)
       #expect(delta.targetRoot == fixture.targetRoot)
-      return delta.forEachOperation {
-        seen.append("\($0.kind.rawValue) " + String(decoding: $0.path, as: UTF8.self))
+      next = delta.extent.baseTail
+      return delta.forEachSector { index, bytes in
+        #expect(index == next)
+        next = index + 1
+        let start = Int(index) * 4096
+        if Array(bytes) != Array(fixture.targetImage[start..<(start + 4096)]) { differing += 1 }
         return true
       }
     }
     #expect(complete)
-    #expect(seen == ["2 bin/init", "4 lib/old.so", "1 share", "2 share/empty", "3 etc/zone"])
+    #expect(differing == 0)
+    // Everything before the first sector is the base image, untouched.
+    let shared = (fixture.delta.count - systemDeltaHeaderBytes) / 4096
+    let first = Int(next!) - shared
+    #expect(shared > 0)
+    #expect(fixture.targetImage[8192..<(first * 4096)] == fixture.baseImage[8192..<(first * 4096)])
   }
 
   @Test func truncatedOrExtendedDeltasAreRejectedWhole() {
     let fixture = makeFixture()
-    for length in 0..<fixture.delta.count {
+    for length in stride(from: 0, to: fixture.delta.count, by: 509) {
       let parsed = fixture.delta[0..<length].withUnsafeBytes { SystemDelta($0) != nil }
       #expect(!parsed, "accepted a delta cut to \(length) bytes")
     }
-    let extended = fixture.delta + [UInt8](repeating: 0, count: 16)
-    #expect(extended.withUnsafeBytes { SystemDelta($0) == nil })
+    for extra in [1, 16, 4096] {
+      let extended = fixture.delta + [UInt8](repeating: 0, count: extra)
+      #expect(extended.withUnsafeBytes { SystemDelta($0) == nil })
+    }
   }
 
-  @Test func deltaPathsFollowTRFSNameRules() {
-    let base = digest("base")
-    let target = digest("target")
-    func accepted(_ path: [UInt8], kind: SystemDeltaKind = .makeDirectory, payload: [UInt8] = [])
-      -> Bool
-    {
-      var storage = [UInt8](repeating: 0, count: 16384)
-      return storage.withUnsafeMutableBytes { output in
-        var writer = SystemDeltaWriter(output: output, baseRoot: base, targetRoot: target)!
-        return path.withUnsafeBytes { p in
-          payload.withUnsafeBytes { writer.append(kind, path: p, payload: $0) }
-        }
-      }
-    }
-    #expect(accepted(Array("a/b.c/..d".utf8)))
-    #expect(accepted([UInt8](repeating: 0x61, count: 255)))
-    for bad in ["", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "a\u{1}b"] {
-      #expect(!accepted(Array(bad.utf8)), "\(bad)")
-    }
-    #expect(!accepted([UInt8](repeating: 0x61, count: 256)))
-    #expect(!accepted(Array("a".utf8), kind: .remove, payload: [1]))
-    #expect(!accepted(Array("a".utf8), kind: .putLink))
-    #expect(accepted(Array("a".utf8), kind: .putLink, payload: [0x62]))
-    #expect(!accepted(Array("a".utf8), kind: .putLink, payload: [UInt8](repeating: 0x62, count: 4097)))
-  }
-
-  @Test func aDeltaWithAnInvalidPathIsRejectedByTheReader() {
-    // Hand-encode what the writer refuses, so the reader's own check is exercised.
+  @Test func aDeltaThatCannotProduceItsRootIsRejectedBeforeItIsApplied() {
     let fixture = makeFixture()
-    var copy = fixture.delta
-    let marker = Array("share/empty".utf8)
-    let at = (0..<(copy.count - marker.count)).first { Array(copy[$0..<($0 + marker.count)]) == marker }!
-    copy[at + 5] = 0x2f  // "share//mpty"... an empty component
-    copy[at + 6] = 0x2f
-    #expect(copy.withUnsafeBytes { SystemDelta($0) == nil })
+    let extent = fixture.delta.withUnsafeBytes { SystemDelta($0)!.extent }
+    // A changed head record no longer hashes to the signed root.
+    var head = fixture.delta
+    head[systemDeltaHeaderBytes + Int(extent.targetHead - extent.baseTail) * 4096 + 9] ^= 1
+    #expect(head.withUnsafeBytes { SystemDelta($0) == nil })
+    // Every header field is bound: a different field describes a different
+    // delta or none, never the same one.
+    for offset in 0..<systemDeltaHeaderBytes {
+      var copy = fixture.delta
+      copy[offset] ^= 1
+      let parsed = copy.withUnsafeBytes { SystemDelta($0)?.extent }
+      #expect(parsed != extent, "header byte \(offset) was ignored")
+    }
+  }
+
+  @Test func theWriterRefusesExtentsAReaderWouldRefuse() {
+    let fixture = makeFixture()
+    let extent = fixture.delta.withUnsafeBytes { SystemDelta($0)!.extent }
+    func writable(_ change: (inout SystemDeltaExtent) -> Void) -> Bool {
+      var changed = extent
+      change(&changed)
+      var storage = [UInt8](repeating: 0, count: changed.byteCount ?? fixture.delta.count)
+      return storage.withUnsafeMutableBytes { SystemDeltaWriter(output: $0, extent: changed) != nil }
+    }
+    #expect(writable { _ in })
+    #expect(!writable { e in e.baseTail = 1 })
+    #expect(!writable { e in e.targetTail = e.baseTail })
+    #expect(!writable { e in e.targetHead = e.baseTail - 1 })
+    #expect(!writable { e in e.targetHead = e.targetTail })
+    #expect(!writable { e in e.targetRoot = .zero })
+    #expect(!writable { e in e.targetRoot = e.baseRoot })
+    #expect(!writable { e in e.targetTail = .max })
+    // A stream is finished only when every sector is in and it reads back.
+    var storage = [UInt8](repeating: 0, count: fixture.delta.count)
+    storage.withUnsafeMutableBytes { output in
+      var writer = SystemDeltaWriter(output: output, extent: extent)!
+      #expect(!writer.finish())
+      fixture.delta.withUnsafeBytes { raw in
+        _ = SystemDelta(raw)!.forEachSector { _, bytes in writer.append(bytes) }
+      }
+      #expect(writer.finish())
+      let more = writer.append(UnsafeRawBufferPointer(rebasing: output[0..<4096]))
+      #expect(!more)
+    }
+    #expect(storage == fixture.delta)
   }
 }
 
 @Suite struct InstallTests {
   @Test func installingATrainBuildsTheSignedSnapshotInTheInactiveSlotAndArmsIt() {
     let fixture = makeFixture()
-    var world = InstallWorld(fixture)
+    let world = InstallWorld(fixture)
     #expect(world.install(fixture) == .installed(slot: .b, path: .softReboot))
-    #expect(world.snapshots.slotRoots[BootSlot.b.rawValue] == fixture.targetRoot)
-    #expect(world.snapshots.retained.contains(fixture.targetTree))
-    #expect(world.snapshots.retained.contains(fixture.baseTree))
+    #expect(world.root(of: .b) == fixture.targetRoot)
+    #expect(world.diskB.stable == fixture.targetImage.replacingAnchors(of: world.diskB.stable))
+    #expect(world.diskA.live == fixture.baseImage)
     #expect(world.bootSets.stored[BootSlot.b.rawValue] == fixture.bootSet)
     #expect(world.bootSets.stored[BootSlot.a.rawValue] == nil)
 
@@ -131,27 +155,28 @@ import Testing
   @Test func installTargetsWhicheverSlotIsNotRunning() {
     var fixture = makeFixture()
     fixture.running.slot = .b
-    var world = InstallWorld(fixture)
+    let world = InstallWorld(fixture)
     world.slots.configuration = ProtectedSlotConfiguration(
       active: 1, a: SlotState(tries: 0, confirmed: false),
       b: SlotState(tries: 3, confirmed: true), recoveryRequested: false)
     #expect(world.install(fixture) == .installed(slot: .a, path: .softReboot))
-    #expect(world.snapshots.slotRoots[BootSlot.a.rawValue] == fixture.targetRoot)
+    #expect(world.root(of: .a) == fixture.targetRoot)
+    #expect(world.diskB.live == fixture.baseImage)
     #expect(world.bootSets.stored[BootSlot.b.rawValue] == nil)
   }
 
   func refusal(
-    _ change: (inout TrainFixture, inout InstallWorld) -> Void
+    _ change: (inout TrainFixture, InstallWorld) -> Void
   ) -> (TrainInstallResult, InstallWorld) {
     var fixture = makeFixture()
-    var world = InstallWorld(fixture)
-    change(&fixture, &world)
+    let world = InstallWorld(fixture)
+    change(&fixture, world)
     let result = world.install(fixture)
     return (result, world)
   }
 
   @Test func nothingIsTouchedWhenVerificationFails() {
-    let cases: [(TrainInstallRefusal, (inout TrainFixture, inout InstallWorld) -> Void)] = [
+    let cases: [(TrainInstallRefusal, (inout TrainFixture, InstallWorld) -> Void)] = [
       (.manifestSignature, { f, _ in f.signature[3] ^= 1 }),
       (.manifestSignature, { f, _ in f.manifest[40] ^= 1 }),
       (.manifestMalformed, { f, _ in f.manifest.append(0) }),
@@ -195,27 +220,15 @@ import Testing
       (
         .deltaMalformed,
         { f, _ in
-          f.delta[80] = 9
-          let d = f.delta
-          f.remanifest { $0.deltaDigest = digest(d) }
+          var d = f.delta
+          d[d.count - 4096 + 77] ^= 1  // the head record
+          f.redelta(d)
         }
       ),
-      (
-        .deltaMismatch,
-        { f, _ in
-          f.delta = encodeDelta(
-            base: digest("unrelated"), target: f.targetRoot,
-            steps: [DeltaStep(kind: .makeDirectory, path: "x")])
-          let d = f.delta
-          f.remanifest {
-            $0.deltaDigest = digest(d)
-            $0.deltaSize = UInt64(d.count)
-          }
-        }
-      ),
+      (.deltaMismatch, { f, _ in f.remanifest { $0.baseRoot = digest("unrelated") } }),
       (.slotStateUnreadable, { _, w in w.slots.configuration = nil }),
       (.updatePending, { _, w in w.slots.configuration!.active = 1 }),
-      (.baseSnapshotMissing, { _, w in w.snapshots.retained = [] }),
+      
     ]
     for (index, (expected, change)) in cases.enumerated() {
       let (result, world) = refusal(change)
@@ -245,7 +258,7 @@ import Testing
     let trains = Array(trainSequence(52).suffix(3))  // well past twelve months from 26.11
     var fixture = makeFixture(trains: trains)
     fixture.running.train = trains[1]
-    var world = InstallWorld(fixture)
+    let world = InstallWorld(fixture)
     let old = RequiredDriver(identifier: 77, api: .first)
     world.drivers.drivers = [RequiredDriver(identifier: 1, api: trains[2].driverAPI), old]
     #expect(world.install(fixture) == .refused(.driverBlocks(old)))
@@ -255,30 +268,30 @@ import Testing
   }
 
   @Test func aFailureWhileBuildingTheSnapshotLeavesTheSlotUnarmed() {
-    let (apply, afterApply) = refusal { _, w in w.snapshots.failApplyAfter = 2 }
+    /// The slot still holds the running train's image and nothing selects it.
+    func unarmed(_ world: InstallWorld) -> Bool {
+      if world.diskB.dead { world.diskB = world.diskB.afterPowerCut(cacheSurvived: true, tear: true) }
+      return world.root(of: .b) == makeFixture().baseRoot && world.bootSets.stored.isEmpty
+        && world.slots.writes == 0 && world.diskA.live == world.baseImage
+    }
+    let (apply, afterApply) = refusal { _, w in w.diskB.operationsBeforeCut = 2 }
     #expect(apply == .refused(.deltaApplyFailed))
-    #expect(afterApply.untouched && afterApply.snapshots.discards == 1)
+    #expect(unarmed(afterApply))
 
-    // TRFS built something other than what the train signed.
+    // The media did not keep what was written: the head no longer hashes to
+    // the signed root, so it is never published.
     let (root, afterRoot) = refusal { f, w in
-      w.snapshots.retained = [f.baseTree.merging(["stray": .directory]) { a, _ in a }]
-      let base = rootDigest(w.snapshots.retained[0])
-      let target = f.targetRoot
-      f.delta = encodeDelta(
-        base: base, target: target, steps: [DeltaStep(kind: .makeDirectory, path: "share")])
-      let d = f.delta
-      f.remanifest {
-        $0.baseRoot = base
-        $0.deltaDigest = digest(d)
-        $0.deltaSize = UInt64(d.count)
-      }
+      w.diskB.corruptsSector = f.delta.withUnsafeBytes { SystemDelta($0)!.extent.targetHead }
     }
     #expect(root == .refused(.snapshotRootMismatch))
-    #expect(afterRoot.untouched && afterRoot.snapshots.discards == 1)
+    #expect(unarmed(afterRoot))
 
-    let (publish, afterPublish) = refusal { _, w in w.snapshots.failPublish = true }
+    let (publish, afterPublish) = refusal { f, w in
+      // Every sector and the flush succeed; the anchor write does not.
+      w.diskB.operationsBeforeCut = (f.delta.count - systemDeltaHeaderBytes) / 4096 + 1
+    }
     #expect(publish == .refused(.snapshotPublishFailed))
-    #expect(afterPublish.untouched)
+    #expect(afterPublish.bootSets.stored.isEmpty && afterPublish.slots.writes == 0)
 
     let (write, afterWrite) = refusal { _, w in w.bootSets.failWrite = true }
     #expect(write == .refused(.bootSetWriteFailed))

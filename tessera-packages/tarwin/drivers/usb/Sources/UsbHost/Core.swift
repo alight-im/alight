@@ -104,7 +104,7 @@ extension XHCIController {
 
   // MARK: Enumeration
 
-  private func endpointWords(
+  func endpointWords(
     type: UInt32, packet: UInt32, burst: UInt32 = 0, interval: UInt32 = 0, ring: UInt64,
     average: UInt32, payload: UInt32 = 0
   ) -> [UInt32] {
@@ -116,7 +116,7 @@ extension XHCIController {
   }
 
   /// Writes an input context: control flags, slot context, endpoint contexts.
-  private func writeInput(
+  func writeInput(
     _ slot: Slot, add: UInt32, drop: UInt32 = 0, endpoints: [UInt8: [UInt32]]
   ) throws(DriverError) {
     var image = [UInt8](repeating: 0, count: 33 * contextBytes)
@@ -139,7 +139,7 @@ extension XHCIController {
     }
     return done.data
   }
-  private func command(_ slot: Slot, _ setup: UsbSetup) throws(DriverError) {
+  func command(_ slot: Slot, _ setup: UsbSetup) throws(DriverError) {
     let done = try control(slot: slot.id, setup).get()
     guard done.status == .completed else {
       throw .hardware(UInt32(setup.request), "device failed a standard request")
@@ -230,6 +230,7 @@ extension XHCIController {
         throw .unsupported("no configuration fits the port's power budget")
       }
 
+      slot.configuration = configuration
       // Tell the controller about the endpoints, then the device.
       var contexts: [UInt8: [UInt32]] = [:]
       var add: UInt32 = 1
@@ -276,7 +277,7 @@ extension XHCIController {
     }
   }
 
-  private func endpointContext(_ endpoint: UsbEndpointDescription, speed: UsbSpeed, ring: UInt64)
+  func endpointContext(_ endpoint: UsbEndpointDescription, speed: UsbSpeed, ring: UInt64)
     -> [UInt32]
   {
     let kind: UInt32
@@ -300,19 +301,29 @@ extension XHCIController {
         interval = min(raw - 1, 15)
       }
     }
+    let (burst, payload) = Self.serviceShape(endpoint, speed: speed)
+    return endpointWords(
+      type: kind + (endpoint.isInput ? 4 : 0), packet: UInt32(endpoint.maxPacketBytes),
+      burst: burst, interval: interval, ring: ring,
+      average: endpoint.transferType == .bulk ? 3072 : max(1, payload),
+      payload: endpoint.transferType == .bulk ? 0 : payload)
+  }
+
+  /// A periodic endpoint's burst count (packets per service opportunity,
+  /// less one) and the most bytes it moves in one service interval.
+  static func serviceShape(_ endpoint: UsbEndpointDescription, speed: UsbSpeed)
+    -> (burst: UInt32, payload: UInt32)
+  {
     var burst: UInt32 = 0
-    var payload = UInt32(endpoint.maxPacketBytes) * UInt32(max(1, endpoint.transactionsPerMicroframe))
+    var payload =
+      UInt32(endpoint.maxPacketBytes) * UInt32(max(1, endpoint.transactionsPerMicroframe))
     if case .periodic(let maximumBurst, _, let bytes)? = endpoint.companion {
       burst = UInt32(maximumBurst)
       payload = UInt32(bytes)
     } else if speed == .high, endpoint.transferType != .bulk {
       burst = UInt32(max(1, endpoint.transactionsPerMicroframe)) - 1
     }
-    return endpointWords(
-      type: kind + (endpoint.isInput ? 4 : 0), packet: UInt32(endpoint.maxPacketBytes),
-      burst: burst, interval: interval, ring: ring,
-      average: endpoint.transferType == .bulk ? 3072 : max(1, payload),
-      payload: endpoint.transferType == .bulk ? 0 : payload)
+    return (burst, payload)
   }
 
   /// The serial number as UTF-8, or empty when the device has none or its

@@ -27,22 +27,51 @@ devices below high-speed hubs. Removing a hub retracts everything below it
 first.
 
 Class drivers use the `UsbDevice` operations: `control`, `transfer` (waited
-for), `submit` (completed through `service()`), `cancel`, `clearHalt`.
-Transfers are bounded (`UsbHostLimits.transferBytes`) and refused before the
-wire when the endpoint cannot carry them. A stall, transaction error or
-babble halts the endpoint until `clearHalt`; the default control endpoint
-recovers on its own. A waited transfer that times out is taken back from
-the controller.
+for), `submit` and `submitControl` (completed through `service()`),
+`submitIsochronous`, `cancel`, `clearHalt`, `setInterface`. Transfers are
+bounded (`UsbHostLimits.transferBytes`) and refused before the wire when
+the endpoint cannot carry them. A stall, transaction error or babble halts
+the endpoint until `clearHalt`; the default control endpoint recovers on
+its own, and a refused control request does not disturb the ones queued
+behind it. A waited transfer that times out is taken back from the
+controller.
+
+`setInterface` selects an alternate setting: the controller drops the old
+setting's endpoints and admits the new one's in one command, then the
+device is told; if either refuses, the interface stays where it was.
+
+An isochronous transfer is a run of packets, one per service interval.
+Each packet has its own result in `UsbCompletion.packets` (`completed`
+with a byte count, `missed` when its interval passed, an error, or
+`cancelled`); nothing is retried and the endpoint never halts.
 
 The controller and its event ring are untrusted: an event that names a
 slot, endpoint or TRB the driver did not hand out is ignored, and every
 offset the capability registers give is checked against the register block.
 
-Not implemented: isochronous transfers, bulk streams, alternate interface
-settings, link power management and selective suspend. An endpoint of
-those kinds is configured in the controller but nothing drives it. The
-`UsbDevice` family is offered as calls; a ring transport for class drivers
-in other processes is not here.
+Not implemented: bulk streams, link power management and selective suspend.
+
+## UsbDeviceRing
+
+The `UsbDevice` family for class drivers in other processes. A driver
+shares an A.4 ring pair and a transfer region with the host;
+`UsbDeviceRingClient` writes request records (control, bulk or interrupt
+transfer, isochronous transfer, cancel, clear-halt, set-interface) naming
+ranges of the region, and reads completion records. `UsbDeviceRingHost`
+holds the sessions of one controller. The driver's loop is
+
+    let serviced = try controller.service().get()
+    let mine = host.deliver(serviced.completions)   // the rest go to their rings
+    for session in sessions { _ = host.pump(session) }
+
+A session is opened for a device node or for some of its interface nodes
+and can reach only what that node covers; requests that would change what
+the USB core tracks (address, configuration, interface setting, endpoint
+halt) go through their own operations or are refused. Offsets and lengths
+are checked against the region, a session has a bounded number of requests
+on the bus, completions wait in order when the client's ring is full, and
+a client that corrupts its ring is cut off with its transfers cancelled.
+`Wire.swift` documents the record layout.
 
 ## UsbHID
 
@@ -60,7 +89,16 @@ controller and USB device models (hub, keyboard, mouse, tablet, mass
 storage) under the qtest accelerator, plugging devices and injecting input
 through QMP; they need `qemu-system-x86_64` on `PATH` or named by
 `TARWIN_QEMU_X64`, and skip when it is missing or built without qtest.
-`testTransferCostStaysFlatAcrossRingWraps` is the benchmark.
+`IsochronousTests` stream to QEMU's USB audio device and compare what was
+sent with what QEMU's WAV backend recorded; `DeviceRingTests` run the same
+devices through the ring transport, with clients that overreach, stop
+reading or corrupt the ring. The benchmarks are
+`testTransferCostStaysFlatAcrossRingWraps`,
+`testStreamCostStaysFlatAcrossRingWraps` and `testRingRequestCostStaysFlat`.
 `HostileControllerTests` feed bring-up arbitrary registers and memory.
+
 QEMU's hub is a USB 1.1 hub, so USB 3 hubs and transaction translators are
-written to the specifications but not exercised by these tests.
+written to the specifications but not exercised by these tests. QEMU has
+no device with an isochronous IN endpoint, so isochronous input (and
+missed-service reporting, which these tests never provoke) is written
+to the xHCI specification but not exercised either.

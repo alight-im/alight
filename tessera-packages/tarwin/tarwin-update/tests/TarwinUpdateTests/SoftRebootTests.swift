@@ -132,7 +132,7 @@ struct RebootWorld {
   /// A system on which the fixture's train was just installed.
   init(_ fixture: TrainFixture = makeFixture()) {
     self.fixture = fixture
-    var world = InstallWorld(fixture)
+    let world = InstallWorld(fixture)
     guard case .installed(_, let path) = world.install(fixture) else {
       fatalError("fixture does not install")
     }

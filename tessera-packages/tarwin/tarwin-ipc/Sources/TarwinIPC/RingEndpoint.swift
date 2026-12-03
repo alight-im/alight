@@ -22,6 +22,9 @@ public struct RingEndpoint: ~Copyable {
   private var local: UInt32 = 0
   private var lastPeer: UInt32 = 0
   private var failed = false
+  /// A.4: a side that polls the peer's cursor is busy and never declares
+  /// itself idle, so the peer has no reason to send a notification.
+  private var busy = false
 
   /// Attach while the new ring is quiescent. Never reinterpret a reset
   /// or previously exhausted mapping as a new channel with the same peer.
@@ -55,13 +58,25 @@ public struct RingEndpoint: ~Copyable {
   var completionMapping: UInt { UInt(bitPattern: words.baseAddress) }
   var publishedThrough: UInt32 { local }
 
+  /// Whether this side polls instead of waiting for notifications.
+  public var isBusy: Bool { busy }
+
+  /// Enter or leave the busy (polling) state. The caller must come back to
+  /// the ring on its own for as long as it is busy: the peer is told nothing
+  /// is waiting for it. Leaving does not declare idleness; the next attempt
+  /// that finds nothing to do does, with its usual re-check.
+  public mutating func setBusy(_ value: Bool) {
+    busy = value
+    if value { words[idle].store(0, ordering: .sequentiallyConsistent) }
+  }
+
   /// Even after the last producer cursor was published, consumption may
   /// advance up to it, but cannot move backwards or acknowledge future data.
   mutating func consumedThrough(armNotification: Bool) -> UInt32? {
     guard isPortCompletionProducer, !failed else { return nil }
     // Publish idle before sampling the peer. Either this read sees its
     // advance, or its post-publication idle check observes the request.
-    if armNotification && lastPeer < local {
+    if armNotification && !busy && lastPeer < local {
       words[idle].store(1, ordering: .sequentiallyConsistent)
     }
     let seen = words[peerCursor].load(ordering: .sequentiallyConsistent)
@@ -96,6 +111,7 @@ public struct RingEndpoint: ~Copyable {
         words[idle].store(0, ordering: .releasing)
         return nil
       }
+      if busy { return .wait }
       if attempt == 0 { words[idle].store(1, ordering: .sequentiallyConsistent) }
     }
     // Wait on a latched Event: a signal before the caller sleeps persists.
@@ -155,6 +171,11 @@ public struct PortSubmissions: ~Copyable {
     else { return nil }
     endpoint = ep
   }
+
+  /// Poll the submission cursor instead of asking the producer for a
+  /// notification (see `RingEndpoint.setBusy`).
+  public mutating func setBusy(_ value: Bool) { endpoint.setBusy(value) }
+  public var isBusy: Bool { endpoint.isBusy }
 
   /// Both halves must have captured identical geometry before the mapping
   /// was published. A peer changing the header between attaches cannot make

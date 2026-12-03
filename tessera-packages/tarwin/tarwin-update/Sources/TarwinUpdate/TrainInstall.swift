@@ -30,18 +30,32 @@ public protocol TrainAuthority {
   func securityFloor() -> UInt64
 }
 
-/// TRFS as the installer uses it: one system snapshot under construction in
-/// a slot, built by reference from an existing snapshot.
+/// What a slot's system volume holds relative to a delta.
+public enum SystemSnapshotStart: Equatable, Sendable {
+  /// The volume holds the delta's base and has room: sectors can be appended.
+  case append
+  /// The volume already holds the delta's target, from an installation that
+  /// was interrupted after its snapshot was published.
+  case present
+  /// The volume holds neither, is damaged, or is too small.
+  case unavailable
+}
+
+/// A slot's TRFS system volume as the installer uses it: sectors are appended
+/// after the published snapshot and become a snapshot only when published.
+/// `TrfsSlotVolumes` is the implementation over sector media.
 public protocol SystemSnapshotStore {
-  /// Fork a writable head from the retained snapshot `base` for `slot`.
-  /// False when `base` is not retained or the slot cannot take a head.
-  mutating func branch(from base: Digest256, slot: BootSlot) -> Bool
-  mutating func apply(_ operation: SystemDeltaOperation) -> Bool
-  /// Freeze the head and return its authenticated root digest.
+  /// Compare `slot`'s published snapshot with `extent` and, for `.append`,
+  /// start an installation into it.
+  mutating func begin(slot: BootSlot, extent: SystemDeltaExtent) -> SystemSnapshotStart
+  /// Store one sector of the installation; nothing published can change.
+  mutating func write(sector: UInt64, _ bytes: UnsafeRawBufferPointer) -> Bool
+  /// Make the written sectors durable and return the hash of the head record
+  /// as the media now holds it.
   mutating func seal() -> Digest256?
   /// Durably make the sealed head the slot's system snapshot.
   mutating func publish() -> Bool
-  /// Drop the head under construction; the slot keeps what it had.
+  /// Abandon the installation; the slot keeps the snapshot it had.
   mutating func discard()
 }
 
@@ -177,20 +191,24 @@ public func installTrain<
   guard configuration.active == running.slot.rawValue else { return .refused(.updatePending) }
   let target = otherSlot(running.slot)
 
-  guard snapshots.branch(from: manifest.baseRoot, slot: target) else {
+  switch snapshots.begin(slot: target, extent: delta.extent) {
+  case .unavailable:
     return .refused(.baseSnapshotMissing)
-  }
-  guard delta.forEachOperation({ snapshots.apply($0) }) else {
-    snapshots.discard()
-    return .refused(.deltaApplyFailed)
-  }
-  guard let root = snapshots.seal(), root == manifest.targetRoot else {
-    snapshots.discard()
-    return .refused(.snapshotRootMismatch)
-  }
-  guard snapshots.publish() else {
-    snapshots.discard()
-    return .refused(.snapshotPublishFailed)
+  case .present:
+    break
+  case .append:
+    guard delta.forEachSector({ snapshots.write(sector: $0, $1) }) else {
+      snapshots.discard()
+      return .refused(.deltaApplyFailed)
+    }
+    guard let root = snapshots.seal(), root == manifest.targetRoot else {
+      snapshots.discard()
+      return .refused(.snapshotRootMismatch)
+    }
+    guard snapshots.publish() else {
+      snapshots.discard()
+      return .refused(.snapshotPublishFailed)
+    }
   }
   let expected = manifest.bootSetDigest
   let size = bootSet.count
