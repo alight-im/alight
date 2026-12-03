@@ -42,7 +42,12 @@ let package = Package(
     .executableTarget(name: "tarwin-image-sign", dependencies: ["TarwinImageLink"]),
     // Hosted: signs a boot-set archive with its detached TSG1 envelope;
     // holds no key.
-    .executableTarget(name: "tarwin-image-bootsign", dependencies: ["TarwinImageLink"]),
+    .executableTarget(
+      name: "tarwin-image-bootsign",
+      dependencies: [
+        "TarwinImageLink",
+        .product(name: "KCore", package: "kcore"),
+      ]),
     // Hosted: composes a complete boot set only after its archive inventory
     // and native-image roles verify.
     .executableTarget(

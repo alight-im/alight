@@ -1,4 +1,5 @@
 import Foundation
+import KCore
 import TarwinImageLink
 
 // tarwin-image-bootsign message <archive> <chain> <message-out>
@@ -36,6 +37,72 @@ func write(_ bytes: [UInt8], _ path: String) {
   }
 }
 
+// A bounded buffered byte source over the immutable archive file. BLAKE3
+// reads in ascending offset order; one 64 KiB window therefore serves the
+// whole digest pass without an archive-sized allocation. A short or failing
+// read is recorded and makes the caller refuse the transcript rather than
+// signing bytes the file did not contain.
+private final class BootSetArchiveFile: ByteSource {
+  private static let windowBytes = 64 * 1024
+
+  private let handle: FileHandle
+  private let count: UInt64
+  private var position: UInt64 = 0
+  private var window: [UInt8] = []
+  private var windowStart: UInt64 = 0
+  private(set) var failed = false
+
+  private init(handle: FileHandle, count: UInt64) {
+    self.handle = handle
+    self.count = count
+  }
+
+  static func open(_ path: String) -> BootSetArchiveFile? {
+    guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+    do {
+      let count = try handle.seekToEnd()
+      try handle.seek(toFileOffset: 0)
+      return BootSetArchiveFile(handle: handle, count: count)
+    } catch {
+      try? handle.close()
+      return nil
+    }
+  }
+
+  deinit {
+    try? handle.close()
+  }
+
+  func byteCount() -> UInt64 { count }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    precondition(offset < count)
+    if offset >= windowStart, offset - windowStart < UInt64(window.count) {
+      return window[Int(offset - windowStart)]
+    }
+    do {
+      if offset != position {
+        try handle.seek(toFileOffset: offset)
+        position = offset
+      }
+      let wanted = min(UInt64(Self.windowBytes), count - offset)
+      let data = try handle.read(upToCount: Int(wanted)) ?? Data()
+      position += UInt64(data.count)
+      window = [UInt8](data)
+      windowStart = offset
+      guard !window.isEmpty else {
+        failed = true
+        return 0
+      }
+      return window[0]
+    } catch {
+      window = []
+      failed = true
+      return 0
+    }
+  }
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 guard let mode = arguments.first, (mode == "message" && arguments.count == 4)
     || (mode == "attach" && arguments.count == 6)
@@ -44,13 +111,17 @@ else {
     "usage: tarwin-image-bootsign message <archive> <chain> <message-out> | "
       + "attach <archive> <chain> <ed25519-sig> <mldsa65-sig> <envelope-out>")
 }
+guard let archive = BootSetArchiveFile.open(arguments[1]) else {
+  fail("cannot read \(arguments[1])")
+}
 let prepared: PreparedBootSetSignature
 do {
   prepared = try prepareBootSetDetachedSignature(
-    archive: read(arguments[1]), chain: read(arguments[2]))
+    archive: archive, chain: read(arguments[2]))
 } catch {
   fail("\(arguments[1]): \(error)")
 }
+guard !archive.failed else { fail("cannot read \(arguments[1])") }
 if mode == "message" {
   write(prepared.message, arguments[3])
 } else {
