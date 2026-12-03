@@ -77,18 +77,19 @@ final class CanonicalEntitlementsTests: XCTestCase {
 
   func testFixedKernelEntitlementMaskUsesOnlyExactSection25Names() {
     let all =
-      "[\"tessera.driver\",\"tessera.hypervisor\",\"tessera.memory.extended-limit\","
+      "[\"tessera.hypervisor\",\"tessera.memory.extended-limit\","
       + "\"tessera.network.client\",\"tessera.network.local\",\"tessera.network.server\","
       + "\"tessera.network.vpn\",\"tessera.scheduling.realtime\",\"tessera.tir.dynamic\"]"
     let everyAppEntitlement: [KernelEntitlement] = [
       .dynamicTIR, .networkClient, .networkServer, .networkLocal, .networkVPN, .hypervisor,
-      .realtimeScheduling, .extendedMemoryLimit, .driver,
+      .realtimeScheduling, .extendedMemoryLimit,
     ]
     let entitlements = granted(all, profile: .app)
     for entitlement in everyAppEntitlement {
       XCTAssertEqual(entitlements?.contains(entitlement), true, "\(entitlement)")
     }
     XCTAssertEqual(entitlements?.contains(.networkRaw), false)
+    XCTAssertEqual(entitlements?.contains(.driver), false)
     // The indexed form reads the same note the same way.
     withIndex(all) { XCTAssertEqual(kernelEntitlementMask($0!, profile: .app), entitlements?.mask) }
 
@@ -175,6 +176,25 @@ final class CanonicalEntitlementsTests: XCTestCase {
       "[\"tessera.hypervisor\",\"tessera.network.client\",\"tessera.tir.dynamic\"]",
       profile: .driver)
     XCTAssertFalse(driverMemoryOperationPermitted(signedMask: others?.mask ?? ~0, jobCeiling: ~0))
+  }
+
+  func testDriverEntitlementIsReadOnlyFromSystemAndDriverImages() {
+    let note = "[\"tessera.driver\",\"tessera.network.client\"]"
+    for profile in [SignedImageProfile.system, .driver] {
+      let mask = granted(note, profile: profile)?.mask
+      XCTAssertTrue(
+        driverMemoryOperationPermitted(signedMask: mask ?? 0, jobCeiling: ~0), "\(profile)")
+      withIndex(note) { XCTAssertEqual(kernelEntitlementMask($0!, profile: profile), mask) }
+    }
+    // Another image that claims it is refused whole, not run without it.
+    for profile in [SignedImageProfile.app, .kernel] {
+      XCTAssertEqual(translation(note, profile: profile), .notPermittedForProfile, "\(profile)")
+      withIndex(note) { XCTAssertNil(kernelEntitlementMask($0!, profile: profile)) }
+    }
+    // An application without the claim is still read, and holds no driver authority.
+    let app = granted("[\"tessera.network.client\"]", profile: .app)
+    XCTAssertNotNil(app)
+    XCTAssertFalse(driverMemoryOperationPermitted(signedMask: app?.mask ?? ~0, jobCeiling: ~0))
   }
 
   func testTranslationRefusesMalformedNotes() {

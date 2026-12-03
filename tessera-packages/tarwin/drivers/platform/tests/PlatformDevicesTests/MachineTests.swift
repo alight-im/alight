@@ -225,7 +225,7 @@ final class MachineTests: XCTestCase {
   }
 
   /// QEMU hands its ACPI tables to firmware as one file of tables end to end.
-  private func definitionBlocks(_ file: [UInt8]) -> [[UInt8]] {
+  static func definitionBlocks(_ file: [UInt8]) -> [[UInt8]] {
     var blocks: [[UInt8]] = [], others: [[UInt8]] = []
     var at = 0
     while at + 36 <= file.count {
@@ -250,7 +250,7 @@ final class MachineTests: XCTestCase {
   private func pcClock(machineType: String) throws {
     let binary = try Machine.locate("qemu-system-x86_64", variable: "TARWIN_QEMU_X64")
     let machine = try Machine(binary: binary, arguments: ["-machine", machineType, "-m", "64"])
-    let blocks = definitionBlocks(try machine.firmwareFile("etc/acpi/tables"))
+    let blocks = Self.definitionBlocks(try machine.firmwareFile("etc/acpi/tables"))
     XCTAssertFalse(blocks.isEmpty)
     let inventory = try platformInventory(
       .acpi(definitionBlocks: blocks), host: MachineHost(machine: machine)

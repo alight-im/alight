@@ -38,6 +38,10 @@ final class AddressSpace {
     if number == refuse { return CallResult(status: 30 | 1 << 32) }
     switch number {
     case TarwinCall.memoryReserve:
+      // As the kernel: the alignment is a power of two of whole pages.
+      guard w[1] != 0, w[1] % UInt64(pageSize) == 0, w[1] & (w[1] - 1) == 0 else {
+        return CallResult(status: 1 | 1 << 32)
+      }
       let p = UnsafeMutableRawPointer.allocate(byteCount: Int(w[0]), alignment: pageSize)
       p.initializeMemory(as: UInt8.self, repeating: 0, count: Int(w[0]))
       let base = UInt64(UInt(bitPattern: p))

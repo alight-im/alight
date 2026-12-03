@@ -204,6 +204,25 @@ final class ChipsetWatchdogTests: XCTestCase {
     XCTAssertEqual(chip.reloads, 2)
   }
 
+  /// Firmware chooses the period and the largest count. A range that 64
+  /// bits of nanoseconds cannot hold is refused when the table is read,
+  /// and every accepted table can state its range and be started at it.
+  func testATableWhoseRangeCannotBeStatedIsRefused() {
+    for (period, maximum) in [(UInt32.max, UInt32.max), (UInt32.max, 1 << 13), (1 << 20, UInt32.max)] {
+      guard case .failure(let error) = make(table(standardEntries, period: period, maximum: maximum))
+      else { return XCTFail("accepted \(period) ms x \(maximum)") }
+      XCTAssertEqual(error, .unrepresentableRange)
+    }
+    for (period, maximum) in [(UInt32.max, UInt32(1 << 12)), (1, UInt32.max), (4096, UInt32.max)] {
+      guard case .success(var dog) = make(table(standardEntries, period: period, maximum: maximum))
+      else { return XCTFail("refused \(period) ms x \(maximum)") }
+      let range = dog.maximumTimeoutNanoseconds
+      XCTAssertEqual(range / 1_000_000 / UInt64(period), UInt64(maximum))
+      XCTAssertTrue(dog.start(timeoutNanoseconds: range))
+      XCTAssertFalse(dog.start(timeoutNanoseconds: .max))
+    }
+  }
+
   func testDamagedOrUnusableTablesAreRefused() {
     func error(_ bytes: [UInt8], capacity: Int = 32) -> WatchdogTableError? {
       if case .failure(let error) = make(bytes, capacity: capacity) { return error }

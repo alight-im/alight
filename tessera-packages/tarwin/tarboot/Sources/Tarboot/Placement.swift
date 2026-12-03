@@ -45,8 +45,55 @@ public func chooseKernelVirtualBase(
   return region.lowerBound + (word & (slots - 1)) * alignment
 }
 
-func virtualBase(region: Range<UInt64>, bytes: UInt64, alignment: UInt64, word: UInt64) -> UInt64? {
-  chooseKernelVirtualBase(region: region, bytes: bytes, alignment: alignment, word: word)
+/// The section 7.6 position set of one kernel: the region its image may
+/// occupy and the distance between adjacent positions.
+///
+/// The kernel refuses a base that is not one of its own positions, so the
+/// set tarboot draws from must be the kernel's. `init(machine:)` is that set
+/// for a Tarwin kernel of the architecture: 2^18 positions one last-level
+/// translation block apart (32 MiB under aarch64's 16 KiB granule, 2 MiB
+/// with 4 KiB pages), filling the lower of the top two position spans of the
+/// address space, with room above the last position for the largest image
+/// (1 GiB). `TarwinImage` states the same set for the kernel's side.
+public struct KernelPositions: Equatable, Sendable {
+  public let region: Range<UInt64>
+  public let spacing: UInt64
+
+  /// Largest zero-based extent of a kernel image.
+  public static let imageByteLimit: UInt64 = 1 << 30
+
+  public init?(machine: UInt16) {
+    let spacing: UInt64
+    switch machine {
+    case ElfMachine.aarch64: spacing = 1 << 25
+    case ElfMachine.x64, ElfMachine.rv64: spacing = 1 << 21
+    default: return nil
+    }
+    let span = spacing << 18
+    let lower = 0 &- 2 * span
+    self.init(region: lower..<(lower + span + Self.imageByteLimit), spacing: spacing)
+  }
+
+  /// A position set over `region`: `spacing` is a power of two of at least
+  /// one page, the region starts on a position in the upper half and holds
+  /// all 2^18 of them.
+  public init?(region: Range<UInt64>, spacing: UInt64) {
+    guard spacing >= 4096, isPowerOfTwo(spacing), region.lowerBound >= 1 << 63,
+      alignedTo(region.lowerBound, alignment: spacing),
+      (region.upperBound - region.lowerBound) / spacing >= (1 << 18) - 1
+    else { return nil }
+    self.region = region
+    self.spacing = spacing
+  }
+
+  /// The base one fresh entropy `word` selects for an image of `bytes`
+  /// aligned to `alignment`; nil unless the image is no larger than a
+  /// kernel image may be, and fits and is aligned at every position.
+  public func base(bytes: UInt64, alignment: UInt64, word: UInt64) -> UInt64? {
+    guard alignment != 0, spacing % alignment == 0, bytes <= Self.imageByteLimit
+    else { return nil }
+    return chooseKernelVirtualBase(region: region, bytes: bytes, alignment: spacing, word: word)
+  }
 }
 
 // Only called on the validated, sorted, immutable prefix from stageFirmwareMap.

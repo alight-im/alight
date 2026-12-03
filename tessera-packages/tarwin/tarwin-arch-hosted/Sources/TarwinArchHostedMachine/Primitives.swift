@@ -23,7 +23,9 @@ public struct HostedProcessorFeatures: Sendable, Equatable {
   public let logicalCPUCount: Int
   /// Memory tagging is not offered hosted (TarwinHosted section 7).
   public let memoryTagging: Bool
-  /// Host threads have no shadow stack the port can own.
+  /// Host threads have no shadow stack the port can own, so host code is
+  /// not protected by one. `HostedShadowStack` models the kernel's and the
+  /// user's shadow stacks for the kernel code under test.
   public let shadowStacks: Bool
   /// Hosted kernel code is ordinary host code: no pointer authentication
   /// keys or control-flow enforcement are managed by the port.

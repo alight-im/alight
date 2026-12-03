@@ -163,9 +163,10 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
         }
         let window: Range<UInt64> = 0xffff_8000_0000_0000..<0xffff_c000_0000_0000
         guard
+          let positions = KernelPositions(region: window, spacing: UInt64(64 * pageSize)),
           let placed = boot.reserveImage(
             count: UInt(64 * pageSize / 4096), alignment: 64 * pageSize,
-            virtualRegion: window, map: raw, into: &buffer), window.contains(placed.virtual),
+            positions: positions, map: raw, into: &buffer), window.contains(placed.virtual),
           placed.virtual % (64 * pageSize) == 0, placed.pages.base % (64 * pageSize) == 0
         else {
           writeDiagnostic("TARWIN-PLACEMENT-FAILED\r\n", console: console, output: output)

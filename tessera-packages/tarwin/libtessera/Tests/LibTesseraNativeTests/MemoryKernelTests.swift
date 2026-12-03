@@ -1,0 +1,383 @@
+import LibTesseraNative
+import LibTesseraTarwin
+import TarwinABI
+import TarwinMM
+import TarwinObject
+import TarwinSyscall
+import Testing
+
+// Section 31 row "Memory" against the kernel's memory manager: the object
+// space, the address space, the composition and the call handlers are the
+// kernel's (`TarwinMM`, `MemorySyncCalls`), reached through the entry
+// dispatcher. The test supplies the handle table's owner and the process's
+// memory for the copies, which is the test's own.
+
+private let pageSize: UInt64 = 4096
+/// Where this process asks for its mappings: the handlers search upward from
+/// the caller's hint.
+private let mappingFloor: UInt64 = 1 << 43
+
+final class MemoryKernel: MemoryCallContext {
+  private let composition: UnsafeMutablePointer<MemoryComposition>
+  private let space: UnsafeMutablePointer<UserAddressSpace>
+  private let table: UnsafeMutablePointer<HandleTable>
+  private let koids = KoidSource()
+  private var headers: [UnsafeMutablePointer<ObjectHeader>] = []
+  private var names: [UInt64: UInt64] = [:]
+  private var storage: [UnsafeMutableRawPointer] = []
+
+  var memory: MemoryComposition {
+    _read { yield composition.pointee }
+    _modify { yield &composition.pointee }
+  }
+
+  init() {
+    var held: [UnsafeMutableRawPointer] = []
+    func slab<T>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
+      let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
+      held.append(UnsafeMutableRawPointer(buffer.baseAddress!))
+      return buffer
+    }
+    let pages = 16
+    let bytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: pages * Int(pageSize), alignment: Int(pageSize))
+    held.append(bytes.baseAddress!)
+    let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
+    memoryIndex.initialize(to: MemoryObjectSpaceIndex())
+    held.append(UnsafeMutableRawPointer(memoryIndex))
+    let addressIndex = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
+    addressIndex.initialize(to: UserAddressSpaceIndex())
+    held.append(UnsafeMutableRawPointer(addressIndex))
+    let objects = MemoryObjectSpace(
+      objects: slab(MemoryObjectRecord.self, 8), entries: slab(MemoryObjectPage.self, 8 * pages),
+      pages: slab(MemoryPageSlot.self, pages), bytes: bytes, index: memoryIndex,
+      pageCapacity: pages, pageSize: Int(pageSize))!
+    let address = UserAddressSpace(
+      mappings: slab(MappingRecord.self, 16), reservations: slab(ReservationRecord.self, 4),
+      index: addressIndex, architecture: .x64, userBits: 47)!
+    composition = .allocate(capacity: 1)
+    composition.initialize(
+      to: MemoryComposition(
+        objects: objects, bindings: slab(MemoryComposition.Binding.self, 16),
+        internalObjects: slab(MemoryComposition.InternalObject.self, 8), backingProviders: nil))
+    space = .allocate(capacity: 1)
+    space.initialize(to: address)
+    table = .allocate(capacity: 1)
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
+    held.append(UnsafeMutableRawPointer(cells.baseAddress!))
+    table.initialize(to: HandleTable(storage: cells, salt: 11)!)
+    storage = held
+  }
+
+  deinit {
+    for header in headers { header.deallocate() }
+    table.deallocate()
+    space.deallocate()
+    composition.deallocate()
+    for pointer in storage { pointer.deallocate() }
+  }
+
+  func tessera(isa: CallISA) -> LibTessera<MemoryGate> {
+    LibTessera(gate: MemoryGate(kernel: self, isa: isa))
+  }
+
+  /// The kernel object identifier behind a memory handle.
+  func koid(_ handle: Handle) -> UInt64 { names[handle.raw] ?? 0 }
+
+  /// The same object under a second handle that carries only `rights`.
+  func narrowed(_ handle: Handle, to rights: Rights) -> Handle {
+    guard let header = headers.first(where: { $0.pointee.koid == koid(handle) }),
+      case .installed(let name) = table.pointee.install(.init(header), rights: rights.rawValue)
+    else {
+      Issue.record("no such memory object")
+      return .invalid
+    }
+    names[name] = header.pointee.koid
+    return Handle(raw: name)
+  }
+
+  /// The kernel's own `Object.info` record for a memory object.
+  func info(_ handle: Handle) -> MemoryInfo? {
+    var bytes = [UInt8](repeating: 0, count: MemoryInfo.byteCount)
+    let written = bytes.withUnsafeMutableBufferPointer {
+      memory.writeMemoryInfo(koid(handle), into: $0)
+    }
+    return written ? bytes.withUnsafeBytes { MemoryInfo(wire: $0) } : nil
+  }
+
+  func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
+    visit(table.pointee.reader)
+  }
+  /// What the calling process is entitled to.
+  var entitlements: UInt64 = 0
+  func callerEntitlements() -> UInt64 { entitlements }
+
+  func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard address >= pageSize, let from = UnsafeRawPointer(bitPattern: UInt(address)) else {
+      return output.isEmpty
+    }
+    output.copyMemory(from: UnsafeRawBufferPointer(start: from, count: output.count))
+    return true
+  }
+  func copyOut(address: UInt64, from input: UnsafeRawBufferPointer) -> Bool {
+    guard address >= pageSize, let to = UnsafeMutableRawPointer(bitPattern: UInt(address)) else {
+      return input.isEmpty
+    }
+    UnsafeMutableRawBufferPointer(start: to, count: input.count).copyMemory(from: input)
+    return true
+  }
+
+  func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(
+        source: koids, ownerJob: 0, kind: TarwinKind.memory,
+        maximumRights: TarwinRights.defaultCreated | TarwinRights.map)!)
+    headers.append(header)
+    guard case .installed(let name) = table.pointee.install(.init(header), rights: rights) else {
+      return nil
+    }
+    names[name] = header.pointee.koid
+    return (header.pointee.koid, name)
+  }
+  func discardMintedMemory(_ handle: UInt64) -> Bool {
+    names[handle] = nil
+    return table.pointee.close(handle) { _ in }
+  }
+  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
+  func releaseFileBacking(_ backing: MemoryFileBacking) {}
+  func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
+    memory.cloneObject(object)
+  }
+  func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool { memory.destroyObject(object) }
+  func retire(_ object: UnsafePointer<ObjectHeader>) {}
+  func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R { body(space.pointee) }
+  func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
+    space.pointee.objectRangeIsMapped(object, offset: offset, length: length)
+  }
+}
+
+/// The trap: the entry dispatcher in front of the memory manager's calls.
+struct MemoryGate: NativeGate {
+  let kernel: MemoryKernel
+  let isa: CallISA
+
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    var provider = MemorySyncCalls(kernel)
+    var scratch = [UInt64](repeating: 0, count: 16)
+    let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
+      dispatchCall(
+        isa: isa, savedPC: 0x1010, libraryCode: 0x1000..<0x2000, userRange: pageSize..<(1 << 47),
+        number: number, registers: registers, scratch: scratch, provider: &provider)
+    }
+    guard case .returned(let result) = outcome else { return CallResult(status: 90 | 1 << 32) }
+    return result
+  }
+}
+
+private var everyISA: [CallISA] { [.aarch64, .x64, .rv64] }
+
+private func failure<T>(
+  _ body: () throws -> T, sourceLocation: SourceLocation = #_sourceLocation
+) -> TesseraError? {
+  do {
+    _ = try body()
+    Issue.record("the kernel accepted the call", sourceLocation: sourceLocation)
+  } catch let error as TesseraError {
+    return error
+  } catch {
+    Issue.record("not a Tessera error: \(error)", sourceLocation: sourceLocation)
+  }
+  return nil
+}
+
+@Test func memoryObjectsKeepWhatIsWrittenThroughTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let memory = try tessera.memoryCreate(size: 2 * pageSize)
+    let info = try #require(kernel.info(memory))
+    #expect(info.size == 2 * pageSize && info.objectId == kernel.koid(memory))
+    #expect(info.options.isEmpty && info.parentId == 0)
+
+    // New memory reads as zero; a write that crosses the page boundary
+    // comes back exactly.
+    var seen = [UInt8](repeating: 0xAA, count: 32)
+    try seen.withUnsafeMutableBytes { try tessera.memoryRead(memory, offset: pageSize - 16, out: $0) }
+    #expect(seen.allSatisfy { $0 == 0 })
+    let pattern = (0..<32).map { UInt8($0 &* 7 &+ 1) }
+    try pattern.withUnsafeBytes { try tessera.memoryWrite(memory, offset: pageSize - 16, in: $0) }
+    try seen.withUnsafeMutableBytes { try tessera.memoryRead(memory, offset: pageSize - 16, out: $0) }
+    #expect(seen == pattern)
+
+    // Past the end nothing is read or written.
+    #expect(
+      seen.withUnsafeMutableBytes { raw in
+        failure { try tessera.memoryRead(memory, offset: 2 * pageSize - 8, out: raw) }
+      } != nil)
+    #expect(
+      pattern.withUnsafeBytes { raw in
+        failure { try tessera.memoryWrite(memory, offset: 2 * pageSize - 8, in: raw) }
+      } != nil)
+    // A size that is not whole pages is not a memory object.
+    #expect(failure { try tessera.memoryCreate(size: pageSize + 1) }?.code == .invalidArgument)
+  }
+}
+
+@Test func theKernelHoldsMemoryCallsToTheHandlesRights() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let memory = try tessera.memoryCreate(size: pageSize)
+    let readOnly = kernel.narrowed(memory, to: .read)
+    var word: UInt64 = 9
+    #expect(
+      withUnsafeBytes(of: &word) { raw in
+        failure { try tessera.memoryWrite(readOnly, offset: 0, in: raw) }
+      }?.code == .accessDenied)
+    try withUnsafeMutableBytes(of: &word) { try tessera.memoryRead(readOnly, offset: 0, out: $0) }
+    #expect(word == 0)
+    // Read without Map cannot be mapped at all.
+    #expect(
+      failure { try tessera.memoryMap(readOnly, offset: 0, length: pageSize, protection: .read, hint: mappingFloor) }?
+        .code == .accessDenied)
+    // Map and Read without Write cannot be mapped writable.
+    let mappable = kernel.narrowed(memory, to: [.read, .map])
+    #expect(
+      failure {
+        try tessera.memoryMap(mappable, offset: 0, length: pageSize, protection: [.read, .write], hint: mappingFloor)
+      }?.code == .accessDenied)
+    _ = try tessera.memoryMap(mappable, offset: 0, length: pageSize, protection: .read, hint: mappingFloor)
+    #expect(
+      failure { try tessera.memoryMap(Handle(raw: 0x5555_0001), offset: 0, length: pageSize, protection: .read, hint: mappingFloor) }?
+        .code == .invalidHandle)
+  }
+}
+
+@Test func mappingsAreMadeChangedFoundAndRemovedByTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let memory = try tessera.memoryCreate(size: 4 * pageSize)
+    let base = try tessera.memoryMap(
+      memory, offset: pageSize, length: 2 * pageSize, protection: [.read, .write], hint: mappingFloor)
+    #expect(base != 0 && base % pageSize == 0)
+
+    // Any address inside the mapping finds it.
+    let found = try tessera.memoryQuery(address: base + pageSize + 12)
+    #expect(found.base == base && found.length == 2 * pageSize)
+    #expect(found.protection == [.read, .write])
+    #expect(found.objectId == kernel.koid(memory) && found.objectOffset == pageSize)
+
+    try tessera.memoryProtect(base: base, length: 2 * pageSize, protection: .read)
+    #expect(try tessera.memoryQuery(address: base).protection == .read)
+
+    // A second mapping of the same object lands elsewhere.
+    let second = try tessera.memoryMap(memory, offset: 0, length: pageSize, protection: .read, hint: mappingFloor)
+    #expect(second + pageSize <= base || second >= base + 2 * pageSize)
+
+    try tessera.memoryUnmap(base: base, length: 2 * pageSize)
+    #expect(failure { try tessera.memoryQuery(address: base) }?.code == .notFound)
+    #expect(try tessera.memoryQuery(address: second).base == second)
+    // Beyond the object's end there is nothing to map.
+    #expect(
+      failure {
+        try tessera.memoryMap(memory, offset: 3 * pageSize, length: 2 * pageSize, protection: .read, hint: mappingFloor)
+      } != nil)
+  }
+}
+
+@Test func aReservationHoldsAddressesForFixedMappings() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let alignment: UInt64 = 1 << 16
+    let reserved = try tessera.memoryReserve(
+      length: 4 * pageSize, alignment: alignment, hint: mappingFloor)
+    #expect(reserved != 0 && reserved % alignment == 0)
+    let hole = try tessera.memoryQuery(address: reserved + pageSize)
+    #expect(hole.base == reserved && hole.length == 4 * pageSize)
+    #expect(hole.protection.isEmpty && hole.objectId == 0)
+
+    // The smallest alignment is one page; "none" is not an alignment.
+    #expect(
+      failure { try tessera.memoryReserve(length: pageSize, alignment: 0, hint: mappingFloor) }?.code
+        == .invalidArgument)
+    #expect(
+      failure { try tessera.memoryReserve(length: pageSize, alignment: 3 * pageSize, hint: mappingFloor) }?
+        .code == .invalidArgument)
+
+    // The kernel never places another mapping inside it.
+    let memory = try tessera.memoryCreate(size: pageSize)
+    let elsewhere = try tessera.memoryMap(memory, offset: 0, length: pageSize, protection: .read, hint: mappingFloor)
+    #expect(elsewhere + pageSize <= reserved || elsewhere >= reserved + 4 * pageSize)
+
+    // A fixed mapping goes exactly where the reservation's owner puts it.
+    let placed = try tessera.memoryMap(
+      memory, offset: 0, length: pageSize, protection: [.read, .write], options: .fixed,
+      hint: reserved + pageSize)
+    #expect(placed == reserved + pageSize)
+    let inside = try tessera.memoryQuery(address: placed)
+    #expect(inside.base == placed && inside.length == pageSize)
+    #expect(inside.objectId == kernel.koid(memory))
+  }
+}
+
+@Test func slicesShareOrSnapshotTheirParent() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let parent = try tessera.memoryCreate(size: 2 * pageSize)
+    var word: UInt64 = 0x1111
+    try withUnsafeBytes(of: &word) { try tessera.memoryWrite(parent, offset: pageSize, in: $0) }
+
+    let shared = try tessera.memorySlice(parent, offset: pageSize, length: pageSize)
+    let snapshot = try tessera.memorySlice(
+      parent, offset: pageSize, length: pageSize, options: .copyOnWrite)
+    let sharedInfo = try #require(kernel.info(shared))
+    #expect(sharedInfo.size == pageSize && sharedInfo.parentId == kernel.koid(parent))
+
+    word = 0x2222
+    try withUnsafeBytes(of: &word) { try tessera.memoryWrite(parent, offset: pageSize, in: $0) }
+    var got: UInt64 = 0
+    try withUnsafeMutableBytes(of: &got) { try tessera.memoryRead(shared, offset: 0, out: $0) }
+    #expect(got == 0x2222)
+    try withUnsafeMutableBytes(of: &got) { try tessera.memoryRead(snapshot, offset: 0, out: $0) }
+    #expect(got == 0x1111)
+  }
+}
+
+@Test func resizingAndLockingFollowTheOptionsAnObjectWasCreatedWith() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let fixed = try tessera.memoryCreate(size: pageSize)
+    #expect(failure { try tessera.memoryResize(fixed, size: 2 * pageSize) } != nil)
+    #expect(failure { try tessera.memoryLock(fixed) } != nil)
+
+    let growing = try tessera.memoryCreate(size: pageSize, options: .resizable)
+    try tessera.memoryResize(growing, size: 3 * pageSize)
+    let grown = try #require(kernel.info(growing))
+    #expect(grown.size == 3 * pageSize && grown.options == .resizable)
+    var word: UInt64 = 0xABCD
+    try withUnsafeBytes(of: &word) { try tessera.memoryWrite(growing, offset: 2 * pageSize, in: $0) }
+
+    // Discardable memory that was never reclaimed survives a lock.
+    let cache = try tessera.memoryCreate(size: pageSize, options: .discardable)
+    #expect(kernel.info(cache)?.options == .discardable)
+    #expect(try tessera.memoryLock(cache))
+    try withUnsafeBytes(of: &word) { try tessera.memoryWrite(cache, offset: 0, in: $0) }
+    try tessera.memoryUnlock(cache)
+    #expect(try tessera.memoryLock(cache))
+    var got: UInt64 = 0
+    try withUnsafeMutableBytes(of: &got) { try tessera.memoryRead(cache, offset: 0, out: $0) }
+    #expect(got == 0xABCD)
+
+    // The cache policy is a driver's to set, and only device memory takes
+    // anything but the cached policy.
+    #expect(failure { try tessera.memorySetCachePolicy(growing, policy: .cached) }?.code == .notEntitled)
+    kernel.entitlements = TarwinEntitlement.driver
+    try tessera.memorySetCachePolicy(growing, policy: .cached)
+    #expect(failure { try tessera.memorySetCachePolicy(growing, policy: .uncached) } != nil)
+  }
+}

@@ -641,3 +641,207 @@ func tcpSoftwareSegments(_ packet: [UInt8], segmentSize: Int) -> [[UInt8]]? {
     return out
   }
 }
+
+public enum SegmentationResult: Equatable {
+  case invalid
+  case packets([[UInt8]])
+}
+
+public func udpSegmentedOutput(
+  _ route: UdpRoute, _ payload: [UInt8], segmentSize: Int
+) -> SegmentationResult {
+  guard
+    let path = ipPath(
+      route.family, route.source, route.destination, hops: route.hops, mtu: route.mtu,
+      dscp: route.dscp),
+    let count = udpSegmentCount(path, payloadBytes: payload.count, segmentSize: segmentSize)
+  else { return .invalid }
+  var packets: [[UInt8]] = []
+  packets.reserveCapacity(count)
+  for index in 0..<count {
+    let packet = packetArray(room: ipHeaderLength(route.family) + 8 + segmentSize) { writer in
+      payload.withPacketBytes {
+        writeUdpSegment(
+          path, sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+          payload: $0, segmentSize: segmentSize, index: index, to: &writer) == .written
+      }
+    }
+    guard let packet else { return .invalid }
+    packets.append(packet)
+  }
+  return .packets(packets)
+}
+
+/// The token registry of a pump while it still allocates: it owns and
+/// grows its storage. Every operation is `MultipathTokenCounts`'s.
+final class MultipathTokenRegistry {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: MultipathTokenCounts.storageWords(capacity: 16)!)
+    words.withUnsafeMutableBufferPointer {
+      _ = MultipathTokenCounts(formatting: $0, capacity: 16)!
+    }
+  }
+
+  private func withCounts<R>(_ body: (MultipathTokenCounts) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(MultipathTokenCounts(attaching: $0)!) }
+  }
+
+  func reserve(_ token: UInt32) {
+    if withCounts({ $0.reserve(token) }) { return }
+    let capacity = withCounts { $0.capacity } * 2
+    var larger = [UInt64](
+      repeating: 0, count: MultipathTokenCounts.storageWords(capacity: capacity)!)
+    larger.withUnsafeMutableBufferPointer { storage in
+      let counts = MultipathTokenCounts(formatting: storage, capacity: capacity)!
+      let moved = withCounts { $0.move(into: counts) }
+      let reserved = counts.reserve(token)
+      precondition(moved && reserved, "a doubled registry holds every token plus one")
+    }
+    words = larger
+  }
+
+  func release(_ token: UInt32) { withCounts { $0.release(token) } }
+
+  func contains(_ token: UInt32) -> Bool { withCounts { $0.contains(token) } }
+}
+
+/// The accept queue of a worker while it still allocates: it owns and
+/// grows its storage. Every operation is `AcceptList`'s.
+struct AcceptQueue {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: AcceptList.storageWords(capacity: 16)!)
+    words.withUnsafeMutableBufferPointer { _ = AcceptList(formatting: $0, capacity: 16)! }
+  }
+
+  private mutating func withList<R>(_ body: (AcceptList) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(AcceptList(attaching: $0)!) }
+  }
+
+  /// For the operations that only read: the list is not written through
+  /// this view.
+  private func reading<R>(_ body: (AcceptList) -> R) -> R {
+    words.withUnsafeBufferPointer {
+      body(AcceptList(attaching: UnsafeMutableBufferPointer(mutating: $0))!)
+    }
+  }
+
+  var count: Int { Int(words[0]) }
+
+  func count(listener: UInt64) -> Int { reading { $0.count(listener: listener) } }
+
+  func listener(of connection: UInt64) -> UInt64? { reading { $0.listener(of: connection) } }
+
+  /// Every waiting stream, oldest first. Diagnostic: linear in the queue.
+  var ordered: [(connection: UInt64, listener: UInt64)] {
+    reading { list in
+      var result: [(connection: UInt64, listener: UInt64)] = []
+      result.reserveCapacity(list.count)
+      var cursor = list.oldest
+      while let stream = cursor {
+        result.append(stream)
+        cursor = list.next(after: stream.connection)
+      }
+      return result
+    }
+  }
+
+  mutating func append(connection: UInt64, listener: UInt64) {
+    if withList({ $0.append(connection: connection, listener: listener) }) { return }
+    let capacity = withList { $0.capacity } * 2
+    var larger = [UInt64](repeating: 0, count: AcceptList.storageWords(capacity: capacity)!)
+    larger.withUnsafeMutableBufferPointer { storage in
+      let list = AcceptList(formatting: storage, capacity: capacity)!
+      let moved = withList { $0.move(into: list) }
+      let appended = list.append(connection: connection, listener: listener)
+      precondition(moved && appended, "a doubled accept list holds every stream plus one")
+    }
+    words = larger
+  }
+
+  mutating func take(listener: UInt64) -> UInt64? { withList { $0.take(listener: listener) } }
+
+  mutating func take() -> (connection: UInt64, listener: UInt64)? { withList { $0.take() } }
+
+  @discardableResult
+  mutating func remove(connection: UInt64) -> Bool {
+    withList { $0.remove(connection: connection) }
+  }
+
+  /// Every stream of one listener, oldest first, removed from the queue.
+  mutating func takeAll(listener: UInt64) -> [UInt64] {
+    withList { list in
+      var connections: [UInt64] = []
+      while let connection = list.take(listener: listener) { connections.append(connection) }
+      return connections
+    }
+  }
+}
+
+public func liaAlphaScaled(
+  contributions: [(cwnd: UInt64, rtt: UInt64)], scale: UInt64
+) -> UInt64 {
+  liaAlphaScaled(count: contributions.count, scale: scale) { contributions[$0] }
+}
+
+/// Coupled congestion state of a session while it still allocates: it
+/// owns and grows the path storage. Every operation is `LiaCoupling`'s.
+public struct LiaControl {
+  public static let alphaScale = LiaCoupling.alphaScale
+  private var coupling: LiaCoupling
+  private var paths = [LiaPath](repeating: LiaPath(), count: 4)
+
+  public init(initialCwndSegments: UInt64 = 2) {
+    coupling = LiaCoupling(initialCwndSegments: initialCwndSegments)
+  }
+
+  public var scaledAlpha: UInt64 { coupling.scaledAlpha }
+  public var subflowCount: Int { coupling.subflowCount }
+
+  public mutating func addSubflow(_ id: UInt64, mss: UInt64) {
+    if paths.withUnsafeMutableBufferPointer({ coupling.addSubflow(id, mss: mss, in: $0) }) {
+      return
+    }
+    paths.append(contentsOf: [LiaPath](repeating: LiaPath(), count: paths.count))
+    let added = paths.withUnsafeMutableBufferPointer { coupling.addSubflow(id, mss: mss, in: $0) }
+    precondition(added, "doubled path storage holds every subflow plus one")
+  }
+  public mutating func removeSubflow(_ id: UInt64) {
+    paths.withUnsafeMutableBufferPointer { coupling.removeSubflow(id, in: $0) }
+  }
+  public func cwnd(_ id: UInt64) -> UInt64? {
+    // Read only: the paths are not written through this view.
+    paths.withUnsafeBufferPointer {
+      coupling.cwnd(id, in: UnsafeMutableBufferPointer(mutating: $0))
+    }
+  }
+  public mutating func updateRtt(_ id: UInt64, nanoseconds: UInt64) {
+    paths.withUnsafeMutableBufferPointer {
+      coupling.updateRtt(id, nanoseconds: nanoseconds, in: $0)
+    }
+  }
+  public mutating func updateFlightSize(_ id: UInt64, bytes: UInt64?) {
+    paths.withUnsafeMutableBufferPointer { coupling.updateFlightSize(id, bytes: bytes, in: $0) }
+  }
+  public mutating func recomputeAlpha() {
+    paths.withUnsafeMutableBufferPointer { coupling.recomputeAlpha(in: $0) }
+  }
+  @discardableResult
+  public mutating func acknowledge(_ id: UInt64, bytesAcked: UInt64) -> Bool {
+    paths.withUnsafeMutableBufferPointer {
+      coupling.acknowledge(id, bytesAcked: bytesAcked, in: $0)
+    }
+  }
+  public mutating func congestion(_ id: UInt64) {
+    paths.withUnsafeMutableBufferPointer { coupling.congestion(id, in: $0) }
+  }
+  public mutating func recoveryEnd(_ id: UInt64) {
+    paths.withUnsafeMutableBufferPointer { coupling.recoveryEnd(id, in: $0) }
+  }
+  public mutating func timeout(_ id: UInt64) {
+    paths.withUnsafeMutableBufferPointer { coupling.timeout(id, in: $0) }
+  }
+}

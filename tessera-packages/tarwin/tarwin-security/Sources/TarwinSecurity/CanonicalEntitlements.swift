@@ -383,7 +383,11 @@ private func kernelEntitlementPermitted(
   _ entitlement: KernelEntitlement, profile: SignedImageProfile
 ) -> Bool {
   switch entitlement {
+  // TW-029: raw and ICMP endpoints belong to system images alone.
   case .networkRaw: return profile == .system
+  // TW-032: contiguous memory and cache policy belong to system and driver
+  // images; the kernel image is not a process and carries no entitlements.
+  case .driver: return profile == .system || profile == .driver
   default: return true
   }
 }

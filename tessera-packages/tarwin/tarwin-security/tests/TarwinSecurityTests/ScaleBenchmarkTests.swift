@@ -350,7 +350,7 @@ final class ScaleBenchmarkTests: XCTestCase {
       bestOf(3) {
         guard
           case .granted(let granted) = kernelEntitlementTranslation(
-            canonicalJSON: raw, profile: .app)
+            canonicalJSON: raw, profile: .driver)
         else {
           XCTFail("valid note refused")
           return
