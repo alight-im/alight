@@ -9,6 +9,7 @@ let package = Package(
     .library(name: "TarwinUpdateAuthority", targets: ["TarwinUpdateAuthority"]),
     .library(name: "TarwinUpdateHosted", targets: ["TarwinUpdateHosted"]),
     .library(name: "TarwinUpdateDevices", targets: ["TarwinUpdateDevices"]),
+    .library(name: "TarwinUpdateDrivers", targets: ["TarwinUpdateDrivers"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
@@ -61,6 +62,14 @@ let package = Package(
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerDevices", package: "tarwin-power"),
       ]),
+    // §33.3: the DeviceKit manager's report of required drivers as the
+    // inventory a train is verified against. For the update service.
+    .target(
+      name: "TarwinUpdateDrivers",
+      dependencies: [
+        "TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+      ]),
     // Hosted: soft reboot on the hosted machine, and its arrival.
     .target(
       name: "TarwinUpdateHosted",
@@ -81,7 +90,9 @@ let package = Package(
       name: "tarwin-update-bench",
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
-        "TarwinUpdateDevices", .product(name: "TarwinDevice", package: "tarwin-device"),
+        "TarwinUpdateDevices", "TarwinUpdateDrivers",
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerDevices", package: "tarwin-power"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
@@ -107,8 +118,9 @@ let package = Package(
       name: "TarwinUpdateTests",
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
-        "TarwinUpdateHosted", "TarwinUpdateDevices",
+        "TarwinUpdateHosted", "TarwinUpdateDevices", "TarwinUpdateDrivers",
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerDevices", package: "tarwin-power"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
