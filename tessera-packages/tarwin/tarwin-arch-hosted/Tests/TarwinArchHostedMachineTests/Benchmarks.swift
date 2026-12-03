@@ -2293,4 +2293,42 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("memory node of an address", small: small.lookup, large: large.lookup)
     assertFlat("memory access charged to its node", small: small.touch, large: large.touch)
   }
+
+  /// Section 6.7 (bringing up CPUs): a start request seen through to the
+  /// CPU's arrival and its going off again, and firmware's answer about a
+  /// CPU's state, cost the same however many CPUs the machine has and
+  /// however many entry points the kernel declared.
+  func testCPUStartDoesNotGrowWithCPUsOrDeclaredEntries() throws {
+    func measure(cpus: Int, entries: Int) throws -> [Double] {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      XCTAssertTrue(machine.installStartFirmware(HostedCPUStartFirmware()))
+      for index in 0..<entries {
+        XCTAssertTrue(machine.declareSecondaryEntry(at: UInt64(index) * 4) { _ in })
+      }
+      let last = cpus - 1
+      let entry = UInt64(entries - 1) * 4
+      let result: [Double] = machine.run(cpu: 0) {
+        var failures = 0
+        let started = nanosPerOperation(200) {
+          if machine.startCPU(last, entry: entry, context: 0) != .success { failures += 1 }
+          while machine.cpuPowerState(last) != .off { hostedSpinPause() }
+        }
+        let asked = nanosPerOperation(100_000) {
+          if machine.cpuPowerState(last) != .off { failures += 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        return [started, asked]
+      }!
+      XCTAssertEqual(machine.cpuStartCount(cpu: last), 1_000)
+      machine.joinStartedCPUs()
+      return result
+    }
+    let small = try measure(cpus: 2, entries: 4)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, entries: 8_192)
+    // A start is a host thread made and ended, which the host's load moves
+    // by more than the sizes do.
+    print("benchmark CPU started and off again: small \(Int(small[0])) ns/op, large \(Int(large[0])) ns/op")
+    XCTAssertLessThan(large[0], small[0] * 8 + 200_000, "CPU start grows with size")
+    assertFlat("CPU power state asked", small: small[1], large: large[1])
+  }
 }

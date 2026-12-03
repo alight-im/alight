@@ -32,7 +32,8 @@ public enum HostedKernelEntryRefusal: UInt8, Equatable, Sendable {
   case machineEnded
   /// Ordinary interrupts are not masked on the calling CPU.
   case interruptsUnmasked
-  /// Another CPU is online and neither parked nor stopped.
+  /// Another CPU is online and neither parked nor stopped, or firmware is
+  /// still starting one.
   case secondaryRunning
   /// Memory is in self-refresh for a suspend.
   case memoryInSelfRefresh
@@ -99,8 +100,9 @@ extension HostedMachine {
   /// 29.3 step 3), with the boot information block at `blockAddress`. The
   /// jump is made only from the state section 6.6 enters a kernel in:
   /// ordinary interrupts masked on the calling CPU and every other CPU
-  /// parked (`parkSecondaryCPUs`), stopped or offline. Otherwise it is
-  /// refused and nothing changes.
+  /// parked (`parkSecondaryCPUs`), stopped or offline, none of them on its
+  /// way to an entry point (`startCPU`). Otherwise it is refused and
+  /// nothing changes.
   ///
   /// Nil when the jump was made. This machine is then over: no CPU comes
   /// online on it, its parked CPUs stay held (they halt where they are
@@ -124,6 +126,11 @@ extension HostedMachine {
     // other.
     guard kernelHandoff.compareExchangeSeqCst(expected: 0, desired: 1).exchanged else {
       return .machineEnded
+    }
+    // A CPU firmware is still starting would arrive in the old kernel.
+    guard !hasPendingStart else {
+      kernelHandoff.storeSeqCst(0)
+      return .secondaryRunning
     }
     var held: [HostedCPU] = []
     for cpu in cpus where cpu !== me && cpu.onlineFlag.loadSeqCst() != 0 {

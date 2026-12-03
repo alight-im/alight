@@ -177,6 +177,53 @@ public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource]
   return template.isEmpty ? (out, wake) : nil
 }
 
+/// What a field's `Connection` descriptor names: the pins or the bus device
+/// firmware reaches through the fields declared after it.
+public enum ACPIConnection: Equatable, Sendable {
+  /// Pins of a GPIO controller, in the order the fields index them
+  /// (`GpioIo`). `input` and `output` say which directions the descriptor
+  /// allows.
+  case gpio(controller: String, pins: [UInt16], input: Bool, output: Bool)
+  /// A device on an I2C bus (`I2cSerialBus`).
+  case i2c(controller: String, address: UInt16, tenBit: Bool, hertz: UInt32)
+}
+
+/// Decodes the resource descriptor of a `Connection` (what
+/// `AMLHost.readPins`, `writePins` and `transact` are handed). Nil when it
+/// is not a GPIO I/O connection or an I2C connection, is malformed, or
+/// names a controller that is not a namespace path.
+public func acpiConnection(_ descriptor: [UInt8]) -> ACPIConnection? {
+  guard descriptor.count >= 3 else { return nil }
+  let length = Int(amlInteger(descriptor[1..<3]))
+  guard 3 + length <= descriptor.count else { return nil }
+  func little(_ offset: Int, _ count: Int) -> Int {
+    Int(amlInteger(descriptor[offset..<offset + count]))
+  }
+  switch descriptor[0] {
+  case 0x8c:
+    guard length >= 20, descriptor[4] == 1 else { return nil }
+    let end = 3 + length
+    let pins = little(14, 2), name = little(17, 2), vendor = little(19, 2)
+    let nameEnd = vendor > name && vendor <= end ? vendor : end
+    guard pins >= 23, pins < name, name < nameEnd, (name - pins) % 2 == 0,
+      let stop = descriptor[name..<nameEnd].firstIndex(of: 0),
+      let controller = acpiAbsolutePath(descriptor[name..<stop])
+    else { return nil }
+    let restriction = descriptor[7] & 3
+    return .gpio(
+      controller: controller,
+      pins: stride(from: pins, to: name, by: 2).map { UInt16(little($0, 2)) },
+      input: restriction != 2, output: restriction != 1)
+  case 0x8e:
+    // The one descriptor, with the end tag a template needs.
+    guard let resources = acpiResources(Array(descriptor[0..<3 + length]) + [0x79, 0])?.resources,
+      resources.count == 1, case .i2c(let controller, let address, let tenBit, let hertz) = resources[0]
+    else { return nil }
+    return .i2c(controller: controller, address: address, tenBit: tenBit, hertz: hertz)
+  default: return nil
+  }
+}
+
 /// A name string from a resource descriptor (`\_SB.PCI0.I2C1`) as the
 /// absolute namespace path this package uses (`\_SB_.PCI0.I2C1`); a name
 /// without the root prefix is taken from the root. Nil when it is not a
