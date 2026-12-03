@@ -5,7 +5,8 @@ the chain loads as a signed payload and enters with a device tree. The boot
 logic is the `Tarboot` library; this folder holds what makes it a program.
 
 - `Boot.swift`: the boot sequence, start to section 6.6 transfer, the same
-  for every architecture.
+  for every architecture. The kernel is handed a copy of the chain's device
+  tree with the boot set's overlays merged (section 6.3, decision BO-070).
 - `aarch64/`, `rv64/`: `Entry.S` and `payload.ld` (image header, reset path,
   register and device access, kernel entry; decisions BO-055, BO-068) and
   `Main.swift` (processor admission, the hold on the other processors, the
@@ -25,7 +26,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   boot set and boots it through the image to `qemu/kernel`, a test kernel
   that reports the state it was entered in (decision BO-061). Passes when two
   boots reach `BOOT-TEST PASS` at different placements. Needs an OpenSSL with
-  ML-DSA (`OPENSSL`).
+  ML-DSA (`OPENSSL`). The set carries a device-tree overlay
+  (`qemu/overlay.py`); the test kernel requires the node it adds in the tree
+  it is handed (decision BO-070).
 
 - `qemu/slots.sh <work directory>`: section 6.5 on the machine. Boots sets
   for slot A, slot B and recovery through refusals and the restarts they

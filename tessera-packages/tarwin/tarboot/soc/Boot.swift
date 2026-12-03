@@ -22,6 +22,10 @@ func stopProcessor() -> Never
 /// The train this tarboot build belongs to (Tarwin 26.11.1).
 let payloadTrain = (year: UInt8(26), month: UInt8(11), week: UInt8(1))
 
+/// Bytes the handed-over device tree can grow by when the boot set's
+/// overlays are merged; also the largest overlay accepted (BO-070).
+let deviceTreeOverlayRoom = 65536
+
 /// The positions section 7.6 draws the kernel's virtual base from: those of
 /// a Tarwin kernel for this architecture.
 let kernelPositions = KernelPositions(machine: payloadMachine).unsafelyUnwrapped
@@ -149,6 +153,8 @@ func refusePreparation<S: ProtectedSlotStore>(
   case .kernelGeometryRefused:
     rejectBootSet(console, "the kernel image geometry was refused", &store, selection)
   case .kernelPlacementUnavailable: halt(console, "no memory for the kernel")
+  case .deviceTreeOverlayRefused:
+    rejectBootSet(console, "a device-tree overlay does not apply to this platform", &store, selection)
   default: halt(console, "the kernel could not be prepared")
   }
 }
@@ -247,7 +253,21 @@ public func payloadMain(
   info.year = payloadTrain.year
   info.month = payloadTrain.month
   info.week = payloadTrain.week
-  info.deviceTree = treeAddress
+  // The kernel receives a copy of the chain's tree in loader memory, with
+  // room behind it for the boot set's device-tree overlays (section 6.3).
+  let treeCapacity = (Int(treeBytes) + deviceTreeOverlayRoom + 4095) & ~4095
+  guard treeBytes <= UInt64(Int.max - deviceTreeOverlayRoom - 4096),
+    let handedTree = arenaState.pointee.bytes(treeCapacity, alignment: 4096),
+    let overlayScratch = arenaState.pointee.bytes(
+      deviceTreeOverlayRoom + deviceTreeOverlayPathBytes),
+    openDeviceTree(
+      UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(bitPattern: UInt(treeAddress)), count: Int(treeBytes)),
+      into: handedTree) != nil
+  else { halt(console, "the device tree cannot be copied") }
+  let handedTreeSpan = SoCMemorySpan(
+    base: UInt64(UInt(bitPattern: handedTree.baseAddress)), length: UInt64(treeCapacity))
+  info.deviceTree = handedTreeSpan.base
   info.security = (chain.verifiedBoot ? 1 : 0) | (chain.developerMode ? 4 : 0)
   guard let seed = arenaState.pointee.bytes(64) else { halt(console, "out of working memory") }
   for half in 0..<2 {
@@ -305,7 +325,7 @@ public func payloadMain(
     memoryBanks: UnsafeBufferPointer(rebasing: banks[..<inventory.bankCount]),
     reservations: UnsafeBufferPointer(rebasing: reservations[..<reservationCount]),
     pinned: UnsafeBufferPointer(rebasing: pinned[..<normalized]),
-    deviceTree: treeSpan,
+    deviceTree: handedTreeSpan,
     bootSet: archivePages,
     bootInformation: SoCMemorySpan(
       base: UInt64(UInt(bitPattern: bootInformation.baseAddress)), length: 16384),
@@ -417,7 +437,8 @@ public func payloadMain(
             index: socSecurityFloorNVIndex, name: name,
             platformAuthorization: noAuthorization, incrementBudget: 4096))
       }
-    })
+    },
+    overlayScratch: overlayScratch)
 
   guard case .prepared(let boot) = preparation else {
     refusePreparation(console, preparation, &store, selection)

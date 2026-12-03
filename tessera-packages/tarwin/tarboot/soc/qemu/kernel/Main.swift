@@ -223,6 +223,26 @@ public func bootTestMain(
     console.line("")
   }
 
+  // Section 6.3: a platform described by a device tree receives it with the
+  // boot set's overlays merged; the QEMU sets carry one that adds this node.
+  if claimed.deviceTree != 0 {
+    let header = PhysicalBytes(base: claimed.deviceTree, count: 8)
+    let treeBytes =
+      UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
+      | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
+    let expected: StaticString = "tessera,overlay-test"
+    var merged = false
+    if let found = deviceTreeProperty(
+      bytes(claimed.deviceTree, treeBytes), path: "/tarboot-overlay-test", name: "compatible"),
+      found.count == expected.utf8CodeUnitCount + 1
+    {
+      merged = true
+      for index in 0..<expected.utf8CodeUnitCount
+      where found[index] != expected.utf8Start[index] { merged = false }
+    }
+    check(merged, "the device tree carries the boot set's overlay")
+  }
+
   let others = otherProcessors(entry2)
   value("held-cpus", others.held)
   check(others.running == 0, otherProcessorsHeld)

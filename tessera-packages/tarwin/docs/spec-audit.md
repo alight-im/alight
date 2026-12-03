@@ -718,13 +718,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §6.3, members: `tessera.init`, `devicekit.manager`, `LibTessera`,
     `system.trfs.root`, the drivers in load order and up to sixteen
     members under `dtoverlays/` are authenticated by
-    `tarboot/Sources/Tarboot/BootSetInventory.swift:166`, `:281`. Gap
-    ("the device-tree overlays for the platform, if any"): an overlay is
-    authenticated and never applied; `deviceTreeOverlay(_:)` (`:80`) has
-    no caller outside tests and no source in `tarboot`, `tarwin-boot` or
-    the kernel composition merges an overlay into the device tree (terms
-    searched: `overlay` in `tarboot/Sources`, `tarwin-boot/Sources`,
-    `tessera/build/tarwin-kernel`).
+    `tarboot/Sources/Tarboot/BootSetInventory.swift:166`, `:281`. "The
+    device-tree overlays for the platform, if any": the raw payload
+    copies the chain's tree into its arena (`tarboot/soc/Boot.swift:258`)
+    and merges every overlay in member order before any image byte is
+    written (`tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift:297`,
+    engine `tarwin-boot/Sources/TarwinBoot/DeviceTreeOverlay.swift`,
+    decision BO-070); an overlay that does not apply refuses the boot
+    set (`:380`). Evidence: `DeviceTreeOverlayTests`,
+    `soCKernelBootHandsOverTheTreeWithTheBootSetOverlaysMerged`, and the
+    QEMU test kernel requiring the overlay's node
+    (`tarboot/soc/qemu/kernel/Main.swift`). Gap: under UEFI the platform
+    description is ACPI, a firmware-published device tree is passed
+    through unchanged and overlays are authenticated and measured but
+    not applied (BO-070).
   - §6.3 slot rule: `tarboot/Sources/Tarboot/BootConfiguration.swift:57`,
     `:59` (`slotMismatch`), charged to the slot by `chargeRefusedBootSet`
     at `UEFIKernelBoot.swift:310`, `:390` and `soc/aarch64/Main.swift:131`.
