@@ -161,6 +161,9 @@ public final class HostedAddressSpace {
   private var guards: [UInt64: Range<UInt64>] = [:]
   private var mappings: [UInt64: Mapping] = [:]
   private var pins: [UInt64: Int] = [:]
+  private let fileIndex = HostedRangeIndex<FileRegion>()
+  private let guardIndex = HostedRangeIndex<Range<UInt64>>()
+  private let mappingIndex = HostedRangeIndex<Mapping>()
 
   public init(window: Range<UInt64>, task: any HostedTaskMappings) throws {
     guard !window.isEmpty, window.lowerBound % hostedPageSize == 0,
@@ -182,7 +185,9 @@ public final class HostedAddressSpace {
       guard protection == .read || protection == [.read, .write] else {
         throw HostedMemoryError.invalidProtection
       }
-      files[address] = FileRegion(range: range, backing: backing, offset: offset, protection: protection)
+      let region = FileRegion(range: range, backing: backing, offset: offset, protection: protection)
+      guard fileIndex.insert(range, element: region) else { throw HostedMemoryError.invalidRange }
+      files[address] = region
     }
   }
 
@@ -201,7 +206,9 @@ public final class HostedAddressSpace {
 
   public func reserveGuard(address: UInt64, size: UInt64) throws {
     try lock.withLock {
-      guards[address] = try checkFree(address: address, size: size)
+      let range = try checkFree(address: address, size: size)
+      guard guardIndex.insert(range, element: range) else { throw HostedMemoryError.invalidRange }
+      guards[address] = range
     }
   }
 
@@ -246,6 +253,16 @@ public final class HostedAddressSpace {
       }
       try child.installBatch(batch)
       do {
+        for region in files.values {
+          guard child.fileIndex.insert(region.range, element: region) else {
+            throw HostedMemoryError.invalidRange
+          }
+        }
+        for range in guards.values {
+          guard child.guardIndex.insert(range, element: range) else {
+            throw HostedMemoryError.invalidRange
+          }
+        }
         for original in mappings.values where original.command.copy {
           let installed = child.mappings[original.command.address]!
           for span in original.protections where span.access != original.command.protection {
@@ -285,6 +302,7 @@ public final class HostedAddressSpace {
           do {
             try task.unmap(address: command.address, size: command.size)
             mappings.removeValue(forKey: command.address)
+            mappingIndex.remove(base: command.address)
           } catch { failed = true }
         }
         if failed { throw HostedMemoryError.rollbackFailed }
@@ -299,10 +317,8 @@ public final class HostedAddressSpace {
       if let mapped = mapping(containing: address) {
         return mapped.protection(at: address).access.contains(access) ? .notPresentOnHost : .protection
       }
-      if guards.values.contains(where: { $0.contains(address) }) { return .protection }
-      guard let file = files.values.first(where: { $0.range.contains(address) }) else {
-        return .unmapped
-      }
+      if guardIndex.find(containing: address) != nil { return .protection }
+      guard let file = fileIndex.find(containing: address) else { return .unmapped }
       guard file.protection.contains(access) else { return .protection }
       _ = try pageIn(address, from: file)
       return .mapped
@@ -368,7 +384,7 @@ public final class HostedAddressSpace {
         if let resident = mapping(containing: cursor) {
           mapped = resident
         } else {
-          guard let file = files.values.first(where: { $0.range.contains(cursor) }) else {
+          guard let file = fileIndex.find(containing: cursor) else {
             throw HostedMemoryError.invalidRange
           }
           guard file.protection.contains(access) else { throw HostedMemoryError.invalidProtection }
@@ -391,11 +407,7 @@ public final class HostedAddressSpace {
   }
 
   private func mapping(containing address: UInt64) -> Mapping? {
-    if let page = mappings[address & ~(hostedPageSize - 1)] { return page }
-    return mappings.values.first {
-      let map = $0.command
-      return address >= map.address && address - map.address < map.size
-    }
+    mappingIndex.find(containing: address)
   }
 
   private func pageIn(_ address: UInt64, from file: FileRegion) throws -> Mapping {
@@ -415,17 +427,27 @@ public final class HostedAddressSpace {
     try lock.withLock {
       if let range = guards[address], range.upperBound - range.lowerBound == size {
         guards.removeValue(forKey: address)
+        guardIndex.remove(base: address)
       } else if let file = files[address], UInt64(file.range.count) == size {
-        guard !pins.keys.contains(where: file.range.contains) else { throw HostedMemoryError.pinned }
+        let resident = mappingIndex.elementsOverlapping(file.range)
+        guard !resident.contains(where: { pins[$0.element.command.address] != nil }) else {
+          throw HostedMemoryError.pinned
+        }
         try task.unmap(address: address, size: size)
-        mappings = mappings.filter { !file.range.contains($0.key) }
+        for located in resident {
+          let base = located.element.command.address
+          mappings.removeValue(forKey: base)
+          mappingIndex.remove(base: base)
+        }
         files.removeValue(forKey: address)
+        fileIndex.remove(base: address)
       } else if let map = mappings[address], map.command.size == size,
-        !files.values.contains(where: { $0.range.contains(address) })
+        fileIndex.find(containing: address) == nil
       {
         guard pins[address] == nil else { throw HostedMemoryError.pinned }
         try task.unmap(address: address, size: size)
         mappings.removeValue(forKey: address)
+        mappingIndex.remove(base: address)
       } else {
         throw HostedMemoryError.invalidRange
       }
@@ -481,6 +503,7 @@ public final class HostedAddressSpace {
               guard self.mappings[address] === mapping, self.pins[address] == nil else { return false }
               try self.task.unmap(address: address, size: mapping.command.size)
               self.mappings.removeValue(forKey: address)
+              self.mappingIndex.remove(base: address)
               return true
             }
           })
@@ -505,17 +528,21 @@ public final class HostedAddressSpace {
 
   private func install(_ mapping: Mapping) throws {
     try task.map(mapping.command)
+    let range = mapping.command.address..<(mapping.command.address + mapping.command.size)
+    guard mappingIndex.insert(range, element: mapping) else {
+      do {
+        try task.unmap(address: mapping.command.address, size: mapping.command.size)
+      } catch {
+        throw HostedMemoryError.rollbackFailed
+      }
+      throw HostedMemoryError.invalidRange
+    }
     mappings[mapping.command.address] = mapping
   }
 
   private func checkFree(address: UInt64, size: UInt64) throws -> Range<UInt64> {
     let range = try checkedRange(address: address, size: size)
-    guard !guards.values.contains(where: { $0.overlaps(range) }),
-      !files.values.contains(where: { $0.range.overlaps(range) }),
-      !mappings.values.contains(where: {
-        let map = $0.command
-        return range.overlaps(map.address..<(map.address + map.size))
-      })
+    guard !guardIndex.overlaps(range), !fileIndex.overlaps(range), !mappingIndex.overlaps(range)
     else { throw HostedMemoryError.invalidRange }
     return range
   }
