@@ -54,7 +54,14 @@ name: Release
 #   a validator that stopped refusing bad input cannot be used to publish a
 #   release merely because the workflow itself still parses. Changes to the
 #   workflow or its scripts also run that suite on pushes and pull requests,
-#   so a regression is caught where it lands instead of at the next tag;
+#   so a regression is caught where it lands instead of at the next tag. The
+#   push/pull validation runs on both Linux and the same Xcode 27 macOS
+#   runner contract the release builders use: Linux evidence alone cannot
+#   prove that the harness's byte parsing, filesystem assumptions or
+#   host-tool isolation survive the platform whose artifacts it gates. The
+#   suite compiles the release planner once for its many manifest fixtures
+#   instead of reinterpreting it twenty times, keeping the added platform
+#   coverage inside the bounded job timeout;
 # - only a manual dispatch can enter the release path: the push and
 #   pull-request triggers above are automation validation only, while write
 #   permission is confined to the final publication job rather than being
@@ -204,7 +211,7 @@ permissions:
 
 jobs:
   automation-test:
-    name: Release automation regression tests
+    name: Release automation regression tests (Linux)
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     container: swift:6.4.2-noble
@@ -220,6 +227,28 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
+      - name: Regression-test the release automation
+        run: bash .github/scripts/test_release_scripts.sh
+
+  automation-test-macos:
+    name: Release automation regression tests (macOS)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      # The release builders and validation legs run these same scripts on
+      # macOS. A Linux-only regression suite cannot be evidence that the
+      # harness's byte parsing, filesystem assumptions or host-tool fixture
+      # isolation survive the platform whose artifacts it gates.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
+      - name: Require the runner's active Xcode 27 toolchain
+        run: bash .github/scripts/check_macos_toolchain.sh
       - name: Regression-test the release automation
         run: bash .github/scripts/test_release_scripts.sh
 
