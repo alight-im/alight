@@ -206,6 +206,24 @@ final class HostedMetalGPUTests: XCTestCase {
   }
 
   @MainActor
+  func testOutputGenerationMaySkipWithoutReplayingRetiredModes() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = Accounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
+    func mode(_ generation: UInt64) throws -> HostedOutputMode {
+      try XCTUnwrap(
+        HostedOutputMode(output: 1, generation: generation, width: 8, height: 8, scale: 1, refreshHz: 60))
+    }
+    XCTAssertTrue(gpu.configure(try mode(1), compositor: 7))
+    XCTAssertTrue(gpu.configure(try mode(8), compositor: 7))
+    XCTAssertFalse(gpu.configure(try mode(7), compositor: 7))
+    XCTAssertFalse(gpu.configure(try mode(8), compositor: 7))
+    XCTAssertEqual(gpu.requiredInitialGeneration(output: 1), 8)
+    XCTAssertTrue(gpu.removeOutput(1, generation: 8))
+    XCTAssertEqual(gpu.requiredInitialGeneration(output: 1), 8)
+  }
+
+  @MainActor
   func testReadSourceBlocksRewriteOnlyUntilRenderCompletion() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()

@@ -46,6 +46,8 @@
       var acquisition: UInt64 = 0
       var state: UInt8 = mosaicMetalOutputFree
       var composition: MosaicComposition?
+      var externalCopy = false
+      var externalCopyFinished = false
     }
 
     private var slots: [Slot]
@@ -95,6 +97,13 @@
       slots[index].assignedMode = mode
       slots[index].state = mosaicMetalOutputFree
       return true
+    }
+
+    /// The backing identity registered at a slot, when one is. This is
+    /// fixed pool-setup state for the compositor owner, never frame authority.
+    public func registeredBacking(slot index: Int) -> UInt64? {
+      guard slots.indices.contains(index), slots[index].backing != 0 else { return nil }
+      return slots[index].backing
     }
 
     /// Remove a free backing registration after positive drain evidence. A
@@ -147,12 +156,43 @@
       _ proof: MosaicMetalOutputProof, queue: any MTLCommandQueue, layers: [MosaicLayer]
     ) -> MosaicComposition? {
       guard proofMatches(proof), slots[proof.slot].state == mosaicMetalOutputAcquired,
-        slots[proof.slot].composition == nil, let target = slots[proof.slot].texture,
+        slots[proof.slot].composition == nil, !slots[proof.slot].externalCopy,
+        let target = slots[proof.slot].texture,
         let composition = MosaicComposition.begin(
           by: compositor, backbuffer: target, queue: queue, layers: layers)
       else { return nil }
       slots[proof.slot].composition = composition
       return composition
+    }
+
+    /// Bind one trusted non-`MosaicComposition` copy to this acquired slot.
+    /// The caller invokes this only after the external copy's admission is
+    /// atomic and successful; admission failure must instead drain the still
+    /// empty acquisition through `releaseUnlatched`. The owner does not know
+    /// the external copy's producers or pixels, but the backing cannot be
+    /// reused until exact completion and scanout drain evidence arrive here.
+    @discardableResult
+    public func beginExternalCopy(_ proof: MosaicMetalOutputProof) -> Bool {
+      guard proofMatches(proof), slots[proof.slot].state == mosaicMetalOutputAcquired,
+        slots[proof.slot].composition == nil, !slots[proof.slot].externalCopy
+      else { return false }
+      slots[proof.slot].externalCopy = true
+      slots[proof.slot].externalCopyFinished = false
+      return true
+    }
+
+    /// Publish the terminal result of a bound external copy. Success makes
+    /// the slot copy-complete but still not scanout; failure is terminal and
+    /// leaves the slot acquired because the backing bytes are uncertain. A
+    /// second completion answer is never evidence and changes nothing.
+    @discardableResult
+    public func completeExternalCopy(_ proof: MosaicMetalOutputProof, failed: Bool) -> Bool {
+      guard proofMatches(proof), slots[proof.slot].state == mosaicMetalOutputAcquired,
+        slots[proof.slot].externalCopy, !slots[proof.slot].externalCopyFinished
+      else { return false }
+      slots[proof.slot].externalCopyFinished = true
+      if !failed { slots[proof.slot].state = mosaicMetalOutputCopyComplete }
+      return true
     }
 
     /// Drive one in-flight composition toward copy completion. nil means the
@@ -186,6 +226,8 @@
       else { return false }
       slots[proof.slot].composition?.retire()
       slots[proof.slot].composition = nil
+      slots[proof.slot].externalCopy = false
+      slots[proof.slot].externalCopyFinished = false
       slots[proof.slot].state = mosaicMetalOutputFree
       return true
     }
@@ -198,13 +240,20 @@
     @discardableResult
     public func latch(_ proof: MosaicMetalOutputProof) -> Bool {
       guard !removed, proofMatches(proof), proof.outputGeneration == generation,
-        slots[proof.slot].state == mosaicMetalOutputCopyComplete,
-        let composition = slots[proof.slot].composition,
-        composition.latch(by: compositor)
+        slots[proof.slot].state == mosaicMetalOutputCopyComplete
       else { return false }
+      let copyLatched: Bool
+      if let composition = slots[proof.slot].composition {
+        copyLatched = composition.latch(by: compositor)
+      } else {
+        copyLatched = slots[proof.slot].externalCopy
+      }
+      guard copyLatched else { return false }
       if scanningSlot >= 0, scanningSlot != proof.slot {
         slots[scanningSlot].composition?.retire()
         slots[scanningSlot].composition = nil
+        slots[scanningSlot].externalCopy = false
+        slots[scanningSlot].externalCopyFinished = false
         slots[scanningSlot].state = mosaicMetalOutputFree
       }
       slots[proof.slot].state = mosaicMetalOutputScanning
@@ -240,6 +289,8 @@
       else { return false }
       slots[scanningSlot].composition?.retire()
       slots[scanningSlot].composition = nil
+      slots[scanningSlot].externalCopy = false
+      slots[scanningSlot].externalCopyFinished = false
       slots[scanningSlot].state = mosaicMetalOutputFree
       scanningSlot = -1
       inputMapLive = false
@@ -252,8 +303,19 @@
     /// wrap.
     @discardableResult
     public func retireGeneration(for newMode: TvGpuOutputMode) -> UInt64? {
-      guard !removed, generation != .max else { return nil }
-      generation += 1
+      guard generation != .max else { return nil }
+      return retireGeneration(for: newMode, to: generation + 1)
+    }
+
+    /// Retire the current generation and advance to trusted nonzero
+    /// generation state supplied by the compositor owner. Skipped numbers are
+    /// valid nonces; only repetition or regression is refused. Old in-flight
+    /// ownership drains under its proof's exact generation while new
+    /// acquisition and latch require the new generation.
+    @discardableResult
+    public func retireGeneration(for newMode: TvGpuOutputMode, to newGeneration: UInt64) -> UInt64? {
+      guard !removed, newGeneration != 0, newGeneration > generation else { return nil }
+      generation = newGeneration
       mode = newMode
       inputMapLive = false
       return generation
