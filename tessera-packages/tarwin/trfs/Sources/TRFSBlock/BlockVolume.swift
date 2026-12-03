@@ -3,8 +3,10 @@ import TarwinBlock
 import TarwinBlockWire
 
 /// One partition of a block device as TRFS sees it: 4,096-byte sectors
-/// numbered from the partition start, confined to the partition, issued at
-/// one QoS class on one hardware queue. The partition identity and extent
+/// numbered from the partition start, confined to the partition, on one
+/// hardware queue. Each command is issued at the class of the thread it is
+/// made on (section 20.2), which the link reports; `qos` is the class used
+/// where the link reports none. The partition identity and extent
 /// come from the trusted partition table, never from the volume's bytes.
 ///
 /// Serialize every view of a channel together; the channel memory stays
@@ -42,8 +44,8 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
     self.durableWrites = durableWrites
   }
 
-  /// The same partition at another QoS class, for work on behalf of a
-  /// thread of that class (a page fault versus background writeback).
+  /// The same partition with another class for commands made where the
+  /// link reports no issuing thread.
   public func at(_ qos: IoQos) -> TrfsBlockIO {
     TrfsBlockIO(self, qos)
   }
@@ -61,14 +63,16 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
   public func transfer(_ block: UInt64, physical: UInt64, count: Int, read: Bool) -> Int? {
     guard count == 4096, block < blocks else { return nil }
     let command = BlockCommand(
-      op: read ? .read : .write, lba: first + block * ratio, blocks: ratio, qos: qos, queue: queue)
+      op: read ? .read : .write, lba: first + block * ratio, blocks: ratio,
+      qos: channel.pointee.link.issuer() ?? qos, queue: queue)
     return channel.pointee.run(command, data: physical, bytes: count) == .ok ? count : nil
   }
 
   public func flush() -> Bool {
     if channel.pointee.removed { return false }
     guard channel.pointee.limits.flush else { return durableWrites }
-    let command = BlockCommand(op: .flush, lba: 0, blocks: 0, qos: qos, queue: queue)
+    let command = BlockCommand(
+      op: .flush, lba: 0, blocks: 0, qos: channel.pointee.link.issuer() ?? qos, queue: queue)
     return channel.pointee.run(command) == .ok
   }
 

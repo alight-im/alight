@@ -224,7 +224,8 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
     let completions = mapping.endpoint(completion: true, producer: false)
   else { return (0, 2) }
   let slotCount = 4
-  guard MemoryLayout<BlockSlot>.stride * slotCount <= 4096,
+  guard MemoryLayout<BlockSlot>.stride * slotCount <= 2048,
+    MemoryLayout<TrfsBlockSubmission>.stride * slotCount <= 2048,
     MemoryLayout<TrfsBlockChannel<GuestLink>>.stride <= 4 * 4096
   else { return (0, 3) }
   let slots = memory.page(14).baseAddress!.bindMemory(to: BlockSlot.self, capacity: slotCount)
@@ -233,12 +234,15 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
     let scheduler = BlockQueue(
       limits: limits, queueCount: 1, pendingLimit: slotCount, depth: UInt32(slotCount),
       slots: .init(start: slots, count: slotCount)),
-    let list = memory.pin(13, bytes: 16),
+    let list = memory.pin(13, bytes: 16 * slotCount),
     let made = TrfsBlockChannel(
       scheduler: scheduler, rings: TrfsBlockRings(requests: requests, completions: completions),
       link: GuestLink(
         device: device, requests: driverRequests, completions: driverCompletions, limits: limits),
-      vectorList: list)
+      vectorList: list,
+      submissions: .init(
+        start: memory.page(14).baseAddress!.advanced(by: 2048).bindMemory(
+          to: TrfsBlockSubmission.self, capacity: slotCount), count: slotCount))
   else { return (0, 4) }
   let channel = memory.page(15, count: 4).baseAddress!.bindMemory(
     to: TrfsBlockChannel<GuestLink>.self, capacity: 1)

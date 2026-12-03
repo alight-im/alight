@@ -41,7 +41,9 @@ final class Drive: TrfsBlockLink {
   let ram: Ram
   var stable: [Data]
   var cache = [UInt64: Data]()
-  var grants = [Grant]()
+  /// Live grants by first address; the driver model reaches a span only by
+  /// naming its start, as the vector list and its elements do.
+  var grants = [UInt64: Grant]()
   private var rings = [UnsafeMutableRawBufferPointer]()
   private var mapping: RingMapping
   private var requests: RingEndpoint
@@ -98,15 +100,20 @@ final class Drive: TrfsBlockLink {
 
   func grant(data: UInt64, bytes: Int, deviceWrites: Bool, list: UInt64) -> Bool {
     grantCalls += 1
-    grants.append(Grant(address: data, bytes: bytes, deviceWrites: deviceWrites))
-    grants.append(Grant(address: list, bytes: 16, deviceWrites: false))
+    grants[data] = Grant(address: data, bytes: bytes, deviceWrites: deviceWrites)
+    grants[list] = Grant(address: list, bytes: 16, deviceWrites: false)
     mostGrants = max(mostGrants, grants.count)
     return true
   }
   func retire(data: UInt64, bytes: Int, list: UInt64) {
-    grants.removeAll { $0.address == data && $0.bytes == bytes || $0.address == list }
+    if grants[data]?.bytes == bytes { grants[data] = nil }
+    grants[list] = nil
   }
   func notify(queue: UInt32) { notifications += 1 }
+  /// The class of the thread the model kernel is running, as the device
+  /// owner would report it.
+  var issuerClass: IoQos?
+  func issuer() -> IoQos? { issuerClass }
   var events: [BlockEvent] = []
   func observe(_ event: BlockEvent) { events.append(event) }
   func fault(queue: UInt32) {
@@ -115,10 +122,8 @@ final class Drive: TrfsBlockLink {
   }
 
   private func granted(_ address: UInt64, _ bytes: UInt64, _ deviceWrites: Bool) -> Bool {
-    grants.contains {
-      address >= $0.address && bytes <= UInt64($0.bytes)
-        && address - $0.address <= UInt64($0.bytes) - bytes && (!deviceWrites || $0.deviceWrites)
-    }
+    guard let grant = grants[address] else { return false }
+    return bytes <= UInt64(grant.bytes) && (!deviceWrites || grant.deviceWrites)
   }
 
   func wait(queue: UInt32) -> TrfsBlockEvent {
@@ -229,6 +234,7 @@ final class Kernel {
   let channel: UnsafeMutablePointer<TrfsBlockChannel<Drive>>
   let cipher: UnsafeMutablePointer<TrfsAes256XtsCipher>
   let slots: UnsafeMutableBufferPointer<BlockSlot>
+  let submissions: UnsafeMutableBufferPointer<TrfsBlockSubmission>
   let cache: SectorPin, stage: SectorPin, list: SectorPin
   let scratch: UnsafeMutableRawBufferPointer, spare: UnsafeMutableRawBufferPointer
 
@@ -238,22 +244,24 @@ final class Kernel {
       zero: false, readOnly: readOnly)!
   }
 
-  init(_ drive: Drive) {
+  init(_ drive: Drive, depth: UInt32 = 4, pending: Int = 4) {
     self.drive = drive
     ram = drive.ram
     cache = ram.pin(4096)
     stage = ram.pin(4096)
-    list = ram.pin(16)
+    list = ram.pin(16 * pending)
     scratch = ram.page()
     spare = ram.page()
-    slots = .allocate(capacity: 4)
+    slots = .allocate(capacity: pending)
+    submissions = .allocate(capacity: pending)
     for index in slots.indices { slots.baseAddress!.advanced(by: index).initialize(to: BlockSlot()) }
     let scheduler = BlockQueue(
-      limits: drive.limits, queueCount: 1, pendingLimit: 4, depth: 4, slots: slots)!
+      limits: drive.limits, queueCount: 1, pendingLimit: pending, depth: depth, slots: slots)!
     channel = .allocate(capacity: 1)
     channel.initialize(
       to: TrfsBlockChannel(
-        scheduler: scheduler, rings: drive.kernelRings(), link: drive, vectorList: list)!)
+        scheduler: scheduler, rings: drive.kernelRings(), link: drive, vectorList: list,
+        submissions: submissions)!)
     cipher = .allocate(capacity: 1)
     cipher.initialize(
       to: Self.tweakKey.withUnsafeBytes { tweak in
@@ -269,6 +277,7 @@ final class Kernel {
     cipher.deallocate()
     slots.deinitialize()
     slots.deallocate()
+    submissions.deallocate()
   }
 
   func io(_ qos: IoQos = .standard, durableWrites: Bool = false) -> IO? {
