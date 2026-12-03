@@ -851,6 +851,63 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("store+dirty collect+invalidate", small: small.2, large: large.2)
   }
 
+  func testDirectInjectionDoesNotGrowWithInterruptsVectorsOrMachineSize() throws {
+    func measure(cpus: Int, interrupts: Int, vectors: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, messageVectorCount: vectors))
+      let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+      let memory = GuestPages(1)
+      let code: UInt64 = 0x10_0000
+      let size = UInt64(HostedGuestInstruction.byteCount)
+      // The guest waits; its handler acknowledges and ends one interrupt.
+      HostedGuestInstruction.assemble(
+        [
+          .setInterruptVector(code + 4 * size),
+          .unmaskInterrupts,
+          .waitForInterrupt,
+          .branch(to: code + 2 * size),
+          .acknowledgeInterrupt(register: 2),
+          .endInterrupt(register: 2),
+          .returnFromInterrupt,
+        ], into: memory.page(0))
+      let space = unit.makeSpace()
+      XCTAssertTrue(space.map(code, host: memory.page(0), pageCount: 1, access: [.read, .execute]))
+      let guest = HostedGuestCPU()
+      let file = try XCTUnwrap(unit.makeInterruptFile(interruptCount: interrupts))
+      XCTAssertTrue(guest.setInterruptFile(file))
+      XCTAssertTrue(guest.setProgramCounter(code))
+      let held = try XCTUnwrap(
+        machine.allocateMessageVectors(slot: 5, count: vectors, target: cpus - 1))
+      let vector = try XCTUnwrap(held.last)
+      let last = UInt32(interrupts - 1)
+      XCTAssertTrue(machine.routeMessageVector(slot: 5, vector, toGuest: file, interrupt: last))
+      return machine.run(cpu: cpus - 1) {
+        XCTAssertEqual(unit.enter(guest, space: space, identifier: 0), .waitForInterrupt)
+        let post = nanosPerOperation(200_000) {
+          file.post(last)
+          file.withdraw(last)
+        }
+        let delivery = nanosPerOperation(50_000) {
+          file.post(last)
+          _ = unit.enter(guest, space: space, identifier: 0)
+        }
+        let device = nanosPerOperation(50_000) {
+          machine.signalMessage(from: 5, vector: vector)
+          _ = unit.enter(guest, space: space, identifier: 0)
+        }
+        XCTAssertEqual(file.pendingCount, 0)
+        XCTAssertEqual(file.directDeliveryCount, 5 * 100_000)
+        return (post, delivery, device)
+      }!
+    }
+    let small = try measure(cpus: 1, interrupts: 1, vectors: 1)
+    let large = try measure(
+      cpus: HostedMachine.maximumCPUCount,
+      interrupts: HostedGuestInterruptFile.maximumInterruptCount, vectors: 2_048)
+    assertFlat("guest interrupt post+withdraw", small: small.0, large: large.0)
+    assertFlat("post, guest entry, direct delivery, wait exit", small: small.1, large: large.1)
+    assertFlat("device message to guest, delivery, wait exit", small: small.2, large: large.2)
+  }
+
   func testSharedAddressingDoesNotGrowWithBindingsDevicesOrMappings() throws {
     func measure(devices: Int, pasids: Int, pages: Int) throws -> (Double, Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))

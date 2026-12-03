@@ -1136,7 +1136,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the same five in `tarwin-arch-x64/Sources/TarwinArchX64Asm/Memory.S`
   (decision AX-044) and `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Memory.S`
   (decision AR-047), each run on QEMU by its package's
-  `tests/MemoryRoutinesProbe/run.sh`. To do: the stage-0 build, the
+  `tests/MemoryRoutinesProbe/run.sh`. The linked kernel uses them since
+  AA-057: `tessera/build/tarwin-kernel/build-kernel.sh` assembles and links
+  the architecture's `Memory.S` and the composition's Swift copies are
+  gone. Run for this
+  request: the aarch64 image builds, passes its stack-depth check and
+  `boot-check.sh aarch64` reaches the memory stage with 0 exceptions; the
+  rv64 and x64 images link with the five routines defined once (their
+  stack-depth check fails on `tarwin-panic` and `tarwin-trace` symbols the
+  composition's annotation files for those two architectures do not
+  cover, none of them a memory routine; rv64 reports the same 13 errors
+  built without this change). To do: the stage-0 build, the
   conformance guest and three probes still carry their own Swift copies
   instead of linking these.
 - §8.3 sizes, at 2532: thread stacks of 32 KiB on aarch64 and 24 KiB on

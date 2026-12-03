@@ -167,11 +167,8 @@ for path in $modules; do
     fi
     stale=1
     echo "COMPILE $arch:$module"
-    # The composition defines memcpy, memmove and memset as loops; the
-    # optimizer must not recognize those loops and turn each into a call to
-    # the function it is the body of.
     idiom=
-    [ "$module" = TarwinKernel ] && idiom="-Xllvm -disable-loop-idiom-all $defines"
+    [ "$module" = TarwinKernel ] && idiom="$defines"
     # aarch64 is entered with the MMU off, where every data access is to
     # device memory and an unaligned one faults: no module may rely on
     # unaligned loads or stores.
@@ -208,6 +205,19 @@ echo "ASSEMBLE $arch:${archmodule}Asm"
 # shellcheck disable=SC2086
 "$nice" -n 10 "$clang" --target="$asmtriple" $asmflags -c \
     "$tarwin/$archdir/Sources/${archmodule}Asm/Entry.S" -o "$obj/Entry.o"
+# The memory routines compiled Swift and the Embedded Swift core library
+# call (memcpy, memmove, memset, memcmp, bcmp) are the architecture
+# package's (Tarwin §8.2): leaf assembly that uses no stack, since a copy
+# or fill loop written in Swift is what the optimizer turns into a call to
+# the routine it would be the body of.
+# shellcheck disable=SC2086
+"$nice" -n 10 "$clang" --target="$asmtriple" $asmflags -c \
+    "$tarwin/$archdir/Sources/${archmodule}Asm/Memory.S" -o "$obj/Memory.o"
+# The image defines each of the five exactly once, in that object.
+for routine in memcpy memmove memset memcmp bcmp; do
+    "$objdump" -t "$obj/Memory.o" | grep -q " g .* $routine\$" \
+        || { echo "build-kernel: $archdir defines no $routine" >&2; exit 1; }
+done
 echo "ASSEMBLE $arch:TarwinKernelAsm"
 # shellcheck disable=SC2086
 "$nice" -n 10 "$clang" --target="$asmtriple" $asmflags -c \
@@ -234,7 +244,7 @@ echo "LINK $arch"
     -z max-page-size="$page" -z common-page-size="$page" --gc-sections \
     --no-undefined --no-allow-shlib-undefined --build-id=none \
     --defsym PAGE="$page" -e "$entry" -T "$here/kernel.ld" \
-    "$obj/Entry.o" "$obj/Platform.o" $objects -o "$out/tarwin-kernel-$arch$variant.elf"
+    "$obj/Entry.o" "$obj/Memory.o" "$obj/Platform.o" $objects -o "$out/tarwin-kernel-$arch$variant.elf"
 
 # Tarwin §8.3: the deepest call path of the linked image, from every entry
 # the processor or the entry assembly gives control to, may use at most 80%

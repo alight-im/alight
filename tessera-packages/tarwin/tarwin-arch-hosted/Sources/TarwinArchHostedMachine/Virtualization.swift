@@ -175,8 +175,10 @@ public enum HostedGuestInstruction: Equatable, Sendable {
   case unmaskInterrupts
   /// Where the guest takes its interrupts.
   case setInterruptVector(UInt64)
-  /// Acknowledges the first pending list register and reads its interrupt
-  /// into the register; `HostedGuestCPU.spuriousInterrupt` when none is.
+  /// Acknowledges the first pending list register, or else the lowest
+  /// deliverable interrupt of the guest CPU's interrupt file, and reads
+  /// its number into the register; `HostedGuestCPU.spuriousInterrupt`
+  /// when nothing is pending.
   case acknowledgeInterrupt(register: Int)
   /// Ends the acknowledged interrupt whose number is in the register.
   case endInterrupt(register: Int)
@@ -320,8 +322,9 @@ public enum HostedGuestExit: Equatable, Sendable {
   case stageTwoFault(HostedStageTwoFault)
   case hypercall(UInt16)
   case systemRegister(id: UInt32, isWrite: Bool, register: Int)
-  /// The guest waits and no list register holds a pending interrupt.
-  /// Entered again, the instruction completes once one does.
+  /// The guest waits and neither a list register nor its interrupt file
+  /// holds a pending interrupt. Entered again, the instruction completes
+  /// once one does.
   case waitForInterrupt
   /// A physical interrupt is pending for the CPU, whatever its interrupt
   /// mask: the kernel takes it at its next delivery point. A kick is
@@ -369,8 +372,23 @@ public final class HostedGuestCPU: @unchecked Sendable {
   fileprivate var offset: UInt64 = 0
   fileprivate var maintenance = false
   fileprivate var executed: UInt64 = 0
+  fileprivate var file: HostedGuestInterruptFile?
 
   public init() {}
+
+  /// The interrupt file the hardware delivers from while the CPU is in
+  /// the guest (`DirectInjection.swift`); nil for none.
+  public var interruptFile: HostedGuestInterruptFile? { lock.withLock { file } }
+
+  /// Gives the guest CPU an interrupt file, or takes it away. False
+  /// while in the guest.
+  @discardableResult
+  public func setInterruptFile(_ value: HostedGuestInterruptFile?) -> Bool {
+    idle { () -> Bool? in
+      file = value
+      return true
+    } ?? false
+  }
 
   fileprivate func begin() -> Bool {
     lock.withLock {
@@ -459,7 +477,7 @@ public final class HostedGuestCPU: @unchecked Sendable {
 
   fileprivate var hasPending: Bool {
     for list in lists { if case .pending = list { return true } }
-    return false
+    return file?.deliverableNow ?? false
   }
 
   fileprivate var listsEmpty: Bool { !lists.contains { $0 != .empty } }
@@ -491,6 +509,8 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   public let identifierCount: Int
   /// Whether the unit has broadcast stage-two invalidation.
   public let hasBroadcast: Bool
+  /// Whether guest CPUs can have interrupt files (`makeInterruptFile`).
+  public let hasDirectInjection: Bool
   private let pageShift: UInt64
 
   private struct Entry {
@@ -552,7 +572,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// cache, a power of two. Nil for a geometry the unit cannot have.
   public init?(
     machine: HostedMachine, guestAddressBits: Int = 40, identifierBits: Int = 16,
-    cacheEntries: Int = 256, broadcast: Bool = true
+    cacheEntries: Int = 256, broadcast: Bool = true, directInjection: Bool = true
   ) {
     let page = hostPageBytes()
     guard
@@ -566,6 +586,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     self.guestAddressBits = guestAddressBits
     identifierCount = 1 << identifierBits
     hasBroadcast = broadcast
+    hasDirectInjection = directInjection
     processors = (0..<machine.cpuCount).map { _ in Processor(entryCount: cacheEntries) }
   }
 
@@ -731,7 +752,8 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// The world switch is the kernel's with interrupts masked: nil, having
   /// run nothing, when the caller executes for no CPU of the machine, has
   /// ordinary interrupts unmasked, the identifier is not one the unit
-  /// has, or the guest CPU is in the guest on another CPU. A physical
+  /// has, the guest CPU is in the guest on another CPU, or its interrupt
+  /// file is another machine's or in use by another CPU. A physical
   /// interrupt pending for the CPU ends the guest before its next
   /// instruction, so one pending at entry runs nothing.
   /// `instructionBudget` bounds the instructions run, as a preemption
@@ -744,6 +766,12 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
       guest.begin()
     else { return nil }
     defer { guest.end() }
+    // The file is the hardware's while the CPU is in the guest.
+    let file = guest.file
+    if let file {
+      guard file.machine === machine, file.load(cpu: cpu.index) else { return nil }
+    }
+    defer { file?.unload() }
     let identity = UInt(bitPattern: Unmanaged.passUnretained(guest).toOpaque())
     machine.applyGuestEntrySpeculationControl(cpu)
     defer { machine.applyGuestExitSpeculationControl(cpu) }
@@ -856,6 +884,9 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
           read = UInt64(interrupt)
           break
         }
+      }
+      if read == HostedGuestCPU.spuriousInterrupt, let interrupt = guest.file?.claim() {
+        read = UInt64(interrupt)
       }
       guest.registers[register] = read
     case .endInterrupt(let register):
