@@ -25,6 +25,7 @@ let package = Package(
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
+        .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
       ], swiftSettings: [.strictMemorySafety()]),
