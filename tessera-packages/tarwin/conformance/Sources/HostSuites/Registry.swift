@@ -22,6 +22,9 @@ struct HostSuiteEntry: Equatable, Sendable {
   let execution: HostSuiteExecution
   let relatedCases: [String]
   let requirements: [HostSuiteRequirement]
+  /// Whether the script takes, as its first argument, a directory to build
+  /// and run in. The runner makes an empty one for the run and removes it.
+  let takesWorkDirectory: Bool
 
   // Compatibility projections used by the machine-readable wiring report.
   // For a script they identify the containing package area and script name;
@@ -57,17 +60,21 @@ struct HostSuiteEntry: Equatable, Sendable {
 
   init(
     script id: String, suite: String, path: String, relatedCases: [String],
-    additionalSuites: [String] = [], requirements: [HostSuiteRequirement] = []
+    additionalSuites: [String] = [], requirements: [HostSuiteRequirement] = [],
+    takesWorkDirectory: Bool = false
   ) {
     self.init(
       id, suite: suite, execution: .script(path: path), relatedCases: relatedCases,
-      additionalSuites: additionalSuites, requirements: requirements)
+      additionalSuites: additionalSuites, requirements: requirements,
+      takesWorkDirectory: takesWorkDirectory)
   }
 
   private init(
     _ id: String, suite: String, execution: HostSuiteExecution, relatedCases: [String],
-    additionalSuites: [String], requirements: [HostSuiteRequirement]
+    additionalSuites: [String], requirements: [HostSuiteRequirement],
+    takesWorkDirectory: Bool = false
   ) {
+    self.takesWorkDirectory = takesWorkDirectory
     self.id = id
     self.suite = suite
     self.additionalSuites = additionalSuites
@@ -703,6 +710,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-power-guest.sh", relatedCases: powerCases,
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-boot-guest", suite: "boot-update",
+    path: "conformance/check-boot-guest.sh", relatedCases: ["boot.ab-fallback"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
     additionalSuites: ["hypervisor"], requirements: [.qemu]),
@@ -754,6 +765,39 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "trfs.keys", suite: "storage", package: "trfs",
     filter: "TRFSKeysTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "fuzz.firmware", suite: "boot-update", package: "conformance/fuzz", filter: "FirmwareFuzzTests",
+    relatedCases: ["security.measured-firmware", "security.cpu-admission"],
+    additionalSuites: ["security"]),
+  HostSuiteEntry(
+    "drivers.scmi", suite: "power", package: "drivers/scmi",
+    filter: "SCMITests", relatedCases: powerCases, additionalSuites: ["devices"]),
+  HostSuiteEntry(
+    "trace.counters-hosted", suite: "probes", package: "tarwin-trace/counters/hosted",
+    filter: "TarwinCountersHostedTests", relatedCases: traceCases),
+  HostSuiteEntry(
+    "trfs.kernel", suite: "storage", package: "trfs/kernel",
+    filter: "TRFSKernelTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "fuzz.input", suite: "devices", package: "conformance/fuzz", filter: "InputFuzzTests",
+    relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.usb-net", suite: "network", package: "drivers/usb-net",
+    filter: "UsbNetworkTests", relatedCases: networkCases, additionalSuites: ["devices"]),
+  HostSuiteEntry(
+    "drivers.acpi-power", suite: "power", package: "drivers/acpi-power",
+    filter: "ACPIPowerDevicesTests", relatedCases: powerCases),
+  HostSuiteEntry(
+    "drivers.acpi-thermal", suite: "power", package: "drivers/acpi-thermal",
+    filter: "ACPIThermalDevicesTests", relatedCases: ["power.thermal"]),
+  HostSuiteEntry(
+    "trace.panic-recovery", suite: "boot-update", package: "tarwin-panic/recovery",
+    filter: "TarwinPanicRecoveryTests", relatedCases: ["boot.recovery", "trace.crash-report"],
+    additionalSuites: ["probes"]),
+  HostSuiteEntry(
+    "syscall.wait-donation", suite: "scheduling", package: "tarwin-syscall/wait-donation",
+    filter: "TarwinWaitDonationTests", relatedCases: ["sched.inheritance-donation"],
+    additionalSuites: ["system-calls"]),
   // Each package's own on-target probes: freestanding images of the package's
   // kernel code run on a QEMU machine (or, for the unprivileged x64
   // primitives, on this processor). A probe that needs a facility this host
@@ -977,6 +1021,30 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "probe.boot.firmware", suite: "boot-update",
     path: "tarboot/tests/FirmwareProbe/run.sh",
     relatedCases: ["boot.ab-fallback", "boot.rollback", "security.measured-firmware"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.boot.x64-transfer", suite: "boot-update",
+    path: "tarboot/tests/X64TransferProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu], takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "probe.x64.monitor-wait", suite: "power",
+    path: "tarwin-arch-x64/tests/MonitorWaitProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.mm.tagged-heap", suite: "allocator",
+    path: "tarwin-mm/ports/tests/TaggedHeapProbe/run.sh",
+    relatedCases: allocatorCases,
+    additionalSuites: ["memory"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.firmware-idle", suite: "power",
+    path: "tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "probe.boot.vhe", suite: "hypervisor",

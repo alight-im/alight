@@ -202,7 +202,7 @@ space's read epoch.
 
 `KernelDeviceContext` is the context of one thread's device calls.
 `DeviceConfigCalls`, `DevicePowerCall`, `DeviceResetCall`, `MmioCalls`,
-`SlotDomainCall` and `DmaCreateCall` compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
+`SlotDomainCall`, `DmaCreateCall` and `FirmwareCalls` compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
 assigns a node's group to a driver process and installs the slot handle in the
 manager's table; the slot answers only that driver process, and its handle
 cannot be duplicated. A composition supplies the hardware through
@@ -252,13 +252,24 @@ signal and unmasks. Revoking the group raises `error` on every interrupt of
 the lease, and `GroupTeardown.maskInterrupts` must mask the group's sources,
 free its vectors and return only when no handler is running.
 
-The doorbell and firmware providers have no kernel context yet, no linked
+`DeviceSlot.firmwareCall` (DV-100) reaches the composition's
+`DeviceFirmwareHardware` (`DeviceCallMachine.firmware()`), which reports the
+service table enumeration bound to a node and invokes one entry. The call is
+checked under the device lock, the input words are copied from the driver
+with no lock held, and the call is checked again under the lock before
+firmware runs under it, so a slot that was revoked, unplugged or put into
+reset meanwhile is not called, and a removal waits for an invocation in
+progress. The answer is copied out after the lock is released. A call during
+a reset or a power transition the kernel is carrying out is `Busy`. Firmware
+calls of all devices are serialized by the one device lock.
+
+The doorbell provider has no kernel context yet, no linked
 kernel composes the space or supplies its hardware, no kernel implements
 `Object.waitAsync`, and no system call number reaches `createSlot`.
 
 ```sh
 cd kernel
-nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.(DeviceSpaceTests|MmioRangeTests|DmaTests)'
+nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.(DeviceSpaceTests|MmioRangeTests|DmaTests|FirmwareTests)'
 sh check-embedded.sh
 ```
 
@@ -267,7 +278,8 @@ slot's whole life (create, write, close with the full teardown), a register
 mapping and a listing of a slot's ranges, with 16 and with 4,000 other devices
 assigned, and a DMA mapping's whole life (create, close, retire) with 16 and
 with 2,000 other devices each holding mappings, and requires the cost not to
-grow with the population.
+grow with the population. `FirmwareTests` measures a two-word firmware call the same way,
+with 16 and with 4,000 devices assigned.
 
 ## Transparent driver restart sequencing
 

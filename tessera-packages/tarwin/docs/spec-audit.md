@@ -973,12 +973,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`makeExecutable`, `codePageFault`, `unloadInstance`, `prepareProcess`,
   `discardProcess`) over the memory-manager boundary `ImageInstanceMemory`;
   tests `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceTests.swift`.
-  No kernel composition conforms its address space to
-  `ImageInstanceMemory` or calls these yet.
+  Since LD-134 that boundary has its conformer over the memory manager:
+  `tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageInstanceMapping.swift`
+  (`ImageInstanceMapping`, `populateImageCode`; one sealed `Code` object
+  per instance, every page proved on its way in, shared by the processes
+  that load it), tested over `TarwinMM`'s own object space and address
+  spaces in
+  `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceMappingTests.swift`.
+  No kernel composition supplies its `ImageMemoryMachine` (storage read,
+  translation revocation, object destruction) or calls these yet: the
+  linked kernel stops before process creation.
   (Read against the source at 3564 and stands: the five functions are at
-  `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`, and the
-  only sources naming `ImageInstanceMemory` are that file and its test;
-  tests not run.)
+  `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`; the
+  sources naming `ImageInstanceMemory` were then that file and its test,
+  and since LD-134 also `TarwinLoaderMemory`; tests not run.)
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
   role yet; the hosted loader still carries its own sealed-code model
   (`HostedImageCache.entry` in
@@ -1977,6 +1985,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   come from the fault cause: `ExceptionDelivery.swift:24` (the mapping in
   `tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:25` is the
   hosted kernel's, see the correction above).
+  Native delivery (decisions EX-151 to EX-153):
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/ExceptionSpace.swift`
+  keeps the lanes and the exchanges in flight, and
+  `ExceptionRaise.swift` (`KernelTaskContext.raise`) walks the route, holds
+  the faulting thread until a handler answers, and at the end records the
+  crash and terminates the process; tests
+  `providers/Tests/TarwinCallKernelTests/ExceptionTests.swift`.
+  **Gaps:** `ExceptionMachine` (the channel write and the crash record) has
+  only the test host as conformer; no trap handler of the linked kernel
+  calls `raise` (see the §18.4 entry, gap (a)); no provider calls
+  `KernelExceptionSpace.bind`, so `Crash.setReporter` and the `Debug`
+  resource do not yet fill a lane.
 - Folded at 3525 (the changes of 3033 and 3034; read, not run).
   `JobTree.forEachJob`
   (`tarwin-object/Sources/TarwinObject/JobTree.swift:834`) visits every
@@ -4578,7 +4598,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `LegacyArrayForms.swift:174`; RACK-TLP is `TcpConnection.swift:327`,
     `:332` (RFC 8985); L4S is `PragueControl.swift` with the ECT(1) mark
     of `AccEcn.swift:12`; multicast membership is `GroupMembership.swift`
-    (IGMP and MLD). The option forms and the connection are in files
+    (IGMP and MLD, `GroupMembershipTable`, in the kernel-profile list). The option forms and the connection are in files
     outside the kernel-profile list.
   - §21.3 rule 1: the bits are `NetWorker.networkClient`, `networkServer`
     (`NetWorker.swift:1321`, `:1322`), `networkRaw` (checked at

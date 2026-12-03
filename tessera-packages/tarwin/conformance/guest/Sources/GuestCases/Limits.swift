@@ -1,4 +1,5 @@
 import GuestPlatform
+import GuestRuntime
 import GuestSuite
 import TarwinHV
 import TarwinIPC
@@ -13,16 +14,19 @@ import TarwinTime
 // Each hands the engine in LimitEngine.swift the mechanism that enforces the
 // limit; none states the limit itself.
 //
-// Two §32 limits have no case, because no kernel package yet holds a
-// mechanism that enforces them: NUMA nodes and mappings per process. Their
-// plan keys get no frame, so a run that plans them ends `incomplete`.
+// One §32 limit has no case, because no kernel package yet holds a
+// mechanism that enforces it: NUMA nodes. Its plan key gets no frame, so a
+// run that plans it ends `incomplete`.
 
 #if arch(arm64)
   private let memoryArchitecture = MemoryArchitecture.aarch64
+  private let memoryPageSize = 16384
 #elseif arch(riscv64)
   private let memoryArchitecture = MemoryArchitecture.rv64
+  private let memoryPageSize = 4096
 #elseif arch(x86_64)
   private let memoryArchitecture = MemoryArchitecture.x64
+  private let memoryPageSize = 4096
 #endif
 
 private func jobPolicy(processes: UInt64, threads: UInt64, handles: UInt64) -> JobPolicy? {
@@ -343,6 +347,141 @@ private func ringEntries(_ context: inout CaseContext) {
   reportRange(&context, unit: "entries", result)
 }
 
+/// Raw storage for as many mapping records as the heap gives in one block
+/// while leaving room for everything else a case allocates, or nil. The
+/// kernel initializes the records it is given, so the storage starts raw.
+private func widestMappingStorage() -> UnsafeMutableBufferPointer<MappingRecord>? {
+  let stride = MemoryLayout<MappingRecord>.stride
+  let alignment = MemoryLayout<MappingRecord>.alignment
+  var records = 1 << 26
+  while records >= 2 {
+    var block: UnsafeMutableRawPointer? = nil
+    if guestPosixMemalign(&block, alignment, records &* stride) == 0, let block {
+      var spare: UnsafeMutableRawPointer? = nil
+      if guestPosixMemalign(&spare, 16, 16 << 20) == 0 {
+        guestFree(spare)
+        return UnsafeMutableBufferPointer(
+          start: block.bindMemory(to: MappingRecord.self, capacity: records), count: records)
+      }
+      guestFree(block)
+    }
+    records /= 2
+  }
+  return nil
+}
+
+/// Runs `body` with a process address space whose mapping records are the
+/// first `count` of `storage`, and with the kernel's own count of its active
+/// mappings; false when the kernel refuses that storage.
+private func withAddressSpace(
+  over storage: UnsafeMutableBufferPointer<MappingRecord>, count: Int,
+  _ body: (borrowing UserAddressSpace, () -> UInt64) -> Void
+) -> Bool {
+  guard count >= 1, count <= storage.count else { return false }
+  let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 1)
+  reservations.initialize(repeating: ReservationRecord())
+  let index = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
+  index.initialize(to: UserAddressSpaceIndex())
+  defer {
+    index.deinitialize(count: 1)
+    index.deallocate()
+    reservations.deinitialize()
+    reservations.deallocate()
+  }
+  guard
+    let space = UserAddressSpace(
+      mappings: UnsafeMutableBufferPointer(rebasing: storage[0..<count]),
+      reservations: reservations, index: index, architecture: memoryArchitecture, userBits: 47)
+  else { return false }
+  body(space) { UInt64(index.pointee.activeMappings) }
+  return true
+}
+
+private func mappings(_ context: inout CaseContext) {
+  let unit: StaticString = "mappings-per-process"
+  let heap = HeapMark()
+  var result = LimitMeasurement()
+  var widestBuilt = false
+  var holdsItsStorage = false
+  var refusalIsCapacity = false
+  var widest: UInt64? = nil
+  let memory = SpaceMemory(pageSize: memoryPageSize)
+  if let storage = widestMappingStorage() {
+    // The most mapping records the kernel lays an address space over. The
+    // search stays inside the storage, so it finds nothing when the kernel
+    // accepts all of it.
+    widest = largestAccepted(ceiling: UInt64(storage.count)) { count in
+      withAddressSpace(over: storage, count: Int(count)) { _, _ in }
+    }
+    if let widest, let objects = memory.space(),
+      let object = objects.create(kind: .anonymous, pages: 1)
+    {
+      let page = UInt64(memoryPageSize)
+      let first: UInt64 = 0x1_0000_0000
+      // Mapping `n` is one read-only page at the n-th page above `first`.
+      func map(_ space: borrowing UserAddressSpace, _ position: UInt64) -> Bool {
+        space.map(
+          space: objects, object: object, objectOffset: 0, size: page, fixedBase: nil,
+          dynamicBase: first &+ position &* page, protection: .read, writeRight: false,
+          executeRight: false) != nil
+      }
+      widestBuilt = withAddressSpace(over: storage, count: Int(widest)) { space, active in
+        var live: UInt64 = 0
+        result = measureLimit(
+          actors: context.actors, LimitShape(largestStep: 1),
+          admit: { _ in
+            guard map(space, live) else { return false }
+            live &+= 1
+            return true
+          },
+          release: { _ in
+            guard live > 0, space.unmap(base: first &+ (live &- 1) &* page) else { return false }
+            live &-= 1
+            return true
+          },
+          population: active)
+        holdsItsStorage = result.accepted == widest
+      }
+      // On a small address space: the mapping refused when the records are
+      // used up is the one admitted as soon as a record is free, so the
+      // refusal is the record count and not the placement.
+      let few = 8
+      _ = withAddressSpace(over: storage, count: few) { space, active in
+        var filled = true
+        var position: UInt64 = 0
+        while position < UInt64(few) {
+          if !map(space, position) { filled = false }
+          position &+= 1
+        }
+        let refused = !map(space, UInt64(few))
+        let freed = space.unmap(base: first)
+        let admitted = map(space, UInt64(few))
+        var emptied = true
+        position = 1
+        while position <= UInt64(few) {
+          if !space.unmap(base: first &+ position &* page) { emptied = false }
+          position &+= 1
+        }
+        refusalIsCapacity = filled && refused && freed && admitted && emptied && active() == 0
+      }
+    }
+    guestFree(UnsafeMutableRawPointer(storage.baseAddress))
+  }
+  memory.release()
+  result.heapRestored = heap.restored
+  reportMaximum(
+    &context, unit: unit, override: false, result,
+    extra: [
+      ("the kernel refused mapping storage wider than its widest", widest != nil),
+      ("the kernel built an address space over its widest mapping storage", widestBuilt),
+      ("a process held exactly as many mappings as that storage has records", holdsItsStorage),
+      (
+        "a mapping refused for want of a record is admitted once one is released",
+        refusalIsCapacity
+      ),
+    ])
+}
+
 private func memoryObjectBytes(_ context: inout CaseContext) {
   let heap = HeapMark()
   // An object of `total` bytes needs this many pages at each supported page
@@ -472,6 +611,7 @@ func limitCases() -> [GuestCase] {
     GuestCase("limits.queue-option") { channelQueue(&$0, option: true) },
     GuestCase("limits.port-packets", portPackets),
     GuestCase("limits.ring-range-and-power-of-two", ringEntries),
+    GuestCase("limits.mappings", mappings),
     GuestCase("limits.memory-object-bytes", memoryObjectBytes),
     GuestCase("limits.timers", timers),
     GuestCase("limits.virtual-machines", virtualMachines),

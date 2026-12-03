@@ -37,7 +37,7 @@ private func release<T>(_ memory: UnsafeMutableBufferPointer<T>) {
 }
 
 /// Storage of one memory-object space, dirtied so demand-zero is visible.
-private struct SpaceMemory {
+struct SpaceMemory {
   let objects: UnsafeMutableBufferPointer<MemoryObjectRecord>
   let entries: UnsafeMutableBufferPointer<MemoryObjectPage>
   let pages: UnsafeMutableBufferPointer<MemoryPageSlot>

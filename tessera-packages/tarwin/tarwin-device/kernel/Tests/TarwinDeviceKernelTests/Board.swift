@@ -119,6 +119,35 @@ final class Board: @unchecked Sendable {
     }
   }
 
+  /// The mediated firmware services of each node, in storage that lives as
+  /// long as the board, as enumeration's tables do.
+  fileprivate var serviceTables: [UInt64: UnsafeMutableBufferPointer<FirmwareService>] = [:]
+  struct FirmwareRequest: Equatable {
+    var node: UInt64, group: UInt64, epoch: UInt64, service: UInt32, input: [UInt64]
+  }
+  var firmwareRequests: [FirmwareRequest] = []
+  /// What firmware answers to (node, service); a service not named here
+  /// echoes its input words, each plus one, cut or padded to its outputs.
+  var firmwareAnswers: [UInt64: [UInt32: FirmwareInvocation]] = [:]
+  /// Run inside firmware, with the device lock held, before it answers.
+  var duringFirmware: (() -> Void)? = nil
+
+  func bindFirmware(_ node: UInt64, _ services: [(inputs: UInt8, outputs: UInt8)]) {
+    let table = UnsafeMutableBufferPointer<FirmwareService>.allocate(capacity: services.count)
+    for (index, service) in services.enumerated() {
+      table.initializeElement(
+        at: index, to: FirmwareService(inputs: service.inputs, outputs: service.outputs)!)
+    }
+    note {
+      $0.serviceTables[node]?.deallocate()
+      $0.serviceTables[node] = table
+    }
+  }
+  fileprivate func services(_ node: UInt64) -> UnsafeBufferPointer<FirmwareService> {
+    note { UnsafeBufferPointer($0.serviceTables[node] ?? .init(start: nil, count: 0)) }
+  }
+  deinit { for table in serviceTables.values { table.deallocate() } }
+
   func note<R>(_ body: (Board) -> R) -> R {
     lock.lock()
     defer { lock.unlock() }
@@ -322,6 +351,33 @@ struct BoardInterrupts: DeviceInterruptHardware {
     board.note {
       $0.vectors[lease.group]?.removeAll { $0.first == first && $0.count == count }
     }
+  }
+}
+
+/// The ACPI methods and SCMI messages bound to the board's devices.
+struct BoardFirmware: DeviceFirmwareHardware {
+  let board: Board
+  func services(of node: RegistryNode) -> UnsafeBufferPointer<FirmwareService> {
+    board.services(node.id)
+  }
+  mutating func invoke(
+    node: RegistryNode, lease: GroupLease, service: UInt32, input: UnsafeBufferPointer<UInt64>
+  ) -> FirmwareInvocation {
+    let (answer, during) = board.note { board -> (FirmwareInvocation, (() -> Void)?) in
+      board.firmwareRequests.append(
+        Board.FirmwareRequest(
+          node: node.id, group: lease.group, epoch: lease.epoch, service: service,
+          input: Array(input)))
+      if let answer = board.firmwareAnswers[node.id]?[service] {
+        return (answer, board.duringFirmware)
+      }
+      let outputs = Int(board.serviceTables[node.id]![Int(service)].outputs)
+      var words = FirmwareWords()
+      for index in 0..<outputs { words.append(index < input.count ? input[index] &+ 1 : 0) }
+      return (.completed(words), board.duringFirmware)
+    }
+    during?()
+    return answer
   }
 }
 

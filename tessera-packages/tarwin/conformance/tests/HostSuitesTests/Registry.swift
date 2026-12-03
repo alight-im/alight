@@ -89,6 +89,7 @@ private func tarwinRoot() -> URL {
     "integration.qemu-gpu-guest",
     "integration.qemu-probes-guest", "integration.qemu-loader-guest",
     "integration.qemu-trace-guest", "integration.qemu-devices-guest",
+    "integration.qemu-boot-guest",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })
@@ -309,4 +310,67 @@ private func tarwinRoot() -> URL {
     """
   #expect(hostScriptRequiredEnvironment(text) == ["TOOL", "FIRMWARE_DIR"])
   #expect(hostScriptRequiredEnvironment("echo ${").isEmpty)
+  // What a branch needs is not what every run needs.
+  let branched = """
+    code=${FIRMWARE:?set FIRMWARE}
+    if [ -n "${KEY:-}" ]; then
+      sign --cert "${CERT:?set CERT}"
+    fi
+    """
+  #expect(hostScriptRequiredEnvironment(branched) == ["FIRMWARE", "CERT"])
+  #expect(hostScriptRequiredEnvironment(branched, unconditionalOnly: true) == ["FIRMWARE"])
+  // The branch's variable is found when the shell stops for it.
+  let refusal = "run.sh: 3: CERT: set CERT\n"
+  #expect(
+    hostScriptRefusedForEnvironment(script: branched, output: refusal, environment: ["FIRMWARE": "f"])
+      == "CERT")
+  #expect(
+    hostScriptRefusedForEnvironment(
+      script: branched, output: refusal, environment: ["FIRMWARE": "f", "CERT": "c"]) == nil)
+  #expect(
+    hostScriptRefusedForEnvironment(
+      script: branched, output: "probe: 2 rows failed\n", environment: [:]) == nil)
+}
+
+@Test func aScriptThatSaysItRanNothingIsNotAPass() {
+  let ran = hostScriptOutcome(expired: false, termination: .exit(0), output: "probe: 4 rows passed\n")
+  #expect(ran.status == .pass)
+  // The rv64 probes' report of an emulator without the extension under test.
+  let notRun = hostScriptOutcome(
+    expired: false, termination: .exit(0),
+    output: "rv64 firmware idle: NOT RUN, no qemu-system-riscv64\n")
+  #expect(notRun.status == .notVerified)
+  #expect(notRun.reason != ran.reason)
+  #expect(hostScriptOutcome(expired: false, termination: .exit(0), output: " \n").status == .notVerified)
+  #expect(hostScriptOutcome(expired: false, termination: .exit(77), output: "x").status == .notVerified)
+  #expect(hostScriptOutcome(expired: false, termination: .exit(2), output: "x").status == .notVerified)
+  // A failure is a failure whatever the output says.
+  #expect(hostScriptOutcome(expired: false, termination: .exit(1), output: "NOT RUN").status == .fail)
+  #expect(hostScriptOutcome(expired: false, termination: .signaled(9), output: "x").status == .fail)
+  #expect(hostScriptOutcome(expired: true, termination: .exit(0), output: "x").status == .fail)
+}
+
+@Test func aScriptIsGivenAWorkDirectoryExactlyWhenItRefusesToRunWithoutAnArgument() throws {
+  #expect(hostScriptRequiresArgument("work=${1:?usage}"))
+  #expect(!hostScriptRequiresArgument("arch=${1:-all} tool=${TOOL:?}"))
+  let root = tarwinRoot()
+  for entry in hostSuiteEntries {
+    guard case .script(let path) = entry.execution else { continue }
+    let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    #expect(hostScriptRequiresArgument(text) == entry.takesWorkDirectory, Comment(rawValue: entry.id))
+  }
+}
+
+@Test func aRunWithAKnownIssueIsCountedAndIsNotAPass() {
+  let log = """
+    ━ Test hostile() recorded a known issue at T.swift:59:5: Expectation failed: x
+    ━ Test hostile() passed after 0.201 seconds with 1 known issue.
+    ✔ Test other() passed after 0.555 seconds.
+    ━ Test run with 4 tests in 0 suites passed after 0.555 seconds with 1 known issue.
+    """
+  #expect(swiftTestRunCount(in: log) == 4)
+  #expect(swiftTestHasKnownIssues(in: log))
+  #expect(!swiftTestHasKnownIssues(in: "✔ Test run with 4 tests in 0 suites passed after 0.5 seconds."))
+  // What a test prints is not the framework's line.
+  #expect(!swiftTestHasKnownIssues(in: "the list of known issues is empty"))
 }

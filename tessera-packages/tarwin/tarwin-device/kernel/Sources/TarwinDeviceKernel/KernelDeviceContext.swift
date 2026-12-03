@@ -24,6 +24,10 @@ public protocol DeviceCallMachine: CallMachine {
   /// The interrupt controller and interrupt remapping (Tarwin §18.2). A
   /// machine that names none delivers no interrupt to a driver.
   associatedtype Interrupts: DeviceInterruptHardware = NoDeviceInterrupts
+  /// The firmware services of devices (Tarwin §19.2). A machine that names
+  /// none mediates no firmware service: every `DeviceSlot.firmwareCall` is
+  /// refused.
+  associatedtype Firmware: DeviceFirmwareHardware = NoDeviceFirmware
 
   /// The filtered configuration space of `node` (Tarwin §19.2), or nil when
   /// the device has none.
@@ -60,6 +64,8 @@ public protocol DeviceCallMachine: CallMachine {
   func dma() -> Dma
   /// The interrupt hardware, a handle used for one call like the others.
   func interrupts() -> Interrupts
+  /// The firmware binding, a handle used for one call like the others.
+  func firmware() -> Firmware
   /// Append a configuration access to the device recordings of its lease
   /// (Tarwin §33). Called outside the device lock.
   func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload)
@@ -103,6 +109,7 @@ func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(co
 ///     DmaCreateCall(devices)
 ///     InterruptsCalls(devices)
 ///     InterruptCompleteCall(devices)
+///     FirmwareCalls(devices)
 ///
 /// The kernel's `CallMachine` routes a `DeviceSlot`, `MmioRange`,
 /// `Interrupt`, `IommuDomain` and `DmaBuffer` to the space: `destroy`

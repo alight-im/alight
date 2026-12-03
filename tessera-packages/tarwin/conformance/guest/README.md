@@ -22,6 +22,7 @@ sh conformance/check-trace-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 sh conformance/check-devices-guest.sh
+sh conformance/check-boot-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -88,8 +89,43 @@ switch, the kernel's vector page and the client's routines. Set
 `TARWIN_GUEST_ARCHS` to run a plan on some machines only
 (`check-gpu-guest.sh` runs this key with `TARWIN_GUEST_ARCHS=aarch64`).
 
-NUMA nodes and mappings per process have no case yet: no kernel package holds
-a mechanism that enforces them.
+`limits.mappings` measures the §32 mappings per process on `TarwinMM`'s
+process address space, whose mapping records are storage the caller hands it.
+The case takes the widest block of records the guest heap gives, searches for
+the most records the kernel lays an address space over (wider storage is
+refused before the kernel touches it), builds an address space over exactly
+that many and maps one page of one anonymous object at successive addresses
+until the kernel refuses, alone and then from every processor. The kernel's
+own count of active mappings is the population. On a small address space it
+also shows that the mapping refused when the records are used up is admitted
+as soon as one is released. The machine needs memory for that many records
+beside the guest's heap; `run-plan.sh`'s default is enough.
+
+NUMA nodes have no case yet: no kernel package holds a mechanism that
+enforces them.
+
+`boot.ab-fallback` runs the §6.5 slot rules of `TarwinBoot` on the machine:
+the selection tarboot makes before every boot, the confirmation init gives
+once the services are up, the update service's arming of the inactive slot
+and the charge for a boot set refused after selection, over the 16-byte
+protected variable in its on-media encoding. The variable is guest memory
+that is replaced whole or not at all and can lose power at any write, with
+the write lost or stored but unacknowledged. The case arms slot B on a
+machine whose A is confirmed and boots a B that never comes up until the
+selection falls back to A: each boot of B finds its counter already one lower
+in the variable, B is booted exactly as often as arming gave it tries, A
+keeps its confirmation, and later boots select A and write nothing. A B that
+comes up is confirmed and then booted without spending a try. With both
+slots unconfirmed and failing, the machine reaches recovery after exactly the
+tries of both and stays there. A confirmed slot whose boot set keeps being
+refused is left for the other slot. The fallback run is repeated with power
+lost at every one of its writes, both ways: the boot that lost power enters
+no slot, the failing slot never gets more boots than it had tries, and the
+run ends where the uncut run did. A variable that is absent or damaged in any
+one bit selects recovery and is left as found. No firmware variable, TPM
+index or secure element holds the variable, no boot set is loaded or entered
+and no reset happens between the boots, so this is evidence for the slot
+state machine on the three instruction sets, not for a device falling back.
 
 The Objects and IPC cases run the kernel's object and IPC packages on the
 machine:
