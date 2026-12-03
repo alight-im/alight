@@ -401,6 +401,7 @@ extension XHCIController {
     try run(TRB(type: TRBType.disableSlot, flags: UInt32(slot.id) << 24))
     try memory.write(dcbaa + 8 * UInt64(slot.id), [UInt8](repeating: 0, count: 8)).get()
     for ring in slot.rings.values { memory.release(ring.base, bytes: ProducerRing.bytes) }
+    releaseStreams(slot)
     memory.release(slot.context, bytes: 4096)
     memory.release(slot.input, bytes: 4096)
   }

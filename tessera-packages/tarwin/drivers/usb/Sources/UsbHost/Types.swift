@@ -101,6 +101,9 @@ public enum UsbHostLimits {
   public static let transferBytes = 1 << 20
   /// Most packets in one isochronous transfer.
   public static let isochronousPackets = 128
+  /// Most bulk streams on one endpoint: with the reserved stream zero they
+  /// fill a one-page stream array.
+  public static let streams = 255
   /// Longest wait for a command or a synchronous transfer.
   public static let timeoutMicroseconds: UInt64 = 5_000_000
   /// Root hub current per port, in milliamps (USB 2.0 and USB 3.x).

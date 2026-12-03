@@ -302,4 +302,187 @@ final class ProtectedRecordTablesTests: XCTestCase {
     XCTAssertEqual(table.effective(slot: slot, owner: 5, pages: pages).mask, 0)
     XCTAssertFalse(table.granted(.networkClient, slot: slot, owner: 5, pages: pages))
   }
+
+  // MARK: Resource directory
+
+  /// One protected page: any word of it may be stored while its alias is
+  /// open and interrupts are masked.
+  private final class DirectoryPage: ProtectedRecordPages {
+    var words: [UInt64]
+    var open = false
+    var gateFails = false
+    var masked = 0
+    var strayStores = 0
+    init(_ count: Int) { words = [UInt64](repeating: 0, count: count) }
+    func load(_ index: Int) -> UInt64 { words[index] }
+    func maskInterrupts() -> Int {
+      masked += 1
+      return masked
+    }
+    func openAlias(forWord index: Int) -> Bool {
+      guard !gateFails else { return false }
+      open = true
+      return true
+    }
+    func store(_ index: Int, _ value: UInt64) -> Bool {
+      guard open, masked > 0 else {
+        strayStores += 1
+        return false
+      }
+      words[index] = value
+      return true
+    }
+    func closeAlias() -> Bool {
+      open = false
+      return true
+    }
+    func unmaskInterrupts(_ state: Int) { masked -= 1 }
+  }
+
+  private func directory(kinds: UInt32 = 4) throws -> (ProtectedResourceDirectory, DirectoryPage) {
+    let layout = try XCTUnwrap(
+      ResourceRightsDirectoryLayout(slotCount: Int(kinds), kindCount: kinds, maximumRights: 0b111))
+    let directory = try XCTUnwrap(ProtectedResourceDirectory(layout: layout, pageWordCount: 512))
+    return (directory, DirectoryPage(directory.wordCount))
+  }
+
+  /// Section 9.4: resources are created by the kernel at boot, one per kind,
+  /// and none afterwards.
+  func testResourcesAreMadeOnlyAtBootAndOnePerKind() throws {
+    let (directory, page) = try directory()
+    var writer = GatedWriter()
+    XCTAssertFalse(directory.isSealed(pages: page))
+    XCTAssertEqual(
+      directory.create(kind: 0, object: 100, rights: 0b011, writer: &writer, pages: page), .written)
+    XCTAssertEqual(
+      directory.create(kind: 1, object: 101, rights: 0b001, writer: &writer, pages: page), .written)
+    // A second resource of a kind, one object under two kinds, a kind the
+    // train does not define, rights beyond the maximum, no object.
+    XCTAssertEqual(
+      directory.create(kind: 0, object: 102, rights: 0b001, writer: &writer, pages: page), .invalid)
+    XCTAssertEqual(
+      directory.create(kind: 2, object: 100, rights: 0b001, writer: &writer, pages: page), .invalid)
+    XCTAssertEqual(
+      directory.create(kind: 4, object: 103, rights: 0b001, writer: &writer, pages: page), .invalid)
+    XCTAssertEqual(
+      directory.create(kind: 2, object: 103, rights: 0b1111, writer: &writer, pages: page),
+      .invalid)
+    XCTAssertEqual(
+      directory.create(kind: 2, object: 0, rights: 0b001, writer: &writer, pages: page), .invalid)
+
+    XCTAssertEqual(directory.seal(writer: &writer, pages: page), .written)
+    XCTAssertTrue(directory.isSealed(pages: page))
+    XCTAssertEqual(directory.seal(writer: &writer, pages: page), .invalid)
+    XCTAssertEqual(
+      directory.create(kind: 2, object: 103, rights: 0b001, writer: &writer, pages: page), .invalid)
+    XCTAssertEqual(directory.rights(kind: 2, object: 103, pages: page), 0)
+    XCTAssertEqual(directory.rights(kind: 0, object: 100, pages: page), 0b011)
+    XCTAssertEqual(directory.rights(kind: 1, object: 101, pages: page), 0b001)
+    XCTAssertEqual(page.strayStores, 0)
+    XCTAssertEqual(page.masked, 0)
+    XCTAssertFalse(page.open)
+  }
+
+  /// A handle authorizes what it carries only when the directory grants all
+  /// of it to exactly that object under that kind.
+  func testAHandleAuthorizesOnlyWhatTheDirectoryGrantsItsObject() throws {
+    let (directory, page) = try directory()
+    var writer = GatedWriter()
+    XCTAssertEqual(
+      directory.create(kind: 0, object: 100, rights: 0b011, writer: &writer, pages: page), .written)
+    XCTAssertEqual(
+      directory.create(kind: 1, object: 101, rights: 0b001, writer: &writer, pages: page), .written)
+    XCTAssertEqual(directory.seal(writer: &writer, pages: page), .written)
+
+    func permits(_ kind: UInt32, _ object: UInt64, _ carried: UInt64, _ required: UInt64) -> Bool {
+      directory.permits(
+        kind: kind, object: object, handleRights: carried, required: required, pages: page)
+    }
+    XCTAssertTrue(permits(0, 100, 0b011, 0b010))
+    XCTAssertTrue(permits(0, 100, 0b001, 0b001))
+    // The handle does not carry the right.
+    XCTAssertFalse(permits(0, 100, 0b001, 0b010))
+    // A forged handle carries more than the directory grants.
+    XCTAssertFalse(permits(0, 100, 0b111, 0b001))
+    XCTAssertFalse(permits(1, 101, 0b011, 0b010))
+    // A handle to another object, or the right object under another kind.
+    XCTAssertFalse(permits(0, 101, 0b001, 0b001))
+    XCTAssertFalse(permits(1, 100, 0b001, 0b001))
+    XCTAssertFalse(permits(0, 999, 0b001, 0b001))
+    XCTAssertFalse(permits(0, 0, 0, 0))
+    XCTAssertFalse(permits(2, 0, 0, 0))
+    XCTAssertFalse(permits(9, 100, 0b001, 0b001))
+  }
+
+  func testResourceRightsOnlyNarrowAndADestroyedResourceAuthorizesNothing() throws {
+    let (directory, page) = try directory()
+    var writer = GatedWriter()
+    XCTAssertEqual(
+      directory.create(kind: 0, object: 100, rights: 0b011, writer: &writer, pages: page), .written)
+    XCTAssertEqual(directory.seal(writer: &writer, pages: page), .written)
+
+    // Asking to keep more than is held removes nothing and adds nothing.
+    XCTAssertEqual(
+      directory.narrow(kind: 0, object: 100, to: 0b111, writer: &writer, pages: page), .written)
+    XCTAssertEqual(directory.rights(kind: 0, object: 100, pages: page), 0b011)
+    XCTAssertEqual(
+      directory.narrow(kind: 0, object: 100, to: 0b101, writer: &writer, pages: page), .written)
+    XCTAssertEqual(directory.rights(kind: 0, object: 100, pages: page), 0b001)
+    XCTAssertFalse(
+      directory.permits(kind: 0, object: 100, handleRights: 0b011, required: 0b010, pages: page))
+    XCTAssertEqual(
+      directory.narrow(kind: 0, object: 101, to: 0, writer: &writer, pages: page), .invalid)
+
+    // The gate cannot open: the record stands.
+    page.gateFails = true
+    XCTAssertEqual(
+      directory.destroy(kind: 0, object: 100, writer: &writer, pages: page), .aliasOpenFailed)
+    XCTAssertEqual(directory.rights(kind: 0, object: 100, pages: page), 0b001)
+    page.gateFails = false
+    XCTAssertEqual(directory.destroy(kind: 0, object: 101, writer: &writer, pages: page), .invalid)
+    XCTAssertEqual(directory.destroy(kind: 0, object: 100, writer: &writer, pages: page), .written)
+    XCTAssertFalse(
+      directory.permits(kind: 0, object: 100, handleRights: 0b001, required: 0b001, pages: page))
+    XCTAssertEqual(directory.destroy(kind: 0, object: 100, writer: &writer, pages: page), .invalid)
+    // Sealed: nothing takes the destroyed resource's place.
+    XCTAssertEqual(
+      directory.create(kind: 0, object: 200, rights: 0b001, writer: &writer, pages: page), .invalid)
+    XCTAssertEqual(page.strayStores, 0)
+  }
+
+  /// A kernel write primitive that reaches the directory's words directly
+  /// produces words no rule accepts: they grant nothing.
+  func testTamperedDirectoryWordsGrantNothing() throws {
+    let (directory, page) = try directory()
+    var writer = GatedWriter()
+    XCTAssertEqual(
+      directory.create(kind: 1, object: 101, rights: 0b001, writer: &writer, pages: page), .written)
+    XCTAssertEqual(directory.seal(writer: &writer, pages: page), .written)
+    let first = try XCTUnwrap(directory.layout.firstWord(ofSlot: 1))
+    page.words[first + 3] = 1
+    XCTAssertEqual(directory.rights(kind: 1, object: 101, pages: page), 0)
+    XCTAssertFalse(
+      directory.permits(kind: 1, object: 101, handleRights: 0b001, required: 0b001, pages: page))
+    page.words[first + 3] = 0
+    // The record of another kind copied into this kind's slot.
+    page.words[first + 1] = 2
+    XCTAssertFalse(
+      directory.permits(kind: 1, object: 101, handleRights: 0b001, required: 0b001, pages: page))
+    XCTAssertFalse(
+      directory.permits(kind: 2, object: 101, handleRights: 0b001, required: 0b001, pages: page))
+  }
+
+  /// The directory is one page and has a slot for every kind, or it is not
+  /// made: a store never needs a second alias.
+  func testADirectoryThatDoesNotFitOnePageOrLacksASlotIsRefused() throws {
+    let fits = try XCTUnwrap(
+      ResourceRightsDirectoryLayout(slotCount: 127, kindCount: 10, maximumRights: 1))
+    let over = try XCTUnwrap(
+      ResourceRightsDirectoryLayout(slotCount: 128, kindCount: 10, maximumRights: 1))
+    let short = try XCTUnwrap(
+      ResourceRightsDirectoryLayout(slotCount: 4, kindCount: 5, maximumRights: 1))
+    XCTAssertNotNil(ProtectedResourceDirectory(layout: fits, pageWordCount: fits.wordCount))
+    XCTAssertNil(ProtectedResourceDirectory(layout: over, pageWordCount: fits.wordCount))
+    XCTAssertNil(ProtectedResourceDirectory(layout: short, pageWordCount: 512))
+  }
 }

@@ -152,6 +152,71 @@ final class DeviceRingTests: XCTestCase {
     XCTAssertTrue(link.drain().isEmpty)
   }
 
+  func testBulkStreamsTravelTheRing() throws {
+    let machine = try Machine(extra: StreamTests.uas())
+    defer { machine.stop() }
+    let controller = try XHCIController(registers: machine.registers, memory: machine, delay: machine)
+    let disk = try XCTUnwrap(
+      try controller.service().get().events.compactMap { event -> UsbDeviceInfo? in
+        if case .attached(let info) = event { return info }
+        return nil
+      }.first)
+    let host = UsbDeviceRingHost(controller: controller)
+    let link = try Link(machine, controller, host, device: disk)
+
+    // The class driver switches its three stream pipes over and is told
+    // how many streams each has.
+    let pipes = [StreamTests.status, StreamTests.dataIn, StreamTests.dataOut]
+    for (index, endpoint) in pipes.enumerated() {
+      sent(link.client.enableStreams(endpoint: endpoint, count: 8, tag: UInt64(index)))
+    }
+    let switched = try link.wait(3)
+    XCTAssertEqual(switched.map(\.status), [.completed, .completed, .completed])
+    let streams = try XCTUnwrap(switched.first?.transferred)
+    XCTAssertGreaterThan(streams, 1)
+    XCTAssertEqual(Set(switched.map(\.transferred)), [streams])
+    XCTAssertEqual(controller.streamCount(slot: disk.slot, endpoint: StreamTests.status), Int(streams))
+    // The command pipe has none to give, and a stream the endpoint lacks
+    // is refused before the bus.
+    sent(link.client.enableStreams(endpoint: StreamTests.command, count: 8, tag: 10))
+    sent(
+      link.client.transfer(
+        endpoint: StreamTests.status, offset: 0, length: 64, stream: UInt16(streams) + 1, tag: 11))
+    let refused = try link.wait(2)
+    XCTAssertEqual(refused.map(\.status), [.rejected, .rejected])
+
+    // One command on the last stream: status at 0, data at 256, the
+    // command unit at 512.
+    let stream = UInt16(streams)
+    link.region.write(offset: 512, StreamTests.commandUnit(tag: stream, StreamTests.inquiry))
+    sent(link.client.transfer(endpoint: StreamTests.status, offset: 0, length: 64, stream: stream, tag: 20))
+    sent(link.client.transfer(endpoint: StreamTests.dataIn, offset: 256, length: 36, stream: stream, tag: 21))
+    sent(link.client.transfer(endpoint: StreamTests.command, offset: 512, length: 32, tag: 22))
+    let done = try link.wait(3)
+    XCTAssertEqual(Set(done.map(\.tag)), [20, 21, 22])
+    XCTAssertTrue(done.allSatisfy { $0.status == .completed })
+    XCTAssertEqual(done.first { $0.tag == 21 }?.transferred, 36)
+    XCTAssertEqual(
+      String(decoding: try XCTUnwrap(link.region.read(offset: 256 + 8, count: 4)), as: UTF8.self),
+      "QEMU")
+    let unit = try XCTUnwrap(link.region.read(offset: 0, count: 7))
+    XCTAssertEqual(unit[0], 3)
+    XCTAssertEqual(UInt16(unit[2]) << 8 | UInt16(unit[3]), stream)
+    XCTAssertEqual(unit[6], 0)
+
+    // A driver that goes away leaves the endpoints as the next one expects
+    // them: without streams.
+    sent(link.client.transfer(endpoint: StreamTests.status, offset: 0, length: 64, stream: 1, tag: 30))
+    try link.turn()
+    host.close(link.session)
+    for endpoint in pipes {
+      XCTAssertEqual(controller.streamCount(slot: disk.slot, endpoint: endpoint), 0)
+    }
+    let next = try Link(machine, controller, host, device: disk)
+    sent(next.client.enableStreams(endpoint: StreamTests.status, count: 8, tag: 40))
+    XCTAssertEqual(try next.wait(1).first?.transferred, streams)
+  }
+
   func testAnIsochronousStreamTravelsTheRing() throws {
     let capture = FileManager.default.temporaryDirectory.appendingPathComponent(
       "usbhost-" + UUID().uuidString + ".wav")

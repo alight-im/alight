@@ -150,7 +150,9 @@ public final class UsbDeviceRingSession {
       guard let data = data(isInput: isInput, offset: offset, length: length) else {
         return refuse(.outOfRegion)
       }
-      outcome = controller.submit(slot: device.slot, endpoint: endpoint, data, tag: key)
+      guard record.words[7] <= 0xffff else { return refuse(.malformed) }
+      outcome = controller.submit(
+        slot: device.slot, endpoint: endpoint, data, stream: UInt16(record.words[7]), tag: key)
       entry = InFlight(
         tag: tag, operation: operation, endpoint: endpoint, offset: offset, length: length,
         isInput: isInput, table: 0)
@@ -209,6 +211,17 @@ public final class UsbDeviceRingSession {
       } else {
         outcome = controller.resume(slot: device.slot)
       }
+    case .enableStreams:
+      guard endpoints.contains(endpoint) else { return refuse(.notPermitted) }
+      guard record.words[7] >= 1 else { return refuse(.malformed) }
+      let granted = controller.enableStreams(
+        slot: device.slot, endpoint: endpoint,
+        count: Int(min(record.words[7], UInt32(UsbHostLimits.streams))))
+      if case .success(let count) = granted { moved = UInt32(count) }
+      outcome = granted.map { _ in }
+    case .disableStreams:
+      guard endpoints.contains(endpoint) else { return refuse(.notPermitted) }
+      outcome = controller.disableStreams(slot: device.slot, endpoint: endpoint)
     case .wokeUp: return refuse(.malformed)
     }
 
@@ -364,6 +377,12 @@ public final class UsbDeviceRingSession {
     // finishes on its own and its completion is dropped.
     for endpoint in busy where endpoint != 0 {
       _ = controller.cancel(slot: device.slot, endpoint: endpoint)
+    }
+    // The next driver finds the endpoints as the configuration describes
+    // them.
+    for endpoint in endpoints.sorted()
+    where controller.streamCount(slot: device.slot, endpoint: endpoint) > 0 {
+      _ = controller.disableStreams(slot: device.slot, endpoint: endpoint)
     }
   }
 }
