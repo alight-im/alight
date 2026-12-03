@@ -82,15 +82,29 @@ image has (`NativeHardwareGate`), as Embedded Swift with `-no-allocations`.
     Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
 
 boots a kernel half and a separately linked process under QEMU. The process
-runs in the unprivileged mode and holds a `LibTessera<NativeHardwareGate>`;
-its system-call instruction is LibTessera's generated gate, the only code
-inside the image's registered library range (section 10.1). It reads handle
-information, duplicates, replaces and closes handles, reads `System.info`
-and the clock, and writes log records (seven words, so through the argument
-block), checking each typed result and error. The kernel half answers with
-the kernel's trap decoder, `dispatchCall` and the handle, log, time and
-system-information providers, then compares its own record of the calls
-with the process's verdict. The run passes on `LIBTESSERA-PROBE-PASSED`.
+runs in the unprivileged mode and holds a `LibTessera` over a gate that
+counts its entries and forwards to `NativeHardwareGate`; its system-call
+instruction is LibTessera's generated gate, the only code inside the image's
+registered library range (section 10.1). It reads handle information,
+duplicates, replaces and closes handles, reads `System.info` and the clock,
+and writes log records (seven words, so through the argument block). It
+then creates an event and an event pair, signals and waits on them, waits
+through a wait-only duplicate that may not signal, names the event and
+reads the name back with `Object.info`, sees a peer close, and runs
+`Sync.wait32`, `Sync.wake`, `Sync.requeue` and the `OwnerLock` on a word of
+its stack, checking each typed result and error and that a locally refused
+call or an uncontended lock never enters the kernel. No wait of the probe
+sleeps: each is satisfied or past its deadline, and the kernel half fails
+the run if one would park.
+
+The kernel half answers with the kernel's trap decoder, `dispatchCall` and
+the providers over the kernel's own object space (`TarwinCallKernel`: handle
+table, event pool, object and address wait tables) plus the log, time and
+system-information providers. At the end it compares its own record with
+the process's verdict: the log digest, the clock reads, the handle table
+empty, every event reclaimed, and the number of kernel entries equal to the
+number the process's gate counted. The run passes on
+`LIBTESSERA-PROBE-PASSED`.
 The machine bring-up (boot code, page tables, trap entry) is the one of
 `tarwin-syscall/tests/UserTrapProbe`.
 
