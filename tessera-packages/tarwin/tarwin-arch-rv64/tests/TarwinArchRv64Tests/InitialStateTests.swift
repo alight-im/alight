@@ -85,6 +85,9 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
   for offset in [
     Rv64PerCPULayout.entryT6, Rv64PerCPULayout.entrySP, Rv64PerCPULayout.userTP,
     Rv64PerCPULayout.entryT4, Rv64PerCPULayout.entryT5, Rv64PerCPULayout.entryUserSSP,
+    // No thread work is owed and no thread stack is published until the
+    // composition says so.
+    Rv64PerCPULayout.threadWork, Rv64PerCPULayout.threadStackTop,
   ] {
     #expect(words[offset / 8] == 0)
   }
@@ -95,7 +98,8 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
     words, exceptionStackTop: stackTop, kernelSSP: kernelSSP + 4))
   #expect(!initializeRv64PerCPUControlBlock(
     words, exceptionStackTop: 4096, kernelSSP: kernelSSP))
-  let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: 4)
+  // A block that ends before the last word the trap path reads.
+  let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: bytes / 8 - 1)
   #expect(!initializeRv64PerCPUControlBlock(
     short, exceptionStackTop: stackTop, kernelSSP: kernelSSP))
 }

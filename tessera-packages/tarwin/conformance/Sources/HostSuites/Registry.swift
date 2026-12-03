@@ -592,7 +592,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "integration.qemu-power-guest", suite: "power",
-    path: "conformance/check-power-guest.sh", relatedCases: ["power.10000-cycles"],
+    path: "conformance/check-power-guest.sh", relatedCases: powerCases,
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",

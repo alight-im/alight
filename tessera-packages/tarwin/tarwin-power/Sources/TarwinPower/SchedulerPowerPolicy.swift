@@ -26,8 +26,7 @@ public func thermalThrottlePolicy(
   for band: ThermalBand, limits: ClusterThermalLimits
 ) -> ThermalThrottlePolicy {
   func ppb(_ allowanceNs: UInt64) -> UInt32 {
-    let scaled = allowanceNs.multipliedFullWidth(by: 1_000_000_000)
-    return UInt32(limits.window.dividingFullWidth(scaled).quotient)
+    UInt32(scaledShare(allowanceNs, of: limits.window, scale: 1_000_000_000))
   }
   let low = ppb(limits.low)
   switch band {

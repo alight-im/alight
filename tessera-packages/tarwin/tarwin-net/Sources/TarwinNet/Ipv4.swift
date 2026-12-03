@@ -13,7 +13,7 @@ enum Ipv4Packet: Equatable {
   case unsupported
 }
 
-private func ipv4OptionsValid(_ packet: [UInt8], end: Int) -> Bool? {
+private func ipv4OptionsValid(_ packet: PacketBytes, end: Int) -> Bool? {
   var at = 20
   var sourceRoutes = 0
   while at < end {
@@ -45,7 +45,7 @@ private func ipv4OptionsValid(_ packet: [UInt8], end: Int) -> Bool? {
 /// options are processed before reassembly. Unsupported means the header is
 /// valid IP but requires behavior outside this host profile (an incomplete
 /// source route); invalid means malformed bytes or checksum evidence.
-func parseIpv4Packet(_ packet: [UInt8]) -> Ipv4Packet {
+func parseIpv4Packet(_ packet: PacketBytes) -> Ipv4Packet {
   guard packet.count >= 20, packet[0] >> 4 == 4 else { return .invalid }
   let headerLength = Int(packet[0] & 15) * 4
   let totalLength = Int(word(packet, 2))

@@ -87,6 +87,8 @@
 .equ TARWIN_RV64_PERCPU_ENTRY_T5, 48
 .equ TARWIN_RV64_PERCPU_ENTRY_USER_SSP, 56
 .equ TARWIN_RV64_PERCPU_KERNEL_SSP, 64
+.equ TARWIN_RV64_PERCPU_THREAD_WORK, 72
+.equ TARWIN_RV64_PERCPU_THREAD_STACK_TOP, 80
 
 .section .text.tarwin_rv64_entry,"ax",@progbits
 .balign 16
@@ -468,6 +470,54 @@ tarwin_rv64_trap_entry:
     call tarwin_rv64_exception_dispatch
 
     csrci sstatus, 2             /* SIE=0: restoration is non-restartable */
+    /* Leave the exception level while tp still names the per-CPU block.  t5
+       is the depth this exit leaves: one for the outermost. */
+    li t5, -1
+    addi t4, tp, TARWIN_RV64_PERCPU_EXCEPTION_NESTING
+    amoadd.d t5, t5, (t4)
+    /* Tarwin section 12.9: the kernel is fully preemptible, and section 8.3
+       runs exceptions on this per-CPU stack, where nothing may sleep or
+       switch threads: the hart's next first-level entry overwrites the
+       frame.  When the outermost exception returns with thread work
+       requested, move the frame to the interrupted thread's own kernel
+       stack and call the composition there.  Kernel code interrupted with
+       interrupts off (SPIE clear) gets none: the request stays set for the
+       code that turns them back on.  The shadow stack does not move: the
+       trap entry already loaded this thread's supervisor SSP. */
+    li t4, 1
+    bne t5, t4, 8f
+    ld t5, TARWIN_RV64_PERCPU_THREAD_WORK(tp)
+    beqz t5, 8f
+    ld t5, TARWIN_RV64_FRAME_FROM_USER(sp)
+    bnez t5, 6f
+    ld t5, TARWIN_RV64_FRAME_SSTATUS(sp)
+    andi t5, t5, 0x20            /* SPIE */
+    beqz t5, 8f
+    ld t6, TARWIN_RV64_FRAME_SP(sp)   /* below the interrupted kernel frame */
+    j 7f
+6:  ld t6, TARWIN_RV64_PERCPU_THREAD_STACK_TOP(tp)
+    beqz t6, tarwin_rv64_bad_percpu
+7:  li t4, TARWIN_RV64_FRAME_ALLOC
+    sub t6, t6, t4
+    andi t6, t6, -TARWIN_RV64_FRAME_ALIGN
+    /* Every register is free here: the frame holds the interrupted ones. */
+    mv t3, t6
+    mv a1, sp
+    add t4, sp, t4
+0:  ld t5, 0(a1)
+    sd t5, 0(t3)
+    addi a1, a1, 8
+    addi t3, t3, 8
+    bne a1, t4, 0b
+    /* The exception stack is free from here: the nesting count is zero and
+       the frame no longer lives on it. */
+    mv sp, t6
+    mv a0, sp
+    call tarwin_rv64_thread_work
+    /* The work may return with interrupts on, and on another hart; tp is
+       that hart's block, because no context switch changes tp. */
+    csrci sstatus, 2
+8:
     ld t5, TARWIN_RV64_FRAME_SEPC(sp)
     csrw sepc, t5
     /* Restore floating-point state while supervisor FS/VS permission is
@@ -481,11 +531,6 @@ tarwin_rv64_trap_entry:
 .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     fld f\n, TARWIN_RV64_FRAME_F0 + 8*\n(sp)
 .endr
-    /* Decrement while tp still names the per-CPU block. Only then may a
-       user return replace tp with the user thread pointer. */
-    li t5, -1
-    addi t4, tp, TARWIN_RV64_PERCPU_EXCEPTION_NESTING
-    amoadd.d t5, t5, (t4)
     /* Publish sscratch and the user SSP for a user return before restoring
        tp. Save the live supervisor SSP first: ssp is one architectural CSR
        shared across privilege transitions, so the next user trap needs this
@@ -1149,6 +1194,40 @@ tarwin_rv64_install_percpu_base:
 .globl tarwin_rv64_read_tp
 tarwin_rv64_read_tp:
     mv a0, tp
+    ret
+/* sstatus.SIE and sie.  The mask routine returns the SIE bit it found, which
+   is all the restore routine sets again. */
+.globl tarwin_rv64_mask_interrupts
+tarwin_rv64_mask_interrupts:
+    csrrci a0, sstatus, 2
+    andi a0, a0, 2
+    ret
+.globl tarwin_rv64_restore_interrupts
+tarwin_rv64_restore_interrupts:
+    andi a0, a0, 2
+    csrs sstatus, a0
+    ret
+.globl tarwin_rv64_read_sstatus
+tarwin_rv64_read_sstatus:
+    csrr a0, sstatus
+    ret
+.globl tarwin_rv64_set_sie
+tarwin_rv64_set_sie:
+    csrs sie, a0
+    ret
+.globl tarwin_rv64_clear_sie
+tarwin_rv64_clear_sie:
+    csrc sie, a0
+    ret
+/* WFI resumes when an interrupt enabled in sie is pending, whatever
+   sstatus.SIE says. */
+.globl tarwin_rv64_wfi
+tarwin_rv64_wfi:
+    wfi
+    ret
+.globl tarwin_rv64_pause
+tarwin_rv64_pause:
+    .word 0x0100000f              /* Zihintpause: pause */
     ret
 .globl tarwin_rv64_write_stimecmp
 tarwin_rv64_write_stimecmp:

@@ -153,7 +153,34 @@ extension ClusterGovernor {
 public func thermalThrottlePercent(maximumHz: UInt64, nominalHz: UInt64) -> UInt32 {
   guard nominalHz != 0, maximumHz < nominalHz else { return maximumHz == 0 ? 100 : 0 }
   // floor(maximum × 100 / nominal) without overflowing 64 bits.
-  let (high, low) = maximumHz.multipliedFullWidth(by: 100)
-  let allowed = nominalHz.dividingFullWidth((high, low)).quotient
+  let allowed = scaledShare(maximumHz, of: nominalHz, scale: 100)
   return UInt32(100 - allowed)
+}
+
+/// `floor(part × scale / whole)` for `part <= whole` and a nonzero `whole`,
+/// exact over the whole 64-bit range. The result is at most `scale`.
+///
+/// The product can need 128 bits, and a freestanding kernel image has no
+/// compiler runtime to divide one (`dividingFullWidth` lowers to
+/// `__udivti3`), so the wide case is restoring long division, one bit of the
+/// low word at a time, in which every step fits a machine word.
+public func scaledShare(_ part: UInt64, of whole: UInt64, scale: UInt64) -> UInt64 {
+  guard whole != 0, part <= whole else { return 0 }
+  let (high, low) = part.multipliedFullWidth(by: scale)
+  if high == 0 { return low / whole }
+  // part <= whole gives high < whole, so the quotient fits one word.
+  var remainder = high
+  var quotient: UInt64 = 0
+  var bit: UInt64 = 64
+  while bit != 0 {
+    bit -= 1
+    let carried = remainder >> 63 != 0
+    remainder = remainder << 1 | low >> bit & 1
+    quotient <<= 1
+    if carried || remainder >= whole {
+      remainder = remainder &- whole
+      quotient |= 1
+    }
+  }
+  return quotient
 }

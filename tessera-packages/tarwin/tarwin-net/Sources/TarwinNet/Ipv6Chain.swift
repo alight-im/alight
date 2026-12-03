@@ -38,7 +38,7 @@ private enum Ipv6OptionScan: Equatable {
 /// return the byte after it. Pad1 and zero-filled PadN are validated exactly;
 /// other options are skipped only when their type's high two bits request
 /// skip-on-unknown. Malformed TLV framing is invalid regardless of type.
-private func ipv6OptionHeaderEnd(_ packet: [UInt8], start: Int, end: Int) -> Ipv6OptionScan {
+private func ipv6OptionHeaderEnd(_ packet: PacketBytes, start: Int, end: Int) -> Ipv6OptionScan {
   guard end - start >= 2 else { return .invalid }
   let after = start + (Int(packet[start + 1]) + 1) * 8
   guard after <= end else { return .invalid }
@@ -53,7 +53,7 @@ private func ipv6OptionHeaderEnd(_ packet: [UInt8], start: Int, end: Int) -> Ipv
     guard length <= after - position else { return .invalid }
     if type == 1 {
       // PadN payloads are zero padding, not opaque bytes.
-      guard packet[position..<position + length].allSatisfy({ $0 == 0 }) else {
+      guard packet.isZero(position, length) else {
         return .invalid
       }
     } else {
@@ -86,7 +86,7 @@ private func ipv6OptionHeaderEnd(_ packet: [UInt8], start: Int, end: Int) -> Ipv
 /// The function validates payload extent and every header it skips. It stops
 /// at the first upper-layer protocol: non-TCP/UDP protocols are still
 /// `.transport` results so each caller can decide whether it speaks them.
-func parseIpv6Chain(_ packet: [UInt8]) -> Ipv6Chain {
+func parseIpv6Chain(_ packet: PacketBytes) -> Ipv6Chain {
   guard packet.count >= 40, packet[0] >> 4 == 6 else { return .invalid }
   let end = 40 + Int(word(packet, 4))
   guard end <= packet.count else { return .invalid }

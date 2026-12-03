@@ -2,7 +2,7 @@
 
 The Tarwin in-kernel IPv4/IPv6 network stack: TCP (BBRv3 by default, CUBIC and Prague/L4S selectable, SACK, timestamps, RACK-TLP, AccECN, Fast Open and MPTCP), UDP with segmentation/receive offload paths, multicast, ICMP, neighbor/router discovery, endpoint objects, fair-queue pacing, RSS input steering and driver ring composition. TLS, QUIC, DNS, DHCP and VPN protocols remain user-space consumers of these kernel fast paths, as Tarwin §21 requires.
 
-Run `swift test` on macOS. For an Embedded Swift object-only check, run `SWIFTC=/path/to/swift-6.3.3/usr/bin/swiftc ../tarwin-device/check-profile.sh "$PWD"`. Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
+Run the tests for what you changed with `swift test --filter <Suite>`. `./check-kernel-profile.sh` compiles the files already converted to the kernel profile (Embedded Swift, `-no-allocations`; decision NET-036) for aarch64, x64 and rv64, using `swiftc` from `PATH` or `SWIFTC`; the files it does not name still allocate, so the whole module does not yet pass `conformance/check-embedded.sh` and is not in the kernel image. `../tarwin-device/check-profile.sh "$PWD"` compiles the whole module as Embedded Swift objects with allocation allowed. Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
 The interface transmit queue retains registered memory pins across driver restarts. It publishes only paced FIFO heads, lets foreground traffic bypass background traffic on congested links, and rejects completions from the previous driver epoch. Pending packets survive restart; already-published packets complete as lost only after the old DMA domain drains. The driver must retire its device mappings before releasing packet pins.
 

@@ -321,3 +321,24 @@ that wants per-application policy must implement it.
 - README claimed RACK-TLP/SACK retransmission unimplemented (integrated
   since), claimed no ECN/MPTCP (both landed), and described cubic as the
   only control law. Corrected.
+
+## Kernel profile (§8.2, §36; decisions AC-008, NET-036)
+
+The kernel compiles every module as Embedded Swift with `-no-allocations`.
+TarwinNet as a whole does not pass that: it is therefore absent from the
+kernel image, which is the largest remaining gap for §21 — nothing here
+runs in a booted kernel until it closes. The conversion goes file by file
+from the leaves (NET-036); `check-kernel-profile.sh` names the files done
+and compiles them alone, allocation disabled, for the three targets.
+
+Converted: `NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
+in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
+`Ipv6Chain`, `Datagram` (UDP decode), `Rss`, `Pacing`, `AccEcn`,
+`BbrControl`, `CubicControl`, `PragueControl`.
+
+Not converted: every other file of `Sources/TarwinNet`. The heaviest are
+the pump and the worker (classes holding dictionaries and arrays of
+connections, mailboxes and queued packets), the connection (send and
+receive queues), the MPTCP session, the Ethernet link and neighbor state,
+reassembly and the endpoint mailboxes. They reach converted code through
+`LegacyArrayForms.swift`.

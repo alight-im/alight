@@ -5,13 +5,16 @@ import PackageDescription
 // event to the per-CPU trace rings (section 28.2) and to the probes attached
 // to that event's hook (section 27.3). `TarwinObserve` depends only on the
 // trace and probe packages; `TarwinObserveSites` adapts the event types the
-// scheduler, system-call, block, file-system and power packages already raise.
+// scheduler, system-call, block, file-system and power packages already raise;
+// `TarwinObserveNet` puts armed packet and endpoint filter probes behind the
+// network worker's filter sites.
 let package = Package(
   name: "TarwinObserve",
   platforms: [.macOS("26.0")],
   products: [
     .library(name: "TarwinObserve", targets: ["TarwinObserve"]),
     .library(name: "TarwinObserveSites", targets: ["TarwinObserveSites"]),
+    .library(name: "TarwinObserveNet", targets: ["TarwinObserveNet"]),
   ],
   dependencies: [
     .package(path: ".."),
@@ -19,6 +22,7 @@ let package = Package(
     .package(path: "../../tarwin-sched"),
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-block"),
+    .package(path: "../../tarwin-net"),
     .package(path: "../../tarwin-power"),
     .package(path: "../../trfs"),
   ],
@@ -44,6 +48,22 @@ let package = Package(
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinFsWire", package: "trfs"),
       ]),
+    .target(
+      name: "TarwinObserveNet",
+      dependencies: [
+        "TarwinObserve",
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinNet", package: "tarwin-net"),
+      ]),
+    .testTarget(
+      name: "TarwinObserveNetTests",
+      dependencies: [
+        "TarwinObserve", "TarwinObserveNet",
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinNet", package: "tarwin-net"),
+      ],
+      path: "tests/TarwinObserveNetTests"),
     .testTarget(
       name: "TarwinObserveTests",
       dependencies: [

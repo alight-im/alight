@@ -106,6 +106,79 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
     wakeTimerOff()
   }
 
+  // The `virt` machine's PL031 real-time clock: a device whose match
+  // interrupt is a shared peripheral interrupt of the distributor.
+  private let alarmDevice: UInt = 0x0901_0000
+  private let alarmInterrupt: UInt = 34
+
+  private func devicePrepare() -> Bool {
+    // The PrimeCell identification of a PL031.
+    guard mmioRead32(alarmDevice &+ 0xfe0) & 0xff == 0x31,
+      mmioRead32(alarmDevice &+ 0xfe4) & 0xff == 0x10
+    else { return false }
+    mmioWrite32(alarmDevice &+ 0x0c, 1)  // counting
+    guestWakeDeviceQuiet()
+    let word = alarmInterrupt / 32 &* 4
+    let bit: UInt32 = 1 << UInt32(alarmInterrupt % 32)
+    mmioWrite32(distributor &+ 0x180 &+ word, bit)
+    mmioWrite32(distributor &+ 0x80 &+ word, mmioRead32(distributor &+ 0x80 &+ word) | bit)
+    mmioWrite8(distributor &+ 0x400 &+ alarmInterrupt, 0x80)
+    // Level-sensitive, delivered to this processor.
+    let configuration = distributor &+ 0xc00 &+ alarmInterrupt / 16 &* 4
+    mmioWrite32(
+      configuration, mmioRead32(configuration) & ~(2 << UInt32(alarmInterrupt % 16 &* 2)))
+    let affinity = processorAffinity() & 0xff_00ff_ffff
+    mmioWrite32(distributor &+ 0x6000 &+ alarmInterrupt &* 8, UInt32(truncatingIfNeeded: affinity))
+    mmioWrite32(
+      distributor &+ 0x6004 &+ alarmInterrupt &* 8, UInt32(truncatingIfNeeded: affinity >> 32))
+    return true
+  }
+
+  public func guestWakeDeviceAlarm(after interval: UInt64) -> UInt64 {
+    guestWakeDeviceQuiet()
+    // The clock matches whole seconds, and the current second may be about
+    // to end: one more second keeps the match from coming early.
+    var seconds: UInt64 = 0
+    if interval != 0 { seconds = (interval &+ 999_999_999) / 1_000_000_000 &+ 1 }
+    let now = guestBootNanoseconds()
+    mmioWrite32(alarmDevice &+ 4, mmioRead32(alarmDevice) &+ UInt32(truncatingIfNeeded: seconds))
+    mmioWrite32(alarmDevice &+ 0x10, 1)
+    return now &+ seconds &* 1_000_000_000
+  }
+
+  public func guestWakeDeviceRaised() -> Bool { mmioRead32(alarmDevice &+ 0x14) & 1 != 0 }
+
+  public func guestWakeDeviceQuiet() {
+    mmioWrite32(alarmDevice &+ 0x10, 0)
+    mmioWrite32(alarmDevice &+ 0x1c, 1)
+  }
+
+  public func guestWakeDeviceLineEnable() {
+    mmioWrite32(
+      distributor &+ 0x100 &+ alarmInterrupt / 32 &* 4, 1 << UInt32(alarmInterrupt % 32))
+  }
+
+  public func guestWakeDeviceLineDisable() {
+    mmioWrite32(
+      distributor &+ 0x180 &+ alarmInterrupt / 32 &* 4, 1 << UInt32(alarmInterrupt % 32))
+  }
+
+  public func guestWakeInterruptTake() -> GuestWakeInterrupt {
+    let taken = interruptTake() & 0xff_ffff
+    guard taken < 1020 else { return .none }
+    var what = GuestWakeInterrupt.other
+    // Both lines are level-sensitive: lower them before ending the interrupt.
+    if taken == wakeTimerInterrupt {
+      wakeTimerOff()
+      what = .timer
+    } else if taken == UInt64(alarmInterrupt) {
+      guestWakeDeviceQuiet()
+      what = .device
+    }
+    interruptEnd(taken)
+    return what
+  }
+
   private func secondaryPrepare() -> Bool { interruptControllerEnable(resumeInterrupt) }
 
   private func secondaryDrain() { _ = interruptConsume(resumeInterrupt) {} }
@@ -156,6 +229,108 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
     // A compare value never reached clears the pending timer interrupt.
     _ = sbi(.max, 0, 0, 0, timeExtension)
     interruptEnableClear(supervisorTimer)
+  }
+
+  // The `virt` machine's Goldfish real-time clock: a device whose alarm is
+  // an external interrupt through the platform-level interrupt controller.
+  private let alarmDevice: UInt = 0x10_1000
+  private let controller: UInt = 0x0c00_0000
+  private let alarmInterrupt: UInt = 11
+  private let supervisorExternal: UInt64 = 1 << 9
+
+  nonisolated(unsafe) private var alarmProgrammed = false
+
+  /// The boot hart's supervisor context of the interrupt controller.
+  private var controllerContext: UInt { bootProcessorIdentifier &* 2 &+ 1 }
+  private var lineEnableWord: UInt {
+    controller &+ 0x2000 &+ controllerContext &* 0x80 &+ alarmInterrupt / 32 &* 4
+  }
+  private var claimRegister: UInt { controller &+ 0x20_0004 &+ controllerContext &* 0x1000 }
+  private var lineBit: UInt32 { 1 << UInt32(alarmInterrupt % 32) }
+
+  private func devicePrepare() -> Bool {
+    // A clock that reads zero is not there.
+    guard mmioRead32(alarmDevice) | mmioRead32(alarmDevice &+ 4) != 0 else { return false }
+    mmioWrite32(lineEnableWord, mmioRead32(lineEnableWord) & ~lineBit)
+    mmioWrite32(controller &+ alarmInterrupt &* 4, 1)
+    mmioWrite32(claimRegister &- 4, 0)  // admit every priority
+    guestWakeDeviceQuiet()
+    return true
+  }
+
+  public func guestWakeDeviceAlarm(after interval: UInt64) -> UInt64 {
+    guestWakeDeviceQuiet()
+    let now = guestBootNanoseconds()
+    // Reading the low word latches the high one.
+    let low = UInt64(mmioRead32(alarmDevice))
+    let alarm = (UInt64(mmioRead32(alarmDevice &+ 4)) << 32 | low) &+ interval
+    mmioWrite32(alarmDevice &+ 0x10, 1)
+    alarmProgrammed = true
+    // Writing the low word sets the alarm.
+    mmioWrite32(alarmDevice &+ 0x0c, UInt32(truncatingIfNeeded: alarm >> 32))
+    mmioWrite32(alarmDevice &+ 0x08, UInt32(truncatingIfNeeded: alarm))
+    return now &+ interval
+  }
+
+  /// The alarm has gone off when one was set and none is running any more.
+  public func guestWakeDeviceRaised() -> Bool {
+    alarmProgrammed && mmioRead32(alarmDevice &+ 0x18) == 0
+  }
+
+  private func deviceLower() {
+    mmioWrite32(alarmDevice &+ 0x10, 0)
+    mmioWrite32(alarmDevice &+ 0x14, 1)
+    mmioWrite32(alarmDevice &+ 0x1c, 1)
+    alarmProgrammed = false
+  }
+
+  public func guestWakeDeviceQuiet() {
+    deviceLower()
+    // A controller that latched the line while it was not enabled still
+    // holds the interrupt: claim it so a later enable starts clean.
+    let pending = controller &+ 0x1000 &+ alarmInterrupt / 32 &* 4
+    guard mmioRead32(pending) & lineBit != 0 else { return }
+    let enabled = mmioRead32(lineEnableWord)
+    mmioWrite32(lineEnableWord, enabled | lineBit)
+    let claimed = mmioRead32(claimRegister)
+    if claimed != 0 { mmioWrite32(claimRegister, claimed) }
+    mmioWrite32(lineEnableWord, enabled)
+  }
+
+  public func guestWakeDeviceLineEnable() {
+    mmioWrite32(lineEnableWord, mmioRead32(lineEnableWord) | lineBit)
+    lineReevaluate()
+    interruptEnableSet(supervisorExternal)
+  }
+
+  public func guestWakeDeviceLineDisable() {
+    interruptEnableClear(supervisorExternal)
+    mmioWrite32(lineEnableWord, mmioRead32(lineEnableWord) & ~lineBit)
+    lineReevaluate()
+  }
+
+  /// Makes the controller decide the context's external interrupt again.
+  /// A line that is already pending when its enable bit changes must reach
+  /// the processor at once; QEMU's controller before 7.0 only looks again
+  /// when a priority or threshold is written, so the threshold is written
+  /// with the value it has.
+  private func lineReevaluate() {
+    mmioWrite32(claimRegister &- 4, mmioRead32(claimRegister &- 4))
+  }
+
+  public func guestWakeInterruptTake() -> GuestWakeInterrupt {
+    let pending = interruptPending()
+    if pending & supervisorTimer != 0 {
+      guestWakeAlarmCancel()
+      return .timer
+    }
+    guard pending & supervisorExternal != 0 else { return .none }
+    let claimed = mmioRead32(claimRegister)
+    guard claimed != 0 else { return .none }
+    // The line is level-sensitive: lower it before completing the claim.
+    if claimed == UInt32(alarmInterrupt) { deviceLower() }
+    mmioWrite32(claimRegister, claimed)
+    return claimed == UInt32(alarmInterrupt) ? .device : .other
   }
 
   private func secondaryPrepare() -> Bool {
@@ -281,6 +456,107 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
     _ = consume(wakeTimerVector)
   }
 
+  // The second comparator of the machine's timer block, as a device: its
+  // interrupt is a level-triggered line into the I/O APIC, on whichever input
+  // the block says it can drive.
+  private let inputController: UInt = 0xfec0_0000
+  private let deviceVector: UInt32 = 0xe2
+  private let comparator: UInt = hpet &+ 0x120
+  private let comparatorStatus: UInt32 = 1 << 1
+
+  nonisolated(unsafe) private var deviceInput: UInt32 = 0
+
+  private func inputRead(_ index: UInt32) -> UInt32 {
+    mmioWrite32(inputController, index)
+    return mmioRead32(inputController &+ 0x10)
+  }
+
+  private func inputWrite(_ index: UInt32, _ value: UInt32) {
+    mmioWrite32(inputController, index)
+    mmioWrite32(inputController &+ 0x10, value)
+  }
+
+  /// The comparator's configuration: level-triggered, on the chosen input.
+  private var comparatorRoute: UInt32 { 1 << 1 | deviceInput << 9 }
+
+  private func devicePrepare() -> Bool {
+    guard mmioRead32(hpet) >> 8 & 0x1f >= 1 else { return false }
+    // Inputs 16 and up belong to no legacy device.
+    let routes = mmioRead32(comparator &+ 4)
+    let inputs = inputRead(1) >> 16 & 0xff
+    var input: UInt32 = 16
+    while input < 32, routes & 1 << input == 0 || input > inputs { input &+= 1 }
+    guard input < 32 else { return false }
+    deviceInput = input
+    gate(deviceVector)
+    guestWakeDeviceQuiet()
+    inputWrite(0x11 &+ input &* 2, apicRead(0x20) & 0xff00_0000)
+    inputWrite(0x10 &+ input &* 2, 1 << 16 | 1 << 15 | deviceVector)
+    return true
+  }
+
+  public func guestWakeDeviceAlarm(after interval: UInt64) -> UInt64 {
+    let counter = VolatileMappedRegister<UInt64>(unsafeBitPattern: hpet &+ 0xf0)
+    // The comparator matches on equality only, so it has to be ahead of the
+    // counter when it is enabled: the shortest lead stands in for "at once",
+    // and a lead the counter overtook before the enable is doubled and set
+    // again.
+    var lead = interval < 50_000 ? 50_000 : interval
+    while true {
+      guestWakeDeviceQuiet()
+      let now = guestBootNanoseconds()
+      // One more tick than the lead holds, so the match is never early.
+      let match = counter.load() &+ scale(lead, 1_000_000, period) &+ 1
+      mmioWrite32(comparator &+ 8, UInt32(truncatingIfNeeded: match))
+      mmioWrite32(comparator &+ 12, UInt32(truncatingIfNeeded: match >> 32))
+      mmioWrite32(comparator, comparatorRoute | 1 << 2)
+      if counter.load() < match || guestWakeDeviceRaised() { return now &+ lead }
+      lead &*= 2
+    }
+  }
+
+  public func guestWakeDeviceRaised() -> Bool { mmioRead32(hpet &+ 0x20) & comparatorStatus != 0 }
+
+  public func guestWakeDeviceQuiet() {
+    mmioWrite32(hpet &+ 0x20, comparatorStatus)
+    mmioWrite32(comparator, comparatorRoute)
+    mmioWrite32(hpet &+ 0x20, comparatorStatus)
+  }
+
+  public func guestWakeDeviceLineEnable() {
+    inputWrite(0x10 &+ deviceInput &* 2, 1 << 15 | deviceVector)
+  }
+
+  public func guestWakeDeviceLineDisable() {
+    inputWrite(0x10 &+ deviceInput &* 2, 1 << 16 | 1 << 15 | deviceVector)
+    // A request that reached the local APIC before the mask is still there:
+    // take it and end it.
+    while bit(0x200, deviceVector) {
+      idleWait()
+      _ = consume(deviceVector)
+    }
+    _ = consume(deviceVector)
+  }
+
+  public func guestWakeInterruptTake() -> GuestWakeInterrupt {
+    let serviced = bit(0x100, deviceVector) || bit(0x100, wakeTimerVector)
+    if !serviced, bit(0x200, deviceVector) || bit(0x200, wakeTimerVector) {
+      // Requested and not yet taken: the processor takes it in the window.
+      idleWait()
+    }
+    if bit(0x100, deviceVector) {
+      // The line is level-triggered: lower it before ending the interrupt.
+      guestWakeDeviceQuiet()
+      apicWrite(0xb0, 0)
+      return .device
+    }
+    if consume(wakeTimerVector) {
+      apicWrite(0x380, 0)
+      return .timer
+    }
+    return .none
+  }
+
   private func secondaryPrepare() -> Bool {
     localEnable()
     return true
@@ -297,7 +573,39 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
 
 // MARK: - The boot processor
 
+/// What ended a low-power wait on the boot processor.
+public enum GuestWakeInterrupt: Equatable {
+  /// Nothing the processor can name.
+  case none
+  /// The wake timer.
+  case timer
+  /// The wake-capable device's interrupt line.
+  case device
+  /// Some other interrupt, taken and ended.
+  case other
+}
+
 nonisolated(unsafe) private var prepared = false
+nonisolated(unsafe) private var devicePrepared = false
+
+/// Readies the machine's wake-capable device, an alarm whose interrupt
+/// reaches the boot processor through the interrupt controller like any
+/// device's: the PL031 clock through the GICv3 on aarch64, the Goldfish clock
+/// through the PLIC on rv64, the timer block's second comparator through the
+/// I/O APIC on x64. Its line stays disabled at the controller until
+/// `guestWakeDeviceLineEnable`. False when the machine has no such device.
+///
+/// `guestWakeDeviceAlarm(after:)` makes the device raise its line no earlier
+/// than the interval from now (at once for zero) and returns the Boot time by
+/// which it will have; `guestWakeDeviceRaised` says whether it has, without
+/// the processor taking anything; `guestWakeDeviceQuiet` lowers the line.
+/// `guestWakeInterruptTake` takes and ends whatever interrupt is pending on
+/// the calling processor and names it.
+public func guestWakeDevicePrepare() -> Bool {
+  guard guestLowPowerPrepare() else { return false }
+  if !devicePrepared { devicePrepared = devicePrepare() }
+  return devicePrepared
+}
 
 /// Readies the Boot clock and the wake alarm on the calling processor, which
 /// becomes the one that idles last and wakes first. False when the machine
