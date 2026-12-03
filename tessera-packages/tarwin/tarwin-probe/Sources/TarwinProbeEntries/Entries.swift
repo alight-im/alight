@@ -117,6 +117,13 @@ extension ProbeHelperFrames {
 public struct ProbeTrapResume: Equatable, Sendable {
   public let programCounter: UInt64
   public let argument: UInt64
+
+  /// Resume at the trampoline's landing routine with a hit's saved state.
+  init(state: UnsafeMutableRawPointer) {
+    let landing: @convention(c) (UnsafeMutableRawPointer) -> Void = tarwinProbeTrapped
+    programCounter = UInt64(UInt(bitPattern: unsafeBitCast(landing, to: UnsafeRawPointer.self)))
+    argument = UInt64(UInt(bitPattern: state))
+  }
 }
 
 /// For the architecture's trap handler, before it treats a kernel-mode trap
@@ -131,8 +138,5 @@ public func probeTrapResume(
 ) -> ProbeTrapResume? {
   guard let state = frames.trapped(programCounter: programCounter, cpu: cpu, extents: extents)
   else { return nil }
-  let landing: @convention(c) (UnsafeMutableRawPointer) -> Void = tarwinProbeTrapped
-  return ProbeTrapResume(
-    programCounter: UInt64(UInt(bitPattern: unsafeBitCast(landing, to: UnsafeRawPointer.self))),
-    argument: UInt64(UInt(bitPattern: state)))
+  return ProbeTrapResume(state: state)
 }

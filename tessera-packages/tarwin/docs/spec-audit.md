@@ -169,11 +169,21 @@ every
 quotation of the specification in this file was again compared with the
 specification's text by script, which corrected five that did not match
 (sections 23, 24 and 27 (two) and open question 24).
-The changes that landed between 3633 and 3707 (timer objects on the
-Boot clock, `IommuDomain` and `DmaBuffer` objects on the kernel call
-context, the tagged kernel heap, slot restore under the recovery
-session, the change log of a train manifest, TRFS objects in the native
-kernel) were not read in this round.
+At 3717 the changes of 3636, 3683, 3706 and 3707 were folded into
+sections 17, 30, 33 and 20 with 31 (a timer object keeps its clock and
+its wake mark, with no kernel that reports a sleep to the table; the
+train-based restore runs under the recovery session; a train manifest
+is signed only with a change log that records it; `TRFSKernel` holds
+`Node`, `File` and `Watch` objects, with no conformer of the namespace
+or file call contexts), the entries the changes of 3637, 3665, 3677,
+3691 and 3717 wrote in sections 19, 34, 14, 24 and 26 were read against
+their sources and stand as written (the sequence in the heading of the
+last was corrected), the table of boundary protocols, read at 2449, was
+made again by script (226 protocols, 90 with no conformer outside host
+tests and tools), the decision records were counted against §1.4 rule 1
+(176 decisions are only in package files, four identifiers are used
+twice), and the specification gained TW-040 (`Watch` in sections 20.4
+and 20.5).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -384,7 +394,9 @@ ends with the line "End of the audit."; a copy that does not is cut.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
   34) pass on aarch64, x64 and rv64"): not met by any section.
 - §1.4 rule 1 (choices recorded in Appendix B format): met,
-  [decisions.md](decisions.md).
+  [decisions.md](decisions.md). Qualified at 3717: 176 decisions are
+  recorded only in package files and four identifiers are used twice
+  (section 38).
 - §1.4 rule 2, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
   compiles every listed module with `-enable-experimental-feature Embedded
   -no-allocations` and fails on `TarwinNet` unless
@@ -2821,6 +2833,41 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   still not run against them, and the calibration gap above stands as
   written.
 
+- §17.1, §17.2 at 3636 (IP-071, folded at 3717; `TimerClockTests` run
+  here, 10 tests passed). The timer table behind the system calls now
+  has a clock and a wake mark, which closes the first and third gaps of
+  the re-read of 2839 in the table itself. `Timer.create`'s clock word
+  is `TimerClock` (`tarwin-ipc/Sources/TarwinIPCObservers/TimerObjects.swift:11`)
+  and `register` takes it (`:303`); a slot keeps it and whether its
+  arming is a wake source (`:47`, `:49`). The table is driven with
+  Monotonic instants and holds the time slept (`slept`, `:97`;
+  `systemSlept(for:)`, `:297`), so a Boot timer whose deadline passed in
+  a sleep is due at the first turn after it and a Monotonic one is not;
+  `nextDeadline` (`:275`) covers both clocks, `nextWakeBoot` (`:289`) is
+  the earliest window end among armed Boot wake sources, and
+  `monotonicWakeSources` (`:101`) counts those a sleep cannot carry
+  (TS-088). **Gaps that remain:**
+  - No source outside the tests calls `systemSlept`, reads
+    `nextWakeBoot` or `monotonicWakeSources`, or programs a timer from
+    this table's `nextDeadline` (searched in every package and in
+    `tessera/build`). The one conformer of `TimerCaller` is still the
+    hosted kernel
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/TimerIntegration.swift:30`),
+    which does not sleep and calls `fireDue` on its own turns. So
+    "Timers marked as wake sources wake the system from sleep" (§17.2
+    rule 2) has its instant and nothing that sets a wake alarm to it:
+    the wake plan of §26.2 (`tarwin-time`, `WakePlan.swift`) still reads
+    `OneShotTimers`, which holds no timer object, and `tarwin-power`'s
+    suspend path names neither table of `tarwin-ipc`.
+  - Two clocks only. A timer object is Monotonic or Boot, as
+    16-libtessera.md section 8 has it; §17.2 rule 1's "a deadline on a
+    clock" is met for those two and the table has no UTC or CPU-time
+    timer, which no call asks for.
+  - The class slack of rule 1 (open question 19) and the gaps of §17.1
+    on `SystemClocks.suspend` and `resume`, UTC, calibration and the
+    time page are unchanged: this change gives the timer table its own
+    count of the time slept and does not tell the clocks.
+
 ### §18 Interrupts, exceptions and traps — Partial
 
 - §18.1: pseudo-NMI plan
@@ -3616,6 +3663,55 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   class of a running thread under its job's `ioRank` reaches the queue
   only in tests. `TRFSBlock` is not in the kernel's module list
   (Overall 4).
+
+- §20.4 at 3707 (ST-059, ST-060, package `trfs/kernel`, module
+  `TRFSKernel`; folded at 3717; read, tests and the embedded check not
+  run). The native kernel has an owner for the `Node`, `File` and
+  `Watch` objects of mounted TRFS volumes: `KernelFileSpace`
+  (`trfs/kernel/Sources/TRFSKernel/KernelFileSpace.swift:98`) keeps a
+  header in the kernel object space and a record per object (volume,
+  mount incarnation, object ID, rights, open mode), `create` (`:298`),
+  `publish` (`:359`), `destroy` (`:386`, which releases a File's
+  byte-range locks, ends its waiting locks and returns a Watch's
+  queue) and `reclaim` (`:451`) after a grace period of the object
+  space's read epoch; only the registered `Namespace` resource
+  authorizes minting (`authorizesNamespace`, `:250`; §20.4 "the
+  Namespace service mints `Node` handles with its `Namespace`
+  resource"). Byte-range locks `lock`, `unlock`, `cancelLock` (`:551`,
+  `:589`, `:609`); watch events are routed by (volume, mount, node)
+  (`post`, `:710`) and a change that could not be routed makes every
+  recursive watch of the mount report an overrun (`:736`).
+  `KernelMount` (`KernelMount.swift:9`) bundles a volume, its
+  `TrfsNamespace` and one operation's working storage. In TRFS,
+  `forEachEntry(of:in:from:body:)`
+  (`trfs/Sources/TRFS/SnapshotVolume.swift:534`) lists a directory from
+  a cursor. **Gaps:**
+  - The calls still end where they did. `NamespaceContext` and
+    `FileIoContext`
+    (`tarwin-syscall/providers/Sources/TarwinKernelCalls/NamespaceCalls.swift:32`,
+    `FileIoCalls.swift:26`) have no conformer in `TRFSKernel` or in any
+    kernel source: the first is implemented by the user-trap probe and
+    host tests, the second by host tests only (boundary protocols
+    below). The module is an object store with locks and event queues;
+    nothing in it resolves a name, reads a file or answers a call, so
+    "name resolution happens only relative to a `Node`, never escapes
+    it" is `TrfsNamespace`'s (`trfs/Sources/TRFS/ScopedLookup.swift`),
+    reached through `KernelMount` by no source yet.
+  - No source outside the package's tests constructs a
+    `KernelFileSpace` or a `KernelMount`, and `build-kernel.sh` does
+    not list the module (it lists `TRFS` and `TarwinFsWire`).
+  - The cursor of a snapshot answered from the record chain counts
+    entries (`SnapshotVolume.swift:540` to `:545`), so resuming walks
+    past every entry already returned and a listing read in k calls
+    costs k walks; ST-060 states it, and an indexed snapshot resumes
+    with one index descent.
+  - §20.5: no object here stands for a node of a file-system server;
+    the record's key is a TRFS volume and object ID.
+  - The specification named no `Watch` in §20.4 or §20.5 until this
+    round, while §31 sends the Namespace row's `Watch` objects to
+    §20.4; corrected (TW-040, see Corrections). The implementation
+    agrees with the added sentence: a watch is keyed to one node and
+    only watches with the `Recursive` mask take a subtree event.
 
 ### §21 Networking — Partial
 
@@ -4950,7 +5046,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   are written in the ports since 3012 and this request (AR-061, AX-053;
   first entry of this section); nothing passes a decoded state to them.
 
-- §26.5 at 2973 (PW-072 to PW-079): the energy model is read from
+- §26.5 at 3717 (PW-072 to PW-079): the energy model is read from
   firmware, closing "nothing fills a `CPUEnergyPoint` table" in the gap
   above. From the devicetree `deviceTreeOperatingPoints`
   (`tarwin-power/Sources/TarwinPowerFirmware/DeviceTreeOperatingPoints.swift:114`)
@@ -5166,6 +5262,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   absent as before, and call 65544 still has no provider. §27.4 rule
   3's 50 ns is still unmeasured on a target; the native probe checks
   results, not time.
+- PR-046 (the dispatcher): what a composition needs between a hook
+  point's `enter` and a pinned image is now one type,
+  `ProbeDispatcher` (`tarwin-probe/Sources/TarwinProbeEntries/Dispatcher.swift`).
+  The image word is the address of a `ProbeLoadedImage` (entry, text
+  extent, hook family, pinned maps); `enter(image:cpu:context:packet:)`
+  builds the helper frame from it and enters through the trampoline,
+  `currentFrame(cpu:)` is what `tarwin_probe_current_frame` returns, and
+  `trapResume(programCounter:cpu:)` answers the trap handler from the
+  image the CPU's current hit entered, with no table of attached images.
+  Evidence, on an x64 Linux host with the process as the kernel
+  (`compiler/tests/ProbeLinkTests/Dispatcher.swift`): the compiled
+  tracing probe and packet filter entered for a tracepoint record and a
+  packet context, a context of another hook family refused before the
+  image runs, traps inside the running image, in a hit that interrupted
+  another and in other text, and the cost of a hit at 4 and 200,000
+  attached images. **Gaps that stand:** no architecture port and no
+  kernel composition constructs it (it has run on no target; the three
+  callers above are that test file's), `tests/NativeHitProbe` still
+  enters images by hand over `ProbeImageExtents`, and nothing builds a
+  `ProbeLoadedImage` from an attach call, since call 65544 has no
+  provider.
 
 - Re-read clause by clause, caller by caller, at 3633. No gap closed
   and none was found. The searches of the
@@ -5918,6 +6035,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - "both slots": each operation takes one slot; nothing iterates the
     two or decides the order, which is left to the absent recovery
     program.
+- §30.3 at 3683 (PN-049, folded at 3717; read, tests not run). The
+  second gap above ("Two repairs carry one name and are not joined") is
+  closed for the session's rules: `restoreSlot`
+  (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/Restore.swift:43`
+  from a completed download, `:88` fetching through a `TrainTransport`)
+  runs `TarwinUpdate.restoreSlot` under the recovery session. It refuses
+  in the middle of an erase before anything is fetched, refuses an
+  incomplete download and a train begun or held for the other slot
+  before any write, rebuilds unreadable slot state as a reinstallation
+  does (PN-046), and reports a completed restoration to the session as
+  a reinstallation. `repair: true` keeps what the slot already holds of
+  the train (`TarwinUpdate.repairSlot`), `false` writes everything.
+  Tests `recovery/Tests/TarwinPanicRecoveryTests/RestoreTests.swift`;
+  the benchmark restores slots of growing size
+  (`recovery/Sources/tarwin-recovery-bench/main.swift:305`). **Gaps
+  that stand:** the first and third above (no recovery boot set or
+  program, protocols with test conformers only, one slot a call), and
+  the two operations still share the word: `repairSlot` verifies in
+  place and needs no train, `restoreSlot(repair: true)` rewrites from
+  one; the specification does not say which "repair" is.
 - The change of 3088 (`tarwin-panic/README.md`) restates, in the
   package's own words, what the entry on the composed panic path above
   records; read at 3525, no difference found.
@@ -6072,6 +6209,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition: the kernel half is the probe's, not the linked kernel,
   which still has no port (section 16).
 
+- The rows "Time" and "Namespace" at 3717. "Time": the timer objects of
+  the row now keep the clock LibTessera's `Timer.create` names and the
+  wake option of `Timer.set` (section 17, the entry of 3636); the only
+  kernel behind the timer calls is still the hosted one. "Namespace":
+  the kernel `Node`, `File` and `Watch` objects have an owner in the
+  kernel profile (`TRFSKernel`, section 20, the entry of 3707) and no
+  call context over it, so `Node.lookup`, `File.read` and `Watch.read`
+  made through LibTessera still reach test doubles only
+  (`libtessera/Tests/LibTesseraNativeTests/Support.swift` conforms to
+  `NamespaceContext`); the row's "and file-system servers" has no
+  kernel object, and the Namespace service does not exist.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -6205,6 +6354,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     sequence 3604 and has none from 3605 (counted at 3575, 3605 and
     3607); the entry has 9 headings at the same lines and the file is
     text again. The joined paragraphs of line 51 are still there.
+  - Rule 6 at 3706 (UP-038, folded at 3717; read, tests not run): a
+    train manifest is signed only with a change log that records its
+    train. `TrainSigningIdentity.sign(manifest:changes:)`
+    (`tarwin-update/Sources/TarwinTrainSigning/TrainSigning.swift:223`)
+    decodes the manifest, runs `checkChangeLog` on the log's bytes for
+    the train the manifest names and returns `.changeLog(finding)`
+    without signing unless the log conforms; the form without a log is
+    gone. This answers "no train build invokes that tool" above where a
+    train is published. **Gap that remains:** outside the tests the
+    callers of `sign` are the benchmark and the soft-reboot probe's
+    train (`tarwin-update/Sources/tarwin-probe-train/main.swift:109`),
+    which build a log of nine headings saying "none" for a train they
+    invent; no build signs a train with
+    [`TARWIN-CHANGES.md`](../TARWIN-CHANGES.md). The file at 3717: one
+    entry, 26.11.1, the nine headings at lines 7, 9, 11, 37, 88, 95,
+    97, 99 and 103, no zero byte, and the joined paragraphs of line 51
+    still there.
   - Rule 6 cites "the headings of TIR.md section 24.8". `TIR.md` is not
     in the roadmap folder (open question 1), so the five headings the
     checker takes from it (`ChangeLog.swift`, `ChangeLogHeading`)
@@ -6518,10 +6684,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 - TW-023 (Swift only) holds for the kernel packages. TW-002 is superseded.
 - Train-specific choices are in [decisions.md](decisions.md).
+- **Gap, §1.4 rule 1 ("record the choice in `docs/decisions.md` in the
+  format of Appendix B"), counted by script at 3717.**
+  [decisions.md](decisions.md) has 1,659 distinct identifiers. Nine
+  packages keep a `decisions.md` of their own, and 176 decisions in
+  seven of them are in no row of `docs/decisions.md`: all 49 of
+  `tarwin-panic/decisions.md` (PN), all 20 of `tarwin-sync` (SY), all 3
+  of `tarwin-task`, 31 of the 79 of `tarwin-power` (PW-049 on, which
+  includes PW-072 to PW-079 of section 26), 29 of the 54 of
+  `tarwin-trace`, 27 of the 34 of `tarwin-syscall` and 17 of the 18 of
+  `tarwin-object`; `tarwin-probe` and `tarwin-update` repeat every row
+  centrally. `tarwin-boot/decisions.md` is a list of four "proposed
+  decisions for the train ledger" with no identifiers and not in the
+  table format. Four identifiers are each on two rows of
+  `docs/decisions.md`: AR-045 (`:1293`, `:1295`) and SY-001 (`:259`,
+  `:315`) name two different decisions each, and the central SY-001 is
+  neither the SY-001 of `tarwin-sync/decisions.md`; EX-106 (`:560`,
+  `:578`) and SY-005 (`:512`, `:514`) are the same row twice. An entry
+  of this ledger that cites one of those four, or a PN, SY or late PW
+  identifier, is therefore citing a package file or an ambiguous row.
+  The records are their writers' to merge; `docs/decisions.md` is not
+  this audit's file.
 
 ## Boundary protocols and what conforms to them
 
-Read at main sequence 2449. A kernel package states what it needs from the
+Read at main sequence 2449; the table was made again by script at 3717
+(see the end of this section). A kernel package states what it needs from the
 machine or from the rest of the kernel as a public protocol: a platform, a
 register block, a call context. A rule that ends at such a protocol runs in
 a kernel only when something there conforms to it. Method: every
@@ -6542,25 +6730,25 @@ packages, `tvmm`, `libtessera` and `tarboot` are left out.
 
 | Package | In a kernel or package source | On-target evidence only | Hosted kernel only | Host tests and tools only, or none |
 | --- | --- | --- | --- | --- |
-| `kcore` | 4 | — | `KernelRwLockBackend` | `IntrusiveDoublyNode`, `IntrusiveHashNode`, `IntrusiveHeapNode`, `IntrusiveNode`, `IntrusiveTreeNode`, `KernelSleepLockBackend` |
+| `kcore` | 4 (1 in the linked kernel) | — | `KernelRwLockBackend` | `IntrusiveDoublyNode`, `IntrusiveHashNode`, `IntrusiveHeapNode`, `IntrusiveNode`, `IntrusiveTreeNode`, `KernelSleepLockBackend` |
 | `tarwin-arch-aarch64` | — | `ArmWatchdogIO` | — | — |
 | `tarwin-arch-x64` | 1 | — | — | — |
-| `tarwin-boot` | 5 | — | — | — |
-| `tarwin-device` | 4 | `IoPorts`, `VirtBootFenceBus` | — | `AcpiHost`, `AmdViMemory`, `AmdViRegisters`, `ColdVirtReadRegisters`, `ColdVirtRegisters`, `ConfigSpaceBackend`, `DeviceKitFamilyType`, `DevicePowerHardware`, `DeviceResetHardware`, `DmaCallPlatform`, `DmaCreateContext`, `DmaPoolBackend`, `DoorbellCallContext`, `DoorbellVmLifetime`, `Driver`, `DriverContextBackend`, `DriverLog`, `DriverRestartPlatform`, `FirmwareCallContext`, `InterruptCallContext`, `InterruptSourceBackend`, `InterruptVectorBackend`, `InterruptsCallContext`, `MmioCallContext`, `MsiConfigPlatform`, `MsiXTablePlatform`, `PowerControl`, `RiscvIommuMemory`, `RiscvIommuRegisters`, `SlotConfigContext`, `SlotDomainCallContext`, `SlotPowerContext`, `SlotResetContext`, `Smmuv3Memory`, `Smmuv3Registers`, `VirtBootFenceReadBus`, `VtdRegisters`, `VtdTableMemory` |
-| `tarwin-gpu` | — | `FenceScheduler` | — | `GpuRecoveryEvidence` |
-| `tarwin-hv` | — | — | — | `RegisterCallContext`, `VirtualMachineCallContext` |
-| `tarwin-image` | 1 | — | — | — |
-| `tarwin-ipc` | 5 | `PortNamespace`, `SignalCaller`, `SignalPorts` | `PortNotifications`, `PortWaitScheduler`, `PortWaitUserOutput`, `TimerCaller` | `PortEnterCaller`, `PortRingBackend`, `PortRingCallBackend`, `PortRingChannelBackend`, `RingChannelCallLookup`, `RingChannelCallWake`, `RingChannelEvents`, `RingChannelLookup`, `RingChannelResponseLookup`, `RingChannelResponsePorts`, `RingChannelResponseTarget`, `RingPollMachine`, `RingPollingPolicy`, `RingSubmissionMemory`, `ServiceReceiveContext`, `ServiceReplyContext` |
-| `tarwin-loader` | 1 | — | — | `CPUFeatureByteProvider`, `ConfirmedW0Store` |
-| `tarwin-mm` | 2 | — | `MemoryCallContext` | — |
+| `tarwin-boot` | 4 | `TPMFIFORegisters` | — | — |
+| `tarwin-device` | 16 | `InterruptCallContext`, `InterruptsCallContext`, `IoPorts`, `Smmuv3Memory`, `Smmuv3Registers`, `VirtBootFenceBus` | — | `AcpiHost`, `AmdViMemory`, `AmdViRegisters`, `ColdVirtReadRegisters`, `ColdVirtRegisters`, `DeviceCallMachine`, `DevicePowerHardware`, `DeviceResetHardware`, `DmaPoolBackend`, `DoorbellCallContext`, `DoorbellVmLifetime`, `DriverContextBackend`, `DriverLog`, `DriverRestartPlatform`, `FirmwareCallContext`, `InterruptVectorBackend`, `MsiConfigPlatform`, `MsiXTablePlatform`, `PciEnumerationAccess`, `PowerControl`, `RiscvIommuMemory`, `RiscvIommuRegisters`, `VirtBootFenceReadBus`, `VtdRegisters`, `VtdTableMemory` |
+| `tarwin-gpu` | 3 | — | — | `FenceCallMachine`, `GpuRecoveryEvidence` |
+| `tarwin-hv` | — | — | — | `RegisterCallContext`, `VMXProcessor`, `VirtualMachineCallContext` |
+| `tarwin-image` | 1 (1 in the linked kernel) | — | — | — |
+| `tarwin-ipc` | 17 | `PortCallMachine`, `PortWaitUserOutput`, `SignalCaller`, `SignalPorts` | `TimerCaller` | `ChannelCallCaller`, `PortRingAsyncCallBackend`, `RingChannelCallLookup`, `RingChannelCallWake`, `RingChannelEvents`, `RingChannelLookup`, `RingChannelResponseLookup`, `RingChannelResponsePorts`, `RingChannelResponseTarget`, `RingPollMachine`, `RingSubmissionMemory`, `ServiceCallMachine` |
+| `tarwin-loader` | 1 | — | — | `CPUFeatureByteProvider`, `ConfirmedW0Store`, `ImageInstanceMemory` |
+| `tarwin-mm` | 2 | `MemoryPressureMachine` | `MemoryCallContext` | `ReclamationWaitMachine` |
 | `tarwin-net` | — | — | `EndpointCallContext` | `StreamShutdownContext` |
-| `tarwin-panic` | 1 | `PanicPlatform`, `WatchdogRegisterIO` | — | — |
-| `tarwin-power` | 1 | — | — | `PowerCallHost`, `PowerCallUserMemory` |
-| `tarwin-sched` | — | `SchedulerMachine` | — | `SchedulerCPUAccountingBinding`, `SchedulerCounterSource` |
-| `tarwin-security` | — | — | — | `KernelRandomCallContext` |
-| `tarwin-syscall` | 3 | `ChannelNamespace`, `ChannelUserInput`, `ChannelUserOutput`, `CurrentProcessContext`, `EventNamespace`, `ExitingProcessContext`, `HandleCallContext`, `HandleRetirement`, `UserCopyPrimitive` | `ChannelCreateContext`, `CurrentThreadContext`, `JobControlContext`, `ObjectPropertyContext`, `ObjectWaitContext`, `PinnedWaitWord`, `ProcessControlContext`, `ProcessLaunchContext`, `ThreadControlContext`, `ThreadExitContext`, `ThreadManagementContext`, `ThreadObjectContext`, `ThreadSpawnContext`, `TimeCallClock`, `WaitQueueContext` | `ChannelCallContext`, `CrashReporterContext`, `DebugCallContext`, `EndpointIoContext`, `FileIoContext`, `LogCallContext`, `MemoryObjectContext`, `NamespaceContext`, `ObjectWaitAsyncContext`, `ObjectWaitParkContext`, `PresenceContext`, `RandomCallContext`, `StreamContext`, `SystemInfoContext`, `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`, `WaitCallContext` |
-| `tarwin-trace` | — | `PanicSnapshots` | — | `CrashSnapshot`, `KernelObserverPlatform` |
-| `tarwin-update` | 1 | — | — | `BootSetStore`, `LiveActivationPlatform`, `RequiredDriverInventory`, `SectorMedia`, `SoftRebootPlatform`, `TrainAuthority` |
+| `tarwin-panic` | 4 | `WatchdogRegisterIO` | — | `DiagnosticSink`, `DiagnosticSource`, `EraseDevice` |
+| `tarwin-power` | 1 | — | — | `DeviceManagerLink`, `PowerCallHost`, `PowerCallUserMemory` |
+| `tarwin-sched` | 2 | `SchedulerTargetClock` | `SchedulerFrequencyHardware` | `PreemptionAccounting`, `SchedulerCPUAccountingBinding`, `SchedulerCounterSource` |
+| `tarwin-security` | 4 | `ProtectedPortCPUs` | — | `KernelRandomCallContext`, `ProtectedPortProcessor` |
+| `tarwin-syscall` | 23 | `CallMachine`, `ChannelUserInput`, `ChannelUserOutput`, `LogCallContext`, `NamespaceContext`, `PinnedWaitWord`, `SystemInfoContext`, `TimeCallClock` | `ObjectWaitContext`, `ProcessLaunchContext`, `ThreadSpawnContext`, `WaitQueueContext` | `ChannelCallContext`, `CrashReporterContext`, `DebugCallContext`, `DonationScheduler`, `EndpointIoContext`, `FileIoContext`, `MemoryObjectContext`, `ObjectWaitAsyncContext`, `PresenceContext`, `ProcessLaunchMachine`, `RandomCallContext`, `StreamContext`, `ThreadControlMachine`, `TimeDetailsSource`, `TraceCallContext` |
+| `tarwin-trace` | 5 (1 in the linked kernel) | — | — | `CrashSnapshot`, `ErstPlatform`, `KernelObserverPlatform` |
+| `tarwin-update` | 6 | `EnrolledSigningRoots`, `SoftRebootPlatform` | — | `EspMedia`, `LiveActivationPlatform`, `RequiredDriverInventory`, `SectorMedia` |
 | `trfs` | 7 | — | — | `ReadOnlyShares`, `TrfsBlockLink`, `TrfsSnapshotFrames`, `VolumeMedia` |
 
 What follows from it, by section: §10 (the call providers, as listed
@@ -6575,6 +6763,26 @@ context, the IOMMU register blocks, `DriverRestartPlatform`), §23
 `WatchdogRegisterIO`, on a probe only) and §12 (`SchedulerMachine`, on the
 conformance guest only; `SchedulerCPUAccountingBinding` and
 `SchedulerCounterSource` in tests only).
+
+The table at 3717. The script collects 226 public protocols (the kernel
+packages have gained modules under `kernel/`, `providers/`, `recovery/`
+and `random/`, which are read as package sources; modules whose name
+has `Hosted`, executables, benchmarks, fixtures and profiles are not).
+101 have a conformer in a package source or the linked kernel, 26 on a
+target only, 9 in a hosted kernel only and 90 in host tests and tools
+or nowhere. Three have a conformer in `tessera/build/tarwin-kernel`
+itself: `ByteSource`, `KernelTableEncoding` and `PanicSnapshots`; the
+linked kernel reaches the other packages through functions and
+`@_extern` symbols, not through these protocols. A conformer in a
+package source is not a kernel that runs it: the call contexts that
+moved to the first column since 2449 are conformed to by the
+kernel-profile modules (`TarwinCallKernel`, `TarwinIPCKernel`,
+`TarwinDeviceKernel`), which `build-kernel.sh` does not list
+(Overall 4). Named at 2449 outside the first
+column and in it now (46): `ConfigSpaceBackend`, `DeviceKitFamilyType`, `DmaCallPlatform`, `DmaCreateContext`, `Driver`, `InterruptSourceBackend`, `MmioCallContext`, `SlotConfigContext`, `SlotDomainCallContext`, `SlotPowerContext`, `SlotResetContext`, `FenceScheduler`, `PortNamespace`, `PortNotifications`, `PortWaitScheduler`, `PortEnterCaller`, `PortRingBackend`, `PortRingCallBackend`, `PortRingChannelBackend`, `RingPollingPolicy`, `ServiceReceiveContext`, `ServiceReplyContext`, `PanicPlatform`, `SchedulerMachine`, `ChannelNamespace`, `CurrentProcessContext`, `EventNamespace`, `ExitingProcessContext`, `HandleCallContext`, `HandleRetirement`, `UserCopyPrimitive`, `ChannelCreateContext`, `CurrentThreadContext`, `JobControlContext`, `ObjectPropertyContext`, `ProcessControlContext`, `ThreadControlContext`, `ThreadExitContext`, `ThreadManagementContext`, `ThreadObjectContext`, `ObjectWaitParkContext`, `ThreadCreationContext`, `WaitCallContext`, `PanicSnapshots`, `BootSetStore`, `TrainAuthority`. Named at 2449 and no longer a public
+protocol of a kernel package source (0): . The paragraph above was
+written at 2449 and is kept; where it and the table differ, the table
+is the later reading.
 
 ## Corrections made to the specification
 
@@ -6601,6 +6809,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2733 | TRFS.md, "Reserved extents" (record and index tag 5) | Added with the swap file by its implementer (ST-055), not by this audit. Read at 2735 against §13.7 and §20: a regular file may reserve one run of sectors that is in no snapshot's contents and is rewritten in place, which TRFS.md's rule of never overwriting objects "in a committed snapshot" still allows, and whoever writes an extent must encrypt and authenticate it under a key that does not outlive the boot, which is §13.7's per-boot key. No contradiction found; nothing changed |
 | 2839 | §17.2 rule 2, §25.4, Appendix B | `tessera.power.wake` (a timer armed as a wake source, `Power.scheduleWake`) and `tessera.power.wakelock` (a `Cpu` or `Network` `WakeLock`) added to the list of kernel-enforced entitlements (TW-038); 16-libtessera.md sections 8 and 18 name both and `tarwin-ipc` and `tarwin-power` check them (PW-033, PW-035), but the "complete list" had neither |
 | 2904 | §15.2, Appendix B | `Sync.requeue` named with the other wait-on-address calls, and the inheritance rule for a waiter it moves: it stops donating to the owner of the word it left, and a 32-bit waiter donates to the owner the target word names, read once at the move (TW-039). 16-libtessera.md section 7.4 defines the call and `tarwin-sync` implements exactly this (`AddressQueue.swift`, `requeue`), but §15.2 named three calls and no rule |
+| 3717 | §20.4, §20.5, Appendix B | `Watch` named with `Node` and `File` as a kernel object over TRFS and over file-system servers, with its rule: made from a `Node` handle under that handle's rights, reporting changes to that node or, where the handle allows traversal, its subtree, and nothing outside it (TW-040). §31 sent the Namespace row's `Watch` objects to §20.4, 16-libtessera.md section 13 defines `Node.watch` and `Watch.read` and Appendix A.5 has a `watch` operation, but neither section named the object; `TRFSKernel` implements it this way (ST-059) |
 
 ## Open questions about the specification
 
