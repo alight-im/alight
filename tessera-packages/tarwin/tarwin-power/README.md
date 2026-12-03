@@ -661,8 +661,14 @@ sleep admission, degraded recovery, unaccepted shutdown results, expired or
 revoked wake locks, and effective frequency-ceiling programming. The kernel
 power space reports each terminal wake-lock end through its
 `powerWakeLockEnded` machine hook before publishing the object-state change,
-so the composition's log and object lifecycle cannot diverge. Run
-`swift test --filter TarwinPowerKernelLogTests` in `kernel-log/` and
+so the composition's log and object lifecycle cannot diverge. A composition
+whose DeviceKit manager link is wrapped in `DeviceSleepLogLink` reports a
+device-power request that passes its deadline to the power log and then to
+the manager supervisor in the same serialized `unanswered` invocation. Its
+`DeviceSleepLogClock` supplies the Monotonic timestamp (distinct from the
+link's Boot-time deadlines), and that clock is not read at all when the
+entry's category and level are filtered.
+Run `swift test --filter TarwinPowerKernelLogTests` in `kernel-log/` and
 `SWIFTC=swiftc sh check-profile.sh` there for the non-allocating three-ISA
 object check.
 

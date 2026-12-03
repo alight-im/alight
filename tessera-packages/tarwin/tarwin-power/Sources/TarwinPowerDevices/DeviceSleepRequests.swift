@@ -28,6 +28,17 @@ public struct DeviceSleepRequest: Equatable, Sendable {
   public let reason: DeviceSleepReason
   /// The Boot time after which the kernel stops waiting for the answer.
   public let deadline: UInt64
+
+  public init(
+    id: UInt64, device: UInt64, kind: DeviceSleepKind, reason: DeviceSleepReason,
+    deadline: UInt64
+  ) {
+    self.id = id
+    self.device = device
+    self.kind = kind
+    self.reason = reason
+    self.deadline = deadline
+  }
 }
 
 public enum DeviceSleepStatus: UInt8, Equatable, Sendable {
