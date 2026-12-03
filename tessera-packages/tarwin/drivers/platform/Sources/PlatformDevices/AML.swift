@@ -32,8 +32,8 @@ public enum AMLError: Error, Equatable, Sendable {
   case malformed(at: Int)
   /// A name that is not in the namespace.
   case undefined(String)
-  /// An opcode this interpreter does not carry out (`Load`, bank fields,
-  /// data regions).
+  /// An opcode this interpreter does not carry out (`Unload`, a field
+  /// behind a GPIO or serial-bus connection).
   case unsupported(opcode: UInt16)
   /// The step budget, call depth or an object-size bound was exceeded.
   case limit
@@ -63,6 +63,25 @@ public protocol AMLHost {
   func write(space: UInt8, region: String, address: UInt64, bytes: Int, value: UInt64) -> Bool
   /// The answer to `_OSI(name)`.
   func supportsInterface(_ name: [UInt8]) -> Bool
+  /// The firmware table (whole, header included) with this signature, OEM
+  /// ID and OEM table ID, for `DataTableRegion` and `LoadTable`. An empty
+  /// OEM ID or OEM table ID matches any. Nil when there is none.
+  func table(signature: [UInt8], oemID: [UInt8], oemTableID: [UInt8]) -> [UInt8]?
+}
+
+extension AMLHost {
+  public func table(signature: [UInt8], oemID: [UInt8], oemTableID: [UInt8]) -> [UInt8]? { nil }
+}
+
+/// `Notify(object, value)` as firmware issued it.
+public struct AMLNotification: Equatable, Sendable {
+  /// The device, processor or thermal zone notified.
+  public let path: String
+  public let value: UInt64
+  public init(path: String, value: UInt64) {
+    self.path = path
+    self.value = value
+  }
 }
 
 /// The host of a pure namespace walk: no hardware, no claimed interfaces.
@@ -86,12 +105,18 @@ public enum AMLLimits {
   /// Nested terms and reference hops in flight at once, across calls.
   public static let nesting = 160
   public static let packageDepth = 16
+  /// Notifications held until they are taken; past this the namespace says
+  /// only that some were lost.
+  public static let notifications = 256
 }
 
 struct AMLField {
   enum Backing {
     case region(String)
     case index(index: String, data: String)
+    /// A region whose contents depend on `selector`, which is set to
+    /// `value` before each access.
+    case bank(region: String, selector: String, value: UInt64)
   }
   var backing: Backing
   var bit: UInt64
@@ -106,6 +131,8 @@ enum AMLObject {
   case interfaceQuery
   case scope, device, processor, powerResource, thermalZone, mutex, event
   case region(space: UInt8, base: UInt64, length: UInt64)
+  /// A region over the bytes of a firmware table (`dataTables[index]`).
+  case dataRegion(Int)
   case field(AMLField)
   case bufferField(source: AMLTarget, frame: Int, bit: UInt64, bits: Int)
   case alias(String)

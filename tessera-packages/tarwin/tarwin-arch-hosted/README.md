@@ -163,6 +163,16 @@ the code it would run on hardware in its host tests:
   or a protected alias is open. `enterSelectedIdleState` enters the state
   the scheduler chose through `enterIdle(state:)`; `idleResidency` reads
   the machine's own per-state counts.
+- The IOMMU (sections 5.2 and 19.4): a `HostedIOMMU` holds domains
+  (`createDomain`, `map`, `unmap`) and the devices attached to them. A
+  device model does its DMA through `deviceRead` and `deviceWrite`, which
+  reach only what the device's own domain maps, in the mapped direction;
+  anything else is blocked and recorded (`takeFault`, an optional fault
+  line). The unit caches translations per domain, and a device attached
+  with `translationCache` keeps its own: an unmapped page stays reachable
+  until `invalidate` and `invalidateDevice` have dropped them, and
+  `staleTranslationCount` says whether any is left, which is what the
+  kernel must have brought to zero before it reuses a page.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; memory tagging is not offered, and host code itself
   runs without a shadow stack.

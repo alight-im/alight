@@ -40,7 +40,7 @@ public struct PlatformRegistryRecord: Sendable {
 }
 
 /// Why a description was not attached to the registry node its path names.
-public enum PlatformContradiction: Equatable, Sendable {
+public enum PlatformContradiction: Error, Equatable, Sendable {
   /// The registry gives the device a register aperture that lies in no
   /// memory block firmware describes for it.
   case memory(base: UInt64, length: UInt64)
@@ -49,6 +49,9 @@ public enum PlatformContradiction: Equatable, Sendable {
   /// Two registry records, or two described nodes, have this stable
   /// identifier, so neither can be told from the other.
   case ambiguous
+  /// The record's stable identifier is not the one this node's path gives:
+  /// it stands for another device.
+  case otherDevice
 }
 
 /// Which registry node each firmware description belongs to.
