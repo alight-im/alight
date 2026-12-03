@@ -48,8 +48,16 @@ public struct MpPipe {
   public private(set) var fastClosed = false
   /// Middlebox fallback detection per subflow (RFC 8684 §3.7): acknowledg-
   /// ment facts feed the machines on every input; decisions surface as
-  /// control events and act where the action is protocol mechanics.
-  private var integrity: [UInt64: MpSubflowIntegrity] = [:]
+  /// control events and act where the action is protocol mechanics. The
+  /// machines live in owner memory fixed at pipe creation (decision
+  /// NET-123): a session's subflow registry is memory geometry like the
+  /// connection table's slots, so a registration the table cannot hold is
+  /// refused rather than lazily grown into.
+  private var integrity: MpIntegrityTable
+  /// Hosted owner of the table's storage, exactly as `readableStore`
+  /// owns the ring's: when the rest of the pipe converts, this memory
+  /// becomes the composition owner's supply.
+  private let integrityStore: MpIntegrityStore
   /// Initial-subflow option stripping is only safely recoverable before
   /// any joined subflow has ever been added.
   private var joinedSubflowAdded = false
@@ -137,6 +145,11 @@ public struct MpPipe {
     let store = MpReadableStore(capacity: receiveBufferLimit)!
     readableStore = store
     readable = MpReadableRing(store.bytes)!
+    // The fixed subflow capacity is small and always valid, so its table
+    // always formats.
+    let machines = MpIntegrityStore()
+    integrityStore = machines
+    integrity = MpIntegrityTable(formatting: machines.words, capacity: MpIntegrityStore.subflows)!
     self.session = session
     self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpScheduler(idsn: session.localIdsn &+ 1)
@@ -208,12 +221,17 @@ public struct MpPipe {
   }
 
   /// Register one established subflow. Composition installs scheduler mode
-  /// before registering it; the first subflow is marked explicitly.
-  public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) {
+  /// before registering it; the first subflow is marked explicitly. False,
+  /// changing nothing, when the fixed table cannot hold a further subflow:
+  /// the join is then refused exactly as a connection beyond the table's
+  /// slots is, and composition never wires the subflow into the session.
+  @discardableResult
+  public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) -> Bool {
+    guard integrity.insert(id, role: first ? .initial : .joined) else { return false }
     if first { initialSubflow = id }
     else { joinedSubflowAdded = true }
     scheduler.addSubflow(id, mss: mss)
-    integrity[id] = MpSubflowIntegrity(role: first ? .initial : .joined)
+    return true
   }
   public mutating func removeSubflow(_ id: UInt64) {
     // If another subflow survived, its authenticated join already proved
@@ -235,7 +253,7 @@ public struct MpPipe {
     removalProbes.removeValue(forKey: id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
-    integrity[id] = nil
+    integrity.remove(id)
   }
   public mutating func setBackup(_ id: UInt64, _ isBackup: Bool) {
     scheduler.setBackup(id, isBackup)
@@ -289,14 +307,14 @@ public struct MpPipe {
     return room > 0 && (chunk.payload.count <= room
       || scheduler.canShortenUnsent(chunk.mapping, to: room))
   }
-  func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
+  func hasSubflow(_ id: UInt64) -> Bool { integrity.contains(id) }
 
   /// Enter connection-wide infinite fallback on the sole live subflow.
   /// The outbound infinite mapping itself is connection mechanics armed at
   /// the next service point; the pipe records the irreversible session
   /// decision here so input, scheduling and join policy share one truth.
   private mutating func beginInfiniteFallback(_ id: UInt64, reverseFail: Bool) {
-    guard infiniteFallbackSubflow == nil, integrity[id] != nil else { return }
+    guard infiniteFallbackSubflow == nil, integrity.contains(id) else { return }
     infiniteFallbackSubflow = id
     infiniteFallbackSession = true
     initialMappingRequired = false
@@ -304,7 +322,9 @@ public struct MpPipe {
     // Remove every other path from scheduling immediately, return its
     // unacknowledged connection data to the survivor's schedulable set, and
     // owe a retryable plain TCP reset at that subflow's service point.
-    for other in integrity.keys where other != id {
+    var others: [UInt64] = []
+    integrity.forEach { if $0 != id { others.append($0) } }
+    for other in others {
       pending.removeValue(forKey: other)
       scheduler.removeSubflow(other)
       scheduler.subflowFailed(other)
@@ -377,7 +397,11 @@ public struct MpPipe {
     guard !fastClosed, !integrity.isEmpty else { return false }
     fastClosed = true
     readable.removeAll()
-    outboundFastCloseResets = Set(integrity.keys)
+    // Collect before mutating: the scan reads the table while the insert
+    // writes pipe state, so the two never overlap in one access.
+    var live: [UInt64] = []
+    integrity.forEach { live.append($0) }
+    for subflow in live { outboundFastCloseResets.insert(subflow) }
     return true
   }
 
@@ -768,13 +792,15 @@ public struct MpPipe {
         {
           fastClosed = true
           readable.removeAll()
-          fastCloseResets = Set(integrity.keys)
+          var live: [UInt64] = []
+          integrity.forEach { live.append($0) }
+          for subflow in live { fastCloseResets.insert(subflow) }
           controlEvents.append(.fastClose)
         }
       default: break
       }
     }
-    if var machine = integrity[id] {
+    if var machine = integrity.machine(of: id) {
       while let failure = connection.takeMultipathChecksumFailure() {
         plane.discardHeld(from: failure)
         // RFC 8684 §3.7: request fallback on the sole subflow; the sender
@@ -812,7 +838,7 @@ public struct MpPipe {
           controlEvents.append(.fail)
         }
       }
-      if integrity[id] != nil { integrity[id] = machine }
+      integrity.store(machine, for: id)
     } else {
       while connection.takeMultipathAckFact() != nil {}
     }
@@ -884,6 +910,34 @@ public struct MpPipe {
   public func coupledCwnd(_ id: UInt64) -> UInt64? { scheduler.coupledCwnd(id) }
   public var bufferedBytes: Int { scheduler.bufferedBytes }
   public var dataAckPosition: UInt64 { plane.dataAck }
+}
+
+/// Hosted owner of one pipe's integrity-table storage (decision NET-123).
+/// Creation fixes the memory geometry: the table inside never grows, so a
+/// session's subflow registry is exact memory accounting — a registration
+/// beyond the capacity is refused rather than lazily grown into, exactly
+/// the backpressure the owner-supplied layout means. When the rest of the
+/// pipe converts, this allocation moves to the composition owner exactly
+/// as the mailbox conversions did.
+final class MpIntegrityStore {
+  /// Subflows one pipe's table holds. Sessions carry single-digit subflow
+  /// counts in practice; the capacity is memory geometry, not a protocol
+  /// constant, and a join beyond it is refused like any table-full state.
+  static var subflows: Int { 32 }
+  let words: UnsafeMutableBufferPointer<UInt64>
+
+  init() {
+    // The capacity is a small compile-time constant, so the geometry is
+    // always valid.
+    let count = MpIntegrityTable.storageWords(capacity: Self.subflows)!
+    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    words.initialize(repeating: 0)
+  }
+
+  deinit {
+    words.deinitialize()
+    words.deallocate()
+  }
 }
 
 /// Hosted owner of one pipe's reassembly ring storage (decision NET-122).

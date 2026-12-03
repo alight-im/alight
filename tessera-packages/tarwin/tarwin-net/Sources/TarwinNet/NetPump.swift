@@ -932,7 +932,10 @@ public final class NetPump {
       $0.local == identity.local && $0.remote == identity.remote
         && $0.localPort == identity.localPort && $0.remotePort == identity.remotePort
     }) else { return false }
-    box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
+    // A registration the pipe's fixed subflow table cannot hold refuses
+    // the join here, before anything binds: the peer's handshake simply
+    // never completes, exactly as a full connection table refuses.
+    guard box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1) else { return false }
     box.subflows.append((subflow: subflow, connection: id))
     connectionSession[id] = (session: session, subflow: subflow)
     // A listener may have accepted MP_CAPABLE and first data together,
