@@ -516,6 +516,8 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.debug = HostedDebugRegisters()
     // The key register comes up with every key open.
     cpu.keys = HostedCPUKeyState()
+    // Its performance request is the one firmware left.
+    resetPerformanceRequest(of: cpu)
     cpu.executionControls.storeSeqCst(0)
     cpu.speculation.model = speculationConfig.monitor.withLock { speculationConfig.model }
     cpu.siblingLeak.storeSeqCst(cpu.speculation.model.leaksAcrossThreads ? 2 : 1)

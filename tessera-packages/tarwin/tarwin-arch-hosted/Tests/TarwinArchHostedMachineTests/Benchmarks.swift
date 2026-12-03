@@ -814,6 +814,46 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("operating-point residency read", small: small.2, large: large.2)
   }
 
+  /// Sections 12.7 and 26.4. A write of a CPU's performance request finds
+  /// the point by its control value and, where every CPU has a register,
+  /// the highest request among the cluster's executing CPUs from stored
+  /// counts: neither the CPUs of the cluster nor its points may show. A
+  /// CPU that starts or stops executing moves its own vote.
+  func testPerformanceRequestsDoNotGrowWithClusterSizeOrPoints() throws {
+    func measure(
+      cpus: Int, points count: Int, _ coordination: HostedPerformanceCoordination
+    ) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let points = try (1...count).map {
+        try XCTUnwrap(HostedOperatingPoint(hz: UInt64($0) * 1_000, capacity: UInt32($0), powerMicrowatts: 1))
+      }
+      XCTAssertTrue(machine.installClusters([HostedClusterDescription(cpus: 0..<cpus, points: points)]))
+      XCTAssertTrue(machine.installPerformanceControls([
+        HostedPerformanceControlDescription(
+          cluster: 0, controls: (0..<count).map { UInt64(count - $0) * 3 }, coordination: coordination)
+      ]))
+      let cpu = cpus - 1
+      let online = nanosPerOperation(50_000) { _ = machine.run(cpu: cpu) {} }
+      var round: UInt64 = 0
+      return try XCTUnwrap(machine.run(cpu: cpu) {
+        let write = nanosPerOperation(200_000) {
+          round &+= 1
+          _ = machine.writePerformanceRequest((round % UInt64(count) + 1) * 3)
+        }
+        let read = nanosPerOperation(200_000) { _ = machine.readPerformanceRequest() }
+        return (write, read, online)
+      })
+    }
+    for coordination in [HostedPerformanceCoordination.anyCPU, .everyCPU] {
+      let small = try measure(cpus: 1, points: 2, coordination)
+      let large = try measure(
+        cpus: HostedMachine.maximumCPUCount, points: HostedMachine.maximumOperatingPointCount, coordination)
+      assertFlat("performance request write (\(coordination))", small: small.0, large: large.0)
+      assertFlat("performance request read (\(coordination))", small: small.1, large: large.1)
+      assertFlat("CPU comes online with firmware's request (\(coordination))", small: small.2, large: large.2)
+    }
+  }
+
   /// Sections 26.4 and 26.5. A sensor read works out its own zone from
   /// its own clusters, the meter is a stored sum, and a CPU that starts or
   /// stops drawing power touches its own cluster: neither the number of
