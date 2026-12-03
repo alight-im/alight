@@ -15,6 +15,11 @@ private let formats: [(name: String, options: [String], kibibytes: Int, kind: Fa
 /// dosfstools and mtools, which did not come from this code.
 final class WritableFatTests: XCTestCase {
   var tools: FatTools!
+  private func verifyFat(
+    _ image: String, _ model: [String: [UInt8]?], _ touched: Set<String>, _ what: String
+  ) throws {
+    try verifyTree(FatFileSystem(ImageMedia(path: image)!, readOnly: true), model, touched, what)
+  }
   override func setUpWithError() throws { tools = try FatTools() }
   override func tearDown() { tools?.remove() }
 
@@ -239,7 +244,7 @@ final class WritableFatTests: XCTestCase {
           media.cutAt = cut
           let fs = try FatFileSystem(media)
           do {
-            try script(fs, &model, &touched)
+            try changeScript(fs, &model, &touched)
             finished = true
           } catch let failure as FatFailure {
             XCTAssertEqual(failure.status, .io, "cut \(cut)")
@@ -249,11 +254,11 @@ final class WritableFatTests: XCTestCase {
         }
         // Before any repair the volume reads, read-only where the format
         // can mark itself in use.
-        try verify(image, model, touched, "\(format.name) cut \(cut) unrepaired")
+        try verifyFat(image, model, touched, "\(format.name) cut \(cut) unrepaired")
         let (status, report) = try tools.run("fsck.fat", ["-a", image])
         XCTAssertLessThan(
           status, 2, "\(format.name) cut \(cut): \(String(decoding: report, as: UTF8.self))")
-        try verify(image, model, touched, "\(format.name) cut \(cut) repaired")
+        try verifyFat(image, model, touched, "\(format.name) cut \(cut) repaired")
         // A directory caught between its two names takes dosfstools more
         // than one pass: it empties the older entry, then drops it, then
         // drops what is left of its long name.
@@ -267,146 +272,11 @@ final class WritableFatTests: XCTestCase {
         XCTAssertEqual(
           again, 0,
           "\(format.name) cut \(cut): \(String(decoding: report + second, as: UTF8.self))")
-        try verify(image, model, touched, "\(format.name) cut \(cut) repaired fully")
+        try verifyFat(image, model, touched, "\(format.name) cut \(cut) repaired fully")
         checked += 1
         cut += step
       }
       XCTAssertGreaterThan(checked, 40, "the run makes many writes to cut")
     }
-  }
-
-  /// The changes the power-cut test runs. `model` is the tree after the
-  /// last change that returned; `touched` the names of the one in flight.
-  private func script(
-    _ fs: FatFileSystem<ImageMedia>, _ model: inout [String: [UInt8]?],
-    _ touched: inout Set<String>
-  ) throws {
-    func name(_ text: String) -> [UInt8] { Array(text.utf8) }
-    func step(_ names: [String], _ change: () throws -> Void, _ after: (inout [String: [UInt8]?]) -> Void)
-      throws
-    {
-      touched = Set(names)
-      try change()
-      after(&model)
-      touched = []
-    }
-    var album: UInt64 = 0, photo: UInt64 = 0, notes: UInt64 = 0
-    let dir = "Photos 2026", jpeg = "Photos 2026/Summer holiday.jpeg"
-    try step([dir], { album = try fs.create(parent: 1, name: name(dir), directory: true) }) {
-      $0[dir] = .some(nil)
-    }
-    try step([jpeg]) {
-      photo = try fs.create(parent: album, name: name("Summer holiday.jpeg"), directory: false)
-    } _: {
-      $0[jpeg] = []
-    }
-    try step([jpeg], { _ = try fs.write(photo, offset: 0, bytes: pattern(3000, 1)) }) {
-      $0[jpeg] = pattern(3000, 1)
-    }
-    try step([jpeg], { _ = try fs.write(photo, offset: .max, bytes: pattern(5000, 2)) }) {
-      $0[jpeg] = pattern(3000, 1) + pattern(5000, 2)
-    }
-    try step(["notes.txt"]) {
-      notes = try fs.create(parent: 1, name: name("notes.txt"), directory: false)
-      _ = try fs.write(notes, offset: 0, bytes: pattern(700, 3))
-    } _: {
-      $0["notes.txt"] = pattern(700, 3)
-    }
-    for index in 0..<24 {
-      let entry = "Photos 2026/entry number \(index).dat"
-      try step([entry]) {
-        let id = try fs.create(
-          parent: album, name: name("entry number \(index).dat"), directory: false)
-        _ = try fs.write(id, offset: 0, bytes: pattern(600, index))
-      } _: {
-        $0[entry] = pattern(600, index)
-      }
-    }
-    try fs.sync()
-    try step([jpeg], { _ = try fs.write(photo, offset: 1000, bytes: pattern(2000, 7)) }) {
-      $0[jpeg] = pattern(1000, 1) + pattern(2000, 7) + pattern(5000, 2)
-    }
-    try step([jpeg], { try fs.resize(photo, to: 1200) }) {
-      $0[jpeg] = Array((pattern(1000, 1) + pattern(2000, 7))[..<1200])
-    }
-    try step(["notes.txt"], { try fs.resize(notes, to: 5000) }) {
-      $0["notes.txt"] = pattern(700, 3) + [UInt8](repeating: 0, count: 4300)
-    }
-    let moved = "Photos 2026/Notes moved here.txt"
-    try step(["notes.txt", moved]) {
-      try fs.rename(parent: 1, name: name("notes.txt"), to: album, newName: name("Notes moved here.txt"))
-    } _: {
-      $0[moved] = $0["notes.txt"]!
-      $0["notes.txt"] = nil
-    }
-    let three = "Photos 2026/entry number 3.dat", four = "Photos 2026/entry number 4.dat"
-    try step([three, four]) {
-      try fs.rename(
-        parent: album, name: name("entry number 3.dat"), to: album,
-        newName: name("entry number 4.dat"))
-    } _: {
-      $0[four] = pattern(600, 3)
-      $0[three] = nil
-    }
-    let five = "Photos 2026/entry number 5.dat"
-    try step([five], { try fs.remove(parent: album, name: name("entry number 5.dat")) }) {
-      $0[five] = nil
-    }
-    let sub = "Photos 2026/sub folder", out = "Sub moved out"
-    try step([sub], { _ = try fs.create(parent: album, name: name("sub folder"), directory: true) })
-    {
-      $0[sub] = .some(nil)
-    }
-    try step([sub, out]) {
-      try fs.rename(parent: album, name: name("sub folder"), to: 1, newName: name(out))
-    } _: {
-      $0[sub] = nil
-      $0[out] = .some(nil)
-    }
-    try step([out], { try fs.remove(parent: 1, name: name(out)) }) { $0[out] = nil }
-    try fs.sync()
-  }
-
-  /// Every name of `model` outside `touched` is there with its bytes, and
-  /// the whole tree can be read.
-  private func verify(
-    _ image: String, _ model: [String: [UInt8]?], _ touched: Set<String>, _ what: String
-  ) throws {
-    let fs = try FatFileSystem(ImageMedia(path: image)!, readOnly: true)
-    func find(_ path: String) throws -> UInt64 {
-      var node: UInt64 = 1
-      for part in path.split(separator: "/") {
-        node = try fs.lookup(parent: node, name: Array(part.utf8))
-      }
-      return node
-    }
-    for (path, content) in model where !touched.contains(path) {
-      // A name inside a directory in flight shares its fate.
-      if touched.contains(where: { path.hasPrefix($0 + "/") }) { continue }
-      do {
-        let node = try find(path)
-        let entry = try fs.attributes(node)
-        if let content {
-          XCTAssertEqual(entry.type, .file, "\(what): \(path)")
-          XCTAssertEqual(try fs.read(node, offset: 0, count: 1 << 20), content, "\(what): \(path)")
-        } else {
-          XCTAssertEqual(entry.type, .directory, "\(what): \(path)")
-        }
-      } catch {
-        XCTFail("\(what): \(path): \(error)")
-      }
-    }
-    func visit(_ directory: UInt64, _ depth: Int) throws {
-      var index: UInt64 = 0
-      while let entry = try fs.entry(parent: directory, index: index) {
-        if entry.type == .directory {
-          if depth < 8 { try visit(entry.id, depth + 1) }
-        } else {
-          _ = try fs.read(entry.id, offset: 0, count: 1 << 20)
-        }
-        index += 1
-      }
-    }
-    do { try visit(1, 0) } catch { XCTFail("\(what): tree: \(error)") }
   }
 }

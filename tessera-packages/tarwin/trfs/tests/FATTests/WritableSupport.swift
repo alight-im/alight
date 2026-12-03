@@ -58,14 +58,17 @@ final class ImageMedia: MutableVolumeMedia {
 struct FatTools {
   let dir: URL
   private var found: [String: String] = [:]
-  init() throws {
+  init(
+    _ tools: [String] = ["mkfs.fat", "fsck.fat", "mcopy", "mmd", "mdir"],
+    package: String = "dosfstools and mtools"
+  ) throws {
     let fm = FileManager.default
     var places = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(
       String.init)
     places += places.filter { $0.hasSuffix("/bin") }.map { $0.dropLast(3) + "sbin" }
-    for tool in ["mkfs.fat", "fsck.fat", "mcopy", "mmd", "mdir"] {
+    for tool in tools {
       guard let place = places.first(where: { fm.isExecutableFile(atPath: "\($0)/\(tool)") })
-      else { throw XCTSkip("dosfstools and mtools are required for FAT parity") }
+      else { throw XCTSkip("\(package) required for parity") }
       found[tool] = "\(place)/\(tool)"
     }
     dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -102,8 +105,16 @@ struct FatTools {
   }
 }
 
-final class FatLink: FsServerLink, ReadOnlyShares {
-  var server: FatFileServer<ImageMedia>?
+typealias FatLink = WritableLink<FatFileSystem<ImageMedia>>
+typealias FatMount = WritableMount<FatFileSystem<ImageMedia>>
+extension WritableMount where V == FatFileSystem<ImageMedia> {
+  convenience init(_ image: String, readOnly: Bool = false, stage: Int = 1 << 20) throws {
+    try self.init(image: image, stage: stage) { try FatFileSystem($0, readOnly: readOnly) }
+  }
+}
+
+final class WritableLink<V: WritableVolume>: FsServerLink, ReadOnlyShares {
+  var server: FsRequestServer<WritableRequestHandler<V>>?
   let input: UnsafeMutableRawBufferPointer, output: UnsafeMutableRawBufferPointer
   var granted: [UInt64: FsShare] = [:]
   init(input: UnsafeMutableRawBufferPointer, output: UnsafeMutableRawBufferPointer) {
@@ -137,32 +148,41 @@ final class FatLink: FsServerLink, ReadOnlyShares {
   }
 }
 
-/// A FAT image served by `FatFileServer` and mounted by the kernel's
-/// `ServerVolume` over a real ring pair.
-final class FatMount {
+/// An image served by a writable volume's server and mounted by the
+/// kernel's `ServerVolume` over a real ring pair.
+final class WritableMount<V: WritableVolume> {
   let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
   let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 80)
   let walk = UnsafeMutableRawBufferPointer.allocate(
     byteCount: TrfsWalkStorage.byteCount, alignment: 8)
   let input: UnsafeMutableRawBufferPointer, output: UnsafeMutableRawBufferPointer
-  let link: FatLink
+  let link: WritableLink<V>
   let media: ImageMedia
-  let system: FatFileSystem<ImageMedia>
-  var volume: ServerVolume<FatLink>
+  let system: V
+  var volume: ServerVolume<WritableLink<V>>
 
-  init(_ image: String, readOnly: Bool = false, stage: Int = 1 << 20) throws {
+  init(image: String, stage: Int, mount: (ImageMedia) throws -> V) throws {
     input = .allocate(byteCount: stage, alignment: 8)
     output = .allocate(byteCount: stage, alignment: 8)
-    link = FatLink(input: input, output: output)
+    link = WritableLink(input: input, output: output)
     media = ImageMedia(path: image)!
-    system = try FatFileSystem(media, readOnly: readOnly)
+    do {
+      system = try mount(media)
+    } catch {
+      input.deallocate()
+      output.deallocate()
+      raw.deallocate()
+      slots.deallocate()
+      walk.deallocate()
+      throw error
+    }
     let m = IoRingMapping(initializing: raw, count: 64, stride: 64)!
     slots.initialize(repeating: FsPendingSlot())
     let session = FsRingSession(
       volume: 9, epoch: 17, slots: slots, requests: m.endpoint(completion: false, producer: true)!,
       replies: m.endpoint(completion: true, producer: false)!)!
-    link.server = FatFileServer(
-      handler: FatRequestHandler(system), epoch: 17,
+    link.server = FsRequestServer(
+      handler: WritableRequestHandler(system), epoch: 17,
       requests: m.endpoint(completion: false, producer: false)!,
       replies: m.endpoint(completion: true, producer: true)!)!
     volume = ServerVolume(
@@ -250,4 +270,142 @@ final class MemoryMedia: MutableVolumeMedia {
     return true
   }
   func flush() -> Bool { true }
+}
+
+/// The changes the power-cut test runs. `model` is the tree after the
+/// last change that returned; `touched` the names of the one in flight.
+func changeScript<V: WritableVolume>(
+  _ fs: V, _ model: inout [String: [UInt8]?],
+  _ touched: inout Set<String>
+) throws {
+  func name(_ text: String) -> [UInt8] { Array(text.utf8) }
+  func step(_ names: [String], _ change: () throws -> Void, _ after: (inout [String: [UInt8]?]) -> Void)
+    throws
+  {
+    touched = Set(names)
+    try change()
+    after(&model)
+    touched = []
+  }
+  var album: UInt64 = 0, photo: UInt64 = 0, notes: UInt64 = 0
+  let dir = "Photos 2026", jpeg = "Photos 2026/Summer holiday.jpeg"
+  try step([dir], { album = try fs.create(parent: 1, name: name(dir), directory: true) }) {
+    $0[dir] = .some(nil)
+  }
+  try step([jpeg]) {
+    photo = try fs.create(parent: album, name: name("Summer holiday.jpeg"), directory: false)
+  } _: {
+    $0[jpeg] = []
+  }
+  try step([jpeg], { _ = try fs.write(photo, offset: 0, bytes: pattern(3000, 1)) }) {
+    $0[jpeg] = pattern(3000, 1)
+  }
+  try step([jpeg], { _ = try fs.write(photo, offset: .max, bytes: pattern(5000, 2)) }) {
+    $0[jpeg] = pattern(3000, 1) + pattern(5000, 2)
+  }
+  try step(["notes.txt"]) {
+    notes = try fs.create(parent: 1, name: name("notes.txt"), directory: false)
+    _ = try fs.write(notes, offset: 0, bytes: pattern(700, 3))
+  } _: {
+    $0["notes.txt"] = pattern(700, 3)
+  }
+  for index in 0..<24 {
+    let entry = "Photos 2026/entry number \(index).dat"
+    try step([entry]) {
+      let id = try fs.create(
+        parent: album, name: name("entry number \(index).dat"), directory: false)
+      _ = try fs.write(id, offset: 0, bytes: pattern(600, index))
+    } _: {
+      $0[entry] = pattern(600, index)
+    }
+  }
+  // After other files took the clusters behind it.
+  try step([jpeg], { _ = try fs.write(photo, offset: .max, bytes: pattern(4000, 8)) }) {
+    $0[jpeg] = pattern(3000, 1) + pattern(5000, 2) + pattern(4000, 8)
+  }
+  try fs.sync()
+  try step([jpeg], { _ = try fs.write(photo, offset: 1000, bytes: pattern(2000, 7)) }) {
+    $0[jpeg] = pattern(1000, 1) + pattern(2000, 7) + pattern(5000, 2) + pattern(4000, 8)
+  }
+  try step([jpeg], { try fs.resize(photo, to: 1200) }) {
+    $0[jpeg] = Array((pattern(1000, 1) + pattern(2000, 7))[..<1200])
+  }
+  try step(["notes.txt"], { try fs.resize(notes, to: 5000) }) {
+    $0["notes.txt"] = pattern(700, 3) + [UInt8](repeating: 0, count: 4300)
+  }
+  let moved = "Photos 2026/Notes moved here.txt"
+  try step(["notes.txt", moved]) {
+    try fs.rename(parent: 1, name: name("notes.txt"), to: album, newName: name("Notes moved here.txt"))
+  } _: {
+    $0[moved] = $0["notes.txt"]!
+    $0["notes.txt"] = nil
+  }
+  let three = "Photos 2026/entry number 3.dat", four = "Photos 2026/entry number 4.dat"
+  try step([three, four]) {
+    try fs.rename(
+      parent: album, name: name("entry number 3.dat"), to: album,
+      newName: name("entry number 4.dat"))
+  } _: {
+    $0[four] = pattern(600, 3)
+    $0[three] = nil
+  }
+  let five = "Photos 2026/entry number 5.dat"
+  try step([five], { try fs.remove(parent: album, name: name("entry number 5.dat")) }) {
+    $0[five] = nil
+  }
+  let sub = "Photos 2026/sub folder", out = "Sub moved out"
+  try step([sub], { _ = try fs.create(parent: album, name: name("sub folder"), directory: true) })
+  {
+    $0[sub] = .some(nil)
+  }
+  try step([sub, out]) {
+    try fs.rename(parent: album, name: name("sub folder"), to: 1, newName: name(out))
+  } _: {
+    $0[sub] = nil
+    $0[out] = .some(nil)
+  }
+  try step([out], { try fs.remove(parent: 1, name: name(out)) }) { $0[out] = nil }
+  try fs.sync()
+}
+
+/// Every name of `model` outside `touched` is there with its bytes, and
+/// the whole tree can be read.
+func verifyTree<V: WritableVolume>(
+  _ fs: V, _ model: [String: [UInt8]?], _ touched: Set<String>, _ what: String
+) throws {
+  func find(_ path: String) throws -> UInt64 {
+    var node: UInt64 = 1
+    for part in path.split(separator: "/") {
+      node = try fs.lookup(parent: node, name: Array(part.utf8))
+    }
+    return node
+  }
+  for (path, content) in model where !touched.contains(path) {
+    // A name inside a directory in flight shares its fate.
+    if touched.contains(where: { path.hasPrefix($0 + "/") }) { continue }
+    do {
+      let node = try find(path)
+      let entry = try fs.attributes(node)
+      if let content {
+        XCTAssertEqual(entry.type, .file, "\(what): \(path)")
+        XCTAssertEqual(try fs.read(node, offset: 0, count: 1 << 20), content, "\(what): \(path)")
+      } else {
+        XCTAssertEqual(entry.type, .directory, "\(what): \(path)")
+      }
+    } catch {
+      XCTFail("\(what): \(path): \(error)")
+    }
+  }
+  func visit(_ directory: UInt64, _ depth: Int) throws {
+    var index: UInt64 = 0
+    while let entry = try fs.entry(parent: directory, index: index) {
+      if entry.type == .directory {
+        if depth < 8 { try visit(entry.id, depth + 1) }
+      } else {
+        _ = try fs.read(entry.id, offset: 0, count: 1 << 20)
+      }
+      index += 1
+    }
+  }
+  do { try visit(1, 0) } catch { XCTFail("\(what): tree: \(error)") }
 }

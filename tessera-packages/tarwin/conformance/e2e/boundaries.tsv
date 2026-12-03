@@ -11,7 +11,7 @@ rv64	stock	boot-services	firmware-admission	firmware-mode-unreadable,uefi-revisi
 aarch64	staged-kernel	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
 aarch64	soc-chain	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
 aarch64	tarboot-uefi	boot-services	firmware-admission	mandatory-hardware-missing
-x64	staged-kernel	-	firmware-start	kernel-composition-unbuildable
+x64	staged-kernel	kernel-entry	kernel-bootstrap	kernel-composition-partial,kernel-stopped-at-virtual-stage
 x64	tarboot-uefi	-	firmware-start	kernel-composition-unbuildable
 rv64	staged-kernel	-	firmware-start	kernel-composition-unbuildable
 rv64	soc-chain	-	firmware-start	kernel-composition-unbuildable
@@ -21,3 +21,5 @@ x64	secure-uefi	-	firmware-start	kernel-composition-unbuildable
 rv64	secure-uefi	-	firmware-start	kernel-composition-unbuildable
 aarch64	preempt-probe	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
 aarch64	panic-probe	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
+x64	preempt-probe	kernel-entry	kernel-bootstrap	kernel-composition-partial,kernel-stopped-at-virtual-stage
+x64	panic-probe	kernel-entry	kernel-bootstrap	kernel-composition-partial,kernel-stopped-at-virtual-stage

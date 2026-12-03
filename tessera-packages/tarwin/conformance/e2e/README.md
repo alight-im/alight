@@ -230,29 +230,36 @@ panic record; otherwise `probe-fault-not-taken` or
 kernel faults, is reset and finds its panic record. `boundaries.tsv` holds
 what each other boot reached.
 
-On x64 and rv64 the composition itself now fails
-(`kernel-composition-unbuildable`, reached nothing): every module but the
-left-out ones compiles and the image links, and then the composition's
-stack-depth check refuses it with `TARWIN-K0002`. On x64 the check finds
-`TarwinPanicEntry.panicSequence` in a call cycle through other functions. On
-rv64 `TarwinTrace.tarwinDiagnostic(area:number:)`,
-`TarwinTrace.TarwinDiagnostic.codeByte` and the closure
-`TarwinPanic.CauseEncoding.encode` is given make indirect jumps that
-`tessera/build/tarwin-kernel/stack-depth-rv64.annotations` does not state.
-aarch64 composes. Every boot of the composed kernel on those two
-architectures (`staged-kernel`, `tarboot-uefi` and `secure-uefi` on both,
-`soc-chain` on rv64) therefore stops there. `run.sh` prints the check's
-diagnostics.
+**The kernel's conformance compositions (`preempt-probe`, `panic-probe`):**
+each is the composed kernel built in one of its two probe variants and
+entered directly, as `staged-kernel` is, so it is placed where the
+composition stops (`kernel-bootstrap`, before `kernel-core`) and never
+further. What it adds is the reason. `preempt-probe` reports `chain-ends`
+only when the kernel published its `preempted` stage (two kernel threads that
+never yield, each preempted by the timer repeatedly) with no exception;
+`preemption-unobserved` when it got as far as the scheduler and no further.
+`panic-probe` reports `chain-ends` only when the kernel took the fault it is
+built to take and, entered again over the same memory, recovered its own
+panic record; `probe-fault-not-taken` or
+`panic-record-unrecovered` when it reached the scheduler without one of them.
+A probe that stops before the scheduler names the stage it stopped at, as
+`staged-kernel` does. On aarch64 both probes pass (`chain-ends`,
+`kernel-composition-partial`): the timer preempts both threads, and the
+kernel faults, is reset and finds its panic record. `boundaries.tsv` holds
+what each other boot reached.
 
-The images that check refuses were last run before the kernel had a
-scheduler stage. With the check answered by `true`
-(`TARWIN_STACK_DEPTH=true`, never recorded), rv64 then went through the
-whole SoC chain as aarch64 does (OpenSBI, `tarboot: raw payload`, `platform
-admitted`, `kernel measured and installed`, then the kernel's `memory`
-stage: `kernel-bootstrap`, before `kernel-core`), rv64 `staged-kernel`
-reached the same stage, and x64 `staged-kernel` stopped at the `virtual`
-stage. Neither architecture has been observed through tarboot's UEFI
-application with a composed kernel: no such run has finished.
+On x64 the composition now builds too, partial as on aarch64 (TarwinHV and
+TarwinNet left out), and the kernel entered directly publishes `virtual` and
+never `established`, with no exception taken: reached `kernel-entry`, stopped
+before `kernel-bootstrap` (`kernel-stopped-at-virtual-stage`,
+`kernel-composition-partial`). Both probe variants stop at the same stage, so
+neither probe's own reason applies to them. The lines for x64 through
+tarboot's UEFI application (`tarboot-uefi`, `secure-uefi`) and every rv64
+line for the composed kernel still say `kernel-composition-unbuildable`:
+they were recorded when the composition's stack-depth check refused both
+architectures with `TARWIN-K0002`, and no run since the x64 composition
+began to build has got as far as those boots. They are the last observation,
+not a current one; the next recording run replaces them.
 
 **Signed W0 kernel entry (`signed-w0`):** `kernel-image-unbuildable` on all
 three architectures. `tessera/build/tarwin-stage0/kernel-object.sh` compiles
