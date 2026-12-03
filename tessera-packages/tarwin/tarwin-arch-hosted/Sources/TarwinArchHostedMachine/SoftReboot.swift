@@ -149,8 +149,12 @@ extension HostedMachine {
     }
     var carried: HostedCarriedWatchdog?
     if watchdog.armed {
+      // A watchdog standing still under a paused machine counts on from
+      // where it stood.
+      let held = watchdog.frozenAt.map { now > $0 ? now - $0 : 0 } ?? 0
+      let (deadline, overflow) = watchdog.deadline.addingReportingOverflow(held)
       carried = HostedCarriedWatchdog(
-        hardware: watchdog.hardware, timeout: watchdog.timeout, deadline: watchdog.deadline)
+        hardware: watchdog.hardware, timeout: watchdog.timeout, deadline: overflow ? .max : deadline)
       // It counts against the next machine from here.
       watchdog.armed = false
       watchdog.deadline = .max

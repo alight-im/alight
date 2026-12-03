@@ -26,11 +26,14 @@ final class HostedWatchdogState: @unchecked Sendable {
   var timeout: UInt64 = 0
   var deadline = UInt64.max
   var resets: UInt64 = 0
+  /// The counter at which a hypervisor paused the machine, while it is
+  /// paused: the watchdog is the hypervisor's device and stands still too.
+  var frozenAt: UInt64?
 
   /// Latches an expiry that the counter has reached and says whether there
   /// was one. The caller holds the monitor.
   func expire(at now: UInt64) -> Bool {
-    guard armed, now >= deadline else { return false }
+    guard armed, frozenAt == nil, now >= deadline else { return false }
     // The machine reset: the watchdog comes back unarmed.
     armed = false
     deadline = .max
@@ -81,15 +84,15 @@ extension HostedMachine {
   public var watchdogRemaining: UInt64? {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
-    let now = counter()
+    let now = watchdog.frozenAt ?? counter()
     settleWatchdog(at: now)
-    return watchdog.armed ? watchdog.deadline - now : nil
+    return watchdog.armed ? (watchdog.deadline > now ? watchdog.deadline - now : 0) : nil
   }
 
   func startWatchdog(timeout: UInt64) -> Bool {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
-    let now = counter()
+    let now = watchdog.frozenAt ?? counter()
     settleWatchdog(at: now)
     // A machine that has reset arms nothing; its next boot does.
     guard resetState.loadSeqCst() == 0, !watchdog.hardware.firmwareOwned, timeout > 0,
@@ -105,7 +108,7 @@ extension HostedMachine {
   func serviceWatchdog() -> Bool {
     watchdog.monitor.lock()
     defer { watchdog.monitor.unlock() }
-    let now = counter()
+    let now = watchdog.frozenAt ?? counter()
     settleWatchdog(at: now)
     // After an expiry the machine has reset; there is nothing to service.
     guard watchdog.armed else { return false }

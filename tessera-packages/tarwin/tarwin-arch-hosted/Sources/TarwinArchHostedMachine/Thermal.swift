@@ -206,6 +206,8 @@ extension HostedMachine {
 
   /// The CPU executes again. Called with its monitor held.
   func endRest(_ cpu: HostedCPU) {
+    // It has work again: a hypervisor that took it meanwhile keeps it.
+    holdForHypervisor(cpu)
     guard cpu.resting else { return }
     cpu.resting = false
     powerStateChanged(of: cpu)

@@ -442,6 +442,19 @@ the code it would run on hardware in its host tests:
   under a loop (`entropyUnderflowCount`), or none; `failEntropySource` is
   its health test taking it out for the rest of the boot. A machine never
   told has a source that does not run dry.
+- Tarwin as a guest (section 23.7, `GuestPlatform.swift`):
+  `installHypervisor` makes the machine a guest with a signature and the
+  facilities it offers; without it the machine is bare metal and every
+  paravirtual call reports absence. The hypervisor's side takes a CPU
+  away and gives it back (`hypervisorPreempt`, `hypervisorSchedule`) and
+  pauses the whole machine (`pauseGuest`, `resumeGuest`); a held CPU
+  stops at its next delivery point and runs no kernel code. The guest's
+  side is the steal record each CPU enables (`enableStealTime`,
+  `stolenTicks`, `isPreempted(cpu:)`), the paravirtual clock
+  (`readParavirtualClock`, `acknowledgeGuestPause`), and the hints
+  (`kick(cpu:)`, `waitForKick`, `yieldToHypervisor(toward:)`). Time is
+  stolen only from a CPU that had work; a pause steals nothing and the
+  paravirtual clock and the watchdog stand still over it.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.

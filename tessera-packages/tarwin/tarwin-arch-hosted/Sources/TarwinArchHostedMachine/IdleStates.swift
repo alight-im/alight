@@ -242,6 +242,7 @@ extension HostedMachine {
       }
     }
 
+    holdForHypervisor(cpu)
     let enteredAt = counter()
     var cause: HostedIdleWake?
     var wokeAt = enteredAt

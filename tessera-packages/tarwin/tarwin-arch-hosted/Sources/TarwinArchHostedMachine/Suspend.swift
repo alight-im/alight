@@ -132,6 +132,7 @@ extension HostedMachine {
   public func waitForWake() {
     guard let cpu = current() else { return }
     cpu.monitor.lock()
+    holdForHypervisor(cpu)
     while cpu.wakePending.isEmpty, cpu.nonMaskable.isEmpty || cpu.inNonMaskable, !cpu.wakeKicked,
       resetState.loadSeqCst() == 0
     {
