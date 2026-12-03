@@ -281,3 +281,38 @@ final class BootCalibrationPerformanceTests: XCTestCase {
     XCTAssertLessThanOrEqual(reads, slow.referenceReads)
   }
 }
+
+/// Reads that each trap to a hypervisor take tens of microseconds, which
+/// the shortest comparison cannot tell from a counter out of tolerance.
+@Test func slowReadsStretchTheComparisonAndAContradictionDoesNot() throws {
+  let truth: UInt64 = 2_900_000_000
+  let slow: UInt64 = 60_000_000_000  // 60 µs a read
+  for reference in [powerTimer, eventTimer] {
+    var measuring = Bench(counterHz: truth, reference: reference)
+    measuring.readCostFS = slow
+    let found = try calibrate(&measuring, .none).get()
+    #expect(off(found.frequency, from: truth) <= CalibrationPolicy().tolerancePPM)
+
+    var stated = Bench(counterHz: truth, reference: reference)
+    stated.readCostFS = slow
+    #expect(try calibrate(&stated, .exact(truth)).get().evidence == .corroborated)
+
+    // Without the stretch the same machine shows nothing.
+    let short = CalibrationPolicy(maximumNS: 0)
+    var unstretched = Bench(counterHz: truth, reference: reference)
+    unstretched.readCostFS = slow
+    #expect(calibrate(&unstretched, .none, short) == .failure(.notCorroborated))
+    #expect(calibrate(&unstretched, .exact(truth), short) == .failure(.notCorroborated))
+
+    // A report the reference contradicts is refused in the time the
+    // shortest comparisons take, on slow reads and fast.
+    for cost in [slow, 200_000_000] {
+      var wrong = Bench(counterHz: truth, reference: reference)
+      wrong.readCostFS = cost
+      var plain = wrong
+      #expect(calibrate(&wrong, .exact(truth + truth / 50)) == .failure(.notCorroborated))
+      #expect(calibrate(&plain, .exact(truth + truth / 50), short) == .failure(.notCorroborated))
+      #expect(wrong.femtoseconds == plain.femtoseconds)
+    }
+  }
+}

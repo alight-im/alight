@@ -60,6 +60,12 @@ public struct ReferenceTimerDescription: Equatable, Sendable {
 public struct CalibrationPolicy: Equatable, Sendable {
   /// The least time, on the second reference, one comparison covers.
   public var minimumNS: UInt64
+  /// The longest a comparison is stretched to. A comparison whose reads
+  /// took too long to show the tolerance (a reference whose every read
+  /// traps to a hypervisor) is no evidence either way, and the next covers
+  /// four times the time, up to this; a value under `minimumNS` stretches
+  /// nothing. A comparison the reference contradicts is not stretched.
+  public var maximumNS: UInt64
   /// How far the counter may be from the second reference, in parts per
   /// million of the time compared: the bound on a reported frequency's
   /// disagreement, and on a measured frequency's error. The default is the
@@ -72,18 +78,21 @@ public struct CalibrationPolicy: Equatable, Sendable {
   /// read of the reference widens what that comparison can show, and is no
   /// evidence for or against a frequency. A measurement needs two.
   public var windows: UInt64
-  /// The most reads of the reference in one comparison; nil for twice the
-  /// reads a wait that lasts what it is asked needs, and four. A port whose
-  /// `wait` returns at once states the count: the time one comparison
-  /// covers divided by the shortest time a read can take.
+  /// The most reads of the reference in one comparison of `minimumNS`, and
+  /// in proportion for a stretched one; nil for twice the reads a wait
+  /// that lasts what it is asked needs, and four. A port whose `wait`
+  /// returns at once states the count: the time one comparison covers
+  /// divided by the shortest time a read can take.
   public var maximumReads: UInt64?
 
   @_semantics("tarwin.context.any")
   public init(
     minimumNS: UInt64 = 50_000_000, tolerancePPM: UInt64 = 500,
-    nominalTolerancePPM: UInt64 = 50_000, windows: UInt64 = 4, maximumReads: UInt64? = nil
+    nominalTolerancePPM: UInt64 = 50_000, windows: UInt64 = 6, maximumReads: UInt64? = nil,
+    maximumNS: UInt64 = 1_000_000_000
   ) {
     self.minimumNS = minimumNS
+    self.maximumNS = maximumNS
     self.tolerancePPM = tolerancePPM
     self.nominalTolerancePPM = nominalTolerancePPM
     self.windows = windows
@@ -220,21 +229,28 @@ public func calibrateCounter<Hardware: CalibrationHardware & ~Copyable>(
     let unwrapped = ReferenceCounter(
       frequency: reference.frequency, bits: reference.bits, first: 0)
   else { return .failure(.referenceUnreadable) }
-  let stepNS = min(policy.minimumNS, (unwrapped.wrapNS ?? .max) / 4)
-  guard stepNS != 0 else { return .failure(.referenceUnreadable) }
-  let reads: UInt64
-  if let stated = policy.maximumReads {
-    reads = stated
-  } else {
-    let (twice, overflow) = (policy.minimumNS / stepNS).multipliedReportingOverflow(by: 2)
-    guard !overflow, twice <= 1 << 20 else { return .failure(.policy) }
-    reads = twice + 4
-  }
+  let quarterWrap = (unwrapped.wrapNS ?? .max) / 4
+  guard quarterWrap != 0 else { return .failure(.referenceUnreadable) }
+  let longestNS = max(policy.minimumNS, policy.maximumNS)
 
   var agreed: FrequencyBracket? = nil
   var window: UInt64 = 0
+  // What the next comparison covers.
+  var nextNS = policy.minimumNS
   while window < policy.windows {
     window += 1
+    let spanNS = nextNS
+    let stepNS = min(spanNS, quarterWrap)
+    let reads: UInt64
+    if let stated = policy.maximumReads {
+      let scaled = stated.multipliedReportingOverflow(by: spanNS / policy.minimumNS)
+      reads = scaled.overflow ? .max : scaled.partialValue
+    } else {
+      let (twice, overflow) = (spanNS / stepNS).multipliedReportingOverflow(by: 2)
+      guard !overflow, twice <= 1 << 20 else { return .failure(.policy) }
+      reads = twice + 4
+    }
+    let stretchedNS = spanNS > longestNS / 4 ? longestNS : spanNS * 4
     // One comparison.
     guard let before = hardware.readCounter(), let count = hardware.readReference(),
       let after = hardware.readCounter(),
@@ -244,7 +260,7 @@ public func calibrateCounter<Hardware: CalibrationHardware & ~Copyable>(
     else { return .failure(.referenceUnreadable) }
     var last = first
     var remaining = reads
-    while last.referenceNS < policy.minimumNS, remaining != 0 {
+    while last.referenceNS < spanNS, remaining != 0 {
       remaining -= 1
       hardware.wait(nanoseconds: stepNS)
       guard let before = hardware.readCounter(), let count = hardware.readReference(),
@@ -255,7 +271,7 @@ public func calibrateCounter<Hardware: CalibrationHardware & ~Copyable>(
     }
     // A counter far faster than waited for, or a reference that stands
     // still, ends the comparison by the bound and shows nothing.
-    guard last.referenceNS >= policy.minimumNS else { continue }
+    guard last.referenceNS >= spanNS else { continue }
     let compared = CalibrationWindow(first: first, last: last, resolutionNS: follower.resolutionNS)
 
     if let exact {
@@ -265,19 +281,29 @@ public func calibrateCounter<Hardware: CalibrationHardware & ~Copyable>(
         .addingReportingOverflow(2 * follower.resolutionNS)
       guard !budget.overflow else { return .failure(.policy) }
       if BootCounterRate(
-        advertisedHz: exact, first: first, last: last, minimumNS: policy.minimumNS,
+        advertisedHz: exact, first: first, last: last, minimumNS: spanNS,
         maximumErrorNS: budget.partialValue) != nil
       {
         return .success(CalibratedCounter(frequency: exact, evidence: .corroborated))
+      }
+      // Reads too slow to show the tolerance leave the report inside what
+      // the comparison allows; a longer one can still decide.
+      if let allowed = compared.bracket {
+        let slack = partsPerMillion(exact, policy.tolerancePPM)
+        if exact >= allowed.low - min(allowed.low, slack), exact - min(exact, slack) <= allowed.high {
+          nextNS = stretchedNS
+        }
       }
       continue
     }
 
     // Measuring: a comparison counts when it is narrower than the
     // tolerance, and two that count must allow a common frequency.
-    guard let found = compared.bracket,
-      found.high - found.low <= partsPerMillion(found.low, policy.tolerancePPM)
-    else { continue }
+    guard let found = compared.bracket else { continue }
+    guard found.high - found.low <= partsPerMillion(found.low, policy.tolerancePPM) else {
+      nextNS = stretchedNS
+      continue
+    }
     guard let earlier = agreed else {
       agreed = found
       continue
