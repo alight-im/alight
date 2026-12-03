@@ -528,6 +528,22 @@ the code it would run on hardware in its host tests:
   hands the bytes to the kernel's device-tree readers and then runs on
   the machine they describe. A board that cannot be stated exactly has no
   tree; writing changes nothing on the machine.
+- UEFI runtime services (sections 4.2, 5.2 and 6.6, `RuntimeServices.swift`):
+  `HostedResetDomain.installRuntimeServices` gives a platform the firmware
+  a kernel reaches through the UEFI system table; a platform without it
+  (a SoC boot chain) has none. `HostedRuntimeServicesAccess` is a CPU's
+  way in: variables (read, write, append, delete, name the next, query
+  the stores), the clock as a calendar time and its wake-up time (the
+  machine's real-time clock and wake alarm), the virtual address map and
+  pointer conversion, reset, and capsules. After `exitBootServices` only
+  runtime-access variables are seen and only non-volatile ones written;
+  volatile variables, variable locks and the address map end at a reset
+  and outlive a soft reboot. The firmware is not reentrant (a second call
+  while one runs is a device error, and counted) apart from a reset, a
+  non-volatile write takes firmware time on the calling CPU, and a store
+  can be made to fail. A capsule kept for a reset is processed by that
+  kind of reset and its result left in the capsule report variables.
+  Variable operations cost the same however many variables are held.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.

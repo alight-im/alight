@@ -1929,6 +1929,64 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("error store record cleared and written", small: small[3], large: large[3])
   }
 
+  /// Section 4.2 (UEFI runtime services): reading, replacing, naming the
+  /// next of, and creating and deleting a firmware variable cost the same
+  /// however many variables the store holds, at run time with as many
+  /// variables again that only the boot loader sees.
+  func testFirmwareVariableServicesDoNotGrowWithVariablesHeld() throws {
+    func measure(variables: Int) throws -> [Double] {
+      let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+      let services = try XCTUnwrap(
+        domain.installRuntimeServices(
+          HostedRuntimeServicesConfiguration(
+            nonVolatileBytes: 32 << 20, volatileBytes: 32 << 20, nonVolatileWriteMicroseconds: 0)))
+      let machine = try XCTUnwrap(
+        HostedMachine(cpuCount: 1, counter: .manual(start: 0), resetDomain: domain))
+      let firmware = try XCTUnwrap(HostedRuntimeServicesAccess(machine: machine))
+      let durable: HostedVariableAttributes = [.nonVolatile, .bootServiceAccess, .runtimeAccess]
+      let keys = (0..<variables).map { HostedVariableKey("Variable\($0)") }
+      return machine.run(cpu: 0) {
+        var failures = 0
+        for (number, key) in keys.enumerated() {
+          if firmware.set(key, durable, [UInt8](repeating: 1, count: 64)) != .success { failures += 1 }
+          let hidden = HostedVariableKey("Loader\(number)")
+          if firmware.set(hidden, [.nonVolatile, .bootServiceAccess], [2]) != .success { failures += 1 }
+        }
+        services.exitBootServices()
+        let last = keys[variables - 1]
+        let before = keys[variables - 2]
+        let extra = HostedVariableKey("Extra")
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let read = nanosPerOperation(4_000) {
+          let result = buffer.withUnsafeMutableBytes { firmware.getVariable(last, into: $0) }
+          if result.status != .success { failures += 1 }
+        }
+        let replaced = nanosPerOperation(4_000) {
+          if firmware.set(last, durable, buffer) != .success { failures += 1 }
+        }
+        let named = nanosPerOperation(4_000) {
+          if firmware.nextVariable(after: before).key != last { failures += 1 }
+        }
+        let cycled = nanosPerOperation(2_000) {
+          if firmware.set(extra, durable, buffer) != .success { failures += 1 }
+          if firmware.set(extra, durable, []) != .success { failures += 1 }
+        }
+        let asked = nanosPerOperation(4_000) {
+          if firmware.queryVariableInfo(durable).status != .success { failures += 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        return [read, replaced, named, cycled, asked]
+      }!
+    }
+    let small = try measure(variables: 8)
+    let large = try measure(variables: 20_000)
+    assertFlat("firmware variable read", small: small[0], large: large[0])
+    assertFlat("firmware variable replaced", small: small[1], large: large[1])
+    assertFlat("firmware variable named", small: small[2], large: large[2])
+    assertFlat("firmware variable created and deleted", small: small[3], large: large[3])
+    assertFlat("firmware variable store queried", small: small[4], large: large[4])
+  }
+
   /// Sections 5.2 and 19.1: writing the firmware tree costs the same for
   /// each CPU, idle state, operating point and device it describes however
   /// many of them the machine has.

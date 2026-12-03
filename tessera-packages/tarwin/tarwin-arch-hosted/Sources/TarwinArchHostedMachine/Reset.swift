@@ -56,6 +56,8 @@ public final class HostedResetDomain: @unchecked Sendable {
   /// The firmware error store (`FirmwareErrorStore.swift`), once installed,
   /// and the counter of the machine now booted, which is its time.
   var errorStoreSlot: HostedFirmwareErrorStore?
+  /// The UEFI runtime firmware (`RuntimeServices.swift`), once installed.
+  var runtimeServicesSlot: HostedRuntimeServices?
   var machineClock: HostedCounterState?
   var entries: UInt64 = 0
   var entry: HostedKernelEntry?
@@ -164,6 +166,8 @@ public final class HostedResetDomain: @unchecked Sendable {
     if kind == .cold, let region { region.initializeMemory(as: UInt8.self, repeating: 0, count: reservedBytes) }
     // The real-time clock is battery-backed: it counts on through either.
     settleRealTime(at: counter)
+    runtimeServicesSlot?.platformReset(
+      kind: kind, clockSeconds: rtcNanos.map { $0 / 1_000_000_000 })
     attached = false
     monitor.unlock()
   }
