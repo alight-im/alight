@@ -226,7 +226,7 @@ public func softReboot<A: TrainAuthority, S: ProtectedSlotStore, P: SoftRebootPl
     return .aborted(error == 2 ? .bootSetRollback : .bootSetSignature)
   }
   guard let claims, claims.securityVersion == manifest.securityVersion,
-    claims.systemRoot == manifest.targetRoot
+    claims.systemRoot == manifest.targetRoot, claims.slot == target, manifest.slot == target
   else {
     platform.unloadBootSet()
     return .aborted(.bootSetMismatch)

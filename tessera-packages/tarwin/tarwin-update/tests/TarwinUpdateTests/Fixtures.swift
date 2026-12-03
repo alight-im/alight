@@ -312,15 +312,17 @@ func bootedFromA() -> ModelSlots {
 /// The test key chain: a manifest signature is the digest of the manifest
 /// followed by the key byte; a boot set's detached signature is the digest
 /// of its archive followed by another key byte, and the archive carries its
-/// claims in its first 40 bytes.
+/// claims in its first 41 bytes.
 struct ModelAuthority: TrainAuthority {
   var floor: UInt64 = 5
 
   static func sign(_ manifest: [UInt8]) -> [UInt8] { bytes(of: digest(manifest + [0x4b])) }
 
-  static func bootSet(securityVersion: UInt64, systemRoot: Digest256, body: [UInt8]) -> [UInt8] {
+  static func bootSet(
+    securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot = .b, body: [UInt8]
+  ) -> [UInt8] {
     var result = (0..<8).map { UInt8(truncatingIfNeeded: securityVersion >> ($0 * 8)) }
-    result += bytes(of: systemRoot) + body
+    result += bytes(of: systemRoot) + [slot.rawValue] + body
     return result
   }
 
@@ -334,12 +336,13 @@ struct ModelAuthority: TrainAuthority {
 
   func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? {
     let all = Array(bootSet.archive)
-    guard all.count >= 40, Array(bootSet.signature) == ModelAuthority.signBootSet(all)
+    guard all.count >= 41, Array(bootSet.signature) == ModelAuthority.signBootSet(all),
+      let slot = BootSlot(rawValue: all[40])
     else { return nil }
     var version: UInt64 = 0
     for i in 0..<8 { version |= UInt64(all[i]) << (UInt64(i) * 8) }
     let root = all.withUnsafeBytes { Digest256($0, at: 8) }
-    return BootSetClaims(securityVersion: version, systemRoot: root)
+    return BootSetClaims(securityVersion: version, systemRoot: root, slot: slot)
   }
 
   func securityFloor() -> UInt64 { floor }
@@ -389,6 +392,14 @@ struct TrainFixture {
     }
   }
 
+  /// The same train as its release publishes it for `slot`: the boot set
+  /// names that slot and so does the manifest.
+  mutating func retarget(_ slot: BootSlot) {
+    bootSet[40] = slot.rawValue
+    resignBootSet()
+    remanifest { $0.slot = slot }
+  }
+
   /// Re-encode and re-sign after `change` edits the manifest.
   mutating func remanifest(_ change: (inout TrainManifest) -> Void) {
     change(&decoded)
@@ -415,7 +426,7 @@ func makeFixture(
   let runningKernel = digest("kernel of the running train")
   let runningTable = digest("system-call table of the running train")
   let decoded = TrainManifest(
-    window: window(trains), kernelChanged: kernelChanged, firmwareChanged: firmwareChanged,
+    window: window(trains), slot: .b, kernelChanged: kernelChanged, firmwareChanged: firmwareChanged,
     tarbootChanged: tarbootChanged, securityVersion: securityVersion,
     bootSetSize: UInt64(bootSet.count), bootSetDigest: digest(bootSet),
     bootSetSignatureSize: UInt64(bootSetSignature.count),

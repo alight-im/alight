@@ -37,7 +37,7 @@ import Testing
     let fixture = makeFixture()
     let m = fixture.decoded
     let first = TrainManifest(
-      window: TrainWindow(first: train(26, 11, 1)), kernelChanged: false, firmwareChanged: false,
+      window: TrainWindow(first: train(26, 11, 1)), slot: .b, kernelChanged: false, firmwareChanged: false,
       tarbootChanged: false, securityVersion: 1, bootSetSize: m.bootSetSize,
       bootSetDigest: m.bootSetDigest, bootSetSignatureSize: m.bootSetSignatureSize,
       bootSetSignatureDigest: m.bootSetSignatureDigest, kernelDigest: m.kernelDigest,
@@ -157,6 +157,7 @@ import Testing
   @Test func installTargetsWhicheverSlotIsNotRunning() {
     var fixture = makeFixture()
     fixture.running.slot = .b
+    fixture.retarget(.a)
     let world = InstallWorld(fixture)
     world.slots.configuration = ProtectedSlotConfiguration(
       active: 1, a: SlotState(tries: 0, confirmed: false),
@@ -217,6 +218,17 @@ import Testing
       (
         .bootSetMismatch,
         { f, _ in f.remanifest { $0.securityVersion += 1 } }
+      ),
+      // The train as published for the slot this system is running from:
+      // `tarboot` would refuse its boot set in the other slot.
+      (.wrongSlot, { f, _ in f.retarget(.a) }),
+      (
+        // A manifest for the right slot naming a boot set signed for the other.
+        .bootSetMismatch,
+        { f, _ in
+          f.bootSet[40] = BootSlot.a.rawValue
+          f.resignBootSet()
+        }
       ),
       (
         .bootSetMismatch,

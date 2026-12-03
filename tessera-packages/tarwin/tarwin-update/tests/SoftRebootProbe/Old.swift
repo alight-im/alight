@@ -27,7 +27,8 @@ struct ProbeAuthority: TrainAuthority {
       Digest256(bootSet.signature, at: 0) == SHA256.hash(bootSet.archive),
       let set = ProbeBootSet(bootSet.archive)
     else { return nil }
-    return BootSetClaims(securityVersion: set.securityVersion, systemRoot: set.systemRoot)
+    return BootSetClaims(
+      securityVersion: set.securityVersion, systemRoot: set.systemRoot, slot: .b)
   }
   func securityFloor() -> UInt64 { 3 }
 }
@@ -239,7 +240,7 @@ public func probeMain() -> Never {
   let runningKernel = SHA256.hash(UnsafeRawBufferPointer(memory(probe_image_start(), 4096)))
   guard let window = TrainWindow(first: oldTrain).advanced(to: newTrain),
     let manifest = TrainManifest(
-      window: window, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
+      window: window, slot: .b, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
       securityVersion: set.securityVersion, bootSetSize: UInt64(stored.count),
       bootSetDigest: bootSetDigest, bootSetSignatureSize: 32,
       bootSetSignatureDigest: SHA256.hash(detached), kernelDigest: kernelDigest, systemCallTable: runningKernel,
