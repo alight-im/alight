@@ -248,6 +248,16 @@ case "${READELF_FIXTURE:-clean}" in
         printf '%s\n' \
             ' 0x0000000000000001 (NEEDED)             Shared library: [/opt/swift/usr/lib/libswiftCore.so]'
         ;;
+    rpath)
+        printf '%s\n' \
+            ' 0x000000000000000f (RPATH)              Library rpath: [/opt/swift/usr/lib/swift/linux]' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]'
+        ;;
+    runpath)
+        printf '%s\n' \
+            ' 0x000000000000001d (RUNPATH)            Library runpath: [/opt/swift/usr/lib/swift/linux]' \
+            ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]'
+        ;;
     broken)
         printf '%s\n' 'readelf: not an ELF binary' >&2
         exit 1
@@ -314,6 +324,12 @@ expect_in "Foundation refusal names the dependency" "libFoundation.so"
 check "Linux absolute dependency path refused" 1 \
     runtime_validate path linux-x86_64
 expect_in "path refusal names the contract" "non-portable path"
+check "Linux RPATH refused" 1 \
+    runtime_validate rpath linux-x86_64
+expect_in "RPATH refusal names the entry" "RPATH: /opt/swift/usr/lib/swift/linux"
+check "Linux RUNPATH refused" 1 \
+    runtime_validate runpath linux-aarch64
+expect_in "RUNPATH refusal names the contract" "runtime search paths are non-portable"
 check "uninspectable Linux binary refused" 1 \
     runtime_validate broken linux-x86_64
 expect_in "Linux inspection failure says so" "could not inspect ELF"

@@ -3,8 +3,11 @@
 # release portability contract. A release download is one executable file,
 # not the private Swift toolchain installation that built it: Linux artifacts
 # must not carry NEEDED entries for the Swift runtime, core libraries or
-# test libraries the toolchain provides, while macOS artifacts may reference
-# only the operating system's own `/usr/lib` and `/System/Library` objects.
+# test libraries the toolchain provides, and must not carry RPATH or RUNPATH
+# entries at all: a single-file release has no library directory to search,
+# while a host search path can silently resolve even a system soname to the
+# builder's private copy. macOS artifacts may reference only the operating
+# system's own `/usr/lib` and `/System/Library` objects.
 # Validation is deliberately separate from validate_binary.sh's object-format
 # proof: that proof is byte-only and platform-neutral, while dependency
 # inspection uses the host platform's readelf or otool on the builder that
@@ -54,6 +57,27 @@ validate_linux() {
             }
         }
     ' "$dynamic")
+    search_paths=$(awk '
+        /\((RPATH|RUNPATH)\)/ {
+            line = $0
+            kind = "RUNPATH"
+            if (line ~ /\(RPATH\)/) kind = "RPATH"
+            if (match(line, /\[[^]]*\]/)) {
+                value = substr(line, RSTART + 1, RLENGTH - 2)
+            } else {
+                value = "unparseable entry"
+            }
+            print kind ": " value
+        }
+    ' "$dynamic")
+
+    if [ -n "$search_paths" ]; then
+        echo "$file: ELF runtime search paths are non-portable:" >&2
+        printf '%s\n' "$search_paths" | sed 's/^/  /' >&2
+        echo "a release executable is one file; its dependencies must resolve" \
+            "only through the system loader search order" >&2
+        exit 1
+    fi
 
     bad_dependencies=
     bad_paths=
