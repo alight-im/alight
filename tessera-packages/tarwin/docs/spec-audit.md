@@ -1365,12 +1365,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   written back), tests
   `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceDataTests.swift`
   and `ImageInstanceDataBenchmarks.swift` beside it.
+  Since LD-136 the two halves and the protected record are used in one
+  order by one function, with the undo of a load that stops part-way:
+  `tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageInstanceLoad.swift`
+  (`KernelProtectedData.loadProcess`, `unloadProcess`; the first process
+  names and marks the instance, a later one shares its record and code),
+  tests `ImageInstanceLoadTests.swift` and `ImageInstanceLoadBenchmarks.swift`
+  in the same test directory. The binding installers have in-place forms
+  for the staging buffer (`bindPlainImageInPlace`,
+  `tarwin-loader/Sources/TarwinLoader/PlainImageBindingInstallation.swift`;
+  `bindArmImageInPlace`, `ArmImageBindingInstallation.swift`); each is
+  tested against its full installer in
+  `tarwin-loader/tests/TarwinLoaderTests/PlainImageBindingInstallationTests.swift`
+  and `ArmImageBindingInstallationTests.swift`.
   No kernel composition supplies its `ImageMemoryMachine` or
   `ImageDataMachine` (storage read, translation revocation, object
   destruction) or calls these yet: the linked kernel stops before process
-  creation. Only the relative-relocation applier is run through
-  `ImageInstanceData.write` in a test; the plain and Arm binding
-  installers are called on their own buffers in their tests only.
+  creation. `loadProcess` is tested with a relative rebase as the
+  loader's writes; no test runs `bindPlainImageInPlace` or
+  `bindArmImageInPlace` inside it (the hosted fixture image has no loader
+  records).
   (Read against the source at 3564 and stands: the five functions are at
   `ImageInstance.swift:82`, `:113`, `:154`, `:189` and `:206`; the
   sources naming `ImageInstanceMemory` were then that file and its test,
@@ -6777,16 +6791,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     leaves `hgatp` to its caller).
   - §23.2 ("One guest CPU, run by the thread that created it"):
     `VirtualCpuState` refuses another thread (`Guest.swift:176`, `:206`) -
-    mechanism. `admitVcpu` (`Guest.swift:243` to `:249`) refuses a virtual
-    CPU once the machine has as many as the host has processors
-    (`count >= hostCount`). §23 and §32 ("Virtual CPUs per machine | 512")
-    state no such bound; §24.2 puts "Up to the host's count" on tvmm's
-    defaults, not on the kernel; no decision row records the choice, and
-    the conformance tests assert it
-    (`conformance/tests/HypervisorConformanceTests/Hypervisor.swift:108`
-    to `:112`, `conformance/tests/LimitsConformanceTests/Boundaries.swift:127`
-    to `:129`). A monitor that overcommits processors, which §23.8's
-    density target presumes, is refused by the kernel.
+    mechanism. `admitVcpu` (`Guest.swift`) bounds a machine at §32's 512
+    virtual CPUs and by nothing else (HV-029): it no longer refuses a
+    machine with as many virtual CPUs as the host has processors, a bound
+    neither §23 nor §32 states and that refused the processor overcommit
+    §23.8's density target presumes. §24.2's "Up to the host's count" is
+    tvmm's, not the kernel's.
   - §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
     run."): `GuestExit` (`Guest.swift:149`) names the ten kinds and the
     exit record carries them (`ExitWire.swift`, twelve words). `.reset`

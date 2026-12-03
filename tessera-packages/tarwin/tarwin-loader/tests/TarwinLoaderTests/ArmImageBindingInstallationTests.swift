@@ -63,7 +63,8 @@ private func armWord(_ memory: [UInt8], _ at: Int) -> UInt64 {
 final class ArmImageBindingInstallationTests: XCTestCase {
   private func run(
     memory: inout [UInt8], provider: inout ArmProvider,
-    install: Bool = false, gpuEntryCount: UInt32 = 0, fileOverride: [UInt8]? = nil,
+    install: Bool = false, inPlace: Bool = false, gpuEntryCount: UInt32 = 0,
+    fileOverride: [UInt8]? = nil,
     overlapExceptionScratchWithMemory: Bool = false,
     shortProtectionOutput: Bool = false,
     placementOverride: ImagePlacementReservation? = nil,
@@ -129,7 +130,18 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                                 : exceptionScratch
                               guard let placement = placementOverride ?? testImagePlacement(
                                 machine: ElfMachine.aarch64, span: memoryBytes.count, alignment: 16_384),
-                                let registration = installArmImageWithBindings(
+                                let registration = inPlace
+                                  ? bindArmImageInPlace(
+                                  image, directory: directory, file: fileBytes, section: sectionBytes,
+                                  memory: memoryBytes, placement: placement,
+                                  imageRole: role,
+                                  importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                                  trustedFeatures: trustedBytes, tls: reservation,
+                                  initializerContext: .processMainThread,
+                                  scratch: scratchBytes, exceptionScratch: effectiveExceptionScratch,
+                                  rollback: rollbackBytes,
+                                  protection: protection, signer: &signer, provider: &provider)
+                                  : installArmImageWithBindings(
                                   image, directory: directory, file: fileBytes, section: sectionBytes,
                                   memory: memoryBytes, placement: placement,
                                   imageRole: role,
@@ -230,6 +242,36 @@ final class ArmImageBindingInstallationTests: XCTestCase {
       memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile()))
     XCTAssertEqual(armWord(memory, 8), 0x1_0000_0021)
     XCTAssertEqual(memory[96], 0x5a)
+  }
+
+  /// The process's staging buffer holds only what the file has in its
+  /// writable range: signing it in place leaves those bytes as the full
+  /// installation does, and nothing else of the buffer is written.
+  func testBindingInPlaceWritesWhatTheFullInstallationWritesAndNothingElse() {
+    let file = installableArmFile()
+    var full = [UInt8](repeating: 0xcc, count: 32_768)
+    var provider = ArmProvider()
+    XCTAssertTrue(run(memory: &full, provider: &provider, install: true, fileOverride: file))
+
+    let writable = 0..<Int(armWord(file, 64 + 32))
+    let fileOffset = Int(armWord(file, 64 + 8))
+    XCTAssertFalse(writable.isEmpty)
+    var staged = [UInt8](repeating: 0, count: 32_768)
+    staged[writable] = file[fileOffset..<fileOffset + writable.count]
+    let before = staged
+    provider = ArmProvider()
+    XCTAssertTrue(run(
+      memory: &staged, provider: &provider, install: true, inPlace: true, fileOverride: file))
+    XCTAssertEqual(Array(staged[writable]), Array(full[writable]))
+    XCTAssertNotEqual(Array(staged[writable]), Array(before[writable]))
+    XCTAssertEqual(Array(staged[writable.upperBound...]), Array(before[writable.upperBound...]))
+
+    // A refused binding leaves the staging buffer as it was.
+    staged = before
+    provider = ArmProvider(fail: true)
+    XCTAssertFalse(run(
+      memory: &staged, provider: &provider, install: true, inPlace: true, fileOverride: file))
+    XCTAssertEqual(staged, before)
   }
 
   func testMismatchedPlacementSpanFailsBeforeStaging() throws {

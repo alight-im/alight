@@ -102,14 +102,13 @@ private func hostCapabilities(
   #expect(secondBegin == .enter)
   #expect(finishedHypercall == .hypercall)
 
-  // Section 32: indexes and machine populations stop at 512. A full machine,
-  // a duplicate index, or more vCPUs than physical CPUs is a limit, never a
-  // partially created vCPU.
-  #expect(admitVcpu(511, false, 511, 512) == .ok)
-  #expect(admitVcpu(512, false, 511, 512) == .limit)
-  #expect(admitVcpu(0, false, 512, 1024) == .limit)
-  #expect(admitVcpu(0, false, 7, 7) == .limit)
-  #expect(admitVcpu(0, true, 0, 8) == .busy)
+  // Section 32: indexes and machine populations stop at 512. A full machine
+  // or an index past it is a limit and a duplicate index is busy, never a
+  // partially created vCPU. The host's processor count is no bound.
+  #expect(admitVcpu(511, false, 511) == .ok)
+  #expect(admitVcpu(512, false, 511) == .limit)
+  #expect(admitVcpu(0, false, 512) == .limit)
+  #expect(admitVcpu(0, true, 0) == .busy)
 }
 
 @Test func hypervisorGuestClockScalesAndRoundsExactly() {

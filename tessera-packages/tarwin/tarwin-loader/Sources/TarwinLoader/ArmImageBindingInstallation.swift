@@ -240,6 +240,66 @@ private func armProtectionStorageIsValid(
   protection: ImageProtectionPlanBuffers,
   signer: inout S, provider: inout P
 ) -> ImageLoadRegistration? {
+  unsafe armImageLoad(
+    image, directory: directory, file: file, section: section, memory: memory,
+    placement: placement, imageRole: imageRole, importAddresses: importAddresses,
+    runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures, tls: tls,
+    initializerContext: initializerContext, scratch: scratch,
+    exceptionScratch: exceptionScratch, rollback: rollback, protection: protection,
+    signer: &signer, provider: &provider, stageSegments: true)
+}
+
+/// Apply every AArch64 binding table to an image whose writable data is
+/// already in place.
+///
+/// This is `installArmImageWithBindings` for a process whose copy of the
+/// image lives in memory objects (section 7.2, last paragraph): `memory` is a
+/// reservation-sized staging buffer that holds only the writable file-backed
+/// PT_LOAD bytes, as the file has them, at their image offsets. Every check,
+/// the protection plan and the returned registration are the same; no PT_LOAD
+/// byte is copied into `memory`, so bytes outside the writable file-backed
+/// ranges are neither read nor written. On nil, binding writes are rolled
+/// back and `memory` holds what it held on entry.
+@unsafe public func bindArmImageInPlace<S: StoragePointerSigner, P: CPUFeatureByteProvider>(
+  _ image: InspectedImage, directory: LoaderDirectory,
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
+  imageRole: ImageLoadRole,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
+  initializerContext: ImageInitializerContext,
+  scratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers,
+  signer: inout S, provider: inout P
+) -> ImageLoadRegistration? {
+  unsafe armImageLoad(
+    image, directory: directory, file: file, section: section, memory: memory,
+    placement: placement, imageRole: imageRole, importAddresses: importAddresses,
+    runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures, tls: tls,
+    initializerContext: initializerContext, scratch: scratch,
+    exceptionScratch: exceptionScratch, rollback: rollback, protection: protection,
+    signer: &signer, provider: &provider, stageSegments: false)
+}
+
+@unsafe private func armImageLoad<S: StoragePointerSigner, P: CPUFeatureByteProvider>(
+  _ image: InspectedImage, directory: LoaderDirectory,
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
+  imageRole: ImageLoadRole,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
+  initializerContext: ImageInitializerContext,
+  scratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers,
+  signer: inout S, provider: inout P,
+  stageSegments: Bool
+) -> ImageLoadRegistration? {
   let imageBase = placement.range.lowerBound
   let systemCallRange: Range<UInt64>?
   switch imageRole {
@@ -279,7 +339,7 @@ private func armProtectionStorageIsValid(
     let initializers = inspectImageInitializers(
       image, file: file, machine: ElfMachine.aarch64, context: initializerContext),
     let gpuEntryCount = loaderGPUEntryCount(directory, section: section),
-    installImageSegments(image, file: file, memory: memory),
+    !stageSegments || installImageSegments(image, file: file, memory: memory),
     applyArmImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
       imageBase: imageBase, importAddresses: importAddresses,

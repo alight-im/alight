@@ -299,12 +299,12 @@ private let signalOnly: UInt64 = 1 << 6
   @Test func virtualCpusAreCreatedByIndexUpToTheLimit() throws {
     try onEveryISA { tessera, world in
       let vm = try machine(&tessera)
-      world.hostCpuCount = 2
       let first = try tessera.virtualCpuCreate(vm, index: 0)
       #expect(refusal { _ = try tessera.virtualCpuCreate(vm, index: 0) } == .busy)
       let second = try tessera.virtualCpuCreate(vm, index: 1)
       #expect(first != second && world.cpus.count == 2)
-      #expect(refusal { _ = try tessera.virtualCpuCreate(vm, index: 2) } == .quotaExceeded)
+      // The first index past section 32's virtual CPUs for each machine.
+      #expect(refusal { _ = try tessera.virtualCpuCreate(vm, index: 512) } == .quotaExceeded)
       #expect(world.cpus.count == 2)
     }
   }
