@@ -24,6 +24,8 @@ final class Board: @unchecked Sendable {
   var bellUnmaps = 0
   var registers: [UInt64: [UInt32: UInt32]] = [:]
   var withoutConfig: Set<UInt64> = []
+  /// Nodes whose write filter the kernel classifies from their registers.
+  var classified: Set<UInt64> = []
   var configReads = 0
   var configWrites = 0
   var recorded: [GroupLease] = []
@@ -201,14 +203,64 @@ struct BoardConfig: SlotConfigSpace {
   mutating func read(offset: UInt32, width: UInt32) -> ConfigReply {
     board.note {
       $0.configReads += 1
-      return .value($0.registers[node]?[offset] ?? 0)
+      let word = $0.registers[node]?[offset & ~3] ?? 0
+      let mask: UInt32 = width == 4 ? 0xffff_ffff : (1 << (8 * width)) - 1
+      return .value(word >> (8 * (offset & 3)) & mask)
     }
   }
   mutating func write(offset: UInt32, width: UInt32, value: UInt32) -> Bool {
     board.note {
       $0.configWrites += 1
-      $0.registers[node, default: [:]][offset] = value
+      let shift = 8 * (offset & 3)
+      let mask: UInt32 = (width == 4 ? 0xffff_ffff : (1 << (8 * width)) - 1) << shift
+      let old = $0.registers[node]?[offset & ~3] ?? 0
+      $0.registers[node, default: [:]][offset & ~3] = old & ~mask | value << shift & mask
       return true
+    }
+  }
+}
+
+/// A node's configuration space as the composition hands it to the kernel:
+/// behind the board's own rule, or behind the filter the kernel classifies
+/// from the function's registers (`board.classified`).
+enum BoardSpace: SlotConfigSpace {
+  case plain(BoardConfig)
+  case classified(FilteredSlotConfigSpace<BoardConfig>)
+
+  init?(board: Board, node: UInt64) {
+    let config = BoardConfig(board: board, node: node)
+    guard board.note({ $0.classified.contains(node) }) else {
+      self = .plain(config)
+      return
+    }
+    let storage = UnsafeMutableBufferPointer<PciWritableConfigRegister>.allocate(
+      capacity: PciConfigClassifier.registerCapacity)
+    storage.initialize(
+      repeating: PciWritableConfigRegister(offset: 0x40, width: 1, writableMask: 1)!)
+    let reads = board.note { $0.configReads }
+    let filtered = FilteredSlotConfigSpace(
+      classifying: config, extendedSpace: true, storage: storage)
+    // Classification is enumeration's work, not a driver's access.
+    board.note { $0.configReads = reads }
+    guard let filtered else { return nil }
+    self = .classified(filtered)
+  }
+  func policy(offset: UInt32, width: UInt32) -> ConfigPolicy {
+    switch self {
+    case .plain(let space): return space.policy(offset: offset, width: width)
+    case .classified(let space): return space.policy(offset: offset, width: width)
+    }
+  }
+  mutating func read(offset: UInt32, width: UInt32) -> ConfigReply {
+    switch self {
+    case .plain(var space): return space.read(offset: offset, width: width)
+    case .classified(var space): return space.read(offset: offset, width: width)
+    }
+  }
+  mutating func write(offset: UInt32, width: UInt32, value: UInt32) -> Bool {
+    switch self {
+    case .plain(var space): return space.write(offset: offset, width: width, value: value)
+    case .classified(var space): return space.write(offset: offset, width: width, value: value)
     }
   }
 }

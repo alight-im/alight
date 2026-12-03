@@ -85,7 +85,7 @@ public func slotConfigCall(
     }
     return reply
   }
-  if value > 0xffff_ffff || o < 0x40 || o >= 0x100 { return .denied }
+  if value > 0xffff_ffff || (o + w > 0x10 && o < 0x40) { return .denied }
   let p = policy(o, w)
   if !p.plainReadWrite || p.writable == 0 { return .denied }
   switch read(o, w) {

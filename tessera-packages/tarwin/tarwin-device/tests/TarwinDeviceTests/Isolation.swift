@@ -60,7 +60,9 @@ final class IsolationTests: XCTestCase {
 
   func testFiltersApplyToWholeConfigWriteAndApiWindow() {
     XCTAssertTrue(!pciConfigWriteAllowed(0x10, 4, 0xffff_ffff, 0xffff_ffff, 0, true))
-    XCTAssertTrue(!pciConfigWriteAllowed(0x102, 2, 1, 1, 0, true))
+    XCTAssertTrue(!pciConfigWriteAllowed(0x30, 4, 1, 1, 0, true))
+    XCTAssertTrue(!pciConfigWriteAllowed(0x0e, 4, 1, 1, 0, true))
+    XCTAssertTrue(!pciConfigWriteAllowed(0x1000, 4, 1, 1, 0, true))
     XCTAssertTrue(!pciConfigWriteAllowed(0x41, 2, 1, 1, 0, true))
     XCTAssertTrue(!pciConfigWriteAllowed(0x40, 1, 3, 1, 0, true))
     XCTAssertTrue(pciConfigWriteAllowed(0x40, 1, 3, 1, 2, true))
