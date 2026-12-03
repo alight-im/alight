@@ -69,8 +69,10 @@ final class ThermalFrequencyTests: XCTestCase {
     var hardware = RefusableHardware(hosted: HostedFrequencyHardware(machine: machine))
 
     /// A window of full load, a temperature report if there is one, and
-    /// the pass; then the hardware's transition latency.
+    /// the pass; every CPU the pass names then takes its reschedule
+    /// interrupt, and the hardware's transition latency passes.
     func pass(at millidegrees: Int?) -> ClusterThermalFrequencyStep {
+      var named: [Int] = []
       machine.advanceCounter(by: 1_000_000)
       let now = machine.counter()
       if let millidegrees {
@@ -83,19 +85,29 @@ final class ThermalFrequencyTests: XCTestCase {
             thermal.pass(
               coordinator: coordinator, cluster: 1, now: now, evaluation: evaluation,
               utilizationSamples: samples, workIntervalPpb: 0, points: points,
-              boostPolicy: boost, hardware: &hardware)
+              boostPolicy: boost, hardware: &hardware, reschedule: { named.append($0) })
           }
         }
       }
+      for cpu in named {
+        machine.run(cpu: cpu) { _ = queues.hearts[cpu].dispatch(now: machine.counter()) }
+      }
       machine.advanceCounter(by: 500)
       return step
+    }
+    /// The thread CPU 7 runs, nil when it idles.
+    func utilityCPU() -> UInt64? {
+      let running = queues.hearts[7].running
+      return running == 0 ? nil : running
     }
     func restricted(_ step: ClusterThermalFrequencyStep) -> [Bool] {
       [SchedClass.background, SchedClass.utility, SchedClass.initiated, SchedClass.interactive]
         .map { step.throttle.capPpb(for: $0) != nil }
     }
 
-    for cpu in 4..<8 { queues.run(thread: UInt64(cpu), qos: SchedClass.normal, on: cpu) }
+    // Three CPUs of the cluster run Default work and the fourth Utility.
+    for cpu in 4..<7 { queues.run(thread: UInt64(cpu), qos: SchedClass.normal, on: cpu) }
+    queues.run(thread: 7, qos: SchedClass.utility, on: 7)
 
     // Cool: the load gets the cluster's fastest point and no class is held
     // back.
@@ -104,6 +116,7 @@ final class ThermalFrequencyTests: XCTestCase {
     XCTAssertTrue(cool.ceilingKept)
     XCTAssertEqual(machine.frequency(ofCPU: 4), 3_200)
     XCTAssertEqual(restricted(cool), [false, false, false, false])
+    XCTAssertEqual(utilityCPU(), 7)
 
     // Warm: the frequency is capped first, and only the frequency.
     let warm = pass(at: 75_000)
@@ -111,6 +124,7 @@ final class ThermalFrequencyTests: XCTestCase {
     XCTAssertTrue(warm.ceilingKept)
     XCTAssertEqual(machine.frequency(ofCPU: 4), 2_400)
     XCTAssertEqual(restricted(warm), [false, false, false, false])
+    XCTAssertEqual(utilityCPU(), 7)
 
     // Hot while the hardware refuses to change: the cluster still runs
     // above the cap, so the next step of the order is taken at once.
@@ -121,6 +135,7 @@ final class ThermalFrequencyTests: XCTestCase {
     XCTAssertFalse(refused.ceilingKept)
     XCTAssertEqual(machine.frequency(ofCPU: 4), 2_400)
     XCTAssertEqual(restricted(refused), [true, true, true, false])
+    XCTAssertEqual(refused.throttled?.complete, true)
 
     // The hardware follows again: the cap is kept, Background and Utility
     // are restricted, UserInitiated is not yet.
@@ -131,16 +146,19 @@ final class ThermalFrequencyTests: XCTestCase {
     XCTAssertEqual(machine.frequency(ofCPU: 4), 1_600)
     XCTAssertEqual(restricted(hot), [true, true, false, false])
 
-    // The policy is one a run queue takes, and a refusal with the cluster
-    // already under the cap takes no further step.
-    machine.run(cpu: 4) {
-      XCTAssertNotNil(
-        queues.hearts[4].applyThermalThrottlePolicy(hot.throttle, now: machine.counter()))
-    }
+    // The cluster's run queues enforce it: the Utility thread, which has
+    // had more than its share of the window, is off its CPU and the
+    // Default threads run on.
+    XCTAssertNil(utilityCPU())
+    XCTAssertEqual(queues.hearts[4].running, 4)
+
+    // A refusal with the cluster already under the cap takes no further
+    // step, and caps that did not change ask no run queue again.
     hardware.refusing = true
     let settled = pass(at: 90_000)
     XCTAssertTrue(settled.ceilingKept)
     XCTAssertEqual(restricted(settled), [true, true, false, false])
+    XCTAssertNil(settled.throttled)
     hardware.refusing = false
 
     // Critical: the slowest point, and UserInitiated capped as well;
@@ -150,11 +168,22 @@ final class ThermalFrequencyTests: XCTestCase {
     XCTAssertEqual(machine.frequency(ofCPU: 4), 800)
     XCTAssertEqual(restricted(critical), [true, true, true, false])
 
-    // Cooling lifts the cap and the same load is served at full speed.
+    // Cooling lifts the caps: the Utility thread runs again, and with the
+    // whole load back the cluster is served at full speed.
     let cooled = pass(at: 40_000)
     XCTAssertEqual(cooled.band, .nominal)
-    XCTAssertEqual(machine.frequency(ofCPU: 4), 3_200)
     XCTAssertEqual(restricted(cooled), [false, false, false, false])
+    XCTAssertEqual(cooled.throttled?.complete, true)
+    XCTAssertEqual(utilityCPU(), 7)
+    // The governor follows the measured load, which was three CPUs of four
+    // while the thread was held; it is back at the fastest point within a
+    // few windows of full load.
+    var windows = 0
+    while machine.frequency(ofCPU: 4) != 3_200, windows < 32 {
+      XCTAssertEqual(pass(at: 40_000).band, .nominal)
+      windows += 1
+    }
+    XCTAssertEqual(machine.frequency(ofCPU: 4), 3_200)
 
     // The power service's own ceiling lowers a cool cluster too.
     thermal.setPolicyCeiling(1_600)
@@ -202,6 +231,7 @@ final class ThermalFrequencyTests: XCTestCase {
     var thermal = ClusterThermalFrequency(limits: limits, now: machine.counter())
     var hardware = HostedFrequencyHardware(machine: machine)
     var best = UInt64.max
+    var named: [Int] = []
     let clock = ContinuousClock()
     try samples.withUnsafeMutableBufferPointer { samples in
       try table.withUnsafeBufferPointer { points in
@@ -214,16 +244,23 @@ final class ThermalFrequencyTests: XCTestCase {
               band: bands[round % 4], zoneCount: 1, skinZoneCount: 0, staleCount: 0,
               complete: true)
             let now = machine.counter()
+            named.removeAll(keepingCapacity: true)
             let began = clock.now
             let step = thermal.pass(
               coordinator: coordinator, cluster: 0, now: now, evaluation: evaluation,
               utilizationSamples: samples, workIntervalPpb: 0, points: points,
-              boostPolicy: boost, hardware: &hardware)
+              boostPolicy: boost, hardware: &hardware, reschedule: { named.append($0) })
             let took = clock.now - began
             guard step.ceilingKept else { throw XCTSkip("the pass did not keep its ceiling") }
             let ns = UInt64(took.components.seconds) * 1_000_000_000
               + UInt64(took.components.attoseconds / 1_000_000_000)
             best = min(best, ns)
+            // The band changes every pass and three of four changes change
+            // the caps; the CPUs named then choose again, as they would on
+            // their reschedule interrupt.
+            for cpu in named {
+              machine.run(cpu: cpu) { _ = queues.hearts[cpu].dispatch(now: machine.counter()) }
+            }
           }
         }
       }

@@ -350,18 +350,39 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Install the thermal class caps and redispatch immediately. A running
   /// thread whose effective class exhausted or lost its cap is switched out
   /// under the same accounting-save-restore ordering as every other switch.
+  /// Inside a kernel floating-point bracket the caps are installed all the
+  /// same and the selection waits for the outermost leave, as a wake-up's
+  /// does: the caps move no thread's accounting, and a CPU that refused them
+  /// would run uncapped for as long as its composer does not ask again
+  /// (TS-124). Nil is an invalid policy or a time before the queue's.
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func applyThermalThrottlePolicy(
     _ policy: ThermalThrottlePolicy?, now: UInt64
   ) -> SchedulerSwitch? {
-    guard kernelFPDepth == 0 else { return nil }
-    let old = cpu.running
-    let oldCharging = cpu.charging
     guard cpu.setThermalThrottlePolicy(policy, now: now) else { return nil }
-    let next = cpu.select(now: now)
-    return performSwitch(from: old, charging: oldCharging, to: next, at: now)
+    return dispatch(now: now)
   }
+
+  /// Install the thermal class caps on the run queue without choosing again:
+  /// the form for a CPU other than the one this heart runs on, whose
+  /// registers only it can switch. True means the caps differ from those
+  /// enforced before, so the CPU has to be sent the reschedule interrupt and
+  /// `dispatch` there; false means the queue already enforced them and its
+  /// window is kept. Nil is an invalid policy or a time before the queue's
+  /// (TS-124).
+  @_semantics("tarwin.context.any")
+  public mutating func stateThermalThrottlePolicy(
+    _ policy: ThermalThrottlePolicy?, now: UInt64
+  ) -> Bool? {
+    let differs = cpu.thermalThrottlePolicy != policy
+    guard cpu.setThermalThrottlePolicy(policy, now: now) else { return nil }
+    return differs
+  }
+
+  /// The thermal class caps this CPU's run queue enforces, nil for none.
+  @_semantics("tarwin.context.any")
+  public var thermalThrottlePolicy: ThermalThrottlePolicy? { cpu.thermalThrottlePolicy }
 
   /// Mark a thread stopped at its user-return boundary and redispatch. The
   /// job/first-entry composer calls this only after its own freeze gate has

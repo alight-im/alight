@@ -76,6 +76,7 @@ services, drivers, tools and apps.
 | `tarwin/drivers/i2c-hid/` | The generic HID over I2C class driver (touchpads, touch screens, keyboards behind `PNP0C50` / `hid-over-i2c`) on the input driver, the `I2C` family (`I2CBus`) for device and controller drivers, and `I2CHIDSimulation`, a transaction-level Swift model of such a device for simulation tests and fuzzing |
 | `tarwin/drivers/i2c-designware/` | The Synopsys DesignWare I2C controller driver (ACPI, device-tree and Intel chipset PCI functions), which provides the `I2C` family, and `DesignWareI2CSimulation`, a register-level Swift model of the controller and devices on its wire for simulation tests |
 | `tarwin/drivers/gpio/` | The `GPIO` family (`GPIOBus`: lines and their interrupts, for controller and device drivers), the ARM PL061 GPIO controller driver, which provides it, and `PL061Simulation`, a register-level Swift model of the controller and its pins, held to QEMU's by the tests |
+| `tarwin/drivers/acpi-ec/` | The ACPI embedded controller driver (`PNP0C09`: the laptop microcontroller behind battery, lid, fan and hot-key firmware methods), its `EmbeddedController` family, `EmbeddedControllerFirmware`, which gives the platform's AML interpreter the controller's operation regions and runs `_REG` and the `_Qxx` event methods, and `EmbeddedControllerSimulation`, a register-level Swift model of a controller for simulation tests and fuzzing |
 
 ## Command-line tools
 

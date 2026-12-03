@@ -180,7 +180,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   @_semantics("tarwin.context.any")
   public static var maximumCPUs: Int { 4_096 }
 
-  private let cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>
+  let cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>
   private var clusterHeads = InlineArray<4096, UInt16>(repeating: .max)
   private var nextInCluster = InlineArray<4096, UInt16>(repeating: .max)
   public private(set) var hasEfficiencyCores: Bool
@@ -402,14 +402,14 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   }
 
   @_semantics("tarwin.context.any")
-  private func firstCPU(inCluster cluster: UInt32) -> Int? {
+  func firstCPU(inCluster cluster: UInt32) -> Int? {
     guard cluster < UInt32(Self.maximumCPUs) else { return nil }
     let first = clusterHeads[Int(cluster)]
     return first == .max ? nil : Int(first)
   }
 
   @_semantics("tarwin.context.any")
-  private func cpuAfterInCluster(_ index: Int) -> Int? {
+  func cpuAfterInCluster(_ index: Int) -> Int? {
     let next = nextInCluster[index]
     return next == .max ? nil : Int(next)
   }

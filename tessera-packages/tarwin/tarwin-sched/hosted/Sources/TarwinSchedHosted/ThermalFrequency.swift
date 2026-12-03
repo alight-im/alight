@@ -7,7 +7,8 @@ import TarwinSched
 // chooses an operating point under a ceiling and asks the frequency
 // hardware for it. This joins the two: the power governor's actuator is
 // the scheduler's ceiling, and the frequency pass is the one place the
-// hardware is asked.
+// hardware is asked. The class caps that follow the frequency cap in the
+// rule's order are given to the cluster's run queues in the same pass.
 
 /// What one thermal frequency pass decided for a cluster.
 public struct ClusterThermalFrequencyStep: Equatable {
@@ -25,6 +26,9 @@ public struct ClusterThermalFrequencyStep: Equatable {
   /// band, or of the next step of section 26.4 rule 1's order when the
   /// frequency cap could not be kept.
   public let throttle: ThermalThrottlePolicy
+  /// What giving `throttle` to the cluster's run queues did; nil when every
+  /// run queue of the cluster already enforced it and none was asked.
+  public let throttled: SchedulerClusterThrottleStep?
 }
 
 /// One cluster's thermal limits, power governor and frequency state.
@@ -33,6 +37,9 @@ public struct ClusterThermalFrequency: ~Copyable {
   public let limits: ClusterThermalLimits
   public private(set) var governor: ClusterGovernor
   public private(set) var control = ClusterFrequencyControl()
+  /// The class caps every run queue of the cluster was last given, nil
+  /// until a pass has given all of them the same.
+  public private(set) var enforcedThrottle: ThermalThrottlePolicy?
 
   public init(limits: ClusterThermalLimits, now: UInt64) {
     self.limits = limits
@@ -59,14 +66,23 @@ public struct ClusterThermalFrequency: ~Copyable {
 
   /// One pass: the zones' evaluation sets the band and with it the
   /// ceiling, and the scheduler's frequency pass selects under that
-  /// ceiling and asks `hardware`. An incomplete evaluation is Critical, as
-  /// the power governor has it.
+  /// ceiling and asks `hardware`; the class caps that go with the outcome
+  /// are then installed on every run queue of the cluster. A CPU whose
+  /// caps changed is passed to `reschedule`, for the caller to send it the
+  /// reschedule interrupt, on which it chooses again. An incomplete
+  /// evaluation is Critical, as the power governor has it.
+  ///
+  /// The run queues are asked only when the caps differ from those all of
+  /// them were last given, so a pass that changes nothing costs the
+  /// frequency pass alone; a run queue that refused (its time is ahead of
+  /// `now`) is asked again by the next pass.
   public mutating func pass<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
     coordinator: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32, now: UInt64,
     evaluation: ThermalZoneEvaluation,
     utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
     workIntervalPpb: UInt32, points: UnsafeBufferPointer<FrequencyPoint>,
-    boostPolicy: FrequencyBoostPolicy, hardware: inout Hardware
+    boostPolicy: FrequencyBoostPolicy, hardware: inout Hardware,
+    reschedule: (_ cpu: Int) -> Void
   ) -> ClusterThermalFrequencyStep {
     // The governor's actuator here is the ceiling itself, which cannot
     // refuse; whether the hardware follows is judged from the pass below.
@@ -89,8 +105,15 @@ public struct ClusterThermalFrequency: ~Copyable {
     }
     let band = governor.band
     let throttleBand = kept ? band : Self.nextStep(after: band)
+    let throttle = thermalThrottlePolicy(for: throttleBand, limits: limits)
+    var throttled: SchedulerClusterThrottleStep?
+    if enforcedThrottle != throttle {
+      throttled = coordinator.applyThermalThrottle(
+        cluster: cluster, policy: throttle, now: now, reschedule: reschedule)
+      enforcedThrottle = throttled?.complete == true ? throttle : nil
+    }
     return ClusterThermalFrequencyStep(
       band: band, ceilingHz: ceiling, frequency: step, ceilingKept: kept,
-      throttle: thermalThrottlePolicy(for: throttleBand, limits: limits))
+      throttle: throttle, throttled: throttled)
   }
 }

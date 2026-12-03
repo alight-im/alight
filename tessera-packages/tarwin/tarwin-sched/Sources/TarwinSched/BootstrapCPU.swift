@@ -700,18 +700,34 @@ public struct BootstrapCPU: ~Copyable {
     return thermalService[Int(qos)] < limit
   }
 
+  /// The thermal class caps this run queue enforces, nil for none.
+  @_semantics("tarwin.context.any")
+  public var thermalThrottlePolicy: ThermalThrottlePolicy? { thermalPolicy }
+
   /// Install the CPU-time caps selected by the thermal composer. Installing
-  /// a policy starts a fresh accounting window; the composer owns the thermal
-  /// state machine and cadence, while the run queue owns enforcement.
+  /// a policy with a different window, or one where there was none, starts
+  /// a fresh accounting window; the composer owns
+  /// the thermal state machine and cadence, while the run queue owns
+  /// enforcement. The policy already installed is kept with its window and
+  /// the service counted in it, so a composer that states the caps on every
+  /// pass, more often than the window, does not hand each capped class a
+  /// fresh allowance per pass (TS-124).
   @_semantics("tarwin.context.any")
   public mutating func setThermalThrottlePolicy(
     _ policy: ThermalThrottlePolicy?, now: UInt64
   ) -> Bool {
     if let policy, !policy.isValid { return false }
     guard account(now) else { return false }
+    if policy == thermalPolicy { return true }
+    // Caps over the same window as the ones they replace are held against
+    // the service already counted in it: a cluster that goes from Serious
+    // to Critical tightens the allowance and does not renew it.
+    let sameWindow = policy != nil && policy?.windowNS == thermalPolicy?.windowNS
     thermalPolicy = policy
-    thermalWindowStart = now
-    resetThermalService()
+    if !sameWindow {
+      thermalWindowStart = now
+      resetThermalService()
+    }
     return true
   }
 
