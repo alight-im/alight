@@ -35,6 +35,16 @@ public protocol ClockSlot: Sendable {
   func ports(_ slot: DeviceSlotHandle) -> Result<ClockPortBlock, DriverError>
   /// The slot's wired interrupt, unbound; nil when the device has none.
   func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError>
+  /// The control methods of the slot's device, for a clock firmware keeps.
+  func firmware(_ slot: DeviceSlotHandle) -> Result<any ClockFirmware, DriverError>
+}
+
+extension ClockSlot {
+  /// A runtime for machines whose clocks are all hardware grants no
+  /// firmware.
+  public func firmware(_ slot: DeviceSlotHandle) -> Result<any ClockFirmware, DriverError> {
+    .failure(.unsupported("slot grants no firmware methods"))
+  }
 }
 
 /// The clock hardware this package drives, as a node's properties name it.
@@ -42,6 +52,7 @@ public enum ClockKind: String, Equatable, Sendable, CaseIterable {
   case pl031
   case goldfish
   case cmos
+  case timeAlarm
 
   /// The node's kind, from `dt.compatible` (most specific identity first) or
   /// `acpi.hid` and `acpi.cid`. A node naming none of them is not a clock of
@@ -59,10 +70,9 @@ public enum ClockKind: String, Equatable, Sendable, CaseIterable {
       if identity == PL031Clock.deviceTreeCompatible { self = .pl031; return }
       if identity == GoldfishClock.deviceTreeCompatible { self = .goldfish; return }
     }
-    for identity in strings("acpi.hid") + strings("acpi.cid")
-    where identity == MC146818Clock.acpiHardwareID {
-      self = .cmos
-      return
+    for identity in strings("acpi.hid") + strings("acpi.cid") {
+      if identity == MC146818Clock.acpiHardwareID { self = .cmos; return }
+      if identity == ACPITimeAlarmClock.acpiHardwareID { self = .timeAlarm; return }
     }
     return nil
   }
@@ -205,6 +215,10 @@ public final class RealTimeClockDeviceDriver: Driver {
         forms: [("acpi.hid", .scalar(.string(MC146818Clock.acpiHardwareID)))], score: 500)!,
       MatchDictionary(
         forms: [("acpi.cid", .scalar(.string(MC146818Clock.acpiHardwareID)))], score: 400)!,
+      MatchDictionary(
+        forms: [("acpi.hid", .scalar(.string(ACPITimeAlarmClock.acpiHardwareID)))], score: 500)!,
+      MatchDictionary(
+        forms: [("acpi.cid", .scalar(.string(ACPITimeAlarmClock.acpiHardwareID)))], score: 400)!,
     ],
     familiesOffered: [RealTimeClockFamily.familyName], familiesUsed: [],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["alarm"]))
@@ -233,6 +247,8 @@ public final class RealTimeClockDeviceDriver: Driver {
     // identified and disarms whatever an earlier instance left armed: the
     // time service arms again when it reconnects (DeviceKit.md 8.5 rule 3).
     let clock: (any RealTimeClock)?
+    // A clock firmware keeps has no interrupt: its alarm is a notification.
+    var notifiedAlarm = false
     switch kind {
     case .pl031, .goldfish:
       switch slot.registers(handle) {
@@ -248,15 +264,30 @@ public final class RealTimeClockDeviceDriver: Driver {
           ports: block.ports, indexPort: block.indexPort, dataPort: block.dataPort,
           centuryRegister: block.centuryRegister)
       }
+    case .timeAlarm:
+      switch slot.firmware(handle) {
+      case .failure(let error): return .failure(error)
+      case .success(let firmware):
+        do throws(DriverError) {
+          let made = try ACPITimeAlarmClock(firmware: firmware)
+          notifiedAlarm = made.hasAlarm
+          clock = made
+        } catch { return .failure(error) }
+      }
     }
     guard let clock else { return .failure(.deviceNotResponding) }
 
     let interrupt: InterruptSource?
-    switch slot.interrupt(handle) {
-    case .failure(let error): return .failure(error)
-    case .success(let source): interrupt = source
+    if kind == .timeAlarm {
+      interrupt = nil
+    } else {
+      switch slot.interrupt(handle) {
+      case .failure(let error): return .failure(error)
+      case .success(let source): interrupt = source
+      }
     }
-    let endpoint = RealTimeClockEndpoint(clock: clock, alarmCapable: interrupt != nil)
+    let alarmCapable = interrupt != nil || notifiedAlarm
+    let endpoint = RealTimeClockEndpoint(clock: clock, alarmCapable: alarmCapable)
     // The endpoint exists before the interrupt can be delivered, and the
     // driver is published as running before the family is, so neither an
     // early interrupt nor an early client finds half a driver.
@@ -268,7 +299,7 @@ public final class RealTimeClockDeviceDriver: Driver {
       running.withLock { $0 = nil }
       return .failure(error)
     }
-    context.setProperty(key: "power.wakeCapable", value: .bool(interrupt != nil))
+    context.setProperty(key: "power.wakeCapable", value: .bool(alarmCapable))
     switch context.register(node: nodeHandle, implementation: endpoint, as: RealTimeClockFamily.self)
     {
     case .failure(let error):
@@ -299,6 +330,27 @@ public final class RealTimeClockDeviceDriver: Driver {
     if case .failure(let error) = interrupt.complete() {
       current.log.write(
         level: .error, category: "interrupt", message: "interrupt not completed: \(error)")
+    }
+  }
+
+  /// What firmware notified the clock's device of (`Notify (device, value)`),
+  /// carried here by whoever runs the platform's event methods. Only the
+  /// Time and Alarm device's wake notification means anything: its timers
+  /// are asked whether they expired, and the time service is told.
+  public func firmwareNotified(_ value: UInt64) {
+    guard let current = running.withLock({ $0 }), current.kind == .timeAlarm,
+      value == ACPITimeAlarmClock.wakeNotification
+    else { return }
+    serviceFirmwareAlarm(current)
+  }
+
+  private func serviceFirmwareAlarm(_ current: Running) {
+    switch current.endpoint.serviceInterrupt() {
+    case .success(let handler): handler?()
+    case .failure(.deviceRemoved): break
+    case .failure(let error):
+      current.log.write(
+        level: .error, category: "interrupt", message: "wake timers not read: \(error)")
     }
   }
 
@@ -342,7 +394,13 @@ public final class RealTimeClockDeviceDriver: Driver {
     guard current.endpoint.phase == .suspended else {
       return .failure(.invalidRequest("driver is not suspended"))
     }
-    return current.endpoint.move(to: .running, cancellingAlarm: false)
+    let result = current.endpoint.move(to: .running, cancellingAlarm: false)
+    // A timer that woke the machine has expired whether or not firmware's
+    // notification survived the sleep: ask, so the alarm is never missed.
+    if case .success = result, current.kind == .timeAlarm, current.endpoint.alarmCapable {
+      serviceFirmwareAlarm(current)
+    }
+    return result
   }
 
   public func prepareForRemoval() async -> Result<Void, DriverError> {

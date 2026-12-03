@@ -3,7 +3,10 @@ import PackageDescription
 
 let package = Package(
   name: "PlatformDevices", platforms: [.macOS(.v26)],
-  products: [.library(name: "PlatformDevices", targets: ["PlatformDevices"])],
+  products: [
+    .library(name: "PlatformDevices", targets: ["PlatformDevices"]),
+    .library(name: "PlatformClocks", targets: ["PlatformClocks"]),
+  ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../rtc"), .package(path: "../../kcore"),
   ],
@@ -11,10 +14,16 @@ let package = Package(
     .target(
       name: "PlatformDevices",
       dependencies: [.product(name: "TarwinDeviceKit", package: "tarwin-device")]),
+    .target(
+      name: "PlatformClocks",
+      dependencies: [
+        "PlatformDevices", .product(name: "RealTimeClockDriver", package: "rtc"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+      ]),
     .testTarget(
       name: "PlatformDevicesTests",
       dependencies: [
-        "PlatformDevices", .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        "PlatformDevices", "PlatformClocks", .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "RealTimeClockDriver", package: "rtc"),
         // The kernel's own enumeration, for parity with this package's.
         .product(name: "TarwinFirmware", package: "tarwin-device"),
