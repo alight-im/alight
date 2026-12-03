@@ -65,6 +65,16 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
     case ended(HostedRemovableServerWorkerEnd)
   }
 
+  /// The outcome of an administrative eject request. `withdrawn` carries a
+  /// terminal `.ejected` or `.ejectFailed` worker end; `busy` means a request
+  /// whose reply has not been consumed still belongs to the client, so no
+  /// eject began; `unavailable` means there is no running server to eject.
+  public enum EjectOutcome: Equatable {
+    case withdrawn(EndedServer)
+    case busy
+    case unavailable
+  }
+
   /// Ring memory plus the client halves for one mount incarnation. The
   /// server halves have already moved into the server owned by `worker`.
   /// Keeping memory, endpoints and worker in one object is the lifetime
@@ -76,6 +86,10 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
     var clientRequests: RingEndpoint?
     var clientReplies: RingEndpoint?
     var worker: HostedRemovableServerWorker?
+    /// Successful pushes whose successful reply pops have not happened yet.
+    /// Because every access is serialized and the server is FIFO, zero is the
+    /// exact admission boundary at which an administrative eject can begin.
+    var unansweredRequests: UInt64 = 0
 
     init(
       volume: HostedRemovableVolume,
@@ -251,6 +265,7 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
       return nil
     }
     let step = allocation.clientRequests?.push(record)
+    if case .transferred? = step { allocation.unansweredRequests += 1 }
     allocation.worker?.wake()
     lock.unlock()
     return step
@@ -272,9 +287,51 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
       return nil
     }
     let step = allocation.clientReplies?.pop(into: &record)
+    if case .transferred? = step, allocation.unansweredRequests > 0 {
+      allocation.unansweredRequests -= 1
+    }
     allocation.worker?.wake()
     lock.unlock()
     return step
+  }
+
+  /// Administratively eject one running ordinal. Admission closes inside the
+  /// composition lock before the worker is asked to drain; the worker then
+  /// serves everything already committed to its request ring, waits through
+  /// reply-ring backpressure, synchronizes the volume and destroys the server.
+  /// Because this composition tracks every successful push and reply pop, a
+  /// client with an unconsumed reply receives `.busy` and no eject begins.
+  /// The lock is held across the synchronous media flush, just as it is held
+  /// across surprise-removal withdrawal, so no client or hotplug operation can
+  /// interleave with the terminal ownership transfer. A failed sync is still
+  /// terminal and is distinguished by the returned end.
+  public func eject(ordinal: UInt64) -> EjectOutcome {
+    lock.lock()
+    guard let allocation = active[ordinal], allocation.worker?.end == nil else {
+      lock.unlock()
+      return .unavailable
+    }
+    guard allocation.unansweredRequests == 0 else {
+      lock.unlock()
+      return .busy
+    }
+    guard let worker = allocation.worker else {
+      lock.unlock()
+      return .unavailable
+    }
+    worker.eject()
+    guard let end = worker.end, end == .ejected || end == .ejectFailed,
+      let tracked = supervisor?.activeLaunches.first(where: { $0.ordinal == ordinal }),
+      supervisor?.withdrawAfterSynchronousStop(
+        incarnation: tracked.incarnation, ordinal: ordinal) != nil
+    else {
+      lock.unlock()
+      return .unavailable
+    }
+    active.removeValue(forKey: ordinal)
+    allocation.stop()
+    lock.unlock()
+    return .withdrawn(EndedServer(launch: tracked, end: end))
   }
 
   /// Withdraw one ordinal whose worker has already terminated. Nil means the
