@@ -8,10 +8,12 @@ let package = Package(
     .library(name: "TarwinImage", targets: ["TarwinImage"]),
     .library(name: "TarwinImageLink", targets: ["TarwinImageLink"]),
     .executable(name: "tarwin-image-link", targets: ["tarwin-image-link"]),
+    .executable(name: "tarwin-image-stage", targets: ["tarwin-image-stage"]),
   ],
   dependencies: [
     .package(path: "../tarwin-loader"),
     .package(path: "../tarboot"),
+    .package(path: "../tarwin-boot"),
   ],
   targets: [
     // Kernel-linkable: no allocation, no Foundation. Compiled into the kernel
@@ -23,6 +25,15 @@ let package = Package(
       name: "TarwinImageLink",
       dependencies: ["TarwinImage", .product(name: "TarwinLoader", package: "tarwin-loader")]),
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),
+    // Hosted: stages a kernel image into a flat memory image the way tarboot
+    // hands it off, for booting a linked kernel under an emulator.
+    .executableTarget(
+      name: "tarwin-image-stage",
+      dependencies: [
+        "TarwinImage",
+        .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+      ]),
     .testTarget(
       name: "TarwinImageTests", dependencies: ["TarwinImage"], path: "tests/TarwinImageTests"),
     .testTarget(

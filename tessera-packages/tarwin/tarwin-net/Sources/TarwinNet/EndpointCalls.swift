@@ -583,11 +583,46 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       // exercised for real: a fault or tear mid-operation surfaces as an
       // error completion, exactly like a pin invalidation would.
       let box = SendSpans(spans: spans)
+      // Sends of large buffers transmit from the caller's pages (§21.2): a
+      // span at or above the threshold is handed to the stream as a range,
+      // and the operation completes once the peer acknowledged every byte,
+      // because retransmission reads the same pages.
+      let referenced = ReferencedStreamSends()
+      let canReference = ctx.canPinTransmit || ctx.canPinContiguousTransmit
       worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
+          // The caller's memory is no longer promised. The stream copies the
+          // bytes it already accepted and still needs.
+          for token in referenced.outstanding { worker.withdrawStreamSource(token, endpoint: koid) }
+          referenced.outstanding.removeAll()
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { now in
         while let span = box.spans.first {
+          if canReference, span.length >= worker.streamReferenceThreshold {
+            let base = span.address
+            let slot = ReferencedStreamToken()
+            let token = worker.sendStreamReferenced(
+              koid, bytes: span.length, at: now,
+              source: StreamSendSource(
+                read: { ctx.copyIn(address: base + UInt64($0), bytes: $1) },
+                checksum: { ctx.checksumIn(address: base + UInt64($0), bytes: $1) },
+                pin: { header, offset, count in
+                  ctx.pinTransmit(
+                    header: header, spans: [(address: base + UInt64(offset), length: count)])
+                },
+                releasePin: { ctx.releaseTransmit(pin: $0) },
+                released: { delivered in
+                  if let token = slot.token { referenced.outstanding.remove(token) }
+                  slot.finished = true
+                  if !delivered { referenced.abandoned = true }
+                }))
+            if let token {
+              slot.token = token
+              if !slot.finished { referenced.outstanding.insert(token) }
+              box.spans.removeFirst()
+              continue
+            }
+          }
           guard let bytes = ctx.copyIn(address: span.address, bytes: span.length) else {
             ctx.postCompletion(
               port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
@@ -603,10 +638,25 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           }
         }
         _ = worker.serviceStream(koid, at: now)
-        if box.spans.isEmpty {
+        if box.spans.isEmpty, referenced.outstanding.isEmpty, !referenced.abandoned {
           ctx.postCompletion(port: port, key: key, error: 0, result0: total, result1: 0, aux: 0)
           return true
         }
+        if referenced.abandoned {
+          // The connection gave referenced bytes up before the peer
+          // acknowledged them: it was reset, timed out or torn down.
+          for token in referenced.outstanding { worker.withdrawStreamSource(token, endpoint: koid) }
+          referenced.outstanding.removeAll()
+          let code: UInt32
+          switch worker.streamState(koid) {
+          case .reset, .timedOut: code = 61
+          default: code = 27
+          }
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
+          return true
+        }
+        if box.spans.isEmpty { return false }
         switch worker.streamState(koid) {
         case .reset, .timedOut:
           ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
@@ -1570,6 +1620,19 @@ private struct ManyInbox {
 /// In-flight send spans: the poll closure is escaping, so the unconsumed
 /// vector suffix lives in a box it can mutate across passes. The operation
 /// holds references, not bytes — the pin-path shape.
+/// Referenced ranges of one stream send that the stream still holds.
+final class ReferencedStreamSends {
+  var outstanding: Set<UInt64> = []
+  /// The connection released a range without delivering it.
+  var abandoned = false
+}
+/// The token of one referenced range. Release can run inside the call that
+/// hands the range over, before the token is known.
+final class ReferencedStreamToken {
+  var token: UInt64?
+  var finished = false
+}
+
 final class SendSpans {
   var spans: [(address: UInt64, length: Int)]
   init(spans: [(address: UInt64, length: Int)]) {

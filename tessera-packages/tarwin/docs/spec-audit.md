@@ -383,6 +383,8 @@ The goals are measured by section 34.2; see §34.
   `tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift` (NET-027); filters
   run on the packet-filter hook chain (NET-026); endpoint group membership
   drives IGMP/MLD reports through the worker (NET-028).
+- §21.2 zero-copy stream send: large stream spans transmit from pinned
+  caller memory `tarwin-net/Sources/TarwinNet/StreamZeroCopy.swift` (NET-029).
 - Gaps: the hosted composition does not yet supply
   `EndpointCallContext.callerApplication()`, so its endpoints are all
   application 0; §21.6 targets are unmeasured.

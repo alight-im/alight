@@ -23,7 +23,7 @@ private struct TestEncoding: KernelTableEncoding {
 
 private func format(_ architecture: KernelImageArchitecture) -> KernelTableFormat {
   architecture == .aarch64
-    ? KernelTableFormat(pageShift: 14, indexBits: 11, levels: 3, largestLeafLevel: 1)!
+    ? KernelTableFormat(pageShift: 14, indexBits: 11, levels: 4, largestLeafLevel: 1, rootIndexBits: 1)!
     : KernelTableFormat(pageShift: 12, indexBits: 9, levels: 4, largestLeafLevel: 2)!
 }
 
@@ -82,6 +82,33 @@ private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
     }
   }
 
+  @Test func anImageWithoutAClassOfDataMapsTheRest() {
+    for architecture in architectures {
+      let page = architecture.pageBytes
+      // No read-only and no relocated read-only data: code, then data.
+      let extents = KernelImageExtents(
+        architecture: architecture, codeStart: page, codeEnd: 9 * page, readOnlyEnd: 9 * page,
+        relocatedEnd: 9 * page, imageEnd: 20 * page)!
+      let map = KernelImageMap(
+        extents: extents, virtualBase: kernelImagePosition(architecture, index: 5)!,
+        physicalBase: 0x8020_0000)!
+      withTables(architecture, pages: 16) { tables in
+        let root = tables.allocateTable()!
+        do { let checked = tables.mapImage(root: root, map, identity: false); #expect(checked) }
+        var rva = page
+        while rva < extents.imageEnd {
+          let virtual = map.virtualBase + rva
+          let found = tables.walk(root: root, virtual: virtual)
+          #expect(found != nil)
+          if let found {
+            do { let checked = tables.encoding.protection(found.entry) == map.protection(at: virtual); #expect(checked) }
+          }
+          rva += page
+        }
+      }
+    }
+  }
+
   @Test func nothingMappedIsBothWritableAndExecutable() {
     for architecture in architectures {
       let map = image(architecture, position: 5)
@@ -102,9 +129,44 @@ private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
         let code = map.mapping(0)!
         let low = tables.walk(root: root, virtual: code.physicalAddress)
         do { let checked = low.map { tables.encoding.protection($0.entry) } == .code; #expect(checked) }
-        do { let checked = tables.clearRoot(root, covering: code.physicalAddress); #expect(checked) }
+        do { let checked = tables.clearRoot(root, covering: map.physicalBase, bytes: map.extents.imageEnd); #expect(checked) }
         do { let checked = tables.walk(root: root, virtual: code.physicalAddress) == nil; #expect(checked) }
         do { let checked = tables.walk(root: root, virtual: code.virtualAddress) != nil; #expect(checked) }
+      }
+    }
+  }
+
+  @Test func anAdoptedPoolContinuesTheSameTablesThroughAnotherAddress() {
+    for architecture in architectures {
+      let map = image(architecture, position: 31)
+      let encoding = TestEncoding(format: format(architecture))
+      let bytes = 24 * Int(encoding.format.pageBytes)
+      let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+      defer { storage.deallocate() }
+      var first = KernelBootTables(encoding: encoding, storage: storage, physical: 0x4000_0000)!
+      let root = first.allocateTable()!
+      do { let ok = first.mapImage(root: root, map, identity: false); #expect(ok) }
+      let used = first.usedPages
+      // The same pool seen through a second mapping of its memory.
+      let alias = UnsafeMutableRawBufferPointer(start: storage.baseAddress, count: bytes)
+      var second = KernelBootTables(
+        encoding: encoding, adopting: alias, physical: 0x4000_0000, usedPages: used)!
+      let code = map.mapping(0)!
+      #expect(second.walk(root: root, virtual: code.virtualAddress) != nil)
+      let direct = kernelStartupWindow(.directMap).lowerBound
+      do {
+        let ok = second.map(
+          root: root, virtual: direct, physical: 0, bytes: encoding.format.span(1),
+          protection: .data)
+        #expect(ok)
+      }
+      #expect(second.usedPages > used)
+      #expect(second.walk(root: root, virtual: code.virtualAddress) != nil)
+      // More live tables than the pool holds is not a pool.
+      if KernelBootTables(
+        encoding: encoding, adopting: alias, physical: 0x4000_0000, usedPages: 25) != nil
+      {
+        Issue.record("adopted an impossible pool")
       }
     }
   }
