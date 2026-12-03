@@ -131,6 +131,56 @@ for sectors in [256, 16_384] {
   }
 }
 
+// PCR 12 measurement of a boot set through TarwinBoot's measured-root
+// operation: per byte at 1 MiB and 64 MiB, against a TPM model that answers
+// at once, so the figure is the kernel's own hashing, replay and log work.
+struct BenchTpm: TpmPort {
+  var buffer = [UInt8](repeating: 0, count: 128)
+  var pcr = [UInt8](repeating: 0, count: 32)
+  func byteCount() -> UInt64 { UInt64(buffer.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { buffer[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { buffer[Int(offset)] = value }
+  mutating func submit(_ size: UInt64) -> UInt64 {
+    var reply: [UInt8]
+    if buffer[9] == 0x7e {
+      reply =
+        [128, 1, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 11, 3, 0, buffer[18], 0]
+        + [0, 0, 0, 1, 0, 32] + pcr
+    } else {
+      let joined = pcr + Array(buffer[33..<65])
+      var next = [UInt8](repeating: 0, count: 32)
+      next.withUnsafeMutableBytes { out in
+        joined.withUnsafeBytes { SHA256.hash($0) }.write(into: out, at: 0)
+      }
+      pcr = next
+      reply = [128, 2, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    }
+    buffer.replaceSubrange(0..<reply.count, with: reply)
+    return UInt64(reply.count)
+  }
+}
+
+let eventLog = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+let specEvent =
+  Array("Spec ID Event03".utf8) + [0] + [0, 0, 0, 0, 0, 2, 0, 2, 1, 0, 0, 0, 11, 0, 32, 0, 0]
+var logHeader = [UInt8](repeating: 0, count: 32)
+logHeader[4] = 3
+logHeader[28] = UInt8(specEvent.count)
+logHeader += specEvent
+for megabytes in [1, 64] {
+  let bootSet = [UInt8](repeating: 0x3c, count: megabytes << 20)
+  let hash = bootSet.withUnsafeBytes { SHA256.hash($0) }
+  measure("pcr 12 measure \(megabytes) MiB boot set", units: bootSet.count, unit: "byte") {
+    eventLog.initializeMemory(as: UInt8.self, repeating: 0)
+    eventLog.copyBytes(from: logHeader)
+    var measurements = UpdateMeasurements(
+      port: BenchTpm(), log: eventLog, used: UInt64(logHeader.count),
+      initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0))
+    precondition(bootSet.withUnsafeBytes { measurements.extendPCR12(bootSet: $0, digest: hash) })
+    return measurements.logUsed
+  }
+}
+
 // Boot block admission against a full 52-train window.
 let history = trains(52)
 let window = history.withUnsafeBufferPointer { TrainWindow(history: $0)! }

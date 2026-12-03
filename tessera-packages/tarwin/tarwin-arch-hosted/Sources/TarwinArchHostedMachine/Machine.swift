@@ -138,6 +138,7 @@ public final class HostedMachine: @unchecked Sendable {
   private let stopOwner = KernelAtomicUInt64(0)
   private let spurious = KernelAtomicUInt64(0)
   private let spaceIdentities = KernelAtomicUInt64(0)
+  let watchdog = HostedWatchdogState()
   let frameTable = HostedFrameTable()
   func nextSpaceIdentity() -> UInt64 { spaceIdentities.wrappingAddAcquire(1).newValue }
 
@@ -516,6 +517,9 @@ public final class HostedMachine: @unchecked Sendable {
   private func park(_ cpu: HostedCPU) {
     cpu.monitor.lock()
     cpu.stopped = true
+    // A maskable request and a forced stop for the same halt are one stop.
+    cpu.ordinary.remove(Self.stopVector)
+    cpu.nonMaskable.remove(Self.stopVector)
     let calls = cpu.calls
     cpu.calls.removeAll(keepingCapacity: true)
     cpu.ordinary.remove(Self.remoteCallVector)
@@ -641,6 +645,52 @@ public final class HostedMachine: @unchecked Sendable {
     return true
   }
 
+  /// The first step of a panic's halt (section 30.1): sends the maskable
+  /// stop interrupt to every online CPU but `cpu` and returns without
+  /// waiting. A CPU with interrupts masked takes it only once it unmasks;
+  /// `forceStop` is for the ones that never do. The caller becomes the
+  /// machine's stopper, as with `stopOthers`; false when another already is.
+  @discardableResult
+  public func requestStop(excluding cpu: Int) -> Bool {
+    let identity = UInt64((current()?.index ?? cpuCount) + 1)
+    guard stopOwner.compareExchangeSeqCst(expected: 0, desired: identity).exchanged
+      || stopOwner.loadSeqCst() == identity
+    else { return false }
+    for target in cpus where target.index != cpu {
+      target.monitor.lock()
+      if target.online, !target.stopped {
+        target.ordinary.insert(Self.stopVector)
+        target.attention.storeSeqCst(1)
+        target.monitor.broadcast()
+      }
+      target.monitor.unlock()
+    }
+    return true
+  }
+
+  /// Sends the non-maskable stop to one CPU and returns without waiting:
+  /// the CPU stops at its next delivery point whatever its mask. Only the
+  /// machine's stopper may force a stop. True when the CPU is stopped or
+  /// will be; false for the caller's own CPU, an offline CPU, an invalid
+  /// index, or a caller that is not the stopper.
+  @discardableResult
+  public func forceStop(_ cpu: Int) -> Bool {
+    let me = current()
+    let identity = UInt64((me?.index ?? cpuCount) + 1)
+    guard stopOwner.loadSeqCst() == identity, cpu >= 0, cpu < cpuCount, cpu != me?.index else {
+      return false
+    }
+    let target = cpus[cpu]
+    target.monitor.lock()
+    defer { target.monitor.unlock() }
+    if target.stopped { return true }
+    guard target.online else { return false }
+    target.nonMaskable.insert(Self.stopVector)
+    target.attention.storeSeqCst(1)
+    target.monitor.broadcast()
+    return true
+  }
+
   /// Lets every stopped CPU continue and ends the stop. Only the CPU (or
   /// thread) that stopped the machine may release it.
   @discardableResult
@@ -654,6 +704,7 @@ public final class HostedMachine: @unchecked Sendable {
         cpu.monitor.broadcast()
       } else {
         // A stop that was posted but not yet taken is withdrawn.
+        cpu.ordinary.remove(Self.stopVector)
         cpu.nonMaskable.remove(Self.stopVector)
       }
       cpu.monitor.unlock()

@@ -16,13 +16,15 @@ is a generic protocol.
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |
 | `Sources/TarwinUpdate/SoftReboot.swift` | §29.3: the soft-reboot sequence and its boot information block. |
+| `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
 
 Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift` and `SoftReboot.swift`.
-`SoftRebootPlatform.extendPCR12` is satisfied by TarwinBoot's
-`measureSoftRebootBootSet`; slot state uses TarwinBoot's `ProtectedSlotStore`.
+`UpdateMeasurements` satisfies `SoftRebootPlatform.extendPCR12` and the measure
+step of `LiveActivationPlatform.mountMeasured` (TRFS's system mount) over
+TarwinBoot's `TpmPort`; slot state uses TarwinBoot's `ProtectedSlotStore`.
 `SectorMedia` has the member shapes of TRFS's `TrfsMedia`, so a block device
 that serves a TRFS volume serves `TrfsSlotVolumes` with an empty conformance;
 the tests run installation against the real `TrfsVolume`.
