@@ -196,9 +196,22 @@ the code it would run on hardware in its host tests:
   until `invalidate` and `invalidateDevice` have dropped them, and
   `staleTranslationCount` says whether any is left, which is what the
   kernel must have brought to zero before it reuses a page.
+- Memory tagging (sections 13.11 and 14.3): a `HostedTaggedMemory` is
+  host pages with a four-bit allocation tag for every 16 bytes, which the
+  kernel manages by offset (`setTags`, `tag(at:)`, `pointer(at:)`) and
+  keeps with a compressed or swapped page (`saveTags`, `restoreTags`, four
+  bits a granule). User pages mapped `.tagged` onto it are checked while
+  the CPU's `setUserTagChecking` mode is not `.disabled`: `userAccess` is
+  a user instruction's load or store, which faults on a mismatch or, for
+  an asymmetric write, goes ahead and is reported by
+  `takeAsynchronousTagFault`; `HostedUserCopy` refuses a mismatching
+  pointer like any bad address. `userStoreTags` and `userLoadTag` are the
+  user's tag instructions, `randomTag` the generator. `kernelAccess`
+  checks the kernel's own tagged pointers once `setKernelTagChecking` is
+  on; `takeTagFault` says what failed.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
-  host can guarantee; memory tagging is not offered, and host code itself
-  runs without a shadow stack.
+  host can guarantee; host code itself runs without tag checks and without
+  a shadow stack, so both are reported as not offered.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
 `UserCopyPrimitive`, `PlatformWatchdog`, the hardware members of `PanicPlatform`) are matched member for member without importing them,

@@ -448,3 +448,39 @@ private final class Guest {
   print("vmx in-kernel exit handling: \(late / UInt64(batch)) ns per replayed exit")
   #expect(late < early * 3)
 }
+
+@Test func vmxInterruptWhoseDeliveryAnExitCutShortIsDeliveredAgain() throws {
+  let guest = try Guest()
+  guest.wrmsr(0x1b, 0xfee0_0000 | 1 << 8 | 1 << 10 | 1 << 11)
+  guest.wrmsr(0x80f, 0x1ff)
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x6820] = 0x202
+    replay.stop(1)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  let accepted = guest.bus.deliver(address: 0xfee0_0000, data: 0x51) { _ in }
+  #expect(accepted)
+  // The host's interrupt arrives while the processor is delivering the
+  // guest's: the exit reports the guest's vector as not yet delivered.
+  guest.replay.script.append { replay, _ in
+    replay.stop(1)
+    replay.fields[0x4408] = 1 << 31 | 0x51
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  let entries = guest.replay.entries.suffix(2)
+  let first = try #require(entries.first), last = try #require(entries.last)
+  // The vector left the APIC once and reaches the guest on the next entry.
+  #expect(first.event == 1 << 31 | 0x51)
+  #expect(last.event == first.event)
+  #expect(guest.bus.apics[0].deliverable == nil)
+}

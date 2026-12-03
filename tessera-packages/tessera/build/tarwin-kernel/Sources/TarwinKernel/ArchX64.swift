@@ -107,7 +107,9 @@
     return true
   }
 
-  func archPrepareFirstThread(_ storage: BootStorage, entry: UInt64) -> (save: UInt64, restore: UInt64)? {
+  func archPrepareThread(
+    _ storage: BootStorage, entry: UInt64, stackTop: UInt64
+  ) -> (save: UInt64, restore: UInt64)? {
     let alignment = UInt64(X64MachineContextLayout.alignment)
     let each = (UInt64(X64MachineContextLayout.size) + alignment - 1) & ~(alignment - 1)
     let save = (storage.contexts + alignment - 1) & ~(alignment - 1)
@@ -115,10 +117,10 @@
     // Shadow stacks are not enabled in the boot window: no restore token.
     guard restore + each <= storage.contextsEnd,
       initializeX64MachineContext(
-        storage: save, stackTop: storage.threadStackTop, entry: entry, argument: 0,
+        storage: save, stackTop: stackTop, entry: entry, argument: 0,
         shadowToken: 0),
       initializeX64MachineContext(
-        storage: restore, stackTop: storage.threadStackTop, entry: entry, argument: 0,
+        storage: restore, stackTop: stackTop, entry: entry, argument: 0,
         shadowToken: 0)
     else { return nil }
     return (save, restore)
@@ -131,14 +133,16 @@
   /// The boot processor's descriptor tables, in the pages kernel.ld reserves:
   /// the control block, the GDT, its TSS and the two pseudo-descriptors in
   /// the first page, the 256-entry IDT in the second.
-  func archInstallTraps(_ storage: BootStorage) -> Bool {
-    let block = storage.cpu
+  func archInstallTraps(
+    block: UInt64, exceptionStackTop: UInt64, threadStackTop: UInt64, shadowStack: UInt64,
+    shadowStackTop: UInt64
+  ) -> Bool {
     let gdt = block + 256
     let gdtPointer = block + 512
     let idtPointer = block + 544
     let tss = block + 1024
     let idt = block + 4096
-    let top = storage.exceptionStackTop
+    let top = exceptionStackTop
     // A processor whose user-to-kernel speculation cannot be mitigated is
     // unsupported (Tarwin §5.1): it does not come up.
     guard let evidence = x64ReadSpeculationEvidence(),
@@ -153,7 +157,7 @@
       let idtWords = UnsafeMutablePointer<UInt64>(bitPattern: UInt(idt)),
       initializeX64PerCPUControlBlock(
         UnsafeMutableBufferPointer(start: blockWords, count: X64PerCPULayout.minimumSize / 8),
-        exceptionStackTop: top, syscallStackTop: storage.threadStackTop,
+        exceptionStackTop: top, syscallStackTop: threadStackTop,
         speculation: speculation.entry),
       // Every gate uses the per-CPU exception stack; the interrupt-stack
       // table names the same stack until dedicated ones exist.

@@ -1,4 +1,5 @@
 // §23 normal RAM, 4 KiB leaves, no large pages, A/D logging or MMIO leaves.
+// Guest rights are read (1) with write (2), execute (4) or both.
 // RV64 Sv48x4, AMD NPT (NXE active), and Intel EPT (WB, four-level walk).
 public enum GuestRadixFormat {
   case sv48x4, npt, ept
@@ -13,9 +14,9 @@ public enum GuestRadixFormat {
     switch self {
     case .sv48x4:
       // G-stage accesses are checked as U-mode. Set A/D in software.
-      return (pa >> 2) | 0x51 | (rights << 1) | (rights == 3 ? 0x80 : 0)
+      return (pa >> 2) | 0x51 | (rights << 1) | (rights & 2 != 0 ? 0x80 : 0)
     case .npt:
-      return pa | 5 | (rights == 3 ? 2 : 0) | (rights == 5 ? 0 : (1 << 63))
+      return pa | 5 | (rights & 2) | (rights & 4 != 0 ? 0 : (1 << 63))
     case .ept:
       return pa | rights | (6 << 3)
     }
@@ -76,7 +77,7 @@ public struct GuestRadixTables: ~Copyable {
     -> Bool
   {
     guard valid(ipa, bytes, format.ipaLimit), valid(pinnedPA, bytes, 1 << 48),
-      permissions == 1 || permissions == 3 || permissions == 5,
+      permissions == 1 || permissions == 3 || permissions == 5 || permissions == 7,
       pinnedPA + bytes <= rootPA || pinnedPA >= rootPA + UInt64(capacity * 4096)
     else { return false }
     let end = ipa + bytes

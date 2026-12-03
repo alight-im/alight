@@ -20,16 +20,16 @@ private let ramLength: UInt64 = 2 << 20
 
 /// One machine with 2 MiB of RAM at zero, `code` at its entry, and a boot
 /// vCPU in long mode that belongs to the calling thread.
-private final class Guest {
-  let gate: KvmCallGate
-  let hypervisor: TvmmNativeHypervisor<KvmCallGate>
+final class GateGuest<Gate: TvmmHostGate> {
+  let gate: Gate
+  let hypervisor: TvmmNativeHypervisor<Gate>
   let machine: UInt64
   let memory: UInt64
   let ram: UnsafeMutableRawBufferPointer
   let cpu: TvmmNativeCpu
 
-  init(code: [UInt8]) throws {
-    gate = try #require(KvmCallGate())
+  init(gate: Gate, code: [UInt8]) throws {
+    self.gate = gate
     hypervisor = TvmmNativeHypervisor(gate: gate)
     machine = try hypervisor.createMachine(
       TvmmMachineConfiguration(
@@ -76,6 +76,13 @@ private final class Guest {
       }
     }.get()
     return found
+  }
+}
+
+private typealias Guest = GateGuest<KvmCallGate>
+extension GateGuest where Gate == KvmCallGate {
+  convenience init(code: [UInt8]) throws {
+    try self.init(gate: try #require(KvmCallGate()), code: code)
   }
 }
 
@@ -264,8 +271,8 @@ func kvmGateExitRoundTripBenchmark() throws {
 
 // MARK: A Linux guest
 
-private let linuxKernel = ProcessInfo.processInfo.environment["TVMM_LINUX_KERNEL"]
-private let linuxInitrd = ProcessInfo.processInfo.environment["TVMM_LINUX_INITRD"]
+let linuxKernel = ProcessInfo.processInfo.environment["TVMM_LINUX_KERNEL"]
+let linuxInitrd = ProcessInfo.processInfo.environment["TVMM_LINUX_INITRD"]
 
 /// Boots Linux to user space on tvmm's machine: the kernel finds the
 /// virtio devices through ACPI and ECAM, the guest's init copies the disk's
@@ -276,6 +283,14 @@ private let linuxInitrd = ProcessInfo.processInfo.environment["TVMM_LINUX_INITRD
 @Test(
   .enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil), arguments: [1, 4])
 func linuxGuestBootsToUserSpaceUsesItsDevicesAndPowersOff(cpus: Int) throws {
+  try expectLinuxGuestBoots(cpus: cpus) { LinuxGuest.run($0) }
+}
+
+/// The guest scenario of `tests/linux-guest`, over whichever hypervisor
+/// `run` boots the configuration on.
+func expectLinuxGuestBoots(
+  cpus: Int, run: (LinuxGuestConfiguration) -> Result<TvmmMachineEnd, LinuxGuestError>
+) throws {
   let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
   let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
 
@@ -317,7 +332,7 @@ func linuxGuestBootsToUserSpaceUsesItsDevicesAndPowersOff(cpus: Int) throws {
   configuration.disks = [disk.path]
   configuration.consoleOutput = fromGuest[1]
   configuration.consoleInput = toGuest[0]
-  let end = LinuxGuest.run(configuration)
+  let end = run(configuration)
   close(fromGuest[1])
   reader.join()
   for descriptor in [fromGuest[0], toGuest[0], toGuest[1]] { close(descriptor) }

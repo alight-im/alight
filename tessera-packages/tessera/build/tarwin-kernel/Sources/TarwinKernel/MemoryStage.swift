@@ -1,0 +1,347 @@
+import TarwinBoot
+import TarwinImage
+import TarwinMM
+
+// The memory stage of the bootstrap (Tarwin §7.6, §8.3, §13.2, §13.14).
+//
+// The established stage runs on storage inside the image: a fixed pool of
+// table pages, one stack pair and one control block that kernel.ld reserves.
+// This stage hands physical memory to the page allocator and moves the boot
+// processor onto storage in the separately randomized startup ranges:
+//
+//   frames        the TBIB memory map, validated and carved into the page
+//                 allocator's leaves; only memory the map calls usable, and
+//                 never the image, the block, the map or the boot set.
+//   layout        the kernel half's regions (direct map, allocator, per-CPU
+//                 areas, kernel stacks, code) recorded as the authority later
+//                 mappings are checked against.
+//   stacks        the first thread's stack and the boot processor's exception
+//                 stack in the kernel-stacks range, each below an unmapped
+//                 guard page.
+//   control block the boot processor's per-CPU block in the per-CPU range.
+//
+// The metadata all of this needs is taken from the tail of the largest usable
+// extent before the allocator ever sees it, and reached through the direct
+// map.
+
+/// The kernel's memory authorities, established once by the memory stage.
+/// The value lives in memory taken from the map and is reached only through
+/// `withKernelMemory`; the caller serializes access.
+struct KernelMemory: ~Copyable {
+  /// Physical frames, per processor.
+  var frames: PerCPUBuddySet
+  /// Regions of the kernel half.
+  var regions: KernelAddressLayout
+  /// Live kernel stack extents.
+  var stacks: KernelStackTable
+  /// What the map handed to the allocator.
+  let inventory: PhysicalMemoryInventory
+  /// Processors the per-CPU structures are sized for.
+  let processorCount: Int
+}
+
+/// Processors the memory structures are sized for. Processor enumeration is
+/// not composed yet, so the structures cover the one processor that runs.
+let composedProcessorCount = 1
+
+/// Address space each processor owns in the per-CPU range and bytes of it
+/// that are mapped: the control block the architecture package lays out
+/// (with its descriptor tables on x64), in the pages kernel.ld also reserves
+/// for the bootstrap's own copy.
+private let perCPUSlotBytes: UInt64 = startupPerCPUBytes / 4096
+private let perCPUBlockPages: UInt64 = 3
+
+/// Kernel stack slots provisioned per processor before the scheduler owns
+/// stack creation: a thread stack, an exception stack and an interrupt
+/// stack, twice over so retiring extents never exhaust the table.
+private let stackSlotsPerProcessor = 6
+private let kernelRegionSlots = 16
+
+/// Bump carving of the metadata extent, through the direct map.
+private struct MetadataCarver {
+  var next: UInt64
+  let end: UInt64
+
+  static func bytes<T: ~Copyable>(_ type: T.Type, count: Int) -> UInt64 {
+    UInt64(MemoryLayout<T>.stride) * UInt64(count) + UInt64(MemoryLayout<T>.alignment)
+  }
+
+  mutating func take<T: ~Copyable>(_ type: T.Type, count: Int) -> UnsafeMutableBufferPointer<T>? {
+    let alignment = UInt64(MemoryLayout<T>.alignment)
+    let start = (next + alignment - 1) & ~(alignment - 1)
+    let bytes = UInt64(MemoryLayout<T>.stride) * UInt64(count)
+    guard count > 0, start <= end, bytes <= end - start,
+      let pointer = UnsafeMutablePointer<T>(bitPattern: UInt(start))
+    else { return nil }
+    next = start + bytes
+    return UnsafeMutableBufferPointer(start: pointer, count: count)
+  }
+}
+
+private func overlaps(_ start: UInt64, _ end: UInt64, _ other: UInt64, _ bytes: UInt64) -> Bool {
+  bytes != 0 && start < other + bytes && other < end
+}
+
+private func memoryArchitecture(_ architecture: KernelImageArchitecture) -> MemoryArchitecture {
+  switch architecture {
+  case .aarch64: return .aarch64
+  case .x64: return .x64
+  case .rv64: return .rv64
+  }
+}
+
+/// One raw entry of the TBIB memory map (Appendix A.1), through the direct map.
+private func mapEntry(_ map: UnsafeRawPointer, _ index: Int) -> (base: UInt64, length: UInt64, kind: UInt32, attributes: UInt32) {
+  (
+    UInt64(littleEndian: map.loadUnaligned(fromByteOffset: index * 32, as: UInt64.self)),
+    UInt64(littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 8, as: UInt64.self)),
+    UInt32(littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 16, as: UInt32.self)),
+    UInt32(littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 20, as: UInt32.self))
+  )
+}
+
+/// Hand the memory map to the page allocator and record the kernel half's
+/// regions. Nil refuses the boot: a map the memory manager does not accept,
+/// usable memory that overlaps what the boot chain placed, or no extent
+/// large enough for the metadata.
+func establishKernelMemory(
+  info: BootInfo, handoff: UInt64, image: KernelImageMap, layout: KernelStartupLayout
+) -> UnsafeMutablePointer<KernelMemory>? {
+  let architecture = memoryArchitecture(layout.architecture)
+  let page = layout.architecture.pageBytes
+  let leafBytes = page * 64
+  let processors = composedProcessorCount
+  guard let mapVirtual = layout.directMapAddress(physical: info.mapAddress),
+    let map = UnsafeRawPointer(bitPattern: UInt(mapVirtual)), info.mapCount <= UInt64(Int32.max),
+    let availabilityWords = PerCPUBuddySet.availabilityWordCount(cpuCount: processors)
+  else { return nil }
+  let count = Int(info.mapCount)
+
+  // What the boot chain placed is never the allocator's, whatever the map
+  // says about it; and the frame at address zero is never handed out, so
+  // that no physical address the allocator returns is the null one.
+  let imageBytes = image.extents.imageEnd
+  let mapBytes = info.mapCount * 32
+  var leafBound = 0
+  var donor = -1
+  var donorBytes: UInt64 = 0
+  for index in 0..<count {
+    let entry = mapEntry(map, index)
+    guard entry.kind == PhysicalMemoryMapKind.usable.rawValue else { continue }
+    let end = entry.base + entry.length
+    guard !overlaps(entry.base, end, image.physicalBase, imageBytes),
+      !overlaps(entry.base, end, handoff, 4096),
+      !overlaps(entry.base, end, info.mapAddress, mapBytes),
+      !overlaps(entry.base, end, info.bootSet, info.bootSetSize)
+    else { return nil }
+    let start = max((entry.base + page - 1) & ~(page - 1), page)
+    let whole = end & ~(page - 1)
+    guard start < whole else { continue }
+    leafBound += Int((whole - start) / leafBytes) + 2
+    if whole - start >= donorBytes {
+      donorBytes = whole - start
+      donor = index
+    }
+  }
+  guard donor >= 0, leafBound > 0 else { return nil }
+
+  var needed: UInt64 = 0
+  needed += MetadataCarver.bytes(KernelMemory.self, count: 1)
+  needed += MetadataCarver.bytes(PhysicalMemoryMapEntry.self, count: count)
+  needed += MetadataCarver.bytes(PageArena.self, count: leafBound)
+  needed += MetadataCarver.bytes(ArenaAssignment.self, count: leafBound)
+  needed += MetadataCarver.bytes(Int.self, count: processors * 14)
+  needed += MetadataCarver.bytes(UInt64.self, count: availabilityWords)
+  needed += MetadataCarver.bytes(KernelRegion.self, count: kernelRegionSlots)
+  needed += MetadataCarver.bytes(KernelAddressLayoutIndex.self, count: 1)
+  needed += MetadataCarver.bytes(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
+  needed = (needed + page - 1) & ~(page - 1)
+  // The donor keeps at least one leaf for the allocator.
+  guard needed <= donorBytes, donorBytes - needed >= leafBytes else { return nil }
+  let donorEntry = mapEntry(map, donor)
+  let metadataEnd = (donorEntry.base + donorEntry.length) & ~(page - 1)
+  let metadataStart = metadataEnd - needed
+  guard let metadataVirtual = layout.directMapAddress(physical: metadataStart),
+    let metadata = UnsafeMutableRawPointer(bitPattern: UInt(metadataVirtual))
+  else { return nil }
+  metadata.initializeMemory(as: UInt8.self, repeating: 0, count: Int(needed))
+  var carver = MetadataCarver(next: metadataVirtual, end: metadataVirtual + needed)
+
+  guard let home = carver.take(KernelMemory.self, count: 1)?.baseAddress,
+    let entries = carver.take(PhysicalMemoryMapEntry.self, count: count),
+    let arenas = carver.take(PageArena.self, count: leafBound),
+    let assignments = carver.take(ArenaAssignment.self, count: leafBound),
+    let heads = carver.take(Int.self, count: processors * 14),
+    let availability = carver.take(UInt64.self, count: availabilityWords),
+    let regionSlots = carver.take(KernelRegion.self, count: kernelRegionSlots),
+    let regionIndex = carver.take(KernelAddressLayoutIndex.self, count: 1)?.baseAddress,
+    let stackSlots = carver.take(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
+  else { return nil }
+
+  // The memory manager's view of the map: the same entries, with the
+  // metadata extent and the zero frame withheld from the usable ones.
+  for index in 0..<count {
+    let raw = mapEntry(map, index)
+    var base = raw.base
+    var length = raw.length
+    if raw.kind == PhysicalMemoryMapKind.usable.rawValue {
+      if index == donor { length = metadataStart - base }
+      if base == 0 {
+        let skipped = min(page, length)
+        base += skipped
+        length -= skipped
+      }
+    }
+    if length == 0 {
+      // Nothing of the entry is left: it stays in the map, in order, as
+      // memory nothing may use.
+      guard raw.length != 0 else { return nil }
+      entries.initializeElement(
+        at: index, to: PhysicalMemoryMapEntry(base: raw.base, length: raw.length, kind: .reserved))
+      continue
+    }
+    guard
+      let entry = PhysicalMemoryMapEntry(
+        base: base, length: length, kindValue: raw.kind, attributes: raw.attributes)
+    else { return nil }
+    entries.initializeElement(at: index, to: entry)
+  }
+  guard
+    let inventory = carvePhysicalMemoryArenas(
+      UnsafeBufferPointer(entries), pageSize: page, into: arenas),
+    inventory.arenaCount > 0,
+    var frames = PerCPUBuddySet(
+      arenas: UnsafeMutableBufferPointer(rebasing: arenas[0..<inventory.arenaCount]),
+      assignments: UnsafeMutableBufferPointer(rebasing: assignments[0..<inventory.arenaCount]),
+      listHeads: heads, cpuAvailability: availability, cpuCount: processors)
+  else { return nil }
+  // Every leaf serves ordinary allocation, spread over the processors in
+  // address order so each starts with a contiguous share.
+  for arena in 0..<inventory.arenaCount {
+    let cpu = Int(UInt64(arena) * UInt64(processors) / UInt64(inventory.arenaCount))
+    guard frames.assign(arena, cpu: cpu, use: .ordinary) else { return nil }
+  }
+
+  // The kernel half (Tarwin §7.6, §13.14): the four startup ranges with the
+  // slide each was drawn with, and the image's code.
+  guard
+    let regions = KernelAddressLayout(
+      regions: regionSlots, index: regionIndex, architecture: architecture, userBits: 47),
+    regions.install(
+      kind: .directMap, base: layout.directMapBase, size: layout.directMapBytes, randomSlide: nil)
+  else { return nil }
+  guard installStartupRange(regions, layout, .allocator, .allocator),
+    installStartupRange(regions, layout, .perCPU, .perCPU),
+    installStartupRange(regions, layout, .kernelStacks, .kernelStack)
+  else { return nil }
+  for index in 0..<KernelImageMap.mappingCount {
+    guard let segment = image.mapping(index), segment.protection == .code else { continue }
+    guard
+      regions.install(
+        kind: .code, base: segment.virtualAddress, size: segment.bytes, randomSlide: nil)
+    else { return nil }
+  }
+
+  guard
+    let stacks = KernelStackTable(
+      slots: stackSlots, architecture: architecture, cpuCount: processors)
+  else { return nil }
+  home.initialize(
+    to: KernelMemory(
+      frames: frames, regions: regions, stacks: stacks, inventory: inventory,
+      processorCount: processors))
+  return home
+}
+
+private func installStartupRange(
+  _ regions: borrowing KernelAddressLayout, _ layout: KernelStartupLayout,
+  _ range: KernelStartupRange, _ kind: KernelRegionKind
+) -> Bool {
+  regions.install(
+    kind: kind, base: layout.base(range), size: layout.bytes(range),
+    randomSlide: layout.base(range) - kernelStartupWindow(range).lowerBound)
+}
+
+/// Where the boot processor runs once the memory stage has placed it.
+struct BootProcessorStorage {
+  let threadStackTop: UInt64
+  let exceptionStackTop: UInt64
+  let controlBlock: UInt64
+}
+
+/// Back `bytes` at `virtual` with fresh zeroed frames, mapped writable and
+/// never executable. A failure leaves what was mapped in place: the caller
+/// refuses the boot.
+private func mapFreshFrames(
+  _ memory: UnsafeMutablePointer<KernelMemory>,
+  tables: inout KernelBootTables<ArchTables>, root: UInt64, layout: KernelStartupLayout,
+  virtual: UInt64, bytes: UInt64
+) -> Bool {
+  let page = layout.architecture.pageBytes
+  var offset: UInt64 = 0
+  while offset < bytes {
+    let frame = memory.pointee.frames.allocate(cpu: 0, order: 0)
+    guard frame.ok, let alias = layout.directMapAddress(physical: frame.address),
+      let zero = UnsafeMutableRawPointer(bitPattern: UInt(alias)),
+      memory.pointee.regions.permits(virtual + offset, length: page, write: true, execute: false)
+    else { return false }
+    zero.initializeMemory(as: UInt8.self, repeating: 0, count: Int(page))
+    guard
+      tables.map(
+        root: root, virtual: virtual + offset, physical: frame.address, bytes: page,
+        protection: .data,
+        tableFrame: {
+          let table = memory.pointee.frames.allocate(cpu: 0, order: 0)
+          return table.ok ? table.address : nil
+        })
+    else { return false }
+    offset += page
+  }
+  return true
+}
+
+/// The first thread's stack, the boot processor's exception stack and its
+/// control block, in the randomized kernel-stacks and per-CPU ranges
+/// (Tarwin §7.6, §8.3). Each stack is one `KernelStackExtent`: its guard
+/// page stays unmapped, and so does its shadow-stack storage until the
+/// architecture's supervisor shadow stack is enabled over it.
+func placeBootProcessor(
+  _ memory: UnsafeMutablePointer<KernelMemory>,
+  tables: inout KernelBootTables<ArchTables>, root: UInt64, layout: KernelStartupLayout
+) -> BootProcessorStorage? {
+  let page = layout.architecture.pageBytes
+  let stacksBase = layout.base(.kernelStacks)
+  guard
+    let thread = memory.pointee.stacks.install(
+      owner: .thread(1), base: stacksBase, shadowBytes: page),
+    thread.end <= stacksBase + layout.bytes(.kernelStacks) - thread.totalBytes,
+    let exception = memory.pointee.stacks.install(
+      owner: .exception(cpu: 0), base: thread.end, shadowBytes: page),
+    mapFreshFrames(
+      memory, tables: &tables, root: root, layout: layout, virtual: thread.dataBase,
+      bytes: thread.dataBytes),
+    mapFreshFrames(
+      memory, tables: &tables, root: root, layout: layout, virtual: exception.dataBase,
+      bytes: exception.dataBytes)
+  else { return nil }
+  let block = layout.base(.perCPU)
+  guard perCPUBlockPages * page <= perCPUSlotBytes,
+    mapFreshFrames(
+      memory, tables: &tables, root: root, layout: layout, virtual: block,
+      bytes: perCPUBlockPages * page)
+  else { return nil }
+  return BootProcessorStorage(
+    threadStackTop: thread.shadowBase, exceptionStackTop: exception.shadowBase,
+    controlBlock: block)
+}
+
+/// The kernel's memory authorities, for kernel code that runs after the
+/// bootstrap. Nil before the memory stage. The caller serializes access.
+func withKernelMemory<R>(_ body: (inout KernelMemory) -> R) -> R? {
+  let storage = bootStorage()
+  guard let record = UnsafePointer<BootRecord>(bitPattern: UInt(storage.record)),
+    record.pointee.stage == .memory,
+    let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory))
+  else { return nil }
+  return body(&memory.pointee)
+}

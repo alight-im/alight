@@ -17,6 +17,10 @@ import TarwinRandomCore
 //                    on the first thread's stack at the virtual base.
 //   virtual stage    read the memory map, draw the startup ranges, build the
 //                    direct map, drop the transition window, install traps.
+//   memory stage     hand the memory map to the page allocator, record the
+//                    kernel half's regions, and move the boot processor onto
+//                    a stack and a control block in the randomized ranges
+//                    (MemoryStage.swift).
 
 /// Decode the TBIB block at `physical` and accept only a producer of this
 /// kernel's train.
@@ -113,11 +117,12 @@ func bootstrapAtPhysicalPlacement(handoff: UInt64) -> Never {
   record.initialize(
     to: BootRecord(
       info: info, image: image, root: root, lowRoot: lowRoot,
-      usedTablePages: tables.usedPages, layout: nil, stage: .physical))
+      usedTablePages: tables.usedPages, layout: nil, stage: .physical, handoff: handoff, memory: 0))
   publishBootStage(record, .physical)
 
   guard archEnableTranslation(root: root, lowRoot: lowRoot),
-    let contexts = archPrepareFirstThread(storage, entry: virtualStageEntryAddress())
+    let contexts = archPrepareThread(
+      storage, entry: virtualStageEntryAddress(), stackTop: storage.threadStackTop)
   else { archHalt() }
   archSwitch(save: contexts.save, restore: contexts.restore)
   archHalt()
@@ -227,8 +232,46 @@ func bootstrapAtVirtualBase() -> Never {
   record.pointee.info.entropy7 = 0
   record.pointee.usedTablePages = tables.usedPages
 
-  guard archInstallTraps(storage) else { archHalt() }
+  guard
+    archInstallTraps(
+      block: storage.cpu, exceptionStackTop: storage.exceptionStackTop,
+      threadStackTop: storage.threadStackTop, shadowStack: storage.shadowStack,
+      shadowStackTop: storage.shadowStackTop)
+  else { archHalt() }
   publishBootStage(record, .established)
+
+  // The memory stage. From here table pages beyond the image's pool come
+  // from the page allocator, reached through the direct map.
+  guard tables.reachFrames(directMapBase: layout.directMapBase, physicalBytes: directBytes),
+    let memory = establishKernelMemory(
+      info: record.pointee.info, handoff: record.pointee.handoff, image: image, layout: layout),
+    let placed = placeBootProcessor(
+      memory, tables: &tables, root: record.pointee.root, layout: layout)
+  else { archHalt() }
+  record.pointee.usedTablePages = tables.usedPages
+  record.pointee.memory = UInt64(UInt(bitPattern: memory))
+  // Traps move to the placed exception stack and control block first, so a
+  // fault on the new thread stack is taken on storage that is mapped.
+  guard
+    archInstallTraps(
+      block: placed.controlBlock, exceptionStackTop: placed.exceptionStackTop,
+      threadStackTop: placed.threadStackTop, shadowStack: storage.shadowStack,
+      shadowStackTop: storage.shadowStackTop),
+    let contexts = archPrepareThread(
+      storage, entry: memoryStageEntryAddress(), stackTop: placed.threadStackTop)
+  else { archHalt() }
+  archSwitch(save: contexts.save, restore: contexts.restore)
+  archHalt()
+}
+
+/// The first thread, on its stack in the kernel-stacks range.
+@inline(never)
+func bootstrapOnPlacedStack() -> Never {
+  let storage = bootStorage()
+  guard let record = UnsafeMutablePointer<BootRecord>(bitPattern: UInt(storage.record)),
+    record.pointee.stage == .established, record.pointee.memory != 0
+  else { archHalt() }
+  publishBootStage(record, .memory)
   archIdle()
 }
 
@@ -240,7 +283,7 @@ private func startupAllocatorBytes(_ directBytes: UInt64) -> UInt64 {
   let wanted = max(directBytes, 1 << 32) << 2
   return min(wanted, (window.upperBound - window.lowerBound) >> 2)
 }
-private let startupPerCPUBytes: UInt64 = 1 << 36
+let startupPerCPUBytes: UInt64 = 1 << 36
 private let startupKernelStacksBytes: UInt64 = 1 << 38
 
 @_cdecl("tarwin_kernel_thread_exit")

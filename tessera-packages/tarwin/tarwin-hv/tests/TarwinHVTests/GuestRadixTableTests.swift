@@ -59,3 +59,27 @@ import Testing
     }
   }
 }
+
+@Test func radixLeavesTellEveryGuestRightApart() {
+  for format: GuestRadixFormat in [.sv48x4, .npt, .ept] {
+    let rootFrames = format == .sv48x4 ? 4 : 1
+    var pages = Array(repeating: UInt64(0), count: (rootFrames + 4) * 512)
+    pages.withUnsafeMutableBufferPointer { p in
+      var t = GuestRadixTables(format: format, arena: p, physicalBase: 0x4000_0000)!
+      var seen: [UInt64] = []
+      // Read; read and write; read and execute; all three. Nothing else.
+      for (page, rights) in [UInt64(1), 3, 5, 7].enumerated() {
+        let ipa = UInt64(page) << 12
+        let installed = t.install(ipa: ipa, bytes: 4096, pinnedPA: 0x20000, permissions: rights)
+        #expect(installed)
+        let leaf = t.leaf(ipa) ?? 0
+        #expect(leaf != 0 && !seen.contains(leaf))
+        seen.append(leaf)
+      }
+      for rights: UInt64 in [0, 2, 4, 6, 8] {
+        let refused = !t.install(ipa: 1 << 20, bytes: 4096, pinnedPA: 0x20000, permissions: rights)
+        #expect(refused)
+      }
+    }
+  }
+}

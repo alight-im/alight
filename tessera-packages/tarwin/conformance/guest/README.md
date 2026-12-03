@@ -146,9 +146,16 @@ machines enforces memory tags, so a tagged pointer is never dereferenced and
 the hardware tag fault itself has no case.
 
 `power.10000-cycles` runs `TarwinPower`'s own cycle runner, admission and
-suspend path over a `SuspendPlatform` made of the machine: the other
-processors park in their wait-for-interrupt state and are resumed by an
-inter-processor interrupt, the boot processor idles there, and a cycle counts
+suspend path over a `SuspendPlatform` made of the machine. Every processor
+waits in the state `CPUIdleStateSet.suspendState` names in the machine's idle
+table. The table is what the firmware answers: its retention state where it
+has one (PSCI `CPU_SUSPEND` standby on aarch64; SBI `hart_suspend` on rv64
+when the firmware implements SBI 0.3 or later), the processor's own wait
+otherwise (x64, and rv64 under older firmware such as the OpenSBI of QEMU
+6.2, which implements SBI 0.2). The capture's `idle-states` and
+`suspend-idle-state` lines say which it was. The other processors park there
+and are resumed by an inter-processor interrupt, the boot processor idles
+there with each stay recorded in an `IdleResidencyBook`, and a cycle counts
 only when the machine's wake timer interrupt (the EL2 physical timer through
 the GICv3, the SBI timer, the local APIC timer) ended the idle no earlier than
 the alarm. The capture starts with the runner's `tarwin-power-cycles` record
@@ -276,6 +283,28 @@ own pages, no driver process runs, and the x64 (VT-d, AMD-Vi) and rv64
 backends have no case: `device.interrupts`, `device.restart-under-load`,
 `device.virtio`, `device.network-ring` and `device.block-ring` are not run on
 target.
+
+`device.interrupts` (aarch64 only, `check-devices-guest.sh`) runs §18.2 rule 1
+on the same machine's GICv3. Each `edu` device's interrupt pin is routed by the
+bridge's device-tree `interrupt-map` to a level-sensitive shared peripheral
+interrupt. Two slots with one wired interrupt each are assigned to one driver
+process; the driver gets its Interrupt handles from `DeviceSlot.interrupts`
+arriving through the system-call dispatcher, the kernel binds each to one
+completion port (`BoundDriverInterrupt`), and `Interrupt.complete` arrives
+through the dispatcher too. The image polls the processor's interrupt
+interface instead of taking an exception: whatever it acknowledges is handed
+to the kernel's handler, which masks the line at the distributor and posts,
+before the interrupt is ended. The case shows that an unbound line delivers
+nothing; that a bound, asserted line is taken once, masked and posted under
+the driver's key; that a device left asserting is not taken again until
+`Interrupt.complete`, and is taken again after it; that a completion with
+nothing delivered, a second completion, a slot handle and an empty handle are
+refused; that the two lines reach their own bindings, also when asserted
+together; that a thousand rounds mask, post and unmask exactly once each;
+and that revoking one slot masks its line, ends its wait with the device
+lost and leaves the other slot working. It does not measure §18.2 rule 2:
+nothing here wakes a thread, and the times it notes are of a polled loop
+under emulation.
 
 ## Adding a case
 

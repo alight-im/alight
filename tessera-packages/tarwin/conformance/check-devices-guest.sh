@@ -10,6 +10,10 @@
 # memory through it. It runs on the aarch64 machine, whose unit is an SMMUv3.
 # QEMU's SMMUv3 has the global bypass register the kernel's boot fence needs
 # from QEMU 8.0 on.
+#
+# `device.interrupts` uses the same two devices: their interrupt pins are
+# level-sensitive lines of the machine's GICv3, which the kernel's interrupt
+# binding masks and unmasks.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 command -v qemu-system-aarch64 > /dev/null || {
@@ -23,4 +27,4 @@ esac
     exit 1; }
 TARWIN_GUEST_ARCHS=aarch64 \
 TARWIN_QEMU_HARDWARE="-machine iommu=smmuv3 -device edu -device edu" \
-    exec nice -n 10 sh "$here/guest/run-plan.sh" "devices guest" device.dma-isolation
+    exec nice -n 10 sh "$here/guest/run-plan.sh" "devices guest" device.dma-isolation device.interrupts

@@ -44,7 +44,11 @@ drivers of section 4.2 were read then; section 29 was re-read at 2573;
 at 2587 the placement, direct-map and region findings of section 13 and
 Appendix A were closed in `tarwin-mm` and the specification gained
 TW-034, which resolved open question 11; section 1 was re-read at
-2583 and the rv64 image rebuilt and booted). Line numbers
+2583 and the rv64 image rebuilt and booted; at 2594 the changes of 2578,
+2580, 2585, 2586, 2588 and 2592 were folded into sections 21, 19, 18, 29,
+12 with 26, and 34, the Devices case of the conformance guest was read
+into sections 19 and 34, and the specification gained TW-035; the change of 2598 was folded into
+section 29 at 2600). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1115,6 +1119,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-sched` and tests, so no firmware table reaches the model. The two gaps
   above (§12.3 rule 3, §12.9) are now composition gaps only (TS-117,
   TS-118).
+- At 2594 (AH-031, landed at 2588), §12.6 rule 1, §12.7 rule 1 and §26.4
+  rule 1: the hosted machine has the hardware side of cluster frequency.
+  `installClusters`, `requestFrequency` and `imposeFrequencyLimit`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/OperatingPoints.swift:187`,
+  `:254`, `:299`) describe clusters with the operating points firmware
+  gives, apply a request one transition latency later, hold a cluster
+  below what was asked for, and count the time at each point
+  (`operatingPointResidency`, `:317`), which is what §26.5's run time per
+  frequency would be checked against; tests
+  `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/OperatingPointTests.swift`.
+  **Gap:** no source outside `tarwin-arch-hosted` calls any of them (searched
+  for `installClusters`, `requestFrequency`, `HostedOperatingPoint`), so
+  the governor's choice (`selectFrequency`, `PowerAndBalance.swift:126`)
+  still reaches no actuator, hosted or real. The three target ports have
+  none at all: no source under `tarwin-arch-aarch64`, `tarwin-arch-x64`,
+  `tarwin-arch-rv64` or `drivers/` writes a performance request (searched
+  for CPPC desired performance, HWP, `PERF_CTL`, SCMI performance levels
+  and "frequency"), so §12.7 rule 1 cannot yet change a frequency on a
+  target.
 
 ### §13 Virtual memory — Mechanism
 
@@ -1221,13 +1244,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `testPlacementWrapsToTheStartOfTheRegionWhenTheRestIsTaken`.
   **Gap:** the protocol's default returns no draw and the call then fails
   with `OutOfMemory` (30), so each kernel composition has to supply the
-  generator. Neither does yet: `HostedMemoryCallContext`
+  generator. The test kernel LibTessera runs against does
+  (`libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift`,
+  `aMappingAndAReservationWithoutAnAddressArePlacedByTheKernel`: LibTessera's
+  default `hint` reaches the kernel's handlers and is placed).
+  `HostedMemoryCallContext`
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryObjects.swift:131`)
-  and the test kernel LibTessera runs against
-  (`libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift:20`)
-  do not implement `drawPlacementEntropy`, and the bare-metal kernel has
-  no `MemoryCallContext` conformer. Until they do, LibTessera's default
-  `hint` 0 and `Thread.spawn` still fail against them.
+  does not implement `drawPlacementEntropy`, and the bare-metal kernel has
+  no `MemoryCallContext` conformer; against the hosted kernel LibTessera's
+  default `hint` 0 and `Thread.spawn` still fail.
   Images have their own draw (`ImagePlacementSpace`, Appendix A); the GPU
   row (24 bits) has no draw in `tarwin-gpu/Sources`.
 - §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
@@ -1260,8 +1285,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   policy or the write, and `userCopyTagsValid` (`MemoryTags.swift:24`) is
   called only by the conformance guest: the one copy primitive in a package
   source is the hosted machine's
-  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/UserAccess.swift:243`),
-  which has no tags to check.
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/UserAccess.swift`),
+  which had no tags to check.
+  Since 2589 the hosted machine models tagging
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MemoryTagging.swift`,
+  decision AH-032): tagged memory with per-granule tags, the synchronous
+  and asymmetric user modes, `HostedUserCopy` failing a copy whose pointer
+  tag differs from any granule it touches, tag save and restore in the
+  packed layout, and synchronously checked kernel access (§14.3). Tested by
+  `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/MemoryTaggingTests.swift`.
+  **Gap:** no source outside `tarwin-arch-hosted` uses it; tarwin-mm's tag
+  policy, pagers and heap are not yet run against it.
 - **Gap, §13.13 and §13.10 rule 4:** `processFootprint`
   (`AddressSpace.swift:1398`) takes the GPU and kernel-memory components as
   arguments "supplied by their respective owners" and has no caller outside
@@ -1602,8 +1636,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   **Gap:** no source outside `tarwin-arch-hosted` calls any of the four;
   the hosted kernel (`tessera/build/tarwin-hosted`) installs no exception
   handler and resolves no memory error, so the gap above stands there too.
-- Gap: interrupt delivery to a driver process has not run on a target
-  (coverage.md: "IRQ delivery … remain open").
+- §18.2 rule 1 has run against one emulated interrupt controller:
+  `device.interrupts` (`conformance/check-devices-guest.sh`, aarch64) binds
+  two `edu` devices' wired lines of QEMU's GICv3 through
+  `DeviceSlot.interrupts`, `BoundDriverInterrupt` and `Interrupt.complete`,
+  and shows mask-before-post, no redelivery until completion, refire after
+  it, and revocation. **Gap:** the guest polls the interrupt interface; no
+  kernel image takes the exception and wakes a driver thread, so rule 2 is
+  unmeasured, and no message-signalled interrupt has been delivered to a
+  driver on a target.
+- At 2594 (AH-030, landed at 2585), §18.3: the hosted port has translation
+  hardware that a kernel must invalidate itself. A `HostedTranslationUnit`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/KernelTranslation.swift:98`)
+  caches per CPU by identifier and page and drops nothing until
+  `invalidateLocal` (`:222`), `invalidateBroadcast` (`:251`, absent on a
+  unit made without it, the case where "IPIs otherwise" applies) or a
+  flushing `install` (`:196`); `staleTranslationCount` (`:358`) is what a
+  test of a shootdown asserts on. Its tests run kcore's
+  `ContextIDGenerations` over a unit with few identifiers
+  (`Tests/TarwinArchHostedMachineTests/KernelTranslationTests.swift:229`).
+  **Gap:** no source outside `tarwin-arch-hosted` uses the unit (searched
+  for `HostedTranslationUnit`): the hosted kernel still runs on
+  `HostedAddressSpace`, which invalidates for its caller (AH-010), so
+  `tarwin-mm`'s revocation path has run against no translation cache
+  that can go stale, hosted or real, and the gap above (no scheduler
+  calls a switch, nothing advances or acknowledges an epoch) stands.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
@@ -1756,6 +1813,49 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   a multi-string `dt.compatible`; the drivers' `probe` accepts such nodes
   but the manager would never offer them (`tarwin-device`'s
   `MatchForm.matches`, not this area's).
+- At 2594, §19.4 rules 1 to 3 on a target. The statement above, read at
+  2449, that §19.4 has run against no IOMMU outside the boot fence is out
+  of date for SMMUv3. The conformance guest's `device.dma-isolation`
+  (`conformance/guest/Sources/GuestCases/Devices.swift:891`, aarch64 only,
+  run by `conformance/check-devices-guest.sh` on QEMU `virt` with
+  `iommu=smmuv3` and two `edu` devices) has `tarwin-device`'s SMMUv3
+  backend program the emulated unit and creates each mapping by
+  `dma_buffer_create` through the system-call dispatcher. It checks that a
+  requester with no domain is aborted and reported, that a mapping is
+  reached byte for byte at an address the kernel chose, that nothing
+  outside it is read or written, that direction is enforced, that the
+  second slot's device cannot reach the first's mapping, that once the
+  `DmaBuffer` is closed the address faults and the pages are unpinned
+  (rule 3), and that a retired stream is aborted again. Not run here: the
+  script needs QEMU 8.0 for the unit's global bypass register and this
+  machine has 6.2. What it does not show: the `DmaCallPlatform` is the
+  case's own (`Devices.swift:269`: its memory objects, pins and a
+  xorshift word for the kernel's random source, so rule 2's "at random"
+  is not exercised with the kernel's generator), not `tarwin-mm` in a
+  kernel; rules 4 and 5 (peer-to-peer, PASIDs) have no on-target case;
+  Intel VT-d has run only against QEMU's model under qtest
+  (`drivers/virtio/Tools/BlockQTest/Sources/BlockQTest/TranslatedDisk.swift`),
+  and `AmdViRegisters` and `RiscvIommuRegisters` have no conformer outside
+  tests, so AMD-Vi and the RISC-V IOMMU have run against nothing.
+  `DevicePowerHardware`, `DeviceResetHardware`, `MsiConfigPlatform` and
+  `MsiXTablePlatform` still have no conformer outside tests (rechecked by
+  search at 2594).
+- At 2594 (AH-029, landed at 2580), §5.2 and §19.4 on the hosted machine:
+  `HostedIOMMU`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IOMMU.swift:159`)
+  holds domains and attached devices; a device model's `deviceRead` and
+  `deviceWrite` (`:517`, `:529`) reach only what its own domain maps, in
+  the mapped direction, and anything else is blocked and recorded
+  (`takeFault`, `:542`). The unit and a device attached with a
+  translation cache keep an unmapped page reachable until `invalidate`
+  and `invalidateDevice` (`:388`, `:412`), and `staleTranslationCount`
+  (`:430`) is the number rule 3 requires to be zero before a page is
+  reused; tests `Tests/TarwinArchHostedMachineTests/IOMMUTests.swift`.
+  It has no PASIDs and no interrupt remapping (the latter is
+  `MessageVectors.swift`, §18.2). **Gap:** no source outside
+  `tarwin-arch-hosted` uses it (searched for `HostedIOMMU`), so it is not
+  yet a backend of `tarwin-device`'s `Dma.swift`, and the hosted kernel
+  has no device that does DMA through it.
 
 ### §20 Storage — Partial
 
@@ -1890,6 +1990,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`EndpointCalls.swift:10`) has accessors for the caller's entitlements
   and application and none for its thread's class, so the mark has no
   source: no endpoint's traffic is ever `Background`.
+- At 2594 (NET-040, landed at 2578), §21.1 ("a dual-stack IPv4/IPv6
+  implementation"; fragments are not named by the section): reassembly is
+  `IpReassembly` (`tarwin-net/Sources/TarwinNet/IpReassembly.swift`), in
+  words the owner supplies, with overlap found in bitmaps and a datagram
+  with any inexact overlap discarded. It joins the kernel-profile gate:
+  `tarwin-net/check-kernel-profile.sh:13` now names 30 of the module's 75
+  files. The worker still reaches it through the allocating wrapper
+  `IpReassembler` (`LegacyArrayForms.swift:964`, held by
+  `NetPump.swift:156`), so the receive path is among the 45 files not
+  converted and `TarwinNet` stays out of the kernel image.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -2543,6 +2653,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`) for it: the
   `call-index` tool writes the table and no digest, so a kernel has no
   value to report.
+- At 2594 (UP-028, landed at 2586), §29.1 with §6.3 and §6.5: a train's
+  manifest (revision 3) names the slot its boot set is for. A system takes
+  only the manifest for the slot it is not running from: the download
+  refuses another before it requests a payload byte
+  (`tarwin-update/Sources/TarwinUpdate/UpdateService.swift:195`,
+  `wrongSlot`), the installer before it writes
+  (`TrainInstall.swift:162`), and both the installer and soft reboot
+  require the authenticated boot set to name that slot
+  (`TrainInstall.swift:181`, `SoftReboot.swift:232`, `bootSetMismatch`).
+  Before it, the one boot set of a train was written to whichever slot
+  was inactive, and `tarboot`, which admits a set only in the slot its
+  signed configuration names (`tarboot/Sources/Tarboot/BootConfiguration.swift:59`,
+  BO-019), refused it on every device running from the slot the set was
+  built for. The specification did not say how the signed slot of §6.3
+  and the selection of §6.5 compose; it does now (TW-035, see
+  "Corrections"). The `update` target of `conformance/fuzz` holds the
+  installer to it (FZ-015, §34). **Gap, §6.5 rule 4:** the recovery boot
+  set "can reinstall both slots", which under TW-035 needs a boot set
+  signed for each of A and B; nothing builds or carries them (§6 above:
+  no recovery image). The other gaps of this section are unchanged:
+  `TrainTransport`, `LiveActivationPlatform` and `SoftRebootPlatform`
+  have conformers only in tests, the benchmark, the fuzz harness and the
+  soft-reboot probe (searched at 2594; `EspBootSets` is the one
+  `BootSetStore` in the package's sources).
+- At 2600 (UP-029, landed at 2598), §29.1 ("verifies them"):
+  `TrainAuthority` has its implementation for a real installation,
+  `PlatformTrainAuthority`
+  (`tarwin-update/Sources/TarwinUpdateAuthority/PlatformTrainAuthority.swift:93`):
+  a boot set is authenticated by `tarboot`'s own operations, the
+  manifest's detached signature against the same enrolled roots and
+  revocation list, and the anti-rollback floor is the TPM counter
+  `tarboot` reads. **Gap:** only the benchmark and the tests construct
+  one (searched for `PlatformTrainAuthority(`); no process runs the
+  update service, as above.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -2797,7 +2941,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   linked into a test guest, not the kernel image of
   `tessera/build/tarwin-kernel`, and not a suite pass. No on-target case
   exists for the System calls, Loader and code signing, Security (probes
-  outside the guest, see §25), Devices, Storage
+  outside the guest, see §25), Devices (read at 2594: there is one,
+  `device.dma-isolation`, aarch64 only, see §19; `check-devices-guest.sh`
+  needs QEMU 8.0 and was not run here), Storage
   (`check-storage-guest.sh` reads a read-only virtual disk only), Network,
   Hypervisor (`check-guest-entry.sh` runs the stage-two entry diagnostics
   of `tarwin-hv/tests/StageTwoHarness` under emulation; no guest boot),
@@ -2822,7 +2968,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   verifier's refusal and to its worst-case count) and since 2545 `boot`
   (`Sources/BootFuzz/`, FZ-014: the boot information block of Appendix
   A.1, the handoff's memory map, device trees, memory banks and the slot
-  variable of §6, over `tarwin-boot`). Eleven targets in all
+  variable of §6, over `tarwin-boot`) and since 2576 `update`
+  (`Sources/UpdateFuzz/`, FZ-015, following manifest revision 3 and boot
+  sets on the EFI system partition since 2592: train manifests, deltas,
+  installs through failing stores, downloads over a failing transport,
+  and installation onto real slot volumes and a FAT volume under power
+  loss, §29). Twelve targets in all
   (its README's table); its one open finding is still the chipset
   watchdog's (§30). **Gap:** it is a host program
   over the packages' public products; its coverage signal is the behavior
@@ -3048,6 +3199,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2524 | §13.3, §25.4, Appendix B | `tessera.driver` added to the list of kernel-enforced entitlements: `Contiguous` memory objects and cache policy, images of profile `system` or `driver` only (TW-032); LibTessera required it for both operations and `tarwin-mm` enforced it (MM-068), but the "complete list" did not have it |
 | 2550 | Appendix A.4, Appendix B | Ring indices are free-running 32-bit counters that wrap modulo 2^32; a ring has no limit on the entries it carries (TW-033). "Indices increase without wrapping" did not say what a `u32` index does after 2^32 entries, and `tarwin-ipc` had read it as the end of the ring (IP-044) |
 | 2561 | §13.9, Appendix B | The kernel draws the position of a mapping or reservation made with `hint` 0 and without `Fixed`, in the region of Appendix A.2 with the entropy of stacks and heap regions; a nonzero `hint` is the lowest address the caller accepts (TW-034). Neither §13.9 nor Appendix A.2 said who draws; `tarwin-mm` had left it to the caller (MM-002, MM-057) and LibTessera to the kernel (LT-019), so the call failed |
+| 2594 | §6.3, §29.1, Appendix B | A boot set is valid only in the slot its boot configuration names, and `tarboot` refuses it in any other; a train is published with a boot set for each of the slots A and B and the update service installs the one for the inactive slot (TW-035). §6.3 put the slot in the signed configuration and §6.5 selected a slot, but nothing said how they compose, and §29.1 spoke of one boot set installed into whichever slot is inactive; `tarboot` (BO-019) and `tarwin-update` (UP-028) had each recorded the missing rule |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification
