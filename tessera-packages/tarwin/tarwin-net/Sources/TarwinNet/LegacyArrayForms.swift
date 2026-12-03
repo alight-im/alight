@@ -3406,3 +3406,126 @@ public struct NetworkTunnel {
     withRing { $0.cancelInjection(bytes: bytes) }
   }
 }
+
+// MARK: - Stream output (growing form of TcpOutput.swift)
+
+/// A stream's not yet transmitted payload while the connection still
+/// allocates: a `TcpOutputRing` in storage this owns, moved into storage
+/// twice the size when the bytes or the range records run out. The
+/// connection bounds what it queues; every decision is the ring's.
+struct TcpOutputQueue {
+  private var words: [UInt64]
+  private var storage: [UInt8] = []
+
+  init() {
+    words = [UInt64](repeating: 0, count: TcpOutputRing.storageWords(references: 4)!)
+    words.withUnsafeMutableBufferPointer {
+      _ = TcpOutputRing(
+        formatting: $0, bytes: UnsafeMutableRawBufferPointer(start: nil, count: 0), references: 4)
+    }
+  }
+
+  private mutating func withRing<R>(_ body: (TcpOutputRing) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { ring in
+      storage.withUnsafeMutableBytes { body(TcpOutputRing(attaching: ring, bytes: $0)!) }
+    }
+  }
+
+  var count: Int { Int(words[7] - words[8]) }
+  var isEmpty: Bool { words[7] == words[8] }
+  private var ownedBytes: Int { Int(words[5]) }
+  private var referenceCount: Int { Int(words[3]) }
+  private var referenceCapacity: Int { Int(words[1]) }
+
+  /// The ring for reading only: nothing is written through it.
+  private func reading<R>(_ body: (TcpOutputRing) -> R) -> R {
+    words.withUnsafeBufferPointer { ring in
+      storage.withUnsafeBytes {
+        body(
+          TcpOutputRing(
+            attaching: UnsafeMutableBufferPointer(mutating: ring),
+            bytes: UnsafeMutableRawBufferPointer(mutating: $0))!)
+      }
+    }
+  }
+
+  var headReference: TcpReference? { reading { $0.headReference } }
+  var headRun: Int { reading { $0.headRun } }
+  var firstByte: UInt8? { reading { $0.firstByte } }
+
+  /// Move into storage of `bytes` bytes and `references` range records.
+  private mutating func grow(bytes: Int, references: Int) {
+    var larger = [UInt8](repeating: 0, count: bytes)
+    var largerWords = [UInt64](
+      repeating: 0, count: TcpOutputRing.storageWords(references: references)!)
+    let moved = largerWords.withUnsafeMutableBufferPointer { ring in
+      larger.withUnsafeMutableBytes { room in
+        guard let ring = TcpOutputRing(formatting: ring, bytes: room, references: references)
+        else { return false }
+        return withRing { $0.move(into: ring) }
+      }
+    }
+    precondition(moved, "a larger output ring holds everything queued")
+    words = largerWords
+    storage = larger
+  }
+
+  private mutating func reserve(_ more: Int) {
+    let needed = ownedBytes + more
+    guard needed > storage.count else { return }
+    grow(bytes: max(needed, 2 * storage.count, 4096), references: referenceCapacity)
+  }
+
+  mutating func append<C: Collection>(contentsOf more: C) where C.Element == UInt8 {
+    reserve(more.count)
+    let taken =
+      more.withContiguousStorageIfAvailable { held in
+        withRing { $0.append(PacketBytes(UnsafeRawBufferPointer(held))) }
+      } ?? Array(more).withPacketBytes { held in withRing { $0.append(held) } }
+    precondition(taken, "the output ring was grown for these bytes")
+  }
+
+  mutating func append(_ range: TcpReference) {
+    if referenceCount == referenceCapacity {
+      grow(bytes: storage.count, references: 2 * referenceCapacity)
+    }
+    let taken = withRing { $0.append(range) }
+    precondition(taken, "the output ring was grown for this range")
+  }
+
+  /// The first `n` owned bytes; `n` is within the head run of owned bytes.
+  func prefixBytes(_ n: Int) -> [UInt8] {
+    reading { ring in
+      guard let held = ring.headBytes(n) else { return [] }
+      return packetArray(room: n) { $0.append(held.first) && $0.append(held.second) } ?? []
+    }
+  }
+
+  /// Remove `n` bytes of the head run.
+  mutating func removeFirst(_ n: Int) {
+    let removed = withRing { $0.removeFirst(n) }
+    precondition(removed)
+    // Give the bytes back once what is left is a small part of them.
+    if storage.count >= 8192, ownedBytes <= storage.count / 4 {
+      grow(bytes: max(2 * ownedBytes, 4096), references: referenceCapacity)
+    }
+  }
+
+  /// Replace every queued range of `source` with owned copies of its bytes.
+  /// False when a range could not be read; the queue is then unchanged.
+  mutating func adopt(_ source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
+    // Room for every queued byte, whoever holds it now.
+    reserve(count - ownedBytes)
+    return withRing { ring in
+      ring.adopt(source) { offset, room in
+        guard let copy = read(offset, room.count), copy.count == room.count else { return false }
+        room.copyBytes(from: copy)
+        return true
+      }
+    }
+  }
+
+  mutating func removeAll() {
+    self = TcpOutputQueue()
+  }
+}
