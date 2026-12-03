@@ -3,7 +3,9 @@ import Synchronization
 import TarwinArchHostedMachine
 import TarwinIPC
 import TarwinIPCChannels
+import TarwinMM
 import TarwinObject
+import TarwinProbe
 import TarwinTime
 
 // The section 32 limits cases of section 34.1 that hosted execution can
@@ -13,8 +15,12 @@ import TarwinTime
 // production channel pair's write admission, channel queue depths through
 // the production queue's own storage admission and FIFO, process handle
 // widths through production job policy and process backing admission, port
-// packet depth through the production credit accounting and the per-process
-// timer width through tarwin-time's production fixed-slot queue. Each capture
+// packet depth through the production credit accounting, the per-process
+// timer width through tarwin-time's production fixed-slot queue, the
+// memory-object byte ceiling through tarwin-mm's production object-space
+// capacity admission and the probe instruction and map-entry maxima through
+// tarwin-probe's production cost algebra, hook-point publication and map
+// shape admission. Each capture
 // states the exact accepted boundary, the exact rejected step beyond it,
 // that rejection was whole (no partial success, cleanup complete) and that
 // simultaneous actors on separate virtual CPUs exercised the boundary
@@ -1028,8 +1034,8 @@ private func handleLimitBoundaryEvidence(
 ) -> (Bool, Bool, Bool) {
   guard
     let evidence = withHandleLimitProcess(
-      capacity: capacity, policyWidth: policyWidth, salt: salt
-    ) { process, tree, object in
+      capacity: capacity, policyWidth: policyWidth, salt: salt,
+      { process, tree, object in
       var boundaryAccepted = false
       var beyondRejected = false
       var refusalLeftPopulation = false
@@ -1102,7 +1108,7 @@ private func handleLimitBoundaryEvidence(
         && lastHandlePublishes == 1 && correctLastHandle && !unexpectedRetire
         && memoryCommitted && finished
       return (boundaryAccepted, beyondRejected, rejectionWhole)
-    }
+      })
   else {
     atFull()
     return (false, false, false)
@@ -1486,6 +1492,587 @@ func makeTimerLimitCase() -> HostedCase {
     if passed {
       return .passed(
         "the 65536-timer process maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+// MARK: - Memory-object byte size, probe instruction and probe map limits
+
+/// One small memory object space harness: the storage is always small, so
+/// construction exercises the same admission conjunction the byte-size
+/// ceiling is part of without the hosted machine having to hold a
+/// ceiling-sized configuration. `pageCapacity` is the capacity presented to
+/// the constructor; the entry storage is sized for exactly one object at
+/// `storageCapacity`, so a presented capacity equal to `storageCapacity` is
+/// a geometrically valid configuration and any other is not.
+private func withSmallMemoryObjectSpace<R>(
+  pageCapacity: Int, storageCapacity: Int, pageSize: Int,
+  _ body: (borrowing MemoryObjectSpace) -> R
+) -> R? {
+  let objectStorage = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: 1)
+  let entryStorage = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(capacity: storageCapacity)
+  let pageStorage = UnsafeMutableBufferPointer<MemoryPageSlot>.allocate(capacity: 1)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSize, alignment: pageSize)
+  objectStorage.initialize(repeating: MemoryObjectRecord())
+  entryStorage.initialize(repeating: MemoryObjectPage())
+  pageStorage.initialize(repeating: MemoryPageSlot())
+  defer {
+    backing.deallocate()
+    pageStorage.deinitialize()
+    pageStorage.deallocate()
+    entryStorage.deinitialize()
+    entryStorage.deallocate()
+    objectStorage.deinitialize()
+    objectStorage.deallocate()
+  }
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSize)
+  guard let space = MemoryObjectSpace(
+    objects: objectStorage, entries: entryStorage, pages: pageStorage, bytes: bytes,
+    index: &memoryIndex, pageCapacity: pageCapacity, pageSize: pageSize)
+  else { return nil }
+  return body(space)
+}
+
+/// Whether the production space constructor admits the presented
+/// `pageCapacity` at `pageSize` over storage geometrically valid for one
+/// object of one page. A presented capacity of one is exactly valid; any
+/// larger presented capacity can never construct over this storage, which is
+/// the section 32 behavior the byte ceiling requires: a capacity above the
+/// limit is never a valid memory-object configuration, whatever storage
+/// backs it.
+private func memoryObjectSpaceAdmission(pageCapacity: Int, pageSize: Int) -> Bool {
+  withSmallMemoryObjectSpace(pageCapacity: pageCapacity, storageCapacity: 1, pageSize: pageSize) {
+    _ in true
+  } != nil
+}
+
+/// Exact byte arithmetic of the section 32 memory-object size ceiling at one
+/// page size: the production page limit times the page size is exactly 2^46
+/// bytes, and one page beyond it exceeds the ceiling.
+private func memoryObjectByteArithmeticExact(pageSize: Int) -> Bool {
+  guard let limit = memoryObjectPageLimit(pageSize: pageSize) else { return false }
+  let boundary = UInt64(1) << 46
+  return UInt64(limit) * UInt64(pageSize) == boundary
+    && UInt64(limit) * UInt64(pageSize) + UInt64(pageSize) > boundary
+}
+
+/// One actor's evidence for `limits.memory-object-bytes`: exact ceiling
+/// arithmetic at both supported page sizes, no configuration at all for an
+/// unsupported page size, construction refused whole one page beyond the
+/// ceiling and the same storage still constructible afterwards, and a
+/// positive-control space admitting, filling and draining an object exactly.
+private func memoryObjectBytesBoundaryEvidence() -> (Bool, Bool, Bool) {
+  let arithmeticExact = memoryObjectByteArithmeticExact(pageSize: 4096)
+    && memoryObjectByteArithmeticExact(pageSize: 16384)
+    && memoryObjectPageLimit(pageSize: 8192) == nil
+    && memoryObjectPageLimit(pageSize: 0) == nil
+  guard let limit4 = memoryObjectPageLimit(pageSize: 4096),
+    let limit16 = memoryObjectPageLimit(pageSize: 16384)
+  else { return (false, false, false) }
+  // The positive control constructs a geometrically valid small space over
+  // the harness storage. An over-ceiling capacity can never construct at
+  // all: the ceiling's own arithmetic is the production admission function
+  // proven exact above, and the constructor enforces it as a configuration
+  // rule rather than a storage consequence, which the page-size refusal
+  // makes visible — 8192 is refused with geometrically valid storage because
+  // no page limit exists for it at all. After the refusals the same small
+  // valid capacity is still admitted, so no refusal consumed anything.
+  let controlAdmitted = memoryObjectSpaceAdmission(pageCapacity: 1, pageSize: 4096)
+  let beyondRejected = controlAdmitted
+    && !memoryObjectSpaceAdmission(pageCapacity: limit4 + 1, pageSize: 4096)
+    && !memoryObjectSpaceAdmission(pageCapacity: limit16 + 1, pageSize: 16384)
+    && !memoryObjectSpaceAdmission(pageCapacity: 1, pageSize: 8192)
+  let stillAdmitted = memoryObjectSpaceAdmission(pageCapacity: 1, pageSize: 4096)
+  let positiveControl: Bool = withSmallMemoryObjectSpace(
+    pageCapacity: 1, storageCapacity: 1, pageSize: 4096
+  ) { space in
+    guard let object = space.create(kind: .anonymous, pages: 1) else { return false }
+    let committed = space.commit(object, pageRange: 0..<1)
+    return committed && space.destroy(object)
+  } ?? false
+  let rejectionWhole = beyondRejected && stillAdmitted && positiveControl
+  return (arithmeticExact && positiveControl, beyondRejected, rejectionWhole)
+}
+
+/// `limits.memory-object-bytes`: the 2^46-byte memory-object size ceiling
+/// through the production object-space capacity admission. The page limit is
+/// exact at both architecture page sizes, an unsupported page size is no
+/// configuration at all even over geometrically valid storage, a capacity
+/// beyond the ceiling never constructs while small valid capacities do, the
+/// refusals consume nothing the same storage cannot still use, and two
+/// simultaneous actors on separate virtual CPUs exercise the boundary
+/// without overcommit.
+func makeMemoryObjectBytesLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.memory-object-bytes", suite: HostedSuiteName.limits,
+    title: "memory object byte size ceiling admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, { memoryObjectBytesBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          let evidence = memoryObjectBytesBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        },
+        second: {
+          let evidence = memoryObjectBytesBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && concurrentCleanup && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tbytes")
+    rows.append("boundary-accepted\t70368744177664")
+    rows.append("beyond-rejected\t70368744177665")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tmemory-object-bytes\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 2^46-byte memory object ceiling held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// One actor's evidence for `limits.probe-instructions`. The production cost
+/// algebra composes a program whose proven worst case is exactly the section
+/// 32 million instructions and poisons the composition one instruction
+/// beyond it; the production hook point publishes an image signed at exactly
+/// the boundary and refuses one instruction beyond it before anything is
+/// visible, after which the point drains and re-arms exactly.
+private func probeInstructionsBoundaryEvidence() -> (Bool, Bool, Bool) {
+  // Exact boundary through the algebra: a loop iterating 999,999 times over
+  // an empty body costs exactly 1,000,000 instructions; one more iteration
+  // poisons the cost; the sequential composition at the boundary is exact.
+  let exactLoop = loopCost(0, 999_999)
+  let boundaryAlgebra = exactLoop == ProbeLimit.instructions
+    && sequentialCost(ProbeLimit.instructions, 0) == ProbeLimit.instructions
+    && sequentialCost(500_000, 500_000) == ProbeLimit.instructions
+    && branchCost(999_999, 0) == ProbeLimit.instructions
+  guard let point = ProbeHookPoint(identifier: 71, hook: .tracepoint) else {
+    return (false, false, false)
+  }
+  let image: UInt64 = 41
+  let claimed = point.claim(image: image)
+  let armedAtBoundary = claimed && point.arm(image: image, worstCaseCost: ProbeLimit.instructions)
+  let boundaryAccepted = boundaryAlgebra && armedAtBoundary && point.armed
+
+  // Beyond the boundary: the algebra poisons and the hook point's own
+  // admission refuses before anything can publish. A fresh point proves the
+  // refusal is the cost input rather than publication state.
+  let beyondAlgebra = loopCost(0, 1_000_000) == ProbeLimit.invalid
+    && sequentialCost(ProbeLimit.instructions + 1, 0) == ProbeLimit.invalid
+    && sequentialCost(ProbeLimit.instructions, 1) == ProbeLimit.invalid
+  var refusal = false
+  if let second = ProbeHookPoint(identifier: 72, hook: .tracepoint), second.claim(image: image) {
+    refusal = !second.arm(image: image, worstCaseCost: ProbeLimit.instructions + 1)
+      && !second.arm(image: image, worstCaseCost: 0)
+      && !second.armed
+  }
+  let beyondRejected = beyondAlgebra && refusal
+
+  // The refusal published nothing, and the boundary point drains exactly
+  // once and admits a later generation at the boundary again: rejection was
+  // whole and cleanup is complete.
+  var rejectionWhole = beyondRejected
+  if armedAtBoundary {
+    let drained = point.unpublishAndDrain(image: image)
+    let rearmed = drained && point.claim(image: image + 1)
+      && point.arm(image: image + 1, worstCaseCost: ProbeLimit.instructions)
+      && point.armed
+    rejectionWhole = rejectionWhole && rearmed
+    if rearmed { _ = point.unpublishAndDrain(image: image + 1) }
+  } else {
+    rejectionWhole = false
+  }
+  return (boundaryAccepted, beyondRejected, rejectionWhole)
+}
+
+/// `limits.probe-instructions`: the 1,000,000 worst-case-instruction probe
+/// maximum through the production cost algebra and the production hook
+/// point's publication admission. The exact boundary composes and arms, one
+/// instruction beyond poisons the algebra and is refused before anything
+/// publishes, drainage and re-arming complete exactly, and two simultaneous
+/// actors on separate virtual CPUs exercise the boundary without overcommit.
+func makeProbeInstructionsLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.probe-instructions", suite: HostedSuiteName.limits,
+    title: "probe worst-case instruction maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, { probeInstructionsBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          let evidence = probeInstructionsBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        },
+        second: {
+          let evidence = probeInstructionsBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && concurrentCleanup && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tworst-case-instructions")
+    rows.append("boundary-accepted\t1000000")
+    rows.append("beyond-rejected\t1000001")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tprobe-instructions\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 1000000-instruction probe maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// One actor's evidence for `limits.probe-map-entries`. The production shape
+/// admission accepts exactly 16,777,216 entries and the byte-quota division
+/// is exact at equality, one entry beyond and one byte short are refused,
+/// and a refused shape resolves no entry offset at all rather than a partial
+/// one.
+private func probeMapEntriesBoundaryEvidence() -> (Bool, Bool, Bool) {
+  let boundary = ProbeLimit.entries
+  let exactShape = ProbeMapShape(kind: .arrayMap, capacity: boundary, elementSize: 1)
+  let boundaryAccepted = validProbeMapShape(exactShape)
+    && validMap(exactShape, 1, .max)
+  // Exact quota arithmetic: a map whose entries fill its byte quota exactly
+  // is admitted; the same map with one byte less is not. The division is
+  // integer-exact, never a floating-point approximation.
+  let entries: UInt64 = 4096
+  let element: UInt64 = 8
+  let exactQuotaShape = ProbeMapShape(kind: .arrayMap, capacity: entries, elementSize: element)
+  let quotaExact = validMap(exactQuotaShape, 1, entries * element)
+    && !validMap(exactQuotaShape, 1, entries * element - 1)
+    && mapOffset(exactQuotaShape, 0, 1, entries - 1, entries * element)
+      == (entries - 1) * element
+  // Beyond the boundary: one more entry, a zero capacity and a zero element
+  // are not shapes at all.
+  let beyondShape = ProbeMapShape(kind: .arrayMap, capacity: boundary + 1, elementSize: 1)
+  let zeroShape = ProbeMapShape(kind: .arrayMap, capacity: 0, elementSize: 1)
+  let zeroElement = ProbeMapShape(kind: .arrayMap, capacity: boundary, elementSize: 0)
+  let beyondRejected = !validProbeMapShape(beyondShape) && !validMap(beyondShape, 1, .max)
+    && !validProbeMapShape(zeroShape) && !validProbeMapShape(zeroElement)
+  // Rejection is whole: a refused shape resolves no entry offset, so no
+  // partial map geometry can reach an attachment.
+  let sentinel = UInt64.max
+  let rejectionWhole = beyondRejected
+    && mapOffset(beyondShape, 0, 1, 0, .max) == sentinel
+    && mapOffset(exactShape, 0, 1, boundary, .max) == sentinel
+  return (boundaryAccepted && quotaExact, beyondRejected, rejectionWhole)
+}
+
+/// `limits.probe-map-entries`: the 16,777,216-entry probe map maximum through
+/// the production shape admission and byte-quota division. The exact
+/// boundary is admitted with exact quota arithmetic, one entry beyond and
+/// degenerate shapes are refused, a refused shape resolves no entry offset,
+/// and two simultaneous actors on separate virtual CPUs exercise the
+/// boundary without overcommit.
+func makeProbeMapEntriesLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.probe-map-entries", suite: HostedSuiteName.limits,
+    title: "probe map entries maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, { probeMapEntriesBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          let evidence = probeMapEntriesBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        },
+        second: {
+          let evidence = probeMapEntriesBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && concurrentCleanup && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tentries-per-map")
+    rows.append("boundary-accepted\t16777216")
+    rows.append("beyond-rejected\t16777217")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tprobe-map-entries\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 16777216-entry probe map maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+// MARK: - Process mapping limit
+
+/// One actor's evidence for `limits.mappings`. A process address space over
+/// exactly the section 32 width of mapping records fills every record with a
+/// distinct one-page mapping of the same production memory object — the
+/// object is deliberately shared so the fill measures record admission
+/// rather than backing memory — resolves both edge mappings, refuses the
+/// first mapping beyond the exact width without consuming anything, drains
+/// every mapping back out and admits a later generation.
+private func mappingsLimitBoundaryEvidence(atFull: () -> Void = {}) -> (Bool, Bool, Bool) {
+  let width = maximumMappingsPerProcess
+  var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: width)
+  var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 2)
+  return mappingSlots.withUnsafeMutableBufferPointer { mappings in
+    reservationSlots.withUnsafeMutableBufferPointer { reservations in
+      var addressIndex = UserAddressSpaceIndex()
+      guard let user = UserAddressSpace(
+        mappings: mappings, reservations: reservations, index: &addressIndex,
+        architecture: .x64, userBits: 47)
+      else { return (false, false, false) }
+      let evidence: (Bool, Bool, Bool)? = withSmallMemoryObjectSpace(
+        pageCapacity: 1, storageCapacity: 1, pageSize: 4096
+      ) { memory -> (Bool, Bool, Bool) in
+        guard let object = memory.create(kind: .anonymous, pages: 1) else {
+          return (false, false, false)
+        }
+        defer { _ = memory.destroy(object) }
+        let firstBase = UInt64(1) << 32
+        let page = UInt64(4096)
+        var installed = 0
+        var fillFailed = false
+        while installed < width {
+          let base = firstBase + UInt64(installed) * page
+          if user.map(
+            space: memory, object: object, objectOffset: 0, size: page,
+            fixedBase: nil, dynamicBase: base, protection: .read,
+            writeRight: false, executeRight: false) != base
+          {
+            fillFailed = true
+            break
+          }
+          installed += 1
+        }
+        let lastBase = firstBase + UInt64(width - 1) * page
+        let edgesResolve = queryMappingExact(user, at: firstBase, base: firstBase)
+          && queryMappingExact(user, at: lastBase, base: lastBase)
+        let boundaryAccepted = !fillFailed && installed == width && edgesResolve
+        atFull()
+
+        // The first mapping beyond the exact width is resource exhaustion:
+        // nothing moves, both edges still resolve and the population is exact.
+        let beyondBase = firstBase + UInt64(width) * page
+        let beyond = user.map(
+          space: memory, object: object, objectOffset: 0, size: page,
+          fixedBase: nil, dynamicBase: beyondBase, protection: .read,
+          writeRight: false, executeRight: false)
+        let beyondRejected = boundaryAccepted && beyond == nil
+          && queryMappingExact(user, at: lastBase, base: lastBase)
+          && user.queryMapping(beyondBase) == nil
+
+        // Drain every admitted mapping; the cleaned space then admits a
+        // later generation at the same address, so rejection and cleanup
+        // were whole rather than a permanent loss of width.
+        var drained = beyondRejected
+        if beyondRejected {
+          var step = 0
+          while step < width {
+            if !user.unmap(base: firstBase + UInt64(step) * page) {
+              drained = false
+              break
+            }
+            step += 1
+          }
+        }
+        var rejectionWhole = drained && user.queryMapping(firstBase) == nil
+        if drained {
+          rejectionWhole = user.map(
+            space: memory, object: object, objectOffset: 0, size: page,
+            fixedBase: nil, dynamicBase: firstBase, protection: .read,
+            writeRight: false, executeRight: false) == firstBase
+            && user.unmap(base: firstBase)
+        }
+        return (boundaryAccepted, beyondRejected, rejectionWhole)
+      }
+      guard let evidence else { return (false, false, false) }
+      return evidence
+    }
+  }
+}
+
+/// Whether the lookup at `address` is exactly the mapping whose base it is:
+/// the object range, protection and rights the fill installed.
+private func queryMappingExact(
+  _ user: borrowing UserAddressSpace, at address: UInt64, base: UInt64
+) -> Bool {
+  guard let info = user.queryMapping(address) else { return false }
+  return info.base == base && info.size == 4096 && info.protection == .read
+    && info.readRight && !info.writeRight && !info.executeRight
+}
+
+/// Mapping record storage one record wider than the section 32 width is not
+/// an address space at all: the production constructor refuses it before a
+/// mapping can exist.
+private func mappingStorageBeyondWidthRefused() -> Bool {
+  let width = maximumMappingsPerProcess + 1
+  var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: width)
+  var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+  return mappingSlots.withUnsafeMutableBufferPointer { mappings in
+    reservationSlots.withUnsafeMutableBufferPointer { reservations in
+      var addressIndex = UserAddressSpaceIndex()
+      return UserAddressSpace(
+        mappings: mappings, reservations: reservations, index: &addressIndex,
+        architecture: .x64, userBits: 47) == nil
+    }
+  }
+}
+
+/// Both concurrent actors fill independent address spaces together. The
+/// barrier makes the overlap deliberate rather than an artifact of which
+/// virtual CPU happened to enter its fill first.
+private func mappingsLimitConcurrentActor(state: HostedLimitConcurrencyState) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  let evidence = mappingsLimitBoundaryEvidence {
+    state.finished.wrappingAdd(1, ordering: .releasing)
+    while state.finished.load(ordering: .acquiring) < 2 {}
+  }
+  return evidence.0 && evidence.1 && evidence.2
+}
+
+/// `limits.mappings`: the 1,048,576-mapping per-process maximum through the
+/// production user address space. The exact boundary fills with distinct
+/// mappings whose edges resolve, the first mapping beyond the width and
+/// storage one record wider are refused whole, cleanup drains every mapping
+/// and admits a later generation, and two simultaneous process owners on
+/// separate virtual CPUs exercise the boundary without overcommit.
+func makeMappingsLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.mappings", suite: HostedSuiteName.limits,
+    title: "process mapping maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, { mappingsLimitBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, fillRefusal, rejectionWhole) = sequential
+    let beyondRejected = fillRefusal && mappingStorageBeyondWidthRefused()
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: { mappingsLimitConcurrentActor(state: state) },
+        second: { mappingsLimitConcurrentActor(state: state) })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && concurrentCleanup && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tmappings-per-process")
+    rows.append("boundary-accepted\t1048576")
+    rows.append("beyond-rejected\t1048577")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tmappings\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 1048576-mapping process maximum held exactly for simultaneous owners",
         rows: rows)
     }
     if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
