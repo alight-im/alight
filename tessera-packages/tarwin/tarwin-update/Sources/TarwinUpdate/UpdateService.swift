@@ -34,6 +34,9 @@ public enum TrainDownloadRefusal: Equatable, Sendable {
   case manifestSignature
   /// The train is not newer than the running one.
   case trainNotNewer
+  /// The source served the manifest for the slot the system is running
+  /// from; its boot set cannot boot from the other one.
+  case wrongSlot
   /// The train's boot set and delta do not fit the staging memory.
   case stagingTooSmall
   /// The source ended before the size the manifest signs.
@@ -186,6 +189,10 @@ public struct TrainDownload {
       guard running.train.precedes(decoded.train) else {
         restart()
         return .refused(.trainNotNewer)
+      }
+      guard decoded.slot == otherSlot(running.slot) else {
+        restart()
+        return .refused(.wrongSlot)
       }
       let room = UInt64(staging.count - bootSetOffset)
       guard decoded.bootSetSize <= room,

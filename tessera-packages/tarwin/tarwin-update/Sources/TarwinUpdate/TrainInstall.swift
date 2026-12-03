@@ -11,10 +11,14 @@ public struct BootSetClaims: Equatable, Sendable {
   public let securityVersion: UInt64
   /// The system image root the boot set authenticates.
   public let systemRoot: Digest256
+  /// The slot the boot set's signed configuration names: `tarboot` boots
+  /// it from that slot only.
+  public let slot: BootSlot
 
-  public init(securityVersion: UInt64, systemRoot: Digest256) {
+  public init(securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot) {
     self.securityVersion = securityVersion
     self.systemRoot = systemRoot
+    self.slot = slot
   }
 }
 
@@ -86,6 +90,8 @@ public enum TrainInstallRefusal: Equatable {
   case manifestSignature
   /// The train is not newer than the running one.
   case trainNotNewer
+  /// The manifest is for the slot the system is running from.
+  case wrongSlot
   /// A built-in device's driver uses a Driver API version the train's
   /// twelve-month window excludes (DeviceKit §19.2); this is the driver.
   case driverBlocks(RequiredDriver)
@@ -153,6 +159,7 @@ public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
     return (nil, nil, .manifestMalformed)
   }
   guard running.train.precedes(manifest.train) else { return (nil, nil, .trainNotNewer) }
+  guard manifest.slot == otherSlot(running.slot) else { return (nil, nil, .wrongSlot) }
   if let driver = driverBlocking(train: manifest.train, inventory: drivers) {
     return (nil, nil, .driverBlocks(driver))
   }
@@ -170,7 +177,7 @@ public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
   default: return (nil, nil, .bootSetSignature)
   }
   guard let claims, claims.securityVersion == manifest.securityVersion,
-    claims.systemRoot == manifest.targetRoot
+    claims.systemRoot == manifest.targetRoot, claims.slot == manifest.slot
   else { return (nil, nil, .bootSetMismatch) }
   guard UInt64(deltaBytes.count) == manifest.deltaSize,
     SHA256.hash(deltaBytes) == manifest.deltaDigest

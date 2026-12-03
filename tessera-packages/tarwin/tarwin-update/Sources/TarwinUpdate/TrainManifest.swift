@@ -7,9 +7,9 @@ import TarwinBoot
 //
 // | Offset | Field |
 // | --- | --- |
-// | 0 | magic `54 54 52 4E` ("TTRN"), `u8` revision 2, `u8` flags, `u16` zero |
+// | 0 | magic `54 54 52 4E` ("TTRN"), `u8` revision 3, `u8` flags, `u16` zero |
 // | 8 | `u8` year, month, week of the train; `u8` window count (1...52) |
-// | 12 | `u8` year, month, week of the previous train, or zeros; `u8` zero |
+// | 12 | `u8` year, month, week of the previous train, or zeros; `u8` slot the train is for (0 A, 1 B) |
 // | 16 | `u64` boot set security version |
 // | 24 | `u64` boot set archive size |
 // | 32 | boot set archive SHA-256 |
@@ -27,6 +27,11 @@ import TarwinBoot
 public let trainManifestBytes = 512
 
 public struct TrainManifest: Sendable {
+  /// The slot this manifest's boot set and delta are for. A boot set's
+  /// signed configuration names the slot it boots from and `tarboot` refuses
+  /// it in the other one, so a train publishes one manifest for each slot
+  /// and a system installs the one for the slot it is not running from.
+  public var slot: BootSlot
   /// The train's kernel or LibTessera system-call table differs from the
   /// previous train's (§29.2).
   public var kernelChanged: Bool
@@ -59,13 +64,14 @@ public struct TrainManifest: Sendable {
   }
 
   public init?(
-    window: TrainWindow, kernelChanged: Bool, firmwareChanged: Bool, tarbootChanged: Bool,
+    window: TrainWindow, slot: BootSlot, kernelChanged: Bool, firmwareChanged: Bool, tarbootChanged: Bool,
     securityVersion: UInt64, bootSetSize: UInt64, bootSetDigest: Digest256,
     bootSetSignatureSize: UInt64, bootSetSignatureDigest: Digest256,
     kernelDigest: Digest256, systemCallTable: Digest256, baseRoot: Digest256,
     targetRoot: Digest256, deltaSize: UInt64, deltaDigest: Digest256
   ) {
     self.window = window
+    self.slot = slot
     self.kernelChanged = kernelChanged
     self.firmwareChanged = firmwareChanged
     self.tarbootChanged = tarbootChanged
@@ -102,7 +108,8 @@ public struct TrainManifest: Sendable {
   public init?(decoding bytes: UnsafeRawBufferPointer) {
     guard bytes.count == trainManifestBytes,
       bytes[0] == 0x54, bytes[1] == 0x54, bytes[2] == 0x52, bytes[3] == 0x4e,
-      bytes[4] == 2, bytes[5] & 0xf8 == 0, bytes[6] == 0, bytes[7] == 0, bytes[15] == 0
+      bytes[4] == 3, bytes[5] & 0xf8 == 0, bytes[6] == 0, bytes[7] == 0,
+      let slot = BootSlot(rawValue: bytes[15])
     else { return nil }
     for i in 424..<trainManifestBytes where bytes[i] != 0 { return nil }
     let count = Int(bytes[11])
@@ -122,6 +129,7 @@ public struct TrainManifest: Sendable {
       guard bytes[12] == 0, bytes[13] == 0, bytes[14] == 0 else { return nil }
     }
     self.window = window
+    self.slot = slot
     kernelChanged = bytes[5] & 1 != 0
     firmwareChanged = bytes[5] & 2 != 0
     tarbootChanged = bytes[5] & 4 != 0
@@ -148,7 +156,8 @@ public struct TrainManifest: Sendable {
     output[1] = 0x54
     output[2] = 0x52
     output[3] = 0x4e
-    output[4] = 2
+    output[4] = 3
+    output[15] = slot.rawValue
     output[5] = (kernelChanged ? 1 : 0) | (firmwareChanged ? 2 : 0) | (tarbootChanged ? 4 : 0)
     output[8] = train.year
     output[9] = train.month

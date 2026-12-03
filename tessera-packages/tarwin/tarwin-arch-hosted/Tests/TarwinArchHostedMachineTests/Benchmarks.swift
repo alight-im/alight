@@ -412,6 +412,49 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("DMA map+unmap+invalidate", small: small.2, large: large.2)
   }
 
+  func testKernelTranslationDoesNotGrowWithTablesIdentifiersOrMachineSize() throws {
+    func measure(cpus: Int, pages: Int, identifierBits: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let unit = try XCTUnwrap(
+        HostedTranslationUnit(machine: machine, identifierBits: identifierBits, broadcast: false))
+      let pageBytes = unit.pageBytes
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: pageBytes, alignment: pageBytes)
+      defer { memory.deallocate() }
+      let table = unit.makeTable()
+      let other = unit.makeTable()
+      let base: UInt64 = 0x1_0000_0000
+      // Every user page onto the same host page: the tables are what grows.
+      for page in 0..<pages {
+        XCTAssertTrue(
+          table.map(base + UInt64(page * pageBytes), host: memory, pageCount: 1, access: [.read, .write]))
+      }
+      XCTAssertTrue(other.map(base, host: memory, pageCount: 1, access: .read))
+      let top = base + UInt64((pages - 1) * pageBytes)
+      let identifier = UInt16(unit.identifierCount - 1)
+      return machine.run(cpu: cpus - 1) {
+        var word: UInt64 = 0
+        XCTAssertTrue(unit.install(table, identifier: identifier))
+        let hit = nanosPerOperation(200_000) {
+          _ = withUnsafeMutableBytes(of: &word) { unit.copyIn(from: top, to: $0) }
+        }
+        let walk = nanosPerOperation(100_000) {
+          _ = unit.invalidateLocal(identifier: identifier, address: top, pageCount: 1)
+          _ = withUnsafeMutableBytes(of: &word) { unit.copyIn(from: top, to: $0) }
+        }
+        let switching = nanosPerOperation(100_000) {
+          _ = unit.install(other, identifier: 0)
+          _ = unit.install(table, identifier: identifier)
+        }
+        return (hit, walk, switching)
+      }!
+    }
+    let small = try measure(cpus: 1, pages: 1, identifierBits: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, pages: 200_000, identifierBits: 16)
+    assertFlat("user load, cached", small: small.0, large: large.0)
+    assertFlat("user load, walked", small: small.1, large: large.1)
+    assertFlat("address-space switch", small: small.2, large: large.2)
+  }
+
   func testCountedExecutionDoesNotGrowWithMachineSize() throws {
     func measure(cpus: Int) throws -> (Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
