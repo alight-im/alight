@@ -485,7 +485,7 @@ private struct PciVectorOrdinalMap: Equatable, Sendable {
     bitmap[Int(ordinal >> 6)] & (UInt64(1) << UInt64(ordinal & 63)) != 0
   }
 
-  private mutating func setBit(
+  private static func setBit(
     _ bitmap: inout InlineArray<32, UInt64>, _ ordinal: UInt16, _ value: Bool
   ) {
     let bit = UInt64(1) << UInt64(ordinal & 63)
@@ -517,15 +517,15 @@ private struct PciVectorOrdinalMap: Equatable, Sendable {
   mutating func markBatch(firstOrdinal: UInt32, count: UInt16) {
     let first = UInt16(firstOrdinal)
     let last = UInt16(firstOrdinal + UInt32(count - 1))
-    setBit(&batchStarts, first, true)
-    setBit(&batchEnds, last, true)
+    Self.setBit(&batchStarts, first, true)
+    Self.setBit(&batchEnds, last, true)
   }
 
   mutating func clearBatch(firstOrdinal: UInt32, count: UInt16) {
     let first = UInt16(firstOrdinal)
     let last = UInt16(firstOrdinal + UInt32(count - 1))
-    setBit(&batchStarts, first, false)
-    setBit(&batchEnds, last, false)
+    Self.setBit(&batchStarts, first, false)
+    Self.setBit(&batchEnds, last, false)
   }
 
   private func packedVector(at ordinal: UInt16) -> UInt16 {
@@ -545,10 +545,14 @@ private struct PciVectorOrdinalMap: Equatable, Sendable {
     let bit = Int(ordinal) * 11
     let word = bit >> 6
     let shift = bit & 63
-    values[word] &= ~(UInt64(0x7ff) << shift)
-    values[word] |= UInt64(vector) << shift
-    if shift > 53 {
-      let lowBits = 64 - shift
+    // Shift an eleven-bit mask only while every bit remains in the first
+    // word. At a boundary the overflowing mask would collapse to zero, so
+    // the low and high parts are masked separately.
+    let lowBits = min(11, 64 - shift)
+    let lowMask = ((UInt64(1) << lowBits) - 1) << shift
+    values[word] &= ~lowMask
+    values[word] |= (UInt64(vector) & ((UInt64(1) << lowBits) - 1)) << shift
+    if lowBits < 11 {
       let highBits = 11 - lowBits
       let highMask = (UInt64(1) << highBits) - 1
       values[word + 1] &= ~highMask
@@ -714,9 +718,9 @@ public struct PciMessageVectorAllocator: Equatable, Sendable {
     case .msi:
       for index in 0..<Int(count) { vectors[index] = UInt16(index) }
     case .msix:
-      guard var owner = msixAllocator, owner.allocate(into: vectors) else {
-        return .failure(.exhausted)
-      }
+      guard var owner = msixAllocator else { return .failure(.exhausted) }
+      let allocated = owner.allocate(into: vectors)
+      guard allocated else { return .failure(.exhausted) }
       msixAllocator = owner
     }
     for index in 0..<Int(count) {
@@ -766,9 +770,9 @@ public struct PciMessageVectorAllocator: Equatable, Sendable {
       vectors[index] = ordinals.vector(for: ordinal) ?? 0
     }
     if mechanism == .msix {
-      guard var owner = msixAllocator,
-        owner.retire(UnsafeBufferPointer(rebasing: vectors[0..<Int(count)]))
-      else { return .failure(.inconsistentVectorOwnership) }
+      guard var owner = msixAllocator else { return .failure(.inconsistentVectorOwnership) }
+      let retired = owner.retire(UnsafeBufferPointer(rebasing: vectors[0..<Int(count)]))
+      guard retired else { return .failure(.inconsistentVectorOwnership) }
       msixAllocator = owner
     }
     for index in 0..<Int(count) {
