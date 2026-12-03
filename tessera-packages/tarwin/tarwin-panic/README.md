@@ -21,6 +21,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
 | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
+| Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
 
 ## Boundaries
 
@@ -251,6 +252,33 @@ before the answer is sent, also when the frame carrying them is refused.
 The program allocates nothing: it works in the frame and staging memory it
 is given.
 
+**The host's end** (`TarwinRecoveryHost`, PN-054) is a library and the tool
+`tarwin-recover` built on it. `RecoveryHost` speaks the program's frames
+over any byte stream: `readStatus`, `recover` (serving each train read the
+device makes from a `HostTrainSource`), `erase` with a credential,
+`continueErase`, `export` into a `HostArtifactStore`, and `restart`. It
+keeps an exported artifact only when every byte arrived and their SHA-256
+is the one the device sent, and tells the device so; anything else is
+discarded and the device does not count it as exported. A request that
+failed (the cable dropped a frame, a frame arrived damaged) leaves the host
+unsettled: before the next request it asks `status` again and moves the
+device out of whatever request it was still inside, so a second run of the
+same command continues. The credential is zeroed in the host's buffers when
+the request returns. `FileDescriptorStream` carries the frames over a file
+descriptor and is also a `RecoveryLink`, so the same type is either end of
+a serial line or a socket.
+
+`tarwin-recover <device> <command>` takes a serial device path or
+`unix:<socket>`: `status`, `recover [--train-a <dir>] [--train-b <dir>]`,
+`erase` (the credential is read from standard input without echo),
+`continue-erase`, `export <dir>` and `restart`. A train directory holds the
+files `manifest`, `manifest.signature`, `boot-set`, `boot-set.signature` and
+`system.delta`; an export directory receives `panic-record`, `kernel-dump`,
+`measurement-log`, `slot-state` and `recovery-log`, each written under a
+temporary name, readable by its owner only, and renamed once it is whole.
+It exits 0 when the device did everything asked, 1 when it did not, 2 when
+the command line is wrong or the device cannot be reached.
+
 `swift run -c release tarwin-recovery-bench` in `recovery/` scrubs images of
 growing size on media that counts its reads. On 2026-12-03: 512 file pages
 (136 entries) took 2,853 sector reads, 4,096 pages (1,088 entries) 32,140
@@ -287,6 +315,15 @@ link bytes per record byte, each record byte read from the device once, at
 about 140 MiB/s. It fails if the link's cost per byte moved grows with the
 device or the export, if `status` costs more on the larger device or reads
 a slot's volume, or if a record byte is read twice.
+The same runs then go through `RecoveryHost` and `FileDescriptorStream`,
+the program on its own thread at the other end of a socket pair. On
+2026-12-03: restoring slot B of the same two devices, the host read 12,964,553
+and 118,571,721 train bytes, each once, for 12,974,437 and 118,658,981
+bytes on the cable (1.001 per train byte); `status` cost 88 bytes and 52
+to 67 microseconds a round trip on both; exports of 1, 16 and 128 MiB cost
+1.0006, 1.0003 and 1.0002 cable bytes per byte stored, at about 100 MiB/s
+with both ends hashing. It fails on the same conditions, and if the host
+reads more of a train than the train holds.
 
 ## Not established here
 
@@ -294,11 +331,14 @@ a slot's volume, or if a record byte is read twice.
 on media in memory and `tarwin-update`'s real reinstallation and
 restoration, but with a model train source, a model key chain, model
 boot-set and slot-state stores, a model secure
-element and model diagnostic sources and a model host. No recovery boot set is
+element and model diagnostic sources. No recovery boot set is
 built that runs `RecoveryProgram`, and nothing implements `RecoveryLink`
-(a USB function or serial driver), `RecoveryMachine` or `EraseDevice` for a
-device; the host's side of the link exists only as the tests' and the
-benchmark's models; `BootDiagnosticSource` has read model
+on a device (a USB function or serial driver), nor `RecoveryMachine` or
+`EraseDevice`. `TarwinRecoveryHost` and `tarwin-recover` have talked only to
+the program on the same host, over socket pairs and a Unix socket: the
+serial path (`openRecoveryDevice` putting a terminal in raw mode) has not
+been run against a terminal or a device, and they have been built and run
+on Linux only. `BootDiagnosticSource` has read model
 memory only, through a `DiagnosticMemory` no kernel implements yet. It has no Embedded
 Swift or kernel-profile gate: the modules it joins (`TarwinUpdate`, `TRFS`
 and what they import) are not compiled that way by any check of this
@@ -353,4 +393,5 @@ hosted machine.
 `check-kernel-profile.sh` in `faults/` for the kernel-fault module.
 `swift test --filter TarwinPanicRecoveryTests` and
 `swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
-operations.
+operations; `--filter RecoveryHostTests` there runs the host library and the
+`tarwin-recover` tool against the program.

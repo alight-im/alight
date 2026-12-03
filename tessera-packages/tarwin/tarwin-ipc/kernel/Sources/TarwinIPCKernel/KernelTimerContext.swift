@@ -16,7 +16,10 @@ public protocol TimerCallMachine: PortCallMachine {
   /// instant `deadline`, sooner than it did. The kernel has the CPU that
   /// owns the shard program its architectural timer again (§17.2 rule 3);
   /// for another CPU that is an interprocessor request, so this only posts
-  /// it. No lock of the call layer or of the timer space is held.
+  /// it. No lock of the timer space is held. A timer armed through a port's
+  /// ring (`KernelRingTimers`) reports from inside the turn, with the
+  /// caller's handle table and the port locked; every other caller holds
+  /// no lock of the call layer.
   @_semantics("tarwin.context.any")
   func timerDeadlineChanged(shard: Int, deadline: UInt64)
 }

@@ -149,6 +149,11 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   /// interrupts and every vector allocated during one lease together; zero
   /// in a space built without interrupt storage.
   public let interruptsPerSlot: Int
+  // Doorbell grant records, a fixed run per slot object.
+  private let doorbells: DeviceSlab<DeviceDoorbellRecord>?
+  /// The doorbell pages one slot can have granted at once (Tarwin §22.3);
+  /// zero in a space built without doorbell storage.
+  public let doorbellsPerSlot: Int
 
   // The registry, hot-plug and configuration lock.
   private let plane = KernelSpinLock()
@@ -201,7 +206,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     unsafe self.init(
       objects: objects, koids: koids, resources: resources, registry: registry,
       slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
-      rangeHeaders: nil, dma: nil, interrupts: nil)
+      rangeHeaders: nil, dma: nil, interrupts: nil, doorbells: nil)
   }
 
   /// A space whose slots carry the `MmioRange` objects of their devices'
@@ -222,7 +227,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     unsafe self.init(
       objects: objects, koids: koids, resources: resources, registry: registry,
       slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
-      rangeHeaders: rangeHeaders, dma: nil, interrupts: nil)
+      rangeHeaders: rangeHeaders, dma: nil, interrupts: nil, doorbells: nil)
   }
 
   /// A space whose slots carry an `IommuDomain` and whose drivers can make
@@ -253,7 +258,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
       rangeHeaders: rangeHeaders,
       dma: (domainHeaders, domainStates, domainEntries, bufferHeaders, bufferRecords),
-      interrupts: nil)
+      interrupts: nil, doorbells: nil)
   }
 
   /// A space whose slots also carry the `Interrupt` objects of their
@@ -285,7 +290,38 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
       rangeHeaders: rangeHeaders,
       dma: (domainHeaders, domainStates, domainEntries, bufferHeaders, bufferRecords),
-      interrupts: (interruptHeaders, interruptRecords))
+      interrupts: (interruptHeaders, interruptRecords), doorbells: nil)
+  }
+
+  /// A space whose drivers can also grant doorbell pages to their clients
+  /// (Tarwin §22.3). Besides the storage above: `doorbellRecords` holds an
+  /// equal nonzero number of elements per slot object, the most doorbell
+  /// pages one lease can have granted at once.
+  // Invariant: As for the initializer above.
+  @_semantics("tarwin.context.any")
+  public init?(
+    objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
+    resources: UnsafePointer<ResourceDirectory>,
+    registry: UnsafeMutablePointer<HardwareRegistry>,
+    slotRecords: UnsafeMutableBufferPointer<DeviceSlotRecord>,
+    slotHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    slotIndex: UnsafeMutableBufferPointer<Int>,
+    rangeHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    domainHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    domainStates: UnsafeMutableBufferPointer<SlotDomain>,
+    domainEntries: UnsafeMutableBufferPointer<DomainEntry>,
+    bufferHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    bufferRecords: UnsafeMutableBufferPointer<DmaBufferRecord>,
+    interruptHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    interruptRecords: UnsafeMutableBufferPointer<DeviceInterruptRecord>,
+    doorbellRecords: UnsafeMutableBufferPointer<DeviceDoorbellRecord>
+  ) {
+    unsafe self.init(
+      objects: objects, koids: koids, resources: resources, registry: registry,
+      slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
+      rangeHeaders: rangeHeaders,
+      dma: (domainHeaders, domainStates, domainEntries, bufferHeaders, bufferRecords),
+      interrupts: (interruptHeaders, interruptRecords), doorbells: doorbellRecords)
   }
 
   // Invariant: As for the public initializers, whose promises this takes.
@@ -305,7 +341,8 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     )?,
     interrupts: (
       UnsafeMutableBufferPointer<ObjectHeader>, UnsafeMutableBufferPointer<DeviceInterruptRecord>
-    )?
+    )?,
+    doorbells: UnsafeMutableBufferPointer<DeviceDoorbellRecord>?
   ) {
     guard let records = unsafe DeviceSlab(slotRecords),
       let headers = unsafe DeviceSlab(slotHeaders), let index = unsafe DeviceSlab(slotIndex),
@@ -347,7 +384,18 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       lineSlab = lines
       lineStateSlab = states
     }
+    var bellSlab: DeviceSlab<DeviceDoorbellRecord>? = nil
+    if let doorbells = unsafe doorbells {
+      guard let bells = unsafe DeviceSlab(doorbells), bells.count % records.count == 0
+      else { return nil }
+      bellSlab = bells
+    }
     // Every refusal is above: nothing below fails.
+    self.doorbells = bellSlab
+    doorbellsPerSlot = bellSlab.map { $0.count / records.count } ?? 0
+    if let bells = bellSlab {
+      for bell in 0..<bells.count { bells.initialize(bell, to: DeviceDoorbellRecord()) }
+    }
     self.interrupts = lineSlab
     interruptStates = lineStateSlab
     interruptsPerSlot = lineSlab.map { $0.count / records.count } ?? 0
@@ -797,6 +845,96 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     plane.lock()
     defer { plane.unlock() }
     return unsafe body(registry.pointee) { unsafe binding($0) }
+  }
+
+  // MARK: Doorbells
+
+  /// `MmioRange.grantDoorbell` (Tarwin §22.3): map one designated page of
+  /// the register region `header` names into `client`, for the driver
+  /// process `owner`, and record the grant so that it is removed with the
+  /// driver's slot. The checks, the mapping and the record are made under
+  /// the device lock: the grant is either recorded before the group's
+  /// revocation, and removed by it, or refused. A page has one client at a
+  /// time, until the lease ends. The caller holds a reference to both
+  /// headers.
+  // Invariant: The range's address is only located in the slab, never
+  // followed; a record index is inside the slot's run of the doorbell slab.
+  // `registry` is the pinned registry, reached only under the device lock.
+  // The client's header is alive by the caller's reference, and by the
+  // record's own from the grant until the mapping is gone.
+  @_semantics("tarwin.context.any")
+  public func grantDoorbell<H: DeviceDoorbellHardware>(
+    range header: UnsafePointer<ObjectHeader>, owner: UInt64,
+    client: UnsafePointer<ObjectHeader>, offset: UInt64, pageBytes: UInt64, hardware: inout H
+  ) -> DoorbellGrantOutcome {
+    guard let doorbells else { return .unsupported }
+    plane.lock()
+    defer { plane.unlock() }
+    guard let binding = unsafe binding(header),
+      let at = unsafe ranges?.slot(of: UnsafeRawPointer(header))
+    else { return .lost }
+    let lease = binding.lease
+    guard lease.process == owner else { return .denied }
+    guard unsafe registry.pointee.activeSlot(lease, process: owner, node: lease.node) != nil,
+      let node = unsafe registry.pointee.node(lease.node),
+      binding.apertureIndex < node.device.mmio.count
+    else { return .lost }
+    let aperture = node.device.mmio[binding.apertureIndex].range
+    guard pageBytes != 0, offset % pageBytes == 0, offset < aperture.length,
+      pageBytes <= aperture.length - offset,
+      hardware.designates(
+        node: node, aperture: binding.apertureIndex, offset: offset, bytes: pageBytes)
+    else { return .notDesignated }
+    let base = (at / Self.rangesPerSlot) * doorbellsPerSlot
+    var free = -1
+    for bell in base..<(base + doorbellsPerSlot) {
+      if unsafe doorbells[bell].client == nil {
+        if free == -1 { free = bell }
+      } else if doorbells[bell].aperture == binding.apertureIndex
+        && doorbells[bell].offset == offset
+      {
+        return .busy
+      }
+    }
+    guard free != -1 else { return .exhausted }
+    guard unsafe client.pointee.retainIfLive() else { return .lost }
+    let physical = aperture.base + offset
+    guard unsafe hardware.install(lease: lease, client: client, physical: physical, bytes: pageBytes)
+    else {
+      // The caller's reference outlives this one.
+      _ = unsafe client.pointee.release()
+      return .refused
+    }
+    unsafe doorbells[free].client = client
+    doorbells[free].aperture = binding.apertureIndex
+    doorbells[free].offset = offset
+    doorbells[free].physical = physical
+    doorbells[free].bytes = pageBytes
+    doorbells[free].mapped = true
+    return .granted
+  }
+
+  // Give back the client references of a slot's removed doorbell mappings.
+  // Called with no lock held; each record is taken under the device lock.
+  // Invariant: A record index is inside the slot's run of the doorbell
+  // slab; a taken client is the reference the grant recorded.
+  @_semantics("tarwin.context.any")
+  private func releaseDoorbellClients(
+    _ slot: Int, dispose: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
+    guard let doorbells else { return }
+    for bell in (slot * doorbellsPerSlot)..<((slot + 1) * doorbellsPerSlot) {
+      plane.lock()
+      var client: UnsafePointer<ObjectHeader>? = nil
+      if !doorbells[bell].mapped {
+        unsafe client = doorbells[bell].client
+        unsafe doorbells[bell].client = nil
+      }
+      plane.unlock()
+      if let client = unsafe client, unsafe client.pointee.release() == .destroy {
+        unsafe dispose(client)
+      }
+    }
   }
 
   // MARK: Interrupts
@@ -1409,19 +1547,43 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     settle(limit: limit, cpu: cpu, teardown: &teardown, dma: &dma, signal: { _ in })
   }
 
+  /// The same, for a machine that delivers interrupts to drivers; see the
+  /// last overload, which this one calls for a machine without doorbells.
+  // Invariant: As above.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func settle<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware>(
+    limit: Int, cpu: Int, teardown: inout P, dma: inout D,
+    signal: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Int {
+    var none = NoDeviceDoorbells()
+    return unsafe settle(
+      limit: limit, cpu: cpu, teardown: &teardown, dma: &dma, doorbells: &none, signal: signal,
+      dispose: { _ in })
+  }
+
   /// The same, for a machine that delivers interrupts to drivers. When a
   /// group is revoked, after `teardown.maskInterrupts` has masked and
   /// drained its sources, each of the lease's `Interrupt` objects gets
   /// `error` raised and is handed to `signal`, which wakes its waiters and
   /// its `Object.waitAsync` observers: the driver learns the device is
   /// lost instead of waiting for an interrupt that cannot come.
+  ///
+  /// `doorbells` removes the doorbell mappings the lease's driver granted
+  /// to its clients (Tarwin §22.3), in the step that removes the driver's
+  /// own register mappings and before the group is quiesced and reset. The
+  /// space's reference to each client's process is then given back; one
+  /// that was the last is handed to `dispose`.
   // Invariant: As above. An interrupt object is handed to `signal` while
   // the space still holds its reference.
   @_semantics("tarwin.context.any")
   @discardableResult
-  public func settle<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware>(
-    limit: Int, cpu: Int, teardown: inout P, dma: inout D,
-    signal: (UnsafePointer<ObjectHeader>) -> Void
+  public func settle<
+    P: GroupTeardown & ~Copyable, D: DeviceDmaHardware, B: DeviceDoorbellHardware
+  >(
+    limit: Int, cpu: Int, teardown: inout P, dma: inout D, doorbells hardware: inout B,
+    signal: (UnsafePointer<ObjectHeader>) -> Void,
+    dispose: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Int {
     var done = 0
     var attempts = 0
@@ -1463,16 +1625,23 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         var domain = false
         if !records[slot].revoked {
           let lease = lease(slot)
+          let bells = doorbells
+          let perSlot = doorbellsPerSlot
           let over = withUnsafeMutablePointer(to: &dma) { dma in
-            // A group the registry tore down itself (its devices left the
-            // machine) has no requester left: only its mappings remain.
-            guard unsafe registry.pointee.holds(lease) else {
-              return unsafe revokeDomain(spaces, slot, lease, stopped: true, dma: dma)
-            }
-            return withUnsafeMutablePointer(to: &teardown) { teardown in
-              var steps = unsafe DomainTeardown(
-                teardown: teardown, dma: dma, spaces: spaces, slot: slot, lease: lease)
-              return unsafe registry.pointee.revoke(lease, deviceRoot: true, provider: &steps)
+            withUnsafeMutablePointer(to: &hardware) { hardware in
+              // A group the registry tore down itself (its devices left the
+              // machine) has no requester left: only its mappings remain.
+              guard unsafe registry.pointee.holds(lease) else {
+                let unmapped = unsafe revokeDoorbells(bells, slot, perSlot, lease, hardware)
+                return unsafe revokeDomain(spaces, slot, lease, stopped: true, dma: dma)
+                  && unmapped
+              }
+              return withUnsafeMutablePointer(to: &teardown) { teardown in
+                var steps = unsafe DomainTeardown(
+                  teardown: teardown, dma: dma, doorbell: hardware, spaces: spaces,
+                  doorbells: bells, doorbellsPerSlot: perSlot, slot: slot, lease: lease)
+                return unsafe registry.pointee.revoke(lease, deviceRoot: true, provider: &steps)
+              }
             }
           }
           if over {
@@ -1484,6 +1653,9 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         }
         let revoked = records[slot].revoked
         plane.unlock()
+        // Clients whose doorbell mappings were just removed are let go,
+        // whether or not the rest of the teardown finished.
+        unsafe releaseDoorbellClients(slot, dispose: dispose)
         // The lease is over: the space's reference to each range object
         // goes, once. One a driver's handle still names lives on, refusing
         // every use, until that handle is closed.
@@ -1638,16 +1810,50 @@ private func revokeDomain<D: DeviceDmaHardware>(
 }
 
 
+// Remove the doorbell mappings a slot's driver granted. The caller holds
+// the device lock. A removed mapping keeps its client reference, which
+// `releaseDoorbellClients` gives back outside the lock. False while a
+// mapping could not be removed; it is tried again.
+// Invariant: `hardware` points at the caller's hardware for this call; a
+// record index is inside the slot's run of the doorbell slab, and a
+// recorded client is alive by the record's reference.
+@_semantics("tarwin.context.any")
+private func revokeDoorbells<B: DeviceDoorbellHardware>(
+  _ doorbells: DeviceSlab<DeviceDoorbellRecord>?, _ slot: Int, _ perSlot: Int,
+  _ lease: GroupLease, _ hardware: UnsafeMutablePointer<B>
+) -> Bool {
+  guard let doorbells else { return true }
+  var done = true
+  for bell in (slot * perSlot)..<((slot + 1) * perSlot) {
+    guard doorbells[bell].mapped, let client = unsafe doorbells[bell].client
+    else { continue }
+    if unsafe hardware.pointee.unmap(
+      lease: lease, client: client, physical: doorbells[bell].physical,
+      bytes: doorbells[bell].bytes)
+    {
+      doorbells[bell].mapped = false
+    } else {
+      done = false
+    }
+  }
+  return done
+}
+
 /// The registry's teardown steps for a group whose slot carries a domain:
 /// the composition's, with the domain's mappings retired between stopping
 /// the group's requesters and resetting it.
 // Invariant: Both pointers are the `settle` caller's values, used on its
 // CPU inside the closures that made them.
 @unsafe
-private struct DomainTeardown<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware>: GroupTeardown {
+private struct DomainTeardown<
+  P: GroupTeardown & ~Copyable, D: DeviceDmaHardware, B: DeviceDoorbellHardware
+>: GroupTeardown {
   let teardown: UnsafeMutablePointer<P>
   let dma: UnsafeMutablePointer<D>
+  let doorbell: UnsafeMutablePointer<B>
   let spaces: DeviceSlab<SlotDomain>?
+  let doorbells: DeviceSlab<DeviceDoorbellRecord>?
+  let doorbellsPerSlot: Int
   let slot: Int
   let lease: GroupLease
 
@@ -1657,7 +1863,10 @@ private struct DomainTeardown<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware
   }
   @_semantics("tarwin.context.any")
   mutating func revokeMaps(group: UInt64) -> Bool {
-    unsafe teardown.pointee.revokeMaps(group: group)
+    // Both run every time, so one that cannot finish does not hold up the
+    // other; each is idempotent.
+    let clients = unsafe revokeDoorbells(doorbells, slot, doorbellsPerSlot, lease, doorbell)
+    return unsafe teardown.pointee.revokeMaps(group: group) && clients
   }
   @_semantics("tarwin.context.any")
   mutating func retireDma(group: UInt64) -> Bool {

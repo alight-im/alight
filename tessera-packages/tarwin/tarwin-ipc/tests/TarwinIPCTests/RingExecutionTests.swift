@@ -233,6 +233,31 @@ final class RingExecutionTests: XCTestCase {
     }
   }
 
+  /// A backend that cannot take its observer or timer lock under the port's
+  /// answers busy: nothing completes, the record stays for a later turn, and
+  /// the port is owed that turn without the process entering again.
+  func testABusyBackendLeavesTheRecordAndAsksForAnotherTurn() {
+    let wait = submissionRecord(1, object: 44, key: 88, 5, 0)
+    let timer = submissionRecord(2, object: 45, key: 89, 1000)
+    for record in [wait, timer] {
+      ringCapture(record) { work, queue, table in
+        work.backend.signalResult = SignalRingArmResult(status: .busy, wake: 0)
+        work.backend.timerResult = .busy
+        XCTAssertFalse(
+          work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
+        XCTAssertNil(queue.take())
+        XCTAssertEqual(work.backend.wakes, [])
+        XCTAssertEqual(work.backend.events, [.scheduleTurn(99)])
+        // The turn that finds the lock free carries the same record out.
+        work.backend.signalResult = SignalRingArmResult(status: .armed, wake: 0)
+        work.backend.timerResult = .armed
+        XCTAssertTrue(
+          work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
+        XCTAssertNil(queue.take())
+      }
+    }
+  }
+
   func testChannelCallDispatchesDeadlineAndSubmittedOwnsFutureCompletion() {
     let record = submissionRecord(6, object: 56, deadline: 999, key: 92, 4096, 64)
     ringCapture(record) { work, queue, table in

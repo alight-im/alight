@@ -56,7 +56,8 @@ final class Host: @unchecked Sendable {
   init(
     slots pool: Int, devices deviceLimit: Int = 64, events: Int = 8, threads: Int = 8,
     cpus: Int = 8, userWords: Int = 64, jobs: Int = 4, processes: Int = 8,
-    mappings: Int = 0, buffers: Int = 0, registerRanges: Bool = true, interrupts: Int = 0
+    mappings: Int = 0, buffers: Int = 0, registerRanges: Bool = true, interrupts: Int = 0,
+    doorbells: Int = 0
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -131,6 +132,24 @@ final class Host: @unchecked Sendable {
           slotRecords: slab(DeviceSlotRecord.self, pool),
           slotHeaders: slab(ObjectHeader.self, pool),
           slotIndex: slab(Int.self, buckets))!)
+      return
+    }
+    guard doorbells == 0 else {
+      devices.initialize(
+        to: KernelDeviceSpace(
+          objects: UnsafePointer(space), koids: UnsafePointer(koids),
+          resources: UnsafePointer(resources), registry: registry,
+          slotRecords: slab(DeviceSlotRecord.self, pool),
+          slotHeaders: slab(ObjectHeader.self, pool),
+          slotIndex: slab(Int.self, buckets),
+          rangeHeaders: slab(ObjectHeader.self, pool * KernelDeviceSpace.rangesPerSlot),
+          domainHeaders: slab(ObjectHeader.self, pool), domainStates: slab(SlotDomain.self, pool),
+          domainEntries: slab(DomainEntry.self, pool * max(mappings, 1)),
+          bufferHeaders: slab(ObjectHeader.self, max(buffers, 1)),
+          bufferRecords: slab(DmaBufferRecord.self, max(buffers, 1)),
+          interruptHeaders: slab(ObjectHeader.self, pool * max(interrupts, 1)),
+          interruptRecords: slab(DeviceInterruptRecord.self, pool * max(interrupts, 1)),
+          doorbellRecords: slab(DeviceDoorbellRecord.self, pool * doorbells))!)
       return
     }
     guard interrupts == 0 else {
@@ -399,6 +418,7 @@ final class Host: @unchecked Sendable {
     func dma() -> BoardDma { BoardDma(board: host.board) }
     func interrupts() -> BoardInterrupts { BoardInterrupts(board: host.board) }
     func firmware() -> BoardFirmware { BoardFirmware(board: host.board) }
+    func doorbells() -> BoardDoorbells { BoardDoorbells(board: host.board) }
     func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
       host.board.note { $0.recorded.append(lease) }
     }

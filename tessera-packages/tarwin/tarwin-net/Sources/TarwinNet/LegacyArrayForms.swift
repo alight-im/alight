@@ -2414,3 +2414,182 @@ public struct MpReceivePlane {
     }
   }
 }
+
+// MARK: - MPTCP session scheduler (growing form of MpScheduler.swift)
+
+/// `MpSendSchedule` owning its storage, all of it growing as needed, over
+/// collections. A backup marking given before its subflow registers is
+/// kept for it.
+public struct MpScheduler {
+  private var core: MpSendSchedule
+  private var ring: [UInt8]
+  private var words: [UInt64]
+  private var paths = [LiaPath](repeating: LiaPath(), count: 4)
+  private var flights = [UInt64](repeating: 0, count: MpScheduleStorage.flightWords(subflows: 4))
+  private var early: Set<UInt64> = []
+
+  public init(idsn: UInt64) {
+    core = MpSendSchedule(idsn: idsn, capacity: 256, maxChunks: 8)!
+    ring = [UInt8](repeating: 0, count: 256)
+    words = [UInt64](repeating: 0, count: MpSendStream.storageWords(maxChunks: 8)!)
+  }
+
+  private mutating func withStorage<R>(_ body: (inout MpSendSchedule, MpScheduleStorage) -> R) -> R {
+    var core = self.core
+    var ring: [UInt8] = []
+    var words: [UInt64] = []
+    var paths: [LiaPath] = []
+    var flights: [UInt64] = []
+    swap(&ring, &self.ring)
+    swap(&words, &self.words)
+    swap(&paths, &self.paths)
+    swap(&flights, &self.flights)
+    let result = ring.withUnsafeMutableBytes { ring in
+      words.withUnsafeMutableBufferPointer { words in
+        paths.withUnsafeMutableBufferPointer { paths in
+          flights.withUnsafeMutableBufferPointer { flights in
+            body(&core, MpScheduleStorage(ring: ring, words: words, paths: paths, flights: flights))
+          }
+        }
+      }
+    }
+    swap(&ring, &self.ring)
+    swap(&words, &self.words)
+    swap(&paths, &self.paths)
+    swap(&flights, &self.flights)
+    self.core = core
+    return result
+  }
+  /// For queries: nothing is written through the storage.
+  private func reading<R>(_ body: (MpSendSchedule, MpScheduleStorage) -> R) -> R {
+    ring.withUnsafeBytes { ring in
+      words.withUnsafeBufferPointer { words in
+        paths.withUnsafeBufferPointer { paths in
+          flights.withUnsafeBufferPointer { flights in
+            body(
+              core,
+              MpScheduleStorage(
+                ring: UnsafeMutableRawBufferPointer(mutating: ring),
+                words: UnsafeMutableBufferPointer(mutating: words),
+                paths: UnsafeMutableBufferPointer(mutating: paths),
+                flights: UnsafeMutableBufferPointer(mutating: flights)))
+          }
+        }
+      }
+    }
+  }
+  private mutating func grow(capacity: Int, maxChunks: Int) {
+    var newRing = [UInt8](repeating: 0, count: capacity)
+    var newWords = [UInt64](repeating: 0, count: MpSendStream.storageWords(maxChunks: maxChunks)!)
+    let moved = withStorage { core, storage in
+      newRing.withUnsafeMutableBytes { bytes in
+        newWords.withUnsafeMutableBufferPointer {
+          core.moveStream(from: storage, into: bytes, $0, capacity: capacity, maxChunks: maxChunks)
+        }
+      }
+    }
+    precondition(moved, "a larger send plane holds the smaller one's data")
+    ring = newRing
+    words = newWords
+  }
+  private mutating func growChunksWhenFull() {
+    if core.stream.issuedChunks == core.stream.maxChunks {
+      grow(capacity: core.stream.capacity, maxChunks: 2 * core.stream.maxChunks)
+    }
+  }
+
+  public mutating func addSubflow(_ id: UInt64, mss: UInt64) {
+    if !withStorage({ core, storage in core.addSubflow(id, mss: mss, storage) }) {
+      paths.append(contentsOf: [LiaPath](repeating: LiaPath(), count: paths.count))
+      flights.append(contentsOf: [UInt64](repeating: 0, count: flights.count))
+      let added = withStorage { core, storage in core.addSubflow(id, mss: mss, storage) }
+      precondition(added, "doubled subflow storage holds every subflow plus one")
+    }
+    if early.remove(id) != nil { withStorage { core, storage in _ = core.setBackup(id, true, storage) } }
+  }
+  public mutating func removeSubflow(_ id: UInt64) {
+    early.remove(id)
+    withStorage { core, storage in core.removeSubflow(id, storage) }
+  }
+  public mutating func setBackup(_ id: UInt64, _ isBackup: Bool) {
+    if withStorage({ core, storage in core.setBackup(id, isBackup, storage) }) { return }
+    if isBackup { early.insert(id) } else { early.remove(id) }
+  }
+  public func isBackup(_ id: UInt64) -> Bool {
+    early.contains(id) || reading { core, storage in core.isBackup(id, storage) }
+  }
+  public mutating func subflowCongestion(_ id: UInt64) {
+    withStorage { core, storage in core.subflowCongestion(id, storage) }
+  }
+  public mutating func subflowRecoveryEnd(_ id: UInt64) {
+    withStorage { core, storage in core.subflowRecoveryEnd(id, storage) }
+  }
+  public mutating func subflowTimeout(_ id: UInt64) {
+    withStorage { core, storage in core.subflowTimeout(id, storage) }
+  }
+  public mutating func subflowRtt(_ id: UInt64, nanoseconds: UInt64) {
+    withStorage { core, storage in core.subflowRtt(id, nanoseconds: nanoseconds, storage) }
+  }
+  public mutating func subflowAcknowledged(_ id: UInt64, bytes: UInt64) {
+    withStorage { core, storage in core.subflowAcknowledged(id, bytes: bytes, storage) }
+  }
+  public mutating func windowAssignment(limit: Int)
+    -> (subflow: UInt64, mapping: MpMapping, payload: ArraySlice<UInt8>)?
+  {
+    growChunksWhenFull()
+    return withStorage { core, storage in
+      core.windowAssignment(limit: limit, storage).map { subflow, mapping, payload in
+        (subflow, mapping, (0..<payload.count).map { payload[$0] }[...])
+      }
+    }
+  }
+  /// Append connection-level data. False after the fin.
+  @discardableResult
+  public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
+    let bytes = Array(data)
+    if bytes.count > core.stream.linearRoom {
+      var capacity = core.stream.capacity
+      while capacity < 2 * (core.bufferedBytes + bytes.count) { capacity *= 2 }
+      grow(capacity: capacity, maxChunks: core.stream.maxChunks)
+    }
+    return withStorage { core, storage in bytes.withPacketBytes { core.write($0, storage) } }
+  }
+  @discardableResult
+  public mutating func writeFin() -> Bool { core.writeFin() }
+  public mutating func assignment(subflow: UInt64, limit: Int, allowFinOnPayload: Bool = true)
+    -> (mapping: MpMapping, payload: ArraySlice<UInt8>)?
+  {
+    growChunksWhenFull()
+    return withStorage { core, storage in
+      core.assignment(
+        subflow: subflow, limit: limit, allowFinOnPayload: allowFinOnPayload, storage
+      ).map { mapping, payload in (mapping, (0..<payload.count).map { payload[$0] }[...]) }
+    }
+  }
+  func canShortenUnsent(_ mapping: MpMapping, to limit: Int) -> Bool {
+    reading { core, storage in core.canShortenUnsent(mapping, to: limit, storage) }
+  }
+  mutating func shortenUnsent(_ mapping: MpMapping, to limit: Int) -> MpMapping? {
+    withStorage { core, storage in core.shortenUnsent(mapping, to: limit, storage) }
+  }
+  public mutating func chunkAcknowledged(dsn: UInt64, subflow: UInt64) {
+    withStorage { core, storage in core.chunkAcknowledged(dsn: dsn, subflow: subflow, storage) }
+  }
+  @discardableResult
+  public mutating func dataAck(_ value: UInt64) -> Bool {
+    withStorage { core, storage in core.dataAck(value, storage) }
+  }
+  public mutating func subflowFailed(_ subflow: UInt64) {
+    withStorage { core, storage in core.subflowFailed(subflow, storage) }
+  }
+  public var bufferedBytes: Int { core.bufferedBytes }
+  public var nextDataSequence: UInt64 { core.nextDataSequence }
+  public mutating func beginInfiniteFallback() {
+    withStorage { core, storage in core.beginInfiniteFallback(storage) }
+  }
+  public var unacknowledgedTip: UInt64? { core.unacknowledgedTip }
+  public func coupledCwnd(_ id: UInt64) -> UInt64? {
+    reading { core, storage in core.coupledCwnd(id, storage) }
+  }
+  public var scaledAlpha: UInt64 { core.scaledAlpha }
+}

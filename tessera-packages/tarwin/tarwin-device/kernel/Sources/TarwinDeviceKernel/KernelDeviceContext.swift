@@ -28,6 +28,9 @@ public protocol DeviceCallMachine: CallMachine {
   /// none mediates no firmware service: every `DeviceSlot.firmwareCall` is
   /// refused.
   associatedtype Firmware: DeviceFirmwareHardware = NoDeviceFirmware
+  /// The mapping of doorbell pages into clients (Tarwin §22.3). A machine
+  /// that names none grants no doorbell.
+  associatedtype Doorbells: DeviceDoorbellHardware = NoDeviceDoorbells
 
   /// The filtered configuration space of `node` (Tarwin §19.2), or nil when
   /// the device has none.
@@ -66,6 +69,8 @@ public protocol DeviceCallMachine: CallMachine {
   func interrupts() -> Interrupts
   /// The firmware binding, a handle used for one call like the others.
   func firmware() -> Firmware
+  /// The doorbell mapping, a handle used for one call like the others.
+  func doorbells() -> Doorbells
   /// Append a configuration access to the device recordings of its lease
   /// (Tarwin §33). Called outside the device lock.
   func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload)
@@ -110,6 +115,7 @@ func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(co
 ///     InterruptsCalls(devices)
 ///     InterruptCompleteCall(devices)
 ///     FirmwareCalls(devices)
+///     DoorbellGrantCall(devices)
 ///
 /// The kernel's `CallMachine` routes a `DeviceSlot`, `MmioRange`,
 /// `Interrupt`, `IommuDomain` and `DmaBuffer` to the space: `destroy`
@@ -144,10 +150,15 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
     guard unsafe devices.pointee.pendingCount != 0 else { return 0 }
     var teardown = calls.machine.teardown()
     var dma = calls.machine.dma()
+    var doorbells = calls.machine.doorbells()
     let calls = self.calls
     return unsafe devices.pointee.settle(
       limit: settleLimit, cpu: calls.machine.cpuSlot, teardown: &teardown, dma: &dma,
-      signal: { unsafe publishDeviceSignals(calls, $0) })
+      doorbells: &doorbells, signal: { unsafe publishDeviceSignals(calls, $0) },
+      dispose: { header in
+        var calls = calls
+        calls.withRead { _, lifecycle in unsafe lifecycle.retire(header) }
+      })
   }
 
   /// Create the `DeviceSlot` of the registry node `node` for a driver

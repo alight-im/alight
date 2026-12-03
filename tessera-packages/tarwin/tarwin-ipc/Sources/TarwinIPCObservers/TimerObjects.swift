@@ -3,6 +3,11 @@ import TarwinObject
 
 public enum TimerArmResult: Equatable {
   case armed, invalidArgument, invalidHandle, wrongType, denied, notEntitled, limit
+  /// Only from a ring backend: the timer was not armed, because arming it
+  /// needs a lock whose holder may be waiting for the port the ring turn
+  /// holds, or the completion of its previous arming on another port.
+  /// The submission stays in the ring and is carried out on a later turn.
+  case busy
 }
 
 /// The clock a timer object's deadlines are read on (Tarwin §17.1), with the
@@ -380,6 +385,13 @@ public struct TimerTable: ~Copyable {
     releaseRegistration(i)
   }
 
+  /// The port and operation of the timer object's pending arming, nil when
+  /// it has none or is not in this table.
+  public func arming(of object: UInt64) -> (port: UInt64, operation: PortOperation)? {
+    guard let i = index(of: object), let operation = slots[i].operation else { return nil }
+    return (slots[i].port, operation)
+  }
+
   /// Arm a timer submitted through a port ring. The ring binding is the
   /// destination-port authority, so no destination handle is present in the
   /// operation: the timer completes only on the port whose submission ring
@@ -501,6 +513,21 @@ public struct TimerTable: ~Copyable {
       if wake > 0 { ports.wake(port: port, count: wake) }
     }
     _ = disarm(i)
+  }
+
+  /// Withdraw the arming `op` because another is about to take its place,
+  /// and complete it as Cancelled on its port, as the arming a `Timer.set`
+  /// replaces is completed. An operation that is no longer the timer's
+  /// arming is left alone. A ring turn that finds a timer armed on another
+  /// port has its owner call this outside the port's lock before the turn
+  /// that arms the timer again.
+  public mutating func withdraw<P: SignalPorts & ~Copyable>(
+    _ op: PortOperation, at now: UInt64, ports: inout P
+  ) {
+    guard let i = index(of: op.source), slots[i].operation == op,
+      let (port, operation) = disarm(i)
+    else { return }
+    completeCancellation(port, operation, at: now, ports: &ports)
   }
 
   /// Fire due timers in deadline order, at the Monotonic instant `now`. A

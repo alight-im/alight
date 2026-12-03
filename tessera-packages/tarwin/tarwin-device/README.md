@@ -202,7 +202,7 @@ space's read epoch.
 
 `KernelDeviceContext` is the context of one thread's device calls.
 `DeviceConfigCalls`, `DevicePowerCall`, `DeviceResetCall`, `MmioCalls`,
-`SlotDomainCall`, `DmaCreateCall` and `FirmwareCalls` compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
+`SlotDomainCall`, `DmaCreateCall`, `FirmwareCalls` and `DoorbellGrantCall` compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
 assigns a node's group to a driver process and installs the slot handle in the
 manager's table; the slot answers only that driver process, and its handle
 cannot be duplicated. A composition supplies the hardware through
@@ -263,13 +263,28 @@ progress. The answer is copied out after the lock is released. A call during
 a reset or a power transition the kernel is carrying out is `Busy`. Firmware
 calls of all devices are serialized by the one device lock.
 
-The doorbell provider has no kernel context yet, no linked
+`MmioRange.grantDoorbell` (DV-101) works when the space is built with
+doorbell records, an equal number per slot. The composition's
+`DeviceDoorbellHardware` (`DeviceCallMachine.doorbells()`) says whether a
+page is one the driver designated, maps it into the client write-only,
+uncached and never executable or refuses, and removes it. The space records
+each grant and holds a reference on the client's process. A page has one
+client until the lease ends. Revoking the slot removes the client mappings
+in the step that removes the driver's register mappings, before the reset; a
+mapping that cannot be removed keeps the group from being reset or
+reassigned. Call the `settle` overload that takes `doorbells:` and
+`dispose:`; the older overloads cannot remove a grant and leave such a group
+unfinished. Limits: a page whose client exited stays `Busy` until the lease
+ends, and the grants of a device that left the machine are removed only when
+its driver closes the slot or exits.
+
+No linked
 kernel composes the space or supplies its hardware, no kernel implements
 `Object.waitAsync`, and no system call number reaches `createSlot`.
 
 ```sh
 cd kernel
-nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.(DeviceSpaceTests|MmioRangeTests|DmaTests|FirmwareTests)'
+nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.(DeviceSpaceTests|MmioRangeTests|DmaTests|FirmwareTests|DoorbellTests)'
 sh check-embedded.sh
 ```
 
@@ -279,7 +294,9 @@ mapping and a listing of a slot's ranges, with 16 and with 4,000 other devices
 assigned, and a DMA mapping's whole life (create, close, retire) with 16 and
 with 2,000 other devices each holding mappings, and requires the cost not to
 grow with the population. `FirmwareTests` measures a two-word firmware call the same way,
-with 16 and with 4,000 devices assigned.
+with 16 and with 4,000 devices assigned. `DoorbellTests` measures a doorbell's whole life
+(slot made, page granted, slot closed and torn down) with 16 and with 2,000
+other slots each holding a grant.
 
 ## Transparent driver restart sequencing
 
