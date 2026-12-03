@@ -28,6 +28,16 @@ enum X64PmuMSR {
   static let amdGlobalStatus: UInt32 = 0xc000_0300
   static let amdGlobalControl: UInt32 = 0xc000_0301
   static let amdGlobalStatusClear: UInt32 = 0xc000_0302
+  // Statistical profiling (`X64Profiling.swift`).
+  static let miscEnable: UInt32 = 0x1a0
+  static let pebsEnable: UInt32 = 0x3f1
+  static let pebsDataConfiguration: UInt32 = 0x3f2
+  static let debugStoreArea: UInt32 = 0x600
+  static let ibsOpControl: UInt32 = 0xc001_1033
+  static let ibsOpAddress: UInt32 = 0xc001_1034
+  static let ibsOpData: UInt32 = 0xc001_1035
+  static let ibsOpData3: UInt32 = 0xc001_1037
+  static let ibsDataAddress: UInt32 = 0xc001_1038
 }
 
 public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
@@ -55,6 +65,11 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
   public let overflowInterrupt: Bool
   /// Slots started with an interrupt, for a unit without a status register.
   var armed: UInt64 = 0
+  /// The general counters claimed and not released.
+  var claimed: UInt64 = 0
+  /// Intel PEBS or AMD IBS, and the session it samples for
+  /// (`X64Profiling.swift`).
+  var profiling = X64ProfilingState()
 
   public var slots: UInt8 { 35 }
   static var fixedBase: UInt8 { 32 }
@@ -206,11 +221,13 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
     guard let event = eventSelect(selection) else { return nil }
     var slot: UInt8 = 0
     while slot < general {
-      if busy & (1 << UInt64(slot)) == 0 {
+      // Not the counter that samples precisely for another session.
+      if busy & (1 << UInt64(slot)) == 0 && slot != profiling.counter {
         // USR (16) and OS (17); the enable bit is set by `start`.
         let bits = event | (selection.user ? 1 << 16 : 0) | (selection.kernel ? 1 << 17 : 0)
         access.writeMSR(controlMSR(slot), bits)
         pending[Int(slot)] = bits
+        claimed |= 1 << UInt64(slot)
         return slot
       }
       slot += 1
@@ -290,7 +307,9 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
     if vendor == .intel {
       let status = access.readMSR(X64PmuMSR.globalStatus)
       let fixedBits: UInt64 = (status >> 32) & 0x7
-      let generalBits = status & 0xffff_ffff
+      // The counter PEBS records for does not interrupt by itself.
+      let generalBits =
+        status & 0xffff_ffff & ~(profiling.counter < 32 ? 1 << UInt64(profiling.counter) : 0)
       let acknowledge = generalBits | fixedBits << 32
       if acknowledge != 0 { access.writeMSR(X64PmuMSR.globalOverflowControl, acknowledge) }
       return generalBits | fixedBits << UInt64(X64Pmu.fixedBase)
@@ -314,6 +333,7 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
 
   public mutating func release(_ slot: UInt8) {
     armed &= ~(1 << UInt64(slot))
+    claimed &= ~(1 << UInt64(slot))
     pending[Int(slot)] = 0
     if slot < X64Pmu.fixedBase { access.writeMSR(controlMSR(slot), 0) }
   }

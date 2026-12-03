@@ -1334,6 +1334,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hosted kernel (`tessera/build/tarwin-hosted`) does not yet run the pass,
   and the three target ports still have no frequency hardware to conform,
   as the entry above says; nothing derives the ceiling from a thermal zone.
+- At 2674 (TS-122), §8.3 against §12.6: the coordinator is some 57 KiB
+  and its only initializer built it on the stack (a 65,760-byte frame on
+  aarch64, found when `tests/StackFrames.swift` first instantiated it).
+  `SchedulerSMPCoordinator.compose(at:cpus:board:)`
+  (`tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift`) composes it in
+  the caller's storage; `tests/bootstrap-stack.sh` holds it and the
+  frequency pass to 4 KiB frames on three instruction sets, the
+  multiprocessor probes compose in place (aarch64 and rv64 runs pass; the
+  x64 run was not rated at this sequence, the host having taken its CPUs),
+  and `SMPCoordinatorTests.testComposingInPlaceGivesTheSameCoordinatorAndRefusesTheSameTopologies`
+  checks it against the initializer. **Gap:** the stack gate instantiates
+  only these two coordinator operations; wake placement, idle pull and
+  periodic balance are generic and their specializations are not yet
+  measured there.
 
 ### §13 Virtual memory — Mechanism
 
@@ -2071,9 +2085,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `drivers/i2c-hid/Sources/I2CHID/Driver.swift` (`I2CHIDDriver`, decisions
   PD-036 to PD-038): it connects to its provider's `I2C` family, registers
   `Input` on its own node, and sleeps and wakes the device
-  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). Gap: no I2C
-  controller driver exists to provide the family, and `I2CHIDEnvironment`
-  has no conformer outside the tests. What that environment needs from
+  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). The family is
+  provided by `drivers/i2c-designware/Sources/DesignWareI2C/Driver.swift`
+  (`DesignWareI2CDriver`, decisions PD-040 to PD-042), the DesignWare
+  controller's driver, which registers an `I2CController` on the
+  controller's node (`tests/DesignWareI2CTests`, against the
+  `DesignWareI2CSimulation` register model, including the HID class driver
+  through the controller). Gap: no other I2C controller has a driver,
+  nothing has run against hardware or an emulator's model of the
+  controller, nothing builds the `I2CScopedDevice` a device driver's
+  `connect` should get, and `I2CHIDEnvironment` and
+  `DesignWareI2CEnvironment` have no conformer outside the tests. What that environment needs from
   firmware the platform package describes (decision PD-039): the device's
   controller, address and speed, its GPIO interrupt, and the HID
   descriptor's register (`tests/PlatformDevicesTests/I2CDescriptionTests.swift`).
@@ -2966,10 +2988,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     - the x64 and rv64 units have run only against their register models:
       QEMU's TCG x86 CPU has no counters and the rv64 probes boot without
       SBI firmware;
-    - the statistical profiling extensions (Arm SPE, Intel PEBS, AMD IBS)
-      are not programmed: terms searched in `tarwin-arch-*/Sources` and
-      `tarwin-trace`: `PMSCR`, `PMBLIMITR`, `PEBS`, `DS_AREA`, `IBS`
-      (the sample record's backend field alone names them).
+    - the statistical profiling extensions are programmed in the units
+      (OB-054 to OB-058): Arm SPE in `ArmProfiling.swift` (the profiling
+      buffer and its packet decoder), Intel PEBS (the debug store area,
+      record formats 2 to 5) and AMD IBS operation sampling in
+      `X64Profiling.swift`; `CpuCounters.overflow` hands each sample they
+      record to its session as a `PreciseSample`, and
+      `performanceSampleSource` (`TarwinCounterCalls`) turns it into the
+      record's backend and leading instruction. Evidence: host tests
+      against models of the extensions' registers and buffers
+      (`counters/tests/TarwinCountersTests/ArmProfiling.swift`,
+      `X64Profiling.swift`), the benchmark
+      `preciseSampleCostIsFlatInSessionsAndInSamplesTaken`, and the QEMU
+      aarch64 probe, whose CPU has no SPE, checking that the unit then
+      touches none of its registers. Still open: none has run on a CPU
+      that has the extension (QEMU's TCG CPUs emulate none of the three);
+      no composition calls `useProfiling` with a buffer page, and no
+      architecture package routes the SPE buffer interrupt (PMBIRQ) or the
+      IBS local vector to `CpuCounters.overflow`; a session whose event
+      the extension does not sample (anything but instructions on SPE,
+      but cycles on IBS, a non-branch event on PEBS before the baseline)
+      and a second sampling session on the same CPU are sampled by the
+      counter's interrupt.
   - §28.4 rule 2 ("and to the firmware's persistent error store where one
     exists"): the store is ACPI's Error Record Serialization
     Table: a bounded instruction interpreter, the panic record framed as a

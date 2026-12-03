@@ -10,6 +10,11 @@ final class Unit {
   var selections: [CounterSelection?]
   var values: [UInt64]
   var running: [Bool]
+  /// A statistical profiling extension: whether the unit has one, the slot
+  /// it samples for and what it recorded and has not handed over.
+  var extensionPresent = false
+  var sampledSlot: UInt8?
+  var recorded: [PreciseSample] = []
   init(count: Int) {
     selections = Array(repeating: nil, count: count)
     values = Array(repeating: 0, count: count)
@@ -28,7 +33,7 @@ final class Unit {
 struct UnitHardware: CounterHardware {
   let unit: Unit
   var slots: UInt8 { UInt8(unit.values.count) }
-  var overflowInterrupt: Bool { false }
+  var overflowInterrupt: Bool { unit.extensionPresent }
   func width(_ slot: UInt8) -> UInt8 { 64 }
   mutating func claim(_ selection: CounterSelection, busy: UInt64) -> UInt8? {
     for index in unit.values.indices where busy & (1 << UInt64(index)) == 0 {
@@ -45,6 +50,21 @@ struct UnitHardware: CounterHardware {
   func read(_ slot: UInt8) -> UInt64 { unit.values[Int(slot)] }
   mutating func overflowed() -> UInt64 { 0 }
   mutating func release(_ slot: UInt8) { unit.selections[Int(slot)] = nil }
+  mutating func detachSampling(
+    _ slot: UInt8, _ selection: CounterSelection, remaining: UInt64
+  ) -> Bool {
+    guard unit.extensionPresent, unit.sampledSlot == nil else { return false }
+    unit.sampledSlot = slot
+    return true
+  }
+  mutating func endSampling(_ slot: UInt8) { unit.sampledSlot = nil }
+  mutating func sampled() -> UInt64 {
+    guard let slot = unit.sampledSlot, !unit.recorded.isEmpty else { return 0 }
+    return 1 << UInt64(slot)
+  }
+  mutating func takeSample(_ slot: UInt8) -> PreciseSample? {
+    unit.recorded.isEmpty ? nil : unit.recorded.removeFirst()
+  }
 }
 
 final class Machine {
@@ -194,4 +214,61 @@ final class Machine {
     performanceSessionCall(
       TarwinCall.performanceSessionCreate, &system, caller: 7, selection: withKernel, on: &cpu,
       elsewhere: {}) == nil)
+}
+
+// §28.3 end to end for sampling: what the extension recorded about the
+// sampled operation reaches the session's sample record, under the
+// extension's name, with the sampled instruction ahead of its callers.
+@Test func aPreciseSampleBecomesTheSessionsRecordOfThatInstruction() throws {
+  let machine = try #require(Machine())
+  let unit = Unit(count: 2)
+  unit.extensionPresent = true
+  var cpu = CpuCounters(hardware: UnitHardware(unit: unit), sessions: machine.sessions)
+  guard var session = createOwnedPerformanceSession(TarwinCall.performanceSessionCreate, .thread, 400, 7, 7)
+  else {
+    Issue.record("no session object")
+    return
+  }
+  cpu.switched(thread: 400, process: 40)
+  let sampling = try #require(CounterSelection(event: .instructions, period: 4096))
+  #expect(
+    performanceSessionCall(
+      TarwinCall.performanceSessionStart, &session, caller: 7, selection: sampling, on: &cpu,
+      elsewhere: {}) == 0)
+  unit.run(4096, kernel: false)
+  unit.recorded = [PreciseSample(source: .intelPEBS, pc: 0x40_1000, kernel: false)]
+
+  var delivered: [PreciseSample?] = []
+  cpu.overflow { _, precise in delivered.append(precise) }
+  #expect(delivered.count == 1)
+  var bytes = [UInt8](repeating: 0, count: Int(PerformanceSampleLayout.recordBytes))
+  func record(_ precise: PreciseSample?, caller: UInt64) -> PerformanceSampleHeader? {
+    guard
+      let source = performanceSampleSource(
+        precise, interruptedPC: 0x40_2000, framePointer: true, shadowStack: false),
+      let written = writePerformanceSessionSample(
+        session, caller: caller, monotonicNanos: 5, target: 400,
+        targetInScope: { _, target, sampled in target == sampled }, backend: source.backend,
+        capabilities: source.capabilities, sampledPC: source.sampledPC, firstFrame: 0x100,
+        frameStep: { $0 < 0x120 ? (next: $0 + 16, pc: 0x7000 + $0) : nil },
+        shadowPC: { _ in nil }, capacity: UInt64(bytes.count),
+        write: { at, byte in
+          bytes[Int(at)] = byte
+          return true
+        })
+    else { return nil }
+    return parsePerformanceSample(written, { bytes[Int($0)] })
+  }
+  func first(_ header: PerformanceSampleHeader) -> UInt64 {
+    (0..<8).reduce(0) { $0 | UInt64(bytes[Int(header.frameOffset) + $1]) << (8 * UInt64($1)) }
+  }
+  let precise = try #require(record(delivered[0], caller: 7))
+  #expect(precise.backend == .intelPEBS && precise.frameCount == 3)
+  #expect(first(precise) == 0x40_1000)
+  // A sample the counter's interrupt took is the interrupted instruction's,
+  // by the frame chain.
+  let plain = try #require(record(nil, caller: 7))
+  #expect(plain.backend == .framePointer && first(plain) == 0x40_2000)
+  // Nobody but the owner gets a record.
+  #expect(record(delivered[0], caller: 8) == nil)
 }

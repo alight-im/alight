@@ -26,9 +26,16 @@ func probeMain() -> UInt64 {
   // The overflow flags are polled: the probe runs with interrupts masked,
   // and `overflow` does what the interrupt handler would call.
   guard
-    let unit = ArmPmu(
+    var unit = ArmPmu(
       registers: ArmPmuSystemRegisters(), kernelAtEL2: true, overflowInterrupt: true)
   else { return 2 }
+  // QEMU's CPU has no Statistical Profiling Extension: the unit finds that
+  // from the feature register and touches none of the extension's
+  // registers (an access would be undefined and the probe would not get
+  // here), so the sampling below is the counter's.
+  let spare = UnsafeMutableRawBufferPointer(
+    start: start + Int(bytes), count: Int(tableBytes() - bytes))
+  guard !unit.useProfiling(page: spare), !unit.hasProfiling else { return 20 }
   var cpu = CpuCounters(hardware: unit, sessions: sessions)
   cpu.switched(thread: 7, process: 3)
 
@@ -84,7 +91,7 @@ func probeMain() -> UInt64 {
     // QEMU's unit raises a counter's overflow flag when its registers are
     // next touched, where a CPU raises it at the wrap: touch them.
     _ = cpu.read(sampling)
-    cpu.overflow { token in
+    cpu.overflow { token, _ in
       samples += 1
       if token != sampling { wrong = true }
     }

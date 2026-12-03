@@ -7,6 +7,8 @@
   func armCounterRegisterRead(_ register: UInt64) -> UInt64
   @_extern(c, "tarwin_counters_arm_write")
   func armCounterRegisterWrite(_ register: UInt64, _ value: UInt64)
+  @_extern(c, "tarwin_counters_arm_profile_sync")
+  func armCounterProfileSync()
 
   /// The PMUv3 system registers of the CPU this runs on.
   public struct ArmPmuSystemRegisters: ArmPmuRegisters {
@@ -17,6 +19,7 @@
     public func write(_ register: ArmPmuRegister, _ value: UInt64) {
       armCounterRegisterWrite(UInt64(register.rawValue), value)
     }
+    public func synchronizeProfiling() { armCounterProfileSync() }
   }
 #endif
 
