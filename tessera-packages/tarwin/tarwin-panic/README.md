@@ -45,9 +45,20 @@ runtime and checks its call to `tarwin_stack_check_failed` resolves.
 
 `tests/LivePanicProbe/run.sh` boots this package, `kcore`, the kernel
 log, per-CPU trace rings and section 28.4 record writer of `tarwin-trace`
-and the stack protector's runtime of `tarwin-security` as Embedded Swift on QEMU's four-CPU `sbsa-ref` machine
-(GICv3, generic timer, Arm generic watchdog), with the section 30.2
-intervals and the train's watchdog policy. Every panic goes through the
+and the stack protector's runtime of `tarwin-security` as Embedded Swift on
+two four-CPU machines, with the section 30.2 intervals and the train's
+watchdog policy:
+
+- aarch64, QEMU's `sbsa-ref`: GICv3, whose priorities give the pseudo-NMI,
+  the generic timer and the Arm generic watchdog (`GenericWatchdog`).
+- x64, QEMU's `q35`: local APICs, whose NMI delivery is the forced stop, the
+  time stamp counter and the chipset's TCO watchdog, driven by
+  `ChipsetWatchdog` from a Watchdog Action Table. The probe is that
+  machine's firmware (decision PN-040): it starts at the reset vector,
+  starts the other CPUs and writes the table.
+
+The run is `Probe.swift`, the same on both; a machine is the `Machine.swift`
+and `Boot.S` of its directory. Every panic goes through the
 `TarwinPanicEntry` entries, with the probe defining the
 `tarwin_panic_platform_*` symbols. Each CPU's scheduling passes and timer
 interrupts are trace events on its ring, CPU 0's loop is the service that
@@ -57,7 +68,7 @@ tails from them (decision PN-038). Five boots:
 1. 60 s of scheduling: the watchdog is serviced and nothing fires. Then one
    CPU stops taking interrupts; its neighbour's timer interrupt finds the
    hard lockup at 20 s and panics. The others stop on an interrupt, the
-   stalled CPU only on the pseudo-NMI. The record is written and the
+   stalled CPU only on the NMI or pseudo-NMI. The record is written and the
    machine is reset.
 2. The record is validated in the RAM that survived the reset: the cause,
    how each CPU was stopped, its registers and its backtrace; the log tail
@@ -76,9 +87,11 @@ tails from them (decision PN-038). Five boots:
    interrupts masked, and the watchdog resets the machine.
 5. No record exists, and the reset came one timeout after the last service.
 
-It needs `qemu-system-aarch64`, `clang` and `ld.lld` on `PATH`, and takes
-about a second after the build: the machine's clock is driven by its
-instruction counter.
+`run.sh` takes the machines to run (`aarch64`, `x64`; both when none is
+named). It needs `qemu-system-aarch64` or `qemu-system-x86_64`, `clang`,
+`ld.lld` and `llvm-objcopy` on `PATH`. Each machine's clock is driven by
+its instruction counter, so the intervals are the machine's own time and do
+not depend on the host's load.
 
 ## On the hosted machine
 
@@ -117,12 +130,14 @@ the specified ones. Across resets of one reset domain it shows:
 
 ## Not established here
 
-The probe is aarch64 on an emulator. In it each CPU's loop stands in for
+The probe runs on emulators, aarch64 and x64; there is no RISC-V run. On
+x64 the Watchdog Action Table is the probe's own, written as a firmware for
+the chipset would, not one a firmware shipped. In it each CPU's loop stands in for
 the scheduler and the stack guard is drawn from the counter because the
 machine has no entropy source. The record module's functions declare no
 context and are not run through the kernel-profile checker, because the
-trace package's functions they call declare none (PN-039). Nothing has run on physical hardware; the x64 and RISC-V watchdog
-drivers, the mirror of the record to firmware storage, the kernel dump,
+trace package's functions they call declare none (PN-039). Nothing has run on physical hardware; the SoC watchdog
+driver, the mirror of the record to firmware storage, the kernel dump,
 critical-service supervision and recovery have run only on the host
 against models; the firmware error store in the hosted runs is a model of
 ERST, not a firmware's. On the hosted machine the kernel is the test's own
@@ -130,7 +145,7 @@ composition, not the hosted kernel image, and the slot state is held by the
 test rather than by firmware storage. The panic entries have run on the host and in the probe;
 the linked kernel (`tessera/build/tarwin-kernel`) does not define
 `tarwin_panic_platform_*` yet, and a panic before the installation has run
-only on the host. The probe does not check the generic watchdog's
+only on the host. The probe does not check either watchdog's
 previous-boot indication (PN-027).
 
 ## Tests
@@ -139,7 +154,7 @@ previous-boot indication (PN-027).
 `--filter HardwareWatchdogTests`) and
 `swift test --filter TarwinPanicEntryTests` on the host;
 `check-embedded.sh` and `tests/check-kernel-profile.sh` for the three
-kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machine;
+kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machines;
 `swift test --filter HostedPanicTests` in `tests/HostedPanic` on the
 hosted machine.
 `swift test --filter TarwinPanicRecordTests` and `check-embedded.sh` in

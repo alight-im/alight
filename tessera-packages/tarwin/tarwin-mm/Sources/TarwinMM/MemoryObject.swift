@@ -1871,6 +1871,14 @@ public struct MemoryObjectSpace: ~Copyable {
     )
   }
 
+  /// Whether the object's holes are filled from a file: a file object, or a
+  /// clone or slice of one. Such an object needs its file kept open for as
+  /// long as it lives.
+  public borrowing func namesFile(_ handle: MemoryObjectHandle) -> Bool {
+    guard let object = objectIndex(handle) else { return false }
+    return fileBacked(object)
+  }
+
   public borrowing func physicalUse(_ handle: MemoryObjectHandle) -> PhysicalMemoryUse? {
     guard let object = objectIndex(handle), objects[object].kind == .physical else { return nil }
     return objects[object].physicalUse

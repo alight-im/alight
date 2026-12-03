@@ -71,6 +71,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         tarwin-security/random/Sources/TarwinRandomCalls \
         tarwin-task/Sources/TarwinTaskCore \
         tarwin-ipc/Sources/TarwinIPC tarwin-ipc/Sources/TarwinIPCChannels \
+        tarwin-mm/calls/Sources/TarwinMMChannelTransfers \
         tarwin-syscall/channel-calls/Sources/TarwinChannelCalls \
         tarwin-ipc/Sources/TarwinIPCObservers \
         tarwin-hv/Sources/TarwinHV tarwin-hv/Sources/TarwinHVCalls \
