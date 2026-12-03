@@ -7376,6 +7376,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `NamespaceContext`); the row's "and file-system servers" has no
   kernel object, and the Namespace service does not exist.
 
+- The row "GPU devices, buffers and fences" and section 10.1 at 4486
+  (LT-030). `libtessera/Sources/LibTesseraNative/DeviceKit.swift` makes
+  the fifteen calls of the device bank, so a driver's DeviceKit runtime
+  has a way into sections 19 and 22.2 from inside LibTessera's code;
+  the public surface still has no device or fence type.
+  `libtessera/Tests/LibTesseraNativeTests/DeviceKernelTests.swift` runs
+  them on the three instruction sets through `TarwinDevice`'s providers
+  and `TarwinGPU.FenceCalls`. Gaps: for interrupt inventory, vector
+  allocation, the IOMMU domain, doorbell grants, DMA buffers and
+  firmware calls only the provider's word decoding is the kernel's, the
+  test answers the locked query (its type has no public way to be
+  issued outside `TarwinDevice`), and the fence test's timeline is the
+  test's; nothing here runs against `TarwinDeviceKernel` or on a
+  target. The call that resolves a `DeviceSlotHandle` (PD-026) has no
+  kernel entry and so no method. The performance-session calls and
+  `probeAttach` have call numbers and no kernel provider, and no
+  method.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
