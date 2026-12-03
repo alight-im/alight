@@ -274,10 +274,12 @@ private struct HostedOuterCPUAdapter: NestedOuterHardwareCPU {
 
   mutating func enter(instructionBudget: UInt64) -> NestedOuterHardwareRun {
     let before = cpu.instructionCount ?? 0
-    guard let entered = machine.run(cpu: 0) {
+    let entered = machine.run(cpu: 0) {
       unit.enter(cpu, space: space, identifier: 1, instructionBudget: instructionBudget)
-    }, let exit = entered
-    else { preconditionFailure("the hosted machine refused a valid outer entry") }
+    }
+    guard let entered, let exit = entered else {
+      preconditionFailure("the hosted machine refused a valid outer entry")
+    }
     let after = cpu.instructionCount ?? before
     return NestedOuterHardwareRun(
       exit: convert(exit), outerInstructionsExecuted: after &- before)
