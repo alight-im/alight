@@ -635,7 +635,7 @@ Devices with performance states (GPUs, NPUs, display engines, storage, interconn
 
 ### 18.2 Authority of drivers over clients
 
-Drivers never receive clients' handles beyond what the family protocol passes (memory to read or write for I/O, timelines). Family protocols are designed so that a malicious driver can corrupt only the data of its own device's clients, never escalate.
+Drivers never receive clients' handles beyond what the family protocol passes (memory to read or write for I/O, timelines, and for the `Gpu` and `Npu` families the client's `Process` handle that Tarwin.md sections 22.1 and 22.3 take to charge GPU memory and to grant doorbells). That `Process` handle names the client only: it carries neither `Manage` nor `Inspect`. Family protocols are designed so that a malicious driver can corrupt only the data of its own device's clients, never escalate.
 
 ### 18.3 Source and identity
 

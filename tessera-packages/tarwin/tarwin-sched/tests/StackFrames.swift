@@ -1,5 +1,5 @@
 // Compiled only by bootstrap-stack.sh: instantiates the generic scheduler
-// heart and the coordinator's frequency pass so the frames of their
+// heart and the coordinator's operations so the frames of their
 // specializations are measured with the module's own.
 import TarwinSched
 
@@ -92,4 +92,98 @@ public func frequencyPass(
     thermalCeilingHz: .max, boostPolicy: policy, control: &frequencyControl,
     hardware: &frequencyHardware)
   return step.outcome != .noPoint
+}
+
+/// What a thread's owner tells the balancer of a ready thread it may move.
+@inline(never)
+func framePlacement(_ thread: UInt64, _ migration: BootstrapCPU.Migration) -> SchedulerThreadPlacement {
+  SchedulerThreadPlacement(
+    job: thread | 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
+    jobLimitPpb: 1_000_000_000, entitled: false)
+}
+
+/// The machine side of a migration: the frame stays where it is here.
+@inline(never)
+func frameMigrate(_ thread: UInt64, _ from: Int, _ to: Int) -> Bool { from != to }
+
+/// A wake-up as the kernel's wake path makes it: the coordinator, the
+/// environments and the cluster ledger are the caller's.
+@_cdecl("stack_frames_wake")
+public func wake(
+  _ rawCoordinator: UnsafeRawPointer, _ rawEnvironments: UnsafeRawPointer, _ cpuCount: Int,
+  _ rawLedger: UnsafeMutableRawPointer, _ thread: UInt64, _ resident: Int, _ now: UInt64
+) -> Bool {
+  let coordinator = unsafe rawCoordinator.assumingMemoryBound(
+    to: SchedulerSMPCoordinator<FrameMachine>.self)
+  let environments = unsafe rawEnvironments.assumingMemoryBound(to: SchedulerCPUEnvironment.self)
+  let ledger = unsafe rawLedger.assumingMemoryBound(to: DeadlineClusterLedger.self)
+  let outcome = unsafe coordinator.pointee.wake(
+    thread: thread, resident: resident, now: now, job: 1, requiredFeatures: 0, demand: 0,
+    jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: false,
+    environments: UnsafeBufferPointer(start: environments, count: cpuCount),
+    ledger: &ledger.pointee, migrateMachineFrame: frameMigrate)
+  if case .rejected = outcome { return false }
+  return true
+}
+
+/// An idle processor asking for work, as the idle path does.
+@_cdecl("stack_frames_idle_pull")
+public func idlePull(
+  _ rawCoordinator: UnsafeRawPointer, _ rawEnvironments: UnsafeRawPointer, _ cpuCount: Int,
+  _ rawLedger: UnsafeMutableRawPointer, _ idleCPU: Int, _ now: UInt64
+) -> Bool {
+  let coordinator = unsafe rawCoordinator.assumingMemoryBound(
+    to: SchedulerSMPCoordinator<FrameMachine>.self)
+  let environments = unsafe rawEnvironments.assumingMemoryBound(to: SchedulerCPUEnvironment.self)
+  let ledger = unsafe rawLedger.assumingMemoryBound(to: DeadlineClusterLedger.self)
+  let outcome = unsafe coordinator.pointee.pullIntoIdleCPU(
+    idleCPU, now: now, environments: UnsafeBufferPointer(start: environments, count: cpuCount),
+    ledger: &ledger.pointee, placement: framePlacement, migrateMachineFrame: frameMigrate)
+  if case .rejected = outcome { return false }
+  return true
+}
+
+/// One periodic balance of a cluster, as the balance timer makes it.
+@_cdecl("stack_frames_balance")
+public func balance(
+  _ rawCoordinator: UnsafeRawPointer, _ rawEnvironments: UnsafeRawPointer, _ cpuCount: Int,
+  _ rawLedger: UnsafeMutableRawPointer, _ cluster: UInt32, _ now: UInt64
+) -> Bool {
+  let coordinator = unsafe rawCoordinator.assumingMemoryBound(
+    to: SchedulerSMPCoordinator<FrameMachine>.self)
+  let environments = unsafe rawEnvironments.assumingMemoryBound(to: SchedulerCPUEnvironment.self)
+  let ledger = unsafe rawLedger.assumingMemoryBound(to: DeadlineClusterLedger.self)
+  let outcome = unsafe coordinator.pointee.balanceCluster(
+    cluster, now: now, environments: UnsafeBufferPointer(start: environments, count: cpuCount),
+    ledger: &ledger.pointee, placement: framePlacement, migrateMachineFrame: frameMigrate)
+  if case .rejected = outcome { return false }
+  return true
+}
+
+/// The thread operations that reach a queue through its owner's CPU.
+@_cdecl("stack_frames_thread_operations")
+public func threadOperations(
+  _ rawCoordinator: UnsafeRawPointer, _ rawLedger: UnsafeMutableRawPointer, _ thread: UInt64,
+  _ resident: Int, _ now: UInt64
+) -> Bool {
+  let coordinator = unsafe rawCoordinator.assumingMemoryBound(
+    to: SchedulerSMPCoordinator<FrameMachine>.self)
+  let ledger = unsafe rawLedger.assumingMemoryBound(to: DeadlineClusterLedger.self)
+  var accepted = true
+  if case .rejected = unsafe coordinator.pointee.createDeadline(
+    thread: thread, cpu: resident, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
+    jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true, ledger: &ledger.pointee)
+  { accepted = false }
+  if case .rejected = unsafe coordinator.pointee.reclassifyDeadline(
+    thread: thread, resident: resident, budget: 2_000_000, period: 10_000_000,
+    deadline: 10_000_000, now: now, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true,
+    ledger: &ledger.pointee)
+  { accepted = false }
+  if case .rejected = unsafe coordinator.pointee.reclassify(
+    thread: thread, resident: resident, qos: SchedClass.normal, now: now, ledger: &ledger.pointee)
+  { accepted = false }
+  if case .rejected = unsafe coordinator.pointee.removeThread(
+    thread, resident: resident, now: now, ledger: &ledger.pointee)
+  { accepted = false }
+  return accepted
 }

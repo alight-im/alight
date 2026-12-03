@@ -62,7 +62,11 @@ the change of 2693 was folded into it, open question 16 was added, and
 every quotation of the specification in this file was compared with the
 specification's text by script, which corrected six that did not match:
 in the Overall item on recursion and in sections 14, 19, 21 (two) and
-25). Line numbers
+25); at 2707 section 22 was re-read clause by clause, caller by caller,
+the specification gained TW-036 and TW-037, DeviceKit.md section 18.2
+was corrected, and open question 17 was added (no tarwin package changed
+between 2696 and 2707); the changes of 2712 and 2713 were folded into
+sections 29 and 21 at 2714. Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1439,6 +1443,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only these two coordinator operations; wake placement, idle pull and
   periodic balance are generic and their specializations are not yet
   measured there.
+- At 2681, §8.3: closed. `tests/StackFrames.swift` now also instantiates
+  wake placement (`wake`), idle pull (`pullIntoIdleCPU`), periodic
+  balance (`balanceCluster`) and the thread operations (`createDeadline`,
+  `reclassifyDeadline`, `reclassify`, `removeThread`) over caller-owned
+  environments and ledger, and `tests/bootstrap-stack.sh` fails when any of
+  the six entries is missing from the measurement. Largest static frame of
+  the module and these specializations: 2,256 bytes on aarch64 and rv64,
+  2,016 on x64. It still measures frames, not the depth of a call chain.
+- At 2681 (TS-123), §12.7 rule 1 and §26.4 rule 1: a thermal zone caps a
+  cluster's frequency on the hosted machine. `ClusterThermalFrequency`
+  (`tarwin-sched/hosted/Sources/TarwinSchedHosted/ThermalFrequency.swift`)
+  gives the zone registry's evaluation
+  (`tarwin-power/Sources/TarwinPower/ThermalZones.swift` `evaluate`) to the
+  power governor and runs the frequency pass under its `maximumHz`; the
+  step carries the class caps for the run queues, those of the next step
+  of the order when the cap was not kept.
+  `Tests/TarwinSchedHostedTests/ThermalFrequencyTests.swift` runs it on
+  hosted CPUs: a firmware zone's temperature takes a loaded cluster from
+  its fastest point down band by band and back, a refusing hardware
+  brings the next restriction at once, the power service's ceiling lowers
+  a cool cluster, and a zone that stops reporting is Critical; the pass
+  costs the same on 8 and 256 CPUs. **Gaps:** the hosted kernel
+  (`tessera/build/tarwin-hosted`) runs neither pass, nothing applies the
+  returned caps to a cluster's run queues outside the test, and the three
+  target ports have no frequency hardware.
 
 ### §13 Virtual memory — Mechanism
 
@@ -2582,6 +2611,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     costs the queue's flow capacity, not the number of flows with a due
     packet. Recorded as a cost that grows with configuration; the section
     states no bound.
+    Closed at 2713 (NET-045): flows and packets are found by hash chains
+    kept in the two slabs, and each flow's head sits in one of three heaps
+    (not yet due, due, due `Background`), so a dispatch costs the logarithm
+    of the flows with a packet waiting.
+    `tests/TarwinNetTests/InterfaceTxScale.swift` checks the order against
+    the plain scan and measures the cost at 100,000 waiting flows.
   - §21.1: TCP timestamps and window scaling are negotiated in
     `TcpListener.swift:402` and the option forms of
     `LegacyArrayForms.swift:174`; RACK-TLP is `TcpConnection.swift:327`,
@@ -2680,6 +2715,54 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Gap: outside the conformance guest's aarch64 case no architecture port or
   VM hook consults the decision yet, and tvmm does not yet expose the
   paravirtual doorbell page to a guest.
+
+- Re-read clause by clause at 2707. Who calls what: outside its own
+  tests, `TarwinGPU` is imported by the conformance guest
+  (`conformance/guest/Sources/GuestCases/Gpu.swift`, `GpuDoorbell.swift`)
+  and by the hosted drivers (`drivers/metal-gpu`, `drivers/mac-display`).
+  It is in the module list of the kernel image
+  (`tessera/build/tarwin-kernel/build-kernel.sh:123`), but no source of
+  `TarwinKernel` names a type of it, so `GpuFootprint`,
+  `DeviceMemoryTable`, `GpuAddressReservations`, `PresentationQueue` and
+  `KernelFences` run only in the guest cases and host tests.
+- Gap, §22.1 rule 1 ("which the driver maps into client processes (for
+  CPU access through resizable BARs) on Ember's request"):
+  `DeviceMemoryTable.mapCpu`
+  (`tarwin-gpu/Sources/TarwinGPU/DeviceMemory.swift:242`) validates the
+  mapping and hands it to a platform callback; nothing implements the
+  callback. No call registers a device-local object or maps one into a
+  client: `MmioRange.map` maps for the caller only
+  (`tarwin-device/Sources/TarwinDevice/MmioCalls.swift:157`), and
+  `PhysicalMemoryUse` (`tarwin-mm/Sources/TarwinMM/MemoryObject.swift:20`)
+  has `mmioRange` and `firmwareTable`, neither made from a part of an
+  aperture. The specification names no call for it: open question 17.
+  §19.3 had forbidden the sharing that this rule requires; corrected
+  (TW-036).
+- Gap, §22.1 rule 2 and §22.3 with TW-037 ("DeviceKit passes it without
+  `Manage` or `Inspect` ..., and the kernel requires neither"):
+  `GpuFootprint.charge` (`tarwin-gpu/Sources/TarwinGPU/Memory.swift:195`)
+  and `DoorbellMappings.grant`
+  (`tarwin-device/Sources/TarwinDevice/DoorbellMappings.swift:91`) both
+  resolve the client's `Process` handle with `need: TarwinRights.manage`.
+  LibTessera's `Manage` on a process allows killing and suspending it, so
+  a GPU driver able to make either call could end its clients, which
+  DeviceKit.md section 18 excludes ("no access to other processes",
+  "never escalate"). The text was silent on the right until TW-037.
+- §22.2 ("a 64-bit value in memory visible to CPUs and devices"):
+  `FenceObject` and `KernelFences.create` take the word's address from
+  their caller and store the initial value before a handle exists; making
+  the word visible to the device and mapping it read-only into clients is
+  left to "the composition" (`FenceCalls.swift:309`), which no package
+  has. "Fences can be exported to other processes": a handle derived with
+  fewer rights reaches the same timeline
+  (`tests/TarwinGPUTests/FenceObject.swift:30`), and the fence handles of
+  `tests/TarwinGPUTests/FenceCalls.swift` carry `Transfer`. The trace
+  event of §28.2 for a fence signal is not emitted (see §28).
+- §22.4 ("presentation deadlines ... are passed to the driver as
+  work-interval deadlines"): `PresentationQueue` (`Presentation.swift`)
+  owns a `TarwinSched.WorkInterval` and sets each frame's deadline on it;
+  it is built by the guest case `gpu.presentation-deadline` and the tests
+  only.
 
 ### §23 The hypervisor — Partial
 
@@ -3545,6 +3628,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarboot` reads. **Gap:** only the benchmark and the tests construct
   one (searched for `PlatformTrainAuthority(`); no process runs the
   update service, as above.
+- At 2714 (AH-040, landed at 2712), §29.3 step 3 ("masks interrupts, parks
+  secondary CPUs, and jumps through a reserved trampoline into the new
+  kernel"): the hosted machine has the jump,
+  `HostedMachine.enterKernel(blockAddress:quiesceStarted:)`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/SoftReboot.swift:117`).
+  It is refused unless the calling CPU has interrupts masked, every other
+  CPU is parked, stopped or offline and memory is not in self-refresh;
+  memory, the counter and an armed watchdog carry over, no reset is
+  indicated, and the next machine on the same `HostedResetDomain` reads
+  the entry once (`takeKernelEntry`, `:56`). `HostedSoftRebootHardware`
+  has the four members of `SoftRebootPlatform` that need only the machine.
+  **Gap:** it does not conform to `SoftRebootPlatform`
+  (`tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:48`), whose other
+  members (applications, boot set, measurement, devices) "the kernel
+  composition adds"; no package outside `tarwin-arch-hosted` names
+  `HostedSoftRebootHardware` or `takeKernelEntry`, so `softReboot` has
+  still run only against test platforms and the probe.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -4192,6 +4292,8 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2561 | §13.9, Appendix B | The kernel draws the position of a mapping or reservation made with `hint` 0 and without `Fixed`, in the region of Appendix A.2 with the entropy of stacks and heap regions; a nonzero `hint` is the lowest address the caller accepts (TW-034). Neither §13.9 nor Appendix A.2 said who draws; `tarwin-mm` had left it to the caller (MM-002, MM-057) and LibTessera to the kernel (LT-019 then, now LT-022), so the call failed |
 | 2594 | §6.3, §29.1, Appendix B | A boot set is valid only in the slot its boot configuration names, and `tarboot` refuses it in any other; a train is published with a boot set for each of the slots A and B and the update service installs the one for the inactive slot (TW-035). §6.3 put the slot in the signed configuration and §6.5 selected a slot, but nothing said how they compose, and §29.1 spoke of one boot set installed into whichever slot is inactive; `tarboot` (BO-019) and `tarwin-update` (UP-028) had each recorded the missing rule |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
+| 2707 | §19.3, Appendix B | MMIO mappings are shared with another process as doorbell grants and as CPU-visible device-local memory (TW-036); §19.3 named doorbells as the only exception while §22.1 rule 1 has the driver map its memory aperture into clients |
+| 2707 | §22.1 rule 2, Appendix B; DeviceKit.md §18.2 | The client's `Process` handle a GPU or accelerator driver receives carries neither `Manage` nor `Inspect`, and the kernel requires neither (TW-037); DeviceKit.md §18.2 listed the handles a driver receives without the `Process` handle that §22.1 and §22.3 take |
 
 ## Open questions about the specification
 
@@ -4348,5 +4450,23 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    changed in the specification: the field belongs to the LibTessera
    interface (a wider `Datagram` record or a control buffer), which
    section 31 only refers to.
+
+17. Calls for GPU memory and fences. §22.1 rule 1 has the driver
+   describe device-local memory "as physical memory objects over the
+   device's memory aperture" and map them into clients, rule 2 has it
+   attribute each allocation to a client, and §22.2 gives a fence a value
+   "in memory visible to CPUs and devices"; but the extensions bank holds
+   only `Fence.wait`, `Fence.signal` and `MmioRange.grantDoorbell` for
+   this section. No call creates a `Fence` (nor says where its word lives
+   and how a device and a client come to see it), makes a memory object
+   over part of an aperture, maps one into a client, or charges an
+   allocation. The kernel side exists as operations with no number
+   (`KernelFences.create`, `DeviceMemoryTable.register` and `mapCpu`,
+   `GpuFootprint.charge`). Also open after TW-037: which right, if any,
+   the kernel asks of the client's `Process` handle in place of `Manage`;
+   the specification now excludes `Manage` and `Inspect` and names none.
+   Not changed here for the reason of question 14: call numbers are
+   generated from one table shared with LibTessera and the conformance
+   definitions.
 
 End of the audit.

@@ -231,11 +231,13 @@ public final class NetPump {
   public var automaticSessions = false
   private var icmpTokens = 8, icmpLastRefill: UInt64 = 0
   private var listeners: [UInt64: ListenerBox] = [:]
-  /// Registration-order intrusive links. Input demux walks these directly:
-  /// sorting the dictionary on every packet would allocate and scale with
-  /// unrelated listeners, while removal through the links stays constant-time.
-  private var listenerHead: UInt64?
-  private var listenerTail: UInt64?
+  /// Registration-order intrusive links, one chain per local port. A
+  /// listener only ever takes a segment sent to its port, so input demux
+  /// walks the chain of the segment's destination port and nothing else:
+  /// its cost does not grow with the listeners on other ports, and removal
+  /// through the links stays constant-time.
+  private var listenerHead: [UInt16: UInt64] = [:]
+  private var listenerTail: [UInt16: UInt64] = [:]
   private var listenerNext: [UInt64: UInt64] = [:]
   private var listenerPrevious: [UInt64: UInt64] = [:]
   private var nextListenerOrdinal: UInt64 = 0
@@ -1298,15 +1300,16 @@ public final class NetPump {
   public func addListener(_ listener: consuming TcpListener) -> UInt64 {
     nextListenerOrdinal &+= 1
     let id = NetPump.listenerBit | nextListenerOrdinal
+    let port = listener.localPort
     listeners[id] = ListenerBox(consume listener)
     listeners[id]?.listener.delayedAcknowledgementDelay = delayedAcknowledgementDelay
-    if let tail = listenerTail {
+    if let tail = listenerTail[port] {
       listenerNext[tail] = id
       listenerPrevious[id] = tail
     } else {
-      listenerHead = id
+      listenerHead[port] = id
     }
-    listenerTail = id
+    listenerTail[port] = id
     pacers[id] = FlowPacer()
     rearmListener(id)
     return id
@@ -1318,6 +1321,7 @@ public final class NetPump {
     // it, even when the composition removes it without a separate close.
     box.listener.close()
     applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
+    let port = box.listener.localPort
     let previous = listenerPrevious[id]
     let next = listenerNext[id]
     if let previous {
@@ -1327,7 +1331,7 @@ public final class NetPump {
         listenerNext.removeValue(forKey: previous)
       }
     } else {
-      listenerHead = next
+      listenerHead[port] = next
     }
     if let next {
       if let previous {
@@ -1336,7 +1340,7 @@ public final class NetPump {
         listenerPrevious.removeValue(forKey: next)
       }
     } else {
-      listenerTail = previous
+      listenerTail[port] = previous
     }
     listenerNext.removeValue(forKey: id)
     listenerPrevious.removeValue(forKey: id)
@@ -1400,7 +1404,7 @@ public final class NetPump {
     // Token uniqueness queries hit the independently class-boxed multiset:
     // no snapshot, no scan, and no re-entry into the listener being mutated.
     let multipathTokens = self.multipathTokens
-    var listenerCursor = listenerHead
+    var listenerCursor = listenerHead[path.localPort]
     while let id = listenerCursor {
       guard let box = listeners[id] else {
         listenerCursor = listenerNext[id]

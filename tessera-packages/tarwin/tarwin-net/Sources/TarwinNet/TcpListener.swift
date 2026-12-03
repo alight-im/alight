@@ -116,6 +116,8 @@ public struct TcpListener: ~Copyable {
   /// listener or re-entering this one while it is being mutated.
   private var multipathTokenEvents: [(token: UInt32, delta: Int)] = []
   public var pending: Int { entries.count + joinResets.count }
+  /// The only destination port whose segments this listener takes.
+  public var localPort: UInt16 { port }
   /// Tokens reserved by half-open MP_CAPABLE negotiations.
   func multipathTokens() -> Set<UInt32> {
     Set(entries.compactMap { entry in
