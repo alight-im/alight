@@ -9,9 +9,17 @@ import Testing
 
 private enum Failure: Error { case untrusted, unexpectedRecord, map }
 
+/// The `.tirinit` forms the fixture emits. `ordered` is two canonical
+/// records naming real tagged entries; the others are each malformed in
+/// exactly one way.
+private enum InitializerFixture {
+  case ordered, wrongOrder, tagMismatch, unaligned, missingPad
+}
+
 private func elf(
   train: UInt8, trapSites: [UInt32]? = nil, importsDependency: Bool = false,
-  dispatchField: Bool = false, hasEntry: Bool = true
+  dispatchField: Bool = false, hasEntry: Bool = true,
+  initializers: InitializerFixture? = nil
 ) -> Data {
   let page = Int(hostedPageSize)
   // The notes follow the last loaded file page (Tessera profile).
@@ -163,6 +171,62 @@ private func elf(
       file[item + 32] = 65
       put(UInt16(1), item + 33)
       file[item + 35] = 66
+    }
+  }
+  if let initializers {
+    // Two tagged local entries in the executable segment. The first pad is
+    // at page + 0x10 and the second at page + 0x20; each tag is the four
+    // bytes before its entry, and each entry opens with `bti c`.
+    header(0, 1, 5, page, page, 0x40, 0x40)
+    let firstTag: UInt32 = 0xd441_5060
+    let secondTag: UInt32 = 0xd8d1_d4c7
+    for (offset, tag) in [(0x10, firstTag), (0x20, secondTag)] {
+      if initializers != .missingPad || offset == 0x10 {
+        put(tag, page + offset - 4)
+        put(UInt32(0xd503_245f), page + offset)
+      }
+      put(UInt32(0xd65f_03c0), page + offset + 4)
+    }
+    // The records as the table claims them, in table order. `ordered` is
+    // the canonical strictly ascending `(priority, function index)` order.
+    let first = (rva: page + 0x10, tag: firstTag, priority: UInt16(3), index: UInt32(5))
+    let second = (rva: page + 0x20, tag: secondTag, priority: UInt16(4), index: UInt32(9))
+    var records: [(rva: Int, tag: UInt32, priority: UInt16, index: UInt32)]
+    switch initializers {
+    case .ordered, .missingPad: records = [first, second]
+    case .wrongOrder: records = [second, first]
+    case .tagMismatch: records = [(rva: first.rva, tag: firstTag &+ 1, priority: 3, index: 5), second]
+    case .unaligned: records = [(rva: page + 0x18, tag: firstTag, priority: 3, index: 5), second]
+    }
+    let sections = file.count
+    let names = sections + 3 * 64
+    let sectionNames = Data("\0.shstrtab\0.tirinit\0".utf8)
+    let table = names + sectionNames.count
+    let tableBytes = 16 + records.count * 20
+    file.append(Data(count: 3 * 64))
+    file.append(sectionNames)
+    file.append(Data(count: tableBytes))
+    put(UInt64(sections), 40)
+    put(UInt16(64), 58)
+    put(UInt16(3), 60)
+    put(UInt16(1), 62)
+    put(UInt32(1), sections + 64)
+    put(UInt32(3), sections + 68)
+    put(UInt64(names), sections + 88)
+    put(UInt64(sectionNames.count), sections + 96)
+    put(UInt32(11), sections + 128)
+    put(UInt32(1), sections + 132)
+    put(UInt64(table), sections + 152)
+    put(UInt64(tableBytes), sections + 160)
+    file[table...(table + 3)] = Data([0x54, 0x49, 0x4e, 0x49])[...]
+    put(UInt16(1), table + 4)
+    put(UInt32(records.count), table + 8)
+    for (ordinal, record) in records.enumerated() {
+      let at = table + 16 + ordinal * 20
+      put(UInt64(record.rva), at)
+      put(record.tag, at + 8)
+      put(record.priority, at + 12)
+      put(record.index, at + 16)
     }
   }
   return file
@@ -351,5 +415,84 @@ private let window: Range<UInt64> = (1 << 36)..<(1 << 37)
   let selected = loaded.range.lowerBound + page
   #expect(pointer.load(fromByteOffset: 8, as: UInt64.self) == selected)
   #expect(pointer.load(fromByteOffset: 16, as: UInt64.self) == selected)
+}
+
+@Test func initializersValidateAtAdmissionAndSurfaceAtFinalAddressesInCanonicalOrder() throws {
+  let page = UInt64(hostedPageSize)
+  let image = try HostedVerifiedImage.admit(
+    elf(train: 1, initializers: .ordered), requiresEntry: true
+  ) { _, _ in }
+  #expect(image.initializers.count == 2)
+  #expect(image.initializers[0].priority == 3)
+  #expect(image.initializers[0].functionIndex == 5)
+  #expect(image.initializers[0].typeTag == 0xd441_5060)
+  #expect(image.initializers[1].priority == 4)
+  #expect(image.initializers[1].functionIndex == 9)
+  let task = Task()
+  let space = try HostedAddressSpace(window: window, task: task)
+  let loader = HostedImageLoader(space: space, cache: HostedImageCache())
+  let loaded = try loader.load(image, resolve: { _, _, _, _ in throw Failure.unexpectedRecord }) {
+    code, _, _, _ in (code, Data(), [:])
+  }
+  #expect(loaded.initializers.count == 2)
+  let base = loaded.range.lowerBound
+  #expect(loaded.initializers[0].address == base + page + 0x10)
+  #expect(loaded.initializers[0].typeTag == 0xd441_5060)
+  #expect(loaded.initializers[1].address == base + page + 0x20)
+  #expect(loaded.initializers[1].typeTag == 0xd8d1_d4c7)
+  // Every address names a tagged entry inside the image's executable
+  // segment, never outside the load.
+  for initializer in loaded.initializers {
+    #expect(initializer.address >= base + page)
+    #expect(initializer.address < base + page + 0x40)
+  }
+}
+
+@Test func malformedInitializerTablesRefuseAdmission() throws {
+  for fixture in [InitializerFixture.wrongOrder, .tagMismatch, .unaligned, .missingPad] {
+    #expect(throws: HostedImageError.invalidImage) {
+      try HostedVerifiedImage.admit(elf(train: 1, initializers: fixture), requiresEntry: true) {
+        _, _ in
+      }
+    }
+  }
+}
+
+@Test func imageWithoutInitializerTableAdmitsWithNoInitializers() throws {
+  let image = try HostedVerifiedImage.admit(elf(train: 1), requiresEntry: true) { _, _ in }
+  #expect(image.initializers.isEmpty)
+  let task = Task()
+  let space = try HostedAddressSpace(window: window, task: task)
+  let loader = HostedImageLoader(space: space, cache: HostedImageCache())
+  let loaded = try loader.load(image, resolve: { _, _, _, _ in throw Failure.unexpectedRecord }) {
+    code, _, _, _ in (code, Data(), [:])
+  }
+  #expect(loaded.initializers.isEmpty)
+}
+
+@Test func groupInitializersConcatenateInDependencyOrder() throws {
+  let first = try HostedVerifiedImage.admit(
+    elf(train: 1, initializers: .ordered), requiresEntry: true
+  ) { _, _ in }
+  let second = try HostedVerifiedImage.admit(
+    elf(train: 2, hasEntry: false, initializers: .ordered), requiresEntry: false
+  ) { _, _ in }
+  let task = Task()
+  let space = try HostedAddressSpace(window: window, task: task)
+  let loader = HostedImageLoader(space: space, cache: HostedImageCache())
+  let loaded = try loader.loadGroup(
+    [second, first],
+    resolve: { _, _, _, _, _ in throw Failure.unexpectedRecord },
+    rewrite: { _, code, _, _, _ in (code, Data(), [:]) })
+  // Input order is the resolver's dependency order, so the concatenation of
+  // each image's canonical sequence is the group invocation sequence.
+  let sequence = loaded.flatMap { $0.initializers }
+  #expect(sequence.count == 4)
+  for (index, initializer) in sequence.enumerated() {
+    let image = loaded[index / 2]
+    #expect(initializer.address >= image.range.lowerBound)
+    #expect(initializer.address < image.range.upperBound)
+  }
+  #expect(sequence[0].address != sequence[2].address)
 }
 
