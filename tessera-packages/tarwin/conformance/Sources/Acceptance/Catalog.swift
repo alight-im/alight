@@ -68,11 +68,13 @@ func cases() -> [String] {
     "security.attestation-challenge", "security.key-isolation", "device.ember-paravirtual-gpu",
     "tvmm.ember-context-grants", "tvmm.ember-clear-blit", "tvmm.ember-ordered-release",
     "tvmm.ember-quarantine", "tvmm.mosaic-present-deadline",
-  ] + limitCases + diagnosticCases + probeHooks
-    + (1...23).map {
-      String(format: "decision.TW-%03d", $0)
-    }
+  ] + limitCases + diagnosticCases + probeHooks + decisionCases
 }
+
+// One case for every row of Appendix B (section 38), superseded rows
+// included: a train proves each decision of the log it was built from.
+// `decisionCasesTrackTheNormativeAppendixBLog` holds this to the table.
+let decisionCases = (1...35).map { String(format: "decision.TW-%03d", $0) }
 
 struct LimitRequirement {
   let key, rule, first, second, unit: String

@@ -13,10 +13,9 @@ import TarwinTime
 // Each hands the engine in LimitEngine.swift the mechanism that enforces the
 // limit; none states the limit itself.
 //
-// Three §32 limits have no case, because no kernel package yet holds a
-// mechanism that enforces them: NUMA nodes, the default threads per process
-// (only the policy ceiling exists) and mappings per process. Their plan keys
-// get no frame, so a run that plans them ends `incomplete`.
+// Two §32 limits have no case, because no kernel package yet holds a
+// mechanism that enforces them: NUMA nodes and mappings per process. Their
+// plan keys get no frame, so a run that plans them ends `incomplete`.
 
 #if arch(arm64)
   private let memoryArchitecture = MemoryArchitecture.aarch64
@@ -135,11 +134,21 @@ private func processes(_ context: inout CaseContext) {
     extra: [("the kernel created a root job under its widest policy", created)])
 }
 
-private func threadsPolicy(_ context: inout CaseContext) {
-  guard let widest = widestPolicy(),
-    let policy = jobPolicy(processes: 1, threads: widest.threads, handles: 1)
-  else {
-    reportMaximum(&context, unit: "threads-per-process", override: true, LimitMeasurement())
+private func threads(_ context: inout CaseContext, policyOverride: Bool) {
+  guard let widest = widestPolicy(), widest.threads <= UInt64(UInt32.max) else {
+    reportMaximum(
+      &context, unit: "threads-per-process", override: policyOverride, LimitMeasurement())
+    return
+  }
+  // Without an override a process gets the width the kernel gives a job
+  // whose policy states none, under a parent that allows the widest.
+  let width =
+    policyOverride
+    ? widest.threads
+    : UInt64(JobLimits.threadsPerProcess(requested: 0, ceiling: UInt32(widest.threads)))
+  guard let policy = jobPolicy(processes: 1, threads: width, handles: 1) else {
+    reportMaximum(
+      &context, unit: "threads-per-process", override: policyOverride, LimitMeasurement())
     return
   }
   let heap = HeapMark()
@@ -151,15 +160,32 @@ private func threadsPolicy(_ context: inout CaseContext) {
     }
   }
   result.heapRestored = heap.restored
-  reportMaximum(
-    &context, unit: "threads-per-process", override: true, result,
-    extra: [
-      ("the kernel created a root job under the widest thread policy", created),
+  var extra: [(StaticString, Bool)] = [
+    ("the kernel created a root job under the thread policy", created)
+  ]
+  if policyOverride {
+    extra.append(
       (
         "a policy one thread wider is refused",
         jobPolicy(processes: 1, threads: widest.threads &+ 1, handles: 1) == nil
-      ),
-    ])
+      ))
+  } else {
+    extra.append(
+      (
+        "a job under a narrower parent gets the parent's width, not the default",
+        width >= 2
+          && JobLimits.threadsPerProcess(requested: 0, ceiling: UInt32(width &- 1))
+            == UInt32(width &- 1)
+      ))
+    extra.append(
+      (
+        "a stated width is taken as stated",
+        JobLimits.threadsPerProcess(requested: UInt32(width &+ 1), ceiling: UInt32(widest.threads))
+          == UInt32(width &+ 1)
+      ))
+  }
+  reportMaximum(
+    &context, unit: "threads-per-process", override: policyOverride, result, extra: extra)
 }
 
 private func handles(_ context: inout CaseContext, policyOverride: Bool) {
@@ -436,7 +462,8 @@ func limitCases() -> [GuestCase] {
     GuestCase("limits.cpus", processors),
     GuestCase("limits.physical-memory", physicalMemory),
     GuestCase("limits.processes", processes),
-    GuestCase("limits.threads-policy", threadsPolicy),
+    GuestCase("limits.threads-default") { threads(&$0, policyOverride: false) },
+    GuestCase("limits.threads-policy") { threads(&$0, policyOverride: true) },
     GuestCase("limits.handles-default") { handles(&$0, policyOverride: false) },
     GuestCase("limits.handles-policy") { handles(&$0, policyOverride: true) },
     GuestCase("limits.channel-bytes", channelBytes),

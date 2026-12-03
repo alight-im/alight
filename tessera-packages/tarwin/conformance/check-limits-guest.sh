@@ -6,7 +6,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec nice -n 10 sh "$here/guest/run-plan.sh" "limits guest" \
-    limits.cpus limits.physical-memory limits.processes limits.threads-policy \
+    limits.cpus limits.physical-memory limits.processes limits.threads-default limits.threads-policy \
     limits.handles-default limits.handles-policy limits.channel-bytes \
     limits.channel-handles limits.queue-default limits.queue-option \
     limits.port-packets limits.ring-range-and-power-of-two \

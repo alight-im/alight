@@ -98,8 +98,38 @@ with its trips, for `registerFirmwareZone` and `thermalFreshnessWindow`
 encode trees and check the decoded tables against `CPUIdleStateSet`, the
 scheduler's governor and `ThermalZones`, and measure the read on 16 and 4,096
 CPUs) and `SWIFTC=swiftc sh check-firmware-profile.sh` for the non-allocating
-three-ISA object check. ACPI `_LPI`, `_CST` and thermal objects are not
-decoded here yet: the board evaluates them and uses the initializers above.
+three-ISA object check.
+
+On an ACPI machine `acpiIdleStates` (product `TarwinPowerACPI`) reads the
+same tables from the namespace tarwin-device's `AcpiInterpreter` loaded. The
+kernel's CPUs are given as their ACPI processor UIDs (the MADT's), each
+matched to the one `Processor` object or `ACPI0007` device whose own `_UID`
+is that integer (PW-064). A processor's `_LPI` is read and flattened with
+the `_LPI` of every `ACPI0010` container above it, as the platform-coordinated
+mode defines: a container state is offered together with each processor
+state that enables it, the two wake latencies added, the longer residency
+kept, and context lost when either loses it (PW-065). A processor without
+`_LPI` has its `_CST` read. An entry register is an `IdleEntry` only when the
+processor given by `AcpiIdlePlatform` can enter it: on Arm the wait or a PSCI
+power state, on RISC-V an SBI suspend type, on x64 a MONITOR/MWAIT hint the
+processor's CPUID leaf 5 reports or a port read; any other register is no
+state, and C1 through one is the halt (PW-066). The wait is put before a
+table that does not start with a state keeping the timer and the context. A
+malformed package, a failed method or a kernel CPU without exactly one
+processor object refuses the read with an `AcpiIdleFailure` (PW-067).
+`acpiThermalZones` hands every `ThermalZone` object to the board with its
+`_CRT`, `_HOT`, `_PSV` and `_AC0`…`_AC9` trips and its `_TZP` period, and
+`acpiThermalTemperature` evaluates a zone's `_TMP` for `ThermalZones.record`
+(PW-068). The board's part stays what only it knows: telling the firmware
+through `_OSC` that the OS takes `_LPI` before the read, the CPUID leaf, and
+whether the local timer keeps counting. Unlike the devicetree decoders these
+allocate, as the AML interpreter under them does; they run at boot and on a
+thermal poll, never on the idle path. Run
+`swift test --filter TarwinPowerACPITests` (definition blocks compiled by
+`iasl` from `tests/AcpiFixtures`, regenerated with `regenerate.sh`, checked
+against `CPUIdleStateSet`, the scheduler's governor and `ThermalZones`, with
+the reads measured on 256 and 4,096 processors and zones) and
+`SWIFTC=swiftc sh check-acpi-profile.sh` for the three-ISA Embedded build.
 
 `suspendState(cpu:capabilities:)` is the state a CPU is parked in for
 suspend-to-idle and connected standby: its deepest state that the machine can

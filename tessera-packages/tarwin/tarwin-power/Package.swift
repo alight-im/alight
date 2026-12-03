@@ -11,6 +11,7 @@ let package = Package(
     .library(name: "TarwinPowerDevices", targets: ["TarwinPowerDevices"]),
     .library(name: "TarwinPowerFirmware", targets: ["TarwinPowerFirmware"]),
     .library(name: "TarwinPowerHosted", targets: ["TarwinPowerHosted"]),
+    .library(name: "TarwinPowerACPI", targets: ["TarwinPowerACPI"]),
   ],
   dependencies: [
     .package(path: "../tarwin-sched"),
@@ -67,6 +68,21 @@ let package = Package(
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
       ]),
+    .target(
+      name: "TarwinPowerACPI",
+      dependencies: [
+        "TarwinPower",
+        .product(name: "TarwinFirmware", package: "tarwin-device"),
+      ]),
+    .testTarget(
+      name: "TarwinPowerACPITests",
+      dependencies: [
+        "TarwinPower", "TarwinPowerACPI",
+        .product(name: "TarwinFirmware", package: "tarwin-device"),
+        .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
+      ],
+      path: "tests/TarwinPowerACPITests"),
     .testTarget(
       name: "TarwinPowerHostedTests",
       dependencies: [
