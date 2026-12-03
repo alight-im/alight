@@ -163,6 +163,17 @@ the code it would run on hardware in its host tests:
   or a protected alias is open. `enterSelectedIdleState` enters the state
   the scheduler chose through `enterIdle(state:)`; `idleResidency` reads
   the machine's own per-state counts.
+- CPU frequency (sections 12.6, 12.7 and 26.4): `installClusters` groups
+  CPUs into clusters with the operating points firmware describes
+  (frequency, capacity, power: the fields of tarwin-sched's
+  `FrequencyPoint` and tarwin-power's `CPUEnergyPoint`).
+  `requestFrequency` takes one of the cluster's own points and takes
+  effect one transition latency later; `imposeFrequencyLimit` is the
+  hardware holding a cluster below what was asked for, at once, raising a
+  line when that changes what it runs at. `clusterFrequency` and
+  `frequency(ofCPU:)` read what is really delivered, and
+  `operatingPointResidency` is the hardware's count of the time at each
+  point, which a kernel's run-time-per-frequency book is checked against.
 - Kernel-maintained translation (section 18.3): a `HostedTranslationUnit`
   is the translation hardware under a kernel that does its own
   invalidation. The kernel edits `HostedTranslationTable`s (`map`,

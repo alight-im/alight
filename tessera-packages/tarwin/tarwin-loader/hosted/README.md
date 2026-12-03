@@ -73,3 +73,13 @@ fixtures, not an app-profile I/O fixture. Use a compiler/linker that emits
 the native image contract and the matching guest LibTessera SDK; the
 unsigned inspector described in that contract checks structure, not
 authorization.
+
+## Page-in against protected records
+
+`hosted/TarwinLoaderProtected` pages signed code in against the kernel's
+protected code-signing records (`HostedProtectedData` of
+`tarwin-security/hosted`). Name an admitted image with
+`nameImage(_:train:)`, call `markExecutable` once its relocated data is
+read-only, `pageIn` for every code page a fault brings in, and `unload`
+when the last mapping is gone. `pageIn` must run on a thread that executes
+for a CPU of the hosted machine. `HostedImageLoader` does not use it yet.

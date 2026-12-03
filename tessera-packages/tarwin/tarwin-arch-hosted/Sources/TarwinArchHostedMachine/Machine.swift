@@ -247,6 +247,7 @@ public final class HostedMachine: @unchecked Sendable {
   let suspend = HostedSuspendState()
   let protected = HostedProtectedState()
   let deviceMemory = HostedDeviceMemoryState()
+  let frequency = HostedFrequencyState()
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
