@@ -204,6 +204,11 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// one another and from every allocated boot object. `archivePathScratch`,
   /// `signaturePathScratch` and `handleScratch` bound file-path and
   /// recovery-volume enumeration.
+  /// `securityFloorIndex` and `securityFloorName` pin the anti-rollback TPM
+  /// counter; the composition reads the floor itself and, when protected state
+  /// shows the admitted slot confirmed, raises the counter to the admitted
+  /// version (at most `floorIncrementBudget` increments, authorized by
+  /// `platformAuthorization`) before measurement. Recovery raises nothing.
   /// `eventLogPages` is installation policy: capture either covers the complete
   /// pre-exit log plus final-events suffix or the boot fails; no truncated log
   /// is published. `processorHold` is invoked only after successful firmware
@@ -228,7 +233,10 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     archivePathScratch: UnsafeMutableBufferPointer<UInt16>,
     signaturePathScratch: UnsafeMutableBufferPointer<UInt16>,
     handleScratch: UnsafeMutableRawBufferPointer,
-    securityFloor: UInt64?,
+    securityFloorIndex: UInt32,
+    securityFloorName: UnsafeRawBufferPointer,
+    platformAuthorization: UnsafeRawBufferPointer,
+    floorIncrementBudget: UInt64,
     driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
     authenticationScratch: UnsafeMutableRawBufferPointer,
     digestScratch: inout BootBlake3Scratch,
@@ -243,7 +251,6 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     trustedFeatures: UnsafeRawBufferPointer,
     processVScale: UInt8?,
     kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
-    afterAdmission: (ProtectedBootSetAdmission) -> Bool,
     processorHold: () -> SecondaryProcessorHold?,
     enterKernel: (PreparedMeasuredKernelHandoff) -> Bool
   ) -> UEFIMeasuredKernelBoot {
@@ -305,6 +312,11 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       })
     else { return .bootSeedUnavailable }
 
+    // Section 6.5 rule 3: the floor is the pinned TPM counter, read here and
+    // never supplied by the caller; an unreadable counter is no floor at all.
+    let securityFloor = firmware.securityVersionFloor(
+      index: securityFloorIndex, name: securityFloorName)
+
     var ownedKernel: UEFIKernelReservation?
     let preparation = prepareMeasuredKernelBoot(
       platform: platform,
@@ -326,7 +338,22 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       trustedFeatures: trustedFeatures,
       processVScale: processVScale,
       kernelAdmission: kernelAdmission,
-      afterAdmission: afterAdmission,
+      afterAdmission: { admission in
+        // A slot the previous boot confirmed raises the counter to its
+        // version now, before anything is measured or installed.
+        guard case .normal(let slot, let bootSet) = admission else { return true }
+        guard let current = protectedStore.read(), current.active == slot.rawValue,
+          current.a.tries <= 3, current.b.tries <= 3
+        else { return false }
+        let state = slot == .a ? current.a : current.b
+        guard state.confirmed else { return true }
+        return firmware.advanceConfirmedSecurityFloor(
+          slot: state, authenticated: true,
+          version: bootSet.configuration.securityVersion,
+          index: securityFloorIndex, name: securityFloorName,
+          platformAuthorization: platformAuthorization,
+          incrementBudget: floorIncrementBudget)
+      },
       reserveKernel: { geometry in
         guard
           let reservation = reserveUEFIKernel(

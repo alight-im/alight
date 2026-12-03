@@ -90,7 +90,13 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     else { continue }
     let text = try name(u32(base))
     guard !text.isEmpty else { continue }
-    marks.append(Mark(address: try u64(base + 8), name: text, section: section))
+    // A linker script can define a symbol relative to a section but outside
+    // it (`physical_start = _start - OFFSET` for an image linked in the upper
+    // half and loaded low). It names no instruction of the section.
+    let address = try u64(base + 8)
+    let home = sections[section]
+    guard address >= home.address, address - home.address <= home.size else { continue }
+    marks.append(Mark(address: address, name: text, section: section))
   }
   // At one address a mapping symbol sorts first so it applies to the function.
   marks.sort {

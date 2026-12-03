@@ -96,9 +96,16 @@ The goals are measured by section 34.2; see §34.
   boot-set inventory because no producer in the tree yet assembles a set with
   every section 6.3 member (`devicekit.manager`, a boot storage driver); the
   measurement, placement and section 6.6 transfer steps have therefore run
-  only in host tests. Gap: no PE32+ `tarboot` application is built from these
-  sources (only the firmware probe under `tarboot/tests/FirmwareProbe` runs
-  under EDK2); no raw payload for rv64.
+  only in host tests. The PE32+ application for aarch64 is `tarboot/uefi`
+  (`aarch64/Main.swift`, built by `uefi/build.sh`; decisions BO-057, BO-058).
+  Under EDK II on QEMU `virt` at EL2 with Secure Boot enforcing and swtpm
+  (`uefi/qemu/run.sh`) firmware loads it only when signed, it reads the
+  section 5.2 facts (Secure Boot, UEFI and ACPI versions, TPM NV state, NVMe
+  Identify of the boot disk), admits both CPUs through PSCI, and refuses the
+  machine with TARWIN-B0004 because the EDK II builds available here report
+  UEFI 2.70 and ACPI 6.3; everything after platform admission has therefore
+  not run on that path under firmware. Gaps: no PE32+ application for x64 or
+  rv64; UFS boot storage is not read on UEFI; no raw payload for rv64.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
@@ -155,8 +162,8 @@ The goals are measured by section 34.2; see §34.
   statement or an enclosing block up to the function. kcore is compiled with
   strict memory safety, so every unsafe construct in it is written `unsafe`,
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
-  `tarwin-arch-aarch64`, `tarwin-time` and `tarwin-sched` are each held to the
-  same rule by their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
+  `tarwin-arch-aarch64` and `tarwin-time` are each held to the same rule by
+  their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
@@ -185,9 +192,6 @@ The goals are measured by section 34.2; see §34.
   routines state their context on their Swift declaration, decision AR-044).
   `tarwin-time/tests/check-kernel-profile.sh` holds the time package to rules
   1 to 5 as compiled for each of the three ISAs (decision TS-103).
-  `tarwin-sched/tests/check-kernel-profile.sh` does the same for the
-  scheduler, checked together with the time functions it calls (decision
-  TS-104).
   `tarwin-sync/tests/check-kernel-profile.sh` holds `TarwinSync` to rules 1
   to 5 the same way, compiled with strict memory safety (decision SY-019).
   To do: the other kernel packages declare no contexts yet and are not yet
@@ -195,7 +199,13 @@ The goals are measured by section 34.2; see §34.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
   path from the call graph and fails if any exceeds 80% of its stack
   (`TARWIN-K0002`)"): the analysis is `kcore/Sources/KCore/StackAnalysis.swift:11`.
-  Gap: no build feeds it a compiler-emitted call graph.
+  Each architecture's `tarwin-stack-depth-*` tool builds its input from the
+  linked image (decisions AA-041, AX-040, AR-043). On aarch64
+  `tarwin-arch-aarch64/tests/check-stack-depth.sh` holds an image of compiled
+  Swift to the budget: the live-translation probe, which is the architecture
+  package and kcore as Embedded Swift kernel objects linked in the upper half
+  with the entry assembly (decision AA-045).
+  Gap: no whole kernel image is linked yet, so no kernel build runs the check.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
   lists, trees, locks, atomics, per-CPU, checked arithmetic, allocator).
   "Only the Embedded Swift core library is linked into the kernel": the
@@ -297,8 +307,11 @@ The goals are measured by section 34.2; see §34.
   (`tarwin-mm/Sources/TarwinMM/PageFaultEntry.swift`, decision MM-186); it
   classifies guard, permission, tag and kernel-origin faults and returns the
   translation to publish or the exception to deliver.
+  A kernel-address fault is attributed to a kernel stack's guard, shadow or
+  retired extent by `KernelStackTable.diagnoseFault`
+  (`tarwin-mm/Sources/TarwinMM/KernelStacks.swift`, MM-187).
 - Gap: no architecture trap handler decodes its syndrome into `PageFault`
-  and calls that entry in a running kernel.
+  and calls that entry, or the stack diagnosis, in a running kernel.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -654,8 +667,11 @@ The goals are measured by section 34.2; see §34.
 
 - The collection and checking harness exists (`conformance/`, see its
   README). It states that host and QEMU results "are not … §34 suite passes".
-- §34.1: no suite has run on a target. §34.2: no gate has been measured
-  against Linux.
+- §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
+  QEMU machines the conformance guest (`conformance/guest`) runs 18 of the
+  21 §32 limit cases and five Objects and IPC cases against the kernel
+  packages; that is emulator evidence about the packages, not a suite pass.
+  §34.2: no gate has been measured against Linux.
 
 ### §35 Diagnostics — Partial
 

@@ -1,0 +1,10 @@
+# Composition facts of the live-translation probe for tests/check-stack-depth.sh.
+# The probe's boot code loads SP with its own stack top before any push.
+frame _start 0
+# probe_try_call calls an address the probe chose: a page of the image's data
+# or an unmapped page, to see whether execution faults. No function is there:
+# what runs is the single `ret` the probe stored, which uses no stack.
+external probe_try_call 0
+# The probe starts no thread; the entry it links for one leads to its failure
+# exit, the symbol the link gives tarwin_kernel_thread_exit.
+calls tarwin_aarch64_thread_entry probe_fail

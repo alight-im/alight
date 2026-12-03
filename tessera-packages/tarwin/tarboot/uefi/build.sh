@@ -1,0 +1,78 @@
+#!/bin/sh
+# Build tarboot as a PE32+ UEFI application (Tarwin.md section 6.2).
+#
+#   build.sh <aarch64> <output directory>
+#
+# Produces `<output directory>/tarboot.efi`. The image carries the trust
+# material it enforces (decision BO-057); name each file in the environment:
+#
+#   TARBOOT_RELEASE_ROOT   DER certificate of the Tessera release root
+#   TARBOOT_PLATFORM_ROOT  DER certificate of the user-enrolled platform root
+#   TARBOOT_REVOCATIONS    the train's revocation list
+#
+# At least one root and the revocation list are required: an image without
+# them could boot nothing. Tools come from PATH; EMBEDDED_SWIFTC names
+# another Embedded Swift compiler.
+set -eu
+usage='usage: build.sh <aarch64> <output directory>'
+arch=${1:?$usage}
+out=${2:?$usage}
+here=$(cd "$(dirname "$0")" && pwd)
+tarwin=$(cd "$here/../.." && pwd)
+case $arch in
+  aarch64) triple=aarch64-none-none-elf; pe=aarch64-unknown-windows-msvc; defines= ;;
+  *) echo "build.sh: no UEFI application for $arch" >&2; exit 2 ;;
+esac
+swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
+for tool in clang lld-link; do
+  command -v "$tool" >/dev/null || { echo "build.sh: $tool not on PATH" >&2; exit 2; }
+done
+[ -n "${TARBOOT_RELEASE_ROOT:-}${TARBOOT_PLATFORM_ROOT:-}" ] || {
+  echo "build.sh: set TARBOOT_RELEASE_ROOT or TARBOOT_PLATFORM_ROOT" >&2; exit 2; }
+[ -s "${TARBOOT_REVOCATIONS:-}" ] || {
+  echo "build.sh: set TARBOOT_REVOCATIONS to the train's revocation list" >&2; exit 2; }
+mkdir -p "$out/trust"
+blob() { # variable value, name inside the image
+  if [ -n "$1" ]; then
+    [ -s "$1" ] || { echo "build.sh: $1 is missing or empty" >&2; exit 2; }
+    cp "$1" "$out/trust/$2"
+  else
+    : > "$out/trust/$2"
+  fi
+}
+blob "${TARBOOT_RELEASE_ROOT:-}" release-root.der
+blob "${TARBOOT_PLATFORM_ROOT:-}" platform-root.der
+blob "$TARBOOT_REVOCATIONS" revocations.bin
+
+flags="-target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
+  -enable-experimental-feature Extern -enable-builtin-module -wmo -O
+  -Xfrontend -disable-stack-protector -parse-as-library -I $out $defines"
+module() { # name, extra flags, sources...
+  name=$1 extra=$2
+  shift 2
+  # shellcheck disable=SC2086
+  nice -n 10 "$swiftc" $flags $extra -module-name "$name" -emit-module \
+    -emit-module-path "$out/$name.swiftmodule" "$@"
+}
+module KCore -no-allocations "$tarwin"/kcore/Sources/KCore/*.swift
+module TarwinBoot -no-allocations "$tarwin"/tarwin-boot/Sources/TarwinBoot/*.swift
+module TarwinSecurity "" "$tarwin"/tarwin-security/Sources/TarwinSecurity/*.swift
+module Tarboot -no-allocations "$here"/../Sources/Tarboot/*.swift \
+  "$here"/../Sources/Tarboot/BootLoader/*.swift "$here"/../Sources/Tarboot/Signing/*.swift
+# Embedded Swift modules carry their bodies: the application's one LLVM
+# module holds everything the image needs. The memory routines are their own
+# object, outside link-time optimization, so no pass rewrites one into a call
+# to itself.
+# shellcheck disable=SC2086
+nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootApplication -emit-ir \
+  -o "$out/application.ll" "$here/Support.swift" "$here/$arch/Main.swift"
+# shellcheck disable=SC2086
+nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootRuntime -emit-ir \
+  -o "$out/runtime.ll" "$here/../soc/Runtime.swift"
+nice -n 10 clang -target "$pe" -mno-stack-arg-probe -flto -O2 -Wno-override-module \
+  -c "$out/application.ll" -o "$out/application.obj"
+clang -target "$pe" -mno-stack-arg-probe -O0 -Wno-override-module \
+  -c "$out/runtime.ll" -o "$out/runtime.obj"
+clang -target "$pe" -Wa,-I"$out/trust" -c "$here/$arch/Entry.S" -o "$out/entry.obj"
+lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
+  "/out:$out/tarboot.efi" "$out/application.obj" "$out/runtime.obj" "$out/entry.obj"

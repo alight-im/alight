@@ -5,5 +5,6 @@ import GuestSuite
 public func guestCases() -> [GuestCase] {
   var cases: [GuestCase] = []
   cases.append(contentsOf: limitCases())
+  cases.append(contentsOf: objectAndIPCCases())
   return cases
 }

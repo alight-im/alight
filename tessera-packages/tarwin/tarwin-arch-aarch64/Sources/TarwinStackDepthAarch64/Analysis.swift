@@ -6,6 +6,10 @@ import KCore
 ///     frame <symbol> <bytes>         the function's frame, replacing the scan
 ///     activations <symbol> <count>   bound on direct self-recursion
 ///     calls <symbol> <callee>...     every target of the symbol's indirect calls
+///     external <symbol> <bytes>      the symbol's indirect calls reach code that
+///                                    is no function of the image (a page the
+///                                    caller chose) and needs at most <bytes>
+///                                    of stack, charged to the symbol's frame
 ///     jumps <symbol>                 the symbol's `br` stays inside the function
 ///
 /// `#` starts a comment. An annotation naming a symbol the image does not
@@ -15,6 +19,7 @@ public struct StackAnnotations: Sendable {
   public var activations: [String: UInt32] = [:]
   public var calls: [String: [String]] = [:]
   public var localJumps: Set<String> = []
+  public var externals: [String: UInt32] = [:]
 
   public init() {}
 
@@ -34,6 +39,9 @@ public struct StackAnnotations: Sendable {
       case ("calls", 3...):
         guard calls[fields[1]] == nil else { return nil }
         calls[fields[1]] = Array(fields[2...])
+      case ("external", 3):
+        guard let bytes = UInt32(fields[2]), externals[fields[1]] == nil else { return nil }
+        externals[fields[1]] = bytes
       case ("jumps", 2):
         localJumps.insert(fields[1])
       default:
@@ -137,7 +145,7 @@ public func stackVerdict(
   let annotated =
     Array(annotations.frames.keys) + Array(annotations.activations.keys)
     + Array(annotations.calls.keys) + annotations.calls.values.flatMap { $0 }
-    + Array(annotations.localJumps)
+    + Array(annotations.localJumps) + Array(annotations.externals.keys)
   for name in Set(annotated).sorted() where indexByName[name] == nil {
     violations.append(.unknownAnnotatedSymbol(name))
   }
@@ -168,9 +176,13 @@ public func stackVerdict(
       violations.append(.dynamicStackPointer(function: function.name))
       frame = 0
     }
+    let external = annotations.externals[function.name]
+    let (charged, overflow) = frame.addingReportingOverflow(external ?? 0)
+    if overflow { violations.append(.malformedGraph) }
     nodes.append(
       KernelStackNode(
-        frameBytes: frame, activationLimit: annotations.activations[function.name] ?? 1))
+        frameBytes: overflow ? frame : charged,
+        activationLimit: annotations.activations[function.name] ?? 1))
     var sawIndirectCall = false
     var sawIndirectJump = false
     for (address, word) in function.words {
@@ -199,7 +211,7 @@ public func stackVerdict(
         edges.append(KernelCallEdge(caller: UInt32(index), callee: UInt32(target)))
       }
     }
-    if sawIndirectCall, declared == nil {
+    if sawIndirectCall, declared == nil, external == nil {
       violations.append(.indirectCall(function: function.name))
     }
     if sawIndirectJump, declared == nil, !annotations.localJumps.contains(function.name) {

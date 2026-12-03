@@ -95,3 +95,85 @@ import Testing
     #expect(reinstalled != nil)
   }
 }
+
+@Test func kernelStackFaultDiagnosisNamesOverflowOwnerAndRegion() {
+  var storage = [KernelStackSlot](repeating: KernelStackSlot(), count: 4)
+  storage.withUnsafeMutableBufferPointer { slots in
+    guard var table = KernelStackTable(slots: slots, architecture: .x64, cpuCount: 1),
+      let thread = table.install(owner: .thread(7), base: 0x10000, shadowBytes: 4096),
+      let exception = table.install(
+        owner: .exception(cpu: 0), base: thread.end, shadowBytes: 4096)
+    else {
+      Issue.record("stack table")
+      return
+    }
+    // A push below the data stack lands in that stack's own guard, even
+    // though another stack's shadow region may end right there.
+    let overflow = table.diagnoseFault(at: thread.dataBase - 8)
+    #expect(overflow?.kind == .overflow && overflow?.owner == .thread(7))
+    #expect(table.diagnoseFault(at: thread.base)?.kind == .overflow)
+    let adjacent = table.diagnoseFault(at: exception.base + 1)
+    #expect(adjacent?.kind == .overflow && adjacent?.owner == .exception(cpu: 0))
+    #expect(table.diagnoseFault(at: thread.end - 1)?.owner == .thread(7))
+    #expect(table.diagnoseFault(at: thread.end - 1)?.kind == .shadowStack)
+    #expect(table.diagnoseFault(at: thread.dataBase)?.kind == .dataStack)
+    // Addresses no stack owns are not stack faults.
+    #expect(table.diagnoseFault(at: thread.base - 1) == nil)
+    #expect(table.diagnoseFault(at: exception.end) == nil)
+
+    // A retired stack stays attributable until its backing is released,
+    // then stops being a stack at all.
+    guard table.beginRetire(.thread(7)) != nil else {
+      Issue.record("retire")
+      return
+    }
+    #expect(table.diagnoseFault(at: thread.dataBase - 8)?.kind == .retiredStack)
+    #expect(table.diagnoseFault(at: thread.dataBase + 64)?.kind == .retiredStack)
+    let bound = table.attachRetireShootdown(.thread(7), ticket: 1)
+    let done = table.completeRetire(.thread(7), evidence: .complete(1))
+    #expect(bound && done)
+    #expect(table.diagnoseFault(at: thread.dataBase - 8) == nil)
+  }
+}
+
+@Test func kernelStackFaultDiagnosisCostFollowsTreeDepth() {
+  var worst = [Int]()
+  for count in [64, 4096] {
+    var storage = [KernelStackSlot](repeating: KernelStackSlot(), count: count)
+    storage.withUnsafeMutableBufferPointer { slots in
+      guard var table = KernelStackTable(slots: slots, architecture: .x64, cpuCount: 1) else {
+        Issue.record("stack table")
+        return
+      }
+      var bases = [UInt64]()
+      var next = UInt64(0x10_0000)
+      for thread in 0..<count {
+        guard
+          let extent = table.install(
+            owner: .thread(UInt64(thread + 1)), base: next, shadowBytes: 4096)
+        else {
+          Issue.record("install \(thread)")
+          return
+        }
+        bases.append(extent.base)
+        next = extent.end + 4096
+      }
+      var deepest = 0
+      for (thread, base) in bases.enumerated() {
+        var probes = 0
+        let fault = table.diagnoseFault(at: base + 100, probes: &probes)
+        var gapProbes = 0
+        let gap = table.diagnoseFault(at: base - 1, probes: &gapProbes)
+        if fault?.owner != .thread(UInt64(thread + 1)) || fault?.kind != .overflow || gap != nil {
+          Issue.record("thread \(thread) of \(count)")
+          return
+        }
+        deepest = deepest > probes ? deepest : probes
+        deepest = deepest > gapProbes ? deepest : gapProbes
+      }
+      worst.append(deepest)
+    }
+  }
+  // 64 times the stacks, a few more levels: never a walk of the table.
+  #expect(worst.count == 2 && worst[1] < worst[0] * 3)
+}

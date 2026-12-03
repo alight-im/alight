@@ -520,4 +520,60 @@ public struct KernelStackTable: ~Copyable {
   public borrowing func liveCount() -> Int {
     live
   }
+
+  /// What a faulting kernel address means to the stack table (§8.3). Kernel
+  /// memory is wired, so every kernel-address fault is fatal; this names the
+  /// reason and the owner so the trap handler, already on the per-CPU
+  /// exception stack, can report a stack overflow as one instead of as a wild
+  /// access. Extents never overlap, so the only extent that can contain the
+  /// address is the one with the greatest base not above it: one AVL path.
+  public borrowing func diagnoseFault(
+    at address: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> KernelStackFault? {
+    var node = treeRoot
+    var candidate = -1
+    while node >= 0 {
+      probes?.pointee += 1
+      if slots[node].extent!.base <= address {
+        candidate = node
+        node = slots[node].treeRight
+      } else {
+        node = slots[node].treeLeft
+      }
+    }
+    guard candidate >= 0, let extent = slots[candidate].extent,
+      let owner = slots[candidate].owner, address < extent.end
+    else { return nil }
+    let kind: KernelStackFaultKind
+    if slots[candidate].state == .retiring {
+      kind = .retiredStack
+    } else if address < extent.dataBase {
+      kind = .overflow
+    } else if address < extent.shadowBase {
+      kind = .dataStack
+    } else {
+      kind = .shadowStack
+    }
+    return KernelStackFault(owner: owner, kind: kind, extent: extent)
+  }
+}
+
+public enum KernelStackFaultKind: UInt8, Equatable, Sendable {
+  /// The guard page below the data stack: the stack overflowed.
+  case overflow = 0
+  /// The shadow stack, which ordinary loads and stores may not touch and
+  /// which faults on a shadow-stack instruction only when control flow is
+  /// corrupt.
+  case shadowStack = 1
+  /// A stack whose owner is gone and whose translations are being removed.
+  case retiredStack = 2
+  /// The data stack of a live owner, which is mapped: the translation is
+  /// missing or wrong, which is a kernel page-table fault, not an overflow.
+  case dataStack = 3
+}
+
+public struct KernelStackFault: Equatable, Sendable {
+  public let owner: KernelStackOwner
+  public let kind: KernelStackFaultKind
+  public let extent: KernelStackExtent
 }

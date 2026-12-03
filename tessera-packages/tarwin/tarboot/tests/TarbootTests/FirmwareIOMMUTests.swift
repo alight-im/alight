@@ -126,6 +126,74 @@ private func iort(_ nodes: [[UInt8]]) -> Table {
   #expect(!iortCoversAllDevices(iort: broken))
 }
 
+/// RSDP and XSDT in front of `tables`, all in one buffer firmware would
+/// report as ACPI reclaim memory; `body` gets the verdict's inputs.
+private func withFirmwareTables(
+  _ tables: [Table], _ body: (FirmwareTableLocations, UnsafeBufferPointer<FirmwareRegion>) -> Void
+) {
+  let xsdtSize = 36 + 8 * tables.count
+  var storage = [UInt8](repeating: 0, count: 36 + xsdtSize) + tables.flatMap { $0.bytes }
+  storage.withUnsafeMutableBytes { bytes in
+    let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
+    func put(_ value: UInt64, at offset: Int, size: Int) {
+      for i in 0..<size { bytes[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    func seal(_ offset: Int, length: Int, checksum: Int) {
+      bytes[offset + checksum] = 0
+      var sum: UInt8 = 0
+      for i in 0..<length { sum &+= bytes[offset + i] }
+      bytes[offset + checksum] = 0 &- sum
+    }
+    for (i, byte) in "RSD PTR ".utf8.enumerated() { bytes[i] = byte }
+    bytes[15] = 2
+    put(36, at: 20, size: 4)
+    put(base + 36, at: 24, size: 8)
+    seal(0, length: 20, checksum: 8)
+    seal(0, length: 36, checksum: 32)
+    for (i, byte) in "XSDT".utf8.enumerated() { bytes[36 + i] = byte }
+    put(UInt64(xsdtSize), at: 40, size: 4)
+    var at = 36 + xsdtSize
+    for (index, table) in tables.enumerated() {
+      put(base + UInt64(at), at: 72 + 8 * index, size: 8)
+      at += table.bytes.count
+    }
+    seal(36, length: xsdtSize, checksum: 9)
+    let regions = [FirmwareRegion(base: base, length: UInt64(bytes.count), type: 9, attributes: 0)]
+    regions.withUnsafeBufferPointer {
+      body(FirmwareTableLocations(rsdp: base, deviceTree: 0, finalEvents: 0), $0)
+    }
+  }
+}
+
+@Test func firmwareCoverageNeedsExactlyOneRemappingTableThatCoversEverything() {
+  let its = iortNode(type: 0, body: 8, maps: [])
+  let smmu = iortNode(type: 4, body: 52, maps: [])
+  let arm = iort([its, smmu, iortNode(type: 2, body: 20, maps: [(0, 0xffff, 72, false)])])
+  let intel = dmar([drhd(all: true, segment: 0)])
+  let other = table("TEST", [1, 2, 3, 4])
+  func covered(_ tables: [Table]) -> Bool {
+    var verdict = false
+    withFirmwareTables(tables) { verdict = firmwareIOMMUCoversAllDevices($0, in: $1) }
+    return verdict
+  }
+  #expect(covered([other, arm]))
+  #expect(covered([intel, other, mcfg([0])]))
+  // No remapping table, VT-d without MCFG, a unit that misses a segment, two
+  // kinds of remapping table at once, and a duplicate table are not coverage.
+  #expect(!covered([other]))
+  #expect(!covered([intel]))
+  #expect(!covered([intel, mcfg([0, 1])]))
+  #expect(!covered([intel, mcfg([0]), arm]))
+  #expect(!covered([arm, arm]))
+  withFirmwareTables([arm]) { locations, _ in
+    // Tables outside every region firmware reported are not read.
+    let nothing: [FirmwareRegion] = []
+    nothing.withUnsafeBufferPointer {
+      #expect(!firmwareIOMMUCoversAllDevices(locations, in: $0))
+    }
+  }
+}
+
 @Test func firmwareIOMMUCoverageBenchmark() {
   // A large server: 64 segments, 64 remapping units, the match found last.
   let segments = (0..<64).map { UInt16($0) }
