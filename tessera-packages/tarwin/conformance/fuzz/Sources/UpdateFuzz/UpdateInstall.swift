@@ -13,13 +13,18 @@ extension UpdateFuzz {
     var signed: [UInt8]
     var signature: [UInt8]
     var bootSet: [UInt8]
+    var bootSignature: [UInt8]
     var claims: BootSetClaims?
     var floor: UInt64
 
-    init(signed: [UInt8], signature: [UInt8], bootSet: [UInt8], claims: BootSetClaims?, floor: UInt64) {
+    init(
+      signed: [UInt8], signature: [UInt8], bootSet: [UInt8], bootSignature: [UInt8],
+      claims: BootSetClaims?, floor: UInt64
+    ) {
       self.signed = signed
       self.signature = signature
       self.bootSet = bootSet
+      self.bootSignature = bootSignature
       self.claims = claims
       self.floor = floor
     }
@@ -28,8 +33,9 @@ extension UpdateFuzz {
       Array(manifest) == signed && Array(signature) == self.signature
     }
 
-    func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims? {
-      Array(bootSet) == self.bootSet ? claims : nil
+    func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? {
+      Array(bootSet.archive) == self.bootSet && Array(bootSet.signature) == bootSignature
+        ? claims : nil
     }
 
     func securityFloor() -> UInt64 { floor }
@@ -136,32 +142,46 @@ extension UpdateFuzz {
   final class BootSets: BootSetStore {
     let writeFails: Bool
     let readMode: Int
-    var stored: [[UInt8]?] = [nil, nil]
+    /// A corrupt readback changes the signature instead of the archive.
+    let corruptSignature: Bool
+    var stored: [(archive: [UInt8], signature: [UInt8])?] = [nil, nil]
     var writes: [BootSlot] = []
     var readbackGood = false
     var corruptAccepted = false
     var calls = 0
 
-    init(writeFails: Bool, readMode: Int) {
+    init(writeFails: Bool, readMode: Int, corruptSignature: Bool) {
       self.writeFails = writeFails
       self.readMode = readMode
+      self.corruptSignature = corruptSignature
     }
 
-    func write(_ bootSet: UnsafeRawBufferPointer, slot: BootSlot) -> Bool {
+    func write(_ bootSet: BootSetObjects, slot: BootSlot) -> Bool {
       calls += 1
       writes.append(slot)
       readbackGood = false
-      stored[Int(slot.rawValue)] = writeFails ? nil : Array(bootSet)
+      stored[Int(slot.rawValue)] =
+        writeFails ? nil : (Array(bootSet.archive), Array(bootSet.signature))
       return !writeFails
     }
 
-    func read(slot: BootSlot, _ body: (UnsafeRawBufferPointer) -> Bool) -> Bool {
+    func read(slot: BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool {
       calls += 1
-      guard readMode != 2, var bytes = stored[Int(slot.rawValue)], !bytes.isEmpty else {
-        return false
+      guard readMode != 2, var held = stored[Int(slot.rawValue)], !held.archive.isEmpty,
+        !held.signature.isEmpty
+      else { return false }
+      if readMode == 3 {
+        if corruptSignature {
+          held.signature[held.signature.count / 2] ^= 1
+        } else {
+          held.archive[held.archive.count / 2] ^= 1
+        }
       }
-      if readMode == 3 { bytes[bytes.count / 2] ^= 1 }
-      let taken = bytes.withUnsafeBytes { body($0) }
+      let taken = UpdateFuzz.buffer(held.archive) { archive in
+        UpdateFuzz.buffer(held.signature) { signature in
+          body(BootSetObjects(archive: archive, signature: signature))
+        }
+      }
       if taken {
         if readMode == 3 { corruptAccepted = true } else { readbackGood = true }
       }
@@ -205,6 +225,8 @@ extension UpdateFuzz {
     return (RequiredDriver(identifier: 0x44_5249_5645, api: api), months >= 12 || ordinal < 26 * 12 + 10)
   }
 
+  static func system0(_ slot: UInt8) -> BootSlot { slot & 1 == 0 ? .a : .b }
+
   static func armed(_ before: ProtectedSlotConfiguration, _ target: UInt8) -> ProtectedSlotConfiguration {
     var next = before
     next.active = target
@@ -234,17 +256,25 @@ extension UpdateFuzz {
     // Bit 2: the kernel is unchanged from the previous train; bit 3: the
     // train carries firmware.
     let flags: UInt8 = (shape & 4 == 0 ? 1 : 0) | (shape & 8 != 0 ? 2 : 0)
-    var m = fixture.manifest(flags: flags, window: window(start: start, count: count))
+    // A train publishes one manifest for each slot; this one is for the slot
+    // that is not running unless the case hands over the other.
+    let wrongSlot = slotByte & 0x80 != 0
+    var m = fixture.manifest(
+      flags: flags, window: window(start: start, count: count),
+      slot: wrongSlot ? run.slot : run.slot ^ 1)
     var signature = UpdateFuzz.signature
     var bootSet = fixture.bootSet
+    var bootSignature = fixture.bootSignature
     var delta = fixture.delta
     let authority = Authority(
-      signed: m, signature: signature, bootSet: bootSet,
+      signed: m, signature: signature, bootSet: bootSet, bootSignature: bootSignature,
       claims: BootSetClaims(
-        securityVersion: fixture.securityVersion, systemRoot: digest(fixture.targetRoot)),
+        securityVersion: fixture.securityVersion, systemRoot: digest(fixture.targetRoot),
+        slot: system0(wrongSlot ? run.slot : run.slot ^ 1)),
       floor: 3)
     var claimVersion: UInt64? = fixture.securityVersion
     var claimRoot = fixture.targetRoot
+    var claimSlot = wrongSlot ? run.slot : run.slot ^ 1
 
     switch tamper {
     case 1, 2:
@@ -279,13 +309,22 @@ extension UpdateFuzz {
     case 11:
       claimVersion = fixture.securityVersion + 1 + value % 4
       authority.claims = BootSetClaims(
-        securityVersion: claimVersion ?? 0, systemRoot: digest(fixture.targetRoot))
+        securityVersion: claimVersion ?? 0, systemRoot: digest(fixture.targetRoot),
+        slot: system0(claimSlot))
     case 12:
-      claimRoot = fixture.baseRoot
+      // The boot set's signed configuration names another root or slot.
+      if aim & 1 == 0 { claimRoot = fixture.baseRoot } else { claimSlot ^= 1 }
       authority.claims = BootSetClaims(
-        securityVersion: fixture.securityVersion, systemRoot: digest(claimRoot))
+        securityVersion: fixture.securityVersion, systemRoot: digest(claimRoot),
+        slot: system0(claimSlot))
     case 13:
       run.train = train(start + count + Int(aim & 1))
+    case 14, 15:
+      bootSignature[Int(value % UInt64(bootSignature.count))] ^= aim | 1
+      if tamper == 15 {
+        m.replaceSubrange(392..<424, with: sha256(bootSignature))
+        authority.signed = m
+      }
     default: break
     }
     let blocking = driver(manifestTrain(m, 8), monthsBack: Int(driverByte & 31))
@@ -301,12 +340,19 @@ extension UpdateFuzz {
     var bootSetUnauthentic = false
     var rollback = false
     if verified {
-      verified = ordinal(run.train) < ordinal(manifestTrain(m, 8))
+      verified = ordinal(run.train) < ordinal(manifestTrain(m, 8)) && m[15] == run.slot ^ 1
       if !inventory.drivers.isEmpty && blocking.blocks { verified = false }
       let bootDigest = bootSet == fixture.bootSet ? fixture.bootSetDigest : sha256(bootSet)
+      let signatureDigest =
+        bootSignature == fixture.bootSignature
+        ? fixture.bootSignatureDigest : sha256(bootSignature)
       let intact =
         little(m, 24, 8) == UInt64(bootSet.count) && Array(m[32..<64]) == bootDigest
-      let signedSet = bootSet == authority.bootSet && claimVersion != nil
+        && little(m, 388, 4) == UInt64(bootSignature.count)
+        && Array(m[392..<424]) == signatureDigest
+      let signedSet =
+        bootSet == authority.bootSet && bootSignature == authority.bootSignature
+        && claimVersion != nil
       if verified && intact {
         bootSetUnauthentic = !signedSet
         rollback = signedSet && (claimVersion ?? 0) < authority.floor
@@ -315,6 +361,7 @@ extension UpdateFuzz {
       verified =
         verified && intact && signedSet && (claimVersion ?? 0) >= authority.floor
         && claimVersion == little(m, 16, 8) && claimRoot == Array(m[160..<192])
+        && claimSlot == m[15]
         && little(m, 192, 8) == UInt64(delta.count) && Array(m[200..<232]) == deltaDigest
         && deltaRule(delta) == nil && Array(delta[16..<48]) == Array(m[128..<160])
         && Array(delta[56..<88]) == Array(m[160..<192])
@@ -338,7 +385,9 @@ extension UpdateFuzz {
       delta: delta, start: starts[Int(snapshotByte & 3)],
       failWrite: [0, 1, 2, 0][Int(snapshotByte >> 2 & 3)],
       sealMode: Int(snapshotByte >> 4 & 3), publishFails: snapshotByte & 64 != 0)
-    let bootSets = BootSets(writeFails: bootByte & 1 != 0, readMode: Int(bootByte >> 1 & 3))
+    let bootSets = BootSets(
+      writeFails: bootByte & 1 != 0, readMode: Int(bootByte >> 1 & 3),
+      corruptSignature: bootByte & 8 != 0)
 
     var result = FuzzEvaluation(outcome: "install:pending")
     var arming: Set<String> = []
@@ -347,7 +396,8 @@ extension UpdateFuzz {
       if !(snapshots.published || (snapshots.start == .present && !snapshots.begun.isEmpty)) {
         arming.insert("armed-without-snapshot")
       }
-      if bootSets.stored[Int(target)] != bootSet || !bootSets.readbackGood {
+      let held = bootSets.stored[Int(target)]
+      if held?.archive != bootSet || held?.signature != bootSignature || !bootSets.readbackGood {
         arming.insert("armed-without-boot-set-readback")
       }
     }
@@ -358,11 +408,14 @@ extension UpdateFuzz {
     let outcome = buffer(m) { manifest in
       buffer(signature) { sign in
         buffer(bootSet) { boot in
-          buffer(delta) { stream in
-            installTrain(
-              manifest: manifest, signature: sign, bootSet: boot, delta: stream, running: system,
-              authority: authority, drivers: inventory, snapshots: &snapshotStore,
-              bootSets: &bootSetStore, slots: &slotStore)
+          buffer(bootSignature) { bootSign in
+            buffer(delta) { stream in
+              installTrain(
+                manifest: manifest, signature: sign,
+                bootSet: BootSetObjects(archive: boot, signature: bootSign), delta: stream,
+                running: system, authority: authority, drivers: inventory,
+                snapshots: &snapshotStore, bootSets: &bootSetStore, slots: &slotStore)
+            }
           }
         }
       }
@@ -422,7 +475,7 @@ extension UpdateFuzz {
         out.append([3, 0, 0, 0, shape, selector, 0, 0, 0, 0])
       }
     }
-    for tamper: UInt8 in 1...13 {
+    for tamper: UInt8 in 1...15 {
       out.append([3, tamper, 3, 0, 0, 0, 0, 0, 0, 0])
       out.append([3, tamper, 9, 0x41, 0x30, 0, 0, 0, 0, 0])
       out.append([3, tamper, 16, 5, 0, 0, 0, 0, 0, 0])
@@ -435,13 +488,13 @@ extension UpdateFuzz {
     }
     out.append([3, 8, 1, 0x60, 0x40, 0, 0, 0, 0, 0, 0])
     out.append([3, 8, 1, 0x50, 0x80, 0, 0, 0, 0, 0, 0])
-    for slotByte: UInt8 in [1, 2, 3, 4, 8, 12, 16, 32, 64] {
+    for slotByte: UInt8 in [1, 2, 3, 4, 8, 12, 16, 32, 64, 0x80] {
       out.append([3, 0, 0, 0, 0, 0, slotByte, 0, 0, 0])
     }
     for snapshotByte: UInt8 in [2, 3, 4, 8, 0x20, 0x30, 0x40, 0x42] {
       out.append([3, 0, 0, 0, 0, 0, 0, snapshotByte, 0, 0])
     }
-    for bootByte: UInt8 in [1, 4, 6] { out.append([3, 0, 0, 0, 0, 0, 0, 0, bootByte, 0]) }
+    for bootByte: UInt8 in [1, 4, 6, 14] { out.append([3, 0, 0, 0, 0, 0, 0, 0, bootByte, 0]) }
     for driverByte: UInt8 in [0x80, 0x8b, 0x8c, 0x9f, 0x0c] {
       out.append([3, 0, 0, 0, 0, 0, 0, 0, 0, driverByte])
     }

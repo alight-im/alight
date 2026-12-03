@@ -1,5 +1,11 @@
 import KCore
 
+/// A.2 (TW-030): images take `2^32` to `2^43`; ordinary mappings, stacks and
+/// heap spans take `2^43` to `2^46`.
+public let imageRegionBase = UInt64(1) << 32
+public let ordinaryMappingRegionBase = UInt64(1) << 43
+public let ordinaryMappingRegionEnd = UInt64(1) << 46
+
 // A.2: 0 invalid, 1 image, 2 ordinary mapping, 3 GPU, 4 shared
 // kernel-supplied pages. No interval may cross from one class into another.
 public func userRegion(_ base: UInt64, length: UInt64, pageSize: UInt64, userBits: UInt8) -> UInt8 {
@@ -10,10 +16,18 @@ public func userRegion(_ base: UInt64, length: UInt64, pageSize: UInt64, userBit
   }
   if userBits != 47 && userBits != 56 { return 0 }
   let high = UInt64(1) << UInt64(userBits)
-  if withinRange(base, length: length, lower: UInt64(1) << 32, upper: UInt64(1) << 40) { return 1 }
-  if withinRange(base, length: length, lower: UInt64(1) << 40, upper: UInt64(1) << 46) { return 2 }
   if withinRange(
-    base, length: length, lower: UInt64(1) << 46, upper: (UInt64(1) << 47) - (UInt64(1) << 36))
+    base, length: length, lower: imageRegionBase, upper: ordinaryMappingRegionBase)
+  {
+    return 1
+  }
+  if withinRange(
+    base, length: length, lower: ordinaryMappingRegionBase, upper: ordinaryMappingRegionEnd)
+  {
+    return 2
+  }
+  if withinRange(
+    base, length: length, lower: ordinaryMappingRegionEnd, upper: (UInt64(1) << 47) - (UInt64(1) << 36))
   {
     return 3
   }

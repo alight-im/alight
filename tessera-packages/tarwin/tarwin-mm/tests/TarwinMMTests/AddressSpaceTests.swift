@@ -1539,3 +1539,68 @@ private struct ContiguousLargePagePager {
     }
   }
 }
+
+/// Kernel-drawn placement (§13.9, MM-191) at scale: every reservation is
+/// placed at the first gap at or above its own drawn point, so a space
+/// already holding tens of thousands of them still places the next one
+/// from its index, inside the ordinary mapping region and clear of the
+/// others, and a draw that lands on a taken range moves past exactly it.
+@Test func drawnPlacementStaysInItsRegionAndDisjointAtScale() {
+  let count = 40_000
+  let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 1)
+  let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: count)
+  let index = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
+  index.initialize(to: UserAddressSpaceIndex())
+  defer {
+    mappings.deallocate()
+    reservations.deallocate()
+    index.deallocate()
+  }
+  guard var space = UserAddressSpace(
+    mappings: mappings, reservations: reservations, index: index,
+    architecture: .aarch64, userBits: 47)
+  else {
+    Issue.record("space")
+    return
+  }
+  let page: UInt64 = 16384
+  let size = 4 * page
+  var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+  var placed: [UInt64] = []
+  placed.reserveCapacity(count)
+  var repeated = 0
+  for round in 0..<count {
+    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    // Every eighth draw repeats an earlier one, so it lands on a taken range.
+    let again = round % 8 == 7
+    guard let slide = randomSlide(
+        requiredRandomEntropy(.heapSpan), pageSize: page, random: state),
+      let fit = space.firstFit(
+        size: size,
+        floor: again ? placed[round / 2] : ordinaryMappingRegionBase + slide,
+        ceiling: ordinaryMappingRegionEnd)
+    else {
+      Issue.record("no fit in round \(round)")
+      return
+    }
+    if again, fit == placed[round / 2] + size { repeated += 1 }
+    guard space.reserve(base: fit, size: size) else {
+      Issue.record("reserve in round \(round)")
+      return
+    }
+    placed.append(fit)
+  }
+  placed.sort()
+  var disjoint = true
+  for i in 1..<placed.count where placed[i] < placed[i - 1] + size { disjoint = false }
+  #expect(disjoint)
+  #expect(placed.first! >= ordinaryMappingRegionBase)
+  #expect(placed.last! + size <= ordinaryMappingRegionEnd)
+  // A repeated draw is placed right after the range it met unless an
+  // earlier repeat already took that gap.
+  #expect(repeated > count / 16)
+  // A search that may not leave the region finds nothing beyond its end.
+  let beyond = space.firstFit(
+    size: size, floor: ordinaryMappingRegionEnd - page, ceiling: ordinaryMappingRegionEnd)
+  #expect(beyond == nil)
+}

@@ -67,6 +67,13 @@ private final class MockMemoryContext: MemoryCallContext {
 
   func callerEntitlements() -> UInt64 { entitlements }
 
+  /// The draws the kernel's generator will return, in order; none means the
+  /// composition has no generator.
+  var placementDraws: [UInt64] = []
+  func drawPlacementEntropy() -> UInt64? {
+    placementDraws.isEmpty ? nil : placementDraws.removeFirst()
+  }
+
   func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
     for i in output.indices {
       guard let b = flatMemoryBox.bytes[address + UInt64(i)] else { return false }
@@ -749,6 +756,119 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(fixed.first, fixedBase)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryQuery, [fixedBase, 0x300, 56]).status, 0)
     XCTAssertEqual(context.flatMemoryBox.bytes[0x314], 1)
+  }
+
+  /// §13.9 (MM-191): a mapping or reservation the caller gives no address
+  /// for is placed by the kernel's draw, inside the ordinary mapping region.
+  func testPlacementWithoutAnAddressFollowsTheKernelDraw() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page = UInt64(context.memory.objects.pageSize)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4 * page, 0])
+    XCTAssertEqual(created.status, 0)
+    let handle = created.first
+    func inOrdinaryRegion(_ base: UInt64, _ length: UInt64) -> Bool {
+      userRegion(base, length: length, pageSize: page, userBits: 47) == 2
+    }
+
+    // Without a generator the call fails; nothing is placed predictably.
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [handle, 0, page, 1, 0, 0]).status,
+      syscallStatus(30, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryReserve, [page, page, 0]).status, syscallStatus(30, 1))
+
+    // Two draws place two mappings at two different addresses, each where
+    // its draw points; a repeated draw never lands on a live mapping.
+    context.placementDraws = [5, 0x1234_5678, 5]
+    let first = invoke(&provider, TarwinCall.memoryMap, [handle, 0, page, 1, 0, 0])
+    let second = invoke(&provider, TarwinCall.memoryMap, [handle, 0, page, 1, 0, 0])
+    let repeated = invoke(&provider, TarwinCall.memoryMap, [handle, 0, page, 1, 0, 0])
+    XCTAssertEqual(first.status, 0)
+    XCTAssertEqual(second.status, 0)
+    XCTAssertEqual(repeated.status, 0)
+    XCTAssertTrue(inOrdinaryRegion(first.first, page))
+    XCTAssertTrue(inOrdinaryRegion(second.first, page))
+    XCTAssertEqual(second.first - first.first, (0x1234_5678 - 5) * page)
+    XCTAssertEqual(repeated.first, first.first + page)
+    XCTAssertTrue(context.placementDraws.isEmpty)
+
+    // The draw is reduced to the entropy of the region, so every draw lands
+    // inside it, and draws that differ only above that entropy coincide.
+    context.placementDraws = [UInt64.max]
+    let highest = invoke(&provider, TarwinCall.memoryMap, [handle, 0, 4 * page, 1, 0, 0])
+    XCTAssertEqual(highest.status, 0)
+    XCTAssertTrue(inOrdinaryRegion(highest.first, 4 * page))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [highest.first, 4 * page]).status, 0)
+    context.placementDraws = [UInt64.max >> 7]
+    let again = invoke(&provider, TarwinCall.memoryMap, [handle, 0, 4 * page, 1, 0, 0])
+    XCTAssertEqual(again.first, highest.first)
+
+    // Guards are placed with the mapping: the address returned is the
+    // mapping's, one guard above the drawn point.
+    context.placementDraws = [77]
+    let guarded = invoke(
+      &provider, TarwinCall.memoryMap,
+      [handle, 0, page, 3, MemoryCallConstants.mapGuardBelow | MemoryCallConstants.mapGuardAbove, 0])
+    XCTAssertEqual(guarded.status, 0)
+    XCTAssertEqual(guarded.first, first.first + (77 - 5) * page + page)
+
+    // A reservation is drawn the same way and keeps its alignment; a map at
+    // a fixed address inside it succeeds.
+    let alignment = 64 * page
+    context.placementDraws = [1000]
+    let reserved = invoke(&provider, TarwinCall.memoryReserve, [8 * page, alignment, 0])
+    XCTAssertEqual(reserved.status, 0)
+    XCTAssertEqual(reserved.first % alignment, 0)
+    XCTAssertTrue(inOrdinaryRegion(reserved.first, 8 * page))
+    let drawn = first.first + (1000 - 5) * page
+    XCTAssertTrue(reserved.first >= drawn && reserved.first - drawn < alignment)
+    let fixed = invoke(
+      &provider, TarwinCall.memoryMap,
+      [handle, 0, page, 1, MemoryCallConstants.mapFixed, reserved.first])
+    XCTAssertEqual(fixed.status, 0)
+    XCTAssertEqual(fixed.first, reserved.first)
+
+    // An address the caller names is still the floor, and takes no draw.
+    context.placementDraws = [9]
+    let floor = UInt64(1) << 43
+    let hinted = invoke(&provider, TarwinCall.memoryMap, [handle, 0, page, 1, 0, floor])
+    XCTAssertEqual(hinted.first, floor)
+    XCTAssertEqual(context.placementDraws.count, 1)
+  }
+
+  /// When nothing is free from the drawn point to the end of the region the
+  /// mapping takes the first gap of the region instead of failing.
+  func testPlacementWrapsToTheStartOfTheRegionWhenTheRestIsTaken() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page = UInt64(context.memory.objects.pageSize)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(created.status, 0)
+    context.placementDraws = [4096]
+    let probe = invoke(&provider, TarwinCall.memoryMap, [created.first, 0, page, 1, 0, 0])
+    XCTAssertEqual(probe.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [probe.first, page]).status, 0)
+    // Reserve everything from the drawn point to the end of the region
+    // (Appendix A.2).
+    let length = ordinaryMappingRegionEnd - probe.first
+    XCTAssertEqual(userRegion(probe.first, length: length, pageSize: page, userBits: 47), 2)
+    XCTAssertEqual(userRegion(probe.first, length: length + page, pageSize: page, userBits: 47), 0)
+    let rest = invoke(&provider, TarwinCall.memoryReserve, [length, page, probe.first])
+    XCTAssertEqual(rest.status, 0)
+    XCTAssertEqual(rest.first, probe.first)
+    context.placementDraws = [4096]
+    let wrapped = invoke(&provider, TarwinCall.memoryMap, [created.first, 0, page, 1, 0, 0])
+    XCTAssertEqual(wrapped.status, 0)
+    XCTAssertEqual(wrapped.first, probe.first - 4096 * page)
   }
 
   func testMappingInfoOptionsFollowSplitGuardEdges() {

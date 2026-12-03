@@ -41,7 +41,8 @@ public enum UpdateFuzz: FuzzTarget {
     "volume-state-unhashed", "volume-state-outside-media", "volume-head-unauthenticated",
     "volume-older-snapshot-selected", "sound-volume-refused", "volume-buffer-misused",
     "append-onto-wrong-base", "present-without-target", "volume-scratch-accepted",
-    "tampered-boot-set-served", "running-slot-media-written", "volume-neither-old-nor-new",
+    "boot-set-read-differs", "boot-set-write-unreadable", "sound-boot-set-unreadable",
+    "bystander-file-changed", "volume-walk-unbounded", "running-slot-media-written", "volume-neither-old-nor-new",
     "published-snapshot-incomplete", "boot-set-partition-mixed", "armed-before-durable",
     "sound-install-refused", "interrupted-install-not-retryable",
   ]
@@ -77,6 +78,9 @@ public enum UpdateFuzz: FuzzTarget {
     let deltaDigest: [UInt8]
     let bootSet: [UInt8]
     let bootSetDigest: [UInt8]
+    /// The detached signature stored beside the boot set's archive.
+    let bootSignature: [UInt8]
+    let bootSignatureDigest: [UInt8]
     let securityVersion: UInt64 = 7
 
     init(sectors count: Int, bootSetBytes: Int) {
@@ -89,16 +93,21 @@ public enum UpdateFuzz: FuzzTarget {
       deltaDigest = UpdateFuzz.sha256(delta)
       bootSet = (0..<bootSetBytes).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }
       bootSetDigest = UpdateFuzz.sha256(bootSet)
+      bootSignature = (0..<72).map { UInt8(truncatingIfNeeded: $0 &* 5 &+ bootSetBytes) }
+      bootSignatureDigest = UpdateFuzz.sha256(bootSignature)
     }
 
     var targetTail: UInt64 { baseTail + UInt64(sectors.count) }
 
-    func manifest(flags: UInt8, window: [Train]) -> [UInt8] {
+    /// The manifest of the train as it is published for `slot`.
+    func manifest(flags: UInt8, window: [Train], slot: UInt8 = 1) -> [UInt8] {
       UpdateFuzz.manifest(
         flags: flags, window: window, securityVersion: securityVersion,
         bootSetSize: UInt64(bootSet.count), bootSetDigest: bootSetDigest,
         kernel: UpdateFuzz.kernel, table: UpdateFuzz.table, base: baseRoot, target: targetRoot,
-        deltaSize: UInt64(delta.count), deltaDigest: deltaDigest)
+        deltaSize: UInt64(delta.count), deltaDigest: deltaDigest,
+        bootSignatureSize: UInt64(bootSignature.count), bootSignatureDigest: bootSignatureDigest,
+        slot: slot)
     }
   }
 
@@ -173,7 +182,9 @@ public enum UpdateFuzz: FuzzTarget {
       && decoded.kernelChanged == (m[5] & 1 != 0) && decoded.firmwareChanged == (m[5] & 2 != 0)
       && decoded.tarbootChanged == (m[5] & 4 != 0)
       && decoded.securityVersion == little(m, 16, 8) && decoded.bootSetSize == little(m, 24, 8)
-      && decoded.deltaSize == little(m, 192, 8)
+      && decoded.deltaSize == little(m, 192, 8) && decoded.slot.rawValue == m[15]
+      && decoded.bootSetSignatureSize == little(m, 388, 4)
+      && UpdateFuzz.bytes(decoded.bootSetSignatureDigest) == Array(m[392..<424])
       && UpdateFuzz.bytes(decoded.bootSetDigest) == Array(m[32..<64])
       && UpdateFuzz.bytes(decoded.kernelDigest) == Array(m[64..<96])
       && UpdateFuzz.bytes(decoded.systemCallTable) == Array(m[96..<128])

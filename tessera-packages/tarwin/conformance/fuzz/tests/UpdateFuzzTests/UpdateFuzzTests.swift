@@ -21,7 +21,7 @@ import UpdateFuzz
   // before and after its snapshot is published.
   var prefixes = [
     "manifest:refused:length", "manifest:refused:header", "manifest:refused:flags",
-    "manifest:refused:reserved", "manifest:refused:train", "manifest:refused:window",
+    "manifest:refused:reserved", "manifest:refused:slot", "manifest:refused:train", "manifest:refused:window",
     "manifest:refused:previous", "manifest:refused:inconsistent", "manifest:path:0",
     "manifest:path:1", "manifest:path:2", "delta:refused:header", "delta:refused:extent",
     "delta:refused:head", "delta:refused:size", "delta:refused:head-hash",
@@ -33,12 +33,13 @@ import UpdateFuzz
     "download:refused:trainNotNewer", "download:refused:corrupt",
     "download:refused:truncated", "download:refused:transportFault", "volume:begin:append",
     "volume:begin:present", "volume:begin:unavailable", "volume:refused:anchors2",
-    "partition:served:false:true", "partition:served:true:false", "crash:installed",
-    "crash:refused", "crash:volume:false:partition:1", "crash:volume:true:partition:0",
-    "crash:volume:true:partition:2",
+    "esp:served:false:false", "esp:served:true:true", "esp:written:false:false",
+    "esp:written:true:true", "esp:refused", "crash:installed",
+    "crash:refused", "crash:volume:false:set:1:1", "crash:volume:true:set:0:0",
+    "crash:volume:true:set:2:0", "crash:volume:true:set:2:2",
   ]
-  for tamper in 0...13 { prefixes.append("install:refused:tamper\(tamper):") }
-  for tamper in 1...6 { prefixes.append("download:tamper\(tamper):false") }
+  for tamper in 0...15 { prefixes.append("install:refused:tamper\(tamper):") }
+  for tamper in [1, 2, 3, 4, 5, 6, 13, 14, 15] { prefixes.append("download:tamper\(tamper):false") }
   for prefix in prefixes {
     #expect(reached.contains { $0.hasPrefix(prefix) }, "seeds do not reach \(prefix)")
   }
