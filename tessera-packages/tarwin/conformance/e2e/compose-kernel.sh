@@ -60,7 +60,7 @@ linker=$(tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$
 # first for a complete image would cost that twice.)
 compose() {
     rm -f "$output/tarwin-kernel-$name.img" "$output/tarwin-kernel-$name.excluded"
-    env PATH="$bin:$PATH" SWIFTC="$swiftc" TARWIN_IMAGE_LINK="$linker" TARWIN_KERNEL_PARTIAL=1 \
+    runharness env PATH="$bin:$PATH" SWIFTC="$swiftc" TARWIN_IMAGE_LINK="$linker" TARWIN_KERNEL_PARTIAL=1 \
         ${variant[@]+"${variant[@]}"} \
         sh "$packages/tessera/build/tarwin-kernel/build-kernel.sh" "$arch" "$output" \
         >"$output/compose-$name.log" 2>&1 && [[ -s $output/tarwin-kernel-$name.img ]]

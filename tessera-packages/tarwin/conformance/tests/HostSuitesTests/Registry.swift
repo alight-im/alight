@@ -223,6 +223,66 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   ]))
 }
 
+// The end-to-end boot scripts compile Embedded Swift through foreign harness
+// scripts — the tarboot SoC and UEFI chains, the kernel composition, the
+// stage0 kernel object and the architecture probes — whose compiler is the
+// real toolchain binary rather than the queue-routing shim, because the
+// freestanding cross-compile must be the exact swift.org toolchain. Every
+// invocation of one is submitted as one machine-wide queue job through
+// runharness or tarwin_conformance_swiftq; otherwise a boot validator
+// bypasses the shared build host's compile limit merely because the compiler
+// invocation happens inside a child script rather than in SwiftPM.
+@Test func endToEndCompileBearingHarnessInvocationsAreQueued() throws {
+  let root = tarwinRoot()
+  let e2e = root.appendingPathComponent("conformance/e2e")
+  let scripts = try FileManager.default.contentsOfDirectory(atPath: e2e.path)
+    .filter { $0.hasSuffix(".sh") }
+  var checked = 0
+  for name in scripts {
+    let text = try String(contentsOf: e2e.appendingPathComponent(name), encoding: .utf8)
+    let lines = text.components(separatedBy: "\n")
+    var continuation: Set<Int> = []
+    for (index, line) in lines.enumerated() {
+      if continuation.contains(index) { continue }
+      var invocation = line.trimmingCharacters(in: .whitespaces)
+      var next = index + 1
+      while invocation.hasSuffix("\\"), next < lines.count {
+        continuation.insert(next)
+        invocation = String(invocation.dropLast()) + " "
+          + lines[next].trimmingCharacters(in: .whitespaces)
+        next += 1
+      }
+      if invocation.hasPrefix("#") || invocation.hasPrefix("export ") || invocation.hasPrefix("local ") {
+        continue
+      }
+      // Pure assignments and the array element carrying the compiler into an
+      // invocation's environment are not invocation sites.
+      let assignment = try NSRegularExpression(pattern: "^[A-Za-z_][A-Za-z_0-9]*=")
+      let invocationRange = NSRange(invocation.startIndex..<invocation.endIndex, in: invocation)
+      if assignment.firstMatch(in: invocation, range: invocationRange) != nil { continue }
+      let compilesEmbedded = invocation.contains("\"EMBEDDED_SWIFTC=")
+        || invocation.contains("EMBEDDED_SWIFTC=$swiftc ")
+        || invocation.contains("SWIFTC=\"$swiftc\"")
+        || invocation.contains("build-kernel.sh") || invocation.contains("kernel-object.sh")
+        || invocation.contains("soc/build.sh")
+      guard compilesEmbedded else { continue }
+      // Only command lines are invocation sites; the array element carrying
+      // the compiler into an invocation's environment is not one.
+      let commandWord = try NSRegularExpression(
+        pattern: "\\b(run|runharness|env|sh|bash|compile|tarwin_conformance_swiftq)\\b")
+      guard commandWord.firstMatch(in: invocation, range: invocationRange) != nil else { continue }
+      if invocation.contains("runharness") || invocation.contains("tarwin_conformance_swiftq")
+        || invocation.hasPrefix("compile")
+      {
+        checked += 1
+        continue
+      }
+      Issue.record(Comment(rawValue: "\(name): \(invocation)"))
+    }
+  }
+  #expect(checked >= 7)
+}
+
 // A guest script's traceability must name every catalogued case in the plan
 // it invokes. Otherwise a passing script can be mistaken for evidence of only
 // part of what it actually ran, and the omitted case disappears from manual
