@@ -25,6 +25,7 @@ is a generic protocol.
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
+| `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032). |
 | `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). |
 | `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. |
 | `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |

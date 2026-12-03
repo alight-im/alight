@@ -229,6 +229,18 @@ final class RegistryTests: XCTestCase {
     XCTAssertEqual(binding.unregistered, ["/e"])
   }
 
+  func testAnInterruptThatIsAControllerPinIsADescribedInterrupt() throws {
+    let bus = PlatformResource.i2c(controller: "/i2c", address: 0x2c, tenBit: false, hertz: 400_000)
+    let pin = PlatformResource.gpioInterrupt(
+      controller: "\\_SB_.GPO0", pin: 4, trigger: .level, activeLow: true, shared: false)
+    let inventory = PlatformInventory(nodes: [node("/pad", [bus, pin]), node("/bare", [bus])])
+    let binding = inventory.bind(
+      [try record(1, "/pad", interrupts: 1), try record(2, "/bare", interrupts: 1)],
+      stableIdentity: stable)
+    XCTAssertEqual(Set(binding.nodes.keys), [1])
+    XCTAssertEqual(binding.contradicted.map(\.id), [2])
+  }
+
   func testDevicesThatCannotBeToldApartAreNotDescribed() throws {
     let inventory = PlatformInventory(nodes: [node("/a", []), node("/b", []), node("/c", [])])
     // Two records claim the position of /a.

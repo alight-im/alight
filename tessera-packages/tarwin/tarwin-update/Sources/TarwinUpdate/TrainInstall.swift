@@ -99,7 +99,7 @@ public protocol BootSetStore {
   mutating func read(slot: BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool
 }
 
-public enum TrainInstallRefusal: Equatable {
+public enum TrainInstallRefusal: Equatable, Sendable {
   case manifestMalformed
   case manifestSignature
   /// The train is not newer than the running one.
@@ -162,6 +162,19 @@ public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
   bootSet: BootSetObjects, delta deltaBytes: UnsafeRawBufferPointer,
   running: RunningSystem, authority: borrowing A, drivers: borrowing D
 ) -> (manifest: TrainManifest?, delta: SystemDelta?, refusal: TrainInstallRefusal?) {
+  verifyTrainObjects(
+    manifest: manifestBytes, signature: signature, bootSet: bootSet, delta: deltaBytes,
+    slot: otherSlot(running.slot), after: running.train, authority: authority, drivers: drivers)
+}
+
+/// The checks of a train's objects for installation into `slot`. `after` is
+/// the running train an update must be newer than; recovery, which runs no
+/// train of the slots, passes nil.
+func verifyTrainObjects<A: TrainAuthority, D: RequiredDriverInventory>(
+  manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+  bootSet: BootSetObjects, delta deltaBytes: UnsafeRawBufferPointer,
+  slot: BootSlot, after: TarwinTrainVersion?, authority: borrowing A, drivers: borrowing D
+) -> (manifest: TrainManifest?, delta: SystemDelta?, refusal: TrainInstallRefusal?) {
   // Signature first: no field of an unauthenticated manifest is interpreted.
   guard manifestBytes.count == trainManifestBytes else {
     return (nil, nil, .manifestMalformed)
@@ -172,8 +185,8 @@ public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
   guard let manifest = TrainManifest(decoding: manifestBytes) else {
     return (nil, nil, .manifestMalformed)
   }
-  guard running.train.precedes(manifest.train) else { return (nil, nil, .trainNotNewer) }
-  guard manifest.slot == otherSlot(running.slot) else { return (nil, nil, .wrongSlot) }
+  if let after, !after.precedes(manifest.train) { return (nil, nil, .trainNotNewer) }
+  guard manifest.slot == slot else { return (nil, nil, .wrongSlot) }
   if let driver = driverBlocking(train: manifest.train, inventory: drivers) {
     return (nil, nil, .driverBlocks(driver))
   }

@@ -110,8 +110,8 @@ extension PlatformNode {
     var described = 0
     for resource in resources {
       switch resource {
-      case .interrupt, .interruptCells: described += 1
-      case .memory, .ports: break
+      case .interrupt, .interruptCells, .gpioInterrupt: described += 1
+      case .memory, .ports, .i2c: break
       }
     }
     guard record.wiredInterrupts <= described else {
