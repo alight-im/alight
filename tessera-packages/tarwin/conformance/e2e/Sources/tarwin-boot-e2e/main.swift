@@ -20,7 +20,7 @@ import Foundation
 // through one of tarboot's own images from its console and the stage the
 // kernel published (`kernel-stage` reads that out of the running machine);
 // `staged-kernel` a composed kernel entered directly. A kernel stage is
-// `none`, `physical`, `virtual`, `established` or the published word in
+// `none`, `physical`, `virtual`, `established`, `memory` or the published word in
 // hexadecimal. All exit 0 when they agree (or the boot was recorded
 // with `--record`), 1 when they differ and 2 when it could not run.
 
@@ -127,6 +127,7 @@ func stageArgument(_ text: String) -> KernelStage?? {
   case "physical": return .physical
   case "virtual": return .virtual
   case "established": return .established
+  case "memory": return .memory
   default:
     guard let word = UInt64(text, radix: 16), let stage = KernelStage(word: word) else { return nil }
     return stage
@@ -162,11 +163,14 @@ func tarboot(_ arguments: [String]) -> Never {
 }
 
 /// What a tarboot console shows so far, for a runner deciding whether to keep
-/// waiting: `running`, `refused` or `installed`.
+/// waiting: `running`, `admitted` (the platform is admitted and nothing is
+/// refused or installed yet), `refused` or `installed`.
 func tarbootState(_ arguments: [String]) -> Never {
   guard arguments.count == 1 else { fail("usage: tarboot-state <console capture>") }
   let console = TarbootConsole(console: FileManager.default.contents(atPath: arguments[0]) ?? Data())
-  print(console.kernelInstalled ? "installed" : console.finished ? "refused" : "running")
+  print(
+    console.kernelInstalled
+      ? "installed" : console.finished ? "refused" : console.platformAdmitted ? "admitted" : "running")
   exit(0)
 }
 
@@ -258,10 +262,10 @@ func benchmark(_ arguments: [String]) -> Never {
     defer { memory.deallocate() }
     memory.initializeMemory(as: UInt8.self, repeating: 0)
     memory.storeBytes(
-      of: (KernelStage.mark | 3).littleEndian,
+      of: (KernelStage.mark | 4).littleEndian,
       toByteOffset: bytes - KernelStage.pageGranule + KernelStage.wordOffsetInPage, as: UInt64.self)
     guard let found = KernelStage.find(inPages: UnsafeRawBufferPointer(memory)),
-      found.stage == .established
+      found.stage == .memory
     else { print("FAIL: the stage word was not found"); exit(1) }
   }
   exit(0)

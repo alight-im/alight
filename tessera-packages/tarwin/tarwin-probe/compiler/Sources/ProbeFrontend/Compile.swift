@@ -23,6 +23,20 @@ public func probeCompilerTarget(_ architecture: ProbeArchitecture) -> String {
   }
 }
 
+/// The code model a probe is compiled under beyond the kernel profile's
+/// language (PR-044). A hit runs on the kernel stack of whatever the hook
+/// interrupted, with interrupts possibly enabled and no floating-point or
+/// vector state saved: the text may use neither a red zone below the stack
+/// pointer nor a floating-point or vector register.
+public func probeCodeModelArguments(_ architecture: ProbeArchitecture) -> [String] {
+  switch architecture {
+  case .aarch64: return ["-Xcc", "-mgeneral-regs-only"]
+  case .x64: return ["-Xcc", "-mno-red-zone", "-Xcc", "-mno-sse", "-Xcc", "-mno-mmx"]
+  // The embedded RV64 target has no F, D or V extension to begin with.
+  case .rv64: return []
+  }
+}
+
 /// Arguments for `swiftc`, in order.
 public func probeCompilerArguments(
   architecture: ProbeArchitecture, output: ProbeCompilerOutput, kit: String, source: String,
@@ -32,7 +46,7 @@ public func probeCompilerArguments(
     "-enable-experimental-feature", "Embedded", "-enable-experimental-feature", "Extern",
     "-swift-version", "6", "-wmo", "-O", "-no-allocations", "-parse-as-library",
     "-module-name", "probe", "-target", probeCompilerTarget(architecture),
-  ] + (output == .object ? ["-Xfrontend", "-function-sections"] : []) + [
+  ] + probeCodeModelArguments(architecture) + (output == .object ? ["-Xfrontend", "-function-sections"] : []) + [
     output == .module ? "-emit-ir" : output == .assembly ? "-emit-assembly" : "-c", kit, source,
     "-o", destination,
   ]

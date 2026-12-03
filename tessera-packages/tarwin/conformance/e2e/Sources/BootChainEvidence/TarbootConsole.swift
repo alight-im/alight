@@ -8,6 +8,11 @@
 /// selection, loading, authentication, measurement and placement are done. A
 /// refusal is a section 35 code (`TARWIN-Bnnnn`) where the section names one,
 /// and one `tarboot: <reason>` line.
+///
+/// The UEFI application's console is firmware's, which is gone once it has
+/// exited boot services: it announces no installation. After its admission
+/// line and no refusal, the stage the kernel published is the evidence that
+/// the steps between were taken, since only the entered kernel writes it.
 public struct TarbootConsole: Equatable, Sendable {
   public var started = false
   public var platformAdmitted = false
@@ -125,6 +130,9 @@ public struct TarbootConsole: Equatable, Sendable {
         reached: .bootServices, boundary: .firmwareAdmission, reasons: refusalReasons)
     }
     guard kernelInstalled else {
+      if let stage, refusal == nil, diagnostics.isEmpty {
+        return stage.result(exceptions: exceptions, partial: build.partial)
+      }
       // Section 35 separates a refused signature or version from the rest;
       // without a code the console does not say which step refused, so the
       // boundary is the first step after admission.

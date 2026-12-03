@@ -1,33 +1,34 @@
 // Kernel half of the LibTessera target probe. It holds the storage of the
 // kernel's object space (`KernelObjectSpace`: read epoch, event pool, wait
 // tables), of its channel space (`KernelChannelSpace`: channel pool and
+// queues), of its port space (`KernelPortSpace`: port pool and completion
 // queues) and one process whose handle table holds one object, and answers
 // the process's system calls through the kernel's own trap decoders,
 // `dispatchCall`, call providers (handles, events, object waits, object
-// properties, wait-on-address, channels, log, time, system information) and
+// properties, wait-on-address, channels, ports, log, time, system
+// information) and
 // call contexts (`TarwinCallKernel`, `TarwinIPCKernel`). Nothing here knows
 // which calls the process makes.
 import TarwinABI
 import TarwinCallKernel
 import TarwinChannelCalls
+import TarwinIPC
 import TarwinIPCChannels
 import TarwinIPCKernel
+import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinUserCopy
 
 @_extern(c, "probe_finish") func finishStub(_ line: UnsafePointer<UInt8>, _ failed: UInt64)
 func finish(_ line: UnsafePointer<UInt8>, _ failed: UInt64) -> Never {
   finishStub(line, failed)
   while true {}
 }
-@_extern(c, "probe_user_load8") func userLoad8(_ address: UInt64, _ out: UnsafeMutablePointer<UInt8>) -> UInt64
-@_extern(c, "probe_user_store8") func userStore8(_ address: UInt64, _ value: UInt64) -> UInt64
-@_extern(c, "probe_user_load64") func userLoad64(_ address: UInt64, _ out: UnsafeMutablePointer<UInt64>) -> UInt64
-@_extern(c, "probe_user_store64") func userStore64(_ address: UInt64, _ value: UInt64) -> UInt64
 @_extern(c, "probe_kernel_memory") func kernelMemory() -> UnsafeMutableRawPointer
 /// Where the process image starts: its header holds LibTessera's code range
 /// and the verdict word.
@@ -35,22 +36,19 @@ func finish(_ line: UnsafePointer<UInt8>, _ failed: UInt64) -> Never {
 @_extern(c, "probe_range_begin") func rangeBegin() -> UInt64
 @_extern(c, "probe_range_end") func rangeEnd() -> UInt64
 
-/// The architecture's unprivileged accessors (Tarwin §10.3).
-struct Unprivileged: UserCopyPrimitive {
-  func loadUserByte(from address: UInt64) -> UInt8? {
-    var byte: UInt8 = 0
-    return userLoad8(address, &byte) == 0 ? byte : nil
-  }
-  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
-    userStore8(address, UInt64(value)) == 0
-  }
-  func loadUserWord(from address: UInt64) -> UInt64? {
-    var word: UInt64 = 0
-    return userLoad64(address, &word) == 0 ? word : nil
-  }
-  func storeUserWord(_ value: UInt64, to address: UInt64) -> Bool {
-    userStore64(address, value) == 0
-  }
+/// The architecture's unprivileged accessors (Tarwin §10.3): the copy
+/// routines of this target's `tarwin-arch-*` package, joined to the call
+/// layer's boundary by `TarwinUserCopy`. The probe has no accessor of its own.
+typealias Unprivileged = ArchUserCopy
+func unprivileged() -> Unprivileged { ArchUserCopy(range: rangeBegin()..<rangeEnd()) }
+
+/// A fault taken in privileged code at `programCounter`. The boot code asks
+/// before it treats the fault as the kernel's own: the answer is the address
+/// to resume at when the instruction is one of the copy routines' user
+/// accesses, and zero for every other instruction.
+@_cdecl("probe_copy_fixup")
+public func copyFixup(_ programCounter: UInt64) -> UInt64 {
+  ArchUserCopyFaults()?.fixup(for: programCounter) ?? 0
 }
 
 /// What the kernel understood of the process's calls: checked at the end
@@ -71,6 +69,7 @@ struct KernelState {
   let object: UnsafeMutablePointer<ObjectHeader>
   let space: UnsafeMutablePointer<KernelObjectSpace>
   let channels: UnsafeMutablePointer<KernelChannelSpace>
+  let ports: UnsafeMutablePointer<KernelPortSpace>
   /// Kernel copies of what a channel call takes from or gives to the
   /// process's memory.
   let bounceBytes: UnsafeMutableRawBufferPointer
@@ -99,6 +98,10 @@ enum Layout {
   static let channelCount = 1
   static let channelMessages = 2
   static let channelBytes = 512
+  /// One port, as many as the process holds at once, with a queue short
+  /// enough for the process to fill.
+  static let portCount = 1
+  static let portCompletions = 2
   /// The most handles one message carries (Tarwin section 32).
   static let messageHandles = 64
   static var state: UnsafeMutablePointer<KernelState> {
@@ -131,8 +134,7 @@ struct WaitWord: PinnedWaitWord {
   func load() -> UInt64? {
     var value: UInt64 = 0
     for index in 0..<UInt64(width) {
-      var byte: UInt8 = 0
-      guard userLoad8(address + index, &byte) == 0 else { return nil }
+      guard let byte = unprivileged().loadUserByte(from: address + index) else { return nil }
       value |= UInt64(byte) << (index * 8)
     }
     return value
@@ -144,7 +146,7 @@ struct WaitWord: PinnedWaitWord {
 /// scheduler with one thread and no timer, so nothing may ever be put to
 /// sleep: a wait either completes at once or is refused.
 struct ProbeMachine: CallMachine {
-  var copy: Unprivileged { Unprivileged() }
+  var copy: Unprivileged { unprivileged() }
   var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
   var cpuSlot: Int { 0 }
   var threadSlot: Int { 0 }
@@ -187,15 +189,20 @@ struct ProbeMachine: CallMachine {
     else { return .fault }
     return .written(UInt64(record.count))
   }
-  /// A channel end goes back to the channel space; the counts are of the
-  /// objects no pool here owns.
+  /// A channel end goes back to the channel space and a port to the port
+  /// space; the counts are of the objects no pool here owns.
   func destroy(_ header: UnsafePointer<ObjectHeader>) {
     if Layout.state.pointee.channels.pointee.destroy(header) { return }
+    if Layout.state.pointee.ports.pointee.destroy(header) { return }
     Layout.state.pointee.destroyed += 1
   }
   func lastHandleClosed(koid: UInt64, kind: UInt32) {
     if kind == TarwinKind.channel {
       Layout.state.pointee.channels.pointee.lastHandleClosed(koid: koid)
+      return
+    }
+    if kind == TarwinKind.port {
+      Layout.state.pointee.ports.pointee.lastHandleClosed(koid: koid)
       return
     }
     Layout.state.pointee.lastClosed += 1
@@ -223,7 +230,101 @@ struct ProbeMachine: CallMachine {
   ) -> ThreadApplyResult { .unsupported }
 }
 
+/// Status codes of the refusals below (Tarwin section 9.2).
+enum Refusal {
+  static let invalidHandle: UInt32 = 2
+  static let unsupported: UInt32 = 10
+}
+
+/// The operations a port's rings would carry. This probe has no Memory
+/// objects, so no port ever has rings and nothing reaches a backend: each
+/// operation is refused the way a kernel that does not carry it refuses.
+struct NoRingOperations: PortRingBackend, PortNotifications {
+  var notifications: KernelPortNotifications<ProbeMachine>
+
+  mutating func waitSignal(
+    process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode, key: UInt64,
+    table: inout HandleTable, at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> SignalRingArmResult { SignalRingArmResult(status: .invalidHandle, wake: 0) }
+  mutating func setTimer(
+    process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64, wake: Bool,
+    key: UInt64, table: inout HandleTable, at now: UInt64, port: UInt64,
+    queue: inout CompletionPort
+  ) -> TimerArmResult { .invalidHandle }
+  mutating func writeChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission, key: UInt64,
+    table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(Refusal.invalidHandle) }
+  mutating func readChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission, key: UInt64,
+    table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(Refusal.invalidHandle) }
+  mutating func callChannel(
+    process: UInt64, object: UInt64, parameterBlock: UInt64, deadline: UInt64, key: UInt64,
+    table: inout HandleTable, at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome { .failure(Refusal.invalidHandle) }
+  mutating func submitCall(
+    process: UInt64, call: PortCallSubmission, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingCallOutcome { .unsupported(call.call) }
+  mutating func portEvent(_ event: PortQueueEvent) { notifications.portEvent(event) }
+  mutating func wakeOne(port: UInt64) { notifications.wakeOne(port: port) }
+  mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
+    notifications.scheduleCancel(port: port, source: source, operation: operation)
+  }
+}
+
+extension ProbeMachine: PortCallMachine {
+  /// No Memory object exists here, so no range can back rings.
+  func pinPortRing(memory: UnsafePointer<ObjectHeader>, offset: UInt64, length: UInt64)
+    -> PortRingPin
+  { .refused(Refusal.unsupported) }
+  func unpinPortRing(_ pin: UInt64) {}
+  func ringBackend(_ notifications: KernelPortNotifications<ProbeMachine>) -> NoRingOperations {
+    NoRingOperations(notifications: notifications)
+  }
+  // No port has rings, and no operation stays pending behind a port.
+  func portEvent(_ event: PortQueueEvent) {}
+  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
+  func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
+}
+
 typealias ObjectContext = KernelCallContext<ProbeMachine>
+typealias PortContext = KernelPortContext<ProbeMachine>
+
+/// Where `Port.wait` puts completions. As with channel messages, they cross
+/// through a kernel copy moved with the unprivileged accessors: the span is
+/// proven writable from the process's mode before a completion leaves its
+/// queue, and a span larger than the copy is refused.
+struct PortMemory: PortWaitUserOutput {
+  var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
+
+  mutating func withWritableCompletions(
+    _ bytes: Range<UInt64>, _ body: (UnsafeMutableRawBufferPointer) -> CallResult
+  ) -> CallResult? {
+    let state = Layout.state
+    guard bytes.count <= state.pointee.bounceBytes.count else { return nil }
+    var address = bytes.lowerBound
+    while address < bytes.upperBound {
+      guard let byte = unprivileged().loadUserByte(from: address),
+        unprivileged().storeUserByte(byte, to: address)
+      else { return nil }
+      address += 1
+    }
+    let data = UnsafeMutableRawBufferPointer(rebasing: state.pointee.bounceBytes[..<bytes.count])
+    let result = body(data)
+    guard result.status == 0 else { return result }
+    // The completions left their queue: they go to the span just proven
+    // writable. A sleeper enrolled instead reports no completions here.
+    let taken = min(Int(result.first) * 64, bytes.count)
+    if taken != 0 {
+      _ = copyBytesToUser(
+        to: bytes.lowerBound, from: UnsafeRawBufferPointer(rebasing: data[..<taken]),
+        range: userRange, primitive: unprivileged())
+    }
+    return result
+  }
+}
 typealias ChannelContext = KernelChannelContext<ProbeMachine, ChannelWriteNoPageTransfers>
 
 /// The process's memory as the channel calls see it. This probe has no
@@ -244,9 +345,9 @@ struct ChannelMemory: ChannelUserInput, ChannelUserOutput {
     guard count <= state.pointee.bounceNames.count else { return nil }
     let captured = UnsafeMutableBufferPointer(rebasing: state.pointee.bounceNames[..<count])
     for index in 0..<count {
-      guard userLoad64(names.lowerBound + UInt64(index) * 8, &captured[index]) == 0 else {
-        return nil
-      }
+      guard let name = unprivileged().loadUserWord(from: names.lowerBound + UInt64(index) * 8)
+      else { return nil }
+      captured[index] = name
     }
     guard let bytes else { return body(UnsafeBufferPointer(captured), nil) }
     guard bytes.count <= state.pointee.bounceBytes.count else {
@@ -256,7 +357,7 @@ struct ChannelMemory: ChannelUserInput, ChannelUserOutput {
     guard
       bytes.isEmpty
         || copyBytesFromUser(
-          from: bytes.lowerBound, into: data, range: userRange, primitive: Unprivileged())
+          from: bytes.lowerBound, into: data, range: userRange, primitive: unprivileged())
     else { return body(UnsafeBufferPointer(captured), nil) }
     return body(UnsafeBufferPointer(captured), UnsafeRawBufferPointer(data))
   }
@@ -266,10 +367,9 @@ struct ChannelMemory: ChannelUserInput, ChannelUserOutput {
   private func writable(_ span: Range<UInt64>) -> Bool {
     var address = span.lowerBound
     while address < span.upperBound {
-      var byte: UInt8 = 0
-      guard userLoad8(address, &byte) == 0, userStore8(address, UInt64(byte)) == 0 else {
-        return false
-      }
+      guard let byte = unprivileged().loadUserByte(from: address),
+        unprivileged().storeUserByte(byte, to: address)
+      else { return false }
       address += 1
     }
     return true
@@ -295,10 +395,10 @@ struct ChannelMemory: ChannelUserInput, ChannelUserOutput {
     if read != 0 {
       _ = copyBytesToUser(
         to: bytes.lowerBound, from: UnsafeRawBufferPointer(rebasing: data[..<read]),
-        range: userRange, primitive: Unprivileged())
+        range: userRange, primitive: unprivileged())
     }
     for index in 0..<Int(result.second) {
-      _ = userStore64(names.lowerBound + UInt64(index) * 8, installed[index])
+      _ = unprivileged().storeUserWord(installed[index], to: names.lowerBound + UInt64(index) * 8)
     }
     return result
   }
@@ -310,10 +410,10 @@ struct ServiceContext: LogCallContext, TimeCallClock, SystemInfoContext {
   mutating func readBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer)
     -> Bool
   {
-    copyBytesFromUser(from: address, into: destination, range: userRange, primitive: Unprivileged())
+    copyBytesFromUser(from: address, into: destination, range: userRange, primitive: unprivileged())
   }
   mutating func writeBytes(to address: UInt64, from source: UnsafeRawBufferPointer) -> Bool {
-    copyBytesToUser(to: address, from: source, range: userRange, primitive: Unprivileged())
+    copyBytesToUser(to: address, from: source, range: userRange, primitive: unprivileged())
   }
 
   mutating func appendRecord(
@@ -364,6 +464,12 @@ typealias Composition = UserCopyProvider<
         Router<
           ChannelReceiveCalls<ChannelContext, ChannelMemory>,
     Router<
+      PortCalls<PortContext>,
+    Router<
+      PortWaitCalls<PortContext, PortMemory, KernelPortWaiter<ProbeMachine>>,
+    Router<
+      PortEnterCalls<PortContext>,
+    Router<
       EventCalls<ObjectContext>,
       Router<
         ObjectWaitCalls<ObjectContext>,
@@ -378,6 +484,9 @@ typealias Composition = UserCopyProvider<
           >
         >
       >
+    >
+    >
+    >
     >
         >
       >
@@ -395,6 +504,7 @@ func composition() -> Composition {
   var channels = ChannelContext(
     calls: context, channels: UnsafePointer(state.pointee.channels),
     transfers: ChannelWriteNoPageTransfers())
+  let ports = PortContext(calls: context, ports: UnsafePointer(state.pointee.ports))
   return UserCopyProvider(
     domain: Router(
       first: HandleCalls(context: channels),
@@ -407,6 +517,12 @@ func composition() -> Composition {
           second: Router(
             first: ChannelReceiveCalls(space: channels, memory: ChannelMemory()),
             second: Router(
+        first: PortCalls(context: ports),
+        second: Router(
+        first: PortWaitCalls(space: ports, memory: PortMemory(), scheduler: ports.waiter()),
+        second: Router(
+        first: PortEnterCalls(context: ports),
+        second: Router(
         first: EventCalls(context: context),
         second: Router(
           first: ObjectWaitCalls(context: context),
@@ -418,8 +534,8 @@ func composition() -> Composition {
                 first: LogCalls(context: ServiceContext()),
                 second: Router(
                   first: TimeCalls(clock: ServiceContext()),
-                  second: SystemInfoCalls(context: ServiceContext()))))))))))),
-    primitive: Unprivileged(), userRange: rangeBegin()..<rangeEnd())
+                  second: SystemInfoCalls(context: ServiceContext())))))))))))))),
+    primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd())
 }
 
 func fail(_ line: StaticString) -> Never { finish(line.utf8Start, 1) }
@@ -491,6 +607,19 @@ public func kernelStart() -> UInt64 {
   else { fail("LIBTESSERA-PROBE-FAILED channel space\n") }
   channels.initializeElement(at: 0, to: channelSpace)
 
+  // The port pool, built over the same object space.
+  let ports = carve(&cursor, KernelPortSpace.self, 1)
+  guard
+    let portSpace = KernelPortSpace(
+      objects: UnsafePointer(space.baseAddress!), koids: UnsafePointer(koids.baseAddress!),
+      portRecords: carve(&cursor, PortRecord.self, Layout.portCount),
+      portHeaders: carve(&cursor, ObjectHeader.self, Layout.portCount),
+      portObjects: carve(&cursor, PortObject.self, Layout.portCount),
+      portIndex: carve(&cursor, Int.self, 2), capacity: Layout.portCompletions,
+      portPackets: carve(&cursor, PortSlot.self, Layout.portCount * Layout.portCompletions))
+  else { fail("LIBTESSERA-PROBE-FAILED port space\n") }
+  ports.initializeElement(at: 0, to: portSpace)
+
   // The job tree with its root, and the one process in it.
   let nodes = carve(&cursor, JobNode.self, 1)
   nodes.initializeElement(at: 0, to: JobNode())
@@ -532,6 +661,7 @@ public func kernelStart() -> UInt64 {
   Layout.state.initialize(
     to: KernelState(
       object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
+      ports: ports.baseAddress!,
       bounceBytes: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.channelBytes)),
       bounceNames: carve(&cursor, UInt64.self, Layout.messageHandles), process: process,
       scratch: carve(&cursor, UInt64.self, Layout.scratchWords),
@@ -550,8 +680,7 @@ public func kernelStart() -> UInt64 {
 
 /// The verdict word the process left in its image header.
 func processVerdict() -> UInt64 {
-  var word: UInt64 = 0
-  guard userLoad64(imageBase() + 24, &word) == 0 else {
+  guard let word = unprivileged().loadUserWord(from: imageBase() + 24) else {
     fail("LIBTESSERA-PROBE-FAILED image header unreadable\n")
   }
   return word
@@ -610,6 +739,20 @@ func processTerminatedForOrigin() -> Never {
   guard channels.pointee.channelCount == 0, channels.pointee.pendingCount == 0,
     channels.pointee.retiredCount == 0
   else { fail("LIBTESSERA-PROBE-FAILED channel state after the calls\n") }
+  // The port's last handle was closed: settling shuts it and gives its
+  // slot back once the read epoch moved on.
+  let ports = state.pointee.ports
+  let context = KernelCallContext(
+    space: UnsafePointer(space), process: state.pointee.process, machine: ProbeMachine())
+  turns = 0
+  while ports.pointee.pendingCount != 0 || ports.pointee.retiredCount != 0, turns < 8 {
+    PortContext(calls: context, ports: UnsafePointer(ports)).settle()
+    ports.pointee.reclaim()
+    turns += 1
+  }
+  guard ports.pointee.portCount == 0, ports.pointee.pendingCount == 0,
+    ports.pointee.retiredCount == 0
+  else { fail("LIBTESSERA-PROBE-FAILED port state after the calls\n") }
   // The process counted the calls LibTessera had to enter the kernel for;
   // the ones LibTessera answers itself must not have arrived here. The
   // last entry is the one that ended the process.
@@ -630,10 +773,8 @@ let passLine: StaticString = "LIBTESSERA-PROBE-PASSED\n"
 
 /// LibTessera's executable range, as the loader would record it (§10.1).
 func libraryCode() -> Range<UInt64> {
-  var begin: UInt64 = 0
-  var end: UInt64 = 0
-  guard userLoad64(imageBase() + 8, &begin) == 0, userLoad64(imageBase() + 16, &end) == 0,
-    begin < end
+  guard let begin = unprivileged().loadUserWord(from: imageBase() + 8),
+    let end = unprivileged().loadUserWord(from: imageBase() + 16), begin < end
   else { fail("LIBTESSERA-PROBE-FAILED image header\n") }
   return begin..<end
 }

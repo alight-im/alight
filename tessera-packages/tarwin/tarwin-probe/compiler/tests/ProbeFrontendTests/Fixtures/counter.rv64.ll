@@ -1,5 +1,5 @@
-; ModuleID = 'tests/ProbeFrontendTests/Fixtures/counter.rv64.ll'
-source_filename = "tests/ProbeFrontendTests/Fixtures/counter.rv64.ll"
+; ModuleID = '/tmp/tarwin-probe-DCC046CD-ED88-490C-83DA-919758A0565D'
+source_filename = "/tmp/tarwin-probe-DCC046CD-ED88-490C-83DA-919758A0565D"
 target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 target triple = "riscv64-none-none-eabi"
 

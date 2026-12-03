@@ -27,8 +27,10 @@ let package = Package(
         "TarwinProbe",
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
+    // The entry trampoline of each architecture, in assembly (PR-045).
+    .target(name: "TarwinProbeEntryAsm"),
     .target(
-      name: "TarwinProbeEntries", dependencies: ["TarwinProbe"],
+      name: "TarwinProbeEntries", dependencies: ["TarwinProbe", "TarwinProbeEntryAsm"],
       swiftSettings: [.enableExperimentalFeature("Extern")]),
     .testTarget(
       name: "TarwinProbeTests",

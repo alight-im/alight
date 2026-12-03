@@ -1,7 +1,8 @@
 #!/bin/sh
-# Start tarboot's PE32+ UEFI application on QEMU `virt` under EDK II, from
-# the removable-media path of an NVMe disk, with a TPM 2.0 holding Tarwin's
-# two NV indices (decision BO-054).
+# Start tarboot's PE32+ UEFI application on QEMU under EDK II (`virt` for
+# aarch64, `q35` when TARBOOT_ARCH=x64), from the removable-media path of an
+# NVMe disk, with a TPM 2.0 holding Tarwin's two NV indices (decision
+# BO-054).
 #
 #   run.sh <release root DER> <work directory> [<ESP file>...] [-- <seconds>]
 #
@@ -22,7 +23,9 @@
 # BO-066) on the removable-media path and tarboot at \EFI\TARWIN\TARBOOT.EFI:
 # firmware starts the stand-in, which reports UEFI 2.10 and ACPI 6.5 and has
 # firmware load tarboot. Without it, firmware starts tarboot, which refuses
-# EDK II on QEMU `virt` for its UEFI 2.70 and ACPI 6.3 (TARWIN-B0004).
+# EDK II on QEMU for its UEFI 2.70 and old ACPI (TARWIN-B0004). On x64 the
+# stand-in is not offered: tarboot refuses QEMU's CPU first, for the first
+# section 5.1 feature it lacks (decision BO-069).
 # TARBOOT_PREBUILT=1 uses the tarboot.efi already in <work directory>/build.
 #
 # The machine runs, across any restarts tarboot asks for, until the kernel
@@ -30,18 +33,35 @@
 # <seconds> pass.
 #
 # EDK2_CODE and EDK2_VARS name the firmware code image and a variable store
-# template (64 MiB pflash images, as distributions ship for `virt`). Needs
-# qemu-system-aarch64 (QEMU names another binary), swtpm, mtools and python3
-# on PATH, and the toolchain build.sh uses.
+# template (pflash images as distributions ship them for the machine; the
+# aarch64 ones are padded to 64 MiB). Needs qemu-system-aarch64 or
+# qemu-system-x86_64 (QEMU names another binary), swtpm, mtools and python3
+# on PATH, and the toolchain build.sh uses. GUEST_CPU, GUEST_CPUS and
+# GUEST_MEMORY change the machine's CPU model, CPU count and memory.
 set -eu
 usage='usage: run.sh <release root DER> <work directory> [<ESP file>...] [-- <seconds>]'
 root=${1:?$usage}
 work=${2:?$usage}
 shift 2
-code=${EDK2_CODE:?set EDK2_CODE to the EDK II code image for aarch64 virt}
+code=${EDK2_CODE:?set EDK2_CODE to the EDK II code image for the machine}
 vars=${EDK2_VARS:?set EDK2_VARS to an EDK II variable store template}
 here=$(cd "$(dirname "$0")" && pwd)
-qemu=${QEMU:-qemu-system-aarch64}
+arch=${TARBOOT_ARCH:-aarch64}
+# The spare root port of `virt` reserves every bus number left, so the IORT
+# QEMU builds maps all of the root complex's requester IDs to the SMMU.
+# Without it the IDs of absent buses go to the ITS directly, which tarboot
+# counts as devices outside the IOMMU (decisions BO-056, BO-066).
+case $arch in
+  aarch64)
+    qemu=${QEMU:-qemu-system-aarch64} removable=BOOTAA64.EFI
+    machine="-machine virt,virtualization=on,gic-version=3,iommu=smmuv3
+      -device tpm-tis-device,tpmdev=tpm0 -device pcie-root-port,id=spare,bus-reserve=254" ;;
+  x64)
+    qemu=${QEMU:-qemu-system-x86_64} removable=BOOTX64.EFI
+    machine="-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+      -device intel-iommu,intremap=on -device tpm-tis,tpmdev=tpm0" ;;
+  *) echo "run.sh: no UEFI application for $arch" >&2; exit 2 ;;
+esac
 chain="python3 $here/../../soc/qemu/soc_chain.py"
 soc=$here/../../soc/qemu
 seconds=60
@@ -50,7 +70,7 @@ tpm_offline() { (here=$soc && . "$soc/tpm.sh" && tpm_offline "$@"); }
 $chain revocations 26 11 1 "$work/revocations"
 [ "${TARBOOT_PREBUILT:-}" = 1 ] ||
   TARBOOT_RELEASE_ROOT=$root TARBOOT_REVOCATIONS=$work/revocations \
-    "$here/../build.sh" aarch64 "$work/build"
+    "$here/../build.sh" "$arch" "$work/build"
 
 # The EFI system partition, as a whole-disk FAT volume in a sparse file of
 # the size section 5.2 requires of boot storage (BOOT_DISK_SIZE overrides).
@@ -67,12 +87,16 @@ install() { # image, name, path on the volume: signed when a key is given
   fi
   mcopy -i "$work/esp.img" "$image" "$3"
 }
+if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ] && [ "$arch" != aarch64 ]; then
+  echo "run.sh: the platform stand-in exists for aarch64 only" >&2
+  exit 2
+fi
 if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ]; then
-  "$here/platform/build.sh" aarch64 "$work/platform"
-  install "$work/platform/platform.efi" platform ::/EFI/BOOT/BOOTAA64.EFI
+  "$here/platform/build.sh" "$arch" "$work/platform"
+  install "$work/platform/platform.efi" platform "::/EFI/BOOT/$removable"
   install "$work/build/tarboot.efi" tarboot ::/EFI/TARWIN/TARBOOT.EFI
 else
-  install "$work/build/tarboot.efi" tarboot ::/EFI/BOOT/BOOTAA64.EFI
+  install "$work/build/tarboot.efi" tarboot "::/EFI/BOOT/$removable"
 fi
 recovery=
 rm -f "$work/recovery.img"
@@ -110,22 +134,17 @@ swtpm socket --tpm2 --tpmstate dir="$work/tpm" --ctrl type=unixio,path="$work/tp
 while [ ! -S "$work/tpm.ctrl" ]; do sleep 0.1; done
 trap 'kill "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 
-# The spare root port reserves every bus number left, so the IORT QEMU builds
-# maps all of the root complex's requester IDs to the SMMU. Without it the
-# IDs of absent buses go to the ITS directly, which tarboot counts as devices
-# outside the IOMMU (decisions BO-056, BO-066).
 cp "$vars" "$work/vars.fd"
 rm -f "$work/console" && : > "$work/console"
-"$qemu" \
-  -machine virt,virtualization=on,gic-version=3,iommu=smmuv3 -cpu max -smp 2 -m "${GUEST_MEMORY:-16G}" \
+# shellcheck disable=SC2086
+"$qemu" $machine -cpu "${GUEST_CPU:-max}" -smp "${GUEST_CPUS:-2}" -m "${GUEST_MEMORY:-16G}" \
   -display none -monitor none -serial file:"$work/console" \
   -drive if=pflash,format=raw,readonly=on,file="$code" \
   -drive if=pflash,format=raw,file="$work/vars.fd" \
   -chardev socket,id=tpm,path="$work/tpm.ctrl" -tpmdev emulator,id=tpm0,chardev=tpm \
-  -device tpm-tis-device,tpmdev=tpm0 \
   -drive if=none,id=boot,format=raw,file="$work/esp.img" \
   -device nvme,drive=boot,serial=tarwin0 -device virtio-rng-pci $recovery \
-  -device pcie-root-port,id=spare,bus-reserve=254 >"$work/qemu.log" 2>&1 &
+  >"$work/qemu.log" 2>&1 &
 machine_pid=$!
 # The kernel powers the machine off; a tarboot that hands back to firmware
 # says so, and firmware then idles or tries other boot options.

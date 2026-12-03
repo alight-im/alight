@@ -37,7 +37,7 @@ flags=(-target "$triple" -enable-experimental-feature Embedded -enable-experimen
 profile=(-no-allocations)
 module() {
     local name=$1; shift
-    run "$swiftc" "${flags[@]}" ${profile[@]+"${profile[@]}"} -module-name "$name" -emit-module \
+    compile "${flags[@]}" ${profile[@]+"${profile[@]}"} -module-name "$name" -emit-module \
         -emit-module-path "$work/$name.swiftmodule" "$@"
 }
 module KCore "$tarwin"/kcore/Sources/KCore/*.swift
@@ -55,10 +55,10 @@ module Tarboot "${sources[@]}"
 # Embedded Swift modules carry their bodies, so the guest's one LLVM module
 # holds everything the image needs; whatever tarboot code the guest does not
 # reach is dropped at link time.
-run "$swiftc" "${flags[@]}" -no-allocations -module-name BootE2EGuest -emit-ir -o "$work/guest.ll" "$here/guest/Entry.swift"
+compile "${flags[@]}" -no-allocations -module-name BootE2EGuest -emit-ir -o "$work/guest.ll" "$here/guest/Entry.swift"
 # The memory routines are their own object outside link-time
 # optimization, so no pass rewrites one of them into a call to itself.
-run "$swiftc" "${flags[@]}" -no-allocations -module-name BootE2ERuntime -emit-ir -o "$work/runtime.ll" "$here/guest/Runtime.swift"
+compile "${flags[@]}" -no-allocations -module-name BootE2ERuntime -emit-ir -o "$work/runtime.ll" "$here/guest/Runtime.swift"
 
 image=$work/$name
 if [[ $arch == rv64 ]]; then

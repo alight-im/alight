@@ -28,6 +28,7 @@
 # another firmware directory), swtpm, timeout, and what `build-guest.sh` and
 # `assemble-boot-set.sh` need. Optional environment:
 #   TARWIN_E2E_SECONDS  how long one guest-image boot may take (default 120)
+#   TARWIN_E2E_UEFI_SECONDS  how long a boot of tarboot's UEFI application may take (default 600)
 #   TARWIN_E2E_TOOLS    a directory that keeps the host tool builds between runs
 set -euo pipefail
 
@@ -231,16 +232,33 @@ tarboot_result() {  # <architecture> <configuration> <build outcome> <console|->
 
 # Wait for a tarboot image started by its owner's runner (process <runner>,
 # console <console>, monitor <monitor>) to finish with the console, then read
-# the stage the kernel published and end the machine. Sets `stage` and
+# the stage the kernel published and end the machine. Sets `machine`
+# (`absent` when the runner ended without starting one), `stage` and
 # `observation` (arguments for the evaluation).
-observe_tarboot() {  # <runner> <console> <monitor> <scratch> <ram base> <ram bytes>
-    local runner=$1 console=$2 monitor=$3 scratch=$4 base=$5 bytes=$6 state=running attempt quiet=0 counter
+observe_tarboot() {  # <runner> <console> <monitor> <scratch> <ram base> <ram bytes> <seconds the runner allows>
+    local runner=$1 console=$2 monitor=$3 scratch=$4 base=$5 bytes=$6 limit=$7 state=running attempt quiet=0 waited=0 counter
     stage=none
     observation=()
+    machine=absent
     while kill -0 "$runner" 2>/dev/null; do
         sleep 2
         [[ -S $monitor && -f $console ]] || continue
+        machine=started
         state=$("$evaluator" tarboot-state "$console")
+        waited=$((waited + 2))
+        if [[ $state == admitted ]]; then
+            # The UEFI application has no console once it has exited boot
+            # services. A boot processor above memory is in the kernel at its
+            # virtual base (the shell reads the upper half as negative); one
+            # still in memory late in the boot may be a kernel that stopped
+            # at its physical stage.
+            if counter=$("$evaluator" counter "$monitor") && ((counter < 0 || counter >= base + bytes)) \
+                || ((waited >= limit * 3 / 4)); then
+                state=entered
+                break
+            fi
+            continue
+        fi
         [[ $state == running ]] || break
         # An image that has said nothing for a while may have trapped before
         # it had a console: then its processor is no longer in memory.
@@ -253,19 +271,28 @@ observe_tarboot() {  # <runner> <console> <monitor> <scratch> <ram base> <ram by
             break
         fi
     done
-    if [[ $state == installed ]]; then
+    [[ -f $console ]] && machine=started
+    if [[ $state == installed || $state == entered ]]; then
         # The kernel's bootstrap takes well under a second of machine time.
         for ((attempt = 0; attempt < ${TARWIN_E2E_KERNEL_SECONDS:-20} / 2; attempt++)); do
             sleep 2
             stage=$("$evaluator" kernel-stage "$monitor" "$scratch" "$base" "$bytes" \
                 | sed -n 's/^stage //p') || break
-            [[ $stage == established ]] && break
+            [[ $stage == memory ]] && break
         done
         [[ -n $stage ]] || stage=none
     fi
     # End the machine rather than wait out the runner's time limit.
     [[ -S $monitor ]] && "$evaluator" end-machine "$monitor" || true
     wait "$runner" 2>/dev/null || true
+}
+
+# A runner that ended without starting its machine booted nothing: no verdict.
+machine_ran() {  # <runner log>
+    [[ $machine == started ]] && return 0
+    grep -av '^$' "$1" | tail -n 6 >&2
+    echo "run.sh: tarboot's runner ended without starting the machine" >&2
+    exit 2
 }
 
 # The complete signed boot set around the composed kernel; false when it
@@ -276,9 +303,12 @@ kernel_boot_set() {  # <architecture> <configuration>...
     [[ -f $work/$arch-kernel-set/BOOT.SIG ]] && return 0
     if [[ $composition != kernel-unbuildable ]]; then
         echo "$arch: assembling the complete boot set around the composed kernel"
+        local code=0
         bash "$here/assemble-kernel-boot-set.sh" "$arch" "$tools/kernel/tarwin-kernel-$arch.img" \
-            "$work/$arch-kernel-set" "$tools" >"$work/$arch-kernel-set.log" 2>&1 && return 0
+            "$work/$arch-kernel-set" "$tools" >"$work/$arch-kernel-set.log" 2>&1 || code=$?
+        ((code == 0)) && return 0
         grep -av '^$' "$work/$arch-kernel-set.log" | tail -n 6
+        ((code == 2)) && { echo "run.sh: the boot set's producers could not be run" >&2; exit 2; }
     fi
     for configuration in "$@"; do
         tarboot_result "$arch" "$configuration" \
@@ -306,26 +336,65 @@ soc_chain() {
         TARBOOT_PREBUILT=1 run sh "$here/../../tarboot/soc/qemu/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
         "$(date +%s)" "$directory" "${TARWIN_E2E_SECONDS:-120}" >"$directory/runner.log" 2>&1 &
     # The runner's machine: `virt` with 8 GiB of memory at 1 GiB.
-    observe_tarboot $! "$directory/console" "$directory/monitor" "$directory/memory" 0x40000000 0x200000000
-    [[ -f $directory/console ]] || : >"$directory/console"
+    observe_tarboot $! "$directory/console" "$directory/monitor" "$directory/memory" 0x40000000 0x200000000 \
+        "${TARWIN_E2E_SECONDS:-120}"
+    machine_ran "$directory/runner.log"
     tarboot_result "$arch" soc-chain "$composition" "$directory/console" "$stage" \
         ${observation[@]+"${observation[@]}"}
 }
 
+# The certificate and key of a fresh disposable Secure Boot identity, and
+# QEMU's variable store with that identity as platform key, key exchange key
+# and the one signer firmware accepts, Secure Boot enforcing.
+secure_boot_store() {  # <directory> <variable store template>
+    local directory=$1 template=$2 owner
+    command -v virt-fw-vars >/dev/null && command -v sbsign >/dev/null \
+        || { echo "run.sh: secure-uefi needs virt-fw-vars and sbsign on PATH" >&2; exit 2; }
+    "${OPENSSL:-openssl}" req -x509 -newkey rsa:2048 -nodes -days 2 \
+        -subj "/CN=Tarwin end-to-end boot, QEMU only" \
+        -keyout "$directory/secure-boot.key" -out "$directory/secure-boot.pem" \
+        >"$directory/secure-boot.log" 2>&1 \
+        || { cat "$directory/secure-boot.log" >&2; exit 2; }
+    owner=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    virt-fw-vars --input "$template" --output "$directory/secure-vars.fd" \
+        --set-pk "$owner" "$directory/secure-boot.pem" --add-kek "$owner" "$directory/secure-boot.pem" \
+        --add-db "$owner" "$directory/secure-boot.pem" --secure-boot \
+        >>"$directory/secure-boot.log" 2>&1 \
+        || { cat "$directory/secure-boot.log" >&2; exit 2; }
+}
+
 # Boot the complete boot set through tarboot's UEFI application under EDK II,
 # with tarboot's own runner (an NVMe disk and a TPM holding Tarwin's indices).
-tarboot_uefi() {
-    local arch=$1 directory=$work/$1-tarboot-uefi set=$work/$1-kernel-set qemu firmware package
+# Configuration `tarboot-uefi` is QEMU's stock firmware starting the
+# application. Configuration `secure-uefi` is firmware that enforces Secure
+# Boot (the image in SECURE_FIRMWARE_AARCH64) starting tarboot's platform
+# stand-in, which reports the firmware versions section 5.2 asks for and has
+# firmware load the application; both images are signed for that firmware.
+tarboot_uefi() {  # <architecture> <configuration>
+    local arch=$1 configuration=$2 directory=$work/$1-$2 set=$work/$1-kernel-set qemu firmware package
+    # Firmware's own start and its reads of the boot set take most of a boot
+    # here; the machine is ended as soon as the boot's outcome is known.
+    local code vars seconds=${TARWIN_E2E_UEFI_SECONDS:-600}
+    local -a secure=()
     qemu=$(command -v qemu-system-aarch64) \
         || { echo "run.sh: no qemu-system-aarch64 on PATH" >&2; exit 2; }
     firmware=$(firmware_directory "$qemu" edk2-aarch64-code.fd) \
         || { echo "run.sh: no edk2-aarch64-code.fd for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
+    code=$firmware/edk2-aarch64-code.fd vars=$firmware/edk2-arm-vars.fd
     mkdir -p "$directory/esp"
+    if [[ $configuration == secure-uefi ]]; then
+        code=${SECURE_FIRMWARE_AARCH64:-}
+        [[ -f $code ]] || { echo "run.sh: secure-uefi needs SECURE_FIRMWARE_AARCH64, an EDK II code image for aarch64 virt built with Secure Boot" >&2; exit 2; }
+        secure_boot_store "$directory" "$vars"
+        vars=$directory/secure-vars.fd
+        secure=(TARBOOT_PLATFORM_STANDIN=1 "SECURE_BOOT_KEY=$directory/secure-boot.key"
+            "SECURE_BOOT_CERT=$directory/secure-boot.pem")
+    fi
     cp "$set/BOOT.TIR" "$directory/esp/BOOT-A.TIR"
     cp "$set/BOOT.SIG" "$directory/esp/BOOT-A.SIG"
     # The release root the application enforces is the set's signer.
     python3 "$here/../../tarboot/soc/qemu/soc_chain.py" root "$set/BOOT.SIG" "$directory/root.der"
-    # tarboot's runner starts its build script by path, and a Cairn workspace
+    # tarboot's runner starts its build scripts by path, and a Cairn workspace
     # does not carry the executable bit: run it from a copy of tarboot that
     # has it, beside links to the packages it builds against.
     mkdir -p "$directory/tree"
@@ -337,22 +406,23 @@ tarboot_uefi() {
     cp -R "$here/../../tarboot/Sources" "$here/../../tarboot/uefi" "$here/../../tarboot/soc" \
         "$directory/tree/tarboot/"
     find "$directory/tree/tarboot" -name '*.sh' -exec chmod +x {} +
-    echo "$arch tarboot-uefi: building and booting tarboot's UEFI application"
-    PATH=$bin:$PATH EMBEDDED_SWIFTC=$swiftc QEMU=$here/observed-qemu.sh TARWIN_E2E_QEMU=$qemu \
-        TARWIN_E2E_MONITOR=$directory/monitor EDK2_CODE=$firmware/edk2-aarch64-code.fd \
-        EDK2_VARS=$firmware/edk2-arm-vars.fd \
-        run sh "$directory/tree/tarboot/uefi/qemu/run.sh" "$directory/root.der" "$directory" \
-        "$directory/esp/BOOT-A.TIR" "$directory/esp/BOOT-A.SIG" -- "${TARWIN_E2E_SECONDS:-120}" \
+    echo "$arch $configuration: building and booting tarboot's UEFI application"
+    run env PATH="$bin:$PATH" EMBEDDED_SWIFTC="$swiftc" QEMU="$here/observed-qemu.sh" TARWIN_E2E_QEMU="$qemu" \
+        TARWIN_E2E_MONITOR="$directory/monitor" EDK2_CODE="$code" EDK2_VARS="$vars" \
+        ${secure[@]+"${secure[@]}"} \
+        sh "$directory/tree/tarboot/uefi/qemu/run.sh" "$directory/root.der" "$directory" \
+        "$directory/esp/BOOT-A.TIR" "$directory/esp/BOOT-A.SIG" -- "$seconds" \
         >"$directory/runner.log" 2>&1 &
     # The runner's machine: `virt` with 16 GiB of memory at 1 GiB.
-    observe_tarboot $! "$directory/console" "$directory/monitor" "$directory/memory" 0x40000000 0x400000000
+    observe_tarboot $! "$directory/console" "$directory/monitor" "$directory/memory" 0x40000000 0x400000000 \
+        "$seconds"
     if [[ ! -f $directory/build/tarboot.efi ]]; then
         grep -av '^$' "$directory/runner.log" | tail -n 6
-        tarboot_result "$arch" tarboot-uefi boot-image-unbuildable - none
+        tarboot_result "$arch" "$configuration" boot-image-unbuildable - none
         return
     fi
-    [[ -f $directory/console ]] || : >"$directory/console"
-    tarboot_result "$arch" tarboot-uefi "$composition" "$directory/console" "$stage" \
+    machine_ran "$directory/runner.log"
+    tarboot_result "$arch" "$configuration" "$composition" "$directory/console" "$stage" \
         ${observation[@]+"${observation[@]}"}
 }
 
@@ -367,9 +437,10 @@ for arch in "${architectures[@]}"; do
             else kernel_entry aarch64 kernel-image-unbuildable; fi
             compose aarch64
             staged_kernel aarch64
-            if kernel_boot_set aarch64 soc-chain tarboot-uefi; then
+            if kernel_boot_set aarch64 soc-chain tarboot-uefi secure-uefi; then
                 soc_chain aarch64
-                tarboot_uefi aarch64
+                tarboot_uefi aarch64 tarboot-uefi
+                tarboot_uefi aarch64 secure-uefi
             fi;;
         x64) system=x86_64
             boot_set x64 || true
@@ -382,8 +453,10 @@ for arch in "${architectures[@]}"; do
             compose x64
             staged_kernel x64
             # tarboot's UEFI application exists for aarch64 only.
-            tarboot_result x64 tarboot-uefi \
-                "$([[ $composition == kernel-unbuildable ]] && echo kernel-unbuildable || echo no-boot-image)" - none;;
+            for configuration in tarboot-uefi secure-uefi; do
+                tarboot_result x64 "$configuration" \
+                    "$([[ $composition == kernel-unbuildable ]] && echo kernel-unbuildable || echo no-boot-image)" - none
+            done;;
         rv64) system=riscv64
             if boot_set rv64; then kernel_entry rv64 no-entry-path
             else kernel_entry rv64 kernel-image-unbuildable; fi
@@ -391,7 +464,7 @@ for arch in "${architectures[@]}"; do
             compose rv64
             staged_kernel rv64
             # tarboot has neither a raw payload nor a UEFI application for rv64.
-            for configuration in soc-chain tarboot-uefi; do
+            for configuration in soc-chain tarboot-uefi secure-uefi; do
                 tarboot_result rv64 "$configuration" \
                     "$([[ $composition == kernel-unbuildable ]] && echo kernel-unbuildable || echo no-boot-image)" - none
             done;;

@@ -1,5 +1,5 @@
-; ModuleID = 'tests/ProbeFrontendTests/Fixtures/counter.x64.ll'
-source_filename = "tests/ProbeFrontendTests/Fixtures/counter.x64.ll"
+; ModuleID = '/tmp/tarwin-probe-98A708B1-1EB4-4F1D-8186-CD9FBFBA031D'
+source_filename = "/tmp/tarwin-probe-98A708B1-1EB4-4F1D-8186-CD9FBFBA031D"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-none-elf"
 
@@ -10,7 +10,7 @@ target triple = "x86_64-unknown-none-elf"
 @_swift1_autolink_entries = private constant [0 x i8] zeroinitializer, section ".swift1_autolink_entries", no_sanitize_address, align 8
 @llvm.used = appending global [2 x ptr] [ptr @_swift1_autolink_entries, ptr @_swift_exceptionPersonality], section "llvm.metadata"
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(argmem: read)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(argmem: read)
 define protected swiftcc i64 @"$e5probe12ProbeContextVys6UInt64VSicig"(i64 %0, ptr readonly captures(none) %1) local_unnamed_addr #0 {
 entry:
   %2 = getelementptr inbounds %Ts6UInt64V, ptr %1, i64 %0
@@ -18,35 +18,35 @@ entry:
   ret i64 %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i64 @"$e5probe12ProbeContextV6packet2at5widths6UInt64VAH_AHtF"(i64 %0, i64 %1, ptr readnone captures(none) %2) local_unnamed_addr #1 {
 entry:
   %3 = tail call i64 @tarwin_probe_packet_read(i64 %0, i64 %1)
   ret i64 %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 declare i64 @tarwin_probe_packet_read(i64, i64) local_unnamed_addr #1
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc noundef i64 @"$e5probe12ProbeVerdictV4noneACvgZ"() local_unnamed_addr #2 {
 entry:
   ret i64 0
 }
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc noundef i64 @"$e5probe12ProbeVerdictV4passACvgZ"() local_unnamed_addr #2 {
 entry:
   ret i64 1
 }
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc noundef i64 @"$e5probe12ProbeVerdictV4dropACvgZ"() local_unnamed_addr #2 {
 entry:
   ret i64 2
 }
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc range(i64 3, -252) i64 @"$e5probe12ProbeVerdictV8redirectyACs6UInt64VFZ"(i64 %0) local_unnamed_addr #2 {
 entry:
   %1 = shl i64 %0, 8
@@ -54,7 +54,7 @@ entry:
   ret i64 %2
 }
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc range(i64 4, -248) i64 @"$e5probe12ProbeVerdictV4markyACs6UInt64VFZ"(i64 %0) local_unnamed_addr #2 {
 entry:
   %1 = shl i64 %0, 8
@@ -62,49 +62,49 @@ entry:
   ret i64 %2
 }
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc i64 @"$e5probe13ProbeArrayMapVyACs6UInt64VcfC"(i64 returned %0) local_unnamed_addr #2 {
 entry:
   ret i64 %0
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i64 @"$e5probe13ProbeArrayMapV4load_6offsets6UInt64VAG_AGtF"(i64 %0, i64 %1, i64 %2) local_unnamed_addr #1 {
 entry:
   %3 = tail call i64 @tarwin_probe_map_load(i64 %2, i64 %0, i64 %1, i64 8)
   ret i64 %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 declare i64 @tarwin_probe_map_load(i64, i64, i64, i64) local_unnamed_addr #1
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc void @"$e5probe13ProbeArrayMapV5store_6offset_ys6UInt64V_A2GtF"(i64 %0, i64 %1, i64 %2, i64 %3) local_unnamed_addr #1 {
 entry:
   tail call void @tarwin_probe_map_store(i64 %3, i64 %0, i64 %1, i64 8, i64 %2)
   ret void
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 declare void @tarwin_probe_map_store(i64, i64, i64, i64, i64) local_unnamed_addr #1
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc i64 @"$e5probe12ProbeHashMapVyACs6UInt64VcfC"(i64 returned %0) local_unnamed_addr #2 {
 entry:
   ret i64 %0
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i64 @"$e5probe12ProbeHashMapV6lookup_7missings6UInt64VAG_AGtF"(i64 %0, i64 %1, i64 %2) local_unnamed_addr #1 {
 entry:
   %3 = tail call i64 @tarwin_probe_hash_lookup(i64 %2, i64 %0, i64 %1)
   ret i64 %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 declare i64 @tarwin_probe_hash_lookup(i64, i64, i64) local_unnamed_addr #1
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i1 @"$e5probe12ProbeHashMapV6insertySbs6UInt64V_AFtF"(i64 %0, i64 %1, i64 %2) local_unnamed_addr #1 {
 entry:
   %3 = tail call i64 @tarwin_probe_hash_insert(i64 %2, i64 %0, i64 %1)
@@ -112,10 +112,10 @@ entry:
   ret i1 %4
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 declare i64 @tarwin_probe_hash_insert(i64, i64, i64) local_unnamed_addr #1
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i1 @"$e5probe12ProbeHashMapV5eraseySbs6UInt64VF"(i64 %0, i64 %1) local_unnamed_addr #1 {
 entry:
   %2 = tail call i64 @tarwin_probe_hash_erase(i64 %1, i64 %0)
@@ -123,16 +123,16 @@ entry:
   ret i1 %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 declare i64 @tarwin_probe_hash_erase(i64, i64) local_unnamed_addr #1
 
-; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+; Function Attrs: mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none)
 define protected swiftcc i64 @"$e5probe9ProbeRingVyACs6UInt64VcfC"(i64 returned %0) local_unnamed_addr #2 {
 entry:
   ret i64 %0
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i1 @"$e5probe9ProbeRingV4emitySbs6UInt64VF"(i64 %0, i64 %1) local_unnamed_addr #1 {
 entry:
   %2 = tail call i64 @tarwin_probe_ring_emit(i64 %1, i64 1, i64 %0, i64 0, i64 0, i64 0)
@@ -140,10 +140,10 @@ entry:
   ret i1 %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 declare i64 @tarwin_probe_ring_emit(i64, i64, i64, i64, i64, i64) local_unnamed_addr #1
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i1 @"$e5probe9ProbeRingV4emitySbs6UInt64V_AFtF"(i64 %0, i64 %1, i64 %2) local_unnamed_addr #1 {
 entry:
   %3 = tail call i64 @tarwin_probe_ring_emit(i64 %2, i64 2, i64 %0, i64 %1, i64 0, i64 0)
@@ -151,7 +151,7 @@ entry:
   ret i1 %4
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i1 @"$e5probe9ProbeRingV4emitySbs6UInt64V_A2FtF"(i64 %0, i64 %1, i64 %2, i64 %3) local_unnamed_addr #1 {
 entry:
   %4 = tail call i64 @tarwin_probe_ring_emit(i64 %3, i64 3, i64 %0, i64 %1, i64 %2, i64 0)
@@ -159,7 +159,7 @@ entry:
   ret i1 %5
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc i1 @"$e5probe9ProbeRingV4emitySbs6UInt64V_A3FtF"(i64 %0, i64 %1, i64 %2, i64 %3, i64 %4) local_unnamed_addr #1 {
 entry:
   %5 = tail call i64 @tarwin_probe_ring_emit(i64 %4, i64 4, i64 %0, i64 %1, i64 %2, i64 %3)
@@ -167,21 +167,21 @@ entry:
   ret i1 %6
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected noundef i64 @tarwin_probe_entry(ptr readonly captures(none) %0) local_unnamed_addr #1 {
 entry:
   %1 = tail call swiftcc i64 @"$e5probeAAyAA12ProbeVerdictVAA0B7ContextVF"(ptr %0) #6
   ret i64 0
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc noundef i64 @"$e5probe16tarwinProbeEntryys6UInt64VSPyADGF"(ptr readonly captures(none) %0) local_unnamed_addr #1 {
 entry:
   %1 = tail call swiftcc i64 @"$e5probeAAyAA12ProbeVerdictVAA0B7ContextVF"(ptr %0)
   ret i64 0
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define protected swiftcc noundef i64 @"$e5probeAAyAA12ProbeVerdictVAA0B7ContextVF"(ptr readonly captures(none) %0) local_unnamed_addr #1 {
 entry:
   %1 = load i64, ptr %0, align 8
@@ -252,7 +252,7 @@ entry:
 ; Function Attrs: cold noreturn nounwind memory(inaccessiblemem: write)
 declare void @llvm.trap() #3
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_allocEmptyBox() local_unnamed_addr #1 {
 entry:
   %.not = icmp sgt i64 ptrtoint (ptr @"$es16_emptyBoxStorageSi_Sitvp" to i64), -1
@@ -272,7 +272,7 @@ entry:
   ret ptr @"$es16_emptyBoxStorageSi_Sitvp"
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_initStackObject(ptr %0, ptr %1) local_unnamed_addr #1 {
 entry:
   store ptr %0, ptr %1, align 8, !tbaa !7
@@ -281,7 +281,7 @@ entry:
   ret ptr %1
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_initStaticObject(ptr %0, ptr %1) local_unnamed_addr #1 {
 entry:
   store ptr %0, ptr %1, align 8, !tbaa !7
@@ -290,20 +290,20 @@ entry:
   ret ptr %1
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected swiftcc void @swift_willThrow(ptr swiftself %0, ptr noalias swifterror captures(none) dereferenceable(8) %1) local_unnamed_addr #1 {
 entry:
   ret void
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected swiftcc void @swift_errorInMain(ptr %0) local_unnamed_addr #1 {
 entry:
   tail call void @llvm.trap() #7
   unreachable
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_retain_n(ptr %0, i32 %1) local_unnamed_addr #1 {
 entry:
   %or.cond.not = icmp sgt ptr %0, null
@@ -325,13 +325,13 @@ entry:
   ret ptr %0
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected void @swift_setDeallocating(ptr %0) local_unnamed_addr #1 {
 entry:
   ret void
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_bridgeObjectRetain_n(ptr %0, i32 %1) local_unnamed_addr #1 {
 entry:
   %2 = ptrtoint ptr %0 to i64
@@ -358,7 +358,7 @@ entry:
   ret ptr %4
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_bridgeObjectRetain(ptr %0) local_unnamed_addr #1 {
 entry:
   %1 = ptrtoint ptr %0 to i64
@@ -384,7 +384,7 @@ entry:
   ret ptr %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define private ptr @0(ptr %0) local_unnamed_addr #1 {
 entry:
   %or.cond.not = icmp sgt ptr %0, null
@@ -405,7 +405,7 @@ entry:
   ret ptr %0
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected zeroext i1 @swift_isUniquelyReferenced_native(ptr %0) local_unnamed_addr #1 {
 entry:
   %or.cond.not = icmp sgt ptr %0, null
@@ -422,7 +422,7 @@ entry:
   ret i1 %6
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected zeroext i1 @swift_isUniquelyReferenced_nonNull_native(ptr %0) local_unnamed_addr #1 {
 entry:
   %1 = getelementptr inbounds nuw i8, ptr %0, i64 8
@@ -431,7 +431,7 @@ entry:
   ret i1 %3
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected zeroext i1 @swift_isEscapingClosureAtFileLocation(ptr %0, ptr %1, i32 %2, i32 %3, i32 %4, i32 %5) local_unnamed_addr #1 {
 entry:
   %6 = icmp eq ptr %0, null
@@ -459,7 +459,7 @@ entry:
   unreachable
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_dynamicCastClass(ptr %0, ptr %1) local_unnamed_addr #1 {
 entry:
   %2 = load ptr, ptr %0, align 8, !tbaa !7
@@ -482,7 +482,7 @@ entry:
   ret ptr %8
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_dynamicCastClassUnconditional(ptr %0, ptr %1, ptr %2, i32 %3, i32 %4) local_unnamed_addr #1 {
 entry:
   %5 = load ptr, ptr %0, align 8, !tbaa !7
@@ -508,7 +508,7 @@ entry:
   unreachable
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected zeroext i1 @swift_dynamicCast(ptr %0, ptr %1, ptr %2, ptr %3, i64 %4) local_unnamed_addr #1 {
 entry:
   %5 = and i64 %4, 2
@@ -554,7 +554,7 @@ entry:
   unreachable
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define linkonce_odr hidden swiftcc i8 @"$es7tryCast33_8BFEAB69C69C8B87ED137407D82370D4LL3dst0J8Metadata3src0lK013takeOnSuccesss07DynamicB6ResultABLLOSv_S3VSbtF"(ptr %0, ptr %1, ptr %2, ptr %3, i1 %4) local_unnamed_addr #1 {
 entry:
   %5 = icmp eq ptr %3, %1
@@ -647,7 +647,7 @@ tailrecurse._crit_edge:                           ; preds = %tailrecurse, %entry
   ret i8 %36
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define linkonce_odr hidden swiftcc { ptr, ptr } @"$es29ExistentialTypeRepresentationO7projectySV8metadata_SV5valuetSVF"(ptr %0, i8 %1) local_unnamed_addr #1 {
 entry:
   switch i8 %1, label %2 [
@@ -709,7 +709,7 @@ entry:
   ret { ptr, ptr } %32
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected void @swift_once(ptr %0, ptr %1, ptr %2) local_unnamed_addr #1 {
 entry:
   %3 = load atomic i64, ptr %0 acquire, align 8
@@ -735,43 +735,46 @@ entry:
   ret void
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected void @swift_deletedMethodError() local_unnamed_addr #1 {
 entry:
   tail call void @llvm.trap() #7
   unreachable
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected void @swift_getErrorValue(ptr %0, ptr %1, ptr %2) local_unnamed_addr #1 {
 entry:
   %3 = getelementptr inbounds nuw i8, ptr %0, i64 16
-  %.elt2 = getelementptr inbounds nuw i8, ptr %2, i64 8
-  %4 = load <2 x ptr>, ptr %3, align 8
-  %5 = load ptr, ptr %3, align 8
-  %arrayidx.i.i = getelementptr inbounds i8, ptr %5, i64 -8
-  %6 = load ptr, ptr %arrayidx.i.i, align 8, !tbaa !13
-  %flags1.i.i = getelementptr inbounds nuw i8, ptr %6, i64 80
-  %7 = load i32, ptr %flags1.i.i, align 8, !tbaa !21
-  %and.i.i = and i32 %7, 255
+  %4 = load ptr, ptr %3, align 8
+  %5 = getelementptr inbounds nuw i8, ptr %0, i64 24
+  %6 = load ptr, ptr %5, align 8
+  %arrayidx.i.i = getelementptr inbounds i8, ptr %4, i64 -8
+  %7 = load ptr, ptr %arrayidx.i.i, align 8, !tbaa !13
+  %flags1.i.i = getelementptr inbounds nuw i8, ptr %7, i64 80
+  %8 = load i32, ptr %flags1.i.i, align 8, !tbaa !21
+  %and.i.i = and i32 %8, 255
   %conv.i.i = zext nneg i32 %and.i.i to i64
-  %8 = add nuw nsw i64 %conv.i.i, 32
-  %9 = xor i64 %conv.i.i, -1
-  %10 = and i64 %8, %9
-  %11 = getelementptr inbounds nuw i8, ptr %0, i64 %10
-  store ptr %11, ptr %2, align 8
-  store <2 x ptr> %4, ptr %.elt2, align 8
+  %9 = add nuw nsw i64 %conv.i.i, 32
+  %10 = xor i64 %conv.i.i, -1
+  %11 = and i64 %9, %10
+  %12 = getelementptr inbounds nuw i8, ptr %0, i64 %11
+  store ptr %12, ptr %2, align 8
+  %.elt2 = getelementptr inbounds nuw i8, ptr %2, i64 8
+  store ptr %4, ptr %.elt2, align 8
+  %.elt3 = getelementptr inbounds nuw i8, ptr %2, i64 16
+  store ptr %6, ptr %.elt3, align 8
   ret void
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected i32 @_swift_exceptionPersonality(i32 %0, i32 %1, i64 %2, ptr %3, ptr %4) #1 {
 entry:
   tail call void @llvm.trap() #7
   unreachable
 }
 
-; Function Attrs: noinline nounwind
+; Function Attrs: noinline noredzone nounwind
 define weak_odr protected void @swift_clearSensitive(ptr %0, i64 %1) local_unnamed_addr #4 {
 entry:
   %2 = icmp slt i64 %1, 0
@@ -793,7 +796,7 @@ entry:
   unreachable
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected i64 @swift_retainCount(ptr %0) local_unnamed_addr #1 {
 entry:
   %or.cond.not = icmp sgt ptr %0, null
@@ -810,7 +813,7 @@ entry:
   ret i64 %6
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define linkonce_odr hidden swiftcc i8 @"$es12MetadataKindO8metadataABSgSV_tcfCTf4nd_n"(ptr %0) local_unnamed_addr #1 {
 entry:
   %1 = load i64, ptr %0, align 8
@@ -849,27 +852,27 @@ switch.lookup:                                    ; preds = %4, %entry, %2, %11,
 ; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: write)
 declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg) #5
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_retain(ptr %0) local_unnamed_addr #1 {
   %2 = tail call ptr @0(ptr %0) #1
   ret ptr %2
 }
 
-; Function Attrs: nounwind
+; Function Attrs: noredzone nounwind
 define weak_odr protected ptr @swift_errorRetain(ptr %0) local_unnamed_addr #1 {
   %2 = tail call ptr @0(ptr %0) #1
   ret ptr %2
 }
 
-attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memory(argmem: read) "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
-attributes #1 = { nounwind "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
-attributes #2 = { mustprogress nofree norecurse nosync nounwind willreturn memory(none) "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #0 = { mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(argmem: read) "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+x87,-aes,-amx-avx512,-avx,-avx10.1-256,-avx10.1-512,-avx10.2-256,-avx10.2-512,-avx2,-avx512bf16,-avx512bitalg,-avx512bw,-avx512cd,-avx512dq,-avx512f,-avx512fp16,-avx512ifma,-avx512vbmi,-avx512vbmi2,-avx512vl,-avx512vnni,-avx512vp2intersect,-avx512vpopcntdq,-avxifma,-avxneconvert,-avxvnni,-avxvnniint16,-avxvnniint8,-f16c,-fma,-fma4,-gfni,-kl,-mmx,-pclmul,-sha,-sha512,-sm3,-sm4,-sse,-sse2,-sse3,-sse4.1,-sse4.2,-sse4a,-ssse3,-vaes,-vpclmulqdq,-widekl,-xop" "tune-cpu"="generic" }
+attributes #1 = { noredzone nounwind "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+x87,-aes,-amx-avx512,-avx,-avx10.1-256,-avx10.1-512,-avx10.2-256,-avx10.2-512,-avx2,-avx512bf16,-avx512bitalg,-avx512bw,-avx512cd,-avx512dq,-avx512f,-avx512fp16,-avx512ifma,-avx512vbmi,-avx512vbmi2,-avx512vl,-avx512vnni,-avx512vp2intersect,-avx512vpopcntdq,-avxifma,-avxneconvert,-avxvnni,-avxvnniint16,-avxvnniint8,-f16c,-fma,-fma4,-gfni,-kl,-mmx,-pclmul,-sha,-sha512,-sm3,-sm4,-sse,-sse2,-sse3,-sse4.1,-sse4.2,-sse4a,-ssse3,-vaes,-vpclmulqdq,-widekl,-xop" "tune-cpu"="generic" }
+attributes #2 = { mustprogress nofree norecurse noredzone nosync nounwind willreturn memory(none) "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+x87,-aes,-amx-avx512,-avx,-avx10.1-256,-avx10.1-512,-avx10.2-256,-avx10.2-512,-avx2,-avx512bf16,-avx512bitalg,-avx512bw,-avx512cd,-avx512dq,-avx512f,-avx512fp16,-avx512ifma,-avx512vbmi,-avx512vbmi2,-avx512vl,-avx512vnni,-avx512vp2intersect,-avx512vpopcntdq,-avxifma,-avxneconvert,-avxvnni,-avxvnniint16,-avxvnniint8,-f16c,-fma,-fma4,-gfni,-kl,-mmx,-pclmul,-sha,-sha512,-sm3,-sm4,-sse,-sse2,-sse3,-sse4.1,-sse4.2,-sse4a,-ssse3,-vaes,-vpclmulqdq,-widekl,-xop" "tune-cpu"="generic" }
 attributes #3 = { cold noreturn nounwind memory(inaccessiblemem: write) }
-attributes #4 = { noinline nounwind "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #4 = { noinline noredzone nounwind "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx16,+cx8,+fxsr,+x87,-aes,-amx-avx512,-avx,-avx10.1-256,-avx10.1-512,-avx10.2-256,-avx10.2-512,-avx2,-avx512bf16,-avx512bitalg,-avx512bw,-avx512cd,-avx512dq,-avx512f,-avx512fp16,-avx512ifma,-avx512vbmi,-avx512vbmi2,-avx512vl,-avx512vnni,-avx512vp2intersect,-avx512vpopcntdq,-avxifma,-avxneconvert,-avxvnni,-avxvnniint16,-avxvnniint8,-f16c,-fma,-fma4,-gfni,-kl,-mmx,-pclmul,-sha,-sha512,-sm3,-sm4,-sse,-sse2,-sse3,-sse4.1,-sse4.2,-sse4a,-ssse3,-vaes,-vpclmulqdq,-widekl,-xop" "tune-cpu"="generic" }
 attributes #5 = { nocallback nofree nounwind willreturn memory(argmem: write) }
 attributes #6 = { noinline }
 attributes #7 = { nomerge }
-attributes #8 = { nounwind optsize }
+attributes #8 = { noredzone nounwind optsize }
 attributes #9 = { nounwind }
 
 !swift.module.flags = !{!0}

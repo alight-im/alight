@@ -1112,6 +1112,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh",
     relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
     requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.probes.native-hit", suite: "probes",
+    path: "tarwin-probe/tests/NativeHitProbe/run.sh",
+    relatedCases: ["probes.signed-native", "probes.helper-isolation", "probes.maps-and-rings"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

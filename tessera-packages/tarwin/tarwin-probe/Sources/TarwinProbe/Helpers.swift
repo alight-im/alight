@@ -225,6 +225,8 @@ public struct ProbeHelperFrame: ~Copyable {
   let packet: ProbePacket
   /// The frame this hit interrupted on the same CPU, restored when it ends.
   @usableFromInline var interrupted: UnsafeMutablePointer<ProbeHelperFrame>?
+  /// What the entry trampoline saved for this hit, while the image runs.
+  @usableFromInline var entryState: UnsafeMutablePointer<ProbeEntryState>?
   public private(set) var faults: UInt64 = 0
 
   /// `maps` are the attachment's pinned maps in manifest order. `packet` is

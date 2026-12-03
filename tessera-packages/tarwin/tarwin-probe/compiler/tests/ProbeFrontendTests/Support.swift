@@ -19,11 +19,18 @@ let fixtureMaps = [
   ProbeMapShape(kind: .hashTable, capacity: 1024, elementSize: ProbeHashMap.entryBytes),
 ]
 
+/// The attribute group the compiler gives a function built under the probe
+/// code model for aarch64.
+let codeModelAttributes = #"nounwind "target-features"="+v8a,-fp-armv8,-neon""#
+
 /// A hand-written module around one entry body, for cases the compiler does
-/// not print on demand.
-func module(_ body: String, extra: String = "", triple: String = "aarch64-none-none-elf") -> [UInt8] {
-  Array(
-    """
+/// not print on demand. Every definition without an attribute group of its
+/// own gets `attributes`.
+func module(
+  _ body: String, extra: String = "", triple: String = "aarch64-none-none-elf",
+  attributes: String = codeModelAttributes
+) -> [UInt8] {
+  let text = """
     target triple = "\(triple)"
 
     define i64 @tarwin_probe_entry(ptr %context) {
@@ -35,7 +42,18 @@ func module(_ body: String, extra: String = "", triple: String = "aarch64-none-n
     declare i64 @tarwin_probe_ring_emit(i64, i64, i64, i64, i64, i64)
     declare void @llvm.trap()
     \(extra)
-    """.utf8)
+    """
+  var lines: [String] = []
+  for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+    let trimmed = line.drop { $0 == " " }
+    if trimmed.hasPrefix("define "), trimmed.hasSuffix(") {") {
+      lines.append(line.dropLast(2) + " #0 {")
+    } else {
+      lines.append(String(line))
+    }
+  }
+  lines.append("attributes #0 = { \(attributes) }")
+  return Array(lines.joined(separator: "\n").utf8)
 }
 
 func refusals(_ verification: ProbeVerification) -> [ProbeRefusal] {

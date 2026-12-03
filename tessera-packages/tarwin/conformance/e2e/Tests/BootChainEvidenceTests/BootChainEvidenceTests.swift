@@ -245,6 +245,25 @@ private let healthy = [
     let established = console(installed).chainResult(build: .complete, stage: .established)
     #expect(established.reached == .kernelBootstrap)
     #expect(established.boundary == .kernelCore)
+    // The memory stage is where the composed kernel idles: the same
+    // boundary, and nothing left that it stopped short of.
+    let memory = console(installed).chainResult(build: .complete, stage: .memory)
+    #expect(memory.boundary == established.boundary)
+    #expect(memory.reasons != established.reasons)
+    #expect(memory == stagedKernelResult(build: .complete, stage: KernelStage(word: KernelStage.mark | 4), exceptions: 0))
+  }
+
+  @Test func aQuietAdmittedBootIsCreditedTheStageItsKernelPublished() {
+    // The UEFI application says nothing after it exits boot services.
+    let admitted = ["tarboot", "tarboot: platform admitted"]
+    let quiet = console(admitted).chainResult(build: .complete, stage: nil)
+    #expect(quiet.reached == .firmwareAdmission)
+    let entered = console(admitted).chainResult(build: .complete, stage: .memory)
+    #expect(entered == console(installed).chainResult(build: .complete, stage: .memory))
+    // A refusal after admission stands, whatever memory holds.
+    let refused = console(admitted + ["TARWIN-B0001", "tarboot: the boot set was refused"])
+      .chainResult(build: .complete, stage: .memory)
+    #expect(refused.boundary == .authentication)
   }
 
   @Test func aStageWithoutTarbootsStepsCreditsNothing() {

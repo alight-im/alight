@@ -24,7 +24,9 @@ LibTesseraRandom:@random-backend/Sources/LibTesseraRandom
 LibTesseraNative:libtessera/Sources/LibTesseraNative
 "
 
-# target_of <arch> sets target, archflags, kernelflags and asmflags.
+# target_of <arch> sets target, archflags, kernelflags, asmflags, and the
+# architecture package's module (archmodule) and what its entry assembly
+# needs (entryflags).
 target_of() {
     case $1 in
         aarch64)
@@ -33,16 +35,24 @@ target_of() {
             # alone: the probe's entry code does not save them.
             kernelflags="-Xcc -mgeneral-regs-only"
             archflags=""
+            archmodule=TarwinArchAarch64
+            entryflags=""
             asmflags="-march=armv8.2-a" ;;
         x64)
             target=x86_64-unknown-none-elf
             kernelflags=""
             archflags="-Xcc -mno-red-zone"
+            archmodule=TarwinArchX64
+            entryflags="-ffreestanding"
             asmflags="" ;;
         rv64)
             target=riscv64-none-none-eabi
             kernelflags=""
             archflags="-Xcc -mcmodel=medany"
+            archmodule=TarwinArchRv64
+            # The entry assembly names extensions the assembler still calls
+            # experimental; the copy routines use none of them.
+            entryflags="-menable-experimental-extensions"
             asmflags="-march=rv64gc -mabi=lp64 -mno-relax" ;;
         *) echo "unknown architecture $1 (aarch64, x64 or rv64)" >&2; exit 2 ;;
     esac

@@ -19,7 +19,8 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/PanicRecord.swift` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord` |
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
-| Recovery (§30.3) | `Recovery.swift` | Repair, reinstall, erase after credential confirmation and diagnostics export, for a kernel booted from the recovery boot set |
+| Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
+| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts |
 
 ## Boundaries
 
@@ -154,7 +155,62 @@ the specified ones. Across resets of one reset domain it shows:
   has an unusable table costing the panic a bounded wait and leaving the
   RAM record and the reset as they were.
 
+## Recovery
+
+The recovery boot set's kernel holds one `RecoverySession` and performs
+§30.3's four operations through the `TarwinPanicRecovery` module (package
+`recovery/`), which depends on `tarwin-update`, `tarwin-boot` and `trfs`
+(PN-044).
+
+**Repair** (`repairSlot`) rewrites nothing in the slot. It reads the slot's
+boot set back and has the device's own verifier (`TrainAuthority`, the one
+`tarwin-update` installs with) authenticate it, holds its security version
+to the anti-rollback floor, requires it to name this slot, and then reads
+the whole system image under the root the boot set signs
+(`scrubSystemSnapshot`): every directory, every page of every file, every
+link target. TRFS authenticates each sector against that root, so a slot
+passes only when every reachable sector is the release's; a measured mount
+alone reads the root and would pass an image with a damaged file. Only then
+is protected slot state written: the slot active, unconfirmed, with a full
+set of tries. Slot state that cannot be read or is malformed is written
+anew with the other slot out of the boot order (PN-045, PN-046). A scrub
+enumerates each directory once and reads each page once, in memory the
+caller gives (two words for each entry listed and not yet read).
+
+**Reinstall** (`reinstallSlot`) is `TarwinUpdate.reinstallSlot` (its UP-032)
+under the session: refused in the middle of an erase, preceded by a rebuild
+of unreadable slot state, and reported to the session, which is what makes
+an erased device repairable again.
+
+**Erase** (`eraseDevice`, `continueErase`) asks the secure element for its
+verdict on the credential, then destroys the keys, removes the enrollment
+and discards the user data, in that order, through `EraseDevice`. A step
+that fails stops the erase where it is; `continueErase` resumes it (PN-047).
+
+**Export** (`exportDiagnostics`) streams each artifact the session permits
+from a `DiagnosticSource` to a `DiagnosticSink` with its SHA-256, and
+writes the slot-state artifact itself (layout at `writeSlotStateArtifact`).
+Artifacts are independent; nothing on the device changes (PN-048).
+
+`swift run -c release tarwin-recovery-bench` in `recovery/` scrubs images of
+growing size on media that counts its reads. On 2026-12-03: 512 file pages
+(136 entries) took 2,853 sector reads, 4,096 pages (1,088 entries) 32,140
+and 16,384 pages (4,352 entries) 128,542: 5.6, 7.8 and 7.8 reads per page.
+It fails if the cost per page of the largest image exceeds three times the
+smallest's.
+
 ## Not established here
+
+`TarwinPanicRecovery` has run only on the host: against real TRFS volumes
+on media in memory and `tarwin-update`'s real reinstallation, but with a
+model key chain, model boot-set and slot-state stores, a model secure
+element and model diagnostic sources and sinks. No recovery boot set is
+built that calls it, and nothing implements `EraseDevice`,
+`DiagnosticSource` or `DiagnosticSink` for a device. It has no Embedded
+Swift or kernel-profile gate: the modules it joins (`TarwinUpdate`, `TRFS`
+and what they import) are not compiled that way by any check of this
+package, so only the hosted build shows it compiles; its own code allocates
+nothing and takes all memory from its caller.
 
 The probe runs on emulators only. On x64 and rv64 the Watchdog Action Table
 is the probe's own, written as a firmware for the device would, not one a
@@ -167,18 +223,25 @@ machine has no entropy source. The record module's functions declare no
 context and are not run through the kernel-profile checker, because the
 trace package's functions they call declare none (PN-039). Nothing has run on physical hardware; the SoC watchdog
 driver, the mirror of the record to firmware storage, the kernel dump,
-critical-service supervision and recovery have run only on the host
+critical-service supervision and the recovery rules have run only on the host
 against models; the firmware error store in the hosted runs is a model of
 ERST, not a firmware's. On the hosted machine the kernel is the test's own
 composition, not the hosted kernel image, and the slot state is held by the
-test rather than by firmware storage. The panic entries have run on the host and in the probe;
-the linked kernel (`tessera/build/tarwin-kernel`) does not define
-`tarwin_panic_platform_*` yet, and a panic before the installation has run
-only on the host. `TarwinPanicFaults` has run on the host against frames
-the tests lay out and read back through the ports' own frame views; no
-port's trap entry has filled a frame for it, since the linked kernel halts
-on a kernel fault instead of calling it. None of the three ports has a
-reset through firmware for `tarwin_panic_platform_reset` to call. The probe does not check either watchdog's
+test rather than by firmware storage. The panic entries have run on the host, in the probe and in the linked
+kernel (`tessera/build/tarwin-kernel`), whose `Panic.swift` defines the
+`tarwin_panic_platform_*` symbols: its `boot-check.sh <arch> <dir> - panic`
+faults, panics, writes the record, resets through firmware and finds the
+record on the next boot, on emulated aarch64 and rv64 by its README (not
+rerun here); on x64 that path is
+built and linked but not reached under the emulator. That kernel runs one
+processor, so no stop of other CPUs has run in it; it composes no watchdog,
+lockup detector, firmware error store, kernel log, trace rings or dump
+target, so its record is in RAM only with the cause as its log tail (its
+README lists these). It raises a kernel fault as `.kernelFault` from its
+own dispatch and does not use `TarwinPanicFaults`, which has run on the
+host only, against frames the tests lay out and read back through the
+ports' own frame views.
+The probe does not check either watchdog's
 previous-boot indication (PN-027).
 
 ## Tests
@@ -194,3 +257,6 @@ hosted machine.
 `record/` for the record module.
 `swift test --filter TarwinPanicFaultsTests`, `check-embedded.sh` and
 `check-kernel-profile.sh` in `faults/` for the kernel-fault module.
+`swift test --filter TarwinPanicRecoveryTests` and
+`swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
+operations.

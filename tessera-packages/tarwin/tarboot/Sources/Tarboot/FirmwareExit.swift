@@ -170,6 +170,18 @@ public enum FirmwareExit {
       snapshot(map: map, into: &regions)?.0
     }
 
+    /// Firmware's multiprocessor service, when it has one.
+    @unsafe public func processorService() -> FirmwareProcessorService? {
+      // EFI_MP_SERVICES_PROTOCOL_GUID 3fdda605-a76e-4f46-ad29-12f4531b3d08.
+      var guid = (UInt64(0x4f46_a76e_3fdd_a605), UInt64(0x083d_1b53_f412_29ad))
+      var result: UnsafeRawPointer?
+      guard let locate,
+        withUnsafeBytes(of: &guid, { locate($0.baseAddress!, nil, &result) }) == 0,
+        let table = result
+      else { return nil }
+      return FirmwareProcessorService(table: table)
+    }
+
     #if arch(riscv64)
       @unsafe public func bootHart() -> FirmwareBootHart? {
         guard let locate else { return nil }
@@ -462,6 +474,28 @@ public enum FirmwareExit {
       var address: UInt64 = 0
       guard allocate(0, 2, count, &address) == 0 else { return nil }
       guard address != 0, address & 4095 == 0, validExtent(address, length: UInt64(count) << 12)
+      else {
+        _ = release(address, count)
+        return nil
+      }
+      return LoaderPages(base: address, count: count)
+    }
+
+    /// Reserve private pages that lie wholly below `limit`, as EfiLoaderCode
+    /// when `executable` (firmware may map loader data no-execute) and as
+    /// EfiLoaderData otherwise. For memory a processor has to reach while it
+    /// can address only part of the machine.
+    public func reserveLoaderPages(_ count: UInt, below limit: UInt64, executable: Bool)
+      -> LoaderPages?
+    {
+      guard count > 0, count <= UInt.max >> 12, limit > 0, let allocate, let release
+      else { return nil }
+      // AllocateMaxAddress takes the highest acceptable last byte.
+      var address = limit - 1
+      guard allocate(1, executable ? 1 : 2, count, &address) == 0 else { return nil }
+      let length = UInt64(count) << 12
+      guard address != 0, address & 4095 == 0, validExtent(address, length: length),
+        address <= limit, length <= limit - address
       else {
         _ = release(address, count)
         return nil

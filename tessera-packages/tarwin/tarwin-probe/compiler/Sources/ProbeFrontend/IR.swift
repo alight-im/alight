@@ -76,6 +76,15 @@ struct IRFunction {
   var blocks: [IRBlock] = []
   var valueCount = 0
   var line: Int
+  /// The attribute group the definition names (`#3`), if any.
+  var attributes: Int?
+}
+
+/// What verification reads of one `attributes #n = { ... }` line (PR-044).
+struct IRAttributeGroup {
+  var noRedZone = false
+  /// The `target-features` list, nil when the group has none.
+  var features: [Substring]?
 }
 
 struct IRGlobal {
@@ -90,6 +99,7 @@ struct IRModule {
   var globals: [String: IRGlobal] = [:]
   var functions: [IRFunction] = []
   var functionIndex: [String: Int] = [:]
+  var attributeGroups: [Int: IRAttributeGroup] = [:]
 
   func resolved(_ type: IRType) -> IRType {
     var current = type
