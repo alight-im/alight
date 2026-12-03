@@ -30,6 +30,9 @@ final class HostedCpu {
   var script: [ExitRecord] = []
   var lastRegister: UInt64 = 0
   var entries = 0
+  /// The in-kernel controller has something deliverable to this vCPU.
+  var interruptPending = false
+  var interruptsTaken = 0
 
   init(header: UnsafeMutablePointer<ObjectHeader>, architecture: GuestArchitecture, thread: UInt64)
   {
@@ -102,6 +105,10 @@ final class HostedWorld {
   var slots: [UInt64] = []
   /// What the next object operation answers instead of succeeding.
   var refusal: HvError?
+  /// What happens elsewhere in the system while a vCPU's thread sleeps in
+  /// `run`. Nil: nothing would ever wake it.
+  var whileAsleep: (() -> Void)?
+  var sleeps = 0
   let pageSize: UInt64 = 4096
 
   init(handles: Int) {
@@ -240,6 +247,11 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
   ) -> HvError {
     answer {
       if kind == 0 { world.lines.append(first) } else { world.messages.append([first, second, third]) }
+      // The model controller routes everything to vCPU 0.
+      if let target = world.cpus.first {
+        target.interruptPending = true
+        _ = target.state.interruptArrived()
+      }
       return .ok
     }
   }
@@ -279,34 +291,47 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
     if case .load(_, nil) = cpu.completion.pending, cpu.state.creator == world.thread {
       return .failure(.invalid)
     }
-    switch cpu.state.begin(world.thread) {
-    case .deny: return .failure(.wrongThread)
-    case .busy: return .failure(.busy)
-    case .cancel: return .success(canceledExit())
-    case .enter: break
+    let world = self.world
+    let result = runIdleAwareCpu(
+      TarwinCall.virtualCpuRun, thread: world.thread,
+      arm: { cpu.state.begin($0, interruptPending: cpu.interruptPending) },
+      block: {
+        // Nothing else runs while this test kernel is in a call, so the
+        // sleep is the test's cue to make something happen.
+        guard let whileAsleep = world.whileAsleep else {
+          preconditionFailure("an idle vCPU would sleep forever")
+        }
+        world.sleeps += 1
+        whileAsleep()
+      },
+      enter: {
+        switch cpu.completion.resume() {
+        case .enter: break
+        case .advance(let length): cpu.words[33] += UInt64(length)
+        case .load(let value, let length):
+          cpu.words[cpu.architecture == .x64 ? 0 : Int(cpu.lastRegister)] = value
+          cpu.words[33] += UInt64(length)
+        case .incomplete: preconditionFailure()
+        }
+        cpu.entries += 1
+        if cpu.interruptPending {
+          cpu.interruptPending = false
+          cpu.interruptsTaken += 1
+        }
+        return cpu.script.isEmpty
+          ? ExitRecord(
+            reason: .shutdown, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
+          : cpu.script.removeFirst()
+      }, finish: { cpu.state.finish($0) })
+    if case .success(let record) = result, record.reason != .canceled {
+      cpu.lastRegister = record.registerIndex
+      cpu.completion.exited(record, instructionLength: cpu.architecture == .x64 ? 3 : 4)
     }
-    switch cpu.completion.resume() {
-    case .enter: break
-    case .advance(let length): cpu.words[33] += UInt64(length)
-    case .load(let value, let length):
-      cpu.words[cpu.architecture == .x64 ? 0 : Int(cpu.lastRegister)] = value
-      cpu.words[33] += UInt64(length)
-    case .incomplete: preconditionFailure()
-    }
-    cpu.entries += 1
-    let record =
-      cpu.script.isEmpty
-      ? ExitRecord(reason: .shutdown, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
-      : cpu.script.removeFirst()
-    let reason = cpu.state.finish(record.reason)
-    guard reason != .canceled else { return .success(canceledExit()) }
-    cpu.lastRegister = record.registerIndex
-    cpu.completion.exited(record, instructionLength: cpu.architecture == .x64 ? 3 : 4)
-    return .success(record)
+    return result
   }
 
   mutating func requestVirtualCpuExit(_ cpu: UnsafePointer<ObjectHeader>) -> HvError {
-    _ = world.cpu(cpu).state.requestExit()
+    _ = world.cpu(cpu).state.requestExitEffect()
     return .ok
   }
 

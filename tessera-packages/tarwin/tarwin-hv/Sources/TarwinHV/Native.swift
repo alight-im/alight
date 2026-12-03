@@ -50,6 +50,44 @@ public func runCpu(
   return .success(finish(record.reason) == .canceled ? canceledExit() : record)
 }
 
+/// `runCpu` for a vCPU with an in-kernel interrupt controller. `block` puts
+/// the calling thread to sleep until a wake is posted for this vCPU; a wake
+/// posted between `arm` returning `.block` and `block` being called must
+/// make `block` return at once (a counted or latched wake, never an edge).
+/// A spurious return is harmless: `arm` decides again.
+public func runIdleAwareCpu(
+  _ number: UInt64, thread: UInt64, arm: (UInt64) -> IdleRunAction, block: () -> Void,
+  enter: () -> ExitRecord, finish: (GuestExit) -> GuestExit
+) -> Result<ExitRecord, HvError> {
+  guard number == TarwinCall.virtualCpuRun else { return .failure(.invalid) }
+  while true {
+    switch arm(thread) {
+    case .deny: return .failure(.wrongThread)
+    case .busy: return .failure(.busy)
+    case .cancel: return .success(canceledExit())
+    case .block:
+      block()
+      continue
+    case .enter:
+      let record = enter()
+      return .success(finish(record.reason) == .canceled ? canceledExit() : record)
+    }
+  }
+}
+
+/// `interruptRun` for a vCPU that may be blocked in `runIdleAwareCpu`.
+public func interruptIdleAwareRun(
+  _ number: UInt64, request: () -> ExitRequestEffect, kick: () -> Void, wake: () -> Void
+) -> Bool {
+  guard number == TarwinCall.virtualCpuRequestExit else { return false }
+  switch request() {
+  case .latched: break
+  case .kick: kick()
+  case .wake: wake()
+  }
+  return true
+}
+
 public func interruptRun(_ number: UInt64, request: () -> Bool, kick: () -> Void) -> Bool {
   guard number == TarwinCall.virtualCpuRequestExit else { return false }
   if request() { kick() }

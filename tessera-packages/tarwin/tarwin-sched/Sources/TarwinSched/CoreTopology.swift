@@ -7,6 +7,7 @@ public struct SchedulerCPUCoreDescription: Equatable, Sendable {
   public let core: UInt32
   public let vulnerableToSiblingLeak: Bool
 
+  @_semantics("tarwin.context.any")
   public init(core: UInt32, vulnerableToSiblingLeak: Bool) {
     self.core = core
     self.vulnerableToSiblingLeak = vulnerableToSiblingLeak
@@ -21,6 +22,7 @@ public struct SchedulerCoreSlot {
   var first: UInt32 = 0
   var count: UInt8 = 0
   var isolated = false
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -28,6 +30,7 @@ public struct SchedulerCoreSlot {
 public struct SchedulerCPULane {
   var core: UInt32 = 0
   var lane: UInt8 = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -68,6 +71,7 @@ public enum SchedulerCoreTopologyBuild<Machine: SchedulerMachine>: ~Copyable {
 /// serialized with them by the scheduler composition lock. Every query and
 /// `settle` touch one core only: their cost is bounded by the hardware
 /// threads of a core, never by the machine's CPUs or threads.
+@safe
 public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unchecked Sendable {
   private let cores: UnsafeMutableBufferPointer<SchedulerCoreSlot>
   private let lanes: UnsafeMutableBufferPointer<SchedulerCPULane>
@@ -77,6 +81,14 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unch
 
   /// `hearts[i]` and `descriptions[i]` describe logical CPU `i`. `lanes` and
   /// `siblings` hold one element per CPU; `cores` one per physical core.
+  // Invariant: The caller of this `@unsafe` function vouches that every
+  // buffer is valid for its count, that the three output buffers are pinned
+  // and exclusively the topology's, and that every heart is live and
+  // serialized with it. The counts are checked against the CPU count first; a
+  // core identifier is checked below `cores.count` before it indexes `cores`;
+  // `first` plus a lane is below the CPU count because the cores' counts sum
+  // to it.
+  @_semantics("tarwin.context.any")
   @unsafe public static func build(
     hearts: UnsafeBufferPointer<UnsafeMutablePointer<SchedulerHeart<Machine>>>,
     descriptions: UnsafeBufferPointer<SchedulerCPUCoreDescription>,
@@ -90,45 +102,45 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unch
       lanes.count == n, siblings.count == n, !cores.isEmpty, cores.count <= n
     else { return .refused(.malformedStorage) }
 
-    for c in cores.indices { cores[c] = SchedulerCoreSlot() }
+    for c in cores.indices { unsafe cores[c] = SchedulerCoreSlot() }
     for i in 0..<n {
-      let id = descriptions[i].core
+      let id = unsafe descriptions[i].core
       guard id < UInt32(cores.count) else { return .refused(.unknownCore(cpu: i)) }
       let c = Int(id)
-      guard Int(cores[c].count) < SchedulerIsolatedCore.maximumSiblings else {
+      guard unsafe Int(cores[c].count) < SchedulerIsolatedCore.maximumSiblings else {
         return .refused(.tooManySiblings(core: id))
       }
-      cores[c].count += 1
-      if descriptions[i].vulnerableToSiblingLeak { cores[c].isolated = true }
+      unsafe cores[c].count += 1
+      if unsafe descriptions[i].vulnerableToSiblingLeak { unsafe cores[c].isolated = true }
     }
     var offset: UInt32 = 0
     var isolatedCores = 0
     for c in cores.indices {
-      cores[c].first = offset
-      offset += UInt32(cores[c].count)
-      cores[c].isolated = coreSchedulingRequired && cores[c].isolated && cores[c].count > 1
-      if cores[c].isolated { isolatedCores += 1 }
-      cores[c].count = 0
+      unsafe cores[c].first = offset
+      unsafe offset += UInt32(cores[c].count)
+      unsafe cores[c].isolated = unsafe coreSchedulingRequired && cores[c].isolated && cores[c].count > 1
+      if unsafe cores[c].isolated { isolatedCores += 1 }
+      unsafe cores[c].count = 0
     }
     for i in 0..<n {
-      let c = Int(descriptions[i].core)
-      let lane = cores[c].count
+      let c = unsafe Int(descriptions[i].core)
+      let lane = unsafe cores[c].count
       // A queue supplied twice inside one core would attach twice; across
       // cores it would be dispatched under two cores' rules.
-      let start = Int(cores[c].first)
-      for other in start..<(start + Int(lane)) where siblings[other] == hearts[i] {
+      let start = unsafe Int(cores[c].first)
+      for other in start..<(start + Int(lane)) where unsafe siblings[other] == hearts[i] {
         return .refused(.duplicateQueue(cpu: i))
       }
-      siblings[start + Int(lane)] = hearts[i]
-      lanes[i] = SchedulerCPULane()
-      lanes[i].core = descriptions[i].core
-      lanes[i].lane = lane
-      cores[c].count = lane + 1
-      if cores[c].isolated {
-        guard hearts[i].pointee.canAttachIsolatedCore else {
+      unsafe siblings[start + Int(lane)] = unsafe hearts[i]
+      unsafe lanes[i] = SchedulerCPULane()
+      unsafe lanes[i].core = unsafe descriptions[i].core
+      unsafe lanes[i].lane = lane
+      unsafe cores[c].count = lane + 1
+      if unsafe cores[c].isolated {
+        guard unsafe hearts[i].pointee.canAttachIsolatedCore else {
           return .refused(.queueNotAttachable(cpu: i))
         }
-      } else if hearts[i].pointee.enforcesCoreIsolation {
+      } else if unsafe hearts[i].pointee.enforcesCoreIsolation {
         // Already a hardware thread of some other core: this topology could
         // not settle it.
         return .refused(.queueNotAttachable(cpu: i))
@@ -145,8 +157,8 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unch
     var duplicate: Int? = nil
     while attached < n, duplicate == nil {
       let i = attached
-      if cores[Int(lanes[i].core)].isolated {
-        let core = Self.sharedCore(base.advanced(by: Int(lanes[i].core)))
+      if unsafe cores[Int(lanes[i].core)].isolated {
+        let core = unsafe Self.sharedCore(base.advanced(by: Int(lanes[i].core)))
         if unsafe !hearts[i].pointee.attachIsolatedCore(core, lane: Int(lanes[i].lane)) {
           duplicate = i
           break
@@ -156,18 +168,18 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unch
     }
     if duplicate == nil {
       for i in 0..<n
-      where !cores[Int(lanes[i].core)].isolated && hearts[i].pointee.enforcesCoreIsolation {
+      where unsafe !cores[Int(lanes[i].core)].isolated && hearts[i].pointee.enforcesCoreIsolation {
         duplicate = i
         break
       }
     }
     if let duplicate {
-      for done in 0..<attached where cores[Int(lanes[done].core)].isolated {
-        hearts[done].pointee.detachIsolatedCore()
+      for done in 0..<attached where unsafe cores[Int(lanes[done].core)].isolated {
+        unsafe hearts[done].pointee.detachIsolatedCore()
       }
       return .refused(.duplicateQueue(cpu: duplicate))
     }
-    return .built(
+    return unsafe .built(
       SchedulerCoreTopology(
         cores: cores, lanes: lanes, siblings: siblings, isolatedCoreCount: isolatedCores))
   }
@@ -175,54 +187,82 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unch
   /// The shared core inside a pinned slot. `core` is the slot's first stored
   /// property, so the slot's address is the core's; the pointer stays valid
   /// as long as the caller's pinned storage does.
+  // Invariant: `SchedulerCoreSlot` holds exactly one `SchedulerIsolatedCore`
+  // as its first stored property, so the slot's address is the core's
+  // address.
+  @_semantics("tarwin.context.any")
   private static func sharedCore(
     _ slot: UnsafeMutablePointer<SchedulerCoreSlot>
   ) -> UnsafeMutablePointer<SchedulerIsolatedCore> {
-    UnsafeMutableRawPointer(slot).assumingMemoryBound(to: SchedulerIsolatedCore.self)
+    unsafe UnsafeMutableRawPointer(slot).assumingMemoryBound(to: SchedulerIsolatedCore.self)
   }
 
+  // Invariant: Only `build` calls this, with the buffers it validated and
+  // filled.
+  @_semantics("tarwin.context.any")
   private init(
     cores: UnsafeMutableBufferPointer<SchedulerCoreSlot>,
     lanes: UnsafeMutableBufferPointer<SchedulerCPULane>,
     siblings: UnsafeMutableBufferPointer<UnsafeMutablePointer<SchedulerHeart<Machine>>>,
     isolatedCoreCount: Int
   ) {
-    self.cores = cores
-    self.lanes = lanes
-    self.siblings = siblings
+    unsafe self.cores = unsafe cores
+    unsafe self.lanes = unsafe lanes
+    unsafe self.siblings = unsafe siblings
     self.isolatedCoreCount = isolatedCoreCount
   }
 
-  public var cpuCount: Int { lanes.count }
+  // Invariant: Reads only the count of `lanes`.
+  @_semantics("tarwin.context.any")
+  public var cpuCount: Int { unsafe lanes.count }
 
   /// Whether `cpu` is a hardware thread of an isolated core; the value for
   /// `SchedulerCPUReference.isolatedSiblings`.
+  // Invariant: `cores`, `lanes` and `siblings` are the buffers `build`
+  // validated and filled: `lanes` has one entry per CPU, each lane names a
+  // core index below `cores.count`, and each core's `first` and `count`
+  // delimit its hearts inside `siblings`. `cpu` is checked against
+  // `lanes.count` first.
+  @_semantics("tarwin.context.any")
   public borrowing func isolatesSiblings(cpu: Int) -> Bool {
-    guard cpu >= 0, cpu < lanes.count else { return false }
-    return cores[Int(lanes[cpu].core)].isolated
+    guard cpu >= 0, unsafe cpu < lanes.count else { return false }
+    return unsafe cores[Int(lanes[cpu].core)].isolated
   }
 
   /// Hardware threads of the core `cpu` belongs to, itself included.
+  // Invariant: `cores`, `lanes` and `siblings` are the buffers `build`
+  // validated and filled: `lanes` has one entry per CPU, each lane names a
+  // core index below `cores.count`, and each core's `first` and `count`
+  // delimit its hearts inside `siblings`. `cpu` is checked against
+  // `lanes.count` first.
+  @_semantics("tarwin.context.any")
   public borrowing func hardwareThreads(ofCoreContaining cpu: Int) -> Int {
-    guard cpu >= 0, cpu < lanes.count else { return 0 }
-    return Int(cores[Int(lanes[cpu].core)].count)
+    guard cpu >= 0, unsafe cpu < lanes.count else { return 0 }
+    return unsafe Int(cores[Int(lanes[cpu].core)].count)
   }
 
   /// The job a sibling hardware thread of `cpu`'s isolated core executes,
   /// zero when every sibling is idle or the core is not isolated. Siblings
   /// execute one job, so the first one found is the core's.
+  // Invariant: `cores`, `lanes` and `siblings` are the buffers `build`
+  // validated and filled: `lanes` has one entry per CPU, each lane names a
+  // core index below `cores.count`, and each core's `first` and `count`
+  // delimit its hearts inside `siblings`. `cpu` is checked against
+  // `lanes.count` first.
+  @_semantics("tarwin.context.any")
   public borrowing func runningSiblingJob(cpu: Int) -> UInt64 {
-    guard cpu >= 0, cpu < lanes.count else { return 0 }
-    let c = Int(lanes[cpu].core)
-    guard cores[c].isolated else { return 0 }
-    let own = Int(lanes[cpu].lane)
-    for lane in 0..<Int(cores[c].count) where lane != own {
-      if let job = cores[c].core.executingJob(lane: lane) { return job }
+    guard cpu >= 0, unsafe cpu < lanes.count else { return 0 }
+    let c = unsafe Int(lanes[cpu].core)
+    guard unsafe cores[c].isolated else { return 0 }
+    let own = unsafe Int(lanes[cpu].lane)
+    for lane in unsafe 0..<Int(cores[c].count) where lane != own {
+      if let job = unsafe cores[c].core.executingJob(lane: lane) { return job }
     }
     return 0
   }
 
   /// The placement snapshot of `cpu` for a wake or balance decision.
+  @_semantics("tarwin.context.any")
   public borrowing func environment(
     cpu: Int, online: Bool, thermalHeadroom: Bool
   ) -> SchedulerCPUEnvironment {
@@ -233,25 +273,38 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unch
 
   /// The thread `cpu` keeps off the processor for the sake of the sibling
   /// rule, if any.
+  // Invariant: `cores`, `lanes` and `siblings` are the buffers `build`
+  // validated and filled: `lanes` has one entry per CPU, each lane names a
+  // core index below `cores.count`, and each core's `first` and `count`
+  // delimit its hearts inside `siblings`. `cpu` is checked against
+  // `lanes.count` first.
+  @_semantics("tarwin.context.any")
   public borrowing func hold(cpu: Int) -> SchedulerCoreHold? {
-    guard cpu >= 0, cpu < lanes.count else { return nil }
-    let c = Int(lanes[cpu].core)
-    guard cores[c].isolated else { return nil }
-    return cores[c].core.hold(lane: Int(lanes[cpu].lane))
+    guard cpu >= 0, unsafe cpu < lanes.count else { return nil }
+    let c = unsafe Int(lanes[cpu].core)
+    guard unsafe cores[c].isolated else { return nil }
+    return unsafe cores[c].core.hold(lane: Int(lanes[cpu].lane))
   }
 
   /// Redispatch the siblings of `cpu`'s core that a scheduler operation on
   /// `cpu` left stale. Called after every such operation; on a core that is
   /// not isolated it does nothing. Returns the dispatches performed.
+  // Invariant: `cores`, `lanes` and `siblings` are the buffers `build`
+  // validated and filled: `lanes` has one entry per CPU, each lane names a
+  // core index below `cores.count`, and each core's `first` and `count`
+  // delimit its hearts inside `siblings`. `cpu` is checked against
+  // `lanes.count` first, and the rebased group is the core's own range of
+  // `siblings`.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public borrowing func settle(cpu: Int, now: UInt64) -> Int {
-    guard cpu >= 0, cpu < lanes.count else { return 0 }
-    let c = Int(lanes[cpu].core)
-    guard cores[c].isolated, let base = cores.baseAddress else { return 0 }
-    let first = Int(cores[c].first)
-    let group = UnsafeBufferPointer(
+    guard cpu >= 0, unsafe cpu < lanes.count else { return 0 }
+    let c = unsafe Int(lanes[cpu].core)
+    guard unsafe cores[c].isolated, let base = unsafe cores.baseAddress else { return 0 }
+    let first = unsafe Int(cores[c].first)
+    let group = unsafe UnsafeBufferPointer(
       rebasing: siblings[first..<(first + Int(cores[c].count))])
-    let core = Self.sharedCore(base.advanced(by: c))
-    return settleIsolatedCore(core, siblings: group, now: now)
+    let core = unsafe Self.sharedCore(base.advanced(by: c))
+    return unsafe settleIsolatedCore(core, siblings: group, now: now)
   }
 }

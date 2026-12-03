@@ -150,10 +150,22 @@ public enum GuestExit {
   case mmio, portIo, hypercall, systemRegister, wait, exception, debug, shutdown, reset, canceled
 }
 public enum RunAction { case enter, cancel, deny, busy }
+/// `RunAction` for a vCPU whose in-kernel controller is consulted at entry.
+/// `block`: the guest is waiting for an interrupt and none is deliverable;
+/// the caller sleeps until `interruptArrived` or `requestExitEffect` says
+/// to wake it, then asks again.
+public enum IdleRunAction { case enter, cancel, deny, busy, block }
+/// What a caller of `requestExit` owes the vCPU's thread.
+public enum ExitRequestEffect { case latched, kick, wake }
 public struct VirtualCpuState {
   public let creator: UInt64
   public internal(set) var running: Bool = false
   public internal(set) var exitRequested: Bool = false
+  /// The last exit was wait-for-interrupt and the guest has not been
+  /// entered since.
+  public internal(set) var waiting: Bool = false
+  /// The creator is asleep inside `run` on a waiting guest.
+  public internal(set) var blocked: Bool = false
 
   public init(creator: UInt64) {
     self.creator = creator
@@ -176,11 +188,55 @@ public struct VirtualCpuState {
   }
   public mutating func finish(_ reason: GuestExit) -> GuestExit {
     running = false
+    waiting = reason == .wait
     if exitRequested {
       exitRequested = false
       return .canceled
     }
     return reason
+  }
+
+  /// `begin` for a vCPU with an in-kernel interrupt controller.
+  /// `interruptPending` is the controller's answer, read under the same
+  /// lock, to "is anything deliverable to this vCPU now". A guest that
+  /// stopped at wait-for-interrupt is entered only when it is; otherwise
+  /// the creator blocks, so a VMM that re-enters an idle guest does not
+  /// spin. A cancellation leaves the guest waiting.
+  public mutating func begin(_ thread: UInt64, interruptPending: Bool) -> IdleRunAction {
+    if thread != creator { return .deny }
+    if running { return .busy }
+    blocked = false
+    if exitRequested {
+      exitRequested = false
+      return .cancel
+    }
+    if waiting && !interruptPending {
+      blocked = true
+      return .block
+    }
+    waiting = false
+    running = true
+    return .enter
+  }
+
+  /// The controller made an interrupt deliverable to this vCPU. True when
+  /// its creator is blocked and must be woken; the caller wakes it after
+  /// dropping the lock.
+  public mutating func interruptArrived() -> Bool {
+    let wake = blocked
+    blocked = false
+    return wake
+  }
+
+  /// `requestExit` for a vCPU that may be blocked rather than in the guest.
+  public mutating func requestExitEffect() -> ExitRequestEffect {
+    exitRequested = true
+    if running { return .kick }
+    if blocked {
+      blocked = false
+      return .wake
+    }
+    return .latched
   }
 }
 

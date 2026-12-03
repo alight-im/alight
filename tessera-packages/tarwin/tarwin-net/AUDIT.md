@@ -282,8 +282,9 @@ that wants per-application policy must implement it.
     packets while a next hop resolves, and padding removal.
     `NetTxBridge.drain(at:congested:link:…)` and
     `NetRxDriver.complete(queue:record:worker:link:…)` are the transmit and
-    receive compositions. Not done: the worker does not yet turn
-    `takeUnreachable()` into errors on the affected connections, scatter
+    receive compositions. A packet with no route, or whose next hop never
+    answers, comes back from `takeErrors()` as a destination-unreachable
+    for the worker's ordinary ICMP demux. Not done: scatter
     (referenced) packets get their link header through
     `header(forPacket:)` only at the driver composition, and one interface
     carrying several VLANs needs the caller to pick the link with

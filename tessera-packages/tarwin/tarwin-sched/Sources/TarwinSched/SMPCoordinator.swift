@@ -6,6 +6,7 @@ public struct SchedulerCPUEnvironment: Equatable, Sendable {
   public let thermalHeadroom: Bool
   public let runningSiblingJob: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(online: Bool, thermalHeadroom: Bool, runningSiblingJob: UInt64) {
     self.online = online
     self.thermalHeadroom = thermalHeadroom
@@ -18,6 +19,7 @@ public struct SchedulerCPUEnvironment: Equatable, Sendable {
 /// memory whose lifetime covers the coordinator. Unchecked sendability is
 /// that caller-owned-memory boundary; all mutation is serialized by the
 /// caller's scheduler composition lock.
+@safe
 public struct SchedulerCPUReference<Machine: SchedulerMachine>: @unchecked Sendable {
   public let heart: UnsafeMutablePointer<SchedulerHeart<Machine>>
   public let cluster: UInt32
@@ -27,12 +29,16 @@ public struct SchedulerCPUReference<Machine: SchedulerMachine>: @unchecked Senda
   public let efficiency: Bool
   public let isolatedSiblings: Bool
 
+  // Invariant: Stores the pointer without dereferencing it. The composition
+  // that builds the reference keeps the heart alive and serialized under its
+  // scheduler lock for as long as the reference is used.
+  @_semantics("tarwin.context.any")
   public init(
     heart: UnsafeMutablePointer<SchedulerHeart<Machine>>, cluster: UInt32,
     features: UInt64, capacity: UInt32, energy: UInt32, efficiency: Bool,
     isolatedSiblings: Bool
   ) {
-    self.heart = heart
+    unsafe self.heart = unsafe heart
     self.cluster = cluster
     self.features = features
     self.capacity = capacity
@@ -55,6 +61,7 @@ public struct SchedulerThreadPlacement: Equatable, Sendable {
   public let jobLimitPpb: UInt64
   public let entitled: Bool
 
+  @_semantics("tarwin.context.any")
   public init(
     job: UInt64, requiredFeatures: UInt64, demand: UInt32,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
@@ -72,6 +79,7 @@ public struct SchedulerThreadPlacement: Equatable, Sendable {
   /// composition: the candidate must be a live interval member, and the
   /// interval floor never erases the caller's independent demand, admission
   /// or feature metadata.
+  @_semantics("tarwin.context.any")
   public func withWorkIntervalDemand(
     thread: UInt64, interval: borrowing WorkInterval, now: UInt64
   ) -> Self? {
@@ -154,6 +162,7 @@ public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
 /// `migrateMachineFrame` is called before queue state is disturbed when a
 /// sleeping thread changes CPU; false must mean the frame ownership was left
 /// unchanged. Suspended threads have no machine frame to migrate.
+@safe
 public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @unchecked Sendable {
   /// Section 32's machine-wide logical CPU ceiling. Cluster identifiers are
   /// normalized compactly as `0..<c` for the machine's `c` non-empty clusters
@@ -161,6 +170,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// then make every per-cluster frequency operation proportional to that
   /// cluster's own membership rather than to unrelated CPUs elsewhere in the
   /// machine.
+  @_semantics("tarwin.context.any")
   public static var maximumCPUs: Int { 4_096 }
 
   private let cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>
@@ -168,46 +178,61 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   private var nextInCluster = InlineArray<4096, UInt16>(repeating: .max)
   public let hasEfficiencyCores: Bool
 
+  // Invariant: The caller passes a buffer valid for its count and keeps it,
+  // and every heart it names, alive and serialized for the coordinator's
+  // lifetime. Elements are read through the buffer's own indices, and `j` is
+  // bounded by its count.
+  @_semantics("tarwin.context.any")
   public init?(cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>) {
     guard !cpus.isEmpty, cpus.count <= Self.maximumCPUs else { return nil }
     var efficiency = false
     var distinctClusters = 0
     for i in cpus.indices {
-      guard cpus[i].capacity != 0, cpus[i].cluster < UInt32(cpus.count)
+      guard unsafe cpus[i].capacity != 0, unsafe cpus[i].cluster < UInt32(cpus.count)
       else { return nil }
-      efficiency = efficiency || cpus[i].efficiency
-      for j in (i + 1)..<cpus.count where cpus[i].heart == cpus[j].heart { return nil }
-      let cluster = Int(cpus[i].cluster)
+      efficiency = unsafe efficiency || cpus[i].efficiency
+      for j in (i + 1)..<cpus.count where unsafe cpus[i].heart == cpus[j].heart { return nil }
+      let cluster = unsafe Int(cpus[i].cluster)
       if clusterHeads[cluster] == .max { distinctClusters += 1 }
       nextInCluster[i] = clusterHeads[cluster]
       clusterHeads[cluster] = UInt16(i)
     }
-    for i in cpus.indices where cpus[i].cluster >= UInt32(distinctClusters) { return nil }
-    self.cpus = cpus
+    for i in cpus.indices where unsafe cpus[i].cluster >= UInt32(distinctClusters) { return nil }
+    unsafe self.cpus = unsafe cpus
     hasEfficiencyCores = efficiency
   }
 
+  @_semantics("tarwin.context.any")
   private func firstCPU(inCluster cluster: UInt32) -> Int? {
     guard cluster < UInt32(Self.maximumCPUs) else { return nil }
     let first = clusterHeads[Int(cluster)]
     return first == .max ? nil : Int(first)
   }
 
+  @_semantics("tarwin.context.any")
   private func cpuAfterInCluster(_ index: Int) -> Int? {
     let next = nextInCluster[index]
     return next == .max ? nil : Int(next)
   }
 
-  public var count: Int { cpus.count }
+  // Invariant: Reads only the count of `cpus`.
+  @_semantics("tarwin.context.any")
+  public var count: Int { unsafe cpus.count }
 
+  @_semantics("tarwin.context.any")
   private func deadlineRejection(_ reason: SchedulerDeadlineRejection) -> SchedulerDeadlineMutationOutcome {
     .rejected(reason)
   }
 
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. The index
+  // comes from `cpus.indices`.
+  @_semantics("tarwin.context.any")
   private func residentCPU(of thread: UInt64) -> Int?? {
     var found: Int?
-    for i in cpus.indices {
-      guard cpus[i].heart.pointee.residence(of: thread) != .absent else { continue }
+    for i in unsafe cpus.indices {
+      guard unsafe cpus[i].heart.pointee.residence(of: thread) != .absent else { continue }
       if found != nil { return nil }
       found = i
     }
@@ -219,7 +244,12 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// the first queue mutation; the caller holds the composition and interval
   /// locks, so the second pass cannot observe different residency. Applying
   /// an inactive or completed interval clears the boost it previously raised.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `cpu` is the
+  // index `residentCPU` returned.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public borrowing func applyWorkIntervalBoosts(
     _ interval: borrowing WorkInterval, now: UInt64
   ) -> Bool {
@@ -239,7 +269,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         return
       }
       let needed = interval.boostNeeded(thread, now: now)
-      if !cpus[cpu].heart.pointee.propagateWorkIntervalBoost(thread, enabled: needed, now: now) {
+      if unsafe !cpus[cpu].heart.pointee.propagateWorkIntervalBoost(thread, enabled: needed, now: now) {
         applied = false
       }
     }
@@ -258,6 +288,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// per-cluster frequency update is independent of the size of every other
   /// cluster and of the number of threads resident on any CPU. An unknown cluster fails
   /// closed.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. The cluster
+  // lists link only indices of `cpus`.
+  @_semantics("tarwin.context.any")
   public borrowing func workIntervalFrequencyDemand(
     cluster: UInt32, interval: borrowing WorkInterval, now: UInt64
   ) -> UInt32? {
@@ -279,7 +314,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     while let i = cpuIndex, !found {
       interval.forEachMember { member in
         if !found, interval.frequencyDemandPpb(member, now: now) != 0,
-          cpus[i].heart.pointee.residence(of: member) != .absent
+          unsafe cpus[i].heart.pointee.residence(of: member) != .absent
         {
           found = true
         }
@@ -296,13 +331,18 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// same latency-sensitive class more aggressively merely because it had
   /// more parallelism. Sleeping or ready residents contribute nothing until
   /// they actually run. An unknown class or unknown cluster fails closed.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. The cluster
+  // lists link only indices of `cpus`.
+  @_semantics("tarwin.context.any")
   public borrowing func runningFrequencyBoost(
     cluster: UInt32, now: UInt64, policy: FrequencyBoostPolicy
   ) -> UInt32? {
     guard var cpuIndex = firstCPU(inCluster: cluster) else { return nil }
     var result = UInt32(0)
     while true {
-      if let qos = cpus[cpuIndex].heart.pointee.runningEffectiveClass(now: now) {
+      if let qos = unsafe cpus[cpuIndex].heart.pointee.runningEffectiveClass(now: now) {
         guard let boost = policy.boost(for: qos) else { return nil }
         result = max(result, boost)
       }
@@ -322,18 +362,24 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// cannot overflow or be clamped into a false frequency decision. Every
   /// input is validated before the first caller sample is replaced; failure
   /// leaves the complete window intact for a later retry.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `samples.count
+  // == cpus.count` is checked, and the cluster lists link only indices of
+  // `cpus`.
+  @_semantics("tarwin.context.any")
   public borrowing func measureClusterUtilizationPpb(
     cluster: UInt32, now: UInt64,
     samples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>
   ) -> UInt32? {
-    guard samples.count == cpus.count, var cpuIndex = firstCPU(inCluster: cluster)
+    guard unsafe samples.count == cpus.count, var cpuIndex = firstCPU(inCluster: cluster)
     else { return nil }
     var numeratorHigh = UInt64(0), numeratorLow = UInt64(0)
     var denominatorHigh = UInt64(0), denominatorLow = UInt64(0)
     while true {
-      guard let current = cpus[cpuIndex].heart.pointee.utilizationSample(now: now)
+      guard let current = unsafe cpus[cpuIndex].heart.pointee.utilizationSample(now: now)
       else { return nil }
-      let earlier = samples[cpuIndex] ?? cpus[cpuIndex].heart.pointee.initialUtilizationSample()
+      let earlier = unsafe samples[cpuIndex] ?? cpus[cpuIndex].heart.pointee.initialUtilizationSample()
       guard let window = current.windowSince(earlier), window.busyNS <= window.elapsedNS,
         addUInt64ToFullWidth(
           high: &numeratorHigh, low: &numeratorLow, value: window.busyNS),
@@ -353,9 +399,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       // Validation used this same monotonic instant and no queue mutation can
       // interpose under the composition lock; a repeated sample is the same
       // value and avoids a second parallel validation array.
-      guard let current = cpus[cpuIndex].heart.pointee.utilizationSample(now: now)
+      guard let current = unsafe cpus[cpuIndex].heart.pointee.utilizationSample(now: now)
       else { return nil }
-      samples[cpuIndex] = current
+      unsafe samples[cpuIndex] = current
       guard let next = cpuAfterInCluster(cpuIndex) else { break }
       cpuIndex = next
     }
@@ -368,7 +414,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// time. The caller applies the returned operating point to frequency
   /// hardware. Measurement failure leaves caller snapshots unchanged, while
   /// the governor itself commits utilization and selection transactionally.
+  // Invariant: Passes the caller's sample and point buffers on unchanged;
+  // `measureClusterUtilizationPpb` checks the sample count and
+  // `selectFrequency` reads points through their own indices.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public borrowing func updateClusterFrequencyGovernor(
     cluster: UInt32, now: UInt64,
     utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
@@ -377,10 +427,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     governor: inout ClusterFrequencyGovernor
   ) -> Int? {
     guard let boost = runningFrequencyBoost(cluster: cluster, now: now, policy: boostPolicy),
-      let utilization = measureClusterUtilizationPpb(
+      let utilization = unsafe measureClusterUtilizationPpb(
         cluster: cluster, now: now, samples: utilizationSamples)
     else { return nil }
-    return governor.updateMeasured(
+    return unsafe governor.updateMeasured(
       utilizationSamplePpb: utilization, qosBoostPpb: boost,
       workIntervalPpb: workIntervalPpb, points: points,
       thermalCeilingHz: thermalCeilingHz)
@@ -391,7 +441,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// accounting-window measurement and applies the returned operating point
   /// to the cluster's frequency hardware. Failure in either input leaves the
   /// governor's accepted selection unchanged.
+  // Invariant: Passes the caller's `points` buffer on unchanged;
+  // `selectFrequency` reads it only through its own indices.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public borrowing func updateClusterFrequencyGovernor(
     cluster: UInt32, now: UInt64, busyNS: UInt64, elapsedNS: UInt64,
     workIntervalPpb: UInt32, points: UnsafeBufferPointer<FrequencyPoint>,
@@ -400,7 +453,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   ) -> Int? {
     guard let boost = runningFrequencyBoost(cluster: cluster, now: now, policy: boostPolicy)
     else { return nil }
-    return governor.update(
+    return unsafe governor.update(
       busyNS: busyNS, elapsedNS: elapsedNS, qosBoostPpb: boost,
       workIntervalPpb: workIntervalPpb, points: points, thermalCeilingHz: thermalCeilingHz)
   }
@@ -409,7 +462,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// With several concurrent intervals, the caller takes the maximum of this
   /// demand across them before update; this overload is the single-interval
   /// fast path and otherwise exactly the primitive composition above.
+  // Invariant: Passes the caller's buffers on unchanged to the overload
+  // above, which states their use.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public borrowing func updateClusterFrequencyGovernor(
     cluster: UInt32, now: UInt64, busyNS: UInt64, elapsedNS: UInt64,
     workInterval: borrowing WorkInterval, points: UnsafeBufferPointer<FrequencyPoint>,
@@ -419,7 +475,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard let demand = workIntervalFrequencyDemand(
       cluster: cluster, interval: workInterval, now: now)
     else { return nil }
-    return updateClusterFrequencyGovernor(
+    return unsafe updateClusterFrequencyGovernor(
       cluster: cluster, now: now, busyNS: busyNS, elapsedNS: elapsedNS,
       workIntervalPpb: demand, points: points, thermalCeilingHz: thermalCeilingHz,
       boostPolicy: boostPolicy, governor: &governor)
@@ -431,28 +487,33 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// inherited cap. Cluster charging precedes queue creation; queue failure
   /// releases exactly that charge. Job-object charging remains the caller's
   /// cross-package transaction under the same composition lock.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `cpu` is
+  // checked against `cpus.indices` before use.
+  @_semantics("tarwin.context.any")
   public borrowing func createDeadline(
     thread: UInt64, cpu: Int, budget: UInt64, period: UInt64, deadline: UInt64,
     priority: Int = 0, slice: UInt64 = 3_000_000,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     ledger: inout DeadlineClusterLedger
   ) -> SchedulerDeadlineMutationOutcome {
-    guard thread != 0, cpus.indices.contains(cpu) else {
+    guard thread != 0, unsafe cpus.indices.contains(cpu) else {
       return deadlineRejection(thread == 0 ? .invalidRequest : .invalidCPU)
     }
     let request = reservationPpb(budget, period, deadline)
     guard request != 0 else { return deadlineRejection(.invalidRequest) }
-    guard ledger.admit(
+    guard unsafe ledger.admit(
       request, into: cpus[cpu].cluster,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
     else { return deadlineRejection(.admissionRejected) }
-    guard cpus[cpu].heart.pointee.createDeadline(
+    guard unsafe cpus[cpu].heart.pointee.createDeadline(
       id: thread, budget: budget, period: period, deadline: deadline,
       priority: priority, slice: slice,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
       clusterCapacityPpb: ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0)
     else {
-      _ = ledger.release(request, from: cpus[cpu].cluster)
+      _ = unsafe ledger.release(request, from: cpus[cpu].cluster)
       return deadlineRejection(.queueRejected)
     }
     return .admitted(cpu: cpu)
@@ -461,6 +522,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// Replace a deadline reservation with matching cluster-ledger accounting.
   /// Both queue admission and ledger replacement are preflighted before any
   /// mutation. The job inputs exclude the reservation being replaced.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `cpu` is the
+  // index `residentCPU` returned.
+  @_semantics("tarwin.context.any")
   public borrowing func reclassifyDeadline(
     thread: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -473,32 +539,32 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       return deadlineRejection(.ambiguousThread)
     }
     guard let cpu = location else { return deadlineRejection(.unknownThread) }
-    guard let old = cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
+    guard let old = unsafe cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
       return deadlineRejection(.unknownThread)
     }
-    guard cpus[cpu].heart.pointee.canReclassifyDeadline(
+    guard unsafe cpus[cpu].heart.pointee.canReclassifyDeadline(
       thread, budget: budget, period: period, deadline: deadline, now: now,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
       clusterCapacityPpb: ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0),
-      ledger.canReplace(
+      unsafe ledger.canReplace(
         old, with: request, in: cpus[cpu].cluster,
         jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
     else { return deadlineRejection(.admissionRejected) }
-    guard ledger.replace(
+    guard unsafe ledger.replace(
       old, with: request, in: cpus[cpu].cluster,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
     else { return deadlineRejection(.ledgerRejected) }
-    guard cpus[cpu].heart.pointee.reclassifyDeadline(
+    guard unsafe cpus[cpu].heart.pointee.reclassifyDeadline(
       thread, budget: budget, period: period, deadline: deadline, now: now,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
       clusterCapacityPpb: ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0)
     else {
-      _ = ledger.replace(
+      _ = unsafe ledger.replace(
         request, with: old, in: cpus[cpu].cluster,
         jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
       return deadlineRejection(.queueRejected)
     }
-    let transition = cpus[cpu].heart.pointee.dispatch(now: now)
+    let transition = unsafe cpus[cpu].heart.pointee.dispatch(now: now)
     return .reclassified(cpu: cpu, transition: transition)
   }
 
@@ -507,6 +573,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// ledger releases it, matching teardown order; the redispatch happens only
   /// after both accounting records agree. Job-object release remains the
   /// caller's cross-package transaction under the same composition lock.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `cpu` is the
+  // index `residentCPU` returned.
+  @_semantics("tarwin.context.any")
   public borrowing func reclassify(
     thread: UInt64, qos: UInt8, now: UInt64,
     ledger: inout DeadlineClusterLedger
@@ -518,19 +589,19 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       return deadlineRejection(.ambiguousThread)
     }
     guard let cpu = location else { return deadlineRejection(.unknownThread) }
-    guard let reservation = cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
+    guard let reservation = unsafe cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
       return deadlineRejection(.unknownThread)
     }
-    guard reservation == 0 || ledger.canRelease(reservation, from: cpus[cpu].cluster) else {
+    guard unsafe reservation == 0 || ledger.canRelease(reservation, from: cpus[cpu].cluster) else {
       return deadlineRejection(.ledgerRejected)
     }
-    guard cpus[cpu].heart.pointee.canReclassify(thread, qos: qos, now: now),
-      cpus[cpu].heart.pointee.reclassify(thread, qos: qos, now: now)
+    guard unsafe cpus[cpu].heart.pointee.canReclassify(thread, qos: qos, now: now),
+      unsafe cpus[cpu].heart.pointee.reclassify(thread, qos: qos, now: now)
     else { return deadlineRejection(.queueRejected) }
     if reservation != 0 {
-      _ = ledger.release(reservation, from: cpus[cpu].cluster)
+      _ = unsafe ledger.release(reservation, from: cpus[cpu].cluster)
     }
-    let transition = cpus[cpu].heart.pointee.dispatch(now: now)
+    let transition = unsafe cpus[cpu].heart.pointee.dispatch(now: now)
     return .reclassified(cpu: cpu, transition: transition)
   }
 
@@ -538,6 +609,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// release is preflighted before queue removal, so an inconsistent ledger
   /// cannot orphan the queue state; under the composition lock the release
   /// after successful removal cannot fail.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `cpu` is the
+  // index `residentCPU` returned.
+  @_semantics("tarwin.context.any")
   public borrowing func removeThread(
     _ thread: UInt64, now: UInt64, ledger: inout DeadlineClusterLedger
   ) -> SchedulerDeadlineMutationOutcome {
@@ -546,21 +622,22 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       return deadlineRejection(.ambiguousThread)
     }
     guard let cpu = location else { return deadlineRejection(.unknownThread) }
-    guard let reservation = cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
+    guard let reservation = unsafe cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
       return deadlineRejection(.unknownThread)
     }
-    guard reservation == 0 || ledger.canRelease(reservation, from: cpus[cpu].cluster) else {
+    guard unsafe reservation == 0 || ledger.canRelease(reservation, from: cpus[cpu].cluster) else {
       return deadlineRejection(.ledgerRejected)
     }
-    guard let transition = cpus[cpu].heart.pointee.remove(thread, now: now) else {
+    guard let transition = unsafe cpus[cpu].heart.pointee.remove(thread, now: now) else {
       return deadlineRejection(.removalRejected)
     }
     if reservation != 0 {
-      _ = ledger.release(reservation, from: cpus[cpu].cluster)
+      _ = unsafe ledger.release(reservation, from: cpus[cpu].cluster)
     }
     return .removed(cpu: cpu, transition: transition)
   }
 
+  @_semantics("tarwin.context.any")
   private func rejection(_ reason: SchedulerWakeRejection) -> SchedulerWakeOutcome {
     .rejected(reason)
   }
@@ -571,6 +648,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// rather than an additive second charge. A nonmember is invalid evidence:
   /// placement cannot silently fall back to an interval-unaware choice after
   /// the caller asked for this interval composition.
+  @_semantics("tarwin.context.any")
   public borrowing func workIntervalPlacementDemand(
     thread: UInt64, baseDemand: UInt32, interval: borrowing WorkInterval, now: UInt64
   ) -> UInt32? {
@@ -584,6 +662,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// then applies the same maximum without summing shared work twice. Every
   /// admission, migration and hard-placement rule is exactly the primitive
   /// wake operation's.
+  // Invariant: Passes the caller's buffers on unchanged to the overload
+  // below, which checks their counts.
+  @_semantics("tarwin.context.any")
   public borrowing func wake(
     thread: UInt64, now: UInt64, job: UInt64, requiredFeatures: UInt64,
     baseDemand: UInt32, workInterval: borrowing WorkInterval,
@@ -596,7 +677,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard let demand = workIntervalPlacementDemand(
       thread: thread, baseDemand: baseDemand, interval: workInterval, now: now)
     else { return rejection(.invalidRequest) }
-    return wake(
+    return unsafe wake(
       thread: thread, now: now, job: job, requiredFeatures: requiredFeatures,
       demand: demand, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
       entitled: entitled, environments: environments, scratch: scratch,
@@ -609,6 +690,14 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// migration or cannot hold its deadline reservation are excluded before
   /// ranking, so admission failure does not leave the thread without the
   /// next-best legal CPU.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime.
+  // `environments.count == cpus.count` and `scratch.count >= cpus.count` are
+  // checked first; every index comes from `cpus.indices`, is the resident CPU
+  // found by that walk, or is an index `selectWakeCPU` returned for the first
+  // `cpus.count` offers.
+  @_semantics("tarwin.context.any")
   public borrowing func wake(
     thread: UInt64, now: UInt64, job: UInt64, requiredFeatures: UInt64,
     demand: UInt32, jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -618,14 +707,14 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerWakeOutcome {
     guard thread != 0, job != 0 else { return rejection(.invalidRequest) }
-    guard environments.count == cpus.count, scratch.count >= cpus.count else {
+    guard unsafe environments.count == cpus.count, unsafe scratch.count >= cpus.count else {
       return rejection(.invalidConfiguration)
     }
 
     var sourceCPU: Int?
     var sourceResidence = SchedulerThreadResidence.absent
-    for i in cpus.indices {
-      let residence = cpus[i].heart.pointee.residence(of: thread)
+    for i in unsafe cpus.indices {
+      let residence = unsafe cpus[i].heart.pointee.residence(of: thread)
       guard residence != .absent else { continue }
       guard sourceCPU == nil else { return rejection(.ambiguousThread) }
       sourceCPU = i
@@ -637,27 +726,27 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     }
     // The run queue applies section 25.8's sibling rule at dispatch from the
     // job recorded here; the record travels with the thread's queue state.
-    guard cpus[source].heart.pointee.assignJob(thread, job: job) else {
+    guard unsafe cpus[source].heart.pointee.assignJob(thread, job: job) else {
       return rejection(.snapshotFailed(cpu: source))
     }
-    guard let migration = cpus[source].heart.pointee.migrationSnapshot(thread, now: now) else {
+    guard let migration = unsafe cpus[source].heart.pointee.migrationSnapshot(thread, now: now) else {
       return rejection(.snapshotFailed(cpu: source))
     }
 
     let reservation = migration.realtimeReservationPpb
-    for i in cpus.indices {
-      let environment = environments[i]
+    for i in unsafe cpus.indices {
+      let environment = unsafe environments[i]
       var available = environment.online
       if available, i != source {
-        available = cpus[i].heart.pointee.canImportMigration(
+        available = unsafe cpus[i].heart.pointee.canImportMigration(
           migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
           entitled: entitled, clusterCapacityPpb: ledger.capacityPpb(of: cpus[i].cluster) ?? 0)
         if available, reservation != 0 {
-          available = ledger.canMove(
+          available = unsafe ledger.canMove(
             reservation, from: cpus[source].cluster, to: cpus[i].cluster)
         }
       }
-      scratch[i] = CpuOffer(
+      unsafe scratch[i] = unsafe CpuOffer(
         online: available,
         features: cpus[i].features,
         capacity: cpus[i].capacity,
@@ -670,8 +759,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         isolatedSiblings: cpus[i].isolatedSiblings)
     }
 
-    let offers = UnsafeBufferPointer(rebasing: scratch[..<cpus.count])
-    var chosen = selectWakeCPU(
+    let offers = unsafe UnsafeBufferPointer(rebasing: scratch[..<cpus.count])
+    var chosen = unsafe selectWakeCPU(
       offers, required: requiredFeatures, job: job,
       qos: migration.effectiveSchedulingClass, demand: demand,
       haveEfficiency: hasEfficiencyCores)
@@ -681,10 +770,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       // be queued there: it is held off the CPU and claims the core's turn
       // under section 12.2's precedence, instead of never becoming runnable.
       var relaxed = false
-      for i in cpus.indices
-      where scratch[i].isolatedSiblings && cpus[i].heart.pointee.enforcesCoreIsolation {
-        let offer = scratch[i]
-        scratch[i] = CpuOffer(
+      for i in unsafe cpus.indices
+      where unsafe scratch[i].isolatedSiblings && cpus[i].heart.pointee.enforcesCoreIsolation {
+        let offer = unsafe scratch[i]
+        unsafe scratch[i] = CpuOffer(
           online: offer.online, features: offer.features, capacity: offer.capacity,
           energy: offer.energy, load: offer.load, efficiency: offer.efficiency,
           idle: offer.idle, thermalHeadroom: offer.thermalHeadroom,
@@ -692,7 +781,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         relaxed = true
       }
       if relaxed {
-        chosen = selectWakeCPU(
+        chosen = unsafe selectWakeCPU(
           UnsafeBufferPointer(rebasing: scratch[..<cpus.count]),
           required: requiredFeatures, job: job,
           qos: migration.effectiveSchedulingClass, demand: demand,
@@ -702,7 +791,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard let destination = chosen else { return rejection(.noEligibleCPU) }
 
     if destination == source {
-      guard let transition = cpus[source].heart.pointee.wake(thread, now: now) else {
+      guard let transition = unsafe cpus[source].heart.pointee.wake(thread, now: now) else {
         return rejection(.wakeRejected(cpu: source))
       }
       return .woke(cpu: source, transition: transition)
@@ -713,17 +802,17 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       return rejection(.machineFrameMigrationFailed(from: source, to: destination))
     }
 
-    guard cpus[source].heart.pointee.exportMigration(migration, now: now) else {
+    guard unsafe cpus[source].heart.pointee.exportMigration(migration, now: now) else {
       if movesMachineFrame { _ = migrateMachineFrame(thread, destination, source) }
       return rejection(.queueMigrationFailed(from: source, to: destination))
     }
-    guard cpus[destination].heart.pointee.importMigration(
+    guard unsafe cpus[destination].heart.pointee.importMigration(
       migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
       entitled: entitled,
       clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0,
       arrivingFrom: cpus[source].heart.pointee.cpuIdentity) != nil
     else {
-      _ = cpus[source].heart.pointee.importMigration(
+      _ = unsafe cpus[source].heart.pointee.importMigration(
         migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
         entitled: entitled, clusterCapacityPpb: ledger.capacityPpb(of: cpus[source].cluster) ?? 0)
       if movesMachineFrame { _ = migrateMachineFrame(thread, destination, source) }
@@ -733,15 +822,16 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       // The composition lock makes this exact move impossible to fail after
       // the preflight above; mirror pull migration and keep the ledger move
       // after the destination queue owns the reservation.
-      _ = ledger.move(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
+      _ = unsafe ledger.move(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
     }
 
-    guard let transition = cpus[destination].heart.pointee.wake(thread, now: now) else {
+    guard let transition = unsafe cpus[destination].heart.pointee.wake(thread, now: now) else {
       return rejection(.wakeRejected(cpu: destination))
     }
     return .migrated(from: source, to: destination, transition: transition)
   }
 
+  @_semantics("tarwin.context.any")
   private func balanceRejection(_ reason: SchedulerBalanceRejection) -> SchedulerBalanceOutcome {
     .rejected(reason)
   }
@@ -749,14 +839,17 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// Busiest online CPU in one exact cluster chain. Unlike the generic
   /// system-wide helper, periodic balancing never inspects the scratch slots
   /// of CPUs outside the cluster being balanced.
+  // Invariant: Callers pass a `queues` buffer with one entry per CPU, and the
+  // cluster lists link only indices of `cpus`.
+  @_semantics("tarwin.context.any")
   private func busiestCPUInCluster(
     _ cluster: UInt32, queues: UnsafeBufferPointer<CpuRunQueue>, excluding: Int
   ) -> Int? {
     var best: Int?
     var cpuIndex = firstCPU(inCluster: cluster)
     while let i = cpuIndex {
-      if i != excluding, queues[i].online, queues[i].load != 0,
-        best == nil || queues[i].load > queues[best!].load
+      if i != excluding, unsafe queues[i].online, unsafe queues[i].load != 0,
+        unsafe best == nil || queues[i].load > queues[best!].load
           || (queues[i].load == queues[best!].load && i < best!)
       {
         best = i
@@ -769,22 +862,25 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// Cluster-chain form of `periodicClusterMigrationPlan`. Scratch entries
   /// are meaningful only on the chain; entries for unrelated CPUs may be
   /// stale and are never read.
+  // Invariant: Callers pass `queues` and `offers` buffers with one entry per
+  // CPU, and the cluster lists link only indices of `cpus`.
+  @_semantics("tarwin.context.any")
   private func periodicMigrationPlanInCluster(
     _ cluster: UInt32, queues: UnsafeBufferPointer<CpuRunQueue>,
     offers: UnsafeBufferPointer<CpuOffer>, required: UInt64, job: UInt64,
     qos: UInt8, demand: UInt32
   ) -> PullMigrationPlan? {
     guard job != 0, (SchedClass.background...SchedClass.deadline).contains(qos),
-      let busy = busiestCPUInCluster(cluster, queues: queues, excluding: -1)
+      let busy = unsafe busiestCPUInCluster(cluster, queues: queues, excluding: -1)
     else { return nil }
     var destination: Int?
     var cpuIndex = firstCPU(inCluster: cluster)
     while let i = cpuIndex {
-      if i != busy, queues[i].online,
-        cpuEligible(offers[i], required, job, qos, 0, hasEfficiencyCores)
+      if i != busy, unsafe queues[i].online,
+        unsafe cpuEligible(offers[i], required, job, qos, 0, hasEfficiencyCores)
       {
         if let oldIndex = destination {
-          let cpu = offers[i], old = offers[oldIndex]
+          let cpu = unsafe offers[i], old = unsafe offers[oldIndex]
           let meets = cpu.capacity >= demand
           let oldMeets = old.capacity >= demand
           if meets != oldMeets {
@@ -802,7 +898,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       }
       cpuIndex = cpuAfterInCluster(i)
     }
-    guard let target = destination, queues[busy].load > queues[target].load else { return nil }
+    guard let target = destination, unsafe queues[busy].load > queues[target].load else { return nil }
     return PullMigrationPlan(source: busy, destination: target)
   }
 
@@ -810,6 +906,12 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// before queue state; export or import failure rolls ownership back in the
   /// opposite order when the frame move happened. Ledger movement remains
   /// after the destination owns the reservation, as preflight makes it exact.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. Callers pass
+  // `source` and `destination` as CPU indices they took from `cpus.indices`,
+  // the cluster lists or a plan over per-CPU buffers.
+  @_semantics("tarwin.context.any")
   private borrowing func migrateReadyThread(
     _ thread: UInt64, migration: BootstrapCPU.Migration,
     from source: Int, to destination: Int, now: UInt64,
@@ -818,22 +920,22 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerBalanceOutcome {
     let reservation = migration.realtimeReservationPpb
-    let destinationCapacity = ledger.capacityPpb(of: cpus[destination].cluster) ?? 0
-    let sourceCapacity = ledger.capacityPpb(of: cpus[source].cluster) ?? 0
+    let destinationCapacity = unsafe ledger.capacityPpb(of: cpus[destination].cluster) ?? 0
+    let sourceCapacity = unsafe ledger.capacityPpb(of: cpus[source].cluster) ?? 0
     guard migrateMachineFrame(thread, source, destination) else {
       return balanceRejection(.machineFrameMigrationFailed(from: source, to: destination))
     }
-    guard cpus[source].heart.pointee.exportMigration(migration, now: now) else {
+    guard unsafe cpus[source].heart.pointee.exportMigration(migration, now: now) else {
       _ = migrateMachineFrame(thread, destination, source)
       return balanceRejection(.queueMigrationFailed(from: source, to: destination))
     }
-    guard let transition = cpus[destination].heart.pointee.importMigration(
+    guard let transition = unsafe cpus[destination].heart.pointee.importMigration(
       migration, now: now, jobUsedPpb: placement.jobUsedPpb,
       jobLimitPpb: placement.jobLimitPpb, entitled: placement.entitled,
       clusterCapacityPpb: destinationCapacity,
       arrivingFrom: cpus[source].heart.pointee.cpuIdentity)
     else {
-      _ = cpus[source].heart.pointee.importMigration(
+      _ = unsafe cpus[source].heart.pointee.importMigration(
         migration, now: now, jobUsedPpb: placement.jobUsedPpb,
         jobLimitPpb: placement.jobLimitPpb, entitled: placement.entitled,
         clusterCapacityPpb: sourceCapacity)
@@ -841,7 +943,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       return balanceRejection(.queueMigrationFailed(from: source, to: destination))
     }
     if reservation != 0 {
-      _ = ledger.move(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
+      _ = unsafe ledger.move(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
     }
     return .migrated(thread: thread, from: source, to: destination, transition: transition)
   }
@@ -854,6 +956,13 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// export; false must mean frame ownership was left unchanged. The caller
   /// holds the scheduler composition lock and every per-CPU queue lock in a
   /// fixed order, and `queueScratch` must have room for one element per CPU.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `idleCPU` is
+  // checked against `cpus.indices`, `environments.count == cpus.count` and
+  // `queueScratch.count >= cpus.count` first; `source` is an index
+  // `pullCandidateForIdleCPU` returned for the first `cpus.count` queues.
+  @_semantics("tarwin.context.any")
   public borrowing func pullIntoIdleCPU(
     _ idleCPU: Int, now: UInt64,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
@@ -862,24 +971,24 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerBalanceOutcome {
-    guard cpus.indices.contains(idleCPU), environments.count == cpus.count,
-      queueScratch.count >= cpus.count
+    guard unsafe cpus.indices.contains(idleCPU), unsafe environments.count == cpus.count,
+      unsafe queueScratch.count >= cpus.count
     else { return balanceRejection(.invalidConfiguration) }
-    guard environments[idleCPU].online else {
+    guard unsafe environments[idleCPU].online else {
       return balanceRejection(.destinationRejected(cpu: idleCPU))
     }
-    guard cpus[idleCPU].heart.pointee.running == 0 else {
+    guard unsafe cpus[idleCPU].heart.pointee.running == 0 else {
       return balanceRejection(.destinationNotIdle(cpu: idleCPU))
     }
 
-    for i in cpus.indices {
-      queueScratch[i] = CpuRunQueue(
+    for i in unsafe cpus.indices {
+      unsafe queueScratch[i] = unsafe CpuRunQueue(
         cluster: cpus[i].cluster, load: cpus[i].heart.pointee.runnableLoad,
         online: environments[i].online)
     }
-    let queues = UnsafeBufferPointer(rebasing: queueScratch[..<cpus.count])
-    let environment = environments[idleCPU]
-    let destinationOffer = CpuOffer(
+    let queues = unsafe UnsafeBufferPointer(rebasing: queueScratch[..<cpus.count])
+    let environment = unsafe environments[idleCPU]
+    let destinationOffer = unsafe CpuOffer(
       online: environment.online,
       features: cpus[idleCPU].features,
       capacity: cpus[idleCPU].capacity,
@@ -902,11 +1011,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     // zeroing its load is visit state rather than scheduler state.
     var firstDonor: Int?
     var deferredRejection: SchedulerBalanceRejection?
-    while let source = pullCandidateForIdleCPU(queues, idleCPU: idleCPU) {
+    while let source = unsafe pullCandidateForIdleCPU(queues, idleCPU: idleCPU) {
       if firstDonor == nil { firstDonor = source }
       var chosen: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
       var fallback: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
-      let iterationValid = cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
+      let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
         thread, migration in
         guard migration.isReady else { return true }
         let threadPlacement = placement(thread, migration)
@@ -922,11 +1031,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
           return true
         }
         let reservation = migration.realtimeReservationPpb
-        guard cpus[idleCPU].heart.pointee.canImportMigration(
+        guard unsafe cpus[idleCPU].heart.pointee.canImportMigration(
           migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
           jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
           clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0),
-          reservation == 0
+          unsafe reservation == 0
             || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[idleCPU].cluster)
         else {
           if deferredRejection == nil { deferredRejection = .destinationRejected(cpu: idleCPU) }
@@ -934,7 +1043,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         }
         let candidate = (thread, migration, threadPlacement)
         if fallback == nil { fallback = candidate }
-        guard threadPlacement.demand <= cpus[idleCPU].capacity else { return true }
+        guard unsafe threadPlacement.demand <= cpus[idleCPU].capacity else { return true }
         chosen = candidate
         return false
       }
@@ -945,7 +1054,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
           placement: selected.placement, ledger: &ledger,
           migrateMachineFrame: migrateMachineFrame)
       }
-      queueScratch[source] = CpuRunQueue(
+      unsafe queueScratch[source] = unsafe CpuRunQueue(
         cluster: queueScratch[source].cluster, load: 0, online: queueScratch[source].online)
     }
     if let deferredRejection { return balanceRejection(deferredRejection) }
@@ -961,6 +1070,14 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// moves the quiesced ready frame before export; false must mean ownership
   /// was left unchanged. Both scratch buffers need one element per CPU and
   /// are overwritten through `count`.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime.
+  // `environments.count == cpus.count` and both scratch counts at least
+  // `cpus.count` are checked first; every index comes from the cluster lists,
+  // which link only indices of `cpus`, or from a plan computed over the first
+  // `cpus.count` entries.
+  @_semantics("tarwin.context.any")
   public borrowing func balanceCluster(
     _ cluster: UInt32, now: UInt64,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
@@ -970,20 +1087,20 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerBalanceOutcome {
-    guard cluster != .max, environments.count == cpus.count,
-      queueScratch.count >= cpus.count, offerScratch.count >= cpus.count
+    guard cluster != .max, unsafe environments.count == cpus.count,
+      unsafe queueScratch.count >= cpus.count, unsafe offerScratch.count >= cpus.count
     else { return balanceRejection(.invalidConfiguration) }
 
     var clusterCPU = firstCPU(inCluster: cluster)
     while let i = clusterCPU {
-      queueScratch[i] = CpuRunQueue(
+      unsafe queueScratch[i] = unsafe CpuRunQueue(
         cluster: cpus[i].cluster, load: cpus[i].heart.pointee.runnableLoad,
         online: environments[i].online)
       clusterCPU = cpuAfterInCluster(i)
     }
-    let queues = UnsafeBufferPointer(rebasing: queueScratch[..<cpus.count])
-    guard let source = busiestCPUInCluster(cluster, queues: queues, excluding: -1),
-      queues[source].load != 0
+    let queues = unsafe UnsafeBufferPointer(rebasing: queueScratch[..<cpus.count])
+    guard let source = unsafe busiestCPUInCluster(cluster, queues: queues, excluding: -1),
+      unsafe queues[source].load != 0
     else { return balanceRejection(.noBalancingCandidate) }
 
     // Dispatcher order chooses among ready migrations, but placement can make
@@ -995,7 +1112,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       destination: Int
     )?
     var deferredRejection: SchedulerBalanceRejection?
-    let iterationValid = cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
+    let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
       thread, migration in
       sawCandidate = true
       let threadPlacement = placement(thread, migration)
@@ -1006,19 +1123,19 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       let reservation = migration.realtimeReservationPpb
       var offerCPU = firstCPU(inCluster: cluster)
       while let i = offerCPU {
-        let environment = environments[i]
+        let environment = unsafe environments[i]
         var available = environment.online
         if available, i != source {
-          available = cpus[i].heart.pointee.canImportMigration(
+          available = unsafe cpus[i].heart.pointee.canImportMigration(
             migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
             jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
             clusterCapacityPpb: ledger.capacityPpb(of: cpus[i].cluster) ?? 0)
           if available, reservation != 0 {
-            available = ledger.canMove(
+            available = unsafe ledger.canMove(
               reservation, from: cpus[source].cluster, to: cpus[i].cluster)
           }
         }
-        offerScratch[i] = CpuOffer(
+        unsafe offerScratch[i] = unsafe CpuOffer(
           online: available,
           features: cpus[i].features,
           capacity: cpus[i].capacity,
@@ -1032,8 +1149,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         offerCPU = cpuAfterInCluster(i)
       }
 
-      let offers = UnsafeBufferPointer(rebasing: offerScratch[..<cpus.count])
-      guard let plan = periodicMigrationPlanInCluster(
+      let offers = unsafe UnsafeBufferPointer(rebasing: offerScratch[..<cpus.count])
+      guard let plan = unsafe periodicMigrationPlanInCluster(
         cluster, queues: queues, offers: offers, required: threadPlacement.requiredFeatures,
         job: threadPlacement.job, qos: migration.effectiveSchedulingClass,
         demand: threadPlacement.demand),
@@ -1043,11 +1160,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         return true
       }
       let destination = plan.destination
-      guard cpus[destination].heart.pointee.canImportMigration(
+      guard unsafe cpus[destination].heart.pointee.canImportMigration(
         migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
         jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
         clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0),
-        reservation == 0
+        unsafe reservation == 0
           || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
       else {
         if deferredRejection == nil {

@@ -4,6 +4,7 @@ import TarwinTime
 /// samples it only at serialized execution-boundary hooks, so implementations
 /// may read an architectural counter, a per-CPU copy or a platform counter.
 public protocol SchedulerCounterSource {
+  @_semantics("tarwin.context.any")
   mutating func sample() -> UInt64
 }
 
@@ -13,7 +14,9 @@ public protocol SchedulerCounterSource {
 /// later closes exactly that run. Returning nil or false is an accounting
 /// failure, never a reason for the scheduler to fabricate or drop time.
 public protocol SchedulerCPUAccountingBinding {
+  @_semantics("tarwin.context.any")
   mutating func begin(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun?
+  @_semantics("tarwin.context.any")
   mutating func end(_ run: CPUTimeRun, counter: UInt64) -> Bool
 }
 
@@ -43,6 +46,7 @@ public struct CPUAccountingMachine<
   private var activeSubject: UInt64 = 0
   public private(set) var accountingFailed = false
 
+  @_semantics("tarwin.context.any")
   public init(machine: Machine, binding: Binding, counter: Counter, cpu: Int) {
     self.machine = machine
     self.binding = binding
@@ -50,38 +54,49 @@ public struct CPUAccountingMachine<
     self.cpu = cpu
   }
 
+  @_semantics("tarwin.context.any")
   public var activeAccountingSubject: UInt64 { activeSubject }
+  @_semantics("tarwin.context.any")
   public var activeAccountingExecuting: UInt64 { activeExecuting }
+  @_semantics("tarwin.context.any")
   public var hasActiveAccountingRun: Bool { activeRun != nil }
 
+  @_semantics("tarwin.context.any")
   public mutating func save(thread: UInt64) {
     machine.save(thread: thread)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func restore(thread: UInt64) {
     machine.restore(thread: thread)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func saveUserFPForKernel(thread: UInt64, depth: Int) {
     machine.saveUserFPForKernel(thread: thread, depth: depth)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func restoreUserFPForKernel(thread: UInt64, depth: Int) {
     machine.restoreUserFPForKernel(thread: thread, depth: depth)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func enterIdle() {
     machine.enterIdle()
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {
     machine.schedulerEvent(event)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func enterIdle(state: Int?) {
     machine.enterIdle(state: state)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {
     machine.endCPUAccounting(executing: executing, charging: charging)
     guard executing != 0, charging != 0 else {
@@ -104,6 +119,7 @@ public struct CPUAccountingMachine<
     activeSubject = 0
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {
     machine.beginCPUAccounting(executing: executing, charging: charging)
     guard executing != 0, charging != 0 else {

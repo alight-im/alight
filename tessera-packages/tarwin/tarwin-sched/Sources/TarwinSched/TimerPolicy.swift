@@ -5,6 +5,7 @@ import TarwinTime
 /// only the scheduler's class default. Section 17.2 names UserInteractive,
 /// Default and Background exactly; the remaining classes are clamped to the
 /// nearest specified band rather than inventing a looser contract.
+@_semantics("tarwin.context.any")
 public func timerTolerance(forSchedulingClass qos: UInt8) -> TimerTolerance {
   switch qos {
   case SchedClass.deadline:

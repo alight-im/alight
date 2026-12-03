@@ -341,8 +341,11 @@ private func tables() -> (GuestAperture, [GuestAperture]) {
   #expect(cpu.completeHypercall(returnValue: 0xffff_ffff_ffff_fffe))
   #expect(cpu.run()?.reason == .wait)
   #expect(kernelCpu.integers()[0] == 0xffff_ffff_ffff_fffe && kernelCpu.pc == 0x4000_000c)
+  // The guest is idle; a device interrupt injected through tvmm lets the
+  // next run in.
+  #expect(failure(hypervisor.inject(machine: vm, .line(27))) == nil)
   #expect(cpu.run()?.reason == .shutdown)
-  #expect(kernelCpu.entries == 5)
+  #expect(kernelCpu.entries == 5 && kernelCpu.interruptsTaken == 1)
 }
 
 @Test func anExitRequestCancelsTheNextEntryAndOnlyTheCreatorMayRun() {
@@ -364,6 +367,56 @@ private func tables() -> (GuestAperture, [GuestAperture]) {
   kernel.world.thread = 2
   #expect(cpu.run() == nil)
   #expect(kernel.world.cpus[0].entries == 1)
+}
+
+@Test func anIdleGuestIsResumedByItsNextInterruptNotByTvmmSpinning() {
+  let (kernel, hypervisor, vm) = machine(.aarch64)
+  guard case .success(let handle) = hypervisor.createCpu(machine: vm, index: 0) else {
+    Issue.record("fixture")
+    return
+  }
+  let cpu = TvmmNativeCpu(architecture: .aarch64, handle: handle, index: 0, port: hypervisor)
+  let kernelCpu = kernel.world.cpus[0]
+  let wait = ExitRecord(reason: .wait, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
+  kernelCpu.script = [wait, wait]
+  #expect(cpu.start(entry: 0x4000_0000, context: 0))
+
+  // tvmm's vCPU loop parks on a wait exit and enters again. The kernel
+  // holds that entry until the controller has an interrupt for the guest,
+  // here one a device model injects while the vCPU thread sleeps.
+  var parks = 0
+  kernel.world.whileAsleep = {
+    #expect(kernelCpu.entries == parks)
+    kernel.world.whileAsleep = { Issue.record("slept with an interrupt pending") }
+    // Injection is a system call of its own; the kernel is re-entered on
+    // the thread standing in for the device model's.
+    kernel.world.cpus[0].interruptPending = true
+    _ = kernel.world.cpus[0].state.interruptArrived()
+  }
+  let end = tvmmRunCpu(
+    cpu,
+    service: { exit, _ in
+      switch exit.reason {
+      case .wait: return .park
+      case .shutdown: return .shutdown
+      default: return .fault(.unexpectedExit(exit.reason))
+      }
+    },
+    wait: {
+      parks += 1
+      if parks == 2 {
+        kernel.world.whileAsleep = {
+          kernel.world.whileAsleep = nil
+          kernel.world.cpus[0].interruptPending = true
+          _ = kernel.world.cpus[0].state.interruptArrived()
+        }
+      }
+      return true
+    })
+  #expect(end == .action(.shutdown))
+  // Two waits, two sleeps, one interrupt taken per wake, three entries.
+  #expect(parks == 2 && kernel.world.sleeps == 2)
+  #expect(kernelCpu.entries == 3 && kernelCpu.interruptsTaken == 2)
 }
 
 @Test func callCostDoesNotGrowWithTheNumberOfHandlesOrVcpus() {

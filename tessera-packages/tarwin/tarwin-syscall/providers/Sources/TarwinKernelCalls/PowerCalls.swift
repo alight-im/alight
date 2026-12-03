@@ -6,6 +6,9 @@ import TarwinSyscall
 /// limit covers wake-lock table, wake-alarm table and port capacity alike.
 public enum PowerOutcome: Equatable {
   case ok(UInt64)
+  /// The reason faulted for a caller that passed the authority and port
+  /// checks.
+  case invalidArgument
   case notEntitled
   case invalidHandle
   case wrongType
@@ -55,6 +58,7 @@ public struct PowerCalls<C: PowerCallContext>: CallProvider {
   private static func map(_ outcome: PowerOutcome) -> CallResult {
     switch outcome {
     case .ok(let first): return CallResult(first: first)
+    case .invalidArgument: return error(1)
     case .accessDenied: return error(4)
     case .notEntitled: return error(5)
     case .invalidHandle: return error(2)

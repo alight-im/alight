@@ -126,6 +126,12 @@ final class EthernetLinkPathTests: XCTestCase {
       rounds += 1
     }
     XCTAssertEqual(a.takeUnreachable(), [[10, 0, 0, 77]])
+    // Its error is an ordinary packet for the sending station's worker.
+    let sender = NetWorker(capacity: 8, interface: 2, epoch: 1, entropy: { (78, nil) })
+    let errors = a.takeErrors()
+    XCTAssertEqual(errors.count, 1)
+    for error in errors { XCTAssertTrue(sender.deliver(error)) }
+    sender.runPass(at: now)
 
     // With no route at all the queue reports the flow and moves on.
     XCTAssertTrue(

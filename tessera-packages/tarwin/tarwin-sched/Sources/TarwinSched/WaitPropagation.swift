@@ -33,6 +33,7 @@ public struct WaitPropagationSlot {
   fileprivate var forwardNext = -1
   fileprivate var reverseVisitedNext = -1
 
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -50,6 +51,7 @@ public struct WaitPropagationSlot {
 /// Object owners install and remove edges while holding the scheduler
 /// propagation lock. The storage must outlive this value and must not be
 /// shared with another graph. The two index arrays must not alias each other.
+@safe
 public struct WaitPropagation: ~Copyable {
   private let edges: UnsafeMutableBufferPointer<WaitPropagationSlot>
   private let waiterBuckets: UnsafeMutableBufferPointer<Int>
@@ -59,143 +61,196 @@ public struct WaitPropagation: ~Copyable {
   private var freeHead = -1
   private var activeHead = -1
 
+  // Invariant: The caller of this `@unsafe` initializer vouches that the
+  // three buffers are pinned, exclusively this graph's and do not alias. Each
+  // is initialized through its own indices.
+  @_semantics("tarwin.context.any")
   @unsafe public init(
     storage: UnsafeMutableBufferPointer<WaitPropagationSlot>,
     waiterIndex: UnsafeMutableBufferPointer<Int>,
     ownerIndex: UnsafeMutableBufferPointer<Int>
   ) {
-    edges = storage
-    waiterBuckets = waiterIndex
-    ownerBuckets = ownerIndex
+    unsafe edges = unsafe storage
+    unsafe waiterBuckets = unsafe waiterIndex
+    unsafe ownerBuckets = unsafe ownerIndex
     indexesUsable = Self.powerOfTwo(waiterIndex.count)
       && Self.powerOfTwo(ownerIndex.count)
       && waiterIndex.count >= storage.count
       && ownerIndex.count >= storage.count
       && !storage.isEmpty
 
-    for i in waiterIndex.indices { waiterIndex[i] = -1 }
-    for i in ownerIndex.indices { ownerIndex[i] = -1 }
+    for i in waiterIndex.indices { unsafe waiterIndex[i] = -1 }
+    for i in ownerIndex.indices { unsafe ownerIndex[i] = -1 }
     for i in storage.indices {
-      storage[i] = WaitPropagationSlot()
-      storage[i].waiterNext = i + 1 == storage.count ? -1 : i + 1
+      unsafe storage[i] = WaitPropagationSlot()
+      unsafe storage[i].waiterNext = i + 1 == storage.count ? -1 : i + 1
     }
     if !storage.isEmpty { freeHead = 0 }
   }
 
+  @_semantics("tarwin.context.any")
   private static func powerOfTwo(_ value: Int) -> Bool {
     value > 0 && (value & (value - 1)) == 0
   }
 
+  @_semantics("tarwin.context.any")
   private static func mixed(_ value: UInt64) -> UInt64 {
     mixedKernelThreadID(value)
   }
 
+  @_semantics("tarwin.context.any")
   private static func bucket(for id: UInt64, count: Int) -> Int {
     Int(mixed(id) & UInt64(count - 1))
   }
 
+  @_semantics("tarwin.context.any")
   private func valid(_ qos: UInt8) -> Bool {
     (SchedClass.background...SchedClass.interactive).contains(qos)
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `indexesUsable` is checked first.
+  @_semantics("tarwin.context.any")
   private func waiterSlot(_ waiter: UInt64) -> Int? {
     guard indexesUsable else { return nil }
-    var index = waiterBuckets[Self.bucket(for: waiter, count: waiterBuckets.count)]
+    var index = unsafe waiterBuckets[Self.bucket(for: waiter, count: waiterBuckets.count)]
     while index != -1 {
-      if edges[index].active && edges[index].waiter == waiter { return index }
-      index = edges[index].waiterNext
+      if unsafe edges[index].active && edges[index].waiter == waiter { return index }
+      index = unsafe edges[index].waiterNext
     }
     return nil
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. Only
+  // `removeEdge` calls this, for a live edge inserted while `indexesUsable`
+  // held.
+  @_semantics("tarwin.context.any")
   private mutating func unlinkWaiterIndex(_ index: Int, waiter: UInt64) {
-    let bucket = Self.bucket(for: waiter, count: waiterBuckets.count)
+    let bucket = unsafe Self.bucket(for: waiter, count: waiterBuckets.count)
     var previous = -1
-    var current = waiterBuckets[bucket]
+    var current = unsafe waiterBuckets[bucket]
     while current != -1 {
       if current == index {
         if previous == -1 {
-          waiterBuckets[bucket] = edges[current].waiterNext
+          unsafe waiterBuckets[bucket] = unsafe edges[current].waiterNext
         } else {
-          edges[previous].waiterNext = edges[current].waiterNext
+          unsafe edges[previous].waiterNext = unsafe edges[current].waiterNext
         }
         return
       }
       previous = current
-      current = edges[current].waiterNext
+      current = unsafe edges[current].waiterNext
     }
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. Only
+  // `removeEdge` calls this, for a live edge inserted while `indexesUsable`
+  // held.
+  @_semantics("tarwin.context.any")
   private mutating func unlinkOwnerIndex(_ index: Int, owner: UInt64) {
-    let bucket = Self.bucket(for: owner, count: ownerBuckets.count)
+    let bucket = unsafe Self.bucket(for: owner, count: ownerBuckets.count)
     var previous = -1
-    var current = ownerBuckets[bucket]
+    var current = unsafe ownerBuckets[bucket]
     while current != -1 {
       if current == index {
         if previous == -1 {
-          ownerBuckets[bucket] = edges[current].ownerNext
+          unsafe ownerBuckets[bucket] = unsafe edges[current].ownerNext
         } else {
-          edges[previous].ownerNext = edges[current].ownerNext
+          unsafe edges[previous].ownerNext = unsafe edges[current].ownerNext
         }
         return
       }
       previous = current
-      current = edges[current].ownerNext
+      current = unsafe edges[current].ownerNext
     }
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `index` is the edge `insert` just took from the free list.
+  @_semantics("tarwin.context.any")
   private mutating func linkActive(_ index: Int) {
-    edges[index].activePrevious = -1
-    edges[index].activeNext = activeHead
-    if activeHead != -1 { edges[activeHead].activePrevious = index }
+    unsafe edges[index].activePrevious = -1
+    unsafe edges[index].activeNext = activeHead
+    if activeHead != -1 { unsafe edges[activeHead].activePrevious = index }
     activeHead = index
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `index` is a live edge.
+  @_semantics("tarwin.context.any")
   private mutating func unlinkActive(_ index: Int) {
-    let previous = edges[index].activePrevious
-    let next = edges[index].activeNext
+    let previous = unsafe edges[index].activePrevious
+    let next = unsafe edges[index].activeNext
     if previous == -1 {
       activeHead = next
     } else {
-      edges[previous].activeNext = next
+      unsafe edges[previous].activeNext = next
     }
-    if next != -1 { edges[next].activePrevious = previous }
+    if next != -1 { unsafe edges[next].activePrevious = previous }
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `index` is a live edge found through the waiter index.
+  @_semantics("tarwin.context.any")
   private mutating func removeEdge(at index: Int) {
-    let waiter = edges[index].waiter
-    let owner = edges[index].owner
+    let waiter = unsafe edges[index].waiter
+    let owner = unsafe edges[index].owner
     unlinkActive(index)
     unlinkWaiterIndex(index, waiter: waiter)
     unlinkOwnerIndex(index, owner: owner)
-    edges[index] = WaitPropagationSlot()
-    edges[index].waiterNext = freeHead
+    unsafe edges[index] = WaitPropagationSlot()
+    unsafe edges[index].waiterNext = freeHead
     freeHead = index
     liveEdgeCount -= 1
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `freeHead` is checked not to be -1, and `begin` calls this only while
+  // `indexesUsable` holds.
+  @_semantics("tarwin.context.any")
   private mutating func insert(
     _ channel: WaitPropagationChannel, waiter: UInt64, owner: UInt64,
     waiterClass: UInt8
   ) -> Bool {
     guard freeHead != -1 else { return false }
     let index = freeHead
-    freeHead = edges[index].waiterNext
+    freeHead = unsafe edges[index].waiterNext
 
-    edges[index] = WaitPropagationSlot()
-    edges[index].waiter = waiter
-    edges[index].owner = owner
-    edges[index].waiterClass = waiterClass
-    edges[index].channel = channel
-    edges[index].active = true
+    unsafe edges[index] = WaitPropagationSlot()
+    unsafe edges[index].waiter = waiter
+    unsafe edges[index].owner = owner
+    unsafe edges[index].waiterClass = waiterClass
+    unsafe edges[index].channel = channel
+    unsafe edges[index].active = true
 
-    let waiterBucket = Self.bucket(for: waiter, count: waiterBuckets.count)
-    edges[index].waiterNext = waiterBuckets[waiterBucket]
-    waiterBuckets[waiterBucket] = index
+    let waiterBucket = unsafe Self.bucket(for: waiter, count: waiterBuckets.count)
+    unsafe edges[index].waiterNext = unsafe waiterBuckets[waiterBucket]
+    unsafe waiterBuckets[waiterBucket] = index
 
-    let ownerBucket = Self.bucket(for: owner, count: ownerBuckets.count)
-    edges[index].ownerNext = ownerBuckets[ownerBucket]
-    ownerBuckets[ownerBucket] = index
+    let ownerBucket = unsafe Self.bucket(for: owner, count: ownerBuckets.count)
+    unsafe edges[index].ownerNext = unsafe ownerBuckets[ownerBucket]
+    unsafe ownerBuckets[ownerBucket] = index
 
     linkActive(index)
     liveEdgeCount += 1
@@ -205,6 +260,8 @@ public struct WaitPropagation: ~Copyable {
   /// Add or refresh the waiter's single wait edge and return the owner's
   /// immediately propagated class. Deadline donation uses the synchronous-IPC
   /// scheduling context instead; this graph propagates QoS classes only.
+  // Invariant: Reads only the count of `edges`.
+  @_semantics("tarwin.context.any")
   public mutating func begin(
     _ channel: WaitPropagationChannel, waiter: UInt64, owner: UInt64,
     waiterClass: UInt8, ownerClass: UInt8
@@ -214,7 +271,7 @@ public struct WaitPropagation: ~Copyable {
     else { return nil }
     if let existing = waiterSlot(waiter) {
       removeEdge(at: existing)
-    } else if liveEdgeCount == edges.count {
+    } else if unsafe liveEdgeCount == edges.count {
       return nil
     }
     guard insert(channel, waiter: waiter, owner: owner, waiterClass: waiterClass)
@@ -225,10 +282,16 @@ public struct WaitPropagation: ~Copyable {
   /// Update the class carried by one active wait edge when the waiting thread
   /// is reclassified. The edge identity and channel do not change, so all
   /// transitive owners observe the new donated class on their next query.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `index` is the live edge `waiterSlot` found.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public func reclassify(waiter: UInt64, to qos: UInt8) -> Bool {
     guard waiter != 0, valid(qos), let index = waiterSlot(waiter) else { return false }
-    edges[index].waiterClass = qos
+    unsafe edges[index].waiterClass = qos
     return true
   }
 
@@ -238,6 +301,13 @@ public struct WaitPropagation: ~Copyable {
   /// reverse index. The chain is deterministic because a waiter has at most
   /// one edge; cycle detection therefore needs no allocation or node table.
   /// An owner whose outgoing edge is already marked has already been emitted.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. Edges
+  // are reached only through `waiterSlot` and the scratch links this walk
+  // wrote.
+  @_semantics("tarwin.context.any")
   private func forEachForwardOwner(from firstOwner: UInt64, _ body: (UInt64) -> Bool) {
     var current = firstOwner
     var cleanupHead = -1
@@ -247,14 +317,14 @@ public struct WaitPropagation: ~Copyable {
         first = false
         if !body(current) { break }
       }
-      guard let index = waiterSlot(current), !edges[index].forwardQueued else { break }
-      edges[index].forwardQueued = true
-      edges[index].forwardNext = cleanupHead
+      guard let index = waiterSlot(current), unsafe !edges[index].forwardQueued else { break }
+      unsafe edges[index].forwardQueued = true
+      unsafe edges[index].forwardNext = cleanupHead
       cleanupHead = index
 
-      let owner = edges[index].owner
+      let owner = unsafe edges[index].owner
       var alreadyVisited = false
-      if let ownerEdge = waiterSlot(owner), edges[ownerEdge].forwardQueued {
+      if let ownerEdge = waiterSlot(owner), unsafe edges[ownerEdge].forwardQueued {
         alreadyVisited = true
       }
       if !alreadyVisited, !body(owner) { break }
@@ -263,9 +333,9 @@ public struct WaitPropagation: ~Copyable {
 
     var cleanup = cleanupHead
     while cleanup != -1 {
-      let next = edges[cleanup].forwardNext
-      edges[cleanup].forwardQueued = false
-      edges[cleanup].forwardNext = -1
+      let next = unsafe edges[cleanup].forwardNext
+      unsafe edges[cleanup].forwardQueued = false
+      unsafe edges[cleanup].forwardNext = -1
       cleanup = next
     }
   }
@@ -273,22 +343,29 @@ public struct WaitPropagation: ~Copyable {
   /// Add every active edge owned by `node` to the reverse-flood queue. This
   /// is a type method rather than a nested function so Embedded Swift never
   /// needs a heap-allocated capture context for the queue state.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. Edges
+  // are reached only through the owner index and the scratch links this
+  // cascade wrote; its caller checked `indexesUsable`.
+  @_semantics("tarwin.context.any")
   private func enqueueReverseEdges(
     of node: UInt64, reverseHead: inout Int, reverseTail: inout Int,
     reverseVisitedHead: inout Int
   ) {
-    var index = ownerBuckets[Self.bucket(for: node, count: ownerBuckets.count)]
+    var index = unsafe ownerBuckets[Self.bucket(for: node, count: ownerBuckets.count)]
     while index != -1 {
-      let next = edges[index].ownerNext
-      if edges[index].owner == node, edges[index].active, !edges[index].queued {
-        edges[index].queued = true
-        edges[index].reverseVisitedNext = reverseVisitedHead
+      let next = unsafe edges[index].ownerNext
+      if unsafe edges[index].owner == node, unsafe edges[index].active, unsafe !edges[index].queued {
+        unsafe edges[index].queued = true
+        unsafe edges[index].reverseVisitedNext = reverseVisitedHead
         reverseVisitedHead = index
-        edges[index].queueNext = -1
+        unsafe edges[index].queueNext = -1
         if reverseTail == -1 {
           reverseHead = index
         } else {
-          edges[reverseTail].queueNext = index
+          unsafe edges[reverseTail].queueNext = index
         }
         reverseTail = index
       }
@@ -299,15 +376,21 @@ public struct WaitPropagation: ~Copyable {
   /// Drain the reverse-flood queue until its fan-in is exhausted or the
   /// monotone maximum reaches UserInteractive. All state is passed explicitly
   /// for the same no-capture reason as enqueueReverseEdges.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. Edges
+  // are reached only through the queue links `enqueueReverseEdges` wrote.
+  @_semantics("tarwin.context.any")
   private func drainReverseEdges(
     reverseHead: inout Int, reverseTail: inout Int,
     reverseVisitedHead: inout Int, upstreamMaximum: inout UInt8
   ) {
     while reverseHead != -1 {
       let edgeIndex = reverseHead
-      reverseHead = edges[edgeIndex].queueNext
+      reverseHead = unsafe edges[edgeIndex].queueNext
       if reverseHead == -1 { reverseTail = -1 }
-      let edge = edges[edgeIndex]
+      let edge = unsafe edges[edgeIndex]
       if edge.waiterClass > upstreamMaximum { upstreamMaximum = edge.waiterClass }
       if upstreamMaximum == SchedClass.interactive {
         // UserInteractive is the highest class this graph can donate. Once
@@ -340,7 +423,14 @@ public struct WaitPropagation: ~Copyable {
   /// `body` applies the first update; false means validation failed or `body`
   /// stopped the cascade. The body may update scheduler queues but must not
   /// mutate this graph.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. Edges
+  // are reached only through the waiter and owner indexes and the scratch
+  // links this cascade wrote.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public func forEachPropagationUpdate(
     from firstOwner: UInt64,
     baseClass: (UInt64) -> UInt8?,
@@ -387,10 +477,10 @@ public struct WaitPropagation: ~Copyable {
 
     var cleanup = reverseVisitedHead
     while cleanup != -1 {
-      let next = edges[cleanup].reverseVisitedNext
-      edges[cleanup].queued = false
-      edges[cleanup].queueNext = -1
-      edges[cleanup].reverseVisitedNext = -1
+      let next = unsafe edges[cleanup].reverseVisitedNext
+      unsafe edges[cleanup].queued = false
+      unsafe edges[cleanup].queueNext = -1
+      unsafe edges[cleanup].reverseVisitedNext = -1
       cleanup = next
     }
     return complete
@@ -399,20 +489,32 @@ public struct WaitPropagation: ~Copyable {
   /// Visit the waiter endpoint of every live edge exactly once. Edge order is
   /// the graph's internal active-list order; it carries no scheduling meaning
   /// and must not be treated as a mutable snapshot.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. The
+  // walk follows the active list from `activeHead`.
+  @_semantics("tarwin.context.any")
   public func forEachActiveWaiter(_ body: (UInt64) -> Void) {
     var index = activeHead
     while index != -1 {
-      body(edges[index].waiter)
-      index = edges[index].activeNext
+      unsafe body(edges[index].waiter)
+      index = unsafe edges[index].activeNext
     }
   }
 
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `index` is the live edge `waiterSlot` found.
+  @_semantics("tarwin.context.any")
   public mutating func end(
     _ channel: WaitPropagationChannel, waiter: UInt64, owner: UInt64
   ) -> Bool {
     guard let index = waiterSlot(waiter),
-      edges[index].owner == owner,
-      edges[index].channel == channel
+      unsafe edges[index].owner == owner,
+      unsafe edges[index].channel == channel
     else { return false }
     removeEdge(at: index)
     return true
@@ -426,6 +528,13 @@ public struct WaitPropagation: ~Copyable {
   /// or a heap allocation. Cleanup follows the exact queue chain and therefore
   /// costs no full-table pass even when only a small wait chain reaches this
   /// thread.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established. Edges
+  // are reached only through the owner index and the scratch links this query
+  // wrote; `indexesUsable` is checked first.
+  @_semantics("tarwin.context.any")
   public func propagatedClass(for thread: UInt64, baseClass: UInt8) -> UInt8 {
     guard indexesUsable, thread != 0, valid(baseClass), liveEdgeCount != 0
     else { return baseClass }
@@ -433,17 +542,18 @@ public struct WaitPropagation: ~Copyable {
     var head = -1
     var tail = -1
 
+    @_semantics("tarwin.context.any")
     func enqueueReverseEdges(of node: UInt64) {
-      var index = ownerBuckets[Self.bucket(for: node, count: ownerBuckets.count)]
+      var index = unsafe ownerBuckets[Self.bucket(for: node, count: ownerBuckets.count)]
       while index != -1 {
-        let next = edges[index].ownerNext
-        if edges[index].owner == node && edges[index].active && !edges[index].queued {
-          edges[index].queued = true
-          edges[index].queueNext = -1
+        let next = unsafe edges[index].ownerNext
+        if unsafe edges[index].owner == node && edges[index].active && !edges[index].queued {
+          unsafe edges[index].queued = true
+          unsafe edges[index].queueNext = -1
           if tail == -1 {
             head = index
           } else {
-            edges[tail].queueNext = index
+            unsafe edges[tail].queueNext = index
           }
           tail = index
         }
@@ -456,7 +566,7 @@ public struct WaitPropagation: ~Copyable {
     var pop = head
     while pop != -1 {
       let edgeIndex = pop
-      let edge = edges[edgeIndex]
+      let edge = unsafe edges[edgeIndex]
       pop = edge.queueNext
       if edge.waiterClass > result { result = edge.waiterClass }
       if result == SchedClass.interactive { break }
@@ -464,14 +574,14 @@ public struct WaitPropagation: ~Copyable {
       // Appending the waiter's inbound edges updates this edge's queueNext
       // when it was the tail. The copy above was made before that append, so
       // re-read the linkage before deciding that the flood is finished.
-      if pop == -1 { pop = edges[edgeIndex].queueNext }
+      if pop == -1 { pop = unsafe edges[edgeIndex].queueNext }
     }
 
     var cleanup = cleanupHead
     while cleanup != -1 {
-      let next = edges[cleanup].queueNext
-      edges[cleanup].queued = false
-      edges[cleanup].queueNext = -1
+      let next = unsafe edges[cleanup].queueNext
+      unsafe edges[cleanup].queued = false
+      unsafe edges[cleanup].queueNext = -1
       cleanup = next
     }
     return result

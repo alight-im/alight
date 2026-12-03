@@ -1915,4 +1915,279 @@ tarwin_x64_write_rflags_if:
     popfq
     ret
 
+/* Guest entry and exit (Tarwin section 23).
+ *
+ * A virtual CPU's integer registers that the processor does not keep in its
+ * own save area travel in a 14-word spill bank, in the order RBX, RCX, RDX,
+ * RSI, RDI, RBP, R8...R15.  RSP, RIP, RFLAGS and the control state always
+ * live in the VMCB or VMCS; RAX lives in the VMCB under SVM and in a
+ * caller-supplied word under VMX.  Vector state, CR2 under VMX, debug
+ * registers and the guest's own IA32_SPEC_CTRL value are the hypervisor's
+ * to switch around these calls.
+ *
+ * Both routines are called with interrupts disabled and return with them
+ * disabled.  They preserve the callee-saved registers and clear the
+ * caller-saved ones that held guest values, so no guest value survives in a
+ * register the kernel did not ask for.
+ *
+ * Section 25.8, guest to host: each takes an X64GuestSpeculationControl
+ * word.  Its low bits and operand fields are those of the user-to-kernel
+ * word and are applied after the exit, once the guest's registers are saved
+ * and before the first return the kernel executes; bit 5 asks for the CPU's
+ * buffers to be overwritten (VERW) as the last instruction before the entry.
+ */
+.equ TARWIN_X64_SPECULATION_BUFFERS, 32
+.equ TARWIN_X64_VMCS_HOST_RSP, 0x6c14
+.equ TARWIN_X64_VMCS_HOST_RIP, 0x6c16
+.equ TARWIN_X64_VMCS_HOST_SSP, 0x6c1a
+
+/* void tarwin_x64_svm_run(uint64_t vmcbPhysical, uint64_t *spills,
+ *                         uint64_t hostStatePhysical, uint64_t speculation)
+ *
+ * One VMRUN and the #VMEXIT that ends it.  hostStatePhysical names a page
+ * this CPU owns for the part of its own state that VMRUN does not switch
+ * (FS, GS, TR and LDTR with their hidden parts, KernelGSBase, the SYSCALL
+ * and SYSENTER MSRs): VMSAVE stores it there, VMLOAD brings the guest's in
+ * from the VMCB, and the reverse pair runs after the exit.  The global
+ * interrupt flag is clear from before the first of these until after the
+ * last, so no interrupt, NMI or SMI sees a mixture; RFLAGS.IF is set across
+ * VMRUN itself so that, with virtual interrupt masking, a physical interrupt
+ * ends the guest's run and is taken by the kernel after STGI and the
+ * caller's own enable.  The exit code and exit information are read from
+ * the VMCB by the caller.
+ */
+.equ TARWIN_X64_SVM_FRAME_SPILLS, 0
+.equ TARWIN_X64_SVM_FRAME_HOST, 8
+.equ TARWIN_X64_SVM_FRAME_SPECULATION, 16
+.equ TARWIN_X64_SVM_FRAME_SELECTOR, 24
+.equ TARWIN_X64_SVM_FRAME_SIZE, 32
+.balign 16
+.globl tarwin_x64_svm_run
+.type tarwin_x64_svm_run, @function
+tarwin_x64_svm_run:
+    endbr64
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    mov %ss, %eax
+    push %rax                      /* a selector for VERW to name */
+    push %rcx
+    push %rdx
+    push %rsi
+    clgi
+    mov %rdx, %rax
+    vmsave
+    mov %rdi, %rax
+    vmload
+    sti
+    mov 0(%rsi), %rbx
+    mov 8(%rsi), %rcx
+    mov 16(%rsi), %rdx
+    mov 32(%rsi), %rdi
+    mov 40(%rsi), %rbp
+    mov 48(%rsi), %r8
+    mov 56(%rsi), %r9
+    mov 64(%rsi), %r10
+    mov 72(%rsi), %r11
+    mov 80(%rsi), %r12
+    mov 88(%rsi), %r13
+    mov 96(%rsi), %r14
+    mov 104(%rsi), %r15
+    mov 24(%rsi), %rsi
+    testb $TARWIN_X64_SPECULATION_BUFFERS, TARWIN_X64_SVM_FRAME_SPECULATION(%rsp)
+    jz 1f
+    verw TARWIN_X64_SVM_FRAME_SELECTOR(%rsp)
+1:  vmrun
+    cli
+    /* #VMEXIT restored RSP and RAX (the VMCB address) and nothing else. */
+    vmsave
+    push %rbx
+    mov 8 + TARWIN_X64_SVM_FRAME_SPILLS(%rsp), %rbx
+    mov %rcx, 8(%rbx)
+    mov %rdx, 16(%rbx)
+    mov %rsi, 24(%rbx)
+    mov %rdi, 32(%rbx)
+    mov %rbp, 40(%rbx)
+    mov %r8, 48(%rbx)
+    mov %r9, 56(%rbx)
+    mov %r10, 64(%rbx)
+    mov %r11, 72(%rbx)
+    mov %r12, 80(%rbx)
+    mov %r13, 88(%rbx)
+    mov %r14, 96(%rbx)
+    mov %r15, 104(%rbx)
+    popq (%rbx)
+    mov TARWIN_X64_SVM_FRAME_HOST(%rsp), %rax
+    vmload
+    mov TARWIN_X64_SVM_FRAME_SPECULATION(%rsp), %rbx
+    test $0x1f, %bl                 /* any of the after-exit mitigations */
+    jz 2f
+    call tarwin_x64_entry_speculation
+2:
+    xor %eax, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %esi, %esi
+    xor %edi, %edi
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    stgi
+    add $TARWIN_X64_SVM_FRAME_SIZE, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+.size tarwin_x64_svm_run, . - tarwin_x64_svm_run
+
+/* uint64_t tarwin_x64_vmx_run(uint64_t *spills, uint64_t *rax,
+ *                             uint64_t launched, uint64_t speculation)
+ *
+ * One VM entry on the current VMCS and the VM exit that ends it: VMLAUNCH
+ * when launched is zero, VMRESUME otherwise.  Returns 0 after a VM exit
+ * (the exit reason is in the VMCS), 1 when the entry failed without a
+ * current VMCS (VMfailInvalid) and 2 when it failed with an error number in
+ * the VMCS's VM-instruction error field (VMfailValid).  After a failed
+ * entry the spill bank and the RAX word are unchanged.
+ *
+ * The routine owns the three host-state fields that describe its own frame:
+ * it writes the host RSP and RIP on every call, and the host SSP when
+ * supervisor shadow stacks are active (the caller sets the exit control
+ * that loads CET state exactly then).  Every other host-state field is the
+ * caller's.
+ */
+.equ TARWIN_X64_VMX_FRAME_SPILLS, 0
+.equ TARWIN_X64_VMX_FRAME_RAX, 8
+.equ TARWIN_X64_VMX_FRAME_LAUNCHED, 16
+.equ TARWIN_X64_VMX_FRAME_SPECULATION, 24
+.equ TARWIN_X64_VMX_FRAME_SELECTOR, 32
+.equ TARWIN_X64_VMX_FRAME_SIZE, 40
+.balign 16
+.globl tarwin_x64_vmx_run
+.type tarwin_x64_vmx_run, @function
+tarwin_x64_vmx_run:
+    endbr64
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    mov %ss, %eax
+    push %rax                      /* a selector for VERW to name */
+    push %rcx
+    push %rdx
+    push %rsi
+    push %rdi
+    mov $TARWIN_X64_VMCS_HOST_RSP, %eax
+    vmwrite %rsp, %rax
+    jbe .Lvmx_entry_failed
+    mov $TARWIN_X64_VMCS_HOST_RIP, %eax
+    lea .Lvmx_exit(%rip), %rcx
+    vmwrite %rcx, %rax
+    jbe .Lvmx_entry_failed
+    xor %eax, %eax
+    rdsspq %rax                    /* stays zero without shadow stacks */
+    test %rax, %rax
+    jz 1f
+    mov $TARWIN_X64_VMCS_HOST_SSP, %ecx
+    vmwrite %rax, %rcx
+    jbe .Lvmx_entry_failed
+1:  mov (%rsi), %rax
+    mov 0(%rdi), %rbx
+    mov 8(%rdi), %rcx
+    mov 16(%rdi), %rdx
+    mov 24(%rdi), %rsi
+    mov 40(%rdi), %rbp
+    mov 48(%rdi), %r8
+    mov 56(%rdi), %r9
+    mov 64(%rdi), %r10
+    mov 72(%rdi), %r11
+    mov 80(%rdi), %r12
+    mov 88(%rdi), %r13
+    mov 96(%rdi), %r14
+    mov 104(%rdi), %r15
+    mov 32(%rdi), %rdi
+    testb $TARWIN_X64_SPECULATION_BUFFERS, TARWIN_X64_VMX_FRAME_SPECULATION(%rsp)
+    jz 2f
+    verw TARWIN_X64_VMX_FRAME_SELECTOR(%rsp)
+2:  cmpq $1, TARWIN_X64_VMX_FRAME_LAUNCHED(%rsp)   /* carry: not yet launched */
+    jnc 3f
+    vmlaunch
+    jmp .Lvmx_entry_failed
+3:  vmresume
+    /* Reached only when the entry failed: carry without a current VMCS,
+       zero with an error number.  The guest's values are discarded. */
+.Lvmx_entry_failed:
+    mov $1, %eax
+    mov $2, %ecx
+    cmovnc %ecx, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %esi, %esi
+    xor %edi, %edi
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    add $TARWIN_X64_VMX_FRAME_SIZE, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+.balign 16
+.Lvmx_exit:
+    endbr64
+    push %rbx
+    mov 8 + TARWIN_X64_VMX_FRAME_SPILLS(%rsp), %rbx
+    mov %rcx, 8(%rbx)
+    mov %rdx, 16(%rbx)
+    mov %rsi, 24(%rbx)
+    mov %rdi, 32(%rbx)
+    mov %rbp, 40(%rbx)
+    mov %r8, 48(%rbx)
+    mov %r9, 56(%rbx)
+    mov %r10, 64(%rbx)
+    mov %r11, 72(%rbx)
+    mov %r12, 80(%rbx)
+    mov %r13, 88(%rbx)
+    mov %r14, 96(%rbx)
+    mov %r15, 104(%rbx)
+    popq (%rbx)
+    mov TARWIN_X64_VMX_FRAME_RAX(%rsp), %rbx
+    mov %rax, (%rbx)
+    mov TARWIN_X64_VMX_FRAME_SPECULATION(%rsp), %rbx
+    test $0x1f, %bl                 /* any of the after-exit mitigations */
+    jz 4f
+    call tarwin_x64_entry_speculation
+4:
+    xor %eax, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %esi, %esi
+    xor %edi, %edi
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    add $TARWIN_X64_VMX_FRAME_SIZE, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+.size tarwin_x64_vmx_run, . - tarwin_x64_vmx_run
+
 #endif

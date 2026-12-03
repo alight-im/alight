@@ -16,6 +16,7 @@ public struct SchedulerCPUUtilizationSample: Equatable, Sendable {
   public let at: UInt64
   public let executionNS: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(at: UInt64, executionNS: UInt64) {
     self.at = at
     self.executionNS = executionNS
@@ -25,6 +26,7 @@ public struct SchedulerCPUUtilizationSample: Equatable, Sendable {
   /// and this sample. Reordered timestamps, a nonmonotonic counter or samples
   /// from different queues are invalid evidence rather than a utilization
   /// estimate.
+  @_semantics("tarwin.context.any")
   public func windowSince(
     _ earlier: SchedulerCPUUtilizationSample
   ) -> (busyNS: UInt64, elapsedNS: UInt64)? {
@@ -36,6 +38,7 @@ public struct SchedulerCPUUtilizationSample: Equatable, Sendable {
 /// Single-CPU queue for early kernel threads before the SMP scheduler is
 /// online. The boot CPU owns all mutations with interrupts masked. Returns
 /// a thread ID for the architecture switch; zero selects the idle context.
+@safe
 public struct BootstrapCPU: ~Copyable {
   fileprivate enum State { case free, suspended, ready, running, sleeping, receiving, serving }
   fileprivate struct Slot {
@@ -118,6 +121,7 @@ public struct BootstrapCPU: ~Copyable {
   /// live inline so an early or small queue needs no caller memory, and
   /// every later index lives in the caller-pinned extension. Accessors address
   /// the slot in place; nothing copies a slot to read or write one field.
+  @safe
   fileprivate struct SlotTable: ~Copyable {
     var inline = InlineArray<64, Slot>(repeating: Slot())
     var extended: UnsafeMutablePointer<SchedulerQueueSlot>? = nil
@@ -127,21 +131,34 @@ public struct BootstrapCPU: ~Copyable {
     // whole inline tier before one field is read. The exclusive access to
     // `inline` names the queue's own storage, which stays put and exclusively
     // held for as long as the caller's access to the table lasts.
+    // Invariant: An index below 64 addresses the inline tier, whose 64 slots
+    // are laid out contiguously from the address of `inline`. A higher index
+    // is below the queue's `capacity`, so `extended` is non-nil and `i - 64`
+    // is inside the caller-pinned extension. The pointer names storage that
+    // stays put for the caller's exclusive access to the table.
     @inline(__always)
+    @_semantics("tarwin.context.any")
     private mutating func address(_ i: Int) -> UnsafeMutablePointer<Slot> {
       if i < 64 {
         return withUnsafeMutablePointer(to: &inline) {
-          UnsafeMutableRawPointer($0).assumingMemoryBound(to: Slot.self) + i
+          unsafe UnsafeMutableRawPointer($0).assumingMemoryBound(to: Slot.self) + i
         }
       }
-      return withUnsafeMutablePointer(to: &extended.unsafelyUnwrapped[i - 64].slot) { $0 }
+      return unsafe withUnsafeMutablePointer(to: &extended.unsafelyUnwrapped[i - 64].slot) { unsafe $0 }
     }
+    // Invariant: An index of 64 or more is below the queue's `capacity`, so
+    // `extended` is non-nil and `i - 64` is inside the caller-pinned
+    // extension.
+    @_semantics("tarwin.context.any")
     func residentID(_ i: Int) -> UInt64 {
-      i < 64 ? inline[i].id : extended.unsafelyUnwrapped[i - 64].slot.id
+      unsafe i < 64 ? inline[i].id : extended.unsafelyUnwrapped[i - 64].slot.id
     }
+    // Invariant: `address` returns a pointer to slot `i` that is valid for
+    // the duration of this exclusive access to the table.
+    @_semantics("tarwin.context.any")
     subscript(i: Int) -> Slot {
-      mutating unsafeAddress { UnsafePointer(address(i)) }
-      unsafeMutableAddress { address(i) }
+      mutating unsafeAddress { unsafe UnsafePointer(address(i)) }
+      unsafeMutableAddress { unsafe address(i) }
     }
   }
   private var slots = SlotTable()
@@ -169,6 +186,7 @@ public struct BootstrapCPU: ~Copyable {
   private var inlineDeadlineIndex = InlineArray<64, UInt32>(repeating: 0)
   private var deadlineCount = 0
   /// Most Deadline-class threads one CPU queue hosts at a time.
+  @_semantics("tarwin.context.any")
   public static var deadlineResidentLimit: Int { 64 }
   private var visitEpoch: UInt64 = 0
   // Residents by effective class, runnable or not, so the idle governor
@@ -217,6 +235,7 @@ public struct BootstrapCPU: ~Copyable {
   private var thermalService = InlineArray<7, UInt64>(repeating: 0)
 
   /// Supply the stable, unique nonzero CPU identity for direct service calls.
+  @_semantics("tarwin.context.any")
   public init(now: UInt64, identity: UInt64 = 0) {
     self.identity = identity
     initializedAt = now
@@ -234,6 +253,11 @@ public struct BootstrapCPU: ~Copyable {
   /// Every operation costs the same as on the inline queue: identity lookup
   /// is one hash probe, slot allocation and release are constant, and run
   /// ordering is logarithmic in the runnable threads of one class.
+  // Invariant: The caller of this `@unsafe` initializer vouches that the
+  // storage is pinned and exclusively this queue's for its lifetime. Each
+  // element is initialized through the buffer's own base and count before the
+  // base is kept.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     now: UInt64, identity: UInt64 = 0,
     extending storage: UnsafeMutableBufferPointer<SchedulerQueueSlot>
@@ -250,45 +274,68 @@ public struct BootstrapCPU: ~Copyable {
     for i in 0..<64 { inlinePermutation[i] = UInt32(i) }
     if let base = storage.baseAddress, storage.count != 0 {
       for k in 0..<storage.count {
-        (base + k).initialize(to: SchedulerQueueSlot())
-        base[k].permutation = UInt32(64 + k)
+        unsafe (base + k).initialize(to: SchedulerQueueSlot())
+        unsafe base[k].permutation = UInt32(64 + k)
       }
-      slots.extended = base
+      unsafe slots.extended = unsafe base
     }
   }
 
+  // Invariant: `slots.extended` is nil or the base of the caller-pinned
+  // extension the `@unsafe` initializer took, which holds `capacity - 64`
+  // initialized elements. A position of 64 or more is below `capacity`.
+  @_semantics("tarwin.context.any")
   private mutating func permutation(_ position: Int) -> Int {
-    position < 64
+    unsafe position < 64
       ? Int(inlinePermutation[position])
       : Int(slots.extended.unsafelyUnwrapped[position - 64].permutation)
   }
 
+  // Invariant: `slots.extended` is nil or the base of the caller-pinned
+  // extension the `@unsafe` initializer took, which holds `capacity - 64`
+  // initialized elements. A position of 64 or more is below `capacity`.
+  @_semantics("tarwin.context.any")
   private mutating func setPermutation(_ position: Int, _ index: Int) {
     if position < 64 { inlinePermutation[position] = UInt32(index) }
-    else { slots.extended.unsafelyUnwrapped[position - 64].permutation = UInt32(index) }
+    else { unsafe slots.extended.unsafelyUnwrapped[position - 64].permutation = UInt32(index) }
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func deadlineIndex(_ position: Int) -> Int {
     Int(inlineDeadlineIndex[position])
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func setDeadlineIndex(_ position: Int, _ index: Int) {
     inlineDeadlineIndex[position] = UInt32(index)
   }
 
+  // Invariant: `slots.extended` is nil or the base of the caller-pinned
+  // extension the `@unsafe` initializer took, which holds `capacity - 64`
+  // initialized elements. A bucket number is masked by `bucketMask`, and the
+  // initializer sized the table to at most 128 buckets plus two per extension
+  // element.
+  @_semantics("tarwin.context.any")
   private mutating func bucketHead(_ bucket: Int) -> UInt32 {
-    bucket < 128
+    unsafe bucket < 128
       ? inlineBuckets[bucket]
       : slots.extended.unsafelyUnwrapped[(bucket - 128) / 2].buckets[(bucket - 128) % 2]
   }
 
+  // Invariant: `slots.extended` is nil or the base of the caller-pinned
+  // extension the `@unsafe` initializer took, which holds `capacity - 64`
+  // initialized elements. A bucket number is masked by `bucketMask`, and the
+  // initializer sized the table to at most 128 buckets plus two per extension
+  // element.
+  @_semantics("tarwin.context.any")
   private mutating func setBucketHead(_ bucket: Int, _ head: UInt32) {
     if bucket < 128 { inlineBuckets[bucket] = head }
-    else { slots.extended.unsafelyUnwrapped[(bucket - 128) / 2].buckets[(bucket - 128) % 2] = head }
+    else { unsafe slots.extended.unsafelyUnwrapped[(bucket - 128) / 2].buckets[(bucket - 128) % 2] = head }
   }
 
   /// Make an installed slot resident. `i` is the slot `firstFreeSlot`
   /// returned, which is the first entry of the permutation's free suffix.
+  @_semantics("tarwin.context.any")
   private mutating func occupy(_ i: Int) {
     slots[i].residentPosition = UInt32(residentCount)
     slots[i].countedClass = .max
@@ -298,6 +345,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Keep the per-class resident counts in step after anything that can
   /// change a resident's effective class.
+  @_semantics("tarwin.context.any")
   private mutating func recountResident(_ i: Int) {
     let now = effectiveClass(i)
     let counted = slots[i].countedClass
@@ -308,6 +356,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Return a resident slot to the free suffix before it is reset.
+  @_semantics("tarwin.context.any")
   private mutating func vacate(_ i: Int) {
     if slots[i].countedClass != .max {
       residentClassCounts[Int(slots[i].countedClass)] -= 1
@@ -322,6 +371,7 @@ public struct BootstrapCPU: ~Copyable {
     residentCount = lastPosition
   }
   // Mutating reads let Embedded Swift borrow individual inline slots in place.
+  @_semantics("tarwin.context.any")
   public var running: UInt64 {
     mutating get {
       guard let i = active else { return 0 }
@@ -329,6 +379,7 @@ public struct BootstrapCPU: ~Copyable {
       return slots[executor == .max ? i : Int(executor)].id
     }
   }
+  @_semantics("tarwin.context.any")
   public var charging: UInt64 {
     mutating get {
       if let i = active { return slots[i].id }
@@ -338,6 +389,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Exact storage stride of one thread slot for memory-ownership audit.
   /// The type stays private; only its size crosses the module boundary.
+  @_semantics("tarwin.context.any")
   public static var slotStorageBytes: Int { MemoryLayout<Slot>.stride }
 
   /// Visit the thread id of every occupied slot exactly once for ownership
@@ -346,9 +398,14 @@ public struct BootstrapCPU: ~Copyable {
   /// This is the one non-mutating reader, kept so an auditor holding only a
   /// shared borrow of the queue can use it; nothing on a scheduling path
   /// calls it.
+  // Invariant: `slots.extended` is nil or the base of the caller-pinned
+  // extension the `@unsafe` initializer took, which holds `capacity - 64`
+  // initialized elements. Positions are below `residentCount`, which never
+  // exceeds `capacity`.
+  @_semantics("tarwin.context.any")
   public func forEachOccupiedSlot(_ body: (UInt64) -> Void) {
     for position in 0..<residentCount {
-      let i = position < 64
+      let i = unsafe position < 64
         ? Int(inlinePermutation[position])
         : Int(slots.extended.unsafelyUnwrapped[position - 64].permutation)
       body(slots.residentID(i))
@@ -358,6 +415,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Instantaneous runnable load used only as a model-relative balancing
   /// tiebreak. Sleeping, suspended, receiving and donated-server slots are
   /// not independently runnable and therefore contribute nothing.
+  @_semantics("tarwin.context.any")
   public var runnableLoad: UInt32 {
     var load: UInt32 = 0
     for qos in 1...Int(SchedClass.deadline) { load += classCounts[qos] }
@@ -365,6 +423,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Locate a thread without accounting or otherwise mutating queue state.
+  @_semantics("tarwin.context.any")
   public mutating func residence(of id: UInt64) -> SchedulerThreadResidence {
     guard let i = find(id) else { return .absent }
     switch slots[i].state {
@@ -382,6 +441,7 @@ public struct BootstrapCPU: ~Copyable {
   /// per class. This is an observational snapshot under the caller's queue lock: sleeping and
   /// suspended threads count because a later wake can still target this CPU,
   /// and donated or interval-boosted precedence is the class that matters.
+  @_semantics("tarwin.context.any")
   public mutating func forEachResidentClass(_ body: (UInt8) -> Void) {
     for qos in 0...Int(SchedClass.deadline) where residentClassCounts[qos] != 0 {
       body(UInt8(qos))
@@ -391,6 +451,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Visit the effective class of every resident thread, once per resident.
   /// The cost is proportional to the resident set; a caller that needs only
   /// the class mix uses `forEachResidentClass`.
+  @_semantics("tarwin.context.any")
   public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
     for position in 0..<residentCount { body(effectiveClass(permutation(position))) }
   }
@@ -398,6 +459,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Whether this resident thread is stopped at the user-return boundary by
   /// job freezing. The bit is independent of wait state: wake, migration and
   /// QoS propagation preserve it, and only the job thaw path may clear it.
+  @_semantics("tarwin.context.any")
   public mutating func isStoppedAtUserReturn(_ id: UInt64) -> Bool? {
     guard let i = find(id), slots[i].state != .free else { return nil }
     return slots[i].userReturnStopped
@@ -406,6 +468,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Current realtime reservation of one resident thread, zero for a thread
   /// outside the deadline class. SMP admission composition reads this before
   /// replacement or teardown; it does not mutate accounting.
+  @_semantics("tarwin.context.any")
   public mutating func realtimeReservationPpb(of id: UInt64) -> UInt64? {
     guard let i = find(id), slots[i].state != .free else { return nil }
     return slots[i].reservation
@@ -416,6 +479,7 @@ public struct BootstrapCPU: ~Copyable {
   /// freezing a job while a thread runs inside the kernel does not itself
   /// truncate kernel execution. Selection treats the bit as a hard veto.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func setStoppedAtUserReturn(
     _ id: UInt64, stopped: Bool, now: UInt64
   ) -> Bool {
@@ -435,16 +499,19 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private func idBucket(_ id: UInt64) -> Int {
     Int(mixedKernelThreadID(id) & bucketMask)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func linkID(_ i: Int) {
     let bucket = idBucket(slots[i].id)
     slots[i].idNext = bucketHead(bucket)
     setBucketHead(bucket, UInt32(i))
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func unlinkID(_ i: Int) {
     let bucket = idBucket(slots[i].id)
     var previous = UInt32.max
@@ -466,6 +533,7 @@ public struct BootstrapCPU: ~Copyable {
     slots[i].idNext = .max
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func find(_ id: UInt64) -> Int? {
     guard id != 0 else { return nil }
     var current = bucketHead(idBucket(id))
@@ -479,10 +547,12 @@ public struct BootstrapCPU: ~Copyable {
 
   /// A free slot, or nil at the queue's capacity. Free slots are exactly
   /// the suffix of the slot permutation, so allocation never scans.
+  @_semantics("tarwin.context.any")
   private mutating func firstFreeSlot() -> Int? {
     residentCount == capacity ? nil : permutation(residentCount)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func markDeadlineSlot(_ i: Int) {
     guard slots[i].deadlinePosition == .max else { return }
     slots[i].deadlinePosition = UInt32(deadlineCount)
@@ -490,6 +560,7 @@ public struct BootstrapCPU: ~Copyable {
     deadlineCount += 1
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func clearDeadlineSlot(_ i: Int) {
     guard slots[i].deadlinePosition != .max else { return }
     let position = Int(slots[i].deadlinePosition)
@@ -501,6 +572,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Deadline admission is not available before SMP startup.
+  @_semantics("tarwin.context.any")
   public mutating func create(id: UInt64, qos: UInt8, priority: Int = 0, slice: UInt64 = 3_000_000)
     -> Bool
   {
@@ -518,6 +590,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Admit one real-time thread on this bootstrap CPU/cluster. The job
   /// reservation totals are maintained by the job object across CPUs; this
   /// early scheduler owns the one-CPU cluster total itself.
+  @_semantics("tarwin.context.any")
   public mutating func createDeadline(
     id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64,
     priority: Int = 0, slice: UInt64 = 3_000_000,
@@ -547,15 +620,18 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   private static func sum(_ a: UInt64, _ b: UInt64) -> UInt64 {
     let (v, overflow) = a.addingReportingOverflow(b)
     return overflow ? .max : v
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func resetThermalService() {
     for i in thermalService.indices { thermalService[i] = 0 }
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func advanceThermalWindow(now: UInt64) {
     guard let policy = thermalPolicy else { return }
     let boundary = Self.sum(thermalWindowStart, policy.windowNS)
@@ -567,6 +643,7 @@ public struct BootstrapCPU: ~Copyable {
     resetThermalService()
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func chargeThermal(_ qos: UInt8, elapsed: UInt64) {
     guard thermalPolicy != nil, qos < 7 else { return }
     thermalService[Int(qos)] = Self.sum(thermalService[Int(qos)], elapsed)
@@ -576,16 +653,19 @@ public struct BootstrapCPU: ~Copyable {
   // BootstrapCPU by value would materialize a full copy in a dispatch-path
   // stack frame. thermalLimit is also always inline because embedded
   // codegen otherwise preserves that copy around the outlined helper call.
+  @_semantics("tarwin.context.any")
   private borrowing func thermalCapPpb(for qos: UInt8) -> UInt32? {
     thermalPolicy?.capPpb(for: qos)
   }
 
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private borrowing func thermalLimit(for qos: UInt8) -> UInt64? {
     guard let policy = thermalPolicy, let cap = thermalCapPpb(for: qos) else { return nil }
     return thermalRuntimeLimit(windowNS: policy.windowNS, capPpb: cap)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func thermalAllows(_ i: Int) -> Bool {
     let qos = effectiveClass(i)
     guard let limit = thermalLimit(for: qos) else { return true }
@@ -595,6 +675,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Install the CPU-time caps selected by the thermal composer. Installing
   /// a policy starts a fresh accounting window; the composer owns the thermal
   /// state machine and cadence, while the run queue owns enforcement.
+  @_semantics("tarwin.context.any")
   public mutating func setThermalThrottlePolicy(
     _ policy: ThermalThrottlePolicy?, now: UInt64
   ) -> Bool {
@@ -607,6 +688,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   // Compute floor(17 * runtime / weight) without overflowing at long uptimes.
+  @_semantics("tarwin.context.any")
   private static func scaled(_ runtime: UInt64, _ weight: UInt64) -> UInt64 {
     let (whole, overflow) = (runtime / weight).multipliedReportingOverflow(by: 17)
     return overflow ? .max : sum(whole, runtime % weight * 17 / weight)
@@ -616,6 +698,7 @@ public struct BootstrapCPU: ~Copyable {
   // distance: the first real-time delta whose scaled value reaches it,
   // saturated rather than overflowing. With remainder r and aggregate weight
   // w, one real delta dt advances floor((17 * dt + r) / w) virtual units.
+  @_semantics("tarwin.context.any")
   private static func realTime(
     forVirtualDelta delta: UInt64, weight: UInt64, remainder: UInt64
   ) -> UInt64 {
@@ -641,6 +724,7 @@ public struct BootstrapCPU: ~Copyable {
   /// changes. Conversion happens at the weight-change instant, so it is valid
   /// to perform lazily before the next advance or prediction: no time can be
   /// attributed to either denominator in zero elapsed time.
+  @_semantics("tarwin.context.any")
   private mutating func normalizeClassClockRemainder(_ q: Int, weight: UInt64) {
     guard weight != 0, clockRemainderWeights[q] != weight else { return }
     let old = clockRemainderWeights[q]
@@ -652,6 +736,7 @@ public struct BootstrapCPU: ~Copyable {
   /// fractional numerator across scheduler events. Without this carry every
   /// preemption or timer probe would round the class clock down again and
   /// make EEVDF eligibility depend on event splitting rather than service.
+  @_semantics("tarwin.context.any")
   private static func scaledCarrying(
     _ elapsed: UInt64, weight: UInt64, remainder: UInt64
   ) -> (advance: UInt64, remainder: UInt64) {
@@ -665,6 +750,7 @@ public struct BootstrapCPU: ~Copyable {
     return (advance, numerator % weight)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func advanceClassClock(_ q: Int, elapsed: UInt64, weight: UInt64) {
     guard weight != 0 else { return }
     normalizeClassClockRemainder(q, weight: weight)
@@ -674,12 +760,14 @@ public struct BootstrapCPU: ~Copyable {
     clocks[q] = Self.sum(clocks[q], scaled.advance)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func advanceClassClock(_ q: Int, elapsed: UInt64) {
     advanceClassClock(q, elapsed: elapsed, weight: weights[q])
   }
 
   /// Exact integer part of this thread's scaled service for the segment just
   /// closed, carrying the fractional numerator across request boundaries.
+  @_semantics("tarwin.context.any")
   private mutating func closeScaledService(_ i: Int) -> UInt64 {
     let weight = slots[i].weight
     let whole = slots[i].served / weight
@@ -692,6 +780,7 @@ public struct BootstrapCPU: ~Copyable {
     return service
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func effectiveClass(_ i: Int) -> UInt8 {
     if slots[i].qos == SchedClass.deadline {
       return slots[i].remainingBudget == 0 ? SchedClass.interactive : SchedClass.deadline
@@ -700,27 +789,32 @@ public struct BootstrapCPU: ~Copyable {
   }
 
 
+  @_semantics("tarwin.context.any")
   private mutating func thermalClassOpen(_ qos: Int) -> Bool {
     guard let limit = thermalLimit(for: UInt8(qos)) else { return true }
     return thermalService[qos] < limit
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func queuedInRunHeap(_ i: Int) -> Bool {
     slots[i].heapClass != .max
   }
 
   /// Whether the slot is a node of its class's ordered tree: queued and not
   /// parked at the user-return boundary.
+  @_semantics("tarwin.context.any")
   private mutating func inRunTree(_ i: Int) -> Bool {
     slots[i].heapClass != .max && !slots[i].parked
   }
 
   /// Dispatchable runnable threads of a class: queued and not parked.
+  @_semantics("tarwin.context.any")
   private func totalRunHeapCount(_ qos: Int) -> Int {
     Int(classCounts[qos])
   }
 
   /// Every runnable thread of a class, parked ones included.
+  @_semantics("tarwin.context.any")
   private func queuedCount(_ qos: Int) -> Int {
     Int(classCounts[qos]) + Int(parkedCounts[qos])
   }
@@ -728,6 +822,7 @@ public struct BootstrapCPU: ~Copyable {
   // MARK: Ordered class trees
 
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private mutating func treeBefore(_ lhs: Int, _ rhs: Int, qos: Int) -> Bool {
     if qos == Int(SchedClass.deadline) {
       let leftDeadline = Self.sum(slots[lhs].release, slots[lhs].relativeDeadline)
@@ -742,16 +837,19 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private mutating func treeHeight(_ link: UInt32) -> Int {
     link == .max ? 0 : Int(slots[Int(link)].treeHeight)
   }
 
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private mutating func treeMinStart(_ link: UInt32) -> UInt64 {
     link == .max ? .max : slots[Int(link)].treeMinStart
   }
 
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private mutating func refreshTreeNode(_ n: Int) {
     let left = slots[n].treeLeft
     let right = slots[n].treeRight
@@ -762,6 +860,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Point `parent`'s link to `old` at `new` instead (the class root when
   /// `parent` is empty).
+  @_semantics("tarwin.context.any")
   private mutating func replaceTreeChild(
     of parent: UInt32, _ old: Int, with new: UInt32, qos: Int
   ) {
@@ -775,6 +874,7 @@ public struct BootstrapCPU: ~Copyable {
     if new != .max { slots[Int(new)].treeParent = parent }
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func rotateTreeLeft(_ x: Int, qos: Int) -> Int {
     let y = Int(slots[x].treeRight)
     let inner = slots[y].treeLeft
@@ -788,6 +888,7 @@ public struct BootstrapCPU: ~Copyable {
     return y
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func rotateTreeRight(_ x: Int, qos: Int) -> Int {
     let y = Int(slots[x].treeLeft)
     let inner = slots[y].treeRight
@@ -807,6 +908,7 @@ public struct BootstrapCPU: ~Copyable {
   /// A node whose stored summaries do not describe its position before the
   /// change (a fresh leaf, a successor moved into a removed node's place)
   /// carries that position's previous summaries when the walk starts.
+  @_semantics("tarwin.context.any")
   private mutating func rebalanceTree(from start: UInt32, qos: Int) {
     var link = start
     while link != .max {
@@ -835,6 +937,7 @@ public struct BootstrapCPU: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func insertTree(_ i: Int, qos: Int) {
     slots[i].treeLeft = .max
     slots[i].treeRight = .max
@@ -861,6 +964,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Unlink a node by its links alone. The node's own key is never read, so
   /// a caller may change the key first and reinsert afterwards.
+  @_semantics("tarwin.context.any")
   private mutating func removeTree(_ i: Int, qos: Int) {
     let parent = slots[i].treeParent
     let left = slots[i].treeLeft
@@ -918,6 +1022,7 @@ public struct BootstrapCPU: ~Copyable {
   /// absolute deadline in the Deadline class; otherwise the eligible thread
   /// with the earliest virtual deadline, or, when no thread is eligible, the
   /// one with the earliest virtual start.
+  @_semantics("tarwin.context.any")
   private mutating func peekBestRunHeapEntry(_ qos: Int) -> Int? {
     var link = classRoots[qos]
     guard link != .max else { return nil }
@@ -947,6 +1052,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Least virtual start among the class's nodes ordered strictly before
   /// `i`, which need not itself be in the tree. UInt64.max when none is.
+  @_semantics("tarwin.context.any")
   private mutating func leastStartBefore(_ i: Int, qos: Int) -> UInt64 {
     var least = UInt64.max
     var link = classRoots[qos]
@@ -963,6 +1069,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Least virtual start among the class's nodes ordered strictly after `i`.
+  @_semantics("tarwin.context.any")
   private mutating func leastStartAfter(_ i: Int, qos: Int) -> UInt64 {
     var least = UInt64.max
     var link = classRoots[qos]
@@ -980,19 +1087,29 @@ public struct BootstrapCPU: ~Copyable {
 
   // MARK: Ready-age heaps
 
+  // Invariant: `slots.extended` is nil or the base of the caller-pinned
+  // extension the `@unsafe` initializer took, which holds `capacity - 64`
+  // initialized elements. A heap position is at most the class's ready count,
+  // which is below `capacity`.
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private mutating func ageEntry(_ qos: Int, _ position: Int) -> Int {
-    position < 64
+    unsafe position < 64
       ? Int(ageHeaps[qos * 64 + position])
       : Int(slots.extended.unsafelyUnwrapped[position - 64].age[qos])
   }
 
+  // Invariant: `slots.extended` is nil or the base of the caller-pinned
+  // extension the `@unsafe` initializer took, which holds `capacity - 64`
+  // initialized elements. A heap position is at most the class's ready count,
+  // which is below `capacity`.
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private mutating func placeAgeEntry(_ index: Int, _ qos: Int, _ position: Int) {
     if position < 64 {
       ageHeaps[qos * 64 + position] = UInt32(index)
     } else {
-      slots.extended.unsafelyUnwrapped[position - 64].age[qos] = UInt32(index)
+      unsafe slots.extended.unsafelyUnwrapped[position - 64].age[qos] = UInt32(index)
     }
     slots[index].heapPosition = UInt32(position)
   }
@@ -1000,6 +1117,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Longest-waiting first. Equal ready times fall back to the class's
   /// virtual-deadline order, then thread identity.
   @inline(__always)
+  @_semantics("tarwin.context.any")
   private mutating func ageBefore(_ lhs: Int, _ rhs: Int) -> Bool {
     if slots[lhs].readyAt != slots[rhs].readyAt {
       return slots[lhs].readyAt < slots[rhs].readyAt
@@ -1010,6 +1128,7 @@ public struct BootstrapCPU: ~Copyable {
     return slots[lhs].id < slots[rhs].id
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func repairAgeHeap(_ index: Int, from: Int, qos: Int, count: Int) {
     var position = from
     while position > 0 {
@@ -1032,6 +1151,7 @@ public struct BootstrapCPU: ~Copyable {
     placeAgeEntry(index, qos, position)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func insertAgeHeap(_ i: Int, qos: Int) {
     let count = Int(ageCounts[qos])
     repairAgeHeap(i, from: count, qos: qos, count: count + 1)
@@ -1040,6 +1160,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Remove by position; like `removeTree`, the departing entry's key is
   /// never read.
+  @_semantics("tarwin.context.any")
   private mutating func removeAgeHeap(_ i: Int, qos: Int) {
     let position = Int(slots[i].heapPosition)
     let count = Int(ageCounts[qos]) - 1
@@ -1051,6 +1172,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Reposition a queued thread whose ready time changed.
+  @_semantics("tarwin.context.any")
   private mutating func updateReadyAge(_ i: Int) {
     guard slots[i].heapPosition != .max else { return }
     let qos = Int(slots[i].heapClass)
@@ -1060,6 +1182,7 @@ public struct BootstrapCPU: ~Copyable {
 
   // MARK: Runnable membership
 
+  @_semantics("tarwin.context.any")
   private mutating func insertRunHeap(_ i: Int, qos: Int) {
     guard !queuedInRunHeap(i) else { return }
     slots[i].heapClass = UInt8(qos)
@@ -1073,6 +1196,7 @@ public struct BootstrapCPU: ~Copyable {
     if starvationBound(UInt8(qos)) != 0 { insertAgeHeap(i, qos: qos) }
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func removeRunHeap(_ i: Int) {
     guard queuedInRunHeap(i) else { return }
     let qos = Int(slots[i].heapClass)
@@ -1089,6 +1213,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Requeue a thread whose ordering keys changed while it stayed runnable
   /// in the same class.
+  @_semantics("tarwin.context.any")
   private mutating func updateRunHeap(_ i: Int) {
     guard queuedInRunHeap(i) else { return }
     let qos = Int(slots[i].heapClass)
@@ -1099,11 +1224,13 @@ public struct BootstrapCPU: ~Copyable {
   /// The class's next thread unless thermal policy has closed the class.
   /// Threads stopped at the user-return boundary are parked outside the
   /// ordering, so this is one tree descent whatever the frozen population.
+  @_semantics("tarwin.context.any")
   private mutating func bestDispatchableRunHeapEntry(_ qos: Int) -> Int? {
     guard thermalClassOpen(qos) else { return nil }
     return peekBestRunHeapEntry(qos)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func account(_ now: UInt64) -> Bool {
     guard now >= last else { return false }
     defer { last = now }
@@ -1153,6 +1280,7 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func replenishDeadline(_ i: Int, at now: UInt64) {
     guard slots[i].qos == SchedClass.deadline, slots[i].deadlineArmed,
       slots[i].period != 0, now >= slots[i].release
@@ -1180,6 +1308,7 @@ public struct BootstrapCPU: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func accountInterval(
     from start: UInt64, to end: UInt64, chargeThermal shouldChargeThermal: Bool
   ) {
@@ -1269,6 +1398,7 @@ public struct BootstrapCPU: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func request(_ i: Int, _ start: UInt64) {
     slots[i].virtualStart = start
     slots[i].virtualDeadline = Self.sum(
@@ -1276,6 +1406,7 @@ public struct BootstrapCPU: ~Copyable {
     slots[i].served = 0
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func wake(_ id: UInt64, now: UInt64) -> Bool {
     guard let i = executorSlot(id), slots[i].state == .suspended || slots[i].state == .sleeping,
       account(now)
@@ -1284,6 +1415,7 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func executorSlot(_ id: UInt64) -> Int? {
     guard let i = find(id) else { return nil }
     if slots[i].state == .serving {
@@ -1294,6 +1426,7 @@ public struct BootstrapCPU: ~Copyable {
     return slots[i].executor == .max ? i : nil
   }
 
+  @_semantics("tarwin.context.any")
   private static func virtualPosition(clock: UInt64, behind: UInt64, ahead: UInt64) -> UInt64 {
     ahead != 0 ? sum(clock, ahead) : clock - min(clock, behind)
   }
@@ -1301,6 +1434,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Rebase the frozen position onto the current value of its class clock.
   /// The magnitudes themselves are the portable lag truth; they do not grow
   /// or decay while the thread is non-runnable.
+  @_semantics("tarwin.context.any")
   private mutating func rebaseFrozenVirtualPosition(_ i: Int, class qos: UInt8) {
     let clock = clocks[Int(qos)]
     let start = Self.virtualPosition(
@@ -1316,6 +1450,7 @@ public struct BootstrapCPU: ~Copyable {
   /// additional positive lag while the thread sleeps or, if clamped at wake,
   /// erase lag the thread had already earned. EEVDF defines eligibility from
   /// the lag at the instant the thread stops being runnable.
+  @_semantics("tarwin.context.any")
   private mutating func freezeVirtualPosition(_ i: Int) {
     let clock = clocks[Int(effectiveClass(i))]
     let start = slots[i].virtualStart
@@ -1324,6 +1459,7 @@ public struct BootstrapCPU: ~Copyable {
     slots[i].hasFrozenVirtualPosition = true
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func makeReady(_ i: Int, now: UInt64) {
     let old = effectiveClass(i)
     if slots[i].qos == SchedClass.deadline {
@@ -1356,6 +1492,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Blocking ends a request even when it was partially consumed; a later wake
   /// starts a fresh request from the frozen lag rather than either continuing
   /// stale slice state or discarding the lag.
+  @_semantics("tarwin.context.any")
   private mutating func closeRequest(_ i: Int, now: UInt64) {
     let service = closeScaledService(i)
     request(i, Self.sum(slots[i].virtualStart, service))
@@ -1363,6 +1500,7 @@ public struct BootstrapCPU: ~Copyable {
     updateRunHeap(i)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func deschedule(_ i: Int, now: UInt64, freezing: Bool = false) {
     closeRequest(i, now: now)
     if freezing { freezeVirtualPosition(i) }
@@ -1370,6 +1508,7 @@ public struct BootstrapCPU: ~Copyable {
     starvationQuantum = false
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func moveClass(_ i: Int, from old: UInt8, to new: UInt8) {
     recountResident(i)
     guard old != new else { return }
@@ -1403,6 +1542,7 @@ public struct BootstrapCPU: ~Copyable {
   /// of synchronous-IPC and wait donation so one cannot erase the other.
   /// A boost targets UserInteractive, the highest non-realtime class; an
   /// active deadline thread already outranks it.
+  @_semantics("tarwin.context.any")
   public mutating func propagateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free else { return false }
     let old = effectiveClass(i)
@@ -1415,6 +1555,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Install or clear the temporary class computed by WaitPropagation.
   /// Passing nil ends propagation when the wait ends. Deadline threads already
   /// outrank QoS.
+  @_semantics("tarwin.context.any")
   public mutating func propagateQoS(_ id: UInt64, to inherited: UInt8?, now: UInt64) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free else { return false }
     if let inherited,
@@ -1433,6 +1574,7 @@ public struct BootstrapCPU: ~Copyable {
   /// context, because that context is what section 12.5 schedules and charges.
   /// Accounting is brought current first so an exhausted deadline never
   /// reports a stale realtime class.
+  @_semantics("tarwin.context.any")
   public mutating func runningEffectiveClass(now: UInt64) -> UInt8? {
     guard account(now), let i = active else { return nil }
     return effectiveClass(i)
@@ -1441,6 +1583,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Zero-execution origin of this queue's utilization counter. Cluster
   /// measurement uses it for the first window, making boot-to-now execution
   /// visible without treating a missing caller snapshot as zero elapsed time.
+  @_semantics("tarwin.context.any")
   public func initialUtilizationSample() -> SchedulerCPUUtilizationSample {
     SchedulerCPUUtilizationSample(at: initializedAt, executionNS: 0)
   }
@@ -1451,6 +1594,7 @@ public struct BootstrapCPU: ~Copyable {
   /// windows into cluster utilization. Unlike per-thread serviceTime, this
   /// total survives migration, teardown and class changes; unlike observable
   /// resident scans it is constant in the queue's occupancy.
+  @_semantics("tarwin.context.any")
   public mutating func utilizationSample(now: UInt64) -> SchedulerCPUUtilizationSample? {
     guard account(now) else { return nil }
     return SchedulerCPUUtilizationSample(at: now, executionNS: executedThreadNS)
@@ -1460,6 +1604,7 @@ public struct BootstrapCPU: ~Copyable {
   /// has served, including service donated through direct-service loans, for
   /// as long as the slot lives. Removal retires the total with the slot; a
   /// boundary that reports final accounting must read it before removing.
+  @_semantics("tarwin.context.any")
   public mutating func serviceTime(_ id: UInt64, now: UInt64) -> UInt64? {
     guard account(now), let i = find(id), slots[i].state != .free else { return nil }
     return slots[i].totalService
@@ -1472,6 +1617,7 @@ public struct BootstrapCPU: ~Copyable {
   /// synchronous-IPC donation the machine thread is the server even though
   /// the caller's scheduling context is executing, and this correctly records
   /// the state on the server.
+  @_semantics("tarwin.context.any")
   public mutating func noteExtendedVectorFirstUse(
     _ unit: ExtendedVectorUnit, thread: UInt64, now: UInt64
   ) -> Bool? {
@@ -1484,12 +1630,14 @@ public struct BootstrapCPU: ~Copyable {
   /// The lazy extended-unit mask that must travel with this thread's machine
   /// frame and limit what every context switch saves for it. Ordinary
   /// floating-point/vector state remains eager and is not represented here.
+  @_semantics("tarwin.context.any")
   public mutating func extendedVectorSaveMask(of id: UInt64) -> UInt8? {
     guard let i = find(id), slots[i].state != .free else { return nil }
     return slots[i].extendedVectors.saveMask
   }
 
   /// Preflight under the same scheduler lock and timestamp as reclassify.
+  @_semantics("tarwin.context.any")
   public mutating func canReclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     now >= last && find(id) != nil && (SchedClass.background...SchedClass.interactive).contains(qos)
   }
@@ -1497,6 +1645,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Change the base class of a live thread, ending any realtime reservation
   /// it held. The reservation total is repaid before the class moves, so a
   /// revoked realtime thread rejoins its new band with no deadline state.
+  @_semantics("tarwin.context.any")
   public mutating func reclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free,
       (SchedClass.background...SchedClass.interactive).contains(qos)
@@ -1518,6 +1667,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Preflight under the same scheduler lock and timestamp as the commit.
   /// `jobUsedPpb` excludes the reservation being replaced.
+  @_semantics("tarwin.context.any")
   public mutating func canReclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -1530,6 +1680,7 @@ public struct BootstrapCPU: ~Copyable {
       clusterCapacityPpb: clusterCapacityPpb) != nil
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func deadlineAdmission(
     _ i: Int, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -1557,6 +1708,7 @@ public struct BootstrapCPU: ~Copyable {
   /// current period, including service before a temporary QoS demotion.
   /// A period change requires revocation and expiry of the previous period.
   /// `jobUsedPpb` excludes the reservation being replaced.
+  @_semantics("tarwin.context.any")
   public mutating func reclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -1606,6 +1758,7 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func sleepRunning(now: UInt64) -> Bool {
     guard let i = active, account(now) else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
@@ -1620,6 +1773,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Block any runnable thread. Hosted dispatchers can observe a thread block
   /// while another logical thread is the incumbent; native CPUs use this with
   /// their running thread and get exactly sleepRunning's transition.
+  @_semantics("tarwin.context.any")
   public mutating func sleep(_ id: UInt64, now: UInt64) -> Bool {
     guard let i = executorSlot(id),
       slots[i].state == .ready || slots[i].state == .running, account(now)
@@ -1636,6 +1790,7 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func remove(_ id: UInt64, now: UInt64) -> Bool {
     guard let i = find(id), slots[i].executor == .max, slots[i].state != .serving, account(now)
     else { return false }
@@ -1655,6 +1810,7 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func key(_ i: Int) -> DispatchKey {
     let q = effectiveClass(i)
     let deadline = slots[i].qos == SchedClass.deadline
@@ -1669,6 +1825,7 @@ public struct BootstrapCPU: ~Copyable {
 
   // Match dispatchBefore's same-class ordering without materializing keys on the kernel stack.
   @inline(never)
+  @_semantics("tarwin.context.any")
   private mutating func beforeInClass(_ a: Int, _ b: Int, _ qos: UInt8) -> Bool {
     if qos == SchedClass.deadline {
       let ad = Self.sum(slots[a].release, slots[a].relativeDeadline)
@@ -1689,6 +1846,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   @inline(never)
+  @_semantics("tarwin.context.any")
   private mutating func readyEvent(_ j: Int, running i: Int, now: UInt64) -> UInt64 {
     var end = UInt64.max
     if slots[j].qos == SchedClass.deadline && slots[j].deadlineArmed
@@ -1739,6 +1897,7 @@ public struct BootstrapCPU: ~Copyable {
     return end
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func dispatchEligible(_ i: Int) -> Bool {
     !slots[i].userReturnStopped && thermalAllows(i)
   }
@@ -1748,6 +1907,7 @@ public struct BootstrapCPU: ~Copyable {
   /// longest waiter of a class is that heap's root and the answer reads one
   /// entry per class. The oldest strictly violated bound wins; between
   /// classes an equal violation goes to the higher class.
+  @_semantics("tarwin.context.any")
   private mutating func starvationCandidate(now: UInt64, highest: UInt8) -> Int? {
     guard highest > SchedClass.background else { return nil }
     var best: Int?
@@ -1768,6 +1928,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Highest class holding a dispatchable thread, Idle when none does.
+  @_semantics("tarwin.context.any")
   private mutating func highestDispatchableClass() -> UInt8 {
     for reverseQoS in 1...Int(SchedClass.deadline) {
       let qos = Int(SchedClass.deadline) + 1 - reverseQoS
@@ -1780,6 +1941,7 @@ public struct BootstrapCPU: ~Copyable {
   /// class against which lower classes measure starvation. Deadline threads
   /// come first; then the strongest starved lower-class thread; then the
   /// best thread of the highest class present.
+  @_semantics("tarwin.context.any")
   private mutating func firstQueuedCandidate(
     now: UInt64, highest: UInt8
   ) -> (index: Int?, starvation: Bool) {
@@ -1798,6 +1960,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Choose the next runnable slot from the per-class indexes while
   /// preserving dispatchBefore's cross-class starvation rule. A true
   /// starvation result means the returned index received a starvation grant.
+  @_semantics("tarwin.context.any")
   private mutating func selectQueuedCandidate(now: UInt64) -> (index: Int?, starvation: Bool) {
     let highest = highestDispatchableClass()
     guard highest != SchedClass.idle else { return (nil, false) }
@@ -1806,6 +1969,11 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Call on wake, block, yield or timer expiry; a preemption before the
   /// end of a request preserves the outstanding virtual deadline.
+  // Invariant: `isolatedCore` is nil or the core `attachIsolatedCore` stored,
+  // which its caller vouched outlives this queue and is serialized with it;
+  // `coreLane` was checked below `maximumSiblings` there. Here the pointer is
+  // only compared with nil.
+  @_semantics("tarwin.context.any")
   public mutating func select(now: UInt64, yield: Bool = false) -> UInt64 {
     guard account(now) else { return running }
     var selectDeadlineBits = deadlineCount
@@ -1826,7 +1994,7 @@ public struct BootstrapCPU: ~Copyable {
       } else {
         incumbent = i
         if starvationQuantum && queuedCount(Int(SchedClass.deadline)) == 0 {
-          if isolatedCore == nil { return running }
+          if unsafe isolatedCore == nil { return running }
           keepsGrant = true
         } else if !starvationQuantum {
           // A deadline may interrupt a starvation grant, but the remaining
@@ -1839,7 +2007,7 @@ public struct BootstrapCPU: ~Copyable {
     }
     let selection = keepsGrant
       ? (index: incumbent, starvation: true) : selectQueuedCandidate(now: now)
-    let admitted = isolatedCore == nil
+    let admitted = unsafe isolatedCore == nil
       ? selection.index
       : admitToCore(
         selection.index, continuing: selection.index != nil && selection.index == incumbent,
@@ -1859,40 +2027,49 @@ public struct BootstrapCPU: ~Copyable {
   // MARK: Core scheduling (section 25.8)
 
   /// Slot whose machine thread executes when scheduling slot `i` runs.
+  @_semantics("tarwin.context.any")
   private mutating func executingSlot(_ i: Int) -> Int {
     let executor = slots[i].executor
     return executor == .max ? i : Int(executor)
   }
 
+  // Invariant: `isolatedCore` is nil or the core `attachIsolatedCore` stored,
+  // which its caller vouched outlives this queue and is serialized with it;
+  // `coreLane` was checked below `maximumSiblings` there.
+  @_semantics("tarwin.context.any")
   private mutating func siblingExecutesOtherJob(than i: Int) -> Bool {
-    guard let core = isolatedCore else { return false }
-    return core.pointee.conflictingJob(for: coreLane, job: slots[executingSlot(i)].job)
+    guard let core = unsafe isolatedCore else { return false }
+    return unsafe core.pointee.conflictingJob(for: coreLane, job: slots[executingSlot(i)].job)
   }
 
   /// Apply the sibling rule to this CPU's choice and publish the outcome.
   /// Returns the slot to run, or nil when the CPU stays idle holding it.
+  // Invariant: `isolatedCore` is nil or the core `attachIsolatedCore` stored,
+  // which its caller vouched outlives this queue and is serialized with it;
+  // `coreLane` was checked below `maximumSiblings` there.
+  @_semantics("tarwin.context.any")
   private mutating func admitToCore(_ chosen: Int?, continuing: Bool, now: UInt64) -> Int? {
-    guard let core = isolatedCore else { return chosen }
+    guard let core = unsafe isolatedCore else { return chosen }
     let lane = coreLane
     let bit = UInt8(1) << UInt8(lane)
-    let before = core.pointee.lanes[lane]
+    let before = unsafe core.pointee.lanes[lane]
     let granted = before.granted
-    core.pointee.lanes[lane].granted = false
-    core.pointee.unsettledMask &= ~bit
+    unsafe core.pointee.lanes[lane].granted = false
+    unsafe core.pointee.unsettledMask &= ~bit
 
     var run = chosen
     var job: UInt64 = 0
     if let i = chosen {
       job = slots[executingSlot(i)].job
-      if core.pointee.conflictingJob(for: lane, job: job) {
+      if unsafe core.pointee.conflictingJob(for: lane, job: job) {
         run = nil
       } else if !granted,
-        let hold = core.pointee.takingHold(
+        let hold = unsafe core.pointee.takingHold(
           against: lane, job: job, chosen: effectiveClass(i), continuing: continuing,
           protected: coreProtected || starvationQuantum, now: now)
       {
         run = nil
-        core.pointee.grantTurn(to: hold.job, from: lane)
+        unsafe core.pointee.grantTurn(to: hold.job, from: lane)
       }
     }
     if run == nil {
@@ -1920,45 +2097,58 @@ public struct BootstrapCPU: ~Copyable {
       || before.holdClass != after.holdClass || before.holdSince != after.holdSince
       || before.holdThread != after.holdThread
     after.granted = false
-    core.pointee.lanes[lane] = after
-    if changed { core.pointee.unsettledMask |= core.pointee.attachedMask & ~bit }
+    unsafe core.pointee.lanes[lane] = after
+    if changed { unsafe core.pointee.unsettledMask |= core.pointee.attachedMask & ~bit }
     return run
   }
 
   /// Whether this queue is a hardware thread of an isolated core.
-  public var enforcesCoreIsolation: Bool { isolatedCore != nil }
+  // Invariant: `isolatedCore` is only compared with nil, never dereferenced.
+  @_semantics("tarwin.context.any")
+  public var enforcesCoreIsolation: Bool { unsafe isolatedCore != nil }
 
   /// Whether this queue could join an isolated core now.
-  public var canAttachIsolatedCore: Bool { isolatedCore == nil && active == nil }
+  // Invariant: `isolatedCore` is only compared with nil, never dereferenced.
+  @_semantics("tarwin.context.any")
+  public var canAttachIsolatedCore: Bool { unsafe isolatedCore == nil && active == nil }
 
   /// Leave the isolated core again. Only for a queue that has stayed idle
   /// since it attached: it has published nothing a sibling could have read.
+  // Invariant: `isolatedCore` is nil or the core `attachIsolatedCore` stored,
+  // which its caller vouched outlives this queue and is serialized with it;
+  // `coreLane` was checked below `maximumSiblings` there.
+  @_semantics("tarwin.context.any")
   mutating func detachIsolatedCore() {
-    guard let core = isolatedCore, active == nil else { return }
-    core.pointee.lanes[coreLane] = SchedulerIsolatedCore.Lane()
-    core.pointee.attachedMask &= ~(1 << UInt8(coreLane))
-    core.pointee.unsettledMask &= ~(1 << UInt8(coreLane))
-    isolatedCore = nil
+    guard let core = unsafe isolatedCore, active == nil else { return }
+    unsafe core.pointee.lanes[coreLane] = SchedulerIsolatedCore.Lane()
+    unsafe core.pointee.attachedMask &= ~(1 << UInt8(coreLane))
+    unsafe core.pointee.unsettledMask &= ~(1 << UInt8(coreLane))
+    unsafe isolatedCore = nil
   }
 
   /// Join an isolated core as hardware thread `lane`. The queue must be
   /// idle; the core outlives the queue and is serialized with it.
+  // Invariant: The caller of this `@unsafe` function vouches that `core`
+  // outlives this queue and is serialized with it. `lane` is checked against
+  // `maximumSiblings` before the core's lanes are indexed.
+  @_semantics("tarwin.context.any")
   @unsafe public mutating func attachIsolatedCore(
     _ core: UnsafeMutablePointer<SchedulerIsolatedCore>, lane: Int
   ) -> Bool {
-    guard isolatedCore == nil, active == nil, lane >= 0,
-      lane < SchedulerIsolatedCore.maximumSiblings, !core.pointee.lanes[lane].attached
+    guard unsafe isolatedCore == nil, active == nil, lane >= 0,
+      lane < SchedulerIsolatedCore.maximumSiblings, unsafe !core.pointee.lanes[lane].attached
     else { return false }
-    core.pointee.lanes[lane] = SchedulerIsolatedCore.Lane()
-    core.pointee.lanes[lane].attached = true
-    core.pointee.attachedMask |= 1 << UInt8(lane)
-    isolatedCore = core
+    unsafe core.pointee.lanes[lane] = SchedulerIsolatedCore.Lane()
+    unsafe core.pointee.lanes[lane].attached = true
+    unsafe core.pointee.attachedMask |= 1 << UInt8(lane)
+    unsafe isolatedCore = unsafe core
     coreLane = lane
     return true
   }
 
   /// Record the job a resident thread belongs to. The job decides which
   /// threads may share a core, so it is fixed while the thread is runnable.
+  @_semantics("tarwin.context.any")
   public mutating func assignJob(_ id: UInt64, job: UInt64) -> Bool {
     guard let i = find(id), slots[i].state == .sleeping || slots[i].state == .suspended,
       slots[i].executor == .max
@@ -1968,20 +2158,25 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Job recorded for a resident thread.
+  @_semantics("tarwin.context.any")
   public mutating func job(of id: UInt64) -> UInt64? {
     guard let i = find(id) else { return nil }
     return slots[i].job
   }
 
   /// Earliest instant a sibling's hold takes the core from running slot `i`.
+  // Invariant: `isolatedCore` is nil or the core `attachIsolatedCore` stored,
+  // which its caller vouched outlives this queue and is serialized with it;
+  // `coreLane` was checked below `maximumSiblings` there.
+  @_semantics("tarwin.context.any")
   private mutating func coreHoldEnd(running i: Int, now: UInt64) -> UInt64? {
-    guard let core = isolatedCore else { return nil }
+    guard let core = unsafe isolatedCore else { return nil }
     let job = slots[executingSlot(i)].job
     let chosen = effectiveClass(i)
     let sliceEnd = Self.sum(now, slots[i].slice - min(slots[i].slice, slots[i].served))
     var end: UInt64? = nil
     for lane in 0..<SchedulerIsolatedCore.maximumSiblings where lane != coreLane {
-      guard let hold = core.pointee.hold(lane: lane), hold.job != job else { continue }
+      guard let hold = unsafe core.pointee.hold(lane: lane), hold.job != job else { continue }
       var at: UInt64
       if hold.schedulingClass == SchedClass.deadline {
         at = chosen == SchedClass.deadline ? sliceEnd : now
@@ -2006,6 +2201,7 @@ public struct BootstrapCPU: ~Copyable {
   /// Thermal window renewal is needed only when a runnable resident belongs
   /// to a capped class; the per-class runnable counts answer that directly.
   @inline(never)
+  @_semantics("tarwin.context.any")
   private mutating func thermalRenewalEnd() -> UInt64? {
     guard let policy = thermalPolicy else { return nil }
     for qos in 1...Int(SchedClass.deadline) {
@@ -2024,6 +2220,7 @@ public struct BootstrapCPU: ~Copyable {
   /// starvation boundary of each lower class. Kept out of line so only its
   /// result lives in the public timer-programming frame.
   @inline(never)
+  @_semantics("tarwin.context.any")
   private mutating func competitorEventEnd(
     running i: Int, now: UInt64
   ) -> (end: UInt64, hasCompetitor: Bool) {
@@ -2094,6 +2291,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Whether the Deadline class tree holds a thread ordered before `i`.
+  @_semantics("tarwin.context.any")
   private mutating func earlierDeadlineResident(than i: Int) -> Bool {
     let qos = Int(SchedClass.deadline)
     var link = classRoots[qos]
@@ -2108,6 +2306,7 @@ public struct BootstrapCPU: ~Copyable {
   /// A lone ordinary thread is tickless unless thermal policy caps its
   /// class. Deadline state changes and thermal cap exhaustion or window
   /// renewal still need one-shot events without a competing thread.
+  @_semantics("tarwin.context.any")
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {
     guard account(now) else { return nil }
     var end = UInt64.max
@@ -2183,14 +2382,17 @@ extension BootstrapCPU {
 
     /// Whether importing this migration makes the thread runnable. Sleeping
     /// and suspended transfers never dispatch by themselves.
+    @_semantics("tarwin.context.any")
     public var isReady: Bool { state == .ready }
 
     /// Base scheduling class used by the composition's placement filter.
+    @_semantics("tarwin.context.any")
     public var schedulingClass: UInt8 { qos }
 
     /// Effective class after donation, work-interval boost and deadline
     /// budget exhaustion. Wake placement follows this class because section
     /// 12.2 makes the donation the thread's current scheduling precedence.
+    @_semantics("tarwin.context.any")
     public var effectiveSchedulingClass: UInt8 {
       BootstrapCPU.migrationClass(
         qos: qos, inherited: inheritedQos, workInterval: workIntervalQos,
@@ -2199,20 +2401,24 @@ extension BootstrapCPU {
 
     /// Realtime reservation in parts per billion. This is accounting
     /// metadata, not authority: import still performs admission preflight.
+    @_semantics("tarwin.context.any")
     public var realtimeReservationPpb: UInt64 { reservation }
 
     /// Job-freeze stop state. This travels with the queue slot so thawing the
     /// job cannot accidentally release the thread on the wrong CPU or drop
     /// the stop bit during migration.
+    @_semantics("tarwin.context.any")
     public var isStoppedAtUserReturn: Bool { userReturnStopped }
 
     /// Lazy SVE/SME/AMX units ever used by the thread. Section 12.10 makes
     /// this exact mask part of migration: the destination machine-frame owner
     /// saves and restores only these units, never the units the thread has
     /// not used and never a mask dropped by queue migration.
+    @_semantics("tarwin.context.any")
     public var extendedVectorSaveMask: UInt8 { extendedVectorMask }
   }
 
+  @_semantics("tarwin.context.any")
   private static func migrationClass(
     qos: UInt8, inherited: UInt8, workInterval: UInt8, remainingBudget: UInt64
   ) -> UInt8 {
@@ -2222,10 +2428,12 @@ extension BootstrapCPU {
     return max(max(qos, inherited), workInterval)
   }
 
+  @_semantics("tarwin.context.any")
   private static func migratable(_ state: State) -> Bool {
     state == .suspended || state == .ready || state == .sleeping
   }
 
+  @_semantics("tarwin.context.any")
   private func migrationAdmissionValid(_ migration: Migration) -> Bool {
     guard migration.inheritedQos == 0
       || (SchedClass.background...SchedClass.interactive).contains(migration.inheritedQos),
@@ -2246,6 +2454,7 @@ extension BootstrapCPU {
       && migration.budgetCapacity == 0 && migration.remainingBudget == 0
   }
 
+  @_semantics("tarwin.context.any")
   private func hasMigrationSlot() -> Bool {
     residentCount < capacity
   }
@@ -2253,6 +2462,7 @@ extension BootstrapCPU {
   /// Catch up ready deadline residents through the dense Deadline index.
   /// Migration observation must see the same release state as dispatch, but
   /// must not pay a scan of empty slots or non-deadline residents for it.
+  @_semantics("tarwin.context.any")
   private mutating func replenishReadyDeadlines(at now: UInt64) {
     var bits = deadlineCount
     while bits != 0 {
@@ -2264,6 +2474,7 @@ extension BootstrapCPU {
 
   /// Lift a thread out of the runnable indexes for the rest of one migration
   /// visit, chaining it for `endMigrationVisit`.
+  @_semantics("tarwin.context.any")
   private mutating func liftForMigrationVisit(_ i: Int, lifted: inout UInt32, epoch: UInt64) {
     removeRunHeap(i)
     guard slots[i].visitEpoch != epoch else { return }
@@ -2275,6 +2486,7 @@ extension BootstrapCPU {
   /// Start visiting ready threads in dispatch order. The running thread is
   /// not a migration candidate and does not set the class against which the
   /// ready threads measure starvation, so it is lifted first.
+  @_semantics("tarwin.context.any")
   private mutating func beginMigrationVisit(
     now: UInt64
   ) -> (highest: UInt8, lifted: UInt32, epoch: UInt64) {
@@ -2290,6 +2502,7 @@ extension BootstrapCPU {
   /// Next migratable ready thread in dispatch order. Each call costs one
   /// index query per thread it passes; a thread whose scheduling context is
   /// on loan to a synchronous-IPC server is passed over, not offered.
+  @_semantics("tarwin.context.any")
   private mutating func nextMigrationCandidate(
     now: UInt64, highest: UInt8, lifted: inout UInt32, epoch: UInt64
   ) -> Int? {
@@ -2301,6 +2514,7 @@ extension BootstrapCPU {
   }
 
   /// Return every lifted thread to the runnable indexes.
+  @_semantics("tarwin.context.any")
   private mutating func endMigrationVisit(_ lifted: UInt32) {
     var link = lifted
     while link != .max {
@@ -2316,6 +2530,7 @@ extension BootstrapCPU {
   /// Choose the donor's first migratable ready thread in the same order the
   /// dispatcher would consider it. Sleeping and suspended threads are not
   /// work for an idle puller; running threads require machine-level quiescing.
+  @_semantics("tarwin.context.any")
   public mutating func readyMigrationCandidate(now: UInt64) -> UInt64? {
     guard account(now) else { return nil }
     var visit = beginMigrationVisit(now: now)
@@ -2335,6 +2550,7 @@ extension BootstrapCPU {
   /// per thread it reaches, so stopping early never pays for the rest of
   /// the runnable set.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func forEachReadyMigrationCandidate(
     now: UInt64, _ body: (UInt64, Migration) -> Bool
   ) -> Bool {
@@ -2357,6 +2573,7 @@ extension BootstrapCPU {
   /// Capture a non-running, non-donated thread for migration. Running threads
   /// must first be quiesced by the owning CPU; receiving and serving threads
   /// cannot move because their synchronous-IPC donation is CPU-local.
+  @_semantics("tarwin.context.any")
   public mutating func migrationSnapshot(_ id: UInt64, now: UInt64) -> Migration? {
     guard account(now), let i = find(id), slots[i].executor == .max,
       Self.migratable(slots[i].state)
@@ -2394,6 +2611,7 @@ extension BootstrapCPU {
       hasFrozenVirtualPosition: frozen)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func matches(_ migration: Migration, _ i: Int) -> Bool {
     let start = slots[i].virtualStart
     let q = effectiveClass(i)
@@ -2428,6 +2646,7 @@ extension BootstrapCPU {
   /// Preflight destination capacity and realtime admission. The caller holds
   /// source, destination, cluster and job locks across preflight, export and
   /// import; `jobUsedPpb` excludes the reservation being migrated.
+  @_semantics("tarwin.context.any")
   public mutating func canImportMigration(
     _ migration: Migration, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -2448,6 +2667,7 @@ extension BootstrapCPU {
   /// queue unchanged; the caller retains the snapshot and can retry or keep
   /// the thread on its original CPU.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func exportMigration(_ migration: Migration, now: UInt64) -> Bool {
     guard account(now), let i = find(migration.thread), slots[i].executor == .max,
       matches(migration, i)
@@ -2469,6 +2689,7 @@ extension BootstrapCPU {
   /// across independently advancing run queues. Deadline releases use the
   /// system-wide monotonic clock and are caught up before insertion.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func importMigration(
     _ migration: Migration, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
@@ -2558,6 +2779,7 @@ extension BootstrapCPU {
     fileprivate let source: Int
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func waitForService(_ service: UInt64, now: UInt64) -> Receiver? {
     guard identity != 0, service != 0, receiveEpoch != .max, let i = active,
       slots[i].executor == .max,
@@ -2571,11 +2793,13 @@ extension BootstrapCPU {
       epoch: receiveEpoch, slot: i)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func matches(_ wait: Receiver, _ state: State) -> Bool {
     wait.cpu == identity && slots[wait.slot].id == wait.thread
       && slots[wait.slot].state == state && slots[wait.slot].receiveEpoch == wait.epoch
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func withdraw(_ wait: Receiver, now: UInt64) -> Bool {
     guard matches(wait, .receiving), account(now) else { return false }
     makeReady(wait.slot, now: now)
@@ -2586,6 +2810,7 @@ extension BootstrapCPU {
   /// through the switch. Deliver only to the preflighted, pinned receiver.
   /// On false, delivery must have published nothing. No run queue scan or
   /// reweighting: the caller's existing scheduling slot now executes the server.
+  @_semantics("tarwin.context.any")
   public mutating func call(
     _ service: UInt64, waiting: Receiver, now: UInt64,
     deliver: () -> Bool
@@ -2599,12 +2824,14 @@ extension BootstrapCPU {
     return Donation(receiver: waiting, caller: slots[i].id, source: i)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func outstanding(_ loan: Donation) -> Bool {
     matches(loan.receiver, .serving) && slots[loan.source].id == loan.caller
       && slots[loan.source].executor == UInt32(loan.receiver.slot)
       && slots[loan.receiver.slot].servingSource == UInt32(loan.source)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func restore(_ loan: Donation, now: UInt64) {
     slots[loan.source].executor = .max
     slots[loan.receiver.slot].servingSource = .max
@@ -2616,6 +2843,7 @@ extension BootstrapCPU {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func reply(_ loan: Donation, now: UInt64, deliver: () -> Bool) -> Bool {
     guard active == loan.source, outstanding(loan), account(now), deliver() else { return false }
     restore(loan, now: now)
@@ -2624,6 +2852,7 @@ extension BootstrapCPU {
 
   /// Return the loan even if preempted. If active, switch from the worker to
   /// the caller before unmasking interrupts; a late reply cannot deliver data.
+  @_semantics("tarwin.context.any")
   public mutating func revoke(_ loan: Donation, now: UInt64) -> Bool {
     guard outstanding(loan), account(now) else { return false }
     restore(loan, now: now)
@@ -2641,5 +2870,6 @@ public struct SchedulerQueueSlot {
   fileprivate var permutation: UInt32 = 0
   fileprivate var age = InlineArray<7, UInt32>(repeating: 0)
   fileprivate var buckets = InlineArray<2, UInt32>(repeating: .max)
+  @_semantics("tarwin.context.any")
   public init() {}
 }

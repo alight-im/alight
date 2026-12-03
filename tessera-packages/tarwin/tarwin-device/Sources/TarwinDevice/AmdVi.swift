@@ -48,6 +48,28 @@ struct AmdViCommand {
     return AmdViCommand(low: 4 << 60 | UInt64(id) << 32 | UInt64(id), high: payload)
   }
   static let all = AmdViCommand(low: 8 << 60, high: 0)
+  /// One page of a PASID's address space (the address is the device's
+  /// virtual address). tables: the walk's upper levels may have changed
+  /// too, as when a process frees page-table pages.
+  static func guestPage(_ id: UInt16, _ pasid: UInt32, _ address: UInt64, tables: Bool)
+    -> AmdViCommand
+  {
+    AmdViCommand(
+      low: 3 << 60 | UInt64(id) << 32 | UInt64(pasid), high: address | 4 | (tables ? 2 : 0))
+  }
+  /// Everything cached for one PASID of a domain, its context entry included.
+  static func guestAll(_ id: UInt16, _ pasid: UInt32) -> AmdViCommand {
+    AmdViCommand(low: 3 << 60 | UInt64(id) << 32 | UInt64(pasid), high: everything | 1 | 2 | 4)
+  }
+  /// A device's cached translations of one PASID (below 2^16).
+  static func deviceCache(_ id: UInt16, pasid: UInt32, _ address: UInt64, _ span: UInt8)
+    -> AmdViCommand
+  {
+    let plain = deviceCache(id, address, span)
+    return AmdViCommand(
+      low: plain.low | UInt64((pasid >> 8) & 0xff) << 16 | UInt64(pasid & 0xff) << 48,
+      high: plain.high | 4)
+  }
 }
 
 /// Why the unit logged an event. `outsideDomain`, `unassigned`,
@@ -71,14 +93,21 @@ public struct AmdViFault: Equatable, Sendable {
   /// Architectural event code, for diagnostics only.
   public let code: UInt8
   public let device: UInt16
+  /// The process address space the device was reaching through, for a
+  /// device of a shared-addressing domain; nil is its DMA address space.
+  public let pasid: UInt32?
   /// Input address and direction; meaningful for `outsideDomain` and
   /// `unassigned` only.
   public let address: UInt64
   public let write: Bool
-  public init(kind: AmdViFaultKind, code: UInt8, device: UInt16, address: UInt64, write: Bool) {
+  public init(
+    kind: AmdViFaultKind, code: UInt8, device: UInt16, pasid: UInt32? = nil, address: UInt64,
+    write: Bool
+  ) {
     self.kind = kind
     self.code = code
     self.device = device
+    self.pasid = pasid
     self.address = address
     self.write = write
   }
@@ -93,13 +122,23 @@ public enum AmdViFaultPoll: Equatable, Sendable {
   case invalid
 }
 
-/// One AMD I/O virtualization unit with host (version 1) I/O page tables.
-/// The caller serializes all use under the unit lock. A device is either
-/// bound to a slot's domain or blocked; none is ever left untranslated.
+/// One AMD I/O virtualization unit. A slot's domain uses host (version 1)
+/// I/O page tables (`AmdViDomain`) or, for a group that shares process
+/// address spaces with its devices, processor-format tables selected by
+/// PASID (`AmdViSharedDomain`). The caller serializes all use under the
+/// unit lock. A device is either bound to a slot's domain or blocked; none
+/// is ever left untranslated.
 public struct AmdViUnit {
   public let deviceBits: UInt8
   /// Devices may be offered an address translation cache (PCIe ATS).
   public let ats: Bool
+  /// Width of the PASIDs a shared-addressing domain can carry; 0 when the
+  /// unit cannot translate by PASID with user/supervisor protection.
+  public let pasidBits: UInt8
+  /// The unit can log peripheral page requests.
+  public let pageRequests: Bool
+  /// The PASID table can have a second level.
+  let contextLevels: Bool
   let table: UInt64, commands: UInt64, events: UInt64, completion: UInt64
   private static let slots: UInt64 = 256
   private enum Reg {
@@ -111,8 +150,10 @@ public struct AmdViUnit {
   }
   private enum Control {
     static let unit: UInt64 = 1, eventLog: UInt64 = 1 << 2, commandBuffer: UInt64 = 1 << 12
-    // Peripheral page requests and guest translation are not used.
-    static let unused: UInt64 = 1 << 13 | 1 << 15 | 1 << 16
+    static let guestTranslation: UInt64 = 1 << 16
+    // Peripheral page requests are not used; guest translation is turned
+    // on by `start` only.
+    static let unused: UInt64 = 1 << 13 | 1 << 15 | guestTranslation
     static let timeoutMask: UInt64 = 7 << 5
     /// One second for a device to answer a cache invalidation.
     static let timeout: UInt64 = 4 << 5
@@ -145,10 +186,22 @@ public struct AmdViUnit {
       let completion = memory.allocatePage(), Self.page(completion)
     else { return nil }
     let end = table + UInt64(pages) * 4096
-    for page in [commands, events, completion] where page >= table && page < end { return nil }
-    guard commands != events, commands != completion, events != completion else { return nil }
+    guard
+      commands < table || commands >= end, events < table || events >= end,
+      completion < table || completion >= end,
+      commands != events, commands != completion, events != completion
+    else { return nil }
     self.deviceBits = deviceBits
     self.ats = ats
+    // Translation by PASID needs guest tables with four-level walks,
+    // requests without a PASID routed to PASID 0, and user/supervisor
+    // protection so a device never reaches a process's supervisor pages.
+    let shared =
+      features & (1 << 4) != 0 && features & (1 << 37) != 0 && features & (1 << 48) != 0
+      && (features >> 12) & 3 <= 1 && (features >> 14) & 3 != 3
+    pasidBits = shared ? UInt8((features >> 32) & 31) + 1 : 0
+    contextLevels = (features >> 14) & 3 != 0
+    pageRequests = features & 2 != 0
     self.table = table
     self.commands = commands
     self.events = events
@@ -196,6 +249,7 @@ public struct AmdViUnit {
     else { return false }
     let running =
       control & ~Control.timeoutMask | Control.timeout | Control.eventLog | Control.commandBuffer
+      | (pasidBits != 0 ? Control.guestTranslation : 0)
     r.write64(Reg.control, running)
     r.write64(Reg.control, running | Control.unit)
     while true {
@@ -281,13 +335,24 @@ public struct AmdViUnit {
   /// The unit completes the command when the device's answer times out, so
   /// success also requires that no timeout for this device is logged and
   /// that no event record was lost. Otherwise the pages stay quarantined.
+  /// With a PASID the invalidation covers the device's cached translations
+  /// of that process address space only; without one, those of its DMA
+  /// address space only.
   public func invalidateDeviceCache<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
-    device: UInt16, address: UInt64, span: UInt8, registers r: inout R, memory: inout M
+    device: UInt16, pasid: UInt32? = nil, address: UInt64, span: UInt8, registers r: inout R,
+    memory: inout M
   ) -> Bool {
     guard ats, valid(device), span <= 52, address & 4095 == 0, address >> 63 == 0,
-      span == 52 ? address == 0 : (address >> 12) & ((UInt64(1) << span) - 1) == 0,
-      execute(.deviceCache(device, address, span), nil, registers: &r, memory: &memory)
+      span == 52 ? address == 0 : (address >> 12) & ((UInt64(1) << span) - 1) == 0
     else { return false }
+    let command: AmdViCommand
+    if let pasid {
+      guard pasid != 0, pasid >> min(pasidBits, 16) == 0 else { return false }
+      command = .deviceCache(device, pasid: pasid, address, span)
+    } else {
+      command = .deviceCache(device, address, span)
+    }
+    guard execute(command, nil, registers: &r, memory: &memory) else { return false }
     let status = r.read64(Reg.status)
     guard status != .max, status & Status.overflow == 0,
       var head = offset(r.read64(Reg.eventHead)), let tail = offset(r.read64(Reg.eventTail))
@@ -324,12 +389,17 @@ public struct AmdViUnit {
     else { return .invalid }
     let code = UInt8(first >> 60)
     let kind: AmdViFaultKind
+    // A fault in a translation by PASID names the PASID where a host
+    // fault names the domain. Only a bound device has such translations.
+    let guest = code == 2 && first & (1 << 48) != 0
     switch code {
     case 2:
       // Reserved bits in a table the kernel wrote are the unit's own
       // structures failing. Domain 0 is the blocked entry.
-      if first & (1 << 55) != 0 {
+      if first & (1 << 55) != 0 && !guest {
         kind = .integrity
+      } else if guest {
+        kind = .outsideDomain
       } else if (first >> 32) & 0xffff == 0 {
         kind = .unassigned
       } else {
@@ -340,9 +410,11 @@ public struct AmdViUnit {
     default: kind = .integrity
     }
     let addressed = kind == .outsideDomain || kind == .unassigned
+    let pasid = guest ? UInt32((first >> 32) & 0xffff) | UInt32((first >> 16) & 15) << 16 : 0
     let fault = AmdViFault(
       kind: kind, code: code, device: UInt16(truncatingIfNeeded: first),
-      address: addressed ? address : 0, write: addressed && first & (1 << 53) != 0)
+      pasid: pasid != 0 ? pasid : nil, address: addressed ? address : 0,
+      write: addressed && first & (1 << 53) != 0)
     r.write64(Reg.eventHead, (head + 16) % (Self.slots * 16))
     return .fault(fault, lost: overflow)
   }
@@ -444,16 +516,21 @@ public struct AmdViDomain: ~Copyable {
 }
 
 /// Keep the device and the domain ID quarantined on failure; retry under
-/// the same unit lock. Do not assign the device or free the tables until
+/// the same unit lock. Retire every process context of a shared domain
+/// first. Do not assign the device or free the tables until
 /// every binding of the group has completed teardown.
 public struct AmdViBinding: ~Copyable {
   public let device: UInt16
   private let entry: UInt64, translation: UInt64, control: UInt64, domain: UInt16, ats: Bool
+  /// The domain translates by PASID: its DMA address space is PASID 0.
+  private let shared: Bool
   private enum Phase { case installed, bound, configuration, translations, device, release, retired }
   private var phase: Phase = .installed
-  fileprivate init(
-    device: UInt16, entry: UInt64, translation: UInt64, control: UInt64, domain: UInt16, ats: Bool
+  init(
+    device: UInt16, entry: UInt64, translation: UInt64, control: UInt64, domain: UInt16, ats: Bool,
+    shared: Bool = false
   ) {
+    self.shared = shared
     self.device = device
     self.entry = entry
     self.translation = translation
@@ -490,9 +567,11 @@ public struct AmdViBinding: ~Copyable {
       phase = .translations
     }
     if phase == .translations {
-      guard unit.execute(.domain(domain), nil, registers: &registers, memory: &memory) else {
-        return false
-      }
+      guard
+        unit.execute(
+          .domain(domain), shared ? .guestAll(domain, 0) : nil, registers: &registers,
+          memory: &memory)
+      else { return false }
       phase = ats ? .device : .release
     }
     if phase == .device {
