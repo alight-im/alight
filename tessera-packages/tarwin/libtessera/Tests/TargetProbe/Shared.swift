@@ -63,6 +63,10 @@ enum Script {
     "Log.write takes seven words, so they travel in a block the kernel copies from this process"
   /// What the process names its event.
   static let objectName: StaticString = "probe event"
+  /// The startup entitlement set carries these two names in sorted order.
+  static let powerWakeEntitlement: StaticString = "tessera.power.wake"
+  static let realtimeEntitlement: StaticString = "tessera.thread.realtime"
+  static let missingEntitlement: StaticString = "tessera.probe.absent"
   /// The levels of the two records, as the numbers that cross the boundary.
   static let shortLevel: UInt32 = 3
   static let longLevel: UInt32 = 5
