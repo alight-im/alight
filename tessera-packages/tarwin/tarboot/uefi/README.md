@@ -20,6 +20,19 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   access faults (decision BO-063).
 - `qemu/run.sh`: starts the image under EDK II on QEMU `virt` at EL2 from an
   NVMe disk, with swtpm holding Tarwin's NV indices (decision BO-054).
+  Started directly, tarboot refuses that firmware for its UEFI 2.70 and ACPI
+  6.3 (TARWIN-B0004).
+- `qemu/platform`: a stand-in for firmware that meets section 5.2's version
+  rows, for QEMU only and not part of tarboot. Firmware starts it; it reports
+  UEFI 2.10 and ACPI 6.5 and has firmware load and start tarboot
+  (`TARBOOT_PLATFORM_STANDIN=1` for `run.sh`; decision BO-066).
+- `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
+  boot set and boots it through the unchanged application, behind the
+  stand-in with Secure Boot enforcing, to the test kernel of
+  `../soc/qemu/kernel`. Passes when two boots reach `BOOT-TEST PASS` at
+  different placements. Needs `EDK2_CODE`, an `EDK2_VARS` that enforces
+  Secure Boot, `SECURE_BOOT_KEY` and `SECURE_BOOT_CERT` for a key in its
+  `db`, and an OpenSSL with ML-DSA (`OPENSSL`).
 
 Decisions BO-057 (the application, its trust material, CPU probing) and
 BO-058 (boot storage facts and the time signatures are checked at).

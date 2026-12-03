@@ -179,6 +179,32 @@ public struct Smmuv3Unit {
     }
   }
 
+  /// The boot fence of a unit firmware left disabled: make it abort every
+  /// untranslated transaction, so no requester reaches memory between here
+  /// and `start`. Reset leaves a unit bypassing, which `start` refuses.
+  /// Only an idle unit is fenced (translation, queues and interrupts off, no
+  /// latched global error); a unit already aborting is left untouched. The
+  /// other bypass attributes keep their reset values. False means the unit
+  /// was in use or did not take the update: keep every requester's bus
+  /// mastering off and do not start it.
+  public static func abortUntranslated<R: Smmuv3Registers & ~Copyable>(registers r: inout R)
+    -> Bool
+  {
+    let before = r.read32(Reg.gbpa)
+    guard before != .max, before & (1 << 31) == 0, r.read32(Reg.cr0) == 0,
+      r.read32(Reg.cr0Ack) == 0, r.read32(Reg.irqCtrl) == 0, r.read32(Reg.irqCtrlAck) == 0,
+      r.read32(Reg.gerror) == r.read32(Reg.gerrorN)
+    else { return false }
+    if before & (1 << 20) != 0 { return true }
+    let wanted = before | 1 << 20
+    r.write32(Reg.gbpa, wanted | 1 << 31)
+    while true {
+      let now = r.read32(Reg.gbpa)
+      if now == wanted { return r.read32(Reg.cr0) == 0 }
+      if now == .max || now & (1 << 31) == 0 || r.expired() { return false }
+    }
+  }
+
   /// Cold start only. The unit must be disabled with untranslated traffic
   /// aborted and no latched global error; an active or bypassing unit is
   /// never taken over. On failure keep every requester blocked: the abort

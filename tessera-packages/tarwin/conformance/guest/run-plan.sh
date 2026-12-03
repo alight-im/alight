@@ -14,6 +14,9 @@
 #
 # TARWIN_GUEST_ARCHS names the machines to run, for a plan whose cases exist
 # on some architectures only; without it every accepted architecture runs.
+# TARWIN_QEMU_HARDWARE is extra QEMU options for a plan whose cases need
+# hardware the plain boards lack (an IOMMU, PCI devices), given to every
+# machine of the run.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 [ $# -ge 2 ] || { echo "usage: run-plan.sh <label> <case-key>..." >&2; exit 2; }
@@ -51,6 +54,7 @@ for arch in $archs; do
     nice -n 10 timeout "${TARWIN_QEMU_TIMEOUT_SECONDS:-900}" "$qemu" $machine \
         -smp "${TARWIN_QEMU_SMP:-4}" -m "${TARWIN_QEMU_MEMORY_MIB:-512}" \
         -display none -nodefaults -monitor none -no-reboot \
+        ${TARWIN_QEMU_HARDWARE:-} \
         -kernel "$work/check.$arch.elf" \
         -fw_cfg "name=opt/tarwin/collection,string=$collection" \
         -fw_cfg "name=opt/tarwin/plan,file=$work/plan.tsv" \
