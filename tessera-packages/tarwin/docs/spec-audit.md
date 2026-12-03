@@ -764,6 +764,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tessera/build/tarwin-hosted/Sources/TarwindKernel/LaunchImage.swift`),
   the W1 bootstrap (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ProcessImages.swift`)
   and the execution probe above.
+  Since LD-127 the part of `prepareProcess` that is the loader's and the
+  protected data's is written once for a native kernel, allocation-free:
+  `tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel/ImageInstance.swift`
+  (`makeExecutable`, `codePageFault`, `unloadInstance`, `prepareProcess`,
+  `discardProcess`) over the memory-manager boundary `ImageInstanceMemory`;
+  tests `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageInstanceTests.swift`.
+  No kernel composition conforms its address space to
+  `ImageInstanceMemory` or calls these yet.
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
   role yet; the hosted loader still carries its own sealed-code model
   (`HostedImageCache.entry` in
@@ -3843,7 +3851,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-security/tests/SecurityExecutionProbe` (alias on aarch64, x64
   and rv64; key on x64). Arm permission overlays are not used: the
   aarch64 package keeps POE off. No kernel image builds a port. Also,
-  no process-creation path calls `recordProcess`, and the hosted kernel
+  no process-creation path calls `recordProcess` or
+  `KernelProtectedData.prepareProcess` (LD-127), and the hosted kernel
   (`tessera/build/tarwin-hosted`) does not construct the protected data
   and still uses `HostedImageLoader(space:cache:)`, which maps verified
   segments without it.
