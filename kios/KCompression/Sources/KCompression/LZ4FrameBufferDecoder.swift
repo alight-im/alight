@@ -85,13 +85,19 @@ enum LZ4FrameBufferDecoder {
                     guard src < sourceEnd else { return false }
                 }
             }
-            guard sourceEnd - src >= literals else { return false }
-            if destinationEnd - dst < literals {
-                (destination + dst).update(from: source + src, count: destinationEnd - dst)
-                dst = destinationEnd
-                return true
+            if literals < 15, sourceEnd - src >= 16, destinationEnd - dst >= 16 {
+                // A short run with 16 readable and 16 writable bytes is one 16-byte copy. The bytes
+                // past the run are overwritten by what follows or lie beyond the reported size.
+                copy16(from: source + src, to: destination + dst)
+            } else {
+                guard sourceEnd - src >= literals else { return false }
+                if destinationEnd - dst < literals {
+                    (destination + dst).update(from: source + src, count: destinationEnd - dst)
+                    dst = destinationEnd
+                    return true
+                }
+                (destination + dst).update(from: source + src, count: literals)
             }
-            (destination + dst).update(from: source + src, count: literals)
             src += literals
             dst += literals
             if src >= sourceEnd { return true }
@@ -110,12 +116,51 @@ enum LZ4FrameBufferDecoder {
                     guard src < sourceEnd else { return false }
                 }
             }
-            let match = dst - offset
-            let copied = Swift.min(matchLength, destinationEnd - dst)
-            for index in 0..<copied { destination[dst + index] = destination[match + index] }
+            let room = destinationEnd - dst
+            let copied = Swift.min(matchLength, room)
+            copyMatch(from: destination + (dst - offset), to: destination + dst, offset: offset, count: copied, room: room)
             dst += copied
             if copied < matchLength { return true }
             if src >= sourceEnd { return true }
         }
+    }
+
+    /// Copies `count` bytes of a match that starts `offset` bytes before `target`, as a
+    /// byte-by-byte forward copy would. `room` is the writable space at `target`.
+    ///
+    /// A match at least 16 bytes back is copied in 16-byte steps when the last step fits in
+    /// `room`; the bytes past `count` are overwritten by what follows or lie beyond the reported
+    /// size. Any other match is copied exactly: each pass copies the bytes already known, which
+    /// doubles the repeating span.
+    @inline(__always)
+    private static func copyMatch(
+        from match: UnsafeMutablePointer<UInt8>, to target: UnsafeMutablePointer<UInt8>, offset: Int, count: Int, room: Int
+    ) {
+        if offset >= 16, room - count >= 15 {
+            var done = 0
+            repeat {
+                copy16(from: match + done, to: target + done)
+                done += 16
+            } while done < count
+            return
+        }
+        if offset == 1 {
+            target.update(repeating: match.pointee, count: count)
+            return
+        }
+        var done = 0
+        while done < count {
+            let step = Swift.min(offset + done, count - done)
+            (target + done).update(from: match, count: step)
+            done += step
+        }
+    }
+
+    @inline(__always)
+    private static func copy16(from source: UnsafePointer<UInt8>, to destination: UnsafeMutablePointer<UInt8>) {
+        let low = UnsafeRawPointer(source).loadUnaligned(as: UInt64.self)
+        let high = UnsafeRawPointer(source).loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+        UnsafeMutableRawPointer(destination).storeBytes(of: low, as: UInt64.self)
+        UnsafeMutableRawPointer(destination).storeBytes(of: high, toByteOffset: 8, as: UInt64.self)
     }
 }

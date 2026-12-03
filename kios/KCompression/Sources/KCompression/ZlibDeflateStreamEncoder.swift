@@ -5,14 +5,17 @@
 /// `Z_FINISH` on every later call — and ends the stream with `deflateEnd` on
 /// `Z_STREAM_END`.
 ///
-/// This class is that `deflate()` as a resumable state machine: the lazy
+/// This type is that `deflate()` as a resumable state machine: the lazy
 /// matcher (`deflate_slow`), window filling and sliding, the pending output
 /// buffer and its partial draining (`flush_pending`), and the bookkeeping that
 /// decides when a call returns early. Blocks are built by `ZlibDeflateTrees`,
 /// the same tree code the buffer encoder uses; zlib's 16-bit bit buffer, which
 /// decides how many finished bytes are already visible in the pending buffer,
 /// is modelled on top of it (see `visibleEnd`).
-final class ZlibDeflateStreamEncoder {
+///
+/// It is a value type owned by its stream's state, so one call works on the
+/// window and hash chains directly.
+struct ZlibDeflateStreamEncoder {
     /// The outcome of one call, before the dispatcher's rule that a finalizing
     /// call that moves neither pointer is an error.
     enum Result {
@@ -92,7 +95,7 @@ final class ZlibDeflateStreamEncoder {
 
     /// One `compression_stream_process` call: consumes input into the
     /// window, writes what output is ready, and advances both buffers.
-    func process(availableIn: inout Int, nextIn: inout UnsafePointer<UInt8>, availableOut: inout Int,
+    mutating func process(availableIn: inout Int, nextIn: inout UnsafePointer<UInt8>, availableOut: inout Int,
                  nextOut: inout UnsafeMutablePointer<UInt8>, finalize: Bool) -> Result {
         if finalize { finalizing = true }
         guard !ended else { return .error }
@@ -120,7 +123,7 @@ final class ZlibDeflateStreamEncoder {
 
     /// zlib's `deflate()` for a raw stream; true on `Z_STREAM_END`. Its
     /// `Z_BUF_ERROR` returns are successes for the wrapper and return false.
-    private func deflate(finish: Bool) -> Bool {
+    private mutating func deflate(finish: Bool) -> Bool {
         let flush = finish ? 4 : 0
         if outputAvailable == 0 { return false }
         let oldFlush = lastFlush
@@ -162,7 +165,7 @@ final class ZlibDeflateStreamEncoder {
 
     /// zlib's `flush_pending`: copies what fits, and rewinds the buffer once
     /// it has been delivered entirely.
-    private func flushPending() {
+    private mutating func flushPending() {
         let count = min(pendingCount, outputAvailable)
         guard count > 0, let destination = output else { return }
         trees.output.withUnsafeBufferPointer { bytes in
@@ -180,7 +183,7 @@ final class ZlibDeflateStreamEncoder {
     }
 
     /// zlib's FLUSH_BLOCK_ONLY: ends the block at `stringStart` and drains.
-    private func flushBlockOnly(last: Bool) {
+    private mutating func flushBlockOnly(last: Bool) {
         let stored: ArraySlice<UInt8>? = blockStart >= 0 ? window[blockStart..<stringStart] : nil
         let countBefore = trees.output.count
         let bitsBefore = trees.pendingBits
@@ -201,12 +204,12 @@ final class ZlibDeflateStreamEncoder {
 
     // MARK: Window
 
-    private func updateHash(_ byte: UInt8) {
+    private mutating func updateHash(_ byte: UInt8) {
         hash = ((hash << Self.hashShift) ^ Int(byte)) & Self.hashMask
     }
 
     /// Inserts the string at `position`, returning the previous head.
-    private func insertString(_ position: Int) -> Int {
+    private mutating func insertString(_ position: Int) -> Int {
         updateHash(window[position + Self.minMatch - 1])
         let match = head[hash]
         previous[position & Self.windowMask] = match
@@ -214,7 +217,7 @@ final class ZlibDeflateStreamEncoder {
         return match
     }
 
-    private func slideHash() {
+    private mutating func slideHash() {
         for index in head.indices { head[index] = head[index] >= Self.windowSize ? head[index] - Self.windowSize : 0 }
         for index in previous.indices {
             previous[index] = previous[index] >= Self.windowSize ? previous[index] - Self.windowSize : 0
@@ -222,7 +225,7 @@ final class ZlibDeflateStreamEncoder {
     }
 
     /// zlib's `read_buf`: moves up to `limit` input bytes to `position`.
-    private func readInput(into position: Int, limit: Int) -> Int {
+    private mutating func readInput(into position: Int, limit: Int) -> Int {
         let count = min(inputAvailable, limit)
         guard count > 0, let source = input else { return 0 }
         window.withUnsafeMutableBufferPointer { buffer in
@@ -234,7 +237,7 @@ final class ZlibDeflateStreamEncoder {
     }
 
     /// zlib 1.2.5's `fill_window`.
-    private func fillWindow() {
+    private mutating func fillWindow() {
         let size = Self.windowSize
         repeat {
             var more = 2 * size - lookahead - stringStart
@@ -270,50 +273,19 @@ final class ZlibDeflateStreamEncoder {
         }
     }
 
-    private func longestMatch(_ start: Int) -> Int {
-        var chain = Self.maxChain
-        let scanStart = stringStart
-        var bestLength = previousLength
-        var nice = Self.niceLength
-        let limit = stringStart > Self.maxDistance ? stringStart - Self.maxDistance : 0
-        let scanEndLimit = scanStart + Self.maxMatch
-        var scanEnd1 = window[scanStart + bestLength - 1]
-        var scanEnd = window[scanStart + bestLength]
-        if previousLength >= Self.goodLength { chain >>= 2 }
-        if nice > lookahead { nice = lookahead }
-        var candidate = start
-        repeat {
-            let match = candidate
-            if window[match + bestLength] == scanEnd, window[match + bestLength - 1] == scanEnd1,
-               window[match] == window[scanStart], window[match + 1] == window[scanStart + 1]
-            {
-                var scan = scanStart + 2
-                var other = match + 2
-                repeat {
-                    scan += 1
-                    other += 1
-                } while window[scan] == window[other] && scan < scanEndLimit
-                let length = Self.maxMatch - (scanEndLimit - scan)
-                if length > bestLength {
-                    matchStart = candidate
-                    bestLength = length
-                    if length >= nice { break }
-                    scanEnd1 = window[scanStart + bestLength - 1]
-                    scanEnd = window[scanStart + bestLength]
-                }
-            }
-            candidate = previous[candidate & Self.windowMask]
-            if candidate <= limit { break }
-            chain -= 1
-        } while chain != 0
-        return min(bestLength, lookahead)
+    private mutating func longestMatch(_ start: Int) -> Int {
+        let (length, position) = ZlibLongestMatch.find(
+            window: window, previous: previous, start: start, scanStart: stringStart, previousLength: previousLength,
+            lookahead: lookahead, maxChain: Self.maxChain, goodLength: Self.goodLength, niceLength: Self.niceLength)
+        if let position { matchStart = position }
+        return length
     }
 
     // MARK: deflate_slow
 
     /// zlib 1.2.5's lazy matcher, returning early when it needs input (no
     /// FINALIZE yet) or the output buffer fills after a block.
-    private func deflateSlow(finish: Bool) -> BlockState {
+    private mutating func deflateSlow(finish: Bool) -> BlockState {
         while true {
             if lookahead < Self.minLookahead {
                 fillWindow()

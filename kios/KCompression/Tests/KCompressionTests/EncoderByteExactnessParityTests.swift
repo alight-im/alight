@@ -84,6 +84,7 @@ final class EncoderByteExactnessParityTests: XCTestCase {
     func testEncoderExactnessSummary() {
         let inputs = Self.inputs()
         for algorithm in Self.algorithms {
+            if algorithm.name.hasPrefix("lzraven"), !EncodingParityTests.hostEncodesLZRaven { continue }
             var exact = 0
             var mismatches = [String]()
             for (name, input) in inputs {

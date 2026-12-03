@@ -258,30 +258,28 @@ enum LZBitmapBufferDecoder {
             let masks = scratch + LZBitmapBufferDecoder.nibbleArea
             var literal = 15, distanceCursor = distancesAt, distance = 8, row = 0, position = start
 
-            func readDistance(size: UInt8) {
-                switch size {
-                case 1:
-                    distance = Int(block[distanceCursor])
-                    distanceCursor += 1
-                case 2:
-                    distance = Int(block[distanceCursor]) | Int(block[distanceCursor + 1]) << 8
-                    distanceCursor += 2
-                default:
-                    break
-                }
-            }
-
             if position + 64 <= target, slotsAt >= 63 {
                 repeat {
                     for _ in 0..<8 {
-                        readDistance(size: sizes[row])
+                        let size = Int(sizes[row])
+                        if size != 0 {
+                            distance = size == 1 ? Int(block[distanceCursor]) : Int(block[distanceCursor]) | Int(block[distanceCursor + 1]) << 8
+                            distanceCursor += size
+                        }
                         let mask = masks[row]
                         let back = position >= distance ? position - distance : 0
                         var bytes = UInt64(littleEndian: UnsafeRawPointer(destination + back).loadUnaligned(as: UInt64.self))
-                        for bit in 0..<8 where mask >> bit & 1 != 0 {
-                            let shift = UInt64(8 * bit)
-                            bytes = bytes & ~(0xFF << shift) | UInt64(block[literal]) << shift
-                            literal += 1
+                        if mask == 0xFF {
+                            bytes = UInt64(littleEndian: UnsafeRawPointer(block + literal).loadUnaligned(as: UInt64.self))
+                            literal += 8
+                        } else if mask != 0 {
+                            var pending = mask
+                            repeat {
+                                let shift = UInt64(8 * pending.trailingZeroBitCount)
+                                bytes = bytes & ~(0xFF << shift) | UInt64(block[literal]) << shift
+                                literal += 1
+                                pending &= pending &- 1
+                            } while pending != 0
                         }
                         UnsafeMutableRawPointer(destination + position).storeBytes(of: bytes.littleEndian, as: UInt64.self)
                         position += 8
@@ -292,7 +290,11 @@ enum LZBitmapBufferDecoder {
 
             while position < target {
                 guard distanceCursor <= slotsAt, literal <= slotsAt else { return false }
-                readDistance(size: sizes[row])
+                let size = Int(sizes[row])
+                if size != 0 {
+                    distance = size == 1 ? Int(block[distanceCursor]) : Int(block[distanceCursor]) | Int(block[distanceCursor + 1]) << 8
+                    distanceCursor += size
+                }
                 let mask = masks[row]
                 guard position >= distance || mask == 0xFF else { return false }
                 for bit in 0..<8 {
