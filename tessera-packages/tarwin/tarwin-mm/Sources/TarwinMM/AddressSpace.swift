@@ -1311,6 +1311,43 @@ public struct UserAddressSpace: ~Copyable {
       object: mappings[i].object)
   }
 
+  /// Whether `address` lies in a guard extent of a live mapping, and on
+  /// which side. Guards are unmapped by construction (§13.4.2), so a guard
+  /// hit is exactly: no mapping contains the address, and it is within
+  /// `guardAfter` bytes above the nearest mapping below it or within
+  /// `guardBefore` bytes below the nearest mapping above it. One descent of
+  /// the base-address AVL finds both neighbours; unrelated mappings are never
+  /// visited. The returned base names the guarded mapping so the thread layer
+  /// can tell a stack guard from an allocator-span guard.
+  public borrowing func guardRegion(
+    containing address: UInt64, descentSteps: UnsafeMutablePointer<Int>? = nil
+  ) -> (mappingBase: UInt64, below: Bool)? {
+    var slot = index.pointee.treeRoot
+    var floor = -1
+    var ceiling = -1
+    while slot >= 0 {
+      descentSteps?.pointee += 1
+      if address < mappings[slot].base {
+        ceiling = slot
+        slot = mappings[slot].indexLeft
+      } else {
+        floor = slot
+        slot = mappings[slot].indexRight
+      }
+    }
+    if floor >= 0 {
+      let end = mappings[floor].base + mappings[floor].size
+      if address < end { return nil }
+      if address - end < mappings[floor].guardAfter {
+        return (mappings[floor].base, false)
+      }
+    }
+    if ceiling >= 0, mappings[ceiling].base - address <= mappings[ceiling].guardBefore {
+      return (mappings[ceiling].base, true)
+    }
+    return nil
+  }
+
   /// Retire every mapping when its owning address space is torn down.
   public borrowing func drainMappings(_ visit: (MemoryObjectHandle, UInt64) -> Void) {
     index.pointee.lastDrainMappingVisits = 0

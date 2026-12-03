@@ -3,11 +3,13 @@ public struct WaitAddress {
   public internal(set) var offset: UInt32
 
   // width isn't part of the wake key: Sync.wake takes only an address.
+  @_semantics("tarwin.context.any")
   public func same(_ other: WaitAddress) -> Bool {
     return frame == other.frame && offset == other.offset
   }
 
   // Validate after translating and pinning the shared physical page.
+  @_semantics("tarwin.context.any")
   public func valid(_ pageBytes: UInt32, _ width: UInt32) -> Bool {
     if pageBytes != 4096 && pageBytes != 16384 { return false }
     if width != 4 && width != 8 { return false }
@@ -17,16 +19,19 @@ public struct WaitAddress {
   /// The 32-bit PI wait-word layout: low 31 bits hold the owner thread
   /// identifier and bit 31 is the waiters flag. The owner bits are meaningful
   /// whether or not the first waiter has already set the flag.
+  @_semantics("tarwin.context.any")
   public static func owner32(_ word: UInt64) -> UInt64? {
     guard word <= UInt64(UInt32.max) else { return nil }
     let owner = word & 0x7fff_ffff
     return owner == 0 ? nil : owner
   }
 
+  @_semantics("tarwin.context.any")
   public static func waiters32(_ word: UInt64) -> Bool {
     word <= UInt64(UInt32.max) && word & 0x8000_0000 != 0
   }
 
+  @_semantics("tarwin.context.any")
   public func bucketHash() -> UInt64 {
     // Mix the word offset into low bits even for a power-of-two bucket count.
     var h = frame ^ (UInt64(offset) &* 0x9E37_79B9_7F4A_7C15)
@@ -35,6 +40,7 @@ public struct WaitAddress {
     return h ^ (h >> 31)
   }
 
+  @_semantics("tarwin.context.any")
   public init(frame: UInt64, offset: UInt32) {
     self.frame = frame
     self.offset = offset
@@ -49,6 +55,7 @@ public struct AddressWait {
   public internal(set) var queued: Bool
   public internal(set) var owner: UInt64
 
+  @_semantics("tarwin.context.any")
   public mutating func arm(
     _ target: WaitAddress, _ pageBytes: UInt32, _ width: UInt32,
     _ observed: UInt64, _ expected: UInt64, _ ownerId: UInt64
@@ -63,6 +70,7 @@ public struct AddressWait {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func remove(_ from: WaitAddress) -> Bool {
     if !queued || !key.same(from) { return false }
     queued = false
@@ -71,6 +79,7 @@ public struct AddressWait {
   }
 
   // Caller holds both bucket locks in increasing index order.
+  @_semantics("tarwin.context.any")
   public mutating func requeue(
     _ from: WaitAddress, _ to: WaitAddress,
     _ pageBytes: UInt32, _ width: UInt32, _ newOwner: UInt64
@@ -82,6 +91,7 @@ public struct AddressWait {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public init(key: WaitAddress, queued: Bool, owner: UInt64) {
     self.key = key
     self.queued = queued

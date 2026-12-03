@@ -13,6 +13,7 @@ let package = Package(
     .package(path: "../tarwin-time"),
     .package(path: "../tarwin-syscall"),
     .package(name: "TarwinProviders", path: "../tarwin-syscall/providers"),
+    .package(path: "../tarwin-trace"),
   ],
   targets: [
     .target(
@@ -33,6 +34,7 @@ let package = Package(
         "TarwinPower", "TarwinPowerCalls",
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
       ],
       path: "tests/TarwinPowerCallsTests"),
     .testTarget(

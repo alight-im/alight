@@ -12,8 +12,13 @@ public enum SchedulerEvent: Equatable, Sendable {
   /// The machine context on `cpu` changed from `from` to `to`. `charging`
   /// owns the scheduling context `to` runs on; it differs from `to` only
   /// while a server executes on a donated context (section 12.5), and is
-  /// zero when the CPU enters idle.
-  case contextSwitch(cpu: UInt64, from: UInt64, to: UInt64, charging: UInt64, at: UInt64)
+  /// zero when the CPU enters idle. `fromRunnable` says whether `from` left
+  /// the CPU still runnable on this queue (preempted or yielded) rather than
+  /// blocked, suspended, removed or exported: the time such a thread then
+  /// waits is the steal time of a virtual CPU it carries (section 23.7),
+  /// which ends at the switch that names it as `to`. It is false for idle.
+  case contextSwitch(
+    cpu: UInt64, from: UInt64, fromRunnable: Bool, to: UInt64, charging: UInt64, at: UInt64)
   /// `thread` became runnable on `cpu`. Reported before any switch the
   /// wake-up causes, so latency is the distance between the two events.
   case wakeUp(cpu: UInt64, thread: UInt64, at: UInt64)

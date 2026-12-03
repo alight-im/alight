@@ -13,3 +13,7 @@ frame tarwin_rv64_sret_frame 0
 # per-CPU exception stack, whose top is checked to be aligned; a nested one
 # below the interrupted sp, where the alignment costs at most 15 more bytes.
 frame tarwin_rv64_trap_entry 576
+# Guest entry allocates one 160-byte frame, parks sp in sscratch while the
+# guest runs and takes it back in the exit vector, so the exchange is not a
+# change of depth.
+frame tarwin_rv64_guest_run 160

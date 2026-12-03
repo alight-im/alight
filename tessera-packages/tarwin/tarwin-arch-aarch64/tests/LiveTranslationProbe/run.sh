@@ -18,13 +18,13 @@ clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
 
 # The image's text is mapped as guarded pages, so every indirect-branch
-# target needs its landing pad: -mbranch-protection=bti.
+# target needs its landing pad: -mbranch-protection=standard.
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
   nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
-    -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=bti \
+    -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
     -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
     -module-name "$module" "$@" -c -o "$out/$module.o"
 }

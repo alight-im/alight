@@ -14,6 +14,7 @@ public struct MutexWaiter {
   /// The waiter array therefore carries both nodes and heap storage without an
   /// allocation or a second fixed array at the composition boundary.
   fileprivate var heapSlot = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -22,6 +23,7 @@ public struct MutexQueueState {
   fileprivate var tail = -1
   fileprivate var freeHead = -1
   fileprivate var heapCount = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -68,14 +70,19 @@ public struct KernelMutex: ~Copyable {
   private let inheritedContext = Atomic<UInt64>(0)
   private let inheritedPrecedence = Atomic<UInt32>(0)
   private let gate = KernelSpinLock()
-  private let waiters: UnsafeMutableBufferPointer<MutexWaiter>
-  private let queue: UnsafeMutablePointer<MutexQueueState>
+  private let waiters: PinnedSlab<MutexWaiter>
+  private let queue: PinnedCell<MutexQueueState>
 
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the storage is initialized, pinned and reached only through this value
+  // for as long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     waiters: UnsafeMutableBufferPointer<MutexWaiter>,
     state: UnsafeMutablePointer<MutexQueueState>
   ) {
-    guard !waiters.isEmpty else { return nil }
+    guard let waiters = unsafe PinnedSlab(waiters) else { return nil }
+    let state = unsafe PinnedCell(state)
     state.pointee = MutexQueueState()
     state.pointee.freeHead = 0
     for i in waiters.indices {
@@ -86,6 +93,7 @@ public struct KernelMutex: ~Copyable {
     self.queue = state
   }
 
+  @_semantics("tarwin.context.any")
   public static func adaptiveSpinLimit(ownerRunning: Bool) -> Int {
     ownerRunning ? 64 : 0
   }
@@ -95,10 +103,12 @@ public struct KernelMutex: ~Copyable {
   /// bit; thread identifiers live above bit 31, so no flag aliases one.
   private static let publishing: UInt64 = 2
 
+  @_semantics("tarwin.context.any")
   private static func word(_ thread: UInt64, publishing: Bool = false) -> UInt64 {
     1 | (thread << 32) | (publishing ? Self.publishing : 0)
   }
 
+  @_semantics("tarwin.context.any")
   private func owner() -> UInt64 {
     ownerWord.load(ordering: .acquiring) >> 32
   }
@@ -107,10 +117,12 @@ public struct KernelMutex: ~Copyable {
   /// acquisition completes before `lock` returns, while unlock holds the gate.
   /// A slow-path waiter or scheduler snapshot therefore finishes the short
   /// bounded spin rather than reading a half-published owner.
+  @_semantics("tarwin.context.any")
   private func waitForPublication() {
     while ownerWord.load(ordering: .acquiring) & Self.publishing != 0 {}
   }
 
+  @_semantics("tarwin.context.any")
   private func tryAcquire(thread: UInt64, context: UInt64, precedence: UInt32) -> Bool {
     guard ownerWord.compareExchange(
       expected: 0, desired: Self.word(thread, publishing: true),
@@ -124,6 +136,7 @@ public struct KernelMutex: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func lock(
     thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool
   ) -> MutexAcquireResult {
@@ -167,6 +180,7 @@ public struct KernelMutex: ~Copyable {
     return .queued(MutexTicket(slot: slot, serial: waiters[slot].serial), donation: donation)
   }
 
+  @_semantics("tarwin.context.any")
   private func takeFreeSlot() -> Int? {
     let slot = queue.pointee.freeHead
     guard slot != -1 else { return nil }
@@ -175,6 +189,7 @@ public struct KernelMutex: ~Copyable {
     return slot
   }
 
+  @_semantics("tarwin.context.any")
   private func retireSlot(_ slot: Int) {
     let serial = waiters[slot].serial
     // This entry may simultaneously carry heap-array position `slot`; that
@@ -188,6 +203,7 @@ public struct KernelMutex: ~Copyable {
     queue.pointee.freeHead = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func append(_ slot: Int) {
     let previous = queue.pointee.tail
     waiters[slot].previous = previous
@@ -196,10 +212,12 @@ public struct KernelMutex: ~Copyable {
     queue.pointee.tail = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func heapHigher(_ first: Int, _ second: Int) -> Bool {
     waiters[first].precedence > waiters[second].precedence
   }
 
+  @_semantics("tarwin.context.any")
   private func heapSwap(_ first: Int, _ second: Int) {
     let firstSlot = waiters[first].heapSlot
     let secondSlot = waiters[second].heapSlot
@@ -209,6 +227,7 @@ public struct KernelMutex: ~Copyable {
     waiters[secondSlot].heapIndex = first
   }
 
+  @_semantics("tarwin.context.any")
   private func heapSiftUp(_ position: Int) {
     var child = position
     while child > 0 {
@@ -219,6 +238,7 @@ public struct KernelMutex: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func heapSiftDown(_ position: Int) {
     var parent = position
     while true {
@@ -238,6 +258,7 @@ public struct KernelMutex: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func heapInsert(_ slot: Int) {
     let position = queue.pointee.heapCount
     queue.pointee.heapCount += 1
@@ -246,6 +267,7 @@ public struct KernelMutex: ~Copyable {
     heapSiftUp(position)
   }
 
+  @_semantics("tarwin.context.any")
   private func heapRemove(_ slot: Int) {
     let position = waiters[slot].heapIndex
     guard position != -1 else { return }
@@ -267,6 +289,7 @@ public struct KernelMutex: ~Copyable {
     waiters[slot].heapIndex = -1
   }
 
+  @_semantics("tarwin.context.any")
   private func unlink(_ slot: Int) -> (thread: UInt64, context: UInt64, precedence: UInt32, serial: UInt64)? {
     guard waiters.indices.contains(slot), waiters[slot].queued else { return nil }
     let previous = waiters[slot].previous
@@ -282,6 +305,7 @@ public struct KernelMutex: ~Copyable {
     return found
   }
 
+  @_semantics("tarwin.context.any")
   private func recomputeInheritedLocked() {
     var precedence = ownerBasePrecedence.load(ordering: .acquiring)
     var context = ownerBaseContext.load(ordering: .acquiring)
@@ -297,6 +321,7 @@ public struct KernelMutex: ~Copyable {
   }
 
   /// Stale tickets fail without disturbing a later use of the same slot.
+  @_semantics("tarwin.context.any")
   public borrowing func cancel(_ ticket: MutexTicket) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
@@ -310,6 +335,7 @@ public struct KernelMutex: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func unlock(thread: UInt64) -> MutexUnlockResult {
     gate.lock()
     defer { gate.unlock() }
@@ -337,10 +363,12 @@ public struct KernelMutex: ~Copyable {
     return .handedOff(handoff)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func currentOwner() -> UInt64 {
     owner()
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func currentInheritedContext() -> UInt64 {
     gate.lock()
     defer { gate.unlock() }
@@ -350,6 +378,7 @@ public struct KernelMutex: ~Copyable {
 
   /// Snapshot of the precedence currently inherited by the owner. Waiter
   /// cancellation recomputes this value before the scheduler applies it.
+  @_semantics("tarwin.context.any")
   public borrowing func currentInheritedPrecedence() -> UInt32 {
     gate.lock()
     defer { gate.unlock() }

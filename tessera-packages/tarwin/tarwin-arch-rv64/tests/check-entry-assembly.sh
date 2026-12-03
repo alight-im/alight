@@ -42,6 +42,7 @@ for symbol in \
   tarwin_rv64_sfence_vma \
   tarwin_rv64_sinval_vma \
   tarwin_rv64_hfence_gvma \
+  tarwin_rv64_guest_run \
   tarwin_rv64_write_satp \
   tarwin_rv64_write_stvec \
   tarwin_rv64_install_percpu_base \

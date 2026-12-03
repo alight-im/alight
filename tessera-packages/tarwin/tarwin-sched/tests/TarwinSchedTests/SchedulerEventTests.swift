@@ -28,7 +28,7 @@ final class SchedulerEventTests: XCTestCase {
     XCTAssertEqual(heart.wake(1, now: 5), .leftIdle(to: 1))
     XCTAssertEqual(machine.events, [
       .wakeUp(cpu: 7, thread: 1, at: 5),
-      .contextSwitch(cpu: 7, from: 0, to: 1, charging: 1, at: 5),
+      .contextSwitch(cpu: 7, from: 0, fromRunnable: false, to: 1, charging: 1, at: 5),
     ])
 
     // A wake-up that does not win the CPU is still a wake-up, with no switch.
@@ -40,8 +40,8 @@ final class SchedulerEventTests: XCTestCase {
     XCTAssertEqual(heart.blockRunning(now: 9), .switched(from: 1, to: 2))
     XCTAssertEqual(heart.blockRunning(now: 12), .enteredIdle(from: 2))
     XCTAssertEqual(machine.events, [
-      .contextSwitch(cpu: 7, from: 1, to: 2, charging: 2, at: 9),
-      .contextSwitch(cpu: 7, from: 2, to: 0, charging: 0, at: 12),
+      .contextSwitch(cpu: 7, from: 1, fromRunnable: false, to: 2, charging: 2, at: 9),
+      .contextSwitch(cpu: 7, from: 2, fromRunnable: false, to: 0, charging: 0, at: 12),
     ])
 
     // Refused operations change nothing and report nothing.
@@ -49,6 +49,36 @@ final class SchedulerEventTests: XCTestCase {
     XCTAssertNil(heart.wake(99, now: 13))
     XCTAssertEqual(heart.dispatch(now: 14), .remainedIdle)
     XCTAssertTrue(machine.events.isEmpty)
+  }
+
+  /// Section 23.7 steal time: a switch says whether the thread it takes off
+  /// the CPU is still waiting for one. Only preemption and yielding leave it
+  /// runnable; blocking and removal do not.
+  func testSwitchSaysWhetherTheOutgoingThreadStaysRunnable() {
+    let machine = EventMachine()
+    var heart = SchedulerHeart(now: 0, identity: 3, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 3, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    machine.events.removeAll()
+
+    // Preempted by a higher class: thread 2 keeps waiting for the CPU.
+    XCTAssertEqual(heart.wake(1, now: 1), .switched(from: 2, to: 1))
+    // Blocking: thread 1 no longer wants the CPU.
+    XCTAssertEqual(heart.blockRunning(now: 2), .switched(from: 1, to: 2))
+    // Yielding to an equal-class thread: thread 2 keeps waiting.
+    XCTAssertEqual(heart.wake(3, now: 3), .unchanged(thread: 2))
+    XCTAssertEqual(heart.dispatch(now: 4, yield: true), .switched(from: 2, to: 3))
+    // Removal of the running thread: it is gone, not waiting.
+    XCTAssertEqual(heart.remove(3, now: 5), .switched(from: 3, to: 2))
+    XCTAssertEqual(heart.remove(2, now: 6), .enteredIdle(from: 2))
+
+    let switches = machine.events.compactMap { event -> [UInt64]? in
+      guard case .contextSwitch(_, let from, let runnable, let to, _, _) = event else { return nil }
+      return [from, runnable ? 1 : 0, to]
+    }
+    XCTAssertEqual(switches, [[2, 1, 1], [1, 0, 2], [2, 1, 3], [3, 0, 2], [2, 0, 0]])
   }
 
   func testDonatedServiceSwitchNamesTheChargedCaller() throws {
@@ -64,8 +94,9 @@ final class SchedulerEventTests: XCTestCase {
     let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 10) { true })
     XCTAssertTrue(heart.reply(loan, now: 20) { true })
     XCTAssertEqual(machine.events, [
-      .contextSwitch(cpu: 1, from: 1, to: 2, charging: 1, at: 10),
-      .contextSwitch(cpu: 1, from: 2, to: 1, charging: 1, at: 20),
+      .contextSwitch(cpu: 1, from: 1, fromRunnable: false, to: 2, charging: 1, at: 10),
+      // The server replied and still has its own work, so it leaves runnable.
+      .contextSwitch(cpu: 1, from: 2, fromRunnable: true, to: 1, charging: 1, at: 20),
     ])
   }
 
@@ -85,7 +116,7 @@ final class SchedulerEventTests: XCTestCase {
       .leftIdle(to: 2))
     XCTAssertEqual(destinationMachine.events, [
       .migration(thread: 2, from: 1, to: 2, at: 10),
-      .contextSwitch(cpu: 2, from: 0, to: 2, charging: 2, at: 10),
+      .contextSwitch(cpu: 2, from: 0, fromRunnable: false, to: 2, charging: 2, at: 10),
     ])
     XCTAssertTrue(sourceMachine.events.isEmpty)
 
@@ -132,7 +163,7 @@ final class SchedulerEventTests: XCTestCase {
     XCTAssertEqual(fixture.heart(1).pointee.machine.recorded, [
       .migration(thread: 1, from: 1, to: 2, at: 100),
       .wakeUp(cpu: 2, thread: 1, at: 100),
-      .contextSwitch(cpu: 2, from: 0, to: 1, charging: 1, at: 100),
+      .contextSwitch(cpu: 2, from: 0, fromRunnable: false, to: 1, charging: 1, at: 100),
     ])
     XCTAssertTrue(fixture.heart(0).pointee.machine.recorded.isEmpty)
   }
@@ -151,7 +182,7 @@ final class SchedulerEventTests: XCTestCase {
     XCTAssertEqual(heart.wake(1, now: 2), .leftIdle(to: 1))
     XCTAssertEqual(machine.events, [
       .wakeUp(cpu: 4, thread: 1, at: 2),
-      .contextSwitch(cpu: 4, from: 0, to: 1, charging: 1, at: 2),
+      .contextSwitch(cpu: 4, from: 0, fromRunnable: false, to: 1, charging: 1, at: 2),
     ])
   }
 

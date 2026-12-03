@@ -3,8 +3,10 @@ import Synchronization
 public struct AddressBucket: ~Copyable {
   fileprivate let locked = Atomic<Bool>(false)
   fileprivate var first = -1, last = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 
+  @_semantics("tarwin.context.any")
   fileprivate borrowing func acquire() {
     while true {
       if !locked.load(ordering: .relaxed),
@@ -14,6 +16,7 @@ public struct AddressBucket: ~Copyable {
       }
     }
   }
+  @_semantics("tarwin.context.any")
   fileprivate borrowing func release() { locked.store(false, ordering: .releasing) }
 }
 
@@ -31,6 +34,7 @@ public struct AddressSleeper: ~Copyable {
   fileprivate let objectWakeSignals = Atomic<UInt32>(0)
   fileprivate var width: UInt8 = 0
   fileprivate var prev = -1, next = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -63,14 +67,20 @@ public enum AddressChange {
 /// donation) without sleeping, faulting or re-entering. Switch only after return
 /// and only if the ticket remains blocked: a concurrent wake may already win.
 public struct AddressQueue: ~Copyable {
-  private let buckets: UnsafeMutableBufferPointer<AddressBucket>
-  private let sleepers: UnsafeMutableBufferPointer<AddressSleeper>
+  private let buckets: PinnedSlab<AddressBucket>
+  private let sleepers: PinnedSlab<AddressSleeper>
   private let pageBytes: UInt32
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the storage is initialized, pinned and reached only through this value
+  // for as long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     buckets: UnsafeMutableBufferPointer<AddressBucket>,
     sleepers: UnsafeMutableBufferPointer<AddressSleeper>, pageBytes: UInt32
   ) {
-    guard !buckets.isEmpty, !sleepers.isEmpty, pageBytes == 4096 || pageBytes == 16384 else {
+    guard let buckets = unsafe PinnedSlab(buckets), let sleepers = unsafe PinnedSlab(sleepers),
+      pageBytes == 4096 || pageBytes == 16384
+    else {
       return nil
     }
     self.buckets = buckets
@@ -78,7 +88,9 @@ public struct AddressQueue: ~Copyable {
     self.pageBytes = pageBytes
   }
 
+  @_semantics("tarwin.context.any")
   private func bucket(_ key: WaitAddress) -> Int { Int(key.bucketHash() % UInt64(buckets.count)) }
+  @_semantics("tarwin.context.any")
   private func append(_ i: Int, _ b: Int) {
     let prev = buckets[b].last
     sleepers[i].prev = prev
@@ -86,6 +98,7 @@ public struct AddressQueue: ~Copyable {
     if prev == -1 { buckets[b].first = i } else { sleepers[prev].next = i }
     buckets[b].last = i
   }
+  @_semantics("tarwin.context.any")
   private func unlink(_ i: Int, _ b: Int) {
     let prev = sleepers[i].prev
     let next = sleepers[i].next
@@ -98,6 +111,7 @@ public struct AddressQueue: ~Copyable {
   /// load and now are sampled after taking the key lock, never before. A
   /// nonzero owner is accepted only when it is exactly the owner encoded in
   /// the live 32-bit PI word; callers cannot forge another thread's boost.
+  @_semantics("tarwin.context.any")
   public func arm(
     slot: Int, key: WaitAddress, width: UInt32, expected: UInt64,
     deadline: UInt64, owner: UInt64 = 0, load: () -> UInt64?,
@@ -142,6 +156,7 @@ public struct AddressQueue: ~Copyable {
   /// no expected word to match: any signal change is valid queueing behavior.
   /// If a matching bit is already asserted when the bucket lock is taken, the
   /// wait completes immediately rather than failing as a stale snapshot.
+  @_semantics("tarwin.context.any")
   public func armObject(
     slot: Int, key: WaitAddress, objectMask: UInt32,
     deadline: UInt64, load: () -> UInt64?,
@@ -196,6 +211,7 @@ public struct AddressQueue: ~Copyable {
   /// Remove a waiter that was appended but whose scheduler block event was
   /// never committed. This is not a ready/timeout/cancel completion and must
   /// not synthesize one.
+  @_semantics("tarwin.context.any")
   private func retractUnpublished(_ slot: Int, _ b: Int) {
     unlink(slot, b)
     sleepers[slot].objectMask = 0
@@ -203,6 +219,7 @@ public struct AddressQueue: ~Copyable {
     sleepers[slot].bucket.store(-1, ordering: .releasing)
   }
 
+  @_semantics("tarwin.context.any")
   private func ready(_ slot: Int, _ b: Int, _ reason: WaitEnd, _ change: (AddressChange) -> Void) {
     let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
     unlink(slot, b)
@@ -216,6 +233,7 @@ public struct AddressQueue: ~Copyable {
   /// Signal word frozen when `wakeObject` satisfied this exact ticket. A nil
   /// result means the ticket is stale or did not complete through object-signal
   /// publication; callers must not substitute a later, racier object sample.
+  @_semantics("tarwin.context.any")
   public func objectWakeSnapshot(_ ticket: SleepTicket) -> UInt32? {
     guard sleepers.indices.contains(ticket.slot) else { return nil }
     let snapshot = sleepers[ticket.slot].objectWakeSignals.load(ordering: .acquiring)
@@ -224,6 +242,7 @@ public struct AddressQueue: ~Copyable {
   }
 
   /// A stale timeout can neither remove a successor nor lose a requeued waiter.
+  @_semantics("tarwin.context.any")
   public func finish(_ ticket: SleepTicket, reason: WaitEnd, change: (AddressChange) -> Void)
     -> Bool
   {
@@ -243,6 +262,7 @@ public struct AddressQueue: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public func wake(_ key: WaitAddress, count: UInt32, change: (AddressChange) -> Void) -> UInt32? {
     guard key.valid(pageBytes, 4) else { return nil }
     let b = bucket(key)
@@ -256,6 +276,7 @@ public struct AddressQueue: ~Copyable {
   /// share Sync.wait's permission to complete spuriously, so a change in an
   /// unrelated signal bit must leave their tickets queued. Iteration follows
   /// the bucket's FIFO list, which is the objects' arming order.
+  @_semantics("tarwin.context.any")
   public func wakeObject(
     _ key: WaitAddress, signals: UInt32, change: (AddressChange) -> Void
   ) -> UInt32? {
@@ -277,6 +298,7 @@ public struct AddressQueue: ~Copyable {
     return woken
   }
 
+  @_semantics("tarwin.context.any")
   private func wakeLocked(
     _ key: WaitAddress, _ b: Int, _ limit: UInt32, _ change: (AddressChange) -> Void
   ) -> UInt32 {
@@ -300,6 +322,7 @@ public struct AddressQueue: ~Copyable {
   /// bucket order even for opposing requeues. Preserve FIFO at the target.
   /// `newOwner` is sampled lazily with both bucket locks held: it is the PI
   /// owner at the queueing decision, never a word value read before locking.
+  @_semantics("tarwin.context.any")
   public func requeue(
     from: WaitAddress, wake: UInt32, to: WaitAddress, move: UInt32,
     newOwner: () -> UInt64 = { 0 }, change: (AddressChange) -> Void
