@@ -81,6 +81,12 @@ the code it would run on hardware in its host tests:
   halt the other CPUs without waiting, first maskably, then non-maskably;
   `HostedWatchdog` is the platform watchdog, counting against the machine
   counter and recording a reset when it is not serviced in time.
+- Reset (sections 28.4 and 30.1): `reset(_:)` puts the machine in reset
+  for good and halts the other CPUs; a `HostedResetDomain` holds what
+  outlives it, a reserved memory region that a warm reset keeps and a cold
+  one zeroes, and the reset indication the next boot (a new machine on the
+  same domain) reads once. A watchdog expiry is such a reset.
+  `HostedPanicHardware` is the hardware half of `PanicPlatform`.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
@@ -99,7 +105,7 @@ the code it would run on hardware in its host tests:
   host can guarantee; memory tagging and shadow stacks are not offered.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
-`UserCopyPrimitive`, `PlatformWatchdog`) are matched member for member without importing them,
+`UserCopyPrimitive`, `PlatformWatchdog`, the hardware members of `PanicPlatform`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package. Choices
 the specification leaves open are rows `AH-001` onward in
 `../docs/decisions.md`.

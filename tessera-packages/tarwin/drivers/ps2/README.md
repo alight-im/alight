@@ -1,0 +1,38 @@
+# PS2Input
+
+The PC keyboard controller (8042) and the PS/2 keyboard and mouse behind
+it, presented to the input service as HID devices (DeviceKit.md 13.2:
+hardware that is not HID is translated to HID).
+
+- `I8042Controller` brings the controller up through its granted I/O ports
+  (`PS2PortBackend`), tests it, finds a keyboard or mouse on each port and
+  sets it reporting; `poll()` returns the bytes waiting, with their port,
+  when either port's interrupt fires.
+- `PS2HIDDriver` is one device: a `HIDInputDevice` over `PS2HIDTransport`
+  plus the decoder for its bytes. Keyboards use scan code set 2 untranslated
+  and report one bit per Keyboard/Keypad usage, so any number of held keys
+  is reported; lights are the HID output report. Mice report five buttons,
+  16-bit relative X and Y and a wheel; the wheel and five-button packet
+  forms are switched on when the mouse has them.
+- A device that announces itself again (plugged in, or reset by a brown-out)
+  is brought up again; held keys are released and lights put back. When it
+  is no longer the same kind, `received` says `.replaced`.
+- Power (DeviceKit.md 16): `suspend(wake:)` leaves the chosen ports' clocks
+  and interrupts on so a key or movement wakes the system, and switches the
+  others off; `resume()` keeps what the devices sent while waking, restores
+  a controller or device that lost its settings, and reports ports whose
+  device changed.
+
+Every wait on the hardware is bounded and no byte it sends can trap the
+driver.
+
+Not implemented: the multiplexed auxiliary port some laptops have (four
+pointing devices behind the second port), and vendor touchpad protocols
+(such touchpads work as plain mice).
+
+## Tests
+
+`swift test --filter PS2InputTests`. `DeviceTests` drive QEMU's own 8042,
+keyboard and mouse under the qtest accelerator and skip when
+`qemu-system-x86_64` (or `TARWIN_QEMU_X64`) has none; `FaultTests` and
+`MouseTests` need nothing. `testKeyCostStaysFlat` is the benchmark.

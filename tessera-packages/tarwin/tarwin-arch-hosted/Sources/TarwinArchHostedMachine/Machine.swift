@@ -151,13 +151,27 @@ public final class HostedMachine: @unchecked Sendable {
   let frameTable = HostedFrameTable()
   let memoryErrors = HostedMemoryErrorState()
   let exceptionTable = HostedExceptionTable()
+  /// What outlives this machine's reset: the reserved memory and the reset
+  /// indication the next boot reads.
+  public let resetDomain: HostedResetDomain
+  /// Nonzero once the machine has reset.
+  let resetState = KernelAtomicUInt32(0)
   func nextSpaceIdentity() -> UInt64 { spaceIdentities.wrappingAddAcquire(1).newValue }
 
-  /// Nil when the geometry is outside what the machine can represent.
-  public init?(cpuCount: Int, lineCount: Int = 0, counter: HostedCounterKind = .host) {
+  /// Nil when the geometry is outside what the machine can represent, or
+  /// when `resetDomain` still belongs to a machine that has not reset. A
+  /// machine given no domain has one of its own with no reserved memory.
+  public init?(
+    cpuCount: Int, lineCount: Int = 0, counter: HostedCounterKind = .host,
+    resetDomain: HostedResetDomain? = nil
+  ) {
     guard cpuCount > 0, cpuCount <= Self.maximumCPUCount,
       lineCount >= 0, lineCount <= Self.maximumLineCount
     else { return nil }
+    guard let domain = resetDomain ?? HostedResetDomain(reservedBytes: 0), domain.attach() else {
+      return nil
+    }
+    self.resetDomain = domain
     self.cpuCount = cpuCount
     self.lineCount = lineCount
     switch counter {
@@ -176,6 +190,7 @@ public final class HostedMachine: @unchecked Sendable {
   }
 
   deinit {
+    if resetState.loadSeqCst() == 0 { resetDomain.detach() }
     lines.deinitialize(count: max(lineCount, 1))
     lines.deallocate()
   }
@@ -259,15 +274,17 @@ public final class HostedMachine: @unchecked Sendable {
 
   /// Brings a CPU online on the calling host thread. The CPU starts with
   /// ordinary interrupts masked, as section 6.6 enters the kernel. False
-  /// when the index is invalid, the CPU is already online, or the thread
-  /// already executes for a CPU.
+  /// when the index is invalid, the CPU is already online, the thread
+  /// already executes for a CPU, or the machine has reset.
   public func enter(cpu index: Int) -> Bool {
     guard index >= 0, index < cpuCount else { return false }
     let record = hostedThreadRecord()
     guard record.cpu == nil else { return false }
     let cpu = cpus[index]
     cpu.monitor.lock()
-    guard !cpu.online else {
+    // Checked under the CPU's monitor: a reset that begins after this sees
+    // the CPU online and halts it.
+    guard !cpu.online, resetState.loadSeqCst() == 0 else {
       cpu.monitor.unlock()
       return false
     }
@@ -708,11 +725,40 @@ public final class HostedMachine: @unchecked Sendable {
   }
 
   /// Lets every stopped CPU continue and ends the stop. Only the CPU (or
-  /// thread) that stopped the machine may release it.
+  /// thread) that stopped the machine may release it, and not once the
+  /// machine has reset: those CPUs are let go by `powerOff`.
   @discardableResult
   public func releaseStopped() -> Bool {
     let identity = UInt64((current()?.index ?? cpuCount) + 1)
-    guard stopOwner.loadSeqCst() == identity else { return false }
+    guard stopOwner.loadSeqCst() == identity, resetState.loadSeqCst() == 0 else { return false }
+    releaseEveryStoppedCPU()
+    return true
+  }
+
+  /// True when the CPU has a host thread, stopped or not.
+  func hasThread(_ cpu: Int) -> Bool {
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    let target = cpus[cpu]
+    return target.monitor.withLock { target.online }
+  }
+
+  /// Posts the non-maskable stop to every online CPU but `excluded` and
+  /// returns without waiting. The reset's halt: it has no stopper.
+  func haltForReset(excluding excluded: HostedCPU?) {
+    for cpu in cpus where cpu !== excluded {
+      cpu.monitor.lock()
+      if cpu.online, !cpu.stopped {
+        cpu.nonMaskable.insert(Self.stopVector)
+        cpu.attention.storeSeqCst(1)
+        cpu.monitor.broadcast()
+      }
+      cpu.monitor.unlock()
+    }
+  }
+
+  /// Lets every parked CPU continue, withdraws stops not yet taken and
+  /// leaves the machine without a stopper.
+  func releaseEveryStoppedCPU() {
     for cpu in cpus {
       cpu.monitor.lock()
       if cpu.stopped {
@@ -731,7 +777,6 @@ public final class HostedMachine: @unchecked Sendable {
       cpu.monitor.unlock()
     }
     stopOwner.storeSeqCst(0)
-    return true
   }
 
   // MARK: Device lines (sections 18.1 and 18.2)
