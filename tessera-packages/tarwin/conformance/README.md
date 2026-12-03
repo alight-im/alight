@@ -132,13 +132,14 @@ cancellation and peer death) and eight cases of the
 Scheduling suite (fairness, precedence and starvation bounds, deadline
 admission and budgets, inheritance and donation, work intervals,
 heterogeneous placement, kernel floating-point brackets and lazy
-extended-vector state), the three Allocator cases and the seven Memory
-cases. `sh
+extended-vector state), the three Allocator cases, the seven Memory
+cases and three Probes cases. `sh
 conformance/check-limits-guest.sh`, `sh
 conformance/check-objects-ipc-guest.sh`, `sh
 conformance/check-scheduling-guest.sh`, `sh
-conformance/check-allocator-guest.sh` and `sh
-conformance/check-memory-guest.sh` build it, boot it on all three QEMU machines and score every capture with the
+conformance/check-allocator-guest.sh`, `sh
+conformance/check-memory-guest.sh` and `sh
+conformance/check-probes-guest.sh` build it, boot it on all three QEMU machines and score every capture with the
 adapter's parser and the controller's checker for each key. The cases drive
 the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for

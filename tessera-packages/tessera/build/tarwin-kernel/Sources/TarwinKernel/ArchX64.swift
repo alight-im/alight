@@ -209,6 +209,14 @@
     bootstrapAtPhysicalPlacement(handoff: handoff)
   }
 
+  /// Thread work the exception exit runs on the interrupted thread's stack.
+  /// Nothing in this composition requests any; a request found pending is
+  /// taken so the exit does not come back for it.
+  @_cdecl("tarwin_x64_thread_work")
+  public func threadWork(_ frameBase: UInt64, _ vector: UInt64) {
+    _ = unsafe x64TakeThreadWork()
+  }
+
   /// Every trap this composition can take is a kernel fault: no interrupt
   /// source is enabled and no user thread exists. Classify it the way the
   /// architecture package defines and resume only an expected copy fault.
