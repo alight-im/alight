@@ -1,0 +1,30 @@
+# System calls the conformance guest executes on aarch64, x64 and rv64 (see README.md).
+# key, call number, symbol. Written by `check-syscalls-guest.sh --record`; do not edit by hand.
+syscall.valid-index	25	eventCreate
+syscall.valid-index	26	eventPairCreate
+syscall.valid-index	44	handleClose
+syscall.valid-index	45	handleCloseMany
+syscall.valid-index	46	handleDuplicate
+syscall.valid-index	47	handleInfo
+syscall.valid-index	48	handleReplace
+syscall.valid-index	79	objectSignal
+syscall.valid-index	88	processCurrent
+syscall.valid-index	105	syncRequeue
+syscall.valid-index	106	syncWait32
+syscall.valid-index	107	syncWait64
+syscall.valid-index	108	syncWake
+syscall.valid-index	65538	objectWait
+syscall.invalid-index	25	eventCreate
+syscall.invalid-index	26	eventPairCreate
+syscall.invalid-index	44	handleClose
+syscall.invalid-index	45	handleCloseMany
+syscall.invalid-index	46	handleDuplicate
+syscall.invalid-index	47	handleInfo
+syscall.invalid-index	48	handleReplace
+syscall.invalid-index	79	objectSignal
+syscall.invalid-index	88	processCurrent
+syscall.invalid-index	105	syncRequeue
+syscall.invalid-index	106	syncWait32
+syscall.invalid-index	107	syncWait64
+syscall.invalid-index	108	syncWake
+syscall.invalid-index	65538	objectWait

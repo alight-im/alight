@@ -34,6 +34,15 @@ public enum HostedDMAFaultReason: Sendable {
   case permission
   /// The access named a PASID the device has no page tables bound to.
   case noPASID
+  /// A device assigned to a virtual machine (section 23.5) named an
+  /// address the guest's own tables do not map: the guest's fault, which
+  /// the kernel hands to the machine's virtual IOMMU.
+  case guestNotMapped
+  /// The guest's tables map the address without the access attempted.
+  case guestPermission
+  /// The guest's tables hold an entry that is no entry, or one that
+  /// points beyond the guest's physical addresses.
+  case guestTable
   /// The page is mapped onto a device's memory aperture that is gone.
   case peerAbsent
 }
@@ -48,6 +57,13 @@ public struct HostedDMAFault: Equatable, Sendable {
   public let reason: HostedDMAFaultReason
   /// The PASID of an access made with one (section 13.12).
   public var pasid: UInt32? = nil
+  /// For an assigned device (section 23.5), when stage two refused: the
+  /// guest physical address it refused, which is `address` only for a
+  /// device whose guest has no tables of its own bound.
+  public var guestAddress: UInt64? = nil
+  /// True when stage two refused the unit's read of one of the guest's
+  /// own tables rather than the device's access to the page.
+  public var duringTableWalk = false
 }
 
 private struct DMATranslation {
@@ -138,6 +154,8 @@ final class DMADevice {
   fileprivate var cache: DMATranslationCache?
   /// Shared virtual addressing, once enabled for the device.
   var shared: DMASharedState?
+  /// The guest's own tables for an assigned device (`DeviceAssignment.swift`).
+  var guestStage: DMAGuestStage?
   var keepsTranslations: Bool { cache != nil }
   init(identity: UInt64, domain: DMADomainState) {
     self.identity = identity
@@ -151,6 +169,9 @@ final class DMADomainState {
   fileprivate var table: [UInt64: DMATranslation] = [:]
   fileprivate var cache: DMATranslationCache
   var devices: [DMADevice] = []
+  /// Set for the domain of a virtual machine's assigned devices, whose
+  /// second stage is the machine's own (`DeviceAssignment.swift`).
+  var nested: DMANestedState?
   init(cacheEntries: Int) { cache = DMATranslationCache(entryCount: cacheEntries) }
 
   /// Translations cached by the unit or a device that the tables no
@@ -208,6 +229,10 @@ public final class HostedIOMMU: @unchecked Sendable {
   private let faultLine: Int
   let pageRequests: DMAPageRequestQueue
   let pageRequestLine: Int
+  /// Guards `assignments`. Taken before a shard's lock and a domain's.
+  let assignmentLock = HostMonitor()
+  /// The domain of each virtual machine that has a device assigned.
+  var assignments: [ObjectIdentifier: DMADomainState] = [:]
 
   /// `pageBytes` defaults to the host's page size.
   /// `translationCacheEntries` is the size of each translation cache, a
@@ -334,20 +359,25 @@ public final class HostedIOMMU: @unchecked Sendable {
   @discardableResult
   public func detach(device: UInt64) -> Bool {
     let shard = shard(device)
-    return shard.lock.withLock {
-      guard let entry = shard.devices.removeValue(forKey: device) else { return false }
+    return shard.lock.withLock { () -> DMADomainState? in
+      guard let entry = shard.devices.removeValue(forKey: device) else { return nil }
       let state = entry.domain
       state.lock.withLock {
         entry.attached = false
         entry.cache = nil
         entry.shared = nil
+        entry.guestStage = nil
+        state.nested?.forget(entry)
         if let index = state.devices.firstIndex(where: { $0 === entry }) {
           state.devices.swapAt(index, state.devices.count - 1)
           state.devices.removeLast()
         }
       }
+      return state
+    }.map { state in
+      if state.nested != nil { retireAssignment(state) }
       return true
-    }
+    } ?? false
   }
 
   // MARK: Mappings
@@ -469,6 +499,22 @@ public final class HostedIOMMU: @unchecked Sendable {
 
   // MARK: Device access
 
+  /// Registers a device under its shard for `state`; the caller holds
+  /// whatever keeps `state` current.
+  func attach(_ entry: DMADevice, to state: DMADomainState) -> Bool {
+    let shard = shard(entry.identity)
+    return shard.lock.withLock {
+      guard shard.devices[entry.identity] == nil else { return false }
+      let attached = state.lock.withLock { () -> Bool in
+        guard state.alive else { return false }
+        state.devices.append(entry)
+        return true
+      }
+      if attached { shard.devices[entry.identity] = entry }
+      return attached
+    }
+  }
+
   func attached(_ device: UInt64) -> DMADevice? {
     let shard = shard(device)
     return shard.lock.withLock { shard.devices[device] }
@@ -542,6 +588,18 @@ public final class HostedIOMMU: @unchecked Sendable {
       guard let entry, entry.attached else {
         fault = HostedDMAFault(device: device, address: current, write: write, reason: .noDomain)
         break
+      }
+      if let nested = entry.domain.nested {
+        switch nested.translate(entry, page: current >> pageShift, write: write) {
+        case .host(let base):
+          copy(UnsafeMutableRawPointer(bitPattern: base + UInt(within))!, done, count)
+          done += count
+        case .refused(let reason, let guestAddress, let duringTableWalk):
+          fault = HostedDMAFault(
+            device: device, address: current, write: write, reason: reason,
+            guestAddress: guestAddress, duringTableWalk: duringTableWalk)
+        }
+        continue
       }
       switch translate(entry, page: current >> pageShift, need: need) {
       case .host(let translation):
