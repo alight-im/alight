@@ -102,6 +102,13 @@ the code it would run on hardware in its host tests:
   (`armWakeAlarm`), an inter-processor or non-maskable interrupt, a
   `kickWake` left by another CPU, or a reset. `HostedSuspendHardware` is
   the hardware half of `SuspendPlatform` in tarwin-power.
+- Speculative execution (section 25.8): each CPU has a modelled branch
+  predictor that user code trains (`runUserBranches`).
+  `admitSpeculation` resolves what the CPU's `HostedProcessorModel` needs
+  from what the hardware reports and `HostedSpeculationModelTable`, or
+  finds the CPU unsupported; `takeException` from user mode then clears
+  the history before the handler runs, and `crossProcessBoundary` takes
+  the prediction barrier unless both threads belong to one job.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.

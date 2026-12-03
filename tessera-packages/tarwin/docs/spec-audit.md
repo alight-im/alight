@@ -708,9 +708,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   next wake (TS-108): no timer interrupt for a lone or idle CPU, equal and
   weighted shares, a higher class running at once on wake, the Default
   starvation bound, deadline releases ahead of UserInteractive, budget
-  exhaustion and the 90% refusal. Gap: the x64 and rv64 paths are not
-  yet under `SchedulerHeart`, and the probe is one CPU with kernel
-  threads only. §12.10:
+  exhaustion and the 90% refusal.
+  `tarwin-sched/tests/Rv64SchedulingProbe/run.sh` runs the same scenario
+  (`tarwin-sched/tests/SchedulingProbe/Scenario.swift`, TS-114) on the
+  rv64 path, on the supervisor timer. Gap: the x64 path is not yet under
+  `SchedulerHeart`, and the probes are one CPU with kernel threads only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -1764,7 +1766,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §29 Updates and soft reboot — Mechanism
 
-- Package `tarwin-update` (decisions UP-001 to UP-025), host tests
+- Package `tarwin-update` (decisions UP-001 to UP-026), host tests
   `tarwin-update/tests/TarwinUpdateTests`, benchmark
   `tarwin-update/Sources/tarwin-update-bench`.
 - §29.1: `tarwin-update/Sources/TarwinUpdate/TrainInstall.swift`
@@ -1789,7 +1791,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   tests. The update service's own work exists as `TrainDownload` and
   `applyDownloadedTrain` (`UpdateService.swift`, UP-023, UP-024: resumable
   download checked against the signed manifest, install, live activation),
-  but no process runs it and no transport implements `TrainTransport`; no
+  but no process runs it and no transport implements `TrainTransport`.
+  `BootSetPartition.swift` (UP-026) stores a slot's boot set on sector
+  media, but `tarboot` does not load from that layout. There is no
   block device handed to `TrfsSlotVolumes` in a running kernel, no service
   restart on the new snapshot (§29.2), and for §29.3 no DeviceKit quiesce.
   The memory reserved for soft reboot, the next kernel's memory map
