@@ -11,8 +11,20 @@ public enum DatagramRouteResult {
 }
 private struct DatagramSource {
   let spans: [UnsafeRawBufferPointer], bytes: Int, peer: DatagramPeer?
-  init?(_ spans: [UnsafeRawBufferPointer], limit: Int, peer: DatagramPeer?) {
+  /// The sender's transmit time (NET-047); zero asks for none.
+  let departure: UInt64
+  /// `timed`: the first span is the message's transmit time, eight
+  /// little-endian bytes, read here while the snapshot is pinned.
+  init?(_ spans: [UnsafeRawBufferPointer], limit: Int, peer: DatagramPeer?, timed: Bool = false) {
     guard !spans.isEmpty, spans.count <= limit else { return nil }
+    var spans = spans
+    var departure: UInt64 = 0
+    if timed {
+      let first = spans.removeFirst()
+      guard first.count == 8, first.baseAddress != nil else { return nil }
+      for i in 0..<8 { departure |= UInt64(first[i]) << UInt64(i * 8) }
+    }
+    self.departure = departure
     var n = 0
     for span in spans {
       guard span.count <= 65527 - n, span.isEmpty || span.baseAddress != nil else { return nil }
@@ -48,18 +60,24 @@ public struct DatagramSend: ~Copyable {
     self.records = records
     self.more = more
   }
+  /// `transmitTimes`: the composition publishes with the form of
+  /// `UdpMailbox.publish` that is given each packet's transmit time. Without
+  /// it a send carrying one (`SendFlags` bit 2, NET-047) is unsupported
+  /// rather than sent at some other time.
   public static func begin<P: IoPorts & ~Copyable>(
     call: UInt64, caller: borrowing ProcessExecution, name: UInt64, port: UInt64, key: UInt64,
     flags: UInt32, sources: [UnsafeRawBufferPointer], peer: DatagramPeer?, maxVectors: Int,
+    transmitTimes: Bool = false,
     ports: inout P, permitted: Bool,
     resolve: (UnsafePointer<ObjectHeader>) -> UdpMailbox?,
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> EndpointIoStart<DatagramSend> {
-    guard call == TarwinCall.endpointSend || call == TarwinCall.endpointSendTo, flags & ~3 == 0
+    guard call == TarwinCall.endpointSend || call == TarwinCall.endpointSendTo,
+      flags & ~(transmitTimes ? 7 : 3) == 0
     else { return .unsupported }
     guard permitted, caller.exit == nil else { return .denied }
-    guard (call == TarwinCall.endpointSendTo) == (peer != nil),
-      let m = DatagramSource(sources, limit: maxVectors, peer: peer)
+    guard (call == TarwinCall.endpointSendTo) == (peer != nil), flags & 6 != 6,
+      let m = DatagramSource(sources, limit: maxVectors, peer: peer, timed: flags & 4 != 0)
     else { return .invalid }
     return EndpointGrant.acquire(
       caller: caller, name: name, port: port, key: key, rights: 8, ports: &ports, resolve: resolve,
@@ -72,13 +90,14 @@ public struct DatagramSend: ~Copyable {
   public static func beginMany<P: IoPorts & ~Copyable>(
     call: UInt64, caller: borrowing ProcessExecution, name: UInt64, port: UInt64, key: UInt64,
     flags: UInt32, sources: [[UnsafeRawBufferPointer]], records: UnsafeMutableRawBufferPointer,
-    maxMessages: Int, maxVectors: Int,
+    maxMessages: Int, maxVectors: Int, transmitTimes: Bool = false,
     ports: inout P, permitted: Bool, resolve: (UnsafePointer<ObjectHeader>) -> UdpMailbox?,
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> EndpointIoStart<DatagramSend> {
-    guard call == TarwinCall.endpointSendMany, flags & ~3 == 0 else { return .unsupported }
+    guard call == TarwinCall.endpointSendMany, flags & ~(transmitTimes ? 7 : 3) == 0
+    else { return .unsupported }
     guard permitted, caller.exit == nil else { return .denied }
-    guard !sources.isEmpty, sources.count <= maxMessages, sources.count <= Int.max / 56,
+    guard flags & 6 != 6, !sources.isEmpty, sources.count <= maxMessages, sources.count <= Int.max / 56,
       records.count == sources.count * 56, records.baseAddress != nil
     else { return .invalid }
     var messages: [DatagramSource] = []
@@ -87,7 +106,7 @@ public struct DatagramSend: ~Copyable {
       guard
         let peer = DatagramPeer(
           record: .init(rebasing: UnsafeRawBufferPointer(records)[i * 56 + 16..<i * 56 + 48])),
-        let m = DatagramSource(v, limit: left, peer: peer)
+        let m = DatagramSource(v, limit: left, peer: peer, timed: flags & 4 != 0)
       else { return .invalid }
       left -= v.count
       messages.append(m)
@@ -197,7 +216,7 @@ public struct DatagramSend: ~Copyable {
           err = 1
           break
         }
-        if flushBytes + m.bytes > 65527 {
+        if flushBytes + m.bytes > 65527 || !NetWorker.transmitTimeAllowed(m.departure, at: now) {
           err = 1
           break
         }
@@ -260,7 +279,7 @@ public struct DatagramSend: ~Copyable {
         var payload = m.payloadBytes()
         if i == 0, let flushed { payload = flushed.payload + payload }
         guard case .packet(let ip) = udpOutput(r, payload) else { preconditionFailure() }
-        box.egress.append(.init(route: r, ip: ip))
+        box.egress.append(.init(route: r, ip: ip, departure: m.departure))
         if let records {
           storeNetScalar(UInt64(m.bytes), bytes: 8, at: i * 56 + 48, in: records)
           storeNetScalar(0, bytes: 4, at: i * 56 + 12, in: records)

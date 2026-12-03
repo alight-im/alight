@@ -164,4 +164,87 @@ final class DispatchBenchmarks: XCTestCase {
     XCTAssertEqual(resumed % calls, 0)
     XCTAssertGreaterThan(resumed, 0)
   }
+
+  /// Section 10.3: a large user copy through the single accessors and through
+  /// a primitive's own copy routine, per byte copied.
+  func testUserByteCopyBenchmark() {
+    let size = 1 << 20
+    let user = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 8)
+    let kernel = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 8)
+    defer {
+      user.deallocate()
+      kernel.deallocate()
+    }
+    for index in 0..<size { user[index] = UInt8(truncatingIfNeeded: index) }
+    let base = UInt64(UInt(bitPattern: user.baseAddress!))
+    let range = base..<(base + UInt64(size))
+    let single = SingleAccessors(base: user.baseAddress!)
+    let routine = CopyRoutine(base: user.baseAddress!)
+    var copied = true
+    report("copyFromUser single accessors, per byte", calls: size * 8) {
+      for _ in 0..<8 {
+        copied =
+          copyBytesFromUser(from: base, into: kernel, range: range, primitive: single) && copied
+      }
+    }
+    report("copyFromUser copy routine, per byte", calls: size * 8) {
+      for _ in 0..<8 {
+        copied =
+          copyBytesFromUser(from: base, into: kernel, range: range, primitive: routine) && copied
+      }
+    }
+    report("copyToUser copy routine, per byte", calls: size * 8) {
+      for _ in 0..<8 {
+        copied =
+          copyBytesToUser(
+            to: base, from: UnsafeRawBufferPointer(kernel), range: range, primitive: routine)
+          && copied
+      }
+    }
+    XCTAssertTrue(copied)
+    XCTAssertEqual(kernel[size - 1], UInt8(truncatingIfNeeded: size - 1))
+  }
+}
+
+/// User memory behind the byte and word accessors only.
+private struct SingleAccessors: UserCopyPrimitive {
+  let base: UnsafeMutableRawPointer
+  func loadUserByte(from address: UInt64) -> UInt8? {
+    UnsafeRawPointer(bitPattern: UInt(address))!.load(as: UInt8.self)
+  }
+  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
+    UnsafeMutableRawPointer(bitPattern: UInt(address))!.storeBytes(of: value, as: UInt8.self)
+    return true
+  }
+  func loadUserWord(from address: UInt64) -> UInt64? {
+    UnsafeRawPointer(bitPattern: UInt(address))!.loadUnaligned(as: UInt64.self)
+  }
+  func storeUserWord(_ value: UInt64, to address: UInt64) -> Bool {
+    UnsafeMutableRawPointer(bitPattern: UInt(address))!.storeBytes(of: value, as: UInt64.self)
+    return true
+  }
+}
+
+/// The same memory behind a whole-copy routine, as an architecture supplies.
+private struct CopyRoutine: UserCopyPrimitive {
+  let base: UnsafeMutableRawPointer
+  func loadUserByte(from address: UInt64) -> UInt8? {
+    UnsafeRawPointer(bitPattern: UInt(address))!.load(as: UInt8.self)
+  }
+  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
+    UnsafeMutableRawPointer(bitPattern: UInt(address))!.storeBytes(of: value, as: UInt8.self)
+    return true
+  }
+  func loadUserBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool {
+    destination.copyMemory(
+      from: UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(bitPattern: UInt(address)), count: destination.count))
+    return true
+  }
+  func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool {
+    UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(bitPattern: UInt(address)), count: source.count
+    ).copyMemory(from: source)
+    return true
+  }
 }

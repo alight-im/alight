@@ -1706,11 +1706,17 @@ public final class NetPump {
   /// machinery as TCP. The flow key carries pacing state across datagrams
   /// of the same 5-tuple even though no connection object exists.
   /// `NetEgress.connection` is zero: no owning connection.
+  ///
+  /// `departure` is the sender's per-packet transmit time (§21.5, decision
+  /// NET-047), on the clock `now` is read from; zero or a time already past
+  /// asks for nothing. The datagram leaves no earlier than it, and no
+  /// earlier than the flow's own pacing allows.
   @discardableResult
   public func sendDatagram(
     _ route: UdpRoute, _ payload: [UInt8], at now: UInt64, background: Bool = false,
-    publish: (NetEgress) -> Bool
+    departure: UInt64 = 0, publish: (NetEgress) -> Bool
   ) -> OutputResult {
+    let now = max(now, departure)
     let overhead = route.family == .v4 ? 28 : 48
     if payload.count + overhead > Int(route.mtu), !payload.isEmpty {
       // Oversize datagram: hardware re-segmentation when the interface
@@ -1759,12 +1765,18 @@ public final class NetPump {
     return .packet(bytes)
   }
 
+  /// How far past the clock a sender's transmit time may lie (NET-047). A
+  /// later time is refused: a held packet occupies the interface queue and,
+  /// when referenced, keeps the sender's pages pinned.
+  public static let transmitTimeHorizon: UInt64 = 10_000_000_000
+
   /// Departure-time state for one UDP frame whose bytes are referenced
   /// rather than materialized. This is the same per-5-tuple pacing decision
   /// as publishDatagram; only packet ownership differs.
   public func scheduleDatagram(
-    _ route: UdpRoute, bytes: Int, at now: UInt64
+    _ route: UdpRoute, bytes: Int, at now: UInt64, departure: UInt64 = 0
   ) -> (flow: UInt64, notBefore: UInt64) {
+    let now = max(now, departure)
     let flow = flowKey(
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,

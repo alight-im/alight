@@ -516,6 +516,29 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(second.notBefore, 200 + UInt64(first.bytes.count))
   }
 
+  /// A sender's transmit time and the flow's own rate both hold: the packet
+  /// leaves at the later of the two, and the rate counts from there.
+  func testATransmitTimeAndTheFlowsRateBothHold() {
+    let pump = NetPump(capacity: 4)
+    pump.setDatagramRate(
+      source: local, destination: peer, sourcePort: 5000, destinationPort: 9,
+      bytesPerSecond: 1_000_000_000)  // 1 byte/ns
+    let sink = BoxSink()
+    _ = pump.sendDatagram(route(), [1], at: 200, departure: 5_000) { e in sink.publish(e) }
+    _ = pump.sendDatagram(route(), [2], at: 201, departure: 5_001) { e in sink.publish(e) }
+    _ = pump.sendDatagram(route(), [3], at: 202, departure: 90_000) { e in sink.publish(e) }
+    _ = pump.sendDatagram(route(), [4], at: 203) { e in sink.publish(e) }
+    let wire = UInt64(sink.packets[0].bytes.count)
+    XCTAssertEqual(
+      sink.packets.map(\.notBefore), [5_000, 5_000 + wire, 90_000, 90_000 + wire])
+    // A referenced frame is scheduled by the same rule.
+    let other = UdpRoute(
+      family: .v4, source: local, destination: peer, sourcePort: 5001, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    XCTAssertEqual(pump.scheduleDatagram(other, bytes: 100, at: 300, departure: 7_000).notBefore, 7_000)
+    XCTAssertEqual(pump.scheduleDatagram(other, bytes: 100, at: 301, departure: 9).notBefore, 301)
+  }
+
   func testDistinctFlowsDoNotSharePacing() {
     let pump = NetPump(capacity: 4)
     pump.setDatagramRate(

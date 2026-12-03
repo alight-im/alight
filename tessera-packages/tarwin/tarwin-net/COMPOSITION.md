@@ -60,7 +60,9 @@ departure-time enforcement. Design:
   derives pacing from cwnd/srtt (Linux-style 1.25x headroom decision TBD),
   Prague from its control law, BBRv3 from its model pacing_gain
 - flow identity for fair queuing: 5-tuple hash, composition-owned
-- QUIC per-packet transmit time passes through unchanged (§21.5)
+- QUIC's per-packet transmit time (§21.5, NET-047) is given per message on
+  a datagram send and becomes the earliest `notBefore`; the flow's pacer
+  schedules from it, so the kernel rate still holds
 - enforcement point: the pump loop composition drives — interface objects
   serialize connection pumps, timer wheel feeds RTO/persist/TLP/keepalive/
   cork deadlines

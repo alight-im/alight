@@ -1,6 +1,6 @@
 /* Kernel half of the aarch64 user-trap probe: EL1 with the MMU on, one
  * process image mapped for EL0, the lower-EL synchronous vector, and the
- * unprivileged copy accessors with their fault fixup.
+ * fault path of the architecture package's unprivileged copy routines.
  *
  * Address map (identity, 2 MiB blocks; everything else is unmapped):
  *   0x40200000..0x40600000  kernel, EL1 read/write, never EL0
@@ -78,39 +78,20 @@ probe_finish:
 exit_block: .quad 0x20026, 0
 exit_block_failed: .quad 0x20026, 1
 
-/* Unprivileged accessors (Tarwin §10.3). Each returns 0, or 1 through
- * user_access_fixup when its access faulted. Only the ldtr/sttr instructions
- * in this window touch user memory, so a current-EL synchronous exception
- * whose ELR lies inside it is a user fault.
- */
-.balign 16
-user_access_begin:
-.globl probe_user_load8
-probe_user_load8:                   /* (address, uint8_t *out) */
-    ldtrb w9, [x0]
-    strb w9, [x1]
-    mov x0, #0
-    ret
-.globl probe_user_store8
-probe_user_store8:                  /* (address, value) */
-    sttrb w1, [x0]
-    mov x0, #0
-    ret
-.globl probe_user_load64
-probe_user_load64:                  /* (address, uint64_t *out) */
-    ldtr x9, [x0]
-    str x9, [x1]
-    mov x0, #0
-    ret
-.globl probe_user_store64
-probe_user_store64:                 /* (address, value) */
-    sttr x1, [x0]
-    mov x0, #0
-    ret
-user_access_end:
-user_access_fixup:
-    mov x0, #1
-    ret
+/* The architecture package's entry assembly is linked for its user-copy
+ * routines (Tarwin §10.3). What else it refers to belongs to a whole kernel
+ * and is never reached here. */
+.globl tarwin_kernel_bootstrap
+.globl tarwin_kernel_secondary_bootstrap
+.globl tarwin_aarch64_thread_work
+.globl tarwin_kernel_thread_exit
+.globl tarwin_aarch64_exception_dispatch
+tarwin_kernel_bootstrap:
+tarwin_kernel_secondary_bootstrap:
+tarwin_aarch64_thread_work:
+tarwin_kernel_thread_exit:
+tarwin_aarch64_exception_dispatch:
+    b kernel_fault
 
 .globl probe_image_base
 probe_image_base:
@@ -166,7 +147,7 @@ kernel_fault:
 
 lower_sync:
     /* Frame: x0..x30 at [sp, #0..#240], then ELR and SPSR, which a fault
-     * taken inside a copy accessor overwrites. The kernel never touches FP
+     * taken inside a copy routine overwrites. The kernel never touches FP
      * or vector registers, so they pass through unchanged. */
     sub sp, sp, #272
     stp x0, x1, [sp, #0]
@@ -214,17 +195,17 @@ lower_sync:
     eret
 
 current_sync:
-    /* x9..x11 are scratch in the leaf accessors, the only code allowed to
-     * fault here. */
-    mrs x9, elr_el1
-    adr x10, user_access_begin
-    adr x11, user_access_end
-    cmp x9, x10
-    b.lo kernel_fault
-    cmp x9, x11
-    b.hs kernel_fault
-    adr x9, user_access_fixup
-    msr elr_el1, x9
+    /* A fault in privileged code is the kernel's own unless its ELR is one
+     * of the copy routines' user accesses; the architecture package's table
+     * says which, and where the routine resumes to report failure. The
+     * routines are leaves, so only the link register must survive the call
+     * (the callee keeps x19..x29). */
+    stp x30, x19, [sp, #-16]!
+    mrs x0, elr_el1
+    bl probe_copy_fixup
+    ldp x30, x19, [sp], #16
+    cbz x0, kernel_fault
+    msr elr_el1, x0
     eret
 
 .balign 2048

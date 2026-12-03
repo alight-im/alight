@@ -30,7 +30,11 @@ descriptor parsing, report checking and ring records as a USB one.
   device's node. `I2CHIDEnvironment` is the driver runtime's side: the HID
   descriptor's register (function 1 of the device's `_DSM`, or
   `hid-descr-addr`), the interrupt, time, and the ring to the input
-  service. `start` registers the `Input` family on the node. `suspend`
+  service. The interrupt is one of the slot's own, or a line of a GPIO
+  controller (`I2CHIDInterruptWiring`): the driver then connects to that
+  controller's `GPIO` family (`drivers/gpio`), asks for the line as a
+  level interrupt of firmware's polarity, takes over a claim a driver that
+  died left on it, and gives the line back when it stops or fails to start. `start` registers the `Input` family on the node. `suspend`
   puts the device in its sleep state, where it still interrupts; that
   interrupt is left masked and served by `resume`, so the touch or key that
   woke the system is not lost. `manifestEntry` is the manifest entry.
@@ -46,6 +50,8 @@ bring-up, reports, touchpad native mode, output and feature reports with
 report IDs above 14, hostile devices, the DeviceKit lifecycle, device-side
 fuzzing (DeviceKit.md 20.4), and `testReportCostStaysFlat`, which shows a
 report costs one bus transaction however many came before.
+`GPIOInterruptTests` put the shipped PL061 driver and its register model
+between the device's line and the driver.
 
     nice -n 10 swift test -j 2 --filter I2CHIDTests
 

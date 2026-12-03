@@ -12,16 +12,13 @@ import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinUserCopy
 
 @_extern(c, "probe_finish") func finishStub(_ line: UnsafePointer<UInt8>, _ failed: UInt64)
 func finish(_ line: UnsafePointer<UInt8>, _ failed: UInt64) -> Never {
   finishStub(line, failed)
   while true {}
 }
-@_extern(c, "probe_user_load8") func userLoad8(_ address: UInt64, _ out: UnsafeMutablePointer<UInt8>) -> UInt64
-@_extern(c, "probe_user_store8") func userStore8(_ address: UInt64, _ value: UInt64) -> UInt64
-@_extern(c, "probe_user_load64") func userLoad64(_ address: UInt64, _ out: UnsafeMutablePointer<UInt64>) -> UInt64
-@_extern(c, "probe_user_store64") func userStore64(_ address: UInt64, _ value: UInt64) -> UInt64
 @_extern(c, "probe_kernel_memory") func kernelMemory() -> UnsafeMutableRawPointer
 /// Where the process image starts: its header holds LibTessera's code range
 /// and the verdict word.
@@ -33,22 +30,19 @@ func finish(_ line: UnsafePointer<UInt8>, _ failed: UInt64) -> Never {
 @_extern(c, "probe_range_begin") func rangeBegin() -> UInt64
 @_extern(c, "probe_range_end") func rangeEnd() -> UInt64
 
-/// The architecture's unprivileged accessors (Tarwin §10.3).
-struct Unprivileged: UserCopyPrimitive {
-  func loadUserByte(from address: UInt64) -> UInt8? {
-    var byte: UInt8 = 0
-    return userLoad8(address, &byte) == 0 ? byte : nil
-  }
-  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
-    userStore8(address, UInt64(value)) == 0
-  }
-  func loadUserWord(from address: UInt64) -> UInt64? {
-    var word: UInt64 = 0
-    return userLoad64(address, &word) == 0 ? word : nil
-  }
-  func storeUserWord(_ value: UInt64, to address: UInt64) -> Bool {
-    userStore64(address, value) == 0
-  }
+/// The architecture's unprivileged accessors (Tarwin §10.3): the copy
+/// routines of this target's `tarwin-arch-*` package, joined to the call
+/// layer's boundary by `TarwinUserCopy`. The probe has no accessor of its own.
+typealias Unprivileged = ArchUserCopy
+func unprivileged() -> Unprivileged { ArchUserCopy(range: rangeBegin()..<rangeEnd()) }
+
+/// A fault taken in privileged code at `programCounter`. The boot code asks
+/// before it treats the fault as the kernel's own: the answer is the address
+/// to resume at when the instruction is one of the copy routines' user
+/// accesses, and zero for every other instruction.
+@_cdecl("probe_copy_fixup")
+public func copyFixup(_ programCounter: UInt64) -> UInt64 {
+  ArchUserCopyFaults()?.fixup(for: programCounter) ?? 0
 }
 
 /// What the namespace boundary was last asked to forward to its service.
@@ -122,8 +116,7 @@ struct WaitWord: PinnedWaitWord {
   func load() -> UInt64? {
     var value: UInt64 = 0
     for index in 0..<UInt64(width) {
-      var byte: UInt8 = 0
-      guard userLoad8(address + index, &byte) == 0 else { return nil }
+      guard let byte = unprivileged().loadUserByte(from: address + index) else { return nil }
       value |= UInt64(byte) << (index * 8)
     }
     return value
@@ -135,7 +128,7 @@ struct WaitWord: PinnedWaitWord {
 /// scheduler with one thread and no timer, so nothing may ever be put to
 /// sleep: a wait either completes at once or is refused.
 struct ProbeMachine: CallMachine {
-  var copy: Unprivileged { Unprivileged() }
+  var copy: Unprivileged { unprivileged() }
   var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
   var cpuSlot: Int { 0 }
   var threadSlot: Int { 0 }
@@ -265,7 +258,7 @@ func composition() -> Composition {
           first: NamespaceCalls(context: NamespaceBoundary()),
           second: CallProviderRouter(
             first: ObjectWaitCalls(context: context), second: WaitCalls(context: context))))),
-    primitive: Unprivileged(), userRange: rangeBegin()..<rangeEnd())
+    primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd())
 }
 
 func fail(_ line: StaticString) -> Never { finish(line.utf8Start, 1) }
@@ -374,8 +367,7 @@ public func kernelStart() -> UInt64 {
 /// process left behind and the kernel's own record must agree.
 func processTerminatedForOrigin() -> Never {
   let state = Layout.state
-  var verdict: UInt64 = 0
-  guard userLoad64(imageBase() + 24, &verdict) == 0 else {
+  guard let verdict = unprivileged().loadUserWord(from: imageBase() + 24) else {
     fail("USER-TRAP-PROBE-FAILED verdict unreadable\n")
   }
   guard verdict == userPassVerdict else {
@@ -447,10 +439,8 @@ let passLine: StaticString = "USER-TRAP-PROBE-PASSED\n"
 
 /// LibTessera's executable range, as the loader would record it (§10.1).
 func libraryCode() -> Range<UInt64> {
-  var begin: UInt64 = 0
-  var end: UInt64 = 0
-  guard userLoad64(imageBase() + 8, &begin) == 0, userLoad64(imageBase() + 16, &end) == 0,
-    begin < end
+  guard let begin = unprivileged().loadUserWord(from: imageBase() + 8),
+    let end = unprivileged().loadUserWord(from: imageBase() + 16), begin < end
   else { fail("USER-TRAP-PROBE-FAILED image header\n") }
   return begin..<end
 }

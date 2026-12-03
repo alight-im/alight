@@ -3,10 +3,22 @@
 // the protocol. It reaches the device through the `I2C` family of the
 // node's provider and registers `Input` on the node itself.
 
+import GPIOBus
 import HIDInput
 import I2CBus
 import Synchronization
 import TarwinDeviceKit
+
+/// How the device's interrupt reaches the driver.
+public enum I2CHIDInterruptWiring: Sendable {
+  /// One of the slot's own interrupts, unbound.
+  case slot(InterruptSource)
+  /// A line of a GPIO controller (ACPI `GpioInt`, or a device tree's
+  /// `interrupts` under a GPIO controller): the controller's node, and
+  /// whether the device pulls the line low to interrupt, as firmware says.
+  /// The driver takes the line from that node's `GPIO` family.
+  case gpio(controller: NodeHandle, activeLow: Bool)
+}
 
 /// What the driver's process gives the driver: what firmware and the slot
 /// say about the device, time, and the way to the input service. The driver
@@ -18,7 +30,7 @@ public protocol I2CHIDEnvironment: Sendable {
   func descriptorRegister(_ slot: DeviceSlotHandle) -> Result<UInt16, DriverError>
   /// The device's interrupt: level triggered, held for as long as the
   /// device has something to be read.
-  func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource, DriverError>
+  func interrupt(_ slot: DeviceSlotHandle) -> Result<I2CHIDInterruptWiring, DriverError>
   /// Waits on the driver's port for that interrupt's key, or until
   /// `milliseconds` pass. Used only while the device is brought up.
   func awaitInterrupt(milliseconds: UInt32) -> Bool
@@ -194,6 +206,8 @@ public final class I2CHIDDriver: Driver {
   private struct Running: Sendable {
     let core: I2CHIDCore
     let interrupt: InterruptSource
+    /// The GPIO line the interrupt was taken from, when it was.
+    let line: (any GPIOLineEndpoint)?
   }
   private let environment: any I2CHIDEnvironment
   private let port: UInt64
@@ -227,7 +241,8 @@ public final class I2CHIDDriver: Driver {
         forms: [("acpi.hid", .anyOf(acpiIdentities.map { .string($0) }))], score: 400)!,
       MatchDictionary(forms: [("dt.compatible", .scalar(.string(deviceTreeCompatible)))], score: 400)!,
     ],
-    familiesOffered: [InputFamily.familyName], familiesUsed: [I2CFamily.familyName],
+    familiesOffered: [InputFamily.familyName],
+    familiesUsed: [I2CFamily.familyName, GPIOFamily.familyName],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["input"]))
 
   private static func names(_ properties: [String: PropertyValue]) -> Bool {
@@ -262,6 +277,33 @@ public final class I2CHIDDriver: Driver {
     func nanoseconds() -> UInt64 { environment.timestampNanoseconds() }
   }
 
+  /// Takes the device's line from its controller's `GPIO` family as an
+  /// interrupt. The protocol defines the interrupt as a level the device
+  /// holds until it has been read, so a level is what is asked for
+  /// whatever firmware says of edges; a controller that cannot detect one
+  /// refuses, and the driver does not start.
+  private func claim(
+    context: DriverContext, controller: NodeHandle, activeLow: Bool
+  ) async -> Result<(source: InterruptSource, line: any GPIOLineEndpoint), DriverError> {
+    let line: any GPIOLineEndpoint
+    switch await context.connect(node: controller, as: GPIOFamily.self) {
+    case .failure(let error): return .failure(error)
+    case .success(let endpoint): line = endpoint
+    }
+    // The line is this device's alone, so an interrupt still claimed on it
+    // was a predecessor's that ended without stopping: it is taken over.
+    if case .failure(let error) = line.releaseInterrupt() { return .failure(error) }
+    if case .failure(let error) = line.configure(.input) { return .failure(error) }
+    switch line.interrupt(trigger: activeLow ? .levelLow : .levelHigh) {
+    case .failure(let error): return .failure(error)
+    case .success(let backend):
+      // A line has no kernel handle of its own; the key the port loop
+      // knows it by names it within the driver.
+      let handle = InterruptHandle(rawValue: key) ?? InterruptHandle(rawValue: 1)!
+      return .success((InterruptSource(interrupt: handle, backend: backend), line))
+    }
+  }
+
   public func start(
     context: DriverContext, restart: RestartInfo?
   ) async -> Result<Void, DriverError> {
@@ -286,12 +328,21 @@ public final class I2CHIDDriver: Driver {
     case .success(let named): register = named
     }
     let interrupt: InterruptSource
+    let line: (any GPIOLineEndpoint)?
     switch environment.interrupt(slot) {
     case .failure(let error): return .failure(error)
-    case .success(let source): interrupt = source
+    case .success(.slot(let source)): (interrupt, line) = (source, nil)
+    case .success(.gpio(let controller, let activeLow)):
+      switch await claim(context: context, controller: controller, activeLow: activeLow) {
+      case .failure(let error): return .failure(error)
+      case .success(let claimed): (interrupt, line) = (claimed.source, claimed.line)
+      }
     }
     // Bound before the reset: the device answers it with an interrupt.
-    if case .failure(let error) = interrupt.bind(port: port, key: key) { return .failure(error) }
+    if case .failure(let error) = interrupt.bind(port: port, key: key) {
+      _ = line?.releaseInterrupt()
+      return .failure(error)
+    }
     let log = context.log()
     let core: I2CHIDCore
     let endpoint: I2CHIDInputEndpoint
@@ -305,15 +356,19 @@ public final class I2CHIDDriver: Driver {
       let descriptor = device.device.descriptorBytes
       core = I2CHIDCore(environment: environment, log: log, device: device)
       endpoint = I2CHIDInputEndpoint(core: core, reportDescriptor: descriptor)
-    } catch { return .failure(error) }
+    } catch {
+      _ = line?.releaseInterrupt()
+      return .failure(error)
+    }
     for (key, value) in properties { context.setProperty(key: key, value: value) }
     if case .failure(let error) = context.register(
       node: own, implementation: endpoint, as: InputFamily.self)
     {
       _ = core.close(to: .stopped, quiesce: true)
+      _ = line?.releaseInterrupt()
       return .failure(error)
     }
-    running.withLock { $0 = Running(core: core, interrupt: interrupt) }
+    running.withLock { $0 = Running(core: core, interrupt: interrupt, line: line) }
     log.write(
       level: .info, category: "lifecycle",
       message: "started: " + core.summary() + (restart.map { ", restart \($0.count)" } ?? ""))
@@ -342,6 +397,14 @@ public final class I2CHIDDriver: Driver {
       reason == .removed
       ? current.core.close(to: .removed, quiesce: false)
       : current.core.close(to: .stopped, quiesce: true)
+    // The line goes back to its controller once the device is quiet. A
+    // controller that is itself gone has nothing left to release.
+    if let line = current.line, case .failure(let error) = line.releaseInterrupt(),
+      error != .deviceRemoved
+    {
+      current.core.log.write(
+        level: .error, category: "interrupt", message: "line not released: \(error)")
+    }
     if case .failure(.deviceRemoved) = result { return .success(()) }
     return result
   }

@@ -70,6 +70,57 @@ private struct CountingPrimitive: UserCopyPrimitive {
   }
 }
 
+/// A primitive with a whole-copy routine of its own, as an architecture's
+/// conformer has: it counts what reaches each kind of accessor and can refuse
+/// a copy part of the way through, having already written what came before.
+private struct BulkPrimitive: UserCopyPrimitive {
+  let memory: UnsafeMutableRawBufferPointer
+  let counts: PrimitiveCounts
+  var bulk = BulkCounts()
+  var faultAt: UInt64?
+
+  final class BulkCounts { var loads = 0, stores = 0 }
+
+  func loadUserByte(from address: UInt64) -> UInt8? {
+    counts.byteLoads += 1
+    return offset(of: address).map { memory[$0] }
+  }
+
+  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
+    counts.byteStores += 1
+    guard let offset = offset(of: address) else { return false }
+    memory[offset] = value
+    return true
+  }
+
+  func loadUserBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool {
+    bulk.loads += 1
+    for index in 0..<destination.count {
+      let at = address + UInt64(index)
+      guard at != faultAt, let offset = offset(of: at) else { return false }
+      destination[index] = memory[offset]
+    }
+    return true
+  }
+
+  func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool {
+    bulk.stores += 1
+    for index in 0..<source.count {
+      let at = address + UInt64(index)
+      guard at != faultAt, let offset = offset(of: at) else { return false }
+      memory[offset] = source[index]
+    }
+    return true
+  }
+
+  private func offset(of address: UInt64) -> Int? {
+    guard let base = memory.baseAddress else { return nil }
+    let lower = UInt64(UInt(bitPattern: base))
+    guard address >= lower, address - lower < UInt64(memory.count) else { return nil }
+    return Int(address - lower)
+  }
+}
+
 
 private struct DomainRecorder: CallProvider {
   var invoked = 0
@@ -218,6 +269,87 @@ final class UserCopyTests: XCTestCase {
       XCTAssertEqual(counts.wordStores, 7)
     }
   }
+  /// Section 10.3: a primitive with a copy routine of its own carries a byte
+  /// copy in one call, and the outcome is the one the single accessors give.
+  func testByteCopiesGoThroughThePrimitivesOwnCopyRoutine() {
+    withMemory { memory, range in
+      let counts = PrimitiveCounts()
+      let primitive = BulkPrimitive(memory: memory, counts: counts)
+      let reference = MemoryPrimitive(memory: UnsafeRawBufferPointer(memory), writable: memory)
+      for (start, length) in [(0, 1), (1, 66), (5, 8), (8, 64), (3, 253), (255, 1)] {
+        var output = [UInt8](repeating: 0xa5, count: length)
+        var expected = output
+        let before = primitive.bulk.loads
+        XCTAssertTrue(
+          output.withUnsafeMutableBytes {
+            copyBytesFromUser(
+              from: range.lowerBound + UInt64(start), into: $0, range: range, primitive: primitive)
+          })
+        XCTAssertTrue(
+          expected.withUnsafeMutableBytes {
+            copyBytesFromUser(
+              from: range.lowerBound + UInt64(start), into: $0, range: range, primitive: reference)
+          })
+        XCTAssertEqual(output, expected)
+        XCTAssertEqual(primitive.bulk.loads, before + 1)
+      }
+      XCTAssertEqual(counts.byteLoads, 0)
+
+      let source = (0..<77).map { UInt8(200 - $0) }
+      XCTAssertTrue(
+        source.withUnsafeBytes {
+          copyBytesToUser(to: range.lowerBound + 9, from: $0, range: range, primitive: primitive)
+        })
+      XCTAssertEqual(Array(memory[9..<86]), source)
+      XCTAssertEqual(memory[8], 8)
+      XCTAssertEqual(memory[86], 86)
+      XCTAssertEqual(primitive.bulk.stores, 1)
+      XCTAssertEqual(counts.byteStores, 0)
+    }
+  }
+
+  /// A copy routine that faults part of the way leaves nothing of the user's
+  /// bytes in the kernel buffer, and a store reports the fault.
+  func testFaultInsideThePrimitivesCopyRoutineZerosTheKernelBuffer() {
+    withMemory { memory, range in
+      var primitive = BulkPrimitive(memory: memory, counts: PrimitiveCounts())
+      primitive.faultAt = range.lowerBound + 40
+      var output = [UInt8](repeating: 0xa5, count: 48)
+      XCTAssertFalse(
+        output.withUnsafeMutableBytes {
+          copyBytesFromUser(from: range.lowerBound + 4, into: $0, range: range, primitive: primitive)
+        })
+      XCTAssertEqual(output, [UInt8](repeating: 0, count: 48))
+      XCTAssertFalse(
+        output.withUnsafeBytes {
+          copyBytesToUser(to: range.lowerBound + 4, from: $0, range: range, primitive: primitive)
+        })
+    }
+  }
+
+  /// The range is decided before the primitive is asked: a copy that leaves
+  /// the user range, or wraps the address space, reaches no accessor at all.
+  func testOutOfRangeCopiesNeverReachThePrimitive() {
+    withMemory { memory, range in
+      let counts = PrimitiveCounts()
+      let primitive = BulkPrimitive(memory: memory, counts: counts)
+      var output = [UInt8](repeating: 0xa5, count: 16)
+      for address in [range.upperBound - 15, range.lowerBound - 1, UInt64.max - 7] {
+        XCTAssertFalse(
+          output.withUnsafeMutableBytes {
+            copyBytesFromUser(from: address, into: $0, range: range, primitive: primitive)
+          })
+        XCTAssertFalse(
+          output.withUnsafeBytes {
+            copyBytesToUser(to: address, from: $0, range: range, primitive: primitive)
+          })
+      }
+      XCTAssertEqual(primitive.bulk.loads + primitive.bulk.stores, 0)
+      XCTAssertEqual(counts.byteLoads + counts.byteStores, 0)
+      XCTAssertEqual(Array(memory), (0..<256).map { UInt8($0) })
+    }
+  }
+
   func testProviderAdapterCopiesTailIntoPrivateStorageAndForwardsInvocation() {
     withMemory { memory, range in
       let counts = PrimitiveCounts()

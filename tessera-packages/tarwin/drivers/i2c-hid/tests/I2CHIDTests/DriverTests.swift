@@ -42,8 +42,8 @@ final class DriverTests: XCTestCase {
 
     init(model: SimulatedI2CHIDDevice) { self.model = model }
     func descriptorRegister(_ slot: DeviceSlotHandle) -> Result<UInt16, DriverError> { register }
-    func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource, DriverError> {
-      .success(InterruptSource(interrupt: InterruptHandle(rawValue: 5)!, backend: line))
+    func interrupt(_ slot: DeviceSlotHandle) -> Result<I2CHIDInterruptWiring, DriverError> {
+      .success(.slot(InterruptSource(interrupt: InterruptHandle(rawValue: 5)!, backend: line)))
     }
     func awaitInterrupt(milliseconds: UInt32) -> Bool {
       guard Wire(model: model).awaitInterrupt(milliseconds: milliseconds) else { return false }

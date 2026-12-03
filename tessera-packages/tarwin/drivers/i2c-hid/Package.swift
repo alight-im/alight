@@ -10,7 +10,7 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
-    .package(path: "../input"),
+    .package(path: "../input"), .package(path: "../gpio"),
   ],
   targets: [
     .target(
@@ -20,6 +20,7 @@ let package = Package(
       name: "I2CHID",
       dependencies: [
         "I2CBus", .product(name: "HIDInput", package: "input"),
+        .product(name: "GPIOBus", package: "gpio"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ]),
@@ -30,6 +31,8 @@ let package = Package(
       name: "I2CHIDTests",
       dependencies: [
         "I2CBus", "I2CHID", "I2CHIDSimulation", .product(name: "HIDInput", package: "input"),
+        .product(name: "GPIOBus", package: "gpio"), .product(name: "PL061GPIO", package: "gpio"),
+        .product(name: "PL061Simulation", package: "gpio"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/I2CHIDTests"),

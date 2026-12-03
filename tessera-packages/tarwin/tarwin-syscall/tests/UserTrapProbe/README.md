@@ -15,8 +15,11 @@ It makes system calls with the architecture's instruction (`svc #0`,
 (`Arm64Trap`, `X64Trap`, `Rv64Trap`), `dispatchCall` and the providers a
 kernel composes: `HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`
 and `NamespaceCalls`, joined by `CallProviderRouter` inside one
-`UserCopyProvider`. User memory is reached only through `UserCopy` over the
-architecture's unprivileged accessors. The handle, event and wait providers
+`UserCopyProvider`. User memory is reached only through `UserCopy` over
+`ArchUserCopy` (`tarwin-syscall/arch-copy`), which is the architecture
+package's unprivileged copy routines (`tarwin-arch-*`, `UserCopy.swift` and
+the copy routines of its `Entry.S`); a fault inside one is resumed at the
+address `ArchUserCopyFaults` answers for it. The handle, event and wait providers
 run over the package's own `KernelCallContext` (`TarwinCallKernel`); the
 probe supplies only the machine under it (`ProbeMachine`). All of it is
 compiled with allocation forbidden, as a kernel compiles it. At the end the
@@ -54,8 +57,10 @@ The process checks, and the kernel confirms from its own state:
 - The system-call instruction outside LibTessera's recorded code range
   ends the process (§10.1) and never returns to it.
 
-What it is not: the boot code, page tables, trap vectors and accessors under
-`boot/` are the probe's own, not `tarwin-arch-*`; there is one process with one thread, one CPU, no
+What it is not: the boot code, page tables and trap vectors under `boot/`
+are the probe's own, not `tarwin-arch-*` (the architecture's `Entry.S` is
+linked for its copy routines only, and the kernel entry points it names are
+stubs that fail the probe); there is one process with one thread, one CPU, no
 interrupts and no timer, so no call ever sleeps: a wait that would block
 fails the probe. There is no Namespace service behind the boundary; the
 kernel half records what would be sent to it.

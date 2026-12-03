@@ -2249,8 +2249,9 @@ public final class NetWorker {
   @discardableResult
   public func sendDatagramTo(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
-    hops: UInt8, at now: UInt64, countApplicationBytes: Bool = true
+    hops: UInt8, at now: UInt64, countApplicationBytes: Bool = true, departure: UInt64 = 0
   ) -> EndpointError? {
+    guard Self.transmitTimeAllowed(departure, at: now) else { return .invalidTuple }
     guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .datagram? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
@@ -2284,7 +2285,7 @@ public final class NetWorker {
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
       mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now,
-      background: backgroundEndpoints.contains(koid),
+      background: backgroundEndpoints.contains(koid), departure: departure,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
     if countApplicationBytes { mailbox.noteSent(bytes: payload.count) }
@@ -2301,7 +2302,7 @@ public final class NetWorker {
   @discardableResult
   public func sendDatagramReferenced(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payloadBytes: Int,
-    hops: UInt8, at now: UInt64,
+    hops: UInt8, at now: UInt64, departure: UInt64 = 0,
     checksum: () -> UInt32?,
     pin: ([UInt8]) -> TransmitScatterPin?,
     releasePin: @escaping (UInt64) -> Void,
@@ -2312,6 +2313,7 @@ public final class NetWorker {
       return .failed(endpoints[koid] == nil ? .unknownEndpoint : .wrongState)
     }
     guard let mailbox = pumpMailbox(koid) else { return .failed(.unknownEndpoint) }
+    guard Self.transmitTimeAllowed(departure, at: now) else { return .failed(.invalidTuple) }
     guard let bridge else { return .unavailable }
     // Packet-filter probes receive bounded access to the exact contiguous
     // interface unit. A scatter pin cannot provide that byte accessor without
@@ -2387,7 +2389,7 @@ public final class NetWorker {
       return .unavailable
     }
 
-    let schedule = pump.scheduleDatagram(route, bytes: frameBytes, at: now)
+    let schedule = pump.scheduleDatagram(route, bytes: frameBytes, at: now, departure: departure)
     let packet = TxPacket(
       process: mailbox.binding.process, flow: schedule.flow, memory: scatter.memory,
       offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
@@ -2409,6 +2411,12 @@ public final class NetWorker {
     return .inFlight(pin: scatter.token)
   }
 
+  /// Whether a sender's transmit time (NET-047) may be queued at `now`:
+  /// zero asks for none, and one further ahead than the horizon is refused.
+  public static func transmitTimeAllowed(_ departure: UInt64, at now: UInt64) -> Bool {
+    departure <= now || departure - now <= NetPump.transmitTimeHorizon
+  }
+
   /// Datagram send honoring SendFlags.More: fragments accumulate per
   /// endpoint and destination until a fragment without More, which emits
   /// exactly one datagram. The accumulated bytes were accepted by earlier
@@ -2416,9 +2424,14 @@ public final class NetWorker {
   @discardableResult
   public func sendDatagramMore(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
-    hops: UInt8, more: Bool, at now: UInt64
+    hops: UInt8, more: Bool, at now: UInt64, departure: UInt64 = 0
   ) -> EndpointError? {
     guard !applicationPolicy.refuses(koid) else { return .denied }
+    // A corked fragment is not a packet, so it has no transmit time; the
+    // fragment that emits the datagram carries the datagram's.
+    guard Self.transmitTimeAllowed(departure, at: now), !more || departure == 0 else {
+      return .invalidTuple
+    }
     guard case .datagram? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -2443,7 +2456,7 @@ public final class NetWorker {
     }
     let result = sendDatagramTo(
       koid, destination: destination, destinationPort: destinationPort, payload: emit,
-      hops: hops, at: now, countApplicationBytes: false)
+      hops: hops, at: now, countApplicationBytes: false, departure: departure)
     if result == nil { mailbox.noteSent(bytes: payload.count) }
     return result
   }

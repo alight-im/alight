@@ -152,7 +152,7 @@ public struct ProcessCreationCalls<C: ProcessCreationContext>: CallProvider {
       userBufferInRange(address, 64, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     var storage = InlineArray<8, UInt64>(repeating: 0)
-    let copied = unsafe withUnsafeMutablePointer(to: &storage) { pointer in
+    let copied = withUnsafeMutablePointer(to: &storage) { pointer in
       unsafe pointer.withMemoryRebound(to: UInt64.self, capacity: 8) { first in
         unsafe context.readWords(
           from: address, into: UnsafeMutableBufferPointer(start: first, count: 8))
