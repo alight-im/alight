@@ -1,0 +1,159 @@
+// What the drivers here share: a device whose state is whatever its control
+// methods last said, read again when firmware notifies the device and when
+// its client asks.
+
+import Synchronization
+import TarwinDeviceKit
+
+enum ACPIPowerPhase: Sendable { case running, suspended, stopped, removed }
+
+/// One device's last reading and the way to make another. Evaluations of
+/// one device never interleave; the signal to the reader is given outside
+/// the lock.
+final class Watch<Reading: Equatable & Sendable>: Sendable {
+  /// `everything` asks for what rarely changes as well.
+  typealias Load = @Sendable (
+    _ methods: any ACPIDeviceMethods, _ previous: Reading, _ everything: Bool
+  ) throws(DriverError) -> Reading
+
+  struct State {
+    var phase = ACPIPowerPhase.running
+    var reading: Reading
+    var generation: UInt64 = 0
+    var timestamp: UInt64 = 0
+    /// The reading is not what firmware would say: the last evaluation
+    /// failed, or the device was notified while suspended.
+    var stale = true
+    var evaluations: UInt64 = 0
+    var failures: UInt64 = 0
+  }
+
+  let methods: any ACPIDeviceMethods
+  let environment: any ACPIPowerEnvironment
+  let slot: DeviceSlotHandle
+  let log: any DriverLog
+  private let unknown: Reading
+  private let load: Load
+  private let state: Mutex<State>
+
+  init(
+    methods: any ACPIDeviceMethods, environment: any ACPIPowerEnvironment,
+    slot: DeviceSlotHandle, log: any DriverLog, unknown: Reading, load: @escaping Load
+  ) {
+    self.methods = methods
+    self.environment = environment
+    self.slot = slot
+    self.log = log
+    self.unknown = unknown
+    self.load = load
+    state = Mutex(State(reading: unknown))
+  }
+
+  private func refusal(_ phase: ACPIPowerPhase) -> DriverError? {
+    switch phase {
+    case .running: nil
+    case .suspended: ACPIPowerRefusal.suspended
+    case .stopped, .removed: .deviceRemoved
+    }
+  }
+
+  private func sampled(_ state: State) -> Sampled<Reading> {
+    Sampled(
+      reading: state.reading, generation: state.generation,
+      timestampNanoseconds: state.timestamp)
+  }
+
+  /// Evaluates. A device firmware does not answer for reads as unknown
+  /// rather than as it last was. Whether the reading changed.
+  private func evaluate(_ state: inout State, everything: Bool) -> (Bool, DriverError?) {
+    state.evaluations += 1
+    state.timestamp = environment.timestampNanoseconds()
+    let next: Reading
+    var failure: DriverError?
+    do throws(DriverError) {
+      next = try load(methods, state.reading, everything || state.stale)
+      state.stale = false
+    } catch {
+      next = unknown
+      failure = error
+      state.stale = true
+      state.failures += 1
+    }
+    guard next != state.reading else { return (false, failure) }
+    state.reading = next
+    state.generation += 1
+    return (true, failure)
+  }
+
+  var last: Result<Sampled<Reading>, DriverError> {
+    state.withLock { state in
+      if state.phase == .stopped || state.phase == .removed { return .failure(.deviceRemoved) }
+      return .success(sampled(state))
+    }
+  }
+
+  /// Reads the device now. A failed evaluation is the caller's error; the
+  /// reading it leaves is the unknown one.
+  func refresh(everything: Bool = false) -> Result<Sampled<Reading>, DriverError> {
+    let (result, changed) = state.withLock {
+      state -> (Result<Sampled<Reading>, DriverError>, Bool) in
+      if let error = refusal(state.phase) { return (.failure(error), false) }
+      let (changed, failure) = evaluate(&state, everything: everything)
+      return (failure.map { .failure($0) } ?? .success(sampled(state)), changed)
+    }
+    if changed { environment.signalChange(slot) }
+    return result
+  }
+
+  /// Firmware notified the device. While suspended the device is read once
+  /// resumed.
+  func notified(everything: Bool) {
+    let outcome = state.withLock { state -> (Bool, DriverError?) in
+      switch state.phase {
+      case .running: return evaluate(&state, everything: everything)
+      case .suspended:
+        state.stale = true
+        return (false, nil)
+      case .stopped, .removed: return (false, nil)
+      }
+    }
+    if let error = outcome.1 {
+      log.write(level: .error, category: "firmware", message: "device not read: \(error)")
+    }
+    if outcome.0 { environment.signalChange(slot) }
+  }
+
+  func suspend() -> Result<Void, DriverError> {
+    state.withLock { state in
+      guard state.phase == .running else { return .failure(ACPIPowerRefusal.notStarted) }
+      state.phase = .suspended
+      return .success(())
+    }
+  }
+
+  /// Back from sleep, where anything may have happened to the device.
+  func resume() -> Result<Void, DriverError> {
+    let outcome = state.withLock { state -> (Bool, DriverError?)? in
+      guard state.phase == .suspended else { return nil }
+      state.phase = .running
+      return evaluate(&state, everything: true)
+    }
+    guard let outcome else { return .failure(.invalidRequest("device is not suspended")) }
+    if let error = outcome.1 {
+      log.write(level: .error, category: "firmware", message: "device not read: \(error)")
+    }
+    if outcome.0 { environment.signalChange(slot) }
+    return .success(())
+  }
+
+  func close(removed: Bool) { state.withLock { $0.phase = removed ? .removed : .stopped } }
+
+  func summary() -> String {
+    state.withLock { state in
+      "phase \(state.phase) generation \(state.generation) evaluations \(state.evaluations)"
+        + " failures \(state.failures)" + (state.stale ? " stale" : "")
+    }
+  }
+
+  var evaluations: UInt64 { state.withLock { $0.evaluations } }
+}

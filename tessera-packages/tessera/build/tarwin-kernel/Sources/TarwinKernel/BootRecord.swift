@@ -21,6 +21,8 @@ struct BootRecord {
   /// Address of the kernel's memory authorities (`KernelMemory`), zero
   /// until the memory stage establishes them.
   var memory: UInt64
+  /// What the panic path needs of this boot (Panic.swift).
+  var panic: PanicComposition
 }
 
 enum BootStage: UInt8 {

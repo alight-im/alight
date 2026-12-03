@@ -8,9 +8,10 @@ import TarwinSyscall
 public protocol JobControlContext {
   /// Resolve the user-supplied job handle under its table epoch, requiring
   /// exact job type and the complete rights mask. Hold the tree, registry and
-  /// table locks across body. `stop` queues a termination kick for a member
-  /// process for a termination or scheduling-state recheck; it never re-enters
-  /// the tree.
+  /// table locks across body. `stop` queues a kick for a member process whose
+  /// standing changed (its job was killed, frozen, thawed or given a narrower
+  /// policy), for a termination, scheduling-state or policy recheck; it never
+  /// re-enters the tree.
   mutating func withJob<R>(
     named: UInt64, need: UInt64,
     _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
@@ -179,11 +180,19 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     }
     guard let wire = unsafe decode(words[1]) else { return jobError(1) }
     if number == TarwinCall.jobSetPolicy {
-      switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, _ in
+      switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, kick in
         guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
           return JobControlOutcome.loose
         }
-        return tree.tighten(key, to: wire.limits(inheriting: ceiling, creating: false)) ? .ok : .failed
+        let limits = wire.limits(inheriting: ceiling, creating: false)
+        guard tree.tighten(key, to: limits) else { return .failed }
+        // A narrowed policy changes the standing of every process beneath the
+        // job (its CPU share, QoS ceiling and footprint limit; section 11.1):
+        // each is kicked so the scheduler and the memory package read it
+        // again. A call that states the policy the job already has kicks
+        // nobody.
+        if limits != ceiling { tree.visitMembers(of: key) { kick($0) } }
+        return .ok
       }) {
       case .value(.ok): return CallResult()
       case .value(.loose): return jobError(4)

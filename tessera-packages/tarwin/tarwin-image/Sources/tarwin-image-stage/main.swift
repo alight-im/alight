@@ -4,7 +4,8 @@ import TarwinBoot
 import TarwinImage
 
 // tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image>
-//     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--machine-entry]
+//     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
+//     [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]
 //
 // Stages a kernel image the way tarboot hands it off (Tarwin §6.6, §7.6) and
 // writes the result as one flat memory image to be placed at `--load`:
@@ -23,6 +24,15 @@ import TarwinImage
 // On x64 the image starts with a Multiboot header and the entry code first
 // takes the processor from 32-bit protected mode to long mode over those
 // identity tables, which is the state §6.6 hands the kernel in.
+//
+// --panic-record reserves that many bytes at the end of --ram as the memory
+// map's panic-record extent (§28.4). The staged image does not cover it, so
+// an emulator that reloads the image on reset leaves it as the kernel wrote it.
+//
+// --machine-entry (rv64) enters in M-mode with no supervisor firmware. With
+// --machine-reset the staging code also answers the SBI system-reset call
+// by writing a SiFive test finisher's reset command at that address; every
+// other SBI call is answered "not supported".
 //
 // It exists so that a linked kernel can be booted under an emulator without
 // firmware. Everything the kernel validates is produced by the code tarboot
@@ -55,7 +65,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--machine-entry]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -65,7 +75,8 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "machine-entry"].contains(key) {
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "machine-entry", "panic-record", "machine-reset"]
+  .contains(key) {
   fail("unknown option --\(key)")
 }
 let page = architecture.pageBytes
@@ -76,6 +87,22 @@ let ramParts = (options["ram"] ?? "").split(separator: ":").map(String.init)
 guard ramParts.count == 2, let ramStart = number(ramParts[0]), let ramBytes = number(ramParts[1]),
   ramBytes != 0, ramStart <= load, ramStart <= UInt64.max - ramBytes
 else { fail("--ram needs <start>:<bytes> containing --load") }
+var panicBytes: UInt64 = 0
+if let text = options["panic-record"] {
+  guard let bytes = number(text), bytes != 0, bytes % page == 0, bytes < ramBytes else {
+    fail("--panic-record needs a whole number of pages inside --ram")
+  }
+  panicBytes = bytes
+}
+// The end of what the kernel and usable memory may occupy.
+let ramEnd = ramStart + ramBytes - panicBytes
+var machineReset: UInt64?
+if let text = options["machine-reset"] {
+  guard architecture == .rv64, options["machine-entry"] != nil, let address = number(text),
+    address != 0, address % 4096 == 0, address < 1 << 31
+  else { fail("--machine-reset needs rv64 --machine-entry and a page-aligned address below 2 GiB") }
+  machineReset = address
+}
 
 // The 64-byte seed: given, or fresh from the host.
 var seed = [UInt8](repeating: 0, count: 64)
@@ -132,8 +159,8 @@ let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: 
     // Suitable memory: page-aligned positions after the handoff pages that
     // leave the whole image inside the RAM extent.
     let first = load + handoffPages * page
-    guard ramStart + ramBytes >= first + imageBytes else { fail("--ram is too small") }
-    let positions = (ramStart + ramBytes - first - imageBytes) / page + 1
+    guard ramEnd >= first + imageBytes else { fail("--ram is too small") }
+    let positions = (ramEnd - first - imageBytes) / page + 1
     let physicalBase = first + (physicalWord % positions) * page
     var memory = [UInt8](repeating: 0, count: Int(imageBytes))
     let entry = memory.withUnsafeMutableBytes { target in
@@ -161,7 +188,7 @@ for (base, end, kind) in [
   (ramStart, load, UInt32(0)), (load, load + page, 1), (load + page, load + 3 * page, 8),
   (load + 3 * page, load + 4 * page, 7), (load + 4 * page, handoffEnd, 1),
   (handoffEnd, staged.physicalBase, 0), (staged.physicalBase, kernelEnd, 1),
-  (kernelEnd, ramStart + ramBytes, 0),
+  (kernelEnd, ramEnd, 0), (ramEnd, ramEnd + panicBytes, 9),
 ] where base < end {
   map.append((base, end - base, kind))
 }
@@ -219,6 +246,8 @@ case .rv64:
     // physical memory protection, delegate traps, enable the supervisor's
     // landing pads, shadow stacks and cache-block operations (menvcfg),
     // then drop to S-mode with floating point and vectors on.
+    // A reset leaves satp as it was; the kernel is entered untranslated.
+    words.append(0x1800_1073)  // csrw satp, zero
     words += [addi(t0, 0, -1), csr(0x3b0, 1)]  // pmpaddr0
     words += [addi(t0, 0, 0x1f), csr(0x3a0, 1)]  // pmpcfg0
     words += [0x4b << 12 | t0 << 7 | 0x37, addi(t0, t0, 0x1ff), csr(0x302, 1)]  // medeleg
@@ -228,6 +257,37 @@ case .rv64:
     words += [0x7 << 12 | t0 << 7 | 0x37, addi(t0, t0, -0x200), csr(0x300, 2)]  // MPP = S, FS, VS
     words += [addi(t0, 0, -1), csr(0x306, 1)]  // mcounteren
     words += [addi(t0, 0, -1), csr(0x30c, 1)]  // mstateen0: supervisor state CSRs
+    if let machineReset {
+      // mtvec = the handler below, at a fixed place in this page.
+      let handlerAt = 0x800
+      words += [t0 << 7 | 0x17, addi(t0, t0, Int32(handlerAt - words.count * 4))]
+      words.append(csr(0x305, 1))
+      // An ecall from S-mode whose extension (a7) is SRST writes the reset
+      // command to the finisher; any other is answered SBI_ERR_NOT_SUPPORTED.
+      // t0 is kept in mscratch.
+      let handler: [UInt32] = [
+        0x3402_92f3,  // csrrw t0, mscratch, t0
+        0x3420_22f3,  // csrr t0, mcause
+        0xff72_8293,  // addi t0, t0, -9
+        0x0202_9063,  // bnez t0, park
+        0x5352_52b7,  // lui t0, 0x53525
+        0x3542_8293,  // addi t0, t0, 0x354
+        0x0058_9e63,  // bne a7, t0, refuse
+        UInt32(machineReset >> 12) << 12 | t0 << 7 | 0x37,  // lui t0, finisher
+        0x0000_7537,  // lui a0, 0x7
+        0x7775_0513,  // addi a0, a0, 0x777
+        0x00a2_a023,  // sw a0, 0(t0)
+        0x1050_0073,  // park: wfi
+        0xffdf_f06f,  // j park
+        0x3410_22f3,  // refuse: csrr t0, mepc
+        0x0042_8293,  // addi t0, t0, 4
+        0x3412_9073,  // csrw mepc, t0
+        0xffe0_0513,  // li a0, -2
+        0x3402_92f3,  // csrrw t0, mscratch, t0
+        0x3020_0073,  // mret
+      ]
+      for (index, word) in handler.enumerated() { put32(word, at: handlerAt + index * 4) }
+    }
     words += [t0 << 7 | 0x17, addi(t0, t0, 16), csr(0x341, 1), 0x3020_0073]  // mepc; mret
   }
   // auipc a1, <page>; addi a1, a1, -here; auipc t0, hi; jalr x0, lo(t0)
@@ -307,4 +367,5 @@ guard FileManager.default.createFile(atPath: positional[2], contents: Data(image
 func hex(_ value: UInt64) -> String { String(value, radix: 16) }
 print("staged \(positional[0]): \(image.count) bytes at \(hex(load))")
 print("  block \(hex(block)) entry \(hex(staged.entry))")
+if panicBytes != 0 { print("  panic-record \(hex(ramEnd)) bytes \(hex(panicBytes))") }
 print("  physical \(hex(staged.physicalBase)) virtual \(hex(staged.virtualBase)) bytes \(hex(UInt64(staged.memory.count)))")

@@ -52,6 +52,59 @@ private func memberIDs(_ tree: borrowing JobTree, of job: JobKey) -> Set<UInt64>
 }
 
 final class JobTreeTests: XCTestCase {
+  /// Tarwin §11.1: a process's standing is its job's policy as narrowed by
+  /// every ancestor, with the freeze or kill of any of them, and follows
+  /// later changes to any job on its path.
+  func testAProcessStandingFollowsEveryAncestor() {
+    graph { tree, ids in
+      var narrow = ceiling
+      narrow.jetsamBand = 2
+      narrow.cpuShare = 40
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: narrow)!
+      var narrower = narrow
+      narrower.ioRank = 1
+      narrower.footprint = 1 << 20
+      let grand = tree.create(header(ids, child, TarwinKind.job), under: child, policy: narrower)!
+      let inside = tree.attach(header(ids, grand, TarwinKind.process), to: grand)!
+      let beside = tree.attach(header(ids, tree.root, TarwinKind.process), to: tree.root)!
+
+      let before = tree.standing(inside)!
+      XCTAssertEqual(before.gate, .run)
+      XCTAssertEqual(before.jetsamBand, tree.policy(grand)!.jetsamBand)
+      XCTAssertEqual(before.ioRank, tree.policy(grand)!.ioRank)
+      XCTAssertEqual(before.cpuShare, tree.policy(grand)!.cpuShare)
+      XCTAssertEqual(before.maxQos, tree.policy(grand)!.maxQos)
+      XCTAssertEqual(before.footprint, tree.policy(grand)!.footprint)
+      XCTAssertEqual(tree.standing(beside)!.cpuShare, tree.policy(tree.root)!.cpuShare)
+      XCTAssertGreaterThan(tree.standing(beside)!.cpuShare, before.cpuShare)
+
+      // An ancestor narrowed later reaches the process; a job beside it does
+      // not change.
+      var tightened = narrow
+      tightened.cpuShare = 10
+      tightened.maxQos = 1
+      XCTAssertTrue(tree.tighten(child, to: tightened))
+      XCTAssertEqual(tree.standing(inside)!.cpuShare, 10)
+      XCTAssertEqual(tree.standing(inside)!.maxQos, 1)
+      XCTAssertEqual(tree.standing(inside)!.footprint, before.footprint)
+      XCTAssertEqual(tree.standing(beside)!.maxQos, tree.policy(tree.root)!.maxQos)
+
+      XCTAssertTrue(tree.setFrozen(true, job: child))
+      XCTAssertEqual(tree.standing(inside)!.gate, .frozen)
+      XCTAssertEqual(tree.standing(beside)!.gate, .run)
+      XCTAssertTrue(tree.setFrozen(false, job: child))
+      XCTAssertEqual(tree.standing(inside)!.gate, .run)
+      XCTAssertTrue(tree.setFrozen(true, job: grand))
+      XCTAssertTrue(tree.kill(child))
+      XCTAssertEqual(tree.standing(inside)!.gate, .terminate)
+      XCTAssertEqual(tree.standing(inside)!.gate, tree.returnGate(inside))
+      XCTAssertEqual(tree.standing(beside)!.gate, .run)
+
+      XCTAssertTrue(tree.detach(inside))
+      XCTAssertNil(tree.standing(inside))
+    }
+  }
+
   func testAncestorProcessAndFootprintReservationsAreAtomic() {
     graph { tree, ids in
       let branch = tree.create(

@@ -1,6 +1,8 @@
 import TarwinBoot
 import TarwinImage
 import TarwinLoader
+import TarwinPanic
+import TarwinPanicEntry
 import TarwinRandomCore
 
 // The kernel's bootstrap (Tarwin §6.6, §7.5, §7.6, §13.14).
@@ -117,7 +119,8 @@ func bootstrapAtPhysicalPlacement(handoff: UInt64) -> Never {
   record.initialize(
     to: BootRecord(
       info: info, image: image, root: root, lowRoot: lowRoot,
-      usedTablePages: tables.usedPages, layout: nil, stage: .physical, handoff: handoff, memory: 0))
+      usedTablePages: tables.usedPages, layout: nil, stage: .physical, handoff: handoff, memory: 0,
+      panic: PanicComposition()))
   publishBootStage(record, .physical)
 
   guard archEnableTranslation(root: root, lowRoot: lowRoot),
@@ -250,6 +253,13 @@ func bootstrapAtVirtualBase() -> Never {
   else { archHalt() }
   record.pointee.usedTablePages = tables.usedPages
   record.pointee.memory = UInt64(UInt(bitPattern: memory))
+  // From here a kernel fault is a captured panic (Tarwin §30.1).
+  guard
+    establishPanicPath(
+      record, layout: layout, storage: storage, placed: placed,
+      entryStorage: memory.pointee.panicStorage, entryBytes: memory.pointee.panicStorageBytes,
+      processors: memory.pointee.processorCount)
+  else { archHalt() }
   // Traps move to the placed exception stack and control block first, so a
   // fault on the new thread stack is taken on storage that is mapped.
   guard
@@ -272,6 +282,18 @@ func bootstrapOnPlacedStack() -> Never {
     record.pointee.stage == .established, record.pointee.memory != 0
   else { archHalt() }
   publishBootStage(record, .memory)
+  #if TARWIN_KERNEL_FAULT_PROBE
+    // Conformance build only (boot-check.sh panic): unless the previous
+    // kernel left a panic record, write into the first thread's guard page.
+    // The fault is a kernel fault no fixup covers, so the kernel panics,
+    // writes the record and resets; the boot after that finds the record.
+    if !previousPanicRecorded(),
+      let guardPage = UnsafeMutablePointer<UInt8>(
+        bitPattern: UInt(record.pointee.panic.stacks.4 - 1))
+    {
+      guardPage.pointee = 1
+    }
+  #endif
   archIdle()
 }
 
@@ -291,10 +313,8 @@ public func kernelThreadExit() {
   // A kernel thread's entry returned. The first thread never does, and
   // nothing else creates threads through this path before the scheduler
   // owns thread exit; reaching here is a kernel fault.
-  archHalt()
+  tarwinPanic(.assertion(cpu: 0, pc: 0, site: 0))
 }
 
-@_cdecl("__stack_chk_fail")
-public func stackProtectorFailed() {
-  archHalt()
-}
+// `__stack_chk_fail` is in TarwinKernelAsm/Platform.S: it leaves the stack
+// whose guard failed before it enters the panic path.

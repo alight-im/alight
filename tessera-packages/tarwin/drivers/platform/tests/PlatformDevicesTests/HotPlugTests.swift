@@ -134,7 +134,8 @@ final class HotPlugTests: XCTestCase {
     XCTAssertEqual(platform.inventory.address(of: slot), 0x3_0000)
     // Both were initialized, once.
     XCTAssertEqual(try platform.namespace.evaluate("\\INIS").get(), .integer(2))
-    XCTAssertTrue(platform.run("\\_GPE._E01").changes.isEmpty)
+    // Checked again while present, the dock's driver is the one to hear.
+    XCTAssertEqual(platform.run("\\_GPE._E01").changes, [.notified(path: dock, value: 1)])
     XCTAssertEqual(try platform.namespace.evaluate("\\INIS").get(), .integer(2))
   }
 
@@ -169,13 +170,15 @@ final class HotPlugTests: XCTestCase {
 
   func testABusCheckReportsWhatChangedBelowAndLeavesTheRestAlone() throws {
     let (platform, host) = try machine(docked: true)
-    XCTAssertTrue(platform.run("\\_GPE._L04").changes.isEmpty)
+    // Nothing came or went. The bus was there and still is, so its own
+    // driver hears of the check: only it can read what else changed.
+    let checked = PlatformChange.notified(path: "\\_SB_.PCI0", value: 0)
+    XCTAssertEqual(platform.run("\\_GPE._L04").changes, [checked])
     // The dock's keyboard moved; nothing else did.
     host.memory[0x1001] = 0xe0
     let moved = platform.run("\\_GPE._L04")
-    guard case .changed(let node)? = moved.changes.first, moved.changes.count == 1 else {
-      return XCTFail("\(moved.changes)")
-    }
+    guard case .changed(let node)? = moved.changes.first, moved.changes.dropFirst() == [checked]
+    else { return XCTFail("\(moved.changes)") }
     XCTAssertEqual(node.path, keyboard)
     XCTAssertEqual(node.resources, [.memory(base: 0xe000_0000, length: 0x1000)])
     XCTAssertEqual(platform.inventory.node(at: keyboard), node)
@@ -193,12 +196,16 @@ final class HotPlugTests: XCTestCase {
     XCTAssertTrue(platform.run("\\_GPE._L08").changes.isEmpty)
     XCTAssertNil(platform.inventory.node(at: keyboard))
     host.memory[0x1000] = 1
-    XCTAssertEqual(platform.run("\\_GPE._L08").changes.compactMap(added), [dock, keyboard])
+    // A device that has just appeared is an arrival and nothing more.
+    let arrival = platform.run("\\_GPE._L08").changes
+    XCTAssertEqual(arrival.compactMap(added), [dock, keyboard])
+    XCTAssertFalse(arrival.contains(.notified(path: keyboard, value: 1)))
     XCTAssertEqual(platform.inventory.node(at: keyboard)?.parentPath, dock)
     // With the dock known, the keyboard alone is looked at.
     host.memory[0x1001] = 0xe0
     let moved = platform.run("\\_GPE._L08").changes
-    XCTAssertEqual(moved.count, 1)
+    XCTAssertEqual(moved.count, 2)
+    XCTAssertEqual(moved.last, .notified(path: keyboard, value: 1))
     XCTAssertEqual(
       platform.inventory.node(at: keyboard)?.resources,
       [.memory(base: 0xe000_0000, length: 0x1000)])

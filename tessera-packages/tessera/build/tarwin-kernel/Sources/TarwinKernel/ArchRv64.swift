@@ -1,6 +1,9 @@
 #if arch(riscv64)
   import TarwinArchRv64
+  import KCore
+  import TarwinBoot
   import TarwinImage
+  import TarwinPanic
 
   /// Sv48 entries from the architecture package's encoders.
   struct ArchTables: KernelTableEncoding {
@@ -155,7 +158,93 @@
     case .copyFixup(let resume):
       frame.storeWord(Rv64TrapLayout.sepc, resume)
     case .interrupt, .systemCall, .machineCheck, .userFault, .kernelPanic:
-      archHalt()
+      guard let words = UnsafeRawPointer(bitPattern: UInt(frameBase)) else { archHalt() }
+      panicOnKernelFault(
+        frame: words, pc: frame.loadWord(Rv64TrapLayout.sepc), address: frame.trapValue,
+        syndrome: frame.cause.rawValue)
     }
+  }
+
+  // MARK: Panic path (Panic.swift)
+
+  @_extern(c, "tarwin_kernel_firmware_call")
+  func firmwareCall(_ function: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64
+
+  /// The trap frame from ra through stval.
+  let archPanicRegisterWords = Rv64TrapLayout.stval / 8 + 1
+  let archPanicProgramCounterWord = Rv64TrapLayout.sepc / 8
+  let archPanicFramePointerWord = Rv64TrapLayout.s0 / 8
+  let archPanicFrameLayout = FrameRecordLayout.belowFramePointer
+
+  func archPanicRegisters(from frame: UnsafeRawPointer, into words: UnsafeMutablePointer<UInt64>) {
+    var index = 0
+    while index < archPanicRegisterWords {
+      words[index] = frame.load(fromByteOffset: index * 8, as: UInt64.self)
+      index += 1
+    }
+  }
+
+  /// `timebase-frequency` of the device tree's `/cpus` node, the only place
+  /// a RISC-V machine states the rate of `time`. Zero without one.
+  func archCounterFrequency(info: BootInfo, layout: KernelStartupLayout) -> UInt64 {
+    guard info.deviceTree != 0, let virtual = layout.directMapAddress(physical: info.deviceTree),
+      let base = UnsafePointer<UInt8>(bitPattern: UInt(virtual))
+    else { return 0 }
+    // The header states the tree's size; nothing past it is read.
+    let header = DirectMappedBytes(base: base, count: 8)
+    guard header.word(0) == 0xd00d_feed else { return 0 }
+    let tree = DirectMappedBytes(base: base, count: UInt64(header.word(4)))
+    var cursor = openTree(tree)
+    var inProcessors = false
+    while !cursor.failed && !cursor.ended {
+      let item = nextItem(tree, c: &cursor)
+      if cursor.failed { return 0 }
+      switch item.token {
+      case 1:
+        if cursor.depth == 2 { inProcessors = tree.matches(item.nameAt, item.nameLength, "cpus") }
+      case 2:
+        if cursor.depth < 2 { inProcessors = false }
+      case 3:
+        if inProcessors, cursor.depth == 2,
+          tree.matches(item.nameAt, item.nameLength, "timebase-frequency")
+        {
+          if item.valueLength == 4 { return UInt64(tree.word(item.valueAt)) }
+          if item.valueLength == 8 {
+            return UInt64(tree.word(item.valueAt)) << 32 | UInt64(tree.word(item.valueAt + 4))
+          }
+          return 0
+        }
+      default: break
+      }
+    }
+    return 0
+  }
+
+  /// A device tree read in place through the direct map.
+  private struct DirectMappedBytes: ByteSource {
+    let base: UnsafePointer<UInt8>
+    let count: UInt64
+    func byteCount() -> UInt64 { count }
+    func byteAt(_ offset: UInt64) -> UInt8 { offset < count ? base[Int(offset)] : 0 }
+    func word(_ offset: UInt64) -> UInt32 {
+      UInt32(byteAt(offset)) << 24 | UInt32(byteAt(offset + 1)) << 16
+        | UInt32(byteAt(offset + 2)) << 8 | UInt32(byteAt(offset + 3))
+    }
+    func matches(_ at: UInt64, _ length: UInt64, _ name: StaticString) -> Bool {
+      guard length == UInt64(name.utf8CodeUnitCount) else { return false }
+      var index: UInt64 = 0
+      while index < length {
+        if byteAt(at + index) != name.utf8Start[Int(index)] { return false }
+        index += 1
+      }
+      return true
+    }
+  }
+
+  func archCounter() -> UInt64 { rv64TimeCounter() }
+
+  /// The SBI system-reset extension: a warm reboot.
+  func archReset() {
+    _ = firmwareCall(0x5352_5354, 0, 2, 0)
   }
 #endif
