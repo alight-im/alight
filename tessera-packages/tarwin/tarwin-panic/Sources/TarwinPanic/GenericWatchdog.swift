@@ -10,14 +10,21 @@
 /// wide; the composition maps both frames before use.
 public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatchdog, ~Copyable {
   private enum Register {
+    @_semantics("tarwin.context.any")
     static var refresh: UInt64 { 0x000 }
+    @_semantics("tarwin.context.any")
     static var control: UInt64 { 0x000 }
+    @_semantics("tarwin.context.any")
     static var offsetLow: UInt64 { 0x008 }
+    @_semantics("tarwin.context.any")
     static var offsetHigh: UInt64 { 0x00c }
+    @_semantics("tarwin.context.any")
     static var identification: UInt64 { 0xfcc }
   }
   private enum Control {
+    @_semantics("tarwin.context.any")
     static var enable: UInt32 { 1 }
+    @_semantics("tarwin.context.any")
     static var secondExpiry: UInt32 { 4 }
   }
 
@@ -35,6 +42,7 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
   /// architecture revision this driver does not know: its offset register
   /// could then be wider or laid out differently, and a guessed offset is
   /// a guessed reset time.
+  @_semantics("tarwin.context.any")
   public init?(io: consuming IO, controlFrame: UInt64, refreshFrame: UInt64, counterHertz: UInt32) {
     guard counterHertz > 0, controlFrame != refreshFrame else { return nil }
     var io = io
@@ -58,6 +66,7 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     self.io = io
   }
 
+  @_semantics("tarwin.context.any")
   private func nanoseconds(ticks: UInt64) -> UInt64 {
     let hertz = UInt64(counterHertz)
     let (whole, overflow) = (ticks / hertz).multipliedReportingOverflow(by: 1_000_000_000)
@@ -68,6 +77,7 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
   }
 
   /// Counter ticks covering `nanoseconds`, rounded up; nil on overflow.
+  @_semantics("tarwin.context.any")
   private func ticks(nanoseconds: UInt64) -> UInt64? {
     let hertz = UInt64(counterHertz)
     let (whole, overflow) = (nanoseconds / 1_000_000_000).multipliedReportingOverflow(by: hertz)
@@ -77,17 +87,20 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     return overflow || carry ? nil : sum
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func control() -> UInt32 {
     io.read(space: 0, address: controlFrame + Register.control, width: 4)
   }
 
   // MARK: PlatformWatchdog
 
+  @_semantics("tarwin.context.any")
   public var maximumTimeoutNanoseconds: UInt64 {
     let single = nanoseconds(ticks: maximumOffset)
     return single > UInt64.max / 2 ? .max : single * 2
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func start(timeoutNanoseconds: UInt64) -> Bool {
     guard timeoutNanoseconds > 0, let total = ticks(nanoseconds: timeoutNanoseconds) else {
       return false
@@ -111,12 +124,14 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     return control() & Control.enable != 0
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func service() -> Bool {
     io.write(space: 0, address: refreshFrame + Register.refresh, width: 4, 0)
     // A watchdog something else disabled is no longer guarding anything.
     return control() & Control.enable != 0
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func stop() -> Bool {
     io.write(space: 0, address: controlFrame + Register.control, width: 4, 0)
     return control() & Control.enable == 0
@@ -125,6 +140,7 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
   /// Whether the watchdog's second expiry was still signalled when the
   /// kernel took the watchdog over: the previous boot ended in a watchdog
   /// reset. Reported once.
+  @_semantics("tarwin.context.any")
   public mutating func takeWatchdogResetIndication() -> Bool {
     let was = previousBootReset
     previousBootReset = false

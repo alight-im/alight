@@ -1,0 +1,834 @@
+import TarwinDevice
+import TarwinDeviceKit
+import TarwinFirmware
+import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// One simulated function's configuration space, behaving as hardware does
+/// for the registers enumeration touches: BARs keep only their address bits,
+/// the command register is writable, and ACS control keeps only the controls
+/// the function accepts.
+private struct SimFunction {
+  var words = [UInt32](repeating: 0, count: 1024)
+  var barMask = [UInt32](repeating: 0, count: 6)
+  var acsAt: UInt32?
+  var acsAccepts: UInt16 = 0
+  var capabilityTail: UInt32 = 0
+  var extendedTail: UInt32 = 0
+
+  init(vendor: UInt32 = 0x1af4, device: UInt32, classCode: UInt32, header: UInt32 = 0) {
+    words[0] = device << 16 | vendor
+    words[1] = 0x0000_0006
+    words[2] = classCode << 8 | 1
+    words[3] = header << 16
+  }
+  var multifunction: SimFunction {
+    var copy = self
+    copy.words[3] |= 0x80 << 16
+    return copy
+  }
+  func subsystem(_ value: UInt32) -> SimFunction {
+    var copy = self
+    copy.words[0x2c / 4] = value
+    return copy
+  }
+  func pin(_ pin: UInt32) -> SimFunction {
+    var copy = self
+    copy.words[0x3c / 4] = pin << 8
+    return copy
+  }
+  func bar32(_ index: Int, base: UInt32, size: UInt32, prefetchable: Bool = false) -> SimFunction {
+    var copy = self
+    copy.barMask[index] = ~(size - 1)
+    copy.words[4 + index] = base | (prefetchable ? 8 : 0)
+    return copy
+  }
+  func bar64(_ index: Int, base: UInt64, size: UInt64, prefetchable: Bool = false) -> SimFunction {
+    var copy = self
+    let mask = ~(size - 1)
+    copy.barMask[index] = UInt32(truncatingIfNeeded: mask)
+    copy.barMask[index + 1] = UInt32(truncatingIfNeeded: mask >> 32)
+    copy.words[4 + index] = UInt32(truncatingIfNeeded: base) | 4 | (prefetchable ? 8 : 0)
+    copy.words[5 + index] = UInt32(truncatingIfNeeded: base >> 32)
+    return copy
+  }
+  func ioBar(_ index: Int) -> SimFunction {
+    var copy = self
+    copy.barMask[index] = 0xffff_ff00
+    copy.words[4 + index] = 0xc001
+    return copy
+  }
+  func bridge(primary: UInt32, secondary: UInt32, subordinate: UInt32) -> SimFunction {
+    var copy = self
+    copy.words[0x18 / 4] = subordinate << 16 | secondary << 8 | primary
+    return copy
+  }
+  private func capability(_ word: UInt32, _ next: UInt32 = 0) -> SimFunction {
+    var copy = self
+    let at: UInt32 = copy.capabilityTail == 0 ? 0x40 : copy.capabilityTail + 0x10
+    if copy.capabilityTail == 0 {
+      copy.words[1] |= 0x10 << 16
+      copy.words[0x34 / 4] = at
+    } else {
+      copy.words[Int(copy.capabilityTail / 4)] |= at << 8
+    }
+    copy.words[Int(at / 4)] = word
+    copy.words[Int(at / 4) + 1] = next
+    copy.capabilityTail = at
+    return copy
+  }
+  /// A power-management capability: `states` are PMC bits 9 (D1) and 10 (D2),
+  /// `pme` the PME support mask.
+  func power(d1: Bool = false, d2: Bool = false, pme: UInt32 = 0) -> SimFunction {
+    capability(0x01 | (3 | (d1 ? 1 << 9 : 0) | (d2 ? 1 << 10 : 0) | pme << 11) << 16)
+  }
+  /// A PCI Express capability of the given device/port type.
+  func express(_ type: UInt32) -> SimFunction { capability(0x10 | (2 | type << 4) << 16) }
+  /// An ACS capability advertising `implements`, of which the function
+  /// accepts `accepts`.
+  func acs(implements: UInt16, accepts: UInt16? = nil) -> SimFunction {
+    var copy = self
+    let at: UInt32 = copy.extendedTail == 0 ? 0x100 : copy.extendedTail + 0x10
+    if copy.extendedTail != 0 { copy.words[Int(copy.extendedTail / 4)] |= at << 20 }
+    copy.words[Int(at / 4)] = 0x0001_000d
+    copy.words[Int(at / 4) + 1] = UInt32(implements)
+    copy.extendedTail = at
+    copy.acsAt = at
+    copy.acsAccepts = accepts ?? implements
+    return copy
+  }
+  /// Some other extended capability ahead of whatever follows.
+  func extended(_ id: UInt32) -> SimFunction {
+    var copy = self
+    let at: UInt32 = copy.extendedTail == 0 ? 0x100 : copy.extendedTail + 0x10
+    if copy.extendedTail != 0 { copy.words[Int(copy.extendedTail / 4)] |= at << 20 }
+    copy.words[Int(at / 4)] = 0x0001_0000 | id
+    copy.extendedTail = at
+    return copy
+  }
+}
+
+private struct SimMachine: PciEnumerationAccess {
+  var functions: [UInt32: SimFunction] = [:]
+  /// BAR writes made while the function still decoded memory or I/O.
+  var barWritesWhileDecoding = 0
+  var reads = 0
+
+  static func key(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
+    -> UInt32
+  {
+    UInt32(segment) << 16 | bus << 8 | device << 3 | function
+  }
+  mutating func add(
+    _ function: SimFunction, segment: UInt16 = 0, bus: UInt32, device: UInt32, function fn: UInt32 = 0
+  ) {
+    functions[Self.key(segment, bus, device, fn)] = function
+  }
+  mutating func read32(segment: UInt16, requester: UInt16, offset: UInt32) -> UInt32 {
+    reads += 1
+    guard let function = functions[UInt32(segment) << 16 | UInt32(requester)] else {
+      return 0xffff_ffff
+    }
+    return function.words[Int(offset / 4)]
+  }
+  mutating func write32(segment: UInt16, requester: UInt16, offset: UInt32, value: UInt32) {
+    // In place: a simulated function is not copied for each register write.
+    if functions[UInt32(segment) << 16 | UInt32(requester)]?.write(offset, value) == true {
+      barWritesWhileDecoding += 1
+    }
+  }
+}
+
+extension SimFunction {
+  /// Returns whether this was a BAR write made while the function decoded.
+  fileprivate mutating func write(_ offset: UInt32, _ value: UInt32) -> Bool {
+    let header = (words[3] >> 16) & 0x7f
+    let bars: UInt32 = header == 0 ? 6 : 2
+    if offset == 4 {
+      words[1] = words[1] & 0xffff_0000 | value & 0xffff
+    } else if offset >= 0x10, offset < 0x10 + bars * 4 {
+      let index = Int((offset - 0x10) / 4)
+      let flags = words[4 + index] & (isUpperHalf(index) ? 0 : 0xf)
+      words[4 + index] = value & barMask[index] & ~flags | flags
+      return words[1] & 3 != 0
+    } else if let acs = acsAt, offset == acs + 4 {
+      let control = UInt16(value >> 16) & acsAccepts
+      words[Int(offset / 4)] = words[Int(offset / 4)] & 0xffff | UInt32(control) << 16
+    }
+    return false
+  }
+  private func isUpperHalf(_ index: Int) -> Bool {
+    var at = 0
+    while at < index {
+      let word = words[4 + at]
+      if word & 1 == 0, (word >> 1) & 3 == 2 {
+        if at + 1 == index { return true }
+        at += 2
+      } else {
+        at += 1
+      }
+    }
+    return false
+  }
+}
+
+private struct NoTeardown: GroupTeardown {
+  mutating func maskInterrupts(group: UInt64) -> Bool { true }
+  mutating func revokeMaps(group: UInt64) -> Bool { true }
+  mutating func retireDma(group: UInt64) -> Bool { true }
+  mutating func reset(group: UInt64) -> Bool { true }
+}
+
+/// The identity owner: DeviceKit's canonical derivation under a device salt.
+private func identities(_ seed: UInt8 = 7) -> ([UInt8]) -> StableDeviceID? {
+  let salt = DeviceSalt([UInt8](repeating: seed, count: 32))!
+  return { path in
+    (try? deriveHardwareStableNodeID(busPath: path, salt: salt).get()).map {
+      StableDeviceID(high: $0.high, low: $0.low)
+    }
+  }
+}
+private let allAcs: UInt16 = 0x1f
+private func wire(_ number: UInt32) -> MachineWiredInterrupt {
+  MachineWiredInterrupt(
+    number: number, levelTriggered: true, activeLow: true, shared: true, wakeCapable: false)
+}
+private func pci(_ bus: UInt16, _ device: UInt16, _ function: UInt16 = 0, segment: UInt16 = 0)
+  -> DeviceLocation
+{
+  .pci(segment: segment, requester: bus << 8 | device << 3 | function)
+}
+private func firmwareDevice(
+  _ id: UInt64, parent: UInt64? = nil, _ path: String, memory: [DeviceRange] = [],
+  interrupts: [MachineWiredInterrupt] = [], address: UInt64? = nil, kernelOwned: Bool = false,
+  unusable: Bool = false, dmaGroup: UInt64? = nil, powerStates: UInt8 = 1, wake: Bool = false
+) -> MachineFirmwareDevice {
+  MachineFirmwareDevice(
+    id: id, parent: parent, path: Array(path.utf8), identity: firmwareIdentity(Array(path.utf8)),
+    memory: memory, interrupts: interrupts, powerStates: powerStates, wakeCapable: wake,
+    address: address, kernelOwned: kernelOwned, unusable: unusable, dmaGroup: dmaGroup)
+}
+
+extension MachineInventory {
+  fileprivate func device(_ location: DeviceLocation) -> HardwareDevice? {
+    devices.first { $0.location == location }
+  }
+  fileprivate func wired(_ location: DeviceLocation) -> [MachineWiredInterrupt] {
+    devices.firstIndex { $0.location == location }.map { interrupts[$0] } ?? []
+  }
+}
+
+final class MachineInventoryTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
+  // MARK: Stable keys
+
+  /// A device keeps its identifier when firmware renumbers the buses below
+  /// the root, loses it when it moves to another slot, and another device
+  /// salt gives a different one.
+  func testStableKeyFollowsPositionNotBusNumbers() throws {
+    func machine(secondary: UInt32, slot: UInt32) -> SimMachine {
+      var sim = SimMachine()
+      sim.add(
+        SimFunction(device: 0x000c, classCode: 0x060400, header: 1).bridge(
+          primary: 0, secondary: secondary, subordinate: secondary).express(4), bus: 0, device: 2)
+      sim.add(SimFunction(device: 0x1041, classCode: 0x020000).express(0), bus: secondary, device: slot)
+      return sim
+    }
+    func stable(_ sim: SimMachine, _ location: DeviceLocation, _ secret: UInt8 = 7)
+      throws -> StableDeviceID
+    {
+      var sim = sim
+      let inventory = try enumerateMachine(
+        firmware: [], hosts: [MachinePciHost(segment: 0, firstBus: 0, lastBus: 255)], access: &sim, stableIdentity: identities(secret))
+      return try XCTUnwrap(inventory.device(location)).stable
+    }
+    let first = try stable(machine(secondary: 1, slot: 0), pci(1, 0))
+    XCTAssertEqual(first, try stable(machine(secondary: 9, slot: 0), pci(9, 0)))
+    XCTAssertNotEqual(first, try stable(machine(secondary: 1, slot: 3), pci(1, 3)))
+    XCTAssertNotEqual(
+      first,
+      try stable(machine(secondary: 1, slot: 0), pci(1, 0), 8))
+  }
+
+  // MARK: Function evidence
+
+  func testProbeSizesBarsWithDecodeOffAndRestoresEveryRegister() {
+    var sim = SimMachine()
+    sim.add(
+      SimFunction(device: 0x1050, classCode: 0x030000)
+        .bar32(0, base: 0xfe00_0000, size: 0x1000)
+        .ioBar(1)
+        .bar64(2, base: 0x8_0000_0000, size: 0x1000_0000, prefetchable: true)
+        .bar32(4, base: 0, size: 0x4000)  // firmware left it unassigned
+        .subsystem(0x1100_1af4).pin(2).power(d1: true, pme: 0x10).express(0),
+      bus: 0, device: 3)
+    let before = sim.functions[SimMachine.key(0, 0, 3, 0)]!.words
+    let function = PciFunction(
+      bus: 0, device: 3, functionNumber: 0, identity: before[0], classRevision: before[2],
+      parent: -1)
+    let evidence = probePciFunction(function, segment: 0, access: &sim)
+    XCTAssertEqual(
+      evidence.bars,
+      [
+        PciMemoryBar(
+          index: 0, range: DeviceRange(base: 0xfe00_0000, length: 0x1000), prefetchable: false),
+        PciMemoryBar(
+          index: 2, range: DeviceRange(base: 0x8_0000_0000, length: 0x1000_0000),
+          prefetchable: true),
+      ])
+    XCTAssertEqual(sim.barWritesWhileDecoding, 0)
+    XCTAssertEqual(sim.functions[SimMachine.key(0, 0, 3, 0)]!.words, before)
+    XCTAssertEqual(evidence.subsystem, 0x1100_1af4)
+    XCTAssertEqual(evidence.interruptPin, 2)
+    XCTAssertEqual(evidence.portType, .endpoint)
+    XCTAssertFalse(evidence.isBridge)
+    XCTAssertTrue(evidence.wakeCapable)
+    XCTAssertNotEqual(evidence.powerStates & DevicePowerState.d1.bit, 0)
+    XCTAssertEqual(evidence.powerStates & DevicePowerState.d2.bit, 0)
+    XCTAssertNotEqual(evidence.powerStates & DevicePowerState.d3hot.bit, 0)
+    XCTAssertNil(evidence.acsCapability)
+  }
+
+  /// ACS is switched on and the evidence is what the function kept, not what
+  /// was written: a port that refuses a control it advertises does not
+  /// isolate.
+  func testProbeEnablesAcsAndReportsWhatHardwareAccepted() {
+    var sim = SimMachine()
+    let port = SimFunction(device: 0x000c, classCode: 0x060400, header: 1)
+      .bridge(primary: 0, secondary: 1, subordinate: 1).express(4)
+    sim.add(port.extended(0x0001).acs(implements: allAcs), bus: 0, device: 1)
+    sim.add(port.acs(implements: allAcs, accepts: 0x03), bus: 0, device: 2)
+    func probe(_ device: UInt32) -> PciFunctionEvidence {
+      let words = sim.functions[SimMachine.key(0, 0, device, 0)]!.words
+      return probePciFunction(
+        PciFunction(
+          bus: 0, device: device, functionNumber: 0, identity: words[0], classRevision: words[2],
+          parent: -1), segment: 0, access: &sim)
+    }
+    let good = probe(1)
+    XCTAssertEqual(good.portType, .rootPort)
+    XCTAssertEqual(good.secondaryBus, 1)
+    XCTAssertTrue(good.acsEnforces(PciAcs.port))
+    let refusing = probe(2)
+    XCTAssertNotNil(refusing.acsCapability)
+    XCTAssertFalse(refusing.acsEnforces(PciAcs.port))
+  }
+
+  // MARK: Groups
+
+  private func host(_ firmware: UInt64? = nil, windows: [MachinePciWindow] = []) -> MachinePciHost {
+    MachinePciHost(segment: 0, firstBus: 0, lastBus: 255, firmware: firmware, windows: windows)
+  }
+  private func rootPort(_ secondary: UInt32, last: UInt32? = nil, acs: Bool) -> SimFunction {
+    let port = SimFunction(device: 0x000c, classCode: 0x060400, header: 1)
+      .bridge(primary: 0, secondary: secondary, subordinate: last ?? secondary).express(4)
+    return acs ? port.acs(implements: allAcs) : port
+  }
+  private func endpoint(_ device: UInt32 = 0x1041) -> SimFunction {
+    SimFunction(device: device, classCode: 0x020000).express(0)
+  }
+
+  func testGroupsFollowIsolationEvidence() throws {
+    var sim = SimMachine()
+    // Two endpoints behind ports that enforce ACS: each alone.
+    sim.add(rootPort(1, acs: true), bus: 0, device: 1)
+    sim.add(endpoint(), bus: 1, device: 0)
+    sim.add(rootPort(2, acs: true), bus: 0, device: 2)
+    sim.add(endpoint(), bus: 2, device: 0)
+    // A port without ACS: it and everything below it are one group.
+    sim.add(rootPort(3, acs: false), bus: 0, device: 3)
+    sim.add(endpoint().multifunction, bus: 3, device: 0, function: 0)
+    sim.add(endpoint(), bus: 3, device: 0, function: 1)
+    // A multi-function device behind an isolating port: its functions can
+    // reach each other unless each has ACS.
+    sim.add(rootPort(4, acs: true), bus: 0, device: 4)
+    sim.add(endpoint().multifunction, bus: 4, device: 0, function: 0)
+    sim.add(endpoint(), bus: 4, device: 0, function: 1)
+    sim.add(rootPort(5, acs: true), bus: 0, device: 5)
+    sim.add(endpoint().multifunction.acs(implements: allAcs), bus: 5, device: 0, function: 0)
+    sim.add(endpoint().acs(implements: allAcs), bus: 5, device: 0, function: 1)
+    // A PCIe-to-PCI bridge: the conventional bus behind it has one requester.
+    sim.add(rootPort(6, last: 7, acs: true), bus: 0, device: 6)
+    sim.add(
+      SimFunction(device: 0x8892, classCode: 0x060400, header: 1)
+        .bridge(primary: 6, secondary: 7, subordinate: 7).express(7), bus: 6, device: 0)
+    sim.add(SimFunction(device: 0x8139, classCode: 0x020000), bus: 7, device: 1)
+    sim.add(SimFunction(device: 0x8139, classCode: 0x020000), bus: 7, device: 2)
+
+    let inventory = try enumerateMachine(firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    func group(_ location: DeviceLocation) throws -> UInt64 {
+      try XCTUnwrap(XCTUnwrap(inventory.device(location)).group)
+    }
+    XCTAssertNotEqual(try group(pci(1, 0)), try group(pci(2, 0)))
+    XCTAssertNotEqual(try group(pci(1, 0)), try group(pci(0, 1)))
+    XCTAssertEqual(try group(pci(0, 3)), try group(pci(3, 0, 0)))
+    XCTAssertEqual(try group(pci(3, 0, 0)), try group(pci(3, 0, 1)))
+    XCTAssertEqual(try group(pci(4, 0, 0)), try group(pci(4, 0, 1)))
+    XCTAssertNotEqual(try group(pci(4, 0, 0)), try group(pci(0, 4)))
+    XCTAssertNotEqual(try group(pci(5, 0, 0)), try group(pci(5, 0, 1)))
+    XCTAssertEqual(try group(pci(6, 0)), try group(pci(7, 1)))
+    XCTAssertEqual(try group(pci(7, 1)), try group(pci(7, 2)))
+    XCTAssertNotEqual(try group(pci(6, 0)), try group(pci(0, 6)))
+    // Distinct groups never share a number with one another.
+    let all = Set(inventory.devices.compactMap(\.group))
+    XCTAssertEqual(all.count, 4 + 1 + 2 + 3 + 2)
+  }
+
+  func testRequesterAliasJoinsGroups() throws {
+    func groups(aliases: [PciRequesterAlias]) throws -> (UInt64?, UInt64?) {
+      var sim = SimMachine()
+      sim.add(rootPort(1, acs: true), bus: 0, device: 1)
+      sim.add(endpoint(), bus: 1, device: 0)
+      sim.add(rootPort(2, acs: true), bus: 0, device: 2)
+      sim.add(endpoint(), bus: 2, device: 0)
+      var bridge = host()
+      bridge.aliases = aliases
+      let inventory = try enumerateMachine(firmware: [], hosts: [bridge], access: &sim, stableIdentity: identities())
+      return (inventory.device(pci(1, 0))?.group, inventory.device(pci(2, 0))?.group)
+    }
+    let apart = try groups(aliases: [])
+    XCTAssertNotEqual(apart.0, apart.1)
+    let joined = try groups(aliases: [PciRequesterAlias(0x0100, 0x0200)])
+    XCTAssertNotNil(joined.0)
+    XCTAssertEqual(joined.0, joined.1)
+  }
+
+  func testFirmwareDevicesGroupAloneUnlessTheIommuOwnerJoinsThem() throws {
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: [
+        firmwareDevice(1, "/soc"),
+        firmwareDevice(2, parent: 1, "/soc/uart@1000"),
+        firmwareDevice(3, parent: 1, "/soc/dsi@2000", dmaGroup: 7),
+        firmwareDevice(4, parent: 1, "/soc/dpu@3000", dmaGroup: 7),
+        firmwareDevice(5, parent: 1, "/soc/gic@4000", kernelOwned: true),
+        firmwareDevice(6, parent: 1, "/soc/broken@5000", unusable: true),
+      ], hosts: [], access: &sim, stableIdentity: identities())
+    func group(_ id: UInt64) -> UInt64? { inventory.device(.firmware(id))?.group }
+    XCTAssertNotNil(group(2))
+    XCTAssertNotEqual(group(2), group(1))
+    XCTAssertNotEqual(group(2), group(3))
+    XCTAssertEqual(group(3), group(4))
+    XCTAssertNotNil(group(3))
+    XCTAssertNotNil(inventory.device(.firmware(5)))
+    XCTAssertNil(group(5))
+    XCTAssertNil(group(6))
+  }
+
+  // MARK: Composition
+
+  /// The composed inventory is what the registry stages: a host bridge from
+  /// firmware, its functions below it, an ACPI companion folded into its
+  /// function, and a driver can be given a slot for a device in it.
+  func testInventoryStagesAndBindsInTheRegistry() throws {
+    var sim = SimMachine()
+    sim.add(rootPort(1, acs: true).power(pme: 0x1f), bus: 0, device: 1)
+    sim.add(
+      endpoint().bar64(0, base: 0x8_0000_0000, size: 0x4000).subsystem(0x0001_1af4)
+        .power(), bus: 1, device: 0)
+    sim.add(
+      SimFunction(device: 0x1050, classCode: 0x030000)
+        .bar32(0, base: 0xfd00_0000, size: 0x100_0000, prefetchable: true)
+        .bar32(1, base: 0xfe00_0000, size: 0x1000), bus: 0, device: 2)
+    let firmware = [
+      firmwareDevice(10, "\\_SB", kernelOwned: false),
+      firmwareDevice(11, parent: 10, "\\_SB.PCI0", kernelOwned: true),
+      // Companion of 00:01.0, with a child companion of 01:00.0 that adds
+      // firmware power control, and an object for an empty slot.
+      firmwareDevice(12, parent: 11, "\\_SB.PCI0.RP01", address: 0x0001_0000),
+      firmwareDevice(
+        13, parent: 12, "\\_SB.PCI0.RP01.NIC0", address: 0,
+        powerStates: DevicePowerState.d0.bit | DevicePowerState.d3cold.bit, wake: true),
+      firmwareDevice(14, parent: 11, "\\_SB.PCI0.RP09", address: 0x0009_0000),
+      firmwareDevice(15, parent: 14, "\\_SB.PCI0.RP09.SSD0", address: 0),
+      firmwareDevice(
+        16, parent: 10, "\\_SB.UAR0", memory: [DeviceRange(base: 0xfed0_0000, length: 0x1000)],
+        interrupts: [wire(4)]),
+    ]
+    let inventory = try enumerateMachine(
+      firmware: firmware, hosts: [host(11)], access: &sim, stableIdentity: identities())
+
+    // Parents come first and every parent is in the snapshot.
+    var seen: Set<DeviceLocation> = []
+    for device in inventory.devices {
+      if let parent = device.parent { XCTAssertTrue(seen.contains(parent)) }
+      XCTAssertTrue(seen.insert(device.location).inserted)
+    }
+    XCTAssertEqual(inventory.device(pci(0, 1))?.parent, .firmware(11))
+    XCTAssertEqual(inventory.device(pci(1, 0))?.parent, pci(0, 1))
+    // Companions are the function, not devices of their own; an object for
+    // an empty slot is no device, nor is what it encloses.
+    for id in [12, 13, 14, 15] as [UInt64] { XCTAssertNil(inventory.device(.firmware(id))) }
+    XCTAssertEqual(inventory.companions[pci(1, 0)], 13)
+    let nic = try XCTUnwrap(inventory.device(pci(1, 0)))
+    XCTAssertNotEqual(nic.powerStates & DevicePowerState.d3cold.bit, 0)
+    XCTAssertNotEqual(nic.powerStates & DevicePowerState.d3hot.bit, 0)
+    XCTAssertTrue(nic.wakeCapable)
+    XCTAssertEqual(nic.identity & 0xffff_ffff, 0x1041_1af4)
+    XCTAssertEqual(nic.identity >> 32, 0x0001_1af4)
+    XCTAssertEqual(nic.deviceClass, 0x020000)
+    XCTAssertEqual(Array(nic.mmio).map(\.range), [DeviceRange(base: 0x8_0000_0000, length: 0x4000)])
+    // Only a display controller's prefetchable aperture is a frame buffer.
+    let display = try XCTUnwrap(inventory.device(pci(0, 2)))
+    XCTAssertEqual(Array(display.mmio).map(\.frameBuffer), [true, false])
+    XCTAssertEqual(Array(nic.mmio).map(\.frameBuffer), [false])
+    XCTAssertEqual(inventory.wired(.firmware(16)), [wire(4)])
+    XCTAssertEqual(inventory.device(.firmware(16))?.wiredInterrupts, 1)
+
+    var registry = HardwareRegistry(limit: 64)!
+    var teardown = NoTeardown()
+    XCTAssertTrue(registry.stage(inventory.devices, reason: .orderly))
+    XCTAssertTrue(registry.commit(&teardown))
+    guard case .snapshot(_, let nodes) = registry.changes(deviceRoot: true, after: nil) else {
+      return XCTFail("no snapshot")
+    }
+    XCTAssertEqual(nodes.count, inventory.devices.count)
+    let node = try XCTUnwrap(nodes.first { $0.device.stable == nic.stable })
+    XCTAssertNotNil(
+      registry.assign(deviceRoot: true, node: node.id, process: 9, isolate: { _, _ in true }))
+    // The host bridge is the kernel's: listed, never bound.
+    let bridge = try XCTUnwrap(
+      nodes.first { $0.device.location == .firmware(11) })
+    XCTAssertNil(
+      registry.assign(deviceRoot: true, node: bridge.id, process: 10, isolate: { _, _ in true }))
+  }
+
+  /// Enumerating an unchanged machine again gives the same snapshot.
+  func testEnumerationIsRepeatable() throws {
+    var sim = SimMachine()
+    sim.add(rootPort(1, acs: true), bus: 0, device: 1)
+    sim.add(endpoint().bar32(0, base: 0xfe00_0000, size: 0x1000).pin(1), bus: 1, device: 0)
+    let firmware = [firmwareDevice(1, "\\_SB.PCI0", kernelOwned: true)]
+    let first = try enumerateMachine(firmware: firmware, hosts: [host(1)], access: &sim, stableIdentity: identities())
+    let second = try enumerateMachine(firmware: firmware, hosts: [host(1)], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(first, second)
+    XCTAssertFalse(first.devices.isEmpty)
+  }
+
+  func testOverlappingAndOutOfWindowAperturesAreWithheld() throws {
+    var sim = SimMachine()
+    sim.add(
+      endpoint().bar32(0, base: 0xe000_0000, size: 0x1000)
+        .bar32(1, base: 0xe000_2000, size: 0x1000), bus: 0, device: 1)
+    // Overlaps the first function's BAR 0.
+    sim.add(endpoint().bar32(0, base: 0xe000_0000, size: 0x2000), bus: 0, device: 2)
+    // Overlaps a range the kernel keeps.
+    sim.add(endpoint().bar32(0, base: 0xe010_0000, size: 0x1000), bus: 0, device: 3)
+    // Outside what the host bridge forwards.
+    sim.add(endpoint().bar32(0, base: 0x1000_0000, size: 0x1000), bus: 0, device: 4)
+    let inventory = try enumerateMachine(
+      firmware: [
+        firmwareDevice(
+          1, "/timer", memory: [DeviceRange(base: 0xe020_0000, length: 0x1000)], kernelOwned: true),
+        firmwareDevice(2, "/uart", memory: [DeviceRange(base: 0xe020_0800, length: 0x100)]),
+      ],
+      hosts: [host(windows: [MachinePciWindow(bus: DeviceRange(base: 0xe000_0000, length: 0x1000_0000))])],
+      reserved: [DeviceRange(base: 0xe010_0000, length: 0x10_0000)], access: &sim, stableIdentity: identities())
+    func ranges(_ location: DeviceLocation) -> [DeviceRange] {
+      inventory.device(location).map { Array($0.mmio).map(\.range) } ?? []
+    }
+    XCTAssertEqual(ranges(pci(0, 1)), [DeviceRange(base: 0xe000_2000, length: 0x1000)])
+    XCTAssertEqual(ranges(pci(0, 2)), [])
+    XCTAssertEqual(ranges(pci(0, 3)), [])
+    XCTAssertEqual(ranges(pci(0, 4)), [])
+    XCTAssertEqual(ranges(.firmware(2)), [])
+    XCTAssertEqual(
+      Set(inventory.withheld.filter { $0.reason == .overlap }.map(\.location)),
+      [pci(0, 1), pci(0, 2), pci(0, 3), .firmware(2)])
+    XCTAssertEqual(
+      inventory.withheld.filter { $0.reason == .outsideBridgeWindow }.map(\.location), [pci(0, 4)])
+    var registry = HardwareRegistry(limit: 16)!
+    XCTAssertTrue(registry.stage(inventory.devices, reason: .orderly))
+  }
+
+  /// A pin is looked up where firmware first describes it: on the device's
+  /// own bus when its bridge has a routing table, otherwise rotated through
+  /// each bridge up to the host's table. A pin nothing describes is no
+  /// interrupt.
+  func testInterruptPinRouting() throws {
+    var sim = SimMachine()
+    sim.add(rootPort(1, acs: true), bus: 0, device: 3)
+    sim.add(endpoint().pin(1), bus: 1, device: 2)  // INTA on device 2 below 00:03
+    sim.add(rootPort(2, acs: true), bus: 0, device: 4)
+    sim.add(endpoint().pin(2), bus: 2, device: 0)  // below a bridge with its own table
+    sim.add(endpoint().pin(3), bus: 0, device: 5)  // on the root bus
+    sim.add(endpoint().pin(4), bus: 0, device: 6)  // firmware lists no route
+    sim.add(endpoint(), bus: 0, device: 7)  // no pin at all
+    var root = MachinePciRouting()
+    // (INTA + 2) & 3 = INTC at the bridge's device 3.
+    root.set(device: 3, pin: 2, wire(40))
+    root.set(device: 3, pin: 0, wire(41))
+    root.set(device: 5, pin: 2, wire(42))
+    root.set(device: 4, pin: 1, wire(43))
+    var below = MachinePciRouting()
+    below.set(device: 0, pin: 1, wire(50))
+    let firmware = [
+      firmwareDevice(1, "\\_SB.PCI0", kernelOwned: true),
+      firmwareDevice(2, parent: 1, "\\_SB.PCI0.RP04", address: 0x0004_0000),
+    ]
+    let inventory = try enumerateMachine(
+      firmware: firmware, hosts: [host(1)], routing: [1: root, 2: below], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(inventory.wired(pci(1, 2)), [wire(40)])
+    XCTAssertEqual(inventory.wired(pci(2, 0)), [wire(50)])
+    XCTAssertEqual(inventory.wired(pci(0, 5)), [wire(42)])
+    XCTAssertEqual(inventory.wired(pci(0, 6)), [])
+    XCTAssertEqual(inventory.wired(pci(0, 7)), [])
+    XCTAssertEqual(inventory.device(pci(1, 2))?.wiredInterrupts, 1)
+    XCTAssertEqual(inventory.device(pci(0, 6))?.wiredInterrupts, 0)
+  }
+
+  /// A host bridge whose bus addresses are not processor addresses: the
+  /// aperture a driver maps is the translated one.
+  func testBridgeWindowTranslatesBusAddresses() throws {
+    var sim = SimMachine()
+    sim.add(endpoint().bar32(0, base: 0x1000_0000, size: 0x4000), bus: 0, device: 1)
+    let inventory = try enumerateMachine(
+      firmware: [],
+      hosts: [
+        host(windows: [
+          MachinePciWindow(
+            bus: DeviceRange(base: 0x1000_0000, length: 0x1000_0000), translation: 0x40_0000_0000)
+        ])
+      ], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.device(pci(0, 1)).map { Array($0.mmio).map(\.range) },
+      [DeviceRange(base: 0x40_1000_0000, length: 0x4000)])
+  }
+
+  /// The whole path on an ACPI machine: the namespace's devices, its host
+  /// bridge and its `_PRT` feed the registry.
+  func testAcpiNamespaceFeedsTheInventory() throws {
+    var acpi = acpiLoaded(acpiMachineTable)
+    acpi.host.poke(space: AcpiRegionSpace.systemMemory, 0xfed4_0000, 1)
+    _ = acpi.initialize()
+    let described = acpi.devices()
+    let root = try XCTUnwrap(described.first { $0.pciRoot != nil })
+    let bridge = try XCTUnwrap(MachinePciHost(acpi: root, lastBus: 0x3f))
+    XCTAssertNil(MachinePciHost(acpi: try XCTUnwrap(described.last), lastBus: 0x3f))
+    let table = try XCTUnwrap(acpi.interruptRouting(of: root.node).get())
+    let route = try XCTUnwrap(table.routes.first { $0.interrupt != nil })
+
+    var sim = SimMachine()
+    // NIC0 is device 3 function 1 of the root bus; a function at the routed
+    // device raises the routed pin.
+    sim.add(
+      endpoint().multifunction, segment: bridge.segment, bus: UInt32(bridge.firstBus), device: 3)
+    sim.add(
+      endpoint().bar64(0, base: 0x8_0000_0000, size: 0x4000), segment: bridge.segment,
+      bus: UInt32(bridge.firstBus), device: 3, function: 1)
+    if route.device != 3 {
+      sim.add(
+        endpoint().pin(UInt32(route.pin) + 1), segment: bridge.segment,
+        bus: UInt32(bridge.firstBus), device: UInt32(route.device))
+    }
+    let inventory = try enumerateMachine(
+      firmware: described.map { MachineFirmwareDevice(acpi: $0) }, hosts: [bridge],
+      routing: [root.node.firmwareLocation: MachinePciRouting(acpi: table)], access: &sim, stableIdentity: identities())
+
+    func firmware(_ path: String) -> HardwareDevice? {
+      described.first { $0.path == acpiText(path) }.flatMap {
+        inventory.device(.firmware($0.node.firmwareLocation))
+      }
+    }
+    let nic = pci(UInt16(bridge.firstBus), 3, 1, segment: bridge.segment)
+    let function = try XCTUnwrap(inventory.device(nic))
+    XCTAssertEqual(function.parent, .firmware(root.node.firmwareLocation))
+    XCTAssertNil(firmware("\\_SB_.PCI0.NIC0"), "a companion is its function")
+    XCTAssertNotNil(inventory.companions[nic])
+    // Firmware says NIC0 wakes and can be powered off.
+    XCTAssertTrue(function.wakeCapable)
+    XCTAssertNotEqual(function.powerStates & DevicePowerState.d3hot.bit, 0)
+    XCTAssertEqual(
+      Array(function.mmio).map(\.range), [DeviceRange(base: 0x8_0000_0000, length: 0x4000)])
+    // BRG0 and SSD0 describe a slot nothing answers in.
+    XCTAssertNil(firmware("\\_SB_.PCI0.BRG0"))
+    XCTAssertNil(firmware("\\_SB_.PCI0.BRG0.SSD0"))
+    // The host bridge is listed and is not a driver's.
+    let listed = try XCTUnwrap(firmware("\\_SB_.PCI0"))
+    XCTAssertNil(listed.group)
+    // A platform device keeps its memory and interrupts and can be bound.
+    let timer = try XCTUnwrap(firmware("\\_SB_.HPET"))
+    XCTAssertNotNil(timer.group)
+    XCTAssertEqual(Array(timer.mmio).map(\.range), [DeviceRange(base: 0xfed0_0000, length: 0x400)])
+    XCTAssertEqual(Int(timer.wiredInterrupts), 2)
+    // A device whose description failed is listed and cannot be bound.
+    let broken = try XCTUnwrap(firmware("\\_SB_.BAD0"))
+    XCTAssertNil(broken.group)
+    if route.device != 3, let interrupt = route.interrupt {
+      let routed = pci(UInt16(bridge.firstBus), UInt16(route.device), segment: bridge.segment)
+      XCTAssertEqual(inventory.wired(routed).map(\.number), [interrupt.number])
+    }
+    var registry = HardwareRegistry(limit: 64)!
+    XCTAssertTrue(registry.stage(inventory.devices, reason: .orderly))
+  }
+
+  /// A device the identity owner cannot name, or names as it named another,
+  /// stops the enumeration: the registry is never given a guessed identity.
+  func testDeviceTreeNodesFeedTheInventory() throws {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("interrupt-controller@8000000")
+    tree.prop("compatible", Array("arm,gic-v3\0".utf8))
+    tree.prop("interrupt-controller", [])
+    tree.prop("#interrupt-cells", interruptCellsBE(3))
+    tree.prop("phandle", interruptCellsBE(17))
+    tree.end()
+    tree.begin("serial@9000000")
+    tree.prop("compatible", Array("vendor,serial-port\0".utf8))
+    tree.prop("reg", interruptCellsBE(0, 0x900_0000, 0x1000))
+    tree.prop("interrupts", interruptCellsBE(0, 42, 4))
+    tree.prop("wakeup-source", [])
+    tree.end()
+    tree.begin("broken@a000000")
+    tree.prop("compatible", Array("vendor,broken\0".utf8))
+    tree.prop("reg", interruptCellsBE(0, 0xa00_0000, 0x1000))
+    tree.prop("interrupts", interruptCellsBE(0, 42))
+    tree.end()
+    tree.end()
+    let blob = tree.blob()
+    let nodes = try XCTUnwrap(firmwarePlatformNodes(blob))
+    let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let firmware = nodes.map {
+      MachineFirmwareDevice(deviceTree: $0, source: blob, controllers: controllers)
+    }
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: firmware, hosts: [], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(inventory.devices.count, nodes.count)
+    func node(_ name: String) throws -> FirmwarePlatformNode {
+      try XCTUnwrap(nodes.first { String(decoding: $0.path, as: UTF8.self).hasSuffix(name) })
+    }
+    let serialNode = try node("serial@9000000")
+    let serial = try XCTUnwrap(inventory.device(.firmware(serialNode.node)))
+    XCTAssertNotNil(serial.group)
+    XCTAssertEqual(Array(serial.mmio).map(\.range), [DeviceRange(base: 0x900_0000, length: 0x1000)])
+    XCTAssertTrue(serial.wakeCapable)
+    XCTAssertEqual(serial.stable, identities()(serialNode.path))
+    XCTAssertEqual(serial.identity, firmwareIdentity(Array("vendor,serial-port".utf8)))
+    // SPI 42 is interrupt 74 at the GIC, level triggered, active high.
+    let wired = inventory.wired(.firmware(serialNode.node))
+    XCTAssertEqual(wired.count, 1)
+    XCTAssertEqual(wired.first?.number, 74)
+    XCTAssertEqual(wired.first?.levelTriggered, true)
+    XCTAssertEqual(wired.first?.activeLow, false)
+    XCTAssertEqual(wired.first?.wakeCapable, true)
+    // The interrupt controller is the kernel's; a node whose interrupts do
+    // not decode is listed and can never be bound.
+    for name in ["interrupt-controller@8000000", "broken@a000000"] {
+      let device = try XCTUnwrap(inventory.device(.firmware(try node(name).node)))
+      XCTAssertNil(device.group, name)
+      XCTAssertEqual(Array(device.mmio).count, 0, name)
+      XCTAssertEqual(device.wiredInterrupts, 0, name)
+    }
+    var registry = HardwareRegistry(limit: 16)!
+    XCTAssertTrue(registry.stage(inventory.devices, reason: .orderly))
+  }
+
+  func testMissingOrRepeatedStableIdentityIsRefused() {
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 1)
+    sim.add(endpoint(), bus: 0, device: 2)
+    func attempt(_ identity: ([UInt8]) -> StableDeviceID?) -> MachineEnumerationError? {
+      do {
+        _ = try enumerateMachine(
+          firmware: [], hosts: [host()], access: &sim, stableIdentity: identity)
+        return nil
+      } catch { return error }
+    }
+    XCTAssertNil(attempt(identities()))
+    XCTAssertEqual(attempt { _ in nil }, .stableIdentity)
+    XCTAssertEqual(attempt { _ in StableDeviceID(high: 0, low: 0) }, .stableIdentity)
+    XCTAssertEqual(attempt { _ in StableDeviceID(high: 1, low: 1) }, .stableIdentity)
+  }
+
+  func testMalformedEvidenceIsRefused() {
+    var sim = SimMachine()
+    func attempt(_ firmware: [MachineFirmwareDevice], _ hosts: [MachinePciHost] = [], limit: Int = 64)
+      -> MachineEnumerationError?
+    {
+      do {
+        _ = try enumerateMachine(
+          firmware: firmware, hosts: hosts, limit: limit, access: &sim, stableIdentity: identities())
+        return nil
+      } catch { return error }
+    }
+    XCTAssertEqual(
+      attempt([firmwareDevice(1, "/a"), firmwareDevice(1, "/b")]), .duplicateFirmwareDevice(1))
+    XCTAssertEqual(
+      attempt([firmwareDevice(1, "/a"), firmwareDevice(2, "/a")]), .duplicateFirmwareDevice(2))
+    XCTAssertEqual(
+      attempt([firmwareDevice(1, parent: 2, "/a"), firmwareDevice(2, parent: 1, "/b")]),
+      .firmwareParentCycle)
+    XCTAssertEqual(
+      attempt(
+        [],
+        [
+          MachinePciHost(segment: 0, firstBus: 0, lastBus: 31),
+          MachinePciHost(segment: 0, firstBus: 16, lastBus: 63),
+        ]), .pciHost(segment: 0))
+    sim.add(endpoint(), bus: 0, device: 1)
+    sim.add(endpoint(), bus: 0, device: 2)
+    XCTAssertEqual(attempt([firmwareDevice(1, "/a")], [host()], limit: 2), .tooManyDevices)
+    XCTAssertNil(attempt([firmwareDevice(1, "/a")], [host()], limit: 3))
+  }
+
+  // MARK: Scale
+
+  /// Enumeration costs the devices it finds: a machine with many times the
+  /// functions and firmware devices takes proportionally longer, not
+  /// quadratically.
+  func testEnumerationBenchmarkScalesLinearly() throws {
+    func measure(ports: UInt32) throws -> UInt64 {
+      var sim = SimMachine()
+      var firmware = [firmwareDevice(1, "\\_SB.PCI0", kernelOwned: true)]
+      var routing = MachinePciRouting()
+      // `ports` root ports spread over devices and functions of bus 0, each
+      // with a four-function endpoint below it.
+      for index in 0..<ports {
+        let device = index / 8, function = index % 8
+        var port = rootPort(index + 1, acs: true)
+        if function == 0 { port = port.multifunction }
+        sim.add(port, bus: 0, device: device, function: function)
+        for below in 0..<4 as Range<UInt32> {
+          var item = endpoint().acs(implements: allAcs).pin(below + 1)
+            .bar64(0, base: 0x10_0000_0000 + UInt64(index * 4 + below) << 20, size: 0x4000)
+          if below == 0 { item = item.multifunction }
+          sim.add(item, bus: index + 1, device: 0, function: below)
+        }
+        for pin in 0..<4 as Range<UInt8> { routing.set(device: UInt8(device), pin: pin, wire(32 + index)) }
+        firmware.append(
+          firmwareDevice(
+            UInt64(100 + index), "\\_SB.DEV\(index)",
+            memory: [DeviceRange(base: 0x1_0000_0000 + UInt64(index) << 12, length: 0x1000)],
+            interrupts: [wire(1000 + index)]))
+      }
+      let start = Self.nanoseconds()
+      let inventory = try enumerateMachine(
+        firmware: firmware, hosts: [host(1)], routing: [1: routing], access: &sim, stableIdentity: identities())
+      let elapsed = Self.nanoseconds() - start
+      XCTAssertEqual(inventory.devices.count, Int(ports) * 6 + 1)
+      XCTAssertTrue(inventory.withheld.isEmpty)
+      XCTAssertEqual(Set(inventory.devices.compactMap(\.group)).count, Int(ports) * 6)
+      var registry = HardwareRegistry(limit: HardwareRegistry.maximumLimit)!
+      XCTAssertTrue(registry.stage(inventory.devices, reason: .orderly))
+      return elapsed
+    }
+    _ = try measure(ports: 8)
+    // The machine is shared: the least of a few runs is the cost.
+    let small = try (0..<3).map { _ in try measure(ports: 16) }.min()!
+    let large = try (0..<3).map { _ in try measure(ports: 240) }.min()!
+    print("machine enumeration benchmark: \(small) ns at 96 devices, \(large) ns at 1440 devices")
+    XCTAssertLessThanOrEqual(
+      large, small * 15 * 4 + 50_000_000, "enumeration grew faster than the machine")
+  }
+}

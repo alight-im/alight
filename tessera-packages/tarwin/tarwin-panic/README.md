@@ -1,8 +1,10 @@
 # tarwin-panic
 
 Kernel panics, watchdogs and recovery: Tarwin.md §30. The package depends
-only on `kcore` and compiles in the kernel's no-allocation Embedded Swift
-profile (`check-embedded.sh`). Choices the spec leaves open are in
+only on `kcore`, compiles in the kernel's no-allocation Embedded Swift
+profile (`check-embedded.sh`) and is held to the §8.1 kernel profile
+(`tests/check-kernel-profile.sh`): every function is callable in any
+context and every `unsafe` states its invariant. Choices the spec leaves open are in
 [decisions.md](decisions.md).
 
 | Part | Source | What it does |
@@ -14,6 +16,7 @@ profile (`check-embedded.sh`). Choices the spec leaves open are in
 | Watchdog servicing (§30.2 item 1) | `Watchdog.swift` | Services a `PlatformWatchdog` only while the scheduler makes decisions |
 | Watchdog drivers (§30.2 item 1) | `GenericWatchdog.swift`, `ChipsetWatchdog.swift`, `SoCWatchdog.swift` | The Arm generic watchdog, the chipset watchdog (ACPI WDAT) and the SoC's (DesignWare APB), all over `WatchdogRegisterIO` |
 | Critical services (§30.2 item 3) | `CriticalServices.swift` | The table `tessera.init` registers; a service that is not restarted in time panics |
+| Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
 | Recovery (§30.3) | `Recovery.swift` | Repair, reinstall, erase after credential confirmation and diagnostics export, for a kernel booted from the recovery boot set |
 
 ## Boundaries
@@ -22,6 +25,20 @@ The kernel composition supplies `PanicPlatform` (interrupt masking, stop
 interrupts, the §28.4 record writer, reset), `WatchdogRegisterIO` (mapped
 register access) and the heartbeats: the scheduler calls
 `LockupDetector.noteScheduled`, the timer interrupt `timerInterrupt`.
+
+The linked kernel uses the `TarwinPanicEntry` module instead of composing
+`PanicPlatform` itself. Boot calls `installPanicEntry` once with pinned
+memory (`panicEntryBytesRequired` says how much); from then on any kernel
+code panics with `tarwinPanic`, and the stop interrupt and NMI handlers
+call `tarwin_panic_stop`. The module reaches the machine through fourteen
+link-time symbols, `tarwin_panic_platform_*`, listed with their contracts
+at the top of `PanicEntry.swift`; each must be callable with interrupts
+masked and must not block or allocate. A panic before the installation
+(PN-033) publishes its cause, resets and halts. `check-embedded.sh` links
+the entries the way the kernel links and fails if anything but those
+symbols, the freestanding memory routines and the stack protector's own
+symbols is left undefined, then links tarwin-security's stack-protector
+runtime and checks its call to `tarwin_stack_check_failed` resolves.
 
 ## On a running machine
 
@@ -54,11 +71,17 @@ the scheduler, the log tail is only the encoded cause and there is no trace
 tail. Nothing has run on physical hardware; the x64 and RISC-V watchdog
 drivers, the mirror of the record to firmware storage, the kernel dump,
 critical-service supervision and recovery have run only on the host
-against models. The probe does not check the generic watchdog's
+against models. The panic entries have run only on the host, with CPUs as
+threads and the platform symbols defined by the test; no linked kernel
+defines `tarwin_panic_platform_*` yet, and no overrun kernel frame has been
+driven through `__stack_chk_fail` into the entry on a machine. The probe
+does not check the generic watchdog's
 previous-boot indication (PN-027).
 
 ## Tests
 
 `swift test --filter TarwinPanicTests` (or one suite, for example
-`--filter HardwareWatchdogTests`) on the host;
-`tests/LivePanicProbe/run.sh` on the emulated machine.
+`--filter HardwareWatchdogTests`) and
+`swift test --filter TarwinPanicEntryTests` on the host;
+`check-embedded.sh` and `tests/check-kernel-profile.sh` for the three
+kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machine.

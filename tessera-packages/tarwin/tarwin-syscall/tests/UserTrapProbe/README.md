@@ -6,8 +6,9 @@ libraries, `clang`, `ld.lld`, `llvm-objcopy` and the three
 `qemu-system-*` emulators on PATH.
 
 Each image is two programs. The kernel half runs privileged with
-translation on and holds a real handle table with one object, an event
-registry, the wait tables and the kernel side of the namespace boundary. The process
+translation on and holds the storage of the kernel's object space
+(`KernelObjectSpace`: read epoch, event pool, wait tables), one process's
+handle table with one object, and the kernel side of the namespace boundary. The process
 half is linked alone, mapped for the unprivileged mode and entered there.
 It makes system calls with the architecture's instruction (`svc #0`,
 `syscall`, `ecall`), and each one goes through the package's trap decoder
@@ -15,8 +16,12 @@ It makes system calls with the architecture's instruction (`svc #0`,
 kernel composes: `HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`
 and `NamespaceCalls`, joined by `CallProviderRouter` inside one
 `UserCopyProvider`. User memory is reached only through `UserCopy` over the
-architecture's unprivileged accessors. The providers are compiled against a
-concrete context with allocation forbidden, as a kernel compiles them.
+architecture's unprivileged accessors. The handle, event and wait providers
+run over the package's own `KernelCallContext` (`TarwinCallKernel`); the
+probe supplies only the machine under it (`ProbeMachine`). All of it is
+compiled with allocation forbidden, as a kernel compiles it. At the end the
+kernel half checks that every event slot came back to the pool through the
+read epoch.
 
 The process checks, and the kernel confirms from its own state:
 

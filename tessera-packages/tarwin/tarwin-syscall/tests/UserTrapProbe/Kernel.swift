@@ -1,9 +1,11 @@
-// Kernel half of the user-trap probe. It owns a real handle table holding one
-// object, an event registry, a wait table and the kernel side of the namespace
-// boundary, and answers the process's system calls through the package's own
-// trap decoder, dispatcher and providers, composed the way a kernel composes
-// them. Nothing here knows which calls the process will make.
+// Kernel half of the user-trap probe. It owns the storage of the kernel's
+// object space, one process's handle table holding one object and the kernel
+// side of the namespace boundary, and answers the process's system calls
+// through the package's own trap decoder, dispatcher, providers and kernel
+// call context (`TarwinCallKernel`), composed the way a kernel composes them.
+// Nothing here knows which calls the process will make.
 import TarwinABI
+import TarwinCallKernel
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
@@ -49,33 +51,6 @@ struct Unprivileged: UserCopyPrimitive {
   }
 }
 
-/// A signal word changed: wake the synchronous waiters it satisfies, as the
-/// object's notification path does (Tarwin §9.6).
-func published(_ object: UnsafePointer<ObjectHeader>) {
-  Layout.state.pointee.publications += 1
-  _ = wakeObjectWaiters(UnsafePointer(Layout.objectWaits), object: object) { _ in
-    // One thread, and it is the one publishing: nobody can be asleep.
-    fail("USER-TRAP-PROBE-FAILED woke a sleeper that cannot exist\n")
-  }
-}
-
-struct Lifecycle: HandleRetirement {
-  var retired = 0
-  var invalidated = 0
-  var lastClosed = 0
-  mutating func retire(_: UnsafePointer<ObjectHeader>) { retired += 1 }
-  mutating func invalidate(_: UInt64) { invalidated += 1 }
-  mutating func lastHandleClosed(koid: UInt64, kind: UInt32) {
-    lastClosed += 1
-    // The peer of a closed EventPair end learns of it here.
-    if kind == TarwinKind.event || kind == TarwinKind.eventPair {
-      for index in 0..<Layout.eventRecordCount {
-        if Layout.events[index].lastHandleClosed(koid: koid, notify: published) { break }
-      }
-    }
-  }
-}
-
 /// What the namespace boundary was last asked to forward to its service.
 struct Forwarded {
   var count = 0
@@ -84,125 +59,56 @@ struct Forwarded {
     (0, 0, 0, 0, 0, 0, 0, 0, 0)
 }
 
-struct KernelState: ~Copyable {
-  var table: HandleTable
-  var lifecycle = Lifecycle()
+/// The probe's own record of what the call context told the rest of the
+/// kernel, beside the pinned storage the context works on.
+struct KernelState {
   var calls = 0
-  /// Event records already handed to a creator: the standalone event, the pair.
-  var eventUsed: (Bool, Bool) = (false, false)
+  /// Signal-word changes handed to the observers' side.
   var publications = 0
+  /// Objects of other packages: last handle closed, last reference gone.
+  var lastClosed = 0
+  var destroyed = 0
+  /// Handle names that stopped naming their object.
+  var invalidated = 0
   var forwarded = Forwarded()
   var firstName: UInt64 = 0
   let object: UnsafeMutablePointer<ObjectHeader>
+  let space: UnsafeMutablePointer<KernelObjectSpace>
+  let process: UnsafeMutablePointer<ProcessCallState>
+  let scratch: UnsafeMutableBufferPointer<UInt64>
 }
 
-/// The probe's kernel memory: one state record, one object, the handle cells,
-/// the dispatcher's scratch words, three event headers with their two records
-/// and the two wait tables, carved from a zeroed region the boot code reserves.
+/// The probe's kernel memory is one zeroed region the boot code reserves.
+/// The state record is at its start; everything else is carved behind it
+/// once, at start, and reached through the state record.
 enum Layout {
+  static let bytes = 32768
+  static let stateBytes = 1024
   static let cellCount = 8
   static let scratchWords = 16
-  static let eventHeaderCount = 3
-  static let eventRecordCount = 2
+  /// More than the process makes at once, so a slot is reused only through
+  /// the read epoch.
+  static let eventCount = 2
   static let bucketCount = 4
-  /// Headers 0 is the standalone event, 1 and 2 the two ends of the pair.
-  static var eventHeaders: UnsafeMutablePointer<ObjectHeader> {
-    (kernelMemory() + 9216).assumingMemoryBound(to: ObjectHeader.self)
-  }
-  static var events: UnsafeMutablePointer<EventEndpoints> {
-    (kernelMemory() + 12288).assumingMemoryBound(to: EventEndpoints.self)
-  }
-  /// Object waits and address waits are separate key spaces, so separate tables.
-  static var objectWaits: UnsafeMutablePointer<AddressQueue> {
-    (kernelMemory() + 12800).assumingMemoryBound(to: AddressQueue.self)
-  }
-  static var addressWaits: UnsafeMutablePointer<AddressQueue> {
-    (kernelMemory() + 13056).assumingMemoryBound(to: AddressQueue.self)
-  }
-  static func buckets(_ table: Int) -> UnsafeMutableBufferPointer<AddressBucket> {
-    UnsafeMutableBufferPointer(
-      start: (kernelMemory() + 13312 + table * 512).assumingMemoryBound(to: AddressBucket.self),
-      count: bucketCount)
-  }
-  /// One thread, so one sleeper slot in each table.
-  static func sleepers(_ table: Int) -> UnsafeMutableBufferPointer<AddressSleeper> {
-    UnsafeMutableBufferPointer(
-      start: (kernelMemory() + 14336 + table * 512).assumingMemoryBound(to: AddressSleeper.self),
-      count: 1)
-  }
   static var state: UnsafeMutablePointer<KernelState> {
     kernelMemory().assumingMemoryBound(to: KernelState.self)
   }
-  static var object: UnsafeMutablePointer<ObjectHeader> {
-    (kernelMemory() + 1024).assumingMemoryBound(to: ObjectHeader.self)
-  }
-  static var cells: UnsafeMutableBufferPointer<HandleCell> {
-    UnsafeMutableBufferPointer(
-      start: (kernelMemory() + 2048).assumingMemoryBound(to: HandleCell.self), count: cellCount)
-  }
-  static var scratch: UnsafeMutableBufferPointer<UInt64> {
-    UnsafeMutableBufferPointer(
-      start: (kernelMemory() + 8192).assumingMemoryBound(to: UInt64.self), count: scratchWords)
-  }
 }
 
-struct ProcessContext: HandleCallContext {
-  var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
-  mutating func readWords(from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>)
-    -> Bool
-  {
-    copyWordsFromUser(from: address, into: destination, range: userRange, primitive: Unprivileged())
-  }
-  mutating func writeBytes(to address: UInt64, from source: UnsafeRawBufferPointer) -> Bool {
-    copyBytesToUser(to: address, from: source, range: userRange, primitive: Unprivileged())
-  }
-  mutating func withWriter<R>(_ body: (inout HandleTable, inout Lifecycle) -> R) -> R {
-    body(&Layout.state.pointee.table, &Layout.state.pointee.lifecycle)
-  }
-  mutating func withRead<R>(_ body: (HandleReadView, inout Lifecycle) -> R) -> R {
-    body(Layout.state.pointee.table.reader, &Layout.state.pointee.lifecycle)
-  }
+/// Take room for `count` values of `type` from the kernel memory.
+func carve<T: ~Copyable>(_ cursor: inout Int, _ type: T.Type, _ count: Int)
+  -> UnsafeMutableBufferPointer<T>
+{
+  let base = Int(bitPattern: kernelMemory())
+  let mask = MemoryLayout<T>.alignment - 1
+  let start = (base + cursor + mask) & ~mask
+  cursor = start - base + MemoryLayout<T>.stride * count
+  guard cursor <= Layout.bytes else { fail("USER-TRAP-PROBE-FAILED kernel memory layout\n") }
+  return UnsafeMutableBufferPointer(
+    start: UnsafeMutableRawPointer(bitPattern: start)!.assumingMemoryBound(to: T.self), count: count)
 }
 
 func callError(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 1)) }
-
-/// The event registry: fixed storage for one standalone event and one pair.
-extension ProcessContext: EventNamespace {
-  mutating func withNewEvent(
-    pair: Bool, _ body: (inout EventEndpoints, inout HandleTable) -> CallResult
-  ) -> CallResult {
-    let state = Layout.state
-    let used = pair ? state.pointee.eventUsed.1 : state.pointee.eventUsed.0
-    guard !used else { return callError(33) }
-    if pair { state.pointee.eventUsed.1 = true } else { state.pointee.eventUsed.0 = true }
-    let result = body(&Layout.events[pair ? 1 : 0], &state.pointee.table)
-    // The creator's references end here; the handles now keep the objects.
-    let range = pair ? 1..<3 : 0..<1
-    for index in range where Layout.eventHeaders[index].release() == .destroy {
-      state.pointee.lifecycle.retire(UnsafePointer(Layout.eventHeaders + index))
-    }
-    return result
-  }
-
-  mutating func withEvent(
-    named name: UInt64,
-    _ body: (borrowing EventEndpoints, borrowing HandleTable, (UnsafePointer<ObjectHeader>) -> Void)
-      -> CallResult
-  ) -> CallResult {
-    let state = Layout.state
-    let kind: UInt32
-    switch state.pointee.table.reader.pinWithinEpoch(name, kind: 0, need: 0) {
-    case .invalidHandle: return callError(2)
-    case .wrongType: return callError(3)
-    case .accessDenied: return callError(4)
-    case .found(let grant):
-      kind = grant.header.pointee.kind
-      grant.drop { state.pointee.lifecycle.retire($0) }
-    }
-    guard kind == TarwinKind.event || kind == TarwinKind.eventPair else { return callError(3) }
-    return body(Layout.events[kind == TarwinKind.eventPair ? 1 : 0], state.pointee.table, published)
-  }
-}
 
 /// A wait word of the process, reached only through the unprivileged
 /// accessors. The probe's memory is identity mapped, so the address is the
@@ -224,59 +130,59 @@ struct WaitWord: PinnedWaitWord {
   }
 }
 
-/// The scheduler's side of waiting. With one thread and no timer nothing may
-/// ever be put to sleep: a wait either completes at once or is refused.
-extension ProcessContext: WaitCallContext, ObjectWaitParkContext {
-  var waits: UnsafePointer<AddressQueue> { UnsafePointer(Layout.addressWaits) }
-  var objectWaits: UnsafePointer<AddressQueue> { UnsafePointer(Layout.objectWaits) }
+/// The rest of the kernel as this probe has it: the architecture's
+/// unprivileged accessors, an identity-mapped address space, one CPU, and a
+/// scheduler with one thread and no timer, so nothing may ever be put to
+/// sleep: a wait either completes at once or is refused.
+struct ProbeMachine: CallMachine {
+  var copy: Unprivileged { Unprivileged() }
+  var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
+  var cpuSlot: Int { 0 }
   var threadSlot: Int { 0 }
-  func withReadable<R>(_ address: UInt64, width: UInt32, _ body: (WaitWord) -> R) -> R? {
+  func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (WaitWord) -> R) -> R? {
     let word = WaitWord(address: address, width: width)
-    guard userBufferInRange(address, UInt64(width), rangeBegin(), rangeEnd()), word.load() != nil
-    else { return nil }
+    guard word.load() != nil else { return nil }
     return body(word)
   }
   func critical<R>(_ body: () -> R) -> R { body() }
   /// Time stands at one tick: a deadline of 1 has passed, a later one has not.
   func monotonic() -> UInt64 { 1 }
   func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
-  func change(_ event: AddressChange, deadline: UInt64) {
+  func schedule(_ event: AddressChange, deadline: UInt64) {
     fail("USER-TRAP-PROBE-FAILED a wait would have slept\n")
   }
   func park(_ ticket: SleepTicket) -> WaitEnd {
     fail("USER-TRAP-PROBE-FAILED a wait would have slept\n")
   }
-  func withWaitObject(
-    name: UInt64, mask: UInt32, _ body: (UnsafePointer<ObjectHeader>) -> SplitWaitResult
-  ) -> SplitWaitResult {
-    let state = Layout.state
-    switch state.pointee.table.reader.pinWithinEpoch(name, kind: 0, need: TarwinRights.wait) {
-    case .invalidHandle: return .completed(callError(2))
-    case .wrongType: return .completed(callError(3))
-    case .accessDenied: return .completed(callError(4))
-    case .found(let grant):
-      let result = body(grant.header)
-      grant.drop { state.pointee.lifecycle.retire($0) }
-      return result
-    }
+  func destroy(_ header: UnsafePointer<ObjectHeader>) { Layout.state.pointee.destroyed += 1 }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) { Layout.state.pointee.lastClosed += 1 }
+  func invalidated(process: UInt64, name: UInt64) { Layout.state.pointee.invalidated += 1 }
+  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
+    Layout.state.pointee.publications += 1
   }
 }
 
+typealias ProcessContext = KernelCallContext<ProbeMachine>
+
 /// The kernel side of the namespace boundary. It proves the handles, then
 /// records what it would send to the Namespace service; there is no service.
-extension ProcessContext: NamespaceContext {
+struct NamespaceBoundary: NamespaceContext {
   mutating func preflight(handle: UInt64, kind: UInt64, need: UInt64, port: UInt64)
     -> NamespaceOutcome?
   {
     let state = Layout.state
     func prove(_ name: UInt64, _ kind: UInt32, _ need: UInt64) -> NamespaceOutcome? {
-      switch state.pointee.table.reader.pinWithinEpoch(name, kind: kind, need: need) {
-      case .invalidHandle: return .invalidHandle
-      case .wrongType: return .wrongType
-      case .accessDenied: return .accessDenied
-      case .found(let grant):
-        grant.drop { state.pointee.lifecycle.retire($0) }
-        return nil
+      state.pointee.process.pointee.withTable(
+        space: UnsafePointer(state.pointee.space), machine: ProbeMachine()
+      ) { table, retirement -> NamespaceOutcome? in
+        switch table.reader.pinWithinEpoch(name, kind: kind, need: need) {
+        case .invalidHandle: return .invalidHandle
+        case .wrongType: return .wrongType
+        case .accessDenied: return .accessDenied
+        case .found(let grant):
+          grant.drop { retirement.retire($0) }
+          return nil
+        }
       }
     }
     if kind != 0, let failure = prove(handle, UInt32(truncatingIfNeeded: kind), need) {
@@ -316,7 +222,7 @@ typealias Composition = UserCopyProvider<
     CallProviderRouter<
       EventCalls<ProcessContext>,
       CallProviderRouter<
-        NamespaceCalls<ProcessContext>,
+        NamespaceCalls<NamespaceBoundary>,
         CallProviderRouter<ObjectWaitCalls<ProcessContext>, WaitCalls<ProcessContext>>
       >
     >
@@ -324,14 +230,17 @@ typealias Composition = UserCopyProvider<
 >
 
 func composition() -> Composition {
-  let context = ProcessContext()
+  let state = Layout.state
+  let context = KernelCallContext(
+    space: UnsafePointer(state.pointee.space), process: state.pointee.process,
+    machine: ProbeMachine())
   return UserCopyProvider(
     domain: CallProviderRouter(
       first: HandleCalls(context: context),
       second: CallProviderRouter(
         first: EventCalls(context: context),
         second: CallProviderRouter(
-          first: NamespaceCalls(context: context),
+          first: NamespaceCalls(context: NamespaceBoundary()),
           second: CallProviderRouter(
             first: ObjectWaitCalls(context: context), second: WaitCalls(context: context))))),
     primitive: Unprivileged(), userRange: rangeBegin()..<rangeEnd())
@@ -339,61 +248,74 @@ func composition() -> Composition {
 
 func fail(_ line: StaticString) -> Never { finish(line.utf8Start, 1) }
 
-/// Build the process's handle table and return its first handle name.
+/// Build the kernel's object space and the process's handle table, and
+/// return the process's first handle name.
 @_cdecl("probe_kernel_start")
 public func kernelStart() -> UInt64 {
-  guard MemoryLayout<KernelState>.size <= 1024, MemoryLayout<ObjectHeader>.stride <= 1024,
-    MemoryLayout<HandleCell>.stride * Layout.cellCount <= 6144,
-    MemoryLayout<EventEndpoints>.stride * Layout.eventRecordCount <= 512,
-    MemoryLayout<AddressQueue>.size <= 256,
-    MemoryLayout<AddressBucket>.stride * Layout.bucketCount <= 512,
-    MemoryLayout<AddressSleeper>.stride <= 512
-  else { fail("USER-TRAP-PROBE-FAILED kernel memory layout\n") }
-  // The process's first object is a directory it may rename entries in.
+  guard MemoryLayout<KernelState>.size <= Layout.stateBytes else {
+    fail("USER-TRAP-PROBE-FAILED kernel memory layout\n")
+  }
+  var cursor = Layout.stateBytes
+  let koids = carve(&cursor, KoidSource.self, 1)
+  koids.initializeElement(at: 0, to: KoidSource())
+
+  // Object waits and address waits are separate key spaces, so separate
+  // tables; one thread, so one sleeper slot in each.
+  func waitTable() -> UnsafePointer<AddressQueue> {
+    let buckets = carve(&cursor, AddressBucket.self, Layout.bucketCount)
+    for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
+    let sleepers = carve(&cursor, AddressSleeper.self, 1)
+    sleepers.initializeElement(at: 0, to: AddressSleeper())
+    let queue = carve(&cursor, AddressQueue.self, 1)
+    guard let table = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+      fail("USER-TRAP-PROBE-FAILED wait tables\n")
+    }
+    queue.initializeElement(at: 0, to: table)
+    return UnsafePointer(queue.baseAddress!)
+  }
+  let objectWaits = waitTable()
+  let addressWaits = waitTable()
+
+  let readers = carve(&cursor, EpochReaderSlot.self, 1)
+  readers.initializeElement(at: 0, to: EpochReaderSlot())
+  let space = carve(&cursor, KernelObjectSpace.self, 1)
+  guard
+    let objects = KernelObjectSpace(
+      koids: UnsafePointer(koids.baseAddress!), readers: readers, addressWaits: addressWaits,
+      objectWaits: objectWaits,
+      eventSlots: carve(&cursor, EventSlot.self, Layout.eventCount),
+      eventHeaders: carve(&cursor, ObjectHeader.self, Layout.eventCount * 2),
+      eventRecords: carve(&cursor, EventEndpoints.self, Layout.eventCount),
+      eventIndex: carve(&cursor, Int.self, Layout.eventCount * 4),
+      waitPins: carve(&cursor, WaitPin.self, 1), pinIndex: carve(&cursor, Int.self, 1))
+  else { fail("USER-TRAP-PROBE-FAILED object space\n") }
+  space.initializeElement(at: 0, to: objects)
+
+  // The process, and its first object: a directory it may rename entries in.
   let nodeRights = TarwinRights.defaultCreated | TarwinRights.create | TarwinRights.delete
-  let koids = KoidSource()
+  let object = carve(&cursor, ObjectHeader.self, 1)
+  let process = carve(&cursor, ProcessCallState.self, 1)
   guard
     let header = ObjectHeader(
-      source: koids, ownerJob: 1, kind: TarwinKind.node, maximumRights: nodeRights),
-    let table = HandleTable(storage: Layout.cells, salt: 7)
+      source: koids[0], ownerJob: 1, kind: TarwinKind.node, maximumRights: nodeRights),
+    let table = HandleTable(storage: carve(&cursor, HandleCell.self, Layout.cellCount), salt: 7),
+    let koid = koids[0].issue()
   else { fail("USER-TRAP-PROBE-FAILED kernel objects\n") }
-  Layout.object.initialize(to: header)
-  Layout.state.initialize(to: KernelState(table: table, object: Layout.object))
+  object.initializeElement(at: 0, to: header)
+  process.initializeElement(at: 0, to: ProcessCallState(table: table, koid: koid, job: 1))
+  Layout.state.initialize(
+    to: KernelState(
+      object: object.baseAddress!, space: space.baseAddress!, process: process.baseAddress!,
+      scratch: carve(&cursor, UInt64.self, Layout.scratchWords)))
 
-  for index in 0..<Layout.eventHeaderCount {
-    guard
-      let event = ObjectHeader(
-        source: koids, ownerJob: 1, kind: index == 0 ? TarwinKind.event : TarwinKind.eventPair,
-        maximumRights: EventEndpoints.initialRights)
-    else { fail("USER-TRAP-PROBE-FAILED event objects\n") }
-    (Layout.eventHeaders + index).initialize(to: event)
+  let installed = process[0].withTable(
+    space: UnsafePointer(space.baseAddress!), machine: ProbeMachine()
+  ) { table, _ in
+    table.install(UnsafePointer(object.baseAddress!), rights: nodeRights)
   }
-  let headers = UnsafePointer(Layout.eventHeaders)
-  guard let single = EventEndpoints(first: headers),
-    let pair = EventEndpoints(first: headers + 1, second: headers + 2)
-  else { fail("USER-TRAP-PROBE-FAILED event records\n") }
-  Layout.events.initialize(to: single)
-  (Layout.events + 1).initialize(to: pair)
-
-  for table in 0..<2 {
-    for index in 0..<Layout.bucketCount {
-      Layout.buckets(table).initializeElement(at: index, to: AddressBucket())
-    }
-    Layout.sleepers(table).initializeElement(at: 0, to: AddressSleeper())
+  guard case .installed(let name) = installed else {
+    fail("USER-TRAP-PROBE-FAILED first handle\n")
   }
-  guard
-    let objectWaits = AddressQueue(
-      buckets: Layout.buckets(0), sleepers: Layout.sleepers(0), pageBytes: 4096),
-    let addressWaits = AddressQueue(
-      buckets: Layout.buckets(1), sleepers: Layout.sleepers(1), pageBytes: 4096)
-  else { fail("USER-TRAP-PROBE-FAILED wait tables\n") }
-  Layout.objectWaits.initialize(to: objectWaits)
-  Layout.addressWaits.initialize(to: addressWaits)
-
-  guard
-    case .installed(let name) = Layout.state.pointee.table.install(
-      UnsafePointer(Layout.object), rights: nodeRights)
-  else { fail("USER-TRAP-PROBE-FAILED first handle\n") }
   Layout.state.pointee.firstName = name
   return name
 }
@@ -410,7 +332,7 @@ func processTerminatedForOrigin() -> Never {
   guard verdict == userPassVerdict else {
     // Name the process's failed check, in decimal, in the line.
     let line: StaticString = "USER-TRAP-PROBE-FAILED process check ??\n"
-    let text = UnsafeMutableRawPointer(Layout.scratch.baseAddress!).assumingMemoryBound(
+    let text = UnsafeMutableRawPointer(Layout.state.pointee.scratch.baseAddress!).assumingMemoryBound(
       to: UInt8.self)
     for index in 0...line.utf8CodeUnitCount { text[index] = line.utf8Start[index] }
     if verdict < 100 {
@@ -419,23 +341,29 @@ func processTerminatedForOrigin() -> Never {
     }
     finish(text, 1)
   }
-  // Every handle the process held is closed: each of the four objects lost
-  // its last handle exactly once, and no closeable reference remains.
-  guard state.pointee.lifecycle.lastClosed == 4,
+  // Every handle the process held is closed. The directory, another
+  // package's object, lost its last handle once and was reported to its
+  // owner; the kernel still holds it, so it was not destroyed.
+  let handlesLeft = state.pointee.process.pointee.withTable(
+    space: UnsafePointer(state.pointee.space), machine: ProbeMachine()
+  ) { table, _ in table.count }
+  guard state.pointee.lastClosed == 1, state.pointee.destroyed == 0,
     state.pointee.object.pointee.handleReferenceCount == 0, state.pointee.calls > 0,
-    state.pointee.table.count == 0
+    state.pointee.invalidated > 0, handlesLeft == 0
   else { fail("USER-TRAP-PROBE-FAILED kernel state after the calls\n") }
-  // The events were created once each, their last references went with their
-  // handles, and their signal words changed (the process saw each change
-  // through Object.wait; a refused Object.signal changes nothing).
-  for index in 0..<Layout.eventHeaderCount {
-    guard Layout.eventHeaders[index].handleReferenceCount == 0 else {
-      fail("USER-TRAP-PROBE-FAILED an event kept a handle\n")
-    }
+  // The events' last references went with their handles, so every slot of
+  // the pool comes back once the read epoch has turned; their signal words
+  // changed on the way (the process saw each change through Object.wait; a
+  // refused Object.signal changes nothing).
+  let space = state.pointee.space
+  var turns = 0
+  while space.pointee.reclaimer.outstandingCount != 0, turns < 8 {
+    space.pointee.reclaim(limit: Layout.eventCount)
+    turns += 1
   }
-  guard state.pointee.eventUsed == (true, true),
-    state.pointee.lifecycle.retired == Layout.eventHeaderCount, state.pointee.publications > 0
-  else { fail("USER-TRAP-PROBE-FAILED event state after the calls\n") }
+  guard space.pointee.eventCount == 0, state.pointee.publications > 0 else {
+    fail("USER-TRAP-PROBE-FAILED event state after the calls\n")
+  }
   // Exactly one Node.rename passed every check. Its nine arguments did not
   // fit in registers, so the last ones came through the argument block; the
   // ninth is the process's checksum of the others (see User.swift), which
@@ -491,7 +419,7 @@ public func trap(
     let gprs = UnsafeMutableBufferPointer(start: frame, count: 31)
     switch dispatchArm64EL0(
       esr: cause, spsr: status, elr: pc, gprs: gprs, libraryCode: libraryCode(),
-      userRange: range, scratch: Layout.scratch, provider: &provider)
+      userRange: range, scratch: Layout.state.pointee.scratch, provider: &provider)
     {
     case .resumeEL0: return
     case .terminateBadOrigin: processTerminatedForOrigin()
@@ -503,7 +431,7 @@ public func trap(
     let gprs = UnsafeMutableBufferPointer(start: frame, count: 32)
     switch dispatchRv64EL0(
       scause: cause, sstatus: status, sepc: pc, gprs: gprs, libraryCode: libraryCode(),
-      userRange: range, scratch: Layout.scratch, provider: &provider)
+      userRange: range, scratch: Layout.state.pointee.scratch, provider: &provider)
     {
     case .resumeUser: return
     case .terminateBadOrigin: processTerminatedForOrigin()
@@ -516,7 +444,7 @@ public func trap(
     let saved = UnsafeMutableRawPointer(frame).assumingMemoryBound(to: X64SyscallFrame.self)
     switch dispatchX64Syscall(
       frame: &saved.pointee, libraryCode: libraryCode(), userRange: range,
-      scratch: Layout.scratch, provider: &provider)
+      scratch: Layout.state.pointee.scratch, provider: &provider)
     {
     case .resumeUser: return
     case .terminateBadOrigin: processTerminatedForOrigin()

@@ -33,6 +33,7 @@ tarwin-sync/Sources/TarwinSync
 tarwin-syscall/providers/Sources/TarwinObjectCalls
 tarwin-syscall/providers/Sources/TarwinSyncCalls
 tarwin-syscall/providers/Sources/TarwinKernelCalls
+tarwin-syscall/providers/Sources/TarwinCallKernel
 "
 
 for arch in "$@"; do

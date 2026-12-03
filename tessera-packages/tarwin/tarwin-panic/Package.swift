@@ -4,13 +4,27 @@ import PackageDescription
 let package = Package(
   name: "TarwinPanic",
   platforms: [.macOS(.v15)],
-  products: [.library(name: "TarwinPanic", targets: ["TarwinPanic"])],
+  products: [
+    .library(name: "TarwinPanic", targets: ["TarwinPanic"]),
+    // The linked kernel's panic entries. It needs the composition's
+    // `tarwin_panic_platform_*` symbols to link.
+    .library(name: "TarwinPanicEntry", targets: ["TarwinPanicEntry"]),
+  ],
   dependencies: [.package(path: "../kcore")],
   targets: [
     .target(name: "TarwinPanic", dependencies: [.product(name: "KCore", package: "kcore")]),
+    .target(
+      name: "TarwinPanicEntry",
+      dependencies: ["TarwinPanic", .product(name: "KCore", package: "kcore")],
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
     .testTarget(
       name: "TarwinPanicTests",
       dependencies: ["TarwinPanic", .product(name: "KCore", package: "kcore")],
       path: "tests/TarwinPanicTests"),
+    .testTarget(
+      name: "TarwinPanicEntryTests",
+      dependencies: ["TarwinPanicEntry", "TarwinPanic", .product(name: "KCore", package: "kcore")],
+      path: "tests/TarwinPanicEntryTests",
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
   ]
 )
