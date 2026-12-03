@@ -1,0 +1,241 @@
+import TarwinDevice
+import TarwinGPU
+import TarwinMM
+import TarwinObject
+
+/// What the machine's IOMMU and the device do for one PASID of a
+/// shared-virtual GPU address space (Tarwin §19.4 item 5, §13.12). The
+/// architecture port that owns the IOMMU of the device's group implements
+/// it; the order in which the steps are asked for is `SvaDomain`'s.
+public protocol GpuSharedVirtualHardware: ~Copyable {
+  /// Pin the page tables of `process` for the device and program the IOMMU
+  /// so that `pasid` of `group` translates through them. False leaves
+  /// nothing pinned and nothing programmed.
+  mutating func attach(group: UInt64, pasid: UInt32, process: UInt64) -> Bool
+  /// One step of the retirement of `pasid`. A step is repeated until it
+  /// answers `complete` and is not asked for again after that.
+  mutating func retire(_ step: SvaStep, group: UInt64, pasid: UInt32) -> SvaCompletion
+}
+
+/// Why a shared-virtual GPU address space was not made. In every case the
+/// device is left without a PASID for the process, and the driver builds a
+/// driver-managed address space with its own admitted mappings instead
+/// (Ember.md §8.1: shared virtual addressing is never fallen back to or
+/// from silently).
+public enum GpuSharedVirtualRefusal: Equatable, Error {
+  /// The context, device, epoch or record storage is not usable.
+  case invalid
+  /// The device's domain has no free PASID.
+  case capacity
+  /// The process's page tables are already bound to this device.
+  case alreadyBound
+  /// The memory manager has no free binding, or the IOMMU refused.
+  case attachFailed
+}
+
+/// A shared-virtual GPU address space joined to the device's PASIDs and to
+/// the memory manager (Tarwin §22.1 rule 3: "for shared virtual addressing
+/// they use the process's page tables (section 13.12)").
+///
+/// Making one binds the process's page tables to a PASID the device's
+/// `SvaDomain` chooses, records the binding in the memory manager's
+/// `SharedVirtualAddressingTable`, under which device page requests are
+/// answered with the process's own permissions, and starts a
+/// `GpuAddressSpace` of that PASID. `map` admits a range from what the
+/// process's address space holds at an address, not from facts a driver or
+/// client states. `retire` runs the one retirement both orders agree on.
+///
+/// The caller serializes a space with the device's domain (the device
+/// lock) and reads the process's address space under the lock that
+/// protects it. Nothing here allocates, and no operation's cost depends on
+/// how many bindings the domain or the memory manager holds.
+public struct GpuSharedVirtualSpace: ~Copyable {
+  /// The admitted ranges. Commands are checked against it with `resolve`.
+  public private(set) var space: GpuAddressSpace
+  /// The device group whose domain holds the PASID.
+  public let group: UInt64
+  public let pasid: UInt32
+  private let binding: SharedVirtualBindingHandle
+  private var bound = true
+  private var retirement = GpuSvaRetirement()
+  private var began = false
+
+  /// `process` is the owner of `userSpace` wherever one is passed later;
+  /// `geometry` is the range of its user addresses the device may be given.
+  /// `storage` holds pristine records, one for each range admitted at once,
+  /// and is the space's until `retired`; the caller makes the records
+  /// pristine again before another space is given them.
+  // Invariant: `hardware` is addressed only for the duration of the bind,
+  // through a pointer that does not leave it.
+  public init<H: GpuSharedVirtualHardware & ~Copyable>(
+    process: ProcessKey, context: UInt64, device: UInt64, slotEpoch: UInt64,
+    geometry: GpuAddressSpaceGeometry,
+    storage: UnsafeMutableBufferPointer<GpuTranslationRecord>,
+    domain: inout SvaDomain, bindings: borrowing SharedVirtualAddressingTable,
+    hardware: inout H
+  ) throws(GpuSharedVirtualRefusal) {
+    guard domain.binding(forProcess: process.id) == nil else { throw .alreadyBound }
+    // The PASID the domain will choose: the address space is made first, so
+    // that nothing is bound when its arguments are refused.
+    guard let chosen = domain.freePasid() else { throw .capacity }
+    guard
+      let made = unsafe GpuAddressSpace(
+        process: process, context: context, device: device, slotEpoch: slotEpoch,
+        kind: .sharedVirtual(pasid: chosen), geometry: geometry, storage: storage)
+    else { throw .invalid }
+    let group = domain.group
+    var handle: SharedVirtualBindingHandle? = nil
+    let result = withUnsafeMutablePointer(to: &hardware) { hardware in
+      domain.bind(process: process.id) { pasid in
+        guard pasid == chosen,
+          let record = bindings.bind(device: group, pasid: pasid, process: process.id)
+        else { return false }
+        guard unsafe hardware.pointee.attach(group: group, pasid: pasid, process: process.id)
+        else {
+          // Nothing was attached, so there is no translation to invalidate.
+          _ = bindings.unbind(record) { _, _, _ in true }
+          return false
+        }
+        handle = record
+        return true
+      }
+    }
+    guard case .success = result, let handle else {
+      if case .failure(.capacity) = result { throw .capacity }
+      if case .failure(.duplicateProcess) = result { throw .alreadyBound }
+      throw .attachFailed
+    }
+    space = made
+    self.group = group
+    pasid = chosen
+    binding = handle
+  }
+
+  /// Admit `bytes` at `allocationOffset` of a charged allocation, which the
+  /// process has mapped at `address`. The facts are read here: the mapping
+  /// that `userSpace`, the address space of the space's process, holds at
+  /// `address` must be a shared mapping of the Memory object `header`
+  /// names, cover the whole allocation from `address`, and allow what the
+  /// device is asked to do. The GPU address is `address + allocationOffset`.
+  ///
+  /// A range stays admitted when the process later unmaps or protects the
+  /// mapping; the device then faults, as the CPU would, and is refused.
+  // Invariant: `header` is a live object header the caller holds a
+  // reference to; it is read, and handed to the address space, only.
+  public mutating func map(
+    allocation: borrowing GpuAllocation, memory header: UnsafePointer<ObjectHeader>,
+    address: UInt64, allocationOffset: UInt64, bytes: UInt64, access: GpuTranslationAccess,
+    userSpace: borrowing UserAddressSpace, memory: borrowing MemoryComposition
+  ) -> GpuTranslation? {
+    guard !began, let found = userSpace.lookup(address, write: false, execute: false),
+      found.options & UInt32(MemoryCallConstants.mapPrivate) == 0,
+      let koid = memory.koid(forObject: found.object), unsafe koid == header.pointee.koid,
+      let object = memory.objects.info(found.object),
+      allocation.bytes <= found.size - (address - found.base),
+      let facts = GpuProcessMappingFacts(
+        process: space.process, memory: koid, address: address, offset: found.objectOffset,
+        bytes: allocation.bytes, read: true, write: found.protection == .readWrite)
+    else { return nil }
+    return unsafe space.mapShared(
+      allocation: allocation, memory: header,
+      memoryBytes: UInt64(object.pages) * UInt64(memory.objects.pageSize), mapping: facts,
+      allocationOffset: allocationOffset, bytes: bytes, access: access)
+  }
+
+  /// Remove one admitted range, once the driver has made sure no command
+  /// that names it is still running.
+  public mutating func unmap(gpuAddress: UInt64, bytes: UInt64) -> Bool {
+    space.unmap(gpuAddress: gpuAddress, bytes: bytes) { _ in true }
+  }
+
+  /// The request the memory manager answers for a device page request of
+  /// `domain` (`SharedVirtualAddressingTable.service` or `serviceFault`,
+  /// with the address space of the process the request names). Nil when the
+  /// PASID has no binding or its binding is retiring: the request is failed
+  /// back to the device.
+  public static func pageRequest(
+    _ request: SvaPageRequest, kind: DevicePageRequestKind, domain: borrowing SvaDomain
+  ) -> DevicePageRequest? {
+    guard case .service(let process, let address, let access) = domain.verdict(for: request)
+    else { return nil }
+    return DevicePageRequest(
+      kind: kind, device: domain.group, pasid: request.pasid, process: process,
+      address: address, write: access != .deviceRead, execute: false)
+  }
+
+  /// True once `retire` finished: the PASID is free, the page tables are
+  /// released and the record storage is the caller's again.
+  public var retired: Bool { retirement.complete }
+
+  /// The step of the address space's retirement whose evidence is awaited.
+  public var pending: GpuSvaRetireStep? { retirement.pending }
+
+  /// Retire the space: when the context or the process ends, the device
+  /// resets, or shared virtual addressing is revoked. The first call stops
+  /// the space resolving and admitting anything. Each call then takes the
+  /// PASID's retirement as far as the hardware reports complete, in
+  /// `SvaDomain`'s order (stop requests, detach, invalidate the IOMMU's and
+  /// the device's translations, drain writes, release the page tables), and
+  /// the address space follows: its admitted ranges leave after the writes
+  /// drained, and the memory manager's binding with the page tables. False
+  /// until everything finished; call again, the finished steps are not
+  /// repeated.
+  ///
+  /// A PASID the domain has already retired (`SvaDomain.retireAll`, on the
+  /// revocation of the device's slot) has had every step: the call then
+  /// only withdraws the memory manager's binding and the admitted ranges.
+  // Invariant: `hardware` is addressed only for the duration of the
+  // domain's retirement, through a pointer that does not leave it.
+  public mutating func retire<H: GpuSharedVirtualHardware & ~Copyable>(
+    domain: inout SvaDomain, bindings: borrowing SharedVirtualAddressingTable,
+    hardware: inout H
+  ) -> Bool {
+    if retirement.complete { return true }
+    guard domain.group == group else { return false }
+    if !began {
+      guard retirement.begin(&space) else { return false }
+      began = true
+    }
+    let process = space.process.id
+    // While the memory manager's binding stands no other space can have
+    // taken this PASID, so a binding of this process under it is this one.
+    var finished: UInt8 = 6
+    if bound, let live = domain.binding(forPasid: pasid), live.process == process {
+      let done = withUnsafeMutablePointer(to: &hardware) { hardware in
+        domain.retire(
+          pasid: pasid,
+          stopRequests: { unsafe hardware.pointee.retire(.stoppingRequests, group: $0, pasid: $1) },
+          detach: { unsafe hardware.pointee.retire(.detaching, group: $0, pasid: $1) },
+          invalidateIotlb: {
+            unsafe hardware.pointee.retire(.invalidatingIotlb, group: $0, pasid: $1)
+          },
+          invalidateAtc: {
+            unsafe hardware.pointee.retire(.invalidatingAtc, group: $0, pasid: $1)
+          },
+          drainWrites: { unsafe hardware.pointee.retire(.drainingWrites, group: $0, pasid: $1) },
+          releasePageTables: {
+            unsafe hardware.pointee.retire(.releasingPageTables, group: $0, pasid: $1)
+          })
+      }
+      if !done {
+        guard case .quarantined(let step)? = domain.binding(forPasid: pasid)?.phase else {
+          return false
+        }
+        finished = step.rawValue
+      }
+    }
+    if finished == 6, bound {
+      // The device's cached translations were invalidated two steps ago.
+      _ = bindings.unbind(binding) { _, _, _ in true }
+      bound = false
+    }
+    return retirement.advance(&space) { step, _ in
+      switch step {
+      case .detachPasid: finished > SvaStep.detaching.rawValue
+      case .invalidateTranslations: finished > SvaStep.invalidatingAtc.rawValue
+      case .drainWrites: finished > SvaStep.drainingWrites.rawValue
+      case .releasePageTables: finished > SvaStep.releasingPageTables.rawValue
+      }
+    }
+  }
+}

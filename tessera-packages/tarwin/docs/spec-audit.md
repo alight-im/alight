@@ -520,7 +520,8 @@ binding (§22.1 rule 1) are built only by the conformance guest and the
 tests, not by the device registry; the GPU charge of rule 2 reaches the
 job tree's footprint and no reader of a process's footprint, since the
 only function that sums a GPU term has no caller; shared-virtual GPU
-address spaces (rule 3) are constructed by tests alone; no source of
+address spaces (rule 3) are joined to the device's PASIDs and the memory
+manager's bindings (GP-056) and constructed by tests alone; no source of
 Ember makes a shared event a `Fence`. Standing: two native contexts for
 `MmioRange.grantDoorbell`, no call that creates a fence or describes
 device-local memory (open question 17), `gpu.doorbell-revocation` on
@@ -8195,11 +8196,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §22.1 rule 3 ("for shared virtual addressing they use the
     process's page tables (section 13.12)"): the admission and the
     retirement order exist (`SharedVirtual.swift`, `AddressSpace.swift`,
-    GP-043). **Gap:** a shared-virtual GPU address space and
-    `GpuSvaRetirement` are constructed by `tests/TarwinGPUTests` alone;
-    nothing joins them to `tarwin-mm/Sources/TarwinMM/SharedVirtualMemory.swift`
-    or to a PASID of `tarwin-device`, so "use the process's page
-    tables" is stated to the package as evidence, never done by it.
+    GP-043), and `GpuSharedVirtualSpace`
+    (`tarwin-gpu/gpu-memory/Sources/TarwinGPUMemory/SharedVirtualSpace.swift`,
+    GP-056) joins them to a PASID of `tarwin-device`'s `SvaDomain` and
+    to `tarwin-mm`'s `SharedVirtualAddressingTable`: it binds the
+    process's page tables, admits a range from the mapping the
+    process's `UserAddressSpace` holds at the address (not from stated
+    facts), turns device page requests into the memory manager's, and
+    runs one retirement over both orders. Tested over the real domain,
+    address space, object space and binding table
+    (`gpu-memory/Tests/TarwinGPUMemoryTests/SharedVirtualSpaceTests.swift`),
+    with a scale benchmark, and compiled without allocation for the
+    three targets (`gpu-memory/check-embedded.sh`). **Gap:** no kernel
+    image constructs a `GpuSharedVirtualSpace`; no architecture port
+    implements `GpuSharedVirtualHardware` (the IOMMU's attach and the
+    six retirement steps); no call binds a PASID (open question 29);
+    there is no on-target case.
   - §22.2 ("Ember's shared events are fences"): Ember's client-side
     shared event is a value of its own
     (`ember/Sources/Ember/SharedEvent.swift:17`; its comment has the

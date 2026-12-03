@@ -1,0 +1,176 @@
+import TarwinDevice
+import TarwinGPU
+import TarwinGPUMemory
+import TarwinMM
+import TarwinObject
+import XCTest
+
+let sharedGroup: UInt64 = 9
+let sharedBase = UInt64(1) << 42
+
+/// An IOMMU that records what it was asked and can refuse or stall.
+struct TestIommu: GpuSharedVirtualHardware {
+  var attached: [UInt32: UInt64] = [:]
+  var steps: [SvaStep] = []
+  var refuseAttach = false
+  var stall: SvaStep? = nil
+
+  mutating func attach(group: UInt64, pasid: UInt32, process: UInt64) -> Bool {
+    guard !refuseAttach, group == sharedGroup else { return false }
+    attached[pasid] = process
+    return true
+  }
+
+  mutating func retire(_ step: SvaStep, group: UInt64, pasid: UInt32) -> SvaCompletion {
+    steps.append(step)
+    if stall == step { return .uncertain }
+    if step == .detaching { attached[pasid] = nil }
+    return .complete
+  }
+}
+
+/// One client process with a charged GPU allocation of two pages, its
+/// address space over a memory composition, and a device domain.
+final class SharedHost {
+  let memory: Harness
+  let user = UnsafeMutablePointer<UserAddressSpace>.allocate(capacity: 1)
+  let table = UnsafeMutablePointer<SharedVirtualAddressingTable>.allocate(capacity: 1)
+  let domain = UnsafeMutablePointer<SvaDomain>.allocate(capacity: 1)
+  var iommu = TestIommu()
+  let geometry = GpuAddressSpaceGeometry(
+    base: sharedBase, bytes: 1 << 30, pageBytes: UInt64(pageBytes))!
+  private var headers: [UInt64: UnsafeMutablePointer<ObjectHeader>] = [:]
+  private let ids = KoidSource()
+
+  init(objects: Int = 8, mappings: Int = 8, bindings: Int = 4, pasids: Int = 4) {
+    memory = Harness(objects: objects, frames: objects * 4, pins: 1, objectPages: 4)
+    let records = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: mappings)
+    records.initialize(repeating: MappingRecord())
+    let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 1)
+    reservations.initialize(repeating: ReservationRecord())
+    let index = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
+    index.initialize(to: UserAddressSpaceIndex())
+    user.initialize(
+      to: UserAddressSpace(
+        mappings: records, reservations: reservations, index: index, architecture: .x64,
+        userBits: 47)!)
+    let slots = UnsafeMutableBufferPointer<SharedVirtualBinding>.allocate(capacity: bindings)
+    slots.initialize(repeating: SharedVirtualBinding())
+    let shared = UnsafeMutablePointer<SharedVirtualAddressingIndex>.allocate(capacity: 1)
+    shared.initialize(to: SharedVirtualAddressingIndex())
+    table.initialize(to: SharedVirtualAddressingTable(bindings: slots, index: shared))
+    domain.initialize(to: SvaDomain(group: sharedGroup, capacity: pasids)!)
+  }
+
+  /// A Memory object of four pages with the header a handle would name.
+  func object() -> (handle: MemoryObjectHandle, header: UnsafePointer<ObjectHeader>) {
+    let (koid, handle) = memory.object()
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    // The header carries the koid the composition bound: draw until the
+    // source reaches it.
+    while true {
+      header.initialize(
+        to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.memory, maximumRights: 0x300)!)
+      if header.pointee.koid >= koid { break }
+      header.deinitialize(count: 1)
+    }
+    precondition(header.pointee.koid == koid)
+    headers[koid] = header
+    return (handle, UnsafePointer(header))
+  }
+
+  /// Map `pages` pages of the object from its page `from` at `at` pages
+  /// above the base, as the process's `Memory.map` would.
+  @discardableResult
+  func map(
+    _ object: MemoryObjectHandle, at: Int, from: Int = 0, pages: Int = 4,
+    _ protection: MemoryProtection = .readWrite, private isPrivate: Bool = false
+  ) -> UInt64? {
+    user.pointee.map(
+      space: memory.memory.objects, object: object, objectOffset: UInt64(from * pageBytes),
+      size: UInt64(pages * pageBytes), fixedBase: nil,
+      dynamicBase: sharedBase + UInt64(at * pageBytes), protection: protection,
+      writeRight: true, executeRight: false,
+      options: isPrivate ? UInt32(MemoryCallConstants.mapPrivate) : 0)
+  }
+
+  func records(_ count: Int = 4) -> UnsafeMutableBufferPointer<GpuTranslationRecord> {
+    let storage = UnsafeMutableBufferPointer<GpuTranslationRecord>.allocate(capacity: count)
+    storage.initialize(repeating: GpuTranslationRecord())
+    return storage
+  }
+
+  func open(
+    _ process: ProcessKey, context: UInt64 = 44,
+    storage: UnsafeMutableBufferPointer<GpuTranslationRecord>? = nil
+  ) throws(GpuSharedVirtualRefusal) -> GpuSharedVirtualSpace {
+    try GpuSharedVirtualSpace(
+      process: process, context: context, device: 55, slotEpoch: 3, geometry: geometry,
+      storage: storage ?? records(), domain: &domain.pointee, bindings: table.pointee,
+      hardware: &iommu)
+  }
+
+  func retire(_ space: inout GpuSharedVirtualSpace) -> Bool {
+    space.retire(domain: &domain.pointee, bindings: table.pointee, hardware: &iommu)
+  }
+
+  /// What the memory manager answers for a device page request.
+  func service(pasid: UInt32, page: Int, _ access: DmaAccess) -> MappingInfo? {
+    guard
+      let request = SvaPageRequest(
+        pasid: pasid, address: sharedBase + UInt64(page * pageBytes), access: access, last: true,
+        page: UInt64(pageBytes)),
+      let asked = GpuSharedVirtualSpace.pageRequest(
+        request, kind: .pageRequestInterface, domain: domain.pointee)
+    else { return nil }
+    return table.pointee.service(asked, space: user.pointee)
+  }
+}
+
+/// A client process in a job tree with one charged system allocation of
+/// two pages, and a second process of the same tree.
+func withChargedClient(
+  _ body: (ProcessKey, ProcessKey, inout GpuAllocation) -> Void
+) {
+  let ids = KoidSource()
+  let policy = JobLimits(
+    processes: 4, threadsPerProcess: 2, handlesPerProcess: 8,
+    footprint: 1 << 20, cpuShare: 50, maxQos: 3, jetsamBand: 3, ioRank: 2,
+    entitlements: 0, denials: 0, killOnClose: false)
+  let root = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 2)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 2)
+  let threads = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: 1)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  threads.initialize(repeating: ThreadSlot())
+  var tree = JobTree(jobs: jobs, members: members, root: root, limits: policy)!
+  let child = tree.create(
+    ObjectHeader(source: ids, ownerJob: tree.root.id, kind: TarwinKind.job, maximumRights: 0)!,
+    under: tree.root, policy: policy)!
+  func process(_ job: JobKey) -> UnsafeMutablePointer<ObjectHeader> {
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(
+        source: ids, ownerJob: job.id, kind: TarwinKind.process, maximumRights: 0x300)!)
+    return header
+  }
+  let header = process(child), other = process(tree.root)
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+  let driverCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
+  let client = ProcessExecution(
+    header: header, job: child, tree: tree, slots: threads, cells: cells, salt: 1,
+    executableEntitlements: 0)!
+  let sibling = tree.attach(other.pointee, to: tree.root)!
+  var driver = HandleTable(storage: driverCells, salt: 2)!
+  guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
+    return XCTFail("the driver's handle to its client was refused")
+  }
+  var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 1)
+  var allocation = GpuAllocation(id: 31, bytes: UInt64(2 * pageBytes), backing: .system)!
+  XCTAssertTrue(
+    footprint.charge(
+      &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0, tree: tree,
+      retire: { _ in }))
+  body(client.member, sibling, &allocation)
+}
