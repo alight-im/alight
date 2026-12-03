@@ -62,16 +62,23 @@ object TarwinUpdateDigest -package-name tarwin_update -emit-module \
 nice -n 10 swift run -j 2 --package-path "$package" tarwin-call-table-digest \
   "$tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift" "$out/RunningCallTable.swift" \
   >"$out/table.log" 2>&1 || { cat "$out/table.log" >&2; exit 1; }
+object TarwinUpdateVersion -package-name tarwin_update -emit-module \
+  -emit-module-path "$out/TarwinUpdateVersion.swiftmodule" \
+  "$package"/Sources/TarwinUpdateVersion/*.swift
+# The train and its window, stated as the package's build states them.
+nice -n 10 swift run -j 2 --package-path "$package" tarwin-train-window \
+  "$tarwin/TARWIN-CHANGES.md" "$out/RunningTrainWindow.swift" \
+  >"$out/window.log" 2>&1 || { cat "$out/window.log" >&2; exit 1; }
 object TarwinUpdate -package-name tarwin_update -emit-module \
   -emit-module-path "$out/TarwinUpdate.swiftmodule" \
-  "$package"/Sources/TarwinUpdate/*.swift "$out/RunningCallTable.swift"
+  "$package"/Sources/TarwinUpdate/*.swift "$out/RunningCallTable.swift" "$out/RunningTrainWindow.swift"
 object TarwinUpdateAuthority -emit-module \
   -emit-module-path "$out/TarwinUpdateAuthority.swiftmodule" \
   "$package"/Sources/TarwinUpdateAuthority/*.swift
 object ProbeNew "$here/Common.swift" "$here/Arch.swift" "$here/New.swift"
 object ProbeOld "$here/Common.swift" "$here/Arch.swift" "$here/Old.swift"
 
-kernel="$out/TarwinUpdateAuthority.o $out/TarwinUpdate.o $out/TarwinUpdateDigest.o $out/Tarboot.o $out/TarwinSecurity.o \
+kernel="$out/TarwinUpdateAuthority.o $out/TarwinUpdate.o $out/TarwinUpdateVersion.o $out/TarwinUpdateDigest.o $out/Tarboot.o $out/TarwinSecurity.o \
 $out/TarwinBoot.o $out/KCore.o"
 
 # shellcheck disable=SC2086

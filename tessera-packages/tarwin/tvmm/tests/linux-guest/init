@@ -21,8 +21,15 @@ if /bin/busybox grep -q tvmm.snapshot /proc/cmdline; then
     echo "$i" | /bin/busybox dd of=/dev/vda bs=4096 seek=2 count=1 conv=sync,fsync 2>/dev/null
   done) &
   echo "tvmm-guest-busy"
-  read -t 60 first && echo "tvmm-guest-first:$first:"
-  read -t 60 second && echo "tvmm-guest-second:$first:$second:"
+  # What the disk's last block holds is reported before the first line
+  # heard is written there, and again after the second.
+  held() { /bin/busybox dd if=/dev/vda bs=4096 skip=3 count=1 2>/dev/null | /bin/busybox tr -d '\000\n'; }
+  read -t 60 first && {
+    before=$(held)
+    echo "$first" | /bin/busybox dd of=/dev/vda bs=4096 seek=3 count=1 conv=sync,fsync 2>/dev/null
+    echo "tvmm-guest-first:$first:$before:"
+  }
+  read -t 60 second && echo "tvmm-guest-second:$first:$second:$(held):"
   /bin/busybox poweroff -f
 fi
 echo "tvmm-guest-cpus:$(/bin/busybox grep -c ^processor /proc/cpuinfo):"

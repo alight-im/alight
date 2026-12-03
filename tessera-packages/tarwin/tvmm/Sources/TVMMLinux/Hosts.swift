@@ -309,10 +309,16 @@ final class ConsolePort: DeviceHost, ConsoleHost, @unchecked Sendable {
   }
 }
 
+/// `fallocate(2)`, which Glibc's module does not declare.
+@_silgen_name("fallocate")
+private func punchHole(_ descriptor: Int32, _ mode: Int32, _ offset: off_t, _ length: off_t) -> Int32
+
 /// One disk image file behind a virtio-blk device. Requests complete
 /// inside the call: the page cache is the only queue.
 final class DiskImage: DeviceHost, BlockHost {
   private let descriptor: Int32
+  /// The image's size when it was opened; the device's capacity is of it.
+  private let length: UInt64
   let features: BlockFeatures
   var device: VirtioBlock?
 
@@ -335,6 +341,7 @@ final class DiskImage: DeviceHost, BlockHost {
       return nil
     }
     descriptor = fd
+    self.length = UInt64(length)
     features = BlockFeatures(
       capacity: UInt64(length) / 4096 * 8, readOnly: readOnly, flush: true, discard: false,
       zero: false, maxRanges: 0, maxSectors: 0, unmapZeroes: false)
@@ -389,6 +396,103 @@ final class DiskImage: DeviceHost, BlockHost {
 
   func schedule(queue: Int, waiting: Bool) {
     lane.later { [self] in _ = device?.resume(queue: queue) }
+  }
+  // A snapshot's copy of the image (§24.4, VM-047). Both are called with
+  // the machine stopped or not yet run: no request is in flight.
+
+  private static let chunk = 1 << 20
+
+  /// Put what the image holds into `volume` as the new file `name`: the
+  /// file system's clone where it has one, and otherwise a copy of the
+  /// image's data, its holes left holes.
+  func capture(into volume: any TvmmSnapshotVolume, as name: String) -> Bool {
+    if let directory = volume as? LinuxSnapshotDirectory,
+      directory.clone(descriptor: descriptor, as: name)
+    {
+      return volume.size(name) == length
+    }
+    guard volume.create(name), volume.resize(name, bytes: length) else { return false }
+    var position: UInt64 = 0
+    while position < length {
+      // The next run of data; a file that cannot say is all data.
+      var end = length
+      let data = lseek(descriptor, off_t(position), 3)  // SEEK_DATA
+      if data >= 0 {
+        position = UInt64(data)
+        let hole = lseek(descriptor, data, 4)  // SEEK_HOLE
+        if hole > data { end = min(length, UInt64(hole)) }
+      } else if errno == ENXIO {
+        break
+      }
+      while position < end {
+        let count = Int(min(UInt64(Self.chunk), end - position))
+        guard case .data(let bytes) = readBlocks(offset: position, length: UInt64(count)) else {
+          return false
+        }
+        if bytes.contains(where: { $0 != 0 }) {
+          guard volume.write(name, offset: position, bytes) else { return false }
+        }
+        position += UInt64(count)
+      }
+    }
+    return true
+  }
+
+  /// Make the image hold what `volume`'s file `name` holds, which is a
+  /// capture of an image of this size. False for any other file, with the
+  /// image untouched, and when the image cannot be written, with its
+  /// content then undefined.
+  func revert(from volume: any TvmmSnapshotVolume, name: String) -> Bool {
+    guard !features.readOnly, volume.size(name) == length else { return false }
+    if let directory = volume as? LinuxSnapshotDirectory,
+      directory.clone(name, onto: descriptor)
+    {
+      return true
+    }
+    let directory = volume as? LinuxSnapshotDirectory
+    var position: UInt64 = 0
+    while position < length {
+      // Where the volume can say which of the file is data, only that is
+      // read: what lies between is zero.
+      var end = length
+      if let directory {
+        guard let run = directory.data(in: name, from: position) else {
+          return zero(offset: position, count: length - position)
+        }
+        if run.start > position {
+          guard zero(offset: position, count: run.start - position) else { return false }
+          position = run.start
+        }
+        end = min(length, run.end)
+      }
+      while position < end {
+        let count = Int(min(UInt64(Self.chunk), end - position))
+        guard let bytes = volume.read(name, offset: position, count: count) else { return false }
+        if bytes.contains(where: { $0 != 0 }) {
+          guard case .completed = writeBlocks(offset: position, bytes: bytes) else { return false }
+        } else {
+          guard zero(offset: position, count: UInt64(count)) else { return false }
+        }
+        position += UInt64(count)
+      }
+    }
+    return true
+  }
+
+  /// Make a range of the image read as zero: a hole where the image can
+  /// have holes, and written zeroes where it cannot.
+  private func zero(offset: UInt64, count: UInt64) -> Bool {
+    // Punch a hole, keeping the size.
+    if punchHole(descriptor, 0x03, off_t(offset), off_t(count)) == 0 { return true }
+    var position = offset
+    while position < offset + count {
+      let chunk = Int(min(UInt64(Self.chunk), offset + count - position))
+      guard case .completed = writeBlocks(
+        offset: position, bytes: [UInt8](repeating: 0, count: chunk))
+      else { return false }
+      position += UInt64(chunk)
+    }
+    return true
   }
 }
 #endif

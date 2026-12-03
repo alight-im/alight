@@ -86,8 +86,9 @@ public let usage = """
   it on stderr; after the first it stores only what changed since the
   one before, where the file system can clone a file. --restore <id>
   starts the machine from that snapshot instead of booting; the other
-  arguments must be those of the machine it was taken from, and its
-  volumes as they were when it was taken.
+  arguments must be those of the machine it was taken from. A snapshot
+  holds the machine's writable volumes too, and --restore puts each
+  back as it was then, discarding what it holds now.
 
   --dir holds the guest's inputs: user-data and authorized_keys seed
   cloud-init (a cidata-labelled FAT image is generated as seed.img),

@@ -650,6 +650,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-preemption-guest", suite: "scheduling",
+    path: "conformance/check-preemption-guest.sh",
+    relatedCases: ["sched.preemption-critical-section"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-allocator-guest", suite: "memory",
     path: "conformance/check-allocator-guest.sh",
     relatedCases: [

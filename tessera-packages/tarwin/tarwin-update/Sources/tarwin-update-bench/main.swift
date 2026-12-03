@@ -309,6 +309,18 @@ for count in [52, 3_400] {
       return 0
     }
   }
+  // The train window of the newest train (UP-039). A log kept newest first,
+  // as a release keeps it, is read only down to the window's oldest train:
+  // the cost of the whole derivation does not grow with the entries below.
+  let entries = text.split(separator: "## ", omittingEmptySubsequences: false).dropFirst().map { "## " + $0 }
+  let newestFirst = Array(("# Tarwin changes\n\n" + entries.reversed().joined()).utf8)
+  let newest = bytes.withUnsafeBytes { newestChangeLogTrain($0)! }
+  measure("train window from a newest-first log of \(count) entries", units: 1, unit: "window") {
+    newestFirst.withUnsafeBytes { UInt64(changeLogTrainWindow($0, endingAt: newest)!.count) }
+  }
+  measure("train window from an oldest-first log of \(count) entries", units: count, unit: "entry") {
+    bytes.withUnsafeBytes { UInt64(changeLogTrainWindow($0, endingAt: newest)!.count) }
+  }
 }
 
 // Soft-reboot memory map: per-entry cost of describing the machine for the

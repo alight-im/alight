@@ -24,6 +24,8 @@ public final class LinuxSnapshotDirectory: TvmmSnapshotVolume {
     close(directory)
   }
 
+  private static let reflink: UInt = 0x4004_9409  // FICLONE
+
   private func plain(_ name: String) -> Bool {
     !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(0x2f)
       && !name.utf8.contains(0)
@@ -53,12 +55,41 @@ public final class LinuxSnapshotDirectory: TvmmSnapshotVolume {
 
   public func clone(_ source: String, as name: String) -> Bool {
     guard let from = file(source), create(name), let to = open[name] else { return false }
-    let reflink: UInt = 0x4004_9409  // FICLONE
-    guard ioctl(to, reflink, from) == 0 else {
+    guard ioctl(to, Self.reflink, from) == 0 else {
       _ = remove(name)
       return false
     }
     return true
+  }
+
+  /// The file system's clone of the open file `descriptor`, which is not
+  /// one of the directory's, under the new name `name`. False, with no such
+  /// name, where the file system cannot clone it.
+  func clone(descriptor: Int32, as name: String) -> Bool {
+    guard create(name), let to = open[name] else { return false }
+    guard ioctl(to, Self.reflink, descriptor) == 0 else {
+      _ = remove(name)
+      return false
+    }
+    return true
+  }
+
+  /// Make the open file `descriptor` hold what `name` holds, by the file
+  /// system's clone. False, with the file untouched, where it cannot.
+  func clone(_ name: String, onto descriptor: Int32) -> Bool {
+    guard let from = file(name) else { return false }
+    return ioctl(descriptor, Self.reflink, from) == 0
+  }
+
+  /// The first run of data in `name` at or after `position`, which is in
+  /// the file: nil when the rest of the file is a hole. A file system that
+  /// cannot tell holes from data answers that all of the rest is data.
+  func data(in name: String, from position: UInt64) -> (start: UInt64, end: UInt64)? {
+    guard let descriptor = file(name), let size = size(name), position < size else { return nil }
+    let start = lseek(descriptor, off_t(position), 3)  // SEEK_DATA
+    if start < 0 { return errno == ENXIO ? nil : (position, size) }
+    let end = lseek(descriptor, start, 4)  // SEEK_HOLE
+    return (UInt64(start), end > start ? UInt64(end) : size)
   }
 
   public func resize(_ name: String, bytes: UInt64) -> Bool {

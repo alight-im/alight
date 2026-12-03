@@ -4383,10 +4383,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   console and block models give a record, so a machine with any other
   device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
   register set carries their system state, see the section 23 gaps);
-  a machine's disks are not captured with it (the host backend's plain
-  files have no clone taken at the same instant); the volume is a host
+  the volume is a host
   directory, not TRFS; nothing uses the records for live migration yet,
   though the stream they travel in is the migration stream.
+  Narrowed again (VM-047): a snapshot now holds each disk the guest can
+  write, taken at the same stopped instant, and a restore puts it back
+  (`DiskImage.capture`/`revert`, `tvmm/Sources/TVMMLinux/Hosts.swift`;
+  `snapshotHoldsTheMachinesDisksAsTheyWereWhenItWasTaken`,
+  `diskImageIsCapturedWithItsHolesAndRevertedToWhatWasCaptured`).
+  **Gaps that stand:** on a host file system without clones each
+  snapshot copies all of each disk's data, not what changed since the
+  last; a read-only disk is not captured, so it must be the same file
+  at restore.
   §24.4 "per-VM resource limits through its job": no source in `tvmm`
   creates a job or sets a limit. §24.3 virtio-input "multi-touch": the
   device model passes events through (`Input.swift:1`); multi-touch

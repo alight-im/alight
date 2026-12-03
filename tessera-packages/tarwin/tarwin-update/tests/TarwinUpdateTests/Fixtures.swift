@@ -46,6 +46,11 @@ func changeLog(recording trains: [TarwinTrainVersion]) -> [UInt8] {
   return Array(text.utf8)
 }
 
+/// The trains of `window`, oldest first.
+func trains(of window: TrainWindow) -> [TarwinTrainVersion] {
+  (0..<window.count).map { window[$0] }
+}
+
 func window(_ trains: [TarwinTrainVersion]) -> TrainWindow {
   trains.withUnsafeBufferPointer { TrainWindow(history: $0)! }
 }

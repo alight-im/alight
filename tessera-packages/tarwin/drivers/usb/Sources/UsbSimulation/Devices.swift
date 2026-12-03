@@ -155,6 +155,9 @@ open class SimulatedUsbDevice {
   public var vendor: UInt16 = 0x1209
   public var product: UInt16 = 0x0001
   public var serial: String?
+  /// Further string descriptors by index, for class descriptors that name
+  /// one (index 3 is the serial number when the device has one).
+  public var strings: [UInt8: String] = [:]
   public var configurations: [SimulatedConfiguration]
   public var bos: [UInt8]?
   public var selfPowered = false
@@ -246,6 +249,10 @@ open class SimulatedUsbDevice {
   /// An alternate setting was selected.
   open func interfaceChanged(_ interface: UInt8, alternate: UInt8) {}
 
+  /// Records something the host did that the device's class does not
+  /// allow; for device models outside this module.
+  public func noteProtocolError(_ reason: String) { protocolErrors.append(reason) }
+
   private func refuse(_ reason: String) -> SimulatedResponse {
     protocolErrors.append(reason)
     return .stall
@@ -266,9 +273,16 @@ open class SimulatedUsbDevice {
         return .data(configurations[index].bytes(superSpeed: isSuperSpeed))
       case 3:
         if setup.value & 0xff == 0 { return .data([4, 3, 0x09, 0x04]) }
-        guard setup.value & 0xff == 3, let serial else { return .stall }
+        let text: String
+        if setup.value & 0xff == 3, let serial {
+          text = serial
+        } else if let other = strings[UInt8(setup.value & 0xff)] {
+          text = other
+        } else {
+          return .stall
+        }
         var out: [UInt8] = [0, 3]
-        for unit in serial.utf16 { out += [UInt8(unit & 0xff), UInt8(unit >> 8)] }
+        for unit in text.utf16 { out += [UInt8(unit & 0xff), UInt8(unit >> 8)] }
         out[0] = UInt8(out.count)
         return .data(out)
       case 0x0f:
