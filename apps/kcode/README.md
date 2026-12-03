@@ -22,6 +22,7 @@ Xcode replacement.
 kcode build                          # swift build, with KiOS aliases
 kcode build --scheme App -c Release  # resolve a scheme through the manifest
 kcode build --destination 'platform=iOS Simulator,name=iPhone 17'
+kcode build --destination 'platform=macOS,variant=Mac Catalyst'
 kcode run [-- args…]                 # build and run the executable
 kcode test [--filter Regex] [--skip Regex] [--coverage] [--result-bundle path]
 kcode list [--json]                  # the package's products and targets

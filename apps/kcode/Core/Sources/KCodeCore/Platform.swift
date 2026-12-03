@@ -1,6 +1,9 @@
 /// A platform KCode can target, as xcodebuild's `-destination` names them.
 public enum Platform: String, Sendable, CaseIterable {
   case macOS = "macOS"
+  /// An iOS-family build that runs on the Mac (`platform=macOS,variant=Mac
+  /// Catalyst`): UIKit-shaped sources, the Mac's process model.
+  case macCatalyst = "Mac Catalyst"
   case iOS = "iOS"
   case iOSSimulator = "iOS Simulator"
   case tvOS = "tvOS"
@@ -15,6 +18,7 @@ public enum Platform: String, Sendable, CaseIterable {
   public init(argument: String) throws {
     switch argument.lowercased() {
     case "macos", "osx": self = .macOS
+    case "mac catalyst", "maccatalyst", "macabi": self = .macCatalyst
     case "ios": self = .iOS
     case "ios simulator", "iossimulator", "iphonesimulator": self = .iOSSimulator
     case "tvos": self = .tvOS
@@ -39,6 +43,7 @@ public enum Platform: String, Sendable, CaseIterable {
   public func triple(osVersion: String) -> String? {
     switch self {
     case .macOS: nil
+    case .macCatalyst: "arm64-apple-ios\(osVersion)-macabi"
     case .iOS: "arm64-apple-ios\(osVersion)"
     case .iOSSimulator: "arm64-apple-ios\(osVersion)-simulator"
     case .tvOS: "arm64-apple-tvos\(osVersion)"
@@ -55,6 +60,7 @@ public enum Platform: String, Sendable, CaseIterable {
   public var defaultOSVersion: String {
     switch self {
     case .macOS: "27.0"
+    case .macCatalyst: "27.0"
     case .iOS, .iOSSimulator: "27.0"
     case .tvOS, .tvOSSimulator: "27.0"
     case .watchOS, .watchOSSimulator: "27.0"

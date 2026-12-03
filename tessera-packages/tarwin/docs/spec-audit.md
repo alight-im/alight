@@ -14183,10 +14183,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   another thread replaces the generation without seeing a torn one.
   **Gaps that remain:** no kernel source maps a page at
   `GenerationPage.address` or writes those words, so the layout has a
-  reader and a test writer only; the target probe reads neither page,
-  and its boot code does not grant the unprivileged mode the counter
-  (`CNTKCTL_EL1.EL0VCTEN`, `scounteren.TM`), so the counter has not
-  been read from a process on a target.
+  reader and a test writer only; the target probe does not read the
+  generation page. Since LT-039 the target probe's process reads
+  Monotonic and Boottime through a time page the kernel half publishes
+  with `TimePageWriter`, with the counter the kernel half grants the
+  unprivileged mode (`libtessera/Tests/TargetProbe/machine.S`), on the
+  three targets under QEMU: no kernel entry, readings that never go back,
+  and the kernel's own answer between two page readings. The page there
+  is a copy inside the process's block, not a read-only mapping at the
+  Appendix A.2 address (the probe has no memory manager), and a suspended
+  page is not run on a target.
 - Folded at 6370 (the change of 6253; read, tests not run), the Time
   row with §17.2.
   `libtessera/Tests/LibTesseraNativeTests/TimerKernelTests.swift`

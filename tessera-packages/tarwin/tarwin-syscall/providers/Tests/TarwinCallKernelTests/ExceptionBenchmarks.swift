@@ -2,6 +2,7 @@ import Foundation
 import TarwinABI
 import TarwinCallKernel
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSyscall
 import XCTest
 
@@ -87,5 +88,45 @@ final class ExceptionBenchmarks: XCTestCase {
     }
     XCTAssertLessThan(faults[1], faults[0] * 4)
     XCTAssertLessThan(bindings[1], bindings[0] * 4)
+  }
+}
+
+/// `Crash.setReporter` at scale (LibTessera 20.2): registering a reporter
+/// must not cost more as the number of other processes with one grows.
+final class CrashReporterBenchmarks: XCTestCase {
+  /// A process replaces its reporter beside `live` other processes that each
+  /// have one.
+  func testRegistrationBesideManyReportersBenchmark() {
+    var registrations: [Double] = []
+    for live in [100, 20_000] {
+      let host = Host(events: 4, threads: 2, processes: live + 16, lanes: live + 16)
+      let exceptions = host.exceptions!
+      let machine = host.machine(0)
+      for _ in 0..<live {
+        let other = host.process(handles: 1, threads: 1)
+        let channel = host.handlerObject()
+        XCTAssertEqual(
+          exceptions.pointee.bindReporter(
+            ofProcess: other.pointee.header, to: UnsafePointer(channel), machine: machine), .bound)
+        _ = channel.pointee.release()
+      }
+      let process = host.process(handles: 4, threads: 1)
+      let thread = host.thread(in: process)
+      let first = host.install(UnsafePointer(host.handlerObject()), in: process)
+      let second = host.install(UnsafePointer(host.handlerObject()), in: process)
+      var calls = CrashReporterCalls(context: host.taskContext(process, thread: thread))
+      XCTAssertEqual(calls.call(TarwinCall.crashSetReporter, [first]).status, 0)
+      let rounds = 2_000
+      registrations.append(
+        perOperation(rounds * 2) {
+          for _ in 0..<rounds {
+            _ = calls.call(TarwinCall.crashSetReporter, [second])
+            _ = calls.call(TarwinCall.crashSetReporter, [first])
+          }
+        })
+      XCTAssertEqual(exceptions.pointee.laneCount, live + 1)
+      print("CrashReporterBenchmarks beside \(live) reporters: register \(registrations.last!) ns")
+    }
+    XCTAssertLessThan(registrations[1], registrations[0] * 4)
   }
 }
