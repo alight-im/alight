@@ -11,6 +11,8 @@ let package = Package(
   name: "TarwinBlockKernel", platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinBlockKernel", targets: ["TarwinBlockKernel"])],
   dependencies: [
+    .package(name: "TarwinBlock", path: ".."),
+    .package(name: "TarwinBlockQos", path: "../qos"),
     .package(path: "../../tarwin-device"),
     .package(path: "../../tarwin-ipc"),
     .package(name: "TarwinIPCKernel", path: "../../tarwin-ipc/kernel"),
@@ -35,6 +37,10 @@ let package = Package(
       name: "TarwinBlockKernelTests",
       dependencies: [
         "TarwinBlockKernel",
+        .product(name: "TarwinBlock", package: "TarwinBlock"),
+        .product(name: "TarwinBlockWire", package: "TarwinBlock"),
+        .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
