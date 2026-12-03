@@ -1430,6 +1430,41 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("read the real-time clock", small: small.2, large: large.2)
   }
 
+  /// Section 5.2: a register access of the root of trust through a device
+  /// mapping, which a kernel's transport makes one byte of a command at a
+  /// time, costs the same however many devices the machine has mapped.
+  func testRootOfTrustWindowAccessDoesNotGrowWithDeviceMappings() throws {
+    final class Idle: HostedDeviceRegisters {
+      func load(offset: UInt64, width: Int) -> UInt64 { 0 }
+      func store(offset: UInt64, width: Int, value: UInt64) {}
+    }
+    func measure(mappings: Int) throws -> (Double, Double) {
+      let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, resetDomain: domain))
+      let idle = Idle()
+      for _ in 1..<mappings { XCTAssertNotNil(machine.mapDeviceMemory(idle, byteCount: 0x1000)) }
+      let mapping = try XCTUnwrap(
+        machine.mapDeviceMemory(domain.rootOfTrust, byteCount: HostedTPM.registerBytes))
+      var window = try XCTUnwrap(HostedTPMWindow(machine: machine, mapping: mapping))
+      return machine.run(cpu: 0) {
+        window.setAccess(2)
+        var sum: UInt32 = 0
+        let status = nanosPerOperation(200_000) { sum &+= window.status() }
+        // A whole exchange of bytes: ready, a header's worth sent, abandoned.
+        let bytes = nanosPerOperation(20_000) {
+          window.setStatus(0x40)
+          for byte in 0..<10 as Range<UInt8> { window.send(byte) }
+        }
+        XCTAssertNotEqual(sum, 0)
+        return (status, bytes)
+      }!
+    }
+    let small = try measure(mappings: 1)
+    let large = try measure(mappings: HostedMachine.maximumDeviceMappings)
+    assertFlat("TPM status through a mapping", small: small.0, large: large.0)
+    assertFlat("TPM ready+ten bytes through a mapping", small: small.1, large: large.1)
+  }
+
   /// Section 5.2: a command to the root of trust (a counter advanced and
   /// read, a measurement extended) costs the same however many indexes its
   /// non-volatile memory holds and however many commands came before.
