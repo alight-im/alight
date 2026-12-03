@@ -81,17 +81,23 @@ kernel's providers for them (`TarwinHVCalls`) over its handle table, exit
 wire, register banks, exit completion and idle-aware run (`TarwinHV`); the
 guest and stage-two hardware are a script of exits and a set of dirty pages
 (`HypervisorKernel.swift`).
-`PerformanceSessionKernelTests` and `ProbeKernelTests` run the four session
-calls and `Probe.attach` over the kernel's handle table and resource
-directory, its session objects (`TarwinTrace`), its counter scheduling
-(`TarwinCounters`, `TarwinCounterCalls`) and its attachment authority,
-image parser and manifest matching (`TarwinProbe`). The kernel has no
-provider that decodes these five calls yet, so the decoding in
-`InstrumentKernel.swift` is the test's, as are a counter unit that advances
-when a test says so and a signature check that accepts the images a test
-signed. `PerformanceSample` is compared with the kernel's sample writer and
-parser, and `ProbeRingReader` with the kernel's ring map and its own
-consumer.
+`PerformanceSessionKernelTests` runs the four session calls through the
+kernel's own provider for them (`PerformanceSessionCalls` over
+`KernelCounterContext` and `KernelCounterSpace`,
+`tarwin-trace/counters/session-kernel`; LT-040) with its handle calls, object
+space, task space and sealed resource directory (`SessionKernel.swift`): a
+process's and a thread's counts, a stop that collects two CPUs, the Debug
+resource for the whole machine, the right each call needs, a session refused
+in a process it was sent to, the counter freed by the last close, and a full
+session pool. Each CPU's counter unit advances when a test says so, and the
+test is the context switch and the timer tick.
+`ProbeKernelTests` runs `Probe.attach` over the kernel's handle table,
+resource directory, attachment authority, image parser and manifest matching
+(`TarwinProbe`). The kernel has no provider that decodes that call yet, so
+the decoding in `InstrumentKernel.swift` is the test's, as is a signature
+check that accepts the images a test signed. `PerformanceSample` is compared
+with the kernel's sample writer and parser, and `ProbeRingReader` with the
+kernel's ring map and its own consumer.
 `TraceRingTests` writes each trace operation through `ThreadTraceRing` and
 reads the record with the trace package's parser (`parseUserTraceRecord`),
 compares it byte for byte with its encoder, refuses the events its shape

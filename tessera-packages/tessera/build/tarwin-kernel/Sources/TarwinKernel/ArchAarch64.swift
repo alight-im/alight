@@ -159,6 +159,7 @@
 
   // A stopped processor: every exception masked, waiting.
   @inline(never)
+  @_semantics("tarwin.context.any")
   func archHalt() -> Never {
     _ = armMaskArchitectedExceptions()
     while true { armWaitForInterrupt() }
@@ -366,7 +367,12 @@
   /// timer's; no user thread exists, so every other exception is a kernel
   /// fault. Classify it the way the architecture package defines and resume
   /// only an expected copy fault.
+  ///
+  /// Entered from the vector on the exception stack with interrupts masked
+  /// (the architecture package's `kernel-profile.annotations` names it as
+  /// an entry), so it and everything it calls keeps `@AnyContext`.
   @_cdecl("tarwin_aarch64_exception_dispatch")
+  @_semantics("tarwin.context.any")
   public func exceptionDispatch(_ frameBase: UInt64, _ kind: UInt64) {
     guard let frame = UnsafeMutableRawPointer(bitPattern: UInt(frameBase)),
       frameBase & 15 == 0,

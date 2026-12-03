@@ -152,6 +152,69 @@ private func check(_ sil: String, annotations: String = "") -> [String] {
   #expect(ContextAnnotations(text: "sleepable a\n") == nil)
   #expect(ContextAnnotations(text: "anycontext\n") == nil)
   #expect(ContextAnnotations(text: "anycontext a b\n") == nil)
+  #expect(ContextAnnotations(text: "entry\n") == nil)
+  #expect(ContextAnnotations(text: "entry a\nanycontext b\nentry a\n")!.entries == ["a"])
+}
+
+// What the compiler prints for `@_cdecl("vector_entry") func entry()`: the
+// C-convention thunk carries the exported name and calls the function.
+private func exportedEntry(semantics: String, body: String) -> String {
+  """
+  sil_stage raw
+
+  // sleeps(), loc "e.swift":1:6, scope 1
+  sil hidden [ossa] @$s1M6sleepsyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "e.swift":1:16, scope 1
+    return %0, loc "e.swift":1:16, scope 1
+  } // end sil function '$s1M6sleepsyyF'
+
+  // @objc entry(), loc * "e.swift":3:6, scope 2
+  sil hidden [thunk] [asmname "vector_entry"] [ossa] @$s1M5entryyyFTo : $@convention(c) () -> () {
+  bb0:
+    %0 = function_ref @$s1M5entryyyF : $@convention(thin) () -> (), loc * "e.swift":3:6, scope 2
+    %1 = apply %0() : $@convention(thin) () -> (), loc * "e.swift":3:6, scope 2
+    return %1, loc * "e.swift":3:6, scope 2
+  } // end sil function '$s1M5entryyyFTo'
+
+  // entry(), loc "e.swift":3:6, scope 3
+  sil hidden \(semantics)[ossa] @$s1M5entryyyF : $@convention(thin) () -> () {
+  bb0:
+  \(body)
+    %2 = tuple (), loc "e.swift":5:1, scope 3
+    return %2, loc "e.swift":5:1, scope 3
+  } // end sil function '$s1M5entryyyF'
+  """
+}
+
+private let sleepingCall = """
+    %0 = function_ref @$s1M6sleepsyyF : $@convention(thin) () -> (), loc "e.swift":4:3, scope 3
+    %1 = apply %0() : $@convention(thin) () -> (), loc "e.swift":4:3, scope 3
+  """
+
+@Test func anAssemblyEntryIsHeldToAnyContext() {
+  let declared = "[_semantics \"tarwin.context.any\"] "
+  // Without the annotation the function is ordinary sleepable code.
+  #expect(check(exportedEntry(semantics: "", body: sleepingCall)).isEmpty)
+  // Named as an entry it must declare the context it is entered in...
+  let undeclared = check(
+    exportedEntry(semantics: "", body: sleepingCall), annotations: "entry vector_entry\n")
+  #expect(undeclared.count == 1)
+  #expect(undeclared.first?.hasPrefix("e.swift:3:6: error: TARWIN-K0001: 'entry()'") == true)
+  // ...and declaring it holds its body to the rule.
+  let sleeping = check(
+    exportedEntry(semantics: declared, body: sleepingCall), annotations: "entry vector_entry\n")
+  #expect(sleeping.count == 1)
+  #expect(sleeping.first?.hasPrefix("e.swift:4:3: error: TARWIN-K0001: 'entry()'") == true)
+  #expect(
+    check(exportedEntry(semantics: declared, body: ""), annotations: "entry vector_entry\n")
+      .isEmpty)
+  // An entry nothing defines cannot be shown to keep the rule.
+  let missing = check(
+    exportedEntry(semantics: declared, body: ""),
+    annotations: "entry vector_entry\nentry other_entry # the second vector\n")
+  #expect(missing.count == 1)
+  #expect(missing.first?.contains("'other_entry'") == true)
 }
 
 @Test func aDeclarationInAnotherModuleKeepsItsContext() {

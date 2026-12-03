@@ -134,6 +134,25 @@ public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
   public func pong(_ depth: Int) -> Int { depth == 0 ? 0 : ping(depth &- 1) }
 #endif
 
+// What the entry assembly calls by C name. The vector's handler declares
+// the context it is entered in; the routine entered on a thread's own stack
+// does not have to.
+#if ENTRY_UNDECLARED
+  @_cdecl("fixture_vector_entry")
+  public func vectorEntry(_ frame: UInt64) { _ = leaf(Int(truncatingIfNeeded: frame)) }
+#elseif ENTRY_SLEEPS
+  @_cdecl("fixture_vector_entry")
+  @_semantics("tarwin.context.any")
+  public func vectorEntry(_ frame: UInt64) { sleeps() }
+#else
+  @_cdecl("fixture_vector_entry")
+  @_semantics("tarwin.context.any")
+  public func vectorEntry(_ frame: UInt64) { _ = leaf(Int(truncatingIfNeeded: frame)) }
+#endif
+
+@_cdecl("fixture_thread_entry")
+public func threadEntry() { sleeps() }
+
 // Invariant: `pointer` is the caller's to vouch for, as this `@unsafe`
 // function's contract says.
 @unsafe public func stated(_ pointer: UnsafePointer<UInt8>) -> UInt8 {

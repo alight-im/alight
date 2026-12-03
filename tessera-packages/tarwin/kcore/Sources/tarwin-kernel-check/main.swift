@@ -4,6 +4,11 @@
 //                       [--annotations <file>]… [--source <file.swift>]…
 //                       [--emit-activations <file>]
 //
+// An annotation file states what no Swift attribute can, one fact a line:
+// `anycontext <symbol>` for a C or assembly routine that never blocks,
+// `entry <symbol>` for a C name under which the entry assembly gives control
+// to Swift where nothing may block.
+//
 // `--sil` files are `swiftc -emit-silgen -Xllvm -sil-print-debuginfo`
 // output of the kernel's modules; `--source` files are checked for
 // `TARWIN-K0003`. Exit status 0 when the profile holds, 1 with one

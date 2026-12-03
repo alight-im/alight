@@ -81,6 +81,24 @@ if check c --annotations "$out/bad.annotations" 2>"$out/log"; then
 fi
 grep -F 'malformed annotation' "$out/log" >/dev/null
 
+# A Swift function the entry assembly enters where nothing may block (an
+# `entry` annotation) declares @AnyContext and is held to it; one entered
+# on a thread's own stack is not named and may sleep.
+printf 'entry fixture_vector_entry  # the exception vector, interrupts masked\n' \
+  >"$out/entry.annotations"
+check clean --annotations "$out/entry.annotations"
+fixture undeclared -DENTRY_UNDECLARED
+check undeclared
+refused undeclared TARWIN-K0001 \
+  "'vectorEntry(_:)' is entered from assembly as 'fixture_vector_entry', where nothing may block, but does not declare @AnyContext" \
+  --annotations "$out/entry.annotations"
+fixture entrysleeps -DENTRY_SLEEPS
+refused entrysleeps TARWIN-K0001 "'vectorEntry(_:)' runs in @AnyContext but calls 'sleeps()'" \
+  --annotations "$out/entry.annotations"
+printf 'entry fixture_missing_entry\n' >"$out/missing.annotations"
+refused clean TARWIN-K0001 "entry 'fixture_missing_entry' is entered in @AnyContext but no analysed module defines it" \
+  --annotations "$out/missing.annotations"
+
 fixture float -DFLOATING_POINT
 refused float "'breaksFloatingPoint(_:)'" "uses a floating-point or vector type outside @KernelFloatingPoint"
 

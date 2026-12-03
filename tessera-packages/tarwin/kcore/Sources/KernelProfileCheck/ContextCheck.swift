@@ -41,8 +41,14 @@ public struct KernelDiagnostic: Equatable, Hashable, Sendable {
 /// fact per line, `#` starts a comment:
 ///
 ///     anycontext <symbol>     the routine never blocks
+///     entry <symbol>          assembly gives control to the Swift function
+///                             exported under this C name where nothing may
+///                             block (an exception or interrupt vector, a
+///                             path that runs with interrupts masked)
 public struct ContextAnnotations: Sendable {
   public private(set) var anyContext: Set<String> = []
+  /// In the order stated, so diagnostics are stable.
+  public private(set) var entries: [String] = []
 
   public init() {}
 
@@ -51,13 +57,19 @@ public struct ContextAnnotations: Sendable {
       let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
       let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\r" })
       if words.isEmpty { continue }
-      guard words.count == 2, words[0] == "anycontext" else { return nil }
-      anyContext.insert(String(words[1]))
+      guard words.count == 2 else { return nil }
+      switch words[0] {
+      case "anycontext": anyContext.insert(String(words[1]))
+      case "entry":
+        if !entries.contains(String(words[1])) { entries.append(String(words[1])) }
+      default: return nil
+      }
     }
   }
 
   public mutating func formUnion(_ other: ContextAnnotations) {
     anyContext.formUnion(other.anyContext)
+    for entry in other.entries where !entries.contains(entry) { entries.append(entry) }
   }
 }
 
@@ -324,7 +336,66 @@ public struct KernelContextChecker {
           at: program.functions[entry.symbol]?.position)
       }
     }
+    result += entryDiagnostics()
     return unique(result)
+  }
+
+  /// An `entry` annotation names a C symbol the entry assembly calls where
+  /// nothing may block. The Swift function exported under that name is the
+  /// root of such a path, with no Swift caller the rule could be checked
+  /// at: it has to declare `@AnyContext` itself, which holds its body to
+  /// the rule like any other. An entry no analysed module defines cannot
+  /// be shown to keep it.
+  private mutating func entryDiagnostics() -> [KernelDiagnostic] {
+    guard !annotations.entries.isEmpty else { return [] }
+    var exported: [String: [String]] = [:]
+    for symbol in program.order {
+      guard let function = program.functions[symbol], function.hasBody else { continue }
+      for attribute in function.attributes where attribute.hasPrefix("asmname \"") {
+        exported[String(attribute.dropFirst(9).dropLast()), default: []].append(symbol)
+      }
+    }
+    var result: [KernelDiagnostic] = []
+    for entry in annotations.entries {
+      guard let symbols = exported[entry] else {
+        result.append(
+          KernelDiagnostic(
+            code: "TARWIN-K0001", position: nil,
+            message:
+              "entry '\(entry)' is entered in @AnyContext but no analysed module defines it"))
+        continue
+      }
+      for symbol in symbols {
+        guard let function = program.functions[symbol] else { continue }
+        // The exported symbol is either the function itself or the
+        // C-convention thunk the compiler made for it, whose body is one
+        // call of the function the programmer wrote.
+        var roots: [SILFunction] = []
+        if function.attributes.contains("thunk") {
+          for case .apply(let callee, _, _) in function.events {
+            if case .function(let target) = callee.origin, let target = program.functions[target] {
+              roots.append(target)
+            }
+          }
+        } else {
+          roots.append(function)
+        }
+        for root in roots {
+          switch context(of: root) {
+          case .anyContext, .asserted:
+            break
+          case .sleepable, .inherited:
+            result.append(
+              KernelDiagnostic(
+                code: "TARWIN-K0001", position: root.position ?? function.position,
+                message:
+                  "'\(root.name)' is entered from assembly as '\(entry)', where nothing may block, but does not declare @AnyContext"
+              ))
+          }
+        }
+      }
+    }
+    return result
   }
 
   /// Rule 2: floating-point and vector types appear only in functions

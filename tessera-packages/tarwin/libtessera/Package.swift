@@ -23,6 +23,9 @@ let package = Package(
     .package(path: "../tarwin-hv"),
     .package(path: "../tarwin-trace"),
     .package(path: "../tarwin-trace/counters"),
+    // Tests only: the kernel's provider, context and object space for the
+    // performance-session calls.
+    .package(name: "TarwinCounterKernel", path: "../tarwin-trace/counters/session-kernel"),
     .package(path: "../tarwin-probe"),
     // Tests only: the device bank is run against the kernel's providers for
     // the section 19 and section 22 calls.
@@ -82,6 +85,7 @@ let package = Package(
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinCounters", package: "counters"),
         .product(name: "TarwinCounterCalls", package: "counters"),
+        .product(name: "TarwinCounterKernel", package: "TarwinCounterKernel"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
         .product(name: "TarwinDevice", package: "TarwinDevice"),
         .product(name: "TarwinGPU", package: "TarwinGPU"),
