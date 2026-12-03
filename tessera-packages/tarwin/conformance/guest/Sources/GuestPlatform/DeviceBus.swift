@@ -227,6 +227,24 @@ public struct GuestDeviceMachine {
     return nil
   }
 
+  /// The same bridge's I/O port window: where the processor reaches port
+  /// `bus` and how many ports follow. Nil when the bridge has none.
+  func guestTreePciPorts() -> (processor: UInt64, bus: UInt64, length: UInt64)? {
+    guard let tree = Tree(guestDeviceTree),
+      let bridge = tree.node(compatible: "pci-host-ecam-generic"),
+      let ranges = tree.property(bridge, "ranges"), ranges.length % 28 == 0
+    else { return nil }
+    var index: UInt = 0
+    while index < ranges.cells() {
+      if ranges.at(index) == 0x0100_0000 {
+        guard ranges.pair(index &+ 5) != 0 else { return nil }
+        return (ranges.pair(index &+ 3), ranges.pair(index &+ 1), ranges.pair(index &+ 5))
+      }
+      index &+= 7
+    }
+    return nil
+  }
+
   /// One wired interrupt line of the machine's interrupt controller, as the
   /// host bridge's `interrupt-map` routes a device's interrupt pin.
   public struct GuestDeviceLine {

@@ -120,8 +120,10 @@ public enum TvmmTarwinX64Boot {
     let setBase = entryTables.base + entryTables.length
     let setLength = (UInt64(bootSet.count) + 4095) & ~4095
     let first = setBase + setLength
-    guard first <= ram.length, bytes <= ram.length - first else { return nil }
-    let positions = (ram.length - first - bytes) / 4096 + 1
+    // The kernel is placed in RAM below its gap, with all else of the boot.
+    let low = ram.extents[0].length
+    guard first <= low, bytes <= low - first else { return nil }
+    let positions = (low - first - bytes) / 4096 + 1
     guard
       let kernel = TvmmTarwinKernelLoader.load(
         file: file, architecture: .x64,

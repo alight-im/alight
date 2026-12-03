@@ -83,6 +83,8 @@ public enum RemoteMachineState: UInt8, Sendable {
 
 public struct RemoteStop {
   public internal(set) var state: RemoteMachineState = .disconnected
+  /// The next thread a thread-list request names; zero when the list ended.
+  var threadCursor: UInt64 = 0
   public var stopped: Bool { state == .stopped }
   public var running: Bool { state == .running }
 

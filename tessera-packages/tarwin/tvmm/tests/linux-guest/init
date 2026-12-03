@@ -117,6 +117,29 @@ if /bin/busybox grep -q tvmm.balloon /proc/cmdline; then
   echo "tvmm-guest-reused:$($b wc -c < /tmp/again):$($b tr -d x < /tmp/again | $b wc -c):"
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.above /proc/cmdline; then
+  # The large-memory test (tests/TVMMTests/LinuxMemory.swift): the guest
+  # says how much RAM it found and how much of it above 4 GiB, reads its
+  # disk into memory, and still has what it read after each snapshot.
+  b=/bin/busybox
+  above=0
+  while read range colon name; do
+    start=${range%-*}
+    if [ "$name" = "System RAM" ] && [ ${#start} -gt 8 ]; then
+      above=$((above + 0x${range#*-} - 0x$start + 1))
+    fi
+  done < /proc/iomem
+  echo "tvmm-guest-memory:$($b awk '/^MemTotal:/ { print $2 }' /proc/meminfo):$above:"
+  $b mount -t tmpfs -o size=1g tmp /tmp
+  $b dd if=/dev/vda of=/tmp/copy bs=1M 2>/dev/null
+  echo "tvmm-guest-copied:$($b sha256sum < /tmp/copy | $b cut -d' ' -f1):"
+  read -t 120 line
+  $b dd if=/dev/zero bs=1M count=64 2>/dev/null | $b tr '\000' y > /tmp/more
+  echo "tvmm-guest-more"
+  read -t 120 line
+  echo "tvmm-guest-kept:$($b sha256sum < /tmp/copy | $b cut -d' ' -f1):$($b wc -c < /tmp/more):$($b tr -d y < /tmp/more | $b wc -c):"
+  $b poweroff -f
+fi
 if /bin/busybox grep -q tvmm.sockets /proc/cmdline; then
   # The socket test (tests/TVMMTests/LinuxSockets.swift): the guest reaches
   # a host port and is refused at one nothing listens on, the host reaches

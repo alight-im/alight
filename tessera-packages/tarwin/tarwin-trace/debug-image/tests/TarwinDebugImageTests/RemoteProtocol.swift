@@ -255,3 +255,126 @@ func remoteProtocolInstallsAndRemovesOnlyWellFormedBreakpointsWhileStopped() {
   result = run("Z0,1000,4", &machine, session: running)
   #expect(result.0 == .ignored && result.1.isEmpty && machine.breakpointOperations.count == 3)
 }
+
+// MARK: - Processors as threads
+
+/// A stopped machine of `cpus` processors, each with its own registers.
+private struct ThreadedMachine {
+  var registers: [[UInt8]]
+  var selected: UInt64 = 1
+  var session = RemoteStop()
+  let spans: [(offset: UInt64, bytes: UInt64)] = [(0, 8), (8, 4)]
+
+  init(cpus: Int) {
+    registers = (0..<cpus).map { cpu in (0..<12).map { UInt8(truncatingIfNeeded: cpu * 16 + $0) } }
+    _ = session.connect(true, true) { true }
+  }
+
+  mutating func send(_ text: String) -> String? {
+    let bytes = packetBytes(text)
+    var output: [UInt8] = []
+    var registers = self.registers
+    var selected = self.selected
+    let spans = self.spans
+    let count = UInt64(registers.count)
+    _ = handleDebugPacket(
+      &session, UInt64(bytes.count), { bytes[Int($0)] },
+      registerBytes: 12,
+      getRegisterByte: { registers[Int(selected - 1)][Int($0)] },
+      setRegisterByte: { index, byte in
+        registers[Int(selected - 1)][Int(index)] = byte
+        return true
+      },
+      readMemory: { _ in nil }, writeMemory: { _, _ in false },
+      continueAll: { true }, stepAll: { true },
+      threadCount: count, currentThread: selected,
+      selectThread: { thread in
+        guard thread >= 1, thread <= count else { return false }
+        selected = thread
+        return true
+      },
+      registerSpan: { $0 < 2 ? spans[Int($0)] : nil },
+      send: { output.append($0) })
+    self.registers = registers
+    self.selected = selected
+    return unpack(output)
+  }
+}
+
+@Test func everyProcessorIsAThreadTheDebuggerCanSelect() {
+  var machine = ThreadedMachine(cpus: 4)
+  #expect(machine.send("qfThreadInfo") == "m1,2,3,4")
+  #expect(machine.send("qsThreadInfo") == "l")
+  #expect(machine.send("?") == "T05thread:1;")
+  #expect(machine.send("qC") == "QC1")
+
+  // Each thread shows its own processor's registers.
+  var seen: [String] = []
+  for thread in 1...4 {
+    #expect(machine.send("Hg\(thread)") == "OK")
+    #expect(machine.send("qC") == "QC\(thread)")
+    #expect(machine.send("T\(thread)") == "OK")
+    seen.append(machine.send("g") ?? "")
+  }
+  #expect(Set(seen).count == 4)
+  #expect(seen[2] == machine.registers[2].map { String(format: "%02x", $0) }.joined())
+
+  // Threads the machine does not have are refused and select nothing.
+  #expect(machine.send("Hg5") == "E01")
+  #expect(machine.send("T5") == "E01")
+  #expect(machine.send("T0") == "E01")
+  #expect(machine.send("Hgzz") == "E01")
+  #expect(machine.send("qC") == "QC4")
+  // "Any thread" and "all threads" keep the selection.
+  #expect(machine.send("Hg0") == "OK")
+  #expect(machine.send("Hg-1") == "OK")
+  #expect(machine.send("Hc-1") == "OK")
+  #expect(machine.send("qC") == "QC4")
+}
+
+@Test func aLongThreadListIsServedInBoundedPages() {
+  var machine = ThreadedMachine(cpus: 600)
+  var listed: [String] = []
+  var reply = machine.send("qfThreadInfo") ?? ""
+  var pages = 0
+  while reply.hasPrefix("m") {
+    listed += reply.dropFirst().split(separator: ",").map(String.init)
+    pages += 1
+    reply = machine.send("qsThreadInfo") ?? ""
+  }
+  #expect(reply == "l")
+  #expect(pages > 1)
+  #expect(listed == (1...600).map { String($0, radix: 16) })
+  // Asking again after the end starts nothing over by itself.
+  #expect(machine.send("qsThreadInfo") == "l")
+}
+
+@Test func oneRegisterOfTheSelectedThreadIsReadAndWritten() {
+  var machine = ThreadedMachine(cpus: 2)
+  #expect(machine.send("Hg2") == "OK")
+  #expect(machine.send("p0") == "1011121314151617")
+  #expect(machine.send("p1") == "18191a1b")
+  #expect(machine.send("P1=a1b2c3d4") == "OK")
+  #expect(machine.send("p1") == "a1b2c3d4")
+  // The other processor's registers are untouched.
+  #expect(machine.registers[0] == (0..<12).map { UInt8($0) })
+  // A write of the wrong width, or with a bad digit, changes nothing.
+  #expect(machine.send("P1=a1b2") == "E01")
+  #expect(machine.send("P1=a1b2c3zz") == "E01")
+  #expect(machine.send("p1") == "a1b2c3d4")
+  // A register the description does not have is unsupported, not an error
+  // the debugger would retry.
+  #expect(machine.send("p2") == "")
+  #expect(machine.send("P2=00") == "")
+}
+
+@Test func aSingleProcessorStubAnswersAsBefore() {
+  var machine = Machine(registers: [1, 2], memory: [])
+  var session = RemoteStop()
+  _ = session.connect(true, true) { true }
+  #expect(unpack(runBytes(packetBytes("?"), &machine, session: session).1) == "S05")
+  #expect(unpack(runBytes(packetBytes("qfThreadInfo"), &machine, session: session).1) == "m1")
+  #expect(unpack(runBytes(packetBytes("qC"), &machine, session: session).1) == "QC1")
+  #expect(unpack(runBytes(packetBytes("Hg1"), &machine, session: session).1) == "OK")
+  #expect(unpack(runBytes(packetBytes("p0"), &machine, session: session).1) == "")
+}

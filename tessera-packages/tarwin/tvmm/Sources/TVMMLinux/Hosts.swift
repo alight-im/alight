@@ -82,6 +82,11 @@ final class HostThread {
 /// for the life of the machine, so every range inside the aperture is
 /// pinned in the sense the device models mean.
 final class GuestRam: @unchecked Sendable {
+  /// Where the guest has its RAM. The memory behind it is one run of
+  /// `aperture.size` bytes: what lies above the aperture's gap follows
+  /// what lies below it directly, and an offset into that run (a
+  /// snapshot's page number, a dirty bit's index) names a byte of RAM
+  /// wherever the guest has it.
   let aperture: GuestAperture
   private let base: UnsafeMutableRawPointer
   /// A locked instruction on this word is the full fence the virtio
@@ -113,21 +118,22 @@ final class GuestRam: @unchecked Sendable {
   /// is a change of their contents no guest write made, so it counts as
   /// the VMM's own. False when the host kept them.
   func discard(_ guest: UInt64, _ count: UInt64) -> Bool {
-    guard count != 0, guest % 4096 == 0, count % 4096 == 0, pointer(guest, count) != nil,
-      release(guest - aperture.base, count)
+    guard count != 0, guest % 4096 == 0, count % 4096 == 0, let offset = offset(guest, count),
+      release(offset, count)
     else { return false }
     wrote(guest, count)
     return true
   }
 
-  /// Put `bytes`, whole pages of a snapshot's memory image, at `guest` in
-  /// memory nothing has written yet. A page of zeroes is left alone: the
+  /// Put `bytes`, whole pages of a snapshot's memory image, at `offset` of
+  /// the memory, which nothing has written yet. A page of zeroes is left alone: the
   /// memory already reads so, and stays without storage, as the page was
   /// when the snapshot was taken of a guest that had given it back.
-  func fill(_ guest: UInt64, _ bytes: [UInt8]) -> Bool {
-    guard bytes.count % 4096 == 0, let target = pointer(guest, UInt64(bytes.count)) else {
-      return false
-    }
+  func fill(offset: UInt64, _ bytes: [UInt8]) -> Bool {
+    guard bytes.count % 4096 == 0, offset % 4096 == 0, offset <= aperture.size,
+      UInt64(bytes.count) <= aperture.size - offset
+    else { return false }
+    let target = base + Int(offset)
     bytes.withUnsafeBytes { source in
       var page = 0
       while page < source.count {
@@ -152,7 +158,7 @@ final class GuestRam: @unchecked Sendable {
     var vector = [UInt8](repeating: 0, count: chunk >> 12)
     var resident: UInt64 = 0
     var offset = 0
-    let length = Int(aperture.length)
+    let length = Int(aperture.size)
     while offset < length {
       let count = min(chunk, length - offset)
       guard mincore(base + offset, count, &vector) == 0 else { return resident }
@@ -164,26 +170,47 @@ final class GuestRam: @unchecked Sendable {
 
   /// Record that the VMM wrote `count` bytes at `guest`, which are RAM.
   private func wrote(_ guest: UInt64, _ count: UInt64) {
-    guard written != nil, count != 0 else { return }
-    let first = (guest - aperture.base) >> 12
-    let last = (guest - aperture.base + count - 1) >> 12
+    guard written != nil, count != 0, let offset = offset(guest, count) else { return }
+    let first = offset >> 12
+    let last = (offset + count - 1) >> 12
     for page in first...last { written![Int(page >> 6)] |= 1 << (page & 63) }
   }
 
   /// The pages the VMM wrote since the last call, which then start anew;
   /// nil on the first call, which starts the tracking.
   func takeWritten() -> [UInt64]? {
-    let words = Int((aperture.length >> 12) + 63) / 64
+    let words = Int((aperture.size >> 12) + 63) / 64
     defer { written = [UInt64](repeating: 0, count: words) }
     return written
   }
 
-  /// The host address of `count` guest bytes, nil unless all are RAM.
-  func pointer(_ guest: UInt64, _ count: UInt64) -> UnsafeMutableRawPointer? {
+  /// Where in the memory `count` guest bytes at `guest` are, nil unless
+  /// all are RAM: none in the aperture's gap, and no run across it.
+  func offset(_ guest: UInt64, _ count: UInt64) -> UInt64? {
     guard guest >= aperture.base, count <= aperture.length,
       guest - aperture.base <= aperture.length - count
     else { return nil }
-    return base + Int(guest - aperture.base)
+    guard aperture.gapLength != 0, guest + count > aperture.gapBase else {
+      return guest - aperture.base
+    }
+    let above = aperture.gapBase + aperture.gapLength
+    guard guest >= above else { return nil }
+    return guest - aperture.base - aperture.gapLength
+  }
+
+  /// The host address of `count` guest bytes, nil unless all are RAM.
+  func pointer(_ guest: UInt64, _ count: UInt64) -> UnsafeMutableRawPointer? {
+    guard let offset = offset(guest, count) else { return nil }
+    return base + Int(offset)
+  }
+
+  /// `count` bytes of the memory at `offset`, for a snapshot's image;
+  /// empty unless all are in it.
+  func image(offset: UInt64, count: Int) -> [UInt8] {
+    guard count > 0, offset <= aperture.size, UInt64(count) <= aperture.size - offset else {
+      return []
+    }
+    return [UInt8](UnsafeRawBufferPointer(start: base + Int(offset), count: count))
   }
 
   // x86-64 loads and stores are already acquire and release.

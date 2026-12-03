@@ -1,0 +1,187 @@
+import Synchronization
+
+// §28.5: "it stops all CPUs while connected". The board is the protocol
+// between the processor that serves the debugger and every other processor:
+// the first asks for a stop and signals the others (an inter-processor
+// interrupt the composition sends); each signalled processor enters `park`
+// from its interrupt with the registers it was interrupted with, and stays
+// there until the debugger leaves. While the machine is stopped the debugger
+// reads and writes each processor's registers in the board; a processor
+// takes its registers back from the board when it resumes.
+//
+// The composition owns the memory: one slot per processor, a state word and
+// the processor's register set in the debugger's byte order.
+public struct DebugStopBoard: ~Copyable {
+  /// Odd while a stop is requested or held.
+  private let generation = Atomic<UInt64>(0)
+  private let parked = Atomic<UInt32>(0)
+  private let slots: UnsafeMutableRawPointer
+  public let cpus: UInt32
+  public let registerBytes: UInt32
+  private let slotBytes: Int
+
+  /// The memory a board for `cpus` processors needs, or nil for a machine
+  /// or register set no debugger connection describes.
+  public static func regionBytes(cpus: UInt32, registerBytes: UInt32) -> UInt64? {
+    guard cpus >= 1, cpus <= 4096, registerBytes >= 1, registerBytes <= 1024 else { return nil }
+    return UInt64(cpus) * UInt64(8 + (registerBytes + 7) & ~7)
+  }
+
+  /// `region` is eight-byte aligned, at least `regionBytes` long, and the
+  /// board's alone for as long as the board exists.
+  public init?(region: UnsafeMutableRawPointer, bytes: UInt64, cpus: UInt32, registerBytes: UInt32) {
+    guard let needed = Self.regionBytes(cpus: cpus, registerBytes: registerBytes),
+      bytes >= needed, UInt(bitPattern: region) & 7 == 0
+    else { return nil }
+    slots = region
+    self.cpus = cpus
+    self.registerBytes = registerBytes
+    slotBytes = Int(8 + (registerBytes + 7) & ~7)
+    var cpu: UInt32 = 0
+    while cpu < cpus {
+      state(cpu).initialize(to: Atomic<UInt64>(0))
+      cpu += 1
+    }
+  }
+
+  private func state(_ cpu: UInt32) -> UnsafeMutablePointer<Atomic<UInt64>> {
+    (slots + Int(cpu) * slotBytes).assumingMemoryBound(to: Atomic<UInt64>.self)
+  }
+
+  private func register(_ cpu: UInt32, _ offset: UInt32) -> UnsafeMutablePointer<UInt8> {
+    (slots + Int(cpu) * slotBytes + 8 + Int(offset)).assumingMemoryBound(to: UInt8.self)
+  }
+
+  /// Whether every processor is held.
+  public var stopped: Bool { generation.load(ordering: .acquiring) & 1 == 1 }
+
+  /// Processors now held in `park`.
+  public var parkedProcessors: UInt32 { parked.load(ordering: .acquiring) }
+
+  /// Stops the machine from processor `cpu`, which keeps running the stub.
+  /// `registers` is that processor's own register set, `signal` interrupts
+  /// one other processor, and `wait` is one bounded step of waiting that
+  /// returns false when the composition will wait no longer. True when every
+  /// other processor is held with its registers on the board. Otherwise the
+  /// request is withdrawn, the processors that had stopped resume, and
+  /// nothing is published: there is no partly stopped machine.
+  public func stopAll(
+    from cpu: UInt32, registers: (UInt32) -> UInt8, signal: (UInt32) -> Void, wait: () -> Bool
+  ) -> Bool {
+    guard cpu < cpus else { return false }
+    let before = generation.load(ordering: .acquiring)
+    guard before & 1 == 0,
+      generation.compareExchange(
+        expected: before, desired: before + 1, ordering: .sequentiallyConsistent
+      ).exchanged
+    else { return false }
+    let stop = before + 1
+    var offset: UInt32 = 0
+    while offset < registerBytes {
+      register(cpu, offset).pointee = registers(offset)
+      offset += 1
+    }
+    state(cpu).pointee.store(stop, ordering: .releasing)
+    var other: UInt32 = 0
+    while other < cpus {
+      if other != cpu { signal(other) }
+      other += 1
+    }
+    var held = true
+    while parked.load(ordering: .acquiring) != cpus - 1 {
+      if !wait() {
+        held = false
+        break
+      }
+    }
+    // A processor still leaving an earlier stop is counted but not held.
+    other = 0
+    while held, other < cpus {
+      if state(other).pointee.load(ordering: .acquiring) != stop { held = false }
+      other += 1
+    }
+    if !held {
+      state(cpu).pointee.store(0, ordering: .releasing)
+      generation.store(stop + 1, ordering: .sequentiallyConsistent)
+      // The processors that did stop are in `park`, watching the generation:
+      // they leave without being signalled, so this wait ends by itself and
+      // `wait` is called only for its pause.
+      while parked.load(ordering: .acquiring) != 0 { _ = wait() }
+      return false
+    }
+    return true
+  }
+
+  /// A signalled processor's stop, entered from its interrupt. `registers`
+  /// reads the interrupted register set and `restore` writes it back, with
+  /// whatever the debugger changed, before the interrupt returns. `relax`
+  /// is one turn of the processor's wait. False when no stop is requested:
+  /// the signal belonged to a stop that has ended.
+  public func park(
+    cpu: UInt32, registers: (UInt32) -> UInt8, restore: (UInt32, UInt8) -> Void,
+    relax: () -> Void
+  ) -> Bool {
+    guard cpu < cpus else { return false }
+    let stop = generation.load(ordering: .acquiring)
+    guard stop & 1 == 1, state(cpu).pointee.load(ordering: .acquiring) != stop else {
+      return false
+    }
+    var offset: UInt32 = 0
+    while offset < registerBytes {
+      register(cpu, offset).pointee = registers(offset)
+      offset += 1
+    }
+    state(cpu).pointee.store(stop, ordering: .releasing)
+    parked.add(1, ordering: .sequentiallyConsistent)
+    while generation.load(ordering: .acquiring) == stop { relax() }
+    offset = 0
+    while offset < registerBytes {
+      restore(offset, register(cpu, offset).pointee)
+      offset += 1
+    }
+    state(cpu).pointee.store(0, ordering: .releasing)
+    parked.subtract(1, ordering: .sequentiallyConsistent)
+    return true
+  }
+
+  /// Ends the stop that processor `cpu` asked for. `restore` receives that
+  /// processor's register set as the debugger left it. Returns once every
+  /// held processor has left `park`, or `wait` gives up; false then.
+  public func resumeAll(
+    from cpu: UInt32, restore: (UInt32, UInt8) -> Void = { _, _ in }, wait: () -> Bool
+  ) -> Bool {
+    let stop = generation.load(ordering: .acquiring)
+    guard cpu < cpus, stop & 1 == 1, state(cpu).pointee.load(ordering: .acquiring) == stop
+    else { return false }
+    var offset: UInt32 = 0
+    while offset < registerBytes {
+      restore(offset, register(cpu, offset).pointee)
+      offset += 1
+    }
+    state(cpu).pointee.store(0, ordering: .releasing)
+    generation.store(stop + 1, ordering: .sequentiallyConsistent)
+    while parked.load(ordering: .acquiring) != 0 {
+      if !wait() { return false }
+    }
+    return true
+  }
+
+  private func held(_ cpu: UInt32, _ offset: UInt32) -> Bool {
+    guard cpu < cpus, offset < registerBytes else { return false }
+    let stop = generation.load(ordering: .acquiring)
+    return stop & 1 == 1 && state(cpu).pointee.load(ordering: .acquiring) == stop
+  }
+
+  /// One byte of a held processor's registers; nil when it is not held.
+  public func registerByte(cpu: UInt32, offset: UInt32) -> UInt8? {
+    held(cpu, offset) ? register(cpu, offset).pointee : nil
+  }
+
+  /// Changes one byte of a held processor's registers; the processor takes
+  /// the change when it resumes.
+  public func setRegisterByte(cpu: UInt32, offset: UInt32, _ value: UInt8) -> Bool {
+    guard held(cpu, offset) else { return false }
+    register(cpu, offset).pointee = value
+    return true
+  }
+}

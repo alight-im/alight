@@ -304,6 +304,50 @@ private func linuxImage(
   #expect(try bytes(at: boot.system.words[1], 8) != [UInt8](repeating: 0, count: 8))
 }
 
+/// RAM that passes over the machine's device window (VM-055): the guest is
+/// told of the RAM on both sides of the window and of none in it, and what
+/// the boot places is all below it.
+@Test func linuxBootDescribesRamOnBothSidesOfTheDeviceWindow() throws {
+  let image = try #require(TvmmLinuxImage(image: linuxImage()))
+  let window = GuestAperture(base: 0xe000_0000, length: 0x2000_0000)
+  let above: UInt64 = 3 << 30
+  let ram = try #require(
+    GuestAperture(base: 0, length: window.base + window.length + above, gap: window))
+  let initrd = [UInt8](repeating: 0x5a, count: 100_000)
+  let boot = try #require(
+    TvmmLinuxBoot.compose(
+      image: image, initrd: initrd, commandLine: Array("quiet".utf8), ram: ram,
+      acpi: [UInt8](repeating: 1, count: 512), reserved: [ecam]))
+  for write in boot.writes {
+    #expect(write.address + UInt64(write.bytes.count) <= window.base)
+  }
+  let zero = try #require(boot.writes.first { $0.address == boot.bootParameters }).bytes
+  var usable: UInt64 = 0
+  var usableAbove: UInt64 = 0
+  for index in 0..<Int(zero[0x1e8]) {
+    let at = 0x2d0 + index * 20
+    let (base, length, type) = (le(zero, at, 8), le(zero, at + 8, 8), le(zero, at + 16, 4))
+    guard type == 1 else { continue }
+    // No usable entry has a byte of the window.
+    #expect(base + length <= window.base || base >= window.base + window.length)
+    usable += length
+    if base >= window.base + window.length { usableAbove += length }
+  }
+  #expect(usableAbove == above)
+  // All of RAM is usable but the legacy hole and the firmware tables.
+  #expect(usable <= ram.size && usable >= ram.size - (1 << 20))
+
+  // A window RAM surrounds is not RAM: reserving it is no conflict. One
+  // that reaches into RAM on either side is.
+  for reach in [window.base - 4096, window.base + window.length - 4096] {
+    #expect(
+      TvmmLinuxBoot.compose(
+        image: image, initrd: initrd, commandLine: [], ram: ram,
+        acpi: [UInt8](repeating: 1, count: 512),
+        reserved: [GuestAperture(base: reach, length: 8192)]) == nil)
+  }
+}
+
 @Test func linuxBootRefusesImagesAndLayoutsItCannotEnter() throws {
   #expect(TvmmLinuxImage(image: [UInt8](repeating: 0, count: 8192)) == nil)
   #expect(TvmmLinuxImage(image: linuxImage(version: 0x020a)) == nil)

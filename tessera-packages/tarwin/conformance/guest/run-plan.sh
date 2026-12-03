@@ -58,6 +58,13 @@ for arch in $archs; do
     esac
     command -v "$qemu" > /dev/null || { echo "$label: $qemu is not on PATH" >&2; exit 1; }
     serial="$work/$arch.serial.log"
+    # A script that attaches a debugger to the machine needs the image's
+    # symbols while the machine runs.
+    if [ -n "${TARWIN_GUEST_KEEP:-}" ]; then
+        mkdir -p "$TARWIN_GUEST_KEEP"
+        cp "$work/check.$arch.elf" "$TARWIN_GUEST_KEEP/.check.$arch.elf.tmp"
+        mv "$TARWIN_GUEST_KEEP/.check.$arch.elf.tmp" "$TARWIN_GUEST_KEEP/check.$arch.elf"
+    fi
     # shellcheck disable=SC2086
     nice -n 10 timeout "${TARWIN_QEMU_TIMEOUT_SECONDS:-900}" "$qemu" $machine \
         -smp "${TARWIN_QEMU_SMP:-4}" -m "${TARWIN_QEMU_MEMORY_MIB:-512}" \

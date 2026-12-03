@@ -45,7 +45,8 @@ public struct TvmmX64BootEnvironment {
   /// canonical half).
   private static func merged(_ extents: [GuestAperture]) -> [GuestAperture]? {
     for extent in extents {
-      guard machineApertureValid(extent), extent.base + extent.length <= 1 << 47
+      guard machineApertureValid(extent), extent.gapLength == 0,
+        extent.base + extent.length <= 1 << 47
       else { return nil }
     }
     var result: [GuestAperture] = []

@@ -379,6 +379,7 @@ public final class HostedMachine: @unchecked Sendable {
       // The firmware error store's operations take this machine's time.
       $0.machineClock = shared
       $0.errorStoreSlot?.attach(clock: shared)
+      $0.secureElementSlot?.attach(clock: shared)
     }
     // A watchdog that counted through a soft reboot still counts.
     if let carried = domain.takeCarriedWatchdog() {

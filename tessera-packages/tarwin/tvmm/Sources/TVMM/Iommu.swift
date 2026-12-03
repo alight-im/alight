@@ -96,8 +96,12 @@ func apertureOverlapsRam(_ aperture: VirtioIommuMemoryAperture, _ ram: GuestAper
   // An escaping RAM aperture is incoherent composition; treat it as overlapping
   // everything rather than letting memory type become ambiguous.
   guard ram.length - 1 <= 0xffff_ffff_ffff_ffff - ram.base else { return true }
-  let ramEnd = ram.base + ram.length - 1
-  return aperture.start <= ramEnd && aperture.end >= ram.base
+  // A window in the gap of RAM is not RAM.
+  for extent in ram.extents where extent.length != 0 {
+    let end = extent.base + extent.length - 1
+    if aperture.start <= end && aperture.end >= extent.base { return true }
+  }
+  return false
 }
 
 public struct GuestTranslation {

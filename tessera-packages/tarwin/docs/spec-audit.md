@@ -9776,6 +9776,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     with an empty note and no file of the roadmap folder has those
     words, so the socket types are the decision's choice, not a
     requirement it quotes. Its tests were not run here.
+  - **§24.2 Memory, RAM past the device window on the KVM-hosted
+    machine** (VM-055): a machine with more RAM than fits below
+    0xE000_0000 has the rest at 4 GiB (`HostMachine.ramAperture`,
+    `TVMMLinux/HostMachine.swift`). `GuestAperture` (`TVMM/Virtqueue.swift`)
+    carries the window as a gap that `containsSpan` and
+    `machineAperturesOverlap` honour, so no device model takes a buffer
+    in or across it; the Linux memory map, the Tarwin boot memory map
+    and the device tree's `memory` node name both parts. A Linux guest
+    with 5 GiB finds all of it, fills buffers above 4 GiB from its disk,
+    and a machine restored from an incremental snapshot still holds them
+    (`tests/TVMMTests/LinuxMemory.swift`, `RamGap.swift`). A Tessera guest's direct
+    boot places the kernel, boot set and handoff below the window and
+    hands the kernel a map with the RAM above it
+    (`tests/TVMMTests/TarwinGuest.swift`). **Standing:** no Tessera
+    kernel has yet used memory above 4 GiB under tvmm (it stops before
+    its `memory` stage); the VMX monitor gate has not been run with a
+    machine this large.
   - **Gap, §24.2 Firmware.** "a virtual TPM": `VirtualTPM` is named only
     by `VirtualTPMFIFO.swift`, which nothing constructs, and neither
     `X64Acpi.swift` nor `MachineFirmware.swift` describes a TPM to the
