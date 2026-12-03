@@ -8,6 +8,7 @@ public struct FrequencyPoint {
   public let capacity: UInt32
   public let energy: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(hz: UInt64, capacity: UInt32, energy: UInt32) {
     self.hz = hz
     self.capacity = capacity
@@ -24,9 +25,11 @@ public struct ClusterUtilization: Equatable, Sendable {
   public private(set) var ppb: UInt32 = 0
   private var hasSample = false
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func charge(busyNS: UInt64, elapsedNS: UInt64) -> UInt32? {
     guard elapsedNS != 0, busyNS <= elapsedNS else { return nil }
     let sample = UInt32(fractionPpb(
@@ -39,6 +42,7 @@ public struct ClusterUtilization: Equatable, Sendable {
   /// exactly in wide arithmetic; it validates only the ppb domain, never
   /// reinterpreted raw nanosecond totals.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func chargeSamplePpb(_ sample: UInt32) -> UInt32? {
     guard sample <= 1_000_000_000 else { return nil }
     guard hasSample else {
@@ -61,6 +65,7 @@ public struct ClusterUtilization: Equatable, Sendable {
 /// Combine the decayed cluster load, QoS boost and work-interval demand.
 /// QoS raises utilization demand while a work interval supplies an independent
 /// floor; all saturation is at one full cluster.
+@_semantics("tarwin.context.any")
 public func frequencyDemandPpb(
   decayedUtilizationPpb: UInt32, qosBoostPpb: UInt32, workIntervalPpb: UInt32
 ) -> UInt32 {
@@ -82,6 +87,7 @@ public struct FrequencyBoostPolicy: Equatable, Sendable {
   public let interactive: UInt32
   public let deadline: UInt32
 
+  @_semantics("tarwin.context.any")
   public init?(
     background: UInt32, utility: UInt32, normal: UInt32, initiated: UInt32,
     interactive: UInt32, deadline: UInt32
@@ -98,6 +104,7 @@ public struct FrequencyBoostPolicy: Equatable, Sendable {
     self.deadline = deadline
   }
 
+  @_semantics("tarwin.context.any")
   public func boost(for qos: UInt8) -> UInt32? {
     switch qos {
     case SchedClass.background: background
@@ -113,15 +120,18 @@ public struct FrequencyBoostPolicy: Equatable, Sendable {
 
 /// Pick the least-energy frequency meeting demand. If no point can meet it,
 /// pick the greatest available capacity. The thermal ceiling is absolute.
+// Invariant: The index comes from the buffer's own `indices`, or is an
+// earlier such index kept as the best so far.
+@_semantics("tarwin.context.any")
 public func selectFrequency(
   _ points: UnsafeBufferPointer<FrequencyPoint>, demandPpb: UInt32, thermalCeilingHz: UInt64
 ) -> Int? {
   var best: Int?
   for i in points.indices {
-    let point = points[i]
+    let point = unsafe points[i]
     guard point.hz != 0, point.hz <= thermalCeilingHz, point.capacity != 0 else { continue }
     if let oldIndex = best {
-      let old = points[oldIndex]
+      let old = unsafe points[oldIndex]
       let meets = point.capacity >= demandPpb
       let oldMeets = old.capacity >= demandPpb
       if meets != oldMeets {
@@ -152,20 +162,24 @@ public struct ClusterFrequencyGovernor: Equatable, Sendable {
   public private(set) var utilization = ClusterUtilization()
   public private(set) var selectedPoint: Int?
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
   /// Charge one accounting window and reselect. `qosBoostPpb` is the boost
   /// of the running threads and `workIntervalPpb` the deepest active
   /// work-interval demand, both computed by their owners. Returns nil when
   /// the window is invalid or no point survives the ceiling.
+  // Invariant: Passes the caller's `points` buffer on unchanged;
+  // `selectFrequency` reads it only through its own indices.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func update(
     busyNS: UInt64, elapsedNS: UInt64, qosBoostPpb: UInt32, workIntervalPpb: UInt32,
     points: UnsafeBufferPointer<FrequencyPoint>, thermalCeilingHz: UInt64
   ) -> Int? {
     var nextUtilization = utilization
     guard nextUtilization.charge(busyNS: busyNS, elapsedNS: elapsedNS) != nil else { return nil }
-    return commitIfPointSurvives(
+    return unsafe commitIfPointSurvives(
       nextUtilization, qosBoostPpb: qosBoostPpb, workIntervalPpb: workIntervalPpb,
       points: points, thermalCeilingHz: thermalCeilingHz)
   }
@@ -173,14 +187,17 @@ public struct ClusterFrequencyGovernor: Equatable, Sendable {
   /// Update from an exactly pre-aggregated utilization sample. Multi-CPU
   /// measurement uses this path so no cluster-wide nanosecond total has to
   /// fit in UInt64 before division.
+  // Invariant: Passes the caller's `points` buffer on unchanged;
+  // `selectFrequency` reads it only through its own indices.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func updateMeasured(
     utilizationSamplePpb: UInt32, qosBoostPpb: UInt32, workIntervalPpb: UInt32,
     points: UnsafeBufferPointer<FrequencyPoint>, thermalCeilingHz: UInt64
   ) -> Int? {
     var nextUtilization = utilization
     guard nextUtilization.chargeSamplePpb(utilizationSamplePpb) != nil else { return nil }
-    return commitIfPointSurvives(
+    return unsafe commitIfPointSurvives(
       nextUtilization, qosBoostPpb: qosBoostPpb, workIntervalPpb: workIntervalPpb,
       points: points, thermalCeilingHz: thermalCeilingHz)
   }
@@ -188,6 +205,9 @@ public struct ClusterFrequencyGovernor: Equatable, Sendable {
   /// Selection is validated against the would-be decayed utilization before
   /// either state is committed. This keeps a ceiling or malformed table
   /// failure from erasing load history exactly as an invalid window does.
+  // Invariant: Passes the caller's `points` buffer on unchanged;
+  // `selectFrequency` reads it only through its own indices.
+  @_semantics("tarwin.context.any")
   private mutating func commitIfPointSurvives(
     _ nextUtilization: ClusterUtilization,
     qosBoostPpb: UInt32, workIntervalPpb: UInt32,
@@ -196,7 +216,7 @@ public struct ClusterFrequencyGovernor: Equatable, Sendable {
     let demand = frequencyDemandPpb(
       decayedUtilizationPpb: nextUtilization.ppb, qosBoostPpb: qosBoostPpb,
       workIntervalPpb: workIntervalPpb)
-    guard let pick = selectFrequency(points, demandPpb: demand, thermalCeilingHz: thermalCeilingHz)
+    guard let pick = unsafe selectFrequency(points, demandPpb: demand, thermalCeilingHz: thermalCeilingHz)
     else { return nil }
     utilization = nextUtilization
     selectedPoint = pick
@@ -215,6 +235,7 @@ public struct ThermalThrottlePolicy: Equatable, Sendable {
   public let utilityCapPpb: UInt32?
   public let initiatedCapPpb: UInt32?
 
+  @_semantics("tarwin.context.any")
   public init(
     windowNS: UInt64, backgroundCapPpb: UInt32? = nil,
     utilityCapPpb: UInt32? = nil, initiatedCapPpb: UInt32? = nil
@@ -225,11 +246,14 @@ public struct ThermalThrottlePolicy: Equatable, Sendable {
     self.initiatedCapPpb = initiatedCapPpb
   }
 
+  @_semantics("tarwin.context.any")
   public var isValid: Bool {
+    @_semantics("tarwin.context.any")
     func valid(_ cap: UInt32?) -> Bool { cap.map { $0 <= 1_000_000_000 } ?? true }
     return windowNS != 0 && valid(backgroundCapPpb) && valid(utilityCapPpb) && valid(initiatedCapPpb)
   }
 
+  @_semantics("tarwin.context.any")
   public func capPpb(for qos: UInt8) -> UInt32? {
     switch qos {
     case SchedClass.background: backgroundCapPpb
@@ -243,6 +267,7 @@ public struct ThermalThrottlePolicy: Equatable, Sendable {
 /// Runtime represented by a cap in one window. A cap of one full CPU needs
 /// no scheduler enforcement event and is therefore indistinguishable from no
 /// cap on that CPU.
+@_semantics("tarwin.context.any")
 func thermalRuntimeLimit(windowNS: UInt64, capPpb: UInt32) -> UInt64? {
   guard windowNS != 0, capPpb < 1_000_000_000 else { return nil }
   let product = windowNS.multipliedFullWidth(by: UInt64(capPpb))
@@ -259,6 +284,7 @@ public struct IdleState {
   public let exitLatency: UInt64
   public let targetResidency: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(power: UInt32, entryLatency: UInt64, exitLatency: UInt64, targetResidency: UInt64) {
     self.power = power
     self.entryLatency = entryLatency
@@ -270,18 +296,21 @@ public struct IdleState {
 /// Choose the deepest idle state predicted to pay back its entry cost without
 /// exceeding the tolerated entry-plus-exit wake latency. An unrepresentable
 /// latency is rejected.
+// Invariant: The index comes from the buffer's own `indices`, or is an
+// earlier such index kept as the best so far.
+@_semantics("tarwin.context.any")
 public func selectIdleState(
   _ states: UnsafeBufferPointer<IdleState>, predictedIdleNS: UInt64, wakeLatencyToleranceNS: UInt64
 ) -> Int? {
   var best: Int?
   for i in states.indices {
-    let state = states[i]
+    let state = unsafe states[i]
     let (wakeLatency, overflow) = state.entryLatency.addingReportingOverflow(state.exitLatency)
     guard !overflow, wakeLatency <= wakeLatencyToleranceNS,
       state.entryLatency <= predictedIdleNS, state.targetResidency <= predictedIdleNS
     else { continue }
     if let oldIndex = best {
-      let old = states[oldIndex]
+      let old = unsafe states[oldIndex]
       if state.power != old.power {
         if state.power < old.power { best = i }
       } else if state.exitLatency < old.exitLatency
@@ -306,6 +335,7 @@ public struct IdleLatencyPolicy: Equatable, Sendable {
   public let interactive: UInt64
   public let deadline: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(
     background: UInt64, utility: UInt64, normal: UInt64, initiated: UInt64,
     interactive: UInt64, deadline: UInt64
@@ -318,6 +348,7 @@ public struct IdleLatencyPolicy: Equatable, Sendable {
     self.deadline = deadline
   }
 
+  @_semantics("tarwin.context.any")
   public func tolerance(for qos: UInt8) -> UInt64? {
     switch qos {
     case SchedClass.background: background
@@ -341,6 +372,7 @@ public struct IdleGovernorPlan: Equatable, Sendable {
   public let predictedIdleNS: UInt64
   public let wakeLatencyToleranceNS: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(
     state: Int?, wakeAt: UInt64?, predictedIdleNS: UInt64,
     wakeLatencyToleranceNS: UInt64
@@ -354,6 +386,7 @@ public struct IdleGovernorPlan: Equatable, Sendable {
 
 /// Predict idle duration from the next programmed wake. No wake event means
 /// an unbounded prediction; a past or present event predicts no idle time.
+@_semantics("tarwin.context.any")
 public func predictedIdleDuration(now: UInt64, nextWakeAt: UInt64?) -> UInt64 {
   guard let nextWakeAt else { return .max }
   return nextWakeAt > now ? nextWakeAt - now : 0
@@ -363,6 +396,7 @@ public func predictedIdleDuration(now: UInt64, nextWakeAt: UInt64?) -> UInt64 {
 /// mix. Every resident thread counts conservatively, including sleeping and
 /// suspended threads. An empty CPU has no constraint; an unknown class fails
 /// closed with zero tolerance.
+@_semantics("tarwin.context.any")
 public func idleWakeLatencyTolerance<Machine: SchedulerMachine>(
   heart: inout SchedulerHeart<Machine>, policy: IdleLatencyPolicy
 ) -> UInt64 {
@@ -385,13 +419,16 @@ public func idleWakeLatencyTolerance<Machine: SchedulerMachine>(
 /// QoS latency tolerance from the resident mix, and platform-state selection.
 /// The caller holds the CPU queue lock and applies the plan to the transition
 /// that may enter idle.
+// Invariant: Passes the caller's `states` buffer on unchanged;
+// `selectIdleState` reads it only through its own indices.
+@_semantics("tarwin.context.any")
 public func idleGovernorPlan<Machine: SchedulerMachine>(
   heart: inout SchedulerHeart<Machine>, now: UInt64, nextWakeAt: UInt64?,
   states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
 ) -> IdleGovernorPlan {
   let prediction = predictedIdleDuration(now: now, nextWakeAt: nextWakeAt)
   let tolerance = idleWakeLatencyTolerance(heart: &heart, policy: latencyPolicy)
-  return IdleGovernorPlan(
+  return unsafe IdleGovernorPlan(
     state: selectIdleState(
       states, predictedIdleNS: prediction, wakeLatencyToleranceNS: tolerance),
     wakeAt: nextWakeAt, predictedIdleNS: prediction, wakeLatencyToleranceNS: tolerance)
@@ -400,12 +437,15 @@ public func idleGovernorPlan<Machine: SchedulerMachine>(
 /// Compute and arm the next idle transition's state in one composition-lock
 /// operation. The transition itself remains in `SchedulerHeart`, preserving
 /// its accounting-save-restore ordering.
+// Invariant: Passes the caller's `states` buffer on unchanged;
+// `selectIdleState` reads it only through its own indices.
 @discardableResult
+@_semantics("tarwin.context.any")
 public func prepareIdleGovernor<Machine: SchedulerMachine>(
   heart: inout SchedulerHeart<Machine>, now: UInt64, nextWakeAt: UInt64?,
   states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
 ) -> IdleGovernorPlan {
-  let plan = idleGovernorPlan(
+  let plan = unsafe idleGovernorPlan(
     heart: &heart, now: now, nextWakeAt: nextWakeAt, states: states,
     latencyPolicy: latencyPolicy)
   heart.armIdleState(plan.state)
@@ -426,6 +466,7 @@ public enum SchedulerWakeProgramming: Equatable, Sendable {
 /// Monotonic-clock comparator domain while the system is awake. Boot and
 /// Monotonic advance together outside system sleep; their offset is the
 /// current time sample, never a separate estimate.
+@_semantics("tarwin.context.any")
 public func monotonicWakeProgramming(
   _ timerWake: TimerWakePlan, at time: SystemTime
 ) -> SchedulerWakeProgramming {
@@ -443,6 +484,7 @@ public func monotonicWakeProgramming(
 /// Choose the earliest of the scheduler's own next event and the timer
 /// wake plan. An unrepresentable or unavailable timer dominates because
 /// dropping it would lose a timer rather than merely wake early.
+@_semantics("tarwin.context.any")
 public func combinedWakeProgramming(
   schedulerSliceEnd: UInt64?, timerWake: TimerWakePlan, at time: SystemTime
 ) -> SchedulerWakeProgramming {
@@ -463,6 +505,7 @@ public struct IdleGovernorWakeComposition: Equatable, Sendable {
   public let governor: IdleGovernorPlan
   public let wake: SchedulerWakeProgramming
 
+  @_semantics("tarwin.context.any")
   public init(governor: IdleGovernorPlan, wake: SchedulerWakeProgramming) {
     self.governor = governor
     self.wake = wake
@@ -474,7 +517,10 @@ public struct IdleGovernorWakeComposition: Equatable, Sendable {
 /// slack horizon for both idle-duration prediction and the architectural
 /// comparator. An unavailable timer predicts zero idle time, so the governor
 /// cannot choose a deep state from which that timer would be lost.
+// Invariant: Passes the caller's `states` buffer on unchanged;
+// `selectIdleState` reads it only through its own indices.
 @discardableResult
+@_semantics("tarwin.context.any")
 public func prepareIdleGovernor<Machine: SchedulerMachine>(
   heart: inout SchedulerHeart<Machine>, now: UInt64, timerWake: TimerWakePlan,
   time: SystemTime, states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
@@ -487,7 +533,7 @@ public func prepareIdleGovernor<Machine: SchedulerMachine>(
   case .atMonotonic(let deadline): governorWakeAt = deadline
   case .unavailable: governorWakeAt = now
   }
-  let governor = prepareIdleGovernor(
+  let governor = unsafe prepareIdleGovernor(
     heart: &heart, now: now, nextWakeAt: governorWakeAt, states: states,
     latencyPolicy: latencyPolicy)
   return IdleGovernorWakeComposition(governor: governor, wake: wake)
@@ -501,6 +547,7 @@ public struct CpuRunQueue {
   public let load: UInt32
   public let online: Bool
 
+  @_semantics("tarwin.context.any")
   public init(cluster: UInt32, load: UInt32, online: Bool) {
     self.cluster = cluster
     self.load = load
@@ -512,14 +559,17 @@ public struct CpuRunQueue {
 /// system when `cluster` is nil. Balancing calls this first for the idle
 /// CPU's cluster and then with nil; placement filtering happens before
 /// migration.
+// Invariant: The index comes from the buffer's own `indices`, or is an
+// earlier such index kept as the best so far.
+@_semantics("tarwin.context.any")
 public func busiestPullCandidate(
   _ queues: UnsafeBufferPointer<CpuRunQueue>, cluster: UInt32?, excluding: Int
 ) -> Int? {
   var best: Int?
   for i in queues.indices {
-    guard i != excluding, queues[i].online, queues[i].load != 0 else { continue }
-    if let cluster, queues[i].cluster != cluster { continue }
-    if let old = best, queues[i].load <= queues[old].load { continue }
+    guard i != excluding, unsafe queues[i].online, unsafe queues[i].load != 0 else { continue }
+    if let cluster, unsafe queues[i].cluster != cluster { continue }
+    if let old = best, unsafe queues[i].load <= queues[old].load { continue }
     best = i
   }
   return best
@@ -529,12 +579,15 @@ public func busiestPullCandidate(
 /// 12.8: first the busiest online CPU in the idle CPU's cluster, then the
 /// busiest online CPU in the system. Migration filtering remains a separate
 /// placement decision for each candidate thread.
+// Invariant: `idleCPU` is checked against `queues.indices` before its queue
+// is read.
+@_semantics("tarwin.context.any")
 public func pullCandidateForIdleCPU(
   _ queues: UnsafeBufferPointer<CpuRunQueue>, idleCPU: Int
 ) -> Int? {
-  guard queues.indices.contains(idleCPU), queues[idleCPU].online else { return nil }
-  let cluster = queues[idleCPU].cluster
-  return busiestPullCandidate(queues, cluster: cluster, excluding: idleCPU)
+  guard queues.indices.contains(idleCPU), unsafe queues[idleCPU].online else { return nil }
+  let cluster = unsafe queues[idleCPU].cluster
+  return unsafe busiestPullCandidate(queues, cluster: cluster, excluding: idleCPU)
     ?? busiestPullCandidate(queues, cluster: nil, excluding: idleCPU)
 }
 
@@ -543,6 +596,7 @@ public func pullCandidateForIdleCPU(
 /// migratable thread there and use the exact run-queue migration protocol.
 public struct PullMigrationPlan: Equatable, Sendable {
   public let source, destination: Int
+  @_semantics("tarwin.context.any")
   public init(source: Int, destination: Int) {
     self.source = source
     self.destination = destination
@@ -552,14 +606,18 @@ public struct PullMigrationPlan: Equatable, Sendable {
 /// Compose section 12.8 pull balancing with section 12.6 hard placement.
 /// Demand is a preference, as in wake selection, not a hard migration gate;
 /// features, online state and sibling isolation are hard gates.
+// Invariant: `queues` and `cpus` are checked to have equal counts and
+// `idleCPU` to be one of their indices; `source` is an index
+// `pullCandidateForIdleCPU` returned for `queues`.
+@_semantics("tarwin.context.any")
 public func pullMigrationPlanForIdleCPU(
   _ queues: UnsafeBufferPointer<CpuRunQueue>, cpus: UnsafeBufferPointer<CpuOffer>,
   idleCPU: Int, required: UInt64, job: UInt64, qos: UInt8, haveEfficiency: Bool
 ) -> PullMigrationPlan? {
   guard queues.count == cpus.count, queues.indices.contains(idleCPU), job != 0,
     (SchedClass.background...SchedClass.deadline).contains(qos),
-    cpuEligible(cpus[idleCPU], required, job, qos, 0, haveEfficiency),
-    let source = pullCandidateForIdleCPU(queues, idleCPU: idleCPU), queues[source].load != 0
+    unsafe cpuEligible(cpus[idleCPU], required, job, qos, 0, haveEfficiency),
+    let source = unsafe pullCandidateForIdleCPU(queues, idleCPU: idleCPU), unsafe queues[source].load != 0
   else { return nil }
   return PullMigrationPlan(source: source, destination: idleCPU)
 }
@@ -569,6 +627,10 @@ public func pullMigrationPlanForIdleCPU(
 /// hard-eligible CPU under the same demand/energy ordering as wake placement.
 /// No migration is useful when the source is not more loaded. The caller owns
 /// the balance period and still migrates one exact quiesced thread snapshot.
+// Invariant: `queues` and `cpus` are checked to have equal counts; every
+// index comes from `queues.indices` or is an earlier such index kept as the
+// best so far.
+@_semantics("tarwin.context.any")
 public func periodicClusterMigrationPlan(
   _ queues: UnsafeBufferPointer<CpuRunQueue>, cpus: UnsafeBufferPointer<CpuOffer>,
   cluster: UInt32, required: UInt64, job: UInt64, qos: UInt8, demand: UInt32,
@@ -579,18 +641,18 @@ public func periodicClusterMigrationPlan(
   else { return nil }
   var source: Int?
   for i in queues.indices {
-    guard queues[i].cluster == cluster, queues[i].online, queues[i].load != 0 else { continue }
-    if let old = source, queues[i].load <= queues[old].load { continue }
+    guard unsafe queues[i].cluster == cluster, unsafe queues[i].online, unsafe queues[i].load != 0 else { continue }
+    if let old = source, unsafe queues[i].load <= queues[old].load { continue }
     source = i
   }
   guard let busy = source else { return nil }
   var destination: Int?
   for i in queues.indices {
-    guard i != busy, queues[i].cluster == cluster, queues[i].online,
-      cpuEligible(cpus[i], required, job, qos, 0, haveEfficiency)
+    guard i != busy, unsafe queues[i].cluster == cluster, unsafe queues[i].online,
+      unsafe cpuEligible(cpus[i], required, job, qos, 0, haveEfficiency)
     else { continue }
     if let oldIndex = destination {
-      let cpu = cpus[i], old = cpus[oldIndex]
+      let cpu = unsafe cpus[i], old = unsafe cpus[oldIndex]
       let meets = cpu.capacity >= demand
       let oldMeets = old.capacity >= demand
       if meets != oldMeets {
@@ -605,7 +667,7 @@ public func periodicClusterMigrationPlan(
     }
     destination = i
   }
-  guard let target = destination, queues[busy].load > queues[target].load else { return nil }
+  guard let target = destination, unsafe queues[busy].load > queues[target].load else { return nil }
   return PullMigrationPlan(source: busy, destination: target)
 }
 

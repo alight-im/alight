@@ -122,6 +122,9 @@ public final class EthernetLink {
   private let holdNs: UInt64
   /// Next hops given up on since the last `takeUnreachable`.
   private var failed: [[UInt8]] = []
+  /// Destination-unreachable messages for packets this link could not
+  /// send, since the last `takeErrors`.
+  private var errors: [[UInt8]] = []
 
   public private(set) var droppedFrames: UInt64 = 0
   public private(set) var droppedPackets: UInt64 = 0
@@ -499,6 +502,7 @@ public final class EthernetLink {
       return .malformed
     case .unreachable(let reason):
       droppedPackets &+= 1
+      report(packet, reason)
       return .unreachable(reason)
     case .address(let destination):
       let frame = header(to: destination, version: packet[0] >> 4) + packet
@@ -530,10 +534,23 @@ public final class EthernetLink {
     }
   }
 
-  private func discard(_ hop: [UInt8]) {
+  /// Record the error a router would have sent for `packet`: the
+  /// transports learn of a local delivery failure the same way as of a
+  /// remote one.
+  private func report(_ packet: [UInt8], _ reason: LinkUnreachable) {
+    guard errors.count < heldLimit,
+      let error = icmpErrorPacket(
+        offending: packet, kind: reason == .noRoute ? .networkUnreachable : .hostUnreachable,
+        hops: 64)
+    else { return }
+    errors.append(error)
+  }
+
+  private func discard(_ hop: [UInt8], reporting: Bool = false) {
     guard let entry = pending.removeValue(forKey: hop) else { return }
     heldPackets -= entry.packets.count
     droppedPackets &+= UInt64(entry.packets.count)
+    if reporting { for held in entry.packets { report(held.packet, .neighbor) } }
     pendingOrder.removeAll { $0 == hop }
   }
 
@@ -564,7 +581,7 @@ public final class EthernetLink {
           pending[hop] = entry
         }
       } else if now >= entry.deadline {
-        discard(hop)
+        discard(hop, reporting: true)
         if failed.count < hopLimit { failed.append(hop) }
       }
     }
@@ -593,6 +610,17 @@ public final class EthernetLink {
   public func takeUnreachable() -> [[UInt8]] {
     let out = failed
     failed = []
+    return out
+  }
+
+  /// Destination-unreachable messages (RFC 1122 section 3.3.1, RFC 4861
+  /// section 7.2.2) for packets that had no route or whose next hop never
+  /// answered, as IP packets for this interface's worker: delivered like
+  /// received packets, they reach the connection or endpoint that sent the
+  /// original.
+  public func takeErrors() -> [[UInt8]] {
+    let out = errors
+    errors = []
     return out
   }
 

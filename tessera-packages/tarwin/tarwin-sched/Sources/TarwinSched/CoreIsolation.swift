@@ -21,6 +21,7 @@
 /// must now yield, are redispatched.
 public struct SchedulerIsolatedCore {
   /// Hardware threads one core may carry.
+  @_semantics("tarwin.context.any")
   public static var maximumSiblings: Int { 8 }
 
   struct Lane {
@@ -41,15 +42,18 @@ public struct SchedulerIsolatedCore {
   /// published state changed or because they were granted the core's turn.
   public internal(set) var unsettledMask: UInt8 = 0
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
   /// Job of the thread executing on `lane`; nil when that CPU is idle.
+  @_semantics("tarwin.context.any")
   public func executingJob(lane: Int) -> UInt64? {
     guard lane >= 0, lane < Self.maximumSiblings, lanes[lane].running else { return nil }
     return lanes[lane].runningJob
   }
 
   /// The thread `lane` keeps off the CPU for the sake of the sibling rule.
+  @_semantics("tarwin.context.any")
   public func hold(lane: Int) -> SchedulerCoreHold? {
     guard lane >= 0, lane < Self.maximumSiblings, lanes[lane].holding else { return nil }
     return SchedulerCoreHold(
@@ -58,6 +62,7 @@ public struct SchedulerIsolatedCore {
   }
 
   /// A job some other sibling executes that differs from `job`.
+  @_semantics("tarwin.context.any")
   func conflictingJob(for lane: Int, job: UInt64) -> Bool {
     for other in 0..<Self.maximumSiblings where other != lane {
       if lanes[other].running, lanes[other].runningJob != job { return true }
@@ -70,6 +75,7 @@ public struct SchedulerIsolatedCore {
   /// lower class, then the highest class with the longest wait. A weaker
   /// hold on one sibling is never masked by a stronger one elsewhere that
   /// does not itself take the core.
+  @_semantics("tarwin.context.any")
   func takingHold(
     against lane: Int, job: UInt64, chosen: UInt8, continuing: Bool, protected: Bool,
     now: UInt64
@@ -101,6 +107,7 @@ public struct SchedulerIsolatedCore {
   }
 
   /// Give the core's turn to every sibling holding a thread of `job`.
+  @_semantics("tarwin.context.any")
   mutating func grantTurn(to job: UInt64, from lane: Int) {
     for other in 0..<Self.maximumSiblings where other != lane {
       if lanes[other].holding, lanes[other].holdJob == job {
@@ -123,6 +130,7 @@ public struct SchedulerCoreHold: Equatable, Sendable {
 /// `continuing` means the choice is the incumbent inside its slice;
 /// `protected` means that incumbent runs on a granted turn or a starvation
 /// grant, which only a Deadline hold interrupts.
+@_semantics("tarwin.context.any")
 func coreHoldTakes(
   _ hold: SchedulerCoreHold, over chosen: UInt8, continuing: Bool, protected: Bool, now: UInt64
 ) -> Bool {
@@ -142,7 +150,11 @@ func coreHoldTakes(
 /// dispatch; a change on one sibling marks only the others, so the work is
 /// bounded by the core's hardware threads, never by its runnable threads.
 /// Returns the number of dispatches performed.
+// Invariant: The caller passes a live isolated core and the hearts attached
+// to it, all serialized under the scheduler composition lock. A lane is
+// checked against `siblings.count` before its heart is dereferenced.
 @discardableResult
+@_semantics("tarwin.context.any")
 public func settleIsolatedCore<Machine: SchedulerMachine>(
   _ core: UnsafeMutablePointer<SchedulerIsolatedCore>,
   siblings: UnsafeBufferPointer<UnsafeMutablePointer<SchedulerHeart<Machine>>>,
@@ -151,15 +163,15 @@ public func settleIsolatedCore<Machine: SchedulerMachine>(
   var dispatches = 0
   let limit = 4 * SchedulerIsolatedCore.maximumSiblings
   while dispatches < limit {
-    let pending = core.pointee.unsettledMask
+    let pending = unsafe core.pointee.unsettledMask
     guard pending != 0 else { break }
     let lane = pending.trailingZeroBitCount
     guard lane < siblings.count else {
-      core.pointee.unsettledMask &= ~(1 << UInt8(lane))
+      unsafe core.pointee.unsettledMask &= ~(1 << UInt8(lane))
       continue
     }
-    core.pointee.unsettledMask &= ~(1 << UInt8(lane))
-    _ = siblings[lane].pointee.dispatch(now: now)
+    unsafe core.pointee.unsettledMask &= ~(1 << UInt8(lane))
+    _ = unsafe siblings[lane].pointee.dispatch(now: now)
     dispatches += 1
   }
   return dispatches

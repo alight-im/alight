@@ -8,6 +8,7 @@ public enum SchedClass {
   public static let deadline: UInt8 = 6
 }
 
+@_semantics("tarwin.context.any")
 func starvationBound(_ qos: UInt8) -> UInt64 {
   switch qos {
   case SchedClass.normal: return 100_000_000
@@ -27,11 +28,13 @@ public struct DispatchKey {
   public let remainingBudget: UInt64
   public let threadId: UInt64
 
+  @_semantics("tarwin.context.any")
   public func effective() -> UInt8 {
     if qos == SchedClass.deadline && remainingBudget == 0 { return SchedClass.interactive }
     return qos
   }
 
+  @_semantics("tarwin.context.any")
   public func starvationWait(_ now: UInt64) -> UInt64 {
     let bound = starvationBound(qos)
     if bound == 0 || now < readySince || now - readySince <= bound { return 0 }
@@ -39,6 +42,7 @@ public struct DispatchKey {
     return now - readySince - bound
   }
 
+  @_semantics("tarwin.context.any")
   public init(
     qos: UInt8, readySince: UInt64, virtualStart: UInt64, virtualDeadline: UInt64,
     classVirtualTime: UInt64, absoluteDeadline: UInt64, remainingBudget: UInt64, threadId: UInt64
@@ -56,10 +60,12 @@ public struct DispatchKey {
 
 // Strict ordering on runnable candidates on one CPU. The selected thread's
 // readySince resets after its quantum. Class clocks come from the run queue.
+@_semantics("tarwin.context.any")
 public func dispatchBefore(_ a: DispatchKey, _ b: DispatchKey, _ now: UInt64) -> Bool {
   dispatchBefore(a, b, now, highestClass: max(a.effective(), b.effective()))
 }
 
+@_semantics("tarwin.context.any")
 func dispatchBefore(
   _ a: DispatchKey, _ b: DispatchKey, _ now: UInt64, highestClass: UInt8
 ) -> Bool {
@@ -85,6 +91,7 @@ func dispatchBefore(
 
 // Nanoseconds charged in a single 1–20 ms request, scaled by base weight 17.
 // Relative priorities −16…15 map monotonically to weights 1…32.
+@_semantics("tarwin.context.any")
 public func virtualSlice(_ sliceNs: UInt64, _ relativePriority: Int) -> UInt64 {
   if sliceNs < 1_000_000 || sliceNs > 20_000_000 { return 0 }
   if relativePriority < -16 || relativePriority > 15 { return 0 }

@@ -14,11 +14,14 @@ private struct FirmwareWideValue: Equatable {
   var middle: UInt64 = 0
   var low: UInt64 = 0
 
+  @_semantics("tarwin.context.any")
   init() {}
 
+  @_semantics("tarwin.context.any")
   init(_ value: UInt64) { low = value }
 }
 
+@_semantics("tarwin.context.any")
 private func compareWide(_ a: FirmwareWideValue, _ b: FirmwareWideValue) -> Int {
   if a.high != b.high { return a.high < b.high ? -1 : 1 }
   if a.middle != b.middle { return a.middle < b.middle ? -1 : 1 }
@@ -30,11 +33,13 @@ private func compareWide(_ a: FirmwareWideValue, _ b: FirmwareWideValue) -> Int 
 /// not fit 192 bits. Each limb multiplication is the standard base-2^64
 /// carry recurrence; compiler-runtime multiplication beyond UInt64 is never
 /// required.
+@_semantics("tarwin.context.any")
 private func wideMultiplied(
   _ value: FirmwareWideValue, by multiplier: UInt64
 ) -> FirmwareWideValue? {
   var result = FirmwareWideValue()
   var carry: UInt64 = 0
+  @_semantics("tarwin.context.any")
   func limb(_ x: UInt64) -> UInt64? {
     let product = x.multipliedFullWidth(by: multiplier)
     let (sum, carried) = product.low.addingReportingOverflow(carry)
@@ -58,6 +63,7 @@ private func wideMultiplied(
 /// can succeed and fails closed in the rest. Thirty-two native-width multiply
 /// and compare steps replace a full bit-by-bit long division in boot firmware
 /// conversion.
+@_semantics("tarwin.context.any")
 private func wideQuotientAtMostUInt32(
   dividend: FirmwareWideValue, divisor: FirmwareWideValue
 ) -> (quotient: UInt32, exact: Bool)? {
@@ -80,6 +86,7 @@ private func wideQuotientAtMostUInt32(
 /// full 192-bit long division for every CPU; each candidate multiplication is
 /// one native UInt64 full-width multiply and the running time stays linear in
 /// the machine's CPU count with a small constant.
+@_semantics("tarwin.context.any")
 private func scaledCapacityPpb(_ performance: UInt64, maximum: UInt64) -> UInt32? {
   guard maximum != 0, performance <= maximum else { return nil }
   let numerator = performance.multipliedFullWidth(by: 1_000_000_000)
@@ -105,6 +112,7 @@ public struct CPUFirmwareCapacity: Equatable, Sendable {
   fileprivate let maximumPerformance: UInt64
   fileprivate let nominalPerformance: UInt64
 
+  @_semantics("tarwin.context.any")
   private init(
     source: CPUFirmwareCapacitySource,
     maximumPerformance: UInt64,
@@ -115,6 +123,7 @@ public struct CPUFirmwareCapacity: Equatable, Sendable {
     self.nominalPerformance = nominalPerformance
   }
 
+  @_semantics("tarwin.context.any")
   public static func acpiCPPC(highestPerformance: UInt32, nominalPerformance: UInt32) -> Self? {
     guard highestPerformance != 0, nominalPerformance != 0,
       nominalPerformance <= highestPerformance
@@ -128,6 +137,7 @@ public struct CPUFirmwareCapacity: Equatable, Sendable {
   /// `maximumFrequencyHz` is the maximum operating frequency used by the
   /// binding to turn it into invariant work capacity. Zero in either input is
   /// contradictory firmware and rejects the evidence.
+  @_semantics("tarwin.context.any")
   public static func deviceTreeCapacity(
     capacityDmipsMHz: UInt32, maximumFrequencyHz: UInt64
   ) -> Self? {
@@ -150,6 +160,7 @@ public struct CPUCapacityModel: Equatable, Sendable {
   public internal(set) var capacityPpb: UInt32 = 0
   public internal(set) var nominalCapacityPpb: UInt32 = 0
 
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -163,6 +174,7 @@ public struct CPUFirmwarePowerState: Equatable, Sendable {
   public let frequencyHz: UInt64
   public let powerMicrowatts: UInt32
 
+  @_semantics("tarwin.context.any")
   public init?(performance: UInt32, frequencyHz: UInt64, powerMicrowatts: UInt32) {
     guard performance != 0, frequencyHz != 0, powerMicrowatts != 0 else { return nil }
     self.performance = performance
@@ -174,6 +186,7 @@ public struct CPUFirmwarePowerState: Equatable, Sendable {
   /// is in µW/MHz/V², voltage in microvolts and frequency in hertz. Power is
   /// the exact rational `coefficient * V² * f`, rounded upward so the kernel
   /// never understates consumption; unrepresentable power rejects the state.
+  @_semantics("tarwin.context.any")
   public static func deviceTreeDynamicPower(
     performance: UInt32, frequencyHz: UInt64, voltageMicrovolts: UInt32,
     dynamicPowerCoefficient: UInt32
@@ -190,6 +203,7 @@ public struct CPUFirmwarePowerState: Equatable, Sendable {
 /// Exact device-tree dynamic power in microwatts, rounded upward. In the
 /// binding's units the rational value is
 /// `coefficient * voltageMicrovolts^2 * frequencyHz / 10^18`.
+@_semantics("tarwin.context.any")
 public func deviceTreeDynamicPowerMicrowatts(
   dynamicPowerCoefficient: UInt32, voltageMicrovolts: UInt32, frequencyHz: UInt64
 ) -> UInt32? {
@@ -205,6 +219,7 @@ public func deviceTreeDynamicPowerMicrowatts(
   var frequency = frequencyHz
   var remainingTwos = 18
   var remainingFives = 18
+  @_semantics("tarwin.context.any")
   func consumeFactors(_ value: inout UInt64) {
     while remainingTwos != 0, value % 2 == 0 {
       value /= 2
@@ -266,6 +281,7 @@ public struct CPUStaticEnergyModel: Equatable, Sendable {
   public let efficientCapacityPpb: UInt32
   public let energyMicrowattsPerReferenceCPU: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(
     capacityPpb: UInt32, efficientCapacityPpb: UInt32,
     energyMicrowattsPerReferenceCPU: UInt32
@@ -281,32 +297,36 @@ public struct CPUStaticEnergyModel: Equatable, Sendable {
 /// mixed machine is contradictory firmware and fails closed rather than
 /// inventing a conversion. Failure writes nothing. Building is a linear
 /// boot-time operation in the number of CPUs.
+// Invariant: `inputs` is checked non-empty before element zero is read; other
+// elements are reached by iteration or by the buffer's own indices, and
+// `outputs.count >= inputs.count` is checked before any output is written.
+@_semantics("tarwin.context.any")
 public func buildCPUCapacityModels(
   _ inputs: UnsafeBufferPointer<CPUFirmwareCapacity>,
   into outputs: UnsafeMutableBufferPointer<CPUCapacityModel>
 ) -> Bool {
   guard !inputs.isEmpty, outputs.count >= inputs.count else { return false }
-  let source = inputs[0].source
-  for input in inputs where input.source != source { return false }
+  let source = unsafe inputs[0].source
+  for unsafe input in unsafe inputs where input.source != source { return false }
   var maximum = UInt64(0)
-  for input in inputs { maximum = max(maximum, input.maximumPerformance) }
+  for unsafe input in unsafe inputs { maximum = max(maximum, input.maximumPerformance) }
   guard maximum != 0 else { return false }
 
   // Validate every quantization before writing the first output. A tiny CPU
   // whose capacity rounds to zero cannot participate in demand placement.
-  for input in inputs {
+  for unsafe input in unsafe inputs {
     guard let capacity = scaledCapacityPpb(input.maximumPerformance, maximum: maximum),
       let nominal = scaledCapacityPpb(input.nominalPerformance, maximum: maximum),
       capacity != 0, nominal != 0
     else { return false }
   }
   for index in inputs.indices {
-    let input = inputs[index]
+    let input = unsafe inputs[index]
     guard let capacity = scaledCapacityPpb(input.maximumPerformance, maximum: maximum),
       let nominal = scaledCapacityPpb(input.nominalPerformance, maximum: maximum)
     else { return false }
-    outputs[index].capacityPpb = capacity
-    outputs[index].nominalCapacityPpb = nominal
+    unsafe outputs[index].capacityPpb = capacity
+    unsafe outputs[index].nominalCapacityPpb = nominal
   }
   return true
 }
@@ -316,6 +336,7 @@ private struct FirmwareOperatingPoint {
   let machineReferenceCapacityPpb: UInt32
 }
 
+@_semantics("tarwin.context.any")
 private func firmwareFrequencyPoint(
   _ state: CPUFirmwarePowerState, cpuCapacityPpb: UInt32, maximumPerformance: UInt32
 ) -> FirmwareOperatingPoint? {
@@ -342,15 +363,18 @@ private func firmwareFrequencyPoint(
     machineReferenceCapacityPpb: UInt32(machineCapacity))
 }
 
+// Invariant: Both indices are inside `states`: `i` comes from its `indices`
+// and `j` is bounded by its count.
+@_semantics("tarwin.context.any")
 private func validFirmwarePowerStates(
   _ states: UnsafeBufferPointer<CPUFirmwarePowerState>
 ) -> UInt32? {
   guard !states.isEmpty else { return nil }
   var maximum = UInt32(0)
   for i in states.indices {
-    maximum = max(maximum, states[i].performance)
+    maximum = unsafe max(maximum, states[i].performance)
     for j in (i + 1)..<states.count {
-      if states[i].performance == states[j].performance
+      if unsafe states[i].performance == states[j].performance
         || states[i].frequencyHz == states[j].frequencyHz
       { return nil }
     }
@@ -367,24 +391,27 @@ private func validFirmwarePowerStates(
 /// Failure writes nothing; successful output occupies the first
 /// `states.count` elements in the firmware's order. This is a boot-time
 /// conversion, not a wake-path scan.
+// Invariant: `states` is read by iteration and by its own indices, and
+// `outputs.count >= states.count` is checked before any output is written.
+@_semantics("tarwin.context.any")
 public func buildCPUFrequencyModel(
   cpuCapacityPpb: UInt32,
   states: UnsafeBufferPointer<CPUFirmwarePowerState>,
   into outputs: UnsafeMutableBufferPointer<FrequencyPoint>
 ) -> Bool {
   guard cpuCapacityPpb != 0, outputs.count >= states.count,
-    let maximumPerformance = validFirmwarePowerStates(states)
+    let maximumPerformance = unsafe validFirmwarePowerStates(states)
   else { return false }
-  for state in states {
+  for unsafe state in unsafe states {
     guard firmwareFrequencyPoint(
       state, cpuCapacityPpb: cpuCapacityPpb, maximumPerformance: maximumPerformance) != nil
     else { return false }
   }
   for index in states.indices {
-    guard let point = firmwareFrequencyPoint(
+    guard let point = unsafe firmwareFrequencyPoint(
       states[index], cpuCapacityPpb: cpuCapacityPpb, maximumPerformance: maximumPerformance)
     else { return false }
-    outputs[index] = point.point
+    unsafe outputs[index] = point.point
   }
   return true
 }
@@ -392,15 +419,17 @@ public func buildCPUFrequencyModel(
 /// Summarize the CPU's best energy efficiency for machine-wide placement.
 /// Ties choose the higher-capacity state; remaining ties choose the lower
 /// frequency, matching selectFrequency's stable least-energy preference.
+// Invariant: `states` is read only by iteration over the buffer.
+@_semantics("tarwin.context.any")
 public func buildCPUStaticEnergyModel(
   cpuCapacityPpb: UInt32,
   states: UnsafeBufferPointer<CPUFirmwarePowerState>
 ) -> CPUStaticEnergyModel? {
   guard cpuCapacityPpb != 0,
-    let maximumPerformance = validFirmwarePowerStates(states)
+    let maximumPerformance = unsafe validFirmwarePowerStates(states)
   else { return nil }
   var best: FirmwareOperatingPoint?
-  for state in states {
+  for unsafe state in unsafe states {
     guard let point = firmwareFrequencyPoint(
       state, cpuCapacityPpb: cpuCapacityPpb, maximumPerformance: maximumPerformance)
     else { return nil }

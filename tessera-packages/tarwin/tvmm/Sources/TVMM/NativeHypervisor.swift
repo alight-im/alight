@@ -297,8 +297,10 @@ public enum TvmmCpuLoopEnd: Equatable, Sendable {
 
 /// Run one vCPU until something other than "resume" happens. `service` is
 /// the hop onto the machine lane (`TvmmMachineRuntime.service`); `wait`
-/// blocks a parked CPU until an interrupt is pending for it and returns
-/// false when the machine is stopping. Exits are serviced strictly in the
+/// is asked after each wait-for-interrupt exit and returns false when the
+/// machine is stopping. It need not block: the next entry of an idle guest
+/// sleeps in the kernel until an interrupt is deliverable or an exit is
+/// requested, so stopping a machine is `requestExit` on each vCPU. Exits are serviced strictly in the
 /// order the vCPU produced them, and a CPU is never re-entered after a
 /// fault.
 public func tvmmRunCpu(

@@ -19,11 +19,13 @@ public struct PreemptionCriticalSection: Equatable, Sendable {
   public let kind: PreemptionCriticalSectionKind
   public let enteredAt: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(kind: PreemptionCriticalSectionKind, enteredAt: UInt64) {
     self.kind = kind
     self.enteredAt = enteredAt
   }
 
+  @_semantics("tarwin.context.any")
   public func status(exitedAt: UInt64) -> PreemptionBudgetStatus {
     if exitedAt < enteredAt { return .nonMonotonicClock }
     return exitedAt - enteredAt > Self.limitNS ? .exceeded : .withinBudget
@@ -47,16 +49,20 @@ public struct PreemptionBudgetMonitor: Equatable, Sendable {
   private var enteredAt: UInt64?
   private var failed = false
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
+  @_semantics("tarwin.context.any")
   private func depth(_ kind: PreemptionCriticalSectionKind) -> UInt32 {
     kind == .spinlock ? spinlockDepth : perCPUDepth
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func setDepth(_ kind: PreemptionCriticalSectionKind, _ value: UInt32) {
     if kind == .spinlock { spinlockDepth = value } else { perCPUDepth = value }
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func enter(_ kind: PreemptionCriticalSectionKind, at now: UInt64) -> Bool {
     guard !failed, depth(kind) != .max else { return false }
     if let start = enteredAt {
@@ -71,6 +77,7 @@ public struct PreemptionBudgetMonitor: Equatable, Sendable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func exit(_ kind: PreemptionCriticalSectionKind, at now: UInt64) -> PreemptionBudgetExit {
     guard !failed, depth(kind) != 0, let start = enteredAt else { return .invalid }
     guard now >= start else {

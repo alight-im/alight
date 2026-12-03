@@ -155,8 +155,8 @@ The goals are measured by section 34.2; see §34.
   statement or an enclosing block up to the function. kcore is compiled with
   strict memory safety, so every unsafe construct in it is written `unsafe`,
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
-  `tarwin-arch-aarch64` and `tarwin-time` are each held to the same rule by
-  their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
+  `tarwin-arch-aarch64`, `tarwin-time` and `tarwin-sched` are each held to the
+  same rule by their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
@@ -185,6 +185,9 @@ The goals are measured by section 34.2; see §34.
   routines state their context on their Swift declaration, decision AR-044).
   `tarwin-time/tests/check-kernel-profile.sh` holds the time package to rules
   1 to 5 as compiled for each of the three ISAs (decision TS-103).
+  `tarwin-sched/tests/check-kernel-profile.sh` does the same for the
+  scheduler, checked together with the time functions it calls (decision
+  TS-104).
   To do: the other kernel packages declare no contexts yet and are not yet
   run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
@@ -372,10 +375,11 @@ The goals are measured by section 34.2; see §34.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;
   Intel VT-d tables. SMMUv3 `Smmuv3.swift`, RISC-V IOMMU `RiscvIommu.swift`,
-  AMD-Vi `AmdVi.swift` and `Ivrs.swift` (DV-088). **Gap:** AMD-Vi uses
-  version 1 host tables only: the v2 tables section 5 requires of the
-  hardware, and the PASID process contexts of item 5 that need them, are
-  not implemented, nor is interrupt remapping.
+  AMD-Vi `AmdVi.swift` and `Ivrs.swift` (DV-088), with v2 tables and
+  PASID process contexts in `AmdViShared.swift` (DV-089). **Gap:** no
+  backend services device page requests (PRI), so a shared process page
+  must be pinned; AMD-Vi interrupt remapping is not implemented; the
+  AMD-Vi bit layouts are unverified against hardware.
 - §19.5: see §37 A.4. §19.6: backoff
   `tarwin-device/Sources/TarwinDeviceKit/RestartBudget.swift:20`; replay
   `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`. Gap: the
@@ -439,6 +443,10 @@ The goals are measured by section 34.2; see §34.
 
 - §23.3: calls `tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:53`; all
   ten exit kinds `tarwin-hv/Sources/TarwinHV/Guest.swift:150`.
+  A vCPU stopped at a wait exit is re-entered only when its controller has
+  an interrupt; `run` sleeps meanwhile (`Guest.swift`
+  `begin(_:interruptPending:)`, `Native.swift` `runIdleAwareCpu`, HV-023).
+  No architecture run path calls it yet: the probes still use `runCpu`.
 - §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
   `VMXControls.swift:18`. §23.5: `Assignment.swift:16`.
   Nested page tables for NPT `GuestRadixTables.swift:4`.
@@ -451,8 +459,14 @@ The goals are measured by section 34.2; see §34.
   and steal-time readers, kick/yield hints, spin policy), with the
   kernel-handled hypercall and MSR decode for all three architectures
   `Paravirtual.swift:1`.
-- **Gaps:** the `vmrun` entry sequence itself belongs to `tarwin-arch-x64`
-  and exists only in the QEMU probe; GICv4.1 direct injection
+  The x64 guest entry and exit, for SVM and for VMX, with the §25.8
+  guest-to-host mitigations: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S`
+  (`tarwin_x64_svm_run`, `tarwin_x64_vmx_run`; AX-045), executed by
+  `tarwin-arch-x64/tests/GuestEntryProbe/run.sh` (SVM on QEMU, VMX through
+  KVM on an Intel host).
+- **Gaps:** nothing in `tarwin-hv` calls the x64 guest-entry routines yet (its
+  stage-two probe still carries its own `vmrun` stub); aarch64 and rv64 have
+  no guest-entry routine in their architecture packages; GICv4.1 direct injection
   (`GICv4.swift:1`: capability gate, vPE identifiers, VMAPP/VMAPTI/VMOVI/VMOVP
   encodings, vPE residency and doorbell) is not yet driven by a physical ITS
   command queue (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`
@@ -523,8 +537,13 @@ The goals are measured by section 34.2; see §34.
   The kernel side of `Power.read`, `WakeLock.acquire` and
   `Power.scheduleWake` (authority, timeout policy, completions):
   `PowerCalls.swift`.
-- Gap: no kernel composition implements `PowerCallHost`, so the power
-  system calls do not reach `PowerCallBackend` in a running kernel yet.
+  The provider's `PowerCallContext` over that backend (one pinned
+  `PowerCallState`, a `PowerCallBridge` per trapping process):
+  `tarwin-power/Sources/TarwinPowerCalls/PowerCallBridge.swift`.
+- Gap: no kernel composition implements `PowerCallHost` and
+  `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
+  over a `PowerCallBridge`, so the power system calls do not run in a
+  booted kernel yet.
 - Gap: no suspend or wake on a target. No architecture or board implements
   `SuspendPlatform` yet, so the 10,000-cycle gate of §34.1 ran through the
   real admission and suspend path against a host platform only.
