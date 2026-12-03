@@ -55,15 +55,23 @@ pe=
 # shellcheck disable=SC2086
 object Tarboot $pe -emit-module -emit-module-path "$out/Tarboot.swiftmodule" \
   "$tarwin"/tarboot/Sources/Tarboot/*.swift "$tarwin"/tarboot/Sources/Tarboot/*/*.swift
-object TarwinUpdate -emit-module -emit-module-path "$out/TarwinUpdate.swiftmodule" \
-  "$package"/Sources/TarwinUpdate/*.swift
+object TarwinUpdateDigest -package-name tarwin_update -emit-module \
+  -emit-module-path "$out/TarwinUpdateDigest.swiftmodule" \
+  "$package"/Sources/TarwinUpdateDigest/*.swift
+# The digest of the system-call table, stated as the package's build states it.
+nice -n 10 swift run -j 2 --package-path "$package" tarwin-call-table-digest \
+  "$tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift" "$out/RunningCallTable.swift" \
+  >"$out/table.log" 2>&1 || { cat "$out/table.log" >&2; exit 1; }
+object TarwinUpdate -package-name tarwin_update -emit-module \
+  -emit-module-path "$out/TarwinUpdate.swiftmodule" \
+  "$package"/Sources/TarwinUpdate/*.swift "$out/RunningCallTable.swift"
 object TarwinUpdateAuthority -emit-module \
   -emit-module-path "$out/TarwinUpdateAuthority.swiftmodule" \
   "$package"/Sources/TarwinUpdateAuthority/*.swift
 object ProbeNew "$here/Common.swift" "$here/Arch.swift" "$here/New.swift"
 object ProbeOld "$here/Common.swift" "$here/Arch.swift" "$here/Old.swift"
 
-kernel="$out/TarwinUpdateAuthority.o $out/TarwinUpdate.o $out/Tarboot.o $out/TarwinSecurity.o \
+kernel="$out/TarwinUpdateAuthority.o $out/TarwinUpdate.o $out/TarwinUpdateDigest.o $out/Tarboot.o $out/TarwinSecurity.o \
 $out/TarwinBoot.o $out/KCore.o"
 
 # shellcheck disable=SC2086

@@ -83,7 +83,7 @@ extension HostedResetDomain {
         watchdogRemaining: watchdog.map { $0.deadline > counter ? $0.deadline - counter : 0 },
         sequence: $0.entries)
       $0.carriedWatchdog = watchdog
-      $0.detachForKernelEntry()
+      $0.detachForKernelEntry(at: counter)
     }
   }
 }

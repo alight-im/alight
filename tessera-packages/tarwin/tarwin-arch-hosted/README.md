@@ -341,6 +341,19 @@ the code it would run on hardware in its host tests:
   there (`undefinedExtendedUnitUseCount`), and a thread that has used a
   unit or a vector length a CPU does not offer cannot be restored on it
   (`HostedFrameFault.unitUnavailable`).
+- Time hardware (section 17.1, `TimeHardware.swift`): the counter always
+  counts `counterFrequency`; `advertisedCounterFrequency` is what firmware
+  reports for it, which `installTimeHardware` can make wrong or absent.
+  `readReferenceTimer` is one read of the second reference
+  (`HostedReferenceTimer`: its own frequency, a width it wraps at, an
+  oscillator error and the time a read takes), which a kernel
+  cross-stamps with the counter to corroborate the report. `readCounter`
+  is the counter as the calling CPU reads it, ahead of the machine's on a
+  machine made with a `counterSkew`. `readRealTimeClock` and
+  `setRealTimeClock` are the battery-backed real-time clock, in whole
+  seconds: it belongs to the `HostedResetDomain`, so it counts through
+  suspend, a soft reboot and warm and cold resets, and
+  `HostedResetDomain.passTime(seconds:)` is time spent switched off.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.

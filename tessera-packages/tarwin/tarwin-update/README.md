@@ -16,21 +16,21 @@ is a generic protocol.
 | `Sources/TarwinUpdate/EspBootSets.swift` | The slots' boot sets on the EFI system partition as the update's `BootSetStore`: the archive and detached signature at the paths `tarboot` opens, a replacement order that survives a power cut, lost-cluster reclaim. Also `EspTrainSource`, a train carried in `\EFI\TARWIN\TRAIN` of a FAT volume as a `TrainTransport` for recovery (UP-036). |
 | `Sources/TarwinUpdate/UpdateService.swift` | §29.1 and §29.2: the resumable, verified download of a train into staging memory, and install-then-activate for a completed download, superseding a train that waits unbooted and recording a live activation in the `RunningSystem`. `advance(…restoring:)` is the download recovery restores a slot from. |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
-| `Sources/TarwinUpdate/CallTable.swift` | §29.2: the digest of a system-call table. `RunningCallTable.swift` beside it is generated and states the digest of this train's table. |
+| `Sources/TarwinUpdateDigest` | SHA-256 and the 256-bit digest value (`Digest.swift`), and §29.2's digest of a system-call table (`CallTable.swift`). `TarwinUpdate` re-exports the module. |
+| `Plugins/CallTableDigest` | §29.2: the build step that generates `runningSystemCallTable`, the digest of this train's table, in every build of `TarwinUpdate` (UP-037). |
 | `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |
 | `Sources/TarwinUpdate/SoftReboot.swift` | §29.3: the soft-reboot sequence and its boot information block. |
 | `Sources/TarwinUpdate/SoftRebootMemory.swift` | §29.3 steps 2 and 3: the layout of the memory reserved for soft reboot, the next kernel's memory map and the composed handoff. |
 | `Sources/TarwinUpdate/SoftRebootJump.swift` | §29.3 step 3: the trampoline's arguments per ISA and the x64 identity root it switches to. |
 | `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, and the routine that copies it to its page. |
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
-| `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
 | `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). §29.3: where a boot set holds the kernel image soft reboot places. |
 | `Sources/TarwinUpdateHosted` | Hosted: §29.3 on the hosted machine. `HostedSoftRebootPlatform` composes the sequence's platform from the hosted architecture port, the reserved-memory layout, a boot-set store and the measurements; `acceptHostedSoftReboot` is what the entered kernel checks first (UP-034). |
 | `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. |
 | `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |
-| `Sources/TarwinCallTableSource`, `Sources/tarwin-call-table-digest` | Hosted: reads `tarwin-syscall`'s generated call index and writes `RunningCallTable.swift` (UP-030); `--check` fails when it is out of date. |
+| `Sources/TarwinCallTableSource`, `Sources/tarwin-call-table-digest` | Hosted: reads `tarwin-syscall`'s generated call index and writes the source that states its digest (UP-030); the build runs it, and `--print` prints the digest for release tooling. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
 | `Sources/tarwin-probe-train` | Hosted: packs and signs the train the soft-reboot probe reboots into (UP-033). |
 | `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it with the platform authority, measures it and enters its kernel, which checks how it was entered. |
@@ -50,13 +50,15 @@ Choices where the specification is silent are in [`decisions.md`](decisions.md).
 nice -n 10 swift test -j 2 --filter TarwinUpdateTests
 nice -n 10 swift run -j 2 -c release tarwin-update-bench
 nice -n 10 swift run -j 2 tarwin-changes-check 26.11.1
-nice -n 10 swift run -j 2 tarwin-call-table-digest --check
+nice -n 10 swift run -j 2 tarwin-call-table-digest --print
 ```
 
 The library also compiles freestanding for the three reference ISAs with the
 flags of `../conformance/check-embedded.sh` (Embedded Swift, `-no-allocations`),
-after `KCore` and `TarwinBoot`; `TarwinUpdateAuthority` does too, after
-`TarwinSecurity`, `Tarboot` and `TarwinUpdate`.
+after `KCore`, `TarwinBoot` and `TarwinUpdateDigest`, with the source
+`tarwin-call-table-digest` writes added to it; `TarwinUpdateAuthority` does
+too, after `TarwinSecurity`, `Tarboot` and `TarwinUpdate`
+(`tests/SoftRebootProbe/build.sh` compiles them this way).
 
 `tests/SoftRebootProbe/run.sh [aarch64] [x64] [rv64]` builds both kernels as
 kernel code and runs the soft reboot under QEMU (needs `clang`, `ld.lld`,

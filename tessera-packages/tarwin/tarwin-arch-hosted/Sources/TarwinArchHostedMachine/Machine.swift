@@ -160,6 +160,9 @@ final class HostedCPU: @unchecked Sendable {
   /// The execution controls the CPU has enabled (section 6.7), readable
   /// from any thread.
   let executionControls = KernelAtomicUInt32(0)
+  /// How far ahead of the machine's counter this CPU reads it
+  /// (`TimeHardware.swift`); written while the CPU is offline.
+  let counterSkew = KernelAtomicUInt64(0)
 
   let clock: HostedCounterState
 
@@ -274,6 +277,9 @@ public final class HostedMachine: @unchecked Sendable {
   let tagging = HostedTagState()
   let execution = HostedExecutionState()
   let debugger = HostedDebugState()
+  let time = HostedTimeState()
+  /// Which boot of `resetDomain` this machine is.
+  let bootSequence: UInt64
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
@@ -300,10 +306,11 @@ public final class HostedMachine: @unchecked Sendable {
       lineCount >= 0, lineCount <= Self.maximumLineCount,
       messageVectorCount >= 0, messageVectorCount <= Self.maximumLineCount - lineCount
     else { return nil }
-    guard let domain = resetDomain ?? HostedResetDomain(reservedBytes: 0), domain.attach() else {
-      return nil
-    }
+    guard let domain = resetDomain ?? HostedResetDomain(reservedBytes: 0),
+      let boot = domain.attach()
+    else { return nil }
     self.resetDomain = domain
+    bootSequence = boot
     self.cpuCount = cpuCount
     self.lineCount = lineCount
     self.messageVectorCount = messageVectorCount
@@ -323,6 +330,9 @@ public final class HostedMachine: @unchecked Sendable {
     let vectors = Self.firstLineVector + total
     let shared = clock
     cpus = (0..<cpuCount).map { HostedCPU(index: $0, vectors: vectors, clock: shared) }
+    // The real-time clock counts against this machine's counter from here.
+    let hostCounter = !manual
+    domain.withState { $0.anchorRealTime(at: shared.now(), hostCounter: hostCounter) }
     // A watchdog that counted through a soft reboot still counts.
     if let carried = domain.takeCarriedWatchdog() {
       watchdog.hardware = carried.hardware
@@ -333,7 +343,7 @@ public final class HostedMachine: @unchecked Sendable {
   }
 
   deinit {
-    if resetState.loadSeqCst() == 0 { resetDomain.detach() }
+    if resetState.loadSeqCst() == 0 { resetDomain.detach(at: clock.now()) }
     lines.deinitialize(count: max(totalLineCount, 1))
     lines.deallocate()
   }
