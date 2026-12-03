@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2541** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2548** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -34,7 +34,8 @@ recounted at 2531; sections 8 and 11 were re-read clause by clause at
 2532, which added open question 10; the changes of 2533, 2534 and 2538
 were folded into sections 8, 21 and 30 at 2538; section 13 was re-read
 clause by clause, caller by caller, at 2541, which added open question
-11). Line numbers
+11; the changes of 2543, 2545 and 2547 were folded into sections 13, 34
+and 25 at 2548). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -993,16 +994,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   outside every user region (`AddressSpace.swift:1481`, `Mapping.swift:5`:
   the lowest region starts at `2^32`). LibTessera passes `hint` 0 by
   default and for every thread stack
-  (`libtessera/Sources/LibTesseraNative/Memory.swift:120`, `:154`,
-  `ThreadCreation.swift:225`), so against this kernel code a map without
-  `Fixed` returns `OutOfMemory` (30, `MemoryCalls.swift:1437`), and
-  `Memory.reserve` returns `InvalidArgument` first, because LibTessera
-  sends alignment 0 for "page" (`Memory.swift:152`) and the kernel refuses
-  alignment 0 (`MemoryCalls.swift:1693`). No test meets this: every
-  `tarwin-mm` call test passes a floor inside a region
-  (`tests/TarwinMMTests/MemoryCallTests.swift:686`, `:743`), and
-  LibTessera's test kernel answers `memoryReserve` from the host allocator
-  (`libtessera/Tests/LibTesseraNativeTests/ThreadAndServiceTests.swift:40`).
+  (`libtessera/Sources/LibTesseraNative/Memory.swift:120`, `:155`,
+  `ThreadCreation.swift:225`), so against this kernel code a map or a
+  reservation without a hint returns `OutOfMemory` (30,
+  `MemoryCalls.swift:1437`, `:1703`) and `Thread.spawn` cannot reserve its
+  stack. At 2541 `Memory.reserve` failed earlier still, with
+  `InvalidArgument`, because LibTessera sent alignment 0 for "page" and the
+  kernel refuses alignment 0 (`MemoryCalls.swift:1693`); the change of 2543
+  (LT-019) made the alignment a required argument and `threadSpawn` passes
+  the page size. LT-019 leaves the hint as it is, on the ground that
+  "placement belongs to the kernel (section 13.9 randomizes stacks and heap
+  regions)", which is the opposite of what MM-002 and MM-057 decided. No
+  test meets a zero hint: every `tarwin-mm` call test passes a floor inside
+  a region (`tests/TarwinMMTests/MemoryCallTests.swift:686`, `:743`), and
+  so does the test that runs LibTessera against the kernel's handlers
+  (`libtessera/Tests/LibTesseraNativeTests/MemoryKernelTests.swift:18`,
+  `mappingFloor`).
   Images are the one row with a draw (`ImagePlacementSpace`, Appendix A);
   the GPU row (24 bits) has no draw in `tarwin-gpu/Sources`. See open
   question 11.
@@ -1725,6 +1732,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   page-in against a protected code-signing record
   `tarwin-loader/Sources/TarwinLoader/ProtectedCodeSigningState.swift` (LD-120);
   PKS access `tarwin-arch-x64/Sources/TarwinArchX64/ArchitecturalPrimitives.swift:71`.
+  Since 2547 the hosted machine has the architecture's pieces of §25.2.1:
+  `HostedProtectedMemory`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/ProtectedMemory.swift:61`),
+  pages the kernel sees read-only, changed only through the calling CPU's
+  one-page writable alias with interrupts masked. Not yet composed:
+  nothing passes them to `GatedWriter.write`.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
@@ -2406,7 +2419,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   requests, map helpers, rings and hook hits, §27) and since 2522
   `probe-verifier` (`Sources/ProbeFuzz/ProbeVerifierFuzz.swift`, FZ-013:
   term graphs with each forbidden construct of §27.2, held to the
-  verifier's refusal and to its worst-case count). Ten targets in all
+  verifier's refusal and to its worst-case count) and since 2545 `boot`
+  (`Sources/BootFuzz/`, FZ-014: the boot information block of Appendix
+  A.1, the handoff's memory map, device trees, memory banks and the slot
+  variable of §6, over `tarwin-boot`). Eleven targets in all
   (its README's table); its one open finding is still the chipset
   watchdog's (§30). **Gap:** it is a host program
   over the packages' public products; its coverage signal is the behavior
@@ -2672,11 +2688,12 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    kernel draws when `Memory.map` or `Memory.reserve` is called without
    `Fixed`, or LibTessera draws and passes the result as `hint`.
    16-libtessera.md gives `hint` no meaning beyond `Fixed`, and says nothing
-   of `hint` 0 or of alignment 0. `tarwin-mm` assumes the caller draws
-   (MM-002, MM-057) and LibTessera passes 0, so today neither does and the
-   call fails (§13 above). Not changed in the specification: the kernel
-   drawing is the reading that keeps §13.9 a kernel rule and needs no
-   entropy in a process before its first stack exists, but it changes what
-   MM-002 decided, which is `tarwin-mm`'s to settle.
+   of `hint` 0. `tarwin-mm` decided that the caller draws (MM-002, MM-057)
+   and LibTessera that the kernel does (LT-019, landed at 2543), so today
+   neither does and the call fails (§13 above). Not changed in the
+   specification: the kernel drawing is the reading that keeps §13.9 a
+   kernel rule and needs no entropy in a process before its first stack
+   exists, but the two decisions have to be reconciled by their owners
+   first.
 
 End of the audit.

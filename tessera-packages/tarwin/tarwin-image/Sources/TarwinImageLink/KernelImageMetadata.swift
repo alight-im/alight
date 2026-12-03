@@ -136,6 +136,8 @@ public enum KernelLinkError: Error, Equatable, Sendable {
   case nonRelativeRelocation(type: UInt32, offset: UInt64)
   /// A relative relocation whose slot or target is not admissible.
   case relocation(String)
+  /// §13.14: a relocated pointer into the code that does not name a landing pad.
+  case missingLandingPad(target: UInt64, slot: UInt64)
   case entry(String)
   case metadata(String)
   /// The produced image failed the loader's own inspection.

@@ -14,6 +14,8 @@ struct StaticLink {
   var architecture: KernelImageArchitecture
   var kind: UInt16 = 3
   var codeBytes = 256
+  /// The code's bytes, when a test needs particular instructions.
+  var code: [UInt8]? = nil
   var readOnlyBytes = 128
   /// Pointer slots in `.data.rel.ro`.
   var relocatedSlots = 600
@@ -80,7 +82,7 @@ struct StaticLink {
     }
     add(
       ".text", type: 1, flags: codeFlags, address: codeAt,
-      content: (0..<codeBytes).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) })
+      content: code ?? (0..<codeBytes).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) })
     add(
       ".rodata", type: 1, flags: 2, address: readOnlyAt,
       content: (0..<readOnlyBytes).map { UInt8(truncatingIfNeeded: $0 &* 3 &+ 5) })

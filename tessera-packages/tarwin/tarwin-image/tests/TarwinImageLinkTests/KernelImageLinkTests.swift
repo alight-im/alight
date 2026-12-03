@@ -250,6 +250,66 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
     }
   }
 
+  /// §13.14: with landing pads required, a code pointer in relocated data is
+  /// admitted only where an indirect branch may land.
+  @Test(arguments: architectures)
+  func codePointersMustNameLandingPads(_ architecture: KernelImageArchitecture) throws {
+    func le(_ word: UInt32) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: word >> ($0 * 8)) } }
+    let pads: [UInt32]
+    let plain: UInt32
+    switch architecture {
+    case .x64:
+      pads = [0xfa1e_0ff3]
+      plain = 0x9090_9090
+    case .aarch64:
+      pads = [0xd503_245f, 0xd503_249f, 0xd503_24df, 0xd503_233f]
+      plain = 0xd503_201f
+    case .rv64:
+      pads = [0x0000_0017, 0x0012_3017]
+      // auipc ra: the same opcode with a real destination is no landing pad.
+      plain = 0x0000_0097
+    }
+    // Sixteen-byte functions: a pad or a plain instruction first.
+    var input = StaticLink(architecture: architecture)
+    var code: [UInt8] = []
+    for pad in pads { code += le(pad) + le(plain) + le(plain) + le(plain) }
+    let plainAt = input.codeAt + UInt64(code.count)
+    code += le(plain) + le(plain) + le(plain) + le(plain)
+    input.code = code
+    var good: [StaticLink.Relocation] = pads.indices.map {
+      .init(
+        offset: input.relocatedAt + UInt64($0 * 8), type: input.relativeType,
+        addend: input.codeAt + UInt64($0 * 16))
+    }
+    // Pointers to data are not branch targets.
+    good.append(
+      .init(offset: input.dataAt, type: input.relativeType, addend: input.readOnlyAt + 8))
+    input.relocations = good
+    let meta = metadata(architecture)
+    _ = try linkKernelImage(
+      input.bytes(), architecture: architecture, metadata: meta, requireLandingPads: true)
+
+    for target in [plainAt, input.codeAt + 4, input.codeAt + 2, input.codeAt + UInt64(code.count) - 2] {
+      let slot = input.dataAt + 8
+      input.relocations = good + [.init(offset: slot, type: input.relativeType, addend: target)]
+      #expect(throws: KernelLinkError.missingLandingPad(target: target, slot: slot)) {
+        try linkKernelImage(
+          input.bytes(), architecture: architecture, metadata: meta, requireLandingPads: true)
+      }
+      // An address declared never branched to is excused, and only it.
+      _ = try linkKernelImage(
+        input.bytes(), architecture: architecture, metadata: meta, requireLandingPads: true,
+        nonBranchTargets: [target])
+      #expect(throws: KernelLinkError.missingLandingPad(target: target, slot: slot)) {
+        try linkKernelImage(
+          input.bytes(), architecture: architecture, metadata: meta, requireLandingPads: true,
+          nonBranchTargets: [target + 16])
+      }
+      // The same link is a valid image when the proof is not asked for.
+      _ = try linkKernelImage(input.bytes(), architecture: architecture, metadata: meta)
+    }
+  }
+
   @Test(arguments: architectures)
   func imageInstallsAtEveryKindOfPosition(_ architecture: KernelImageArchitecture) throws {
     let image = try link(StaticLink(architecture: architecture))

@@ -4,10 +4,17 @@ import TarwinImageLink
 
 // tarwin-image-link <aarch64|x64|rv64> <static-pie.elf> <kernel-image>
 //     --train Y.M.W [--tir Y.M.W] [--expiry Y.M.W] [--role <role>]
+//     [--landing-pads required [--not-branched <hex>[,<hex>...]]]
 //
 // `--role` is `kernel` (the default), `system-executable`, `system-framework`
 // or `driver`: the self-contained early images of a boot set are linked the
 // same way.
+//
+// `--landing-pads required` refuses an image in which a relocated pointer
+// into the code does not name a landing pad (Tarwin §13.14).
+// `--not-branched` lists the image offsets in the code that are stored but
+// never the target of an indirect branch (the vector table or trap entry the
+// processor enters by exception, the code's boundary), which need none.
 //
 // Turns the kernel's static position-independent link into the unsigned
 // Tessera-profile kernel image of Tarwin §7.5 for the architecture's
@@ -30,7 +37,7 @@ while let argument = arguments.next() {
   }
 }
 guard positional.count == 3 else {
-  fail("usage: tarwin-image-link <aarch64|x64|rv64> <input.elf> <output> --train Y.M.W [--tir Y.M.W] [--expiry Y.M.W] [--role <role>]")
+  fail("usage: tarwin-image-link <aarch64|x64|rv64> <input.elf> <output> --train Y.M.W [--tir Y.M.W] [--expiry Y.M.W] [--role <role>] [--landing-pads required [--not-branched <hex>[,<hex>...]]]")
 }
 let architecture: KernelImageArchitecture
 switch positional[0] {
@@ -39,7 +46,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["train", "tir", "expiry", "role"].contains(key) {
+for key in options.keys where !["train", "tir", "expiry", "role", "landing-pads", "not-branched"].contains(key) {
   fail("unknown option --\(key)")
 }
 guard let trainText = options["train"], let train = KernelImageVersion(trainText) else {
@@ -56,11 +63,27 @@ guard
     architecture, buildTrain: train, tirVersion: tir, expiryTrain: expiry)
 else { fail("no baseline target for \(positional[0])") }
 metadata.role = role
+let requireLandingPads: Bool
+switch options["landing-pads"] {
+case nil: requireLandingPads = false
+case "required": requireLandingPads = true
+default: fail("--landing-pads takes required")
+}
+var nonBranchTargets: [UInt64] = []
+if let text = options["not-branched"] {
+  for part in text.split(separator: ",") {
+    guard requireLandingPads, let offset = UInt64(part, radix: 16) else {
+      fail("--not-branched takes hexadecimal image offsets and goes with --landing-pads required")
+    }
+    nonBranchTargets.append(offset)
+  }
+}
 guard let input = FileManager.default.contents(atPath: positional[1]) else {
   fail("cannot read \(positional[1])")
 }
 do {
-  let image = try linkKernelImage(Array(input), architecture: architecture, metadata: metadata)
+  let image = try linkKernelImage(Array(input), architecture: architecture, metadata: metadata,
+    requireLandingPads: requireLandingPads, nonBranchTargets: nonBranchTargets)
   guard FileManager.default.createFile(atPath: positional[2], contents: Data(image.bytes)) else {
     fail("cannot write \(positional[2])")
   }
