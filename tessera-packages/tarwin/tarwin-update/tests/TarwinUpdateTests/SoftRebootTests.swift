@@ -23,6 +23,8 @@ struct ModelRebootPlatform: SoftRebootPlatform {
   var enteredAt: UInt64? = nil
   var quiesceStarted: UInt64 = 0
   let reserved = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 14, alignment: 8)
+  let signatureRoom = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
+  var storedSignature: [UInt8] = []
   let block = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 4096)
 
   func now() -> UInt64 { clock }
@@ -43,11 +45,14 @@ struct ModelRebootPlatform: SoftRebootPlatform {
     }
   }
 
-  mutating func loadBootSet(slot: BootSlot) -> UnsafeRawBufferPointer? {
+  mutating func loadBootSet(slot: BootSlot) -> BootSetObjects? {
     events.append("load \(slot.rawValue)")
     guard !failLoad else { return nil }
     reserved.copyBytes(from: stored)
-    return UnsafeRawBufferPointer(rebasing: reserved[0..<stored.count])
+    signatureRoom.copyBytes(from: storedSignature)
+    return BootSetObjects(
+      archive: UnsafeRawBufferPointer(rebasing: reserved[0..<stored.count]),
+      signature: UnsafeRawBufferPointer(rebasing: signatureRoom[0..<storedSignature.count]))
   }
 
   mutating func unloadBootSet() { events.append("unload") }
@@ -145,6 +150,7 @@ struct RebootWorld {
     slots = world.slots
     slots.writes = 0
     platform.stored = world.bootSets.stored[BootSlot.b.rawValue]!
+    platform.storedSignature = world.bootSets.signatures[BootSlot.b.rawValue]!
   }
 
   mutating func reboot() -> SoftRebootOutcome {
@@ -274,6 +280,7 @@ struct RebootWorld {
       (.bootSetUnavailable, { $0.platform.failLoad = true }),
       (.bootSetCorrupt, { $0.platform.stored[200] ^= 4 }),
       (.bootSetCorrupt, { $0.platform.stored.removeLast() }),
+      (.bootSetCorrupt, { $0.platform.storedSignature[5] ^= 4 }),
       (.bootSetRollback, { $0.authority.floor = 8 }),
       (
         .bootSetSignature,

@@ -58,8 +58,10 @@ public protocol SoftRebootPlatform {
   mutating func waitForApplications(until deadline: UInt64)
 
   // Step 2.
-  /// Load `slot`'s boot set into the memory reserved for soft reboot.
-  mutating func loadBootSet(slot: BootSlot) -> UnsafeRawBufferPointer?
+  /// Load `slot`'s boot set: the archive into the memory reserved for soft
+  /// reboot, its detached signature wherever the platform keeps it until
+  /// the archive has been verified.
+  mutating func loadBootSet(slot: BootSlot) -> BootSetObjects?
   /// Release the reserved copy after an abort.
   mutating func unloadBootSet()
   /// Extend PCR 12 with the boot set's hash and record the event (§6.4.3).
@@ -204,15 +206,19 @@ public func softReboot<A: TrainAuthority, S: ProtectedSlotStore, P: SoftRebootPl
   }
 
   // Step 2: load into reserved memory, verify the copy that will run, measure.
-  guard let bootSet = platform.loadBootSet(slot: target) else {
+  guard let loaded = platform.loadBootSet(slot: target) else {
     return .aborted(.bootSetUnavailable)
   }
+  let bootSet = loaded.archive
   let digest = SHA256.hash(bootSet)
-  guard UInt64(bootSet.count) == manifest.bootSetSize, digest == manifest.bootSetDigest else {
+  guard UInt64(bootSet.count) == manifest.bootSetSize, digest == manifest.bootSetDigest,
+    UInt64(loaded.signature.count) == manifest.bootSetSignatureSize,
+    SHA256.hash(loaded.signature) == manifest.bootSetSignatureDigest
+  else {
     platform.unloadBootSet()
     return .aborted(.bootSetCorrupt)
   }
-  let claims = authority.authenticateBootSet(bootSet)
+  let claims = authority.authenticateBootSet(loaded)
   let error = bootSetError(
     claims != nil, version: claims?.securityVersion ?? 0, floor: authority.securityFloor())
   guard error == 0 else {

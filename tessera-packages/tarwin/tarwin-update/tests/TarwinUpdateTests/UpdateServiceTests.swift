@@ -19,7 +19,7 @@ struct ModelTransport: TrainTransport {
   init(_ fixture: TrainFixture) {
     artifacts = [
       .manifest: fixture.manifest, .signature: fixture.signature, .bootSet: fixture.bootSet,
-      .delta: fixture.delta,
+      .delta: fixture.delta, .bootSetSignature: fixture.bootSetSignature,
     ]
   }
 
@@ -58,7 +58,8 @@ final class Staging {
 
 @Suite struct TrainDownloadTests {
   func stagingSize(_ fixture: TrainFixture) -> Int {
-    trainManifestBytes + trainSignatureCapacity + fixture.bootSet.count + fixture.delta.count
+    trainManifestBytes + trainSignatureCapacity + fixture.bootSet.count
+      + fixture.bootSetSignature.count + fixture.delta.count
   }
 
   @Test func aDownloadStagesExactlyTheSignedArtifacts() {
@@ -157,11 +158,11 @@ final class Staging {
 
   @Test func damagedBytesAreRefusedAndOnlyThatArtifactIsFetchedAgain() {
     let fixture = makeFixture()
-    for artifact in [TrainArtifact.bootSet, .delta] {
+    for artifact in [TrainArtifact.bootSet, .bootSetSignature, .delta] {
       let staging = Staging(stagingSize(fixture))
       var download = TrainDownload(staging: staging.memory)!
       var transport = ModelTransport(fixture)
-      let size = artifact == .bootSet ? fixture.bootSet.count : fixture.delta.count
+      let size = transport.artifacts[artifact]!.count
       transport.damage = (artifact, size / 2, 1)
       #expect(
         download.advance(
@@ -176,8 +177,9 @@ final class Staging {
           chunk: 4096) == .complete)
       #expect(transport.delivered(.manifest) == manifestReads)
       #expect(transport.delivered(artifact) == 2 * size)
-      if artifact == .delta { #expect(transport.delivered(.bootSet) == bootSetReads) }
+      if artifact != .bootSet { #expect(transport.delivered(.bootSet) == bootSetReads) }
       #expect(Array(download.staged(.bootSet)) == fixture.bootSet)
+      #expect(Array(download.staged(.bootSetSignature)) == fixture.bootSetSignature)
       #expect(Array(download.staged(.delta)) == fixture.delta)
     }
   }

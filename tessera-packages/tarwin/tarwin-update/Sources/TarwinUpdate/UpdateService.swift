@@ -13,6 +13,8 @@ public enum TrainArtifact: UInt8, Equatable, Sendable {
   case signature = 1
   case bootSet = 2
   case delta = 3
+  /// The detached signature stored beside the boot set's archive.
+  case bootSetSignature = 4
 }
 
 /// Where a train's bytes come from. The transport is untrusted: everything
@@ -85,8 +87,13 @@ public struct TrainDownload {
     case .signature: return trainManifestBytes..<(trainManifestBytes + signatureSize)
     case .bootSet:
       return bootSetOffset..<(bootSetOffset + Int(manifest?.bootSetSize ?? 0))
-    case .delta:
+    case .bootSetSignature:
       let start = bootSetOffset + Int(manifest?.bootSetSize ?? 0)
+      return start..<(start + Int(manifest?.bootSetSignatureSize ?? 0))
+    case .delta:
+      let start =
+        bootSetOffset + Int(manifest?.bootSetSize ?? 0)
+        + Int(manifest?.bootSetSignatureSize ?? 0)
       return start..<(start + Int(manifest?.deltaSize ?? 0))
     }
   }
@@ -181,7 +188,10 @@ public struct TrainDownload {
         return .refused(.trainNotNewer)
       }
       let room = UInt64(staging.count - bootSetOffset)
-      guard decoded.bootSetSize <= room, decoded.deltaSize <= room - decoded.bootSetSize else {
+      guard decoded.bootSetSize <= room,
+        decoded.bootSetSignatureSize <= room - decoded.bootSetSize,
+        decoded.deltaSize <= room - decoded.bootSetSize - decoded.bootSetSignatureSize
+      else {
         restart()
         return .refused(.stagingTooSmall)
       }
@@ -204,6 +214,21 @@ public struct TrainDownload {
       guard sum.finish() == manifest.bootSetDigest else {
         begin(.bootSet)
         return .refused(.corrupt(.bootSet))
+      }
+      begin(.bootSetSignature)
+    }
+    if artifact == .bootSetSignature {
+      if let stop = fill(
+        &transport, base: region(.bootSetSignature).lowerBound,
+        limit: manifest.bootSetSignatureSize, chunk: chunk, exact: true)
+      {
+        if case .refused = stop { begin(.bootSetSignature) }
+        return stop
+      }
+      let sum = hash
+      guard sum.finish() == manifest.bootSetSignatureDigest else {
+        begin(.bootSetSignature)
+        return .refused(.corrupt(.bootSetSignature))
       }
       begin(.delta)
     }
@@ -255,7 +280,9 @@ public func applyDownloadedTrain<
   guard download.isComplete, let manifest = download.manifest else { return .downloadIncomplete }
   let result = installTrain(
     manifest: download.staged(.manifest), signature: download.staged(.signature),
-    bootSet: download.staged(.bootSet), delta: download.staged(.delta), running: running,
+    bootSet: BootSetObjects(
+      archive: download.staged(.bootSet), signature: download.staged(.bootSetSignature)),
+    delta: download.staged(.delta), running: running,
     authority: authority, drivers: drivers, snapshots: &snapshots, bootSets: &bootSets,
     slots: &slots)
   switch result {

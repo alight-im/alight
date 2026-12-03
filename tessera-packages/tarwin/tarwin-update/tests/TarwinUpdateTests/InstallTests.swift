@@ -39,7 +39,8 @@ import Testing
     let first = TrainManifest(
       window: TrainWindow(first: train(26, 11, 1)), kernelChanged: false, firmwareChanged: false,
       tarbootChanged: false, securityVersion: 1, bootSetSize: m.bootSetSize,
-      bootSetDigest: m.bootSetDigest, kernelDigest: m.kernelDigest,
+      bootSetDigest: m.bootSetDigest, bootSetSignatureSize: m.bootSetSignatureSize,
+      bootSetSignatureDigest: m.bootSetSignatureDigest, kernelDigest: m.kernelDigest,
       systemCallTable: m.systemCallTable, baseRoot: m.baseRoot, targetRoot: m.targetRoot,
       deltaSize: m.deltaSize, deltaDigest: m.deltaDigest)
     #expect(first == nil)
@@ -142,6 +143,7 @@ import Testing
     #expect(world.diskB.stable == fixture.targetImage.replacingAnchors(of: world.diskB.stable))
     #expect(world.diskA.live == fixture.baseImage)
     #expect(world.bootSets.stored[BootSlot.b.rawValue] == fixture.bootSet)
+    #expect(world.bootSets.signatures[BootSlot.b.rawValue] == fixture.bootSetSignature)
     #expect(world.bootSets.stored[BootSlot.a.rawValue] == nil)
 
     // §6.5: the slot boots next, unconfirmed, and the running slot is the fallback.
@@ -183,7 +185,7 @@ import Testing
       (
         .manifestMalformed,
         { f, _ in
-          f.manifest[400] = 1
+          f.manifest[440] = 1
           f.signature = ModelAuthority.sign(f.manifest)
         }
       ),
@@ -191,6 +193,8 @@ import Testing
       (.trainNotNewer, { f, _ in f.running.train = train(40, 1, 1) }),
       (.bootSetCorrupt, { f, _ in f.bootSet[100] ^= 0x80 }),
       (.bootSetCorrupt, { f, _ in f.bootSet.append(0) }),
+      (.bootSetCorrupt, { f, _ in f.bootSetSignature[3] ^= 1 }),
+      (.bootSetCorrupt, { f, _ in f.bootSetSignature.removeLast() }),
       (.bootSetRollback, { _, w in w.authority.floor = 8 }),
       (.deltaCorrupt, { f, _ in f.delta[f.delta.count - 9] ^= 1 }),
       (
@@ -202,6 +206,15 @@ import Testing
         }
       ),
       (
+        // A signature the train names, over some other archive.
+        .bootSetSignature,
+        { f, _ in
+          f.bootSetSignature = ModelAuthority.signBootSet([1, 2, 3])
+          let s = f.bootSetSignature
+          f.remanifest { $0.bootSetSignatureDigest = digest(s) }
+        }
+      ),
+      (
         .bootSetMismatch,
         { f, _ in f.remanifest { $0.securityVersion += 1 } }
       ),
@@ -210,11 +223,7 @@ import Testing
         { f, _ in
           f.bootSet = ModelAuthority.bootSet(
             securityVersion: 7, systemRoot: digest("another system"), body: [1, 2, 3])
-          let b = f.bootSet
-          f.remanifest {
-            $0.bootSetDigest = digest(b)
-            $0.bootSetSize = UInt64(b.count)
-          }
+          f.resignBootSet()
         }
       ),
       (
@@ -299,6 +308,11 @@ import Testing
 
     let (readBack, afterReadBack) = refusal { _, w in w.bootSets.corruptOnWrite = true }
     #expect(readBack == .refused(.bootSetWriteFailed))
+    let (signatureBack, afterSignatureBack) = refusal { _, w in
+      w.bootSets.corruptSignatureOnWrite = true
+    }
+    #expect(signatureBack == .refused(.bootSetWriteFailed))
+    #expect(afterSignatureBack.slots.writes == 0)
     #expect(afterReadBack.slots.writes == 0)
 
     let (arm, afterArm) = refusal { _, w in w.slots.failWrites = true }
