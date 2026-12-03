@@ -87,9 +87,21 @@ function probe_sbi
 1:  li a0, -1
     ret
 
+/* Masks every interrupt and returns the state it found: sstatus.SIE in
+   bit 1 and sie above it. */
 function probe_mask
-    csrci sstatus, 2
-    csrw sie, zero
+    csrrci a0, sstatus, 2
+    andi a0, a0, 2
+    csrrw a1, sie, zero
+    slli a1, a1, 2
+    or a0, a0, a1
+    ret
+
+function probe_unmask
+    srli a1, a0, 2
+    csrw sie, a1
+    andi a0, a0, 2
+    csrs sstatus, a0
     ret
 
 #ifdef PROBE_OLD

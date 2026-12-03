@@ -83,9 +83,15 @@ section_table:
 // EFI_STATUS tarboot_efi_entry(EFI_HANDLE image, EFI_SYSTEM_TABLE *system)
 // Firmware's entry. Applies every R_RISCV_RELATIVE relocation against the
 // address the image was loaded at, turns the floating-point and vector
-// units on for the compiled code, and runs efi_main.
+// units on for the compiled code, and runs efi_main. Firmware that runs
+// with landing pads enforced calls a landing pad (decision BO-079).
+        .balign 4
         .globl  tarboot_efi_entry
 tarboot_efi_entry:
+        .option push
+        .option norvc
+        auipc   zero, 0                 // lpad 0
+        .option pop
         addi    sp, sp, -16
         sd      ra, 8(sp)
         lla     t0, tarboot_image_start
@@ -252,19 +258,21 @@ tarboot_leave_translation:
 // noreturn tarboot_enter_kernel(uint64_t entry, uint64_t tbib, uint64_t hart)
 // Section 6.6: a0 = hart ID, a1 = boot information block, satp = 0,
 // interrupts disabled. The instruction cache is synchronized with the image
-// just written before it is entered.
+// just written before it is entered. The jump is through t1, which is no
+// link register: where landing pads are enforced the hart itself refuses an
+// entry that is not one (decision BO-079).
         .globl  tarboot_enter_kernel
 tarboot_enter_kernel:
         csrw    sie, zero
         csrci   sstatus, 2
         fence.i
-        mv      t0, a0
+        mv      t1, a0
         mv      a0, a2
         li      a2, 0
         li      a3, 0
         li      fp, 0
         li      ra, 0
-        jr      t0
+        jr      t1
 
 // uint32_t tarboot_read32(uint64_t address): one aligned 32-bit load.
         .globl  tarboot_read32

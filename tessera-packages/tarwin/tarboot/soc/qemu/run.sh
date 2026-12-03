@@ -16,6 +16,9 @@
 # variable and anti-rollback counter; `soc_chain.py state` and `update` read
 # and change them between runs through tpm_offline in common.sh).
 #
+# TARBOOT_INTEGRITY=in-force (rv64) has a chain stage switch landing pads and
+# shadow stacks on for supervisor mode before tarboot is entered
+# (integrity-stage.S); otherwise tarboot finds them off and grantable.
 # TARBOOT_DEVELOPER_MODE=1 has the chain declare developer mode.
 # TARBOOT_RECOVERY_KEY=1 has it declare the recovery key combination held.
 #
@@ -115,9 +118,23 @@ rm -f "$work/console" && : > "$work/console"
   rm -f "$work/monitor"
   machine="$machine -monitor unix:$work/monitor,server=on,wait=off"
 }
+# What firmware enters: tarboot, or the stage that enters tarboot.
+entered="-kernel $work/build/tarboot.img"
+case ${TARBOOT_INTEGRITY:-} in
+  '') ;;
+  in-force)
+    [ "$arch" = rv64 ] || { echo "run.sh: TARBOOT_INTEGRITY is for rv64" >&2; exit 2; }
+    tarboot_base=$(at 0x1000000)
+    clang -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mno-relax \
+      -DTARBOOT_BASE="$tarboot_base" -c "$here/integrity-stage.S" -o "$work/integrity-stage.o"
+    ld.lld --image-base 0 -Ttext 0 --oformat binary -o "$work/integrity-stage.img" "$work/integrity-stage.o"
+    entered="-kernel $work/integrity-stage.img
+      -device loader,file=$work/build/tarboot.img,addr=$tarboot_base,force-raw=on" ;;
+  *) echo "run.sh: TARBOOT_INTEGRITY takes in-force" >&2; exit 2 ;;
+esac
 # shellcheck disable=SC2086
 "$qemu" $machine -serial file:"$work/console" \
-  -kernel "$work/build/tarboot.img" -dtb "$work/soc.dtb" $loads \
+  $entered -dtb "$work/soc.dtb" $loads \
   -device loader,file="$work/root.der",addr=$root_base,force-raw=on \
   -device loader,file="$work/revocations",addr=$revocations_base,force-raw=on \
   >"$work/qemu.log" 2>&1 &

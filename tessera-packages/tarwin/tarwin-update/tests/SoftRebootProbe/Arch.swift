@@ -17,7 +17,8 @@ func busyWait(nanoseconds wait: UInt64) {
   @_extern(c, "probe_ticks_hz") func probe_ticks_hz() -> UInt64
   @_extern(c, "probe_table") func probe_table() -> UInt64
   @_extern(c, "probe_secondary_entry") func probe_secondary_entry() -> UInt64
-  @_extern(c, "probe_mask") func probe_mask()
+  @_extern(c, "probe_mask") func probe_mask() -> UInt64
+  @_extern(c, "probe_unmask") func probe_unmask(_ state: UInt64)
   @_extern(c, "tarwin_soft_reboot_clean") func tarwin_soft_reboot_clean(_ start: UInt64, _ end: UInt64)
 
   /// The firmware table the old kernel was booted with: QEMU puts the
@@ -43,6 +44,9 @@ func busyWait(nanoseconds wait: UInt64) {
 
   func startSecondary() -> Bool {
     setState(.secondary, 1)
+    // Also for a processor started again after it was parked.
+    setState(.parkRequest, 0)
+    setState(.secondaryAlive, 0)
     cleanForOtherProcessors(stateAddress, 4096)
     guard probe_smc(0xc400_0003, 1, probe_secondary_entry(), stateAddress) == 0 else { return false }
     let start = nanoseconds()
@@ -65,7 +69,8 @@ func busyWait(nanoseconds wait: UInt64) {
   /// Whether every processor but this one is off through PSCI.
   func secondaryHeld() -> Bool { probe_smc(0xc400_0004, state(.secondary), 0, 0) == 1 }
   func secondaryRunning() -> Bool { probe_smc(0xc400_0004, state(.secondary), 0, 0) == 0 }
-  func maskInterrupts() { probe_mask() }
+  func maskInterruptsSavingState() -> UInt64 { probe_mask() }
+  func restoreInterrupts(_ state: UInt64) { probe_unmask(state) }
   func translationPages() -> UInt64 { 0 }
   func gigabytePages() -> Bool { false }
 
@@ -88,7 +93,8 @@ func busyWait(nanoseconds wait: UInt64) {
   @_extern(c, "probe_gigabyte_pages") func probe_gigabyte_pages() -> UInt64
   @_extern(c, "probe_ap_stub") func probe_ap_stub() -> UInt64
   @_extern(c, "probe_ap_stub_end") func probe_ap_stub_end() -> UInt64
-  @_extern(c, "probe_mask") func probe_mask()
+  @_extern(c, "probe_mask") func probe_mask() -> UInt64
+  @_extern(c, "probe_unmask") func probe_unmask(_ state: UInt64)
 
   /// PVH hands over a start-info structure whose sixth quadword is the RSDP.
   func firmwareTable() -> (rsdp: UInt64, deviceTree: UInt64) {
@@ -152,7 +158,8 @@ func busyWait(nanoseconds wait: UInt64) {
 
   func secondaryHeld() -> Bool { !counterAdvances(within: 50_000_000) }
   func secondaryRunning() -> Bool { counterAdvances() }
-  func maskInterrupts() { probe_mask() }
+  func maskInterruptsSavingState() -> UInt64 { probe_mask() }
+  func restoreInterrupts(_ state: UInt64) { probe_unmask(state) }
   func gigabytePages() -> Bool { probe_gigabyte_pages() != 0 }
   func translationPages() -> UInt64 {
     x64IdentityRootPages(limit: 1 << 32, gigabytePages: gigabytePages()) ?? 0
@@ -185,7 +192,8 @@ func busyWait(nanoseconds wait: UInt64) {
   @_extern(c, "probe_mmu_on") func probe_mmu_on(_ table: UInt64)
   @_extern(c, "probe_table") func probe_table() -> UInt64
   @_extern(c, "probe_secondary_entry") func probe_secondary_entry() -> UInt64
-  @_extern(c, "probe_mask") func probe_mask()
+  @_extern(c, "probe_mask") func probe_mask() -> UInt64
+  @_extern(c, "probe_unmask") func probe_unmask(_ state: UInt64)
 
   func firmwareTable() -> (rsdp: UInt64, deviceTree: UInt64) { (0, probe_evidence(1)) }
 
@@ -205,6 +213,9 @@ func busyWait(nanoseconds wait: UInt64) {
   func startSecondary() -> Bool {
     let other = 1 - state(.bootProcessor)
     setState(.secondary, other)
+    // Also for a processor started again after it was parked.
+    setState(.parkRequest, 0)
+    setState(.secondaryAlive, 0)
     guard probe_sbi(hsm, 0, other, probe_secondary_entry(), stateAddress) == 0 else { return false }
     let start = nanoseconds()
     while state(.secondaryAlive) == 0 {
@@ -224,7 +235,8 @@ func busyWait(nanoseconds wait: UInt64) {
 
   func secondaryHeld() -> Bool { probe_sbi(hsm, 2, state(.secondary), 0, 0) == 1 }
   func secondaryRunning() -> Bool { probe_sbi(hsm, 2, state(.secondary), 0, 0) == 0 }
-  func maskInterrupts() { probe_mask() }
+  func maskInterruptsSavingState() -> UInt64 { probe_mask() }
+  func restoreInterrupts(_ state: UInt64) { probe_unmask(state) }
   func translationPages() -> UInt64 { 0 }
   func gigabytePages() -> Bool { false }
   func cleanForOtherProcessors(_ address: UInt64, _ count: UInt64) {}

@@ -71,6 +71,10 @@ tarboot_write8:
         .section .text.startup, "ax"
         .globl  _start
 _start:
+        .option push
+        .option norvc
+        auipc   zero, 0                 // lpad 0: tarboot's jump expects one where pads are enforced
+        .option pop
         csrr    t0, satp
         csrr    t1, sstatus
         csrw    sie, zero
@@ -135,6 +139,10 @@ boottest_hypervisor_mode:
 3:      lla     t0, 2b
         csrw    sepc, t0
         sret
+
+// void tarboot_supervisor_integrity(uint64_t words[9]): tarboot's own
+// reading of landing pads and shadow stacks in supervisor mode.
+#include "../../rv64/Integrity.S"
 
 // Device register access: one load or store of exactly the stated width.
         .globl  tarboot_read32

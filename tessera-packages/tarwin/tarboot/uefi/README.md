@@ -30,6 +30,8 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   the section 6.6 entry state (HS-mode, firmware's translation dropped
   after ExitBootServices, every other hart stopped as SBI HSM reports it);
   kernel entry with `a0` the boot hart and `a1` the boot information block.
+  The rv64 application carries landing pads like the raw payload, for
+  firmware that runs it with them enforced (decision BO-079).
   No toolchain emits PE32+ for RISC-V: the image is a position-independent
   ELF copied out flat behind a PE32+ header written in `Entry.S`, whose
   entry applies the image's own relocations (decision BO-071).

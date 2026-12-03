@@ -3756,3 +3756,58 @@ struct TcpFlightQueue {
     }
   }
 }
+
+/// A subflow's bound mappings over an `MpMappingRing` whose storage this
+/// owns and grows, for the connection until it takes storage from its
+/// owner.
+struct MpMappingQueue {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: MpMappingRing.storageWords(mappings: 4)!)
+    words.withUnsafeMutableBufferPointer { _ = MpMappingRing(formatting: $0, mappings: 4) }
+  }
+
+  private mutating func withRing<R>(_ body: (MpMappingRing) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(MpMappingRing(attaching: $0)!) }
+  }
+
+  /// The ring for reading only: nothing is written through it.
+  private func reading<R>(_ body: (MpMappingRing) -> R) -> R {
+    words.withUnsafeBufferPointer {
+      body(MpMappingRing(attaching: UnsafeMutableBufferPointer(mutating: $0))!)
+    }
+  }
+
+  var isEmpty: Bool { words[2] == 0 }
+
+  /// False when the mapping starts before the last one ends.
+  mutating func append(_ mapping: MpSubflowMapping) -> Bool {
+    if words[2] == words[0] {
+      let mappings = Int(words[0]) * 2
+      var larger = [UInt64](repeating: 0, count: MpMappingRing.storageWords(mappings: mappings)!)
+      let moved = larger.withUnsafeMutableBufferPointer { room in
+        withRing { $0.move(into: MpMappingRing(formatting: room, mappings: mappings)!) }
+      }
+      precondition(moved, "a ring twice the size holds every mapping")
+      words = larger
+    }
+    return withRing { $0.append(mapping) }
+  }
+
+  func mapping(startingAt sequence: UInt32) -> MpSubflowMapping? {
+    reading { $0.mapping(startingAt: sequence) }
+  }
+  func index(of mapping: MpSubflowMapping) -> Int? { reading { $0.index(of: mapping) } }
+  func continuesMapping(at sequence: UInt32) -> Bool {
+    reading { $0.continuesMapping(at: sequence) }
+  }
+  mutating func shorten(_ index: Int, to length: Int) -> Bool {
+    withRing { $0.shorten(index, to: length) }
+  }
+  mutating func removeAcknowledged(through acknowledged: UInt32) -> [UInt64] {
+    var dropped: [UInt64] = []
+    withRing { ring in _ = ring.removeAcknowledged(through: acknowledged) { dropped.append($0) } }
+    return dropped
+  }
+}
