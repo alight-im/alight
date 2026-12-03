@@ -199,6 +199,21 @@ private func bnez(from: UInt64, to: UInt64) -> UInt32 {
     stackVerdict(functions: indirect, annotations: .init(), stackBytes: 24576)
       == .violations([.indirectCall(function: "i"), .indirectJump(function: "i")]))
 
+  // Calls into code that is no function of the image are charged the stack
+  // the annotation states for them, on top of the caller's own frame.
+  let external = [function("e", at: 0x1000, [0x0004_00e7, 0x0000_8067])]
+  let alone = stackVerdict(functions: external, annotations: .init(), stackBytes: 24576)
+  #expect(alone == .violations([.indirectCall(function: "e")]))
+  let own = stackVerdict(
+    functions: external, annotations: .init(text: "external e 0\n")!, stackBytes: 24576)
+  let charged = stackVerdict(
+    functions: external, annotations: .init(text: "external e 48\n")!, stackBytes: 24576)
+  if case .within(let base) = own, case .within(let more) = charged {
+    #expect(more.maximumDepth == base.maximumDepth + 48)
+  } else {
+    Issue.record("external annotation was not accepted: \(own) \(charged)")
+  }
+
   let outside = [function("o", at: 0x1000, [jal(from: 0x1000, to: 0x9000)])]
   #expect(
     stackVerdict(functions: outside, annotations: .init(), stackBytes: 24576)
@@ -231,6 +246,8 @@ private func bnez(from: UInt64, to: UInt64) -> UInt32 {
   #expect(StackAnnotations(text: "activations a 0\n") == nil)
   #expect(StackAnnotations(text: "calls a\n") == nil)
   #expect(StackAnnotations(text: "exempt a\n") == nil)
+  #expect(StackAnnotations(text: "external a\n") == nil)
+  #expect(StackAnnotations(text: "external a 8\nexternal a 8\n") == nil)
 }
 
 @Test func stackImageRejectsWhatIsNotAnRv64Image() {

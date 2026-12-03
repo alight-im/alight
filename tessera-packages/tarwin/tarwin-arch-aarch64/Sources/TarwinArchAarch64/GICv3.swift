@@ -1083,6 +1083,50 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
       return true
     }
 
+    /// Make the kernel's IPIs (Tarwin §18.3) deliverable to the CPU that owns
+    /// this redistributor: apply `ArmKernelIPIRedistributorPlan` in its
+    /// order, waiting for GICR_CTLR.RWP after the disable as the
+    /// architecture requires, and prove the result by reading it back. Only
+    /// the owning CPU calls this, after its redistributor is awake.
+    /// `registerWritePolls` bounds the wait; false means the write never
+    /// completed or a register did not hold what was written, and no IPI may
+    /// be sent to this CPU.
+    @_semantics("tarwin.context.any")
+    public func installKernelIPIs(policy: ArmGICPseudoNMIPolicy, registerWritePolls: UInt32) -> Bool {
+      let plan = ArmKernelIPIRedistributorPlan(
+        policy: policy, currentGroup: mmioLoad32(sgiBase + ArmKernelIPIRedistributorPlan.group0))
+      var index = 0
+      while let write = plan.write(at: index) {
+        switch write.width {
+        case .byte: mmioStore8(sgiBase + write.offset, UInt8(truncatingIfNeeded: write.value))
+        case .word: mmioStore32(sgiBase + write.offset, write.value)
+        }
+        if index == 0 {
+          var polls = registerWritePolls
+          while read32(.control) & ArmGICRedistributorControl.registerWritePending != 0 {
+            guard polls != 0 else { return false }
+            polls -= 1
+          }
+        }
+        index += 1
+      }
+      mmioSync()
+      let sgis = ArmKernelIPIRedistributorPlan.kernelSGIs
+      guard mmioLoad32(sgiBase + ArmKernelIPIRedistributorPlan.group0) & sgis == sgis,
+        mmioLoad32(sgiBase + ArmKernelIPIRedistributorPlan.enableSet0)
+          & ArmKernelIPIRedistributorPlan.allSGIs == sgis
+      else { return false }
+      var ipi: UInt8 = 0
+      while let kind = ArmKernelIPI(rawValue: ipi) {
+        guard
+          mmioLoad8(sgiBase + ArmKernelIPIRedistributorPlan.priority + UInt64(kind.interruptID))
+            == kind.priority(in: policy)
+        else { return false }
+        ipi += 1
+      }
+      return true
+    }
+
     /// Directly invalidate one physical LPI configuration entry. The caller
     /// must already have proved direct invalidation with
     /// `armGICSupportsDirectLPIInvalidation`, ordered the configuration-table

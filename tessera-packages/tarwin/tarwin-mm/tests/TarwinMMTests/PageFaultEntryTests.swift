@@ -400,3 +400,263 @@ private let userBase = UInt64(1) << 40
   // visits a few more levels.
   #expect(worst.count == 2 && worst[1] < worst[0] * 3)
 }
+
+// MARK: Frame placement for transparent large pages (§13.2, §14.4)
+
+private func largeExtent(_ architecture: MemoryArchitecture) -> (kind: LargePageKind, pages: Int) {
+  let kind: LargePageKind =
+    switch architecture {
+    case .aarch64: .aarch64Contiguous2MiB
+    case .x64: .x64Page2MiB
+    case .rv64: .rv64Page2MiB
+    }
+  let pageSize: UInt64 = architecture == .aarch64 ? 16384 : 4096
+  return (kind, Int(largePageSize(architecture, kind: kind) / pageSize))
+}
+
+@Test(arguments: [MemoryArchitecture.x64, .aarch64, .rv64])
+func faultsIntoAFragmentedPoolStillCompleteALargePage(architecture: MemoryArchitecture) {
+  let (kind, extent) = largeExtent(architecture)
+  let pageSize = architecture == .aarch64 ? 16384 : 4096
+  let world = FaultWorld(
+    architecture: architecture, frames: 8 * extent, objectCount: 2, pageCapacity: 3 * extent)
+  world.run { memory, user, fault in
+    guard let noise = memory.create(kind: .anonymous, pages: 3 * extent),
+      let data = memory.create(kind: .anonymous, pages: 2 * extent),
+      let base = user.map(
+        space: memory, object: data, objectOffset: 0, size: UInt64(2 * extent * pageSize),
+        fixedBase: nil, dynamicBase: userBase, protection: .readWrite, writeRight: true,
+        executeRight: false),
+      base % UInt64(extent * pageSize) == 0
+    else {
+      Issue.record("setup")
+      return
+    }
+    // Another object has been through the pool first and left every other
+    // frame of what it used free, and it keeps allocating between the
+    // faults below.
+    do { let value = memory.commit(noise, pageRange: 0..<(3 * extent)); #expect(value) }
+    for page in stride(from: 0, to: 3 * extent, by: 2) {
+      do { let value = memory.decommit(noise, pageRange: page..<(page + 1)); #expect(value) }
+    }
+    var competitor = 0
+
+    // First extent filled from its last page down, second from its first
+    // page up. Each is one large page once its last hole is filled.
+    for step in 0..<extent {
+      let page = extent - 1 - step
+      let outcome = fault(user, memory, base + UInt64(page * pageSize), .write)
+      do {
+        let competed = memory.commit(noise, pageRange: competitor..<(competitor + 1))
+        #expect(competed)
+        competitor += 2
+      }
+      guard let publication = published(outcome) else {
+        Issue.record("page \(page)")
+        return
+      }
+      if step == extent - 1 {
+        #expect(publication.largePage?.kind == kind && publication.largePage?.base == base)
+      } else {
+        #expect(publication.largePage?.kind != kind)
+      }
+    }
+    let second = base + UInt64(extent * pageSize)
+    var completed: LargePagePromotionProof? = nil
+    for page in 0..<extent {
+      completed = published(fault(user, memory, second + UInt64(page * pageSize), .write))?
+        .largePage
+      if page % 3 == 0 {
+        let competed = memory.commit(noise, pageRange: competitor..<(competitor + 1))
+        #expect(competed)
+        competitor += 2
+      }
+    }
+    #expect(completed?.kind == kind && completed?.base == second)
+
+    // A hole punched in a finished extent and refilled after other
+    // allocations went by makes the extent whole again.
+    do { let value = memory.decommit(data, pageRange: 7..<8); #expect(value) }
+    for _ in 0..<2 {
+      do {
+        let competed = memory.commit(noise, pageRange: competitor..<(competitor + 1))
+        #expect(competed)
+        competitor += 2
+      }
+    }
+    let refilled = published(fault(user, memory, base + UInt64(7 * pageSize), .write))
+    #expect(refilled?.largePage?.kind == kind && refilled?.largePage?.base == base)
+  }
+}
+
+@Test func twoExtentsFilledInTurnsBothBecomeLargePages() {
+  let (kind, extent) = largeExtent(.x64)
+  let world = FaultWorld(
+    architecture: .x64, frames: 4 * extent, objectCount: 2, pageCapacity: extent)
+  world.run { memory, user, fault in
+    guard let first = memory.create(kind: .anonymous, pages: extent),
+      let second = memory.create(kind: .anonymous, pages: extent),
+      let firstBase = user.map(
+        space: memory, object: first, objectOffset: 0, size: UInt64(extent * 4096),
+        fixedBase: nil, dynamicBase: userBase, protection: .readWrite, writeRight: true,
+        executeRight: false),
+      let secondBase = user.map(
+        space: memory, object: second, objectOffset: 0, size: UInt64(extent * 4096),
+        fixedBase: nil, dynamicBase: userBase + (1 << 30), protection: .readWrite,
+        writeRight: true, executeRight: false)
+    else {
+      Issue.record("setup")
+      return
+    }
+    var proofs: [LargePagePromotionProof] = []
+    for page in 0..<extent {
+      for base in [firstBase, secondBase] {
+        if let proof = published(fault(user, memory, base + UInt64(page * 4096), .write))?
+          .largePage
+        {
+          proofs.append(proof)
+        }
+      }
+    }
+    #expect(proofs.map(\.base) == [firstBase, secondBase])
+    #expect(proofs.allSatisfy { $0.kind == kind })
+  }
+}
+
+@Test func framesSetAsideForLargePagesAreGivenUpWhenMemoryRunsOut() {
+  let (_, extent) = largeExtent(.x64)
+  let frames = 2 * extent
+  let world = FaultWorld(
+    architecture: .x64, frames: frames, objectCount: 3, pageCapacity: frames)
+  world.run { memory, user, fault in
+    guard let first = memory.create(kind: .anonymous, pages: extent),
+      let second = memory.create(kind: .anonymous, pages: extent),
+      let filler = memory.create(kind: .anonymous, pages: frames - 2),
+      let firstBase = user.map(
+        space: memory, object: first, objectOffset: 0, size: UInt64(extent * 4096),
+        fixedBase: nil, dynamicBase: userBase, protection: .readWrite, writeRight: true,
+        executeRight: false),
+      let secondBase = user.map(
+        space: memory, object: second, objectOffset: 0, size: UInt64(extent * 4096),
+        fixedBase: nil, dynamicBase: userBase + (1 << 30), protection: .readWrite,
+        writeRight: true, executeRight: false)
+    else {
+      Issue.record("setup")
+      return
+    }
+    // One touched page in each extent sets the rest of both aside, which
+    // is every frame there is. They still count as free memory.
+    #expect(published(fault(user, memory, firstBase, .write)) != nil)
+    #expect(published(fault(user, memory, secondBase + 4096, .write)) != nil)
+    do { let value = memory.largePageReservations().count; #expect(value == 2) }
+    do { let value = memory.largePageReservations().unusedFrames; #expect(value == frames - 2) }
+    do { let value = memory.freeOrdinaryPages(); #expect(value == frames - 2) }
+
+    // An allocation that needs all of it gets all of it.
+    do { let value = memory.commit(filler, pageRange: 0..<(frames - 2)); #expect(value) }
+    do { let value = memory.freeOrdinaryPages(); #expect(value == 0) }
+    do { let value = memory.largePageReservations().count; #expect(value == 0) }
+    #expect(fault(user, memory, firstBase + 4096, .write) == .waitForMemory)
+
+    // Nothing was lost: with every page given back the pool is one free
+    // block again.
+    do { let value = memory.decommit(filler, pageRange: 0..<(frames - 2)); #expect(value) }
+    do { let value = memory.decommit(first, pageRange: 0..<1); #expect(value) }
+    do { let value = memory.decommit(second, pageRange: 1..<2); #expect(value) }
+    do { let value = memory.freeOrdinaryPages(); #expect(value == frames) }
+    do { let value = memory.largestFreeOrdinaryOrder(); #expect(value == frames.trailingZeroBitCount) }
+  }
+}
+
+@Test func anExtentWhoseLastPageIsReleasedReturnsItsFramesWhole() {
+  let (_, extent) = largeExtent(.x64)
+  let world = FaultWorld(
+    architecture: .x64, frames: extent, objectCount: 1, pageCapacity: extent)
+  world.run { memory, user, fault in
+    guard let data = memory.create(kind: .anonymous, pages: extent),
+      let base = user.map(
+        space: memory, object: data, objectOffset: 0, size: UInt64(extent * 4096),
+        fixedBase: nil, dynamicBase: userBase, protection: .readWrite, writeRight: true,
+        executeRight: false)
+    else {
+      Issue.record("setup")
+      return
+    }
+    for page in [3, 200, 4] {
+      #expect(published(fault(user, memory, base + UInt64(page * 4096), .write)) != nil)
+    }
+    do { let value = memory.largePageReservations().count; #expect(value == 1) }
+    do { let value = memory.decommit(data, pageRange: 3..<5); #expect(value) }
+    do { let value = memory.largePageReservations().count; #expect(value == 1) }
+    do { let value = memory.decommit(data, pageRange: 200..<201); #expect(value) }
+    do { let value = memory.largePageReservations().count; #expect(value == 0) }
+    do { let value = memory.freeOrdinaryPages(); #expect(value == extent) }
+    do { let value = memory.largestFreeOrdinaryOrder(); #expect(value == extent.trailingZeroBitCount) }
+  }
+}
+
+@Test func frameAllocationAndReleaseCostFollowsBuddyOrdersNotPoolSize() {
+  // The same churn over pools 32 times apart in size. Each allocation and
+  // release may touch one buddy list per order, and the order count is the
+  // logarithm of the pool, so the per-operation bound grows by five steps
+  // while the pool grows 32-fold; no operation visits the pool itself.
+  for frames in [1 << 10, 1 << 15] {
+    let world = FaultWorld(
+      architecture: .x64, frames: frames, objectCount: 1, pageCapacity: frames)
+    world.run { memory, _, _ in
+      guard let data = memory.create(kind: .anonymous, pages: frames) else {
+        Issue.record("setup")
+        return
+      }
+      let orders = frames.trailingZeroBitCount + 1
+      var worst = 0
+      var visits = 0
+      var operations = 0
+      var broken = 0
+      // Touch pages in a scattered order, release a scattered half, touch
+      // them again.
+      var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+      for _ in 0..<frames {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        let page = Int(state >> 33) % frames
+        if memory.commit(data, pageRange: page..<(page + 1)) {
+          let work = memory.lastFrameWork()
+          worst = max(worst, work.listSteps)
+          visits += work.lookupVisits
+          broken += work.broken
+          operations += 1
+        }
+      }
+      for _ in 0..<(frames / 2) {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        let page = Int(state >> 33) % frames
+        if memory.committedBytes(data, pageRange: page..<(page + 1)) != 0,
+          memory.decommit(data, pageRange: page..<(page + 1))
+        {
+          let work = memory.lastFrameWork()
+          worst = max(worst, work.listSteps)
+          visits += work.lookupVisits
+          broken += work.broken
+          operations += 1
+        }
+      }
+      for _ in 0..<frames {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        let page = Int(state >> 33) % frames
+        if memory.committedBytes(data, pageRange: page..<(page + 1)) == 0,
+          memory.commit(data, pageRange: page..<(page + 1))
+        {
+          let work = memory.lastFrameWork()
+          worst = max(worst, work.listSteps)
+          visits += work.lookupVisits
+          broken += work.broken
+          operations += 1
+        }
+      }
+      #expect(operations > frames)
+      #expect(broken == 0)
+      #expect(worst <= orders + 1)
+      #expect(visits <= 2 * operations)
+    }
+  }
+}
