@@ -11,6 +11,7 @@ public struct X64StartupIPIs: Equatable, Sendable {
   /// `trampolinePhysical` is the 4-KiB-aligned physical entry page executed
   /// in real mode by the target CPU. Its page number must fit the SIPI vector
   /// field; memory above 1 MiB therefore cannot be a classic SIPI trampoline.
+  @_semantics("tarwin.context.any")
   public init?(trampolinePhysical: UInt64, destination: UInt32) {
     guard trampolinePhysical != 0, trampolinePhysical & 4095 == 0,
       trampolinePhysical < 1 << 20
@@ -52,30 +53,39 @@ public enum X64ACPIWakeupMailbox {
   /// The caller publishes that final store with the release ordering required
   /// by its coherent-firmware handoff and polls command becoming zero as the
   /// acknowledgment; cancellation is architecturally impossible.
+  // Invariant: The guard proved the mailbox holds the whole 4096-byte page at
+  // a non-nil base, and every store is at a fixed offset below 16.
+  // `storeBytes` makes no alignment demand. The caller owns the firmware
+  // mailbox mapping.
+  @_semantics("tarwin.context.any")
   public static func encodeWakeRequest(
     into mailbox: UnsafeMutableRawBufferPointer, apicID: UInt32, entryPhysical: UInt64
   ) -> Bool {
     guard mailbox.count >= bytes, let base = mailbox.baseAddress,
       entryPhysical != 0, entryPhysical & 4095 == 0, entryPhysical < 1 << 52
     else { return false }
-    base.storeBytes(of: UInt16(0), toByteOffset: commandOffset, as: UInt16.self)
-    base.storeBytes(of: UInt16(0), toByteOffset: 2, as: UInt16.self)
-    base.storeBytes(of: apicID.littleEndian, toByteOffset: apicIDOffset, as: UInt32.self)
-    base.storeBytes(of: entryPhysical.littleEndian, toByteOffset: wakeupVectorOffset, as: UInt64.self)
-    base.storeBytes(of: commandWake.littleEndian, toByteOffset: commandOffset, as: UInt16.self)
+    unsafe base.storeBytes(of: UInt16(0), toByteOffset: commandOffset, as: UInt16.self)
+    unsafe base.storeBytes(of: UInt16(0), toByteOffset: 2, as: UInt16.self)
+    unsafe base.storeBytes(of: apicID.littleEndian, toByteOffset: apicIDOffset, as: UInt32.self)
+    unsafe base.storeBytes(of: entryPhysical.littleEndian, toByteOffset: wakeupVectorOffset, as: UInt64.self)
+    unsafe base.storeBytes(of: commandWake.littleEndian, toByteOffset: commandOffset, as: UInt16.self)
     return true
   }
 
   /// Decode only the architectural command/state fields for tests and boot
   /// diagnostics. Reserved bytes are intentionally not interpreted.
+  // Invariant: The guard proved the mailbox holds the whole 4096-byte page at
+  // a non-nil base; the three loads are at fixed offsets 0, 4 and 8, and
+  // `loadUnaligned` makes no alignment demand.
+  @_semantics("tarwin.context.any")
   public static func decodeCommandState(
     _ mailbox: UnsafeRawBufferPointer
   ) -> (command: UInt16, apicID: UInt32, entryPhysical: UInt64)? {
     guard mailbox.count >= bytes, let base = mailbox.baseAddress else { return nil }
-    return (
-      UInt16(littleEndian: base.load(fromByteOffset: commandOffset, as: UInt16.self)),
-      UInt32(littleEndian: base.load(fromByteOffset: apicIDOffset, as: UInt32.self)),
-      UInt64(littleEndian: base.load(fromByteOffset: wakeupVectorOffset, as: UInt64.self))
+    return unsafe (
+      UInt16(littleEndian: base.loadUnaligned(fromByteOffset: commandOffset, as: UInt16.self)),
+      UInt32(littleEndian: base.loadUnaligned(fromByteOffset: apicIDOffset, as: UInt32.self)),
+      UInt64(littleEndian: base.loadUnaligned(fromByteOffset: wakeupVectorOffset, as: UInt64.self))
     )
   }
 }
@@ -112,6 +122,7 @@ public enum X64APTrampoline {
   /// shadow token is the final qword of an unused supervisor shadow stack;
   /// the assembly constructs its restore token with WRSS and activates it
   /// before the first indirect jump to kernel composition code.
+  @_semantics("tarwin.context.any")
   public static func valid(
     cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64,
     supervisorCET: UInt64, shadowToken: UInt64, stackTop: UInt64,
@@ -145,6 +156,11 @@ public enum X64APTrampoline {
   /// page, because the template's code, GDT and fixed magic are part of the
   /// handoff. It clears only the startup status. Release ordering with the
   /// INIT-SIPI-SIPI or ACPI mailbox write remains composition-owned.
+  // Invariant: The guard proved the trampoline holds `bytes` bytes at a non-
+  // nil base, and every offset written (4 and the `…Offset` constants, each
+  // at most `bytes - 8`) lies inside it. The caller owns the page and no CPU
+  // is executing it.
+  @_semantics("tarwin.context.any")
   public static func encode(
     into trampoline: UnsafeMutableRawBufferPointer,
     cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64,
@@ -158,10 +174,11 @@ public enum X64APTrampoline {
         stackTop: stackTop, perCPUBase: perCPUBase, entry: entry,
         cpuID: cpuID, la57: la57)
     else { return false }
+    @_semantics("tarwin.context.any")
     func write64(_ value: UInt64, at offset: Int) {
-      base.storeBytes(of: value.littleEndian, toByteOffset: offset, as: UInt64.self)
+      unsafe base.storeBytes(of: value.littleEndian, toByteOffset: offset, as: UInt64.self)
     }
-    base.storeBytes(of: magic.littleEndian, toByteOffset: 4, as: UInt32.self)
+    unsafe base.storeBytes(of: magic.littleEndian, toByteOffset: 4, as: UInt32.self)
     write64(cr0, at: cr0Offset)
     write64(cr3, at: cr3Offset)
     write64(cr4, at: cr4Offset)
@@ -179,6 +196,11 @@ public enum X64APTrampoline {
   /// Decode the complete architectural handoff for tests and boot
   /// diagnostics. The far-jump scratch, GDTR scratch, GDT and template code
   /// are deliberately not interpreted here.
+  // Invariant: The guard proved the trampoline holds `bytes` bytes at a non-
+  // nil base before the first load, and every offset read (4 and the
+  // `…Offset` constants) lies inside it; `loadUnaligned`
+  // makes no alignment demand.
+  @_semantics("tarwin.context.any")
   public static func decode(
     _ trampoline: UnsafeRawBufferPointer
   ) -> (
@@ -187,10 +209,11 @@ public enum X64APTrampoline {
     perCPUBase: UInt64, entry: UInt64, cpuID: UInt64, status: UInt64
   )? {
     guard trampoline.count >= bytes, let base = trampoline.baseAddress,
-      UInt32(littleEndian: base.load(fromByteOffset: 4, as: UInt32.self)) == magic
+      unsafe UInt32(littleEndian: base.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) == magic
     else { return nil }
+    @_semantics("tarwin.context.any")
     func read64(_ offset: Int) -> UInt64 {
-      UInt64(littleEndian: base.load(fromByteOffset: offset, as: UInt64.self))
+      unsafe UInt64(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
     }
     return (
       read64(cr0Offset), read64(cr3Offset), read64(cr4Offset), read64(eferOffset),
@@ -202,12 +225,14 @@ public enum X64APTrampoline {
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_ap_trampoline_address")
+  @_semantics("tarwin.context.any")
   private func apTrampolineAddress() -> UInt64
 
   /// Kernel-image virtual address of the 4 KiB position-independent AP
   /// trampoline template. The boot composer copies exactly `bytes` from here
   /// into the low physical page and publishes the ACPI entry as the copy's
   /// physical base plus `acpiEntryOffset` when using the mailbox mechanism.
+  @_semantics("tarwin.context.any")
   public func x64APTrampolineTemplate() -> (imageVirtualAddress: UInt64, bytes: Int, acpiEntryOffset: UInt64) {
     (apTrampolineAddress(), X64APTrampoline.bytes, X64APTrampoline.acpiEntryOffset)
   }

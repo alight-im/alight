@@ -16,13 +16,16 @@ public struct X64KernelThreadStack: Sendable {
   public let stackPhysical: Range<UInt64>
   public let shadowPhysical: Range<UInt64>
 
+  @_semantics("tarwin.context.any")
   public var stackTop: UInt64 { stack.upperBound }
 
   /// The token location for a first thread. Its following qword is the
   /// thread-entry return continuation consumed by the first context-switch
   /// RET, matching `x64InitialSupervisorShadowStack`.
+  @_semantics("tarwin.context.any")
   public var initialShadowTokenAddress: UInt64 { shadow.upperBound - 16 }
 
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing X64KernelTranslation,
     stackVA: UInt64, stackPA: UInt64,

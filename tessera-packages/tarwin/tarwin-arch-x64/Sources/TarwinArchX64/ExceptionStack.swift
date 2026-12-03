@@ -19,8 +19,10 @@ public struct X64PerCPUExceptionStack: Sendable {
   public let shadow: Range<UInt64>
   public let shadowPhysical: Range<UInt64>
 
+  @_semantics("tarwin.context.any")
   public var stackTop: UInt64 { stack.upperBound }
 
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing X64KernelTranslation,
     controlVA: UInt64, controlPA: UInt64, controlBytes: UInt64,

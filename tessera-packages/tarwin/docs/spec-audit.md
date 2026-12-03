@@ -171,7 +171,8 @@ The goals are measured by section 34.2; see §34.
   statement or an enclosing block up to the function. kcore is compiled with
   strict memory safety, so every unsafe construct in it is written `unsafe`,
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
-  `tarwin-arch-aarch64` and `tarwin-time` are each held to the same rule by
+  `tarwin-arch-aarch64`, `tarwin-arch-x64`, `tarwin-arch-rv64` and
+  `tarwin-time` are each held to the same rule by
   their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
@@ -187,6 +188,11 @@ The goals are measured by section 34.2; see §34.
   name no floating-point or vector register in any instruction and carry no
   unwind tables (rule 4); a fixture compiled without the restriction is
   refused (`kcore/tests/check-kernel-profile.sh`).
+  `tarwin-arch-x64/tests/check-kernel-profile.sh` does the same for x64
+  objects (no SSE or MMX, no red zone: no x87, MMX, SSE, AVX or mask register
+  and no store below the stack pointer, decision AX-046) and
+  `tarwin-arch-rv64/tests/check-kernel-profile.sh` for rv64 objects
+  (`rv64imac`, integer calling convention, decision AR-050).
 - §8.1 rule 3 (`TARWIN-K0001`): contexts are declared with
   `@_semantics("tarwin.context.any")` and `@_semantics("tarwin.context.sleepable")`
   (decision KC-020) and checked on the compiler's SIL by `tarwin-kernel-check`
@@ -199,6 +205,10 @@ The goals are measured by section 34.2; see §34.
   `tarwin-arch-aarch64/tests/check-kernel-profile.sh` holds the aarch64
   package, compiled for Embedded aarch64 together with kcore, to it (assembly
   routines state their context on their Swift declaration, decision AR-044).
+  `tarwin-arch-x64/tests/check-kernel-profile.sh` and
+  `tarwin-arch-rv64/tests/check-kernel-profile.sh` hold the x64 and rv64
+  packages to it the same way, each compiled for its Embedded target
+  together with kcore (decisions AX-046, AR-050).
   `tarwin-time/tests/check-kernel-profile.sh` holds the time package to rules
   1 to 5 as compiled for each of the three ISAs (decision TS-103).
   `tarwin-sync/tests/check-kernel-profile.sh` holds `TarwinSync` to rules 1

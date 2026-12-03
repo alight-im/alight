@@ -6,6 +6,7 @@ public struct RvWiredMSI {
   private let target: UInt32
   private let sources: UInt32
 
+  @_semantics("tarwin.context.any")
   public init?(source: UInt32, sources: UInt32, hartIndex: UInt32, identity: UInt32, identities: UInt32) {
     guard source > 0, source <= sources, sources <= 1023, hartIndex < 1 << 14,
       identities <= 2047, identities & 63 == 63, identity > 0, identity <= identities
@@ -18,6 +19,7 @@ public struct RvWiredMSI {
 
   /// Cold, exclusive domain only: never enable delivery on another owner's
   /// already active sources. Source stays masked until the local file is ready.
+  @_semantics("tarwin.context.any")
   public func installMasked(read: (UInt32) -> UInt32, write: (UInt32, UInt32) -> Void) -> Bool {
     guard let config = RvAPLICRegister.sourceConfigOffset(source: source, sources: sources),
       let dest = RvAPLICRegister.targetOffset(source: source, sources: sources)
@@ -34,13 +36,17 @@ public struct RvWiredMSI {
 
   /// Re-sample an asserted level before enabling; an MSI consumes its APLIC
   /// pending bit. Call after servicing the device or on initial registration.
+  @_semantics("tarwin.context.any")
   public func unmask(write: (UInt32, UInt32) -> Void) {
     write(RvAPLICRegister.clearIPNumber, source)
     write(RvAPLICRegister.setIENumber, source)
   }
 
+  @_semantics("tarwin.context.any")
   public func mask(write: (UInt32, UInt32) -> Void) { write(RvAPLICRegister.clearIENumber, source) }
 
+  @_semantics("tarwin.context.any")
   public var enableSelect: UInt64 { UInt64(RvIMSIC.enableSelect(for: identity) ?? 0) }
+  @_semantics("tarwin.context.any")
   public var enableBit: UInt64 { RvIMSIC.bit(for: identity) ?? 0 }
 }

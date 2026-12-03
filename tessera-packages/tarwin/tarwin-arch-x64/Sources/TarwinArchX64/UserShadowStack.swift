@@ -33,6 +33,7 @@ public enum X64UserCET {
 /// Final 4 KiB user shadow-stack leaf.  Intel requires Write=0 and Dirty=1
 /// for a shadow-stack page.  The page remains user-accessible and executable
 /// is always disabled; only shadow-stack instructions may write it.
+@_semantics("tarwin.context.any")
 public func x64UserShadowStackPage(_ pa: UInt64, paBits: UInt8) -> UInt64 {
   if paBits < 32 || paBits > 52 || pa & 4095 != 0 || pa == 0
     || pa >= UInt64(1) << UInt64(paBits)
@@ -42,6 +43,7 @@ public func x64UserShadowStackPage(_ pa: UInt64, paBits: UInt8) -> UInt64 {
   return pa | 1 | (1 << 2) | (1 << 6) | (UInt64(1) << 63)
 }
 
+@_semantics("tarwin.context.any")
 private func x64UserPageUnmapped(tables: borrowing X64UserTranslation, _ va: UInt64) -> Bool {
   let base2MiB = va & ~(X64LargePageLevel.page2MiB.bytes - 1)
   let base1GiB = va & ~(X64LargePageLevel.page1GiB.bytes - 1)
@@ -57,6 +59,7 @@ private func x64UserPageUnmapped(tables: borrowing X64UserTranslation, _ va: UIn
 public struct X64InitialControlStack {
   public let root, pointer: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing X64UserTranslation, shadow: Range<UInt64>, physical: UInt64,
     stackBytes: UInt64

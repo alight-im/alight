@@ -3,6 +3,7 @@
 /// incorrect fallback.
 public struct X64ExceptionVector: RawRepresentable, Equatable, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
   public static let divideError = X64ExceptionVector(rawValue: 0)
@@ -35,6 +36,7 @@ public struct X64ExceptionVector: RawRepresentable, Equatable, Sendable {
 /// enclave. Unknown classes remain representable for fail-closed dispatch.
 public struct X64ControlProtectionError: RawRepresentable, Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
   public static let nearReturn = X64ControlProtectionError(rawValue: 1)
@@ -43,11 +45,17 @@ public struct X64ControlProtectionError: RawRepresentable, Equatable, Sendable {
   public static let restoreSSP = X64ControlProtectionError(rawValue: 4)
   public static let setSSBSY = X64ControlProtectionError(rawValue: 5)
 
+  @_semantics("tarwin.context.any")
   public var causeClass: UInt64 { rawValue & 0x7fff }
+  @_semantics("tarwin.context.any")
   public var inEnclave: Bool { rawValue & (1 << 15) != 0 }
+  @_semantics("tarwin.context.any")
   public var isKnownCause: Bool { (1...5).contains(causeClass) }
+  @_semantics("tarwin.context.any")
   public var hasReservedOrNewBits: Bool { rawValue & ~UInt64(0xffff) != 0 || !isKnownCause }
+  @_semantics("tarwin.context.any")
   public var isBackwardEdgeViolation: Bool { causeClass == 1 || causeClass == 2 || causeClass == 4 }
+  @_semantics("tarwin.context.any")
   public var isForwardEdgeViolation: Bool { causeClass == 3 }
 }
 
@@ -57,28 +65,39 @@ public struct X64ControlProtectionError: RawRepresentable, Equatable, Sendable {
 public struct X64PageFaultError: RawRepresentable, Equatable, Sendable {
   public let rawValue: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
   /// Bits 0...6 plus SGX bit 15 are the architected page-fault fields in
   /// Tarwin's baseline. Other bits remain visible instead of collapsing the
   /// value into a wrong fault; a dispatcher must reject them as unresolved
   /// architectural evidence.
+  @_semantics("tarwin.context.any")
   public var hasReservedOrNewBits: Bool { rawValue & ~UInt64(0x807f) != 0 }
 
   /// Bit 0 is clear for a non-present translation and set for a protection
   /// violation on a present translation.
+  @_semantics("tarwin.context.any")
   public var protectionViolation: Bool { rawValue & 1 != 0 }
+  @_semantics("tarwin.context.any")
   public var write: Bool { rawValue & 2 != 0 }
+  @_semantics("tarwin.context.any")
   public var userAccess: Bool { rawValue & 4 != 0 }
+  @_semantics("tarwin.context.any")
   public var reservedBitViolation: Bool { rawValue & 8 != 0 }
+  @_semantics("tarwin.context.any")
   public var instructionFetch: Bool { rawValue & 16 != 0 }
+  @_semantics("tarwin.context.any")
   public var protectionKeyViolation: Bool { rawValue & 32 != 0 }
+  @_semantics("tarwin.context.any")
   public var shadowStackAccess: Bool { rawValue & 64 != 0 }
+  @_semantics("tarwin.context.any")
   public var softwareGuardExtension: Bool { rawValue & (1 << 15) != 0 }
 
   /// The user-memory fault kinds the dispatcher may resolve through the VM
   /// layer. Reserved-bit, protection-key, shadow-stack and SGX violations are
   /// security/corruption failures, never demand mappings.
+  @_semantics("tarwin.context.any")
   public var isOrdinaryTranslationFault: Bool {
     !protectionViolation && !reservedBitViolation && !protectionKeyViolation
       && !shadowStackAccess && !softwareGuardExtension && !hasReservedOrNewBits

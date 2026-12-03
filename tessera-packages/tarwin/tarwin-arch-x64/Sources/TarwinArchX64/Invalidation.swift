@@ -17,6 +17,7 @@ public enum X64InvpcidType: UInt64, Equatable, Sendable {
 /// INVLPG operand: the page-aligned canonical linear address. la57 selects
 /// the 57-bit canonical form; anything not sign-extended is not a translation
 /// this walker published.
+@_semantics("tarwin.context.any")
 public func x64InvlpgCanonical(_ va: UInt64, la57: Bool) -> UInt64? {
   if va & 4095 != 0 { return nil }
   let bits: UInt64 = la57 ? 56 : 47
@@ -28,6 +29,7 @@ public func x64InvlpgCanonical(_ va: UInt64, la57: Bool) -> UInt64? {
 
 /// INVPCID descriptor pair {PCID qword, address qword}. Type 0 carries a
 /// canonical page-aligned address; wider types carry none.
+@_semantics("tarwin.context.any")
 public func x64InvpcidDescriptor(
   _ type: X64InvpcidType, pcid: UInt16, va: UInt64, la57: Bool
 ) -> (UInt64, UInt64)? {
@@ -62,6 +64,7 @@ public enum X64InvlpgbStride: UInt32, Equatable, Sendable {
 /// globals, bit 4 restricts to final leaves, and bit 5 includes nested
 /// translations. Bits 6...11 remain zero because they overlap the page-offset
 /// field. TLBSYNC completion and CPU-migration exclusion are composition work.
+@_semantics("tarwin.context.any")
 public func x64InvlpgbOperands(
   va: UInt64, pcid: UInt16, pageCount: UInt16, stride: X64InvlpgbStride,
   matchVirtualAddress: Bool, matchPCID: Bool, includeGlobal: Bool,
@@ -89,11 +92,13 @@ public func x64InvlpgbOperands(
 
 /// All non-global host translations. This is the narrow architectural
 /// equivalent of INVPCID type 3 when broadcast invalidation is available.
+@_semantics("tarwin.context.any")
 public func x64InvlpgbAllNonGlobalOperands() -> (rax: UInt64, rcx: UInt64, rdx: UInt64) {
   (1 << 2, 0, 0)
 }
 
 /// Every host translation including globals.
+@_semantics("tarwin.context.any")
 public func x64InvlpgbAllIncludingGlobalOperands() -> (rax: UInt64, rcx: UInt64, rdx: UInt64) {
   ((1 << 2) | (1 << 3), 0, 0)
 }
@@ -101,6 +106,7 @@ public func x64InvlpgbAllIncludingGlobalOperands() -> (rax: UInt64, rcx: UInt64,
 /// Generation-driven selective invalidation for one published user leaf.
 /// nil while the generation is unchanged or the leaf encoding still matches
 /// the live policy; otherwise the INVLPG operand for exactly the stale page.
+@_semantics("tarwin.context.any")
 public func x64StaleLeafInvalidation(
   leaf: UInt64, va: UInt64, la57: Bool, cachePolicy: MemoryCachePolicy,
   publishedGeneration: UInt64, currentGeneration: UInt64

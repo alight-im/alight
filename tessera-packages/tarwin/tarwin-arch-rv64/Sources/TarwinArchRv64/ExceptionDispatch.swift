@@ -30,6 +30,7 @@ public enum RvExceptionDisposition: Equatable, Sendable {
   case kernelPanic
 }
 
+@_semantics("tarwin.context.any")
 private func rvUserSoftwareCheckKind(_ trapValue: UInt64) -> RvUserExceptionKind {
   let type = RvSoftwareCheckType(rawValue: trapValue)
   if type.isForwardEdgeCFI { return .controlFlow }
@@ -37,6 +38,7 @@ private func rvUserSoftwareCheckKind(_ trapValue: UInt64) -> RvUserExceptionKind
   return .unknown
 }
 
+@_semantics("tarwin.context.any")
 private func rvUserExceptionKind(cause: RvTrapCause, trapValue: UInt64) -> RvUserExceptionKind {
   if cause.isInstructionPageFault { return .instructionAbort }
   if cause.isLoadPageFault || cause.isStorePageFault { return .dataAbort }
@@ -62,6 +64,7 @@ private func rvUserExceptionKind(cause: RvTrapCause, trapValue: UInt64) -> RvUse
 /// mutable global state. `exceptionPC` is the frame's sepc and `trapValue` its
 /// stval. The frame still owns exact registers; this result says which kernel
 /// path may consume them.
+@_semantics("tarwin.context.any")
 public func rvExceptionDisposition(
   cause: RvTrapCause,
   trapValue: UInt64,

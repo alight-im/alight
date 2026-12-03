@@ -19,6 +19,7 @@ public struct X64ProcessorIdentity: Equatable, Sendable {
   /// Decode raw leaf registers. All input bits are representable: this type
   /// is machine evidence, not an admission decision. A vendor mismatch or an
   /// unknown model is security-table business, never a decode failure.
+  @_semantics("tarwin.context.any")
   public init(cpuid0EBX: UInt32, cpuid0ECX: UInt32, cpuid0EDX: UInt32, cpuid1EAX: UInt32) {
     vendorEBX = cpuid0EBX
     vendorECX = cpuid0ECX
@@ -38,12 +39,15 @@ public struct X64ProcessorIdentity: Equatable, Sendable {
   /// leaf 0 in words 0...3 and leaf 1 in words 8...11, each zero-extended in
   /// EAX, EBX, ECX, EDX order. Leaf 1 must be within the leaf-0 maximum;
   /// malformed or truncated evidence is no identity rather than a zero CPU.
+  // Invariant: `words.count >= 12` is checked first in the guard, and only
+  // words 0, 1, 2, 3 and 8 are read.
+  @_semantics("tarwin.context.any")
   public init?(snapshot words: UnsafeBufferPointer<UInt64>) {
-    guard words.count >= 12, words[0] >= 1, words[0] <= UInt64(UInt32.max),
-      words[1] <= UInt64(UInt32.max), words[2] <= UInt64(UInt32.max),
-      words[3] <= UInt64(UInt32.max), words[8] <= UInt64(UInt32.max)
+    guard words.count >= 12, unsafe words[0] >= 1, unsafe words[0] <= UInt64(UInt32.max),
+      unsafe words[1] <= UInt64(UInt32.max), unsafe words[2] <= UInt64(UInt32.max),
+      unsafe words[3] <= UInt64(UInt32.max), unsafe words[8] <= UInt64(UInt32.max)
     else { return nil }
-    self.init(
+    unsafe self.init(
       cpuid0EBX: UInt32(words[1]), cpuid0ECX: UInt32(words[2]),
       cpuid0EDX: UInt32(words[3]), cpuid1EAX: UInt32(words[8]))
   }
@@ -54,16 +58,20 @@ public struct X64ProcessorIdentity: Equatable, Sendable {
   /// The read is two independent leaf queries and cannot be atomic across a
   /// hotplug transition; boot composition serializes CPU admission before the
   /// identity can change.
+  // Invariant: Each row is a local four-word `InlineArray` that lives for the
+  // whole closure, bound to its own element type; `x64ReadCPUID` writes
+  // exactly four words into it, and the indices read are 0...3.
+  @_semantics("tarwin.context.any")
   public func x64ReadProcessorIdentity() -> X64ProcessorIdentity? {
     var leaf0 = InlineArray<4, UInt32>(repeating: 0)
     var leaf1 = InlineArray<4, UInt32>(repeating: 0)
     return withUnsafeMutableBytes(of: &leaf0) { raw0 in
-      let row0 = raw0.bindMemory(to: UInt32.self)
-      guard x64ReadCPUID(leaf: 0, subleaf: 0, into: row0), row0[0] >= 1 else { return nil }
+      let row0 = unsafe raw0.bindMemory(to: UInt32.self)
+      guard unsafe x64ReadCPUID(leaf: 0, subleaf: 0, into: row0), unsafe row0[0] >= 1 else { return nil }
       return withUnsafeMutableBytes(of: &leaf1) { raw1 in
-        let row1 = raw1.bindMemory(to: UInt32.self)
-        guard x64ReadCPUID(leaf: 1, subleaf: 0, into: row1) else { return nil }
-        return X64ProcessorIdentity(
+        let row1 = unsafe raw1.bindMemory(to: UInt32.self)
+        guard unsafe x64ReadCPUID(leaf: 1, subleaf: 0, into: row1) else { return nil }
+        return unsafe X64ProcessorIdentity(
           cpuid0EBX: row0[1], cpuid0ECX: row0[2], cpuid0EDX: row0[3],
           cpuid1EAX: row1[0])
       }

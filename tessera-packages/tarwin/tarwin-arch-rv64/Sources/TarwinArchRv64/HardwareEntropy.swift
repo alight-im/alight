@@ -11,6 +11,7 @@ public enum RvHardwareEntropyRead: Equatable, Sendable {
   case malformed(UInt64)
 }
 
+@_semantics("tarwin.context.any")
 public func rvHardwareEntropyRead(_ raw: UInt64) -> RvHardwareEntropyRead {
   guard raw & 0xffff_ffff_0000_0000 == 0 else { return .malformed(raw) }
   let opst = (raw >> 30) & 3
@@ -25,6 +26,7 @@ public func rvHardwareEntropyRead(_ raw: UInt64) -> RvHardwareEntropyRead {
 }
 
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_rv64_seed_csr") private func readSeedCSR() -> UInt64
 
   /// Perform exactly one Zkr seed-CSR poll and decode its architectural
@@ -33,6 +35,7 @@ public func rvHardwareEntropyRead(_ raw: UInt64) -> RvHardwareEntropyRead {
   /// could make entropy collection an unbounded interrupt-disabled section.
   /// Use requires machine-wide Zkr evidence plus the platform's supervisor
   /// access delegation.
+  @_semantics("tarwin.context.any")
   public func rv64HardwareEntropySample() -> RvHardwareEntropyRead {
     rvHardwareEntropyRead(readSeedCSR())
   }

@@ -17,13 +17,16 @@ public struct RvKernelThreadStack: Sendable {
   public let stackPhysical: Range<UInt64>
   public let shadowPhysical: Range<UInt64>
 
+  @_semantics("tarwin.context.any")
   public var stackTop: UInt64 { stack.upperBound }
 
   /// SSP for a first thread after composition publishes one thread-entry
   /// continuation in the final qword, matching
   /// `rvInitialSupervisorShadowStack`.
+  @_semantics("tarwin.context.any")
   public var initialShadowPointer: UInt64 { shadow.upperBound - 8 }
 
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing RvKernelTranslation,
     stackVA: UInt64, stackPA: UInt64,

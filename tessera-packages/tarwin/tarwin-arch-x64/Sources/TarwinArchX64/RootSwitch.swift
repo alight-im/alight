@@ -3,6 +3,7 @@
 /// no-flush bit; Tarwin never uses the legacy PWT/PCD forms because the
 /// first-level table memory type stays write-back.  PCID allocation and the
 /// shootdown generation protocol remain memory-composition work.
+@_semantics("tarwin.context.any")
 public func x64CR3Value(
   rootPhysical: UInt64, paBits: UInt8, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool
 ) -> UInt64? {
@@ -25,6 +26,7 @@ extension X64FinishedUserRoot {
   /// the kernel upper half required by Tarwin's single-CR3 model, and chooses
   /// noFlush only when the shootdown protocol permits preserving this PCID's
   /// translations across the switch.
+  @_semantics("tarwin.context.any")
   public func cr3Value(pcid: UInt16, pcidEnabled: Bool, noFlush: Bool) -> UInt64? {
     x64CR3Value(
       rootPhysical: physical, paBits: paBits, pcid: pcid, pcidEnabled: pcidEnabled,
@@ -33,12 +35,14 @@ extension X64FinishedUserRoot {
 }
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_write_cr3") private func writeCR3ForRootSwitch(_ value: UInt64)
 
   /// Activate one validated x64 root on this CPU.  Interrupt exclusion,
   /// per-CPU root lifetime, PCID ownership and any required shootdown are
   /// scheduler/memory composition invariants; this primitive performs only
   /// the architectural CR3 write.
+  @_semantics("tarwin.context.any")
   @unsafe public func activateX64UserRoot(
     rootPhysical: UInt64, paBits: UInt8, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool
   ) -> Bool {
@@ -51,10 +55,14 @@ extension X64FinishedUserRoot {
   }
 
   /// Activate a finished root whose physical width travels with the builder.
+  // Invariant: Forwards to the checked `@unsafe` overload with the physical
+  // root and width the finished builder carries; the caller vouches the root
+  // is complete and that the shootdown protocol permits `noFlush`.
+  @_semantics("tarwin.context.any")
   @unsafe public func activateX64UserRoot(
     _ root: borrowing X64FinishedUserRoot, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool
   ) -> Bool {
-    activateX64UserRoot(
+    unsafe activateX64UserRoot(
       rootPhysical: root.physical, paBits: root.paBits, pcid: pcid,
       pcidEnabled: pcidEnabled, noFlush: noFlush)
   }

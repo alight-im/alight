@@ -5,15 +5,20 @@
 public struct RvTrapCause: RawRepresentable, Equatable, Sendable {
   public let rawValue: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
+  @_semantics("tarwin.context.any")
   public var isInterrupt: Bool { rawValue & (UInt64(1) << 63) != 0 }
+  @_semantics("tarwin.context.any")
   public var code: UInt64 { rawValue & ~(UInt64(1) << 63) }
 
+  @_semantics("tarwin.context.any")
   public static func exception(_ code: UInt64) -> RvTrapCause {
     RvTrapCause(rawValue: code & ~(UInt64(1) << 63))
   }
 
+  @_semantics("tarwin.context.any")
   public static func interrupt(_ code: UInt64) -> RvTrapCause {
     RvTrapCause(rawValue: (code & ~(UInt64(1) << 63)) | (UInt64(1) << 63))
   }
@@ -48,20 +53,26 @@ public struct RvTrapCause: RawRepresentable, Equatable, Sendable {
   public static let supervisorGuestExternalInterrupt = RvTrapCause.interrupt(12)
   public static let localCounterOverflowInterrupt = RvTrapCause.interrupt(13)
 
+  @_semantics("tarwin.context.any")
   public var isEnvironmentCallFromUser: Bool {
     !isInterrupt && code == Self.environmentCallFromU.code
   }
 
+  @_semantics("tarwin.context.any")
   public var isPageFault: Bool {
     !isInterrupt && (code == 12 || code == 13 || code == 15)
   }
 
+  @_semantics("tarwin.context.any")
   public var isLoadPageFault: Bool { !isInterrupt && code == 13 }
+  @_semantics("tarwin.context.any")
   public var isStorePageFault: Bool { !isInterrupt && code == 15 }
+  @_semantics("tarwin.context.any")
   public var isInstructionPageFault: Bool { !isInterrupt && code == 12 }
 
   /// Access faults are device/physical-memory failures, never demand-page
   /// resolutions; misaligned faults are user or kernel execution errors.
+  @_semantics("tarwin.context.any")
   public var isAccessFault: Bool {
     !isInterrupt && (code == 1 || code == 5 || code == 7)
   }
@@ -69,6 +80,7 @@ public struct RvTrapCause: RawRepresentable, Equatable, Sendable {
   /// Zicfiss/Zicfilp violations are reported through the software-check
   /// cause with a typed `stval`; the port does not collapse them into ordinary
   /// illegal instructions or memory faults.
+  @_semantics("tarwin.context.any")
   public var isSoftwareCheck: Bool { !isInterrupt && code == 18 }
 }
 
@@ -78,12 +90,16 @@ public struct RvTrapCause: RawRepresentable, Equatable, Sendable {
 /// dispatch can fail closed instead of treating them as either CFI kind.
 public struct RvSoftwareCheckType: RawRepresentable, Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt64) { self.rawValue = rawValue }
 
   public static let forwardEdgeCFI = RvSoftwareCheckType(rawValue: 2)
   public static let backwardEdgeCFI = RvSoftwareCheckType(rawValue: 3)
 
+  @_semantics("tarwin.context.any")
   public var isKnownCFIType: Bool { rawValue == 2 || rawValue == 3 }
+  @_semantics("tarwin.context.any")
   public var isForwardEdgeCFI: Bool { rawValue == 2 }
+  @_semantics("tarwin.context.any")
   public var isBackwardEdgeCFI: Bool { rawValue == 3 }
 }

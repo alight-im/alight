@@ -36,12 +36,14 @@ public enum Rv64Satp {
   /// The satp PPN field is 44 bits of page number, so a page-aligned root
   /// may occupy the architectural 56-bit physical-address space. The mode
   /// itself does not narrow the PPN encoding.
+  @_semantics("tarwin.context.any")
   public static func sv48(rootPhysical: UInt64, asid: UInt16) -> UInt64? {
     guard rootPhysical != 0, rootPhysical & 4095 == 0, rootPhysical < UInt64(1) << 56
     else { return nil }
     return (modeSv48 << 60) | (UInt64(asid) << 44) | (rootPhysical >> 12)
   }
 
+  @_semantics("tarwin.context.any")
   public static func sv57(rootPhysical: UInt64, asid: UInt16) -> UInt64? {
     guard rootPhysical != 0, rootPhysical & 4095 == 0, rootPhysical < UInt64(1) << 56
     else { return nil }
@@ -51,6 +53,7 @@ public enum Rv64Satp {
 
 /// Zicfiss/Zicfilp are mandatory. There is no valid optional fallback; these
 /// predicates validate only topology inputs before machine-specific enablement.
+@_semantics("tarwin.context.any")
 public func rvUserShadowStackBytes(stackBytes: UInt64) -> UInt64? {
   guard stackBytes >= 4096, stackBytes <= UInt64(1) << 47 else { return nil }
   let minimum = max(UInt64(16_384), stackBytes / 8)
@@ -63,11 +66,13 @@ public func rvUserShadowStackBytes(stackBytes: UInt64) -> UInt64? {
 /// ABI work. The Zicfilp encoding is the otherwise nonsensical AUIPC form
 /// with destination x0: bits 31...12 carry the label, bits 11...7 are zero
 /// and bits 6...0 are the AUIPC opcode 0x17.
+@_semantics("tarwin.context.any")
 public func rvLandingPadImmediateValid(_ immediate: UInt32) -> Bool { immediate < (1 << 20) }
 
 /// Serialize one LPAD instruction. Keeping this as one exact control-format
 /// encoder prevents a nonzero user label from being truncated into the wrong
 /// architectural label by a composition-specific bit splice.
+@_semantics("tarwin.context.any")
 public func rvLandingPadInstruction(_ immediate: UInt32) -> UInt32? {
   guard rvLandingPadImmediateValid(immediate) else { return nil }
   return (immediate << 12) | 0x17
@@ -75,6 +80,7 @@ public func rvLandingPadInstruction(_ immediate: UInt32) -> UInt32? {
 
 /// Decode one exact LPAD instruction. AUIPC forms with a nonzero destination
 /// register remain ordinary AUIPC instructions, never landing pads.
+@_semantics("tarwin.context.any")
 public func rvLandingPadImmediate(of instruction: UInt32) -> UInt32? {
   guard instruction & 0xfff == 0x17 else { return nil }
   return instruction >> 12
@@ -83,6 +89,7 @@ public func rvLandingPadImmediate(of instruction: UInt32) -> UInt32? {
 /// Whether an stvec base is a direct-mode kernel entry address in the active
 /// translation mode. rv64 kernel text is upper-half; the boundary is Sv48 or
 /// Sv57 specific, never the lower Sv39 boundary used by some other kernels.
+@_semantics("tarwin.context.any")
 public func rvTrapVectorValid(_ address: UInt64, sv57: Bool) -> Bool {
   address != 0 && address & 3 == 0 && rvCanonicalKernelAddress(address, sv57: sv57)
 }

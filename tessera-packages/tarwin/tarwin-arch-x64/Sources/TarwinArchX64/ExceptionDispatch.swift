@@ -37,6 +37,7 @@ public enum X64ExceptionDisposition: Equatable, Sendable {
   case kernelPanic
 }
 
+@_semantics("tarwin.context.any")
 private func x64UserPageFaultKind(error rawError: UInt64) -> X64UserExceptionKind {
   let error = X64PageFaultError(rawValue: rawError)
   if error.shadowStackAccess { return .shadowStack }
@@ -45,6 +46,7 @@ private func x64UserPageFaultKind(error rawError: UInt64) -> X64UserExceptionKin
   return error.instructionFetch ? .instructionAbort : .dataAbort
 }
 
+@_semantics("tarwin.context.any")
 private func x64UserControlProtectionKind(error rawError: UInt64) -> X64UserExceptionKind {
   let error = X64ControlProtectionError(rawValue: rawError)
   guard !error.hasReservedOrNewBits else { return .unknown }
@@ -58,6 +60,7 @@ private func x64UserControlProtectionKind(error rawError: UInt64) -> X64UserExce
   return .unknown
 }
 
+@_semantics("tarwin.context.any")
 private func x64LowerUserExceptionKind(
   vector: X64ExceptionVector,
   errorCode: UInt64
@@ -96,6 +99,7 @@ private func x64LowerUserExceptionKind(
 /// for a user #NM; pass zero when XFD is absent or the vector is not #NM.
 /// The frame still owns exact registers and error state; this result says
 /// which kernel path may consume them.
+@_semantics("tarwin.context.any")
 public func x64ExceptionDisposition(
   vector rawVector: UInt64,
   errorCode: UInt64,
