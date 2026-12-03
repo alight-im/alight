@@ -184,7 +184,7 @@ public func deviceTreeIdleStates<Tree: ByteSource>(
 /// The kernel's index of a hardware identifier at or after `start`. The
 /// expected CPU is checked first, so trees in kernel order cost one compare
 /// per CPU.
-private func kernelIndex(
+func kernelIndex(
   of id: UInt64, in hardwareIDs: UnsafeBufferPointer<UInt64>, from start: Int
 ) -> Int? {
   var index = start

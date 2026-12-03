@@ -60,6 +60,7 @@ let package = Package(
         "TarwinPower",
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
       ]),
     .target(
       name: "TarwinPowerHosted",

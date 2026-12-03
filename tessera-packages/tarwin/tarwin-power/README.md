@@ -76,6 +76,27 @@ measurements. Run
 `SWIFTC=swiftc sh check-energy-profile.sh` for the nonallocating three-ISA
 object check.
 
+### CPU energy model from firmware (§26.5, §12.7)
+
+On a devicetree machine `deviceTreeOperatingPoints` (product
+`TarwinPowerFirmware`) reads every `operating-points-v2` table and each CPU's
+`operating-points-v2`, `dynamic-power-coefficient` and `capacity-dmips-mhz`
+into pinned storage: the tables with their points ascending in frequency,
+one `DeviceTreeCPUOperatingPoints` per kernel CPU, and the `energyPoints` and
+`energyRanges` that `CPUEnergyModelSet` takes as they are (PW-072). A point's
+power is its `opp-microwatt`, otherwise coefficient × V² × f; a point with
+neither is left out of the model, so time at its frequency is unmodelled
+(PW-073). Malformed tables refuse the read with a
+`DeviceTreeOperatingPointFailure` (PW-074). For the scheduler,
+`firmwareCapacity` gives each CPU's capacity evidence and
+`deviceTreeSchedulerPowerStates` its firmware power states (PW-075). ACPI
+machines have no decoder for `_CPC` or `_PSS` yet: there the model is still
+filled by the board. Run
+`swift test --filter DeviceTreeOperatingPointTests` (encoded trees checked
+against `CPUEnergyModelSet`, tarwin-sched's dynamic-power formula and its
+capacity and frequency model builders, and the read measured on 16 and 4,096
+CPUs) and `SWIFTC=swiftc sh check-firmware-profile.sh`.
+
 ### CPU idle states (§26.1, §12.7)
 
 `CPUIdleStateSet` holds every CPU's idle states over caller-pinned tables, in
