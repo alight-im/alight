@@ -482,30 +482,72 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
     return true
   }
 
-  /// Release the tables on the way to `address` that hold nothing any
-  /// more, from the last level up, stopping at the first that still holds
-  /// an entry.
-  private mutating func prune<Memory: TranslationTableMemory & ~Copyable>(
-    _ memory: inout Memory, _ address: UInt64
+  /// Release every table the removal of `[base, base + size)` left empty.
+  /// The descent is depth-first and iterative (section 8.1 rule 5): the
+  /// fixed arrays hold one position per radix level. A subtree wholly inside
+  /// the removed range cannot hold a live leaf any more, so it is cut off at
+  /// its top and released in one pass. Boundary subtrees are examined after
+  /// their children; one whose remaining entries were all inside the range
+  /// is then empty even though part of its span was never mapped.
+  private mutating func pruneRange<Memory: TranslationTableMemory & ~Copyable>(
+    _ memory: inout Memory, base: UInt64, size: UInt64
   ) -> Bool {
-    var depth = 1
-    while depth <= rootDepth {
-      guard let found = walk(&memory, address, floor: depth) else { return false }
-      // A leaf here or above keeps every table above it.
-      if found.kind == .leaf { return true }
-      if found.depth == depth && found.kind == .table {
-        let child = format.tablePhysical(found.entry)
-        guard tableIsEmpty(&memory, child) else { return true }
-        let size = span(depth: depth)
-        guard store(&memory, found.table, index(address, depth: depth), depth, 0) else {
-          return false
-        }
-        memory.invalidate(base: address & ~(size - 1), size: size, tables: true)
+    let end = base + size
+    var tables = InlineArray<5, UInt64>(repeating: 0)
+    var bases = InlineArray<5, UInt64>(repeating: 0)
+    var next = InlineArray<5, Int>(repeating: 0)
+    var depth = rootDepth
+    tables[depth] = root
+    while true {
+      let count = depth == rootDepth ? rootEntries : entries
+      if next[depth] == count {
+        if depth == rootDepth { return true }
+        let child = tables[depth]
+        let childBase = bases[depth]
+        let childSpan = span(depth: depth + 1)
+        depth += 1
+        guard tableIsEmpty(&memory, child) else { continue }
+        guard store(&memory, tables[depth], next[depth] - 1, depth, 0) else { return false }
+        memory.invalidate(base: childBase, size: childSpan, tables: true)
         release(&memory, child)
+        continue
       }
-      depth += 1
+
+      let position = next[depth]
+      next[depth] += 1
+      let extent = span(depth: depth)
+      let entryBase = bases[depth] + UInt64(position) * extent
+      let entryEnd = entryBase + extent
+      if entryEnd <= base || entryBase >= end { continue }
+      let entry = load(&memory, tables[depth], position)
+      guard let kind = format.kind(entry, depth: depth) else { return false }
+      guard kind == .table else { continue }
+      guard depth > 0 else { return false }
+      let child = format.tablePhysical(entry)
+      if entryBase >= base && entryEnd <= end {
+        // Removal has already broken every leaf below this entry. Cut the
+        // subtree off before invalidating it, then release the frames with
+        // no second descent from the root.
+        guard store(&memory, tables[depth], position, depth, 0) else { return false }
+        memory.invalidate(base: entryBase, size: extent, tables: true)
+        guard releaseSubtree(&memory, table: child, depth: depth - 1) else { return false }
+        continue
+      }
+      if depth == 1 {
+        // A last-level table has no child structure to inspect. It survives
+        // only while one of its leaf entries outside the removed range is
+        // still present.
+        guard tableIsEmpty(&memory, child) else { continue }
+        guard store(&memory, tables[depth], position, depth, 0) else { return false }
+        memory.invalidate(base: entryBase, size: extent, tables: true)
+        release(&memory, child)
+        continue
+      }
+      depth -= 1
+      tables[depth] = child
+      bases[depth] = entryBase
+      next[depth] = 0
     }
-    return true
   }
 
   private enum RangeEdit {
@@ -526,7 +568,7 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
   ) -> TranslationEditResult {
     let result = edit(.remove, base: base, size: size, memory: &memory)
     guard result == .done else { return result }
-    guard prune(&memory, base), prune(&memory, base + size - pageSize) else { return .refused }
+    guard pruneRange(&memory, base: base, size: size) else { return .refused }
     return result
   }
 
@@ -670,54 +712,6 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
     }
     if staleEnd != 0 {
       memory.invalidate(base: staleBase, size: staleEnd - staleBase, tables: false)
-    }
-    if operation == .remove && (outcome == .done || outcome == .unchanged) {
-      // Whole tables inside the range hold nothing now: detach each from
-      // its parent, invalidate the walk caches, then release it.
-      let detached = detachEmptied(&memory, base: base, end: end)
-      if detached == .refused { return .refused }
-      if detached == .done { outcome = .done }
-    }
-    return outcome
-  }
-
-  /// After the leaves of `[base, end)` are gone: every table whose whole
-  /// extent lies inside the range is detached and released with what is
-  /// below it.
-  private mutating func detachEmptied<Memory: TranslationTableMemory & ~Copyable>(
-    _ memory: inout Memory, base: UInt64, end: UInt64
-  ) -> TranslationEditResult {
-    var outcome = TranslationEditResult.unchanged
-    var address = base
-    while address < end {
-      // The highest entry that starts at `address` and ends inside the range.
-      var depth = rootDepth
-      while depth > 0 {
-        let extent = span(depth: depth)
-        if address & (extent - 1) == 0 && end - address >= extent { break }
-        depth -= 1
-      }
-      if depth == 0 {
-        // No table lies wholly inside the range from here to the next
-        // boundary of a last-level table.
-        let extent = span(depth: 1)
-        let next = (address & ~(extent - 1)) + extent
-        address = next < end ? next : end
-        continue
-      }
-      guard let found = walk(&memory, address, floor: depth) else { return .refused }
-      let extent = span(depth: found.depth)
-      if found.kind == .table {
-        guard store(&memory, found.table, index(address, depth: found.depth), found.depth, 0)
-        else { return .refused }
-        memory.invalidate(base: address, size: extent, tables: true)
-        guard
-          releaseSubtree(
-            &memory, table: format.tablePhysical(found.entry), depth: found.depth - 1)
-        else { return .refused }
-        outcome = .done
-      }
-      address = (address & ~(extent - 1)) + extent
     }
     return outcome
   }
