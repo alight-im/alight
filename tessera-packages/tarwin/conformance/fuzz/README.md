@@ -13,6 +13,8 @@ public products of the packages it tests.
 | `filesystem` | Volume protocol records and entries, TRFS volumes on tampered and failing media, ustar archives, FAT volumes, exFAT boot regions | `trfs` | Accepted records re-encode to their input and never carry a zero identity, a wrapping range or an unsafe name; a TRFS volume mounted against its expected root answers exactly as the untampered volume or fails, and takes no writes; a read-only volume finds every entry it lists, keeps sizes inside the medium and never reads past the end of a file |
 | `hypervisor` | The section 23.3 machine calls, x64 port I/O and nested-fault exits, AArch64 data aborts, RISC-V guest page faults, hypercall syndromes, guest ranges and machine configurations | `tarwin-hv` | An operation runs only on the object its handle names, with the right it needs, after its arguments passed, and with exactly those arguments; a refused or failed call leaves the caller's memory untouched and publishes no handle; a successful one writes exactly its result; a decoded exit matches the trap state, never reports an unregistered address as MMIO, and never fetches outside the faulting instruction |
 | `ring-peer` | The kernel end of an Appendix A.4 ring while the other side rewrites the header, cursors, idle words and records between kernel steps; a port's submission drain; submission record framing | `tarwin-ipc` | The kernel attaches only to a sound, unused ring; every step is the one the format gives for the peer cursor it read; a peer caught once never transfers again; a record read equals the slot's bytes; the kernel writes only its own cursor, idle word and record slot; a drain stays within its budget and offers a refused record again unchanged |
+| `hardening` | Raw page-table words offered to the gated writer on the three architectures against physical memory of known roles; gate passes whose alias, validation and store fail; rights, entitlement and code-signing state updates; user copies with arbitrary ranges and a copy from inside the copy; per-CPU boot hardening evidence | `tarwin-security` | A stored entry, read as the processor reads it, never makes memory writable and executable, a code page writable, kernel memory reachable from user mode, unsigned memory executable, or a table pointer leave protected page-table memory; the store happens only with interrupts masked and the alias open, and a failed close ends all later writes; protected rights only narrow; the kernel touches user memory only inside both ranges and inside the access window, once; boot is complete only when every CPU has every section 25.2 row |
+| `panic` | Panic cause bytes; frame chains on corrupted stacks; the per-CPU capture area with CPU numbers and offsets outside its geometry; firmware watchdog action tables and the register accesses they cause; recovery sessions; the panic sequence on a machine whose CPUs, clock and panic path fail | `tarwin-panic` | An accepted cause is canonical and checksummed; a backtrace reads only aligned words inside the stacks, upward, crossing to the interrupted stack at most once, and ends; nothing is written outside the capture area and an unpublished slot is never read as captured; a refused table touches no register and an accepted one touches only the registers it names, within their fields, with a countdown no shorter than asked; a slot is reset only for a valid boot set, erase needs the credential and runs in order; a panic masks first, stops the others, writes one record under the first cause, then resets, with every wait bounded |
 
 ## Running
 
@@ -42,4 +44,15 @@ violated property with `require`. Seeds must include inputs the kernel
 accepts, so mutation starts inside the format rather than at its first check.
 Register the target in `Sources/FuzzTargets/Targets.swift`.
 
-Design choices are FZ-001 to FZ-005 in `tarwin/docs/decisions.md`.
+## Open findings
+
+A defect the harness finds in a package it does not own stays a failure of
+`tarwin-fuzz` and of that target's health until the package is fixed. The
+target's test lists it as a known issue, so every other property stays
+enforced and the test fails again once the defect is gone.
+
+| Target | Failure | Defect | Replay |
+| --- | --- | --- | --- |
+| `panic` | `watchdog-range-overflows` | `ChipsetWatchdog.make` accepts a table whose timer period times its maximum count exceeds 64 bits of nanoseconds; `maximumTimeoutNanoseconds`, which `WatchdogServicer.init` reads, then overflows and traps | the seed built in `watchdogSeeds()` with period and maximum `0xffffffff` |
+
+Design choices are FZ-001 to FZ-011 in `tarwin/docs/decisions.md`.
