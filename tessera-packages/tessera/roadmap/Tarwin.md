@@ -442,6 +442,7 @@ The kernel reads and writes user memory only through copy routines that use unpr
 | Uncontended synchronization | `Sync.wait32`/`wake` only enter the kernel when a thread must sleep or be woken |
 | GPU submission | User-mode queues (Ember.md section 29.4) |
 | Driver I/O | Rings (section 19.5) and doorbells (section 22.3) |
+| Random | The virtual-machine generation, published on a read-only kernel page mapped into every process; LibTessera reads it before each draw from a per-thread generator and enters the kernel only to seed one (section 31) |
 
 ### 10.5 Port rings
 
@@ -1282,7 +1283,7 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | Device streams (section 16) | `Stream` objects: kernel-mediated rings between the service or driver producing the stream and the client, with rights and `OVERRUN` signaling enforced by the kernel |
 | GPU devices, buffers and fences (section 17) | LibTessera has none; they are DeviceKit's. Tarwin's part is below DeviceKit: GPU memory, `Fence` objects backing DeviceKit timeline tokens, and doorbells (section 22) |
 | Power and thermal (section 18) | `WakeLock` objects, thermal and power state (section 26) |
-| Random (section 19) | A kernel ChaCha20 generator seeded from the hardware source and the boot seed and reseeded continuously; LibTessera keeps per-thread generators seeded from it and reseeds them when the kernel reports a virtual-machine generation change (snapshot restore) |
+| Random (section 19) | A kernel ChaCha20 generator seeded from the hardware source and the boot seed and reseeded continuously; LibTessera keeps per-thread generators seeded from it and reseeds them when the kernel reports a virtual-machine generation change (snapshot restore) through the page of section 10.4 |
 | Diagnostics (section 20) | Logging, tracing and crash reporting (section 28) |
 
 ---
@@ -1542,4 +1543,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-039 | Section 15.2 covers `Sync.requeue` with the other wait-on-address calls: a moved waiter leaves the donation it made through the word it left, and a 32-bit waiter donates to the owner the target word names, read once at the move | LibTessera defines four wait-on-address calls and section 31 has Tarwin implement every one, but section 15.2 named three and did not say what priority inheritance does when a waiter changes words; without the rule a requeued waiter either keeps boosting a thread it no longer waits for or never boosts the holder of the lock it now waits for |
 | TW-040 | `Watch` objects are kernel objects of sections 20.4 and 20.5 with `Node` and `File`: a watch is made from a `Node` handle under its rights and reports nothing outside that node or, where the handle allows traversal, its subtree | Section 31 sends the Namespace domain's `Node`, `File` and `Watch` objects to section 20.4, LibTessera defines `Node.watch` and `Watch.read`, and Appendix A.5 gives file-system servers a `watch` operation, but sections 20.4 and 20.5 named only `Node` and `File`, so the capability rule that confines name resolution to a `Node` did not reach the notifications made from it |
 | TW-041 | A block device has one ring pair (section 19.5, Appendix A.4) per hardware queue, requests one way and completions the other; section 19.5 refers to section 20.1 for the block layer's rings | Section 20.1 said "block rings, one per hardware queue" while section 19.5 gives every kernel subsystem "one ring pair per hardware queue" and Appendix A.4 defines a pair as a request ring and a completion ring in one Memory object; read alone, section 20.1 gave a queue one ring and no path for completions. Section 19.5 sent the reader to section 20.2, which is the scheduling rule and names no ring |
+| TW-042 | The kernel reports a virtual-machine generation change by publishing the generation on a read-only page mapped into every process (section 10.4, a LibTessera shared page of Appendix A.2); a per-thread generator is seeded by a system call and checked against the page before each draw | Section 31 had LibTessera reseed its per-thread generators "when the kernel reports a virtual-machine generation change" and named no way for the kernel to report one, and section 10.4 listed no such path. A report that arrives as a signal or a message leaves a window in which two restored copies draw the same bytes, so the generators can only be guarded by a value read at each draw, which is what `tarwin-security` and LibTessera's random backend implement |
 
