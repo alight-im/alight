@@ -1965,3 +1965,144 @@ public struct RouterDiscovery {
     }
   }
 }
+
+// MARK: - Group membership (array form of GroupMembership.swift)
+
+/// `GroupMembershipTable` holding its own words, with array addresses and
+/// packets. It grows when every group slot is taken, so a join is refused
+/// only for an address that is not a group of the family.
+public struct GroupMembership {
+  public enum Message: Equatable {
+    /// A complete report packet the interface must transmit. `group` is the
+    /// first group the packet reports.
+    case report(group: [UInt8], packet: [UInt8])
+    /// A complete packet saying the host stopped listening to `group`.
+    case leave(group: [UInt8], packet: [UInt8])
+  }
+  public typealias Version = GroupVersion
+  private var words: [UInt64]
+  private let family: IpFamily
+  private let seed = UInt64.random(in: 0...UInt64.max)
+  private static let sources = 1024
+
+  public init?(family: IpFamily, source: [UInt8]) {
+    guard let address = NetAddress(source), address.family == family,
+      let needed = GroupMembershipTable.storageWords(capacity: 16, sources: Self.sources)
+    else { return nil }
+    var words = [UInt64](repeating: 0, count: needed)
+    let seed = seed
+    let formatted = words.withUnsafeMutableBufferPointer {
+      GroupMembershipTable(
+        formatting: $0, family: family, source: address, capacity: 16, sources: Self.sources,
+        seed: seed) != nil
+    }
+    guard formatted else { return nil }
+    self.words = words
+    self.family = family
+  }
+  private mutating func withTable<R>(_ body: (GroupMembershipTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(GroupMembershipTable(attaching: $0)!) }
+  }
+  /// Attach for an operation that only reads, without copying the words.
+  private func read<R>(_ body: (GroupMembershipTable) -> R) -> R {
+    words.withUnsafeBufferPointer {
+      body(GroupMembershipTable(attaching: UnsafeMutableBufferPointer(mutating: $0))!)
+    }
+  }
+  /// Run one operation with a packet buffer, gathering what it emits.
+  private mutating func emitting(
+    _ body: (
+      GroupMembershipTable, UnsafeMutableRawBufferPointer,
+      (GroupMessage, NetAddress, PacketBytes) -> Void
+    ) -> Void
+  ) -> [Message] {
+    var out: [Message] = []
+    var scratch = [UInt8](repeating: 0, count: GroupMembershipTable.packetBytes(family))
+    withTable { table in
+      scratch.withUnsafeMutableBytes { buffer in
+        body(table, buffer) { kind, group, packet in
+          let bytes = (0..<packet.count).map { packet[$0] }
+          out.append(
+            kind == .report
+              ? .report(group: group.bytes, packet: bytes)
+              : .leave(group: group.bytes, packet: bytes))
+        }
+      }
+    }
+    return out
+  }
+  /// Interface source address: primary IPv4 or link-local IPv6.
+  public var source: [UInt8] { read { $0.source.bytes } }
+  /// Joined group addresses, in join order.
+  public var membership: [[UInt8]] {
+    var groups: [[UInt8]] = []
+    read { $0.forEachGroup { groups.append($0.bytes) } }
+    return groups
+  }
+  public var isEmpty: Bool { read { $0.isEmpty } }
+  public func isIdle(at now: UInt64) -> Bool { read { $0.isIdle(at: now) } }
+  public func version(at now: UInt64) -> Version { read { $0.version(at: now) } }
+  public var robustness: Int { read { $0.robustness } }
+  public var nextDeadline: UInt64? { read { $0.nextDeadline } }
+  @discardableResult
+  public mutating func setSource(_ address: [UInt8]) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return withTable { $0.setSource(address) }
+  }
+  /// Double the group slots and move the table into the new words.
+  private mutating func grow() {
+    let capacity = withTable { $0.capacity } * 2
+    var larger = [UInt64](
+      repeating: 0,
+      count: GroupMembershipTable.storageWords(capacity: capacity, sources: Self.sources)!)
+    let source = withTable { $0.source }
+    let seed = seed
+    let family = family
+    withTable { table in
+      larger.withUnsafeMutableBufferPointer {
+        let other = GroupMembershipTable(
+          formatting: $0, family: family, source: source, capacity: capacity,
+          sources: Self.sources, seed: seed)!
+        precondition(table.move(into: other))
+      }
+    }
+    words = larger
+  }
+  public mutating func join(
+    _ group: [UInt8], at now: UInt64, random: (UInt64) -> UInt64
+  ) -> [Message] {
+    guard let address = NetAddress(group) else { return [] }
+    var full = false
+    let out = emitting { table, scratch, emit in
+      full = table.join(address, at: now, scratch: scratch, random: random, emit: emit) == .full
+    }
+    guard full else { return out }
+    grow()
+    return emitting { table, scratch, emit in
+      table.join(address, at: now, scratch: scratch, random: random, emit: emit)
+    }
+  }
+  public mutating func leave(
+    _ group: [UInt8], at now: UInt64, random: (UInt64) -> UInt64
+  ) -> [Message] {
+    guard let address = NetAddress(group) else { return [] }
+    return emitting { table, scratch, emit in
+      table.leave(address, at: now, scratch: scratch, random: random, emit: emit)
+    }
+  }
+  public mutating func forget(_ group: [UInt8]) {
+    guard let address = NetAddress(group) else { return }
+    withTable { $0.forget(address) }
+  }
+  /// One IGMP/MLD packet received on this interface. A query's answer is
+  /// owed later, so nothing is transmitted from here.
+  public mutating func input(
+    _ packet: [UInt8], at now: UInt64, random: (UInt64) -> UInt64
+  ) -> [Message] {
+    withTable { table in packet.withPacketBytes { table.input($0, at: now, random: random) } }
+    return []
+  }
+  public mutating func timer(at now: UInt64) -> [Message] {
+    emitting { table, scratch, emit in table.timer(at: now, scratch: scratch, emit: emit) }
+  }
+}

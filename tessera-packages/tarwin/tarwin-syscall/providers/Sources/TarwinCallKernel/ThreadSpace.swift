@@ -155,6 +155,13 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
     free(slot)
   }
 
+  /// Whether `header` is one of the space's thread objects.
+  // Invariant: The address is only located in the slab, never followed.
+  @_semantics("tarwin.context.any")
+  func owns(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    unsafe headers.slot(of: UnsafeRawPointer(header)) != nil
+  }
+
   /// The last reference to `header` has gone. True when it was one of the
   /// space's threads; its slot waits for the read epoch.
   // Invariant: The address is only located in the slab. A slot's node is

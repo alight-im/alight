@@ -71,6 +71,7 @@ tarwin-syscall/Sources/TarwinABI
 tarwin-syscall/Sources/TarwinSyscall
 kcore/Sources/KCore
 tarwin-time/Sources/TarwinTime
+tarwin-boot/Sources/TarwinBoot
 tarwin-sched/Sources/TarwinSched
 tarwin-object/Sources/TarwinObject
 tarwin-trace/Sources/TarwinTrace

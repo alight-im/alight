@@ -28,6 +28,7 @@ struct DeviceKernel {
   var dma: DmaCreateCall<Devices>
   var interrupts: InterruptsCalls<Devices>
   var complete: InterruptCompleteCall<Devices>
+  var firmware: FirmwareCalls<Devices>
   var handles: HandleCalls<Context>
   /// The process's names for the DeviceRoot resource, for another resource
   /// and for itself.
@@ -48,6 +49,7 @@ struct DeviceKernel {
     dma = DmaCreateCall(devices)
     interrupts = InterruptsCalls(devices)
     complete = InterruptCompleteCall(devices)
+    firmware = FirmwareCalls(devices)
     handles = HandleCalls(context: context)
     root = install(UnsafePointer(host.deviceRoot), rights: ResourceDirectory.maximumRights)
     other = install(UnsafePointer(host.otherResource), rights: ResourceDirectory.maximumRights)
@@ -75,6 +77,7 @@ struct DeviceKernel {
     case TarwinCall.deviceSlotInterrupts, TarwinCall.deviceSlotAllocateVectors:
       return interrupts.call(number, arguments)
     case TarwinCall.interruptComplete: return complete.call(number, arguments)
+    case TarwinCall.deviceSlotFirmwareCall: return firmware.call(number, arguments)
     default: return handles.call(number, arguments)
     }
   }

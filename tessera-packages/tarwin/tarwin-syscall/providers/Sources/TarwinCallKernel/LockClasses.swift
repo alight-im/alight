@@ -34,4 +34,9 @@ extension LockClass {
   public static var callWaitPins: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(22) }
   }
+  /// `KernelExceptionSpace.lock`: exception lanes and exchanges. Class 23 is
+  /// the wait donation graph's.
+  public static var callExceptions: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(24) }
+  }
 }

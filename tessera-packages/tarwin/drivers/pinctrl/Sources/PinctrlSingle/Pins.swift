@@ -1,0 +1,453 @@
+// The controller's pins and states: what each state writes, which state
+// holds which pin, and the registers.
+//
+// Nothing is written until a state is selected, so what firmware set up
+// stays as it is. An operation on a state reads and writes each of its
+// pins' registers once, and one on a pin its own register, whatever the
+// number of pins and states the controller has.
+
+import PlatformServices
+import TarwinDeviceKit
+
+public struct PinctrlSingleCounters: Equatable, Sendable {
+  public var selections = 0
+  public var releases = 0
+  public var refusedSelections = 0
+  public var restoredRegisters = 0
+}
+
+struct PinctrlSinglePins: Sendable {
+  /// A pin's part of a state: the bits of its register that take `value`.
+  struct Setting: Sendable {
+    let pin: Int
+    let register: UInt64
+    let mask: UInt32
+    let value: UInt32
+  }
+  struct Encoding: Sendable {
+    var pullUp: PinctrlSingleSwitch?
+    var pullDown: PinctrlSingleSwitch?
+    var inputSchmitt: PinctrlSingleSwitch?
+    var driveStrength: UInt32?
+    var slewRate: UInt32?
+    var lowPowerMode: UInt32?
+  }
+  struct State: Sendable {
+    let name: String
+    let handle: UInt32?
+    let settings: [Setting]
+    let pins: [Int]
+    let encoding: Encoding
+    let configuration: PinConfiguration
+    var selected = false
+  }
+
+  private let backend: any MmioRegisterBackend
+  private let width: MmioAccessWidth
+  private let bytes: UInt64
+  private let functionMask: UInt32
+  private let functionOff: UInt32?
+  /// Pins in one register, and the bits each takes; one and the whole
+  /// register without `bit-per-mux`.
+  private let perRegister: Int
+  private let fieldBits: Int
+  private let bitPerMux: Bool
+  let pinCount: Int
+  private(set) var states: [State] = []
+  private var byHandle: [UInt32: Int] = [:]
+  private var holders: [Int: Int] = [:]
+  /// Every register, kept while the controller is without power.
+  private var saved: [UInt32]?
+  private(set) var counters = PinctrlSingleCounters()
+  /// States of the description that are not offered, with why.
+  private(set) var diagnostics: [String] = []
+
+  init(
+    backend: any MmioRegisterBackend, description: PinctrlSingleDescription
+  ) throws(DriverError) {
+    self.backend = backend
+    switch description.registerWidth {
+    case 8: width = .u8
+    case 16: width = .u16
+    case 32: width = .u32
+    default:
+      throw .unsupported("registers of \(description.registerWidth) bits")
+    }
+    bytes = width.rawValue
+    let registerBits = Int(bytes) * 8
+    let all = registerBits == 32 ? UInt32.max : (UInt32(1) << UInt32(registerBits)) - 1
+    functionMask = description.functionMask
+    guard functionMask != 0, functionMask & ~all == 0 else {
+      throw .unsupported("function mask does not fit the register")
+    }
+    bitPerMux = description.bitPerMux
+    if bitPerMux {
+      fieldBits = 32 - functionMask.leadingZeroBitCount
+      guard registerBits % fieldBits == 0 else {
+        throw .unsupported("a register does not hold a whole number of pins")
+      }
+      perRegister = registerBits / fieldBits
+      if let off = description.functionOff, off > functionMask {
+        throw .unsupported("function-off does not fit a pin's field")
+      }
+    } else {
+      fieldBits = registerBits
+      perRegister = 1
+      if let off = description.functionOff,
+        off > functionMask >> UInt32(functionMask.trailingZeroBitCount)
+      {
+        throw .unsupported("function-off does not fit the function mask")
+      }
+    }
+    functionOff = description.functionOff
+    let registers = backend.byteCount / bytes
+    guard registers > 0, registers <= UInt64(Int32.max) else {
+      throw .unsupported("register block of \(backend.byteCount) bytes")
+    }
+    pinCount = Int(registers) * perRegister
+
+    states.reserveCapacity(description.states.count)
+    for raw in description.states {
+      do throws(Refused) {
+        let state = try compile(raw, all: all, configurable: description.configurable)
+        if let handle = state.handle {
+          guard byHandle[handle] == nil else { throw Refused("its phandle is another state's") }
+          byHandle[handle] = states.count
+        }
+        states.append(state)
+      } catch {
+        diagnostics.append("state \(raw.name) is not offered: \(error.why)")
+      }
+    }
+  }
+
+  private struct Refused: Error {
+    let why: String
+    init(_ why: String) { self.why = why }
+  }
+
+  private func compile(
+    _ raw: PinctrlSingleState, all: UInt32, configurable: Bool
+  ) throws(Refused) -> State {
+    guard !raw.entries.isEmpty else { throw Refused("it names no pin") }
+    var settings: [Setting] = []
+    settings.reserveCapacity(raw.entries.count)
+    for entry in raw.entries {
+      let offset = UInt64(entry.offset)
+      guard offset % bytes == 0, offset + bytes <= backend.byteCount else {
+        throw Refused("no register at offset \(entry.offset)")
+      }
+      let first = Int(offset / bytes) * perRegister
+      if bitPerMux {
+        guard var rest = entry.mask, rest != 0, rest & ~all == 0 else {
+          throw Refused("an entry without the bits it sets")
+        }
+        for index in 0..<perRegister {
+          let field = functionMask << UInt32(index * fieldBits)
+          let part = rest & field
+          guard part != 0 else { continue }
+          guard part == field else { throw Refused("an entry sets part of a pin's field") }
+          rest &= ~field
+          settings.append(
+            Setting(pin: first + index, register: offset, mask: field, value: entry.value & field))
+        }
+        guard rest == 0 else { throw Refused("an entry sets bits that select nothing") }
+      } else {
+        guard entry.mask == nil else { throw Refused("bits of a register that is one pin") }
+        settings.append(
+          Setting(
+            pin: first, register: offset, mask: functionMask, value: entry.value & functionMask))
+      }
+    }
+    var seen = Set<Int>()
+    let pins = settings.map(\.pin).filter { seen.insert($0).inserted }.sorted()
+
+    var encoding = Encoding()
+    var configuration = PinConfiguration()
+    // A controller that is not a `pinconf-single`, or that packs several
+    // pins into a register, has no configuration to give.
+    if configurable, !bitPerMux {
+      func toggle(_ given: PinctrlSingleSwitch?, _ what: String) throws(Refused)
+        -> (PinctrlSingleSwitch, Bool?)?
+      {
+        guard var value = given else { return nil }
+        guard value.mask != 0, value.mask & ~all == 0 else { throw Refused("\(what) has no bits") }
+        value.input &= value.mask
+        value.enable &= value.mask
+        value.disable &= value.mask
+        guard value.enable != value.disable else {
+          throw Refused("\(what) is the same on and off")
+        }
+        let asked: Bool? =
+          value.input == value.enable ? true : value.input == value.disable ? false : nil
+        return (value, asked)
+      }
+      func field(_ given: PinctrlSingleField?, _ what: String) throws(Refused)
+        -> (UInt32, UInt32)?
+      {
+        guard let value = given else { return nil }
+        guard value.mask != 0, value.mask & ~all == 0 else { throw Refused("\(what) has no bits") }
+        return (value.mask, (value.value & value.mask) >> UInt32(value.mask.trailingZeroBitCount))
+      }
+      let up = try toggle(raw.pullUp, "bias-pullup")
+      let down = try toggle(raw.pullDown, "bias-pulldown")
+      let schmitt = try toggle(raw.inputSchmitt, "input-schmitt-enable")
+      encoding.pullUp = up?.0
+      encoding.pullDown = down?.0
+      encoding.inputSchmitt = schmitt?.0
+      // Off is asked for only when every resistor the state names is off.
+      let off = { (toggle: (PinctrlSingleSwitch, Bool?)?) in toggle == nil || toggle?.1 == false }
+      if up?.1 == true, down?.1 == true {
+        throw Refused("it pulls both up and down")
+      } else if up?.1 == true {
+        configuration.bias = .pullUp
+      } else if down?.1 == true {
+        configuration.bias = .pullDown
+      } else if up != nil || down != nil, off(up), off(down) {
+        configuration.bias = PinBias.none
+      }
+      configuration.inputSchmitt = schmitt?.1
+      if let (mask, value) = try field(raw.driveStrength, "drive-strength") {
+        encoding.driveStrength = mask
+        configuration.driveStrength = value
+      }
+      if let (mask, value) = try field(raw.slewRate, "slew-rate") {
+        encoding.slewRate = mask
+        configuration.slewRate = value
+      }
+      if let (mask, value) = try field(raw.lowPowerMode, "low-power-mode") {
+        encoding.lowPowerMode = mask
+        configuration.lowPowerMode = value
+      }
+    }
+    return State(
+      name: raw.name, handle: raw.phandle, settings: settings, pins: pins, encoding: encoding,
+      configuration: configuration)
+  }
+
+  // MARK: Registers
+
+  private func read(_ register: UInt64) throws(DriverError) -> UInt32 {
+    UInt32(
+      truncatingIfNeeded: try backend.load(offset: register, width: width, ordering: .ordered)
+        .get())
+  }
+  private func write(_ register: UInt64, _ value: UInt32) throws(DriverError) {
+    try backend.store(offset: register, width: width, value: UInt64(value), ordering: .ordered)
+      .get()
+  }
+
+  /// The register and the bits of it that select `pin`'s function.
+  private func field(_ pin: Int) throws(DriverError) -> (register: UInt64, mask: UInt32) {
+    guard pin >= 0, pin < pinCount else { throw .invalidRequest("no pin \(pin)") }
+    let register = UInt64(pin / perRegister) * bytes
+    return (register, functionMask << UInt32(pin % perRegister * fieldBits))
+  }
+
+  private func index(_ state: Int) throws(DriverError) -> Int {
+    guard state >= 0, state < states.count else { throw .invalidRequest("no state \(state)") }
+    return state
+  }
+
+  // MARK: Configuration
+
+  private static func configured(
+    _ value: UInt32, _ change: PinConfiguration, _ encoding: Encoding
+  ) throws(DriverError) -> UInt32 {
+    var value = value
+    func off(_ toggle: PinctrlSingleSwitch?) {
+      if let toggle { value = value & ~toggle.mask | toggle.disable }
+    }
+    func number(_ wanted: UInt32?, _ mask: UInt32?, _ what: String) throws(DriverError) {
+      guard let wanted else { return }
+      guard let mask else { throw .unsupported("the pin has no \(what)") }
+      let shift = UInt32(mask.trailingZeroBitCount)
+      guard wanted <= mask >> shift else { throw .invalidRequest("\(what) \(wanted) is too large") }
+      value = value & ~mask | wanted << shift & mask
+    }
+    switch change.bias {
+    case nil: break
+    case PinBias.none?:
+      guard encoding.pullUp != nil || encoding.pullDown != nil else {
+        throw .unsupported("the pin has no bias")
+      }
+      off(encoding.pullUp)
+      off(encoding.pullDown)
+    case .pullUp?:
+      guard let up = encoding.pullUp else { throw .unsupported("the pin has no pull-up") }
+      off(encoding.pullDown)
+      value = value & ~up.mask | up.enable
+    case .pullDown?:
+      guard let down = encoding.pullDown else { throw .unsupported("the pin has no pull-down") }
+      off(encoding.pullUp)
+      value = value & ~down.mask | down.enable
+    }
+    if let schmitt = change.inputSchmitt {
+      guard let toggle = encoding.inputSchmitt else {
+        throw .unsupported("the pin has no input hysteresis")
+      }
+      value = value & ~toggle.mask | (schmitt ? toggle.enable : toggle.disable)
+    }
+    try number(change.driveStrength, encoding.driveStrength, "drive strength")
+    try number(change.slewRate, encoding.slewRate, "slew rate")
+    try number(change.lowPowerMode, encoding.lowPowerMode, "low-power mode")
+    return value
+  }
+
+  private static func configuration(_ value: UInt32, _ encoding: Encoding) -> PinConfiguration {
+    var out = PinConfiguration()
+    func on(_ toggle: PinctrlSingleSwitch?) -> Bool? {
+      toggle.map { value & $0.mask == $0.enable }
+    }
+    func number(_ mask: UInt32?) -> UInt32? {
+      mask.map { (value & $0) >> UInt32($0.trailingZeroBitCount) }
+    }
+    switch (on(encoding.pullUp), on(encoding.pullDown)) {
+    case (nil, nil): break
+    case (true?, _): out.bias = .pullUp
+    case (_, true?): out.bias = .pullDown
+    default: out.bias = PinBias.none
+    }
+    out.inputSchmitt = on(encoding.inputSchmitt)
+    out.driveStrength = number(encoding.driveStrength)
+    out.slewRate = number(encoding.slewRate)
+    out.lowPowerMode = number(encoding.lowPowerMode)
+    return out
+  }
+
+  // MARK: The family
+
+  func describe(pin: Int) throws(DriverError) -> PinDescription {
+    let place = try field(pin)
+    let offset = String(place.register, radix: 16)
+    return PinDescription(
+      name: bitPerMux ? "pin\(pin)@\(offset).\(pin % perRegister)" : "pin\(pin)@\(offset)")
+  }
+
+  func describe(state: Int) throws(DriverError) -> PinStateDescription {
+    let state = states[try index(state)]
+    return PinStateDescription(
+      name: state.name, firmwareHandle: state.handle, pins: state.pins,
+      configuration: state.configuration)
+  }
+
+  func state(handle: UInt32) throws(DriverError) -> Int {
+    guard let found = byHandle[handle] else {
+      throw .invalidRequest("no state with handle \(handle)")
+    }
+    return found
+  }
+
+  func holder(pin: Int) throws(DriverError) -> Int? {
+    _ = try field(pin)
+    return holders[pin]
+  }
+
+  /// Puts a pin nothing holds any more on the function for unused pins.
+  private func park(_ setting: Setting) throws(DriverError) {
+    guard let functionOff else { return }
+    let selector = functionOff << UInt32(setting.mask.trailingZeroBitCount) & setting.mask
+    try write(setting.register, try read(setting.register) & ~setting.mask | selector)
+  }
+
+  mutating func select(state: Int, replacing: Int?) throws(DriverError) {
+    let wanted = try index(state)
+    let leaving = try replacing.map { old throws(DriverError) in try index(old) }
+    if let leaving, !states[leaving].selected {
+      throw .invalidRequest("state \(leaving) to replace is not selected")
+    }
+    guard !states[wanted].selected else { return }
+    for setting in states[wanted].settings {
+      if let holder = holders[setting.pin], holder != leaving {
+        counters.refusedSelections += 1
+        throw .invalidRequest("pin \(setting.pin) is held by state \(holder)")
+      }
+    }
+    let encoding = states[wanted].encoding
+    let configuration = states[wanted].configuration
+    for setting in states[wanted].settings {
+      var value = try read(setting.register) & ~setting.mask | setting.value
+      value = try Self.configured(value, configuration, encoding)
+      try write(setting.register, value)
+    }
+    for pin in states[wanted].pins { holders[pin] = wanted }
+    states[wanted].selected = true
+    counters.selections += 1
+    if let leaving {
+      // The pins only the old state had are let go.
+      states[leaving].selected = false
+      counters.releases += 1
+      for setting in states[leaving].settings where holders[setting.pin] == leaving {
+        holders[setting.pin] = nil
+        try park(setting)
+      }
+    }
+  }
+
+  mutating func release(state: Int) throws(DriverError) {
+    let leaving = try index(state)
+    guard states[leaving].selected else {
+      throw .invalidRequest("state \(leaving) is not selected")
+    }
+    states[leaving].selected = false
+    counters.releases += 1
+    for setting in states[leaving].settings where holders[setting.pin] == leaving {
+      holders[setting.pin] = nil
+      try park(setting)
+    }
+  }
+
+  func multiplexer(pin: Int) throws(DriverError) -> UInt32 {
+    let place = try field(pin)
+    return (try read(place.register) & place.mask) >> UInt32(place.mask.trailingZeroBitCount)
+  }
+
+  func configuration(pin: Int) throws(DriverError) -> PinConfiguration {
+    let place = try field(pin)
+    guard let holder = holders[pin] else { return PinConfiguration() }
+    return Self.configuration(try read(place.register), states[holder].encoding)
+  }
+
+  func configure(pin: Int, _ change: PinConfiguration) throws(DriverError) {
+    let place = try field(pin)
+    guard !change.isEmpty else { return }
+    // How a pin's configuration is written is something only a state's
+    // node says, so a pin no state holds has none to change.
+    guard let holder = holders[pin] else {
+      throw .unsupported("pin \(pin) is held by no state that says how it is configured")
+    }
+    let value = try read(place.register)
+    try write(place.register, try Self.configured(value, change, states[holder].encoding))
+  }
+
+  // MARK: Power
+
+  /// Keeps every register, for a controller about to lose power: what
+  /// firmware set up on pins no state holds is lost with it otherwise.
+  mutating func save() throws(DriverError) {
+    let count = pinCount / perRegister
+    var kept: [UInt32] = []
+    kept.reserveCapacity(count)
+    for index in 0..<count { kept.append(try read(UInt64(index) * bytes)) }
+    saved = kept
+  }
+
+  /// Writes back the registers that are not as they were kept.
+  mutating func restore() throws(DriverError) {
+    guard let kept = saved else { return }
+    for (index, value) in kept.enumerated() {
+      let register = UInt64(index) * bytes
+      if try read(register) != value {
+        try write(register, value)
+        counters.restoredRegisters += 1
+      }
+    }
+    saved = nil
+  }
+
+  var summary: String {
+    "\(pinCount) pins, \(states.count) states, \(holders.count) pins held, "
+      + "\(counters.selections) selections, \(counters.releases) releases, "
+      + "\(counters.refusedSelections) refused"
+  }
+}

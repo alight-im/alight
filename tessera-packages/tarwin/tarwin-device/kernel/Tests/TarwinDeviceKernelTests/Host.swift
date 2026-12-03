@@ -398,6 +398,7 @@ final class Host: @unchecked Sendable {
     func teardown() -> BoardTeardown { BoardTeardown(board: host.board) }
     func dma() -> BoardDma { BoardDma(board: host.board) }
     func interrupts() -> BoardInterrupts { BoardInterrupts(board: host.board) }
+    func firmware() -> BoardFirmware { BoardFirmware(board: host.board) }
     func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
       host.board.note { $0.recorded.append(lease) }
     }

@@ -378,13 +378,17 @@ MP_CAPABLE and MP_JOIN machines over a writer and a view, NET-048),
 `InterfaceName`, and `InterfaceAddressList` in the owner's words, NET-049),
 `ApplicationPolicyTable` (which application an endpoint belongs to,
 the denied applications and the revoked endpoints, in the owner's words,
-NET-050) and `RouterDiscovery` (`RouterDiscoveryTable`: routers, prefixes
+NET-050), `RouterDiscovery` (`RouterDiscoveryTable`: routers, prefixes
 and configured addresses in the owner's words, with identifiers through
-`AddressIdentifiers` and the kernel's `OpaqueAddressIdentifiers`, NET-051).
+`AddressIdentifiers` and the kernel's `OpaqueAddressIdentifiers`, NET-051)
+and `GroupMembership` (`GroupMembershipTable`: the IGMPv3/MLDv2 host state
+of one interface and family, with a keyed group index, one timer a group,
+a shared pool of queried sources and packets written into the caller's
+buffer, NET-052).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (send and
-receive queues), the MPTCP session, the Ethernet link, group
-membership, and the endpoint mailboxes. They reach converted code through
+receive queues), the MPTCP session, the Ethernet link and the endpoint
+mailboxes. They reach converted code through
 `LegacyArrayForms.swift`.

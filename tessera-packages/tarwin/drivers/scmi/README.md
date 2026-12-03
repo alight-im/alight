@@ -12,6 +12,9 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   `PowerDomain` (`PowerDomainController`). A controller's driver registers
   one implementation per family on its node, and each resource is a number
   on that controller. The manager is the only client.
+  `PinControl` (`PinController`) is here too: pin states selected and
+  released, and pins configured. This driver does not provide it;
+  `drivers/pinctrl` does.
 - `SCMIChannel` is one channel to the platform over the shared memory
   transport: a command is written into the area, the area is handed over,
   the doorbell is rung, and the answer is read when the platform hands the

@@ -146,6 +146,74 @@ public struct SlotFirmwareCallQuery {
   fileprivate let input: UInt64, inputCount: UInt64
   fileprivate let output: UInt64, outputCapacity: UInt64
 
+  /// Pin the slot the call names, in the caller's read epoch. The call
+  /// needs Manage.
+  public func pin(_ reader: HandleReadView) -> PinResult {
+    reader.pinWithinEpoch(slot, kind: TarwinKind.deviceSlot, need: 512)
+  }
+
+  /// Whether the arguments have the shape of a firmware call at all,
+  /// whatever the service: bounded counts, and an aligned nonzero address
+  /// exactly for a nonzero count.
+  public var wellFormed: Bool {
+    service < 256 && inputCount <= maximumFirmwareServiceWords
+      && outputCapacity <= maximumFirmwareServiceWords
+      && ((inputCount == 0 && input == 0)
+        || (inputCount != 0 && input != 0 && input & 7 == 0))
+      && ((outputCapacity == 0 && output == 0)
+        || (outputCapacity != 0 && output != 0 && output & 7 == 0))
+  }
+
+  /// The user address and word count of the input array of a well-formed
+  /// call, and the user address of its output array.
+  public var inputAddress: UInt64 { input }
+  public var inputWords: Int { Int(inputCount) }
+  public var outputAddress: UInt64 { output }
+
+  /// Decide whether `owner` may invoke the named service through the pinned
+  /// slot `header` now. `binding` is the slot's live service table, nil when
+  /// the slot has lost its lease; `permitted` is the registry's answer for
+  /// the binding's lease. The caller holds the lock that keeps both true
+  /// until the invocation it admits has returned, or admits again under
+  /// that lock before invoking.
+  public func admit(
+    _ binding: SlotFirmwareServices?, slot header: UnsafePointer<ObjectHeader>, owner: UInt64,
+    permitted: (GroupLease) -> Bool
+  ) -> FirmwareAdmission {
+    guard wellFormed else { return .refused(firmwareError(1)) }
+    guard let binding, binding.slot == header else { return .refused(firmwareError(70)) }
+    guard binding.lease.process == owner else { return .refused(firmwareError(4)) }
+    guard permitted(binding.lease) else { return .refused(firmwareError(70)) }
+    guard service < UInt64(binding.services.count) else { return .refused(firmwareError(1)) }
+    let entry = binding.services[Int(service)]
+    guard inputCount == UInt64(entry.inputs), outputCapacity == UInt64(entry.outputs)
+    else { return .refused(firmwareError(1)) }
+    return .admitted(lease: binding.lease, service: UInt32(service), entry: entry)
+  }
+
+  /// The answer to the caller for the platform's answer to an admitted
+  /// invocation: the output words to copy out, or the definite error.
+  public func settle(_ result: FirmwareInvocation, entry: FirmwareService) -> FirmwareOutcome {
+    switch result {
+    case .completed(let outputs):
+      guard !outputs.overflowed, outputs.count == Int(entry.outputs) else {
+        return .failed(firmwareError(70))
+      }
+      return .completed(outputs)
+    case .unsupported: return .failed(firmwareError(10))
+    case .uncertain: return .failed(firmwareError(24))
+    case .fault: return .failed(firmwareError(70))
+    }
+  }
+
+  /// The call's result once its output words reached the caller (`copied`)
+  /// or could not be written. The invocation cannot be rolled back: a
+  /// failed copy is reported, and the driver learns through the error that
+  /// the service may have acted.
+  public func finish(copied: Bool) -> CallResult {
+    copied ? CallResult(first: outputCapacity, second: 0) : firmwareError(1)
+  }
+
   /// `copyIn` and `copyOut` must use section 10.3's fault-recoverable
   /// unprivileged accesses. `invoke` receives the exact live group, epoch
   /// and service index plus the copied scalar input words; it must target
@@ -164,31 +232,22 @@ public struct SlotFirmwareCallQuery {
   ) -> CallResult {
     let owner = process.member.id
     return process.withHandles(tree: tree) { table in
-      switch table.reader.pinWithinEpoch(slot, kind: TarwinKind.deviceSlot, need: 512) {
+      switch pin(table.reader) {
       case .invalidHandle: return firmwareError(2)
       case .wrongType: return firmwareError(3)
       case .accessDenied: return firmwareError(4)
       case .found(let pin):
         let header = pin.header
         pin.drop { _ in preconditionFailure("live slot lost its table reference") }
-        guard service < 256,
-          inputCount <= maximumFirmwareServiceWords,
-          outputCapacity <= maximumFirmwareServiceWords,
-          (inputCount == 0 && input == 0)
-            || (inputCount != 0 && input != 0 && input & 7 == 0),
-          (outputCapacity == 0 && output == 0)
-            || (outputCapacity != 0 && output != 0 && output & 7 == 0)
-        else { return firmwareError(1) }
-        guard let binding = lookup(header), binding.slot == header
-        else { return firmwareError(70) }
-        guard binding.lease.process == owner else { return firmwareError(4) }
-        guard registry.permits(binding.lease, process: owner, node: binding.lease.node),
-          registry.node(binding.lease.node) != nil
-        else { return firmwareError(70) }
-        guard service < UInt64(binding.services.count) else { return firmwareError(1) }
-        let entry = binding.services[Int(service)]
-        guard inputCount == UInt64(entry.inputs), outputCapacity == UInt64(entry.outputs)
-        else { return firmwareError(1) }
+        guard wellFormed else { return firmwareError(1) }
+        let admission = admit(lookup(header), slot: header, owner: owner) { lease in
+          registry.permits(lease, process: owner, node: lease.node)
+            && registry.node(lease.node) != nil
+        }
+        guard case .admitted(let lease, let index, let entry) = admission else {
+          if case .refused(let result) = admission { return result }
+          return firmwareError(70)
+        }
         // The input count was bounded above, so the words fit this frame.
         var inputWords = InlineArray<16, UInt64>(repeating: 0)
         let result: FirmwareInvocation? = withUnsafeMutablePointer(to: &inputWords) { pointer in
@@ -197,32 +256,35 @@ public struct SlotFirmwareCallQuery {
           pointer.withMemoryRebound(to: UInt64.self, capacity: 16) { words in
             let buffer = UnsafeMutableBufferPointer(start: words, count: Int(inputCount))
             if inputCount != 0, !copyIn(input, buffer) { return nil }
-            return invoke(
-              binding.lease.group, binding.lease.epoch, UInt32(service),
-              UnsafeBufferPointer(buffer))
+            return invoke(lease.group, lease.epoch, index, UnsafeBufferPointer(buffer))
           }
         }
         guard let result else { return firmwareError(1) }
-        switch result {
+        switch settle(result, entry: entry) {
+        case .failed(let error): return error
         case .completed(let outputs):
-          guard !outputs.overflowed, outputs.count == Int(entry.outputs) else {
-            return firmwareError(70)
-          }
-          if outputCapacity != 0 {
-            let written = outputs.withWords { copyOut(output, UnsafeRawBufferPointer($0)) }
-            guard written else { return firmwareError(1) }
-          }
-          return CallResult(first: outputCapacity, second: 0)
-        case .unsupported:
-          return firmwareError(10)
-        case .uncertain:
-          return firmwareError(24)
-        case .fault:
-          return firmwareError(70)
+          guard outputCapacity != 0 else { return finish(copied: true) }
+          return finish(
+            copied: outputs.withWords { copyOut(output, UnsafeRawBufferPointer($0)) })
         }
       }
     } ?? firmwareError(23)
   }
+}
+
+/// Whether a firmware call may proceed to its invocation.
+public enum FirmwareAdmission {
+  /// The call ends with this result; firmware was not reached.
+  case refused(CallResult)
+  /// The live lease, the service's index in its table and its contract.
+  case admitted(lease: GroupLease, service: UInt32, entry: FirmwareService)
+}
+
+/// What an admitted invocation came to.
+public enum FirmwareOutcome {
+  case failed(CallResult)
+  /// Exactly the service's declared output words.
+  case completed(FirmwareWords)
 }
 
 public protocol FirmwareCallContext {

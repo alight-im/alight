@@ -2004,7 +2004,9 @@ public final class NetPump {
     groupHolders[holder] = nil
     let family: IpFamily = group.count == 4 ? .v4 : .v6
     let key = MembershipKey(interface: interface, family: family)
-    guard var membership = memberships[key] else { return }
+    // Taken out of the dictionary while it changes, so its words are not
+    // copied.
+    guard var membership = memberships.removeValue(forKey: key) else { return }
     if let publish {
       let messages = membership.leave(group, at: now) { self.membershipDelay($0) }
       emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
@@ -2034,7 +2036,9 @@ public final class NetPump {
     // An interface that has joined nothing still has to remember which
     // version its querier speaks, for the reports of a later join.
     let unspecified = [UInt8](repeating: 0, count: family == .v4 ? 4 : 16)
-    guard var membership = memberships[key] ?? GroupMembership(family: family, source: unspecified)
+    guard
+      var membership = memberships.removeValue(forKey: key)
+        ?? GroupMembership(family: family, source: unspecified)
     else { return }
     let messages = membership.input(packet, at: now, random: random)
     memberships[key] = membership.isIdle(at: now) ? nil : membership
@@ -2058,8 +2062,9 @@ public final class NetPump {
     at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Int {
     var emitted = 0
-    for key in memberships.keys {
-      guard var membership = memberships[key], let due = membership.nextDeadline, now >= due
+    for key in Array(memberships.keys) {
+      guard let due = memberships[key]?.nextDeadline, now >= due,
+        var membership = memberships.removeValue(forKey: key)
       else { continue }
       let messages = membership.timer(at: now)
       memberships[key] = membership
