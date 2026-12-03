@@ -5,12 +5,13 @@
 # silently go back. The set grows as the rest of the module is converted;
 # conformance/check-embedded.sh compiles the whole module.
 #
-#   check-kernel-profile.sh        (SWIFTC overrides swiftc found on PATH)
+#   check-kernel-profile.sh        (SWIFTC overrides swiftc found on PATH;
+#                                   TARGETS narrows the target triples)
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 swiftc=${SWIFTC:-swiftc}
 command -v "$swiftc" > /dev/null || { echo "check-kernel-profile: $swiftc not found on PATH" >&2; exit 2; }
-files="NetBytes TimerQueue Sha256 Ipv4 Ipv6Chain Datagram Rss Pacing AccEcn BbrControl CubicControl PragueControl TcpSegment TcpReset TcpReceiveCoalescing TcpFastOpen IpHeader UdpOutput RawOutput Icmp IcmpGeneration TcpSegmentation WordMap MultipathTokens AcceptQueue LiaControl UdpOffload FlowTable TcpReceive IpReassembly Neighbors RssIngress PacketFilter Mptcp"
+files="NetBytes TimerQueue Sha256 Ipv4 Ipv6Chain Datagram Rss Pacing AccEcn BbrControl CubicControl PragueControl TcpSegment TcpReset TcpReceiveCoalescing TcpFastOpen IpHeader UdpOutput RawOutput Icmp IcmpGeneration TcpSegmentation WordMap MultipathTokens AcceptQueue LiaControl UdpOffload FlowTable TcpReceive IpReassembly Neighbors RssIngress PacketFilter Mptcp InterfaceTx MpHandshake RxRing"
 set --
 for file in $files; do set -- "$@" "$here/Sources/TarwinNet/$file.swift"; done
 # A parameter or property of array, dictionary or set type compiles without
@@ -25,12 +26,28 @@ for file in "$@"; do
 done
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
+# The modules converted files import, in dependency order. Each is compiled
+# under the same rules; a failure there is reported and fails the check.
+modules="tarwin-syscall/Sources/TarwinABI tarwin-syscall/Sources/TarwinSyscall tarwin-object/Sources/TarwinObject tarwin-ipc/Sources/TarwinIPC tarwin-device/Sources/TarwinIoCompletion tarwin-net/Sources/TarwinNetWire"
+for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi}; do
+  dir="$out/$target"
+  mkdir "$dir"
+  compile() {
+    nice -n 10 "$swiftc" -target "$target" -wmo -O -no-allocations -parse-as-library \
+      -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+      -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
+      -enable-builtin-module -I "$dir" "$@"
+  }
+  for path in $modules; do
+    module=${path##*/}
+    if ! compile -module-name "$module" -emit-module -emit-module-path "$dir/$module.swiftmodule" \
+      -c "$here/../$path"/*.swift -o "$dir/$module.o"; then
+      echo "check-kernel-profile: $target:$module does not compile" >&2
+      status=1
+    fi
+  done
   echo "COMPILE $target:TarwinNet kernel profile"
-  if ! nice -n 10 "$swiftc" -target "$target" -wmo -O -no-allocations -parse-as-library \
-    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
-    -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
-    -enable-builtin-module -module-name TarwinNetProfile -c "$@" -o "$out/$target.o"; then
+  if ! compile -module-name TarwinNetProfile -c "$@" -o "$dir/profile.o"; then
     status=1
   fi
 done

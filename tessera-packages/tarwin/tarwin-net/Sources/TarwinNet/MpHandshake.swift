@@ -40,15 +40,15 @@ public struct MpHandshake {
   }
 
   /// MP_CAPABLE body for the SYN: version 1, HMAC-SHA256 proposed, no keys.
-  public func synOptionBody() -> [UInt8] {
+  public func writeSynOption(to writer: inout PacketWriter) -> Bool {
     MpCapable(version: 1, flags: synFlags, senderKey: nil, receiverKey: nil, dataLevelLength: nil)
-      .encode(role: .syn, checksum: false)
+      .write(role: .syn, checksum: false, to: &writer)
   }
 
   /// Validate the responder's SYN/ACK option. Absent or invalid means
   /// fallback; a valid answer fixes the negotiated flags and captures the
   /// responder's key. Idempotent once decided.
-  public mutating func receiveSynAck(_ body: ArraySlice<UInt8>?) {
+  public mutating func receiveSynAck(option body: PacketBytes?) {
     guard outcome == .proposed else { return }
     guard let body, let reply = MpCapable.decode(body), reply.version == 1,
       let key = reply.senderKey, reply.receiverKey == nil,
@@ -64,34 +64,36 @@ public struct MpHandshake {
   }
 
   /// MP_CAPABLE body for the third handshake segment: both keys, the
-  /// negotiated flags. nil unless negotiation completed.
-  public func ackOptionBody() -> [UInt8]? {
-    guard case .capable = outcome, let peerKey, let ackFlags else { return nil }
+  /// negotiated flags. Writes nothing unless negotiation completed.
+  public func writeAckOption(to writer: inout PacketWriter) -> Bool {
+    guard case .capable = outcome, let peerKey, let ackFlags else { return false }
     return MpCapable(
       version: 1, flags: ackFlags, senderKey: localKey, receiverKey: peerKey,
       dataLevelLength: nil
-    ).encode(role: .ack, checksum: false)
+    ).write(role: .ack, checksum: false, to: &writer)
   }
 
   /// Repeat the key confirmation with the first data mapping.
-  func firstDataOptionBody(length: UInt16, checksum: UInt16?) -> [UInt8]? {
+  func writeFirstDataOption(
+    length: UInt16, checksum: UInt16?, to writer: inout PacketWriter
+  ) -> Bool {
     guard case .capable(let required) = outcome, let peerKey, let ackFlags,
       required == (checksum != nil)
-    else { return nil }
+    else { return false }
     return MpCapable(
       version: 1, flags: ackFlags, senderKey: localKey, receiverKey: peerKey,
       dataLevelLength: length, dataChecksum: checksum
-    ).encode(role: .ackWithData, checksum: required)
+    ).write(role: .ackWithData, checksum: required, to: &writer)
   }
 
   /// Key derivations, meaningful only once negotiated.
   public var localIdsn: UInt64? {
     guard case .capable = outcome else { return nil }
-    return mptcpIdsn(localKey, sha256: sha256)
+    return mptcpIdsn(localKey)
   }
   public var peerIdsn: UInt64? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return mptcpIdsn(peerKey, sha256: sha256)
+    return mptcpIdsn(peerKey)
   }
   /// Session-construction material once capable: both keys exactly as
   /// negotiated. nil before the SYN/ACK validates.
@@ -101,11 +103,11 @@ public struct MpHandshake {
   }
   public var localToken: UInt32? {
     guard case .capable = outcome else { return nil }
-    return mptcpToken(localKey, sha256: sha256)
+    return mptcpToken(localKey)
   }
   public var peerToken: UInt32? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return mptcpToken(peerKey, sha256: sha256)
+    return mptcpToken(peerKey)
   }
 }
 
@@ -137,7 +139,7 @@ public struct MpResponder {
   /// Capture the SYN's MP_CAPABLE body. Absent/invalid means the connection
   /// will be plain TCP regardless of what the SYN/ACK carries — do not
   /// answer multipath to a host that cannot continue it.
-  public mutating func receiveSyn(_ body: ArraySlice<UInt8>?) {
+  public mutating func receiveSyn(option body: PacketBytes?) {
     guard outcome == .proposed else { return }
     guard let body, let offer = MpCapable.decode(body), offer.version == 1,
       offer.senderKey == nil, offer.receiverKey == nil,
@@ -157,19 +159,19 @@ public struct MpResponder {
 
   /// MP_CAPABLE body for the SYN/ACK: this host's key, HMAC-SHA256 chosen,
   /// checksum bit when either side requires it.
-  public func synAckOptionBody() -> [UInt8]? {
-    guard let synFlags, outcome == .proposed else { return nil }
+  public func writeSynAckOption(to writer: inout PacketWriter) -> Bool {
+    guard let synFlags, outcome == .proposed else { return false }
     var flags = MpCapable.flagHmacSha256
     if synFlags & MpCapable.flagChecksum != 0 { flags |= MpCapable.flagChecksum }
     return MpCapable(
       version: 1, flags: flags, senderKey: localKey, receiverKey: nil, dataLevelLength: nil
-    ).encode(role: .synAck, checksum: false)
+    ).write(role: .synAck, checksum: false, to: &writer)
   }
 
   /// Validate the final ACK's echo: both keys present, the receiver key
   /// exactly ours, flags consistent with the negotiation. Anything else
   /// falls back — the connection is plain TCP from here.
-  public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
+  public mutating func receiveAck(option body: PacketBytes?) {
     guard outcome == .proposed, synFlags != nil else { return }
     guard let body, let confirm = MpCapable.decode(body), confirm.version == 1,
       confirm.senderKey != nil, confirm.receiverKey == localKey,
@@ -201,19 +203,19 @@ public struct MpResponder {
 
   public var localIdsn: UInt64? {
     guard case .capable = outcome else { return nil }
-    return mptcpIdsn(localKey, sha256: sha256)
+    return mptcpIdsn(localKey)
   }
   public var peerIdsn: UInt64? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return mptcpIdsn(peerKey, sha256: sha256)
+    return mptcpIdsn(peerKey)
   }
   public var localToken: UInt32? {
     guard case .capable = outcome else { return nil }
-    return mptcpToken(localKey, sha256: sha256)
+    return mptcpToken(localKey)
   }
   public var peerToken: UInt32? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return mptcpToken(peerKey, sha256: sha256)
+    return mptcpToken(peerKey)
   }
   /// Session-construction material once capable: both keys exactly as
   /// negotiated. nil before the third handshake segment validates.
@@ -246,7 +248,6 @@ public struct MpJoinHandshake {
   public var sessionKeys: (localKey: UInt64, peerKey: UInt64) {
     (localKey: localKey, peerKey: peerKey)
   }
-  private var responderHmac: [UInt8]?
   /// The responder's advertised address id, captured from the SYN/ACK's
   /// MP_JOIN once authentication succeeds. nil while the join is proposed
   /// or failed — a rejected handshake publishes no addressing facts.
@@ -266,20 +267,20 @@ public struct MpJoinHandshake {
     self.backup = backup
   }
 
-  public func synOptionBody() -> [UInt8] {
+  public func writeSynOption(to writer: inout PacketWriter) -> Bool {
     MpJoin(
       backup: backup, addressId: addressId, receiverToken: peerToken, senderNonce: nonce,
       mac: MpTruncatedMac()
-    ).encode(role: .syn)
+    ).write(role: .syn, to: &writer)
   }
 
   /// Validate the SYN/ACK: the truncated HMAC must be exactly the proof
   /// over both keys and nonces in the responder's order (key-B, key-A,
   /// nonce-B, nonce-A per RFC 8684 §3.2). The responder's nonce is captured
   /// for the ACK's own proof.
-  public mutating func receiveSynAck(_ body: ArraySlice<UInt8>?) {
+  public mutating func receiveSynAck(option body: PacketBytes?) {
     guard outcome == .proposed else { return }
-    guard let body, let reply = MpJoin.decode(body), reply.truncatedHmac.count == 8,
+    guard let body, let reply = MpJoin.decode(body), reply.mac.count == 8,
       let peerNonce = reply.senderNonce
     else {
       outcome = .failed
@@ -288,27 +289,25 @@ public struct MpJoinHandshake {
     // Responder proof: HMAC(key=(B,A), msg=(nonce-B, nonce-A)) — here the
     // responder is key-B/own and we are key-A/peer from its perspective.
     let expect = mpJoinHmac(
-      ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce,
-      sha256: sha256)
-    guard expect.count >= 8, Array(expect[0..<8]) == reply.truncatedHmac else {
+      ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce)
+    guard MpTruncatedMac(leading: 8, of: expect) == reply.mac else {
       outcome = .failed
       return
     }
-    responderHmac = reply.truncatedHmac
     peerAddressId = reply.addressId
     outcome = .joined(peerNonce: peerNonce)
   }
 
   /// The final ACK: HMAC(key=(A,B), msg=(nonce-A, nonce-B)) truncated to
   /// 160 bits — the initiator's proof.
-  public func ackOptionBody() -> [UInt8]? {
-    guard case .joined(let peerNonce) = outcome else { return nil }
+  public func writeAckOption(to writer: inout PacketWriter) -> Bool {
+    guard case .joined(let peerNonce) = outcome else { return false }
     let hmac = mpJoinHmac(
       ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce)
     return MpJoin(
       backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
       mac: MpTruncatedMac(leading: 20, of: hmac)
-    ).encode(role: .ack)
+    ).write(role: .ack, to: &writer)
   }
 }
 
@@ -351,11 +350,11 @@ public struct MpJoinResponder {
 
   /// Capture the SYN's MP_JOIN. Must be the SYN form exactly: token present,
   /// nonce present, and matching this session's token.
-  public mutating func receiveSyn(_ body: ArraySlice<UInt8>?) {
+  public mutating func receiveSyn(option body: PacketBytes?) {
     guard outcome == .proposed else { return }
     guard let body, let join = MpJoin.decode(body),
       let token = join.receiverToken, let peerNonce = join.senderNonce,
-      token == mptcpToken(localKey, sha256: sha256)
+      token == mptcpToken(localKey)
     else {
       outcome = .failed
       return
@@ -366,33 +365,32 @@ public struct MpJoinResponder {
   }
 
   /// MP_JOIN body for the SYN/ACK: this host's truncated HMAC proof and
-  /// nonce. nil before a valid SYN — no answer to noise.
-  public func synAckOptionBody() -> [UInt8]? {
-    guard outcome == .proposed, let peerNonce else { return nil }
+  /// nonce. Writes nothing before a valid SYN — no answer to noise.
+  public func writeSynAckOption(to writer: inout PacketWriter) -> Bool {
+    guard outcome == .proposed, let peerNonce else { return false }
     let hmac = mpJoinHmac(
       ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce)
     return MpJoin(
       backup: backup, addressId: addressId, receiverToken: nil, senderNonce: nonce,
       mac: MpTruncatedMac(leading: 8, of: hmac)
-    ).encode(role: .synAck)
+    ).write(role: .synAck, to: &writer)
   }
 
   /// Validate the final ACK's 160-bit proof: HMAC over the initiator's key
   /// order and nonces. Mismatch fails closed — the subflow never admits.
-  public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
+  public mutating func receiveAck(option body: PacketBytes?) {
     guard outcome == .proposed, peerNonce != nil else { return }
-    outcome = verifiesAck(body) ? .joined : .failed
+    outcome = verifiesAck(option: body) ? .joined : .failed
   }
 
   /// Validate retransmitted proofs after the responder has joined.
-  func verifiesAck(_ body: ArraySlice<UInt8>?) -> Bool {
-    guard let body, let join = MpJoin.decode(body), join.truncatedHmac.count == 20,
+  func verifiesAck(option body: PacketBytes?) -> Bool {
+    guard let body, let join = MpJoin.decode(body), join.mac.count == 20,
       let peerNonce
     else { return false }
     let expect = mpJoinHmac(
-      ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce,
-      sha256: sha256)
-    return expect.count >= 20 && Array(expect[0..<20]) == join.truncatedHmac
+      ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce)
+    return MpTruncatedMac(leading: 20, of: expect) == join.mac
   }
 
   /// The initiator's advertised address id, for the session's removal

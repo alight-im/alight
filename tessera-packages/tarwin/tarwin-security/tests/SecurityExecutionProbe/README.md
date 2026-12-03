@@ -71,7 +71,8 @@ and is never counted as passing.
   nothing about the guard's unpredictability there.
 - The speculative-execution suites of section 34.1 are per CPU model and
   cannot be observed under emulation. `../SpeculationExecutionProbe` runs
-  the bounds-check-bypass one on an x64 host's own CPU.
+  the bounds-check-bypass and the process-switch branch-target ones on an
+  x64 host's own CPU.
 - The guest is not the kernel. Its tables, trap handlers and identity
   mapping are the harness's; what is under test is `GatedWriter`,
   `UserCopyGate`, the entry validation, and the hardware controls

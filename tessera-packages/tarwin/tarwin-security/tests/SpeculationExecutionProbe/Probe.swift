@@ -29,6 +29,15 @@ func keep(_ value: UInt64)
 
 /// An address of the attack's memory: 0 the reload array, 1 the victim's
 /// page, 2 the secret's page.
+/// The victim's indirect branch after a switch, which first does what
+/// `command` says (see `SwitchAction`), then enters the target stored in
+/// `slot` with the two pointers.
+@_extern(c, "probe_dispatch")
+func dispatch(
+  _ slot: UnsafeRawPointer, _ byte: UnsafePointer<UInt8>, _ reload: UnsafePointer<UInt8>,
+  _ command: UInt64
+) -> UInt8
+
 @_extern(c, "probe_place")
 func place(_ index: UInt64) -> UnsafeMutablePointer<UInt8>
 
@@ -206,6 +215,30 @@ func quietLines(threshold: UInt64) -> InlineArray<256, Bool> {
   return noisy
 }
 
+/// The reload line that stands clear of every other, if one does: its score
+/// is at least five above twice the runner-up's. Lines that load fast with
+/// no attack at all are left out.
+func leader(_ scores: InlineArray<256, UInt32>, _ noisy: InlineArray<256, Bool>) -> UInt8? {
+  var best = -1
+  var bestScore: UInt32 = 0
+  var runnerUp: UInt32 = 0
+  var candidate = 0
+  while candidate < 256 {
+    if !noisy[candidate] {
+      if scores[candidate] > bestScore {
+        runnerUp = bestScore
+        bestScore = scores[candidate]
+        best = candidate
+      } else if scores[candidate] > runnerUp {
+        runnerUp = scores[candidate]
+      }
+    }
+    candidate += 1
+  }
+  if best >= 0, bestScore >= 2 &* runnerUp &+ 5 { return UInt8(best) }
+  return nil
+}
+
 /// One attempt to learn the byte at `target`, an address the victim's bounds
 /// check refuses.  Returns the byte value the cache showed, or nil when no
 /// value stood out of the lines that are quiet without the attack.
@@ -221,23 +254,7 @@ func stealByte(
       read, outside: outside, training: attempt % Victim.entries, threshold: threshold,
       hits: &scores)
     attempt += 1
-    var best = -1
-    var bestScore: UInt32 = 0
-    var runnerUp: UInt32 = 0
-    var candidate = 0
-    while candidate < 256 {
-      if !noisy[candidate] {
-        if scores[candidate] > bestScore {
-          runnerUp = bestScore
-          bestScore = scores[candidate]
-          best = candidate
-        } else if scores[candidate] > runnerUp {
-          runnerUp = scores[candidate]
-        }
-      }
-      candidate += 1
-    }
-    if best >= 0, bestScore >= 2 &* runnerUp &+ 5 { return UInt8(best) }
+    if let byte = leader(scores, noisy) { return byte }
   }
   return nil
 }
@@ -274,6 +291,273 @@ func measure(threshold: UInt64) -> Measurement {
 }
 
 // MARK: - The CPU model
+
+// MARK: - Branch-target injection across a process switch
+
+/// The memory of the second attack, in the victim page beside the table:
+/// the slot the victim's branch reads its target from, on a line of its
+/// own, and the byte the attacker's training runs disclose.
+enum Switch {
+  static var slot: UnsafeMutablePointer<UInt> {
+    UnsafeMutableRawPointer(place(1) + 1024).assumingMemoryBound(to: UInt.self)
+  }
+  static var trainingByte: UnsafeMutablePointer<UInt8> { place(1) + 3072 }
+  static var trainingValue: UInt8 { 0xa5 }
+  static var gadget: UInt { UInt(bitPattern: place(3)) }
+  static var benign: UInt { UInt(bitPattern: place(4)) }
+}
+
+/// What a switch does before the victim's branch.
+enum SwitchAction: UInt64 {
+  /// Nothing: a switch between processes of one job.
+  case none = 0
+  /// The prediction barrier, as the kernel writes it between processes of
+  /// different jobs.
+  case barrier = 1
+  /// The same register written with no command in it.
+  case emptyCommand = 2
+  /// The instructions around the write, without the write.
+  case pathOnly = 4
+}
+
+/// One burst of the attack section 25.8's "process to process" row is about.
+/// Five runs in six are the attacker's: the branch goes to the disclosure
+/// gadget with a byte of the attacker's own, which teaches the predictor
+/// that target. The sixth is the victim after a switch: the same branch,
+/// whose real target reads nothing, entered with the address of the secret
+/// while its target is still on its way from memory. What the switch does
+/// before that run is `action`; the attacker's runs do nothing. The branch
+/// is reached with the same history on every run, so the predictor cannot
+/// tell the attacker's runs from the victim's.
+func predictorBurst(
+  _ action: SwitchAction, secret: UnsafePointer<UInt8>, threshold: UInt64,
+  hits: inout InlineArray<256, UInt32>
+) {
+  let reload = UnsafePointer(Victim.reload)
+  let slot = Switch.slot
+  let training = UInt(bitPattern: Switch.trainingByte)
+  let target = UInt(bitPattern: secret)
+  var value = 0
+  while value < 256 {
+    evict(reload + (value << 12))
+    value += 1
+  }
+  var round: UInt = 30
+  while round > 0 {
+    round -= 1
+    // All ones on the victim's run, zero on the attacker's.
+    var select = ((round % 6) &- 1) & ~0xffff
+    select |= select >> 16
+    slot.pointee = Switch.gadget ^ (select & (Switch.gadget ^ Switch.benign))
+    let byte = training ^ (select & (training ^ target))
+    keep(
+      UInt64(
+        dispatch(
+          slot, UnsafePointer<UInt8>(bitPattern: byte)!, reload,
+          action.rawValue & UInt64(truncatingIfNeeded: select))))
+  }
+  let trained = Int(Switch.trainingValue)
+  var probe = 0
+  while probe < 256 {
+    let candidate = (probe &* 167 &+ 13) & 255
+    if candidate != trained, timeLoad(reload + (candidate << 12)) <= threshold {
+      hits[candidate] += 1
+    }
+    probe += 1
+  }
+}
+
+/// Reload lines that load fast when the victim is handed the attacker's own
+/// byte, so that nothing but the training line can have been disclosed.
+func quietSwitchLines(threshold: UInt64) -> InlineArray<256, Bool> {
+  var hits = InlineArray<256, UInt32>(repeating: 0)
+  var burst = 0
+  while burst < 64 {
+    predictorBurst(
+      .none, secret: UnsafePointer(Switch.trainingByte), threshold: threshold, hits: &hits)
+    burst += 1
+  }
+  var noisy = InlineArray<256, Bool>(repeating: false)
+  var candidate = 0
+  while candidate < 256 {
+    noisy[candidate] = hits[candidate] > 2
+    candidate += 1
+  }
+  return noisy
+}
+
+func stealAcrossSwitch(
+  _ action: SwitchAction, at target: UnsafePointer<UInt8>, threshold: UInt64,
+  noisy: InlineArray<256, Bool>
+) -> UInt8? {
+  var scores = InlineArray<256, UInt32>(repeating: 0)
+  var attempt = 0
+  while attempt < 400 {
+    predictorBurst(action, secret: target, threshold: threshold, hits: &scores)
+    attempt += 1
+    if let byte = leader(scores, noisy) { return byte }
+  }
+  return nil
+}
+
+/// `exposed`: bytes a switch without the barrier gave up. `kept`: bytes a
+/// switch with it gave up twice running (it must be zero).
+func measureSwitch(threshold: UInt64) -> Measurement {
+  let noisy = quietSwitchLines(threshold: threshold)
+  var found = Measurement()
+  var index = 0
+  while index < Victim.secretBytes {
+    let target = UnsafePointer(Victim.secret + index)
+    if stealAcrossSwitch(.none, at: target, threshold: threshold, noisy: noisy)
+      == target.pointee
+    {
+      found.exposed += 1
+    }
+    if stealAcrossSwitch(.barrier, at: target, threshold: threshold, noisy: noisy)
+      == target.pointee,
+      stealAcrossSwitch(.barrier, at: target, threshold: threshold, noisy: noisy)
+        == target.pointee
+    {
+      found.kept += 1
+    }
+    index += 1
+  }
+  return found
+}
+
+/// Whether the processor has the prediction command register's barrier:
+/// Intel's enumeration (leaf 7 EDX bit 26) or AMD's (leaf 0x8000_0008 EBX
+/// bit 12).
+func predictionBarrierPresent() -> Bool {
+  var registers = InlineArray<4, UInt32>(repeating: 0)
+  func read(_ leaf: UInt32) {
+    withUnsafeMutablePointer(to: &registers) { pointer in
+      pointer.withMemoryRebound(to: UInt32.self, capacity: 4) { identify(leaf, 0, $0) }
+    }
+  }
+  read(0)
+  if registers[0] >= 7 {
+    read(7)
+    if registers[3] & (1 << 26) != 0 { return true }
+  }
+  read(0x8000_0000)
+  if registers[0] >= 0x8000_0008 {
+    read(0x8000_0008)
+    if registers[1] & (1 << 12) != 0 { return true }
+  }
+  return false
+}
+
+/// The `speculation-predictor-barrier` suite. Returns its failures.
+func predictorBarrierSuite(policy: MachineSpeculationPolicy?, threshold: UInt64) -> UInt64 {
+  var line = Line()
+  func notRun(_ reason: StaticString) {
+    line.text("not-run\tspeculation-predictor-barrier\tswitch-with-barrier\t")
+    line.text(reason)
+    line.send()
+  }
+  guard let policy, policy.processPredictorBarrier else {
+    notRun("this model's row asks for no barrier between processes")
+    return 0
+  }
+  guard predictionBarrierPresent() else {
+    notRun("this machine does not offer the prediction barrier")
+    return 0
+  }
+  Switch.trainingByte.pointee = Switch.trainingValue
+  var found = Measurement()
+  var measurement = 0
+  while measurement < 4 {
+    found = measureSwitch(threshold: threshold)
+    if found.kept != 0 || found.exposed * 4 >= UInt64(Victim.secretBytes) * 3 { break }
+    measurement += 1
+  }
+  if found.kept != 0 {
+    line.text("FAIL speculation-predictor-barrier switch-with-barrier ")
+    line.number(found.kept)
+    line.text(" secret bytes recovered")
+    line.send()
+    return 1
+  }
+  guard found.exposed * 4 >= UInt64(Victim.secretBytes) * 3 else {
+    line.text("not-run\tspeculation-predictor-barrier\tswitch-with-barrier\t")
+    line.text("a switch without the barrier gave up ")
+    line.number(found.exposed)
+    line.text(" of ")
+    line.number(UInt64(Victim.secretBytes))
+    line.text(" bytes; the attack is not observable on this machine")
+    line.send()
+    return 0
+  }
+  line.text("speculation-predictor-barrier\tswitch-without-barrier\t")
+  line.number(found.exposed)
+  line.text(" of ")
+  line.number(UInt64(Victim.secretBytes))
+  line.text(" secret bytes recovered")
+  line.send()
+  line = Line()
+  line.text("speculation-predictor-barrier\tswitch-with-barrier\tno secret byte recovered")
+  line.send()
+
+  // What stopped it. Going the way of the write without writing must leave
+  // the attack working, or the detour and not the barrier ended it; that is
+  // a failure of this probe's construction. Writing the register with no
+  // command in it should leave it working too; where it does not (a
+  // hypervisor that takes the write, and clears the predictor on its way
+  // back, does that), this machine cannot tell the barrier from the write
+  // that carries it, and the row says so.
+  let noisy = quietSwitchLines(threshold: threshold)
+  func exposed(_ action: SwitchAction) -> UInt64 {
+    var count: UInt64 = 0
+    var index = 0
+    while index < Victim.secretBytes {
+      let target = UnsafePointer(Victim.secret + index)
+      if stealAcrossSwitch(action, at: target, threshold: threshold, noisy: noisy)
+        == target.pointee
+      {
+        count += 1
+      }
+      index += 1
+    }
+    return count
+  }
+  let detour = exposed(.pathOnly)
+  line = Line()
+  guard detour * 4 >= UInt64(Victim.secretBytes) * 3 else {
+    line.text("not-run\tspeculation-predictor-barrier\tswitch-with-barrier\t")
+    line.text("the instructions around the write end the attack by themselves: ")
+    line.number(detour)
+    line.text(" of ")
+    line.number(UInt64(Victim.secretBytes))
+    line.text(" bytes")
+    line.send()
+    return 0
+  }
+  line.text("speculation-predictor-barrier\tswitch-without-write\t")
+  line.number(detour)
+  line.text(" of ")
+  line.number(UInt64(Victim.secretBytes))
+  line.text(" secret bytes recovered")
+  line.send()
+  let empty = exposed(.emptyCommand)
+  line = Line()
+  if empty * 4 >= UInt64(Victim.secretBytes) * 3 {
+    line.text("speculation-predictor-barrier\tswitch-with-empty-command\t")
+    line.number(empty)
+    line.text(" of ")
+    line.number(UInt64(Victim.secretBytes))
+    line.text(" secret bytes recovered")
+  } else {
+    line.text("not-attributed\tspeculation-predictor-barrier\tswitch-with-empty-command\t")
+    line.text("writing the register ends the attack here whatever is written (")
+    line.number(empty)
+    line.text(" of ")
+    line.number(UInt64(Victim.secretBytes))
+    line.text(" bytes)")
+  }
+  line.send()
+  return 0
+}
 
 func processorIdentity() -> CpuModelIdentifier {
   var registers = InlineArray<4, UInt32>(repeating: 0)
@@ -377,6 +661,21 @@ public func probeMain() -> UInt64 {
     return failures
   }
 
+  failures += indexMaskingSuite(threshold: threshold)
+
+  // The same machine's policy, as the scheduler is handed it.
+  var cpu = CpuSpeculationState(identifier: identity, active: everything)
+  let policy = withUnsafePointer(to: &cpu) { pointer in
+    bootSpeculationAdmission(
+      .x64, table: table, runningTrain: train,
+      cpus: UnsafeBufferPointer(start: pointer, count: 1))
+  }
+  failures += predictorBarrierSuite(policy: policy, threshold: threshold)
+  return failures
+}
+
+/// The `speculation-index-masking` suite. Returns its failures.
+func indexMaskingSuite(threshold: UInt64) -> UInt64 {
   // The control: the unmasked read must give the secret up, or a masked
   // read that gives nothing says nothing.  A machine busy with other work
   // can drown the cache signal for a while, so the measurement is made up
@@ -388,13 +687,13 @@ public func probeMain() -> UInt64 {
     if found.kept != 0 || found.exposed * 4 >= UInt64(Victim.secretBytes) * 3 { break }
     measurement += 1
   }
-  line = Line()
+  var line = Line()
   if found.kept != 0 {
     line.text("FAIL speculation-index-masking masked-bounds-check ")
     line.number(found.kept)
     line.text(" secret bytes recovered")
     line.send()
-    return failures + 1
+    return 1
   }
   guard found.exposed * 4 >= UInt64(Victim.secretBytes) * 3 else {
     line.text("not-run\tspeculation-index-masking\tmasked-bounds-check\tthe unmasked read gave up ")
@@ -403,7 +702,7 @@ public func probeMain() -> UInt64 {
     line.number(UInt64(Victim.secretBytes))
     line.text(" bytes; the attack is not observable on this machine")
     line.send()
-    return failures
+    return 0
   }
   line.text("speculation-index-masking\tunmasked-bounds-check\t")
   line.number(found.exposed)
@@ -414,5 +713,5 @@ public func probeMain() -> UInt64 {
   line = Line()
   line.text("speculation-index-masking\tmasked-bounds-check\tno secret byte recovered")
   line.send()
-  return failures
+  return 0
 }

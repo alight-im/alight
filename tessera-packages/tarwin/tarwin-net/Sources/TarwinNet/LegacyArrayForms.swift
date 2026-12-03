@@ -1487,3 +1487,68 @@ extension MpFastClose {
     Array(body).withPacketBytes { decode($0) }
   }
 }
+
+// MARK: - MPTCP handshakes (array forms of MpHandshake.swift)
+
+/// A written option body, or nil where the machine had none to write.
+private func mpOptionalBody(_ write: (inout PacketWriter) -> Bool) -> [UInt8]? {
+  let body = mpBody(write)
+  return body.isEmpty ? nil : body
+}
+/// An option body as the bytes a machine reads, absent when the segment
+/// carried none.
+private func mpOption<R>(_ body: ArraySlice<UInt8>?, _ use: (PacketBytes?) -> R) -> R {
+  guard let body else { return use(nil) }
+  return Array(body).withPacketBytes { use($0) }
+}
+
+extension MpHandshake {
+  public func synOptionBody() -> [UInt8] { mpBody { writeSynOption(to: &$0) } }
+  public mutating func receiveSynAck(_ body: ArraySlice<UInt8>?) {
+    var machine = self
+    mpOption(body) { machine.receiveSynAck(option: $0) }
+    self = machine
+  }
+  public func ackOptionBody() -> [UInt8]? { mpOptionalBody { writeAckOption(to: &$0) } }
+  func firstDataOptionBody(length: UInt16, checksum: UInt16?) -> [UInt8]? {
+    mpOptionalBody { writeFirstDataOption(length: length, checksum: checksum, to: &$0) }
+  }
+}
+extension MpResponder {
+  public mutating func receiveSyn(_ body: ArraySlice<UInt8>?) {
+    var machine = self
+    mpOption(body) { machine.receiveSyn(option: $0) }
+    self = machine
+  }
+  public func synAckOptionBody() -> [UInt8]? { mpOptionalBody { writeSynAckOption(to: &$0) } }
+  public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
+    var machine = self
+    mpOption(body) { machine.receiveAck(option: $0) }
+    self = machine
+  }
+}
+extension MpJoinHandshake {
+  public func synOptionBody() -> [UInt8] { mpBody { writeSynOption(to: &$0) } }
+  public mutating func receiveSynAck(_ body: ArraySlice<UInt8>?) {
+    var machine = self
+    mpOption(body) { machine.receiveSynAck(option: $0) }
+    self = machine
+  }
+  public func ackOptionBody() -> [UInt8]? { mpOptionalBody { writeAckOption(to: &$0) } }
+}
+extension MpJoinResponder {
+  public mutating func receiveSyn(_ body: ArraySlice<UInt8>?) {
+    var machine = self
+    mpOption(body) { machine.receiveSyn(option: $0) }
+    self = machine
+  }
+  public func synAckOptionBody() -> [UInt8]? { mpOptionalBody { writeSynAckOption(to: &$0) } }
+  public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
+    var machine = self
+    mpOption(body) { machine.receiveAck(option: $0) }
+    self = machine
+  }
+  func verifiesAck(_ body: ArraySlice<UInt8>?) -> Bool {
+    mpOption(body) { verifiesAck(option: $0) }
+  }
+}

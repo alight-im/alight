@@ -706,6 +706,412 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-metal-guest.sh",
     relatedCases: ["device.ember-paravirtual-gpu", "tvmm.tvgpu-ember", "tvmm.mosaic-present-deadline"],
     additionalSuites: ["hypervisor"], requirements: [.metal, .qemu]),
+  HostSuiteEntry(
+    "trace.panic-record", suite: "probes", package: "tarwin-panic/record",
+    filter: "TarwinPanicRecordTests",
+    relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
+  HostSuiteEntry(
+    "drivers.acpi-ec", suite: "power", package: "drivers/acpi-ec",
+    filter: "EmbeddedControllerTests", relatedCases: powerCases),
+  HostSuiteEntry(
+    "drivers.gpio", suite: "devices", package: "drivers/gpio",
+    filter: "PL061GPIOTests", relatedCases: ["device.interrupts"]),
+  HostSuiteEntry(
+    "drivers.i2c-designware", suite: "devices", package: "drivers/i2c-designware",
+    filter: "DesignWareI2CTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.i2c-hid", suite: "devices", package: "drivers/i2c-hid",
+    filter: "I2CHIDTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "device.kernel", suite: "devices", package: "tarwin-device/kernel",
+    filter: "TarwinDeviceKernelTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "gpu.kernel", suite: "gpu", package: "tarwin-gpu/gpu-kernel",
+    filter: "TarwinGPUKernelTests", relatedCases: gpuCases),
+  HostSuiteEntry(
+    "memory.calls", suite: "memory", package: "tarwin-mm/calls",
+    filter: "TarwinMMCallsTests", relatedCases: memoryCases),
+  HostSuiteEntry(
+    "trace.panic-faults", suite: "probes", package: "tarwin-panic/faults",
+    filter: "TarwinPanicFaultsTests", relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
+  HostSuiteEntry(
+    "scheduling.hosted", suite: "scheduling", package: "tarwin-sched/hosted",
+    filter: "TarwinSchedHostedTests", relatedCases: schedulerCases),
+  HostSuiteEntry(
+    "security.kernel", suite: "security", package: "tarwin-security/security-kernel",
+    filter: "TarwinSecurityKernelTests", relatedCases: securityCases),
+  HostSuiteEntry(
+    "trace.counters", suite: "probes", package: "tarwin-trace/counters",
+    filter: "TarwinCountersTests", relatedCases: traceCases),
+  HostSuiteEntry(
+    "trace.counter-calls", suite: "probes", package: "tarwin-trace/counters",
+    filter: "TarwinCounterCallsTests", relatedCases: traceCases),
+  HostSuiteEntry(
+    "trfs.keys", suite: "storage", package: "trfs",
+    filter: "TRFSKeysTests", relatedCases: storageCases),
+  // Each package's own on-target probes: freestanding images of the package's
+  // kernel code run on a QEMU machine (or, for the unprivileged x64
+  // primitives, on this processor). A probe that needs a facility this host
+  // lacks exits 77 and is reported not-verified.
+  HostSuiteEntry(
+    script: "probe.aarch64.context-switch", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/ContextSwitchProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point", "sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.exception-vector", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/ExceptionVectorProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.ipi", suite: "devices",
+    path: "tarwin-arch-aarch64/tests/IPIProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform", "scheduling"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.kernel-entry", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/KernelEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.live-translation", suite: "memory",
+    path: "tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.memory-routines", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.preemption", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/PreemptionProbe/run.sh",
+    relatedCases: ["sched.fairness", "sched.precedence-starvation"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.user-copy", suite: "security",
+    path: "tarwin-arch-aarch64/tests/UserCopyProbe/run.sh",
+    relatedCases: ["security.user-memory"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.context-switch", suite: "scheduling",
+    path: "tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point", "sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.exception-vector", suite: "platform",
+    path: "tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.ipi", suite: "devices",
+    path: "tarwin-arch-rv64/tests/IPIProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform", "scheduling"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.kernel-entry", suite: "platform",
+    path: "tarwin-arch-rv64/tests/KernelEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.live-translation", suite: "memory",
+    path: "tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.memory-routines", suite: "platform",
+    path: "tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.preemption", suite: "scheduling",
+    path: "tarwin-arch-rv64/tests/PreemptionProbe/run.sh",
+    relatedCases: ["sched.fairness", "sched.precedence-starvation"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.user-copy", suite: "security",
+    path: "tarwin-arch-rv64/tests/UserCopyProbe/run.sh",
+    relatedCases: ["security.user-memory"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.context-switch", suite: "scheduling",
+    path: "tarwin-arch-x64/tests/ContextSwitchProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point", "sched.lazy-extended-vector"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    script: "probe.x64.exception-vector", suite: "platform",
+    path: "tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.ipi", suite: "devices",
+    path: "tarwin-arch-x64/tests/IPIProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform", "scheduling"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.kernel-entry", suite: "platform",
+    path: "tarwin-arch-x64/tests/KernelEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.live-translation", suite: "memory",
+    path: "tarwin-arch-x64/tests/LiveTranslationProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.memory-routines", suite: "platform",
+    path: "tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.preemption", suite: "scheduling",
+    path: "tarwin-arch-x64/tests/PreemptionProbe/run.sh",
+    relatedCases: ["sched.fairness", "sched.precedence-starvation"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.user-copy", suite: "security",
+    path: "tarwin-arch-x64/tests/UserCopyProbe/run.sh",
+    relatedCases: ["security.user-memory"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.control-flow", suite: "security",
+    path: "tarwin-arch-aarch64/tests/ControlFlowProbe/run.sh",
+    relatedCases: ["security.control-flow", "security.return-control-flow", "security.indirect-control-flow"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.gic-interrupt", suite: "devices",
+    path: "tarwin-arch-aarch64/tests/GICInterruptProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.lpi", suite: "devices",
+    path: "tarwin-arch-aarch64/tests/LPIProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.sve-state", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/SVEStateProbe/run.sh",
+    relatedCases: ["sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.secondary-entry", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/SecondaryEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.shootdown", suite: "memory",
+    path: "tarwin-arch-aarch64/tests/ShootdownProbe/run.sh",
+    relatedCases: ["memory.cow"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.speculation-entry", suite: "security",
+    path: "tarwin-arch-aarch64/tests/SpeculationEntryProbe/run.sh",
+    relatedCases: ["security.speculation-cpu-model"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.tlbi-range", suite: "memory",
+    path: "tarwin-arch-aarch64/tests/TLBIRangeProbe/run.sh",
+    relatedCases: ["memory.cow"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.guest-entry", suite: "hypervisor",
+    path: "tarwin-arch-rv64/tests/GuestEntryProbe/run.sh",
+    relatedCases: ["hv.hs-gstage"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.machine-identity", suite: "security",
+    path: "tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.guest-entry", suite: "hypervisor",
+    path: "tarwin-arch-x64/tests/GuestEntryProbe/run.sh",
+    relatedCases: ["hv.svm-npt", "hv.vmx-ept"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.hardware-entropy", suite: "security",
+    path: "tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh",
+    relatedCases: ["security.key-isolation"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    script: "probe.x64.processor-identity", suite: "security",
+    path: "tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    script: "probe.x64.speculation-entry", suite: "security",
+    path: "tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh",
+    relatedCases: ["security.speculation-cpu-model"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.boot.firmware", suite: "boot-update",
+    path: "tarboot/tests/FirmwareProbe/run.sh",
+    relatedCases: ["boot.ab-fallback", "boot.rollback", "security.measured-firmware"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.boot.vhe", suite: "hypervisor",
+    path: "tarboot/tests/VHEProbe/run.sh",
+    relatedCases: ["hv.vhe-stage2"],
+    additionalSuites: ["boot-update"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.hv.arm-stage-two", suite: "hypervisor",
+    path: "tarwin-hv/tests/ArmStageTwoProbe/run.sh",
+    relatedCases: ["hv.vhe-stage2"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.hv.rv-stage-two", suite: "hypervisor",
+    path: "tarwin-hv/tests/RVStageTwoProbe/run.sh",
+    relatedCases: ["hv.hs-gstage"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.hv.x64-stage-two", suite: "hypervisor",
+    path: "tarwin-hv/tests/X64StageTwoProbe/run.sh",
+    relatedCases: ["hv.svm-npt", "hv.vmx-ept"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.loader.execution", suite: "loader-signing",
+    path: "tarwin-loader/tests/LoaderExecutionProbe/run.sh",
+    relatedCases: loaderCases,
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.panic.live", suite: "probes",
+    path: "tarwin-panic/tests/LivePanicProbe/run.sh",
+    relatedCases: ["trace.panic-warm-reset", "trace.stop-all"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.sched.aarch64", suite: "scheduling",
+    path: "tarwin-sched/tests/Aarch64SchedulingProbe/run.sh",
+    relatedCases: ["sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.sched.aarch64-smp", suite: "scheduling",
+    path: "tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh",
+    relatedCases: ["sched.heterogeneous-placement", "sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.sched.rv64", suite: "scheduling",
+    path: "tarwin-sched/tests/Rv64SchedulingProbe/run.sh",
+    relatedCases: ["sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.sched.rv64-smp", suite: "scheduling",
+    path: "tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh",
+    relatedCases: ["sched.heterogeneous-placement", "sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.sched.x64", suite: "scheduling",
+    path: "tarwin-sched/tests/X64SchedulingProbe/run.sh",
+    relatedCases: ["sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.sched.x64-smp", suite: "scheduling",
+    path: "tarwin-sched/tests/X64SMPSchedulingProbe/run.sh",
+    relatedCases: ["sched.heterogeneous-placement", "sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.security.execution", suite: "security",
+    path: "tarwin-security/tests/SecurityExecutionProbe/run.sh",
+    relatedCases: ["security.control-flow", "security.shadow-stack", "security.user-memory", "security.gated-writer"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.security.speculation", suite: "security",
+    path: "tarwin-security/tests/SpeculationExecutionProbe/run.sh",
+    relatedCases: ["security.speculation-cpu-model"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.syscall.execution", suite: "system-calls",
+    path: "tarwin-syscall/tests/ExecutionProbe/run.sh",
+    relatedCases: syscallCases,
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.syscall.user-trap", suite: "system-calls",
+    path: "tarwin-syscall/tests/UserTrapProbe/run.sh",
+    relatedCases: syscallCases,
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.syscall.libtessera-target", suite: "system-calls",
+    path: "libtessera/Tests/TargetProbe/run.sh",
+    relatedCases: syscallCases,
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.time.arm-clock-smp", suite: "scheduling",
+    path: "tarwin-time/tests/ArmClockSMPProbe/run.sh",
+    relatedCases: ["trace.monotonic"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.time.arm-deadline", suite: "scheduling",
+    path: "tarwin-time/tests/ArmDeadlineProbe/run.sh",
+    relatedCases: ["sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.time.rv-deadline", suite: "scheduling",
+    path: "tarwin-time/tests/RvDeadlineProbe/run.sh",
+    relatedCases: ["sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.time.x64-deadline", suite: "scheduling",
+    path: "tarwin-time/tests/X64DeadlineProbe/run.sh",
+    relatedCases: ["sched.deadline-admission-budget"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.update.soft-reboot", suite: "boot-update",
+    path: "tarwin-update/tests/SoftRebootProbe/run.sh",
+    relatedCases: ["boot.soft-reboot"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.device.firmware-pci", suite: "devices",
+    path: "tarwin-device/tests/FirmwarePCI/run.sh",
+    relatedCases: ["platform.driver-boundary"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.virtio.guest-controller", suite: "devices",
+    path: "drivers/virtio/tests/GuestController/run.sh",
+    relatedCases: ["platform.driver-boundary"],
+    additionalSuites: ["storage"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.firmware-idle", suite: "power",
+    path: "tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.control-flow", suite: "security",
+    path: "tarwin-arch-rv64/tests/ControlFlowProbe/run.sh",
+    relatedCases: ["security.control-flow", "security.shadow-stack", "security.indirect-control-flow"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.trace.aarch64-counters", suite: "probes",
+    path: "tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh",
+    relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
+    requirements: [.qemu]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

@@ -281,6 +281,46 @@ private func runSwiftTest(
     durationMilliseconds: duration, logPath: logURL.path, reason: reason)
 }
 
+/// The shell a checked-in diagnostic is written for, read from its first
+/// line: `bash` when the script says so, the POSIX shell otherwise. Either is
+/// found on `PATH`; the path a script's first line spells is never used.
+func hostScriptShell(firstLine: String) -> String {
+  guard firstLine.hasPrefix("#!") else { return "sh" }
+  let words = firstLine.dropFirst(2).split(whereSeparator: { $0 == " " || $0 == "\t" })
+  let named = words.contains { word in
+    word == "bash" || word.hasSuffix("/bash")
+  }
+  return named ? "bash" : "sh"
+}
+
+/// The environment a script states it cannot run without: every variable it
+/// expands as `${NAME:?…}`, in order of first use. A host that has not set one
+/// (a firmware directory, a second toolchain) cannot run the script, which is
+/// missing harness evidence and not a failed kernel assertion.
+func hostScriptRequiredEnvironment(_ text: String) -> [String] {
+  var names: [String] = []
+  var rest = text[...]
+  while let open = rest.range(of: "${") {
+    rest = rest[open.upperBound...]
+    let name = rest.prefix { $0 == "_" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }
+    let after = rest[name.endIndex...]
+    guard let first = name.first, !first.isNumber, after.hasPrefix(":?") || after.hasPrefix("?")
+    else { continue }
+    if !names.contains(String(name)) { names.append(String(name)) }
+  }
+  return names
+}
+
+func hostScriptShell(_ script: String) -> String {
+  guard let handle = FileHandle(forReadingAtPath: script) else { return "sh" }
+  defer { try? handle.close() }
+  let head = (try? handle.read(upToCount: 256)) ?? Data()
+  let line = String(decoding: head, as: UTF8.self).split(
+    separator: "\n", maxSplits: 1, omittingEmptySubsequences: false
+  ).first
+  return hostScriptShell(firstLine: line.map(String.init) ?? "")
+}
+
 private func runScript(
   entry: HostSuiteEntry,
   script: String,
@@ -309,7 +349,7 @@ private func runScript(
   // child, so timeout cleanup reaches the shell, compiler and emulator tree.
   let run = runControlledProcess(
     executable: nice,
-    arguments: ["-n", "10", "sh", script],
+    arguments: ["-n", "10", hostScriptShell(script), script],
     environment: environment,
     nullInput: FileHandle.nullDevice,
     output: log,
@@ -344,6 +384,11 @@ private func runScript(
   let status: HostEntryStatus
   if run.expired {
     status = .fail
+  } else if exitCode == 77 {
+    // The probes' convention for a host that cannot run them at all (no
+    // hardware virtualization, a processor without the extension under
+    // test). Nothing was observed, so nothing passed and nothing failed.
+    status = .notVerified
   } else if exitCode == 2 {
     // The diagnostic scripts reserve exit 2 for an unavailable tool,
     // emulator or invalid local invocation. That is missing harness
@@ -361,6 +406,8 @@ private func runScript(
   let reason: String
   if run.expired {
     reason = "timeout"
+  } else if exitCode == 77 {
+    reason = "script-skipped"
   } else if exitCode == 2 {
     reason = "script-unavailable"
   } else if case .signaled(let signal) = run.termination {
@@ -439,8 +486,16 @@ public func runHostSuites(_ args: [String]) -> Int32 {
         if !fileManager.fileExists(atPath: manifest) { unavailable.append("missing-package") }
       case .script(let scriptPath):
         script = URL(fileURLWithPath: root).appendingPathComponent(scriptPath).path
-        if executableInHostPath("sh", path: path) == nil { unavailable.append("missing-shell") }
-        if !fileManager.fileExists(atPath: script) { unavailable.append("missing-script") }
+        if !fileManager.fileExists(atPath: script) {
+          unavailable.append("missing-script")
+        } else if executableInHostPath(hostScriptShell(script), path: path) == nil {
+          unavailable.append("missing-shell")
+        } else if let text = try? String(contentsOfFile: script, encoding: .utf8) {
+          for name in hostScriptRequiredEnvironment(text)
+          where (environment[name] ?? "").isEmpty {
+            unavailable.append("missing-environment-" + name)
+          }
+        }
       }
       if !unavailable.isEmpty {
         result = HostEntryResult(

@@ -3,9 +3,10 @@
 # model of this machine: a bare-metal x64 guest that looks its processor up
 # in the train's mitigation table (section 25.8) and makes a
 # bounds-check-bypass attack against a table read with and without the
-# kernel's index mask.  The attack needs the processor itself, so the guest
-# runs under KVM with the host's CPU; without KVM it runs emulated and the
-# attack cases report `not-run`.  SPECULATION_REQUIRED=1 makes a run in
+# kernel's index mask, and a branch-target injection across a process
+# switch with and without the prediction barrier.  The attacks need the
+# processor itself, so the guest runs under KVM with the host's CPU; without
+# KVM it runs emulated and the attack cases report `not-run`.  SPECULATION_REQUIRED=1 makes a run in
 # which the attack was not observed fail.  CAPTURE_DIR, when set, receives
 # the rows as `speculation-x64.capture`.
 set -eu
@@ -57,7 +58,7 @@ timeout 600s qemu-system-x86_64 $machine -smp 1 -m 128 -display none \
 status=$?
 set -e
 tr -d '\r' <"$out/capture" |
-  sed -n '/^speculation-\|^not-run	\|^FAIL\|^SPECULATION-EXECUTION-PROBE /p' >"$out/rows"
+  sed -n '/^speculation-\|^not-run	\|^not-attributed	\|^FAIL\|^SPECULATION-EXECUTION-PROBE /p' >"$out/rows"
 cat "$out/rows"
 if [ "$status" -ne 33 ]; then
   cat "$out/qemu.log" >&2
@@ -78,7 +79,8 @@ if [ -n "${CAPTURE_DIR:-}" ]; then
 fi
 observed=$(grep -c '^speculation-' "$out/rows")
 skipped=$(grep -c '^not-run	' "$out/rows" || true)
-echo "x64 (${machine#-accel }): $observed outcomes observed on the machine, $skipped cases not run"
+unattributed=$(grep -c '^not-attributed	' "$out/rows" || true)
+echo "x64 (${machine#-accel }): $observed outcomes observed on the machine, $skipped cases not run, $unattributed not attributed"
 if [ "$skipped" -ne 0 ] && [ "${SPECULATION_REQUIRED:-0}" = 1 ]; then
   echo "x64 speculation execution probe: the attack was not observed" >&2
   exit 1
