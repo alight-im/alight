@@ -7,7 +7,8 @@ import KCore
 // mitigations of section 25.8 are behaviour a host test can observe, and
 // the port applies them: history cleared on entry from user mode, and a
 // prediction barrier when the CPU moves between processes of different
-// jobs. Guest boundaries and sibling threads do not exist on this machine.
+// jobs. The guest boundary and the hardware threads of one core are in
+// `SpeculationBoundaries.swift`.
 
 /// What a hosted CPU's predictor hardware is, as its identification
 /// registers would report it.
@@ -23,16 +24,34 @@ public struct HostedProcessorModel: Equatable, Sendable {
   public var hasPredictionBarrier: Bool
   /// How many branches of history the predictor remembers.
   public var historyDepth: UInt16
+  /// The predictor keeps guest and host training apart: nothing a guest
+  /// trained steers a host branch, and nothing the host trained steers a
+  /// guest's.
+  public var isolatesGuests: Bool
+  /// The CPU's internal buffers keep the data of what ran last, where what
+  /// runs next can sample it across a guest entry or exit.
+  public var buffersHoldStaleData: Bool
+  /// The CPU has an instruction that clears those buffers.
+  public var hasBufferClear: Bool
+  /// What one hardware thread of a core handles can be sampled by the
+  /// other hardware threads of that core.
+  public var leaksAcrossThreads: Bool
 
   public init(
     identifier: UInt32, isolatesPrivilege: Bool, hasHistoryClear: Bool,
-    hasPredictionBarrier: Bool, historyDepth: UInt16
+    hasPredictionBarrier: Bool, historyDepth: UInt16, isolatesGuests: Bool = true,
+    buffersHoldStaleData: Bool = false, hasBufferClear: Bool = false,
+    leaksAcrossThreads: Bool = false
   ) {
     self.identifier = identifier
     self.isolatesPrivilege = isolatesPrivilege
     self.hasHistoryClear = hasHistoryClear
     self.hasPredictionBarrier = hasPredictionBarrier
     self.historyDepth = historyDepth
+    self.isolatesGuests = isolatesGuests
+    self.buffersHoldStaleData = buffersHoldStaleData
+    self.hasBufferClear = hasBufferClear
+    self.leaksAcrossThreads = leaksAcrossThreads
   }
 
   /// The model a machine has unless a test installs another: privilege
@@ -60,6 +79,9 @@ public enum HostedSpeculationRejection: UInt8, Equatable, Sendable {
   case unknownBranchHistoryExposure = 0
   /// No barrier: one process's training cannot be kept from the next.
   case noPredictionBarrier = 1
+  /// The buffers keep stale data and the CPU cannot clear them: a guest
+  /// could not be kept from what the host handled.
+  case noBufferClear = 2
 }
 
 public enum HostedSpeculationAdmission: Equatable, Sendable {
@@ -102,6 +124,7 @@ public enum HostedSpeculationModelTable {
 /// isolation nor a clearing instruction.
 public func hostedSpeculationAdmission(_ model: HostedProcessorModel) -> HostedSpeculationAdmission {
   guard model.hasPredictionBarrier else { return .unsupported(.noPredictionBarrier) }
+  if model.buffersHoldStaleData, !model.hasBufferClear { return .unsupported(.noBufferClear) }
   if model.isolatesPrivilege { return .mitigated(.none) }
   if model.hasHistoryClear { return .mitigated(.clearInstruction) }
   guard let row = HostedSpeculationModelTable.lookup(identifier: model.identifier) else {
@@ -136,6 +159,14 @@ struct HostedCPUSpeculationState {
   var userHistory: UInt16 = 0
   var entryClears: UInt64 = 0
   var barriers: UInt64 = 0
+  /// What the CPU does at a guest entry and exit; nil until admitted.
+  var guestControl: HostedGuestSpeculationControl?
+  /// Who trained the predictor last and who left the data in the buffers:
+  /// zero for the host, otherwise the guest CPU's identity.
+  var trainer: UInt = 0
+  var bufferWriter: UInt = 0
+  var guestEntryFlushes: UInt64 = 0
+  var guestExitFlushes: UInt64 = 0
 }
 
 extension HostedMachine {
@@ -156,9 +187,14 @@ extension HostedMachine {
     let model = speculationConfig.monitor.withLock { speculationConfig.model }
     let admission = hostedSpeculationAdmission(model)
     cpu.speculation.model = model
+    cpu.siblingLeak.storeSeqCst(model.leaksAcrossThreads ? 2 : 1)
     switch admission {
-    case .mitigated(let control): cpu.speculation.control = control
-    case .unsupported: cpu.speculation.control = nil
+    case .mitigated(let control):
+      cpu.speculation.control = control
+      cpu.speculation.guestControl = hostedGuestSpeculationControl(model)
+    case .unsupported:
+      cpu.speculation.control = nil
+      cpu.speculation.guestControl = nil
     }
     return admission
   }
@@ -172,6 +208,7 @@ extension HostedMachine {
   public func runUserBranches(target: UInt64) {
     guard let cpu = current() else { return }
     cpu.speculation.target = target
+    cpu.speculation.trainer = 0
     cpu.speculation.userHistory = cpu.speculation.model.historyDepth
   }
 
@@ -211,6 +248,7 @@ extension HostedMachine {
   public func predictionBarrier() -> Bool {
     guard let cpu = current(), cpu.speculation.model.hasPredictionBarrier else { return false }
     cpu.speculation.target = 0
+    cpu.speculation.trainer = 0
     cpu.speculation.userHistory = 0
     cpu.speculation.barriers &+= 1
     return true

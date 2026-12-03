@@ -299,7 +299,10 @@ extension HostedMachine {
     if lost {
       cpu.tlb.flushAll()
       cpu.speculation.target = 0
+      cpu.speculation.trainer = 0
       cpu.speculation.userHistory = 0
+      cpu.bufferData.storeSeqCst(0)
+      cpu.speculation.bufferWriter = 0
     }
     let stay = HostedIdleStay(
       state: index, entered: entered, cause: cause ?? .interrupt, enteredAt: enteredAt,

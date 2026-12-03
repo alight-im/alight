@@ -838,4 +838,63 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("reachesDirectly", small: small.3, large: large.3)
     assertFlat("add+remove aperture, no switch", small: small.4, large: large.4)
   }
+
+  func testCoreOccupancyAndGuestFlushesDoNotGrowWithMachineSize() throws {
+    let model = HostedProcessorModel(
+      identifier: 1, isolatesPrivilege: true, hasHistoryClear: false, hasPredictionBarrier: true,
+      historyDepth: 32, isolatesGuests: false, buffersHoldStaleData: true, hasBufferClear: true,
+      leaksAcrossThreads: true)
+    func measure(cpus: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      machine.installProcessorModel(model)
+      XCTAssertTrue(machine.installCores(threadsPerCore: 2))
+      let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+      let memory = GuestPages(1)
+      HostedGuestInstruction.assemble([.hypercall(1)], into: memory.page(0))
+      let space = unit.makeSpace()
+      XCTAssertTrue(space.map(0x10_0000, host: memory.page(0), pageCount: 1, access: [.read, .execute]))
+      let guest = HostedGuestCPU()
+      // The measured CPU is a thread of the last core, beside a sibling
+      // that runs the same job.
+      let ready = Flag()
+      let done = Flag()
+      let sibling = try XCTUnwrap(
+        machine.start(cpu: cpus - 1) {
+          machine.setCoreOccupant(job: 7)
+          machine.leaveDataInBuffers(9)
+          ready.set()
+          while !done.isSet { usleep(50) }
+        })
+      let result = machine.run(cpu: cpus - 2) { () -> (Double, Double, Double, Double) in
+        while !ready.isSet { usleep(50) }
+        machine.admitSpeculation()
+        let occupy = nanosPerOperation(200_000) {
+          machine.setCoreOccupant(job: 7)
+          machine.setCoreOccupant(job: nil)
+        }
+        machine.setCoreOccupant(job: 7)
+        let sample = nanosPerOperation(200_000) { _ = machine.siblingDataSampled }
+        let fact = nanosPerOperation(200_000) {
+          _ = machine.core(ofCPU: cpus - 1)
+          _ = machine.vulnerableToSiblingLeak(cpu: cpus - 1)
+        }
+        let enter = nanosPerOperation(100_000) {
+          _ = guest.setProgramCounter(0x10_0000)
+          _ = unit.enter(guest, space: space, identifier: 1)
+        }
+        XCTAssertGreaterThan(machine.guestExitFlushCount, 0)
+        return (occupy, sample, fact, enter)
+      }!
+      done.set()
+      sibling.join()
+      XCTAssertEqual(machine.coreSharingViolationCount, 0)
+      return result
+    }
+    let small = try measure(cpus: 2)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount)
+    assertFlat("occupy+vacate core thread", small: small.0, large: large.0)
+    assertFlat("sample sibling data", small: small.1, large: large.1)
+    assertFlat("core and exposure of a CPU", small: small.2, large: large.2)
+    assertFlat("guest enter+exit with flushes", small: small.3, large: large.3)
+  }
 }

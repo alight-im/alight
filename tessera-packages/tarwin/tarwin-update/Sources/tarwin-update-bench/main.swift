@@ -146,6 +146,15 @@ for sectors in [256, 16_384] {
     for _ in 0..<20_000 { found &+= systemVolumeState(disk, scratch: page)!.tail }
     return found
   }
+  // Recovery's reinstallation empties a slot's volume first: two anchor
+  // writes, whatever the volume holds.
+  measure("volume format with \(sectors) sectors", units: 2_000, unit: "format") {
+    var volumes = TrfsSlotVolumes(a: disk, b: disk, scratch: page)!
+    var done: UInt64 = 0
+    for _ in 0..<2_000 where volumes.format(slot: .b) { done &+= 1 }
+    precondition(done == 2_000)
+    return done
+  }
 }
 
 // PCR 12 measurement of a boot set through TarwinBoot's measured-root
