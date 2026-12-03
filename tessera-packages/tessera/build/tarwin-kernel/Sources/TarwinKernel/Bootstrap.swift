@@ -294,7 +294,10 @@ func bootstrapOnPlacedStack() -> Never {
       guardPage.pointee = 1
     }
   #endif
-  archIdle()
+  // The scheduler stage: this thread becomes the boot processor's idle
+  // thread and does not come back. A return refuses the boot.
+  startScheduler(record)
+  archHalt()
 }
 
 /// Sizes of the startup ranges that are reservations of address space

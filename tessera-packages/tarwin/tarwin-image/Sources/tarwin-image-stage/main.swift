@@ -5,6 +5,7 @@ import TarwinImage
 
 // tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image>
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
+//     [--device-tree <file>]
 //     [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]
 //
 // Stages a kernel image the way tarboot hands it off (Tarwin §6.6, §7.6) and
@@ -17,6 +18,7 @@ import TarwinImage
 //               reserved, the block and the map boot information, the boot
 //               set as itself, everything else in --ram usable
 //   +3 pages    an empty boot set
+//   +4 pages    with --device-tree: the device tree, as boot information
 //   +4 pages    x64 only: six pages of identity tables for the low 4 GiB
 //   ...         the kernel, installed by tarboot's own loader at a physical
 //               position and a virtual base both drawn from the seed
@@ -24,6 +26,12 @@ import TarwinImage
 // On x64 the image starts with a Multiboot header and the entry code first
 // takes the processor from 32-bit protected mode to long mode over those
 // identity tables, which is the state §6.6 hands the kernel in.
+//
+// --device-tree (aarch64, rv64) hands the kernel that flattened device tree
+// the way tarboot hands over the firmware's: copied into the staged image,
+// named by the block and listed in the memory map as boot information.
+// Without it, and without --firmware-table, the block names the empty boot
+// set's page, which holds no table.
 //
 // --panic-record reserves that many bytes at the end of --ram as the memory
 // map's panic-record extent (§28.4). The staged image does not cover it, so
@@ -65,7 +73,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -75,7 +83,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "machine-entry", "panic-record", "machine-reset"]
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "machine-entry", "panic-record", "machine-reset"]
   .contains(key) {
   fail("unknown option --\(key)")
 }
@@ -134,7 +142,23 @@ var placement = SystemRandomNumberGenerator()
 let virtualWord = options["seed"] == nil ? placement.next() : seedWord(0) ^ seedWord(1)
 let physicalWord = options["seed"] == nil ? placement.next() : seedWord(2) ^ seedWord(3)
 
-let handoffPages: UInt64 = architecture == .x64 ? 10 : 4
+var deviceTree: [UInt8] = []
+if let path = options["device-tree"] {
+  guard architecture != .x64, options["firmware-table"] == nil else {
+    fail("--device-tree is for aarch64 and rv64, without --firmware-table")
+  }
+  guard let contents = FileManager.default.contents(atPath: path), contents.count >= 40,
+    contents.prefix(4).elementsEqual([0xd0, 0x0d, 0xfe, 0xed])
+  else { fail("\(path) is not a flattened device tree") }
+  // The tree's own size (its second header word); a file may be padded.
+  let stated = contents.dropFirst(4).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+  guard stated >= 40, stated <= contents.count else {
+    fail("\(path) is not a flattened device tree")
+  }
+  deviceTree = [UInt8](contents.prefix(stated))
+}
+let deviceTreePages = (UInt64(deviceTree.count) + page - 1) / page
+let handoffPages: UInt64 = (architecture == .x64 ? 10 : 4) + deviceTreePages
 var scratch = BootBlake3Scratch()
 let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: UInt64) =
   fileBytes.withUnsafeBytes { raw in
@@ -186,7 +210,9 @@ let handoffEnd = load + handoffPages * page
 let kernelEnd = staged.physicalBase + UInt64(staged.memory.count)
 for (base, end, kind) in [
   (ramStart, load, UInt32(0)), (load, load + page, 1), (load + page, load + 3 * page, 8),
-  (load + 3 * page, load + 4 * page, 7), (load + 4 * page, handoffEnd, 1),
+  (load + 3 * page, load + 4 * page, 7),
+  (load + 4 * page, load + (4 + deviceTreePages) * page, 8),
+  (load + (4 + deviceTreePages) * page, handoffEnd, 1),
   (handoffEnd, staged.physicalBase, 0), (staged.physicalBase, kernelEnd, 1),
   (kernelEnd, ramEnd, 0), (ramEnd, ramEnd + panicBytes, 9),
 ] where base < end {
@@ -199,7 +225,9 @@ info.bootSetSize = page
 if architecture == .x64 {
   info.rsdp = options["firmware-table"].flatMap(number) ?? load + 3 * page
 } else {
-  info.deviceTree = options["firmware-table"].flatMap(number) ?? load + 3 * page
+  info.deviceTree =
+    deviceTree.isEmpty
+    ? options["firmware-table"].flatMap(number) ?? load + 3 * page : load + 4 * page
 }
 info.entropy0 = seedWord(0)
 info.entropy1 = seedWord(1)
@@ -227,6 +255,7 @@ for (index, entry) in map.enumerated() {
   put64(entry.bytes, at: Int(2 * page) + index * 32 + 8)
   put32(entry.kind, at: Int(2 * page) + index * 32 + 16)
 }
+for (index, byte) in deviceTree.enumerated() { image[Int(4 * page) + index] = byte }
 image.append(contentsOf: staged.memory)
 
 // Entry code. Data, not source: the handoff register and one jump.
@@ -244,7 +273,8 @@ case .rv64:
   if options["machine-entry"] != nil {
     // Entered in M-mode with no supervisor firmware (a0 = hart): open
     // physical memory protection, delegate traps, enable the supervisor's
-    // landing pads, shadow stacks and cache-block operations (menvcfg),
+    // landing pads, shadow stacks, cache-block operations and timer
+    // comparator (menvcfg),
     // then drop to S-mode with floating point and vectors on.
     // A reset leaves satp as it was; the kernel is entered untranslated.
     words.append(0x1800_1073)  // csrw satp, zero
@@ -253,6 +283,8 @@ case .rv64:
     words += [0x4b << 12 | t0 << 7 | 0x37, addi(t0, t0, 0x1ff), csr(0x302, 1)]  // medeleg
     words += [addi(t0, 0, 0x222), csr(0x303, 1)]  // mideleg
     words += [addi(t0, 0, 0xfc), csr(0x30a, 2)]  // menvcfg: LPE, SSE, CBIE, CBCFE, CBZE
+    // menvcfg.STCE: the supervisor owns its timer comparator (Sstc).
+    words += [addi(t0, 0, 1), 63 << 20 | t0 << 15 | 1 << 12 | t0 << 7 | 0x13, csr(0x30a, 2)]
     words += [0x2 << 12 | t0 << 7 | 0x37, addi(t0, t0, -0x800), csr(0x300, 3)]  // mstatus.MPP = 0
     words += [0x7 << 12 | t0 << 7 | 0x37, addi(t0, t0, -0x200), csr(0x300, 2)]  // MPP = S, FS, VS
     words += [addi(t0, 0, -1), csr(0x306, 1)]  // mcounteren

@@ -110,19 +110,67 @@
     return installRv64TrapVector(address: trapVectorAddress())
   }
 
-  // The architecture package has no wait primitive, so a stopped processor
-  // spins with interrupts masked. Each turn calls into the architecture
-  // package: an empty loop would let the optimizer discard the record
-  // stores that precede it as unobservable.
+  // A stopped processor: interrupts masked, waiting. Nothing wakes it.
   @inline(never)
   func archHalt() -> Never {
-    while true { _ = rv64VectorLengthBytes() }
+    _ = rv64MaskInterrupts()
+    while true { rv64WaitForInterrupt() }
   }
 
-  @inline(never)
-  func archIdle() -> Never {
-    while true { _ = rv64VectorLengthBytes() }
+  /// Device registers: read and write, never executable.
+  func archDeviceLeaf(_ physical: UInt64) -> UInt64 {
+    rvKernelPage(physical, write: true, execute: false)
   }
+
+  // MARK: Scheduler stage (Scheduler.swift)
+
+  /// A machine context holds every vector register, so its size follows the
+  /// hart's vector length.
+  func archContextBytes() -> UInt64? {
+    Rv64MachineContextLayout.size(vlenb: rv64VectorLengthBytes()).map { UInt64($0) }
+  }
+  let archContextAlignment = UInt64(Rv64MachineContextLayout.alignment)
+
+  /// The context's shadow-stack pointer names the last word of the thread's
+  /// shadow-stack storage: initialization publishes the thread's first
+  /// return address there and the first switch to it pops and checks it.
+  func archInitializeContext(
+    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
+    shadowEnd: UInt64
+  ) -> Bool {
+    guard context & (archContextAlignment - 1) == 0, stackTop & 15 == 0, entry != 0,
+      shadowEnd & 7 == 0, shadowEnd >= shadowBase + 64
+    else { return false }
+    initializeRv64MachineContext(
+      context, stackTop: stackTop, entry: entry, argument: argument, shadowSP: shadowEnd - 8)
+    return true
+  }
+
+  func archPublishThreadStackTop(_ stackTop: UInt64) -> Bool {
+    rv64PublishThreadStackTop(stackTop)
+  }
+
+  /// The supervisor timer comparator (Sstc, part of the rv64 baseline of
+  /// §5.1): disarmed, then its interrupt enabled.
+  func archStartTimer(info: BootInfo, layout: KernelStartupLayout) -> Bool {
+    rv64WriteSupervisorTimeCompare(.max)
+    rv64EnableInterruptSources(Rv64InterruptEnable.timer)
+    return true
+  }
+
+  /// Program the comparator in units of `time`; nil disarms it. A
+  /// comparator above the counter also withdraws a pending timer interrupt.
+  func archSetTimer(_ counter: UInt64?) -> Bool {
+    rv64WriteSupervisorTimeCompare(counter ?? .max)
+    return true
+  }
+
+  func archMaskInterrupts() -> UInt64 { rv64MaskInterrupts() }
+  func archRestoreInterrupts(_ token: UInt64) { rv64RestoreInterrupts(token) }
+  func archUnmaskInterrupts() { rv64UnmaskInterrupts() }
+  func archWaitForInterrupt() { rv64WaitForInterrupt() }
+  func archRequestThreadWork() { rv64RequestThreadWork() }
+  func archTakeThreadWork() -> Bool { rv64TakeThreadWork() }
 
   @_cdecl("tarwin_kernel_bootstrap")
   public func kernelBootstrap(_ hart: UInt64, _ handoff: UInt64) {
@@ -131,16 +179,15 @@
   }
 
   /// Thread work the trap exit runs on the interrupted thread's stack.
-  /// Nothing in this composition requests any; a request found pending is
-  /// taken so the exit does not come back for it.
   @_cdecl("tarwin_rv64_thread_work")
   public func threadWork(_ frameBase: UInt64) {
-    _ = unsafe rv64TakeThreadWork()
+    runThreadWork()
   }
 
-  /// Every trap this composition can take is a kernel fault: no interrupt
-  /// source is enabled and no user thread exists. Classify it the way the
-  /// architecture package defines and resume only an expected copy fault.
+  /// The one interrupt source this composition enables is the supervisor
+  /// timer; no user thread exists, so every other trap is a kernel fault.
+  /// Classify it the way the architecture package defines and resume only
+  /// an expected copy fault.
   @_cdecl("tarwin_rv64_exception_dispatch")
   public func exceptionDispatch(_ frameBase: UInt64) {
     guard var frame = Rv64TrapFrame(base: frameBase) else { archHalt() }
@@ -157,6 +204,8 @@
     {
     case .copyFixup(let resume):
       frame.storeWord(Rv64TrapLayout.sepc, resume)
+    case .interrupt where frame.cause == RvTrapCause.supervisorTimerInterrupt:
+      timerInterrupt()
     case .interrupt, .systemCall, .machineCheck, .userFault, .kernelPanic:
       guard let words = UnsafeRawPointer(bitPattern: UInt(frameBase)) else { archHalt() }
       panicOnKernelFault(
@@ -187,13 +236,7 @@
   /// `timebase-frequency` of the device tree's `/cpus` node, the only place
   /// a RISC-V machine states the rate of `time`. Zero without one.
   func archCounterFrequency(info: BootInfo, layout: KernelStartupLayout) -> UInt64 {
-    guard info.deviceTree != 0, let virtual = layout.directMapAddress(physical: info.deviceTree),
-      let base = UnsafePointer<UInt8>(bitPattern: UInt(virtual))
-    else { return 0 }
-    // The header states the tree's size; nothing past it is read.
-    let header = DirectMappedBytes(base: base, count: 8)
-    guard header.word(0) == 0xd00d_feed else { return 0 }
-    let tree = DirectMappedBytes(base: base, count: UInt64(header.word(4)))
+    guard let tree = deviceTree(info: info, layout: layout) else { return 0 }
     var cursor = openTree(tree)
     var inProcessors = false
     while !cursor.failed && !cursor.ended {
@@ -218,27 +261,6 @@
       }
     }
     return 0
-  }
-
-  /// A device tree read in place through the direct map.
-  private struct DirectMappedBytes: ByteSource {
-    let base: UnsafePointer<UInt8>
-    let count: UInt64
-    func byteCount() -> UInt64 { count }
-    func byteAt(_ offset: UInt64) -> UInt8 { offset < count ? base[Int(offset)] : 0 }
-    func word(_ offset: UInt64) -> UInt32 {
-      UInt32(byteAt(offset)) << 24 | UInt32(byteAt(offset + 1)) << 16
-        | UInt32(byteAt(offset + 2)) << 8 | UInt32(byteAt(offset + 3))
-    }
-    func matches(_ at: UInt64, _ length: UInt64, _ name: StaticString) -> Bool {
-      guard length == UInt64(name.utf8CodeUnitCount) else { return false }
-      var index: UInt64 = 0
-      while index < length {
-        if byteAt(at + index) != name.utf8Start[Int(index)] { return false }
-        index += 1
-      }
-      return true
-    }
   }
 
   func archCounter() -> UInt64 { rv64TimeCounter() }

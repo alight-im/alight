@@ -24,9 +24,36 @@ public protocol SuspendPlatform: ~Copyable {
   mutating func parkBootCPU(_ mode: SleepMode, token: UInt64, wake: TimerWakePlan)
   mutating func finishMemorySelfRefresh()
   mutating func resumeSecondaryCPUs()
+  /// What the kernel's timer tables owe a sleep entered now (Tarwin §17.2
+  /// rule 2): the fold of every timer queue and every table of timer
+  /// objects, taken under the lock that serializes arming with admission.
+  /// Nil when the clocks cannot be read, which refuses the sleep. The
+  /// power alarms are not part of it; admission folds them in itself.
+  mutating func timersOwed() -> SystemSleepTimers?
+}
+
+extension SuspendPlatform where Self: ~Copyable {
+  /// A platform whose only wake timers are the power alarms.
+  public mutating func timersOwed() -> SystemSleepTimers? { SystemSleepTimers() }
 }
 
 extension SystemSleep {
+  /// `admit` for a sleep `platform` is to carry: its timer tables are asked
+  /// what they owe the sleep, and its Boot clock, read after they answered,
+  /// is the admission's present, so a wake a table already owes blocks the
+  /// admission instead of being programmed as an alarm in the past.
+  public mutating func admit<Platform: SuspendPlatform & ~Copyable>(
+    _ mode: SleepMode, on platform: inout Platform, locks: inout WakeLocks,
+    alarms: borrowing WakeAlarms, maintenanceWake: UInt64? = nil,
+    expired: (WakeHolder) -> Void
+  ) -> SleepAdmission {
+    guard let owed = platform.timersOwed() else { return .blocked }
+    return admit(
+      mode, locks: &locks, alarms: alarms, timerWake: owed.wake,
+      timerSleepAdmission: owed.admission, maintenanceWake: maintenanceWake,
+      now: platform.bootNow(), expired: expired)
+  }
+
   /// `suspendWithPlatform` over one platform value.
   public mutating func suspend<Platform: SuspendPlatform & ~Copyable>(
     _ token: UInt64, on platform: inout Platform
@@ -164,6 +191,7 @@ private struct CountingPlatform<Platform: SuspendPlatform & ~Copyable>: SuspendP
   }
   mutating func finishMemorySelfRefresh() { base.pointee.finishMemorySelfRefresh() }
   mutating func resumeSecondaryCPUs() { base.pointee.resumeSecondaryCPUs() }
+  mutating func timersOwed() -> SystemSleepTimers? { base.pointee.timersOwed() }
 }
 
 /// Run the suspend-resume cycles of the Power suite (§34.1) on this machine.
@@ -172,7 +200,10 @@ private struct CountingPlatform<Platform: SuspendPlatform & ~Copyable>: SuspendP
 /// plan's sleep mode, suspends through `platform`, and after resume judges the
 /// cycle: it finished by the wake timer, not before the alarm's deadline and
 /// within the plan's bound after its window; the Boot clock did not go back;
-/// every device that was suspended was resumed; and the alarm is due. A cycle
+/// every device that was suspended was resumed; and the alarm is due. The
+/// platform's timer tables are part of each admission, so a wake timer of
+/// theirs earlier than the self-wake fails the cycle as an early wake and
+/// one that refuses the sleep fails it as not admitted. A cycle
 /// that fails any check counts as failed and the run continues, so the tally
 /// is the evidence; only a recovery that never finishes stops the run.
 ///
@@ -214,9 +245,8 @@ public func runSuspendCycles<Platform: SuspendPlatform & ~Copyable>(
       }
       guard
         case .admitted(let token) = sleep.admit(
-          plan.mode, locks: &locks, alarms: alarms, timerWake: .none,
-          timerSleepAdmission: .admissible,
-          maintenanceWake: plan.mode == .connectedStandby ? alarm : nil, now: before,
+          plan.mode, on: &counting, locks: &locks, alarms: alarms,
+          maintenanceWake: plan.mode == .connectedStandby ? alarm : nil,
           expired: { _ in })
       else {
         _ = alarms.cancel(alarm)

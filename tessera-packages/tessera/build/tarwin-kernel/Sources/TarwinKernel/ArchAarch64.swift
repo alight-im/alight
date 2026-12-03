@@ -122,10 +122,10 @@
     guard restore + each <= storage.contextsEnd, entry != 0,
       initializeArmMachineContext(
         storage: save, stackTop: stackTop, entry: entry, argument: 0,
-        shadowStackPointer: storage.shadowStackTop),
+        shadowStackPointer: storage.shadowStackTop - 8),
       initializeArmMachineContext(
         storage: restore, stackTop: stackTop, entry: entry, argument: 0,
-        shadowStackPointer: storage.shadowStackTop)
+        shadowStackPointer: storage.shadowStackTop - 8)
     else { return nil }
     return (save, restore)
   }
@@ -157,15 +157,190 @@
     return armInstallPerCPUBase(block) && installArmExceptionVectors(table: trapVectorAddress())
   }
 
+  // A stopped processor: every exception masked, waiting.
   @inline(never)
   func archHalt() -> Never {
+    _ = armMaskArchitectedExceptions()
     while true { armWaitForInterrupt() }
   }
 
-  @inline(never)
-  func archIdle() -> Never {
-    while true { armWaitForInterrupt() }
+  /// Device registers: AttrIndx 1 of `armCacheMair` (device-nGnRnE),
+  /// privileged read and write, never executable.
+  func archDeviceLeaf(_ physical: UInt64) -> UInt64 {
+    guard physical & 16383 == 0, physical >> 48 == 0 else { return 0 }
+    return physical | 3 | 1 << 2 | 1 << 10 | 1 << 53 | 1 << 54
   }
+
+  // MARK: Scheduler stage (Scheduler.swift)
+
+  func archContextBytes() -> UInt64? { UInt64(ArmMachineContextLayout.size) }
+  let archContextAlignment = UInt64(ArmMachineContextLayout.alignment)
+
+  /// The context's guarded-control-stack pointer is the last eight-byte slot
+  /// of the thread's shadow-stack storage: the architecture package stores
+  /// the thread entry's return record there, and the first return leaves the
+  /// pointer at the end of the storage, the empty stack.
+  func archInitializeContext(
+    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
+    shadowEnd: UInt64
+  ) -> Bool {
+    shadowEnd >= shadowBase + 8
+      && initializeArmMachineContext(
+        storage: context, stackTop: stackTop, entry: entry, argument: argument,
+        shadowStackPointer: shadowEnd - 8)
+  }
+
+  func archPublishThreadStackTop(_ stackTop: UInt64) -> Bool {
+    armPublishThreadStackTop(stackTop)
+  }
+
+  /// The EL2 physical timer's interrupt: a private peripheral interrupt of
+  /// each processor, fixed by the Arm base system architecture.
+  private let timerInterruptID: UInt32 = 26
+  /// Reads of a register-write or wake completion bit before the interrupt
+  /// controller is taken to be absent.
+  private let controllerPolls = 1_000_000
+
+  /// The GICv3 distributor and redistributor region the device tree names.
+  private func interruptControllerRegisters(
+    info: BootInfo, layout: KernelStartupLayout
+  ) -> (distributor: UInt64, redistributors: UInt64, redistributorBytes: UInt64)? {
+    guard let tree = deviceTree(info: info, layout: layout) else { return nil }
+    var cursor = openTree(tree)
+    // The specification's defaults for a root that states neither.
+    var addressCells: UInt64 = 2
+    var sizeCells: UInt64 = 1
+    var isController = false
+    var registersAt: UInt64 = 0
+    var registersLength: UInt64 = 0
+    while !cursor.failed && !cursor.ended {
+      let item = nextItem(tree, c: &cursor)
+      if cursor.failed { return nil }
+      switch item.token {
+      case 1:
+        if cursor.depth == 2 {
+          isController = false
+          registersLength = 0
+        }
+      case 3:
+        if cursor.depth == 1, item.valueLength == 4 {
+          if tree.matches(item.nameAt, item.nameLength, "#address-cells") {
+            addressCells = UInt64(tree.word(item.valueAt))
+          } else if tree.matches(item.nameAt, item.nameLength, "#size-cells") {
+            sizeCells = UInt64(tree.word(item.valueAt))
+          }
+        } else if cursor.depth == 2 {
+          if tree.matches(item.nameAt, item.nameLength, "compatible") {
+            isController = tree.lists(item.valueAt, item.valueLength, "arm,gic-v3")
+          } else if tree.matches(item.nameAt, item.nameLength, "reg") {
+            registersAt = item.valueAt
+            registersLength = item.valueLength
+          }
+        }
+      case 2:
+        if cursor.depth == 1, isController {
+          // Two regions: the distributor, then the redistributors.
+          let each = (addressCells + sizeCells) * 4
+          guard (1...2).contains(addressCells), (1...2).contains(sizeCells),
+            registersLength >= 2 * each
+          else { return nil }
+          return (
+            tree.cells(registersAt, count: addressCells),
+            tree.cells(registersAt + each, count: addressCells),
+            tree.cells(registersAt + each + addressCells * 4, count: sizeCells)
+          )
+        }
+      default: break
+      }
+    }
+    return nil
+  }
+
+  /// The interrupt controller as far as this processor's timer needs it:
+  /// the distributor enabled with affinity routing, this processor's
+  /// redistributor awake, its CPU interface initialized with Tarwin's
+  /// priorities, and the EL2 physical timer's interrupt enabled, disarmed.
+  func archStartTimer(info: BootInfo, layout: KernelStartupLayout) -> Bool {
+    guard
+      let record = UnsafeMutablePointer<BootRecord>(bitPattern: UInt(bootStorage().record)),
+      let found = interruptControllerRegisters(info: info, layout: layout),
+      found.redistributorBytes >= 2 * 65536,
+      let distributorAt = mapDeviceRegisters(record, physical: found.distributor, bytes: 65536),
+      let framesAt = mapDeviceRegisters(
+        record, physical: found.redistributors, bytes: found.redistributorBytes),
+      let distributor = ArmGICDistributorMMIO(base: distributorAt)
+    else { return false }
+
+    // This processor's redistributor: the frame whose affinity is its own.
+    let affinity = armProcessorAffinity()
+    let own = UInt32(truncatingIfNeeded: affinity & 0xff_ffff | (affinity >> 32 & 0xff) << 24)
+    var offset: UInt64 = 0
+    var frameAt: UInt64 = 0
+    while offset + 2 * 65536 <= found.redistributorBytes {
+      guard let frame = ArmGICRedistributorMMIO(rdBase: framesAt + offset) else { return false }
+      let typer = ArmGICRedistributorTyper(rawValue: frame.read64(.typer))
+      if UInt32(truncatingIfNeeded: typer.rawValue >> 32) == own {
+        frameAt = framesAt + offset
+        break
+      }
+      if typer.isLastRedistributor { break }
+      offset += typer.supportsVirtualLPIs ? 4 * 65536 : 2 * 65536
+    }
+    guard frameAt != 0, let redistributor = ArmGICRedistributorMMIO(rdBase: frameAt) else {
+      return false
+    }
+
+    distributor.write32(.control, ArmGICDistributorControl.tarwinBase)
+    var polls = 0
+    while !distributor.waitForRegisterWriteComplete() {
+      polls += 1
+      guard polls < controllerPolls else { return false }
+    }
+    redistributor.wakeWrite()
+    polls = 0
+    while !redistributor.wakeReadComplete() {
+      polls += 1
+      guard polls < controllerPolls else { return false }
+    }
+
+    // The system-register interface, before any other ICC register is read.
+    ArmGICCPUInterface.writeSystemRegisterEnable(
+      ArmGICCPUInterface.readSystemRegisterEnable() | 1 | 1 << 3)
+    guard ArmGICCPUInterface.readSystemRegisterEnable() & 1 != 0,
+      let space = ArmGICPrioritySpace(controlRegister: ArmGICCPUInterface.readControl()),
+      let policy = armGICTarwinPseudoNMIPolicy(space: space),
+      ArmGICCPUInterface.initializeForTarwin(policy: policy),
+      archSetTimer(nil),
+      redistributor.assignPrivateToGroup1(timerInterruptID),
+      redistributor.writePrivatePriority(timerInterruptID, policy.ordinaryPriority),
+      redistributor.setPrivateEnabled(timerInterruptID, enabled: true)
+    else { return false }
+    return true
+  }
+
+  /// Program the EL2 physical timer's comparator in counter units; nil
+  /// stops the timer, which also withdraws its level-triggered interrupt.
+  func archSetTimer(_ counter: UInt64?) -> Bool {
+    guard let counter else {
+      armWriteEL2PhysicalTimerControl(
+        ArmEL2PhysicalTimerControl(enable: false, interruptMasked: true))
+      return true
+    }
+    armWriteEL2PhysicalTimerCompare(counter)
+    armWriteEL2PhysicalTimerControl(
+      ArmEL2PhysicalTimerControl(enable: true, interruptMasked: false))
+    return true
+  }
+
+  func archMaskInterrupts() -> UInt64 { armMaskArchitectedExceptions() }
+  func archRestoreInterrupts(_ token: UInt64) { armRestoreArchitectedExceptionMask(token) }
+  /// Clears PSTATE.I and leaves the other exception masks as they are.
+  func archUnmaskInterrupts() {
+    armRestoreArchitectedExceptionMask(armArchitectedExceptionMask() & ~(UInt64(1) << 7))
+  }
+  func archWaitForInterrupt() { armWaitForInterrupt() }
+  func archRequestThreadWork() { armRequestThreadWork() }
+  func archTakeThreadWork() -> Bool { armTakeThreadWork() }
 
   @_cdecl("tarwin_kernel_bootstrap")
   public func kernelBootstrap(_ handoff: UInt64) {
@@ -182,17 +357,15 @@
   }
 
   /// Thread work the exception exit runs on the interrupted thread's stack.
-  /// Nothing in this composition requests any; a request found pending is
-  /// taken so the exit does not come back for it.
   @_cdecl("tarwin_aarch64_thread_work")
   public func threadWork(_ frameBase: UInt64, _ kind: UInt64) {
-    _ = armTakeThreadWork()
+    runThreadWork()
   }
 
-  /// Every exception this composition can take is a kernel fault: no
-  /// interrupt source is enabled and no user thread exists. Classify it the
-  /// way the architecture package defines and resume only an expected copy
-  /// fault.
+  /// The one interrupt this composition enables is the EL2 physical
+  /// timer's; no user thread exists, so every other exception is a kernel
+  /// fault. Classify it the way the architecture package defines and resume
+  /// only an expected copy fault.
   @_cdecl("tarwin_aarch64_exception_dispatch")
   public func exceptionDispatch(_ frameBase: UInt64, _ kind: UInt64) {
     guard let frame = UnsafeMutableRawPointer(bitPattern: UInt(frameBase)),
@@ -214,7 +387,17 @@
     {
     case .copyFixup(let resume):
       link.pointee = resume
-    case .interrupt, .systemCall, .machineCheck, .enableExtendedVector, .userFault, .kernelPanic:
+    case .interrupt:
+      // A spurious acknowledgement names no interrupt and is not finished.
+      guard let interrupt = ArmGICGroup1InterruptIO.acknowledge() else { return }
+      guard interrupt == timerInterruptID else {
+        panicOnKernelFault(
+          frame: frame, pc: link.pointee, address: UInt64(interrupt), syndrome: syndrome)
+        return
+      }
+      timerInterrupt()
+      ArmGICGroup1InterruptIO.finish(interrupt)
+    case .systemCall, .machineCheck, .enableExtendedVector, .userFault, .kernelPanic:
       panicOnKernelFault(
         frame: frame, pc: link.pointee,
         address: (frame + ArmTrapLayout.faultAddress).assumingMemoryBound(to: UInt64.self).pointee,
