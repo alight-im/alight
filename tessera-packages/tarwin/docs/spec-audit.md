@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2461** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2464** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -17,7 +17,10 @@ sections 19 to 21, 29 and 31; those of 2444 to 2448 into sections 20 and
 list of the linked kernel; the changes of 2450 and 2451 were folded into
 sections 29 and 30; section 6 was re-cited at 2453; sections 7, 23 and 24
 were re-read clause by clause at 2456, and the change of 2456 was folded
-into sections 19 and 26; section 25 was re-read by entitlement at 2461). Line numbers
+into sections 19 and 26; section 25 was re-read by entitlement at 2461;
+sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
+row at 2464, and the change of
+2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -107,9 +110,18 @@ terms listed in the entry.
 
 ### §2 Terminology — Informative
 
+Re-read at 2462 against the sections each term points to (the handle
+value of §9.3 rule 1 is 8 + 36 + 20 = 64 bits; the ring of Appendix A.4;
+the probe of §27.1; the boot-critical drivers of §4.2). No term
+disagrees with its section.
+
 ### §3 Goals, non-goals and related work — Informative
 
-The goals are measured by section 34.2; see §34.
+The goals are measured by section 34.2; see §34. §3.2 re-read at 2462:
+a search of the kernel packages' sources for a module loader finds none,
+and hook points are registered once at start
+(`tarwin-probe/Sources/TarwinProbe/HookPoint.swift:239`); the only
+system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §4 Architecture — Mechanism
 
@@ -611,6 +623,8 @@ The goals are measured by section 34.2; see §34.
   `SharedVirtualMemory.swift:4`. §13.13: `Footprint.swift`. §13.14:
   `KernelAddressSpace.swift:4`.
   §13.9: entropy by region `AddressSpace.swift:1583`, slide `:1511`.
+  The image region these 28 bits must fit was corrected by TW-030; see
+  Appendix A for the gap between the loader's window and `userRegion`.
 - §13.5: the fault entry is `UserAddressSpace.handlePageFault`
   (`tarwin-mm/Sources/TarwinMM/PageFaultEntry.swift`, decision MM-186); it
   classifies guard, permission, tag and kernel-origin faults and returns the
@@ -820,6 +834,19 @@ The goals are measured by section 34.2; see §34.
   (`libtessera/Sources/LibTesseraNative/Processes.swift:73`) has another
   value. **Gap:** nothing consumes `terminateUserMappings` to end a process
   or to write that crash report.
+- At 2460: the hosted machine has §18.4 and §18.5 as a machine model:
+  `takeException`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Exceptions.swift:170`)
+  saves and restores the interrupt mask around the kernel's handler and
+  gives it a disposition (`hostedExceptionDisposition`, `:65`);
+  `injectMemoryError`, `resolveMemoryError` and `retirePage`
+  (`MemoryErrors.swift:362`, `:418`, `:433`) report an error in a host
+  page, decide count, retire, terminate the mappers or panic from who
+  holds the page, and unmap it. Tests:
+  `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/ExceptionAndMemoryErrorTests.swift`.
+  **Gap:** no source outside `tarwin-arch-hosted` calls any of the four;
+  the hosted kernel (`tessera/build/tarwin-hosted`) installs no exception
+  handler and resolves no memory error, so the gap above stands there too.
 - Gap: interrupt delivery to a driver process has not run on a target
   (coverage.md: "IRQ delivery … remain open").
 
@@ -1542,6 +1569,27 @@ The goals are measured by section 34.2; see §34.
   `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift`
   (`JobPolicyWire.limits`, EX-130), enforced at thread admission
   `tarwin-object/Sources/TarwinObject/ProcessExecution.swift` (`join`).
+- Row by row at 2464. CPUs:
+  `tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:182`,
+  `PlacementBoard.swift:42`. Physical memory:
+  `tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:62`. Processes,
+  threads and handles as job policy ceilings:
+  `tarwin-object/Sources/TarwinObject/JobTree.swift:41`. Channel message:
+  `tarwin-ipc/Sources/TarwinIPC/ServiceCall.swift:106`. Channel queue:
+  `tarwin-ipc/Sources/TarwinIPCChannels/ChannelQueue.swift:45`, `:46`.
+  Port pending packets: `tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:110`,
+  `PortCredits.swift:11`. Ring entries:
+  `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`. Memory object size:
+  `tarwin-mm/Sources/TarwinMM/MemoryObject.swift:28`. Timers:
+  `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:148` (a bound on
+  one queue's storage; that a process has one such queue is the
+  composition's to establish). Virtual machines and virtual CPUs:
+  `tarwin-hv/Sources/TarwinHV/Guest.swift:84`, `:246`. Probe budget and
+  map capacity: `tarwin-probe/Sources/TarwinProbe/Profile.swift:6`, `:8`.
+- **Gap:** "Mappings per process | 1,048,576": `UserAddressSpace` takes
+  its mapping records as caller storage of any size
+  (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:166`, `:171` refuse only
+  empty storage); no source in `tarwin-mm` states the bound.
 - **Gaps:** "NUMA nodes | 64": no NUMA code in any kernel package (only the
   conformance catalogue key, the host-suite registry entry and the guest's
   limit table, `conformance/guest/Sources/GuestCases/Limits.swift`).
@@ -1565,7 +1613,11 @@ The goals are measured by section 34.2; see §34.
 - Gaps: the 52-train window exists twice (`tarwin-boot` and
   `tarwin-update`); nothing proves the two agree. `admitLibTessera` is not
   called by the loader or the system-call entry. No build step runs
-  `checkChangeLog` on `TARWIN-CHANGES.md`.
+  `checkChangeLog` on `TARWIN-CHANGES.md`. Rechecked at 2464: outside
+  tests, `admitLibTessera`, `admitBootBlock` and `checkChangeLog`
+  (`Versioning.swift:289`, `:178`, `ChangeLog.swift:65`) are called only
+  by the package's benchmark
+  (`tarwin-update/Sources/tarwin-update-bench/main.swift:192`, `:245`).
 
 ### §34 Conformance and performance — Gap
 
@@ -1606,6 +1658,15 @@ The goals are measured by section 34.2; see §34.
   kernel raises none (it halts; see §30).
 - Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
   paths do not yet call the report.
+- Read at 2464, **Gap:** this holds for every run-time code, not only the
+  `D` ones. `TarwinDiagnosticReport` and `KernelLogProducer.report`
+  (`tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift:33`, `:133`)
+  are constructed and called only in tests. The outcomes exist where the
+  rules are (`terminateBadOrigin` for `TARWIN-S0001`,
+  `tarwin-syscall/Sources/TarwinSyscall/Dispatch.swift:31`; the DMA fault
+  cause for `TARWIN-D0003`,
+  `tarwin-device/Sources/TarwinDevice/DriverRestart.swift:35`), but no
+  `TARWIN-S`, `-D` or `-H` code reaches the kernel log from them.
 
 ### §36 Implementation plan — Partial
 
@@ -1640,6 +1701,33 @@ The goals are measured by section 34.2; see §34.
   `tarwin-syscall/Sources/TarwinABI/Registers.swift`. A.4:
   `tarwin-ipc/Sources/TarwinIPC/Ring.swift`. A.5:
   `trfs/Sources/TarwinFsWire/Record.swift` (see §20 for the open check).
+- Read field by field at 2462. A.1: every offset of the table is in
+  `packedBootWord` (`tarwin-boot/Sources/TarwinBoot/BootInfo.swift:109`;
+  magic, train and revision in the first word, slot at most 2 and
+  security bits 5 to 7 refused at `:105`); the eleven memory-map types in
+  table order are `PhysicalMemoryMapKind`
+  (`tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:6`), 32-byte
+  entries `tarwin-boot/Sources/TarwinBoot/MemoryMap.swift:24`. A.4: magic,
+  version and the eight index and idle offsets
+  `tarwin-ipc/Sources/TarwinIPC/Ring.swift:3`, entries at 4,096 `:13`,
+  entry size 64 or 128 `:23`.
+- A.2: the regions are `userRegion`
+  (`tarwin-mm/Sources/TarwinMM/Mapping.swift:5`); image placement is
+  `ImagePlacementSpace`
+  (`tarwin-loader/Sources/TarwinLoader/ImagePlacement.swift:26`), which
+  refuses a draw among fewer than 2^28 positions (`:3`, `:68`; §13.9).
+  The specification was corrected at 2462 (TW-030): A.2 gave images
+  `2^32` to `2^40`, which cannot hold the 2^28 page-aligned positions
+  §13.9 requires (2^42 bytes at 16 KiB, 2^40 at 4 KiB); the boundary is
+  now `2^43`. **Gap:** the two packages disagree. The loader's window is
+  `2^32` to `2^43` (`ImagePlacement.swift:2`), while `userRegion` still
+  ends the image region at `2^40` (`Mapping.swift:13`, `:14`) and
+  `ImageReservations` accepts only that region
+  (`tarwin-mm/Sources/TarwinMM/ImageReservations.swift:34`), so a
+  reservation the loader draws at or above `2^40` is refused by the
+  memory manager. To verify: the two composed in one kernel; only
+  `tarwin-loader/w0/Sources/TarwinW0Verify/UserPlacement.swift:61`
+  constructs `ImagePlacementSpace`.
 
 ### §38 Appendix B: decisions — Mechanism
 
@@ -1716,6 +1804,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2443 | §18.5, Appendix B | A process ended by an uncorrectable memory error reports `Crashed`; `MemoryError` is the cause in its crash report, not a termination reason LibTessera does not define (TW-027) |
 | 2443 | §30.1, §35, Appendix B | A kernel stack-protector failure panics with `TARWIN-P0003` (TW-028); neither section named its code |
 | 2461 | §21.3 rule 1, §25.4, Appendix B | `tessera.network.raw` (raw and ICMP endpoints, system images only) added to the endpoint rule and to the list of kernel-enforced entitlements (TW-029); LibTessera named it and `tarwin-net` enforced it (EX-114), but the "complete list" did not have it |
+| 2462 | Appendix A.2, Appendix B | Image region `2^32` to `2^43`, heap spans, stacks and mappings `2^43` to `2^46` (TW-030); the region to `2^40` could not hold the 28 bits of image entropy of §13.9 at either page size |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification

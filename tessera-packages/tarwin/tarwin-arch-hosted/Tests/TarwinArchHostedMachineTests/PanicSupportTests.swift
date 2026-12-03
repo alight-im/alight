@@ -143,7 +143,9 @@ final class WatchdogTests: XCTestCase {
   }
 
   func testAServicedWatchdogNeverResetsAndAnUnservicedOneDoes() throws {
-    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: 50)))
+    let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+    let machine = try XCTUnwrap(
+      HostedMachine(cpuCount: 1, counter: .manual(start: 50), resetDomain: domain))
     var watchdog = HostedWatchdog(machine: machine)
     XCTAssertFalse(machine.watchdogArmed)
     XCTAssertFalse(watchdog.service(), "nothing to service before it is armed")
@@ -162,8 +164,13 @@ final class WatchdogTests: XCTestCase {
     XCTAssertFalse(machine.watchdogArmed)
     machine.advanceCounter(by: 10_000)
     XCTAssertEqual(machine.watchdogResetCount, 1, "one reset per armed interval")
-    XCTAssertTrue(arm(&watchdog, 1_000), "the next boot arms it again")
-    XCTAssertTrue(watchdog.service())
+    XCTAssertFalse(arm(&watchdog, 1_000), "a machine that has reset arms nothing")
+    let next = try XCTUnwrap(
+      HostedMachine(cpuCount: 1, counter: .manual(start: 0), resetDomain: domain))
+    var rearmed = HostedWatchdog(machine: next)
+    XCTAssertTrue(arm(&rearmed, 1_000), "the next boot arms it again")
+    XCTAssertTrue(rearmed.service())
+    XCTAssertEqual(next.watchdogResetCount, 0)
   }
 
   func testStoppingEndsTheCountdownAndRearmingReplacesIt() throws {

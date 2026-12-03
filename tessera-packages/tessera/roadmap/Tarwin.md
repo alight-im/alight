@@ -1462,8 +1462,8 @@ All fields little-endian, block aligned to 4,096 bytes.
 | Region | aarch64 | x64 | rv64 |
 | --- | --- | --- | --- |
 | Null guard | `0` to `2^32` | `0` to `2^32` | `0` to `2^32` |
-| Images (randomized) | `2^32` to `2^40` | same | same |
-| Heap spans, stacks, mappings (randomized) | `2^40` to `2^46` | same | same |
+| Images (randomized) | `2^32` to `2^43` | same | same |
+| Heap spans, stacks, mappings (randomized) | `2^43` to `2^46` | same | same |
 | GPU address space reservation (Ember, randomized) | `2^46` to `2^47 − 2^36` | same | same |
 | Kernel time page and LibTessera shared pages | Top 2^36 bytes of the user range | same | same |
 
@@ -1524,4 +1524,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-027 | A process terminated for an uncorrectable memory error reports `Crashed`, with `MemoryError` as the cause in its crash report | LibTessera's `ProcessInfo.terminationReason` has no `MemoryError` value; the crash report is where a cause beyond that enumeration is carried |
 | TW-028 | A stack-protector failure in the kernel panics with `TARWIN-P0003` | Section 25.2 requires the stack protector and section 30.1 a code for every kernel trap; a corrupted frame is memory corruption |
 | TW-029 | `tessera.network.raw` is a kernel-enforced entitlement: raw and ICMP `Endpoint.create` requires it, and only system images carry it | LibTessera's endpoint section names `tessera.network.raw` (raw and ICMP, system only) but section 21.3 and the "complete list" of section 25.4 omitted it, so the kernel enforced an entitlement its own specification did not have |
+| TW-030 | The image region of the user address space is `2^32` to `2^43`; heap spans, stacks and mappings take `2^43` to `2^46` | Section 13.9 requires 28 bits of entropy for images: 2^28 page-aligned positions span 2^42 bytes with 16 KiB pages and 2^40 bytes with 4 KiB pages, and neither fits the `2^32` to `2^40` region Appendix A.2 gave. `2^43` holds them with room for the images; the 30 bits of stacks and heap spans (2^44 bytes at 16 KiB) still fit above it |
 

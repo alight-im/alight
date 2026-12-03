@@ -81,6 +81,20 @@ func hostPageBytes() -> Int {
   return value > 0 ? value : 4096
 }
 
+/// Zeroed, page-aligned host memory of `bytes` (a whole number of pages).
+func hostAllocatePages(bytes: Int) -> UnsafeMutableRawPointer? {
+  #if canImport(Darwin)
+    let flags = MAP_PRIVATE | MAP_ANON
+  #else
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS
+  #endif
+  guard let mapped = mmap(nil, bytes, PROT_READ | PROT_WRITE, flags, -1, 0), mapped != MAP_FAILED
+  else { return nil }
+  return mapped
+}
+
+func hostReleasePages(_ memory: UnsafeMutableRawPointer, bytes: Int) { munmap(memory, bytes) }
+
 /// Per-host-thread record: the virtual CPU the thread currently executes
 /// for, its sleeping-lock owner token and the interrupt-mask state used
 /// while the thread executes for no virtual CPU.
