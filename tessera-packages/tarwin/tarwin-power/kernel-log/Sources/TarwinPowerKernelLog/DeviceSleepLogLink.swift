@@ -14,7 +14,7 @@ import TarwinTrace
 /// The Monotonic clock a composition's device-manager link exposes for log
 /// entries. It is deliberately separate from `bootNow`: device deadlines are
 /// Boot-time while kernel-log records are stamped in Monotonic time.
-public protocol DeviceSleepLogClock {
+public protocol DeviceSleepLogClock: ~Copyable {
   /// The Monotonic clock, in nanoseconds.
   mutating func monotonicNow() -> UInt64
 }
