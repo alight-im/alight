@@ -315,6 +315,22 @@ and the linked kernels read the handoff without the train history;
 `SystemVolumeTests` and `SupersedeTests` run here, 19 tests passed).
 No change to `tessera-packages/tarwin` by another request landed
 between 4824 and 4842.
+At 4943 section 30, last re-read at 2604, was re-read clause by clause,
+caller by caller (the linked kernel panics for a kernel fault, the
+bootstrap's closing assertion and a stack-protector failure and for no
+other cause of §30.1; nothing outside the tests and the probes arms a
+watchdog, drives a lockup detector or holds the table of
+system-critical services, and no process exit reaches that table; the
+rv64 port has no forced stop of its own; §30.1 had the loss of a
+system-critical process panic while §30.2 rule 3 has it restarted, now
+reconciled, TW-044, open question 31; no test of the section was run
+here: the machine had 2 GiB of memory free), the changes of 4873, 4942
+and 4862 were folded into sections 28, 16 with 9 and 10, and 34
+(OB-067; IP-074; the x64 and rv64 kernel compositions refused by their
+stack-depth check), and the entries the changes of 4859 and 4910 wrote
+in sections 20 and 26 (ST-063; PW-080 to PW-085) were checked for the
+sources they cite, which exist. The change of 4975 (PN-054), on main
+when the workspace was synced to 5014, is noted in section 30.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3595,6 +3611,38 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `closed:` callback of every closing call (IP-066). The deadline of
     a blocked caller is `ServiceCallMachine.onCPU(deadline:)`, which no
     machine implements (above).
+
+- §10.5 rule 2 with §9.6 and §17.2 at 4942 (IP-074, folded at 4943;
+  read, tests not run). Of what the 4111 entry of section 9 quotes the
+  package's README as not done ("signal waits submitted through a
+  port's ring, cancellation when the name an observer was armed through
+  is closed, and timer objects"), the first is done and the third was
+  IP-073: `KernelRingSignals`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelRingObjects.swift:28`,
+  `waitSignal` `:44`) and `KernelRingTimers` (`:121`, `setTimer`
+  `:141`) are the two halves of a machine's `PortRingBackend`
+  (`tarwin-ipc/Sources/TarwinIPCObservers/RingExecution.swift:91`). A
+  wait or a timer armed through the ring is an observer of
+  `KernelObserverSpace` or an arming of `KernelTimerSpace` like one a
+  system call arms and completes on the ring's own port (IP-013). A
+  turn holds the handle table and the port, which are ordered after an
+  observer list and a timer shard, so it takes those without waiting;
+  when it cannot, the backend answers `busy`, the record stays in the
+  submission ring and the port gets another turn. Unstated by §10.5
+  and decided by IP-074: that order, and that a timer armed on another
+  port is withdrawn and completed as Cancelled by the next `settle`
+  before the turn after arms it. Tests
+  `kernel/Tests/TarwinIPCKernelTests/RingObjectTests.swift`; benchmark
+  `RingObjectBenchmarkTests.swift` (16 against 16,384 other observed
+  objects and armed timers). **Gaps that stand:** no source outside
+  the package and its tests names `KernelRingSignals` or
+  `KernelRingTimers`, and no source outside the tests conforms to
+  `PortCallMachine`, whose `RingBackend`
+  (`KernelPortContext.swift:35`) would be built from them; the
+  composition gap of the 4400 re-read above is unchanged
+  (`TarwinIPCKernel` is not in the linked kernel's module list).
+  Cancellation when the name an observer was armed through closes is
+  still listed as not covered (IP-072).
 
 ### §17 Time and timers — Partial
 
@@ -7097,6 +7145,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     polled writer for either, so an image that boots from one of them
     has no dump writer.
 
+- §28.4 rule 3 at 4873 (OB-067, folded at 4943; read, tests not run).
+  The second gap of the 4399 entry above ("there is no polled writer"
+  for UFS or USB storage) is closed for UFS: `PolledUfs`
+  (`tarwin-trace/debug-image/Sources/TarwinDebugImage/PolledUfs.swift:100`)
+  is a `PolledBlockDevice` over the standard host controller interface:
+  it resets the controller, starts the link and raises it from the
+  low-speed mode a reset leaves (`PolledUfsLink`, `:28`, by default
+  gear 3), then issues one request at a time in slot 0 with no
+  interrupt, completion read from the doorbell. Tests
+  `debug-image/tests/TarwinDebugImageTests/KernelDump.swift` and
+  `PolledUfsModel.swift` (a model written from the standards);
+  benchmark in `DumpScaleBenchmarks.swift`. **Gaps that stand:** the
+  first of the 4399 entry (no source outside the tests conforms to
+  `PolledDeviceAccess` or constructs a device: `PolledUfs(` is named
+  only by `KernelDump.swift:134` of the tests, and the linked kernel's
+  dump hook still answers false,
+  `tessera/build/tarwin-kernel/Sources/TarwinKernel/Panic.swift:315`);
+  USB storage has no polled writer; the decision states that
+  controllers "whose link needs vendor register or PHY programming
+  after a reset are not served" and that the writer is "Not yet run
+  against a controller or QEMU's `ufs` device". OB-067 is recorded in
+  `tarwin-trace/decisions.md`, not in `docs/decisions.md`.
+
 ### §29 Updates and soft reboot — Mechanism
 
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
@@ -7779,6 +7850,152 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   benchmark (`Sources/tarwin-recovery-bench/Link.swift:15`, `:118`), no
   USB function or serial driver carries the link, no host tool speaks
   it, and no recovery boot set is built that runs the program.
+
+- Re-read clause by clause, caller by caller, at 4943 (last at 2604;
+  sources only, searched in every package and in `tessera/build`, not
+  in tests, probes, the fuzz targets or `conformance/`; nothing run
+  here). The specification's text of §30.1 and §30.2 rule 3 changed in
+  this round (TW-044, see Corrections); quotations in the entries above
+  are of the text before it.
+  - §30.1, the causes, one by one, by who raises them in the linked
+    kernel (`tessera/build/tarwin-kernel`, the one image that panics
+    through `PanicCoordinator`):
+    - "an unexpected kernel fault": `panicOnKernelFault`
+      (`Sources/TarwinKernel/Panic.swift:326`), from the three ports'
+      dispatch. Composed.
+    - "a failed internal assertion": one site, the end of the bootstrap
+      (`Bootstrap.swift:316`). No package's assertion reaches
+      `tarwinPanic`: the only callers of it outside `tarwin-panic` are
+      those two lines.
+    - "the kernel's stack protector (`TARWIN-P0003`)": composed since
+      the 3633 re-read of §25 (`Sources/TarwinKernelAsm/Platform.S:89`,
+      `:173`, `:257` enter `tarwin_stack_check_failed`). The 3028 entry
+      above, which lists the stack protector among the causes with "no
+      composed source", is out of date on that one cause.
+    - "a lock-order cycle on debug images": `enterOrPanic`
+      (`tarwin-sync/Sources/TarwinSync/LockOrder.swift:218`) hands the
+      cycle to a `report` closure "so the composition can write the
+      `TARWIN-P0004` panic record before the trap". **Gap:** no source
+      passes a `report`, and the image is built as `.release`
+      (`Panic.swift:134`); no debug image is built.
+    - "memory corruption detected by tagging, the allocator": no source
+      outside `tarwin-panic` constructs `.tagCheck` or
+      `.allocatorCorruption` of `PanicCause`
+      (`tarwin-panic/Sources/TarwinPanic/PanicCause.swift:58`, `:60`);
+      a tag-check fault is routed as a user fault by the aarch64 port
+      and the page-fault entry, and the kernel heap is not composed
+      (section 14). **Gap.**
+    - "a kernel trap (`TARWIN-P` codes, section 35)": `.kernelTrap`
+      (`PanicCause.swift:54`) has no constructor outside the package.
+    - "the loss of `tessera.init` or of a system-critical process that
+      is not restarted": see rule 3 below. **Gap.**
+    - §13.10 rule 5 ("the system panics with a diagnostic") and §18.5
+      (an uncorrectable error "in kernel memory it panics") name two
+      more: `MemoryPressureMachine.panicMisconfigured`
+      (`tarwin-mm/Sources/TarwinMM/PressureThread.swift:181`) has no
+      conformer outside the conformance guest, whose body is
+      `fatalError()`, and `.criticalProcessJetsam` and
+      `.uncorrectableMemoryError` (`PanicCause.swift:68`, `:74`) have
+      no constructor outside the package.
+  - §30.1 ("A panic stops other CPUs, writes the panic record (section
+    28.4), and reboots"): as the 3028 entry records, line for line
+    (`request_stop` `Panic.swift:256`, `force_stop` `:259`, both empty;
+    `write_record` `:289`; `reset` `:319`). The image still runs one
+    processor.
+  - §30.1 ("Repeated panics on an unconfirmed slot exhaust its tries
+    and fall back to the other slot"): the try is spent by tarboot's
+    selection before the kernel is entered
+    (`tarwin-boot/Sources/TarwinBoot/ProtectedSlotSelection.swift:55`,
+    section 6), so a panic needs to do nothing but reset. **Gap
+    (evidence):** the sentence has run only on the hosted machine
+    (`tarwin-panic/tests/HostedPanic`, the 2538 entry). The panic boot
+    check (`tessera/build/tarwin-kernel/boot-check.sh`, mode `panic`)
+    starts the kernel staged, without tarboot and without protected
+    slot state, and no row of `conformance/e2e/boundaries.tsv` is a
+    boot that panicked.
+  - §30.2 rule 1 ("The kernel services the platform's hardware
+    watchdog"): `WatchdogServicer`
+    (`tarwin-panic/Sources/TarwinPanic/Watchdog.swift:79`) and the
+    three drivers are constructed by no source outside the tests and
+    the live probe; the linked kernel's `extend_watchdog` is empty
+    (`Panic.swift:235`, "No watchdog is armed by this composition").
+    **Gap that stands.** `SoCWatchdog` ("or the SoC's") has run on no
+    machine, emulated or real: the rv64 probe's watchdog is a PCI
+    6300ESB driven through `ChipsetWatchdog` (PN-041,
+    `tarwin-panic/README.md:308` to `:313`).
+  - §30.2 rule 2 ("A soft-lockup detector flags a CPU that has not
+    scheduled for 10 s; a hard-lockup detector using NMIs or
+    pseudo-NMIs flags one that has not taken interrupts for 20 s. Both
+    panic in release images"): `LockupDetector`
+    (`Lockup.swift:90`; `noteScheduled` `:168`, `noteInterrupt` `:177`,
+    `timerInterrupt` `:333`) has no caller outside the tests and the
+    probe. `tarwin-sched` and `tarwin-time` name neither it nor a
+    hook for it (`lockupCode`,
+    `tarwin-time/Sources/TarwinTime/Counters.swift:78`, the second
+    classification the first entry of this section records, is also
+    uncalled). **Gap that stands.** "using NMIs or pseudo-NMIs" on
+    rv64: the port's sources hold no forced stop
+    (`tarwin-arch-rv64/Sources` names no non-maskable interrupt, no
+    watchdog and no lockup; its stop is an interrupt a hart with
+    sstatus.SIE clear does not take, AR-054, section 18). The rv64 live probe's forced stop is its own
+    machine-mode shim, "not an SBI implementation's or the
+    resumable-NMI extension" (`tarwin-panic/README.md:310`, PN-041).
+    So a hart that masks interrupts can be found by a neighbour and
+    cannot be stopped or captured by the port as it is. **Gap.**
+  - The live probe has an rv64 machine since PN-041
+    (`tarwin-panic/tests/LivePanicProbe/rv64`; QEMU `virt`), which the
+    entries of 2445 and 2660 above ("there is no rv64 run") do not
+    say. Its five boots are those of the other two machines
+    (`tarwin-panic/README.md:72` to `:112`). Not run here.
+  - §30.2 rule 3 ("`tessera.init` watches the system-critical
+    services ... a service that cannot be restarted panics the
+    system"): `CriticalServiceTable`
+    (`tarwin-panic/Sources/TarwinPanic/CriticalServices.swift:76`;
+    `registerSupervisor` `:122`, `register` `:135`, `processLost`
+    `:170`, `restartFailed` `:211`, `poll` `:230`; PN-020: 30 s to
+    register a replacement, the fifth loss within 5 minutes panics).
+    **Gaps:**
+    - No source outside the package's tests and the fuzz target
+      constructs the table or calls one of the five. The process exit
+      path (`tarwin-task/Sources/TarwinTaskCore/ProcessTermination.swift:116`)
+      reports nothing about the band of the process that ended, and a
+      job's `jetsamBand` (`tarwin-object/Sources/TarwinObject/JobTree.swift:10`)
+      is read by no source of `tarwin-panic`: the table works on
+      registrations by the supervisor, and "Only processes the kernel
+      has flagged system-critical are reported here" (`:74`) has no
+      kernel that flags.
+    - `register` and `restartFailed` are what `tessera.init` would
+      call, and no system call of §10 carries either (open question
+      31).
+    - No `tessera.init` exists as a program. The name is in the
+      boot-set inventories and measurements (`tarboot`, `tarwin-boot`,
+      `tessera/build/tarwin`), not in a source that starts or
+      supervises a service.
+  - §30.3: nothing moved since the fold of 4705. `RecoveryProgram`,
+    `RecoveryMachine` and `RecoveryLink` are still named only by
+    `tarwin-panic/recovery` and its benchmark
+    (`recovery/Sources/tarwin-recovery-bench/Link.swift:15`, `:118`,
+    `:170`); no recovery boot set is built. The workspace was synced
+    to 5014 before this entry landed, and the change of 4975 (PN-054;
+    read, tests not run) adds the other end of the link: library
+    `TarwinRecoveryHost` (`RecoveryHost`,
+    `tarwin-panic/recovery/Sources/TarwinRecoveryHost/Host.swift:67`)
+    and the tool `tarwin-recover`, hosted Swift that makes the
+    program's six requests from another machine. `RecoveryLink` gains
+    one conformer, `FileDescriptorStream`
+    (`TarwinRecoveryHost/Stream.swift:29`), a hosted file descriptor.
+    The gap on the device stands: `RecoveryMachine` is conformed to
+    only by the benchmark and the tests, and no boot set holds the
+    program.
+  - The decisions of this section (PN-001 to PN-053) are in
+    `tarwin-panic/decisions.md` and none is in `docs/decisions.md`,
+    which §1.4 rule 1 names as the place; the 4705 fold says it of
+    PN-053 alone.
+  - Status stays Partial: of the section's sentences the linked kernel
+    performs the panic for three causes on one processor, writes the
+    record to RAM and resets; no watchdog, no lockup detector, no
+    supervision of services and no recovery boot set exists in an
+    image.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -8478,6 +8695,50 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   keeping with §1.4 rule 3 ("No placeholder, stub or hardcoded success
   counts as an implementation").
 
+- At 4943, the end-to-end boot record after the change of 4862 (read,
+  not rerun; a rebuild of the rv64 kernel was started for this entry
+  and stopped, the machine having 2 GiB of memory free).
+  `conformance/e2e/boundaries.tsv` has 18 rows and no boot is further
+  than at 3525: the three aarch64 boots of the composed kernel end at
+  `kernel-bootstrap` before `kernel-core` (`:11`, `:12`, `:19`).
+  **Gap, new (§8.3, §1.4 rule 3):** every boot of the composed kernel
+  on x64 and on rv64 is recorded as `kernel-composition-unbuildable`,
+  having reached nothing (`:14`, `:15`, `:16`, `:17`, `:20`). The
+  e2e README (`conformance/e2e/README.md:196` to `:207`) gives the
+  cause: the image links, and the composition's stack-depth check then
+  refuses it with `TARWIN-K0002`, because the panic path composed into
+  the kernel makes indirect calls and jumps that
+  `tessera/build/tarwin-kernel/stack-depth-x64.annotations` and
+  `stack-depth-rv64.annotations` (20 and 21 lines, against 47 for
+  aarch64) do not state. Section 8 above has the same failure from
+  another run ("their stack-depth check fails on `tarwin-panic` and
+  `tarwin-trace` symbols"). So at 4943 the kernel builds as the build
+  script defines a build on one of the three architectures, and the
+  rows `x64 staged-kernel` and `rv64 staged-kernel`, which the 2651
+  entry records as reaching `kernel-entry` and `kernel-bootstrap`, are
+  lost until the two annotation files state those transfers. The
+  README's account of the images with the check answered by `true`
+  (rv64 through OpenSBI and tarboot's raw payload to the kernel's
+  `memory` stage; x64 staged stopping at the `virtual` stage; x64
+  through tarboot's UEFI application not observed that far) is the
+  change's, "never recorded", and is not evidence here. What the
+  change adds to the tree is the path: rv64 `soc-chain` and x64
+  `tarboot-uefi` and `secure-uefi` are no longer
+  `no-kernel-entry-path` (the three rows the 3525 entry called out of
+  date); `rv64 tarboot-uefi` and `rv64 secure-uefi` still are. The
+  three `signed-w0` rows are `kernel-image-unbuildable`: the stage-0
+  kernel object's fixed source list does not name a file `TarwinMM`
+  now needs (`README.md:217` to `:221`). The conclusion of 2651
+  stands: no recorded boot passes from tarboot into a kernel that runs
+  a process.
+- At 4943: section 38 of the specification has 44 rows after TW-044
+  and the acceptance catalogue's decision cases are `(1...39)`
+  (`conformance/Sources/Acceptance/Catalog.swift:77`), so the
+  expectation of `decisionCasesTrackTheNormativeAppendixBLog` the 2750
+  entry describes is false for TW-040 to TW-044. Counted from the two
+  files, not by running the test; the catalogue is its owner's to
+  extend.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -8772,6 +9033,7 @@ is the later reading.
 | 4484 | §19.5, §20.1, Appendix B | A block device has one ring pair per hardware queue, and §19.5 refers to §20.1 for the block layer's rings (TW-041). §20.1 said "block rings, one per hardware queue" while §19.5 has "one ring pair per hardware queue", §21.4 says the same of network rings and Appendix A.4 defines a pair as a request ring and a completion ring; §19.5 cited §20.2, which names no ring. The implementation agrees with the corrected text: a block channel holds a request and a completion endpoint (`trfs/Sources/TRFSBlock/BlockChannel.swift:10`, `:11`) |
 | 4581 | §10.4, §31, Appendix B | §10.4 gained the row "Random": the virtual-machine generation on a read-only kernel page mapped into every process, read before each draw; the Random row of §31 refers to it (TW-042). §31 had the kernel "report" a generation change and no section said how; `tarwin-security` (`TarwinRandomCore/Epoch.swift`) and LibTessera's random backend already compare a shared observation before every draw |
 | 4842 | §29.1, Appendix B | §29.1 gained a paragraph: a delta extends one base snapshot; the update service asks for a train by the root of the snapshot its inactive slot holds, takes the whole system image when no delta from it is published, and refuses a delta with another base before downloading it (TW-043). §29.1 said the delta is applied "to a TRFS snapshot in the inactive slot" and no clause said which snapshot a delta is from; after an update by reboot the inactive slot holds the train before the running one, after §29.2 activations the newest one. `tarwin-update` refuses such a delta only after downloading it and has no whole image on the update path (section 29, the re-read of 4842). |
+| 4943 | §30.1, §30.2 rule 3, Appendix B | §30.1 now has "the loss of `tessera.init` or of a system-critical process that is not restarted (section 30.2 rule 3)", and rule 3 says which processes the system-critical services are (the band of section 13.10), names `TARWIN-P0005` and has the loss of `tessera.init` itself panic at once (TW-044). §30.1 listed "the loss of a system-critical process" as a cause of a panic while rule 3 has `tessera.init` restart such services and panic only for one that "cannot be restarted"; read literally the first left nothing to restart. `tarwin-panic` already reads it this way (PN-020, `CriticalServices.swift`). |
 
 ## Open questions about the specification
 
@@ -9183,5 +9445,22 @@ is the later reading.
    §33.4 bound the kernels a soft reboot accepts, and no clause bounds
    the bases). Not changed in the specification: both belong with the
    download protocol, which no roadmap document defines.
+31. How `tessera.init` and the kernel agree that a system-critical
+   service cannot be restarted. §30.2 rule 3 (as corrected at 4943,
+   TW-044) has `tessera.init` restart the processes of the
+   system-critical band and "a service that cannot be restarted panics
+   the system". Watching needs no call: a `Process` handle signals its
+   termination (§9.6). The panic does. Either `tessera.init` decides,
+   and then it needs a call that panics the system, which §10 does not
+   have; or the kernel decides, and then it has to know which new
+   process replaces which lost one and by when, which no call tells
+   it. `tarwin-panic` chose the second (PN-020: the supervisor
+   registers each service and its replacement, the kernel panics on a
+   missed 30 s deadline, on the supervisor's report of a failed
+   restart, or on the fifth loss within 5 minutes), and its `register`
+   and `restartFailed` have no call number, no LibTessera operation in
+   16-libtessera.md and no resource or entitlement that would limit
+   them to `tessera.init`. Not changed in the specification: a call is
+   an addition to §10 and to LibTessera's surface, not a correction.
 
 End of the audit.
