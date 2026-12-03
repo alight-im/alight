@@ -88,13 +88,8 @@ for arch in "$@"; do
         "$dir/counter.o"
     "$objcopy" -O binary "$dir/user.elf" "$dir/user.bin"
 
-    # The probe kernel is harness composition, not a production module. Its
-    # specialization of the IPC kernel's generic ring-channel context trips
-    # the strict allocation checker even though the freestanding link remains
-    # the test of whether any allocation was truly emitted; keep every production
-    # module under the checker and let the link police this harness module.
     # shellcheck disable=SC2086
-    compile_without_allocation_check $kernelflags -module-name ProbeKernel -c "$here/Kernel.swift" "$here/Shared.swift" \
+    compile $kernelflags -module-name ProbeKernel -c "$here/Kernel.swift" "$here/Shared.swift" \
         -o "$dir/Kernel.o"
     # shellcheck disable=SC2086
     nice -n 10 "$clang" -target "$target" $asmflags "-DUSER_IMAGE=\"$dir/user.bin\"" \
