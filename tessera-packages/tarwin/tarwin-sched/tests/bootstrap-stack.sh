@@ -52,4 +52,17 @@ for arch in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
         END { if (!select || !slice) print "missing scheduler frame reports" > "/dev/stderr"
               exit failed || !select || !slice }
     ' "$out/$arch/cpu.su"
+    # The coordinator's generic operations exist only as the specializations
+    # StackFrames.swift instantiates; each entry must have been measured.
+    awk -F '\t' -v arch="$arch" '
+        $1 ~ /stack_frames_(compose|frequency_pass|wake|idle_pull|balance|thread_operations)$/ {
+            name = $1; sub(/^.*stack_frames_/, "", name)
+            if (!seen[name]++) { count++; report = report " " name "=" $2 }
+        }
+        END { print arch ": coordinator entries:" report
+              if (count != 6) { print arch ": missing coordinator frame reports" > "/dev/stderr"; exit 1 } }
+    ' "$out/$arch/frames.su"
+    # A specialization the entry did not absorb is a frame of its own.
+    grep -c 'SchedulerSMPCoordinator' "$out/$arch/frames.su" |
+        sed "s/^/$arch: coordinator specializations measured apart: /"
 done

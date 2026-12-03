@@ -58,6 +58,47 @@ final class NetPumpBenchmarkTests: XCTestCase {
     XCTAssertEqual(published.last?.connection, second)
   }
 
+  /// A segment for no connection is offered to the listeners on its own
+  /// destination port only: the listeners on other ports cost it nothing.
+  func testListenerDemuxCostDoesNotGrowWithListenersOnOtherPorts() {
+    let pump = NetPump(capacity: 4)
+    func listener(_ port: UInt16) -> TcpListener {
+      TcpListener(
+        serverEntitled: true, local: [192, 0, 2, 2], port: port, interface: 1, epoch: 1,
+        backlog: 4, receiveBytes: 4096)!
+    }
+    let target = pump.addListener(listener(0x8144))
+    guard let segment = tcpSegment(wire(70, [], flags: 2, ack: 0, window: 64)),
+      let path = TcpPath(
+        local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+        mtu: 1500)
+    else { return XCTFail("segment fixture construction failed") }
+    var failures = 0
+    // The same SYN again is a retransmission to the half-open entry: the
+    // listener takes it every time, and nothing is published (the reply is
+    // refused), so every round does the same work.
+    func measure() -> UInt64 {
+      let start = Self.nanoseconds()
+      for _ in 0..<5_000 {
+        let taken = pump.inputListening(
+          segment, path: path, interface: 1, epoch: 1, at: 0,
+          permit: { _ in true }, initial: { (77, nil) }, canPromote: { false },
+          accept: { _, _ in }, publish: { $0.connection != target })
+        if !taken { failures += 1 }
+      }
+      return Self.nanoseconds() - start
+    }
+    _ = measure()
+    let alone = measure()
+    for index in 0..<20_000 { _ = pump.addListener(listener(UInt16(1 + index))) }
+    let crowded = measure()
+    XCTAssertEqual(failures, 0)
+    print("listener demux: \(alone / 5_000) ns per segment alone, \(crowded / 5_000) ns among 20000 listeners")
+    XCTAssertLessThanOrEqual(
+      crowded, alone * 4 + 5_000_000,
+      "listener demux grew from \(alone) to \(crowded) ns as other ports gained listeners")
+  }
+
   func testListenerMissCostDoesNotScanLiveConnections() {
     let capacity = 512
     let pump = NetPump(capacity: capacity)

@@ -4,14 +4,17 @@ import PackageDescription
 // The scheduler on the hosted machine (Tarwin.md sections 12.6 and 12.7):
 // the hosted port's machine boundary as the scheduler's `SchedulerMachine`,
 // the hosted clusters as the scheduler's frequency hardware, and the
-// machine's operating points and idle states as the scheduler's tables.
+// machine's operating points and idle states as the scheduler's tables, and
+// the power package's thermal governor as the frequency pass's ceiling
+// (section 26.4 rule 1).
 let package = Package(
   name: "TarwinSchedHosted",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinSchedHosted", targets: ["TarwinSchedHosted"])],
   dependencies: [
     .package(path: ".."),
     .package(path: "../../tarwin-arch-hosted"),
+    .package(path: "../../tarwin-power"),
   ],
   targets: [
     .target(
@@ -19,6 +22,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinPower", package: "tarwin-power"),
       ]),
     .testTarget(name: "TarwinSchedHostedTests", dependencies: ["TarwinSchedHosted"]),
   ],
