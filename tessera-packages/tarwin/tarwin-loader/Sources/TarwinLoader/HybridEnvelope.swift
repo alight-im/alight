@@ -110,10 +110,22 @@ public func inspectSigningCandidate(
     requiresEntry: requiresEntry, scratch: scratch)?.0
 }
 
-func parsedSigningCandidateWithRoot(
+/// What structural inspection found in a signed image.
+enum SigningCandidateDiagnosis {
+  /// Well formed, and note 1 is the digest of these bytes.
+  case parsed(InspectedImage, LoaderDirectory, Range<Int>, BlakeCv)
+  /// Not an image of this profile and machine.
+  case malformed
+  /// Well formed, but note 1 is not the digest of these bytes: content
+  /// changed after signing.  The signature covers note 1, so this is an
+  /// image whose signature does not verify, never a malformed one.
+  case contentAltered
+}
+
+func diagnosedSigningCandidate(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, scratch: UnsafeMutableBufferPointer<BlakeCv>
-) -> (InspectedImage, LoaderDirectory, Range<Int>, BlakeCv)? {
+) -> SigningCandidateDiagnosis {
   guard
     let image = inspectELF(
       bytes, target: machine, addressLimit: addressLimit, finalized: finalized,
@@ -121,9 +133,25 @@ func parsedSigningCandidateWithRoot(
     let root = nativeSigningID(bytes, image: image, scratch: scratch),
     let (directory, section) = validatedMetadata(
       bytes, image: image, machine: machine, addressLimit: addressLimit, finalized: finalized,
-      root: root, scratch: UnsafeMutableRawBufferPointer(scratch))
-  else { return nil }
-  return (image, directory, section, root)
+      root: root, scratch: UnsafeMutableRawBufferPointer(scratch), checksBuildIdentifier: false),
+    let id = image.notes.buildID
+  else { return .malformed }
+  guard buildIdentifierNote(bytes, id, records: root) else { return .contentAltered }
+  return .parsed(image, directory, section, root)
+}
+
+func parsedSigningCandidateWithRoot(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
+  requiresEntry: Bool, scratch: UnsafeMutableBufferPointer<BlakeCv>
+) -> (InspectedImage, LoaderDirectory, Range<Int>, BlakeCv)? {
+  switch diagnosedSigningCandidate(
+    bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+    requiresEntry: requiresEntry, scratch: scratch)
+  {
+  case .parsed(let image, let directory, let section, let root):
+    return (image, directory, section, root)
+  case .malformed, .contentAltered: return nil
+  }
 }
 
 func parsedSigningCandidate(

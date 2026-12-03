@@ -65,11 +65,16 @@ conditions are implemented and regression-tested.
    backpressure cannot spin it, and a valid advertisement ends it.
    Remaining boundaries are no RFC 7217 identifiers, no temporary
    addresses, and deliberately restrictive unsolicited-cache update policy.
-6. IGMPv2/MLDv1 only: no v3/v2 source filtering, no querier election, no
-   multicast routing. Endpoint joins and leaves drive the interface's host
-   state through the worker (decision NET-028): the first endpoint holding
-   a group reports it, the last one leaves it, and queries are answered
-   from the worker pass.
+6. Multicast listening is an IGMPv3 (RFC 3376) and MLDv2 (RFC 3810) host
+   with the older-version compatibility modes (decision NET-031): every
+   message carries Router Alert, queries are checked (checksum, hop limit,
+   Router Alert and link-local source for MLD) before they change state,
+   and an MLD query is read behind its Hop-by-Hop header. Endpoint joins
+   and leaves drive the state through the worker (decision NET-028).
+   Remaining boundaries: endpoints join any-source only (LibTessera §15
+   has no source-filter option), so every record is EXCLUDE of nothing or
+   INCLUDE of nothing; no querier election and
+   no multicast routing, which belong to a router.
 7. UDP GSO/GRO is integrated at the worker and ring metadata level:
    software fallback emits independently valid MTU-sized segments,
    segmentation-capable interfaces carry one merged TX frame with exact

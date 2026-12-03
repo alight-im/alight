@@ -249,7 +249,7 @@ extension AcpiInterpreter {
     return failures
   }
 
-  private mutating func runChild(_ parent: Int32, _ name: UInt32) -> Result<AcpiValue?, AcpiError> {
+  mutating func runChild(_ parent: Int32, _ name: UInt32) -> Result<AcpiValue?, AcpiError> {
     steps = limits.steps
     depth = 0
     return run { (me: inout Self) throws(AcpiError) in
@@ -259,7 +259,7 @@ extension AcpiInterpreter {
     }
   }
 
-  private mutating func status(_ device: Int32) -> Result<AcpiStatus, AcpiError> {
+  mutating func status(_ device: Int32) -> Result<AcpiStatus, AcpiError> {
     switch runChild(device, acpiSegment("_STA")) {
     case .failure(let error): return .failure(error)
     // No _STA: present, enabled, shown and functioning.

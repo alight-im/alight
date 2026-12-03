@@ -253,7 +253,8 @@ func loaderRecordsPermitted(profile: UInt8, records: LoaderDirectory, gpuEntries
 
 func validatedMetadata(
   _ bytes: UnsafeRawBufferPointer, image: InspectedImage, machine: UInt16, addressLimit: UInt64,
-  finalized: Bool, root: BlakeCv, scratch: UnsafeMutableRawBufferPointer
+  finalized: Bool, root: BlakeCv, scratch: UnsafeMutableRawBufferPointer,
+  checksBuildIdentifier: Bool = true
 ) -> (LoaderDirectory, Range<Int>)? {
   guard let id = image.notes.buildID, let section = image.loaderRecords,
     let ent = image.notes.entitlements, let train = image.notes.train,
@@ -327,10 +328,21 @@ func validatedMetadata(
       guard gpu.count == 16, r.u32(g + 8) == 0, r.u32(g + 12) == 0 else { return nil }
     }
   }
+  guard !checksBuildIdentifier || buildIdentifierNote(bytes, id, records: root) else { return nil }
+  return (records, section)
+}
+
+/// Whether note 1 records exactly `root`, the digest computed over these
+/// bytes.  They differ when any digested byte changed after the identifier
+/// was written.
+func buildIdentifierNote(
+  _ bytes: UnsafeRawBufferPointer, _ id: Range<Int>, records root: BlakeCv
+) -> Bool {
+  guard id.count == 32, id.lowerBound >= 0, id.upperBound <= bytes.count else { return false }
+  let r = ELFReader(bytes: bytes)
   let pId = id.lowerBound
   let expected = BlakeCv(
     w0: r.u32(pId), w1: r.u32(pId + 4), w2: r.u32(pId + 8), w3: r.u32(pId + 12),
     w4: r.u32(pId + 16), w5: r.u32(pId + 20), w6: r.u32(pId + 24), w7: r.u32(pId + 28))
-  guard root.matches(expected) else { return nil }
-  return (records, section)
+  return root.matches(expected)
 }

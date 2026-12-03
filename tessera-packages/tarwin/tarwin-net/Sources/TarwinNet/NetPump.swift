@@ -1877,8 +1877,10 @@ public final class NetPump {
     let key = MembershipKey(interface: interface, family: family)
     if memberships[key] == nil {
       memberships[key] = GroupMembership(family: family, source: source)
+    } else {
+      memberships[key]?.setSource(source)
     }
-    guard let messages = memberships[key]?.join(group, at: now) else { return true }
+    guard let messages = memberships[key]?.join(group, at: now, random: random) else { return true }
     emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
     return true
   }
@@ -1921,12 +1923,12 @@ public final class NetPump {
     let key = MembershipKey(interface: interface, family: family)
     guard var membership = memberships[key] else { return }
     if let publish {
-      let messages = membership.leave(group)
+      let messages = membership.leave(group, at: now) { self.membershipDelay($0) }
       emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
     } else {
       membership.forget(group)
     }
-    memberships[key] = membership.isEmpty ? nil : membership
+    memberships[key] = membership.isIdle(at: now) ? nil : membership
   }
   /// How many endpoints hold `group` on `interface`.
   public func groupHolderCount(_ group: [UInt8], interface: UInt64) -> Int {
@@ -1946,9 +1948,13 @@ public final class NetPump {
     guard let first = packet.first else { return }
     let family: IpFamily = first >> 4 == 4 ? .v4 : .v6
     let key = MembershipKey(interface: interface, family: family)
-    guard var membership = memberships[key] else { return }
+    // An interface that has joined nothing still has to remember which
+    // version its querier speaks, for the reports of a later join.
+    let unspecified = [UInt8](repeating: 0, count: family == .v4 ? 4 : 16)
+    guard var membership = memberships[key] ?? GroupMembership(family: family, source: unspecified)
+    else { return }
     let messages = membership.input(packet, at: now, random: random)
-    memberships[key] = membership
+    memberships[key] = membership.isIdle(at: now) ? nil : membership
     emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
   }
   /// The earliest time a membership report is owed, if any.

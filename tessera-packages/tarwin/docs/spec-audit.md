@@ -132,6 +132,15 @@ The goals are measured by section 34.2; see §34.
 - §7.2 step 1: train, expiry and signature admission
   `tarwin-loader/Sources/TarwinLoader/TrainAdmission.swift:68`; revocation and
   the 182-day developer limit `RevocationAdmission.swift:35`.
+- §7.2, §34.1 "Loader and code signing" on target:
+  `tarwin-loader/tests/LoaderExecutionProbe/run.sh` links the freestanding
+  loader and security modules into a bare-metal guest for each ISA and runs
+  admission of a signed image, its refusals (altered content, altered
+  signatures, unpinned root, expired, revoked, wrong train, wrong target),
+  page-in verification with tampering after load, and both relocation kinds
+  (on aarch64 through `pacia`). The image is the aarch64 interop fixture on
+  every guest; the kernel paths that would call these entry points at
+  process creation are not part of it.
 - §7.2 step 3: RIDL link check `RIDLBinding.swift:123`; initializer order
   `ImageInitializers.swift:3`; sharing `ImageSharingCache.swift:9`.
 - §7.3: dispatch selection and GPU entries
@@ -385,9 +394,10 @@ The goals are measured by section 34.2; see §34.
   `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:42`. ACPI namespace
   enumeration by an AML interpreter checked against ACPICA
   `AcpiDevices.swift` (`devices`), `AcpiNamespace.swift` (`load`) (DV-085,
-  DV-086); device tree `FirmwareMmio.swift`. **Gap:** no composition yet
-  feeds the ACPI inventory into the registry on a booted machine, and
-  `_PRT` interrupt routing is not interpreted.
+  DV-086); PCI wired-interrupt routing from `_PRT` `AcpiRouting.swift`
+  (DV-090); device tree `FirmwareMmio.swift`. **Gap:** no composition yet
+  feeds the ACPI inventory and routing into the registry on a booted
+  machine; interrupt link devices are read, not programmed.
 - §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
   `PowerReset.swift:6`; firmware calls `FirmwareCall.swift:6`.
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
@@ -515,11 +525,15 @@ The goals are measured by section 34.2; see §34.
   binds every §23.3 call to the system-call gate;
   `tarwin-hv/tests/TarwinHVPortTests` drives it, the native vCPU and the x64
   entry state through `VirtualMachineCalls` and `IntegerRegisterCalls`.
+  `tvmm/Sources/TVMM/NativeMachine.swift` owns a running machine: a thread
+  per vCPU, secondaries powered on by the guest, one end for every thread
+  (VM-037; `tarwin-hv/tests/TarwinHVPortTests/MachineTests.swift`).
 - Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
   (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); no guest has run through the native
   backend on a booted Tarwin (§24.1): the system-call binding exists and is
   checked against the kernel's call providers, but the executable does not
-  yet compose it with a LibTessera gate; x64 application processors are not yet started
+  yet compose it and the machine owner with a LibTessera gate, guest RAM
+  and threads; x64 application processors are not yet started
   through the in-kernel local APIC's INIT/SIPI path; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.
