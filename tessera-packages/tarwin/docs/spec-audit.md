@@ -701,6 +701,27 @@ one quotation corrected. Not run: `sched-kernel/check-embedded.sh`,
 every test of `tvmm`, the System calls guest. `decisions.md` has 1,955
 distinct identifiers: the 1,952 of 7431 and TS-136, TS-137 and VM-054
 (compared by script, none lost).
+
+At 7724 the eight changes that landed between 7532 and 7724 were taken
+up (the other 185 are in other packages). Folded, because they wrote
+no entry here: 7551 (AH-060, ACPI tables of a hosted machine) into
+section 5; 7561 (NET-063, `TcpFlightRing`) into section 21; 7582
+(FZ-027, the fuzz target `tvmm-fs` and its two open findings) into
+sections 24 and 34; 7622 (IP-079, queued channel bytes charged to the
+writer) into section 16; 7672 (DV-110, DV-111, `TarwinDeviceMemory`)
+into section 19; 7714 (seven host-suite entries) into section 34. The
+entries their own changes wrote were read against the sources: 7535
+(MM-215, MM-216, `KernelHeap`) in section 14, which stands and gained
+one finding on section 14.4's guard pages; 7691 (ST-068) in section
+20, which stands; that change also added seven lines to
+`tessera/roadmap/TRFS.md` (sections on the anchor and the swap
+extent), which agree with what it implements. Run here:
+`FirmwareACPITests` (11 passed) and `TcpFlightRingTests` (4 passed; see
+section 21). Not run: the tests of `KernelHeap`, `tvmm-fs`, the
+channel accounts, `TarwinDeviceMemory` and `TRFSBlock`.
+`decisions.md` has 1,962 distinct identifiers; the push that landed as
+7582 removed the rows LT-034 and LT-035, which main still lacks (see
+"Editing this file" and section 38).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -737,6 +758,14 @@ removed DV-102 and DV-103, which main at 5363 does not have although
 has both rows). Every other identifier of the file's rows from 5259 to
 5338 is still there (compared by script). The change of 6268 put
 DV-102 and DV-103 back; both are rows of the file at 6370.
+The push that landed as 7582 (FZ-027, request 8211 revision 2, landed
+"merged", authored on 7533) removed the rows LT-034 and LT-035, which
+the file had at 7581 and main at 7724 does not have, although
+`libtessera/README.md`, `libtessera/Sources/LibTesseraNative/Performance.swift`
+and `Probes.swift` cite them
+(`cairn cat tessera tessera-packages/tarwin/docs/decisions.md --at 7581`
+has both rows, between LT-033 and LT-036). Every other identifier of
+7531 is a row at 7724 (compared by script).
 At 6497 the audit's workspace held, as an unpushed difference, the
 text of section 24.2 CPUs from before 6466: a sync had left the older
 lines where another writer's request had replaced them. Before
@@ -1486,6 +1515,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   block (Appendix A.1, offset 96), and the admission of §5.2's row
   (`admitsPlatform`, above) is the one place the source is asked for.
 
+- Folded at 7724 (AH-060, the change of 7551; `FirmwareACPITests`
+  run here, 11 passed), §5.2 Tables ("ACPI 6.4 or later on UEFI
+  systems; device tree (specification 0.4 or later) otherwise"):
+  `HostedMachine.acpiTables(_:at:configurationSpaces:)`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/FirmwareACPI.swift:265`)
+  writes the machine `firmwareTree` writes as ACPI tables: XSDT, a
+  hardware-reduced FADT, MADT, GTDT, PPTT, SPCR for a 16550 or PL011
+  console, MCFG, and a DSDT with one processor device per CPU carrying
+  `_LPI` and one device per board device.
+  - The tests read the tables back with a reader of their own
+    (`ReadACPI`,
+    `Tests/TarwinArchHostedMachineTests/FirmwareACPITests.swift`),
+    written from ACPI 6.4 and independent of the writer. That shows
+    the bytes are well formed; it is not a kernel reading them.
+  - **Standing:** `acpiTables` has no caller outside its tests. No
+    kernel package that reads ACPI (`tarboot`, `tarwin-boot`,
+    `TarwinPowerACPI`) is run on these tables, and no hosted conformance run boots from
+    them, so this closes nothing of the section's gaps. AH-060 states
+    that operating points and thermal zones are not written.
+
 ### §6 Boot — Partial
 
 - §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
@@ -2201,11 +2250,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `loadProcess` takes the base from its caller (`ImageProcessTarget.base`),
     and it has none.
     "binds imports eagerly against the images already loaded or the
-    frameworks it loads in turn": the order is planned by
-    `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`). **Gap:**
-    it has no caller; the hosted loader loads the group its caller
-    hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
-    closure, so nothing outside tests loads a framework "in turn".
+    frameworks it loads in turn": `ProcessImageSet.load`
+    (`ProcessImageSet.swift`, LD-142) opens each framework a process
+    does not hold before the image that imports it, resolves, installs,
+    binds and registers it (step 4), refuses a cycle, a missing module
+    (`TIR-RT-0200`) and a misnamed one, and on any refusal removes what
+    the load installed and closes every image once (tests
+    `ProcessImageSetTests`, scale `ProcessImageSetBenchmarkTests`;
+    inside the embedded no-allocation gate, which specializes it over
+    the installer of `embedded-probes/ProcessImageSetProbe.swift`).
+    **Gap:**
+    nothing implements its `ProcessImageInstaller` outside tests: no
+    kernel composition opens a module by name from the image cache, so
+    the hosted loader still loads the group its caller hands it
+    (`Loader.swift:159`, `loadGroup`) and resolves through a closure.
+    `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`), which
+    orders a group known in advance, has no caller.
     The binding itself is `ImageModuleTable` (`ImageModuleTable.swift`,
     LD-141): a process's modules by name, `ImageImportScan` naming each
     framework still to load and reporting a cycle, and `resolve`
@@ -2215,10 +2275,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (tests `ImageImportBindingTests`, scale
     `ImageImportBindingBenchmarkTests`; inside the embedded
     no-allocation gate). Its output is the `importAddresses` of
-    `PlainImageBinder` and `ArmImageBinder`. **Gap:** no kernel
-    composition owns a module table or builds an index when it caches
-    an image instance, so outside tests the addresses still come from
-    the hosted resolver closure.
+    `PlainImageBinder` and `ArmImageBinder`. **Gap:** the module table
+    is owned by `ProcessImageSet`, which no kernel composition holds,
+    and none builds an index when it caches an image instance, so
+    outside tests the addresses still come from the hosted resolver
+    closure.
     Read against its sources at 7431; it stands: outside
     `tarwin-loader`'s two files and `ImageImportBindingTests.swift`
     no source names `ImageModuleTable` or `ImageExportIndex`. Tests
@@ -2281,8 +2342,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §7.2 step 5 ("Runs initializers in priority order on the process's
     main thread ... or on the loading thread"): `inspectImageInitializers`
     (`ImageInitializers.swift:102`) and `ImageInitializerPlan` (`:40`).
-    **Gap:** called by the two installers only; nothing takes a record
-    from a plan and runs it, in any kernel. §7.3 lists no table for
+    Across a process's images `ProcessImageSet.nextInitializer(on:)`
+    gives them in load order, each image's by priority, and makes a
+    caller of the other context wait (LD-142). **Gap:** nothing takes
+    a record from it and runs it, in any kernel. §7.3 lists no table for
     initializers; the loader reads them from `.tirinit` (open question
     35).
   - §7.2, last paragraph ("the kernel caches verified,
@@ -4881,6 +4944,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   entry takes the one lock, so the per-CPU caches save zone work but not
   contention; the record tables cost about as much memory as the small
   storage they describe at the default sizing (MM-216).
+  - Read against its sources at 7724 (tests not run here); it
+    stands, with one finding.
+    **Gap, §14.4 ("Allocations above 64 KiB take whole pages with
+    guard pages on either side"):** under `KernelHeap` the guard
+    pages are a bookkeeping model, not unmapped pages. `KernelHeap`'s
+    initializer requires its whole extent "mapped read-write for its
+    whole length" (`tarwin-mm/Sources/TarwinMM/KernelHeap.swift:161`);
+    `KernelHeapShape` gives large allocations a quarter of the extent,
+    "each takes its payload and a guard page on either side" (`:42`),
+    and the large-object code says of them "Every non-payload byte is
+    guard space in this logical model ... The architecture layer owns
+    actual unmapping, while zeroing here lets validation detect any
+    nonzero write" (`BuddySet.swift:669`). `KernelAllocatorEnvironment`
+    (`KernelAllocator.swift:63`) has three callbacks (CPU, job,
+    destructor) and none through which a page is unmapped or mapped,
+    so no composition can make a guard page fault: a write past a
+    large allocation lands in mapped memory and is found, if at all,
+    at the next validation. This narrows "an allocation takes an
+    individually guarded mapping" in the entry above to the logical
+    model. The section's "the allocator traps on use-after-free"
+    (quarantine and tags) is not affected.
+    `retain`, `release` and `weakLoad` (`KernelHeap.swift:296`, `:303`,
+    `:318`) take the same one lock as allocation (`locked`, `:219`),
+    so every reference-count change of a heap object on any CPU is
+    serialized with every allocation; MM-216 states the lock, not
+    this consequence.
 
 - At 2604 (IM-017, landed at 2604), §14.4 ("the page allocator is a buddy
   allocator with per-CPU page lists; contiguous allocations come from
@@ -5752,6 +5841,34 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     nor in the conformance guest's, so §16.5 is still not something a
     thread of a kernel does.
 
+- Folded at 7724 (IP-079, the change of 7622; read, tests not run),
+  §13.13 ("the kernel memory charged to it (page tables, handles,
+  objects, IPC buffers)") and §14.5 ("Kernel memory is charged to the
+  job on whose behalf it is allocated"): a queued channel message's
+  copied bytes are counted against the process that wrote it.
+  `ChannelBufferAccounts`
+  (`tarwin-ipc/Sources/TarwinIPCChannels/ChannelBufferAccounts.swift:28`)
+  holds one account per process slot, named by a stamp of slot and
+  generation (`open` `:93`, `close` `:108`, `bytes` `:118`); a queue
+  charges on enqueue and records the stamp beside the message
+  (`ChannelQueue.swift:196`), and gives the bytes back when the
+  message leaves. Handle slots and copy-on-write pages (§16.1,
+  messages of 16 KiB and more) are not counted here. Tests: 8 in
+  `tests/TarwinIPCTests/ChannelBufferAccountTests.swift`, 6 in
+  `kernel/Tests/TarwinIPCKernelTests/ChannelBufferTests.swift`.
+  - **Standing:** `KernelChannelSpace.accounts` is optional and
+    defaults to nil (`KernelChannelSpace.swift:87`, `:137`), and no
+    source outside tests constructs a `ChannelBufferAccounts`. IP-079
+    says "The composition adds `bytes(stamp)` to the `kernelBytes` of
+    the memory manager's footprint"; no composition does, so no
+    footprint a kernel reports includes these bytes yet.
+  - The account is per process; §14.5's charge is to the job. It
+    reaches the job only through the footprint sum of §13.13, which
+    is the reading IP-079 takes. A write is never refused for its
+    writer's footprint (the limit acts through jetsam), which the
+    specification permits: §14.5 does not say an allocation fails at
+    a job's limit.
+
 ### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
@@ -6341,6 +6458,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:46`, a
     predicate over a flag its caller supplies. On aarch64 the equivalent
     is the ITS device and collection tables (AA-049, above).
+    **At 7680 (DV-112):** the VT-d backend now has the table:
+    `VtdInterruptRemapping`
+    (`tarwin-device/Sources/TarwinDevice/VtdInterrupts.swift`) starts
+    remapping for x2APIC destinations over a cleared table, installs
+    source-verified entries, retargets and retires them through the
+    invalidation queue and gives the remappable message to program;
+    `VtdInterruptTests` (14 run here, passed) hold it to an independent
+    model of the unit's request handling. **Gaps that stand:** nothing
+    outside the tests calls it (no x64 `DeviceInterruptHardware` exists,
+    and `x64WriteInterruptRemappingEntry` still has no caller), AMD-Vi
+    and the RISC-V IOMMU install no interrupt tables, and nothing has
+    run against an emulated or physical unit.
   - §18.1, rv64 row: the IMSIC interrupt-file and APLIC register model is
     `tarwin-arch-rv64/Sources/TarwinArchRv64/AIA.swift` (`RvIMSIC`, `:5`;
     `RvAPLICRegister`, `:113`; MSI delivery mode `RvAPLICDomainConfig`,
@@ -7689,6 +7818,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     there is no audio service to open the `Audio` family (DeviceKit.md
     13.1 rule 2: "DMA ring buffers mapped into the audio service").
 
+- Folded at 7724 (DV-110, DV-111, the change of 7672; read, tests
+  not run), §19.4 rule 2 ("`DmaBuffer.create(domain, memory, range,
+  direction)` pins a Memory object range and maps it at an I/O
+  virtual address the kernel chooses at random within the domain"):
+  - `DeviceDmaHardware` gains `prepare(_:span:)`
+    (`tarwin-device/kernel/Sources/TarwinDeviceKernel/DeviceDma.swift:58`,
+    default nil `:99`), called by `DmaBuffer.create` in the calling
+    thread before the handle-table lock and the device lock, so a pin
+    that must bring a page back from the compressed pool, swap or a
+    file waits under no device lock (DV-110).
+  - The new package `tarwin-device/device-memory` (`TarwinDeviceMemory`)
+    has `DmaPagePins` and `MemoryDmaPins<Gate>`
+    (`Sources/TarwinDeviceMemory/MemoryDmaPins.swift:43`), the first
+    conformer of `DmaMemoryPins` outside tests: it pins through
+    `MemoryComposition.pinObject` of `tarwin-mm`, behind a
+    `DmaMemoryGate` the composition supplies. A sealed or read-only
+    object is refused for device-read mappings too (DV-111). Tests:
+    13 in `DmaPagePinTests`, 2 in `DmaPagePinBenchmarkTests`, 4 in
+    `kernel/Tests/TarwinDeviceKernelTests/DmaPrepareTests.swift`.
+  - This supersedes "`DmaMemoryPins` ... has no conformer outside
+    tests" in the two entries above. **Standing:** no source outside
+    the package's tests constructs a `MemoryDmaPins` or supplies a
+    `DmaMemoryGate`, so no kernel pins a page for a device; and the
+    package's tests are in no entry of the host-suite registry
+    (section 34). It changes no status.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -7956,6 +8111,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       states why TRFS 1 has no use for one. `discardAll` has no caller
       outside tests, because no kernel image mounts a volume or opens
       its swap extent (the composition gap of this section).
+    - Read against its sources at 7724 (tests not run here); it
+      stands. `formatBlank` tells the device of every sector after
+      the anchors in one command
+      (`trfs/Sources/TRFS/SnapshotVolume.swift:228`,
+      `TrfsBlockIO.discard`, `trfs/Sources/TRFSBlock/BlockVolume.swift:96`),
+      whatever the device's limit on one discard; the result is
+      ignored, as an advisory operation's may be. Both encrypted
+      media pass a discard through unchanged
+      (`trfs/Sources/TRFS/EncryptedVolume.swift:108`, `:173`), so the
+      device learns which sectors of an encrypted volume are free;
+      neither `TRFS.md` nor ST-068 says whether that is intended. The
+      change added to `tessera/roadmap/TRFS.md` that a forced-unit-access
+      write of the anchor is its write and flush, that a formatter may
+      discard every sector after the anchors, that no sector a
+      snapshot names is ever discarded, and that a writable mount may
+      discard the swap extent; the code agrees with each.
   - §20.2 ("`Background` I/O is throttled to a share of device
     bandwidth that rises when the device is idle and falls when
     foreground I/O is pending"): the share is measured over contended
@@ -8607,6 +8778,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     tunnel protocol, and `TunnelRing` is the worker's queue, mapped
     into no process: an application has no ring to read (open
     question 38). Nothing of this section runs in a kernel.
+
+- Folded at 7724 (NET-063, the change of 7561;
+  `TcpFlightRingTests` run here, 4 passed), §21.2 and the kernel
+  profile of this section: a stream's transmitted, unacknowledged
+  segments are `TcpFlightRing`
+  (`tarwin-net/Sources/TarwinNet/TcpFlights.swift:71`), over storage
+  the owner supplies: `append` `:308`, `trimFirst` `:387`,
+  `index(ofSequence:)` `:477`, `acknowledgeSelectively` `:489`,
+  `markLost` `:515`, `firstLost` `:545`, `adopt` `:565`. The cost
+  test `testAcknowledgmentCostDoesNotGrowWithFlights` compares 64
+  with 32,768 flights.
+  - `tarwin-net/check-kernel-profile.sh:14` now names 51 of the
+    module's 80 files (it added `TcpFlights`), which supersedes "50
+    of the module's 79 files" above; 29 files are still outside the
+    check.
+  - **Standing:** the connection does not use the ring.
+    `TcpConnection` still holds `flights = TcpFlightQueue()`
+    (`TcpConnection.swift:236`), the allocating form
+    (`LegacyArrayForms.swift:3535`), so the retransmission queue of a
+    running stream is unchanged, and `TarwinNet` is still not in the
+    linked kernel. It changes no status.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -9741,6 +9933,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     Venus. `ANDROID.md:9` still lists what §24.5 lacks.
   - Not run here: every test of `tvmm` (they need Linux guest images
     or a composed kernel). The section stays Partial.
+
+- Folded at 7724 (FZ-027, the change of 7582; read, not run), §24.3
+  ("virtio-fs" among the devices the monitor provides): the fuzz
+  target `tvmm-fs` (`conformance/fuzz/Sources/TvmmFuzz/FsGuestFuzz.swift`,
+  with a host model and a reference of its own) drives `VirtioFS`
+  from a hostile guest. It lists two open findings
+  (`conformance/fuzz/README.md:82`, `:83`), both one defect of the
+  device: it advertises more than its transport accepts.
+  - **Gap, `advertised-write-size-refused`:** INIT answers
+    `max_write` of 1 MiB (`VirtioFS.maximumWrite = DeviceIoLimit.bytes`,
+    `tvmm/Sources/TVMM/FileSystem.swift:230`; `DeviceIO.swift:4`), and
+    `transfer` refuses a chain whose device-readable part is over
+    1 MiB (`FileSystem.swift`, `transfer`). A WRITE of `max_write` bytes is 80
+    bytes of headers more, so the request the device said it takes
+    returns `.invalid` and breaks the request queue.
+  - **Gap, `advertised-read-size-refused`:** INIT advertises
+    `max_pages` of 256 (`:399`); a READ answered into 256 pages needs
+    16 bytes of `fuse_out_header` more than the transport accepts
+    (the guard on the device-writable part, `:423`).
+  - A Linux guest writes and reads in units of `max_write` and
+    `max_pages` when it can, so a large sequential write or read of a
+    shared directory can hit either. The harness's tests subtract
+    both names from what they fail on
+    (`conformance/fuzz/tests/TvmmFuzzTests/TvmmFsFuzzTests.swift:7`).
+    The section stays Partial.
 
 ### §25 Security — Partial
 
@@ -13530,6 +13747,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     under entries that name their packages' test targets, and
     nothing was added for them.
 
+  - **Update at 7724 (the changes of 7582 and 7714; read, not
+    run):**
+    - The fuzz harness gains the target `tvmm-fs` (FZ-027), under
+      the registry entry `fuzz.tvmm`. Ten findings are now listed
+      (`conformance/fuzz/README.md:74` to `:83`): the eight above and
+      two of `tvmm-fs`, recorded in section 24. Like `tvmm-block` it
+      is not fuzzing "of the system-call interface".
+    - The host-suite registry has 269 entries, 98 of them scripts
+      (7714 added seven): `drivers.usb-audio`, `drivers.usb-serial`,
+      `gpu.memory`, `scheduling.ports`, `scheduling.kernel`, and the
+      probes `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh` and
+      `tarwin-power/power-ports/tests/HaltIdleProbe/run.sh`. This
+      supersedes "Not registered" for `drivers/usb-serial`,
+      `tarwin-gpu/gpu-memory` and the two probes in the entries
+      above. Not registered, added since: the tests of
+      `tarwin-device/device-memory` (7672). The tests added by 7535,
+      7551, 7561, 7622 and 7691 run under entries that name their
+      packages' test targets.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -13796,6 +14032,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   distinct identifiers: none of the 1,947 of 7347 was lost and eight
   were added (AC-042, LD-141, LT-036, ST-067, UP-046 by 7431; TS-136,
   TS-137, VM-054 since).
+
+- **Recounted by script at 7724.** `docs/decisions.md` has 1,962
+  distinct identifiers. Of the 1,955 of 7531, two were lost: LT-034
+  and LT-035, removed by the push that landed as 7582 (a change of
+  `conformance/fuzz`; see "Editing this file") and still cited by
+  `libtessera`'s sources and by this file. Nine were added: AH-060,
+  DV-110, DV-111, FZ-027, IP-079, MM-215, MM-216, NET-063, ST-068.
+  **Gap:** Appendix B's file lacks two rows the sources rely on until
+  their owner puts them back.
 
 ## Boundary protocols and what conforms to them
 

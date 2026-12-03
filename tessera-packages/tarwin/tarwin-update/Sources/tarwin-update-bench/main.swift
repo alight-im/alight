@@ -1,8 +1,9 @@
-import enum Tarboot.BootSignerClass
+import Tarboot
 import TarbootSet
 import TarwinArchHostedMachine
 import TarwinBoot
 import TarwinDevice
+import TarwinKernelImageFixture
 import TarwinPower
 import TarwinPowerDevices
 import struct TarwinSecurity.RevocationWireList
@@ -1232,5 +1233,113 @@ for mounted in [1, 16] {
     }
     precondition(found == 2_000_000)
     return found
+  }
+}
+
+// §29.3 steps 2 and 3: the next kernel's image admitted and installed. Both
+// read every byte of the image once (the signature's digest, the segments'
+// copy), so the cost per byte must not rise with the image.
+private final class BenchMachine: SoftRebootPhysicalMemory {
+  let base: UInt64 = 0x8000_0000
+  let storage: UnsafeMutableRawBufferPointer
+  init(bytes: Int) {
+    storage = .allocate(byteCount: bytes, alignment: 1 << 21)
+    storage.initializeMemory(as: UInt8.self, repeating: 0)
+  }
+  deinit { storage.deallocate() }
+  func bytes(_ range: PhysicalExtent) -> UnsafeMutableRawBufferPointer? {
+    guard PhysicalExtent(base: base, length: UInt64(storage.count)).contains(range) else {
+      return nil
+    }
+    let start = Int(range.base - base)
+    return UnsafeMutableRawBufferPointer(rebasing: storage[start..<(start + Int(range.length))])
+  }
+}
+do {
+  let signer = TrainSigningIdentity(
+    rootSeed: [UInt8](repeating: 4, count: 32), ed25519Seed: [UInt8](repeating: 5, count: 32),
+    mldsa65Seed: [UInt8](repeating: 6, count: 32), rootName: "Bench kernel root",
+    signerName: "Bench kernel signer", serial: [7], notBefore: 1_799_000_000,
+    notAfter: 1_801_000_000)!
+  var revocations = [UInt8](repeating: 0, count: 20)
+  revocations.replaceSubrange(0..<7, with: [0x54, 0x52, 0x56, 0x31, 26, 11, 1])
+  let driver = Array("drivers/nvme".utf8)
+  let train = TarwinBoot.TarwinTrainVersion(year: 26, month: 11, week: 2)!
+  var features = [UInt8](repeating: 0, count: baselineCPUFeatureSetByteCount(ElfMachine.x64))
+  precondition(
+    features.withUnsafeMutableBytes { writeBaselineCPUFeatureSet(ElfMachine.x64, into: $0) }
+      == features.count)
+  for codeBytes in [1 << 20, 16 << 20] {
+    let kernel = signedKernelImage(.x64, train: train, signer: signer, codeBytes: codeBytes)
+    let configuration = "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":1,\"slot\":\"B\"}"
+    let archive = try! packBootSetArchive([
+      BootSetMember(path: "kernel", bytes: kernel),
+      BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
+      BootSetMember(path: "tessera.init", bytes: [1]),
+      BootSetMember(path: "devicekit.manager", bytes: [2]),
+      BootSetMember(path: "LibTessera", bytes: [3]),
+      BootSetMember(path: "system.trfs.root", bytes: [UInt8](repeating: 9, count: 32)),
+      BootSetMember(path: "drivers/nvme", bytes: [4]),
+    ])
+    let signature = signer.sign(bootSet: archive)!
+    let machine = BenchMachine(bytes: (3 * archive.count + (8 << 20)) & ~0xfffff)
+    let layout = SoftRebootLayout(
+      reserved: PhysicalExtent(base: machine.base, length: UInt64(machine.storage.count)),
+      bootSetSize: UInt64(archive.count), mapEntries: 16, pageSize: 4096)!
+    machine.bytes(layout.bootSet)!.copyBytes(from: archive)
+    let bootSet = UnsafeRawBufferPointer(machine.bytes(layout.bootSet)!)
+    let work = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: platformTrainAuthorityWorkBytes(signatureBytes: signature.count + 4096),
+      alignment: 8)
+    defer { work.deallocate() }
+    let megabytes = codeBytes >> 20
+    revocations.withUnsafeBytes { list in
+      driver.withUnsafeBytes { name in
+        withUnsafePointer(to: name) { names in
+          signature.withUnsafeBytes { signature in
+            features.withUnsafeBytes { features in
+              let authority = PlatformTrainAuthority(
+                roots: BenchRoots(root: signer.root), trust: .certified,
+                revocations: RevocationWireList(list)!, now: 1_800_000_000, securityFloor: 0,
+                bootDrivers: UnsafeBufferPointer(start: names, count: 1), work: work)!
+              let objects = BootSetObjects(archive: bootSet, signature: signature)
+              let processor = SoftRebootProcessor(
+                machine: ElfMachine.x64, trustedFeatures: features, baselineSupported: true,
+                processVScale: bootVectorScale(machine: ElfMachine.x64))
+              var admitted: AdmittedSoftRebootKernel? = nil
+              measure(
+                "soft reboot kernel admitted, \(megabytes) MiB of code", units: kernel.count,
+                unit: "byte"
+              ) {
+                let admission = admitSoftRebootKernel(
+                  bootSet: bootSet, train: train, processor: processor
+                ) { authority.kernelImageAdmitted(kernel: $0, notes: $1, bootSet: objects) }
+                guard case .admitted(let kernel) = admission else { preconditionFailure() }
+                admitted = kernel
+                return kernel.bytes
+              }
+              var placed: PlacedSoftRebootKernel? = nil
+              measure(
+                "soft reboot kernel installed, \(megabytes) MiB of code", units: kernel.count,
+                unit: "byte"
+              ) {
+                placed = placeSoftRebootKernel(
+                  admitted!, bootSet: bootSet, layout: layout, memory: machine,
+                  physicalWord: 0x1234_5678, virtualWord: 0x9abc_def0)
+                return placed!.entry
+              }
+              measure(
+                "entered kernel holds its code to the boot set, \(megabytes) MiB",
+                units: kernel.count, unit: "byte"
+              ) {
+                installedKernelCodeMatches(
+                  bootSet: bootSet, machine: ElfMachine.x64, physical: placed!.physical.base,
+                  memory: machine)!.length
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }

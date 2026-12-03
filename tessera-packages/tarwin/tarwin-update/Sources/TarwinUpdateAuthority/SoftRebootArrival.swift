@@ -58,10 +58,18 @@ public enum SoftRebootArrivalResult {
 /// it has already stored into its data); nil when it has written none of it.
 /// Only that much is compared with the boot set's kernel, and an image
 /// shorter than it is refused.
+///
+/// `installedMachine` is the ELF machine of a kernel that `tarboot` or
+/// `placeSoftRebootKernel` installed from its image file: the memory at the
+/// kernel's address is then the installed image, not the file, and it is the
+/// image's code that is held to the boot set's kernel
+/// (`installedKernelCodeMatches`). Nil for a kernel that is entered as the
+/// member's bytes themselves.
 public func acceptSoftReboot<Memory: SoftRebootPhysicalMemory>(
   blockAddress: UInt64, memory: Memory, currentTrain: TarwinTrainVersion,
   trainHistory: UnsafeBufferPointer<TarwinTrainVersion>, softRebootPCR: InlineArray<32, UInt8>,
-  initialPCR: InlineArray<32, UInt8>, unwrittenImageBytes: UInt64? = nil
+  initialPCR: InlineArray<32, UInt8>, unwrittenImageBytes: UInt64? = nil,
+  installedMachine: UInt16? = nil
 ) -> SoftRebootArrivalResult {
   guard blockAddress != 0, blockAddress & 4095 == 0,
     let block = memory.bytes(PhysicalExtent(base: blockAddress, length: 4096))
@@ -98,6 +106,14 @@ public func acceptSoftReboot<Memory: SoftRebootPhysicalMemory>(
   else { return .refused(.measurement) }
   for i in 0..<32 where replayed[i] != softRebootPCR[i] { return .refused(.measurement) }
 
+  if let installedMachine {
+    guard
+      let kernel = installedKernelCodeMatches(
+        bootSet: UnsafeRawBufferPointer(bootSet), machine: installedMachine,
+        physical: info.kernelPhysical, memory: memory)
+    else { return .refused(.kernelImage) }
+    return .accepted(SoftRebootArrival(info: info, kernel: kernel))
+  }
   guard let image = kernelImage(ofBootSet: UnsafeRawBufferPointer(bootSet)), image.size != 0
   else { return .refused(.kernelImage) }
   let compared = unwrittenImageBytes ?? UInt64(image.size)
@@ -117,12 +133,12 @@ public func acceptSoftReboot<Memory: SoftRebootPhysicalMemory>(
 public func acceptSoftReboot<Memory: SoftRebootPhysicalMemory>(
   blockAddress: UInt64, memory: Memory, window: TrainWindow = runningTrainWindow,
   softRebootPCR: InlineArray<32, UInt8>, initialPCR: InlineArray<32, UInt8>,
-  unwrittenImageBytes: UInt64? = nil
+  unwrittenImageBytes: UInt64? = nil, installedMachine: UInt16? = nil
 ) -> SoftRebootArrivalResult {
   window.withHistory {
     acceptSoftReboot(
       blockAddress: blockAddress, memory: memory, currentTrain: window.current, trainHistory: $0,
       softRebootPCR: softRebootPCR, initialPCR: initialPCR,
-      unwrittenImageBytes: unwrittenImageBytes)
+      unwrittenImageBytes: unwrittenImageBytes, installedMachine: installedMachine)
   }
 }

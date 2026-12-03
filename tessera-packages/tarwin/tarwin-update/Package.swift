@@ -18,6 +18,8 @@ let package = Package(
     .package(path: "../tarboot"), .package(path: "../tarwin-security"),
     .package(path: "../tarwin-arch-hosted"), .package(path: "../tarwin-device"),
     .package(path: "../tarwin-power"), .package(path: "../tarwin-task"),
+    // Hosted, for the tests and the benchmark: the linker of a kernel image.
+    .package(path: "../tarwin-image"),
   ],
   targets: [
     // SHA-256 and the system-call table digest, apart so that the build step
@@ -104,6 +106,8 @@ let package = Package(
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
         "TarwinUpdateDevices", "TarwinUpdateDrivers", "TarwinUpdateProcesses", "TarwinUpdateLive",
+        "TarwinKernelImageFixture", .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinImage", package: "tarwin-image"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinTaskCore", package: "tarwin-task"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
@@ -129,9 +133,21 @@ let package = Package(
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
+    // Hosted: a linked and signed kernel image, for the tests and the
+    // benchmark of soft reboot's kernel admission and placement.
+    .target(
+      name: "TarwinKernelImageFixture",
+      dependencies: [
+        "TarwinTrainSigning", .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinImage", package: "tarwin-image"),
+        .product(name: "TarwinImageLink", package: "tarwin-image"),
+      ],
+      path: "tests/KernelImageFixture"),
     .testTarget(
       name: "TarwinUpdateTests",
       dependencies: [
+        "TarwinKernelImageFixture",
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
         "TarwinUpdateHosted", "TarwinUpdateDevices", "TarwinUpdateDrivers",
         "TarwinUpdateProcesses", "TarwinUpdateLive",
@@ -146,6 +162,8 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TRFS", package: "trfs"), .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinFAT", package: "trfs"), .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinImage", package: "tarwin-image"),
+        .product(name: "TarwinImageLink", package: "tarwin-image"),
       ],
       path: "tests/TarwinUpdateTests"),
   ]
