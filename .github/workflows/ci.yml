@@ -7,14 +7,25 @@ name: CI
 # those, each against its own restored SwiftPM cache. A validation range that
 # touches no Swift package starts no build job.
 #
-# Most mirror pushes do not trigger this workflow. They are synthetic Cairn
-# backports and can arrive seconds apart while the mirror catches up; one
-# uncancellable matrix per push would queue faster than any finite runner pool
+# Mirror pushes are synthetic Cairn backports and can arrive seconds apart
+# while the mirror catches up, so this workflow cannot pay one uncancellable
+# matrix per push: that queue would grow faster than any finite runner pool
 # can drain. Canonical review already happened in Cairn, so main is validated
-# here in scheduled batches instead: once a green checkpoint exists each
-# batch diffs it to the current head, covering every later net source change
-# once rather than once per synthetic mirror commit. Before the first green
-# checkpoint exists each batch restarts at the parent of the oldest batch
+# in batches: once a green checkpoint exists each batch diffs it to the
+# current head, covering every later net source change once rather than once
+# per synthetic mirror commit. Every default-branch push triggers a batch,
+# because the mirror's pushes are the one trigger GitHub reliably delivers
+# here — in practice the schedule event never fires on this mirror at all,
+# so the hourly and weekly crons below are only a redundant backstop rather
+# than the chain's driver. A push batch whose head is already covered by a
+# queued or in-flight batch over a descendant head deliberately does no work:
+# the covering run's range contains this push's commits, so skipping the
+# duplicate loses no validation while one backport burst collapses into the
+# frontier run instead of a flood of overlapping matrices. The newest push
+# in a burst never has a covering run, so some batch always validates the
+# newest tree; a batch that fails red is re-covered by the next push because
+# only green batches become checkpoints. Before the first green checkpoint
+# exists each batch restarts at the parent of the oldest batch
 # GitHub still reports, so a failed first batch cannot fall out of validation
 # when a later unrelated batch runs; a genuinely first batch starts at its own
 # parent rather than multiplying expensive full matrices before the checkpoint
@@ -23,19 +34,14 @@ name: CI
 # slot cannot erase the whole-tree validation cadence. Pull requests still
 # receive an independent verdict for their own merge commit.
 #
-# The one push exception is CI machinery itself: `.github` plus
-# `GITHUB_MIRROR_ALLOW_LIST.txt`. Workflow, detection-script and
-# mirror-boundary changes are the machinery every later verdict depends on,
-# so waiting for the next hourly batch would leave the mirror without prompt
-# evidence exactly when that evidence machinery changed. Those pushes validate
-# their own exact event range. Detection strips those infrastructure inputs
-# and injects one bounded smoke package, so the fast feedback does not reopen
-# the one-matrix-per-mirror-backport flood the batching design rejects; when
-# the same push also carries source changes, the ordinary dirty-package
-# closure validates those too.
-# Push runs are deliberately never validation-base checkpoints: their ranges
-# are event-local fast feedback rather than the scheduled chain's batched
-# whole-mirror evidence.
+# When a validation range touches CI machinery itself — `.github` or
+# `GITHUB_MIRROR_ALLOW_LIST.txt` — detection strips those infrastructure
+# inputs and injects one bounded smoke package, so every such batch still
+# exercises the build, test, binary and upload steps it defines; when the
+# same range also carries source changes, the ordinary dirty-package
+# closure validates those too. A push to a non-default branch keeps the
+# event-local range the design gave every push before batching: it is
+# prompt feedback for its own commit, never checkpoint evidence.
 #
 # This high-frequency mirror workflow intentionally uses no macOS runners:
 # neither macOS jobs nor iOS simulator jobs run here. Tagged releases and
@@ -49,8 +55,11 @@ name: CI
 # Reliability rules, deliberate for a mirror whose canonical history moves
 # in Cairn and lands here in bursts:
 # - Nothing cancels or skips an in-flight run: every pull request, every
-#   infrastructure push and every scheduled batch gets a complete verdict.
-#   There is deliberately no
+#   scheduled batch and every push batch that no newer queued or in-flight
+#   batch already covers gets a complete verdict. A covered push batch is
+#   deliberate no work, never a verdict: the covering run validates its
+#   commits, so it neither starts a duplicate matrix nor becomes checkpoint
+#   evidence itself. There is deliberately no
 #   `concurrency` group, because even `cancel-in-progress: false` retires a
 #   queued run when another arrives. Bounded `timeout-minutes` on every job
 #   keeps one hung compile or test from occupying a runner for the six-hour
@@ -219,9 +228,6 @@ name: CI
 on:
   pull_request:
   push:
-    paths:
-      - '.github/**'
-      - 'GITHUB_MIRROR_ALLOW_LIST.txt'
   workflow_dispatch:
     inputs:
       full:
@@ -431,6 +437,8 @@ jobs:
           FULL_INPUT: ${{ inputs.full }}
           REPOSITORY: ${{ github.repository }}
           BRANCH_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ID: ${{ github.run_id }}
           AFTER: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -465,6 +473,7 @@ jobs:
           base=""
           need_base=0
           cold_cache=0
+          covered=0
           case "$EVENT_NAME" in
             pull_request)
               # The exact merge input is the checked-out merge commit's first
@@ -489,16 +498,23 @@ jobs:
                 base="$EVENT_BEFORE"
               fi ;;
             push)
-              # GitHub's push event carries the preceding branch head. For the
-              # append-only mirror this is usually the checked-out head's
-              # parent, which the depth-two checkout already carries; a push
-              # containing several commits fetches the older boundary below.
-              # A zero before-sha (a new branch) is already the workflow's
-              # no-base everything-dirty contract. These runs never become
-              # checkpoint evidence for the scheduled chain, so a path-filtered
-              # event cannot masquerade as validation of unrelated source
-              # pushes that did not trigger it.
-              base="$PUSH_BEFORE" ;;
+              # A default-branch push joins the batched validation chain:
+              # mirror backports are the only trigger this mirror reliably
+              # receives, so they are the chain's driver rather than the
+              # never-delivered schedule. A push to any other branch keeps
+              # the event-local range: GitHub's push event carries the
+              # preceding branch head, which for the append-only mirror is
+              # usually the checked-out head's parent, already carried by
+              # the depth-two checkout; a push containing several commits
+              # fetches the older boundary below. A zero before-sha (a new
+              # branch) is already the workflow's no-base everything-dirty
+              # contract.
+              if [ -n "$DEFAULT_BRANCH" ] &&
+                 [ "$BRANCH_NAME" = "$DEFAULT_BRANCH" ]; then
+                need_base=1
+              else
+                base="$PUSH_BEFORE"
+              fi ;;
             workflow_dispatch)
               if [ "$FULL_INPUT" != true ]; then
                 need_base=1
@@ -667,7 +683,8 @@ jobs:
               else { return .unknown }
               // The run API spells workflow paths as the file plus its ref
               // (`.github/workflows/ci.yml@main`), not as the file alone.
-              guard event == "schedule", runBranch == branch,
+              guard event == "schedule" || event == "push",
+                    runBranch == branch,
                     path == ".github/workflows/ci.yml" ||
                     path.hasPrefix(".github/workflows/ci.yml@")
               else { return .untrusted }
@@ -892,7 +909,75 @@ jobs:
                   "validation-base query lacks repository, branch or head metadata\n".utf8))
               exit(0)
           }
-          if environment["EVENT_NAME"] == "schedule" &&
+          // Backport pushes arrive far faster than one uncancelled matrix
+          // per push can drain, so a push batch whose commits a queued or
+          // in-flight batch already covers deliberately does no work. The
+          // test is ancestry, never timing: a covering run targets a head
+          // the comparison API proves descends from (or equals) this push's
+          // head, and its validation range therefore contains every commit
+          // this run would have diffed. The newest push in a burst has no
+          // such run and always validates. Coverage chains are sound when a
+          // covering run itself coalesces: it does so only into an even
+          // newer covering run, and the chain ends at a frontier run with no
+          // newer batch in flight, which proceeds. A failed query never
+          // coalesces — doing duplicate work is cost, skipping unvalidated
+          // work is a correctness hole. The scan is bounded to the newest
+          // handful of candidates because coverage that far back in the
+          // queue is indistinguishable from none once the API has answered.
+          if environment["EVENT_NAME"] == "push" {
+              let selfID = Int64(environment["RUN_ID"] ?? "") ?? 0
+              var candidates: [BatchRun] = []
+              for batchEvent in ["push", "schedule", "workflow_dispatch"] {
+                  for status in ["in_progress", "queued"] {
+                      guard let url = runsURL(
+                          repository: repository, branch: branch,
+                          event: batchEvent, status: status,
+                          page: 1, perPage: 30),
+                          let data = queryAPI(url: url, token: token)
+                      else { continue }
+                      let (runs, _, malformed) = batchRuns(
+                          from: data, event: batchEvent)
+                      if malformed { continue }
+                      candidates.append(contentsOf: runs.filter {
+                          $0.id != selfID
+                      })
+                  }
+              }
+              let ordered = candidates.sorted {
+                  if $0.created == $1.created { return $0.id > $1.id }
+                  return $0.created > $1.created
+              }
+              coverLoop: for run in ordered.prefix(5) {
+                  if run.sha == head {
+                      // Another run of this very batch is already in flight
+                      // or queued: its range is exactly this push's range.
+                      print("covered")
+                      exit(0)
+                  }
+                  switch reachesHead(
+                      repository: repository, base: head, head: run.sha,
+                      token: token) {
+                  case .ancestor:
+                      print("covered")
+                      exit(0)
+                  case .notAncestor:
+                      continue
+                  case .unknown:
+                      // An incomplete comparison cannot prove coverage.
+                      // Failing toward running a duplicate matrix is cost;
+                      // the opposite direction can skip unvalidated work.
+                      break coverLoop
+                  }
+              }
+          }
+          // Push batches are the chain's driver on this mirror, so the
+          // whole-tree backstop cadence applies to them exactly as to the
+          // scheduled batches the cadence was designed around. The cadence
+          // is consulted only after coverage: a push another batch already
+          // covers must not even start a full matrix the covering run will
+          // re-cover incrementally.
+          if (environment["EVENT_NAME"] == "schedule" ||
+              environment["EVENT_NAME"] == "push") &&
              fullValidationDue(
                  repository: repository, branch: branch, token: token) {
               print("cadence-full")
@@ -901,7 +986,7 @@ jobs:
           var greenRuns: [BatchRun] = []
           var querySucceeded = false
           var queryFailed = false
-          for event in ["schedule", "workflow_dispatch"] {
+          for event in ["push", "schedule", "workflow_dispatch"] {
               guard let url = runsURL(
                   repository: repository, branch: branch, event: event,
                   status: "success", page: 1, perPage: 100)
@@ -976,7 +1061,7 @@ jobs:
           var oldestID: Int64 = 0
           var scanFailed = false
           var scanIncomplete = false
-          for event in ["schedule", "workflow_dispatch"] {
+          for event in ["push", "schedule", "workflow_dispatch"] {
               var page = 1
               var exhausted = false
               while page <= 5 {
@@ -1077,6 +1162,19 @@ jobs:
               exit "$checkpoint_rc"
             fi
             case "$checkpoint" in
+              covered)
+                # A queued or in-flight batch over a descendant head
+                # already validates every commit this push carries, so
+                # this run is deliberate no work: the matrices stay empty,
+                # the matrix jobs skip exactly as they do for a packageless
+                # range, and the aggregate reports the deliberate no-work
+                # pass. A covered run is never evidence itself — it
+                # publishes neither checkpoint nor lease — because its own
+                # range validated nothing the covering run did not.
+                covered=1
+                echo "a queued or in-flight batch over a descendant head" \
+                  "already covers this push; detection deliberately does" \
+                  "no work" ;;
               cadence-full)
                 cold_cache=1
                 echo "full-validation checkpoint is absent or stale;" \
@@ -1132,6 +1230,7 @@ jobs:
           fi
           echo "before=$base" >> "$GITHUB_OUTPUT"
           echo "cold-cache=$cold_cache" >> "$GITHUB_OUTPUT"
+          echo "covered=$covered" >> "$GITHUB_OUTPUT"
       # Once detection chooses the full matrix, publish the retry lease before
       # fan-out starts. The lease is not validation evidence: only the final
       # green checkpoint artifact is. It exists so hourly batches that start
@@ -1141,7 +1240,7 @@ jobs:
       # of the revision verdict: a service outage merely loses the throttle,
       # which fails toward the safe but more expensive full-matrix direction.
       - name: Write the full-validation attempt lease
-        if: github.event_name == 'schedule' && steps.validation-base.outputs.cold-cache == '1'
+        if: (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && steps.validation-base.outputs.cold-cache == '1'
         continue-on-error: true
         run: |
           {
@@ -1150,7 +1249,7 @@ jobs:
             date -u '+started=%Y-%m-%dT%H:%M:%SZ\n'
           } > full-validation-attempt
       - id: full-attempt-first
-        if: github.event_name == 'schedule' && steps.validation-base.outputs.cold-cache == '1'
+        if: (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && steps.validation-base.outputs.cold-cache == '1'
         uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
@@ -1216,7 +1315,21 @@ jobs:
         env:
           BEFORE: ${{ steps.validation-base.outputs.before }}
           AFTER: ${{ github.sha }}
+          COVERED: ${{ steps.validation-base.outputs.covered }}
         run: |
+          if [ "$COVERED" = 1 ]; then
+            # A covering batch over a descendant head validates this push's
+            # commits already. Emit empty matrices rather than detecting at
+            # all: the matrix jobs skip exactly as they do for a range that
+            # touches no package, and the aggregate reads the deliberate
+            # no-work pass. Emitting nothing here instead would leave the
+            # matrix filter without its inputs and fail a sound run.
+            echo 'linux=[]' >> "$GITHUB_OUTPUT"
+            echo 'binaries-linux=[]' >> "$GITHUB_OUTPUT"
+            echo 'covered by a newer queued or in-flight batch;' \
+              'detection emitted empty matrices deliberately'
+            exit 0
+          fi
           # Infrastructure under `.github` and the mirror allow-list are not
           # package source. Treating them as package input makes every one-line
           # workflow, script or boundary adjustment fan out into the complete
@@ -2565,7 +2678,7 @@ jobs:
       # stable so detection's exact-name artifact query stays bounded behind
       # however many release-binary artifacts later runs upload.
       - name: Write the full-validation checkpoint marker
-        if: success() && github.event_name == 'schedule' && needs.detect.outputs.cold-cache == '1'
+        if: success() && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
         continue-on-error: true
         run: |
           {
@@ -2574,7 +2687,7 @@ jobs:
             date -u '+completed=%Y-%m-%dT%H:%M:%SZ\n'
           } > full-validation-checkpoint
       - id: full-marker-first
-        if: success() && github.event_name == 'schedule' && needs.detect.outputs.cold-cache == '1'
+        if: success() && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
         uses: actions/upload-artifact@v7
         # The checkpoint is an optimisation of later runner demand, not part
         # of this revision's verdict. Retry a transient upload outage once,
