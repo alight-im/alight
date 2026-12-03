@@ -19,6 +19,28 @@ extension UpdateFuzz {
     var lied: TrainArtifact?
     var stalled: (artifact: TrainArtifact, offset: UInt64)?
     var failures: Set<String> = []
+    /// The edition the download has to ask for first, the one it asked for
+    /// last, and whether it asked in this step.
+    var due: TrainEdition = .wholeImage
+    var edition: TrainEdition?
+    var asked = false
+    /// The delta the artifacts are, and whether the source serves them for
+    /// a delta from any other snapshot too. It serves them as the whole
+    /// image always: a source that lies about what a train extends.
+    var published: TrainEdition = .wholeImage
+    var publishesAny = false
+    /// The source said that the edition due is not published.
+    var unpublished = false
+
+    func ask(for edition: TrainEdition) {
+      // The edition for the snapshot the slot holds, and the whole image
+      // only once that one turned out not to be published (29.1).
+      if edition != due, !(edition == .wholeImage && unpublished) {
+        failures.insert("download-asked-other-edition")
+      }
+      self.edition = edition
+      asked = true
+    }
 
     init(artifacts: [[UInt8]], script: [UInt8], staging: UnsafeMutableRawBufferPointer) {
       self.artifacts = artifacts
@@ -32,6 +54,7 @@ extension UpdateFuzz {
       reads = [Int](repeating: 0, count: 5)
       lied = nil
       stalled = nil
+      asked = false
     }
 
     func read(
@@ -47,7 +70,10 @@ extension UpdateFuzz {
       }
       if buffer.count > chunk { failures.insert("download-chunk-exceeded") }
       if offset != held[index] { failures.insert("download-offset-not-resumed") }
-      let source = artifacts[index]
+      if !asked { failures.insert("download-read-before-asking") }
+      // An edition that is not published has a manifest that ends at once.
+      let serves = edition == published || edition == .wholeImage || publishesAny
+      let source = serves ? artifacts[index] : []
       let left = offset < UInt64(source.count) ? source.count - Int(offset) : 0
       var count = min(left, buffer.count)
       if position < script.count {
@@ -72,6 +98,7 @@ extension UpdateFuzz {
         default: break
         }
       }
+      if !serves, artifact == .manifest, offset == 0 { unpublished = true }
       for at in 0..<count { buffer[at] = source[Int(offset) + at] }
       held[index] = offset + UInt64(count)
       return count
@@ -88,6 +115,7 @@ extension UpdateFuzz {
         fallthrough
       default:
         held = [UInt64](repeating: 0, count: 5)
+        unpublished = false
       }
     }
   }
@@ -96,7 +124,13 @@ extension UpdateFuzz {
     let fixture = small
     let tamper = bytes.u8() % 16
     let aim = word(&bytes)
-    let selector = bytes.u8() & 0x38
+    let selectorByte = bytes.u8()
+    let selector = selectorByte & 0x38
+    // What the inactive slot holds: the snapshot the published delta
+    // extends, another one, nothing, or another one with a source that
+    // serves the published delta whatever it is asked for.
+    let holds = selectorByte >> 6
+    let imageInUse = selectorByte & 4 != 0
     let chunkByte = bytes.u8()
     let script = bytes.rest()
 
@@ -163,7 +197,24 @@ extension UpdateFuzz {
       signed: tamper == 15 ? manifest : signed, signature: UpdateFuzz.signature, bootSet: fixture.bootSet,
       bootSignature: fixture.bootSignature, claims: nil, floor: 0)
     var result = FuzzEvaluation(outcome: "download:pending")
-    guard let system = runningSystem(run) else { return result }
+    guard var system = runningSystem(run) else { return result }
+    if imageInUse { system.imageSlot = system.slot == .a ? .b : .a }
+    let stranger = digest(fixture.targetRoot)
+    let holding: Digest256? = holds == 0 ? digest(fixture.baseRoot) : holds == 2 ? nil : stranger
+    if holds != 0 {
+      // The signed manifest is read before its base is: a train refused
+      // for its signature, age or slot is refused for that.
+      let manifestStands = ![1, 2, 9, 10, 11, 15].contains(tamper)
+      if holds == 3 {
+        if manifestStands { expected = .refused(.baseNotHeld) }
+      } else if imageInUse {
+        // No delta from what the slot holds, and the volume a running
+        // image lives on is not replaced by a whole image (29.2).
+        expected = .refused(.systemImageInUse)
+      } else if manifestStands {
+        expected = .refused(.baseNotHeld)
+      }
+    }
 
     var storage = [UInt8](repeating: 0xee, count: room + 64)
     storage.withUnsafeMutableBytes { raw in
@@ -180,6 +231,9 @@ extension UpdateFuzz {
       }
       let transport = Transport(
         artifacts: [manifest, signature, bootSet, delta, bootSignature], script: script, staging: staging)
+      transport.due = holding.map { .delta(from: $0) } ?? .wholeImage
+      transport.published = .delta(from: digest(fixture.baseRoot))
+      transport.publishesAny = holds == 3
       var carrier = transport
       var last: TrainDownloadStep?
       var steps = 0
@@ -191,7 +245,8 @@ extension UpdateFuzz {
         let chunk = 64 + Int(chunkByte & 63) * 64
         transport.beginStep(chunk: chunk)
         let step = download.advance(
-          transport: &carrier, authority: authority, running: system, chunk: chunk)
+          transport: &carrier, authority: authority, running: system, holding: holding,
+          chunk: chunk)
         last = step
         if let liar = transport.lied {
           result.require(step == .refused(.transportFault(liar)), "transport-overclaim-accepted")
@@ -210,7 +265,7 @@ extension UpdateFuzz {
           switch refusal {
           case .manifestSignature, .manifestMalformed:
             result.require(transport.reads[2] + transport.reads[3] + transport.reads[4] == 0, "unsigned-manifest-followed")
-          case .stagingTooSmall, .trainNotNewer, .wrongSlot:
+          case .stagingTooSmall, .trainNotNewer, .wrongSlot, .baseNotHeld, .systemImageInUse:
             result.require(transport.reads[2] + transport.reads[3] + transport.reads[4] == 0, "oversized-train-downloaded")
           default: break
           }
@@ -259,6 +314,14 @@ extension UpdateFuzz {
     for tamper: UInt8 in 1...15 {
       out.append([4, tamper, 9, 0, 63])
       out.append([4, tamper, 0x41, 0x30, 0, 5, 0x10, 0x40, 0x3f])
+    }
+    // The slot holds another snapshot, nothing, or the source serves the
+    // published delta whatever it is asked for; with and without a running
+    // image on the slot's volume.
+    for holds: UInt8 in [0x40, 0x80, 0xc0, 0x44, 0x84, 0xc4, 0x04] {
+      out.append([4, 0, 0, holds, 63])
+      out.append([4, 9, 0, holds, 63])
+      out.append([4, 0, 0, holds, 1, 0x05, 0x40, 0x3f])
     }
     out.append([4, 12, 0xa8, 0, 0])
     out.append([4, 8, 0, 0, 0xc3])

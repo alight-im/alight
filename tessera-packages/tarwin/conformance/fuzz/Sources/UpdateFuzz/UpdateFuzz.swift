@@ -38,6 +38,7 @@ public enum UpdateFuzz: FuzzTarget {
     "interruption-misreported", "download-complete-with-wrong-bytes", "staged-before-complete",
     "sound-download-not-completed", "unsigned-manifest-followed", "oversized-train-downloaded",
     "download-wrote-outside-staging", "download-refusal-differs",
+    "download-asked-other-edition", "volume-formatted-for-delta", "download-read-before-asking",
     "volume-state-unhashed", "volume-state-outside-media", "volume-head-unauthenticated",
     "volume-older-snapshot-selected", "sound-volume-refused", "volume-buffer-misused",
     "append-onto-wrong-base", "present-without-target", "volume-scratch-accepted",

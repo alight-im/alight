@@ -31,6 +31,7 @@ import UpdateFuzz
     "install:refused:verifiedtrue", "download:lie", "download:stall",
     "download:refused:manifestSignature", "download:refused:stagingTooSmall",
     "download:refused:trainNotNewer", "download:refused:corrupt",
+    "download:refused:baseNotHeld", "download:refused:systemImageInUse",
     "download:refused:truncated", "download:refused:transportFault", "volume:begin:append",
     "volume:begin:present", "volume:begin:unavailable", "volume:refused:anchors2",
     "esp:served:false:false", "esp:served:true:true", "esp:written:false:false",
