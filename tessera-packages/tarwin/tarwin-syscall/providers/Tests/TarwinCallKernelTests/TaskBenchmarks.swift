@@ -1,0 +1,139 @@
+import Foundation
+import TarwinABI
+import TarwinCallKernel
+import TarwinObject
+import TarwinSyscall
+import XCTest
+
+private func cpuNanoseconds() -> UInt64 {
+  var ts = timespec()
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
+  return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+}
+
+private func perOperation(_ operations: Int, _ body: () -> Void) -> Double {
+  var best = UInt64.max
+  for _ in 0..<5 {
+    let start = cpuNanoseconds()
+    body()
+    best = min(best, cpuNanoseconds() - start)
+  }
+  return Double(best) / Double(operations)
+}
+
+/// The task space at scale: a call on one job or process must not cost more
+/// as the number of other jobs and processes in the kernel grows.
+final class TaskBenchmarks: XCTestCase {
+  /// A host with `live` jobs under the root, each holding one process with
+  /// one thread, and a launcher that holds a handle to the root job.
+  private func populated(_ live: Int) -> (Host, UnsafeMutablePointer<ProcessCallState>, UInt64) {
+    let host = Host(events: 4, threads: 2, jobs: live + 16, processes: live + 16)
+    let launcher = host.process(handles: live + 64)
+    let root = host.install(host.tasks.pointee.rootJob, in: launcher)
+    var kernel = taskCalls(host, launcher)
+    for _ in 0..<live {
+      let job = kernel.call(TarwinCall.jobCreate, [root, host.policy()])
+      XCTAssertEqual(job.status, 0)
+      let member = host.process(handles: 2, in: host.object(job.first, of: launcher), threads: 1)
+      _ = host.thread(in: member)
+    }
+    return (host, launcher, root)
+  }
+
+  /// Job.create and the close that destroys the job.
+  func testJobCreateAndCloseBesideManyJobsBenchmark() {
+    var costs: [Double] = []
+    for live in [100, 20_000] {
+      let (host, launcher, root) = populated(live)
+      var kernel = taskCalls(host, launcher)
+      var objects = calls(host, launcher)
+      let policy = host.policy()
+      let rounds = 10_000
+      costs.append(
+        perOperation(rounds) {
+          for _ in 0..<rounds {
+            let job = kernel.call(TarwinCall.jobCreate, [root, policy])
+            _ = objects.call(TarwinCall.handleClose, [job.first])
+            host.space.pointee.reclaim(limit: 2)
+          }
+        })
+      print("TaskBenchmarks.jobCreateAndClose beside \(live) jobs: \(costs.last!) ns per cycle")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+
+  /// A process is created, given a thread, killed through the kernel,
+  /// stopped, cleaned up and its storage taken back.
+  func testProcessLifeBesideManyProcessesBenchmark() {
+    var costs: [Double] = []
+    for live in [100, 20_000] {
+      let (host, _, _) = populated(live)
+      let machine = host.machine(0)
+      let slots = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: 2)
+      slots.initialize(repeating: ThreadSlot())
+      let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
+      let rounds = 5_000
+      costs.append(
+        perOperation(rounds) {
+          for round in 0..<rounds {
+            let process = host.tasks.pointee.createProcess(
+              in: host.tasks.pointee.rootJob, threads: slots, cells: cells, salt: UInt8(truncatingIfNeeded: round),
+              machine: machine)!
+            host.tasks.pointee.terminate(process, cause: TaskExit(.killed, code: 0), machine: machine)
+            while host.tasks.pointee.takeReleased() == nil { host.space.pointee.reclaim(limit: 2) }
+          }
+        })
+      print("TaskBenchmarks.processLife beside \(live) processes: \(costs.last!) ns per process")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+
+  /// Process.suspend and Process.resume on one process, Process.current and
+  /// the gate its thread takes on the way back to user mode.
+  func testProcessControlBesideManyProcessesBenchmark() {
+    var costs: [Double] = []
+    for live in [100, 20_000] {
+      let (host, launcher, _) = populated(live)
+      let target = host.process(handles: 4)
+      let thread = host.thread(in: target)
+      let name = host.install(target.pointee.header, in: launcher)
+      var kernel = taskCalls(host, launcher)
+      var own = taskCalls(host, target, thread: thread)
+      let rounds = 20_000
+      costs.append(
+        perOperation(rounds) {
+          for _ in 0..<rounds {
+            _ = kernel.call(TarwinCall.processSuspend, [name])
+            _ = host.tasks.pointee.gate(thread: thread, of: target)
+            _ = kernel.call(TarwinCall.processResume, [name])
+            _ = own.call(TarwinCall.processCurrent, [])
+          }
+        })
+      print("TaskBenchmarks.processControl beside \(live) processes: \(costs.last!) ns per round")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+
+  /// Job.freeze and Job.thaw on a job with one process: the work is that
+  /// job's subtree, not the tree.
+  func testJobFreezeBesideManyJobsBenchmark() {
+    var costs: [Double] = []
+    for live in [100, 20_000] {
+      let (host, launcher, root) = populated(live)
+      var kernel = taskCalls(host, launcher)
+      let job = kernel.call(TarwinCall.jobCreate, [root, host.policy()])
+      let member = host.process(handles: 2, in: host.object(job.first, of: launcher), threads: 1)
+      _ = host.thread(in: member)
+      let rounds = 20_000
+      costs.append(
+        perOperation(rounds) {
+          for _ in 0..<rounds {
+            _ = kernel.call(TarwinCall.jobFreeze, [job.first])
+            _ = kernel.call(TarwinCall.jobThaw, [job.first])
+          }
+        })
+      print("TaskBenchmarks.jobFreezeThaw beside \(live) jobs: \(costs.last!) ns per pair")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+}

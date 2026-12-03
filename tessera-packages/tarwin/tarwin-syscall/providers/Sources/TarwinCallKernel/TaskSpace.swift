@@ -1,0 +1,619 @@
+import Synchronization
+import TarwinObject
+import TarwinSync
+
+/// The task space's bookkeeping for one job object; its header is in the
+/// parallel slab at the same index.
+public struct JobSlot: ~Copyable {
+  // Handed to the epoch reclaimer when the job object is destroyed.
+  fileprivate var node = EpochRetired()
+  // Under the space's gate.
+  fileprivate var nextFree = -1
+  // Under the job-tree lock: the job's place in the tree, from the moment it
+  // is registered there until its object is destroyed.
+  fileprivate var key: JobKey? = nil
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// The task space's bookkeeping for one process; its header and its call
+/// state are in the parallel slabs at the same index.
+@safe
+public struct ProcessSlot: ~Copyable {
+  // Handed to the epoch reclaimer when the process object is destroyed.
+  fileprivate var node = EpochRetired()
+  // Under the space's gate: the free chain, then the released chain.
+  fileprivate var nextFree = -1
+  // The job slot whose header this process holds a reference to.
+  fileprivate var job = -1
+  // Invariant: Empty; no pointer is formed or followed.
+  fileprivate var threads = unsafe UnsafeMutableBufferPointer<ThreadSlot>(start: nil, count: 0)
+  // Invariant: Empty; no pointer is formed or followed.
+  fileprivate var cells = unsafe UnsafeMutableBufferPointer<HandleCell>(start: nil, count: 0)
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// The per-process storage a kernel handed to `createProcess`, given back
+/// once nothing can reach it any more.
+@safe
+public struct ProcessStorage {
+  public let threads: UnsafeMutableBufferPointer<ThreadSlot>
+  public let cells: UnsafeMutableBufferPointer<HandleCell>
+}
+
+/// Finds a process's call state from its membership in the job tree.
+@safe
+struct ProcessDirectory {
+  fileprivate let states: PinnedSlab<ProcessCallState>
+  fileprivate let ofMember: PinnedSlab<Int>
+  // Invariant: The member is attached (the caller got the key from the tree
+  // under its lock), so its entry names the slot `createProcess` filled.
+  @_semantics("tarwin.context.any")
+  func state(_ member: ProcessKey) -> UnsafeMutablePointer<ProcessCallState> {
+    unsafe states.address(ofMember[member.index])
+  }
+}
+
+/// The kernel's jobs and processes (Tarwin §11): the job tree, the job and
+/// process objects, and each process's call state.
+///
+/// Nothing is allocated. Job and process objects come from fixed pools the
+/// composition sizes at boot; the per-process thread and handle storage is
+/// handed in when a process is created and handed back by `takeReleased`.
+/// A destroyed object's slot waits out the object space's read epoch before
+/// it is reused (Tarwin §9.3). An object is found from its header address by
+/// arithmetic and from a tree key through a parallel array, so no
+/// operation's cost grows with the number of jobs or processes; killing,
+/// freezing and thawing a job visit the processes below that job and nothing
+/// else.
+///
+/// A job object is kept by its handles, by each child job and by each
+/// process in it, so it leaves the tree only when it is empty; the root job
+/// is the kernel's and is never destroyed. A process object is kept by its
+/// handles and, until the process has terminated, by the kernel.
+///
+/// Locks, outermost first: a process's lock (its lifecycle and handle
+/// table), the job-tree lock, then the object space's locks. No process's
+/// lock is taken under the tree lock or under another process's lock, and
+/// no object reference is dropped under the tree lock.
+@safe
+public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
+  public let space: UnsafePointer<KernelObjectSpace>
+  var tree: JobTree
+  let treeLock = KernelSpinLock()
+  // Raised whenever a job's policy is tightened; a process narrows its
+  // handle table when it sees a value it has not applied.
+  let policyGeneration = Atomic<UInt64>(1)
+
+  private let jobSlots: PinnedSlab<JobSlot>
+  private let jobHeaders: PinnedSlab<ObjectHeader>
+  private let jobOfNode: PinnedSlab<Int>
+  private let processSlots: PinnedSlab<ProcessSlot>
+  private let processHeaders: PinnedSlab<ObjectHeader>
+  let directory: ProcessDirectory
+  private let gate = KernelSpinLock()
+  private let jobFree = Atomic<Int>(-1)
+  private let processFree = Atomic<Int>(-1)
+  private let released = Atomic<Int>(-1)
+  private let liveJobs = Atomic<Int>(1)
+  private let liveProcesses = Atomic<Int>(0)
+
+  /// All storage is the caller's, pinned for the life of the space and
+  /// reached only through it. `jobNodes` and `jobMembers` are the job tree's
+  /// (`JobTree.init`), initialized empty; `jobOfNode` has one entry per job
+  /// node and `processOfMember` one per member. `jobSlots` and `jobHeaders`
+  /// have equal counts, as do `processSlots`, `processHeaders` and
+  /// `processStates`; these and the two maps may be uninitialized. A pool
+  /// wider than the tree's storage lets creation go on while destroyed
+  /// objects wait out the read epoch. `space` outlives this value and is
+  /// told of it with `KernelObjectSpace.bind`.
+  // Invariant: The caller's promise above, taken once. Every slab index
+  // written below is inside the count just checked.
+  @_semantics("tarwin.context.any")
+  public init?(
+    space: UnsafePointer<KernelObjectSpace>, rootLimits: JobLimits,
+    jobNodes: UnsafeMutableBufferPointer<JobNode>,
+    jobMembers: UnsafeMutableBufferPointer<JobMember>,
+    jobSlots: UnsafeMutableBufferPointer<JobSlot>,
+    jobHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    jobOfNode: UnsafeMutableBufferPointer<Int>,
+    processSlots: UnsafeMutableBufferPointer<ProcessSlot>,
+    processHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    processStates: UnsafeMutableBufferPointer<ProcessCallState>,
+    processOfMember: UnsafeMutableBufferPointer<Int>
+  ) {
+    guard let jobs = unsafe PinnedSlab(jobSlots), let headers = unsafe PinnedSlab(jobHeaders),
+      let ofNode = unsafe PinnedSlab(jobOfNode), let processes = unsafe PinnedSlab(processSlots),
+      let processObjects = unsafe PinnedSlab(processHeaders),
+      let states = unsafe PinnedSlab(processStates),
+      let ofMember = unsafe PinnedSlab(processOfMember),
+      headers.count == jobs.count, ofNode.count == jobNodes.count,
+      processObjects.count == processes.count, states.count == processes.count,
+      ofMember.count == jobMembers.count,
+      let root = unsafe ObjectHeader(
+        source: space.pointee.koids.pointee, ownerJob: 0, kind: TarwinKind.job,
+        maximumRights: TarwinRights.defaultCreated)
+    else { return nil }
+    headers.initialize(0, to: root)
+    guard
+      let tree = unsafe JobTree(
+        jobs: jobNodes, members: jobMembers, root: headers[0], limits: rootLimits)
+    else { return nil }
+    let rootKey = tree.root
+    unsafe self.space = space
+    self.tree = tree
+    self.jobSlots = jobs
+    self.jobHeaders = headers
+    self.jobOfNode = ofNode
+    self.processSlots = processes
+    self.processHeaders = processObjects
+    self.directory = ProcessDirectory(states: states, ofMember: ofMember)
+    for slot in 0..<jobs.count {
+      jobs.initialize(slot, to: JobSlot())
+      jobs[slot].nextFree = slot + 1 < jobs.count ? slot + 1 : -1
+    }
+    jobs[0].key = rootKey
+    jobs[0].nextFree = -1
+    jobFree.store(jobs.count > 1 ? 1 : -1, ordering: .relaxed)
+    for node in 0..<ofNode.count { ofNode.initialize(node, to: -1) }
+    ofNode[rootKey.index] = 0
+    for slot in 0..<processes.count {
+      processes.initialize(slot, to: ProcessSlot())
+      processes[slot].nextFree = slot + 1 < processes.count ? slot + 1 : -1
+    }
+    processFree.store(0, ordering: .relaxed)
+    for member in 0..<ofMember.count { ofMember.initialize(member, to: -1) }
+  }
+
+  /// The root job's object (Tarwin §11.1). The kernel holds its reference.
+  public var rootJob: UnsafePointer<ObjectHeader> {
+    // Invariant: Slot 0 is the root, initialized by `init` and never retired.
+    @_semantics("tarwin.context.any") get { unsafe UnsafePointer(jobHeaders.address(0)) }
+  }
+  /// Job objects that exist, the root included.
+  public var jobCount: Int {
+    @_semantics("tarwin.context.any") get { liveJobs.load(ordering: .acquiring) }
+  }
+  /// Process objects that exist, terminated ones still referenced included.
+  public var processCount: Int {
+    @_semantics("tarwin.context.any") get { liveProcesses.load(ordering: .acquiring) }
+  }
+
+  // MARK: Pools
+
+  @_semantics("tarwin.context.any")
+  private func take(_ head: borrowing Atomic<Int>, next: (Int) -> Int) -> Int? {
+    gate.lock()
+    defer { gate.unlock() }
+    let slot = head.load(ordering: .relaxed)
+    guard slot != -1 else { return nil }
+    head.store(next(slot), ordering: .relaxed)
+    return slot
+  }
+
+  // A pool that is empty may only be waiting for readers to leave.
+  // Invariant: `space` is the pinned object space the initializer was given.
+  @_semantics("tarwin.context.any")
+  private func takeJob() -> Int? {
+    if let slot = take(jobFree, next: { jobSlots[$0].nextFree }) { return slot }
+    return unsafe space.pointee.afterReaders { take(jobFree, next: { jobSlots[$0].nextFree }) }
+  }
+
+  // Invariant: `space` is the pinned object space the initializer was given.
+  @_semantics("tarwin.context.any")
+  private func takeProcess() -> Int? {
+    if let slot = take(processFree, next: { processSlots[$0].nextFree }) { return slot }
+    return unsafe space.pointee.afterReaders { take(processFree, next: { processSlots[$0].nextFree }) }
+  }
+
+  @_semantics("tarwin.context.any")
+  private func freeJob(_ slot: Int) {
+    gate.lock()
+    jobSlots[slot].nextFree = jobFree.load(ordering: .relaxed)
+    jobFree.store(slot, ordering: .relaxed)
+    gate.unlock()
+  }
+
+  @_semantics("tarwin.context.any")
+  private func freeProcess(_ slot: Int) {
+    gate.lock()
+    processSlots[slot].nextFree = processFree.load(ordering: .relaxed)
+    processFree.store(slot, ordering: .relaxed)
+    gate.unlock()
+  }
+
+  /// The object space's reclaimer hands back a node that is not an event's:
+  /// a job's slot returns to its pool, a process's joins the released chain
+  /// until the kernel has taken its storage back.
+  // Invariant: The address is only located in the slabs, never followed.
+  @_semantics("tarwin.context.any")
+  func reclaimed(_ node: UnsafeRawPointer) {
+    if let slot = unsafe jobSlots.slot(of: node) {
+      liveJobs.wrappingSubtract(1, ordering: .relaxed)
+      freeJob(slot)
+    } else if let slot = unsafe processSlots.slot(of: node) {
+      gate.lock()
+      processSlots[slot].nextFree = released.load(ordering: .relaxed)
+      released.store(slot, ordering: .relaxed)
+      gate.unlock()
+    }
+  }
+
+  /// The thread and handle storage of one destroyed process that no lookup
+  /// can reach any more, or nil when there is none. The kernel calls this
+  /// after `KernelObjectSpace.reclaim` and frees what it is given; constant
+  /// work per process.
+  // Invariant: The buffers are the ones `createProcess` was handed; they are
+  // returned, not followed.
+  @_semantics("tarwin.context.any")
+  public func takeReleased() -> ProcessStorage? {
+    guard let slot = take(released, next: { processSlots[$0].nextFree }) else { return nil }
+    let storage = unsafe ProcessStorage(
+      threads: processSlots[slot].threads, cells: processSlots[slot].cells)
+    liveProcesses.wrappingSubtract(1, ordering: .relaxed)
+    freeProcess(slot)
+    return storage
+  }
+
+  // MARK: Jobs
+
+  /// The slot of a job object, or nil when the header is not one of the
+  /// space's jobs. The address is only located, never followed.
+  // Invariant: The header's address is compared with the slab's bounds only.
+  @_semantics("tarwin.context.any")
+  func jobSlot(of header: UnsafePointer<ObjectHeader>) -> Int? {
+    unsafe jobHeaders.slot(of: UnsafeRawPointer(header))
+  }
+
+  /// Under the tree lock: the job's place in the tree, or nil when it was
+  /// never registered.
+  @_semantics("tarwin.context.any")
+  func key(ofJob slot: Int) -> JobKey? { jobSlots[slot].key }
+
+  // Invariant: `slot` is a job slot whose header is initialized.
+  @_semantics("tarwin.context.any")
+  func jobHeader(_ slot: Int) -> UnsafePointer<ObjectHeader> {
+    unsafe UnsafePointer(jobHeaders.address(slot))
+  }
+
+  /// A fresh job object charged to `ownerJob`, in no tree and no table yet.
+  /// The caller owns its one reference. Nil when the pool or the koids are
+  /// exhausted.
+  // Invariant: `space` is the pinned object space the initializer was given,
+  // and its koid source outlives it.
+  @_semantics("tarwin.context.any")
+  func mintJob(ownerJob: UInt64) -> Int? {
+    guard let slot = takeJob() else { return nil }
+    guard
+      let header = unsafe ObjectHeader(
+        source: space.pointee.koids.pointee, ownerJob: ownerJob, kind: TarwinKind.job,
+        maximumRights: TarwinRights.defaultCreated)
+    else {
+      freeJob(slot)
+      return nil
+    }
+    jobHeaders.initialize(slot, to: header)
+    jobSlots[slot].key = nil
+    liveJobs.wrappingAdd(1, ordering: .relaxed)
+    return slot
+  }
+
+  /// A minted job that was never published goes straight back to the pool:
+  /// no lookup has seen it.
+  @_semantics("tarwin.context.any")
+  func unmintJob(_ slot: Int) {
+    guard jobHeaders[slot].release() == .destroy else { return }
+    liveJobs.wrappingSubtract(1, ordering: .relaxed)
+    freeJob(slot)
+  }
+
+  /// Under the tree lock: the minted job `slot` is in the tree at `key`,
+  /// under the job of slot `parent`, which the caller holds a reference to.
+  /// The child keeps its parent's object from here on.
+  @_semantics("tarwin.context.any")
+  func registered(_ slot: Int, at key: JobKey, under parent: Int) -> Bool {
+    guard jobHeaders[parent].retainIfLive() else { return false }
+    jobSlots[slot].key = key
+    jobOfNode[key.index] = slot
+    return true
+  }
+
+  /// Under the tree lock: a job has no process left and can have none again
+  /// (Tarwin §11.5). Publish `TERMINATED` on its object.
+  // Invariant: `space` is the pinned object space; the job found through the
+  // tree is registered, so its header is initialized and not yet reclaimed.
+  @_semantics("tarwin.context.any")
+  func jobTerminated<M: CallMachine>(_ koid: UInt64, machine: M) {
+    guard let key = tree.key(ofKoid: koid) else { return }
+    let slot = jobOfNode[key.index]
+    _ = jobHeaders[slot].updateSignals(clear: 0, set: TarwinSignal.terminated)
+    unsafe publishSignals(space, machine, jobHeader(slot))
+  }
+
+  /// The last handle to the job with this koid was closed: a job whose
+  /// policy says so is killed, and its processes are kicked (Tarwin §11.1).
+  /// The work is the job's subtree. Never call this under the tree lock.
+  // Invariant: A member the tree visits is attached, so the directory holds
+  // its pinned state.
+  @_semantics("tarwin.context.any")
+  func jobClosed<M: CallMachine>(koid: UInt64, machine: M) {
+    let directory = self.directory
+    treeLock.lock()
+    defer { treeLock.unlock() }
+    guard let key = tree.key(ofKoid: koid) else { return }
+    tree.lastHandleClosed(
+      key, kick: { unsafe machine.kick(process: directory.state($0)) },
+      terminationReady: { jobTerminated($0, machine: machine) })
+  }
+
+  /// The last reference to `header` has gone. True when it was one of the
+  /// space's jobs or processes. A job leaves the tree and lets go of its
+  /// parent, which may be destroyed in turn; the walk is that job's
+  /// ancestry. Never call this under the tree lock.
+  // Invariant: The address is only located in the slabs. A slot's node is
+  // handed to the reclaimer exactly once, here, when its object's reference
+  // count reached zero, and is not touched again until `reclaimed`.
+  @_semantics("tarwin.context.any")
+  func retire(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    if let slot = unsafe processHeaders.slot(of: UnsafeRawPointer(header)) {
+      // The node is the slot's first stored property, at offset zero.
+      unsafe space.pointee.reclaimer.retire(
+        UnsafeMutableRawPointer(processSlots.address(slot)).assumingMemoryBound(
+          to: EpochRetired.self))
+      return true
+    }
+    guard var slot = unsafe jobHeaders.slot(of: UnsafeRawPointer(header)) else { return false }
+    while slot != 0 {
+      var parent = -1
+      treeLock.lock()
+      if let key = jobSlots[slot].key {
+        if let above = tree.parent(of: key) { parent = jobOfNode[above.index] }
+        // Children and processes hold references, so the job is empty.
+        _ = tree.remove(key)
+        jobOfNode[key.index] = -1
+        jobSlots[slot].key = nil
+      }
+      treeLock.unlock()
+      unsafe space.pointee.reclaimer.retire(
+        UnsafeMutableRawPointer(jobSlots.address(slot)).assumingMemoryBound(
+          to: EpochRetired.self))
+      guard parent != -1, jobHeaders[parent].release() == .destroy else { break }
+      slot = parent
+    }
+    return true
+  }
+
+  // MARK: Processes
+
+  /// The call state of a process object, or nil when the header is not one
+  /// of the space's processes. The caller holds a reference to the object.
+  // Invariant: The address is only located in the slab; the reference keeps
+  // the slot, whose state `createProcess` initialized, from being recycled.
+  @_semantics("tarwin.context.any")
+  public func process(of header: UnsafePointer<ObjectHeader>)
+    -> UnsafeMutablePointer<ProcessCallState>?
+  {
+    guard let slot = unsafe processHeaders.slot(of: UnsafeRawPointer(header)) else { return nil }
+    return unsafe directory.states.address(slot)
+  }
+
+  /// Create a process in `job` (Tarwin §11.2 step 1), with no thread and an
+  /// empty handle table over `cells`, whose names carry `salt`: a value the
+  /// kernel draws from its entropy source for each process (Tarwin §9.3).
+  /// `threads` (initialized empty) and `cells` are pinned storage that stays
+  /// the process's until `takeReleased` returns it. Nil when the job is not
+  /// one of the space's, is killed or forbids new processes, its process or
+  /// handle limits do not admit the process, a pool is exhausted, or the
+  /// object space was not bound to this space; the storage is then still the
+  /// caller's. The caller holds a reference to `job`.
+  // Invariant: The caller's promises above. The new slot's header and state
+  // are this caller's alone until the tree lock is released with the member
+  // recorded.
+  @_semantics("tarwin.context.any")
+  public func createProcess<M: CallMachine>(
+    in job: UnsafePointer<ObjectHeader>, threads: UnsafeMutableBufferPointer<ThreadSlot>,
+    cells: UnsafeMutableBufferPointer<HandleCell>, salt: UInt8, initialMap: UInt64? = nil,
+    executableEntitlements: UInt64 = 0, machine: M
+  ) -> UnsafeMutablePointer<ProcessCallState>? {
+    guard let jobSlot = unsafe jobSlot(of: job), jobHeaders[jobSlot].retainIfLive() else {
+      return nil
+    }
+    let space = unsafe self.space
+    // The process is given the address the object space was bound to.
+    let tasks = unsafe space.pointee.tasks
+    var made: UnsafeMutablePointer<ProcessCallState>? = nil
+    if let tasks = unsafe tasks, let slot = takeProcess() {
+      if let header = unsafe ObjectHeader(
+        source: space.pointee.koids.pointee, ownerJob: jobHeaders[jobSlot].koid,
+        kind: TarwinKind.process, maximumRights: TarwinRights.defaultCreated)
+      {
+        processHeaders.initialize(slot, to: header)
+        treeLock.lock()
+        if let key = jobSlots[jobSlot].key,
+          let execution = unsafe ProcessExecution(
+            header: UnsafePointer(processHeaders.address(slot)), job: key, tree: tree,
+            slots: threads, cells: cells, salt: salt, initialMap: initialMap,
+            executableEntitlements: executableEntitlements)
+        {
+          directory.ofMember[execution.member.index] = slot
+          unsafe directory.states.initialize(
+            slot, to: ProcessCallState(execution: execution, tasks: tasks))
+          unsafe processSlots[slot].threads = threads
+          unsafe processSlots[slot].cells = cells
+          processSlots[slot].job = jobSlot
+          unsafe made = directory.states.address(slot)
+        }
+        treeLock.unlock()
+      }
+      if unsafe made == nil { freeProcess(slot) } else {
+        liveProcesses.wrappingAdd(1, ordering: .relaxed)
+      }
+    }
+    if unsafe made == nil, jobHeaders[jobSlot].release() == .destroy {
+      unsafe destroyObject(space, machine, jobHeader(jobSlot))
+    }
+    return unsafe made
+  }
+
+  /// Admit a created thread to `process` (Tarwin §11.3). The record is
+  /// pinned beside its thread object, made with the process's `member` and
+  /// `jobKey`; the process keeps the object until the thread has stopped.
+  /// Admission does not make the thread runnable.
+  // Invariant: `process` is one of the space's pinned process states and
+  // `thread` the caller's pinned record, both alive for the call.
+  @_semantics("tarwin.context.any")
+  public func join(
+    _ thread: UnsafeMutablePointer<ThreadExecution>,
+    to process: UnsafeMutablePointer<ProcessCallState>, qos: UInt8, realtimeEntitled: Bool
+  ) -> ThreadAdmission {
+    unsafe process.pointee.lock.lock()
+    treeLock.lock()
+    defer {
+      treeLock.unlock()
+      unsafe process.pointee.lock.unlock()
+    }
+    return unsafe process.pointee.execution.join(
+      thread, qos: qos, realtimeEntitled: realtimeEntitled, tree: tree)
+  }
+
+  /// Undo the admission of a thread that was never started.
+  // Invariant: `process` is one of the space's pinned process states.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func cancelJoin<M: CallMachine>(
+    thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>, machine: M
+  ) -> Bool {
+    let space = unsafe self.space
+    unsafe process.pointee.lock.lock()
+    defer { unsafe process.pointee.lock.unlock() }
+    return unsafe process.pointee.execution.cancelJoin(
+      thread, retire: { unsafe destroyObject(space, machine, $0) })
+  }
+
+  /// Make an admitted thread with a launch record runnable (`Thread.start`).
+  // Invariant: `process` is one of the space's pinned process states.
+  @_semantics("tarwin.context.any")
+  public func start(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    unsafe process.pointee.lock.lock()
+    treeLock.lock()
+    defer {
+      treeLock.unlock()
+      unsafe process.pointee.lock.unlock()
+    }
+    return unsafe process.pointee.execution.start(thread, tree: tree)
+  }
+
+  /// What the scheduler does with `thread` before it runs user code: let it
+  /// run, hold it (its job is frozen, its process suspended or it is not
+  /// runnable), or stop it for good (Tarwin §11.1, §11.5). The cost is the
+  /// depth of the process's job.
+  // Invariant: `process` is one of the space's pinned process states.
+  @_semantics("tarwin.context.any")
+  public func gate(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>)
+    -> ThreadGate
+  {
+    // Invariant: `process` is one of the space's pinned process states.
+    unsafe process.pointee.lock.lock()
+    treeLock.lock()
+    // Invariant: As above.
+    let gate = unsafe process.pointee.execution.gate(thread, tree: tree)
+    treeLock.unlock()
+    // Invariant: As above.
+    unsafe process.pointee.lock.unlock()
+    return gate
+  }
+
+  /// `thread` of `process` has stopped for good and nothing uses its stacks:
+  /// its object signals `TERMINATED` and the process lets go of it. When it
+  /// was the last thread, the process terminates (Tarwin §11.5). False when
+  /// the process has no such thread. Nothing here sleeps: the packages that own
+  /// the objects it closes are told and queue their own work.
+  // Invariant: `process` is one of the space's pinned process states; the
+  // kernel's reference keeps it until `settle` has finished it.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func threadStopped<M: CallMachine>(
+    _ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>, code: Int64, machine: M
+  ) -> Bool {
+    let space = unsafe self.space
+    unsafe process.pointee.lock.lock()
+    treeLock.lock()
+    // A thread object is not the task space's, so its destruction does not
+    // come back for the tree lock.
+    let stopped = unsafe process.pointee.execution.stopped(
+      thread, code: code, tree: tree,
+      notify: { unsafe publishSignals(space, machine, $0) },
+      retire: { unsafe destroyObject(space, machine, $0) })
+    treeLock.unlock()
+    unsafe process.pointee.lock.unlock()
+    if stopped { unsafe settle(process, machine: machine) }
+    return stopped
+  }
+
+  /// The kernel ends `process` for `cause` (a crash nobody handled, memory
+  /// exhaustion, a launch that failed; Tarwin §11.4, §11.5): its threads are
+  /// told to stop, and a process with none terminates here. False when it
+  /// was already exiting.
+  // Invariant: `process` is one of the space's pinned process states, which
+  // the caller keeps with a reference to its object.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func terminate<M: CallMachine>(
+    _ process: UnsafeMutablePointer<ProcessCallState>, cause: TaskExit, machine: M
+  ) -> Bool {
+    unsafe process.pointee.lock.lock()
+    treeLock.lock()
+    let accepted = unsafe process.pointee.execution.requestExit(
+      cause, tree: tree, stop: { unsafe machine.stop(thread: $0, of: process) })
+    treeLock.unlock()
+    unsafe process.pointee.lock.unlock()
+    unsafe settle(process, machine: machine)
+    return accepted
+  }
+
+  /// Terminate `process` if it is exiting and its last thread has stopped
+  /// (Tarwin §11.5): every handle is closed, which cancels the operations
+  /// made through them; the process leaves its job, whose accounting is
+  /// updated; its object signals `TERMINATED`, and so does each job this
+  /// emptied for good; then the kernel's reference to the process and the
+  /// process's reference to its job go. It happens once; the cost is the
+  /// handles the process still held plus the depth of its job.
+  // Invariant: `process` is one of the space's pinned process states, kept
+  // by the kernel's reference, which is only released at the end here, once.
+  @_semantics("tarwin.context.any")
+  func settle<M: CallMachine>(_ process: UnsafeMutablePointer<ProcessCallState>, machine: M) {
+    let space = unsafe self.space
+    unsafe process.pointee.lock.lock()
+    var retirement = unsafe KernelRetirement(
+      space: space, process: process.pointee.koid, machine: machine)
+    // The drain runs without the tree lock: a job it closes or destroys
+    // takes that lock itself.
+    let draining = unsafe process.pointee.execution.beginCleanup(
+      invalidate: { retirement.invalidate($0) },
+      retire: { unsafe destroyObject(space, machine, $0) },
+      lastHandle: { retirement.lastHandleClosed(koid: $0, kind: $1) })
+    guard draining else {
+      unsafe process.pointee.lock.unlock()
+      return
+    }
+    treeLock.lock()
+    let finished = unsafe process.pointee.execution.finishCleanup(
+      tree: tree, notify: { unsafe publishSignals(space, machine, $0) },
+      jobTerminated: { jobTerminated($0, machine: machine) })
+    treeLock.unlock()
+    unsafe process.pointee.lock.unlock()
+    guard finished, let slot = unsafe processHeaders.slot(of: UnsafeRawPointer(process.pointee.header))
+    else { return }
+    // Its memory goes with it (Tarwin §11.5); the object and its storage
+    // stay until the last handle does.
+    unsafe machine.terminated(process: process)
+    let job = processSlots[slot].job
+    if jobHeaders[job].release() == .destroy {
+      unsafe destroyObject(space, machine, jobHeader(job))
+    }
+    if processHeaders[slot].release() == .destroy {
+      unsafe destroyObject(space, machine, UnsafePointer(processHeaders.address(slot)))
+    }
+  }
+}

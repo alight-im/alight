@@ -22,7 +22,7 @@ public protocol CallMachine {
   /// The addresses user mappings of the calling process may occupy.
   var userRange: Range<UInt64> { get }
   /// The CPU the call runs on, for the read epoch's per-CPU counters.
-  var cpuSlot: Int { get }
+  @_semantics("tarwin.context.any") var cpuSlot: Int { get }
   /// The calling thread's slot in the wait tables.
   var threadSlot: Int { get }
 
@@ -55,8 +55,10 @@ public protocol CallMachine {
     bytesAvailable: UInt64
   ) -> ObjectInfoOutcome
   /// The last closeable handle to such an object has gone. Only the koid is
-  /// given: the storage may already be retired.
-  func lastHandleClosed(koid: UInt64, kind: UInt32)
+  /// given: the storage may already be retired. It runs under the closing
+  /// process's lock, also while a terminated process's table is drained, so
+  /// the owning package only queues what it does about it.
+  @_semantics("tarwin.context.any") func lastHandleClosed(koid: UInt64, kind: UInt32)
   /// A handle name of `process` stopped naming its object: cancel the
   /// asynchronous operations started through it (Tarwin §9.1).
   @_semantics("tarwin.context.any") func invalidated(process: UInt64, name: UInt64)
@@ -65,4 +67,28 @@ public protocol CallMachine {
   /// §9.6). May run under an event's lock; it must not drop the last
   /// reference to an event.
   @_semantics("tarwin.context.any") func signalsChanged(_ object: UnsafePointer<ObjectHeader>)
+
+  /// The standing of `process` changed (its job was killed, frozen or thawed,
+  /// or it was suspended or resumed): make each of its threads take
+  /// `KernelTaskSpace.gate` again before it next runs user code, interrupting
+  /// the running ones and waking the held ones (Tarwin §11.1). May run under
+  /// the job-tree lock; it only queues that work and takes none of the call
+  /// layer's locks.
+  @_semantics("tarwin.context.any") func kick(process: UnsafeMutablePointer<ProcessCallState>)
+  /// `thread` of `process` must not run user code again: take it off its CPU
+  /// and, once nothing uses its stacks, call `KernelTaskSpace.threadStopped`
+  /// (Tarwin §11.5). Runs under the process's lock and the job-tree lock; it
+  /// only queues that work.
+  @_semantics("tarwin.context.any")
+  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>)
+  /// The calling thread asked to exit with `code`: it does not return to user
+  /// mode, and once nothing uses its stacks the switch path calls
+  /// `KernelTaskSpace.threadStopped` with that code (Tarwin §11.3).
+  func exitCurrentThread(code: Int64)
+  /// `process` has terminated: every thread has stopped, every handle is
+  /// closed and its object signals `TERMINATED` (Tarwin §11.5). The address
+  /// space named by its `initialMap` is released here, once; the memory
+  /// package queues the teardown, this must not sleep.
+  @_semantics("tarwin.context.any")
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>)
 }

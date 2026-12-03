@@ -223,4 +223,146 @@ final class HostedPanicTests: XCTestCase {
     }
     XCTAssertTrue(fellBack)
   }
+
+  // MARK: The firmware's persistent error store (§28.4 rule 2)
+
+  /// What the next boot collects from the firmware store, and whether it did.
+  private func collect(from firmware: HostedErrorStore) throws -> (taken: Bool, record: [UInt8]) {
+    let store = try XCTUnwrap(ErstStore(firmware))
+    var archive: [UInt8] = []
+    var expected: UInt64 = 0
+    let taken = collectFirmwarePanic(
+      store,
+      beginArchive: {
+        expected = $0
+        return true
+      },
+      archiveByte: { _, byte in
+        archive.append(byte)
+        return true
+      }, finishArchive: { UInt64(archive.count) == expected })
+    return (taken, archive)
+  }
+
+  /// A panic's record also goes to the firmware store, and the boot after a
+  /// power cut, which finds the reserved RAM empty, collects it from there:
+  /// the same record, once, leaving another system's records alone.
+  func testAPanicRecordIsCollectedFromTheFirmwareStoreAfterThePowerIsCut() throws {
+    let domain = try domain()
+    let firmware = HostedErrorStore(rangeBytes: 256 * 1024)
+    firmware.leaveForeignRecord(identifier: 0x1234, bytes: 300)
+    let kernel = try XCTUnwrap(
+      HostedKernel(domain: domain, cpus: cpus, bootedAt: 3_000, firmware: firmware))
+    defer { kernel.shutDown() }
+    XCTAssertTrue(kernel.advance(seconds: 2))
+    kernel.set(1, .fail)
+    kernel.finishPanic()
+    kernel.shutDown()
+    let owned = try XCTUnwrap(kernel.outcomes.first { $0.outcome.role == .owner })
+    XCTAssertEqual(owned.outcome.record, .ramAndFirmware)
+    XCTAssertTrue(kernel.machine.isReset, "the mirror did not keep the machine from resetting")
+
+    let left = LeftRecord(region: domain.reservedRegion)
+    let inRAM = Array(domain.reservedRegion[0..<Int(left.length)])
+    XCTAssertFalse(inRAM.isEmpty)
+    // The power is cut: nothing of the reserved RAM survives.
+    domain.reservedRegion.initializeMemory(as: UInt8.self, repeating: 0)
+    XCTAssertEqual(LeftRecord(region: domain.reservedRegion).length, 0)
+
+    let collected = try collect(from: firmware)
+    XCTAssertTrue(collected.taken)
+    XCTAssertEqual(collected.record, inRAM)
+    let copy = UnsafeMutableRawBufferPointer.allocate(byteCount: collected.record.count, alignment: 8)
+    defer { copy.deallocate() }
+    copy.copyBytes(from: collected.record)
+    let record = LeftRecord(region: copy)
+    XCTAssertEqual(record.cause, owned.outcome.cause)
+    XCTAssertEqual(record.registers(1)?.status, PanicStopSource.panicking.rawValue)
+    XCTAssertEqual(record.frames(1), kernel.capturedFrames[1])
+
+    XCTAssertEqual(firmware.records.map(\.id), [0x1234], "only the panic record was removed")
+    XCTAssertFalse(try collect(from: firmware).taken, "collected once")
+  }
+
+  /// A second panic before the first was collected replaces it in the store,
+  /// as it does in the reserved RAM: the store does not fill with panics.
+  func testALaterPanicReplacesTheUncollectedOneInTheFirmwareStore() throws {
+    let domain = try domain()
+    let firmware = HostedErrorStore(rangeBytes: 256 * 1024)
+    var causes: [PanicCause] = []
+    for (boot, cpu) in [UInt32(1), 2].enumerated() {
+      let kernel = try XCTUnwrap(
+        HostedKernel(
+          domain: domain, cpus: cpus, bootedAt: 1_000 + UInt64(boot) * 100 * HostedKernel.tick,
+          firmware: firmware))
+      defer { kernel.shutDown() }
+      XCTAssertTrue(kernel.advance(seconds: 1))
+      kernel.set(cpu, .fail)
+      kernel.finishPanic()
+      kernel.shutDown()
+      let owned = try XCTUnwrap(kernel.outcomes.first { $0.outcome.role == .owner })
+      XCTAssertEqual(owned.outcome.record, .ramAndFirmware)
+      causes.append(owned.outcome.cause)
+    }
+    XCTAssertEqual(firmware.records.count, 1)
+    let collected = try collect(from: firmware)
+    XCTAssertTrue(collected.taken)
+    let copy = UnsafeMutableRawBufferPointer.allocate(byteCount: collected.record.count, alignment: 8)
+    defer { copy.deallocate() }
+    copy.copyBytes(from: collected.record)
+    XCTAssertEqual(LeftRecord(region: copy).cause, causes.last)
+    XCTAssertNotEqual(causes.first, causes.last)
+    XCTAssertTrue(firmware.records.isEmpty)
+  }
+
+  /// Firmware that never finishes costs the panic a bounded wait: the
+  /// machine still resets and the record is in the reserved RAM.
+  func testAFirmwareStoreThatNeverAnswersDoesNotKeepThePanicFromResetting() throws {
+    let domain = try domain()
+    let firmware = HostedErrorStore(rangeBytes: 256 * 1024)
+    let kernel = try XCTUnwrap(
+      HostedKernel(domain: domain, cpus: cpus, bootedAt: 7_000, firmware: firmware))
+    defer { kernel.shutDown() }
+    XCTAssertTrue(kernel.advance(seconds: 2))
+    firmware.neverReady = true
+    kernel.set(0, .fail)
+    kernel.finishPanic()
+    kernel.shutDown()
+
+    let owned = try XCTUnwrap(kernel.outcomes.first { $0.outcome.role == .owner })
+    XCTAssertEqual(owned.outcome.record, .ramOnly)
+    XCTAssertTrue(owned.outcome.resetRequested)
+    XCTAssertTrue(kernel.machine.isReset)
+    XCTAssertEqual(firmware.executed, 1, "asked once, not retried")
+    XCTAssertGreaterThan(firmware.stalledMicroseconds, 0)
+    // Well inside what is left of the watchdog's timeout after its last service.
+    XCTAssertLessThan(
+      firmware.stalledMicroseconds * 1_000, kernel.policy.timeoutNanoseconds / 2)
+    try checkLeftRecord(domain, of: kernel, owner: 0, cause: owned.outcome.cause)
+    XCTAssertTrue(firmware.records.isEmpty)
+  }
+
+  /// A store with no room for the record, and a machine whose table is not
+  /// one, leave the panic as it is without a store: recorded in RAM, reset.
+  func testAFullOrUnusableFirmwareStoreLeavesTheRecordInRAM() throws {
+    for full in [true, false] {
+      let domain = try domain()
+      // Full: room for less than a record. Unusable: a range that cannot
+      // hold a record's framing, which the kernel refuses at boot.
+      let firmware = HostedErrorStore(rangeBytes: full ? 256 * 1024 : 64, capacityBytes: full ? 64 : 4 << 20)
+      let kernel = try XCTUnwrap(
+        HostedKernel(domain: domain, cpus: cpus, bootedAt: 4_000, firmware: firmware))
+      defer { kernel.shutDown() }
+      XCTAssertEqual(kernel.errorStore != nil, full)
+      XCTAssertTrue(kernel.advance(seconds: 1))
+      kernel.set(3, .fail)
+      kernel.finishPanic()
+      kernel.shutDown()
+      let owned = try XCTUnwrap(kernel.outcomes.first { $0.outcome.role == .owner })
+      XCTAssertEqual(owned.outcome.record, .ramOnly)
+      XCTAssertEqual(firmware.executed, full ? 1 : 0)
+      XCTAssertTrue(firmware.records.isEmpty)
+      try checkLeftRecord(domain, of: kernel, owner: 3, cause: owned.outcome.cause)
+    }
+  }
 }

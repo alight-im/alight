@@ -656,6 +656,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `NamespaceContext`, `ObjectWaitAsyncContext`, `PresenceContext`,
   `RandomCallContext`, `StreamContext`, `SystemInfoContext`,
   `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`.
+  Since EX-136 `KernelTaskContext` (`TarwinCallKernel/TaskContext.swift`)
+  also meets `CurrentProcessContext`, `CurrentThreadContext`,
+  `ExitingProcessContext`, `JobControlContext`, `ProcessControlContext` and
+  `ThreadExitContext`, so `CurrentProcessContext` leaves the last list and
+  the other five are no longer met only by the hosted kernel.
 - Re-read clause by clause at 2550. Present and unchanged: §10.2 the three
   register conventions (`Arm64Trap.swift`, `X64Trap.swift`,
   `Rv64Trap.swift`), rule 1 `syscallStatus` (`Entry.swift:26`), rule 2 the
@@ -811,9 +816,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `issueArmKeys`); nothing but tests and the probe below constructs one.
 - §11.5: `TarwinObject.ExitReason` (`ProcessExecution.swift:3`), the
   `TERMINATED` signal (`ProcessExecution.swift:667`, `:735`) and the
-  job gate above. To verify: closing handles, releasing memory and
-  notifying observers with `TERMINATED` as one path. Of the kernels,
-  only the hosted one implements `ExitingProcessContext`
+  job gate above. Since EX-136 the native path is
+  `KernelTaskSpace.settle`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskSpace.swift`):
+  every handle closed, the process detached from its job, `TERMINATED`
+  published on the process and on each job emptied for good, references
+  released; `KernelTaskContext` (`TaskContext.swift`) conforms to
+  `ExitingProcessContext`, `ProcessControlContext`, `JobControlContext`,
+  `CurrentProcessContext`, `CurrentThreadContext` and `ThreadExitContext`
+  (`providers/Tests/TarwinCallKernelTests/TaskTests.swift`,
+  `TaskBenchmarks.swift`). The address space is handed to
+  `CallMachine.terminated(process:)` on the same path. Still a **Gap:**
+  `ThreadCreationContext`,
+  `ThreadManagementContext` and `ObjectWaitAsyncContext` have no native
+  conformer, and no linked kernel conforms to `CallMachine`'s `kick`,
+  `stop`, `exitCurrentThread` and `terminated`. The hosted kernel
+  implements `ExitingProcessContext` too
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/ProcessLifecycle.swift:280`).
   Two probes implement it for one process: `tarwin-syscall/tests/ExecutionProbe/Probe.swift:89`
   feeds the dispatcher a saved program counter, and
@@ -910,8 +928,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rv64 path, on the supervisor timer, and
   `tarwin-sched/tests/X64SchedulingProbe/run.sh` on the x64 path, on the
   local APIC's TSC-deadline timer under KVM with stolen time left out of
-  its clock (TS-115). Gap: the probes are one CPU with kernel threads
-  only. §12.10:
+  its clock (TS-115).
+  `tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh` runs
+  `SchedulerSMPCoordinator` over four processors' run queues on QEMU
+  (`tarwin-sched/tests/SMPSchedulingProbe/Scenario.swift`, TS-116), each
+  processor on its own EL2 timer and told of changes to its run queue by
+  the reschedule interrupt: wake placement on distinct idle processors
+  with no timer interrupt on a processor that runs one thread, an idle
+  processor pulling a waiting thread, a UserInteractive thread running at
+  once on every wake-up with a Default thread on every processor, threads
+  kept off processors out of placement and spread again by periodic
+  balancing, deadline releases and budgets across processors, and
+  admission against the cluster ledger. It reports the longest
+  interrupts-masked window under the scheduler lock through
+  `PreemptionBudgetMonitor` in instruction-counted time, which is not a
+  §12.9 measurement. Gap: the probes run kernel threads only, and the
+  multiprocessor one runs on aarch64 only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply

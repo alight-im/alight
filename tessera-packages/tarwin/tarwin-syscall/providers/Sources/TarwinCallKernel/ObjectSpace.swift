@@ -63,7 +63,9 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
   public let addressWaits: UnsafePointer<AddressQueue>
   /// `Object.wait` sleepers, keyed by koid.
   public let objectWaits: UnsafePointer<AddressQueue>
-  private let koids: UnsafePointer<KoidSource>
+  let koids: UnsafePointer<KoidSource>
+  // The address of the kernel's task space once `bind` has stored it, else 0.
+  private let taskSpace = Atomic<UInt>(0)
 
   private let slots: PinnedSlab<EventSlot>
   private let headers: PinnedSlab<ObjectHeader>
@@ -123,6 +125,23 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     for bucket in 0..<index.count { index.initialize(bucket, to: -1) }
     for slot in 0..<pins.count { pins.initialize(slot, to: WaitPin()) }
     for bucket in 0..<pinIndex.count { pinIndex.initialize(bucket, to: -1) }
+  }
+
+  /// Name the kernel's task space, once, before the first call runs: job and
+  /// process objects whose last reference goes are then handed to it, and so
+  /// is a job's last handle close (Tarwin §11.1).
+  // Invariant: The caller's promise: `tasks` is pinned and outlives the
+  // space. Its address is stored, not followed.
+  @_semantics("tarwin.context.any")
+  public func bind(tasks: UnsafeMutablePointer<KernelTaskSpace>) {
+    taskSpace.store(UInt(bitPattern: tasks), ordering: .releasing)
+  }
+
+  var tasks: UnsafeMutablePointer<KernelTaskSpace>? {
+    // Invariant: The word is zero or the address `bind` was promised stays
+    // pinned for the life of the space.
+    @_semantics("tarwin.context.any")
+    get { unsafe UnsafeMutablePointer(bitPattern: taskSpace.load(ordering: .acquiring)) }
   }
 
   /// Events and pairs that exist: created and not yet handed back to the pool.
@@ -193,12 +212,17 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     gate.unlock()
     if slot == -1 {
       // The pool may only be waiting for readers to leave.
-      guard reclaim(limit: 8) > 0 else { return nil }
-      gate.lock()
-      slot = freeHead.load(ordering: .relaxed)
-      if slot != -1 { freeHead.store(slots[slot].nextFree, ordering: .relaxed) }
-      gate.unlock()
-      guard slot != -1 else { return nil }
+      guard
+        let waited = afterReaders({
+          gate.lock()
+          defer { gate.unlock() }
+          let found = freeHead.load(ordering: .relaxed)
+          guard found != -1 else { return nil }
+          freeHead.store(slots[found].nextFree, ordering: .relaxed)
+          return found
+        })
+      else { return nil }
+      slot = waited
     }
     let kind = pair ? TarwinKind.eventPair : TarwinKind.event
     let rights = EventEndpoints.initialRights
@@ -331,8 +355,23 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     return true
   }
 
-  /// Drive the read epoch and return at most `limit` destroyed events to the
-  /// pool. Constant work per event; call it from a timer tick or an idle CPU
+  /// A pool is empty: retry `take` while destroyed objects are only waiting
+  /// for readers to leave. A grace period starts on one pass and ends on a
+  /// later one, so a bounded number of passes is made; a reader that stays
+  /// inside its read section through all of them leaves the pool empty.
+  @_semantics("tarwin.context.any")
+  func afterReaders(_ take: () -> Int?) -> Int? {
+    var passes = 0
+    while passes < 4, reclaimer.outstandingCount != 0 {
+      reclaim(limit: 8)
+      if let slot = take() { return slot }
+      passes += 1
+    }
+    return nil
+  }
+
+  /// Drive the read epoch and return at most `limit` destroyed events, jobs
+  /// and processes to their pools. Constant work per event; call it from a timer tick or an idle CPU
   /// while `reclaimer.outstandingCount` is nonzero. Creation calls it when
   /// the pool is empty.
   // Invariant: The node is the one `retireEvent` handed over, so its address
@@ -341,7 +380,11 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
   @discardableResult
   public func reclaim(limit: Int) -> Int {
     unsafe reclaimer.advance(limit: limit) { node in
-      guard let slot = unsafe slots.slot(of: UnsafeRawPointer(node)) else { return }
+      guard let slot = unsafe slots.slot(of: UnsafeRawPointer(node)) else {
+        // A job or a process: its storage is the task space's.
+        unsafe tasks?.pointee.reclaimed(UnsafeRawPointer(node))
+        return
+      }
       liveEvents.wrappingSubtract(1, ordering: .relaxed)
       free(slot)
     }
