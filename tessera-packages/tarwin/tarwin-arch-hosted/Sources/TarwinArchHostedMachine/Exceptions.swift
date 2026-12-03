@@ -188,6 +188,8 @@ extension HostedMachine {
     cpu.mask = 1
     record.exceptionDepth += 1
     cpu.exceptions.taken &+= 1
+    // Section 25.8: before the kernel's first indirect branch.
+    if frame.origin == .user { applyEntrySpeculationControl(cpu) }
     cpu.exceptions.handler?(&frame, cause, disposition)
     record.exceptionDepth -= 1
     // The handler may have blocked and resumed on another CPU; the return

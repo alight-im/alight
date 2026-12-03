@@ -28,6 +28,7 @@ let package = Package(
     .package(path: "../../tarwin-security"),
     .package(path: "../../tarwin-panic"),
     .package(path: "../../tarwin-probe"),
+    .package(path: "../../tarwin-probe/compiler"),
   ],
   targets: [
     .target(name: "FuzzCore"),
@@ -63,7 +64,8 @@ let package = Package(
     .target(name: "PanicFuzz",
       dependencies: ["FuzzCore", .product(name: "TarwinPanic", package: "tarwin-panic")]),
     .target(name: "ProbeFuzz",
-      dependencies: ["FuzzCore", .product(name: "TarwinProbe", package: "tarwin-probe")]),
+      dependencies: ["FuzzCore", .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "ProbeAnalysis", package: "compiler")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "NetFuzz", "FileSystemFuzz",
         "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz"]),
@@ -88,4 +90,6 @@ let package = Package(
       path: "tests/PanicFuzzTests"),
     .testTarget(name: "ProbeFuzzTests", dependencies: ["FuzzCore", "ProbeFuzz"],
       path: "tests/ProbeFuzzTests"),
+    .testTarget(name: "ProbeVerifierFuzzTests", dependencies: ["FuzzCore", "ProbeFuzz"],
+      path: "tests/ProbeVerifierFuzzTests"),
   ])

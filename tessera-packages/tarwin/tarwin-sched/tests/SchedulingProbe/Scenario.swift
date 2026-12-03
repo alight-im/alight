@@ -1,10 +1,12 @@
 // A small kernel that runs real threads under Tarwin's scheduler on QEMU
-// (Tarwin sections 12 and 17.2).
+// (Tarwin sections 12 and 17.2). This file is the part every architecture
+// shares; each `<ISA>SchedulingProbe/Platform.swift` is the architecture
+// boundary under it, and its Boot.S the reset code and the memory.
 //
 // One CPU runs kernel threads that never give the processor up by
-// themselves. `SchedulerHeart` decides who runs; the EL2 physical timer,
-// programmed through `TarwinTime` from the scheduler's next event and the
-// timer queue's next wake, is the only thing that interrupts them; the
+// themselves. `SchedulerHeart` decides who runs; the processor's one-shot
+// timer, programmed through `TarwinTime` from the scheduler's next event and
+// the timer queue's next wake, is the only thing that interrupts them; the
 // architecture's exception path moves each interrupt onto the interrupted
 // thread's own kernel stack, where the switch is made. Nothing here advances
 // a clock by hand: every figure is read from the machine's counter.
@@ -28,8 +30,22 @@
 //
 // The argument of `probe_fail` is a failure number, printed by Boot.S as two
 // letters ('a' is 0): the high and low four bits of the number.
+//
+// What a Platform.swift provides:
+//
+// - `platformCounterTicks()` and `platformCounterFrequency()`: the counter
+//   the clock is built on and its rate, as the machine reports it;
+// - `platformMaskInterrupts()`, `platformRestoreInterrupts(_:)` and
+//   `platformEnableInterrupts()`;
+// - `platformSetDeadline(_:)`: program the processor's timer for a Monotonic
+//   time, or turn it off;
+// - `platformPrepare(_:)`: make a thread's first context;
+// - `platformSwitch(from:to:)`: publish the incoming thread's kernel stack
+//   and switch registers;
+// - `platformWaitForInterrupt()` and `passMessage`;
+// - the architecture's exception entry points, which call `timerInterrupt()`
+//   on the exception stack and `threadWork()` on the thread's own.
 import KCore
-import TarwinArchAarch64
 import TarwinSched
 import TarwinTime
 
@@ -40,26 +56,12 @@ func fail(_ code: UInt64) -> Never {
 }
 @_extern(c, "probe_write") func write(_ text: UInt64)
 @_extern(c, "probe_exit") func exitProbe()
-@_extern(c, "probe_vectors_address") func vectorsAddress() -> UInt64
-@_extern(c, "probe_percpu_address") func perCPUAddress() -> UInt64
-@_extern(c, "probe_exception_stack_top") func exceptionStackTop() -> UInt64
 @_extern(c, "probe_boot_stack_top") func bootStackTop() -> UInt64
 @_extern(c, "probe_words_address") func wordsAddress() -> UInt64
 @_extern(c, "probe_text_address") func textAddress() -> UInt64
 @_extern(c, "probe_timer_storage_address") func timerStorageAddress() -> UInt64
-@_extern(c, "probe_thread_entry_address") func threadEntryAddress() -> UInt64
 @_extern(c, "probe_thread_stack_top") func threadStackTop(_ index: UInt64) -> UInt64
-@_extern(c, "probe_context_address") func contextAddress(_ index: UInt64) -> UInt64
-@_extern(c, "probe_shadow_stack_top") func shadowStackTop(_ index: UInt64) -> UInt64
 @_extern(c, "probe_stack_pointer") func stackPointer() -> UInt64
-// TarwinTime's counter veneer (`tarwin-time/tools/ArmCounter.swift`).
-@_extern(c, "tarwin_clock_physical_ticks") func counterTicks() -> UInt64
-
-// QEMU's virt machine: the distributor, CPU 0's redistributor and the
-// EL2 physical timer's private interrupt.
-let distributorBase: UInt64 = 0x0800_0000
-let redistributorBase: UInt64 = 0x080a_0000
-let timerInterrupt: UInt32 = 26
 
 let millisecond: UInt64 = 1_000_000
 let stackBytes: UInt64 = 32768
@@ -200,7 +202,7 @@ func time(at counter: UInt64) -> SystemTime {
   return time
 }
 
-func monotonic() -> UInt64 { time(at: counterTicks()).monotonic }
+func monotonic() -> UInt64 { time(at: platformCounterTicks()).monotonic }
 
 func stackTop(_ thread: UInt64) -> UInt64 { thread == 0 ? bootStackTop() : threadStackTop(thread) }
 
@@ -210,7 +212,7 @@ func stackTop(_ thread: UInt64) -> UInt64 { thread == 0 ? bootStackTop() : threa
 /// on the processor. The caller has interrupts masked and continues when the
 /// scheduler chooses it again.
 func settle(startedAt: UInt64? = nil) {
-  let counter = counterTicks()
+  let counter = platformCounterTicks()
   let now = time(at: counter)
   let plan = unsafe combinedWakeProgramming(
     schedulerSliceEnd: heart.pointee.nextSliceEnd(now: now.monotonic),
@@ -218,9 +220,9 @@ func settle(startedAt: UInt64? = nil) {
     at: now)
   switch plan {
   case .none:
-    guard unsafe setArmPhysicalDeadline(nil, clock: clocks.pointee) else { fail(0x19) }
+    guard platformSetDeadline(nil) else { fail(0x19) }
   case .atMonotonic(let deadline):
-    guard unsafe setArmPhysicalDeadline(deadline, clock: clocks.pointee) else { fail(0x1a) }
+    guard platformSetDeadline(deadline) else { fail(0x1a) }
   case .unavailable:
     fail(0x1b)
   }
@@ -228,38 +230,27 @@ func settle(startedAt: UInt64? = nil) {
   let to = unsafe heart.pointee.running
   guard unsafe heart.pointee.machine.live == to else { fail(0x1c) }
   if let startedAt {
-    let spent = counterTicks() &- startedAt
+    let spent = platformCounterTicks() &- startedAt
     if spent > longestThreadWorkTicks { longestThreadWorkTicks = spent }
   }
   if from == to { return }
   onProcessor = to
-  guard unsafe armPublishThreadStackTop(stackTop(to)) else { fail(0x1d) }
-  unsafe switchArmMachineContext(save: contextAddress(from), restore: contextAddress(to))
+  platformSwitch(from: from, to: to)
 }
 
-/// Runs on the per-CPU exception stack. It may not switch threads there, so
-/// it silences the timer and asks for thread work.
-@_cdecl("tarwin_aarch64_exception_dispatch")
-func dispatch(_ frame: UInt64, _ slot: UInt64) {
-  guard ArmExceptionVectorSlot(rawValue: UInt8(truncatingIfNeeded: slot)) == .currentSPxIRQ,
-    let interrupt = ArmGICGroup1InterruptIO.acknowledge(), interrupt == timerInterrupt,
-    setArmPhysicalCompare(nil)
-  else { fail(0x20) }
-  interrupts &+= 1
-  ArmGICGroup1InterruptIO.finish(interrupt)
-  unsafe armRequestThreadWork()
-}
+/// The timer interrupt, on the per-CPU exception stack. Threads may not be
+/// switched there: the architecture's entry silences the timer, calls this
+/// and asks for thread work.
+func timerInterrupt() { interrupts &+= 1 }
 
 /// Runs on the interrupted thread's kernel stack with interrupts masked:
 /// wake the threads whose timers are due, let the scheduler choose, switch.
-@_cdecl("tarwin_aarch64_thread_work")
-func threadWork(_ frame: UInt64, _ slot: UInt64) {
-  guard unsafe armTakeThreadWork() else { fail(0x21) }
+func threadWork() {
   let top = stackTop(onProcessor)
   let sp = stackPointer()
   let bytes = onProcessor == 0 ? 131072 : stackBytes
   guard sp < top, sp >= top - bytes else { fail(0x22) }
-  let counter = counterTicks()
+  let counter = platformCounterTicks()
   let now = time(at: counter)
   while let due = unsafe timers.pointee.takeExpiration(at: now) {
     guard unsafe heart.pointee.wake(due.cookie, now: now.monotonic) != nil else { fail(0x23) }
@@ -275,8 +266,8 @@ func threadWork(_ frame: UInt64, _ slot: UInt64) {
 
 /// Sleep until `deadline` on the Monotonic clock.
 func sleep(_ thread: UInt64, until deadline: UInt64, _ tolerance: TimerTolerance) {
-  let mask = armMaskArchitectedExceptions()
-  let now = time(at: counterTicks())
+  let mask = platformMaskInterrupts()
+  let now = time(at: platformCounterTicks())
   if deadline > now.monotonic {
     guard
       unsafe timers.pointee.arm(deadline: deadline, at: now, tolerance: tolerance, cookie: thread)
@@ -285,22 +276,22 @@ func sleep(_ thread: UInt64, until deadline: UInt64, _ tolerance: TimerTolerance
     else { fail(0x28) }
     settle()
   }
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
 }
 
 /// Sleep until another thread wakes this one.
 func park() {
-  let mask = armMaskArchitectedExceptions()
+  let mask = platformMaskInterrupts()
   guard unsafe heart.pointee.blockRunning(now: monotonic()) != nil else { fail(0x29) }
   settle()
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
 }
 
 func yield() {
-  let mask = armMaskArchitectedExceptions()
+  let mask = platformMaskInterrupts()
   unsafe heart.pointee.dispatch(now: monotonic(), yield: true)
   settle()
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
 }
 
 func busy(for duration: UInt64) {
@@ -350,26 +341,22 @@ func worker(_ thread: UInt64) -> Never {
 
 func prepare(_ thread: UInt64, mode: UInt64) {
   word(thread, Field.mode).pointee = mode
-  guard
-    unsafe initializeArmMachineContext(
-      storage: contextAddress(thread), stackTop: threadStackTop(thread),
-      entry: threadEntryAddress(), argument: thread, shadowStackPointer: shadowStackTop(thread))
-  else { fail(0x30) }
+  guard platformPrepare(thread) else { fail(0x30) }
 }
 
 func start(_ thread: UInt64, qos: UInt8, priority: Int = 0, mode: UInt64) {
-  let mask = armMaskArchitectedExceptions()
+  let mask = platformMaskInterrupts()
   prepare(thread, mode: mode)
   let now = monotonic()
   guard unsafe heart.pointee.create(id: thread, qos: qos, priority: priority),
     unsafe heart.pointee.wake(thread, now: now) != nil
   else { fail(0x31) }
   settle()
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
 }
 
 func startDeadline(_ thread: UInt64, budget: UInt64, period: UInt64, mode: UInt64) {
-  let mask = armMaskArchitectedExceptions()
+  let mask = platformMaskInterrupts()
   prepare(thread, mode: mode)
   let now = monotonic()
   guard
@@ -379,28 +366,28 @@ func startDeadline(_ thread: UInt64, budget: UInt64, period: UInt64, mode: UInt6
     unsafe heart.pointee.wake(thread, now: now) != nil
   else { fail(0x32) }
   settle()
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
 }
 
 /// Take a runnable thread off the run queue where it stands.
 func stop(_ thread: UInt64) {
-  let mask = armMaskArchitectedExceptions()
+  let mask = platformMaskInterrupts()
   guard unsafe heart.pointee.block(thread, now: monotonic()) != nil else { fail(0x33) }
   settle()
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
 }
 
 func resume(_ thread: UInt64) {
-  let mask = armMaskArchitectedExceptions()
+  let mask = platformMaskInterrupts()
   guard unsafe heart.pointee.wake(thread, now: monotonic()) != nil else { fail(0x34) }
   settle()
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
 }
 
 func service(_ thread: UInt64) -> UInt64 {
-  let mask = armMaskArchitectedExceptions()
+  let mask = platformMaskInterrupts()
   guard let service = unsafe heart.pointee.serviceTime(thread, now: monotonic()) else { fail(0x35) }
-  armRestoreArchitectedExceptionMask(mask)
+  platformRestoreInterrupts(mask)
   return service
 }
 
@@ -438,7 +425,7 @@ func note(_ name: StaticString, _ value: UInt64) {
 }
 
 func controller() -> Never {
-  let frequency = armCounterFrequency()
+  let frequency = platformCounterFrequency()
 
   // Tickless (sections 12.7 rule 2 and 17.2 rule 3): alone on the processor,
   // no timer interrupt; asleep with the processor idle, only the one the
@@ -568,7 +555,7 @@ func controller() -> Never {
     // Admission (section 12.3 rule 1): threads 8 and 9 hold 20% and 10%.
     // Sixty percent more reaches 90% and is admitted; anything further is
     // refused.
-    let mask = armMaskArchitectedExceptions()
+    let mask = platformMaskInterrupts()
     let admitted = unsafe heart.pointee.createDeadline(
       id: 10, budget: 6 * millisecond, period: 10 * millisecond, deadline: 10 * millisecond,
       jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true)
@@ -579,7 +566,7 @@ func controller() -> Never {
       fail(0x4d)
     }
     settle()
-    armRestoreArchitectedExceptionMask(mask)
+    platformRestoreInterrupts(mask)
     stop(9)
     stop(7)
   }
@@ -592,13 +579,13 @@ func controller() -> Never {
     start(11, qos: SchedClass.interactive, mode: Mode.yield)
     let switchesBefore = unsafe heart.pointee.machine.switches
     let workBefore = word(11, Field.counter).pointee
-    let started = counterTicks()
+    let started = platformCounterTicks()
     var round: UInt64 = 0
     while round < rounds {
       yield()
       round &+= 1
     }
-    let ticks = counterTicks() &- started
+    let ticks = platformCounterTicks() &- started
     let switches = unsafe heart.pointee.machine.switches &- switchesBefore
     let turns = word(11, Field.counter).pointee &- workBefore
     guard switches >= rounds, turns * 2 >= rounds else { fail(0x4e) }
@@ -621,77 +608,23 @@ func controller() -> Never {
   while true {}
 }
 
-let passMessage: StaticString = "AARCH64-SCHEDULING\n"
-
 /// Entry of every thread. A thread starts with what its first switch had
 /// masked; from here it runs with interrupts on.
 @_cdecl("probe_thread_entry")
 func threadEntry(_ thread: UInt64) -> Never {
-  armRestoreArchitectedExceptionMask(0)
+  platformEnableInterrupts()
   if thread == 1 { controller() }
   worker(thread)
 }
 
-func spinUntil(_ limit: UInt64, _ done: () -> Bool) -> Bool {
-  var spins: UInt64 = 0
-  while !done() {
-    spins &+= 1
-    if spins > limit { return false }
-    armSpinPause()
-  }
-  return true
-}
-
-/// The boot thread: bring the processor up, start the controller and become
-/// the idle context.
-@_cdecl("probe_main")
-func main() -> UInt64 {
-  let perCPU = perCPUAddress()
-  // Invariant: Boot.S reserves the 64-byte per-CPU block at this address.
-  unsafe UnsafeMutablePointer<UInt64>(
-    bitPattern: UInt(perCPU) + UInt(ArmPerCPUExceptionLayout.exceptionStackTop))!.pointee =
-    exceptionStackTop()
-  guard armInstallPerCPUBase(perCPU),
-    unsafe armPublishThreadStackTop(bootStackTop()),
-    unsafe installArmExceptionVectors(table: vectorsAddress())
-  else { return 0x01 }
-
-  // The interrupt controller: distributor, this CPU's redistributor, then
-  // the CPU interface. The priority width is readable only once the
-  // system-register interface is on, so the first initialization uses the
-  // four-bit space every implementation has.
-  guard let distributor = ArmGICDistributorMMIO(base: distributorBase),
-    let redistributor = ArmGICRedistributorMMIO(rdBase: redistributorBase)
-  else { return 0x02 }
-  distributor.write32(.control, ArmGICDistributorControl.tarwinBase)
-  guard distributor.waitForRegisterWriteComplete(),
-    distributor.read32(.control) & ArmGICDistributorControl.tarwinBase
-      == ArmGICDistributorControl.tarwinBase
-  else { return 0x03 }
-  redistributor.wakeWrite()
-  guard spinUntil(1_000_000, { redistributor.wakeReadComplete() }) else { return 0x04 }
-  func policy(_ space: ArmGICPrioritySpace) -> ArmGICPseudoNMIPolicy? {
-    ArmGICPseudoNMIPolicy(
-      space: space, watchdogPriority: 0x20, profilingPriority: 0x30, ordinaryPriority: 0xa0,
-      maskOrdinaryInterruptsPMR: 0x40, interruptsOnPMR: 0xf0)
-  }
-  guard let coarse = ArmGICPrioritySpace(implementedBits: 4), let first = policy(coarse),
-    ArmGICCPUInterface.initializeForTarwin(policy: first)
-  else { return 0x05 }
-  guard let space = ArmGICPrioritySpace(controlRegister: ArmGICCPUInterface.readControl()),
-    let policy = policy(space), ArmGICCPUInterface.initializeForTarwin(policy: policy)
-  else { return 0x06 }
-  // The timer interrupt resets to Group 0, which would arrive as FIQ.
-  guard redistributor.assignPrivateToGroup1(timerInterrupt),
-    redistributor.writePrivatePriority(timerInterrupt, policy.ordinaryPriority),
-    redistributor.setPrivateEnabled(timerInterrupt, enabled: true)
-  else { return 0x07 }
-  distributor.synchronize()
-
+/// The boot thread, once the architecture has brought the processor and its
+/// timer interrupt up: start the controller and become the idle context.
+/// A result is a failure number.
+func runProbe() -> UInt64 {
   // The clock, the timer queue and the run queue live in this frame, which
   // is never left.
-  let origin = counterTicks()
-  guard var clock = SystemClocks(frequency: armCounterFrequency(), counter: origin) else {
+  let origin = platformCounterTicks()
+  guard var clock = SystemClocks(frequency: platformCounterFrequency(), counter: origin) else {
     return 0x08
   }
   // Invariant: Boot.S reserves 4096 zeroed bytes at `probe_timer_storage`,
@@ -716,6 +649,6 @@ func main() -> UInt64 {
   // The controller runs from here; this context continues when nothing is
   // runnable.
   settle()
-  armRestoreArchitectedExceptionMask(0)
-  while true { armWaitForInterrupt() }
+  platformEnableInterrupts()
+  while true { platformWaitForInterrupt() }
 }
