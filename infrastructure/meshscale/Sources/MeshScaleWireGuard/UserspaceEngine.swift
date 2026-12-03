@@ -61,6 +61,12 @@ public actor UserspaceWireGuardEngine {
     rotatingKeys[peer] = nil
   }
 
+  /// What the rotating table holds for a peer — tests read the vertical
+  /// through here: broker pull to engine table.
+  func rotatingKeysForTesting(_ peer: WireGuardPublicKey) -> [UInt64: PresharedKey]? {
+    rotatingKeys[peer]
+  }
+
   /// The key a responding handshake uses for this initiation: the one
   /// belonging to the hour the initiation's own timestamp falls in,
   /// provided that hour is inside the acceptance window — anything else

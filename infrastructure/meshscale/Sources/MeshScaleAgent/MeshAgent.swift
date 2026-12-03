@@ -229,7 +229,7 @@ public actor MeshAgent {
     // starts now and learns its peers with the first map.
     if FileManager.default.fileExists(
       atPath: configuration.stateDir.appending(path: "acs-bootstrap").path()) {
-      await completeACSEnrollment()
+      startACSCompletionLoop()
     }
     if let authority = acsAuthority(),
        let device = loadACSDevice()?.keyDevice(authorityURL: authority) {
@@ -592,7 +592,7 @@ public actor MeshAgent {
           "error" => "\(error)"
         }
       }
-      await completeACSEnrollment()
+      startACSCompletionLoop()
     }
     #log(.info, "enrolled", in: "meshscale.agent") {
       "name" => response.peer.meshName(zone: response.config.dns.zone).fqdn
@@ -679,6 +679,33 @@ public actor MeshAgent {
   private func enrolledMeshName() -> String? {
     guard let selfPeer, let enrollment else { return nil }
     return selfPeer.meshName(zone: enrollment.config.dns.zone).fqdn
+  }
+
+  /// Completion retries until the bootstrap lands or dies trying: the
+  /// authority expires bootstraps after an hour, so a device whose first
+  /// attempt met an unreachable authority still rotates within the hour —
+  /// never silently classical forever. One loop at a time; a fresh
+  /// enrollment's bootstrap supersedes.
+  private var acsCompletionTask: Task<Void, Never>?
+
+  private func startACSCompletionLoop() {
+    acsCompletionTask?.cancel()
+    acsCompletionTask = Task { [weak self] in
+      var backoff = 5.0
+      let deadline = Date().addingTimeInterval(3300)
+      while !Task.isCancelled, Date() < deadline {
+        await self?.completeACSEnrollment()
+        guard let self, FileManager.default.fileExists(
+          atPath: self.configuration.stateDir.appending(path: "acs-bootstrap").path())
+        else { return }
+        do {
+          try await Task.sleep(for: .seconds(backoff))
+        } catch {
+          return
+        }
+        backoff = min(backoff * 2, 300)
+      }
+    }
   }
 
   /// Trades a persisted ACS bootstrap for the device key. Runs at
