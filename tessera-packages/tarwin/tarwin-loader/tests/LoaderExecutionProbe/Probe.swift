@@ -1,0 +1,655 @@
+// The loader and code-signing suite of Tarwin.md section 34.1, run on the
+// machine: the kernel's own TarwinLoader and TarwinSecurity modules,
+// compiled freestanding as Embedded Swift without allocation, admit a
+// signed native image, refuse every altered form of it, verify and refuse
+// executable pages at page-in, and apply both relocation kinds of section
+// 7.3.  Each line written is evidence of one outcome that was observed; a
+// case whose outcome differs writes `FAIL` and fails the run.
+import TarwinLoader
+import TarwinSecurity
+
+@_extern(c, "probe_write")
+func write(_ text: UnsafePointer<UInt8>)
+
+@_extern(c, "probe_instructions")
+func instructions() -> UInt64
+
+#if arch(arm64)
+/// PACIA with the IA key Boot-aarch64.S installed.
+@_extern(c, "probe_sign")
+func signPointer(_ target: UInt64, _ modifier: UInt64) -> UInt64
+
+/// AUTIA with the same key.
+@_extern(c, "probe_authenticate")
+func authenticatePointer(_ signed: UInt64, _ modifier: UInt64) -> UInt64
+
+struct ProcessKeySigner: StoragePointerSigner {
+  var signatures = 0
+  mutating func sign(target: UInt64, modifier: UInt64) -> UInt64? {
+    signatures += 1
+    return signPointer(target, modifier)
+  }
+}
+#endif
+
+/// Bump storage over the harness's zeroed arena.  Nothing is returned to it.
+struct Arena {
+  var next: UnsafeMutableRawPointer
+  var remaining: Int
+
+  mutating func bytes(_ count: Int) -> UnsafeMutableRawBufferPointer? {
+    let size = (count + 63) & ~63
+    guard count >= 0, size <= remaining else { return nil }
+    let start = next
+    next += size
+    remaining -= size
+    return UnsafeMutableRawBufferPointer(start: start, count: count)
+  }
+
+  mutating func values<T>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T>? {
+    guard count >= 0, count <= Int.max / MemoryLayout<T>.stride,
+      let raw = bytes(count * MemoryLayout<T>.stride)
+    else { return nil }
+    return UnsafeMutableBufferPointer(
+      start: raw.baseAddress?.bindMemory(to: T.self, capacity: count), count: count)
+  }
+}
+
+/// One output line under construction.
+struct Line {
+  let storage: UnsafeMutablePointer<UInt8>
+  var length = 0
+
+  init(_ storage: UnsafeMutablePointer<UInt8>) { self.storage = storage }
+
+  mutating func text(_ value: StaticString) {
+    for index in 0..<value.utf8CodeUnitCount where length < 250 {
+      storage[length] = value.utf8Start[index]
+      length += 1
+    }
+  }
+
+  mutating func tab() {
+    storage[length] = 0x09
+    length += 1
+  }
+
+  mutating func number(_ value: UInt64) {
+    var digits = 1
+    var scale: UInt64 = 10
+    while value >= scale, digits < 19 {
+      scale *= 10
+      digits += 1
+    }
+    var rest = value
+    for index in 0..<digits {
+      storage[length + digits - 1 - index] = 0x30 + UInt8(rest % 10)
+      rest /= 10
+    }
+    length += digits
+  }
+
+  mutating func emit() {
+    storage[length] = 0x0A
+    storage[length + 1] = 0
+    write(storage)
+    length = 0
+  }
+}
+
+func put(_ value: UInt64, _ width: Int, into buffer: UnsafeMutableRawBufferPointer, at: Int) {
+  for byte in 0..<width {
+    buffer[at + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
+  }
+}
+
+func word(_ buffer: UnsafeRawBufferPointer, _ at: Int, _ width: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for byte in 0..<width { value |= UInt64(buffer[at + byte]) << UInt64(byte * 8) }
+  return value
+}
+
+func copy(_ source: UnsafeRawBufferPointer, into destination: UnsafeMutableRawBufferPointer) {
+  for index in 0..<source.count { destination[index] = source[index] }
+}
+
+/// The trusted CPU feature set in the loader's wire form: a count, then each
+/// name with its length.  `names` is space-separated and sorted; `without`
+/// leaves one name out.
+func featureSet(
+  _ names: StaticString, without: StaticString?, into buffer: UnsafeMutableRawBufferPointer
+) -> Int {
+  var used = 2
+  var count: UInt64 = 0
+  var start = 0
+  let total = names.utf8CodeUnitCount
+  while start < total {
+    var end = start
+    while end < total, names.utf8Start[end] != 0x20 { end += 1 }
+    var omitted = false
+    if let without, without.utf8CodeUnitCount == end - start {
+      omitted = true
+      for index in 0..<(end - start) where without.utf8Start[index] != names.utf8Start[start + index] {
+        omitted = false
+      }
+    }
+    if !omitted {
+      put(UInt64(end - start), 2, into: buffer, at: used)
+      used += 2
+      for index in start..<end {
+        buffer[used] = names.utf8Start[index]
+        used += 1
+      }
+      count += 1
+    }
+    start = end + 1
+  }
+  put(count, 2, into: buffer, at: 0)
+  return used
+}
+
+/// A revocation list in its wire form naming at most one build identifier.
+func revocationList(
+  revoking identifier: UnsafeRawBufferPointer?, into buffer: UnsafeMutableRawBufferPointer
+) -> Int {
+  buffer[0] = 0x54
+  buffer[1] = 0x52
+  buffer[2] = 0x56
+  buffer[3] = 0x31
+  buffer[4] = 26
+  buffer[5] = 11
+  buffer[6] = 1
+  buffer[7] = 0
+  put(identifier == nil ? 0 : 1, 4, into: buffer, at: 8)
+  put(0, 8, into: buffer, at: 12)
+  guard let identifier else { return 20 }
+  for index in 0..<identifier.count { buffer[20 + index] = identifier[index] }
+  return 20 + identifier.count
+}
+
+/// Everything one admission needs besides the image under judgement.
+struct AdmissionBench {
+  let scratch: UnsafeMutableBufferPointer<BlakeCv>
+  let workspace: NativeImageAuthenticationWorkspace
+  let entitlements: UnsafeRawBufferPointer
+  let features: UnsafeRawBufferPointer
+  let noRevocations: UnsafeRawBufferPointer
+  let root: UnsafeRawBufferPointer
+
+  /// Complete execution admission of `image`, the way process start runs it.
+  /// The trust store is the pinned root: a chain is anchored only when its
+  /// root certificate is byte-for-byte the pinned one.
+  func admit(
+    _ image: UnsafeRawBufferPointer, machine: UInt16 = ElfMachine.aarch64,
+    features: UnsafeRawBufferPointer? = nil, revocations: UnsafeRawBufferPointer? = nil,
+    root: UnsafeRawBufferPointer? = nil,
+    year: UInt8 = 26, month: UInt8 = 11, week: UInt8 = 1, at: Int64 = 1_795_243_200,
+    signer: LoaderSignerClass = .tesseraRelease
+  ) -> LoaderAdmissionRefusal? {
+    guard let train = LoaderTrainVersion(year: year, month: month, week: week),
+      let list = RevocationWireList(revocations ?? noRevocations)
+    else { return .invalid }
+    let pinned = root ?? self.root
+    let admission = nativeImageExecutionAdmission(
+      image, machine: machine, addressLimit: UInt64.max, finalized: false, requiresEntry: true,
+      architectureBaselineSupported: true, trustedFeatures: features ?? self.features,
+      processVScale: 1, authorizedEntitlements: entitlements, currentTrain: train,
+      revocations: list, at: at,
+      signerContext: LoaderSignerContext(
+        installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: false),
+      finalizationEvidence: nil, scratch: scratch, authenticationWorkspace: workspace
+    ) { presented in
+      guard presented.count == pinned.count, !presented.isEmpty else { return nil }
+      for index in 0..<presented.count where presented[index] != pinned[index] { return nil }
+      return signer
+    }
+    switch admission {
+    case .admitted: return nil
+    case .refused(let cause): return cause
+    }
+  }
+}
+
+/// The eight-table TLD1 directory of IMAGE-WIRE.md holding one RELR anchor
+/// and bitmap and two authenticated records.  Returns its byte count.
+func relocationDirectory(
+  into section: UnsafeMutableRawBufferPointer, anchor: UInt64, bitmap: UInt64,
+  firstSlot: UInt64, firstTag: UInt32, secondSlot: UInt64, secondTag: UInt32
+) -> Int {
+  let total = 144 + 16 + 24 + 4
+  put(0x3144_4c54, 4, into: section, at: 0)
+  put(1, 2, into: section, at: 4)
+  put(8, 2, into: section, at: 6)
+  put(UInt64(total), 4, into: section, at: 8)
+  put(0, 4, into: section, at: 12)
+  var start = 144
+  for table in 0..<8 {
+    var length = 0
+    var count = 0
+    switch table {
+    case 0:
+      length = 16
+      count = 2
+    case 1:
+      length = 24
+      count = 2
+    case 6:
+      length = 4
+      count = 1
+    default: break
+    }
+    put(UInt64(start), 4, into: section, at: 16 + table * 16)
+    put(UInt64(length), 4, into: section, at: 20 + table * 16)
+    put(UInt64(count), 4, into: section, at: 24 + table * 16)
+    put(0, 4, into: section, at: 28 + table * 16)
+    start += length
+  }
+  put(anchor, 8, into: section, at: 144)
+  put(bitmap, 8, into: section, at: 152)
+  put(firstSlot, 8, into: section, at: 160)
+  put(UInt64(firstTag), 4, into: section, at: 168)
+  put(secondSlot, 8, into: section, at: 172)
+  put(UInt64(secondTag), 4, into: section, at: 180)
+  put(0, 4, into: section, at: 184)
+  return total
+}
+
+struct Probe {
+  var line: Line
+  var failures = 0
+
+  /// Record one case: its row when the observed outcome is the specified
+  /// one, a failure otherwise.
+  mutating func record(_ suite: StaticString, _ name: StaticString, _ outcome: StaticString, _ held: Bool) {
+    if held {
+      line.text(suite)
+      line.tab()
+      line.text(name)
+      line.tab()
+      line.text(outcome)
+    } else {
+      failures += 1
+      line.text("FAIL ")
+      line.text(suite)
+      line.text(" ")
+      line.text(name)
+    }
+    line.emit()
+  }
+
+  mutating func cost(_ name: StaticString, _ value: UInt64) {
+    line.text("loader-cost")
+    line.tab()
+    line.text(name)
+    line.tab()
+    line.number(value)
+    line.emit()
+  }
+}
+
+@_cdecl("probe_main")
+public func probeMain(
+  _ imageStart: UnsafeRawPointer, _ imageBytes: Int,
+  _ arenaStart: UnsafeMutableRawPointer, _ arenaBytes: Int,
+  _ rootStart: UnsafeRawPointer, _ rootBytes: Int
+) -> Int {
+  var arena = Arena(next: arenaStart, remaining: arenaBytes)
+  let pristine = UnsafeRawBufferPointer(start: imageStart, count: imageBytes)
+  let root = UnsafeRawBufferPointer(start: rootStart, count: rootBytes)
+  guard let lineStorage = arena.values(UInt8.self, 256)?.baseAddress else { return 1 }
+  var probe = Probe(line: Line(lineStorage))
+
+  // Structure and sizes come from the pristine image, as on a device where
+  // the evidence predates any tampering.
+  guard
+    let inspected = inspectELF(
+      pristine, target: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+      requiresEntry: true),
+    let sizes = nativeImageAuthenticationBufferSizes(pristine, image: inspected),
+    let scratchCount = signingInspectionScratchCount(
+      pristine, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+      requiresEntry: true),
+    let entitlementRange = inspected.notes.entitlements,
+    let identifierRange = inspected.notes.buildID,
+    let signatureRange = inspected.notes.signature,
+    let trainRange = inspected.notes.train,
+    let scratch = arena.values(BlakeCv.self, scratchCount),
+    let message = arena.bytes(sizes.signingMessageBytes),
+    let identityScratch = arena.values(BlakeCv.self, 54),
+    let edCertificate = arena.bytes(sizes.ed25519LeafCertificateBytes),
+    let mlCertificate = arena.bytes(sizes.mldsa65LeafCertificateBytes),
+    let rootCertificate = arena.bytes(sizes.rootCertificateBytes),
+    let edSubject = arena.bytes(sizes.ed25519LeafSubjectBytes),
+    let mlSubject = arena.bytes(sizes.mldsa65LeafSubjectBytes),
+    let chainWorkA = arena.bytes(sizes.chainWorkBytes),
+    let chainWorkB = arena.bytes(sizes.chainWorkBytes),
+    let mldsaWork = arena.values(Int32.self, 2048),
+    let features = arena.bytes(512), let reducedFeatures = arena.bytes(512),
+    let noRevocations = arena.bytes(64), let revoking = arena.bytes(64),
+    let otherRoot = arena.bytes(rootBytes),
+    let policy = arena.bytes(entitlementRange.count),
+    let altered = arena.bytes(imageBytes)
+  else {
+    probe.record("loader-setup", "fixture", "usable", false)
+    return 1
+  }
+  let names: StaticString =
+    "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+  let featureBytes = featureSet(names, without: nil, into: features)
+  let reducedBytes = featureSet(names, without: "pauth", into: reducedFeatures)
+  let emptyListBytes = revocationList(revoking: nil, into: noRevocations)
+  let revokingBytes = revocationList(
+    revoking: UnsafeRawBufferPointer(rebasing: pristine[identifierRange]), into: revoking)
+  // The signer's entitlement policy is evidence held outside the image.
+  copy(UnsafeRawBufferPointer(rebasing: pristine[entitlementRange]), into: policy)
+  copy(root, into: otherRoot)
+  otherRoot[rootBytes - 1] ^= 1
+
+  let bench = AdmissionBench(
+    scratch: scratch,
+    workspace: NativeImageAuthenticationWorkspace(
+      signingMessage: message, identityScratch: identityScratch,
+      ed25519LeafCertificate: edCertificate, mldsa65LeafCertificate: mlCertificate,
+      rootCertificate: rootCertificate, ed25519LeafSubject: edSubject,
+      mldsa65LeafSubject: mlSubject, chainWorkA: chainWorkA, chainWorkB: chainWorkB,
+      mldsaWork: mldsaWork),
+    entitlements: UnsafeRawBufferPointer(policy),
+    features: UnsafeRawBufferPointer(rebasing: features[0..<featureBytes]),
+    noRevocations: UnsafeRawBufferPointer(rebasing: noRevocations[0..<emptyListBytes]),
+    root: root)
+
+  // The executable segment: the first loadable program header with exactly
+  // read and execute rights.
+  var executableHeader = -1
+  var header = inspected.programHeaders.lowerBound
+  while header + 56 <= inspected.programHeaders.upperBound {
+    if word(pristine, header, 4) == 1, word(pristine, header + 4, 4) == 5 {
+      executableHeader = header
+      break
+    }
+    header += 56
+  }
+  guard executableHeader >= 0 else {
+    probe.record("loader-setup", "executable-segment", "present", false)
+    return 1
+  }
+  let codeOffset = Int(word(pristine, executableHeader + 8, 8))
+  let chainBytes = Int(word(pristine, signatureRange.lowerBound + 4, 4))
+
+  // --- Image integrity (section 7.2 step 1). -------------------------------
+  var started = instructions()
+  let admitted = bench.admit(pristine)
+  let admissionCost = instructions() &- started
+  probe.record("loader-image", "signed-image", "admitted", admitted == nil)
+
+  func alteredImage(flipping offset: Int) -> UnsafeRawBufferPointer {
+    copy(pristine, into: altered)
+    altered[offset] ^= 1
+    return UnsafeRawBufferPointer(altered)
+  }
+  started = instructions()
+  let tamperedCode = bench.admit(alteredImage(flipping: codeOffset))
+  let refusalCost = instructions() &- started
+  probe.record(
+    "loader-image", "tampered-executable-segment", "refused-signature-invalid",
+    tamperedCode == .signatureInvalid)
+  probe.record(
+    "loader-image", "tampered-entry-instruction", "refused-signature-invalid",
+    bench.admit(alteredImage(flipping: codeOffset + Int(inspected.entry - word(pristine, executableHeader + 16, 8))))
+      == .signatureInvalid)
+  probe.record(
+    "loader-image", "tampered-ed25519-signature", "refused-signature-invalid",
+    bench.admit(alteredImage(flipping: signatureRange.lowerBound + 8 + chainBytes))
+      == .signatureInvalid)
+  probe.record(
+    "loader-image", "tampered-mldsa65-signature", "refused-signature-invalid",
+    bench.admit(alteredImage(flipping: signatureRange.upperBound - 1)) == .signatureInvalid)
+  let forgedTrain = bench.admit(alteredImage(flipping: trainRange.lowerBound + 6))
+  probe.record(
+    "loader-image", "edited-train-note", "refused-never-by-train-cause",
+    forgedTrain == .signatureInvalid || forgedTrain == .invalid)
+  probe.record(
+    "loader-image", "unpinned-root", "refused-signature-invalid",
+    bench.admit(pristine, root: UnsafeRawBufferPointer(otherRoot)) == .signatureInvalid)
+  probe.record(
+    "loader-image", "signer-class-not-accepted", "refused-signature-invalid",
+    bench.admit(pristine, signer: .userPlatform) == .signatureInvalid)
+
+  // --- Expiry and revocation. ----------------------------------------------
+  probe.record(
+    "loader-expiry", "expired-delivery-unit", "refused-delivery-unit-expired",
+    bench.admit(pristine, year: 40, month: 1, week: 1) == .deliveryUnitExpired)
+  probe.record(
+    "loader-expiry", "expired-certificate", "refused-signature-invalid",
+    bench.admit(pristine, at: 1_895_356_800) == .signatureInvalid)
+  probe.record(
+    "loader-expiry", "revoked-build-identifier", "refused-signature-invalid",
+    bench.admit(
+      pristine, revocations: UnsafeRawBufferPointer(rebasing: revoking[0..<revokingBytes]))
+      == .signatureInvalid)
+
+  // --- Train and target. ---------------------------------------------------
+  probe.record(
+    "loader-target", "built-for-later-train", "refused-built-for-another-train",
+    bench.admit(pristine, year: 26, month: 10, week: 1) == .builtForAnotherTrain)
+  probe.record(
+    "loader-target", "missing-cpu-feature", "refused-unsupported-cpu-feature",
+    bench.admit(
+      pristine, features: UnsafeRawBufferPointer(rebasing: reducedFeatures[0..<reducedBytes]))
+      == .unsupportedCPUFeature)
+  probe.record(
+    "loader-target", "other-architecture-x64", "refused-invalid",
+    bench.admit(pristine, machine: ElfMachine.x64) == .invalid)
+  probe.record(
+    "loader-target", "other-architecture-rv64", "refused-invalid",
+    bench.admit(pristine, machine: ElfMachine.rv64) == .invalid)
+  // A signature failure outranks every later cause.
+  probe.record(
+    "loader-target", "tampered-and-expired", "refused-signature-invalid",
+    bench.admit(alteredImage(flipping: codeOffset), year: 40, month: 1, week: 1)
+      == .signatureInvalid)
+
+  // --- Page integrity at page-in (section 7.2 step 3, TW-007). --------------
+  var pageCost: UInt64 = 0
+  if let capacity = NativePageIndex.capacity(fileBytes: imageBytes),
+    let nodes = arena.values(BlakeCv.self, capacity),
+    let index = NativePageIndex(file: pristine, image: inspected, storage: nodes),
+    let segment = NativeExecutableSegment(
+      file: pristine, image: inspected, programHeader: executableHeader, index: index),
+    let frame = arena.values(UInt8.self, Int(segment.pageSize)),
+    let proof = arena.bytes(16384),
+    let proofBytes = segment.witnesses(
+      pageRVA: segment.rva, nodes: UnsafeBufferPointer(nodes), into: proof)
+  {
+    let page = Int(segment.pageSize)
+    let witnesses = UnsafeBufferPointer(
+      start: proof.baseAddress?.assumingMemoryBound(to: UInt8.self), count: proofBytes)
+    func fill() { for index in 0..<page { frame[index] = pristine[codeOffset + index] } }
+    var state = NativeCodeFaultState()
+    fill()
+    started = instructions()
+    let first = state.prepare(
+      segment: segment, pageRVA: segment.rva, frame: frame, witnesses: witnesses)
+    pageCost = instructions() &- started
+    var tailZero = true
+    for index in Int(segment.fileBytes)..<page where frame[index] != 0 { tailZero = false }
+    probe.record(
+      "loader-page", "signed-page", "verified-tail-zeroed", first == .prepared && tailZero)
+    fill()
+    probe.record(
+      "loader-page", "signed-page-again", "verified",
+      state.prepare(segment: segment, pageRVA: segment.rva, frame: frame, witnesses: witnesses)
+        == .prepared)
+    // A page past the executable file extent is not code of this image.
+    probe.record(
+      "loader-page", "page-outside-segment", "refused",
+      segment.fileOffset(pageRVA: segment.rva + segment.pageSize) == nil)
+    var other = NativeCodeFaultState()
+    fill()
+    frame[page - 1] ^= 0x80
+    probe.record(
+      "loader-page", "tampered-padding-after-load", "code-signature-invalid",
+      other.prepare(segment: segment, pageRVA: segment.rva, frame: frame, witnesses: witnesses)
+        == .invalidated(.codeSignatureInvalid))
+    fill()
+    frame[0] ^= 1
+    probe.record(
+      "loader-page", "tampered-page-after-load", "code-signature-invalid",
+      state.prepare(segment: segment, pageRVA: segment.rva, frame: frame, witnesses: witnesses)
+        == .invalidated(.codeSignatureInvalid))
+    fill()
+    probe.record(
+      "loader-page", "pristine-page-after-invalidation", "image-stays-invalid",
+      state.prepare(segment: segment, pageRVA: segment.rva, frame: frame, witnesses: witnesses)
+        == .alreadyInvalid && state.invalid)
+  } else {
+    probe.record("loader-page", "page-index", "built", false)
+  }
+
+  // --- Every relocation kind (section 7.3). --------------------------------
+  let imageBase: UInt64 = 0x0000_0040_0000_0000
+  let firstTag: UInt32 = 0xd441_5060
+  let secondTag: UInt32 = 0xd8d1_d4c7
+  var relative = false
+  var relativeRefusal = false
+  var authenticated = false
+  var authenticatedRefusal = false
+  if let section = arena.bytes(256), let memory = arena.bytes(4096),
+    let signingScratch = arena.bytes(64)
+  {
+    // RELR: an anchor at 0x100, then a bitmap selecting the second and
+    // fourth of the 63 slots after it.
+    let sectionBytes = relocationDirectory(
+      into: section, anchor: 0x100, bitmap: (0b1010 << 1) | 1,
+      firstSlot: 0x200, firstTag: firstTag, secondSlot: 0x208, secondTag: secondTag)
+    let records = UnsafeRawBufferPointer(rebasing: section[0..<sectionBytes])
+    func stage() {
+      for index in 0..<memory.count { memory[index] = 0 }
+      for slot in stride(from: 0x100, to: 0x128, by: 8) {
+        put(UInt64(0x1000 + slot), 8, into: memory, at: slot)
+      }
+      put(0x4010, 8, into: memory, at: 0x200)
+      put(0x4010, 8, into: memory, at: 0x208)
+    }
+    func stored(_ slot: Int) -> UInt64 { word(UnsafeRawBufferPointer(memory), slot, 8) }
+    if let directory = inspectLoaderRecords(records, addressLimit: UInt64.max),
+      directory[.relative].count != 0, directory[.authenticated].count != 0
+    {
+      stage()
+      started = instructions()
+      let applied = applyRelativeRelocations(
+        directory, section: records, memory: memory, imageBase: imageBase)
+      probe.cost("relative-relocations-3-slots", instructions() &- started)
+      relative = applied && stored(0x100) == imageBase + 0x1100
+        && stored(0x110) == imageBase + 0x1110 && stored(0x120) == imageBase + 0x1120
+        // Slots the bitmap does not select keep their words.
+        && stored(0x108) == 0x1108 && stored(0x118) == 0x1118
+        && stored(0x200) == 0x4010 && stored(0x208) == 0x4010
+      // A slot whose rebased word would wrap refuses the image before any
+      // write.
+      stage()
+      put(UInt64.max - 1, 8, into: memory, at: 0x120)
+      relativeRefusal = !applyRelativeRelocations(
+        directory, section: records, memory: memory, imageBase: imageBase)
+        && stored(0x100) == 0x1100 && stored(0x110) == 0x1110
+
+      stage()
+      #if arch(arm64)
+      // Storage form: each slot holds its target signed with the process IA
+      // key under the slot's own address and type tag.
+      var signer = ProcessKeySigner()
+      started = instructions()
+      let signed = unsafe applyArmAuthenticatedRelocations(
+        directory, section: records, memory: memory, imageBase: imageBase,
+        scratch: signingScratch, signer: &signer)
+      probe.cost("authenticated-relocations-2-slots", instructions() &- started)
+      let target = imageBase + 0x4010
+      let firstModifier = (imageBase + 0x200) | UInt64(firstTag & 0xffff) << 48
+      let secondModifier = (imageBase + 0x208) | UInt64(secondTag & 0xffff) << 48
+      authenticated = signed && signer.signatures == 2
+        && stored(0x200) != target && stored(0x208) != target
+        // The same target at another address and tag is another word.
+        && stored(0x200) != stored(0x208)
+        && authenticatePointer(stored(0x200), firstModifier) == target
+        && authenticatePointer(stored(0x208), secondModifier) == target
+        && stored(0x100) == 0x1100
+      // The plain path must refuse a nonempty table on aarch64: an unsigned
+      // code pointer is never installed there.
+      stage()
+      authenticatedRefusal = !applyPlainAuthenticatedRelocations(
+        directory, section: records, memory: memory, imageBase: imageBase,
+        machine: ElfMachine.aarch64) && stored(0x200) == 0x4010
+      #else
+      #if arch(x86_64)
+      let machine = ElfMachine.x64
+      #else
+      let machine = ElfMachine.rv64
+      #endif
+      _ = signingScratch
+      started = instructions()
+      let plain = applyPlainAuthenticatedRelocations(
+        directory, section: records, memory: memory, imageBase: imageBase, machine: machine)
+      probe.cost("authenticated-relocations-2-slots", instructions() &- started)
+      authenticated = plain && stored(0x200) == imageBase + 0x4010
+        && stored(0x208) == imageBase + 0x4010 && stored(0x100) == 0x1100
+      #endif
+      // A record whose type tag is not a function tag is refused: by the
+      // directory inspection, and by the application if handed the bytes.
+      let forbidden = relocationDirectory(
+        into: section, anchor: 0x100, bitmap: (0b1010 << 1) | 1,
+        firstSlot: 0x200, firstTag: firstTag, secondSlot: 0x208, secondTag: 0)
+      let invalid = UnsafeRawBufferPointer(rebasing: section[0..<forbidden])
+      stage()
+      #if arch(arm64)
+      var unused = ProcessKeySigner()
+      let refusedUntagged = !(unsafe applyArmAuthenticatedRelocations(
+        directory, section: invalid, memory: memory, imageBase: imageBase,
+        scratch: signingScratch, signer: &unused)) && unused.signatures == 0
+      authenticatedRefusal = authenticatedRefusal && refusedUntagged
+        && inspectLoaderRecords(invalid, addressLimit: UInt64.max) == nil
+        && stored(0x200) == 0x4010
+      #else
+      authenticatedRefusal = !applyPlainAuthenticatedRelocations(
+        directory, section: invalid, memory: memory, imageBase: imageBase, machine: machine)
+        && inspectLoaderRecords(invalid, addressLimit: UInt64.max) == nil
+        && stored(0x200) == 0x4010
+      #endif
+    }
+  }
+  probe.record("loader-relocation-refusal", "relative", "overflowing-slot-refused-unwritten", relativeRefusal)
+  probe.record(
+    "loader-relocation-refusal", "authenticated-relative", "untagged-record-refused-unwritten",
+    authenticatedRefusal)
+
+  probe.cost("admission", admissionCost)
+  probe.cost("refusal-tampered-executable-segment", refusalCost)
+  probe.cost("page-in", pageCost)
+
+  // The `loader.relocations` capture of the conformance catalog: one row
+  // per kind, written only for an outcome observed above.
+  if relative && authenticated {
+    probe.line.text("tarwin-loader-relocation-coverage")
+    probe.line.tab()
+    probe.line.text("v1")
+    probe.line.tab()
+    probe.line.text("26.11.1")
+    probe.line.emit()
+    probe.record("loader-relocation", "relative", "nonempty-relr-decoded-image-base-added", true)
+    #if arch(arm64)
+    probe.record(
+      "loader-relocation", "authenticated-relative",
+      "nonempty-type-tag-validated-image-base-added-storage-signed", true)
+    #else
+    probe.record(
+      "loader-relocation", "authenticated-relative",
+      "nonempty-type-tag-validated-image-base-added", true)
+    #endif
+    probe.line.text("end")
+    probe.line.tab()
+    probe.line.text("tarwin-loader-relocation-coverage")
+    probe.line.emit()
+  } else {
+    probe.record("loader-relocation", relative ? "authenticated-relative" : "relative", "", false)
+  }
+  return probe.failures
+}

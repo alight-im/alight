@@ -28,4 +28,7 @@ final class AcpiParityTests: XCTestCase {
   func testMatchesAcpicaOnMachineDescription() {
     check(acpiMachineTable, acpiMachineExpected, initialize: true)
   }
+  func testMatchesAcpicaOnInterruptRouting() {
+    check(acpiRoutingTable, acpiRoutingExpected, initialize: true)
+  }
 }

@@ -480,7 +480,20 @@ extension AcpiInterpreter {
       guard joined.count <= limits.objectSize else { throw .capacity }
       return try finish(.buffer(AcpiBytes(joined)), &c)
     case 0x87:  // SizeOf
-      switch try follow(try read(try place(&c))) {
+      // The operand may be a method invocation, whose result is measured
+      // whether or not it is a reference (as ACPICA does).
+      var operand: AcpiValue?
+      if let next = peek(c), isNameStart(next) {
+        var ahead = c
+        let path = try parsePath(&ahead)
+        if let node = resolve(path, from: scope), case .method = nodes[Int(node)].object {
+          c = ahead
+          operand = try call(node, &c)
+        }
+      }
+      if operand == nil { operand = try read(try place(&c)) }
+      guard let operand else { throw .type }
+      switch try follow(operand) {
       case .string(let bytes), .buffer(let bytes): return .integer(UInt64(bytes.bytes.count))
       case .package(let package): return .integer(UInt64(package.elements.count))
       case .integer: return .integer(UInt64(width))

@@ -112,7 +112,12 @@ public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
   private var bank: [UInt64]?
   private var bankDirty = false
   /// Powered on: boot CPUs after `prepareInitialBoot`, others after CPU_ON.
-  public private(set) var started = false
+  public private(set) var started = false {
+    didSet { if started, !oldValue { poweredOn?() } }
+  }
+  /// Called on the machine lane when this CPU goes from off to on, so the
+  /// thread that owns it can stop sleeping.
+  public var poweredOn: (() -> Void)?
 
   public init(
     architecture: MachineCpuArchitecture, handle: UInt64, index: Int, port: any TvmmHypervisorPort

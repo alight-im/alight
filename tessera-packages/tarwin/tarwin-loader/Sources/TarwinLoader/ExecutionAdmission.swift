@@ -92,10 +92,22 @@ public func nativeImageExecutionAdmission(
     let trustedMemory = relocationExtent(trustedFeatures.baseAddress, trustedFeatures.count),
     let policyMemory = relocationExtent(
       authorizedEntitlements.baseAddress, authorizedEntitlements.count),
-    !imageMemory.overlaps(trustedMemory), !imageMemory.overlaps(policyMemory),
-    let (image, _, _, signingRoot) = parsedSigningCandidateWithRoot(
-      bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
-      requiresEntry: requiresEntry, scratch: scratch),
+    !imageMemory.overlaps(trustedMemory), !imageMemory.overlaps(policyMemory)
+  else { return .refused(.invalid) }
+  let image: InspectedImage
+  let signingRoot: BlakeCv
+  switch diagnosedSigningCandidate(
+    bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+    requiresEntry: requiresEntry, scratch: scratch)
+  {
+  case .parsed(let parsed, _, _, let root):
+    image = parsed
+    signingRoot = root
+  case .malformed: return .refused(.invalid)
+  // Bytes changed after signing: the signature no longer covers this image.
+  case .contentAltered: return .refused(.signatureInvalid)
+  }
+  guard
     let target = image.notes.target, let train = image.notes.train,
     let profile = image.notes.profile, let entitlements = image.notes.entitlements,
     train.lowerBound >= 0, train.upperBound <= bytes.count,

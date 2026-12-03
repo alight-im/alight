@@ -171,6 +171,11 @@ private enum AdmissionOutcome: Equatable {
   case admitted
   case refused(LoaderAdmissionRefusal)
   case fixtureUnusable
+
+  var runtimeReport: LoaderRuntimeReport? {
+    if case .refused(let cause) = self { return cause.runtimeReport }
+    return nil
+  }
 }
 
 private let admissionArmFeatures =
@@ -424,6 +429,25 @@ final class NativeImageAuthenticationTests: XCTestCase {
     var tamperedSignature = image
     tamperedSignature[signature.upperBound - 1] ^= 1
     XCTAssertEqual(outcome(tamperedSignature), .refused(.signatureInvalid))
+
+    // Content altered after signing, in a byte no structural rule reads
+    // (padding ahead of the entry in the executable segment): the image is
+    // well formed and its signature does not verify.
+    let executableOffset = try image.withUnsafeBytes { bytes -> Int in
+      let inspected = try XCTUnwrap(inspectELF(
+        bytes, target: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true))
+      for header in stride(
+        from: inspected.programHeaders.lowerBound, to: inspected.programHeaders.upperBound, by: 56)
+      where archiveLittle(image, header, 4) == 1 && archiveLittle(image, header + 4, 4) == 5 {
+        return Int(archiveLittle(image, header + 8, 8))
+      }
+      throw AdmissionFixtureError.invalid
+    }
+    var alteredContent = image
+    alteredContent[executableOffset] ^= 1
+    XCTAssertEqual(outcome(alteredContent), .refused(.signatureInvalid))
+    XCTAssertNotNil(outcome(alteredContent).runtimeReport)
 
     // Train: far past the expiry train, and before the build train.
     XCTAssertEqual(
