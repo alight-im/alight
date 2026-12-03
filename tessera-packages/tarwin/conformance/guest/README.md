@@ -451,7 +451,15 @@ object-wait, object-property (`Object.info` of a job, a process and a
 thread, `Object.setName`) and sync calls and the thread, process and job calls that need
 no image or address space to be built (`Thread.create` to `Thread.yield`,
 `Process.exit`, `kill`, `suspend` and `resume`, `Job.create`, `setPolicy`,
-`kill`, `freeze` and `thaw`). The calls are named by the kernel's generated table
+`kill`, `freeze` and `thaw`), and the port, signal-observer and timer calls
+of `tarwin-ipc/kernel` over its port, observer and timer spaces
+(`Port.create`, `post`, `wait` and `cancel`, `Object.waitAsync`,
+`Timer.create`, `set`, `setPeriodic` and `cancel`). The case's machine is the
+kernel side those spaces need: it routes destruction, the last handle
+closing, closed names and signal changes to them, settles them after every
+call, and its timer interrupt fires the shard at the case's clock. The image
+has no Memory objects, so a ring request finds no object to pin and
+`Port.enter` stays uncomposed. The calls are named by the kernel's generated table
 (`CallNumbers.swift`, turned into the image's table by `build.sh`), so the
 image has no list of its own.
 

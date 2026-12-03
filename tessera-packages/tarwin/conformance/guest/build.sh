@@ -85,6 +85,9 @@ tarwin-security/Sources/TarwinSecurity
 tarwin-loader/Sources/TarwinLoader
 tarwin-ipc/Sources/TarwinIPC
 tarwin-ipc/Sources/TarwinIPCChannels
+tarwin-ipc/Sources/TarwinIPCObservers
+tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
+tarwin-ipc/kernel/Sources/TarwinIPCKernel
 tarwin-mm/Sources/TarwinMM
 tarwin-task/Sources/TarwinTaskCore
 tarwin-hv/Sources/TarwinHV

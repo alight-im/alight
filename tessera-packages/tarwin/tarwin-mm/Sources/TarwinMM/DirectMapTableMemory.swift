@@ -67,6 +67,9 @@ public protocol TranslationInvalidator: ~Copyable {
 public struct DirectMapEntryWriter: TableEntryWriter {
   public init() {}
 
+  // Invariant: by the protocol's contract `table` is the direct-map address
+  // of a table frame the caller owns, mapped writable, holding `entries`
+  // 64-bit entries.
   @unsafe public mutating func clearTable(
     physical: UInt64, table: UnsafeMutablePointer<UInt64>, entries: Int
   ) -> Bool {
@@ -74,6 +77,8 @@ public struct DirectMapEntryWriter: TableEntryWriter {
     return true
   }
 
+  // Invariant: by the protocol's contract `slot` is the direct-map address
+  // of one aligned entry of a table frame the caller owns, mapped writable.
   @unsafe public mutating func storeEntry(
     physical: UInt64, index: Int, depth: Int, entry: UInt64, slot: UnsafeMutablePointer<UInt64>
   ) -> Bool {
@@ -134,6 +139,9 @@ public struct DirectMapTableMemory<
   /// The direct-map address of entry `index` of the table at `table`, or
   /// nil for anything that is not an entry of a table frame of the direct
   /// map.
+  // Invariant: the address is formed only for an aligned frame inside the
+  // direct-mapped physical range and an index inside the table, so it lies
+  // in the direct map the creator vouched for; nothing is dereferenced.
   private func slot(table: UInt64, index: Int) -> UnsafeMutablePointer<UInt64>? {
     guard table & (tableBytes - 1) == 0, table >= physicalBase, table < physicalEnd,
       index >= 0, index < entries
@@ -142,11 +150,14 @@ public struct DirectMapTableMemory<
     return unsafe UnsafeMutablePointer<UInt64>(bitPattern: address)
   }
 
+  // Invariant: `slot` answers only for an entry of a table frame inside the
+  // direct map, which the creator keeps mapped; the frame is one this
+  // structure took from its frame source or was told is a table.
   public mutating func allocateTable() -> UInt64? {
     guard let physical = frames.allocateTableFrame() else { return nil }
     // A frame outside the direct map, or one the writer will not clear, is
     // not a table: it goes back unused.
-    guard let first = slot(table: physical, index: 0),
+    guard let first = unsafe slot(table: physical, index: 0),
       unsafe writer.clearTable(physical: physical, table: first, entries: entries)
     else {
       frames.releaseTableFrame(physical)
@@ -157,21 +168,30 @@ public struct DirectMapTableMemory<
     return physical
   }
 
+  // Invariant: `slot` answers only for an entry of a table frame inside the
+  // direct map, which the creator keeps mapped; the frame is one this
+  // structure took from its frame source or was told is a table.
   public mutating func releaseTable(_ physical: UInt64) {
-    guard slot(table: physical, index: 0) != nil, liveTables > 0 else { return }
+    guard unsafe slot(table: physical, index: 0) != nil, liveTables > 0 else { return }
     liveTables -= 1
     frames.releaseTableFrame(physical)
   }
 
   /// An entry that is not in the direct map reads as invalid: the walk ends
   /// there, and a store through the same address is refused.
+  // Invariant: `slot` answers only for an entry of a table frame inside the
+  // direct map, which the creator keeps mapped; the frame is one this
+  // structure took from its frame source or was told is a table.
   public func load(table: UInt64, index: Int) -> UInt64 {
-    guard let slot = slot(table: table, index: index) else { return 0 }
+    guard let slot = unsafe slot(table: table, index: index) else { return 0 }
     return unsafe slot.pointee
   }
 
+  // Invariant: `slot` answers only for an entry of a table frame inside the
+  // direct map, which the creator keeps mapped; the frame is one this
+  // structure took from its frame source or was told is a table.
   public mutating func store(table: UInt64, index: Int, depth: Int, entry: UInt64) -> Bool {
-    guard let slot = slot(table: table, index: index) else { return false }
+    guard let slot = unsafe slot(table: table, index: index) else { return false }
     return unsafe writer.storeEntry(
       physical: table, index: index, depth: depth, entry: entry, slot: slot)
   }

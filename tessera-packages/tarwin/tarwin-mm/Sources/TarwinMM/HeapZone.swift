@@ -191,7 +191,7 @@ public struct HeapArena: ~Copyable {
     tags: MemoryTagPlatform? = nil
   ) {
     guard let base = storage.baseAddress,
-      let m = metadata.baseAddress, metadata.count > 0, metadata.count <= 4096, storage.count >= 16
+      let m = metadata.baseAddress, metadata.count > 0, storage.count >= 16
     else { return nil }
     if policy == .synchronousMTE && tags == nil { return nil }
     let p = UInt(bitPattern: base)

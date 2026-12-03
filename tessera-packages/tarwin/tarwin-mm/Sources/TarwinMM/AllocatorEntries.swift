@@ -57,7 +57,27 @@ public struct AllocatorObject {
   fileprivate var strong: UInt32 = 0
   fileprivate var weak: UInt32 = 0
   fileprivate var generation: UInt64 = 0
+  /// The last strong reference is gone (or a unique object's owner freed
+  /// it), the type's destruction is running outside the allocator's
+  /// exclusion and the storage is still the object's: `beginRelease` or
+  /// `beginFree` set it, `finishDestruction` clears it.
+  fileprivate var destroying = false
   public init() {}
+}
+
+/// What `beginRelease` or `beginFree` found, and what is left for the caller
+/// to do (decision MM-215).
+public enum AllocatorDestructionStep: Equatable, Sendable {
+  /// The pointer names nothing this operation applies to; nothing changed.
+  case invalid
+  /// A strong reference was dropped and others remain.
+  case alive
+  /// Raw storage was returned; nothing is left to do.
+  case freed
+  /// The object has no owner left and its storage is still held. The caller
+  /// runs the type's destruction for it, outside the allocator's exclusion,
+  /// and then calls `finishDestruction`.
+  case destroy(typeID: UInt64, descriptor: UInt64)
 }
 
 public struct AllocatorWeakReference: Equatable, Sendable {
@@ -676,6 +696,80 @@ public struct AllocatorObjectTable: ~Copyable {
     return .destroyed
   }
 
+  /// The first half of a release whose destruction must not run inside the
+  /// allocator's exclusion (decision MM-215): a destructor that releases or
+  /// frees what its object owned comes back into the allocator. Dropping
+  /// the last strong reference ends the object's life here: it can no
+  /// longer be retained, loaded through a weak reference or freed again.
+  /// Its storage and its charge stay until `finishDestruction`.
+  // Invariant: `ptr` is looked up or handed on as an address; nothing is
+  // dereferenced here.
+  public borrowing func beginRelease(
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena, large: inout LargeObjectAllocator
+  ) -> AllocatorDestructionStep {
+    guard let i = unsafe slotIndex(ptr), objects[i].kind == .counted, objects[i].strong != 0 else {
+      return .invalid
+    }
+    if objects[i].strong > 1 {
+      objects[i].strong -= 1
+      return .alive
+    }
+    let owned = unsafe objects[i].large ? large.canFree(ptr) : heap.canFree(ptr)
+    guard owned else { return .invalid }
+    objects[i].strong = 0
+    objects[i].destroying = true
+    return .destroy(typeID: objects[i].typeID, descriptor: objects[i].descriptor)
+  }
+
+  /// The first half of `free` under the same rule: raw storage is returned
+  /// at once; a unique object is handed back for destruction.
+  // Invariant: `ptr` is looked up or handed on as an address; nothing is
+  // dereferenced here.
+  public borrowing func beginFree(
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena, large: inout LargeObjectAllocator
+  ) -> AllocatorDestructionStep {
+    guard let i = unsafe slotIndex(ptr), objects[i].strong != 0 else { return .invalid }
+    switch objects[i].kind {
+    case .raw:
+      let freed = unsafe objects[i].large ? large.free(ptr) : heap.free(ptr)
+      guard freed else { return .invalid }
+      uncharge(i)
+      clearObject(i)
+      return .freed
+    case .unique:
+      let owned = unsafe objects[i].large ? large.canFree(ptr) : heap.canFree(ptr)
+      guard owned else { return .invalid }
+      objects[i].strong = 0
+      objects[i].destroying = true
+      return .destroy(typeID: objects[i].typeID, descriptor: objects[i].descriptor)
+    case .counted, .empty:
+      return .invalid
+    }
+  }
+
+  /// The second half: the destroyed object's storage goes back to its zone
+  /// and its charge to its job. False when the pointer names no object whose
+  /// destruction was begun, which changes nothing.
+  // Invariant: `ptr` is looked up or handed on as an address; nothing is
+  // dereferenced here.
+  public borrowing func finishDestruction(
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena, large: inout LargeObjectAllocator
+  ) -> Bool {
+    guard let i = unsafe slotIndex(ptr), objects[i].destroying, objects[i].strong == 0 else {
+      return false
+    }
+    let freed = unsafe objects[i].large ? large.free(ptr) : heap.free(ptr)
+    guard freed else { return false }
+    objects[i].destroying = false
+    uncharge(i)
+    if objects[i].weak == 0 {
+      clearObject(i)
+    } else {
+      retainForWeakReferences(i)
+    }
+    return true
+  }
+
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
   // for this call by its contract, or this structure's own storage and
   // addresses inside it. They are formed, compared or handed on here, with
@@ -713,7 +807,11 @@ public struct AllocatorObjectTable: ~Copyable {
       objects[reference.slot].weak != 0
     else { return false }
     objects[reference.slot].weak -= 1
-    if objects[reference.slot].weak == 0 && objects[reference.slot].strong == 0 {
+    // While destruction runs the slot still answers for the storage;
+    // `finishDestruction` lets it go.
+    if objects[reference.slot].weak == 0 && objects[reference.slot].strong == 0
+      && !objects[reference.slot].destroying
+    {
       clearObject(reference.slot)
     }
     return true

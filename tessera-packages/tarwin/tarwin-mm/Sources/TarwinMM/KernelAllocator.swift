@@ -555,6 +555,29 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     if let reference { _ = objects.weakRelease(reference) }
   }
 
+  /// `release` in two halves, for a caller whose destructors come back into
+  /// the allocator (decision MM-215). See `AllocatorObjectTable.beginRelease`.
+  // Invariant: the pointer is handed on as an address; nothing is
+  // dereferenced here.
+  public mutating func beginRelease(_ pointer: UnsafeMutableRawPointer) -> AllocatorDestructionStep {
+    unsafe objects.beginRelease(pointer, heap: &heap, large: &large)
+  }
+
+  /// `free` in two halves. See `AllocatorObjectTable.beginFree`.
+  // Invariant: the pointer is handed on as an address; nothing is
+  // dereferenced here.
+  public mutating func beginFree(_ pointer: UnsafeMutableRawPointer) -> AllocatorDestructionStep {
+    unsafe objects.beginFree(pointer, heap: &heap, large: &large)
+  }
+
+  /// Return the storage of an object whose destruction `beginRelease` or
+  /// `beginFree` handed out.
+  // Invariant: the pointer is handed on as an address; nothing is
+  // dereferenced here.
+  public mutating func finishDestruction(_ pointer: UnsafeMutableRawPointer) -> Bool {
+    unsafe objects.finishDestruction(pointer, heap: &heap, large: &large)
+  }
+
   /// Begin the small heap's next external quarantine epoch. The caller that
   /// owns reclamation time completes the returned batch only after its grace
   /// interval; allocation itself never fabricates that interval.

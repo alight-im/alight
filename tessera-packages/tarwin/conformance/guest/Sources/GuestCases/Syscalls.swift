@@ -1,6 +1,9 @@
 import GuestSuite
 import TarwinABI
 import TarwinCallKernel
+import TarwinIPC
+import TarwinIPCKernel
+import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
@@ -72,6 +75,15 @@ private final class CallWorld {
   /// The processor time, in thousandths, real-time reservations may take.
   var realtimeCapacity: UInt64 = 500
   var threadSpace: UnsafeMutablePointer<KernelThreadSpace>
+  /// The IPC objects of the kernel: its completion ports, the observers
+  /// `Object.waitAsync` arms on other objects, and its timers.
+  var ports: UnsafeMutablePointer<KernelPortSpace>
+  var observers: UnsafeMutablePointer<KernelObserverSpace>
+  var timers: UnsafeMutablePointer<KernelTimerSpace>
+  /// Whether the process holds `tessera.power.wake`.
+  var wakeEntitled = false
+  /// How often the timer space asked a processor to program its timer.
+  var timerPrograms = 0
   var space: UnsafeMutablePointer<KernelObjectSpace>
   var tasks: UnsafeMutablePointer<KernelTaskSpace>
   var process: UnsafeMutablePointer<ProcessCallState>?
@@ -86,6 +98,10 @@ private final class CallWorld {
   static let jobs = 4
   static let processes = 4
   static let threadObjects = 4
+  static let portObjects = 4
+  static let portCapacity = 4
+  static let observed = 4
+  static let timerObjects = 4
 
   func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let bytes = MemoryLayout<T>.stride * count
@@ -106,6 +122,12 @@ private final class CallWorld {
     space = .allocate(capacity: 1)
     tasks = .allocate(capacity: 1)
     threadSpace = .allocate(capacity: 1)
+    ports = .allocate(capacity: 1)
+    observers = .allocate(capacity: 1)
+    timers = .allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(ports))
+    storage.append(UnsafeMutableRawPointer(observers))
+    storage.append(UnsafeMutableRawPointer(timers))
     storage.append(UnsafeMutableRawPointer(threadSpace))
     storage.append(user)
     storage.append(UnsafeMutableRawPointer(scratch.baseAddress!))
@@ -171,6 +193,37 @@ private final class CallWorld {
     else { return nil }
     threadSpace.initialize(to: threadObjects)
     tasks.pointee.bind(threads: threadSpace)
+    let source = UnsafePointer(koids.baseAddress!)
+    let portCount = CallWorld.portObjects
+    let capacity = CallWorld.portCapacity
+    guard
+      let portSpace = KernelPortSpace(
+        objects: UnsafePointer(space), koids: source,
+        portRecords: slab(PortRecord.self, portCount), portHeaders: slab(ObjectHeader.self, portCount),
+        portObjects: slab(PortObject.self, portCount), portIndex: slab(Int.self, portCount * 2),
+        capacity: capacity, portPackets: slab(PortSlot.self, portCount * capacity),
+        portOwners: slab(PortOwnerEntry.self, portCount * capacity))
+    else { return nil }
+    ports.initialize(to: portSpace)
+    let observed = CallWorld.observed
+    guard
+      let observerSpace = KernelObserverSpace(
+        records: slab(ObserverRecord.self, observed), lists: slab(SignalObservers.self, observed),
+        slots: slab(ObserverSlot.self, observed * KernelObserverSpace.observersPerObject),
+        index: slab(ObserverBucket.self, observed * 2))
+    else { return nil }
+    observers.initialize(to: observerSpace)
+    let timerCount = CallWorld.timerObjects
+    guard
+      let timerSpace = KernelTimerSpace(
+        objects: UnsafePointer(space), koids: source,
+        timerRecords: slab(TimerRecord.self, timerCount),
+        timerHeaders: slab(ObjectHeader.self, timerCount),
+        timerIndex: slab(Int.self, timerCount * 2), timerShards: slab(TimerShard.self, 1),
+        timerTables: slab(TimerTable.self, 1), perShard: timerCount,
+        timerSlots: slab(TimerSlot.self, timerCount))
+    else { return nil }
+    timers.initialize(to: timerSpace)
     process = launch(in: tasks.pointee.rootJob, entitlements: 0)
     if process == nil { return nil }
   }
@@ -246,7 +299,7 @@ private struct GuestWaitWord: PinnedWaitWord {
   }
 }
 
-private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine {
+private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCallMachine {
   let world: CallWorld
   let threadSlot: Int
   /// The process of the thread that made the call, where there is one.
@@ -320,10 +373,43 @@ private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine {
     ofThread thread: UnsafePointer<ObjectHeader>, of process: UnsafeMutablePointer<ProcessCallState>
   ) -> UInt64 { world.charged(thread.pointee.koid) }
   func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 { world.charged(job.pointee.koid) }
-  func destroy(_ header: UnsafePointer<ObjectHeader>) {}
-  func lastHandleClosed(koid: UInt64, kind: UInt32) {}
-  func invalidated(process: UInt64, name: UInt64) {}
-  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) { world.signalChanges += 1 }
+  /// An object's last reference went: its owning space takes it back.
+  func destroy(_ header: UnsafePointer<ObjectHeader>) {
+    if world.ports.pointee.destroy(header) { return }
+    _ = world.timers.pointee.destroy(header)
+  }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {
+    if kind == TarwinKind.port { world.ports.pointee.lastHandleClosed(koid: koid) }
+  }
+  func invalidated(process: UInt64, name: UInt64) {
+    world.ports.pointee.invalidated(process: process, name: name)
+  }
+  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
+    world.observers.pointee.signalsChanged(koid: object.pointee.koid)
+    world.signalChanges += 1
+  }
+  // The port and timer side of the machine (§16.3, §17.2). The image has no
+  // Memory objects, so no handle resolves to one and nothing can be pinned
+  // for a port's rings.
+  func pinPortRing(memory: UnsafePointer<ObjectHeader>, offset: UInt64, length: UInt64)
+    -> PortRingPin
+  { .refused(2) }
+  func unpinPortRing(_ pin: UInt64) {}
+  func ringBackend(_ notifications: KernelPortNotifications<CallGuestMachine>) -> GuestRingBackend {
+    GuestRingBackend(machine: self, notifications: notifications)
+  }
+  func portEvent(_ event: PortQueueEvent) {
+    if case .rearm(_, let operation) = event { world.observers.pointee.consumed(operation) }
+  }
+  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+    world.observers.pointee.cancelled(operation)
+    world.timers.pointee.cancelled(operation)
+  }
+  func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+    world.observers.pointee.portClosed(operation)
+  }
+  var wakeEntitled: Bool { world.wakeEntitled }
+  func timerDeadlineChanged(shard: Int, deadline: UInt64) { world.timerPrograms += 1 }
   func kick(process: UnsafeMutablePointer<ProcessCallState>) {
     world.kicked.append(process.pointee.koid)
   }
@@ -392,7 +478,82 @@ private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine {
   }
 }
 
+/// The owners of what a port's submission ring carries: signal waits and
+/// timers go to the kernel's observer and timer spaces. No channel and no
+/// asynchronous call of another package is composed, so those are refused
+/// the way an owner that does not carry them refuses.
+private struct GuestRingBackend: PortRingBackend, PortNotifications {
+  let machine: CallGuestMachine
+  var notifications: KernelPortNotifications<CallGuestMachine>
+
+  mutating func waitSignal(
+    process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode,
+    key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> SignalRingArmResult {
+    KernelRingSignals(observers: UnsafePointer(machine.world.observers)).waitSignal(
+      process: process, object: object, mask: mask, mode: mode, key: key, table: table,
+      at: now, port: port, queue: &queue)
+  }
+  mutating func setTimer(
+    process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64,
+    wake: Bool, key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> TimerArmResult {
+    KernelRingTimers(timers: UnsafePointer(machine.world.timers), machine: machine).setTimer(
+      process: process, object: object, first: first, period: period, slack: slack,
+      wake: wake, key: key, table: table, at: now, port: port, queue: &queue)
+  }
+  mutating func writeChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission,
+    key: UInt64, table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func readChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission,
+    key: UInt64, table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func callChannel(
+    process: UInt64, object: UInt64, parameterBlock: UInt64, deadline: UInt64,
+    key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func submitCall(
+    process: UInt64, call: PortCallSubmission, table: inout HandleTable,
+    at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> RingCallOutcome { .unsupported(call.call) }
+  mutating func portEvent(_ event: PortQueueEvent) { notifications.portEvent(event) }
+  mutating func wakeOne(port: UInt64) { notifications.wakeOne(port: port) }
+  mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
+    notifications.scheduleCancel(port: port, source: source, operation: operation)
+  }
+}
+
+/// The completion array of a `Port.wait`, in the user block.
+private struct GuestPortMemory: PortWaitUserOutput {
+  let userRange: Range<UInt64>
+  mutating func withWritableCompletions(
+    _ bytes: Range<UInt64>, _ body: (UnsafeMutableRawBufferPointer) -> CallResult
+  ) -> CallResult? {
+    guard userBufferInRange(
+      bytes.lowerBound, UInt64(bytes.count), userRange.lowerBound, userRange.upperBound),
+      let start = UnsafeMutableRawPointer(bitPattern: UInt(bytes.lowerBound))
+    else { return nil }
+    return body(UnsafeMutableRawBufferPointer(start: start, count: bytes.count))
+  }
+}
+
 private typealias CallContext = KernelCallContext<CallGuestMachine>
+private typealias PortContext = KernelPortContext<CallGuestMachine>
+private typealias TimerContext = KernelTimerContext<CallGuestMachine>
+private typealias ObserverContext = KernelObserverContext<CallGuestMachine>
+/// The providers over the port, observer and timer spaces.
+private typealias IPCProviders = Pair<
+  PortCalls<PortContext>,
+  Pair<
+    PortWaitCalls<PortContext, GuestPortMemory, KernelPortWaiter<CallGuestMachine>>,
+    Pair<TimerCalls<TimerContext>, WaitAsyncCalls<ObserverContext>>
+  >
+>
 private typealias TaskContext = KernelTaskContext<CallGuestMachine>
 private typealias Pair<A: CallProvider, B: CallProvider> = CallProviderRouter<A, B>
 
@@ -430,7 +591,7 @@ private typealias ThreadProviders = Pair<
 /// The composition: each provider owns its call numbers, and the adapter
 /// around them copies an argument block that did not fit in registers.
 private typealias Composition = UserCopyProvider<
-  Pair<ObjectProviders, Pair<ProcessProviders, ThreadProviders>>, GuestUserCopy
+  Pair<ObjectProviders, Pair<ProcessProviders, Pair<ThreadProviders, IPCProviders>>>, GuestUserCopy
 >
 
 private let libraryCode: Range<UInt64> = 0x1000..<0x2000
@@ -445,6 +606,36 @@ private struct Calls {
   /// The thread of this process that runs on `slot`, or zero.
   func running(_ slot: Int) -> UInt64 {
     world.runningProcess[slot] == process.pointee.koid ? world.runningThread[slot] : 0
+  }
+
+  func callContext(_ slot: Int) -> CallContext {
+    KernelCallContext(
+      space: UnsafePointer(world.space), process: process,
+      machine: CallGuestMachine(world: world, threadSlot: slot, caller: process))
+  }
+  func timerContext(_ slot: Int) -> TimerContext {
+    TimerContext(
+      calls: callContext(slot), timers: UnsafePointer(world.timers),
+      ports: UnsafePointer(world.ports))
+  }
+  func observerContext(_ slot: Int) -> ObserverContext {
+    ObserverContext(
+      calls: callContext(slot), observers: UnsafePointer(world.observers),
+      ports: UnsafePointer(world.ports))
+  }
+  /// What a kernel does on its way out of every call: what the port,
+  /// observer and timer spaces were told while locks were held is carried out.
+  func settleIPC(_ slot: Int = 0) {
+    let ports = PortContext(calls: callContext(slot), ports: UnsafePointer(world.ports))
+    let observers = observerContext(slot)
+    let timers = timerContext(slot)
+    var turns = 0
+    while turns < 64, ports.settle() + observers.settle() + timers.settle() != 0 { turns &+= 1 }
+  }
+  /// The processor's timer interrupt: what is due in its shard fires.
+  func timerInterrupt() {
+    timerContext(0).fire(shard: 0)
+    settleIPC()
   }
 
   func composition(_ slot: Int) -> Composition {
@@ -477,8 +668,19 @@ private struct Calls {
           second: Pair(
             first: ThreadManagementCalls(context: tasks),
             second: ThreadControlCalls(context: tasks)))))
+    let portContext = PortContext(calls: context, ports: UnsafePointer(world.ports))
+    let ipc: IPCProviders = Pair(
+      first: PortCalls(context: portContext),
+      second: Pair(
+        first: PortWaitCalls(
+          space: portContext, memory: GuestPortMemory(userRange: machine.userRange),
+          scheduler: portContext.waiter()),
+        second: Pair(
+          first: TimerCalls(context: timerContext(slot)),
+          second: WaitAsyncCalls(context: observerContext(slot)))))
     return UserCopyProvider(
-      domain: Pair(first: objects, second: Pair(first: processes, second: threads)),
+      domain: Pair(
+        first: objects, second: Pair(first: processes, second: Pair(first: threads, second: ipc))),
       primitive: machine.copy, userRange: machine.userRange)
   }
 
@@ -499,9 +701,33 @@ private struct Calls {
     savedPC: UInt64 = libraryCode.lowerBound &+ 64
   ) -> DispatchResult {
     var provider = composition(thread)
-    return dispatchCall(
+    let result = dispatchCall(
       isa: Calls.isa, savedPC: savedPC, libraryCode: libraryCode, userRange: user..<userEnd,
       number: number, registers: registers, scratch: world.scratch, provider: &provider)
+    settleIPC(thread)
+    return result
+  }
+
+  /// A call of any argument count, as the system library makes it: the
+  /// arguments in registers while they fit, otherwise all but the leading
+  /// ones in a block of user memory whose address is the last register.
+  func wide(_ number: UInt64, _ arguments: [UInt64], thread: Int = 0, block: UInt64 = 1024)
+    -> CallResult
+  {
+    let capacity = Calls.isa.argumentCount
+    var registers = CallRegisters()
+    let direct = arguments.count > capacity ? capacity - 1 : arguments.count
+    for index in 0..<direct { registers[index] = arguments[index] }
+    if direct != arguments.count {
+      for index in direct..<arguments.count {
+        setWord(block + UInt64(index - direct) * 8, arguments[index])
+      }
+      registers[direct] = user + block
+    }
+    switch dispatch(number, registers, thread: thread) {
+    case .returned(let result): return result
+    default: return CallResult(status: .max)
+    }
   }
 
   func call(
@@ -604,6 +830,9 @@ private struct Calls {
       world.space.pointee.reclaim(limit: CallWorld.events)
       turns &+= 1
     }
+    settleIPC()
+    _ = world.ports.pointee.reclaim()
+    _ = world.timers.pointee.reclaim()
   }
   func close(_ names: [UInt64]) -> Bool {
     var closed = true
@@ -1369,7 +1598,7 @@ private func taskCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
         && k.world.kicked == [inside.koid, inside.koid] && k.world.stops.isEmpty
     }
   default:
-    return nil
+    return ipcCallExecuted(shared, number)
   }
 }
 
@@ -1552,6 +1781,269 @@ private func taskCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
         && !signalled(job.object, TarwinSignal.terminated)
     }
   default:
+    return ipcCallRejected(shared, number)
+  }
+}
+
+// MARK: Ports, signal observers and timers
+
+/// The completions `port` holds now, written at `offset` of the user block;
+/// nil when the wait was refused for another reason than an empty port.
+private func completions(_ k: Calls, _ port: UInt64, at offset: UInt64 = 2048) -> UInt64? {
+  let waited = k.call(TarwinCall.portWait, port, k.user + offset, 4, 0)
+  if k.ok(waited) { return waited.first }
+  return k.refused(waited, 25) ? 0 : nil
+}
+
+/// The port holds exactly one completion, the Cancelled one of the
+/// operation armed under `key` (§16.3: a withdrawn operation completes).
+private func cancelledCompletion(_ k: Calls, _ port: UInt64, key: UInt64) -> Bool {
+  let at: UInt64 = 2048
+  k.setWord(at, 0)
+  k.setWord(at + 8, 0)
+  return completions(k, port, at: at) == 1 && k.word(at) == key
+    && UInt32(truncatingIfNeeded: k.word(at + 8)) == 26 && completions(k, port, at: at) == 0
+}
+
+private func port(_ k: Calls) -> UInt64? {
+  let made = k.call(TarwinCall.portCreate, 0)
+  return k.ok(made) && made.first != 0 ? made.first : nil
+}
+
+private func timer(_ k: Calls) -> UInt64? {
+  let made = k.call(TarwinCall.timerCreate, 0)
+  return k.ok(made) && made.first != 0 ? made.first : nil
+}
+
+private func ipcCallExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
+  let completion: UInt64 = 2048
+  switch number {
+  case TarwinCall.portCreate:
+    let ports = k.world.ports.pointee.portCount
+    guard let name = port(k), let info = k.info(name) else { return false }
+    return info.kind == UInt64(TarwinKind.port) && k.world.ports.pointee.portCount == ports + 1
+      && completions(k, name) == 0 && k.close([name])
+  case TarwinCall.portPost, TarwinCall.portWait:
+    // A posted packet is what the next wait takes, once.
+    guard let name = port(k) else { return false }
+    let packet: UInt64 = 512
+    for index in 0..<8 as Range<UInt64> { k.setWord(packet + index * 8, 0) }
+    k.setWord(packet, 0x51)
+    k.setWord(packet + 32, 0x77)
+    k.setWord(completion, 0)
+    guard k.ok(k.call(TarwinCall.portPost, name, k.user + packet)) else { return false }
+    return completions(k, name) == 1 && k.word(completion) == 0x51
+      && k.word(completion + 32) == 0x77 && completions(k, name) == 0 && k.close([name])
+  case TarwinCall.portCancel:
+    // The armed observer is withdrawn: the signal it waited for no longer
+    // completes on the port.
+    guard let name = port(k), let event = k.event() else { return false }
+    guard k.ok(k.wide(TarwinCall.objectWaitAsync, [event, UInt64(user0), 0, name, 0x33])) else {
+      return false
+    }
+    let cancelled = k.call(TarwinCall.portCancel, name, 0x33)
+    return k.ok(cancelled) && cancelled.first == 1 && cancelledCompletion(k, name, key: 0x33)
+      && k.ok(k.call(TarwinCall.objectSignal, event, UInt64(user0), 0))
+      && completions(k, name) == 0 && k.close([event, name])
+  case TarwinCall.objectWaitAsync:
+    // The signal completes on the port under the key it was armed with,
+    // and a one-shot observer completes once.
+    guard let name = port(k), let event = k.event() else { return false }
+    guard k.ok(k.wide(TarwinCall.objectWaitAsync, [event, UInt64(user0), 0, name, 0x44])),
+      completions(k, name) == 0
+    else { return false }
+    k.setWord(completion, 0)
+    guard k.ok(k.call(TarwinCall.objectSignal, event, UInt64(user0), 0)),
+      completions(k, name) == 1, k.word(completion) == 0x44
+    else { return false }
+    return k.ok(k.call(TarwinCall.objectSignal, event, 0, UInt64(user0)))
+      && k.ok(k.call(TarwinCall.objectSignal, event, UInt64(user0), 0))
+      && completions(k, name) == 0 && k.close([event, name])
+  case TarwinCall.timerCreate:
+    let timers = k.world.timers.pointee.timerCount
+    guard let name = timer(k), let info = k.info(name) else { return false }
+    return info.kind == UInt64(TarwinKind.timer) && k.world.timers.pointee.timerCount == timers + 1
+      && k.close([name])
+  case TarwinCall.timerSet:
+    // Nothing completes before the deadline; at the deadline, once.
+    guard let name = port(k), let clock = timer(k) else { return false }
+    let deadline = k.world.clock + 1000
+    guard k.ok(k.wide(TarwinCall.timerSet, [clock, deadline, 0, 0, name, 0x55])) else {
+      return false
+    }
+    k.world.clock = deadline - 1
+    k.timerInterrupt()
+    guard completions(k, name) == 0 else { return false }
+    k.world.clock = deadline
+    k.timerInterrupt()
+    k.setWord(completion, 0)
+    guard completions(k, name) == 1, k.word(completion) == 0x55 else { return false }
+    k.world.clock = deadline + 5000
+    k.timerInterrupt()
+    return completions(k, name) == 0 && k.close([clock, name])
+  case TarwinCall.timerSetPeriodic:
+    // A periodic timer completes again after each period.
+    guard let name = port(k), let clock = timer(k) else { return false }
+    let first = k.world.clock + 1000
+    guard k.ok(k.wide(TarwinCall.timerSetPeriodic, [clock, first, 500, 0, 0, name, 0x66])) else {
+      return false
+    }
+    k.world.clock = first
+    k.timerInterrupt()
+    k.setWord(completion, 0)
+    guard completions(k, name) == 1, k.word(completion) == 0x66 else { return false }
+    k.world.clock = first + 500
+    k.timerInterrupt()
+    guard completions(k, name) == 1 else { return false }
+    let cancelled = k.call(TarwinCall.timerCancel, clock)
+    guard k.ok(cancelled), cancelled.first == 1, cancelledCompletion(k, name, key: 0x66) else {
+      return false
+    }
+    k.world.clock = first + 5000
+    k.timerInterrupt()
+    return completions(k, name) == 0
+      && k.close([clock, name])
+  case TarwinCall.timerCancel:
+    // A cancelled arming never completes; cancelling an idle timer says so.
+    guard let name = port(k), let clock = timer(k) else { return false }
+    let deadline = k.world.clock + 1000
+    let idle = k.call(TarwinCall.timerCancel, clock)
+    guard k.ok(idle), idle.first == 0,
+      k.ok(k.wide(TarwinCall.timerSet, [clock, deadline, 0, 0, name, 0x77]))
+    else { return false }
+    let cancelled = k.call(TarwinCall.timerCancel, clock)
+    guard k.ok(cancelled), cancelled.first == 1, cancelledCompletion(k, name, key: 0x77) else {
+      return false
+    }
+    k.world.clock = deadline + 1
+    k.timerInterrupt()
+    return completions(k, name) == 0
+      && k.close([clock, name])
+  default:
+    return nil
+  }
+}
+
+private func ipcCallRejected(_ k: Calls, _ number: UInt64) -> Bool? {
+  let noName: UInt64 = 0x7fff_fff0
+  let outside = k.userEnd
+  switch number {
+  case TarwinCall.portCreate:
+    // A ring request that is misaligned, outside the caller's memory or
+    // names no Memory object makes no port; neither does a full table.
+    let request: UInt64 = 512
+    for index in 0..<6 as Range<UInt64> { k.setWord(request + index * 8, 0) }
+    k.setWord(request, noName)
+    k.setWord(request + 16, 4096)
+    k.setWord(request + 24, 4)
+    k.setWord(request + 32, 64)
+    let unnamed = k.call(TarwinCall.portCreate, k.user + request)
+    guard k.refused(k.call(TarwinCall.portCreate, k.user + request + 4), 1),
+      k.refused(k.call(TarwinCall.portCreate, outside), 1),
+      unnamed.status != 0, unnamed.status != .max
+    else { return false }
+    let filled = k.exhaustHandles()
+    let full = k.call(TarwinCall.portCreate, 0)
+    return k.refused(full, 33) && k.close(filled)
+  case TarwinCall.portPost:
+    guard let name = port(k), let event = k.event() else { return false }
+    let blind = k.call(TarwinCall.handleDuplicate, name, TarwinRights.wait)
+    return k.refused(k.call(TarwinCall.portPost, noName, k.user + 512), 2)
+      && k.refused(k.call(TarwinCall.portPost, event, k.user + 512), 3)
+      && k.ok(blind) && k.refused(k.call(TarwinCall.portPost, blind.first, k.user + 512), 4)
+      && k.refused(k.call(TarwinCall.portPost, name, outside), 1)
+      && k.refused(k.call(TarwinCall.portPost, name, outside - 8), 1)
+      && completions(k, name) == 0 && k.close([blind.first, event, name])
+  case TarwinCall.portWait:
+    guard let name = port(k), let event = k.event() else { return false }
+    let blind = k.call(TarwinCall.handleDuplicate, name, TarwinRights.write)
+    let parks = k.world.parks
+    return k.refused(k.call(TarwinCall.portWait, noName, k.user + 2048, 4, 0), 2)
+      && k.refused(k.call(TarwinCall.portWait, event, k.user + 2048, 4, 0), 3)
+      && k.ok(blind) && k.refused(k.call(TarwinCall.portWait, blind.first, k.user + 2048, 4, 0), 4)
+      && k.refused(k.call(TarwinCall.portWait, name, k.user + 2048, 0, 0), 1)
+      && k.refused(k.call(TarwinCall.portWait, name, k.user + 2048, 1 << 32, 0), 1)
+      && k.refused(k.call(TarwinCall.portWait, name, outside - 32, 4, 0), 1)
+      && k.refused(k.call(TarwinCall.portWait, name, k.user + 2048, 4, 0), 25)
+      && k.world.parks == parks && k.close([blind.first, event, name])
+  case TarwinCall.portCancel:
+    guard let name = port(k), let event = k.event() else { return false }
+    let nothing = k.call(TarwinCall.portCancel, name, 0x99)
+    return k.refused(k.call(TarwinCall.portCancel, noName, 1), 2)
+      && k.refused(k.call(TarwinCall.portCancel, event, 1), 3)
+      && k.ok(nothing) && nothing.first == 0 && k.close([event, name])
+  case TarwinCall.objectWaitAsync:
+    guard let name = port(k), let event = k.event() else { return false }
+    let mask = UInt64(user0)
+    let blind = k.call(TarwinCall.handleDuplicate, event, TarwinRights.inspect)
+    guard
+      k.refused(k.wide(TarwinCall.objectWaitAsync, [event, 0, 0, name, 1]), 1),
+      k.refused(k.wide(TarwinCall.objectWaitAsync, [event, 1 << 32, 0, name, 1]), 1),
+      k.refused(k.wide(TarwinCall.objectWaitAsync, [event, mask, 9, name, 1]), 1),
+      k.refused(k.wide(TarwinCall.objectWaitAsync, [noName, mask, 0, name, 1]), 2),
+      k.refused(k.wide(TarwinCall.objectWaitAsync, [event, mask, 0, noName, 1]), 2),
+      k.refused(k.wide(TarwinCall.objectWaitAsync, [event, mask, 0, event, 1]), 3),
+      k.ok(blind),
+      k.refused(k.wide(TarwinCall.objectWaitAsync, [blind.first, mask, 0, name, 1]), 4)
+    else { return false }
+    // Nothing was armed: the signal completes nowhere.
+    return k.ok(k.call(TarwinCall.objectSignal, event, mask, 0)) && completions(k, name) == 0
+      && k.world.observers.pointee.observedCount == 0 && k.close([blind.first, event, name])
+  case TarwinCall.timerCreate:
+    guard k.refused(k.call(TarwinCall.timerCreate, 2), 1),
+      k.refused(k.call(TarwinCall.timerCreate, .max), 1)
+    else { return false }
+    let filled = k.exhaustHandles()
+    let full = k.call(TarwinCall.timerCreate, 0)
+    return k.refused(full, 33) && k.close(filled)
+  case TarwinCall.timerSet:
+    guard let name = port(k), let clock = timer(k), let event = k.event() else { return false }
+    let deadline = k.world.clock + 1000
+    let programs = k.world.timerPrograms
+    guard
+      k.refused(k.wide(TarwinCall.timerSet, [clock, deadline, 0, 2, name, 1]), 1),
+      k.refused(k.wide(TarwinCall.timerSet, [noName, deadline, 0, 0, name, 1]), 2),
+      k.refused(k.wide(TarwinCall.timerSet, [event, deadline, 0, 0, name, 1]), 3),
+      k.refused(k.wide(TarwinCall.timerSet, [clock, deadline, 0, 0, noName, 1]), 2),
+      k.refused(k.wide(TarwinCall.timerSet, [clock, deadline, 0, 0, event, 1]), 3),
+      // A wake source needs tessera.power.wake (§17.2 rule 2).
+      k.refused(k.wide(TarwinCall.timerSet, [clock, deadline, 0, 1, name, 1]), 5)
+    else { return false }
+    k.world.clock = deadline + 1
+    k.timerInterrupt()
+    return completions(k, name) == 0 && k.world.timerPrograms == programs
+      && k.close([event, clock, name])
+  case TarwinCall.timerSetPeriodic:
+    guard let name = port(k), let clock = timer(k), let event = k.event() else { return false }
+    let first = k.world.clock + 1000
+    guard
+      k.refused(k.wide(TarwinCall.timerSetPeriodic, [clock, first, 0, 0, 0, name, 1]), 1),
+      k.refused(k.wide(TarwinCall.timerSetPeriodic, [clock, first, 500, 0, 2, name, 1]), 1),
+      k.refused(k.wide(TarwinCall.timerSetPeriodic, [noName, first, 500, 0, 0, name, 1]), 2),
+      k.refused(k.wide(TarwinCall.timerSetPeriodic, [event, first, 500, 0, 0, name, 1]), 3),
+      k.refused(k.wide(TarwinCall.timerSetPeriodic, [clock, first, 500, 0, 0, noName, 1]), 2),
+      k.refused(k.wide(TarwinCall.timerSetPeriodic, [clock, first, 500, 0, 1, name, 1]), 5)
+    else { return false }
+    // The argument block of a call too wide for the registers must lie in
+    // the caller's memory (§10.2).
+    var registers = CallRegisters()
+    registers[0] = clock
+    registers[Calls.isa.argumentCount - 1] = outside
+    var blockRefused = Calls.isa.argumentCount >= 7
+    if !blockRefused, case .returned(let result) = k.dispatch(TarwinCall.timerSetPeriodic, registers) {
+      blockRefused = k.refused(result, 1)
+    }
+    k.world.clock = first + 1
+    k.timerInterrupt()
+    return blockRefused && completions(k, name) == 0 && k.close([event, clock, name])
+  case TarwinCall.timerCancel:
+    guard let clock = timer(k), let event = k.event() else { return false }
+    let blind = k.call(TarwinCall.handleDuplicate, clock, TarwinRights.inspect)
+    return k.refused(k.call(TarwinCall.timerCancel, noName), 2)
+      && k.refused(k.call(TarwinCall.timerCancel, event), 3)
+      && k.ok(blind) && k.refused(k.call(TarwinCall.timerCancel, blind.first), 4)
+      && k.close([blind.first, event, clock])
+  default:
     return nil
   }
 }
@@ -1643,9 +2135,14 @@ private func systemCalls(_ context: inout CaseContext, valid: Bool) {
 
   // Everything the calls made is gone again.
   k.settle()
+  k.settle()
   context.expect(
     k.handles == 0 && world.space.pointee.eventCount == 0,
     "the handle table and the event pool are empty after the calls")
+  context.expect(
+    world.ports.pointee.portCount == 0 && world.timers.pointee.timerCount == 0
+      && world.observers.pointee.observedCount == 0,
+    "no port, timer or signal observer outlives the calls")
   world.release()
   if !healthy { context.markFailed() }
 }

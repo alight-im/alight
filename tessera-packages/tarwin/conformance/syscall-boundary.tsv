@@ -13,6 +13,11 @@ syscall.valid-index	51	jobSetPolicy
 syscall.valid-index	77	objectInfo
 syscall.valid-index	78	objectSetName
 syscall.valid-index	79	objectSignal
+syscall.valid-index	80	objectWaitAsync
+syscall.valid-index	82	portCancel
+syscall.valid-index	83	portCreate
+syscall.valid-index	84	portPost
+syscall.valid-index	85	portWait
 syscall.valid-index	88	processCurrent
 syscall.valid-index	89	processExit
 syscall.valid-index	90	processKill
@@ -32,6 +37,10 @@ syscall.valid-index	116	threadSetTlsBase
 syscall.valid-index	117	threadSleep
 syscall.valid-index	119	threadTlsBase
 syscall.valid-index	120	threadYield
+syscall.valid-index	124	timerCancel
+syscall.valid-index	125	timerCreate
+syscall.valid-index	126	timerSet
+syscall.valid-index	127	timerSetPeriodic
 syscall.valid-index	65536	jobFreeze
 syscall.valid-index	65537	jobThaw
 syscall.valid-index	65538	objectWait
@@ -50,6 +59,11 @@ syscall.invalid-index	51	jobSetPolicy
 syscall.invalid-index	77	objectInfo
 syscall.invalid-index	78	objectSetName
 syscall.invalid-index	79	objectSignal
+syscall.invalid-index	80	objectWaitAsync
+syscall.invalid-index	82	portCancel
+syscall.invalid-index	83	portCreate
+syscall.invalid-index	84	portPost
+syscall.invalid-index	85	portWait
 syscall.invalid-index	88	processCurrent
 syscall.invalid-index	89	processExit
 syscall.invalid-index	90	processKill
@@ -69,6 +83,10 @@ syscall.invalid-index	116	threadSetTlsBase
 syscall.invalid-index	117	threadSleep
 syscall.invalid-index	119	threadTlsBase
 syscall.invalid-index	120	threadYield
+syscall.invalid-index	124	timerCancel
+syscall.invalid-index	125	timerCreate
+syscall.invalid-index	126	timerSet
+syscall.invalid-index	127	timerSetPeriodic
 syscall.invalid-index	65536	jobFreeze
 syscall.invalid-index	65537	jobThaw
 syscall.invalid-index	65538	objectWait
