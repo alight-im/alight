@@ -1,18 +1,25 @@
 #!/bin/sh
 # The instruction cipher on the processors the host cannot run: compile it
-# for every kernel target without a heap, then boot the aarch64 and rv64
-# images in QEMU and compare it there with the portable cipher. x64 runs in
+# and TRFS for every kernel target without a heap, then boot the aarch64 and
+# rv64 images in QEMU, compare it there with the portable cipher, and run a
+# writable encrypted volume on a memory disk under both ciphers. x64 runs in
 # the package's host tests. A missing QEMU fails the check, and so does one
 # without Zkne and Zknd (QEMU before 7.0). QEMU_SYSTEM_AARCH64 and
 # QEMU_SYSTEM_RISCV64 name other emulator commands.
 set -eu
 d=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 t=$(CDPATH='' cd -- "$d/../.." && pwd)
+root=$(CDPATH='' cd -- "$t/.." && pwd)
 c=${SWIFTC:-swiftc}
 bin=$(dirname "$(command -v "$c")")
 cc=${CC:-$bin/clang}
 ld=${LLD:-$bin/ld.lld}
 nm=${LLVM_NM:-$bin/llvm-nm}
+# TRFS and the kernel packages it is built on, in dependency order.
+modules="tarwin-syscall/Sources/TarwinABI tarwin-syscall/Sources/TarwinSyscall
+  kcore/Sources/KCore tarwin-object/Sources/TarwinObject tarwin-mm/Sources/TarwinMM
+  tarwin-ipc/Sources/TarwinIPC tarwin-device/Sources/TarwinIoCompletion
+  trfs/Sources/TarwinFsWire trfs/Sources/TRFS"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 build() {
@@ -20,23 +27,27 @@ build() {
   shift 2
   o="$out/$target"
   mkdir -p "$o"
-  flags="-enable-experimental-feature Embedded -enable-experimental-feature Extern -O -wmo \
-    -target $target -parse-as-library -no-allocations -I $o"
-  # shellcheck disable=SC2086
-  "$c" $flags -emit-module -emit-module-path "$o/TRFS.swiftmodule" -module-name TRFS \
-    -emit-object -o "$o/trfs.o" "$t/Sources/TRFS/Pager.swift" \
-    "$t/Sources/TRFS/XtsSector.swift" "$t/Sources/TRFS/Aes256Xts.swift"
+  flags="-enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
+    -enable-builtin-module -Xfrontend -function-sections -O -wmo -target $target \
+    -parse-as-library -no-allocations -I $o"
+  for path in $modules; do
+    name=${path##*/}
+    # shellcheck disable=SC2086
+    "$c" $flags -emit-module -emit-module-path "$o/$name.swiftmodule" -module-name "$name" \
+      -c -o "$o/$name.o" "$root/$path"/*.swift
+  done
   # shellcheck disable=SC2086
   "$c" $flags -module-name CpuAesGuest -emit-object -o "$o/guest.o" \
-    "$t/Sources/TRFSCpuAes/CpuAesXtsCipher.swift" "$d/Guest.swift"
+    "$t/Sources/TRFSCpuAes/CpuAesXtsCipher.swift" "$d/Guest.swift" "$d/Volume.swift"
   for s in X64 Aarch64 Rv64; do
     "$cc" --target="$triple" "$@" -c "$t/Sources/TRFSAesAsm/$s.S" -o "$o/$s.o"
   done
-  if "$nm" -u "$o/guest.o" "$o/trfs.o" | grep -Eq 'swift_(retain|release|allocObject)'; then
+  if "$nm" -u "$o/guest.o" "$o/TRFS.o" | grep -Eq 'swift_(retain|release|allocObject)'; then
     echo "$target: unexpected runtime dependency" >&2
     exit 1
   fi
-  echo "$target: instruction cipher compiled without allocations"
+  echo "$target: instruction cipher and encrypted volume compiled without allocations"
 }
 image() {
   target=$1 triple=$2 boot=$3 base=$4
@@ -53,8 +64,13 @@ SECTIONS {
   .bss : { *(.bss*) *(.sbss*) *(COMMON) }
 }
 LD
-  "$ld" -T "$o/image.ld" -o "$o/guest.elf" "$o/boot.o" "$o/guest.o" "$o/trfs.o" \
-    "$o/X64.o" "$o/Aarch64.o" "$o/Rv64.o"
+  objects=
+  for path in $modules; do objects="$objects $o/${path##*/}.o"; done
+  # Only what the guest reaches is linked: the kernel packages TRFS is built
+  # on name symbols of a whole kernel.
+  # shellcheck disable=SC2086
+  "$ld" --gc-sections -T "$o/image.ld" -o "$o/guest.elf" "$o/boot.o" "$o/guest.o" \
+    $objects "$o/X64.o" "$o/Aarch64.o" "$o/Rv64.o"
 }
 run() {
   target=$1
@@ -63,11 +79,11 @@ run() {
   timeout "${CPU_AES_GUEST_TIMEOUT:-120}" "$@" -display none -monitor none -serial stdio \
     -kernel "$out/$target/guest.elf" >"$out/$target/console" 2>&1 || true
   if ! grep -q 'CPUAES PASS' "$out/$target/console"; then
-    echo "$target: instruction cipher differs from the portable cipher" >&2
+    echo "$target: the instruction cipher or the encrypted volume failed" >&2
     cat "$out/$target/console" >&2
     exit 1
   fi
-  echo "$target: instruction cipher agrees with the portable cipher on the processor"
+  echo "$target: instruction cipher agrees with the portable cipher, and each mounts the volume the other wrote"
 }
 build x86_64-unknown-none-elf x86_64-unknown-none-elf
 build aarch64-none-none-elf aarch64-none-elf

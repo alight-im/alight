@@ -49,7 +49,7 @@ extension LibTessera {
   public mutating func fileOpen(_ node: Handle, mode: OpenMode, port: Handle, key: UInt64)
     throws(TesseraError)
   {
-    guard !mode.intersection([.read, .write, .append]).isEmpty else {
+    guard !mode.intersection(OpenMode.read.union(.write).union(.append)).isEmpty else {
       throw TesseraError(.invalidArgument)
     }
     _ = try call(TarwinCall.fileOpen, node.raw, UInt64(mode.rawValue), port.raw, key)
@@ -117,10 +117,10 @@ extension LibTessera {
   /// Reserves, punches or zeroes a range. Punching and zeroing exclude
   /// each other.
   public mutating func fileAllocate(
-    _ file: Handle, offset: UInt64, length: UInt64, options: AllocateOptions = [], port: Handle,
+    _ file: Handle, offset: UInt64, length: UInt64, options: AllocateOptions = AllocateOptions(rawValue: 0), port: Handle,
     key: UInt64
   ) throws(TesseraError) {
-    guard options != [.punchHole, .zeroRange], length != 0 else {
+    guard options != AllocateOptions.punchHole.union(.zeroRange), length != 0 else {
       throw TesseraError(.invalidArgument)
     }
     _ = try call(

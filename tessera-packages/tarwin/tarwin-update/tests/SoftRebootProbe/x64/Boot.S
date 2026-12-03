@@ -1,0 +1,233 @@
+/*
+ * Soft-reboot probe, x64: entry and machine primitives of the old and the
+ * new kernel.  The old kernel (PROBE_OLD) is entered by QEMU through PVH in
+ * 32-bit protected mode and establishes long mode with an identity map of
+ * the low 4 GiB; the new kernel is entered by the reserved trampoline in
+ * long mode and records the state it was entered in before it changes
+ * anything.  COM1 and the debug-exit device are the harness's reporting
+ * path.
+ */
+#ifdef PROBE_OLD
+.section .note.Xen,"a",@note
+.p2align 2
+.long 4,4,18
+.asciz "Xen"
+.long _start
+
+.section .text.boot,"ax",@progbits
+.code32
+.globl _start
+_start:
+    cli
+    cld
+    movl %ebx, %esi               /* the PVH start information */
+    lgdt probe_gdtr
+    movl $probe_l4, %eax
+    movl %eax, %cr3
+    movl %cr4, %eax
+    orl $0x20, %eax               /* PAE */
+    movl %eax, %cr4
+    movl $0xc0000080, %ecx        /* IA32_EFER */
+    rdmsr
+    orl $0x100, %eax              /* LME */
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80010001, %eax         /* PE, WP and PG */
+    movl %eax, %cr0
+    ljmp $8, $long_entry
+.code64
+long_entry:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw %ax, %fs
+    movw %ax, %gs
+    mov %rsi, probe_evidence_words(%rip)
+    lea probe_stack_top(%rip), %rsp
+    xor %ebp, %ebp
+    call probe_main
+0:  hlt
+    jmp 0b
+#else
+.section .text.boot,"ax",@progbits
+.code64
+.globl _start
+_start:
+    mov %rdi, probe_evidence_words(%rip)
+    mov %cr0, %rax
+    mov %rax, probe_evidence_words + 8(%rip)
+    mov %cr3, %rax
+    mov %rax, probe_evidence_words + 16(%rip)
+    mov %cr4, %rax
+    mov %rax, probe_evidence_words + 24(%rip)
+    mov $0xc0000080, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 32(%rip)
+    lea probe_stack_top(%rip), %rsp
+    pushfq
+    pop %rax
+    mov %rax, probe_evidence_words + 40(%rip)
+    mov %cs, %eax
+    lar %eax, %eax                /* bit 21: a 64-bit code segment */
+    mov %rax, probe_evidence_words + 48(%rip)
+    cli
+    cld
+    /* The old kernel's descriptor table is in memory this kernel may reuse. */
+    lgdt probe_gdtr(%rip)
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw %ax, %fs
+    movw %ax, %gs
+    lea 1f(%rip), %rax
+    push $8
+    push %rax
+    lretq
+1:  xor %ebp, %ebp
+    call probe_main
+0:  hlt
+    jmp 0b
+#endif
+
+.section .text,"ax",@progbits
+.code64
+.macro function name
+.balign 16
+.globl \name
+.type \name,@function
+\name:
+    endbr64
+.endm
+
+function probe_putc
+    mov $0x3fd, %dx
+1:  in (%dx), %al
+    test $0x20, %al
+    jz 1b
+    mov %edi, %eax
+    mov $0x3f8, %dx
+    out %al, (%dx)
+    ret
+
+/* Never returns: isa-debug-exit; QEMU exits with (value << 1) | 1. */
+function probe_exit
+    mov $0x10, %eax
+    add %edi, %eax
+    mov $0xf4, %dx
+    out %eax, (%dx)
+0:  hlt
+    jmp 0b
+
+function probe_ticks
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+
+function probe_evidence
+    lea probe_evidence_words(%rip), %rax
+    mov (%rax,%rdi,8), %rax
+    ret
+
+.macro address_of name, symbol
+function \name
+    lea \symbol(%rip), %rax
+    ret
+.endm
+address_of probe_image_start, probe_image_start_symbol
+address_of probe_data_start, probe_data_start_symbol
+address_of probe_image_end, probe_image_end_symbol
+
+function probe_in32
+    mov %edi, %edx
+    in (%dx), %eax
+    ret
+
+function probe_read32
+    mov (%rdi), %eax
+    ret
+
+function probe_write32
+    mov %esi, (%rdi)
+    ret
+
+function probe_mask
+    cli
+    ret
+
+/* CPUID.80000001H:EDX bit 26: 1 GiB pages. */
+function probe_gigabyte_pages
+    push %rbx
+    mov $0x80000001, %eax
+    cpuid
+    shr $26, %edx
+    and $1, %edx
+    mov %edx, %eax
+    pop %rbx
+    ret
+
+#ifdef PROBE_OLD
+address_of probe_ap_stub, probe_ap_code
+address_of probe_ap_stub_end, probe_ap_code_end
+address_of probe_bootset_start, probe_bootset
+address_of probe_bootset_end, probe_bootset_limit
+address_of probe_bootset_digest, probe_bootset_sha256
+
+/* What an application processor runs after its start-up message: real mode
+ * at 0x8000, counting at 0x9000 for as long as it runs. */
+.code16
+probe_ap_code:
+1:  lock incl %cs:0x1000
+    pause
+    jmp 1b
+probe_ap_code_end:
+.code64
+
+.section .rodata,"a",@progbits
+.balign 4096
+probe_bootset:
+    .incbin "bootset.bin"
+probe_bootset_limit:
+.balign 8
+probe_bootset_sha256:
+#include "bootset-digest.inc"
+#endif
+
+.section .data,"aw",@progbits
+.balign 8
+probe_evidence_words: .zero 64
+probe_gdt:
+    .quad 0
+    .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */
+    .quad 0x00cf93000000ffff      /* 0x10: flat data */
+probe_gdtr:
+    .word 23
+    .quad probe_gdt
+#ifdef PROBE_OLD
+/* The boot identity map: the low 4 GiB with 2 MiB pages. */
+.balign 4096
+probe_l4:
+    .quad probe_l3 + 3
+    .zero 4096 - 8
+.balign 4096
+probe_l3:
+    .quad probe_l2 + 3
+    .quad probe_l2 + 4096 + 3
+    .quad probe_l2 + 8192 + 3
+    .quad probe_l2 + 12288 + 3
+    .zero 4096 - 32
+.balign 4096
+probe_l2:
+.set frame, 0
+.rept 2048
+    .quad frame + 0x83
+    .set frame, frame + 0x200000
+.endr
+#endif
+.balign 16
+probe_stack_bottom: .zero 65536
+probe_stack_top:

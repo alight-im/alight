@@ -334,7 +334,10 @@ and compiles them alone, allocation disabled, for the three targets.
 Converted: `NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
 in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 `Ipv6Chain`, `Datagram` (UDP decode), `Rss`, `Pacing`, `AccEcn`,
-`BbrControl`, `CubicControl`, `PragueControl`.
+`BbrControl`, `CubicControl`, `PragueControl`, `TcpSegment` (segment and
+option parse into `TcpWireSegment`), `TcpReset`, `TcpReceiveCoalescing`
+(train restated in place), `TcpFastOpen` (option and cookies; the caller
+passes the keys).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

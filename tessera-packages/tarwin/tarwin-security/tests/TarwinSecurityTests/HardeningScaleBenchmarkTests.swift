@@ -68,4 +68,29 @@ final class HardeningScaleBenchmarkTests: XCTestCase {
     }
     XCTAssertLessThan(best, 1_000_000_000, "64-row mitigation table lookups")
   }
+
+  func testMaskedIndexAtTableReadScale() {
+    // Every table read with an index from user space pays the mask
+    // (section 25.8). Twenty million masked reads of a table, most in
+    // range and some refused, must stay a few instructions each.
+    let table = [UInt8](unsafeUninitializedCapacity: 4_096) { buffer, count in
+      for index in 0..<4_096 { buffer[index] = UInt8(truncatingIfNeeded: index) }
+      count = 4_096
+    }
+    let best = hardeningBestOf(3) {
+      var sum: UInt64 = 0
+      var state: UInt = 0x9e37_79b9
+      table.withUnsafeBufferPointer { entries in
+        for _ in 0..<20_000_000 {
+          state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+          let index = (state >> 40) & 8_191
+          if index < 4_096 {
+            sum &+= UInt64(entries[Int(speculationSafeIndex(index, bound: 4_096))])
+          }
+        }
+      }
+      XCTAssertNotEqual(sum, 0)
+    }
+    XCTAssertLessThan(best, 2_000_000_000, "20 million masked table reads")
+  }
 }

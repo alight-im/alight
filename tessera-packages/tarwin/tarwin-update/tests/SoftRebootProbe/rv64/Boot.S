@@ -1,0 +1,142 @@
+/*
+ * Soft-reboot probe, rv64: entry and machine primitives of the old and the
+ * new kernel.  The old kernel (PROBE_OLD) is entered by the machine's SBI
+ * firmware in S-mode with satp = 0; the new kernel is entered by the
+ * reserved trampoline and records the state it was entered in before it
+ * changes anything.  The SBI console and reset calls are the harness's
+ * reporting path.
+ */
+.option norelax
+
+.section .text.boot,"ax",@progbits
+.globl _start
+_start:
+    lla t0, probe_evidence_words
+    sd a0, 0(t0)
+    sd a1, 8(t0)
+    csrr t1, satp
+    sd t1, 16(t0)
+    csrr t1, sstatus
+    sd t1, 24(t0)
+    csrw sie, zero
+    lla t1, probe_trap
+    csrw stvec, t1
+    lla sp, probe_stack_top
+    mv fp, zero
+    call probe_main
+0:  j 0b
+
+.section .text,"ax",@progbits
+.macro function name
+.balign 4
+.globl \name
+.type \name,@function
+\name:
+.endm
+
+/* A trap is never expected. */
+function probe_trap
+    li a0, 1
+    j probe_exit
+
+function probe_putc
+    li a7, 1                      /* legacy console putchar */
+    ecall
+    ret
+
+/* Never returns: SBI system reset, shutdown, reason = status. */
+function probe_exit
+    snez a1, a0
+    li a0, 0
+    li a6, 0
+    li a7, 0x53525354
+    ecall
+0:  j 0b
+
+function probe_ticks
+    rdtime a0
+    ret
+
+function probe_evidence
+    lla t0, probe_evidence_words
+    slli a0, a0, 3
+    add t0, t0, a0
+    ld a0, 0(t0)
+    ret
+
+.macro address_of name, symbol
+function \name
+    lla a0, \symbol
+    ret
+.endm
+address_of probe_image_start, probe_image_start_symbol
+address_of probe_data_start, probe_data_start_symbol
+address_of probe_image_end, probe_image_end_symbol
+
+/* int64 probe_sbi(extension, function, a, b, c): the value, or -1 on error. */
+function probe_sbi
+    mv a7, a0
+    mv a6, a1
+    mv a0, a2
+    mv a1, a3
+    mv a2, a4
+    ecall
+    bnez a0, 1f
+    mv a0, a1
+    ret
+1:  li a0, -1
+    ret
+
+function probe_mask
+    csrci sstatus, 2
+    csrw sie, zero
+    ret
+
+#ifdef PROBE_OLD
+address_of probe_table, probe_table_page
+address_of probe_secondary_entry, probe_secondary
+address_of probe_bootset_start, probe_bootset
+address_of probe_bootset_end, probe_bootset_limit
+address_of probe_bootset_digest, probe_bootset_sha256
+
+/* void probe_mmu_on(table): Sv39. */
+function probe_mmu_on
+    srli a0, a0, 12
+    li t0, 8
+    slli t0, t0, 60
+    or a0, a0, t0
+    csrw satp, a0
+    sfence.vma
+    ret
+
+/* A second hart, started through SBI HSM with a1 = the state page: it
+ * reports that it runs, then waits for the park request and stops itself. */
+.balign 4
+probe_secondary:
+    li t0, 1
+    sd t0, 80(a1)
+1:  ld t0, 72(a1)
+    beqz t0, 1b
+    li a7, 0x48534d
+    li a6, 1                      /* hart_stop */
+    ecall
+0:  j 0b
+
+.section .rodata,"a",@progbits
+.balign 4096
+probe_bootset:
+    .incbin "bootset.bin"
+probe_bootset_limit:
+.balign 8
+probe_bootset_sha256:
+#include "bootset-digest.inc"
+#endif
+
+.section .data,"aw",@progbits
+.balign 8
+probe_evidence_words: .zero 64
+.balign 4096
+probe_table_page: .zero 4096
+.balign 16
+probe_stack_bottom: .zero 65536
+probe_stack_top:

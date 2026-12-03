@@ -11,6 +11,9 @@
 # Machines here are the plain QEMU boards: these cases need processors and
 # memory, not the virtualization extensions the adapter enables for other
 # suites.
+#
+# TARWIN_GUEST_ARCHS names the machines to run, for a plan whose cases exist
+# on some architectures only; without it every accepted architecture runs.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 [ $# -ge 2 ] || { echo "usage: run-plan.sh <label> <case-key>..." >&2; exit 2; }
@@ -20,7 +23,9 @@ shift
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
-nice -n 10 sh "$here/build.sh" check "$work" aarch64 x64 rv64
+archs=${TARWIN_GUEST_ARCHS:-aarch64 x64 rv64}
+# shellcheck disable=SC2086
+nice -n 10 sh "$here/build.sh" check "$work" $archs
 
 : > "$work/plan.tsv"
 planned=0
@@ -34,7 +39,7 @@ printf 'tarwin-conformance-definitions\tv5\t26.11.1\t%s\n' "$collection" > "$wor
 x64accel=tcg
 if [ -w /dev/kvm ]; then x64accel=kvm; fi
 
-for arch in aarch64 x64 rv64; do
+for arch in $archs; do
     case $arch in
         aarch64) qemu=qemu-system-aarch64; machine="-accel tcg -machine virt,virtualization=on,gic-version=3 -cpu max" ;;
         x64) qemu=qemu-system-x86_64; machine="-accel $x64accel -machine q35 -cpu max" ;;
@@ -71,6 +76,7 @@ done
 
 # The same bytes through the adapter's parser and the controller's checkers.
 printf 'check\n' > "$work/build.txt"
+printf '%s\n' "$archs" > "$work/archs.txt"
 TARWIN_GUEST_EVIDENCE="$work" nice -n 10 swift test --package-path "$here/.." -j 2 \
     --filter guestCapturesPassTheAdapterParserAndTheControllerCheckers
 echo "$label: every capture passed the adapter parser and the controller's checker"

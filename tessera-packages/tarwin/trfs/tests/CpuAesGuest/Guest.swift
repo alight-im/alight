@@ -2,7 +2,8 @@ import TRFS
 
 // Runs on the bare processor: the instruction cipher against the portable
 // cipher over the same keys, tweaks and data. Zero means every comparison
-// held; any other value names the step that did not.
+// held; any other value names the step that did not. The boot stub prints
+// the step as the character that many places after "0".
 
 private struct Sequence {
   var state: UInt64
@@ -20,7 +21,7 @@ private func same(_ a: UnsafeMutableRawBufferPointer, _ b: UnsafeMutableRawBuffe
   return difference == 0
 }
 
-/// `scratch` is 8-byte aligned storage of at least 4 * 4096 + 64 bytes.
+/// `scratch` is page-aligned storage of 5 + `volumeGuestPages` pages.
 @_cdecl("cpu_aes_guest") public func cpuAesGuest(_ scratch: UnsafeMutableRawPointer) -> UInt64 {
   let unit = 4096
   let plain = UnsafeMutableRawBufferPointer(start: scratch, count: unit)
@@ -74,5 +75,5 @@ private func same(_ a: UnsafeMutableRawBufferPointer, _ b: UnsafeMutableRawBuffe
     portable.eraseKeyframes()
     round += 1
   }
-  return 0
+  return volumeGuest(scratch + 5 * unit)
 }

@@ -42,10 +42,13 @@ runtime and checks its call to `tarwin_stack_check_failed` resolves.
 
 ## On a running machine
 
-`tests/LivePanicProbe/run.sh` boots this package, `kcore` and the section
-28.4 record writer of `tarwin-trace` as Embedded Swift on QEMU's four-CPU
-`sbsa-ref` machine (GICv3, generic timer, Arm generic watchdog), with the
-section 30.2 intervals and the train's watchdog policy, across four boots:
+`tests/LivePanicProbe/run.sh` boots this package, `kcore`, the section
+28.4 record writer of `tarwin-trace` and the stack protector's runtime of
+`tarwin-security` as Embedded Swift on QEMU's four-CPU `sbsa-ref` machine
+(GICv3, generic timer, Arm generic watchdog), with the section 30.2
+intervals and the train's watchdog policy. Every panic goes through the
+`TarwinPanicEntry` entries, with the probe defining the
+`tarwin_panic_platform_*` symbols. Five boots:
 
 1. 60 s of scheduling: the watchdog is serviced and nothing fires. Then one
    CPU stops taking interrupts; its neighbour's timer interrupt finds the
@@ -56,9 +59,14 @@ section 30.2 intervals and the train's watchdog policy, across four boots:
    how each CPU was stopped, its registers and its backtrace. It is
    collected. Then one CPU stops scheduling but takes interrupts: its own
    timer interrupt finds the soft lockup at 10 s.
-3. That record is checked. Then every CPU stops with interrupts masked, and
-   the watchdog resets the machine.
-4. No record exists, and the reset came one timeout after the last service.
+3. That record is checked. Then one CPU writes eight bytes past a buffer
+   in a frame compiled with the stack protector: `__stack_chk_fail` calls
+   `tarwin_stack_check_failed`, which panics with `TARWIN-P0003` from
+   running code rather than from an interrupt.
+4. That record is checked: the cause, the panicking CPU's own registers and
+   backtrace, the others stopped by interrupt. Then every CPU stops with
+   interrupts masked, and the watchdog resets the machine.
+5. No record exists, and the reset came one timeout after the last service.
 
 It needs `qemu-system-aarch64`, `clang` and `ld.lld` on `PATH`, and takes
 about a second after the build: the machine's clock is driven by its
@@ -67,15 +75,15 @@ instruction counter.
 ## Not established here
 
 The probe is aarch64 on an emulator. In it each CPU's loop stands in for
-the scheduler, the log tail is only the encoded cause and there is no trace
-tail. Nothing has run on physical hardware; the x64 and RISC-V watchdog
+the scheduler, the log tail is only the encoded cause, there is no trace
+tail and the stack guard is drawn from the counter because the machine has
+no entropy source. Nothing has run on physical hardware; the x64 and RISC-V watchdog
 drivers, the mirror of the record to firmware storage, the kernel dump,
 critical-service supervision and recovery have run only on the host
-against models. The panic entries have run only on the host, with CPUs as
-threads and the platform symbols defined by the test; no linked kernel
-defines `tarwin_panic_platform_*` yet, and no overrun kernel frame has been
-driven through `__stack_chk_fail` into the entry on a machine. The probe
-does not check the generic watchdog's
+against models. The panic entries have run on the host and in the probe;
+the linked kernel (`tessera/build/tarwin-kernel`) does not define
+`tarwin_panic_platform_*` yet, and a panic before the installation has run
+only on the host. The probe does not check the generic watchdog's
 previous-boot indication (PN-027).
 
 ## Tests

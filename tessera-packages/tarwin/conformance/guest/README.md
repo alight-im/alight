@@ -66,9 +66,23 @@ client on one processor and its device on another, sharing only the rings and
 the doorbell and interrupt edges, and the device must refuse a producer
 position rewritten behind its back; Ember presents frames whose device model
 and compositor path run on a second processor, and every composed pixel is
-compared. `gpu.doorbell-revocation` has no case: the image runs without an
-address space and over no trapping device model, so neither a doorbell
-mapping nor its revocation can be shown on it (decision GP-044).
+compared.
+
+`gpu.doorbell-revocation` has three parties at three privilege levels and
+exists on aarch64 only (decision GP-046). The image, at EL2, is the hosting
+machine: its stage-2 translation (`ArmStageTwo`) maps the world's few pages
+and leaves the doorbell page unbacked, and every stage-2 abort on that page
+is decoded (`ArmMMIOAccess`) and given to the paravirtual GPU's doorbell
+model, which completes the store or has the machine deliver an external
+abort. A kernel at EL1 owns the client's page tables, built with the aarch64
+port's leaf encodings (the build links `TarwinArchAarch64` on that
+architecture), and grants and revokes the page through `DoorbellEnforcement`,
+`grantDoorbell` and the device registry's `DoorbellMappings`. A client at EL0
+stores to, loads from and jumps to the page; what the kernel saw is read
+from the kernel's exception registers. `boot/aarch64.S` holds the world
+switch, the kernel's vector page and the client's routines. Set
+`TARWIN_GUEST_ARCHS` to run a plan on some machines only
+(`check-gpu-guest.sh` runs this key with `TARWIN_GUEST_ARCHS=aarch64`).
 
 NUMA nodes, default threads per process and mappings per process have no case
 yet: no kernel package holds a mechanism that enforces them.

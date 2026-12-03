@@ -72,6 +72,8 @@ tarwin-hv/Sources/TarwinHV
 tarwin-probe/Sources/TarwinProbe
 tarwin-power/Sources/TarwinPower
 tarwin-gpu/Sources/TarwinGPU
+tarwin-device/Sources/TarwinIoCompletion
+tarwin-device/Sources/TarwinDevice
 drivers/tvgpu/Sources/TvGpuGuest
 ../ember/Sources/Ember
 ../ember/Sources/EmberTvGpu
@@ -85,18 +87,24 @@ for arch in "$@"; do
             # The image runs with the MMU off, where an unaligned access is
             # not architecturally guaranteed.
             archflags="-Xcc -mstrict-align"
-            asmflags="-march=armv8.2-a" ;;
+            asmflags="-march=armv8.2-a"
+            # The doorbell case runs a kernel and a client under the image and
+            # uses the architecture port's own leaf encodings for them.
+            archmodules="tarwin-arch-aarch64/Sources/TarwinArchAarch64" ;;
         x64)
             target=x86_64-unknown-none-elf
             archflags="-Xcc -mno-red-zone"
-            asmflags="" ;;
+            asmflags=""
+            archmodules="" ;;
         rv64)
             target=riscv64-none-none-eabi
             archflags="-Xcc -mcmodel=medany"
-            asmflags="-march=rv64gc -mabi=lp64 -mno-relax" ;;
+            asmflags="-march=rv64gc -mabi=lp64 -mno-relax"
+            archmodules="" ;;
         *) echo "build.sh: unknown architecture $arch" >&2; exit 2 ;;
     esac
     dir="$work/$arch"
+    modules="$kernel_modules $archmodules"
     mkdir -p "$dir"
     stale=
     compile() {
@@ -107,7 +115,7 @@ for arch in "$@"; do
             -enable-builtin-module -Xfrontend -disable-stack-protector \
             -Xfrontend -function-sections $archflags -I "$dir" "$@"
     }
-    for path in $kernel_modules; do
+    for path in $modules; do
         module=${path##*/}
         built="$dir/$module.swiftmodule"
         if [ -z "$stale" ] && [ -f "$built" ] \

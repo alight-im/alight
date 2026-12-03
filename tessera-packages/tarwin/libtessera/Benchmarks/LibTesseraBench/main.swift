@@ -47,6 +47,25 @@ measure("wide call, 7 words (Timer.setPeriodic)", iterations: iterations) { i in
     Handle(raw: 3), first: UInt64(i), period: 5, port: Handle(raw: 9), key: 1)
 }
 
+// A call that exchanges a fixed record keeps it in its own stack frame.
+measure("record call (Handle.info)", iterations: iterations) { i in
+  _ = try? tessera.handleInfo(Handle(raw: UInt64(i) | 1))
+}
+
+// Process.launch marshals its options and every initial handle: linear in
+// the handles passed, up to the most a launch may carry.
+for count in [0, 16, LaunchOptions.maximumInitialHandles] {
+  let entries = (0..<count).map {
+    StartupEntry(tag: .stdOut, rights: 0xC, handle: Handle(raw: UInt64($0) | 1))
+  }
+  measure("process launch, \(count) initial handles", iterations: 500_000) { _ in
+    entries.withUnsafeBufferPointer {
+      try? tessera.processLaunch(
+        executable: Handle(raw: 3), initialHandles: $0, port: Handle(raw: 9), key: 1)
+    }
+  }
+}
+
 let path = Array("Library/Application Support/Cache/thumbnails/0042.bin".utf8)
 measure("path check + 6-word call (Node.lookup)", iterations: iterations) { _ in
   path.withUnsafeBytes {

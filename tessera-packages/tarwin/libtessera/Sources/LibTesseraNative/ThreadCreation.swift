@@ -108,7 +108,8 @@ public struct TLSLayout: Sendable {
     _ images: UnsafeBufferPointer<TLSImage>, _ body: (Int, Int64) -> Void
   ) {
     var extent: UInt64 = side == .blocksAbove ? ThreadControlBlock.byteCount : 0
-    for (index, image) in images.enumerated() {
+    for index in 0..<images.count {
+      let image = images[index]
       guard let end = Self.place(image, after: extent, side: side) else { return }
       switch side {
       case .blocksAbove: body(index, Int64(end - image.size))
@@ -228,10 +229,10 @@ extension LibTessera {
       let memory = try memoryCreate(size: stack + area)
       do throws(TesseraError) {
         _ = try memoryMap(
-          memory, offset: 0, length: stack, protection: [.read, .write], options: .fixed,
+          memory, offset: 0, length: stack, protection: Protection.read.union(.write), options: .fixed,
           hint: stackBase)
         _ = try memoryMap(
-          memory, offset: stack, length: area, protection: [.read, .write], options: .fixed,
+          memory, offset: stack, length: area, protection: Protection.read.union(.write), options: .fixed,
           hint: areaBase)
       } catch {
         try? handleClose(memory)
@@ -276,7 +277,7 @@ extension LibTessera {
         if options.qos != .default { try threadSetQos(thread, qos: options.qos) }
         // A joinable thread's handle is the caller's to close, so the
         // library watches its own; a detached thread's is the library's.
-        watch = options.detached ? thread : try handleDuplicate(thread, rights: [.wait])
+        watch = options.detached ? thread : try handleDuplicate(thread, rights: .wait)
         record.pointee.watch = watch.raw
         try threadStart(thread)
       } catch {

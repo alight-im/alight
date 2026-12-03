@@ -1,0 +1,290 @@
+// The running kernel of the soft-reboot probe. It is entered by QEMU as
+// section 6.6 describes, turns translation on, runs a second processor, and
+// then performs the package's soft reboot (section 29.3) with a platform
+// that does each step on the machine: the boot set is copied into the
+// reserved memory, verified and measured there, the second processor is
+// parked through the firmware interface, the new kernel's memory map and
+// boot information block are composed, and the reserved trampoline enters
+// the new kernel.
+
+import KCore
+import TarwinBoot
+import TarwinUpdate
+
+@_extern(c, "probe_bootset_start") func probe_bootset_start() -> UInt64
+@_extern(c, "probe_bootset_end") func probe_bootset_end() -> UInt64
+@_extern(c, "probe_bootset_digest") func probe_bootset_digest() -> UInt64
+@_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(_ page: UInt64)
+
+struct ProbeAuthority: TrainAuthority {
+  func manifestAuthentic(
+    _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> Bool { false }
+  func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims? {
+    guard let set = ProbeBootSet(bootSet) else { return nil }
+    return BootSetClaims(securityVersion: set.securityVersion, systemRoot: set.systemRoot)
+  }
+  func securityFloor() -> UInt64 { 3 }
+}
+
+struct OldKernel: SoftRebootPlatform {
+  let layout: SoftRebootLayout
+  let carried: BootInfo
+  var measurements: UpdateMeasurements<MachineTpm>
+  var corruptCopy = false
+  var appsPending = 1
+  var steps: UInt64 = 0
+
+  var reserved: UnsafeMutableRawBufferPointer {
+    memory(reservedRange.base, Int(reservedRange.length))
+  }
+
+  func now() -> UInt64 { nanoseconds() }
+
+  mutating func deliverTermination(deadline: UInt64) { steps |= 1 }
+  func applicationsPending() -> Bool { appsPending > 0 }
+  mutating func waitForApplications(until deadline: UInt64) {
+    busyWait(nanoseconds: 1_000_000)
+    appsPending -= 1
+  }
+
+  mutating func loadBootSet(slot: BootSlot) -> UnsafeRawBufferPointer? {
+    guard slot == .b else { return nil }
+    let stored = memory(probe_bootset_start(), Int(probe_bootset_end() - probe_bootset_start()))
+    let loaded = memory(layout.bootSet.base, stored.count)
+    for i in 0..<stored.count { loaded[i] = stored[i] }
+    if corruptCopy { loaded[stored.count / 2] ^= 0x10 }
+    steps |= 2
+    return UnsafeRawBufferPointer(loaded)
+  }
+
+  mutating func unloadBootSet() {
+    let loaded = memory(layout.bootSet.base, Int(layout.bootSet.length))
+    for i in 0..<loaded.count { loaded[i] = 0 }
+  }
+
+  mutating func extendPCR12(bootSet: UnsafeRawBufferPointer, digest: Digest256) -> Bool {
+    steps |= 4
+    return measurements.extendPCR12(bootSet: bootSet, digest: digest)
+  }
+
+  mutating func quiesceDevices() -> Bool {
+    // The probe's only device is the console, which holds no state.
+    steps |= 8
+    return true
+  }
+  mutating func stopProcesses() { steps |= 16 }
+  mutating func maskInterrupts() {
+    TarwinUpdateProbeMask()
+    steps |= 32
+  }
+  mutating func parkSecondaryCPUs() -> Bool {
+    steps |= 64
+    return parkSecondary()
+  }
+
+  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
+    guard let set = ProbeBootSet(bootSet) else { return nil }
+    // A new seed: the old one stirred with the clock.
+    var entropy = InlineArray<8, UInt64>(repeating: 0)
+    var seed = InlineArray<3, UInt64>(repeating: 0)
+    seed[0] = carried.entropy0
+    seed[1] = probe_ticks()
+    for half in 0..<2 {
+      seed[2] = UInt64(half)
+      let span = seed.span
+      let digest = span.withUnsafeBytes { SHA256.hash($0) }
+      entropy[half * 4] = digest.w0
+      entropy[half * 4 + 1] = digest.w1
+      entropy[half * 4 + 2] = digest.w2
+      entropy[half * 4 + 3] = digest.w3
+    }
+    guard
+      let kernel = layout.placingKernel(
+        size: set.kernelSize, alignment: kernelAlignment, slide: entropy[0])
+    else { return nil }
+    let image = memory(kernel.base, Int(kernel.length))
+    for i in 0..<image.count { image[i] = bootSet[Int(set.kernelOffset) + i] }
+    #if arch(x86_64)
+      guard
+        writeX64IdentityRoot(
+          tables: memory(layout.translation.base, Int(layout.translation.length)),
+          physical: layout.translation.base, limit: 1 << 32, gigabytePages: gigabytePages())
+          != nil
+      else { return nil }
+    #endif
+    guard
+      let jump = SoftRebootJump(
+        isa: isa, layout: layout, kernel: kernel, entryOffset: set.entryOffset,
+        processor: state(.bootProcessor))
+    else { return nil }
+    self.jump = jump
+    return composeSoftRebootHandoff(
+      reserved: reserved, layout: layout,
+      oldMap: UnsafeRawBufferPointer(memory(stateAddress + UInt64(oldMapOffset), 8 * 32)),
+      oldCount: carried.mapCount, kernel: kernel,
+      released: PhysicalExtent(
+        base: probe_image_start() & ~(pageSize - 1),
+        length: ((probe_image_end() + pageSize - 1) & ~(pageSize - 1))
+          - (probe_image_start() & ~(pageSize - 1))),
+      kernelVirtual: 0xffff_ffff_8000_0000 + (entropy[1] & 0x3ff) << 21, pageSize: pageSize,
+      options: carried.options, logAddress: logAddress, logSize: measurements.logUsed,
+      entropy: entropy)
+  }
+  var jump: SoftRebootJump? = nil
+
+  mutating func enterKernel(blockAddress: UInt64, quiesceStarted: UInt64) {
+    guard let jump, jump.blockAddress == blockAddress else { return }
+    setState(.quiesceStarted, quiesceStarted)
+    cleanForOtherProcessors(stateAddress, 0x1_0000)
+    tarwin_soft_reboot_install(jump.trampoline)
+    typealias Trampoline = @convention(c) (UInt64, UInt64, UInt64, UInt64) -> Void
+    let enter = unsafeBitCast(UnsafeRawPointer(bitPattern: UInt(jump.trampoline)), to: Trampoline.self)
+    enter(jump.entry, jump.blockAddress, jump.third, jump.fourth)
+  }
+}
+
+func TarwinUpdateProbeMask() { maskInterrupts() }
+
+/// The memory map the old kernel was booted with.
+func writeOldMap() -> UInt64 {
+  let map = memory(stateAddress + UInt64(oldMapOffset), 8 * 32)
+  var count = 0
+  func entry(_ base: UInt64, _ length: UInt64, _ kind: UInt32) {
+    map.storeBytes(of: ramBase + base, toByteOffset: count * 32, as: UInt64.self)
+    map.storeBytes(of: length, toByteOffset: count * 32 + 8, as: UInt64.self)
+    map.storeBytes(of: kind, toByteOffset: count * 32 + 16, as: UInt32.self)
+    map.storeBytes(of: UInt32(0), toByteOffset: count * 32 + 20, as: UInt32.self)
+    count += 1
+  }
+  entry(0, 0x100_0000, 1)  // firmware and the running kernel
+  entry(0x100_0000, 0x4000, 8)  // the running kernel's block and map
+  entry(0x100_4000, 0xc000, 0)
+  entry(0x101_0000, 0x1_0000, 7)  // the running kernel's boot set
+  entry(0x102_0000, 0x1fe_0000, 0)
+  entry(0x300_0000, 0x10_0000, 1)  // machine state and the event log
+  entry(0x310_0000, 0xbf0_0000, 0)  // includes the memory reserved for soft reboot
+  entry(0xf00_0000, 0x100_0000, 1)  // firmware tables
+  return UInt64(count)
+}
+
+/// An event log as firmware hands it over: the header naming one SHA-256 bank.
+func writeLogHeader() -> UInt64 {
+  let log = memory(logAddress, logCapacity)
+  for i in 0..<logCapacity { log[i] = 0 }
+  let name: StaticString = "Spec ID Event03"
+  let tail: InlineArray<17, UInt8> = [0, 0, 0, 0, 0, 2, 0, 2, 1, 0, 0, 0, 11, 0, 32, 0, 0]
+  log[4] = 3
+  log[28] = UInt8(name.utf8CodeUnitCount + 1 + 17)
+  for i in 0..<name.utf8CodeUnitCount { log[32 + i] = name.utf8Start[i] }
+  for i in 0..<17 { log[32 + name.utf8CodeUnitCount + 1 + i] = tail[i] }
+  return UInt64(32 + name.utf8CodeUnitCount + 1 + 17)
+}
+
+@_cdecl("probe_main")
+public func probeMain() -> Never {
+  let page = memory(stateAddress, 4096)
+  for i in 0..<4096 { page[i] = 0 }
+  enterOldKernelState()
+  put("SOFT-REBOOT-PROBE old kernel\n")
+
+  // The machine: slot B armed with all of its tries, slot A confirmed.
+  var slots = EncodedProtectedSlotStore(backend: MachineSlotVariable())
+  let armed = ProtectedSlotConfiguration(
+    active: 1, a: SlotState(tries: 0, confirmed: true), b: SlotState(tries: 3, confirmed: false))
+  expect(slots.write(armed), 1)
+  setState(.triesBefore, 3)
+  setState(.oldKernelBase, probe_image_start())
+
+  var carried = emptyBootInfo()
+  carried.year = oldTrain.year
+  carried.month = oldTrain.month
+  carried.week = oldTrain.week
+  carried.mapAddress = stateAddress + UInt64(oldMapOffset)
+  carried.mapCount = writeOldMap()
+  let tables = firmwareTable()
+  carried.rsdp = tables.rsdp
+  carried.deviceTree = tables.deviceTree
+  carried.bootSet = ramBase + 0x101_0000
+  carried.bootSetSize = 0x8000
+  carried.entropy0 = 0x243f_6a88_85a3_08d3
+  carried.entropy5 = 0x1319_8a2e_0370_7344
+  carried.logAddress = logAddress
+  carried.logSize = writeLogHeader()
+  carried.kernelVirtual = 0xffff_ffff_8000_0000
+  carried.kernelPhysical = probe_image_start() & ~UInt64(0xffff)
+  carried.panicRecord = ramBase + 0xf00_0000
+  carried.slot = 0
+  carried.security = 1
+  setState(.oldEntropy, carried.entropy0)
+
+  expect(startSecondary() && secondaryRunning(), 2)
+
+  // The train to reboot into.
+  let stored = UnsafeRawBufferPointer(
+    memory(probe_bootset_start(), Int(probe_bootset_end() - probe_bootset_start())))
+  guard let set = ProbeBootSet(stored) else { fail(3) }
+  let bootSetDigest = Digest256(UnsafeRawBufferPointer(memory(probe_bootset_digest(), 32)), at: 0)
+  let kernelDigest = SHA256.hash(
+    UnsafeRawBufferPointer(
+      rebasing: stored[Int(set.kernelOffset)..<Int(set.kernelOffset + set.kernelSize)]))
+  let runningKernel = SHA256.hash(UnsafeRawBufferPointer(memory(probe_image_start(), 4096)))
+  guard let window = TrainWindow(first: oldTrain).advanced(to: newTrain),
+    let manifest = TrainManifest(
+      window: window, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
+      securityVersion: set.securityVersion, bootSetSize: UInt64(stored.count),
+      bootSetDigest: bootSetDigest, kernelDigest: kernelDigest, systemCallTable: runningKernel,
+      baseRoot: runningKernel, targetRoot: set.systemRoot,
+      deltaSize: UInt64(systemDeltaHeaderBytes), deltaDigest: kernelDigest)
+  else { fail(4) }
+  let running = RunningSystem(
+    train: oldTrain, slot: .a, kernelDigest: runningKernel, systemCallTable: runningKernel,
+    softRebootAvailable: true)
+  let path = updatePath(manifest: manifest, running: running)
+  expect(path == .softReboot, 5)
+
+  guard
+    let layout = SoftRebootLayout(
+      reserved: reservedRange, bootSetSize: UInt64(stored.count), mapEntries: 16,
+      pageSize: pageSize, translationPages: translationPages())
+  else { fail(6) }
+  var kernel = OldKernel(
+    layout: layout, carried: carried,
+    measurements: UpdateMeasurements(
+      port: MachineTpm(), log: memory(logAddress, logCapacity), used: carried.logSize,
+      initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0)))
+  let authority = ProbeAuthority()
+
+  // A boot set damaged on its way into reserved memory is refused before
+  // anything is measured, consumed or stopped.
+  kernel.corruptCopy = true
+  let refused = softReboot(
+    manifest: manifest, path: path, target: .b, running: running, carried: carried,
+    terminationBudget: 100_000_000, authority: authority, slots: &slots, platform: &kernel)
+  expect(refused == .aborted(.bootSetCorrupt), 7)
+  expect(kernel.measurements.logUsed == carried.logSize && !kernel.measurements.stopped, 8)
+  for i in 0..<32 { expect(page[pcrBankOffset + 12 * 32 + i] == 0, 9) }
+  expect(slots.read() == armed, 10)
+  expect(secondaryRunning(), 11)
+  put("SOFT-REBOOT-PROBE damaged boot set refused\n")
+
+  kernel.corruptCopy = false
+  kernel.appsPending = 1
+  let outcome = softReboot(
+    manifest: manifest, path: path, target: .b, running: running, carried: carried,
+    terminationBudget: 100_000_000, authority: authority, slots: &slots, platform: &kernel)
+  // Reaching here means the new kernel was not entered.
+  switch outcome {
+  case .entered: fail(20)
+  case .aborted: fail(21)
+  case .fullRebootRequired(let failure):
+    switch failure {
+    case .measurement: fail(22)
+    case .slotSelection: fail(23)
+    case .quiesce: fail(24)
+    case .parking: fail(25)
+    case .placement: fail(26)
+    case .bootBlock: fail(27)
+    }
+  }
+}

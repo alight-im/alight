@@ -27,4 +27,4 @@ if [ "$status" -ne 0 ]; then
 fi
 grep -Fx 'TARWIN-PANIC-LIVE' "$out/qemu.log" >/dev/null
 
-echo "aarch64 live panic: lockup panics, records across warm reset and watchdog reset passed"
+echo "aarch64 live panic: lockup and stack-guard panics, records across warm reset and watchdog reset passed"

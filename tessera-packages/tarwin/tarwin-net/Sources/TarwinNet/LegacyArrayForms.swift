@@ -169,3 +169,153 @@ public struct TimerQueue: Sendable {
     }
   }
 }
+
+public struct TcpOptions {
+  public internal(set) var mss: UInt16?, scale: UInt8?, sackPermitted = false,
+    sacks: [SackBlock] = []
+  public internal(set) var timestamp: UInt32?, timestampEcho: UInt32?
+  /// RFC 7413 Fast Open option (kind 34). A request is the empty-cookie
+  /// form; a nonempty cookie is 4...16 bytes. Invalid lengths and non-SYN
+  /// occurrences are ignored as the RFC requires.
+  public internal(set) var fastOpenCookieRequest = false
+  public internal(set) var fastOpenCookie: [UInt8]?
+  /// Multipath options (kind 30) as (subtype, body) pairs in wire order.
+  /// Bodies start at the subtype octet itself — exactly what the per-subtype
+  /// decoders (MpCapable.decode, MpJoin.decode, DssOption.decode) consume.
+  public internal(set) var multipath: [(subtype: UInt8, body: ArraySlice<UInt8>)] = []
+  /// RFC 9768 Accurate ECN byte-counter option (kinds 172/174), first
+  /// occurrence only: later repetitions carry nothing the first does not.
+  public internal(set) var accEcn: AccEcnOption?
+}
+public struct TcpSegment {
+  public let family: IpFamily, source: [UInt8], destination: [UInt8], sourcePort: UInt16,
+    destinationPort: UInt16
+  public let sequence: UInt32, ack: UInt32, flags: UInt8, window: UInt16, options: TcpOptions
+  public let payload: ArraySlice<UInt8>
+  /// IP-ECN field of the enclosing packet and the AE flag (TCP header byte
+  /// 12, low bit — RFC 9768). flags already carries CWR/ECE in 0x80/0x40.
+  public let ecn: IpEcn
+  public let ae: Bool
+  /// How many wire segments this one stands for: more than one only for a
+  /// receive-coalesced train (§21.4), which is acknowledged as the run of
+  /// segments the peer sent.
+  public var coalescedSegments: Int = 1
+}
+
+extension TcpSegment {
+  /// The array form of a parsed segment: addresses, cookie and payload
+  /// copied or sliced out of `b`, the packet `wire` was parsed from.
+  init(_ wire: TcpWireSegment, of b: [UInt8]) {
+    var options = TcpOptions()
+    options.mss = wire.options.mss
+    options.scale = wire.options.scale
+    options.sackPermitted = wire.options.sackPermitted
+    options.sacks = (0..<wire.options.sackCount).map { wire.options.sack($0) }
+    options.timestamp = wire.options.timestamp
+    options.timestampEcho = wire.options.timestampEcho
+    options.fastOpenCookieRequest = wire.options.fastOpenCookieRequest
+    options.fastOpenCookie = wire.options.fastOpenCookie.map {
+      Array(b[$0.offset..<$0.offset + $0.count])
+    }
+    options.multipath = (0..<wire.options.multipathCount).map {
+      let option = wire.options.multipathOption($0)
+      return (option.subtype, b[option.body.offset..<option.body.offset + option.body.count])
+    }
+    options.accEcn = wire.options.accEcn
+    self.init(
+      family: wire.family, source: wire.source.bytes, destination: wire.destination.bytes,
+      sourcePort: wire.sourcePort, destinationPort: wire.destinationPort,
+      sequence: wire.sequence, ack: wire.ack, flags: wire.flags, window: wire.window,
+      options: options, payload: b[wire.payload.offset..<wire.payload.offset + wire.payload.count],
+      ecn: wire.ecn, ae: wire.ae)
+  }
+}
+
+public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegment? {
+  b.withPacketBytes { parseTcpSegment($0, checksumValidated: checksumValidated) }.map {
+    TcpSegment($0, of: b)
+  }
+}
+
+public func tcpResetPacket(_ segment: TcpSegment, hops: UInt8, checksumOffload: Bool = false)
+  -> [UInt8]?
+{
+  guard let source = NetAddress(segment.source), let destination = NetAddress(segment.destination),
+    source.family == segment.family, destination.family == segment.family
+  else { return nil }
+  let cause = TcpResetCause(
+    source: source, destination: destination, sourcePort: segment.sourcePort,
+    destinationPort: segment.destinationPort, sequence: segment.sequence, ack: segment.ack,
+    flags: segment.flags, payloadCount: segment.payload.count)
+  var b = [UInt8](repeating: 0, count: tcpResetLength(segment.family))
+  let written = b.withUnsafeMutableBytes {
+    var writer = PacketWriter($0)
+    return writeTcpReset(cause, hops: hops, checksumOffload: checksumOffload, to: &writer)
+  }
+  return written ? b : nil
+}
+
+func tcpTrainPacket(_ frame: [UInt8], segmentSize: Int) -> [UInt8]? {
+  var packet = frame
+  let restated = packet.withUnsafeMutableBytes { restateTcpTrain($0, segmentSize: segmentSize) }
+  return restated ? packet : nil
+}
+
+public func tcpFastOpenOption(cookie: [UInt8]?) -> [UInt8]? {
+  var option = [UInt8](repeating: 0, count: 2 + (cookie?.count ?? 0))
+  let written = option.withUnsafeMutableBytes { raw in
+    var writer = PacketWriter(raw)
+    guard let cookie else { return writeTcpFastOpenOption(cookie: nil, to: &writer) }
+    return cookie.withPacketBytes { writeTcpFastOpenOption(cookie: $0, to: &writer) }
+  }
+  return written ? option : nil
+}
+
+/// The cookie authority of a listener while keys are held in arrays behind
+/// a closure. The key closure is consulted on every operation so
+/// composition can rotate secrets in place. `previous` is the immediately
+/// preceding key during a rotation overlap; older cookies may fail before
+/// their expiry when rotation advances again, which is permitted because
+/// expiry is an upper bound.
+public struct TcpFastOpenCookieAuthority {
+  public typealias Keys = (current: [UInt8], previous: [UInt8]?)
+  public let lifetime: UInt64
+  private let keys: () -> Keys
+
+  public init?(lifetime: UInt64, keys: @escaping () -> Keys) {
+    guard lifetime > 0 else { return nil }
+    self.lifetime = lifetime
+    self.keys = keys
+  }
+
+  /// Issue a fresh sixteen-byte cookie for one exact client IP byte string.
+  /// nil means the address shape is impossible, the lifetime would overflow
+  /// the monotonic clock, or composition supplied an empty current key.
+  public func issue(client: [UInt8], at now: UInt64) -> [UInt8]? {
+    guard let client = NetAddress(client) else { return nil }
+    let cookie = keys().current.withPacketBytes {
+      TcpFastOpenCookie.issue(client: client, at: now, lifetime: lifetime, key: $0)
+    }
+    guard let cookie else { return nil }
+    var bytes = [UInt8](repeating: 0, count: TcpFastOpenCookie.byteCount)
+    bytes.withUnsafeMutableBytes {
+      var writer = PacketWriter($0)
+      _ = cookie.write(to: &writer)
+    }
+    return bytes
+  }
+
+  public func valid(_ cookie: [UInt8], client: [UInt8], at now: UInt64) -> Bool {
+    guard let client = NetAddress(client), let cookie = cookie.withPacketBytes({ TcpFastOpenCookie($0) })
+    else { return false }
+    let all = keys()
+    return all.current.withPacketBytes { current in
+      guard let previous = all.previous else {
+        return cookie.valid(client: client, at: now, current: current, previous: nil)
+      }
+      return previous.withPacketBytes {
+        cookie.valid(client: client, at: now, current: current, previous: $0)
+      }
+    }
+  }
+}

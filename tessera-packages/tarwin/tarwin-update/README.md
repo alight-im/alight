@@ -16,9 +16,13 @@ is a generic protocol.
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |
 | `Sources/TarwinUpdate/SoftReboot.swift` | §29.3: the soft-reboot sequence and its boot information block. |
+| `Sources/TarwinUpdate/SoftRebootMemory.swift` | §29.3 steps 2 and 3: the layout of the memory reserved for soft reboot, the next kernel's memory map and the composed handoff. |
+| `Sources/TarwinUpdate/SoftRebootJump.swift` | §29.3 step 3: the trampoline's arguments per ISA and the x64 identity root it switches to. |
+| `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, and the routine that copies it to its page. |
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
+| `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads, verifies, measures and enters the kernel of a boot set, which checks how it was entered. |
 
 Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift` and `SoftReboot.swift`.
@@ -38,3 +42,9 @@ nice -n 10 swift run -j 2 -c release tarwin-update-bench
 The library also compiles freestanding for the three reference ISAs with the
 flags of `../conformance/check-embedded.sh` (Embedded Swift, `-no-allocations`),
 after `KCore` and `TarwinBoot`.
+
+`tests/SoftRebootProbe/run.sh [aarch64] [x64] [rv64]` builds both kernels as
+kernel code and runs the soft reboot under QEMU (needs `clang`, `ld.lld`,
+`llvm-objcopy` and the QEMU system emulators on `PATH`). Its TPM and slot
+variable are models in machine memory, its boot set is a probe container and
+its interval ends when the new kernel has accepted the handoff (UP-022).

@@ -31,7 +31,12 @@ func guestCapturesPassTheAdapterParserAndTheControllerCheckers() throws {
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: root) }
 
-  for arch in ["aarch64", "x64", "rv64"] {
+  // The machines that ran: all three unless the plan's cases exist on fewer.
+  let ran = try String(contentsOf: directory.appendingPathComponent("archs.txt"), encoding: .utf8)
+    .split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+  let accepted = ["aarch64", "x64", "rv64"]
+  try #require(!ran.isEmpty && ran.allSatisfy { accepted.contains($0) })
+  for arch in ran {
     let serialLog = try Data(contentsOf: directory.appendingPathComponent(arch + ".serial.log"))
     let transcript = try #require(
       parseQemuSuiteTranscript(
