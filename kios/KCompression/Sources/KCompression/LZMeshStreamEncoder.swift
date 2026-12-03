@@ -124,11 +124,42 @@ struct LZMeshLaneWriter {
         if byte + 8 > lanes[lane].count {
             lanes[lane].append(contentsOf: [UInt8](repeating: 0, count: byte + 64 - lanes[lane].count))
         }
-        var low: UInt64 = 0
-        for index in 0..<4 { low |= UInt64(lanes[lane][byte + index]) << UInt64(8 * index) }
-        let word = (value << shift) &+ (low & ((1 << shift) - 1))
-        for index in 0..<8 { lanes[lane][byte + index] = UInt8(truncatingIfNeeded: word >> UInt64(8 * index)) }
+        lanes[lane].withUnsafeMutableBytes { bytes in
+            let word = (value << shift) &+ (UInt64(bytes[byte]) & ((1 << shift) - 1))
+            bytes.storeBytes(of: word.littleEndian, toByteOffset: byte, as: UInt64.self)
+        }
         positions[lane] = position + advance
+    }
+
+    /// Writes the code of every byte of `data`, byte i to lane i mod 8, as `write` would one at a
+    /// time. `codes` holds (length << 12) | code per byte value, lengths at most 15. Lanes do not
+    /// share bytes, so each lane is written in one pass.
+    private mutating func writeCodes(of data: [UInt8], with codes: [UInt32]) {
+        data.withUnsafeBufferPointer { symbols in
+            codes.withUnsafeBufferPointer { codes in
+                for lane in 0..<Swift.min(8, symbols.count) {
+                    var position = positions[lane]
+                    let entries = (symbols.count - lane + 7) >> 3
+                    let needed = (position + 15 * entries) >> 3 + 8
+                    if needed > lanes[lane].count {
+                        lanes[lane].append(contentsOf: [UInt8](repeating: 0, count: needed + 64 - lanes[lane].count))
+                    }
+                    lanes[lane].withUnsafeMutableBytes { bytes in
+                        var index = lane
+                        while index < symbols.count {
+                            let entry = codes[Int(symbols[index])]
+                            let byte = position >> 3
+                            let shift = UInt64(position & 7)
+                            let word = (UInt64(entry) << shift) &+ (UInt64(bytes[byte]) & ((1 << shift) - 1))
+                            bytes.storeBytes(of: word.littleEndian, toByteOffset: byte, as: UInt64.self)
+                            position += Int(entry >> 12)
+                            index += 8
+                        }
+                    }
+                    positions[lane] = position
+                }
+            }
+        }
     }
 
     mutating func rewind(to saved: [Int]) {
@@ -206,14 +237,8 @@ struct LZMeshLaneWriter {
             rewind(to: saved)
             return (0, data)
         }
-        for (index, value) in packed.enumerated() {
-            let entry = preCodes[Int(value)]
-            write(lane: index & 7, value: UInt64(entry), advance: Int(entry >> 12))
-        }
-        for (index, byte) in data.enumerated() {
-            let entry = codes[Int(byte)]
-            write(lane: index & 7, value: UInt64(entry), advance: Int(entry >> 12))
-        }
+        writeCodes(of: packed, with: preCodes)
+        writeCodes(of: data, with: codes)
         if totalBits - before >= data.count * 8 {
             rewind(to: saved)
             return (0, data)

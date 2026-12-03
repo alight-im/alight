@@ -80,7 +80,11 @@ struct LZMeshEncoder {
 
     // MARK: source access
 
+    /// The eight bytes at `position`, little-endian; bytes past the input read as zero.
     private func load64(_ position: Int) -> UInt64 {
+        if position + 8 <= count {
+            return UInt64(littleEndian: UnsafeRawPointer(source + position).loadUnaligned(as: UInt64.self))
+        }
         var value: UInt64 = 0
         for index in 0..<8 where position + index < count {
             value |= UInt64(source[position + index]) << UInt64(8 * index)
@@ -96,9 +100,13 @@ struct LZMeshEncoder {
     private func extend(_ a: Int, _ b: Int, from start: Int) -> Int {
         var length = start
         let remaining = count - a
+        // Both words lie inside the input: b is before a, and a + length + 8 <= count.
+        let base = UnsafeRawPointer(source)
         while length + 8 <= remaining {
-            let difference = load64(a + length) ^ load64(b + length)
-            if difference != 0 { return length + difference.trailingZeroBitCount / 8 }
+            let difference =
+                base.loadUnaligned(fromByteOffset: a + length, as: UInt64.self)
+                ^ base.loadUnaligned(fromByteOffset: b + length, as: UInt64.self)
+            if difference != 0 { return length + UInt64(littleEndian: difference).trailingZeroBitCount >> 3 }
             length += 8
         }
         while length < remaining, source[a + length] == source[b + length] { length += 1 }
@@ -254,13 +262,16 @@ struct LZMeshEncoder {
         if (load64(c7) ^ value) & 0x00ff_ffff_ffff_ffff == 0 {
             return (extend(position, c7, from: 7), position - c7)
         }
-        for (candidate, mask, start) in [(c5, UInt64(0xff_ffff_ffff), 5), (c3, UInt64(0xff_ffff), 3)]
-        where (load64(candidate) ^ value) & mask == 0 {
-            let length = extend(position, candidate, from: start)
-            let distance = position - candidate
-            return distance < Self.maximumDistance[min(length, 6)] ? (length, distance) : (0, distance)
-        }
+        if (load64(c5) ^ value) & 0xff_ffff_ffff == 0 { return shortCandidate(position, c5, from: 5) }
+        if (load64(c3) ^ value) & 0xff_ffff == 0 { return shortCandidate(position, c3, from: 3) }
         return (0, 0)
+    }
+
+    /// A 5- or 3-byte hash candidate, whose match counts only within the distance its length allows.
+    private func shortCandidate(_ position: Int, _ candidate: Int, from start: Int) -> (length: Int, distance: Int) {
+        let length = extend(position, candidate, from: start)
+        let distance = position - candidate
+        return distance < Self.maximumDistance[min(length, 6)] ? (length, distance) : (0, distance)
     }
 
     private func recentMatch(_ position: Int, allRecent: Bool) -> (length: Int, code: Int) {
