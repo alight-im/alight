@@ -617,12 +617,10 @@ public struct MpPipe {
       // a wire violation the plane tolerates by position, never by count.
       let length = min(bytes.count, payloadLength)
       var emitted: [UInt8] = []
-      var copy = plane
-      let completed = copy.receive(
+      let completed = plane.receive(
         dsn: event.dsn, payload: bytes.prefix(length)[...], dataFin: event.fin,
         capacity: 1 << 20
       ) { emitted.append(contentsOf: $0) }
-      plane = copy
       readable.append(contentsOf: emitted)
       if completed { finDelivered = true }
     }

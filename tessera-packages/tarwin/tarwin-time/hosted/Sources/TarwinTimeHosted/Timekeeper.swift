@@ -136,6 +136,49 @@ public final class HostedTimekeeper: @unchecked Sendable {
     return resumed ? sleptNS : nil
   }
 
+  /// One system sleep that the kernel's timers decide the end of (Tarwin.md
+  /// section 17.2 rule 2). `timers` folds every timer queue and every table
+  /// of timer objects into what they owe the sleep, with the clocks held so
+  /// no UTC step falls between the fold and the alarm. The sleep is entered
+  /// only when no table refuses it and no wake is already owed; `park`
+  /// receives the counter value the machine's wake alarm is to be armed
+  /// with, nil when no timer needs the system woken. `afterWake` is where
+  /// the tables of timer objects are told the nanoseconds slept.
+  ///
+  /// The caller serializes this with arming, as sleep admission does: the
+  /// other CPUs are parked.
+  public func sleep(
+    authorizedBy resource: UInt64,
+    timers: (inout SystemSleepTimers, SystemClocks, UInt64, SystemTime) -> Void,
+    park: (_ wakeAlarm: UInt64?) -> Void,
+    afterWake: (SystemClocks, UInt64) -> Void = { _, _ in }
+  ) -> HostedTimedSleep {
+    let planned = withClocks { clocks, counter -> Result<UInt64?, HostedTimedSleep> in
+      guard let now = clocks.read(counter: counter) else { return .failure(.wakeUnavailable) }
+      var owed = SystemSleepTimers()
+      timers(&owed, clocks, counter, now)
+      guard owed.admission == .admissible else { return .failure(.monotonicWakeSource) }
+      switch owed.wake {
+      case .none: return .success(nil)
+      case .unavailable: return .failure(.wakeUnavailable)
+      case .atBoot(let instant):
+        guard instant > now.boot else { return .failure(.wakeOwed) }
+        guard let alarm = clocks.compareValue(forBoot: instant, counter: counter) else {
+          return .failure(.wakeUnavailable)
+        }
+        return .success(alarm)
+      }
+    }
+    switch planned {
+    case nil: return .wakeUnavailable
+    case .failure(let refusal): return refusal
+    case .success(let alarm):
+      guard let slept = sleep(authorizedBy: resource, park: { park(alarm) }, afterWake: afterWake)
+      else { return .refused }
+      return .slept(slept)
+    }
+  }
+
   // MARK: The counter's epoch on every CPU
 
   /// The ticks a peer's answer may take and still be evidence.
@@ -168,4 +211,19 @@ public final class HostedTimekeeper: @unchecked Sendable {
   public func answerCounterCheck(waiting: () -> Bool) -> Bool {
     exchange.answerCheck(counter: { self.counter() }, waiting: waiting)
   }
+}
+
+/// How a sleep the timers were asked about ended, or why it was not entered.
+public enum HostedTimedSleep: Equatable, Sendable, Error {
+  /// Slept this many nanoseconds.
+  case slept(UInt64)
+  /// A wake source on the Monotonic clock is armed: its clock would stop
+  /// for the sleep, so no alarm can carry it.
+  case monotonicWakeSource
+  /// A wake source's window has already ended: it fires first.
+  case wakeOwed
+  /// A wake source's instant cannot be put on the wake alarm.
+  case wakeUnavailable
+  /// Not the `Power` resource, or the clocks are already stopped.
+  case refused
 }

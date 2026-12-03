@@ -2248,3 +2248,169 @@ public final class NdRuntime {
     return found
   }
 }
+
+// MARK: - MPTCP data planes (growing forms of MptcpData.swift)
+
+/// `MpSendStream` owning its ring and words, both growing as needed, over
+/// collections. The unfreed bytes are kept in one piece, so a chunk is
+/// bounded only by its limit.
+public struct MpSendPlane {
+  private var core: MpSendStream
+  private var ring: [UInt8]
+  private var words: [UInt64]
+  public init(idsn: UInt64) {
+    core = MpSendStream(idsn: idsn, capacity: 256, maxChunks: 8)!
+    ring = [UInt8](repeating: 0, count: 256)
+    words = [UInt64](repeating: 0, count: MpSendStream.storageWords(maxChunks: 8)!)
+  }
+  var base: UInt64 { core.base }
+  /// Unfreed connection-level payload bytes.
+  public var bufferedBytes: Int { core.bufferedBytes }
+
+  private mutating func withStorage<R>(
+    _ body: (inout MpSendStream, UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> R
+  ) -> R {
+    var core = self.core
+    var ring: [UInt8] = []
+    var words: [UInt64] = []
+    swap(&ring, &self.ring)
+    swap(&words, &self.words)
+    let result = ring.withUnsafeMutableBytes { bytes in
+      words.withUnsafeMutableBufferPointer { body(&core, bytes, $0) }
+    }
+    swap(&ring, &self.ring)
+    swap(&words, &self.words)
+    self.core = core
+    return result
+  }
+  /// Move to storage of at least these sizes.
+  private mutating func grow(capacity: Int, maxChunks: Int) {
+    var newRing = [UInt8](repeating: 0, count: capacity)
+    var newWords = [UInt64](repeating: 0, count: MpSendStream.storageWords(maxChunks: maxChunks)!)
+    let moved = withStorage { core, ring, words in
+      newRing.withUnsafeMutableBytes { bytes in
+        newWords.withUnsafeMutableBufferPointer {
+          core.move(from: ring, words, into: bytes, $0, capacity: capacity, maxChunks: maxChunks)
+        }
+      }
+    }
+    precondition(moved, "a larger send plane holds the smaller one's data")
+    ring = newRing
+    words = newWords
+  }
+  /// Append connection-level data. Nothing may be written after the fin.
+  public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
+    let bytes = Array(data)
+    if bytes.count > core.linearRoom {
+      var capacity = core.capacity
+      while capacity < 2 * (core.bufferedBytes + bytes.count) { capacity *= 2 }
+      grow(capacity: capacity, maxChunks: core.maxChunks)
+    }
+    return withStorage { core, ring, words in
+      bytes.withPacketBytes { core.write($0, ring: ring, words: words) }
+    }
+  }
+  public mutating func writeFin() -> Bool { core.writeFin() }
+  public mutating func schedule(subflow: UInt64, limit: Int, allowFinOnPayload: Bool = true)
+    -> (MpMapping, ArraySlice<UInt8>)?
+  {
+    if core.issuedChunks == core.maxChunks {
+      grow(capacity: core.capacity, maxChunks: 2 * core.maxChunks)
+    }
+    return withStorage { core, ring, words in
+      core.schedule(
+        subflow: subflow, limit: limit, allowFinOnPayload: allowFinOnPayload, ring: ring,
+        words: words
+      ).map { mapping, payload in (mapping, (0..<payload.count).map { payload[$0] }[...]) }
+    }
+  }
+  func canShortenUnsent(_ mapping: MpMapping, to limit: Int) -> Bool {
+    words.withUnsafeBufferPointer {
+      // Invariant: the query only reads the words.
+      core.canShortenUnsent(mapping, to: limit, words: UnsafeMutableBufferPointer(mutating: $0))
+    }
+  }
+  mutating func shortenUnsent(_ mapping: MpMapping, to limit: Int) -> MpMapping? {
+    withStorage { core, _, words in core.shortenUnsent(mapping, to: limit, words: words) }
+  }
+  /// Record subflow-level acknowledgment of one issued chunk; its payload
+  /// bytes the first time.
+  @discardableResult
+  public mutating func chunkSubflowAcknowledged(dsn: UInt64, subflow: UInt64) -> Int? {
+    withStorage { core, _, words in
+      core.chunkSubflowAcknowledged(dsn: dsn, subflow: subflow, words: words)
+    }
+  }
+  @discardableResult
+  public mutating func dataAck(_ value: UInt64) -> Bool {
+    withStorage { core, _, words in core.dataAck(value, words: words) }
+  }
+  public mutating func subflowFailed(_ subflow: UInt64) {
+    withStorage { core, _, words in core.subflowFailed(subflow, words: words) }
+  }
+  public var unacknowledgedTip: UInt64? { core.unacknowledgedTip }
+  public var nextDataSequence: UInt64 { core.nextDataSequence }
+  public mutating func beginInfiniteFallback() {
+    withStorage { core, _, words in core.beginInfiniteFallback(words: words) }
+  }
+}
+
+/// `MpReceiveStream` owning its ring and runs, over array slices. The ring
+/// is made when payload first arrives out of order, as large as the
+/// largest `capacity` given so far.
+public struct MpReceivePlane {
+  private var core: MpReceiveStream
+  private var ring: [UInt8] = []
+  private var runs: [UInt64]
+  public init(idsn: UInt64) {
+    core = MpReceiveStream(idsn: idsn, capacity: 0, maxRuns: 32)!
+    runs = [UInt64](repeating: 0, count: 32)
+  }
+  var tip: UInt64 { core.tip }
+  var finReceived: Bool { core.finReceived }
+  /// The cumulative data acknowledgment for the next outgoing DSS option.
+  public var dataAck: UInt64 { core.dataAck }
+
+  private mutating func withStorage<R>(
+    _ body: (inout MpReceiveStream, UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> R
+  ) -> R {
+    var core = self.core
+    var ring: [UInt8] = []
+    var runs: [UInt64] = []
+    swap(&ring, &self.ring)
+    swap(&runs, &self.runs)
+    let result = ring.withUnsafeMutableBytes { bytes in
+      runs.withUnsafeMutableBufferPointer { body(&core, bytes, $0) }
+    }
+    swap(&ring, &self.ring)
+    swap(&runs, &self.runs)
+    self.core = core
+    return result
+  }
+  mutating func discardHeld(from position: UInt64) {
+    withStorage { core, _, runs in core.discardHeld(from: position, runs: runs) }
+  }
+  /// Ingest one mapping; true when this call completes the DATA_FIN.
+  @discardableResult
+  public mutating func receive(
+    dsn: UInt64, payload: ArraySlice<UInt8>, dataFin: Bool, capacity: Int,
+    emit: (ArraySlice<UInt8>) -> Void
+  ) -> Bool {
+    if capacity > core.capacity, Int64(bitPattern: dsn &- core.tip) > 0 {
+      var newRing = [UInt8](repeating: 0, count: capacity)
+      let moved = withStorage { core, ring, runs in
+        newRing.withUnsafeMutableBytes {
+          core.move(from: ring, into: $0, capacity: capacity, runs: runs)
+        }
+      }
+      if moved { ring = newRing }
+    }
+    return withStorage { core, ring, runs in
+      payload.withUnsafeBytes {
+        core.receive(
+          dsn: dsn, payload: PacketBytes($0), dataFin: dataFin, ring: ring, runs: runs
+        ) { piece in emit((0..<piece.count).map { piece[$0] }[...]) }
+      }
+    }
+  }
+}
