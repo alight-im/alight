@@ -14,8 +14,8 @@ extension UpdateFuzz {
     let stagingBase: UnsafeMutableRawPointer
     let stagingCount: Int
     var chunk = 0
-    var held = [UInt64](repeating: 0, count: 4)
-    var reads = [Int](repeating: 0, count: 4)
+    var held = [UInt64](repeating: 0, count: 5)
+    var reads = [Int](repeating: 0, count: 5)
     var lied: TrainArtifact?
     var stalled: (artifact: TrainArtifact, offset: UInt64)?
     var failures: Set<String> = []
@@ -29,7 +29,7 @@ extension UpdateFuzz {
 
     func beginStep(chunk: Int) {
       self.chunk = chunk
-      reads = [Int](repeating: 0, count: 4)
+      reads = [Int](repeating: 0, count: 5)
       lied = nil
       stalled = nil
     }
@@ -80,33 +80,36 @@ extension UpdateFuzz {
     func forget(_ refusal: TrainDownloadRefusal) {
       switch refusal {
       case .truncated(let artifact), .corrupt(let artifact), .transportFault(let artifact):
-        if artifact == .bootSet || artifact == .delta {
+        // A refused artifact is fetched again; the ones before it are kept.
+        if artifact == .bootSet || artifact == .bootSetSignature || artifact == .delta {
           held[Int(artifact.rawValue)] = 0
-          if artifact == .bootSet { held[3] = 0 }
           return
         }
         fallthrough
       default:
-        held = [UInt64](repeating: 0, count: 4)
+        held = [UInt64](repeating: 0, count: 5)
       }
     }
   }
 
   static func downloadCase(_ bytes: inout FuzzBytes) -> FuzzEvaluation {
     let fixture = small
-    let tamper = bytes.u8() % 13
+    let tamper = bytes.u8() % 16
     let aim = word(&bytes)
     let selector = bytes.u8() & 0x38
     let chunkByte = bytes.u8()
     let script = bytes.rest()
 
     var run = running(selector, start: 1, count: 3)
-    let signed = fixture.manifest(flags: 1, window: window(start: 1, count: 3))
+    let signed = fixture.manifest(
+      flags: 1, window: window(start: 1, count: 3), slot: run.slot ^ 1)
     var manifest = signed
     var signature = UpdateFuzz.signature
     var bootSet = fixture.bootSet
+    var bootSignature = fixture.bootSignature
     var delta = fixture.delta
-    var room = 512 + 8192 + bootSet.count + delta.count + Int(chunkByte >> 6) * 100
+    var room =
+      512 + 8192 + bootSet.count + bootSignature.count + delta.count + Int(chunkByte >> 6) * 100
     // What the first undisturbed attempt must end with.
     var expected: TrainDownloadStep = .complete
     switch tamper {
@@ -144,11 +147,21 @@ extension UpdateFuzz {
       expected = .refused(.manifestSignature)
     case 12:
       room = Int(aim % UInt64(512 + 8192 + 1))
+    case 13:
+      bootSignature[Int(aim % UInt64(bootSignature.count))] ^= 0x02
+      expected = .refused(.corrupt(.bootSetSignature))
+    case 14:
+      bootSignature.removeLast(1 + Int(aim % UInt64(bootSignature.count)))
+      expected = .refused(.truncated(.bootSetSignature))
+    case 15:
+      // The other slot's manifest, signed like this slot's.
+      manifest = fixture.manifest(flags: 1, window: window(start: 1, count: 3), slot: run.slot)
+      expected = .refused(.wrongSlot)
     default: break
     }
     let authority = Authority(
-      signed: signed, signature: UpdateFuzz.signature, bootSet: fixture.bootSet, claims: nil,
-      floor: 0)
+      signed: tamper == 15 ? manifest : signed, signature: UpdateFuzz.signature, bootSet: fixture.bootSet,
+      bootSignature: fixture.bootSignature, claims: nil, floor: 0)
     var result = FuzzEvaluation(outcome: "download:pending")
     guard let system = runningSystem(run) else { return result }
 
@@ -166,7 +179,7 @@ extension UpdateFuzz {
         return
       }
       let transport = Transport(
-        artifacts: [manifest, signature, bootSet, delta], script: script, staging: staging)
+        artifacts: [manifest, signature, bootSet, delta, bootSignature], script: script, staging: staging)
       var carrier = transport
       var last: TrainDownloadStep?
       var steps = 0
@@ -196,9 +209,9 @@ extension UpdateFuzz {
           transport.forget(refusal)
           switch refusal {
           case .manifestSignature, .manifestMalformed:
-            result.require(transport.reads[2] + transport.reads[3] == 0, "unsigned-manifest-followed")
-          case .stagingTooSmall, .trainNotNewer:
-            result.require(transport.reads[2] + transport.reads[3] == 0, "oversized-train-downloaded")
+            result.require(transport.reads[2] + transport.reads[3] + transport.reads[4] == 0, "unsigned-manifest-followed")
+          case .stagingTooSmall, .trainNotNewer, .wrongSlot:
+            result.require(transport.reads[2] + transport.reads[3] + transport.reads[4] == 0, "oversized-train-downloaded")
           default: break
           }
         }
@@ -207,6 +220,7 @@ extension UpdateFuzz {
             download.isComplete && Array(download.staged(.manifest)) == signed
             && Array(download.staged(.signature)) == UpdateFuzz.signature
             && Array(download.staged(.bootSet)) == fixture.bootSet
+            && Array(download.staged(.bootSetSignature)) == fixture.bootSignature
             && Array(download.staged(.delta)) == fixture.delta
           result.require(same, "download-complete-with-wrong-bytes")
           break
@@ -242,7 +256,7 @@ extension UpdateFuzz {
     out.append([4, 0, 0, 0, 63, 0xff, 0xff, 0xff, 0x58])
     out.append([4, 0, 0, 0, 63, 0xff, 0x49])
     out.append([4, 0, 0, 0, 63, 0xff, 0xff, 0xff, 0x79, 0x40])
-    for tamper: UInt8 in 1...12 {
+    for tamper: UInt8 in 1...15 {
       out.append([4, tamper, 9, 0, 63])
       out.append([4, tamper, 0x41, 0x30, 0, 5, 0x10, 0x40, 0x3f])
     }

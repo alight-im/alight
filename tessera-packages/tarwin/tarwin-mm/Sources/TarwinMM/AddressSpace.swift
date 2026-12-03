@@ -1480,7 +1480,7 @@ public struct UserAddressSpace: ~Copyable {
   /// returned mapping base, rather than the lower guard, is aligned.
   public borrowing func firstFit(
     size: UInt64, floor: UInt64, guardBefore: UInt64 = 0, guardAfter: UInt64 = 0,
-    alignment: UInt64? = nil
+    alignment: UInt64? = nil, ceiling: UInt64 = .max
   ) -> UInt64? {
     let (sizeWithBefore, beforeOverflow) = size.addingReportingOverflow(guardBefore)
     let (guardedSize, afterOverflow) = sizeWithBefore.addingReportingOverflow(guardAfter)
@@ -1502,6 +1502,7 @@ public struct UserAddressSpace: ~Copyable {
     }
     guard var candidate = alignedCandidate(floor) else { return nil }
     while validExtent(candidate, length: guardedSize)
+      && guardedSize <= ceiling && candidate <= ceiling - guardedSize
       && userRegion(candidate, length: guardedSize, pageSize: pageSize, userBits: userBits) != 0
     {
       var blocked = false

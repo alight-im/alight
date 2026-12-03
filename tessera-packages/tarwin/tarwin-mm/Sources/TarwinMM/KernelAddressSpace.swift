@@ -279,16 +279,33 @@ public struct KernelAddressLayout: ~Copyable {
 }
 
 
-/// Architecture block size used for the kernel's non-executable direct map.
-/// §13.2 names 64 GiB direct-map blocks on aarch64 and 1 GiB blocks on x64
-/// and rv64. The direct map does not use smaller or mixed translations:
+/// The block the kernel's non-executable direct map is built from. §13.2:
+/// on aarch64 with the 16 KiB granule the direct map uses 32 MiB blocks, and
+/// 64 GiB blocks where FEAT_LPA2 is in use (the granule has no 64 GiB block
+/// without it); x64 and rv64 use 1 GiB blocks. This is the largest block of
+/// the translation mode. The direct map does not use base pages:
 /// fragmentation of physical memory is represented by skipping empty aligned
-/// blocks, never by weakening the block size.
-public func kernelDirectMapBlockLength(_ architecture: MemoryArchitecture) -> UInt64 {
+/// blocks. Passing the LPA2 flag for another ISA is invalid evidence and
+/// yields 0, which no block matches.
+public func kernelDirectMapBlockLength(
+  _ architecture: MemoryArchitecture, aarch64LPA2: Bool = false
+) -> UInt64 {
   switch architecture {
-  case .aarch64: return UInt64(1) << 36
-  case .x64, .rv64: return UInt64(1) << 30
+  case .aarch64: return aarch64LPA2 ? UInt64(1) << 36 : UInt64(1) << 25
+  case .x64, .rv64: return aarch64LPA2 ? 0 : UInt64(1) << 30
   }
+}
+
+/// Whether a direct-map block of `length` exists in the translation mode.
+/// With FEAT_LPA2 an aarch64 direct map holds 64 GiB blocks and, for memory
+/// that fills no 64 GiB block, the 32 MiB blocks it has without the feature.
+public func kernelDirectMapBlockLengthPermitted(
+  _ architecture: MemoryArchitecture, length: UInt64, aarch64LPA2: Bool = false
+) -> Bool {
+  let largest = kernelDirectMapBlockLength(architecture, aarch64LPA2: aarch64LPA2)
+  guard largest != 0, length != 0 else { return false }
+  if length == largest { return true }
+  return architecture == .aarch64 && aarch64LPA2 && length == UInt64(1) << 25
 }
 
 public struct KernelDirectMapBlock: Equatable, Sendable {
@@ -319,7 +336,7 @@ private func directMapRequiredKind(_ kind: PhysicalMemoryMapKind) -> Bool {
 /// Validate the physical half of the §13.14 direct map before architecture
 /// code publishes it. Every memory-map byte the kernel may own or consume is
 /// covered by an aligned whole direct-map block. Blocks are sorted, disjoint,
-/// exactly the architecture's large-block size and inside the §32 physical
+/// of a block size the translation mode has and inside the §32 physical
 /// limit. Empty aligned blocks may be absent, but a block that contributes no
 /// required byte is rejected: the direct map is complete for physical memory,
 /// not an executable or speculative alias of unrelated address space.
@@ -329,15 +346,16 @@ private func directMapRequiredKind(_ kind: PhysicalMemoryMapKind) -> Bool {
 public func validKernelDirectMapBlocks(
   entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>,
   blocks: UnsafeBufferPointer<KernelDirectMapBlock>,
-  architecture: MemoryArchitecture
+  architecture: MemoryArchitecture, aarch64LPA2: Bool = false
 ) -> Bool {
   guard validPhysicalMemoryMap(entries) else { return false }
-  let blockLength = kernelDirectMapBlockLength(architecture)
   var previousEnd: UInt64 = 0
   for index in blocks.indices {
     let block = blocks[index]
-    guard block.length == blockLength,
-      alignedTo(block.physicalBase, alignment: blockLength),
+    guard
+      kernelDirectMapBlockLengthPermitted(
+        architecture, length: block.length, aarch64LPA2: aarch64LPA2),
+      alignedTo(block.physicalBase, alignment: block.length),
       validExtent(block.physicalBase, length: block.length),
       block.physicalBase + block.length <= physicalMemoryAddressLimit
     else { return false }

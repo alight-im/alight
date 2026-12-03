@@ -167,17 +167,19 @@ extension UpdateFuzz {
     (0, 4), (4, 1), (5, 1), (6, 2), (8, 1), (9, 1), (10, 1), (11, 1), (12, 1), (13, 1), (14, 1),
     (15, 1), (16, 8), (24, 8), (32, 8), (56, 8), (64, 8), (96, 8), (128, 8), (136, 8), (160, 8),
     (184, 8), (192, 8), (200, 8), (224, 8), (232, 1), (233, 1), (234, 1), (235, 3), (238, 3),
-    (385, 3), (388, 1), (400, 8), (511, 1),
+    (385, 3), (388, 4), (392, 8), (416, 8), (424, 1), (440, 8), (511, 1),
   ]
 
   static func manifest(
     flags: UInt8, window: [Train], securityVersion: UInt64, bootSetSize: UInt64,
     bootSetDigest: [UInt8], kernel: [UInt8], table: [UInt8], base: [UInt8], target: [UInt8],
-    deltaSize: UInt64, deltaDigest: [UInt8]
+    deltaSize: UInt64, deltaDigest: [UInt8], bootSignatureSize: UInt64,
+    bootSignatureDigest: [UInt8], slot: UInt8
   ) -> [UInt8] {
     var out = [UInt8](repeating: 0, count: 512)
     out.replaceSubrange(0..<4, with: [0x54, 0x54, 0x52, 0x4e])
-    out[4] = 1
+    out[4] = 3
+    out[15] = slot
     out[5] = flags
     if let current = window.last {
       out[8] = current.year
@@ -205,6 +207,8 @@ extension UpdateFuzz {
       out[233 + 3 * index] = train.month
       out[234 + 3 * index] = train.week
     }
+    put(&out, bootSignatureSize, at: 388, width: 4)
+    out.replaceSubrange(392..<424, with: bootSignatureDigest)
     return out
   }
 
@@ -214,9 +218,10 @@ extension UpdateFuzz {
   /// that must be taken.
   static func manifestRule(_ m: [UInt8]) -> String? {
     guard m.count == 512 else { return "length" }
-    guard Array(m[0..<4]) == [0x54, 0x54, 0x52, 0x4e], m[4] == 1 else { return "header" }
+    guard Array(m[0..<4]) == [0x54, 0x54, 0x52, 0x4e], m[4] == 3 else { return "header" }
     guard m[5] & 0xf8 == 0 else { return "flags" }
-    guard m[6] == 0, m[7] == 0, m[15] == 0, zero(m, 388..<512) else { return "reserved" }
+    guard m[6] == 0, m[7] == 0, zero(m, 424..<512) else { return "reserved" }
+    guard m[15] <= 1 else { return "slot" }
     guard trainValid(manifestTrain(m, 8)) else { return "train" }
     let count = Int(m[11])
     guard (1...52).contains(count) else { return "window" }
@@ -241,8 +246,9 @@ extension UpdateFuzz {
     }
     // Sizes and digests are never empty, a delta holds at least its header,
     // and it changes the snapshot it names.
-    guard little(m, 24, 8) != 0, little(m, 192, 8) >= 96 else { return "inconsistent" }
-    for at in [32, 64, 96, 160, 200] where zero(m, at..<(at + 32)) { return "inconsistent" }
+    guard little(m, 24, 8) != 0, little(m, 192, 8) >= 96, little(m, 388, 4) != 0
+    else { return "inconsistent" }
+    for at in [32, 64, 96, 160, 200, 392] where zero(m, at..<(at + 32)) { return "inconsistent" }
     guard Array(m[128..<160]) != Array(m[160..<192]) else { return "inconsistent" }
     return nil
   }
