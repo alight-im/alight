@@ -4286,9 +4286,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
     LibTessera's versioning."): `tarwin-update/Sources/TarwinUpdate/Versioning.swift:316`
     and `:325` hold the version comparison; `tessera/roadmap/16-libtessera.md`
-    has no hypervisor domain and `libtessera` has no hypervisor surface,
-    so tvmm reaches the calls through its own `NativeHypervisor` and
-    decision HV-015's train-private numbers. Open question 22.
+    has no hypervisor domain. `libtessera/Sources/LibTesseraNative/Hypervisor.swift`
+    now has the domain (one typed method per §23.3 operation, typed exits,
+    chunked dirty log; LT-025 to LT-028), run against `TarwinHVCalls` in
+    `libtessera/Tests/LibTesseraNativeTests/HypervisorKernelTests.swift`.
+    **Gap:** tvmm still reaches the calls through its own
+    `NativeHypervisor`, not through the domain, and the points of open
+    question 22 (guest exceptions, dirty ring, further register sets)
+    have no call for the domain to offer.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -6117,6 +6122,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   architecture packages' copy routines (`TarwinUserCopy`), following
   `tarwin-syscall/tests/UserTrapProbe`, whose boot code no longer carries
   accessors of its own.
+- The hypervisor domain (§33 rule 5): `libtessera/Sources/LibTesseraNative/Hypervisor.swift`
+  has one typed method per operation of §23.3 over HV-015's numbers and
+  word layouts, a strictly decoded `VirtualCpuExit`, the dirty log read in
+  64-word pieces into the caller's bitmap, and `virtualCpuComplete`
+  (LT-025 to LT-028). `Tests/LibTesseraNativeTests/HypervisorKernelTests.swift`
+  runs it on the three calling conventions through the kernel's
+  `VirtualMachineCalls` and `IntegerRegisterCalls`, handle table, exit
+  wire, register banks, exit completion and idle-aware run; the guest and
+  stage two are a script (host evidence only, no hardware entry).
+  `tvmm` does not use it yet.
 - Gaps: on a target only the calls of the target probe have been made
   through this surface (handles, events, object waits and properties,
   wait-on-address, channels, plain ports, log, time, system information),

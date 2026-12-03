@@ -336,4 +336,64 @@ do {
   }
 }
 
+// The hypervisor domain (section 23.3). The gate stands in for the kernel
+// by writing what it would: an exit record, and one dirty bit per word.
+// What is measured is the library's own cost per exit, and that a dirty log
+// costs the same per page however long the range is.
+struct HypervisorBenchGate: NativeGate {
+  let isa = CallISA.aarch64
+  var entries: UInt64 = 0
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    entries &+= 1
+    if number == TarwinCall.virtualCpuRun {
+      let record = UnsafeMutablePointer<UInt64>(bitPattern: UInt(registers[1]))!
+      for index in 0..<VirtualCpuExit.wordCount { record[index] = 0 }
+      record[0] = VirtualCpuExit.Reason.mmio.rawValue.littleEndian
+      record[1] = (0x0900_0000 &+ entries & 0xFF8).littleEndian
+      record[2] = UInt64(8).littleEndian
+      record[5] = (entries & 15).littleEndian
+    } else if number == TarwinCall.virtualMachineDirtyLog {
+      let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(registers[3]))!
+      for index in 0..<Int(registers[4]) { words[index] = (UInt64(1) << (entries & 63)).littleEndian }
+    }
+    return CallResult(first: 1)
+  }
+}
+
+do {
+  var hypervisor = LibTessera(gate: HypervisorBenchGate())
+  var seen: UInt64 = 0
+  measure("vCPU run + exit decode (MMIO load)", iterations: iterations) { _ in
+    if let exit = try? hypervisor.virtualCpuRun(Handle(raw: 5)) { seen &+= exit.address }
+  }
+  measure("vCPU exit completion", iterations: iterations) { i in
+    try? hypervisor.virtualCpuComplete(Handle(raw: 5), value: UInt64(i))
+  }
+  measure("interrupt injection (message)", iterations: iterations) { i in
+    try? hypervisor.virtualMachineInjectInterrupt(Handle(raw: 4), .message(0xFEE0_0000, UInt64(i), 0))
+  }
+  // 16 MiB, 1 GiB and 64 GiB of guest memory in 4 KiB pages.
+  for pages in [4096, 262_144, 16_777_216] {
+    var bitmap = [UInt64](repeating: 0, count: pages / 64)
+    let rounds = max(4, 40_000_000 / pages)
+    let clock = ContinuousClock()
+    let elapsed = clock.measure {
+      bitmap.withUnsafeMutableBufferPointer { bitmap in
+        for _ in 0..<rounds {
+          try? hypervisor.virtualMachineDirtyLog(
+            Handle(raw: 4), guestAddress: 0x8000_0000, length: UInt64(pages) * 4096,
+            pageSize: 4096, into: bitmap)
+        }
+      }
+    }
+    let nanoseconds =
+      Double(elapsed.components.seconds) * 1e9 + Double(elapsed.components.attoseconds) / 1e9
+    let perPage = nanoseconds / Double(rounds) / Double(pages)
+    print(
+      "dirty log of \(pages) pages".padding(46) + "\(Int(perPage * 1000)) ps/page")
+    seen &+= bitmap[pages / 64 - 1]
+  }
+  decoded &+= seen &+ hypervisor.gate.entries
+}
+
 print("checksum \(tessera.gate.sum &+ decoded)")

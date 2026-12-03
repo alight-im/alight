@@ -18,6 +18,9 @@ let package = Package(
     .package(path: "../tarwin-mm"),
     .package(name: "TarwinMMCalls", path: "../tarwin-mm/calls"),
     .package(path: "../tarwin-net"),
+    // Tests only: the hypervisor domain is run against the kernel's own
+    // providers for the section 23.3 calls.
+    .package(path: "../tarwin-hv"),
     .package(name: "TarwinProviders", path: "../tarwin-syscall/providers"),
     .package(name: "TarwinChannelCalls", path: "../tarwin-syscall/channel-calls"),
     .package(name: "TarwinRandom", path: "../tarwin-security/random"),
@@ -59,6 +62,8 @@ let package = Package(
         .product(name: "TarwinMM", package: "tarwin-mm"),
         .product(name: "TarwinMMCalls", package: "TarwinMMCalls"),
         .product(name: "TarwinNet", package: "tarwin-net"),
+        .product(name: "TarwinHV", package: "tarwin-hv"),
+        .product(name: "TarwinHVCalls", package: "tarwin-hv"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
