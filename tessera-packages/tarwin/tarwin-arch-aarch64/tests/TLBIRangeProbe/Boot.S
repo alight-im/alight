@@ -92,6 +92,9 @@ tarwin_kernel_bootstrap:
 tarwin_kernel_secondary_bootstrap:
     b fail_unknown
 .balign 16
+/* No probe step requests thread work: reaching it is a failure. */
+.globl tarwin_aarch64_thread_work
+.set tarwin_aarch64_thread_work, tarwin_kernel_thread_exit
 .globl tarwin_kernel_thread_exit
 tarwin_kernel_thread_exit:
     b fail_unknown

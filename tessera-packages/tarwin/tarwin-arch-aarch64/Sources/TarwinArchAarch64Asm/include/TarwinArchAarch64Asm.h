@@ -4,7 +4,27 @@
 #include <stdint.h>
 
 /* Boot entry and vector table symbols.  The composition supplies
- * tarwin_kernel_bootstrap and tarwin_aarch64_exception_dispatch. */
+ * tarwin_kernel_bootstrap, tarwin_aarch64_exception_dispatch and
+ * tarwin_aarch64_thread_work.
+ *
+ * void tarwin_aarch64_exception_dispatch(uint64_t frame, uint64_t slot) runs
+ * on the per-CPU exception stack and returns on it: it never sleeps and never
+ * switches threads.
+ *
+ * void tarwin_aarch64_thread_work(uint64_t frame, uint64_t slot) runs on the
+ * interrupted thread's own kernel stack, off the exception stack, with
+ * interrupts masked. The exit path calls it when the outermost exception of
+ * this CPU returns while the per-CPU thread-work word is nonzero and the
+ * interrupted code was user code or kernel code with IRQs unmasked. It may
+ * unmask interrupts, sleep and switch threads; it returns, with interrupts
+ * in any state, when the frame is to be resumed. It clears the word.
+ *
+ * The exit path knows only PSTATE.I. A kernel thread that disabled
+ * preemption another way (a preemption count, the GIC priority mask of an
+ * interrupt-masking lock) can still take a synchronous exception or a
+ * pseudo-NMI, and thread work is then called for it: the function checks
+ * that state itself and returns without sleeping or switching. The code that
+ * re-enables preemption runs the deferred work. */
 extern uint8_t tarwin_aarch64_boot_stack_bottom[];
 extern uint8_t tarwin_aarch64_boot_stack_top[];
 /* Boot CPU kernel PAC keys in storage order APIA, APIB, APDA, APDB, APGA

@@ -76,6 +76,13 @@ public struct ChannelQueue: ~Copyable {
     transferSlots = transfers
   }
 
+  /// A ring position after one step. Both operands of every step are below
+  /// the ring's size, so one conditional subtraction replaces the division a
+  /// remainder would cost on each write and read.
+  private func wrapped(_ position: Int, _ size: Int) -> Int {
+    position >= size ? position - size : position
+  }
+
   public var readable: Bool { count != 0 && !receiverClosed }
   public var writable: Bool {
     !senderClosed && !receiverClosed && count < lengths.count && usedBytes < payload.count
@@ -131,7 +138,7 @@ public struct ChannelQueue: ~Copyable {
     } else {
       status = .ok
     }
-    let slot = (first + count) % lengths.count
+    let slot = wrapped(first + count, lengths.count)
     var n = 0
     let result = kernelAuthority
       ? table.moveForKernel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
@@ -157,7 +164,7 @@ public struct ChannelQueue: ~Copyable {
     }
     guard status == .ok else { return status }
     if bytes.count != 0 {
-      let at = (readOffset + storedBytes) % payload.count
+      let at = wrapped(readOffset + storedBytes, payload.count)
       let leading = min(bytes.count, payload.count - at)
       (payload.baseAddress! + at).copyMemory(from: bytes.baseAddress!, byteCount: leading)
       if leading != bytes.count {
@@ -201,7 +208,7 @@ public struct ChannelQueue: ~Copyable {
       status = .ok
     }
     if status == .ok && transferSlots == nil { status = .transferFailed }
-    let slot = (first + count) % lengths.count
+    let slot = wrapped(first + count, lengths.count)
     var token: UInt64 = 0
     if status == .ok {
       switch transfers.captureCopyOnWrite(address: address, byteCount: byteCount) {
@@ -326,9 +333,9 @@ public struct ChannelQueue: ~Copyable {
     usedBytes -= n
     if (transferSlots?[first] ?? 0) == 0 {
       storedBytes -= n
-      readOffset = (readOffset + n) % payload.count
+      readOffset = wrapped(readOffset + n, payload.count)
     }
-    first = (first + 1) % lengths.count
+    first = wrapped(first + 1, lengths.count)
     count -= 1
   }
 

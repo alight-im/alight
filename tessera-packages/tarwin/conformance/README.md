@@ -126,10 +126,14 @@ aarch64-only W0/W1 milestone archive.
 [`guest/`](guest/README.md) builds `<build>.<arch>.elf`, the image the executor
 below boots, for aarch64, x64 and rv64. It implements the guest contract and
 runs on-target cases against the kernel packages; today those are the §32
-limit cases and five cases of the Objects and IPC suite (the object
-population, handle lifetime, channel, port and ring). `sh
-conformance/check-limits-guest.sh` and `sh conformance/check-objects-ipc-guest.sh`
-build it, boot it on all three QEMU machines and score every capture with the
+limit cases, five cases of the Objects and IPC suite (the object
+population, handle lifetime, channel, port and ring) and eight cases of the
+Scheduling suite (fairness, precedence and starvation bounds, deadline
+admission and budgets, inheritance and donation, work intervals,
+heterogeneous placement, kernel floating-point brackets and lazy
+extended-vector state). `sh conformance/check-limits-guest.sh`, `sh
+conformance/check-objects-ipc-guest.sh` and `sh
+conformance/check-scheduling-guest.sh` build it, boot it on all three QEMU machines and score every capture with the
 adapter's parser and the controller's checker for each key. The cases drive
 the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for

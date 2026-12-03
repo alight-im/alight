@@ -22,13 +22,20 @@ public enum ArmTrapLayout {
 /// admission and exact checking-mode programming permit its controlled bits.
 /// Offset thirty-two is this CPU's `ArmEntrySpeculationControl` word, resolved
 /// from the CPU-model mitigation table before vector installation (§25.8).
+/// Offset forty is the thread-work request: nonzero while the thread this CPU
+/// runs has work that needs its own kernel stack (a reschedule, a system call
+/// or fault that may sleep). Offset forty-eight is the kernel stack top of the
+/// thread this CPU runs, which the scheduler republishes at every switch; the
+/// exit path continues a lower-EL frame there when thread work is requested.
 public enum ArmPerCPUExceptionLayout {
   public static let exceptionStackTop = 0
   public static let exceptionNesting = 8
   public static let userGCS = 16
   public static let memoryTagging = 24
   public static let speculation = 32
-  public static let minimumSize = 40
+  public static let threadWork = 40
+  public static let threadStackTop = 48
+  public static let minimumSize = 56
   public static let userGCSActive: UInt64 = 1
 }
 

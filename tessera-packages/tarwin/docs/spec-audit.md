@@ -297,7 +297,12 @@ The goals are measured by section 34.2; see §34.
 - §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
 - §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
-  `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`. §12.10:
+  `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`; on
+  aarch64 the exception exit path moves a frame to the interrupted thread's
+  kernel stack and runs thread work there (decision AA-046,
+  `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
+  user threads and sleeps in a system call on QEMU). Gap: `tarwin-sched` is
+  not composed with it, and x64 and rv64 have no such path. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -396,6 +401,10 @@ The goals are measured by section 34.2; see §34.
 - §18.1: pseudo-NMI plan
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICPriority.swift:63`; x64
   remapped messages `tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:177`.
+  On aarch64 `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` programs
+  QEMU's GICv3 and the EL2 timer with the package's Swift code and takes
+  timer interrupts through it; a kcore interrupt-masking spin lock over the
+  priority mask holds a due interrupt off for its critical section.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
@@ -570,13 +579,26 @@ The goals are measured by section 34.2; see §34.
   `tarwin-security/Sources/TarwinSecurity/Keyring.swift:60`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
+- §25.2, §34.1 "Security" on target:
+  `tarwin-security/tests/SecurityExecutionProbe/run.sh` runs the freestanding
+  security module in a bare-metal guest for each ISA with the hardware
+  controls on: kernel access to and execution of user pages, the
+  `UserCopyGate` window, and page-table edits through `GatedWriter` against
+  tables the hardware is walking, on all three; forged return address,
+  mid-function indirect branch and code-pointer substitution on aarch64
+  only. On x64 and rv64 those three report `not-run` (QEMU has no CET,
+  Zicfiss or Zicfilp). It also installs the stack guard through
+  `installKernelStackGuard` and overruns a protected frame, which reaches
+  the runtime's `__stack_chk_fail` on all three; the failure entry there is
+  the probe's, not the panic package's. No speculative-execution suite
+  exists.
 - Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
   idle" (see §12); the stack protector of §25.2 has a
   runtime and a build gate
   (`tarwin-security/stack-protector/StackProtectorRuntime.swift`,
   `tarwin-security/check-stack-protector-embedded.sh`), but every kernel
   build script still passes `-Xfrontend -disable-stack-protector` (for
-  example `conformance/e2e/build-guest.sh`), nothing calls
+  example `conformance/e2e/build-guest.sh`), no kernel boot path calls
   `installKernelStackGuard`, and the panic package does not define
   `tarwin_stack_check_failed`; the compile-service role of §25.3 rule 1 is
   not wired into process start (see §7).

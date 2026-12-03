@@ -415,6 +415,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "hypervisor.calls", suite: "hypervisor", package: "tarwin-hv",
     filter: "TarwinHVCallTests", relatedCases: hypervisorCases),
   HostSuiteEntry(
+    "hypervisor.port", suite: "hypervisor", package: "tarwin-hv",
+    filter: "TarwinHVPortTests", relatedCases: hypervisorCases + tvmmCases),
+  HostSuiteEntry(
     "hypervisor.core", suite: "hypervisor", package: "tarwin-hv", filter: "TarwinHVTests",
     relatedCases: hypervisorCases),
   HostSuiteEntry(
@@ -422,6 +425,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: tvmmCases + androidCases, additionalSuites: ["gpu"]),
   HostSuiteEntry(
     "power.core", suite: "power", package: "tarwin-power", filter: "TarwinPowerTests",
+    relatedCases: powerCases),
+  HostSuiteEntry(
+    "power.calls", suite: "power", package: "tarwin-power", filter: "TarwinPowerCallsTests",
     relatedCases: powerCases),
   HostSuiteEntry(
     "boot.kernel", suite: "boot-update", package: "tarwin-boot",
@@ -445,6 +451,13 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "trace.perfetto-export", suite: "probes", package: "tarwin-trace/export",
     filter: "PerfettoExportTests", relatedCases: ["trace.perfetto", "trace.monotonic"]),
+  HostSuiteEntry(
+    "trace.observe", suite: "probes", package: "tarwin-trace/observe",
+    filter: "TarwinObserveTests",
+    relatedCases: ["probes.hooks", "probes.resource", "trace.per-cpu-events"]),
+  HostSuiteEntry(
+    "trace.observe-sites", suite: "probes", package: "tarwin-trace/observe",
+    filter: "TarwinObserveSitesTests", relatedCases: ["probes.hooks", "trace.per-cpu-events"]),
   HostSuiteEntry(
     "integration.hosted-io", suite: "storage", package: "conformance/hosted-e2e",
     filter: "HostedIOChecksTests", relatedCases: storageCases + networkCases + syscallCases,
@@ -551,6 +564,15 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: [
       "objects.types-rights-signals", "objects.handle-lifetime", "ipc.channel", "ipc.port",
       "ipc.ring",
+    ],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-scheduling-guest", suite: "scheduling",
+    path: "conformance/check-scheduling-guest.sh",
+    relatedCases: [
+      "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
+      "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
+      "sched.kernel-floating-point", "sched.lazy-extended-vector",
     ],
     requirements: [.qemu]),
   HostSuiteEntry(

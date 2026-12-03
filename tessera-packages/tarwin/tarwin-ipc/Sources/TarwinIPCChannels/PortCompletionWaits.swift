@@ -1,3 +1,4 @@
+import TarwinIPC
 import TarwinSched
 
 /// One asynchronous operation whose completion will be posted to a port and
@@ -140,27 +141,22 @@ public struct PortCompletionWaits: ~Copyable {
 
   // MARK: Hashing
 
-  private static func mixed(_ key: UInt64) -> UInt64 {
-    var x = key &+ 0x9e37_79b9_7f4a_7c15
-    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
-    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
-    return x ^ (x >> 31)
-  }
+  private static func mixed(_ key: UInt64) -> UInt64 { mixedIdentifier(key) }
 
   private func keyBucket(_ source: UInt64, _ operation: UInt64) -> Int {
-    Int(Self.mixed(source ^ (operation &* 0x9e37_79b9_7f4a_7c15)) % UInt64(works.count))
+    reducedBucket(Self.mixed(source ^ (operation &* 0x9e37_79b9_7f4a_7c15)), slots: works.count)
   }
 
   private func ownerBucket(_ owner: UInt64) -> Int {
-    Int(Self.mixed(owner) % UInt64(works.count))
+    reducedBucket(Self.mixed(owner), slots: works.count)
   }
 
   private func threadBucket(_ thread: UInt64) -> Int {
-    Int(Self.mixed(thread) % UInt64(waiters.count))
+    reducedBucket(Self.mixed(thread), slots: waiters.count)
   }
 
   private func portBucket(_ port: UInt64) -> Int {
-    Int(Self.mixed(port) % UInt64(ports.count))
+    reducedBucket(Self.mixed(port), slots: ports.count)
   }
 
   private func workIndex(_ source: UInt64, _ operation: UInt64) -> Int? {

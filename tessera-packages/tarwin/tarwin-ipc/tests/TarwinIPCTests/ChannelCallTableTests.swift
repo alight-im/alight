@@ -235,7 +235,7 @@ final class ChannelCallTableTests: XCTestCase {
     }
     XCTAssertEqual(failures, 0)
     XCTAssertEqual(times.count, iterations / batch)
-    guard let first = times.first, let last = times.last else { return }
+    guard let (first, last) = steadyEnds(times) else { return }
     let perOperation = Double(last) / Double(batch)
     print("channel call table: \(perOperation) ns per begin+match+completion")
     print("channel call table batch times (ns per \(batch)): \(times)")
