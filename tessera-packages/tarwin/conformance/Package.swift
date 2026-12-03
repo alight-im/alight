@@ -127,7 +127,11 @@ let package = Package(
       path: "tests/ProbeConformanceTests"),
     .testTarget(
       name: "SecurityConformanceTests",
-      dependencies: [.product(name: "TarwinSecurity", package: "tarwin-security")],
+      dependencies: [
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
+        .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
+      ],
       path: "tests/SecurityConformanceTests"),
     .testTarget(
       name: "QemuMatrixTests", dependencies: ["QemuMatrix"], path: "tests/QemuMatrixTests"),

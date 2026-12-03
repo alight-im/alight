@@ -14,9 +14,9 @@ chains kept in the slots themselves, and never scans its slots.
 
 | Target | Holds |
 | --- | --- |
-| `TarwinIPC` | Port ring layout and parsing, the completion port, submissions, the service-call state machine, service transactions, the `Channel.call` table. Depends on no scheduler. |
+| `TarwinIPC` | Port ring layout and parsing, the completion port, submissions, the service-call state machine, service transactions, the `Channel.call` table, the directory of ring ports a dedicated CPU polls. Depends on no scheduler. |
 | `TarwinIPCChannels` | The channel queue and channel pair, copy-on-write transfers, and the synchronous call path: receivers parked in `Service.receive`, the direct switch, active calls with their deadlines, queued calls and port waits that lend their class. |
-| `TarwinIPCObservers` | The system-call layer over both: `Port.*` calls and ring execution, signal observers, timer objects, `Service.*` calls, asynchronous `Object.wait`. |
+| `TarwinIPCObservers` | The system-call layer over both: `Port.*` calls and ring execution, the dedicated polling CPU's pass, signal observers, timer objects, `Service.*` calls, asynchronous `Object.wait`. |
 
 The scheduler is reached only through the three protocols in
 `Sources/TarwinIPCChannels/DirectSwitch.swift`. `SchedulerBridge.swift`

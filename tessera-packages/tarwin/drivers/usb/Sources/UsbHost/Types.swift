@@ -1,7 +1,7 @@
 import TarwinDeviceKit
 
 // The `UsbDevice` family as class drivers see it (DeviceKit.md section 10.2):
-// control, bulk and interrupt transfers on a device's endpoints, completed
+// control, bulk, interrupt and isochronous transfers on a device's endpoints, completed
 // with the controller's frame counter as the timestamp.
 
 public enum UsbTransferStatus: Equatable, Sendable {
@@ -13,6 +13,9 @@ public enum UsbTransferStatus: Equatable, Sendable {
   case cancelled
   case timedOut
   case deviceRemoved
+  /// An isochronous packet whose service interval passed before the
+  /// controller could move it. Nothing was transferred.
+  case missed
   /// A completion code the driver gives no other meaning to.
   case controller(UInt32)
 }
@@ -31,6 +34,19 @@ public struct UsbCompletion: Equatable, Sendable {
   /// Microframes (125 µs) since the controller started, from its frame
   /// counter at the time the completion was taken.
   public let microframe: UInt64
+  /// Isochronous transfers: the outcome of each packet, in the order
+  /// submitted. Empty for every other transfer.
+  public let packets: [UsbPacketResult]
+}
+
+/// One packet of an isochronous transfer. Isochronous data is never
+/// retried: each packet has its own outcome and the transfer goes on.
+public struct UsbPacketResult: Equatable, Sendable {
+  public let status: UsbTransferStatus
+  /// Where the packet begins in the transfer's data.
+  public let offset: Int
+  /// Bytes moved; for IN, the packet's bytes are `data[offset..<offset + transferred]`.
+  public let transferred: Int
 }
 
 public enum UsbTransferData: Sendable {
@@ -78,6 +94,8 @@ public enum UsbBusEvent: Sendable {
 public enum UsbHostLimits {
   /// Largest single transfer, in bytes.
   public static let transferBytes = 1 << 20
+  /// Most packets in one isochronous transfer.
+  public static let isochronousPackets = 128
   /// Longest wait for a command or a synchronous transfer.
   public static let timeoutMicroseconds: UInt64 = 5_000_000
   /// Root hub current per port, in milliamps (USB 2.0 and USB 3.x).

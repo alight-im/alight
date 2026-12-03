@@ -384,6 +384,42 @@ final class ControllerTests: XCTestCase {
     }
   }
 
+  /// Control requests queued behind one the device refuses are other
+  /// callers' requests: each still runs, in order, wherever the ring wraps.
+  func testAStallDoesNotTakeQueuedControlRequestsWithIt() throws {
+    let (machine, controller, devices) = try bringUp(["usb-kbd,bus=xhci.0,port=1"])
+    defer { machine.stop() }
+    let slot = devices[0].slot
+    var seen: [UsbCompletion] = []
+    var tag: UInt64 = 0
+    for _ in 0..<60 {
+      for _ in 0..<2 {
+        try controller.submitControl(
+          slot: slot, UsbSetup(requestType: 0x80, request: 6, value: 0x7f00, index: 0),
+          .input(length: 64), tag: tag
+        ).get()
+        try controller.submitControl(
+          slot: slot, UsbSetup(requestType: 0x80, request: 6, value: 0x0100, index: 0),
+          .input(length: 18), tag: tag + 1
+        ).get()
+        tag += 2
+      }
+      // A waited request queued behind them is not lost to their stalls either.
+      let waited = try controller.control(
+        slot: slot, UsbSetup(requestType: 0x80, request: 6, value: 0x0100, index: 0),
+        .input(length: 18)
+      ).get()
+      XCTAssertEqual(waited.status, .completed)
+      XCTAssertEqual(waited.data.count, 18)
+      seen += try controller.service().get().completions
+    }
+    XCTAssertEqual(seen.map(\.tag), Array(0..<tag))
+    for completion in seen {
+      XCTAssertEqual(completion.status, completion.tag % 2 == 0 ? .stalled : .completed)
+      XCTAssertEqual(completion.data.count, completion.tag % 2 == 0 ? 0 : 18)
+    }
+  }
+
   func testCancelledAndTimedOutTransfersGiveTheEndpointBack() throws {
     let (machine, controller, devices) = try bringUp(["usb-kbd,bus=xhci.0,port=1"])
     defer { machine.stop() }

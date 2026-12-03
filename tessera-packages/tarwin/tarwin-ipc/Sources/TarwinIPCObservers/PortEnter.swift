@@ -40,6 +40,18 @@ struct OwnedPortRings: ~Copyable {
     completion = writer
   }
 
+  /// Whether the kernel side polls these rings (section 10.5 rule 2).
+  var polled: Bool { submissions.isBusy }
+
+  /// A polled ring pair never asks the process for a notification: the
+  /// dedicated CPU comes back by itself. Leaving the mode restores the
+  /// idle declarations on the next turn that finds nothing to do.
+  mutating func setPolled(_ value: Bool) {
+    guard value != polled else { return }
+    submissions.setBusy(value)
+    completion.setBusy(value)
+  }
+
   mutating func flush(
     port: UInt64, queue: inout CompletionPort, notify: (PortQueueEvent) -> Void
   ) -> UInt32 {
@@ -67,12 +79,23 @@ struct OwnedPortRings: ~Copyable {
     process: UInt64, port: UInt64, queue: inout CompletionPort, table: inout HandleTable,
     deadline: UInt64, now: UInt64, work: inout W
   ) -> PortEnterDecision {
+    var consumed: UInt32 = 0
+    return turn(
+      process: process, port: port, queue: &queue, table: &table, deadline: deadline, now: now,
+      work: &work, consumed: &consumed)
+  }
+
+  mutating func turn<W: PortRingWork & ~Copyable>(
+    process: UInt64, port: UInt64, queue: inout CompletionPort, table: inout HandleTable,
+    deadline: UInt64, now: UInt64, work: inout W, consumed: inout UInt32
+  ) -> PortEnterDecision {
     let before = flush(port: port, queue: &queue) { work.portEvent($0) }
     guard before == 0 else { return .error(before) }
     let submit = submissions.drain(budget: 64) { record in
       work.capture(
         process: process, port: port, record: record, table: &table, at: now, queue: &queue)
     }
+    consumed = submit.count
     if submit.notifyPeer { work.portEvent(.notifyPeer(port, completion: false)) }
     switch submit.stop {
     case .invalidPeer: return .error(23)

@@ -55,33 +55,79 @@ for megabytes in [1, 64] {
   }
 }
 
-// Delta validation and traversal: per-operation cost at 1,000 and 100,000.
-let base = [UInt8]("base".utf8).withUnsafeBytes { SHA256.hash($0) }
-let target = [UInt8]("target".utf8).withUnsafeBytes { SHA256.hash($0) }
-for count in [1_000, 100_000] {
-  var storage = [UInt8](repeating: 0, count: count * 128 + 128)
-  let used = storage.withUnsafeMutableBytes { output -> Int in
-    var writer = SystemDeltaWriter(output: output, baseRoot: base, targetRoot: target)!
-    let payload = [UInt8](repeating: 7, count: 48)
-    for index in 0..<count {
-      let path = Array("usr/lib/tessera/module-\(index).tir".utf8)
-      let ok = path.withUnsafeBytes { p in
-        payload.withUnsafeBytes { writer.append(.putFile, path: p, payload: $0) }
+// Delta validation and installation onto a slot volume: per-sector cost at
+// 256 and 16,384 sectors (1 MiB and 64 MiB of new system image), and the
+// cost of finding a volume's published snapshot, which must not depend on
+// how much the volume holds.
+final class BenchDisk: SectorMedia {
+  let blocks: UInt64
+  var bytes: [UInt8]
+  init(blocks: Int) {
+    self.blocks = UInt64(blocks)
+    bytes = [UInt8](repeating: 0, count: blocks * 4096)
+    // A formatted, empty TRFS volume: generation 1 in sector 1.
+    bytes.withUnsafeMutableBytes { raw in
+      let anchor = UnsafeMutableRawBufferPointer(rebasing: raw[4096..<8192])
+      let words: [UInt64] = [0x0001_0000_5346_5254, 1, 2, self.blocks]
+      for (i, word) in words.enumerated() {
+        anchor.storeBytes(of: word.littleEndian, toByteOffset: i * 8, as: UInt64.self)
       }
-      precondition(ok)
+      SHA256.hash(UnsafeRawBufferPointer(rebasing: anchor[0..<4064])).write(into: anchor, at: 4064)
     }
-    return writer.used
   }
-  measure("delta validate+walk \(count) ops", units: count, unit: "op") {
-    storage[0..<used].withUnsafeBytes { raw in
-      var bytes: UInt64 = 0
-      let delta = SystemDelta(raw)!
-      _ = delta.forEachOperation {
-        bytes &+= UInt64($0.payload.count)
-        return true
-      }
-      return bytes
+  func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
+    bytes.withUnsafeBytes { into.copyMemory(from: .init(rebasing: $0[(Int(block) * 4096)..<(Int(block) * 4096 + 4096)])) }
+    return true
+  }
+  func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
+    bytes.withUnsafeMutableBytes {
+      UnsafeMutableRawBufferPointer(rebasing: $0[(Int(block) * 4096)...]).copyMemory(from: from)
     }
+    return true
+  }
+  func flush() -> Bool { true }
+}
+
+let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+for sectors in [256, 16_384] {
+  var stream = [UInt8](repeating: 0, count: systemDeltaHeaderBytes + sectors * 4096)
+  for i in stride(from: systemDeltaHeaderBytes, to: stream.count, by: 61) {
+    stream[i] = UInt8(truncatingIfNeeded: i)
+  }
+  let head = stream[(stream.count - 4096)...].withUnsafeBytes { SHA256.hash($0) }
+  let extent = SystemDeltaExtent(
+    baseRoot: .zero, baseTail: 2, targetRoot: head, targetHead: UInt64(sectors + 1),
+    targetTail: UInt64(sectors + 2))
+  let body = Array(stream[systemDeltaHeaderBytes...])
+  stream.withUnsafeMutableBytes { output in
+    var writer = SystemDeltaWriter(output: output, extent: extent)!
+    body.withUnsafeBytes { body in
+      for i in 0..<sectors {
+        precondition(writer.append(.init(rebasing: body[(i * 4096)..<(i * 4096 + 4096)])))
+      }
+    }
+    precondition(writer.finish())
+  }
+  measure("delta validate \(sectors) sectors", units: sectors, unit: "sector") {
+    stream.withUnsafeBytes { SystemDelta($0)!.sectorCount }
+  }
+  let disk = BenchDisk(blocks: sectors + 64)
+  let blank = disk.bytes
+  measure("delta install \(sectors) sectors", units: sectors, unit: "sector") {
+    disk.bytes = blank
+    var volumes = TrfsSlotVolumes(a: disk, b: disk, scratch: page)!
+    return stream.withUnsafeBytes { raw -> UInt64 in
+      let delta = SystemDelta(raw)!
+      precondition(volumes.begin(slot: .b, extent: delta.extent) == .append)
+      precondition(delta.forEachSector { volumes.write(sector: $0, $1) })
+      precondition(volumes.seal() == head && volumes.publish())
+      return delta.sectorCount
+    }
+  }
+  measure("volume state with \(sectors) sectors", units: 20_000, unit: "lookup") {
+    var found: UInt64 = 0
+    for _ in 0..<20_000 { found &+= systemVolumeState(disk, scratch: page)!.tail }
+    return found
   }
 }
 
@@ -99,6 +145,9 @@ measure("boot block admission", units: 2_000_000, unit: "block") {
   }
   return accepted
 }
+
+let base = [UInt8]("base".utf8).withUnsafeBytes { SHA256.hash($0) }
+let target = [UInt8]("target".utf8).withUnsafeBytes { SHA256.hash($0) }
 
 // Snapshot table: bind and release cost with 1,000 and 1,000,000 live processes.
 for processes in [1_000, 1_000_000] {

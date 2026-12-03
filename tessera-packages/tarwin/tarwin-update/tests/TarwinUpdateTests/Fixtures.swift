@@ -1,3 +1,4 @@
+import TRFS
 import TarwinBoot
 import TarwinUpdate
 
@@ -36,79 +37,226 @@ func window(_ trains: [TarwinTrainVersion]) -> TrainWindow {
   trains.withUnsafeBufferPointer { TrainWindow(history: $0)! }
 }
 
-/// A model of the TRFS namespace: enough to give every tree a root digest.
-enum Node: Equatable {
-  case directory
-  case file([UInt8])
-  case link([UInt8])
+/// Sector media in memory with a write cache: a write is lost at a power
+/// cut unless a flush completed after it. Serves both real TRFS volumes and
+/// the update path.
+final class RamDisk: TrfsMedia, SectorMedia {
+  let blocks: UInt64
+  var stable: [UInt8]
+  var live: [UInt8]
+  /// Writes and flushes still allowed before the power goes; nil for no cut.
+  var operationsBeforeCut: Int?
+  var dead = false
+  /// The sector whose write the cut interrupted, and what had reached it.
+  var torn: (sector: Int, bytes: [UInt8])?
+  var writes = 0
+  /// Flip one bit of this sector whenever it is written.
+  var corruptsSector: UInt64?
+  /// Flushes that report failure and keep nothing, with the device alive.
+  var flushFailures = 0
+  /// Fail the first flush that follows this many writes.
+  var failsFlushAfterWrites: Int?
+
+  init(_ image: [UInt8]) {
+    precondition(image.count % 4096 == 0)
+    blocks = UInt64(image.count / 4096)
+    stable = image
+    live = image
+  }
+
+  convenience init(blocks: Int) { self.init([UInt8](repeating: 0, count: blocks * 4096)) }
+
+  private func proceed() -> Bool {
+    if dead { return false }
+    if let left = operationsBeforeCut {
+      if left == 0 {
+        dead = true
+        return false
+      }
+      operationsBeforeCut = left - 1
+    }
+    return true
+  }
+
+  func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
+    guard !dead, block < blocks, into.count == 4096 else { return false }
+    let start = Int(block) * 4096
+    live[start..<(start + 4096)].withUnsafeBytes { into.copyMemory(from: $0) }
+    return true
+  }
+
+  func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
+    guard block < blocks, from.count == 4096 else { return false }
+    let start = Int(block) * 4096
+    guard proceed() else {
+      if torn == nil, operationsBeforeCut != nil {
+        torn = (start, Array(from.prefix(512)))
+      }
+      return false
+    }
+    for i in 0..<4096 { live[start + i] = from[i] }
+    if block == corruptsSector { live[start + 2000] ^= 4 }
+    writes += 1
+    return true
+  }
+
+  func flush() -> Bool {
+    guard proceed() else { return false }
+    if let after = failsFlushAfterWrites, writes >= after {
+      failsFlushAfterWrites = nil
+      return false
+    }
+    if flushFailures > 0 {
+      flushFailures -= 1
+      return false
+    }
+    stable = live
+    return true
+  }
+
+  /// What the media holds after the power returns. `cacheSurvived` keeps
+  /// every write the device had accepted; otherwise only flushed ones, with
+  /// the interrupted write's first 512 bytes on its sector when `tear`.
+  func afterPowerCut(cacheSurvived: Bool, tear: Bool) -> RamDisk {
+    var image = cacheSurvived ? live : stable
+    if tear, let torn {
+      for i in 0..<torn.bytes.count { image[torn.sector + i] = torn.bytes[i] }
+    }
+    return RamDisk(image)
+  }
 }
 
-func rootDigest(_ tree: [String: Node]) -> Digest256 {
-  var stream: [UInt8] = []
-  for path in tree.keys.sorted() {
-    stream += Array(path.utf8) + [0]
-    switch tree[path]! {
-    case .directory: stream += [1]
-    case .file(let content): stream += [2] + content + [0]
-    case .link(let target): stream += [3] + target + [0]
+func digest256(_ digest: TrfsDigest) -> Digest256 {
+  var raw = [UInt8](repeating: 0, count: 32)
+  let ok = raw.withUnsafeMutableBytes { digest.encode(into: $0) }
+  precondition(ok)
+  return raw.withUnsafeBytes { Digest256($0, at: 0) }
+}
+
+func trfsDigest(_ digest: Digest256) -> TrfsDigest {
+  bytes(of: digest).withUnsafeBytes { TrfsDigest($0)! }
+}
+
+/// Run `body` on the real TRFS volume of `disk`, formatting a blank one, and
+/// return the root it leaves published.
+@discardableResult
+func withVolume(
+  _ disk: RamDisk, _ body: (inout TrfsVolume<RamDisk>) -> Void = { _ in }
+) -> Digest256 {
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  defer { scratch.deallocate() }
+  var volume = TrfsVolume(media: disk, scratch: scratch)!
+  if !volume.mount() { precondition(volume.formatBlank()) }
+  body(&volume)
+  return volume.snapshot.map { digest256($0.digest) } ?? .zero
+}
+
+/// Create or replace the file `name` in directory `parent`.
+func putFile(
+  _ volume: inout TrfsVolume<RamDisk>, _ parent: UInt64, _ name: String, _ content: [UInt8]
+) {
+  let bytes = Array(name.utf8)
+  if case .file = volume.lookup(parent, name: bytes, in: volume.snapshot!) {
+    precondition(volume.unlinkFile(parent, name: bytes))
+  }
+  let file = volume.create(parent, name: bytes, kind: .file)!
+  var index: UInt64 = 0
+  var rest = content[...]
+  while !rest.isEmpty {
+    let page = Array(rest.prefix(4096))
+    precondition(page.withUnsafeBytes { volume.writePage(file, index: index, bytes: $0) })
+    rest = rest.dropFirst(4096)
+    index += 1
+  }
+}
+
+/// The content of `path` below the root of the mounted system snapshot, or
+/// nil when it is absent.
+func readFile(_ volume: borrowing TrfsVolume<RamDisk>, _ path: [String]) -> [UInt8]? {
+  guard let root = volume.snapshot else { return nil }
+  var node: UInt64 = 1
+  for (depth, name) in path.enumerated() {
+    switch volume.lookup(node, name: Array(name.utf8), in: root) {
+    case .directory(let id) where depth < path.count - 1: node = id
+    case .file(let id) where depth == path.count - 1: node = id
+    default: return nil
     }
   }
-  return digest(stream.isEmpty ? [0xff] : stream)
+  guard let length = volume.length(node, in: root) else { return nil }
+  var content: [UInt8] = []
+  var page = [UInt8](repeating: 0, count: 4096)
+  var index: UInt64 = 0
+  while UInt64(content.count) < length {
+    let valid = page.withUnsafeMutableBytes { volume.readPage(node, index: index, in: root, into: $0) }
+    guard let valid, valid > 0 else { return nil }
+    content += page[0..<valid]
+    index += 1
+  }
+  return content
 }
 
-struct ModelSnapshots: SystemSnapshotStore {
-  var retained: [[String: Node]]
-  var slotRoots: [UInt8: Digest256] = [:]
-  var head: [String: Node]? = nil
-  var headSlot: BootSlot? = nil
-  var sealed: Digest256? = nil
-  var failApplyAfter: Int? = nil
-  var failPublish = false
-  var applied = 0
-  var discards = 0
+/// Mount `disk` as a system image pinned to `root`, the way the kernel does,
+/// and hand the read-only volume to `body`. Nil when TRFS refuses the mount.
+func withSystemMount<R>(
+  _ disk: RamDisk, root: Digest256, _ body: (borrowing TrfsVolume<RamDisk>) -> R
+) -> R? {
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  defer { scratch.deallocate() }
+  var volume = TrfsVolume(media: disk, scratch: scratch)!
+  var measured: TrfsDigest?
+  guard
+    volume.mountSystem(
+      expected: trfsDigest(root),
+      measure: {
+        measured = $0
+        return true
+      }), measured.map(digest256) == root
+  else { return nil }
+  return body(volume)
+}
 
-  mutating func branch(from base: Digest256, slot: BootSlot) -> Bool {
-    guard let tree = retained.first(where: { rootDigest($0) == base }) else { return false }
-    head = tree
-    headSlot = slot
-    return true
-  }
+let initOfBase: [UInt8] = (0..<5000).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+let initOfTarget: [UInt8] = (0..<9000).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 1) }
 
-  mutating func apply(_ operation: SystemDeltaOperation) -> Bool {
-    if let limit = failApplyAfter, applied >= limit { return false }
-    guard head != nil else { return false }
-    let path = String(decoding: operation.path, as: UTF8.self)
-    switch operation.kind {
-    case .makeDirectory: head![path] = .directory
-    case .putFile: head![path] = .file(Array(operation.payload))
-    case .putLink: head![path] = .link(Array(operation.payload))
-    case .remove:
-      guard head!.removeValue(forKey: path) != nil else { return false }
+/// The system image of the running train.
+func populateBase(_ volume: inout TrfsVolume<RamDisk>) {
+  let bin = volume.create(1, name: Array("bin".utf8), kind: .directory)!
+  putFile(&volume, bin, "init", initOfBase)
+  let lib = volume.create(1, name: Array("lib".utf8), kind: .directory)!
+  putFile(&volume, lib, "old.so", [9])
+  putFile(&volume, lib, "kept.so", [1, 2, 3])
+  let etc = volume.create(1, name: Array("etc".utf8), kind: .directory)!
+  precondition(volume.createSymlink(etc, name: Array("zone".utf8), target: Array("UTC".utf8)) != nil)
+}
+
+/// What the new train changes in it.
+func populateTarget(_ volume: inout TrfsVolume<RamDisk>) {
+  guard case .directory(let bin) = volume.lookup(1, name: Array("bin".utf8), in: volume.snapshot!),
+    case .directory(let lib) = volume.lookup(1, name: Array("lib".utf8), in: volume.snapshot!)
+  else { preconditionFailure() }
+  putFile(&volume, bin, "init", initOfTarget)
+  precondition(volume.unlinkFile(lib, name: Array("old.so".utf8)))
+  let share = volume.create(1, name: Array("share".utf8), kind: .directory)!
+  putFile(&volume, share, "empty", [])
+}
+
+/// Pack the delta between two images with the release pipeline's packer.
+func packDelta(base: RamDisk, target: RamDisk) -> [UInt8]? {
+  var scratch = [UInt8](repeating: 0, count: 8192)
+  return scratch.withUnsafeMutableBytes { scratch -> [UInt8]? in
+    let page = UnsafeMutableRawBufferPointer(rebasing: scratch[0..<4096])
+    guard let extent = systemDeltaExtent(base: base, target: target, scratch: page),
+      let size = extent.byteCount
+    else { return nil }
+    var delta = [UInt8](repeating: 0xee, count: size)
+    let ok = delta.withUnsafeMutableBytes {
+      packSystemDelta(base: base, target: target, scratch: scratch, output: $0)
     }
-    applied += 1
-    return true
-  }
-
-  mutating func seal() -> Digest256? {
-    guard let head else { return nil }
-    sealed = rootDigest(head)
-    return sealed
-  }
-
-  mutating func publish() -> Bool {
-    guard !failPublish, let head, let headSlot, let sealed else { return false }
-    retained.append(head)
-    slotRoots[headSlot.rawValue] = sealed
-    self.head = nil
-    return true
-  }
-
-  mutating func discard() {
-    head = nil
-    sealed = nil
-    discards += 1
+    return ok ? delta : nil
   }
 }
+
+let systemVolumeBlocks = 160
 
 struct ModelBootSets: BootSetStore {
   var stored: [UInt8: [UInt8]] = [:]
@@ -190,40 +338,30 @@ struct ModelDrivers: RequiredDriverInventory {
   func requiredDriver(at index: Int) -> RequiredDriver { drivers[index] }
 }
 
-struct DeltaStep {
-  var kind: SystemDeltaKind
-  var path: String
-  var payload: [UInt8] = []
-}
-
-func encodeDelta(base: Digest256, target: Digest256, steps: [DeltaStep]) -> [UInt8] {
-  var storage = [UInt8](repeating: 0xee, count: 1 << 16)
-  let used = storage.withUnsafeMutableBytes { output -> Int in
-    var writer = SystemDeltaWriter(output: output, baseRoot: base, targetRoot: target)!
-    for step in steps {
-      let path = Array(step.path.utf8)
-      let ok = path.withUnsafeBytes { p in
-        step.payload.withUnsafeBytes { writer.append(step.kind, path: p, payload: $0) }
-      }
-      precondition(ok)
-    }
-    return writer.used
-  }
-  return Array(storage[0..<used])
-}
-
 /// A complete downloadable train and the system it applies to.
 struct TrainFixture {
   var manifest: [UInt8]
   var signature: [UInt8]
   var bootSet: [UInt8]
   var delta: [UInt8]
-  var baseTree: [String: Node]
-  var targetTree: [String: Node]
+  /// The system volume every device of the running train holds, and the
+  /// one the release pipeline built for the new train.
+  var baseImage: [UInt8]
+  var targetImage: [UInt8]
+  var baseRoot: Digest256
+  var targetRoot: Digest256
   var running: RunningSystem
   var decoded: TrainManifest
 
-  var targetRoot: Digest256 { rootDigest(targetTree) }
+  /// Replace the delta and re-sign a manifest that names it.
+  mutating func redelta(_ delta: [UInt8], base: Digest256? = nil) {
+    self.delta = delta
+    remanifest {
+      $0.deltaDigest = digest(delta)
+      $0.deltaSize = UInt64(delta.count)
+      if let base { $0.baseRoot = base }
+    }
+  }
 
   /// Re-encode and re-sign after `change` edits the manifest.
   mutating func remanifest(_ change: (inout TrainManifest) -> Void) {
@@ -239,26 +377,11 @@ func makeFixture(
   trains: [TarwinTrainVersion] = trainSequence(3), kernelChanged: Bool = true,
   firmwareChanged: Bool = false, tarbootChanged: Bool = false, securityVersion: UInt64 = 7
 ) -> TrainFixture {
-  let baseTree: [String: Node] = [
-    "bin": .directory, "bin/init": .file([1, 2, 3]), "lib": .directory,
-    "lib/old.so": .file([9]), "etc": .directory, "etc/zone": .link(Array("UTC".utf8)),
-  ]
-  let steps = [
-    DeltaStep(kind: .putFile, path: "bin/init", payload: [4, 5, 6, 7]),
-    DeltaStep(kind: .remove, path: "lib/old.so"),
-    DeltaStep(kind: .makeDirectory, path: "share"),
-    DeltaStep(kind: .putFile, path: "share/empty"),
-    DeltaStep(kind: .putLink, path: "etc/zone", payload: Array("Europe/Paris".utf8)),
-  ]
-  var targetTree = baseTree
-  targetTree["bin/init"] = .file([4, 5, 6, 7])
-  targetTree["lib/old.so"] = nil
-  targetTree["share"] = .directory
-  targetTree["share/empty"] = .file([])
-  targetTree["etc/zone"] = .link(Array("Europe/Paris".utf8))
-  let base = rootDigest(baseTree)
-  let target = rootDigest(targetTree)
-  let delta = encodeDelta(base: base, target: target, steps: steps)
+  let baseDisk = RamDisk(blocks: systemVolumeBlocks)
+  let base = withVolume(baseDisk, populateBase)
+  let targetDisk = RamDisk(baseDisk.live)
+  let target = withVolume(targetDisk, populateTarget)
+  let delta = packDelta(base: baseDisk, target: targetDisk)!
   let bootSet = ModelAuthority.bootSet(
     securityVersion: securityVersion, systemRoot: target,
     body: (0..<999).map { UInt8(truncatingIfNeeded: $0 &* 31) })
@@ -273,8 +396,8 @@ func makeFixture(
     baseRoot: base, targetRoot: target, deltaSize: UInt64(delta.count),
     deltaDigest: digest(delta))!
   var fixture = TrainFixture(
-    manifest: [], signature: [], bootSet: bootSet, delta: delta, baseTree: baseTree,
-    targetTree: targetTree,
+    manifest: [], signature: [], bootSet: bootSet, delta: delta,
+    baseImage: baseDisk.live, targetImage: targetDisk.live, baseRoot: base, targetRoot: target,
     running: RunningSystem(
       train: trains[trains.count - 2], slot: .a, kernelDigest: runningKernel,
       systemCallTable: runningTable, softRebootAvailable: true),
@@ -283,17 +406,30 @@ func makeFixture(
   return fixture
 }
 
-struct InstallWorld {
+final class InstallWorld {
   var authority = ModelAuthority()
   var drivers = ModelDrivers()
-  var snapshots: ModelSnapshots
+  var diskA: RamDisk
+  var diskB: RamDisk
   var bootSets = ModelBootSets()
   var slots = bootedFromA()
+  let baseImage: [UInt8]
+  private let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
 
-  init(_ fixture: TrainFixture) { snapshots = ModelSnapshots(retained: [fixture.baseTree]) }
+  /// Both slots hold the running train's system image.
+  init(_ fixture: TrainFixture) {
+    baseImage = fixture.baseImage
+    diskA = RamDisk(fixture.baseImage)
+    diskB = RamDisk(fixture.baseImage)
+  }
 
-  mutating func install(_ fixture: TrainFixture) -> TrainInstallResult {
-    fixture.manifest.withUnsafeBytes { manifest in
+  deinit { scratch.deallocate() }
+
+  var volumes: TrfsSlotVolumes<RamDisk> { TrfsSlotVolumes(a: diskA, b: diskB, scratch: scratch)! }
+
+  func install(_ fixture: TrainFixture) -> TrainInstallResult {
+    var snapshots = volumes
+    return fixture.manifest.withUnsafeBytes { manifest in
       fixture.signature.withUnsafeBytes { signature in
         fixture.bootSet.withUnsafeBytes { bootSet in
           fixture.delta.withUnsafeBytes { delta in
@@ -307,9 +443,18 @@ struct InstallWorld {
     }
   }
 
-  /// Whether the inactive slot and the slot selection are exactly as booted.
+  func root(of slot: BootSlot) -> Digest256? { volumes.state(of: slot)?.root }
+
+  /// Whether no byte of either slot's volume, no boot set and no slot state
+  /// has changed since boot.
   var untouched: Bool {
-    snapshots.slotRoots.isEmpty && bootSets.stored.isEmpty && slots.writes == 0
-      && snapshots.head == nil
+    diskA.live == baseImage && diskB.live == baseImage && bootSets.stored.isEmpty
+      && slots.writes == 0
   }
+}
+
+extension Array where Element == UInt8 {
+  /// This image with the two anchor sectors of `other`: anchors carry a
+  /// volume's own generation, everything after them is the image.
+  func replacingAnchors(of other: [UInt8]) -> [UInt8] { Array(other[0..<8192] + self[8192...]) }
 }

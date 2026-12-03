@@ -76,11 +76,12 @@ public struct TrainManifest: Sendable {
 
   /// A first train has no previous kernel to be unchanged from; sizes and
   /// digests are never empty; a delta always changes the snapshot it names.
+  /// A zero base root names an empty volume: the delta is a whole image.
   var consistent: Bool {
     if window.count == 1 && !kernelChanged { return false }
     if bootSetSize == 0 || deltaSize < UInt64(systemDeltaHeaderBytes) { return false }
     if bootSetDigest.isZero || kernelDigest.isZero || systemCallTable.isZero { return false }
-    if baseRoot.isZero || targetRoot.isZero || deltaDigest.isZero { return false }
+    if targetRoot.isZero || deltaDigest.isZero { return false }
     return baseRoot != targetRoot
   }
 
