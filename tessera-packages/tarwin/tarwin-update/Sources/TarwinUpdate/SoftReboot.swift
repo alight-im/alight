@@ -62,6 +62,17 @@ public protocol SoftRebootPlatform: ~Copyable {
   /// reboot, its detached signature wherever the platform keeps it until
   /// the archive has been verified.
   mutating func loadBootSet(slot: BootSlot) -> BootSetObjects?
+  /// Verify the kernel image of the loaded boot set as `tarboot` verifies
+  /// one before it installs it (§6.2 rule 2): a kernel image for this
+  /// machine, built for `train`, needing nothing the processors lack, and
+  /// carrying its own signature. `signed` is the authority's answer for the
+  /// image's bytes (`SoftRebootAuthority.kernelImageSigned`). The platform
+  /// keeps what it admitted for `prepareHandoff`; nothing is written. False
+  /// when the image is not one this machine may enter.
+  mutating func admitKernelImage(
+    bootSet: BootSetObjects, train: TarwinTrainVersion,
+    signed: (_ kernel: UnsafeRawBufferPointer) -> Bool
+  ) -> Bool
   /// Release the reserved copy after an abort.
   mutating func unloadBootSet()
   /// Extend PCR 12 with the boot set's hash and record the event (§6.4.3).
@@ -74,8 +85,10 @@ public protocol SoftRebootPlatform: ~Copyable {
   mutating func stopProcesses()
   mutating func maskInterrupts()
   mutating func parkSecondaryCPUs() -> Bool
-  /// Place the new kernel from the reserved boot set and describe the
-  /// machine for it; nil when the image cannot be placed.
+  /// Install the kernel image `admitKernelImage` admitted from the reserved
+  /// boot set, at a freshly randomized virtual base and physical placement
+  /// (§7.5, §7.6), and describe the machine for it; nil when the image
+  /// cannot be installed.
   mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff?
   /// Jump through the reserved trampoline into the new kernel with the boot
   /// information block at `blockAddress`. On hardware this does not return.
@@ -95,6 +108,15 @@ public protocol SoftRebootPlatform: ~Copyable {
   /// Have DeviceKit run every device `quiesceDevices` stopped, also the
   /// ones a quiesce that failed left stopped; false when some stay stopped.
   mutating func resumeDevices() -> Bool
+}
+
+/// The platform key chain as a soft reboot uses it: a train's, and the
+/// check `tarboot` makes of a kernel image before it installs one, which a
+/// soft reboot has the running kernel make (§29.3 step 2).
+public protocol SoftRebootAuthority: TrainAuthority {
+  /// Whether `kernel`, the kernel member of `bootSet`, carries its own
+  /// valid signature by a signer of the class that signed the boot set.
+  func kernelImageSigned(kernel: UnsafeRawBufferPointer, bootSet: BootSetObjects) -> Bool
 }
 
 /// DeviceKit as soft reboot uses it (step 3). `TarwinUpdateDevices` has the
@@ -133,6 +155,10 @@ public enum SoftRebootAbort: Equatable, Sendable {
   /// TARWIN-B0002.
   case bootSetRollback
   case bootSetMismatch
+  /// The boot set's kernel image is not one this machine may enter: not a
+  /// kernel image for it, of another train, needing a CPU feature it lacks,
+  /// or not signed as the boot set is.
+  case kernelImage
 }
 
 public enum SoftRebootFailure: Equatable, Sendable {
@@ -225,7 +251,7 @@ public func softRebootBootInfo(
 /// framebuffer pass through unchanged. `terminationBudget` is how long
 /// applications get to save state.
 public func softReboot<
-  A: TrainAuthority, S: ProtectedSlotStore, P: SoftRebootPlatform & ~Copyable
+  A: SoftRebootAuthority, S: ProtectedSlotStore, P: SoftRebootPlatform & ~Copyable
 >(
   manifest: TrainManifest, path: UpdatePath, target: BootSlot, running: RunningSystem,
   carried: BootInfo, terminationBudget: UInt64, authority: borrowing A, slots: inout S,
@@ -250,7 +276,8 @@ public func softReboot<
     platform.waitForApplications(until: deadline)
   }
 
-  // Step 2: load into reserved memory, verify the copy that will run, measure.
+  // Step 2: load into reserved memory, verify the copy that will run and
+  // its kernel image, measure.
   guard let loaded = platform.loadBootSet(slot: target) else {
     return .aborted(.bootSetUnavailable)
   }
@@ -273,6 +300,16 @@ public func softReboot<
   guard let claims, claims.describe(manifest, slot: target) else {
     platform.unloadBootSet()
     return .aborted(.bootSetMismatch)
+  }
+  // The kernel image is held to what `tarboot` holds one to before anything
+  // is measured or stopped: a refusal leaves the running system as it was.
+  let chain = copy authority
+  let admitted = platform.admitKernelImage(bootSet: loaded, train: manifest.train) {
+    chain.kernelImageSigned(kernel: $0, bootSet: loaded)
+  }
+  guard admitted else {
+    platform.unloadBootSet()
+    return .aborted(.kernelImage)
   }
   guard platform.extendPCR12(bootSet: bootSet, digest: digest) else {
     platform.unloadBootSet()

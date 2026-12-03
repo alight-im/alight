@@ -10,7 +10,6 @@ SECTIONS {
   .note.Xen : { KEEP(*(.note.Xen)) }
   .rodata : { *(.rodata*) *(.srodata*) }
   . = ALIGN(16384);
-  probe_data_start_symbol = .;
   .data : { *(.data*) *(.sdata*) *(.got*) *(.bss*) *(.sbss*) *(COMMON) . = ALIGN(16384); }
   probe_image_end_symbol = .;
   /DISCARD/ : { *(.swift_modhash) *(.comment) *(.note.GNU-stack) *(.eh_frame*) *(.riscv.attributes) *(.ARM.attributes) }

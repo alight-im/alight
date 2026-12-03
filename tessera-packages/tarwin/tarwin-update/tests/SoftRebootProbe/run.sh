@@ -44,6 +44,7 @@ for isa in "$@"; do
   tr -d '\r' <"$out/console" >"$out/lines"
   for line in 'SOFT-REBOOT-PROBE damaged boot set refused' \
     'SOFT-REBOOT-PROBE unenrolled signer and rolled-back boot set refused' \
+    'SOFT-REBOOT-PROBE kernel image these processors cannot run refused' \
     'SOFT-REBOOT-PROBE parked processor released' \
     'SOFT-REBOOT-PROBE PASS'; do
     grep -Fx "$line" "$out/lines" >/dev/null || {

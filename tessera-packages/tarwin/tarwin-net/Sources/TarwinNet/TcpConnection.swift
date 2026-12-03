@@ -83,7 +83,7 @@ public struct TcpConnection: ~Copyable {
   /// A connection discarded with sources still held reports them, so their
   /// pins never outlive it.
   deinit {
-    for hold in referenceHolds { referenceSink?.released.append((hold.source, false)) }
+    referenceHolds.each { referenceSink?.released.append(($0, false)) }
   }
   private let transmitMetadata = TcpTransmitMetadata()
   var tcpTransmitMetadata: TcpTransmitMetadata { transmitMetadata }
@@ -122,7 +122,7 @@ public struct TcpConnection: ~Copyable {
   /// Sources with bytes not yet acknowledged, oldest first, and where their
   /// release is reported. Acknowledgment is cumulative, so sources finish in
   /// the order they were written.
-  private var referenceHolds: [(source: UInt64, remaining: Int)] = []
+  private var referenceHolds = TcpReferenceHoldQueue()
   private var referenceSink: TcpReferenceSink?
   private var fastOpenStart: TcpFastOpenStart = .disabled
   /// Cookie learned from the SYN/ACK, for the composition-owned cache.
@@ -349,10 +349,20 @@ public struct TcpConnection: ~Copyable {
   /// events from this single wire fact.
   private var mpInfiniteReceive: (ssn: UInt32, dsn: UInt64)?
   private var mpInfiniteFallbackNoticed = false
-  /// Inbound mapping events for the session's receive plane, drained by
-  /// composition after input(). Only collected in session mode — the
-  /// first-subflow linear plane handles everything internally.
-  private var mpInbound: [(dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool)] = []
+  /// What this subflow has learned for its session, drained by composition
+  /// after input(): inbound mappings for the session's receive plane (only
+  /// collected in session mode — the first-subflow linear plane handles
+  /// everything internally); inbound MP_TCPRST, after which composition
+  /// treats the subflow as failed and its data unbinds back to the
+  /// schedulable set per RFC 8684 §3.6; inbound control options beyond DSS
+  /// and handshake subtypes (ADD_ADDR, REMOVE_ADDR, MP_PRIO, MP_FAIL,
+  /// MP_FASTCLOSE), bodies exactly as wired, which session composition
+  /// decodes and decides policy on; acknowledgment facts; session-mode
+  /// Data ACKs, which require validation by the session send plane; and
+  /// the full data sequence numbers of inbound DSS checksum failures —
+  /// RFC 8684 §3.7 requires MP_FAIL to name the failing segment's exact
+  /// start, not a count or the receiver's ack position.
+  private var mpEvents = MpSubflowEventQueue()
   /// A finite inbound mapping whose payload spans several contiguous TCP
   /// segments. Payload copies are bounded by the 16-bit wire length and
   /// retained only until the checksum can be validated; no byte enters the
@@ -363,14 +373,6 @@ public struct TcpConnection: ~Copyable {
   /// Session-plane acknowledgment position overriding the connection's
   /// own when the session reassembles across subflows.
   private var mpDataAckOverride: UInt64?
-  /// Inbound MP_TCPRST events: the peer tore this subflow down at the
-  /// multipath level. Composition drains and treats the subflow as failed
-  /// — data on it unbinds back to the schedulable set per RFC 8684 §3.6.
-  private var mpTcpRstEvents: [(transient: Bool, reason: UInt8)] = []
-  /// Inbound control options beyond DSS and handshake subtypes: ADD_ADDR,
-  /// REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE. Bodies exactly as wired,
-  /// subtype-tagged; session composition decodes and decides policy.
-  private var mpControlEvents: [(subtype: UInt8, body: [UInt8])] = []
   private var mpSendIdsn: UInt64 = 0, mpRecvIdsn: UInt64 = 0
   private var mpChecksum = false
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
@@ -982,16 +984,17 @@ public struct TcpConnection: ~Copyable {
     while left > 0 {
       let n = min(left, Int(UInt16.max) - 1)
       let final = left == n && fin
-      mpInbound.append(
-        (dsn: dsn, ssn: sequence &- mpRecvBase &+ 1,
+      mpEvents.append(
+        MpInboundMapping(
+          dsn: dsn, ssn: sequence &- mpRecvBase &+ 1,
           length: UInt16(n + (final ? 1 : 0)), fin: final))
       sequence = sequence &+ UInt32(n)
       dsn = dsn &+ UInt64(n)
       left -= n
     }
     if payloadBytes == 0, fin {
-      mpInbound.append(
-        (dsn: dsn, ssn: sequence &- mpRecvBase &+ 1, length: 1, fin: true))
+      mpEvents.append(
+        MpInboundMapping(dsn: dsn, ssn: sequence &- mpRecvBase &+ 1, length: 1, fin: true))
     }
   }
   /// Complete a spanning finite mapping once the TCP receive window holds
@@ -1015,10 +1018,11 @@ public struct TcpConnection: ~Copyable {
         dataLevelLength: span.length, payload: bytes)
     }
     if intact {
-      mpInbound.append((dsn: span.dsn, ssn: span.ssn, length: span.length, fin: span.fin))
+      mpEvents.append(
+        MpInboundMapping(dsn: span.dsn, ssn: span.ssn, length: span.length, fin: span.fin))
       if span.validatePath { multipathDssValidated = true }
     } else {
-      mpChecksumFailures.append(span.dsn)
+      mpEvents.appendChecksumFailure(span.dsn)
       mpChecksumFailed = true
     }
     mpSpanInbound = nil
@@ -1028,10 +1032,10 @@ public struct TcpConnection: ~Copyable {
     if let rst = p.options.multipath.first(where: { $0.subtype == 8 }),
       let decoded = MpTcpRst.decode(rst.body)
     {
-      mpTcpRstEvents.append((transient: decoded.transient, reason: decoded.reason))
+      mpEvents.append(MpSubflowReset(transient: decoded.transient, reason: decoded.reason))
     }
     for opt in p.options.multipath where [3, 4, 5, 6, 7].contains(opt.subtype) {
-      mpControlEvents.append((subtype: opt.subtype, body: Array(opt.body)))
+      mpEvents.appendControl(subtype: opt.subtype, body: opt.body)
     }
     if mpSpanInbound != nil {
       // A new finite mapping cannot begin before the prior span completes:
@@ -1158,7 +1162,7 @@ public struct TcpConnection: ~Copyable {
           dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length,
           payload: Array(p.payload.prefix(payloadLength)))
         if wired != expect {
-          mpChecksumFailures.append(fullDsn)
+          mpEvents.appendChecksumFailure(fullDsn)
           mpChecksumFailed = true
           return
         }
@@ -1169,7 +1173,7 @@ public struct TcpConnection: ~Copyable {
     if let ack = dss.dataAck {
       let full = flags & DssOption.flagAck64 != 0 ? ack : expandDss32(ack, reference: mpSendAcked)
       if mpExternalMappings {
-        mpDataAckCandidates.append(full)
+        mpEvents.appendDataAck(full)
       } else if Int64(bitPattern: full &- mpSendAcked) >= 0,
         let sentEnd = mpDsn(forSubflowSeq: next),
         Int64(bitPattern: sentEnd &- full) >= 0
@@ -1237,7 +1241,7 @@ public struct TcpConnection: ~Copyable {
           validatePath: validatePath)
         return
       }
-      mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: dss.dataFin))
+      mpEvents.append(MpInboundMapping(dsn: fullDsn, ssn: ssn, length: length, fin: dss.dataFin))
       if !initialCapable, dss.dataAck == nil,
         (standaloneFin || ssn == p.sequence &- mpRecvBase &+ 1),
         Int(length) == p.payload.count + (dss.dataFin ? 1 : 0),
@@ -1280,7 +1284,7 @@ public struct TcpConnection: ~Copyable {
     if initialCapable {
       // Listener promotion processes this segment before session adoption.
       // Retain its mapping so the new session can take over the bytes.
-      mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: false))
+      mpEvents.append(MpInboundMapping(dsn: fullDsn, ssn: ssn, length: length, fin: false))
     }
   }
 
@@ -1467,14 +1471,8 @@ public struct TcpConnection: ~Copyable {
     }
   }
 
-  private var mpAckFacts: [(hasDataAck: Bool, forData: Bool)] = []
   /// Session-mode Data ACKs require validation by the session send plane.
-  private var mpDataAckCandidates: [UInt64] = []
-  mutating func drainMultipathDataAckCandidates() -> [UInt64] {
-    let out = mpDataAckCandidates
-    mpDataAckCandidates.removeAll()
-    return out
-  }
+  mutating func drainMultipathDataAckCandidates() -> [UInt64] { mpEvents.drainDataAcks() }
   mutating func acceptMultipathDataAck(_ value: UInt64) {
     mpSendAcked = value
     multipathDssValidated = true
@@ -1483,10 +1481,6 @@ public struct TcpConnection: ~Copyable {
       emptyCloseProof = nil
     }
   }
-  /// Full data sequence numbers of inbound DSS checksum failures since the
-  /// last drain. RFC 8684 §3.7 requires MP_FAIL to name the failing
-  /// segment's exact start, not a count or the receiver's ack position.
-  private var mpChecksumFailures: [UInt64] = []
   /// No later payload on this subflow is trustworthy after a checksum
   /// failure; fallback or subflow teardown must settle it first.
   private var mpChecksumFailed = false
@@ -1502,21 +1496,15 @@ public struct TcpConnection: ~Copyable {
   private(set) var multipathProtocolResetPending = false
   /// Drain checksum failure positions for the session integrity machine.
   mutating func drainMultipathChecksumFailures() -> [UInt64] {
-    let out = mpChecksumFailures
-    mpChecksumFailures.removeAll()
-    return out
+    mpEvents.drainChecksumFailures()
   }
   /// Drain acknowledgment facts for the fallback integrity machine.
   mutating func drainMultipathAckFacts() -> [(hasDataAck: Bool, forData: Bool)] {
-    let out = mpAckFacts
-    mpAckFacts.removeAll()
-    return out
+    mpEvents.drainAcknowledgments().map { (hasDataAck: $0.hasDataAck, forData: $0.forData) }
   }
   /// Drain inbound MP_TCPRST events.
   mutating func drainTcpRst() -> [(transient: Bool, reason: UInt8)] {
-    let out = mpTcpRstEvents
-    mpTcpRstEvents.removeAll()
-    return out
+    mpEvents.drainResets().map { (transient: $0.transient, reason: $0.reason) }
   }
   /// Emit one MP_TCPRST on this subflow, carrying the DSS data ack along
   /// when capable. Reason codes per RFC 8684 §3.6. The subflow itself
@@ -1682,17 +1670,13 @@ public struct TcpConnection: ~Copyable {
 
   /// Drain inbound control options (subtypes 3–7) in wire order.
   mutating func drainMultipathControl() -> [(subtype: UInt8, body: [UInt8])] {
-    let out = mpControlEvents
-    mpControlEvents.removeAll()
-    return out
+    mpEvents.drainControl()
   }
   /// Drain inbound mapping events (session mode only). Composition feeds
   /// these — with the payload bytes the segment carried — into the
   /// session's receive plane.
   mutating func drainMultipathInbound() -> [(dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool)] {
-    let out = mpInbound
-    mpInbound.removeAll()
-    return out
+    mpEvents.drainInbound().map { (dsn: $0.dsn, ssn: $0.ssn, length: $0.length, fin: $0.fin) }
   }
   /// Mappings whose subflow sequence span the peer's TCP acknowledgment
   /// now fully covers, reported once each. The pipe feeds these to the
@@ -2254,11 +2238,11 @@ public struct TcpConnection: ~Copyable {
         if mpSendIdsn != 0 {
           for option in p.options.multipath {
             if option.subtype == 6, MpFail.decode(option.body) != nil {
-              mpControlEvents.append((subtype: 6, body: Array(option.body)))
+              mpEvents.appendControl(subtype: 6, body: option.body)
             } else if option.subtype == 7, MpFastClose.decode(option.body) != nil {
-              mpControlEvents.append((subtype: 7, body: Array(option.body)))
+              mpEvents.appendControl(subtype: 7, body: option.body)
             } else if option.subtype == 8, let rst = MpTcpRst.decode(option.body) {
-              mpTcpRstEvents.append((transient: rst.transient, reason: rst.reason))
+              mpEvents.append(MpSubflowReset(transient: rst.transient, reason: rst.reason))
             }
           }
         }
@@ -2354,8 +2338,7 @@ public struct TcpConnection: ~Copyable {
         $0.subtype == 2
           && DssOption.decode($0.body, checksumNegotiated: mpChecksum)?.dataAck != nil
       }
-      mpAckFacts.append(
-        (hasDataAck: hasDataAck, forData: true))
+      mpEvents.append(MpAcknowledgmentFact(hasDataAck: hasDataAck, forData: true))
     }
     if advance == 0, len == 0, p.ack == una, una != next, !flights.isEmpty, peerWindow > 0 {
       // RFC 5681 duplicate acknowledgment. The third one fast-retransmits
@@ -2882,11 +2865,13 @@ public struct TcpConnection: ~Copyable {
   mutating func enqueueReferencedOutput(
     _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64
   ) -> Bool {
-    guard range.count > 0, range.offset >= 0, acceptsReferencedOutput, stamp(now) else {
-      return false
-    }
+    // A source is held once: a second range of a source still held is
+    // refused, since its release could not be told from the first's.
+    guard range.count > 0, range.offset >= 0, acceptsReferencedOutput,
+      !referenceHolds.holds(range.source), stamp(now),
+      referenceHolds.append(source: range.source, bytes: range.count)
+    else { return false }
     referenceSink = sink
-    referenceHolds.append((range.source, range.count))
     output.append(range)
     bytesSent += UInt64(range.count)
     corkUntil = nil
@@ -2904,11 +2889,7 @@ public struct TcpConnection: ~Copyable {
   var heldReferenceCount: Int { referenceHolds.count }
   /// Bytes of the oldest held source were acknowledged.
   private mutating func referenceAcknowledged(_ source: UInt64, bytes: Int) {
-    guard bytes > 0, let head = referenceHolds.first, head.source == source else { return }
-    if head.remaining > bytes {
-      referenceHolds[0].remaining = head.remaining - bytes
-    } else {
-      referenceHolds.removeFirst()
+    if referenceHolds.acknowledge(source: source, bytes: bytes) {
       referenceSink?.released.append((source, true))
     }
   }
@@ -2916,7 +2897,7 @@ public struct TcpConnection: ~Copyable {
   /// sequence space but no longer name released memory.
   private mutating func releaseAllReferences() {
     guard !referenceHolds.isEmpty else { return }
-    for hold in referenceHolds { referenceSink?.released.append((hold.source, false)) }
+    referenceHolds.each { referenceSink?.released.append(($0, false)) }
     referenceHolds.removeAll()
   }
   /// Stop reading `source`: copy the bytes of it that are queued or not yet
@@ -2926,9 +2907,7 @@ public struct TcpConnection: ~Copyable {
   /// space the connection committed then has no bytes and the caller must
   /// reset it.
   mutating func adoptReferences(_ source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
-    guard let index = referenceHolds.firstIndex(where: { $0.source == source }) else {
-      return true
-    }
+    guard referenceHolds.holds(source) else { return true }
     var readable = output.adopt(source, read: read)
     if readable, case .referenced(let range)? = deferred, range.source == source {
       if let copy = read(range.offset, 1), copy.count == 1 {
@@ -2938,7 +2917,7 @@ public struct TcpConnection: ~Copyable {
       }
     }
     guard readable, flights.adopt(source, read: read) else { return false }
-    referenceHolds.remove(at: index)
+    _ = referenceHolds.withdraw(source)
     referenceSink?.released.append((source, false))
     return true
   }

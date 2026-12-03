@@ -1,13 +1,20 @@
-// The new kernel of the soft-reboot probe: the image inside the boot set
-// the old kernel loaded, verified, measured and entered. It checks, with
+// The new kernel of the soft-reboot probe: the kernel image inside the boot
+// set the old kernel loaded, verified, measured, installed and entered. It
+// is a position-independent kernel image, linked and signed as a release's
+// is; it runs where the old kernel installed it, at physical addresses, so
+// all of its code is PC-relative, and the one word of it that is relocated
+// tells it the virtual base it was installed for. It checks, with
 // the package's arrival check and TarwinBoot's own readers, that it was
 // entered exactly as `tarboot` would have entered it (section 29.3 step 4)
 // and how long the handover took.
 
 import KCore
+import Tarboot
 import TarwinBoot
 import TarwinUpdate
 import TarwinUpdateAuthority
+
+@_extern(c, "probe_slot") func probe_slot() -> UInt64
 
 @_cdecl("probe_main")
 public func probeMain() -> Never {
@@ -17,12 +24,11 @@ public func probeMain() -> Never {
   expect(blockAddress != 0 && blockAddress & 4095 == 0, 40)
   // What every entered kernel holds its entry to (UP-045): the block as the
   // kernel of the new train reads it, the boot set in memory as the one that
-  // was measured, and this kernel as the image inside it, over the code and
-  // constants, which nothing has written since the entry.
+  // was measured, and this kernel's code as an installation of the image
+  // inside it leaves it.
   let page = memory(stateAddress, 4096)
   var tpmPCR = InlineArray<32, UInt8>(repeating: 0)
   for i in 0..<32 { tpmPCR[i] = page[pcrBankOffset + 12 * 32 + i] }
-  let textBytes = Int(probe_data_start() - probe_image_start())
   var history = InlineArray<2, TarwinTrainVersion>(repeating: oldTrain)
   history[1] = newTrain
   var span = history.mutableSpan
@@ -30,7 +36,7 @@ public func probeMain() -> Never {
     acceptSoftReboot(
       blockAddress: blockAddress, memory: MachineMemory(), currentTrain: newTrain,
       trainHistory: UnsafeBufferPointer(trains), softRebootPCR: tpmPCR,
-      initialPCR: .init(repeating: 0), unwrittenImageBytes: UInt64(textBytes))
+      initialPCR: .init(repeating: 0), installedMachine: elfMachine)
   }
   let arrival: SoftRebootArrival
   switch accepted {
@@ -52,12 +58,17 @@ public func probeMain() -> Never {
   expect(info.slot == 1, 44)
   expect(info.panicRecord == 0, 45)
   expect(info.kernelPhysical == probe_image_start(), 46)
+  // The image was relocated for the virtual base the block names, one of
+  // the positions `tarboot` draws from; the old kernel's was another.
+  guard let positions = KernelPositions(machine: elfMachine) else { fail(69) }
+  expect(probe_slot() == info.kernelVirtual &+ 0x4000, 70)
+  expect(positions.region.contains(info.kernelVirtual), 71)
+  expect(arrival.kernel.base == probe_image_start() && arrival.kernel.end == probe_image_end(), 72)
   expect(info.entropy0 != state(.oldEntropy) && info.entropy0 | info.entropy4 != 0, 47)
   expect(info.year == oldTrain.year && info.month == oldTrain.month && info.week == oldTrain.week, 48)
 
   // Exactly one event was logged: this soft reboot's.
   let bootSet = UnsafeRawBufferPointer(memory(info.bootSet, Int(info.bootSetSize)))
-  guard let set = ProbeBootSet(bootSet) else { fail(50) }
   let digest = SHA256.hash(bootSet)
   let log = UnsafeRawBufferPointer(memory(info.logAddress, Int(info.logSize)))
   guard let format = EventLogFormat(log) else { fail(53) }
@@ -68,8 +79,6 @@ public func probeMain() -> Never {
     at = event.payload.upperBound
   }
   expect(events == 1, 51)
-  let running = memory(probe_image_start(), textBytes)
-  expect(UInt64(textBytes) <= set.kernelSize, 55)
   func readsBack(_ extent: Range<UInt64>) -> Bool {
     // With translation and caching off, what this processor reads is what
     // memory holds: the bytes must be the measured ones.
@@ -78,8 +87,9 @@ public func probeMain() -> Never {
         UnsafeRawBufferPointer(memory(extent.lowerBound, Int(extent.upperBound - extent.lowerBound))))
         == digest
     }
-    for i in 0..<textBytes where running[i] != bootSet[Int(set.kernelOffset) + i] { return false }
-    return true
+    return installedKernelCodeMatches(
+      bootSet: bootSet, machine: elfMachine, physical: extent.lowerBound, memory: MachineMemory())
+      != nil
   }
 
   // The processor state of section 6.6.

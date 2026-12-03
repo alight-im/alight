@@ -417,13 +417,20 @@ their options at the cursor of a packet writer, with the checksum
 complete, seeded for offload or partial before referenced payload,
 NET-064) and `MpMappings` (`MpMappingRing`: the mappings a subflow has
 bound and not seen acknowledged, in order of subflow sequence number,
-found by bisection and dropped from the head, NET-065).
+found by bisection and dropped from the head, NET-065) and
+`MpSubflowEvents` (what a subflow reports to its MPTCP session, one ring
+per kind of event with its own capacity, control options held as wired,
+NET-066) and `TcpReferenceHolds` (the pinned sources a stream still
+holds, in the order given, indexed by source so a withdrawal costs the
+same however many are held, NET-067).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (its receive
 queues and its state machine; the payload it has not sent and the flights
-it has are converted rings it reaches through growing wrappers, and it
+it has, the mappings it has bound, the events it reports to its MPTCP
+session and the sources it holds are converted structures it reaches
+through growing wrappers, and it
 still builds each segment as an array through the wrapper of the
 converted writer), the MPTCP pipe, the Ethernet link and the endpoint
 mailboxes (they hold received messages and packets to send through the

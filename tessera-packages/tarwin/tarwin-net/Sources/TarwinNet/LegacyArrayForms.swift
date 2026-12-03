@@ -3811,3 +3811,131 @@ struct MpMappingQueue {
     return dropped
   }
 }
+
+/// A subflow's events for its session over an `MpSubflowEvents` whose
+/// storage this owns and grows, for the connection until it takes storage
+/// from its owner. A subflow that reports nothing holds no storage.
+struct MpSubflowEventQueue {
+  private var words: [UInt64] = []
+
+  private mutating func withEvents<R>(_ body: (MpSubflowEvents) -> R) -> R {
+    if words.isEmpty {
+      let capacity = MpSubflowEventCapacity(
+        inbound: 4, control: 2, resets: 1, acknowledgments: 4, dataAcks: 4, checksumFailures: 1)
+      words = [UInt64](repeating: 0, count: MpSubflowEvents.storageWords(capacity)!)
+      words.withUnsafeMutableBufferPointer { _ = MpSubflowEvents(formatting: $0, capacity) }
+    }
+    return words.withUnsafeMutableBufferPointer { body(MpSubflowEvents(attaching: $0)!) }
+  }
+
+  /// Run `append`, first doubling the room of `kind` when it is full.
+  private mutating func appending(_ kind: MpSubflowEventKind, _ append: (MpSubflowEvents) -> Bool) {
+    let full = withEvents { $0.isFull(kind) }
+    if full {
+      var capacity = withEvents { $0.capacity }
+      capacity[kind] *= 2
+      var larger = [UInt64](repeating: 0, count: MpSubflowEvents.storageWords(capacity)!)
+      let moved = larger.withUnsafeMutableBufferPointer { room in
+        withEvents { $0.move(into: MpSubflowEvents(formatting: room, capacity)!) }
+      }
+      precondition(moved, "a queue with more room holds every event")
+      words = larger
+    }
+    let appended = withEvents(append)
+    precondition(appended, "an event fits a queue that is not full")
+  }
+
+  private mutating func drain<Event>(_ take: (MpSubflowEvents) -> Event?) -> [Event] {
+    guard !words.isEmpty else { return [] }
+    var out: [Event] = []
+    withEvents { events in
+      while let event = take(events) { out.append(event) }
+    }
+    return out
+  }
+
+  mutating func append(_ mapping: MpInboundMapping) { appending(.inbound) { $0.append(mapping) } }
+  mutating func append(_ reset: MpSubflowReset) { appending(.reset) { $0.append(reset) } }
+  mutating func append(_ fact: MpAcknowledgmentFact) {
+    appending(.acknowledgment) { $0.append(fact) }
+  }
+  mutating func appendDataAck(_ value: UInt64) { appending(.dataAck) { $0.appendDataAck(value) } }
+  mutating func appendChecksumFailure(_ dsn: UInt64) {
+    appending(.checksumFailure) { $0.appendChecksumFailure(dsn) }
+  }
+  /// A body longer than a TCP option can carry is not an option: nothing
+  /// is held for it.
+  mutating func appendControl(subtype: UInt8, body: ArraySlice<UInt8>) {
+    guard body.count <= MpSubflowEvents.controlBodyLimit else { return }
+    appending(.control) { events in
+      body.withUnsafeBytes { events.appendControl(subtype: subtype, body: PacketBytes($0)) }
+    }
+  }
+
+  mutating func drainInbound() -> [MpInboundMapping] { drain { $0.takeInbound() } }
+  mutating func drainResets() -> [MpSubflowReset] { drain { $0.takeReset() } }
+  mutating func drainAcknowledgments() -> [MpAcknowledgmentFact] {
+    drain { $0.takeAcknowledgment() }
+  }
+  mutating func drainDataAcks() -> [UInt64] { drain { $0.takeDataAck() } }
+  mutating func drainChecksumFailures() -> [UInt64] { drain { $0.takeChecksumFailure() } }
+  mutating func drainControl() -> [(subtype: UInt8, body: [UInt8])] {
+    drain { events in
+      var body = [UInt8](repeating: 0, count: MpSubflowEvents.controlBodyLimit)
+      let taken: (UInt8, Int)? = body.withUnsafeMutableBytes { room in
+        var writer = PacketWriter(room)
+        guard let subtype = events.takeControl(into: &writer) else { return nil }
+        return (subtype, writer.count)
+      }
+      guard let taken else { return nil }
+      body.removeLast(body.count - taken.1)
+      return (subtype: taken.0, body: body)
+    }
+  }
+}
+
+/// A stream's held sources over a `TcpReferenceHolds` whose storage this
+/// owns and grows, for the connection until it takes storage from its
+/// owner. A stream that sends nothing by reference holds no storage.
+struct TcpReferenceHoldQueue {
+  private var words: [UInt64] = []
+
+  private mutating func withHolds<R>(_ body: (TcpReferenceHolds) -> R) -> R? {
+    guard !words.isEmpty else { return nil }
+    return words.withUnsafeMutableBufferPointer { body(TcpReferenceHolds(attaching: $0)!) }
+  }
+
+  private func reading<R>(_ body: (TcpReferenceHolds) -> R) -> R? {
+    guard !words.isEmpty else { return nil }
+    return words.withUnsafeBufferPointer {
+      body(TcpReferenceHolds(attaching: UnsafeMutableBufferPointer(mutating: $0))!)
+    }
+  }
+
+  var count: Int { words.isEmpty ? 0 : Int(words[4]) }
+  var isEmpty: Bool { count == 0 }
+
+  /// False when the source is already held or `bytes` is not positive.
+  mutating func append(source: UInt64, bytes: Int) -> Bool {
+    if words.isEmpty || words[2] == words[0] {
+      // Twice the sources held: withdrawn records are left behind.
+      let holds = max(4, count * 2)
+      var larger = [UInt64](repeating: 0, count: TcpReferenceHolds.storageWords(holds: holds)!)
+      let moved = larger.withUnsafeMutableBufferPointer { room in
+        let fresh = TcpReferenceHolds(formatting: room, holds: holds)!
+        return withHolds { $0.move(into: fresh) } ?? true
+      }
+      precondition(moved, "holds twice the size take every source")
+      words = larger
+    }
+    return withHolds { $0.append(source: source, bytes: bytes) } ?? false
+  }
+
+  func holds(_ source: UInt64) -> Bool { reading { $0.holds(source) } ?? false }
+  mutating func acknowledge(source: UInt64, bytes: Int) -> Bool {
+    withHolds { $0.acknowledge(source: source, bytes: bytes) } ?? false
+  }
+  mutating func withdraw(_ source: UInt64) -> Bool { withHolds { $0.withdraw(source) } ?? false }
+  func each(_ body: (UInt64) -> Void) { reading { $0.each(body) } }
+  mutating func removeAll() { words = [] }
+}

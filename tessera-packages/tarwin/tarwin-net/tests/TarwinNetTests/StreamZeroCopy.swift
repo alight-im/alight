@@ -394,6 +394,28 @@ final class StreamZeroCopyTests: XCTestCase {
     XCTAssertEqual(worker.streamSourceCount, 0)
   }
 
+  /// A stream holds a source once: a second range of a source it still
+  /// holds is refused and the first range's hold is unchanged.
+  func testASecondRangeOfASourceStillHeldIsRefused() {
+    let worker = established(bridge: nil)
+    guard case .stream(let connection, nil)? = worker.endpoints[endpoint] else {
+      return XCTFail("no stream")
+    }
+    let sink = TcpReferenceSink()
+    let first = TcpReference(source: 9000, offset: 0, count: 500)
+    XCTAssertTrue(worker.pump.writeReferenced(connection, first, sink: sink, at: 2) { _ in true })
+    let again = TcpReference(source: 9000, offset: 500, count: 500)
+    XCTAssertFalse(worker.pump.writeReferenced(connection, again, sink: sink, at: 3) { _ in true })
+    let other = TcpReference(source: 9001, offset: 0, count: 500)
+    XCTAssertTrue(worker.pump.writeReferenced(connection, other, sink: sink, at: 4) { _ in true })
+    // Acknowledging the first range alone finishes its source.
+    worker.deliver(wire(72, [], ack: 1501, window: 60000))
+    worker.runPass(at: 5)
+    let released = sink.drain()
+    XCTAssertEqual(released.map(\.source), [9000])
+    XCTAssertEqual(released.map(\.delivered), [true])
+  }
+
   /// Sending by reference reads no sender memory however large the send
   /// is, and its cost per byte does not grow with the send or with the
   /// number of sends outstanding on the connection.

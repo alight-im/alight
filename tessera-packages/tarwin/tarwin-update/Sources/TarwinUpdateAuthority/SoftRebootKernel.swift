@@ -132,6 +132,18 @@ public func admitSoftRebootKernel(
       bytes: (end + page - 1) & ~(page - 1), alignment: alignment))
 }
 
+/// The admission for a platform of the soft-reboot sequence: `signed` is the
+/// authority's answer for the image's bytes, as
+/// `SoftRebootPlatform.admitKernelImage` receives it.
+public func admitSoftRebootKernel(
+  bootSet: UnsafeRawBufferPointer, train: TarwinTrainVersion, processor: SoftRebootProcessor,
+  signed: (UnsafeRawBufferPointer) -> Bool
+) -> SoftRebootKernelAdmission {
+  admitSoftRebootKernel(bootSet: bootSet, train: train, processor: processor) { kernel, _ in
+    signed(kernel)
+  }
+}
+
 /// Where a soft reboot installed the next kernel.
 public struct PlacedSoftRebootKernel: Equatable, Sendable {
   /// The memory the image occupies.

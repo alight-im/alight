@@ -255,3 +255,20 @@ public struct PlatformTrainAuthority<Roots: EnrolledSigningRoots>: TrainAuthorit
 
   public func securityFloor() -> UInt64 { floor }
 }
+
+extension PlatformTrainAuthority: SoftRebootAuthority {
+  /// `kernelImageAdmitted` for an image whose notes the caller does not
+  /// hold: they are read from the image as its own header describes it.
+  /// Whether the image is one for this machine is the admission's question
+  /// (`admitSoftRebootKernel`), asked before this one.
+  public func kernelImageSigned(kernel: UnsafeRawBufferPointer, bootSet: BootSetObjects) -> Bool {
+    guard kernel.count >= 64 else { return false }
+    let machine = UInt16(kernel[18]) | UInt16(kernel[19]) << 8
+    guard
+      let image = inspectELF(
+        kernel, target: machine, addressLimit: UInt64.max, finalized: false,
+        requiresEntry: true, requiresLoaderRecords: true)
+    else { return false }
+    return kernelImageAdmitted(kernel: kernel, notes: image.notes, bootSet: bootSet)
+  }
+}

@@ -937,24 +937,48 @@ struct BenchScheduler: SoftRebootThreadRelease {
 }
 struct BenchBootSets: BootSetStore {
   let archive: [UInt8]
+  let signature: [UInt8]
   mutating func write(_ bootSet: BootSetObjects, slot: BootSlot) -> Bool { false }
   mutating func read(slot: BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool {
     archive.withUnsafeBytes { archive in
-      body(BootSetObjects(archive: archive, signature: UnsafeRawBufferPointer(rebasing: archive[0..<64])))
+      signature.withUnsafeBytes { body(BootSetObjects(archive: archive, signature: $0)) }
     }
   }
 }
 
+let hostedSigner = TrainSigningIdentity(
+  rootSeed: [UInt8](repeating: 14, count: 32), ed25519Seed: [UInt8](repeating: 15, count: 32),
+  mldsa65Seed: [UInt8](repeating: 16, count: 32), rootName: "Bench hosted root",
+  signerName: "Bench hosted signer", serial: [8], notBefore: 1_799_000_000,
+  notAfter: 1_801_000_000)!
+var hostedFeatures = [UInt8](repeating: 0, count: baselineCPUFeatureSetByteCount(ElfMachine.x64))
+precondition(
+  hostedFeatures.withUnsafeMutableBytes { writeBaselineCPUFeatureSet(ElfMachine.x64, into: $0) }
+    == hostedFeatures.count)
+var hostedRevocations = [UInt8](repeating: 0, count: 20)
+hostedRevocations.replaceSubrange(0..<7, with: [0x54, 0x52, 0x56, 0x31, 26, 11, 1])
+let hostedDriver = Array("drivers/nvme".utf8)
 for megabytes in [2, 24] {
+  let hostedTrain = TarwinBoot.TarwinTrainVersion(year: 26, month: 11, week: 1)!
   let archive = try! packBootSetArchive([
     BootSetMember(
-      path: "kernel", bytes: (0..<megabytes << 20).map { UInt8(truncatingIfNeeded: $0 &* 29) }),
-    BootSetMember(path: "boot.json", bytes: Array("{}".utf8)),
+      path: "kernel",
+      bytes: signedKernelImage(
+        .x64, train: hostedTrain, signer: hostedSigner, codeBytes: megabytes << 20)),
+    BootSetMember(
+      path: "boot.json",
+      bytes: Array("{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":1,\"slot\":\"B\"}".utf8)),
     BootSetMember(path: "tessera.init", bytes: [1]),
     BootSetMember(path: "devicekit.manager", bytes: [2]),
     BootSetMember(path: "LibTessera", bytes: [3]),
     BootSetMember(path: "system.trfs.root", bytes: [UInt8](repeating: 7, count: 32)),
+    BootSetMember(path: "drivers/nvme", bytes: [4]),
   ])
+  let archiveSignature = hostedSigner.sign(bootSet: archive)!
+  let hostedWork = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: platformTrainAuthorityWorkBytes(signatureBytes: archiveSignature.count + 4096),
+    alignment: 8)
+  defer { hostedWork.deallocate() }
   let digest = archive.withUnsafeBytes { SHA256.hash($0) }
   let base: UInt64 = 0x10_0000
   let reserved = PhysicalExtent(base: 0x40_0000, length: 0x3c0_0000)
@@ -988,15 +1012,30 @@ for megabytes in [2, 24] {
     let machine = HostedMachine(cpuCount: 1, counter: .manual(start: 1), resetDomain: domain)!
     var pcr = InlineArray<32, UInt8>(repeating: 0)
     let entered = machine.run(cpu: 0) { () -> Bool in
+     hostedFeatures.withUnsafeBytes { features in
+      hostedRevocations.withUnsafeBytes { list in
+       hostedDriver.withUnsafeBytes { name in
+        withUnsafePointer(to: name) { names in
+      let authority = PlatformTrainAuthority(
+        roots: BenchRoots(root: hostedSigner.root), trust: .certified,
+        revocations: RevocationWireList(list)!, now: 1_800_000_000, securityFloor: 0,
+        bootDrivers: UnsafeBufferPointer(start: names, count: 1), work: hostedWork)!
       var platform = HostedSoftRebootPlatform(
         machine: machine, memory: memory, reserved: reserved, carried: carried,
         ownImage: PhysicalExtent(base: 0x10_0000, length: 0x8_0000), pageSize: 4096,
-        bootSetSize: UInt64(archive.count), logCapacity: 4096, port: BenchTpm(),
+        bootSetSize: UInt64(archive.count), logCapacity: 4096,
+        processor: SoftRebootProcessor(
+          machine: ElfMachine.x64, trustedFeatures: features, baselineSupported: true,
+          processVScale: bootVectorScale(machine: ElfMachine.x64)),
+        port: BenchTpm(),
         initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0),
         lifecycle: BenchLifecycle(), devices: BenchDevices(),
-        store: BenchBootSets(archive: archive))!
+        store: BenchBootSets(archive: archive, signature: archiveSignature))!
       let started = platform.now()
       guard let loaded = platform.loadBootSet(slot: .b),
+        platform.admitKernelImage(
+          bootSet: loaded, train: hostedTrain,
+          signed: { authority.kernelImageSigned(kernel: $0, bootSet: loaded) }),
         platform.extendPCR12(bootSet: loaded.archive, digest: digest)
       else { return false }
       platform.maskInterrupts()
@@ -1010,11 +1049,15 @@ for megabytes in [2, 24] {
       platform.enterKernel(blockAddress: handoff.blockAddress, quiesceStarted: started)
       for i in 0..<32 { pcr[i] = platform.measurements.port.pcr[i] }
       return platform.refusal == nil
+        }
+       }
+      }
+     }
     }
     precondition(entered == true)
     let result = producer.withUnsafeBufferPointer {
       acceptHostedSoftReboot(
-        memory: memory, currentTrain: producer[0], trainHistory: $0, softRebootPCR: pcr,
+        memory: memory, machine: ElfMachine.x64, currentTrain: producer[0], trainHistory: $0, softRebootPCR: pcr,
         initialPCR: .init(repeating: 0))
     }
     guard case .accepted(let arrival) = result else { preconditionFailure("\(result)") }

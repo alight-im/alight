@@ -20,21 +20,23 @@ func probe_exit(_ status: UInt64) -> Never {
 @_extern(c, "probe_ticks") func probe_ticks() -> UInt64
 @_extern(c, "probe_evidence") func probe_evidence(_ index: UInt64) -> UInt64
 @_extern(c, "probe_image_start") func probe_image_start() -> UInt64
-@_extern(c, "probe_data_start") func probe_data_start() -> UInt64
 @_extern(c, "probe_image_end") func probe_image_end() -> UInt64
 
 #if arch(arm64)
   var ramBase: UInt64 { 0x4000_0000 }
   var pageSize: UInt64 { 16384 }
   var isa: SoftRebootISA { .aarch64 }
+  var elfMachine: UInt16 { 183 }
 #elseif arch(x86_64)
   var ramBase: UInt64 { 0 }
   var pageSize: UInt64 { 4096 }
   var isa: SoftRebootISA { .x64 }
+  var elfMachine: UInt16 { 62 }
 #else
   var ramBase: UInt64 { 0x8000_0000 }
   var pageSize: UInt64 { 4096 }
   var isa: SoftRebootISA { .rv64 }
+  var elfMachine: UInt16 { 243 }
 #endif
 
 /// Memory neither kernel owns: the machine state page and the event log.
@@ -45,8 +47,6 @@ var logCapacity: Int { 0xf000 }
 var reservedRange: PhysicalExtent {
   PhysicalExtent(base: ramBase + 0x0400_0000, length: 0x0400_0000)
 }
-/// The probe's kernels are not relocatable; the new one is linked here.
-var kernelAlignment: UInt64 { 0x0200_0000 }
 
 func memory(_ address: UInt64, _ count: Int) -> UnsafeMutableRawBufferPointer {
   UnsafeMutableRawBufferPointer(
@@ -186,21 +186,6 @@ struct MachineMemory: SoftRebootPhysicalMemory {
       PhysicalExtent(base: ramBase, length: 0x1000_0000).contains(range)
     else { return nil }
     return memory(range.base, Int(range.length))
-  }
-}
-
-/// The kernel image of the boot set: the `kernel` member of the signed
-/// archive of section 6.3. The probe's kernels are flat images entered at
-/// their first byte.
-struct ProbeBootSet {
-  var entryOffset: UInt64 { 0 }
-  let kernelOffset: UInt64
-  let kernelSize: UInt64
-
-  init?(_ bytes: UnsafeRawBufferPointer) {
-    guard let image = kernelImage(ofBootSet: bytes) else { return nil }
-    kernelOffset = UInt64(image.offset)
-    kernelSize = UInt64(image.size)
   }
 }
 

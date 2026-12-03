@@ -92,6 +92,10 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
     model.waitForApplications(until: deadline)
   }
   mutating func loadBootSet(slot: BootSlot) -> BootSetObjects? { model.loadBootSet(slot: slot) }
+  mutating func admitKernelImage(
+    bootSet: BootSetObjects, train: TarwinTrainVersion,
+    signed: (_ kernel: UnsafeRawBufferPointer) -> Bool
+  ) -> Bool { model.admitKernelImage(bootSet: bootSet, train: train, signed: signed) }
   mutating func unloadBootSet() { model.unloadBootSet() }
   mutating func extendPCR12(bootSet: UnsafeRawBufferPointer, digest: Digest256) -> Bool {
     model.extendPCR12(bootSet: bootSet, digest: digest)
