@@ -93,6 +93,67 @@ extension LibTessera {
 
   // MARK: Synchronous calls (Tarwin.md section 16.4)
 
+  /// Sends `request` and waits in the kernel for the matching response
+  /// (the blocking form of `Channel.call`: no completion port). When a
+  /// server thread is parked in `serviceReceive` the kernel switches straight
+  /// to it on this thread's scheduling context, and back on its reply.
+  /// Returns the response's byte and handle counts; the response and its
+  /// handles are in the buffers given. `bufferTooSmall` carries the bytes
+  /// the response needs in its detail and leaves it queued on the channel.
+  /// A fresh transaction identifier is written into the first eight bytes
+  /// of `request`.
+  public mutating func channelCall(
+    _ channel: Handle, request: UnsafeMutableRawBufferPointer,
+    requestHandles: UnsafeBufferPointer<Handle> = UnsafeBufferPointer(start: nil, count: 0),
+    response: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<Handle> = UnsafeMutableBufferPointer(
+      start: nil, count: 0),
+    deadline: UInt64, transactions: borrowing TransactionIds
+  ) throws(TesseraError) -> (bytes: Int, handles: Int) {
+    guard request.count >= MessageHeader.byteCount else { throw TesseraError(.invalidArgument) }
+    guard request.count <= MessageEncoder.maximumBytes,
+      requestHandles.count <= MessageEncoder.maximumHandles
+    else { throw TesseraError(.outOfRange) }
+    Wire.put(transactions.take(), request, 0)
+    let r = try callWide(
+      TarwinCall.channelCall, count: 12,
+      (
+        channel.raw, address(request.baseAddress), UInt64(request.count),
+        address(requestHandles.baseAddress), UInt64(requestHandles.count),
+        address(response.baseAddress), UInt64(response.count),
+        address(responseHandles.baseAddress), UInt64(responseHandles.count), deadline, 0, 0
+      ))
+    return (Int(r.first), Int(r.second))
+  }
+
+  /// The request-reply transport of generated RIDL clients: one blocking
+  /// `Channel.call`, then the reply checked against the request (it is a
+  /// response to the same method and transaction) and opened for decoding.
+  /// An error reply is thrown as the error it carries.
+  public mutating func channelRequest(
+    _ channel: Handle, request: UnsafeMutableRawBufferPointer,
+    requestHandles: UnsafeBufferPointer<Handle> = UnsafeBufferPointer(start: nil, count: 0),
+    response: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<Handle> = UnsafeMutableBufferPointer(
+      start: nil, count: 0),
+    deadline: UInt64, transactions: borrowing TransactionIds
+  ) throws(TesseraError) -> MessageDecoder {
+    let counts = try channelCall(
+      channel, request: request, requestHandles: requestHandles, response: response,
+      responseHandles: responseHandles, deadline: deadline, transactions: transactions)
+    guard let sent = MessageHeader(wire: UnsafeRawBufferPointer(request)) else {
+      throw TesseraError(.invalidArgument)
+    }
+    var reply = try MessageDecoder(
+      bytes: UnsafeRawBufferPointer(rebasing: response[..<counts.bytes]),
+      handles: UnsafeBufferPointer(rebasing: responseHandles[..<counts.handles]))
+    guard reply.header.flags.contains(.response), !reply.header.flags.contains(.event),
+      reply.header.ordinal == sent.ordinal, reply.header.transactionId == sent.transactionId
+    else { throw TesseraError(.invalidArgument) }
+    try reply.throwIfErrorReply()
+    return reply
+  }
+
   /// Waits on the server end of a channel for the next call (train-private
   /// `Service.receive`). When a caller is already in `Channel.call` the
   /// kernel switches straight to this thread on the caller's scheduling

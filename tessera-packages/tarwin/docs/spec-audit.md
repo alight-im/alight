@@ -685,6 +685,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `PortRingAsyncCallBackend` or `PortRingBackend` outside
   `tarwin-ipc/tests/TarwinIPCTests/RingExecutionTests.swift`, so no I/O
   call of another package is submitted through a ring yet.
+  The writing half exists: `libtessera/Sources/LibTesseraNative/Submissions.swift`
+  (`SubmissionRing`, LT-019, LT-020) writes waits, timers, channel
+  operations and asynchronous calls, and
+  `libtessera/Tests/LibTesseraNativeTests/SubmissionRingTests.swift` has
+  `PortSubmissions` and `CorePortRingWork` take them from the same memory.
 - On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
   unprivileged process under QEMU on aarch64, x64 and rv64; its system
   calls reach the trap decoders, `dispatchCall`, `UserCopy` and five
@@ -904,7 +909,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:33`
   (`ThreadLaunch.minimumGuardBytes`), checked by
   `tarwin-syscall/providers/Sources/TarwinObjectCalls/ThreadCreationCalls.swift:79`
-  (whose `ThreadCreationContext` has no conformer outside tests). Rule 2's
+  (whose `ThreadCreationContext` is met by `KernelTaskContext` since EX-139,
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/ThreadSpace.swift`; the
+  proof of the mapping and guard is `CallMachine.prepareThread`, which no
+  linked kernel implements yet). Rule 2's
   shadow stack of one eighth, at least 16 KiB:
   `tarwin-arch-x64/Sources/TarwinArchX64/Security.swift:115`,
   `tarwin-arch-rv64/Sources/TarwinArchRv64/Security.swift:57`,
@@ -935,11 +943,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `CurrentProcessContext`, `CurrentThreadContext` and `ThreadExitContext`
   (`providers/Tests/TarwinCallKernelTests/TaskTests.swift`,
   `TaskBenchmarks.swift`). The address space is handed to
-  `CallMachine.terminated(process:)` on the same path. Still a **Gap:**
-  `ThreadCreationContext`,
-  `ThreadManagementContext` and `ObjectWaitAsyncContext` have no native
-  conformer, and no linked kernel conforms to `CallMachine`'s `kick`,
-  `stop`, `exitCurrentThread` and `terminated`. The hosted kernel
+  `CallMachine.terminated(process:)` on the same path. Since EX-139
+  `KernelTaskContext` also meets `ThreadCreationContext` and
+  `ThreadManagementContext` over `KernelThreadSpace`
+  (`TarwinCallKernel/ThreadSpace.swift`, tests in
+  `providers/Tests/TarwinCallKernelTests/ThreadTests.swift`). Still a
+  **Gap:** `ObjectWaitAsyncContext` has no native conformer, and no linked
+  kernel conforms to `CallMachine`'s `kick`, `stop`, `exitCurrentThread`,
+  `terminated`, `prepareThread`, `discardThread`, `started` and `apply`. The hosted kernel
   implements `ExitingProcessContext` too
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/ProcessLifecycle.swift:280`).
   Two probes implement it for one process: `tarwin-syscall/tests/ExecutionProbe/Probe.swift:89`
@@ -1058,8 +1069,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   admission against the cluster ledger. It reports the longest
   interrupts-masked window under the scheduler lock through
   `PreemptionBudgetMonitor` in instruction-counted time, which is not a
-  §12.9 measurement. Gap: the probes run kernel threads only, and the
-  multiprocessor one runs on aarch64 only. §12.10:
+  §12.9 measurement.
+  `tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh` runs the same
+  scenario on four rv64 harts (TS-119), started by the architecture's
+  hart-start client and each on its own supervisor timer; the reschedule
+  interrupt there is the supervisor software interrupt, not the
+  interrupt-file message the kernel sends, which the installed emulator
+  cannot deliver. Gap: the probes run kernel threads only, the
+  multiprocessor one has no x64 run, and its rv64 run does not exercise
+  the kernel's own interprocessor interrupt. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -1463,8 +1481,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-ipc/Sources/TarwinIPCChannels/BlockingChannelCall.swift`, which
   composes `ActiveServiceCalls.submitTracked`, `QueuedServiceWaits` and the
   reply's two ways back (IP-056). Gap: no kernel composition implements
-  `BlockingChannelCallCaller` yet, and LibTessera has no wrapper for the
-  blocking form; host tests and the conformance guest are the only callers.
+  `BlockingChannelCallCaller` yet; host tests and the conformance guest are
+  the only callers. LibTessera's wrapper is the `channelCall` overload
+  without a port and `channelRequest` on top of it
+  (`libtessera/Sources/LibTesseraNative/Channels.swift`, LT-021), run
+  against `BlockingChannelCalls` in
+  `libtessera/Tests/LibTesseraNativeTests/BlockingCallTests.swift`.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
   Since 2525 `tarwin-ipc/tests/TarwinIPCTests/ChannelCallTableModelTests.swift`

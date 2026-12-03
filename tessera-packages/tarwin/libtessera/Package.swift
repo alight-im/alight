@@ -31,6 +31,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinRandomCore", package: "TarwinRandom"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
         .product(name: "LibTesseraPortRings", package: "LibTesseraPortRings"),
@@ -41,6 +42,7 @@ let package = Package(
       dependencies: [
         "LibTesseraNative",
         .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
       ],
       path: "Benchmarks/LibTesseraBench"),

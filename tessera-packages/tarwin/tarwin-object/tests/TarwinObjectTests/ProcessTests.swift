@@ -183,6 +183,43 @@ final class ProcessTests: XCTestCase {
       XCTAssertTrue(p.finishCleanup(tree: tree, notify: { _ in }))
     }
   }
+  /// Tarwin §11.3: a kill is taken once, only by a started thread; the
+  /// killed thread is stopped at the gate while the other runs on, and it
+  /// takes no scheduling change afterwards.
+  func testAKilledThreadStopsAtTheGateAndTheOtherRunsOn() {
+    fixture { p, tree, a, b in
+      let id = a.pointee.header.pointee.koid
+      let other = b.pointee.header.pointee.koid
+      XCTAssertEqual(p.join(a, qos: 2, realtimeEntitled: false, tree: tree), .added)
+      XCTAssertEqual(p.join(b, qos: 1, realtimeEntitled: false, tree: tree), .added)
+      XCTAssertEqual(p.threadQos(other), 1)
+      XCTAssertFalse(p.requestStop(id))
+      XCTAssertTrue(p.acceptsPolicy(id))
+      XCTAssertTrue(p.setRequestedQos(4, id: id))
+      XCTAssertEqual(p.threadQos(id), 4)
+      XCTAssertTrue(p.start(id, tree: tree))
+      XCTAssertTrue(p.start(other, tree: tree))
+      XCTAssertTrue(p.requestStop(id))
+      XCTAssertFalse(p.requestStop(id))
+      XCTAssertEqual(p.gate(id, tree: tree), .stop)
+      XCTAssertEqual(p.gate(other, tree: tree), .dispatch)
+      XCTAssertFalse(p.acceptsPolicy(id))
+      XCTAssertFalse(p.setRequestedQos(1, id: id))
+      XCTAssertEqual(p.threadQos(id), 4)
+      XCTAssertTrue(p.stopped(id, code: 0, tree: tree, notify: { _ in }, retire: { _ in XCTFail() }))
+      XCTAssertFalse(p.requestStop(id))
+      XCTAssertNil(p.threadQos(id))
+      XCTAssertNil(p.exit)
+      XCTAssertEqual(p.gate(other, tree: tree), .dispatch)
+      XCTAssertTrue(p.requestExit(TaskExit(.killed, code: 0), tree: tree, stop: { _ in }))
+      XCTAssertFalse(p.requestStop(other))
+      XCTAssertFalse(p.acceptsPolicy(other))
+      XCTAssertTrue(
+        p.stopped(other, code: 0, tree: tree, notify: { _ in }, retire: { _ in XCTFail() }))
+      XCTAssertTrue(p.beginCleanup())
+      XCTAssertTrue(p.finishCleanup(tree: tree, notify: { _ in }))
+    }
+  }
   func testExitStopsEveryThreadAndSignalsOnlyAfterResourceTeardown() {
     fixture { p, tree, a, b in
       let h = a.pointee.header

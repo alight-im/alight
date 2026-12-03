@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinABI
 import TarwinKernelCalls
 import TarwinObject

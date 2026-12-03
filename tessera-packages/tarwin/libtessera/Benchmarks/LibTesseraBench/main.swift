@@ -2,6 +2,7 @@ import LibTesseraNative
 import LibTesseraTarwin
 import Synchronization
 import TarwinABI
+import TarwinIPC
 
 // Measures the user-side cost of each kind of LibTessera operation: what an
 // application pays before and after the trap itself. The gate answers at
@@ -241,5 +242,64 @@ tlsTemplate.withUnsafeBytes { template in
   }
 }
 arena.deallocate()
+
+
+// A blocking Channel.call: stamp the transaction, twelve words, one entry.
+var callRequest = [UInt8](repeating: 0, count: 64)
+var callResponse = [UInt8](repeating: 0, count: 256)
+let callIds = TransactionIds()
+measure("blocking channel call (64-byte request)", iterations: iterations) { _ in
+  callRequest.withUnsafeMutableBytes { request in
+    callResponse.withUnsafeMutableBytes { response in
+      _ = try? tessera.channelCall(
+        Handle(raw: 5), request: request, response: response, deadline: Deadline.never,
+        transactions: callIds)
+    }
+  }
+}
+
+// Port rings (section 10.5): an operation is one 64-byte record written to
+// shared memory, no entry. The kernel's reader takes a batch whenever the
+// ring fills, so the figure includes its share; it is the same for the
+// smallest and the largest ring a port may have.
+for entries: UInt32 in [64, 65_536] {
+  let memory = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: 4096 + 2 * Int(entries) * 64, alignment: 4096)
+  guard let mapping = RingMapping(initializing: memory, count: entries, stride: 64),
+    var kernelReader = PortSubmissions(fresh: mapping.storage),
+    var ring = SubmissionRing(fresh: mapping.storage)
+  else {
+    print("ring of \(entries) entries did not attach")
+    continue
+  }
+  var taken: UInt64 = 0
+  let buffers = [Buffer(address: 0x10000, length: 4096)]
+  buffers.withUnsafeBufferPointer { buffers in
+    measure("ring submission, File.read (\(entries) entries)", iterations: iterations) { i in
+      while true {
+        do {
+          try ring.fileRead(
+            Handle(raw: 7), offset: UInt64(i) << 12, buffers: buffers, key: UInt64(i))
+          return
+        } catch {
+          // Full: what Port.enter does with the ring.
+          while kernelReader.drain(budget: 64, capture: { _ in true }).count == 64 { taken += 64 }
+        }
+      }
+    }
+    measure("ring submission, Timer.set (\(entries) entries)", iterations: iterations) { i in
+      while true {
+        do {
+          try ring.timerSet(Handle(raw: 3), deadline: UInt64(i), key: UInt64(i))
+          return
+        } catch {
+          while kernelReader.drain(budget: 64, capture: { _ in true }).count == 64 { taken += 64 }
+        }
+      }
+    }
+  }
+  precondition(taken > 0)
+  memory.deallocate()
+}
 
 print("checksum \(tessera.gate.sum &+ decoded)")

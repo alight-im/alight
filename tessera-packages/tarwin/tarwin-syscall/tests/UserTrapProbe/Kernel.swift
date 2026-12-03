@@ -171,6 +171,17 @@ struct ProbeMachine: CallMachine {
   func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
   func exitCurrentThread(code: Int64) {}
   func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
+  // No thread space is bound here, so no thread is ever created or changed.
+  func prepareThread(
+    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadPreparation { .outOfMemory }
+  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func apply(
+    _ policy: ThreadPolicy, toThread thread: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadApplyResult { .unsupported }
 }
 
 typealias ProcessContext = KernelCallContext<ProbeMachine>

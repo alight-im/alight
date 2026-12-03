@@ -98,6 +98,8 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   private let released = Atomic<Int>(-1)
   private let liveJobs = Atomic<Int>(1)
   private let liveProcesses = Atomic<Int>(0)
+  // The address of the kernel's thread space once `bind` has stored it, else 0.
+  private let threadSpace = Atomic<UInt>(0)
 
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it. `jobNodes` and `jobMembers` are the job tree's
@@ -164,6 +166,22 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     }
     processFree.store(0, ordering: .relaxed)
     for member in 0..<ofMember.count { ofMember.initialize(member, to: -1) }
+  }
+
+  /// Give the space the kernel's thread objects (Tarwin §11.3), once, before
+  /// any thread is created. Without it `Thread.create` finds no storage.
+  // Invariant: The caller's promise: `threads` is pinned and outlives the
+  // space. Its address is stored, not followed.
+  @_semantics("tarwin.context.any")
+  public func bind(threads: UnsafeMutablePointer<KernelThreadSpace>) {
+    threadSpace.store(UInt(bitPattern: threads), ordering: .releasing)
+  }
+
+  var threads: UnsafeMutablePointer<KernelThreadSpace>? {
+    // Invariant: The word is zero or the address `bind` was promised stays
+    // pinned for the life of the space.
+    @_semantics("tarwin.context.any")
+    get { unsafe UnsafeMutablePointer(bitPattern: threadSpace.load(ordering: .acquiring)) }
   }
 
   /// The root job's object (Tarwin §11.1). The kernel holds its reference.
@@ -237,6 +255,8 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       processSlots[slot].nextFree = released.load(ordering: .relaxed)
       released.store(slot, ordering: .relaxed)
       gate.unlock()
+    } else if let threads = unsafe threads {
+      unsafe threads.pointee.reclaimed(node)
     }
   }
 
@@ -348,7 +368,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   }
 
   /// The last reference to `header` has gone. True when it was one of the
-  /// space's jobs or processes. A job leaves the tree and lets go of its
+  /// space's jobs or processes, or one of the bound thread space's threads. A job leaves the tree and lets go of its
   /// parent, which may be destroyed in turn; the walk is that job's
   /// ancestry. Never call this under the tree lock.
   // Invariant: The address is only located in the slabs. A slot's node is
@@ -363,7 +383,10 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
           to: EpochRetired.self))
       return true
     }
-    guard var slot = unsafe jobHeaders.slot(of: UnsafeRawPointer(header)) else { return false }
+    guard var slot = unsafe jobHeaders.slot(of: UnsafeRawPointer(header)) else {
+      guard let threads = unsafe threads else { return false }
+      return unsafe threads.pointee.retire(header)
+    }
     while slot != 0 {
       var parent = -1
       treeLock.lock()

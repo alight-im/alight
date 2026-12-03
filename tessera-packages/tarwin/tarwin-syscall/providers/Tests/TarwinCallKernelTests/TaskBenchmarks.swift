@@ -137,3 +137,73 @@ final class TaskBenchmarks: XCTestCase {
     XCTAssertLessThan(costs[1], costs[0] * 4)
   }
 }
+
+/// The thread space at scale: a call on one thread must not cost more as
+/// the number of other threads in the kernel grows.
+final class ThreadBenchmarks: XCTestCase {
+  /// A host with `live` threads, a hundred to a process, and one more
+  /// process with one thread to work in.
+  private func populated(_ live: Int) -> (Host, UnsafeMutablePointer<ProcessCallState>) {
+    let host = Host(events: 4, threads: 2, processes: live / 100 + 16, threadObjects: live + 16)
+    for _ in 0..<live / 100 {
+      let process = host.process(handles: 128, threads: 100)
+      var kernel = threadCalls(host, process)
+      for _ in 0..<100 {
+        let made = kernel.call(TarwinCall.threadCreate, launchWords())
+        XCTAssertEqual(made.status, 0)
+        XCTAssertEqual(kernel.call(TarwinCall.threadStart, [made.first]).status, 0)
+      }
+    }
+    let process = host.process(handles: 16, threads: 8)
+    // One thread that stays, so the process does not end between rounds.
+    _ = host.thread(in: process)
+    return (host, process)
+  }
+
+  /// Thread.create, Thread.start, Thread.kill, the stop and the close that
+  /// destroys the thread.
+  func testThreadLifeBesideManyThreadsBenchmark() {
+    var costs: [Double] = []
+    for live in [100, 20_000] {
+      let (host, process) = populated(live)
+      var kernel = threadCalls(host, process)
+      var objects = calls(host, process)
+      let words = launchWords()
+      let machine = host.machine(0)
+      let rounds = 10_000
+      costs.append(
+        perOperation(rounds) {
+          for _ in 0..<rounds {
+            let made = kernel.call(TarwinCall.threadCreate, words)
+            let thread = host.object(made.first, of: process).pointee.koid
+            _ = kernel.call(TarwinCall.threadStart, [made.first])
+            _ = kernel.call(TarwinCall.threadKill, [made.first])
+            host.tasks.pointee.threadStopped(thread, of: process, code: 0, machine: machine)
+            _ = objects.call(TarwinCall.handleClose, [made.first])
+            host.space.pointee.reclaim(limit: 2)
+          }
+        })
+      print("ThreadBenchmarks.threadLife beside \(live) threads: \(costs.last!) ns per cycle")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+
+  /// Thread.setQos on one thread.
+  func testThreadSetQosBesideManyThreadsBenchmark() {
+    var costs: [Double] = []
+    for live in [100, 20_000] {
+      let (host, process) = populated(live)
+      var kernel = threadCalls(host, process)
+      let made = kernel.call(TarwinCall.threadCreate, launchWords())
+      let rounds = 20_000
+      costs.append(
+        perOperation(rounds) {
+          for round in 0..<rounds {
+            _ = kernel.call(TarwinCall.threadSetQos, [made.first, UInt64(round & 3)])
+          }
+        })
+      print("ThreadBenchmarks.setQos beside \(live) threads: \(costs.last!) ns per call")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+}

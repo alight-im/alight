@@ -23,11 +23,12 @@ the A.3 argument block), enters once, and decodes the result.
 | `Kernel.swift` | `LibTessera<Gate>`, register and argument-block calls |
 | `Objects.swift` | Handles, `Object.*`, Event, EventPair |
 | `Ports.swift`, `PortRings.swift` | Ports and completions; waiting through the mapped rings |
+| `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, and every asynchronous call by its number |
 | `Memory.swift` | Memory objects and mappings |
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
 | `Time.swift` | Clocks, the time page, timers |
-| `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls, serving synchronous calls (section 16.4) |
+| `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, entitlements |
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files |
@@ -62,6 +63,12 @@ datagram transfers are marked as a known issue: a buffer list is 16 bytes
 an entry (an address and a length, what `TarwinKernelCalls.EndpointIoCalls`
 admits at entry), while `TarwinNet.EndpointSyncCalls` reads 24 bytes an
 entry. The transfers pass unchanged once `TarwinNet` reads 16.
+
+`SubmissionRingTests` writes operations with `SubmissionRing` and has the
+kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
+(`TarwinIPCObservers.CorePortRingWork`) take them from the same memory.
+`BlockingCallTests` makes blocking calls through the entry dispatcher and the
+kernel's provider for them (`BlockingChannelCalls`).
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 
