@@ -316,6 +316,15 @@ the code it would run on hardware in its host tests:
   an unmapped page stays reachable, and a store after a dirty-log clear
   unseen, until `invalidateLocal` or `invalidateBroadcast`;
   `staleTranslationCount` says whether any is left.
+- Heterogeneous cores (section 5.1, `ProcessorUnits.swift`):
+  `installProcessorUnits` says which lazy vector units offline CPUs have
+  and how long their vectors are. A CPU reads only its own
+  (`processorUnits`); `HostedProcessorUnits.common(with:)` is what every
+  core has, and `offerExtendedUnits` is the control the kernel sets to it
+  on each CPU. A unit a CPU does not offer is an undefined instruction
+  there (`undefinedExtendedUnitUseCount`), and a thread that has used a
+  unit or a vector length a CPU does not offer cannot be restored on it
+  (`HostedFrameFault.unitUnavailable`).
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.

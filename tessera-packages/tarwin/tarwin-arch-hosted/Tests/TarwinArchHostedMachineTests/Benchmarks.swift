@@ -1095,4 +1095,30 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("access against every watchpoint", small: small.2, large: large.2)
     assertFlat("save+load debug registers", small: small.3, large: large.3)
   }
+
+  /// Section 5.1: reading a CPU's units, offering the common set and a use
+  /// of an offered unit cost the same on a machine of any size.
+  func testProcessorUnitsDoNotGrowWithCPUCount() throws {
+    func measure(cpus: Int) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let little = try XCTUnwrap(HostedProcessorUnits(units: [.sve], sveBits: 128))
+      XCTAssertTrue(machine.installProcessorUnits(little, cpus: 0..<(cpus + 1) / 2))
+      var scheduler = HostedSchedulerMachine(machine: machine)
+      return machine.run(cpu: cpus - 1) {
+        var common = HostedProcessorUnits.full
+        let offer = nanosPerOperation(200_000) {
+          common = common.common(with: machine.processorUnits ?? .none)
+          machine.offerExtendedUnits(little)
+        }
+        scheduler.restore(thread: 1)
+        let use = nanosPerOperation(200_000) { machine.useExtendedUnit(.sve) { $0[0] &+= 1 } }
+        scheduler.save(thread: 1)
+        return (offer, use)
+      }!
+    }
+    let small = try measure(cpus: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount)
+    assertFlat("read units+offer", small: small.0, large: large.0)
+    assertFlat("use of an offered unit", small: small.1, large: large.1)
+  }
 }
