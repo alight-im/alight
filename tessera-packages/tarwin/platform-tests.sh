@@ -764,6 +764,11 @@ for coverage_integration_root in ../devicekit ../libtessera ../tessera/build; do
             printf '%s\n' "$coverage_package" >> "$coverage_unwired_suites"
         done
 done
+# Coverage is a harness gate in its own right: an entry point added in a
+# package without this root gate following is missing integration evidence,
+# not a warning the run may ignore. The audit executes on every host because
+# it is a property of the tree rather than of machine-local equipment.
+printf '%s\n' "platform integration coverage audit" >> "$out/gate-executed"
 if [ -s "$coverage_unwired_scripts" ] || [ -s "$coverage_unwired_suites" ]; then
     echo "platform-tests.sh: integration entry point(s) this harness never wires (added in their package without the root gate following):" >&2
     while IFS= read -r coverage_script; do
@@ -772,6 +777,7 @@ if [ -s "$coverage_unwired_scripts" ] || [ -s "$coverage_unwired_suites" ]; then
     while IFS= read -r coverage_package; do
         echo "  suite: $coverage_package" >&2
     done < "$coverage_unwired_suites"
+    note_gate_failure "platform integration coverage audit"
 fi
 
 run_embedded_script "$root/kcore/tests/check-kernel-profile.sh" aarch64-none-none-elf
@@ -1400,8 +1406,17 @@ else
     fi
 fi
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh" aarch64-none-none-elf
+# The rv64 counter probe is the SBI half of the same section 28.3 boundary:
+# the machine firmware configures and delegates the hart counters while the
+# production supervisor access proves counting, filtering, sampling and the
+# stopped-counter contract on QEMU's virt machine.
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-trace/counters/tests/Rv64CounterProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"
+# The rv64 G-stage invalidation probe boots the production HFENCE.GVMA
+# primitive itself: a cached nonidentity guest-physical translation observes
+# the replacement backing after both the per-VMID and all-VMID fence forms.
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/StageTwoInvalidationProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-hv/tests/X64StageTwoProbe/run.sh"
 
 # The full stage-two guest-entry matrix boots the monitor in its probe and
