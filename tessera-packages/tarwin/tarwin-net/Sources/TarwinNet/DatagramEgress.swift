@@ -23,7 +23,8 @@ public struct DatagramPeer: Equatable {
 }
 public enum DatagramPublish { case empty, blocked, denied, published }
 struct DatagramEgress {
-  struct Packet { let route: UdpRoute, ip: [UInt8] }
+  /// `departure`: the sender's transmit time (NET-047), zero for none.
+  struct Packet { let route: UdpRoute, ip: [UInt8], departure: UInt64 }
   var byteLimit: Int
   private var storage: [Packet?], head = 0
   private(set) var count = 0, bytes = 0
@@ -54,13 +55,23 @@ extension UdpMailbox {
     interface: UInt32, epoch: UInt64, permit: (UInt64, UdpRoute) -> Bool,
     send: (UdpRoute, [UInt8]) -> Bool
   ) -> DatagramPublish {
+    publish(interface: interface, epoch: epoch, permit: permit) { route, ip, _ in send(route, ip) }
+  }
+  /// The same, for a composition that paces: `send` is also given the
+  /// packet's transmit time (zero for none), which it queues the packet by.
+  /// Sends reach here with a time only when their operation began with
+  /// `transmitTimes`.
+  public func publish(
+    interface: UInt32, epoch: UInt64, permit: (UInt64, UdpRoute) -> Bool,
+    send: (UdpRoute, [UInt8], UInt64) -> Bool
+  ) -> DatagramPublish {
     guard !closed, let packet = egress.next else { return .empty }
     guard interface == self.interface, epoch == self.epoch else { return .denied }
     guard permit(binding.process, packet.route) else {
       egress.remove()
       return .denied
     }
-    guard send(packet.route, packet.ip) else { return .blocked }
+    guard send(packet.route, packet.ip, packet.departure) else { return .blocked }
     egress.remove()
     return .published
   }

@@ -44,16 +44,24 @@ for arch in "$@"; do
             # alone: its entry code does not save them.
             kernelflags="-Xcc -mgeneral-regs-only"
             archflags=""
+            archmodule=TarwinArchAarch64
+            entryflags=""
             asmflags="-march=armv8.2-a" ;;
         x64)
             target=x86_64-unknown-none-elf
             kernelflags=""
             archflags="-Xcc -mno-red-zone"
+            archmodule=TarwinArchX64
+            entryflags="-ffreestanding"
             asmflags="" ;;
         rv64)
             target=riscv64-none-none-eabi
             kernelflags=""
             archflags="-Xcc -mcmodel=medany"
+            archmodule=TarwinArchRv64
+            # The entry assembly names extensions the assembler still calls
+            # experimental; the copy routines use none of them.
+            entryflags="-menable-experimental-extensions"
             asmflags="-march=rv64gc -mabi=lp64 -mno-relax" ;;
         *) echo "run.sh: unknown architecture $arch" >&2; exit 2 ;;
     esac
@@ -68,7 +76,10 @@ for arch in "$@"; do
             -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
             $archflags -I "$dir" "$@"
     }
-    for path in $modules; do
+    # Then the architecture package, for its unprivileged copy routines, and
+    # the join that makes them the call layer's accessors (Tarwin §10.3).
+    for path in $modules "tarwin-arch-$arch/Sources/$archmodule" \
+        tarwin-syscall/arch-copy/Sources/TarwinUserCopy; do
         module=${path##*/}
         compile -module-name "$module" -emit-module \
             -emit-module-path "$dir/$module.swiftmodule" "$root/$path"/*.swift
@@ -88,8 +99,11 @@ for arch in "$@"; do
     # shellcheck disable=SC2086
     nice -n 10 "$clang" -target "$target" $asmflags "-DUSER_IMAGE=\"$dir/user.bin\"" \
         -c "$here/boot/$arch.S" -o "$dir/boot.o"
+    # shellcheck disable=SC2086
+    nice -n 10 "$clang" -target "$target" $asmflags $entryflags \
+        -c "$root/tarwin-arch-$arch/Sources/${archmodule}Asm/Entry.S" -o "$dir/entry.o"
     "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
-        -o "$dir/probe.elf" "$dir/boot.o" "$dir/Kernel.o"
+        -o "$dir/probe.elf" "$dir/boot.o" "$dir/Kernel.o" "$dir/entry.o"
 
     case $arch in
         aarch64)

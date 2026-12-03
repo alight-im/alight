@@ -440,6 +440,29 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// `SendFlags` bit 2 on a datagram send (decision NET-047): the first
+  /// buffer of each message is not payload but the message's transmit time,
+  /// eight bytes, little-endian, in nanoseconds of the monotonic clock. The
+  /// packet leaves no earlier; zero or a time already past asks for nothing.
+  static var transmitTimeFlag: UInt64 { 4 }
+
+  /// A message's payload buffers and its transmit time. nil when the flag is
+  /// set and the first buffer is not eight readable bytes, when the time
+  /// lies beyond the horizon, or when the message is also corked (`More`):
+  /// a fragment is not a packet.
+  private static func takeTransmitTime(
+    _ spans: [(address: UInt64, length: Int)], flags: UInt64, context: C
+  ) -> (spans: [(address: UInt64, length: Int)], departure: UInt64)? {
+    guard flags & transmitTimeFlag != 0 else { return (spans, 0) }
+    guard flags & 2 == 0, let first = spans.first, first.length == 8,
+      let raw = context.copyIn(address: first.address, bytes: 8), raw.count == 8
+    else { return nil }
+    var departure: UInt64 = 0
+    for i in 0..<8 { departure |= UInt64(raw[i]) << UInt64(i * 8) }
+    guard NetWorker.transmitTimeAllowed(departure, at: context.worker.clock) else { return nil }
+    return (Array(spans.dropFirst()), departure)
+  }
+
   /// Start a referenced UDP send for one or more nonempty payload spans.
   /// nil means the shape or composition cannot use zero-copy and the caller
   /// must use the ordinary copy path. Otherwise the worker already owns the
@@ -450,7 +473,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// not wire delivery.
   private static func referencedDatagramOperation(
     context: C, koid: UInt64, destination: [UInt8], destinationPort: UInt16,
-    spans: [(address: UInt64, length: Int)], port: UInt64, key: UInt64
+    spans: [(address: UInt64, length: Int)], departure: UInt64 = 0, port: UInt64, key: UInt64
   ) -> NetWorker.Operation? {
     let ctx = context
     let worker = ctx.worker
@@ -470,6 +493,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let submission = worker.sendDatagramReferenced(
       koid, destination: destination, destinationPort: destinationPort,
       payloadBytes: payloadBytes, hops: worker.hopLimit(koid), at: worker.clock,
+      departure: departure,
       checksum: { ctx.checksumIn(spans: spans) },
       pin: { header in
         ctx.pinTransmit(header: header, spans: spans)
@@ -520,12 +544,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// by default and NoDelay uncorks, so neither flag changes correctness.
   private mutating func send(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[3]
-    guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
+    guard count >= 1, count <= 64, flags & ~7 == 0 else { return endpointCallError(1) }
     guard count <= UInt64(Int.max / 24),
       let vector = context.copyIn(address: words[1], bytes: Int(count) * 24)
     else { return endpointCallError(1) }
-    guard let spans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
-    let total = UInt64(spans.reduce(0) { $0 + $1.length })
+    guard let allSpans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
+    let total = UInt64(allSpans.reduce(0) { $0 + $1.length })
     let ctx = context
     let worker = ctx.worker
     let port = words[4], key = words[5]
@@ -534,11 +558,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       // same buffer-vector contract, datagram delivery semantics.
       if case .datagram? = worker.binding(of: koid) {
         guard let peer = worker.datagramPeer(koid) else { return endpointCallError(23) }
-        guard spans.count <= 64 else { return endpointCallError(1) }
+        guard allSpans.count <= 64,
+          let timed = Self.takeTransmitTime(allSpans, flags: flags, context: ctx)
+        else { return endpointCallError(1) }
+        let spans = timed.spans, departure = timed.departure
         if flags & 2 == 0, let payloadSpans = nonemptySpans(spans),
           let operation = Self.referencedDatagramOperation(
             context: ctx, koid: koid, destination: peer.peer, destinationPort: peer.port,
-            spans: payloadSpans, port: port, key: key)
+            spans: payloadSpans, departure: departure, port: port, key: key)
         {
           worker.submit(operation)
           return CallResult()
@@ -566,7 +593,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           }
           let failure = worker.sendDatagramMore(
             koid, destination: peer.peer, destinationPort: peer.port,
-            payload: payload, hops: worker.hopLimit(koid), more: flags & 2 != 0, at: worker.clock)
+            payload: payload, hops: worker.hopLimit(koid), more: flags & 2 != 0, at: worker.clock,
+            departure: departure)
           if let failure {
             let code: UInt32 = failure == .denied ? 4 : 1
             ctx.postCompletion(
@@ -580,6 +608,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return CallResult()
       }
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
+      // A stream's departure times are its congestion control's (§21.5).
+      guard flags & Self.transmitTimeFlag == 0 else { return endpointCallError(10) }
+      let spans = allSpans
       if total == 0 {
         // an all-empty vector owns zero bytes trivially.
         ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
@@ -795,10 +826,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// egress owns. TRUNCATED never applies to sends.
   private mutating func sendTo(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[4]
-    guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
+    guard count >= 1, count <= 64, flags & ~7 == 0 else { return endpointCallError(1) }
     guard count <= UInt64(Int.max / 24),
       let vector = context.copyIn(address: words[1], bytes: Int(count) * 24),
-      let spans = decodeBufferVector(vector, count: Int(count)),
+      let allSpans = decodeBufferVector(vector, count: Int(count)),
       let rawAddress = context.copyIn(address: words[3], bytes: 32),
       let address = decodeNetAddress(rawAddress)
     else { return endpointCallError(1) }
@@ -809,7 +840,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       if case .raw? = worker.binding(of: koid) {
         // Raw units are atomic network datagrams. There is no corked raw
         // backend, so More is an honest Unsupported rather than a silent no-op.
-        if flags & 2 != 0 { return endpointCallError(10) }
+        // Nor does a raw unit take a transmit time (NET-047).
+        if flags & (2 | Self.transmitTimeFlag) != 0 { return endpointCallError(10) }
+        let spans = allSpans
         var payload: [UInt8] = []
         for span in spans where span.length > 0 {
           guard let bytes = ctx.copyIn(address: span.address, bytes: span.length) else {
@@ -838,10 +871,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return CallResult()
       }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+      guard let timed = Self.takeTransmitTime(allSpans, flags: flags, context: ctx) else {
+        return endpointCallError(1)
+      }
+      let spans = timed.spans, departure = timed.departure
       if flags & 2 == 0, let payloadSpans = nonemptySpans(spans),
         let operation = Self.referencedDatagramOperation(
           context: ctx, koid: koid, destination: address.address, destinationPort: address.port,
-          spans: payloadSpans, port: port, key: key)
+          spans: payloadSpans, departure: departure, port: port, key: key)
       {
         worker.submit(operation)
         return CallResult()
@@ -867,7 +904,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }
         let failure = worker.sendDatagramMore(
           koid, destination: address.address, destinationPort: address.port,
-          payload: payload, hops: worker.hopLimit(koid), more: flags & 2 != 0, at: worker.clock)
+          payload: payload, hops: worker.hopLimit(koid), more: flags & 2 != 0, at: worker.clock,
+          departure: departure)
         if let failure {
           let code: UInt32 = failure == .denied ? 4 : 1
           ctx.postCompletion(
@@ -1074,7 +1112,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// with result0 = messages the egress owns.
   private mutating func sendMany(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[3]
-    guard count >= 1, count <= 256, flags & ~3 == 0 else { return endpointCallError(1) }
+    guard count >= 1, count <= 256, flags & ~7 == 0 else { return endpointCallError(1) }
     guard count <= UInt64(Int.max / 56),
       let records = context.copyIn(address: words[1], bytes: Int(count) * 56)
     else { return endpointCallError(1) }
@@ -1087,10 +1125,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         | UInt64(records[base + 10]) << 16 | UInt64(records[base + 11]) << 24
       guard vectorCount >= 1, vectorCount <= 64,
         let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * 24),
-        let spans = decodeBufferVector(vector, count: Int(vectorCount))
+        let allSpans = decodeBufferVector(vector, count: Int(vectorCount)),
+        let timed = Self.takeTransmitTime(allSpans, flags: flags, context: context)
       else { return endpointCallError(1) }
       var payload: [UInt8] = []
-      for span in spans where span.length > 0 {
+      for span in timed.spans where span.length > 0 {
         guard let bytes = context.copyIn(address: span.address, bytes: span.length) else {
           return endpointCallError(1)
         }
@@ -1102,14 +1141,15 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       }
       messages.append(
         ManyOutgoing(
-          destination: address.address, port: address.port, payload: payload, recordOffset: base))
+          destination: address.address, port: address.port, payload: payload, recordOffset: base,
+          departure: timed.departure))
     }
     let ctx = context
     let worker = ctx.worker
     let recordsAddress = words[1], port = words[4], key = words[5]
     return withEndpoint(words[0], need: 8) { koid in
       if case .raw? = worker.binding(of: koid) {
-        if flags & 2 != 0 { return endpointCallError(10) }
+        if flags & (2 | Self.transmitTimeFlag) != 0 { return endpointCallError(10) }
         worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
@@ -1155,7 +1195,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           let failure = worker.sendDatagramMore(
             koid, destination: message.destination, destinationPort: message.port,
             payload: message.payload, hops: worker.hopLimit(koid), more: flags & 2 != 0,
-            at: worker.clock)
+            at: worker.clock, departure: message.departure)
           if let failure {
             if completed == 0 { firstFailure = failure }
             break
@@ -1620,6 +1660,7 @@ func nonemptySpans(_ spans: [(address: UInt64, length: Int)]) -> [(address: UInt
 
 private struct ManyOutgoing {
   let destination: [UInt8], port: UInt16, payload: [UInt8], recordOffset: Int
+  let departure: UInt64
 }
 private struct ManyInbox {
   let spans: [(address: UInt64, length: Int)], capacity: Int, recordOffset: Int

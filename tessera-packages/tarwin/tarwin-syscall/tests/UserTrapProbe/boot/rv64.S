@@ -1,6 +1,6 @@
 /* Kernel half of the rv64 user-trap probe: S-mode (entered through OpenSBI)
  * with Sv39 translation on, one process image mapped for U-mode, the trap
- * vector, and the user copy accessors with their fault fixup.
+ * vector, and the fault path of the architecture package's user copy routines.
  *
  * Address map (identity; everything else is unmapped):
  *   0x00000000..0x40000000  devices (the UART), S-mode read/write
@@ -9,7 +9,6 @@
  */
 .equ USER_BASE, 0x80600000
 .equ USER_END,  0x80800000
-.equ SUM, 0x40000
 .equ FRAME, 272
 
 .section .text.boot,"ax",@progbits
@@ -74,52 +73,16 @@ probe_finish:
     ecall
 4:  j 4b
 
-/* User copy accessors (Tarwin §10.3): the caller has checked the address
- * against the user range; sstatus.SUM is open only around the one access.
- * Each returns 0, or 1 through user_access_fixup when the access faulted.
- */
-.balign 4
-user_access_begin:
-.globl probe_user_load8
-probe_user_load8:
-    li t0, SUM
-    csrs sstatus, t0
-    lbu t1, 0(a0)
-    csrc sstatus, t0
-    sb t1, 0(a1)
-    li a0, 0
-    ret
-.globl probe_user_store8
-probe_user_store8:
-    li t0, SUM
-    csrs sstatus, t0
-    sb a1, 0(a0)
-    csrc sstatus, t0
-    li a0, 0
-    ret
-.globl probe_user_load64
-probe_user_load64:
-    li t0, SUM
-    csrs sstatus, t0
-    ld t1, 0(a0)
-    csrc sstatus, t0
-    sd t1, 0(a1)
-    li a0, 0
-    ret
-.globl probe_user_store64
-probe_user_store64:
-    li t0, SUM
-    csrs sstatus, t0
-    sd a1, 0(a0)
-    csrc sstatus, t0
-    li a0, 0
-    ret
-user_access_end:
-user_access_fixup:
-    li t0, SUM
-    csrc sstatus, t0
-    li a0, 1
-    ret
+/* The architecture package's entry assembly is linked for its user-copy
+ * routines (Tarwin §10.3). What else it refers to belongs to a whole kernel
+ * and is never reached here. */
+.globl tarwin_kernel_bootstrap
+.globl tarwin_rv64_thread_work
+.globl tarwin_rv64_exception_dispatch
+tarwin_kernel_bootstrap:
+tarwin_rv64_thread_work:
+tarwin_rv64_exception_dispatch:
+    j kernel_fault
 
 .globl probe_image_base
 .globl probe_range_begin
@@ -177,21 +140,24 @@ kernel_fault:
 trap_entry:
     csrrw sp, sscratch, sp
     bnez sp, from_user
-    /* From the kernel: t0..t2 are scratch in the leaf accessors, the only
-     * code allowed to fault here. */
+    /* From the kernel: the fault is the kernel's own unless sepc is one of
+     * the copy routines' user accesses; the architecture package's table
+     * says which, and where the routine resumes to report failure. The
+     * routines are leaves, so only ra must survive the call. */
     csrrw sp, sscratch, sp
-    csrr t0, sepc
-    la t1, user_access_begin
-    bltu t0, t1, kernel_fault
-    la t1, user_access_end
-    bgeu t0, t1, kernel_fault
-    la t0, user_access_fixup
-    csrw sepc, t0
+    addi sp, sp, -16
+    sd ra, 0(sp)
+    csrr a0, sepc
+    call probe_copy_fixup
+    ld ra, 0(sp)
+    addi sp, sp, 16
+    beqz a0, kernel_fault
+    csrw sepc, a0
     sret
 
 from_user:
     /* Frame: x0..x31 at 0..248, then sepc and sstatus, which a fault taken
-     * inside a copy accessor overwrites. The kernel never touches the
+     * inside a copy routine overwrites. The kernel never touches the
      * floating-point registers, so they pass through unchanged. */
     addi sp, sp, -FRAME
     sd x1, 8(sp)
