@@ -28,6 +28,31 @@ public func probeEmulate(
   let second = Int(instruction >> 20 & 31)
   // frame[0] is stored as zero, so x0 reads correctly.
   switch opcode {
+  case 0x73 where function == 4:
+    // sspush ra and sspopchk ra, the two forms the context switch uses. A
+    // popped word that is not the return address is the software-check
+    // exception of the real instruction: refused here.
+    let pointer = UInt(state[sspSlot])
+    if instruction == 0xCE10_4073 {
+      guard let word = UnsafeMutablePointer<UInt64>(bitPattern: pointer &- 8) else { return 0 }
+      word.pointee = frame[1]
+      state[sspSlot] = UInt64(pointer &- 8)
+    } else if instruction == 0xCDC0_C073 {
+      guard let word = UnsafeMutablePointer<UInt64>(bitPattern: pointer),
+        word.pointee == frame[1]
+      else { return 0 }
+      state[sspSlot] = UInt64(pointer &+ 8)
+    } else {
+      return 0
+    }
+  case 0x2F:
+    // ssamoswap.d rd, rs2, (rs1).
+    guard function == 3, instruction >> 27 == 0x09,
+      let word = UnsafeMutablePointer<UInt64>(bitPattern: UInt(frame[first]))
+    else { return 0 }
+    let old = word.pointee
+    word.pointee = frame[second]
+    if destination != 0 { frame[destination] = old }
   case 0x73:
     // csrrw (csrw) and csrrs with x0 (csrr).
     let slot: Int

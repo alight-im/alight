@@ -29,3 +29,7 @@ frame tarwin_rv64_guest_run 160
 # to this one.
 frame tarwin_rv64_enter_translation 0
 jumps tarwin_rv64_enter_translation
+# The observation of landing-pad enforcement jumps through a register to a
+# label inside itself and comes back either there or through its own
+# temporary trap vector; it stores nothing on any stack.
+jumps tarwin_rv64_supervisor_cfi_state

@@ -62,16 +62,30 @@
     let save = (storage.contexts + alignment - 1) & ~(alignment - 1)
     let restore = save + each
     guard restore + each <= storage.contextsEnd, entry != 0,
-      stackTop & 15 == 0, storage.shadowStackTop & 7 == 0
+      stackTop & 15 == 0, storage.shadowStackTop & 7 == 0,
+      storage.shadowStackTop >= storage.shadowStack + 64,
+      (storage.shadowStackTop - storage.shadowStack) & 31 == 0
     else { return nil }
+    // Initialization writes the thread's first return address into the
+    // word the pointer names, and the first switch pops and checks it, so
+    // the pointer is the last word of a lane and not its end. The stage
+    // being left pushes its own return address below its shadow-stack
+    // pointer in that same switch: the new thread takes the lane the stage
+    // being left is not on. The lower half of the storage is the trap
+    // lane (archInstallTraps); the two thread lanes are the quarters above.
+    let quarter = (storage.shadowStackTop - storage.shadowStack) / 4
+    let upper = storage.shadowStackTop - quarter
+    let live = rv64ShadowStackPointer()
+    let onUpperLane = live > upper && live <= storage.shadowStackTop
+    let shadowSP = (onUpperLane ? upper : storage.shadowStackTop) - 8
     // The switch refuses a save area that is not a context of this vector
     // length, so the area the physical stage is saved into is one too.
     initializeRv64MachineContext(
       save, stackTop: stackTop, entry: entry, argument: 0,
-      shadowSP: storage.shadowStackTop)
+      shadowSP: shadowSP)
     initializeRv64MachineContext(
       restore, stackTop: stackTop, entry: entry, argument: 0,
-      shadowSP: storage.shadowStackTop)
+      shadowSP: shadowSP)
     return (save, restore)
   }
 

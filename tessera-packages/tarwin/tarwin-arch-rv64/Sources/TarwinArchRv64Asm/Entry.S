@@ -128,6 +128,56 @@
 96:
 .endm
 
+/* Tarwin section 6.7: each hart turns its control-flow integrity on before
+   it runs any other kernel code. For user mode that is senvcfg.LPE and
+   senvcfg.SSE. For supervisor mode it is menvcfg.LPE and menvcfg.SSE, which
+   only machine mode writes: either firmware set them before it entered the
+   kernel, or the hart asks through the SBI firmware-features extension
+   (FWFT: set(feature, 1, LOCK) for LANDING_PAD and SHADOW_STACK) and locks
+   the answer.
+
+   senvcfg.SSE holds a one only where menvcfg.SSE is set, so a hart whose
+   firmware has already configured it is recognised without a trap and makes
+   no SBI call (a machine entered without supervisor firmware has none to
+   call). Nothing here trusts a return value: the composition proves what is
+   in force with tarwin_rv64_supervisor_cfi_state (decision AR-057).
+
+   Straight-line code: a0 and a1 are preserved. Clobbers a2, a6, a7, t0, s2
+   and s3. */
+.macro TARWIN_RV64_ENABLE_SUPERVISOR_CFI
+    li t0, 0xc
+    csrs senvcfg, t0
+    csrr t0, senvcfg
+    andi t0, t0, 8
+    bnez t0, 99f
+    mv s2, a0
+    mv s3, a1
+    li a7, 0x10                    /* SBI base */
+    li a6, 3                       /* probe_extension */
+    li a0, 0x46574654              /* FWFT */
+    ecall
+    bnez a0, 98f
+    beqz a1, 98f
+    li a7, 0x46574654
+    li a6, 0                       /* set */
+    li a0, 1                       /* LANDING_PAD */
+    li a1, 1
+    li a2, 1                       /* LOCK */
+    ecall
+    li a7, 0x46574654
+    li a6, 0
+    li a0, 2                       /* SHADOW_STACK */
+    li a1, 1
+    li a2, 1
+    ecall
+98: mv a0, s2
+    mv a1, s3
+    li t0, 0xc                     /* SSE takes now if firmware agreed */
+    csrs senvcfg, t0
+99:
+.endm
+
+
 .section .text.tarwin_rv64_entry,"ax",@progbits
 .balign 16
 .globl tarwin_rv64_kernel_entry
@@ -145,11 +195,16 @@ tarwin_rv64_kernel_entry:
        before any other kernel code; only the user-copy primitives open it. */
     li t0, 0x40000
     csrc sstatus, t0
-    /* User-mode landing pads and shadow stacks are active for every user
-       transition from this hart (senvcfg LPE|SSE; WARL, inert where firmware
-       has not delegated the feature). */
-    li t0, 0xc
-    csrs senvcfg, t0
+    TARWIN_RV64_ENABLE_SUPERVISOR_CFI
+    /* With shadow stacks in force the hart has one before the first
+       function that could push: ssp is a register of this mode exactly
+       when senvcfg.SSE reads one. */
+    csrr t0, senvcfg
+    andi t0, t0, 8
+    beqz t0, 1f
+    la t0, tarwin_rv64_boot_shadow_stack_top
+    csrw ssp, t0
+1:
     csrr t0, satp
     bnez t0, tarwin_rv64_bad_boot
     la sp, tarwin_rv64_boot_stack_top
@@ -184,7 +239,7 @@ tarwin_rv64_bad_boot:
  * virtual jump execute at their physical addresses.  Every other mapping is
  * the kernel's ordinary higher half.  Security state comes first exactly as
  * on the boot hart — no kernel code may run on this hart before eager FP /
- * vector state and the user-mode control-flow-integrity enables are in
+ * vector state and the control-flow-integrity enables are in
  * effect.
  */
 .balign 16
@@ -200,12 +255,7 @@ tarwin_rv64_secondary_entry:
        before any other kernel code; only the user-copy primitives open it. */
     li t0, 0x40000
     csrc sstatus, t0
-    /* senvcfg LPE|SSE: user landing pads and shadow stacks are active for
-       every future user transition from this hart.  xenvcfg fields are WARL,
-       so the write is inert where firmware has not delegated the feature;
-       supervisor-mode CFI itself is platform-contract firmware state. */
-    li t0, 0xc
-    csrs senvcfg, t0
+    TARWIN_RV64_ENABLE_SUPERVISOR_CFI
     csrr t0, satp
     bnez t0, tarwin_rv64_bad_boot
     beqz a1, tarwin_rv64_bad_boot
@@ -234,6 +284,9 @@ tarwin_rv64_secondary_entry:
     mv fp, zero
     mv tp, t2
     csrw sscratch, zero
+    /* ssp is not loaded here: nothing after the fence reads memory, and the
+       continuation is compiled code that pushes nothing on a shadow stack
+       before it installs this hart's (rv64WriteShadowStackPointer). */
     mv a0, t3
     jr t4
 
@@ -256,6 +309,9 @@ tarwin_rv64_context_init:
     andi t0, a1, 15
     bnez t0, 8f
     beqz a2, 8f
+    beqz a4, 8f
+    andi t0, a4, 7
+    bnez t0, 8f
     csrr t2, vlenb
     beqz t2, 8f
     addi t0, t2, -1
@@ -276,6 +332,10 @@ tarwin_rv64_context_init:
     sd t2, TARWIN_RV64_CONTEXT_VLENB(a0)
     la t1, tarwin_rv64_thread_entry
     sd t1, TARWIN_RV64_CONTEXT_RA(a0)
+    /* The word at the initial SSP is the one the first switch to this
+       context pops and checks against the return address above. Shadow-stack
+       memory takes no ordinary store. */
+    ssamoswap.d t0, t1, (a4)
     ret
 8:  unimp
 
@@ -293,10 +353,12 @@ tarwin_rv64_thread_entry:
    vector state, and the supervisor shadow-stack pointer are the ordinary
    execution state. Saving every vector register is deliberate: unlike SVE,
    SME or AMX, RVV is rv64.base ordinary vector state and Tarwin §12.10 makes
-   it eager at every switch. The shadow field is the incoming stack's SSP
-   itself. For a new thread it names one prepared shadow-stack word containing
-   the thread-entry return address; unlike x64 CET, Zicfiss exposes a writable
-   supervisor SSP CSR. */
+   it eager at every switch. The shadow field is the suspended stack's SSP
+   itself, naming the word that holds the context's return address: the
+   switch pushes it when it suspends a thread, context_init publishes the
+   thread entry there for a new one, and the switch pops and checks it
+   against the block's return address when it resumes (decision AR-058).
+   Unlike x64 CET, Zicfiss exposes a writable supervisor SSP CSR. */
 .globl tarwin_rv64_context_switch
 .type tarwin_rv64_context_switch,@function
 tarwin_rv64_context_switch:
@@ -346,6 +408,10 @@ tarwin_rv64_context_switch:
     vs8r.v v16, (t3)
     add t3, t3, t2
     vs8r.v v24, (t3)
+    /* The return address this thread resumes at goes on its shadow stack:
+       the context block is ordinary writable memory, the shadow stack is
+       not, and the switch back pops and checks it. */
+    sspush ra
     csrr t0, ssp
     sd t0, TARWIN_RV64_CONTEXT_SHADOW(a0)
 
@@ -384,6 +450,10 @@ tarwin_rv64_context_switch:
     ld s10, TARWIN_RV64_CONTEXT_S10(a1)
     ld s11, TARWIN_RV64_CONTEXT_S11(a1)
     ld ra, TARWIN_RV64_CONTEXT_RA(a1)
+    /* A return address that is not the one this context was suspended with
+       (or, for a new thread, the thread entry context_init published) is a
+       software-check exception here, before anything returns through it. */
+    sspopchk ra
     ld sp, TARWIN_RV64_CONTEXT_SP(a1)
     ld t0, TARWIN_RV64_CONTEXT_FCSR(a1)
     fscsr t0
@@ -1348,6 +1418,57 @@ tarwin_rv64_ssamoswapd:
     ssamoswap.d a0, a1, (t0)
     ret
 
+/* supervisor_cfi_state() -> bit 0: landing pads are enforced in supervisor
+   mode; bit 1: shadow stacks are; all ones: refused, interrupts are on.
+
+   menvcfg is not readable here, so both answers are observed. Landing pads:
+   an indirect jump through t1 to an instruction that is not a landing pad
+   is a software-check exception (cause 18, stval 2) exactly when they are
+   enforced; stvec points at this routine for those two instructions.
+   Shadow stacks: senvcfg.SSE holds a one only when menvcfg.SSE is set.
+   sstatus, stvec and senvcfg are left as found. */
+.globl tarwin_rv64_supervisor_cfi_state
+.type tarwin_rv64_supervisor_cfi_state,@function
+tarwin_rv64_supervisor_cfi_state:
+    lpad 0
+    csrr t0, sstatus
+    andi t1, t0, 2
+    bnez t1, 9f
+    csrr t3, stvec
+    csrr t5, sepc
+    csrr t6, scause
+    la t1, 2f
+    csrw stvec, t1
+    li a0, 0
+    la t1, 1f
+    jr t1
+.balign 4
+1:  j 3f                           /* reached only when nothing is enforced */
+.balign 4
+2:  csrr t1, scause
+    li t4, 18
+    bne t1, t4, 3f
+    csrr t1, stval
+    li t4, 2
+    bne t1, t4, 3f
+    li a0, 1
+3:  csrw stvec, t3
+    csrw sepc, t5
+    csrw scause, t6
+    csrw sstatus, t0               /* also clears the expected-landing-pad state the trap saved */
+    csrr t1, senvcfg
+    li t4, 8
+    csrs senvcfg, t4
+    csrr t4, senvcfg
+    csrw senvcfg, t1
+    andi t4, t4, 8
+    srli t4, t4, 2
+    or a0, a0, t4
+    ret
+9:  li a0, -1
+    ret
+.size tarwin_rv64_supervisor_cfi_state, . - tarwin_rv64_supervisor_cfi_state
+
 
 /* SBI 2.0 BASE/HSM and AIA IMSIC primitives. The caller never interprets a
    value when the SBI error word is nonzero. HSM state transitions are
@@ -1734,6 +1855,17 @@ tarwin_rv64_boot_stack:
     .zero 24576
 .globl tarwin_rv64_boot_stack_top
 tarwin_rv64_boot_stack_top:
+
+/* The boot hart's first shadow stack, in force from the entry until the
+   bootstrap moves to a thread's. Translation is off while it is used, so
+   no page-table encoding marks it. */
+.section .bss.tarwin_rv64_boot_shadow_stack,"aw",@nobits
+.balign 4096
+.globl tarwin_rv64_boot_shadow_stack
+tarwin_rv64_boot_shadow_stack:
+    .zero 4096
+.globl tarwin_rv64_boot_shadow_stack_top
+tarwin_rv64_boot_shadow_stack_top:
 
 .option pop
 #endif

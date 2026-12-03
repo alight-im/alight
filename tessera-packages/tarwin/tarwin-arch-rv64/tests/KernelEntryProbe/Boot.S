@@ -70,7 +70,8 @@ tarwin_kernel_bootstrap:
     j shutdown
 
 /* An emulator older than the privileged 1.12 CSRs has no senvcfg. The
- * harness steps over exactly that one write (csrs senvcfg, t0) and treats
+ * harness steps over exactly the entry's writes (csrs senvcfg, t0) and its
+ * reads back (csrr t0, senvcfg, answered zero: no shadow stacks), and treats
  * every other trap as failure; t5 and t6 are free at that point of the entry.
  */
 .balign 4
@@ -81,8 +82,11 @@ trapped:
     csrr t5, sepc
     lwu t5, 0(t5)
     li t6, 0x10a2a073             /* csrrs x0, senvcfg, t0 */
+    beq t5, t6, 1f
+    li t6, 0x10a022f3             /* csrrs t0, senvcfg, x0 */
     bne t5, t6, fail
-    csrr t5, sepc
+    li t0, 0
+1:  csrr t5, sepc
     addi t5, t5, 4
     csrw sepc, t5
     sret
