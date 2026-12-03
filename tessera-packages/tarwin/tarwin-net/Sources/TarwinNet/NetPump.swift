@@ -30,11 +30,22 @@ public struct NetEgress: Equatable {
   /// Zero means unmarked. The mark is kernel policy metadata, not wire bytes
   /// or driver-ring offload state; tunnel handoff preserves it exactly.
   public let packetMark: UInt64
+  /// When set, `bytes` is the IP and TCP headers only and this range of a
+  /// pinned source is the payload that follows them (§21.2).
+  public let payloadReference: TcpReference?
+  /// The TCP checksum field in `bytes` is the folded, not complemented sum
+  /// of the pseudo header and TCP header; the payload's sum is still owed.
+  public let referenceChecksumPartial: Bool
+  /// Bytes this packet occupies on the wire before any segmentation.
+  public var frameBytes: Int { bytes.count + (payloadReference?.count ?? 0) }
 
   public init(
     connection: UInt64, bytes: [UInt8], notBefore: UInt64, flow: UInt64, background: Bool,
-    tcpSegmentSize: UInt32 = 0, packetMark: UInt64 = 0
+    tcpSegmentSize: UInt32 = 0, packetMark: UInt64 = 0, payloadReference: TcpReference? = nil,
+    referenceChecksumPartial: Bool = false
   ) {
+    self.payloadReference = payloadReference
+    self.referenceChecksumPartial = referenceChecksumPartial
     self.connection = connection
     self.bytes = bytes
     self.notBefore = notBefore
@@ -539,17 +550,21 @@ public final class NetPump {
     _ publish: (NetEgress) -> Bool, tcpSegmentSize: TcpTransmitMetadata? = nil
   ) -> Bool {
     let requestedSegmentSize = UInt32(tcpSegmentSize?.segmentBytes ?? 0)
-    let wireBytes = tcpSegmentationWireBytes(bytes, segmentSize: Int(requestedSegmentSize))
+    let reference = tcpSegmentSize?.reference
+    let frameBytes = bytes.count + (reference?.count ?? 0)
+    let wireBytes = tcpSegmentationWireBytes(
+      bytes, segmentSize: Int(requestedSegmentSize), referencedBytes: reference?.count ?? 0)
     let segmentSize: UInt32 =
-      requestedSegmentSize > 0 && bytes.count <= 65_535 && wireBytes != nil
+      requestedSegmentSize > 0 && frameBytes <= 65_535 && wireBytes != nil
       ? requestedSegmentSize : 0
-    let pacingBytes = UInt32(min(wireBytes ?? bytes.count, Int(UInt32.max)))
+    let pacingBytes = UInt32(min(wireBytes ?? frameBytes, Int(UInt32.max)))
     let notBefore = pacers[id]?.schedule(bytes: pacingBytes, now: now) ?? now
     return publish(
       NetEgress(
         connection: id, bytes: bytes, notBefore: notBefore, flow: flow,
         background: isBackground,
-        tcpSegmentSize: segmentSize))
+        tcpSegmentSize: segmentSize, payloadReference: reference,
+        referenceChecksumPartial: tcpSegmentSize?.referenceChecksumPartial ?? false))
   }
 
   /// Pump one connection, tagging every emitted packet with departure-time
@@ -624,6 +639,30 @@ public final class NetPump {
         self.emitPacket(id, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
       }
     } ?? 0
+  }
+
+  /// Queue a range of a pinned source on a stream (§21.2). The stream reads
+  /// the source again for every transmission and reports it to `sink` when
+  /// every byte is acknowledged or given up. False when this connection
+  /// cannot take referenced payload now; nothing was queued.
+  public func writeReferenced(
+    _ id: UInt64, _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) -> Bool {
+    guard connectionSession[id] == nil, let ctx = egressContext(id) else { return false }
+    defer { rearm(id) }
+    return table.withConnection(id) { conn in
+      conn.writeReferenced(range, sink: sink, at: now) { wire in
+        self.emitPacket(id, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      }
+    } ?? false
+  }
+
+  /// Copy the bytes of `source` a stream still needs into the stream. False
+  /// when they could not be read; the caller must reset the connection.
+  public func adoptReferences(_ id: UInt64, source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
+    defer { rearm(id) }
+    return table.withConnection(id) { $0.adoptReferences(source, read: read) } ?? true
   }
 
   @discardableResult

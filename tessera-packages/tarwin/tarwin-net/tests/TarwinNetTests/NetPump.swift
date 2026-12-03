@@ -46,11 +46,13 @@ final class NetPumpTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     let id = pump.add(connection())!
     established(pump, id)
+    // Two small writes leave as two packets only without Nagle.
+    _ = pump.withConnectionAccess(id) { $0.corkSmallWrites = false }
     pump.setRate(id, bytesPerSecond: 1_000_000_000)  // 1 byte/ns
     let sink = BoxSink()
     _ = pump.write(id, [1][...], at: 20) { e in sink.publish(e) }
     _ = pump.write(id, [2][...], at: 21) { e in sink.publish(e) }
-    XCTAssertEqual(sink.packets.count, 2)
+    guard sink.packets.count == 2 else { return XCTFail("expected two packets") }
     // Every egress routes through the pacer: the second write's departure
     // is the first departure plus the first packet's wire-time, not `now`.
     let first = sink.packets[0], second = sink.packets[1]

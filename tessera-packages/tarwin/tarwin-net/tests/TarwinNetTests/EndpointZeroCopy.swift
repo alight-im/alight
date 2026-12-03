@@ -475,4 +475,223 @@ final class EndpointZeroCopyTests: XCTestCase {
     XCTAssertEqual(ctx.completions[0].result0, UInt64(payload.count))
     XCTAssertGreaterThan(ctx.copyInPayloadBytes, 0)
   }
+
+  // Stream sends by reference (§21.2).
+
+  /// A stream endpoint connected to a peer the test plays.
+  private func streamEndpoint(
+    _ provider: inout EndpointSyncCalls<ZeroCopyContext>, _ ctx: ZeroCopyContext
+  ) -> UInt64 {
+    ctx.entitlements = 1 << 1
+    ctx.worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
+    ])
+    let created = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(created.status, 0)
+    guard let koid = ctx.koidByHandle[created.first] else {
+      XCTFail("no endpoint")
+      return 0
+    }
+    XCTAssertNil(
+      ctx.worker.bindEndpoint(koid, local: [192, 0, 2, 2], port: 0x8144, entitlements: 1 << 1))
+    guard
+      case .success = ctx.worker.connectEndpoint(
+        koid, remote: [192, 0, 2, 1], remotePort: 80, localPort: 0x8144,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3, entitlements: 1 << 1, at: 0)
+    else {
+      XCTFail("connect refused")
+      return 0
+    }
+    _ = transmitted(ctx, at: 0)
+    ctx.worker.deliver(wire(70, [], flags: 18, ack: 1001, window: 60000))
+    ctx.worker.runPass(at: 1)
+    _ = transmitted(ctx, at: 1)
+    XCTAssertEqual(ctx.worker.streamState(koid), .established)
+    return created.first
+  }
+
+  /// Wire packets the interface sends now. A scatter packet is its pinned
+  /// header followed by the user memory its pin names.
+  private func transmitted(_ ctx: ZeroCopyContext, at now: UInt64) -> [[UInt8]] {
+    var packets: [[UInt8]] = []
+    var progress = true
+    while progress {
+      progress = false
+      if ctx.bridge.drain(at: now, congested: false, transmit: { bytes, _ in
+        packets.append(Array(bytes))
+        return true
+      }) > 0 { progress = true }
+      var token: UInt64 = 0
+      if ctx.bridge.drainScatter(
+        at: now, congested: false,
+        readVectors: {
+          token = $0
+          return ctx.worker.referencedTransmitVectors(pin: $0)
+        },
+        transmit: { _, _ in
+          guard let pin = ctx.pins[token] else { return false }
+          var packet = pin.header
+          for span in pin.payloadSpans {
+            for i in 0..<UInt64(span.length) { packet.append(ctx.memory[span.address + i] ?? 0) }
+          }
+          packets.append(packet)
+          return true
+        }) > 0
+      { progress = true }
+    }
+    return packets
+  }
+
+  /// Play the peer for `rounds` passes: collect in-order payload and
+  /// acknowledge it.
+  private func peer(
+    _ ctx: ZeroCopyContext, from start: UInt64, rounds: Int, received: inout [UInt8],
+    acknowledge: Bool = true
+  ) -> UInt64 {
+    var now = start
+    for _ in 0..<rounds {
+      now += 1_000_000
+      ctx.worker.runPass(at: now)
+      var progressed = false
+      for packet in transmitted(ctx, at: now + 1_000_000_000) {
+        guard let segment = tcpSegment(packet) else {
+          XCTFail("transmitted packet does not decode")
+          continue
+        }
+        if !segment.payload.isEmpty, segment.sequence == 1001 &+ UInt32(received.count) {
+          received += segment.payload
+          progressed = true
+        }
+      }
+      if progressed, acknowledge {
+        ctx.worker.deliver(wire(71, [], ack: 1001 &+ UInt32(received.count), window: 60000))
+      }
+    }
+    return now
+  }
+
+  private func submitStreamSend(
+    _ provider: inout EndpointSyncCalls<ZeroCopyContext>, _ ctx: ZeroCopyContext,
+    handle: UInt64, pieces: [(address: UInt64, payload: [UInt8])]
+  ) {
+    var vector: [UInt8] = []
+    for piece in pieces {
+      put(piece.payload, at: piece.address, in: ctx)
+      vector += bufferVector(address: piece.address, length: piece.payload.count)
+    }
+    put(vector, at: 0x2000, in: ctx)
+    let submitted = invoke(
+      &provider, TarwinCall.endpointSend, [handle, 0x2000, UInt64(pieces.count), 0, 9, 78])
+    XCTAssertEqual(submitted.status, 0)
+  }
+
+  private func streamPayload(_ count: Int) -> [UInt8] {
+    (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ $0 / 7) }
+  }
+
+  func testLargeStreamSendTransmitsFromCallerMemoryAndCompletesWhenAcknowledged() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    let handle = streamEndpoint(&provider, ctx)
+    ctx.worker.streamReferenceThreshold = 2048
+    let payload = streamPayload(4000)
+    submitStreamSend(&provider, ctx, handle: handle, pieces: [(0x5000, payload)])
+
+    var received: [UInt8] = []
+    var now = peer(ctx, from: 2, rounds: 3, received: &received, acknowledge: false)
+    XCTAssertFalse(received.isEmpty)
+    XCTAssertTrue(ctx.completions.isEmpty, "completed while the stack still reads the memory")
+
+    ctx.worker.deliver(wire(71, [], ack: 1001 &+ UInt32(received.count), window: 60000))
+    now = peer(ctx, from: now, rounds: 12, received: &received)
+    XCTAssertEqual(received, payload)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions.first?.error, 0)
+    XCTAssertEqual(ctx.completions.first?.result0, UInt64(payload.count))
+    XCTAssertEqual(ctx.copyInPayloadBytes, 0, "the payload was copied")
+    XCTAssertTrue(ctx.pins.values.allSatisfy { $0.released })
+  }
+
+  func testSmallStreamSendIsCopied() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    let handle = streamEndpoint(&provider, ctx)
+    ctx.worker.streamReferenceThreshold = 2048
+    let payload = streamPayload(300)
+    submitStreamSend(&provider, ctx, handle: handle, pieces: [(0x5000, payload)])
+    var received: [UInt8] = []
+    _ = peer(ctx, from: 2, rounds: 4, received: &received)
+    XCTAssertEqual(received, payload)
+    XCTAssertEqual(ctx.completions.first?.result0, UInt64(payload.count))
+    XCTAssertEqual(ctx.copyInPayloadBytes, payload.count)
+    XCTAssertTrue(ctx.pins.isEmpty)
+  }
+
+  func testMixedSpansKeepOrderAndOnlyLargeSpansAreReferenced() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    let handle = streamEndpoint(&provider, ctx)
+    ctx.worker.streamReferenceThreshold = 2048
+    let head = streamPayload(100), body = streamPayload(3000).reversed() as [UInt8]
+    let tail = streamPayload(77)
+    submitStreamSend(
+      &provider, ctx, handle: handle,
+      pieces: [(0x9000, head), (0x5000, body), (0xa000, tail)])
+    var received: [UInt8] = []
+    _ = peer(ctx, from: 2, rounds: 16, received: &received)
+    XCTAssertEqual(received, head + body + tail)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions.first?.result0, UInt64(received.count))
+    XCTAssertEqual(ctx.copyInPayloadBytes, 0, "the large span was copied")
+  }
+
+  func testCancelledStreamSendStopsReadingCallerMemoryAndTheStreamStaysWhole() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    let handle = streamEndpoint(&provider, ctx)
+    ctx.worker.streamReferenceThreshold = 2048
+    let payload = streamPayload(4000)
+    submitStreamSend(&provider, ctx, handle: handle, pieces: [(0x5000, payload)])
+    var received: [UInt8] = []
+    var now = peer(ctx, from: 2, rounds: 2, received: &received, acknowledge: false)
+    let seen = received.count
+
+    XCTAssertEqual(ctx.worker.cancelOperations(port: 9, key: 78), 1)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions.first?.error, syscallStatus(26, 6))
+    // The stream took its own copy of what it had accepted.
+    XCTAssertEqual(ctx.copyInPayloadBytes, payload.count)
+    // The caller reuses the memory.
+    for i in 0..<UInt64(payload.count) { ctx.memory[0x5000 + i] = nil }
+
+    ctx.worker.deliver(wire(71, [], ack: 1001 &+ UInt32(seen), window: 60000))
+    for _ in 0..<8 where received.count < payload.count {
+      now = peer(ctx, from: now, rounds: 6, received: &received)
+      now += 1_000_000_000
+    }
+    XCTAssertEqual(received, payload)
+    XCTAssertEqual(ctx.copyInPayloadBytes, payload.count)
+    XCTAssertEqual(ctx.completions.count, 1)
+  }
+
+  func testPeerResetFailsAReferencedStreamSend() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    let handle = streamEndpoint(&provider, ctx)
+    ctx.worker.streamReferenceThreshold = 2048
+    submitStreamSend(&provider, ctx, handle: handle, pieces: [(0x5000, streamPayload(4000))])
+    var received: [UInt8] = []
+    let now = peer(ctx, from: 2, rounds: 2, received: &received, acknowledge: false)
+    ctx.worker.deliver(wire(71, [], flags: 4, ack: 1001, window: 0))
+    ctx.worker.runPass(at: now + 1)
+    ctx.worker.runPass(at: now + 2)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions.first?.error, syscallStatus(61, 6))
+    XCTAssertEqual(ctx.worker.streamSourceCount, 0)
+  }
 }
