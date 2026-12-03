@@ -22,6 +22,63 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, and served-mirror validation through the device's HTTP range transport; packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive and kernel authentication through the tool processes, with repeated archive composition and envelope attachment byte-identical and refusals on standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 18265–18292
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation evidence landed after the previous supplement without
+changing the release-blocked status.
+
+- Boot, architecture and validation evidence: the aarch64 UEFI transfer
+  probe runs tarboot's production per-CPU survey, PSCI secondary start and
+  hold, boot-services exit, translation withdrawal, entry-state validation
+  and kernel transfer machine code on QEMU/EDK II, proving entry at EL2 with
+  x0 naming the boot-information block, EL2 translation off, interrupts
+  masked and every other CPU off; the probe can require full section 5.1
+  admission on a capable model or explicitly separate transfer evidence from
+  admission on a lower model. rv64 clean, flush and deterministic
+  clean-then-invalidate cache-maintenance spans execute through the real
+  Zicbom encodings on QEMU/OpenSBI, and the rv64 conformance driver reports
+  environmental non-execution as missing evidence unless `--require-run`
+  makes it a failure. x64 APX context execution proves eager and, where IBPB
+  is enumerated, process-boundary R16...R31 preservation, while bounded
+  absence prints non-evidence rather than a pass. Bootless composition and
+  signed-W0 boundary checks now write machine-readable verdict rows preserved
+  as host-suite evidence, and the root platform gate records every executed
+  gate independently instead of letting the first failure suppress the rest.
+  These are still emulator/host gates, not physical acceptance.
+- Time, power and security evidence: cross-CPU deep-timer mutations produce
+  their owner-kick evidence inside the same lane serialization as the
+  mutation, with hosted machine proof that a foreign arm repairs the owner
+  comparator and fires exactly. `KernelPowerDeadlineRouter` joins the
+  power-service and thermal-poll sources to one deep lane, routes the due
+  center root to exactly the owning drain and leaves the finish pass as the
+  only post-drain comparator write. Platform-key enrollment transcript
+  construction is a fallible prewrite boundary with exact length, output,
+  overflow and input/output disjointness proofs before its first byte.
+- Device, input, storage and I/O evidence: machine inventory carries
+  validated PCI power facts, including exact D0-only evidence for a valid
+  function without the capability and fail-closed absence for malformed
+  evidence. Hosted PCI Express evidence covers slot-command completion
+  timing, write-one-to-clear events, no-op writes, unsupported completion
+  reporting and attention-button latching/interrupt edges. macOS tablet
+  input exposes tip, in-range, both barrel switches, inverted and eraser in
+  the digitizer descriptor and preserves eraser inversion across the points
+  of one proximity stream. Terminal hosted removable servers are withdrawn
+  exactly once instead of remaining silent rings. Production block kernel
+  ports compose with QoS stamping, a real IPC ring and the port-backed queue,
+  proving the authenticated ceiling reaches the driver wire and completion
+  returns through the retained port.
+- Network and virtual-machine evidence: multipath reassembly output occupies
+  owner-fixed ring memory, with atomic mapping admission, exact adoption
+  refusal when memory cannot honor a larger budget and cursor reads rather
+  than quadratic array removal. tvmm migration sessions compose transfer and
+  authenticated control-plane ownership in lockstep, so prepared, commit,
+  abort, abandon and retirement facts cannot diverge between the two halves.
+  Nested virtualization exit qualification preserves exact memory-fault
+  shape and kind, hypercall immediates and exception kinds for the outer
+  hypervisor. These remain composition and hosted/emulator evidence, not
+  confidential-machine or hardware GPU acceptance.
+
 ### Landed evidence supplement: sequences 18102–18264
 
 The table above remains the milestone summary; this supplement records the
