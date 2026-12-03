@@ -106,16 +106,24 @@ through a wait-only duplicate that may not signal, names the event and
 reads the name back with `Object.info`, sees a peer close, and runs
 `Sync.wait32`, `Sync.wake`, `Sync.requeue` and the `OwnerLock` on a word of
 its stack, checking each typed result and error and that a locally refused
-call or an uncontended lock never enters the kernel. No wait of the probe
+call or an uncontended lock never enters the kernel. It creates a
+channel, writes a wire format message that carries an event's handle, peeks
+it, reads it into too small a buffer and then a large enough one, decodes
+it and finds the same event under a new name, sees a payload it cannot read
+refused with its handle consumed, and closes one end to see the other read
+`PEER_CLOSED` with an unread message still queued. No wait of the probe
 sleeps: each is satisfied or past its deadline, and the kernel half fails
 the run if one would park.
 
 The kernel half answers with the kernel's trap decoder, `dispatchCall` and
 the providers over the kernel's own object space (`TarwinCallKernel`: handle
-table, event pool, object and address wait tables) plus the log, time and
-system-information providers. At the end it compares its own record with
+table, event pool, object and address wait tables), the channel providers
+over the kernel's channel space (`TarwinIPCKernel`) plus the log, time and
+system-information providers. The probe has no memory manager, so a message
+crosses between the process and the kernel through a kernel copy moved with
+the unprivileged accessors. At the end it compares its own record with
 the process's verdict: the log digest, the clock reads, the handle table
-empty, every event reclaimed, and the number of kernel entries equal to the
+empty, every event and channel reclaimed, and the number of kernel entries equal to the
 number the process's gate counted. The run passes on
 `LIBTESSERA-PROBE-PASSED`.
 The machine bring-up (boot code, page tables, trap entry) is the one of

@@ -232,9 +232,7 @@ if [ -f "$here/stack-depth-$arch.annotations" ]; then
         "$here/stack-depth-$arch.annotations" > "$obj/stack-depth.annotations"
     "$depth" "$out/tarwin-kernel-$arch.elf" --annotations "$obj/stack-depth.annotations"
 else
-    # The composition has stated its stack facts for aarch64 only: the x64
-    # and rv64 tools do not yet prove the compiler's jump tables from the
-    # image, so they cannot certify a whole kernel.
+    # An architecture whose composition has not stated its stack facts.
     echo "build-kernel: $arch stack depth NOT CHECKED (TARWIN-K0002): no stack-depth-$arch.annotations" >&2
 fi
 

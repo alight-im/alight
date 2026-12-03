@@ -15,7 +15,7 @@ import UpdateFuzz
 public func fuzzDrivers() -> [FuzzDriver] {
   [
     FuzzDriver(ImageFuzz.self),
-    FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self), FuzzDriver(RingPeerFuzz.self),
+    FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self), FuzzDriver(VMXGuestFuzz.self), FuzzDriver(RingPeerFuzz.self),
     FuzzDriver(HardeningFuzz.self), FuzzDriver(PanicFuzz.self), FuzzDriver(ProbeFuzz.self), FuzzDriver(ProbeVerifierFuzz.self), FuzzDriver(BootFuzz.self),
     FuzzDriver(UpdateFuzz.self),
   ]

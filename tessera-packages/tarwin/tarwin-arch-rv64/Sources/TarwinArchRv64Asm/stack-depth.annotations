@@ -29,6 +29,11 @@ frame tarwin_rv64_guest_run 160
 # to this one.
 frame tarwin_rv64_enter_translation 0
 jumps tarwin_rv64_enter_translation
+# A started hart's entry loads sp with the stack top published for it and
+# then makes its one indirect jump, to the continuation published with that
+# stack. The continuation is the root of the new stack, not a callee charged
+# to the one the function was entered on (there is none).
+jumps tarwin_rv64_secondary_entry
 # The observation of landing-pad enforcement jumps through a register to a
 # label inside itself and comes back either there or through its own
 # temporary trap vector; it stores nothing on any stack.

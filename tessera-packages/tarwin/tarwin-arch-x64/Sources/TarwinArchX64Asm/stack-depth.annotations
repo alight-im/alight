@@ -20,6 +20,11 @@ frame tarwin_x64_enter_translation 16
 # bytes below its return address.
 frame tarwin_x64_retire_transition_root 24
 jumps tarwin_x64_enter_translation
+# A started processor's 64-bit entry loads RSP with the stack top published
+# for it and then makes its one indirect jump, to the entry published with
+# that stack. The entry is the root of the new stack, not a callee charged to
+# the one the function was entered on (there is none).
+jumps tarwin_x64_ap64_common
 # Context switch and the frame return are called, so they own their return
 # address, then load RSP from the context or frame they were given. What
 # they pop afterwards is on that other stack.

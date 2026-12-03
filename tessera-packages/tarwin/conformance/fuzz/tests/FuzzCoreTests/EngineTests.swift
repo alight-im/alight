@@ -127,3 +127,30 @@ private enum Sound: FuzzTarget {
   #expect(reader.exhausted && reader.remaining == 0)
   #expect(reader.take(4).isEmpty && reader.u8() == 0)
 }
+
+/// A common defect and one that shows only after many inputs showed the
+/// common one.
+private enum Layered: FuzzTarget {
+  static let name = "layered"
+  static let surface = "test"
+  static let failureVocabulary = ["common-defect", "rare-defect"]
+  static let maximumInputBytes = 16
+  static func seeds() -> [[UInt8]] { [[0, 0, 0, 0]] }
+  static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
+    var result = FuzzEvaluation(outcome: "ok")
+    result.edge("length:\(input.count)")
+    if input.first.map({ $0 & 1 != 0 }) == true { result.fail("common-defect") }
+    if input.count >= 3, input[1] == 0x5a { result.fail("rare-defect") }
+    return result
+  }
+}
+
+@Test func everyFailureARunReportsHasAnInputThatReplaysIt() {
+  var engine = FuzzEngine<Layered>(seed: 3)
+  engine.run(iterations: 400_000)
+  #expect(engine.failures == ["common-defect", "rare-defect"])
+  #expect(engine.counterexamples > engine.counterexampleInputs.count)
+  var replayed: Set<String> = []
+  for input in engine.counterexampleInputs { replayed.formUnion(Layered.evaluate(input).failures) }
+  #expect(replayed == engine.failures)
+}

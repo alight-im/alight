@@ -225,6 +225,161 @@ func logIsRefused(_ kernel: inout Kernel, _ address: UInt64) -> Bool {
   }
 }
 
+/// Section 31 "Channels and IPC": a channel made by the kernel carries wire
+/// format messages and moves handles, in this process's own memory on both
+/// sides. Nothing here sleeps: a read finds its message or is refused.
+func channelChecks(_ kernel: inout Kernel, passed: UInt64, kernelAddress: UInt64) -> UInt64 {
+  let user = Signals(rawValue: 1 << 25)
+  guard let (near, far) = try? kernel.channelCreate(),
+    let nearInfo = try? kernel.handleInfo(near), nearInfo.type == .channel,
+    let farInfo = try? kernel.handleInfo(far), farInfo.type == .channel,
+    nearInfo.objectId != farInfo.objectId
+  else { return 50 }
+  // Nothing is queued: a peek and a read are told to wait, and the end is
+  // not readable.
+  var sent = InlineArray<32, UInt64>(repeating: 0)
+  var received = InlineArray<32, UInt64>(repeating: 0)
+  var sentHandles = InlineArray<2, Handle>(repeating: .invalid)
+  var receivedHandles = InlineArray<2, Handle>(repeating: .invalid)
+  guard refusal({ () throws(TesseraError) in _ = try kernel.channelPeek(far) }) == .shouldWait,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.objectWait(far, signals: .readable, deadline: passed) }) == .timeout
+  else { return 51 }
+
+  // A message with a header, a number, a string and an event's handle.
+  guard let event = try? kernel.eventCreate(initial: user),
+    let eventInfo = try? kernel.handleInfo(event)
+  else { return 52 }
+  let ordinal = MessageHeader.ordinal(service: "tessera.probe.Echo", method: "Deliver")
+  var failed: UInt64 = 0
+  var length = 0
+  withUnsafeMutableBytes(of: &sent) { bytes in
+    withUnsafeMutableBytes(of: &sentHandles) { names in
+      let handles = names.bindMemory(to: Handle.self)
+      var encoder = MessageEncoder(
+        bytes: bytes, handles: handles,
+        header: MessageHeader(transactionId: 7, ordinal: ordinal, version: 202_611))
+      encoder.put(UInt64(0x0123_4567_89ab_cdef))
+      encoder.put(string: Script.objectName)
+      encoder.put(handle: event)
+      guard let count = try? encoder.finish(), encoder.handleCount == 1 else {
+        failed = 53
+        return
+      }
+      length = count
+      // A payload the process cannot read is refused, and the handles of a
+      // refused payload are gone with it: send a spare event that way.
+      guard let spare = try? kernel.eventCreate(initial: user) else {
+        failed = 53
+        return
+      }
+      var spareName = spare
+      let lost = withUnsafeMutableBytes(of: &spareName) { one in
+        refusal({ () throws(TesseraError) in
+          try kernel.channelWrite(
+            near,
+            bytes: UnsafeRawBufferPointer(
+              start: UnsafeRawPointer(bitPattern: UInt(kernelAddress)), count: 32),
+            handles: UnsafeBufferPointer(one.bindMemory(to: Handle.self)))
+        })
+      }
+      guard lost != .ok,
+        refusal({ () throws(TesseraError) in try kernel.handleClose(spare) }) == .invalidHandle
+      else {
+        failed = 54
+        return
+      }
+      guard refusal({ () throws(TesseraError) in
+        try kernel.channelWrite(
+          near, bytes: UnsafeRawBufferPointer(rebasing: bytes[..<count]),
+          handles: UnsafeBufferPointer(rebasing: handles[..<1]))
+      }) == .ok
+      else {
+        failed = 55
+        return
+      }
+    }
+  }
+  guard failed == 0 else { return failed }
+  // The handle moved: the sender's name is dead, the far end is readable and
+  // a peek tells the message's size without taking it.
+  guard refusal({ () throws(TesseraError) in _ = try kernel.handleInfo(event) }) == .invalidHandle,
+    let seen = try? kernel.objectWait(far, signals: .readable, deadline: passed),
+    seen.contains(.readable), let next = try? kernel.channelPeek(far), next.bytes == length,
+    next.handles == 1
+  else { return 56 }
+
+  withUnsafeMutableBytes(of: &received) { bytes in
+    withUnsafeMutableBytes(of: &receivedHandles) { names in
+      let handles = names.bindMemory(to: Handle.self)
+      // Too small a buffer is told the bytes needed and takes nothing.
+      var needed: UInt64 = 0
+      do throws(TesseraError) {
+        _ = try kernel.channelRead(
+          far, bytes: UnsafeMutableRawBufferPointer(rebasing: bytes[..<8]), handles: handles)
+      } catch {
+        if error.code == .bufferTooSmall { needed = error.detail }
+      }
+      guard needed == UInt64(length),
+        let taken = try? kernel.channelRead(far, bytes: bytes, handles: handles),
+        taken.bytes == length, taken.handles == 1
+      else {
+        failed = 57
+        return
+      }
+      // What arrives decodes to what was sent, and the handle names the
+      // same event under a new name that still signals.
+      guard
+        var decoder = try? MessageDecoder(
+          bytes: UnsafeRawBufferPointer(rebasing: bytes[..<taken.bytes]),
+          handles: UnsafeBufferPointer(rebasing: handles[..<taken.handles])),
+        decoder.header.ordinal == ordinal, decoder.header.transactionId == 7,
+        decoder.header.version == 202_611, let number = try? decoder.get(UInt64.self),
+        number == 0x0123_4567_89ab_cdef, let text = try? decoder.getBytes(),
+        text.count == Script.objectName.utf8CodeUnitCount, let arrived = try? decoder.getHandle(),
+        let arrivedInfo = try? kernel.handleInfo(arrived), arrivedInfo.type == .event,
+        arrivedInfo.objectId == eventInfo.objectId,
+        let signals = try? kernel.objectWait(arrived, signals: user, deadline: passed),
+        signals.contains(user)
+      else {
+        failed = 58
+        return
+      }
+      let expected = Script.bytes(Script.objectName)
+      for index in expected.indices where text[index] != expected[index] { failed = 58 }
+      // It goes back the other way and stays unread: closing the channel
+      // has to drop it.
+      handles[0] = arrived
+      guard refusal({ () throws(TesseraError) in
+        try kernel.channelWrite(
+          far, bytes: UnsafeRawBufferPointer(rebasing: bytes[..<taken.bytes]),
+          handles: UnsafeBufferPointer(rebasing: handles[..<1]))
+      }) == .ok
+      else {
+        failed = 58
+        return
+      }
+    }
+  }
+  guard failed == 0 else { return failed }
+
+  // Closing one end tells the other at once: it reads PEER_CLOSED, and a
+  // write to nobody is refused. The message nobody read went with the end
+  // it was queued for.
+  guard refusal({ () throws(TesseraError) in try kernel.handleClose(near) }) == .ok,
+    let after = try? kernel.objectWait(far, signals: .peerClosed, deadline: passed),
+    after.contains(.peerClosed),
+    withUnsafeBytes(of: &sent, { bytes in
+      refusal({ () throws(TesseraError) in
+        try kernel.channelWrite(far, bytes: UnsafeRawBufferPointer(rebasing: bytes[..<length]))
+      })
+    }) == .peerClosed,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(far) }) == .ok,
+    refusal({ () throws(TesseraError) in _ = try kernel.channelPeek(far) }) == .invalidHandle
+  else { return 59 }
+  return 0
+}
+
 let passVerdict: UInt64 = 0x5441_5257_494e_4f4b
 
 @_cdecl("user_main")
@@ -323,7 +478,11 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   }
   guard failedSync == 0 else { stop(failedSync) }
 
-  // 9. Close-many takes its names from this process's memory; afterwards
+  // 9. Channels: creation, wire messages, handle transfer, peer close.
+  let failedChannel = channelChecks(&kernel, passed: t0, kernelAddress: kernelAddress)
+  guard failedChannel == 0 else { stop(failedChannel) }
+
+  // 10. Close-many takes its names from this process's memory; afterwards
   // every name is dead.
   var names = (replaced, original)
   var closed = false
@@ -339,7 +498,7 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
     guard error.code == .invalidHandle else { stop(13) }
   }
 
-  // 10. The same instruction outside LibTessera's code ends the process.
+  // 11. The same instruction outside LibTessera's code ends the process.
   // The verdict carries how often LibTessera entered the kernel.
   report(passVerdict &+ kernel.gate.entries)
   outsideCallStub(TarwinCall.handleClose, 0)

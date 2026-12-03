@@ -13,6 +13,9 @@ import KCore
 ///     jumps <symbol>                 the symbol's indirect jumps stay inside the function
 ///     foreign <symbol>               the symbol's bytes never run on a kernel stack
 ///
+/// A function may be named by any symbol at its address. A compiler jump
+/// table needs no `jumps` line: the image reader proves it (`JumpTable.swift`).
+///
 /// `foreign` covers data the image does not mark and code of another
 /// execution mode (a real-mode trampoline); such bytes are not decoded.
 ///
@@ -139,7 +142,7 @@ func scannedFrame(_ function: StackFunction) -> UInt32? {
     case .frameRestore(let above):
       guard let saved else { return nil }
       depth = max(saved - above, 0)
-    case .leave, .indirectJump, .stop:
+    case .leave, .indirectJump, .localJump, .stop:
       depth = deepest
     case .jump(let target):
       if target < function.address || target >= function.end { depth = deepest }
@@ -159,7 +162,7 @@ private func fallsThrough(_ function: StackFunction) -> Bool {
   for effect in function.effects.reversed() {
     switch effect {
     case .padding: continue
-    case .leave, .jump, .indirectJump, .stop, .undecodable: return false
+    case .leave, .jump, .indirectJump, .localJump, .stop, .undecodable: return false
     default: return true
     }
   }
@@ -180,7 +183,8 @@ private func joinedLoops(
   _ input: [StackFunction], foreign: Set<String>
 ) -> (functions: [StackFunction], labels: [String: Int]) {
   var sorted = input.sorted { $0.address < $1.address }
-  for index in sorted.indices where foreign.contains(sorted[index].name) {
+  for index in sorted.indices
+  where foreign.contains(sorted[index].name) || sorted[index].aliases.contains(where: foreign.contains) {
     sorted[index].effects = []
   }
   var called: Set<UInt64> = []
@@ -228,7 +232,9 @@ private func joinedLoops(
     if open > 0, index > 0 {
       functions[functions.count - 1].effects += function.effects
       functions[functions.count - 1].end = function.end
-      if labels[function.name] == nil { labels[function.name] = functions.count - 1 }
+      for name in [function.name] + function.aliases where labels[name] == nil {
+        labels[name] = functions.count - 1
+      }
     } else {
       functions.append(function)
     }
@@ -249,8 +255,22 @@ public func stackVerdict(
   var violations: [StackViolation] = []
   let (functions, labels) = joinedLoops(input, foreign: annotations.foreign)
   var indexByName: [String: Int] = [:]
+  // A name the image defines twice names the first function; an alias never
+  // displaces a function's own name.
   for (index, function) in functions.enumerated() where indexByName[function.name] == nil {
     indexByName[function.name] = index
+  }
+  for (index, function) in functions.enumerated() {
+    for alias in function.aliases where indexByName[alias] == nil { indexByName[alias] = index }
+  }
+  /// What an annotation states for a function under any of its names.
+  func stated<Fact>(_ facts: [String: Fact], _ function: StackFunction) -> Fact? {
+    if let fact = facts[function.name] { return fact }
+    for alias in function.aliases { if let fact = facts[alias] { return fact } }
+    return nil
+  }
+  func named(_ names: Set<String>, _ function: StackFunction) -> Bool {
+    names.contains(function.name) || function.aliases.contains(where: names.contains)
   }
   // A label inside a function is a valid callee, standing for the function;
   // it has no frame, calls or bound of its own to annotate.
@@ -285,9 +305,9 @@ public func stackVerdict(
   var edges: [KernelCallEdge] = []
   for (index, function) in functions.enumerated() {
     let frame: UInt32
-    if let stated = annotations.frames[function.name] {
-      frame = stated
-    } else if annotations.foreign.contains(function.name) {
+    if let known = stated(annotations.frames, function) {
+      frame = known
+    } else if named(annotations.foreign, function) {
       frame = 0
     } else if let scanned = scannedFrame(function) {
       frame = scanned
@@ -295,13 +315,15 @@ public func stackVerdict(
       violations.append(.dynamicStackPointer(function: function.name))
       frame = 0
     }
-    let external = annotations.externals[function.name]
+    let external = stated(annotations.externals, function)
     let (charged, overflow) = frame.addingReportingOverflow(external ?? 0)
     if overflow { violations.append(.malformedGraph) }
-    nodes.append(
-      KernelStackNode(
-        frameBytes: overflow ? frame : charged,
-        activationLimit: annotations.activations[function.name] ?? 1))
+    let bytes = overflow ? frame : charged
+    if let limit = stated(annotations.activations, function) {
+      nodes.append(KernelStackNode(frameBytes: bytes, statedActivationLimit: limit))
+    } else {
+      nodes.append(KernelStackNode(frameBytes: bytes))
+    }
     var sawIndirectCall = false
     var sawIndirectJump = false
     var sawUndecodable = false
@@ -327,7 +349,7 @@ public func stackVerdict(
       default: break
       }
     }
-    let declared = annotations.calls[function.name]
+    let declared = stated(annotations.calls, function)
     for callee in declared ?? [] {
       if let target = calleeByName[callee] {
         edges.append(KernelCallEdge(caller: UInt32(index), callee: UInt32(target)))
@@ -340,7 +362,7 @@ public func stackVerdict(
     if sawIndirectCall, declared == nil, external == nil {
       violations.append(.indirectCall(function: function.name))
     }
-    if sawIndirectJump, declared == nil, !annotations.localJumps.contains(function.name) {
+    if sawIndirectJump, declared == nil, !named(annotations.localJumps, function) {
       violations.append(.indirectJump(function: function.name))
     }
   }
