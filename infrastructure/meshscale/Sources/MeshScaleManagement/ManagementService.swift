@@ -42,14 +42,26 @@ public struct ManagementService: Sendable {
     /// plane, published in `v1/health` so the console can sign in with an
     /// Alight Account instead of the admin token.
     public var alightAccountURL: String?
+    /// The key authority enrollment runs through. When present, every
+    /// enrolling device is minted in the authority, the mesh's peers carry
+    /// their ACS device id in the map, and transport keys rotate hourly.
+    /// When absent the mesh is classical WireGuard — same traffic, no
+    /// symmetric anchor beneath it.
+    public var acsBridge: (any ACSBridge)?
+    /// Where enrolling devices complete their ACS enrollment — published
+    /// in the enroll response alongside the bootstrap.
+    public var acsAuthorityURL: String?
 
     public init(
       host: String = "::", port: Int = 8081, adminToken: String,
       mesh: ManagementAPI.MeshConfig, tcsBridge: TCSBridge? = nil,
       identity: MeshDescriptor? = nil, federationSecret: String? = nil,
       tlsCertificate: String? = nil, tlsPrivateKey: String? = nil,
-      alightAccountURL: String? = nil
+      alightAccountURL: String? = nil,
+      acsBridge: (any ACSBridge)? = nil, acsAuthorityURL: String? = nil
     ) {
+      self.acsBridge = acsBridge
+      self.acsAuthorityURL = acsAuthorityURL
       self.alightAccountURL = alightAccountURL
       self.tlsCertificate = tlsCertificate
       self.tlsPrivateKey = tlsPrivateKey
@@ -158,14 +170,30 @@ public struct ManagementService: Sendable {
       trusted = true
     }
     do {
+      // The key authority first: the device is minted before the peer so
+      // the peer record carries its ACS identity from the very first map,
+      // and the bootstrap rides the enrollment answer home. A device that
+      // already knows its ACS identity (re-enrollment) keeps it.
+      var acsDevice = body.acsDevice
+      var bootstrap: String?
+      if acsDevice == nil, let existing = await registry.peer(forPublicKey: body.publicKey) {
+        acsDevice = existing.acsDevice
+      }
+      if acsDevice == nil, let bridge = configuration.acsBridge {
+        let minted = try await bridge.createDevice(
+          name: body.name, user: body.name, organization: configuration.mesh.dns.zone)
+        acsDevice = minted.device
+        bootstrap = minted.bootstrap
+      }
       let (peer, token) = try await registry.enroll(
         setupKey: body.setupKey, trusted: trusted,
         name: body.name, publicKey: body.publicKey,
         endpoints: body.endpoints, metadata: body.metadata, dnsName: body.dnsName,
-        acsDevice: body.acsDevice)
+        acsDevice: acsDevice)
       return try Self.json(
         ManagementAPI.EnrollResponse(
-          peer: peer, peerToken: token, config: configuration.mesh))
+          peer: peer, peerToken: token, config: configuration.mesh,
+          acsBootstrap: bootstrap, acsAuthority: configuration.acsAuthorityURL))
     } catch let error as MeshScaleError {
       if case .unauthorized(let why) = error {
         return try Self.error(.unauthorized, why)

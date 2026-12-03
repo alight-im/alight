@@ -23,4 +23,7 @@ public enum MeshScaleError: Error, Sendable, Equatable {
   /// The request asks for something another peer already holds, such as
   /// its Magic DNS name.
   case conflict(String)
+  /// A service the control plane depends on — the key authority, the TCS
+  /// gate — could not be reached or refused the operation.
+  case unavailable(String)
 }

@@ -23,7 +23,11 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
   /// The SHA extensions.
   public static let sha = X64GuestFeatures(rawValue: 1 << 5)
 
-  public static let all: X64GuestFeatures = [.sse4, .aes, .avx, .avx2, .avx512, .sha]
+  // Spelled as raw values: an option set written as an array literal
+  // allocates, which the kernel profile forbids.
+  public static let all = X64GuestFeatures(
+    rawValue: sse4.rawValue | aes.rawValue | avx.rawValue | avx2.rawValue | avx512.rawValue
+      | sha.rawValue)
 
   /// The features a create word names, or nil when it names a group that
   /// does not exist or one without the group it needs.
@@ -47,7 +51,7 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
   /// The groups one processor has, from its CPUID. A machine's host set is
   /// the intersection of this over every processor it may run on.
   public static func host(_ cpuid: (UInt32, UInt32) -> X64CpuidResult) -> X64GuestFeatures {
-    var features: X64GuestFeatures = []
+    var features = X64GuestFeatures(rawValue: 0)
     let limit = cpuid(0, 0).eax
     let leaf1 = limit >= 1 ? cpuid(1, 0) : .zero
     let leaf7 = limit >= 7 ? cpuid(7, 0) : .zero

@@ -45,11 +45,23 @@ public enum ManagementAPI {
     /// Bearer credential the peer uses for subsequent control-plane calls.
     public var peerToken: String
     public var config: MeshConfig
+    /// The one-time ACS bootstrap minted for this device, when the mesh is
+    /// key-authority integrated: the agent trades it for the device key
+    /// locally, and transport keys rotate hourly from then on. `nil` on a
+    /// mesh without the authority — the transport stays classical.
+    public var acsBootstrap: String?
+    /// Where the device completes its ACS enrollment.
+    public var acsAuthority: String?
 
-    public init(peer: Peer, peerToken: String, config: MeshConfig) {
+    public init(
+      peer: Peer, peerToken: String, config: MeshConfig,
+      acsBootstrap: String? = nil, acsAuthority: String? = nil
+    ) {
       self.peer = peer
       self.peerToken = peerToken
       self.config = config
+      self.acsBootstrap = acsBootstrap
+      self.acsAuthority = acsAuthority
     }
   }
 
