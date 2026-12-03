@@ -126,8 +126,7 @@ final class ReleaseWorld {
       signerClass: .tesseraRelease, bootDrivers: ["drivers/nvme"], instant: publishInstant)
     release.bootSetA = bootSet(slot: "A")
     release.bootSetB = bootSet(slot: "B")
-    release.previousManifest = previousManifest(
-      kernel: digest("kernel of 26.11.1"), table: digest("table of 26.11.1"))
+    usePreviousManifest(kernel: digest("kernel of 26.11.1"), table: digest("table of 26.11.1"))
   }
 
   func bootSet(
@@ -160,6 +159,27 @@ final class ReleaseWorld {
     var record = [UInt8](repeating: 0, count: trainManifestBytes)
     precondition(record.withUnsafeMutableBytes { manifest.encode(into: $0) })
     return record
+  }
+
+  /// The detached signature the previous train was published with.
+  func previousSignature(
+    _ manifest: [UInt8], signer: TrainSigningIdentity = releaseSigner
+  ) -> [UInt8] {
+    guard case .signed(let signature) = signer.sign(
+      manifest: manifest, changes: changeLog(recording: trains))
+    else { preconditionFailure() }
+    return signature
+  }
+
+  /// Use a signed previous publication exactly as carried release media
+  /// carry it: manifest and detached signature together.
+  func usePreviousManifest(
+    kernel: Digest256, table: Digest256, train: Int = 0,
+    signer: TrainSigningIdentity = releaseSigner
+  ) {
+    let manifest = previousManifest(kernel: kernel, table: table, train: train)
+    release.previousManifest = manifest
+    release.previousManifestSignature = previousSignature(manifest, signer: signer)
   }
 
   func publish(bases: [RamDisk]? = nil, signer: TrainSigningIdentity = releaseSigner)
@@ -285,7 +305,7 @@ final class ReleaseWorld {
   @Test func aTrainWhoseKernelAndCallTableAreThePreviousTrainsIsRecordedAsUnchanged() {
     // §29.2: the record comes from the previous train's manifest.
     let world = ReleaseWorld()
-    world.release.previousManifest = world.previousManifest(
+    world.usePreviousManifest(
       kernel: world.kernelDigest, table: world.release.systemCallTable)
     guard case .published(let same) = world.publish() else {
       Issue.record("not published")
@@ -296,7 +316,7 @@ final class ReleaseWorld {
     #expect(!manifest.kernelChanged)
 
     // The same kernel with another system-call table is a change.
-    world.release.previousManifest = world.previousManifest(
+    world.usePreviousManifest(
       kernel: world.kernelDigest, table: digest("table of 26.11.1"))
     guard case .published(let changed) = world.publish() else {
       Issue.record("not published")
@@ -310,9 +330,34 @@ final class ReleaseWorld {
     world.release.previousManifest = nil
     #expect(world.publish() == .refused(.previousTrain))
     // Nor with a manifest of a train that is not the one before it.
-    world.release.previousManifest = world.previousManifest(
-      kernel: digest("k"), table: digest("t"), train: 1)
+    world.usePreviousManifest(kernel: digest("k"), table: digest("t"), train: 1)
     #expect(world.publish() == .refused(.previousTrain))
+    #expect(world.sink.objects.isEmpty)
+  }
+
+  @Test func anUnauthenticatedPreviousManifestCannotDecideALiveUpdate() {
+    let world = ReleaseWorld()
+    var refusals: [TrainPublication] = []
+
+    world.release.previousManifestSignature = nil
+    refusals.append(world.publish())
+
+    let signed = world.release.previousManifest
+    world.release.previousManifestSignature = world.previousSignature(signed!)
+    var tampered = signed!
+    tampered[100] ^= 1
+    world.release.previousManifest = tampered
+    refusals.append(world.publish())
+
+    world.usePreviousManifest(
+      kernel: digest("kernel of 26.11.1"), table: digest("table of 26.11.1"),
+      signer: otherSigner)
+    refusals.append(world.publish())
+
+    #expect(
+      refusals == [
+        .refused(.previousTrain), .refused(.previousTrain), .refused(.previousTrain),
+      ])
     #expect(world.sink.objects.isEmpty)
   }
 

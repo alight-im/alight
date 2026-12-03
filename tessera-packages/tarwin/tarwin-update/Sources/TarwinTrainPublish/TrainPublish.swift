@@ -63,6 +63,11 @@ public struct TrainRelease {
   /// system-call table differ from the previous train's" is answered from
   /// it. Nil only for a train the change log records nothing before.
   public var previousManifest: [UInt8]?
+  /// The detached signature `previousManifest` was published with. The
+  /// publisher authenticates the pair exactly as a device does before any
+  /// fact of the manifest is used, because that pair decides whether a live
+  /// update is safe; unsigned bytes of release machinery are not authority.
+  public var previousManifestSignature: [UInt8]?
   /// The train updates platform firmware, or `tarboot` (§29.3).
   public var firmwareChanged: Bool
   public var tarbootChanged: Bool
@@ -78,7 +83,8 @@ public struct TrainRelease {
 
   public init(
     train: TarwinBoot.TarwinTrainVersion, changes: [UInt8], bootSetA: [UInt8], bootSetB: [UInt8],
-    systemCallTable: Digest256, previousManifest: [UInt8]?, firmwareChanged: Bool = false,
+    systemCallTable: Digest256, previousManifest: [UInt8]?,
+    previousManifestSignature: [UInt8]? = nil, firmwareChanged: Bool = false,
     tarbootChanged: Bool = false, signerClass: BootSignerClass, bootDrivers: [String],
     instant: Int64
   ) {
@@ -88,6 +94,7 @@ public struct TrainRelease {
     self.bootSetB = bootSetB
     self.systemCallTable = systemCallTable
     self.previousManifest = previousManifest
+    self.previousManifestSignature = previousManifestSignature
     self.firmwareChanged = firmwareChanged
     self.tarbootChanged = tarbootChanged
     self.signerClass = signerClass
@@ -99,8 +106,9 @@ public struct TrainRelease {
 public enum TrainPublishRefusal: Equatable {
   /// The change log does not record the train as §33.6 requires.
   case changeLog(ChangeLogFinding)
-  /// The log records a train before this one and no manifest of that train
-  /// was given, or the one given is of another train.
+  /// The log records a train before this one and no authenticated manifest
+  /// and detached signature of that train was given, or the manifest is of
+  /// another train.
   case previousTrain
   /// The signer's class signs no train (device and developer chains).
   case signerClass
@@ -261,9 +269,24 @@ public func publishTrain<System: SectorMedia, Base: SectorMedia, Sink: TrainPubl
   guard bases.count <= TrainWindow.capacity else { return .refused(.deltaBaseLimit) }
 
   // §29.2: what the previous train's kernel and system-call table were.
+  // Those facts decide whether live activation is safe, so they are read
+  // only from a manifest and detached signature authenticated exactly as a
+  // device authenticates them. A corrupted or substituted release input is
+  // refused before it can turn a kernel-changing train into a live update.
   var previous: TrainManifest? = nil
   if let before = window.previous {
     guard let bytes = release.previousManifest,
+      let signature = release.previousManifestSignature,
+      !signature.isEmpty, signature.count <= trainSignatureCapacity
+    else { return .refused(.previousTrain) }
+    let authentic = withDeviceAuthority(
+      root: signer.root, release: release, signatureBytes: signature.count
+    ) { authority in
+      bytes.withUnsafeBytes { manifest in
+        signature.withUnsafeBytes { authority.manifestAuthentic(manifest, signature: $0) }
+      }
+    }
+    guard authentic == true,
       let decoded = bytes.withUnsafeBytes({ TrainManifest(decoding: $0) }), decoded.train == before
     else { return .refused(.previousTrain) }
     previous = decoded
