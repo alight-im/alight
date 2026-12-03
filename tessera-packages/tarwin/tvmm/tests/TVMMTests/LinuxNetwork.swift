@@ -216,6 +216,71 @@ private final class Console: @unchecked Sendable {
   }
 }
 
+/// A Linux guest with four processors takes four queue pairs through the
+/// control queue (§24.3 "Multi-queue", VM-049), fetches on every processor
+/// at once and hears each answer on its processor's pair, then listens to
+/// everything and changes its station address, and the link still serves it.
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestUsesAQueuePairForEachProcessor() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+  let body = (0..<2_000_000).map { UInt8(truncatingIfNeeded: $0 &* 13) }
+  let fetch = try listener(SOCK_STREAM)
+  final class Served: @unchecked Sendable {
+    let lock = NSLock()
+    var count = 0
+    var threads: [HostThread] = []
+  }
+  let served = Served()
+  // Every connection is answered at once, each by its own thread.
+  let server = try #require(
+    HostThread {
+      while true {
+        let peer = accept(fetch.descriptor, nil, nil)
+        guard peer >= 0 else { return }
+        patient(peer)
+        let answer = HostThread {
+          defer { close(peer) }
+          var request: [UInt8] = []
+          var buffer = [UInt8](repeating: 0, count: 4096)
+          while Array(request.suffix(4)) != [13, 10, 13, 10] {
+            let count = recv(peer, &buffer, buffer.count, 0)
+            guard count > 0 else { return }
+            request += buffer[..<count]
+          }
+          let head = "HTTP/1.0 200 OK\r\nContent-Length: \(body.count)\r\n\r\n"
+          if sendAll(peer, Array(head.utf8) + body) { served.lock.withLock { served.count += 1 } }
+        }
+        if let answer { served.threads.append(answer) } else { close(peer) }
+      }
+    })
+
+  let console = try Console { _ in }
+  var network = HostMachineNetwork(mac: HostMachineNetwork.mac(instance: "network-queues"))
+  network.nat.hostLoopback = true
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 256 << 20)
+  configuration.cpus = 4
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1 tvmm.netqueues=\(fetch.port)"
+  configuration.network = network
+  configuration.consoleOutput = console.fromGuest[1]
+  configuration.consoleInput = console.toGuest[0]
+  let end = LinuxGuest.run(configuration)
+  console.finish()
+  shutdown(fetch.descriptor, Int32(SHUT_RDWR))
+  server.join()
+  for thread in served.threads { thread.join() }
+  close(fetch.descriptor)
+
+  #expect(end == .success(.shutdown))
+  #expect(console.text.contains("tvmm-guest-queues:4:4:"))
+  #expect(console.text.contains("tvmm-guest-parallel:\(body.count * 4):"))
+  // Answers came in on every pair, not all on the first.
+  #expect(console.text.contains("tvmm-guest-inputs:4:"))
+  #expect(console.text.contains("tvmm-guest-renamed:52:54:00:9a:bc:de:\(body.count):"))
+  #expect(served.count == 5)
+}
+
 /// A snapshot carries the network device (§24.4): a guest that has its
 /// lease and has used the link is snapshotted and stopped, and the machine
 /// restored from it, on a NAT that knows none of its flows, fetches again

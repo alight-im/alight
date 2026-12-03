@@ -331,6 +331,21 @@ stack-depth check), and the entries the changes of 4859 and 4910 wrote
 in sections 20 and 26 (ST-063; PW-080 to PW-085) were checked for the
 sources they cite, which exist. The change of 4975 (PN-054), on main
 when the workspace was synced to 5014, is noted in section 30.
+At 5046 section 18, last re-read at 2750, was re-read clause by clause,
+caller by caller (the linked kernel now panics on every exception it
+does not resume, where it halted at 2750; the native device space has
+the delivery, completion and vector allocation of §18.2, with no
+interrupt handler that calls the delivery and no machine that supplies
+its interrupt hardware; main has two ways an interrupt reaches a
+driver's port, which §18.2 rule 1 did not choose between and now does,
+TW-045; the remapping, wired-MSI, live-edit, user-fault, machine-check
+and page-retirement gaps of 2750 are unchanged; no test was run here:
+the machine had 1 GiB of memory available), and the changes of 4957,
+4961 and 5006 were folded into sections 19 with 22, 21 and 25 (DV-101;
+NET-055; AH-049; read, tests not run). No other change to
+`tessera-packages/tarwin` landed between 4975 and 5099; the entry the
+change of 5100 wrote in section 22 (GP-053) was checked for the sources
+it cites, which exist.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -736,11 +751,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     x64 machine has not been observed; SVM machines are decoded
     (`X64ProcessorAdmission.swift`) but the read of AVIC evidence has
     never run on AMD hardware.
-  - **Gap, §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"):** the rv64 admission
-    takes the `Ssaia` extension bit only (`RV64ProcessorAdmission.swift`,
-    `aia`); the snapshot it decodes has no word for an IMSIC or APLIC, so
-    a hart with the extension on a platform without the two controllers
-    would pass. The kernel side is the same (`RvProcessorSetFeatures`).
+  - §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"), BO-072: tarboot's rv64
+    admission takes, beside the `Ssaia` bit, each hart's interrupt
+    evidence from the platform description
+    (`tarwin-boot/Sources/TarwinBoot/RV64InterruptEvidence.swift`: a
+    supervisor-level IMSIC interrupt file for the hart and an APLIC that
+    delivers to that IMSIC by message; from the device tree on the raw
+    payload, `tarboot/soc/rv64/Main.swift`, from the MADT in the
+    application, `tarboot/uefi/rv64/Machine.swift`), and
+    `admitRV64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/RV64ProcessorAdmission.swift`) refuses a
+    hart without all three. Tests `RV64InterruptEvidenceTests`,
+    `rv64BootAdmissionNeedsTheInterruptFileAndTheWiredDomainBesideSsaia`.
+    **Gap:** the kernel side is unchanged (`RvProcessorSetFeatures` takes
+    the extension bit only).
   - **Gap, §5.2 SoC path:** on the SoC payload the IOMMU, verified-boot
     and storage rows are what the boot chain declares in the device tree
     (`tarwin,iommu-covers-all`, `tarwin,verified-boot`,
@@ -4161,6 +4185,153 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-trace/Sources/TarwinTrace/Diagnostics.swift:50`), reached
     by no machine-check handler (gap (c) of §18.4).
 
+- Re-read clause by clause, caller by caller, at 5046 (searches as at
+  2750: the sources, not the tests or the on-target probes, of
+  `tessera-packages/tarwin` and `tessera-packages/tessera/build`). No
+  test was run in this round. What changed since 2750, and what did
+  not:
+  - §18.4 ("Kernel faults are either expected faults in copy routines
+    (section 10.3) or panics (section 30)"). **Gap (b) of 2750 is
+    closed in the linked kernel.** The three dispatch functions
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:196`,
+    `ArchX64.swift:229`, `ArchRv64.swift:144`) resume a `copyFixup` and
+    hand every other disposition to `panicOnKernelFault`
+    (`Panic.swift:326`), which enters `tarwinPanic` with the cause
+    `kernelFault`, the program counter, the fault address and the
+    syndrome, and the trap frame as its context; `archHalt()` is left
+    for a frame or a copy-fault table the dispatch cannot read. The
+    panic's own evidence is in section 30. **What stands:** the
+    interrupt, system-call, machine-check and user-fault dispositions
+    take that same path, so each is reported as a kernel fault: the
+    composition enables no interrupt source and has no user thread
+    (the comment at `ArchX64.swift:226`, `ArchRv64.swift:141`), and
+    gaps (a) and (c) of 2750 are unchanged (the user-fault kinds are
+    still named by no source outside the three `ExceptionDispatch.swift`
+    files; section 11.4 has the delivery side). The panic asks no other
+    processor to stop (`Panic.swift:255`, "No other processor is
+    started by this composition"), so the stop IPI of §18.3 has no
+    caller there either.
+  - §18.2 rule 1, in the native device space (DV-099, the change
+    recorded in section 19.2; not in this entry before).
+    `KernelDeviceSpace.deliver(route:acknowledgeAndMask:notify:)`
+    (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceSpace.swift:1188`)
+    is "the kernel's handler": it acknowledges and masks, moves the
+    interrupt's one atomic state from armed to delivered, raises
+    `signaled` on the `Interrupt` object and hands the object to
+    `notify`; it takes no lock and its work does not depend on the
+    number of interrupts. `complete` (`:1149`) is `Interrupt.complete`:
+    it clears the signal, arms the state and calls the hardware's
+    `unmask`, and `KernelDeviceContext` reaches it from a handle name
+    (`KernelDeviceInterrupts.swift:174`). **Gaps:** (1) `deliver` is
+    called by the package's tests only
+    (`kernel/Tests/TarwinDeviceKernelTests/Host.swift:244`,
+    `InterruptTests.swift:222`); no interrupt entry of an architecture
+    package or of a kernel composition calls it, since none takes a
+    device interrupt (above). (2) The `notify` that "wakes its waiters
+    and posts to the port a driver bound with `Object.waitAsync`" is
+    supplied by the tests, which read the object's signals; no source
+    joins it to the observers of `TarwinIPCKernel` (section 9), so no
+    interrupt has posted a packet to a port through this path. (3)
+    Rule 2 (5 µs) is unmeasured, as before.
+  - §18.2 rule 1, two mechanisms. The older one is still on main:
+    `PortInterrupt` and `BoundDriverInterrupt`
+    (`tarwin-device/Sources/TarwinDevice/PortInterrupt.swift:7`,
+    `InterruptCall.swift:9`) fix a port and a key in the kernel when
+    the interrupt object is made and post a packet of their own kind
+    (`PortInterrupt.swift:25`, `kind: 11`). It is what
+    `device.interrupts` of the conformance guest
+    (`conformance/guest/Sources/GuestCases/Devices.swift:948`, `:1245`)
+    and the virtio qtest tool run, and it has no caller in the native
+    kernel packages. No system call gives it its port: `DeviceSlot.interrupts`
+    and `allocateVectors` return handles and take none. The native
+    device space instead raises the object's signal (DV-099 item 1: "No
+    separate bind call exists in the ABI, and §18.2 rule 1's port
+    completion is the wait-async packet"). The specification said only
+    "posts a completion to the port the driver bound it to". **Corrected
+    at 5046 (TW-045):** rule 1 now says that the handler asserts
+    `SIGNALED`, that the binding is `Object.waitAsync` on the `Interrupt`
+    handle and the completion its `Signal` completion, and that
+    `Interrupt.complete` clears the signal and unmasks. **Gap this
+    leaves:** the one on-target evidence of rule 1 (`device.interrupts`,
+    aarch64) exercises the mechanism the rule no longer describes; the
+    mechanism it describes has host tests only.
+  - §18.2 rule 3 ("allocated per `DeviceSlot`, routed to the CPUs on
+    which the driver's threads run, and remapped by the IOMMU"). The
+    `allocate` closure that 2449 found unimplemented now has a native
+    implementation: `KernelDeviceContext.withLockedVectorAllocation`
+    (`KernelDeviceInterrupts.swift:87`) calls
+    `KernelDeviceSpace.allocateVectors` (`KernelDeviceSpace.swift:1019`),
+    which makes the vector objects in the slot's fixed run and asks the
+    composition's `DeviceInterruptHardware.allocateVectors`
+    (`DeviceInterrupts.swift:41`) to "route them toward the driver
+    process's CPUs, install their interrupt-remapping entries for the
+    lease's group and epoch, and leave them masked"; a failed copy of
+    the names gives the vectors back. So allocation per slot is
+    implemented and the other two obligations are the hardware's.
+    **Gap:** the conformers of `DeviceInterruptHardware` are
+    `NoDeviceInterrupts` (`:58`), which allocates nothing, and the test
+    board (`kernel/Tests/TarwinDeviceKernelTests/Board.swift:381`). No
+    source implements it over a GIC ITS, an IOAPIC with a remapping
+    table or an IMSIC, the protocol's `allocateVectors` takes no CPU and
+    nothing tells its implementer where the driver's threads run, and no
+    IOMMU backend remaps interrupts (next item). The hosted machine's
+    `allocateMessageVectors`, `signalMessage` and `routeMessageVector`
+    (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MessageVectors.swift:50`,
+    `:124`, `:138`) are still called by nothing outside
+    `tarwin-arch-hosted`.
+  - §18.1, x64 row, and rule 3's remapping: unchanged.
+    `x64WriteInterruptRemappingEntry`
+    (`tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:276`)
+    has no caller; the same searches of `tarwin-device` (`IRTA`,
+    `interruptRemap`, `IntTab`, MSI page tables) find nothing but the
+    admission predicate
+    (`tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:53`).
+  - §18.1, rv64 and aarch64 rows: unchanged. `RvWiredMSI`
+    (`tarwin-arch-rv64/Sources/TarwinArchRv64/WiredMSI.swift:4`) is
+    named by no other source; `ArmGICCPUInterface.initializeForTarwin`
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ArchitecturalPrimitives.swift:581`)
+    is called by the on-target probes only, so no composition delivers
+    the watchdog or a profiling interrupt as a pseudo-NMI (the policy is
+    `GICPriority.swift:73`, `:144`; the `:63` cited above was the line
+    at 2180).
+  - §18.3: unchanged. The live-edit sequences
+    (`ArmLiveEditSequence`, `X64LiveEditSequence`, `RvLiveEditSequence`)
+    are named by no source outside their architecture package; the
+    identifier switches (`switchArmUserRoot` with `armAssignASID`,
+    `switchX64UserRoot`, `switchRv64UserRoot`) and the kernel IPI
+    senders (`armSendKernelIPI`, `x64SendKernelIPI`, `x64BroadcastStop`,
+    `rvSendKernelIPI`) are called by nothing outside their package and
+    the probes; kcore's `RemoteCall` queue and `ContextIDGenerations`
+    are named, outside kcore, by the three ports' `AddressSpaceID.swift`
+    and the hosted machine's `Machine.swift` only; and `HostedTranslationUnit` (now
+    `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/KernelTranslation.swift:349`,
+    with `install` at `:501`, `invalidateLocal` at `:527`,
+    `invalidateBroadcast` at `:556` and `staleTranslationCount` at
+    `:700`) is still used by nothing outside `tarwin-arch-hosted`. So
+    rescheduling, remote calls, stopping CPUs, shootdown and switches
+    without a flush have run in the probes cited above and in no
+    kernel, as section 12 records for the scheduler itself.
+  - §18.5: unchanged. `MonitoredPageArena`
+    (`tarwin-mm/Sources/TarwinMM/PageHealth.swift:12`) is held only by
+    the read-queue pin pool (`ReadQueuePins.swift:22`, with
+    `corrected(at:)` at `:86` and `uncorrectable(at:)` answered
+    `.kernelOrUnknown` at `:102`); the three architecture classifiers
+    (`armMemoryErrorAction`, `RAS.swift:290`; `x64MemoryErrorAction`,
+    `CorrectedMemory.swift:143`; `rvMemoryErrorAction`,
+    `MemoryError.swift:64`) and `terminateUserMappings` are read by no
+    source outside the file that defines each; the crash report's
+    header (`tarwin-trace/Sources/TarwinTrace/CrashReport.swift:120`)
+    still has no `MemoryError` cause and no field for a retired page
+    (TW-027); and the hosted machine's `takeException`,
+    `injectMemoryError`, `resolveMemoryError` and `retirePage`
+    (`Exceptions.swift:170`, `MemoryErrors.swift:362`, `:418`, `:433`)
+    are called by nothing outside `tarwin-arch-hosted`. The
+    machine-check disposition of the linked kernel is now a
+    `kernelFault` panic, not the `uncorrectableMemoryError` panic
+    (`tarwin-panic/Sources/TarwinPanic/PanicCause.swift:234`) that "in
+    kernel memory it panics" has a cause for: nothing reads the error
+    record to tell a memory error from another machine check.
+
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
 - §19.1: hardware registry and unplug
@@ -4257,6 +4428,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   conforms to `DoorbellCallContext`
   (`tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelDoorbellContext.swift:38`;
   section 22.3).
+  Narrowed by DV-101 (the change of 4957, folded at 5046; read, tests
+  not run): `KernelDeviceContext` conforms to `DoorbellCallContext`
+  (`kernel/Sources/TarwinDeviceKernel/KernelDeviceDoorbells.swift:12`),
+  so `MmioRange.grantDoorbell` runs from two handle names to the
+  composition's `DeviceDoorbellHardware`
+  (`kernel/Sources/TarwinDeviceKernel/DeviceDoorbells.swift:7`:
+  `designates`, `install`, `unmap`), with the grant records in
+  `KernelDeviceSpace`: made under the device lock, one client a page
+  until the lease ends, and removed in the registry's `revokeMaps` step
+  before the group is reset
+  (`kernel/Tests/TarwinDeviceKernelTests/DoorbellTests.swift`, seven
+  tests). The conformers of `DeviceDoorbellHardware` are
+  `NoDeviceDoorbells` (`:30`), which grants nothing, and the test board
+  (`Tests/TarwinDeviceKernelTests/Board.swift:324`). **Two providers:**
+  `MmioRange.grantDoorbell` now has two native contexts,
+  this one and `KernelGpuDoorbellContext` of `tarwin-gpu` (GP-052,
+  above and section 22.3), each with grant records of its own (in
+  `KernelDeviceSpace` here, in `KernelDoorbellSpace` there); no
+  composition registers either, and a kernel that registered both
+  would keep two records of who holds a page.
   Still open: the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
   `teardown`, `isolate`, `dma`, `interrupts`) is supplied only by the package's tests; no linked kernel
@@ -5413,6 +5604,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   them. **Gap that stands:** the only sources that name either stream
   are those two forms, and the module as a whole is still outside the
   kernel profile.
+- Folded at 5046 (NET-055, the change of 4961; read, tests not run),
+  §21.1 ("Multipath TCP"): the session scheduler is `MpSendSchedule`
+  over one `MpScheduleStorage` of its owner's
+  (`tarwin-net/Sources/TarwinNet/MpScheduler.swift:52`, `:32`): the
+  send stream of NET-054, the coupled congestion state and two flight
+  words a subflow, with a subflow beyond the storage refused. A
+  subflow's flight now falls by the payload of the chunk its own TCP
+  acknowledged; the scheduler it replaces kept a table from data
+  sequence to size that any subflow's acknowledgment emptied (the
+  decision's own account of the defect). `MpScheduler.swift` joins the
+  files `tarwin-net/check-kernel-profile.sh` compiles without
+  allocation, now 44 of the module's 76; `MpScheduler`
+  (`LegacyArrayForms.swift:2423`) is the allocating form over it.
+  **Gap that stands:** `MpSendSchedule` is named by that form alone, no
+  source outside `tarwin-net` names either, and the module as a whole
+  is still outside the kernel profile.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -5887,10 +6094,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and is refused where nothing listens
   (`linuxGuestReachesTheHostThroughTheNat`), and keeps the device across
   a snapshot (`linuxGuestKeepsItsNetworkDeviceAcrossASnapshot`); the
-  engine's rules are in `tests/TVMMTests/Nat.swift`. **Gaps that
-  stand:** "multi-queue" is not reachable by a Linux guest (the model
-  has no control queue, so the machine gives one pair); no offload
-  toward the guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
+  engine's rules are in `tests/TVMMTests/Nat.swift`. "Multi-queue"
+  (VM-049): the device has a control queue, the machine offers a pair
+  for each vCPU, and a Linux guest with four processors takes four,
+  fetches on all at once with each pair's receive queue carrying its
+  processor's answers, and changes its receive mode and station address
+  (`linuxGuestUsesAQueuePairForEachProcessor`; the device's rules are in
+  `tests/TVMMTests/NetworkControl.swift`). **Gaps that stand:** no
+  receive-side scaling beyond automatic steering (no `RSS`/hash
+  report); no VLAN filter or announce commands; no offload toward the
+  guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
   so the guest receives one MTU-sized frame per buffer; no IPv6 on the
   NAT; "bridged with the Hypervisor resource" has no attachment
   (`--net tap` is refused on the KVM backend) and `NetPolicy`
@@ -6123,6 +6336,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tessera/build/tarwin-hosted`) does not construct the protected data
   and still uses `HostedImageLoader(space:cache:)`, which maps verified
   segments without it.
+- Folded at 5046 (AH-049, the change of 5006; read, tests not run),
+  §25.2 and §25.2.1 ("with FEAT_S1POE permission overlays where
+  present", "with PKS where present"): the hosted machine has
+  protection keys
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/ProtectionKeys.swift`).
+  `installProtectionKeys(count:)` (`:96`) gives a machine 2 to 16 keys
+  once; each CPU has a register of two bits a key that only it loads
+  and obeys; `HostedKeyedMemory` (`:158`) is pages under one key, read
+  through a view that is always read-only and written only through
+  `store`, which checks the calling CPU's register, so the cost of a
+  gated write does not grow with the memory under the key; and
+  `HostedProtectionKey` (`:244`) has the members of
+  `ProtectionKeyHardware`
+  (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/HardwarePorts.swift:166`),
+  which a test of the package asserts by a protocol of the same shape
+  (`Tests/TarwinArchHostedMachineTests/ProtectionKeyTests.swift:10`,
+  eight tests). **Gap:** nothing outside `tarwin-arch-hosted` names
+  `HostedProtectionKey`, `HostedKeyedMemory` or
+  `installProtectionKeys`; `tarwin-arch-hosted` does not depend on
+  `tarwin-security`, so the type does not conform to
+  `ProtectionKeyHardware` and no source makes it a port of
+  `KernelProtectedData`. The gaps above stand: no kernel, hosted or
+  linked, constructs the protected data.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
@@ -9040,6 +9276,7 @@ is the later reading.
 | 4581 | §10.4, §31, Appendix B | §10.4 gained the row "Random": the virtual-machine generation on a read-only kernel page mapped into every process, read before each draw; the Random row of §31 refers to it (TW-042). §31 had the kernel "report" a generation change and no section said how; `tarwin-security` (`TarwinRandomCore/Epoch.swift`) and LibTessera's random backend already compare a shared observation before every draw |
 | 4842 | §29.1, Appendix B | §29.1 gained a paragraph: a delta extends one base snapshot; the update service asks for a train by the root of the snapshot its inactive slot holds, takes the whole system image when no delta from it is published, and refuses a delta with another base before downloading it (TW-043). §29.1 said the delta is applied "to a TRFS snapshot in the inactive slot" and no clause said which snapshot a delta is from; after an update by reboot the inactive slot holds the train before the running one, after §29.2 activations the newest one. `tarwin-update` refuses such a delta only after downloading it and has no whole image on the update path (section 29, the re-read of 4842). |
 | 4943 | §30.1, §30.2 rule 3, Appendix B | §30.1 now has "the loss of `tessera.init` or of a system-critical process that is not restarted (section 30.2 rule 3)", and rule 3 says which processes the system-critical services are (the band of section 13.10), names `TARWIN-P0005` and has the loss of `tessera.init` itself panic at once (TW-044). §30.1 listed "the loss of a system-critical process" as a cause of a panic while rule 3 has `tessera.init` restart such services and panic only for one that "cannot be restarted"; read literally the first left nothing to restart. `tarwin-panic` already reads it this way (PN-020, `CriticalServices.swift`). |
+| 5046 | §18.2 rule 1, Appendix B | Rule 1 now has the handler assert `SIGNALED` on the `Interrupt` object, names `Object.waitAsync` on the `Interrupt` handle as the binding to a port (the completion is the `Signal` completion of §9.6, and `Object.wait` is woken the same way), and has `Interrupt.complete` clear the signal and unmask (TW-045). The rule said "posts a completion to the port the driver bound it to" and no section or system call binds an interrupt to a port; main held two readings, a port fixed in the kernel with a packet kind of its own (`PortInterrupt`, used by the conformance guest and the virtio qtest tool) and the object's signal (the native device space, DV-099). The correction takes the second, which needs no call beyond §9.6 |
 
 ## Open questions about the specification
 

@@ -42,6 +42,37 @@ if [ -n "$net" ]; then
   $b nc -w 5 "$router" 1 < /dev/null 2>/dev/null || echo "tvmm-guest-refused"
   $b poweroff -f
 fi
+queues=$(/bin/busybox sed -n 's/.*tvmm.netqueues=\([0-9]*\).*/\1/p' /proc/cmdline)
+if [ -n "$queues" ]; then
+  # The multi-queue test (tests/TVMMTests/LinuxNetwork.swift): the guest
+  # takes a queue pair for each processor, fetches on every processor at
+  # once, and each pair's receive queue carries its processor's answers;
+  # then it changes how it listens and its station address and fetches again.
+  b=/bin/busybox
+  $b mount -t tmpfs tmp /tmp
+  $b mount -t sysfs sys /sys
+  $b ip link set lo up
+  $b ip link set eth0 up
+  $b udhcpc -i eth0 -n -q -f -t 5 -T 1 -s /lease >/dev/null 2>&1
+  read lease < /tmp/lease
+  router=$(echo "$lease" | $b cut -d: -f2)
+  echo "tvmm-guest-queues:$($b ls -d /sys/class/net/eth0/queues/rx-* | $b wc -l):$($b ls -d /sys/class/net/eth0/queues/tx-* | $b wc -l):"
+  cpus=$($b grep -c ^processor /proc/cpuinfo)
+  cpu=0
+  while [ "$cpu" -lt "$cpus" ]; do
+    $b taskset $(printf %x $((1 << cpu))) $b timeout 90 $b wget -q -O "/tmp/fetched$cpu" "http://$router:$queues/" &
+    cpu=$((cpu + 1))
+  done
+  wait
+  echo "tvmm-guest-parallel:$($b cat /tmp/fetched* | $b wc -c):"
+  # Receive queues whose interrupt has fired.
+  echo "tvmm-guest-inputs:$($b awk '/virtio[0-9]*-input\./ { s = 0; for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+$/) s += $i; if (s > 0) n++ } END { print n + 0 }' /proc/interrupts):"
+  $b ip link set eth0 promisc on &&
+    $b ip link set eth0 address 52:54:00:9a:bc:de &&
+    $b timeout 60 $b wget -q -O /tmp/renamed "http://$router:$queues/" &&
+    echo "tvmm-guest-renamed:$($b cat /sys/class/net/eth0/address):$($b wc -c < /tmp/renamed):"
+  $b poweroff -f
+fi
 if /bin/busybox grep -q tvmm.snapshot /proc/cmdline; then
   # The snapshot test (tests/TVMMTests/LinuxSnapshot.swift): every
   # processor computes and the disk is written while the machine's state

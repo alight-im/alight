@@ -79,7 +79,9 @@ func hartShortfall(_ hart: RV64ProcessorAdmission) -> StaticString {
   if !hart.sv48 { return "a hart lacks Sv48" }
   if !hart.shadowStack { return "a hart lacks Zicfiss" }
   if !hart.landingPad { return "a hart lacks Zicfilp" }
-  if !hart.aia { return "a hart lacks AIA" }
+  if !hart.supervisorAIA { return "a hart lacks Ssaia" }
+  if !hart.interruptFile { return "a hart has no IMSIC interrupt file" }
+  if !hart.wiredDomain { return "no APLIC delivers to the IMSIC" }
   if !hart.sbi2 { return "firmware is below SBI 2.0" }
   return "a hart has no usable vector register length"
 }
@@ -90,7 +92,7 @@ enum HartSurvey {
 }
 
 /// Hand `visit` every hart of `inventory` with its seven-word discovery
-/// snapshot: the ISA string and MMU type firmware's tables give for that
+/// snapshot and the interrupt evidence firmware's tables give for it: the ISA string and MMU type firmware's tables give for that
 /// hart, the SBI version, and the vlenb the hart itself read (the boot hart
 /// here; each other hart started through SBI HSM for that one read and
 /// stopped again). Returns the boot hart's identifier, or the reason the
@@ -100,7 +102,7 @@ func visitHarts(
   firmware: borrowing FirmwareBootServices, tables: FirmwareTableLocations,
   regions: UnsafeBufferPointer<FirmwareRegion>, inventory: UnsafeBufferPointer<FirmwareProcessor>,
   words: UnsafeMutablePointer<UInt64>, evidence: UnsafeMutableBufferPointer<UInt64>,
-  visit: (FirmwareProcessor, UnsafeBufferPointer<UInt64>) -> StaticString?
+  visit: (FirmwareProcessor, UnsafeBufferPointer<UInt64>, RV64InterruptEvidence) -> StaticString?
 ) -> (bootHardwareID: UInt64, refusal: StaticString?) {
   // Section 6.6 enters the kernel in HS-mode; an application started
   // anywhere else (plain S-mode, or a guest's VS-mode) cannot produce that.
@@ -118,7 +120,9 @@ func visitHarts(
         tables, processor: processor, sbiVersion: sbiVersion, vlenb: vlenb, in: regions,
         into: evidence)
     else { return "firmware does not describe a hart" }
-    return visit(processor, UnsafeBufferPointer(evidence))
+    return visit(
+      processor, UnsafeBufferPointer(evidence),
+      firmwareRV64InterruptEvidence(tables, processor: processor, in: regions))
   }
   for processor in inventory where processor.hardwareID == bootHardwareID {
     if let refusal = report(processor, vlenb: bootVlenb) { return (bootHardwareID, refusal) }
@@ -142,8 +146,8 @@ func surveyHarts(
   let survey = visitHarts(
     firmware: firmware, tables: tables, regions: regions, inventory: inventory, words: words,
     evidence: evidence
-  ) { _, snapshot in
-    guard let admitted = admitRV64ProcessorEvidence(snapshot) else {
+  ) { _, snapshot, interrupts in
+    guard let admitted = admitRV64ProcessorEvidence(snapshot, interrupts: interrupts) else {
       return "firmware does not describe a hart"
     }
     guard admitted.mandatory,
