@@ -17,6 +17,7 @@ is a generic protocol.
 | `Sources/TarwinUpdate/TrainInstall.swift` | §29.1: verify, apply to the inactive slot, arm; a train waiting there unbooted is kept or superseded (UP-035). |
 | `Sources/TarwinUpdate/EspBootSets.swift` | The slots' boot sets on the EFI system partition as the update's `BootSetStore`: the archive and detached signature at the paths `tarboot` opens, a replacement order that survives a power cut, lost-cluster reclaim. Also `EspTrainSource`, a train carried in `\EFI\TARWIN\TRAIN` of a FAT volume as a `TrainTransport` for recovery (UP-036). |
 | `Sources/TarwinUpdate/UpdateService.swift` | §29.1 and §29.2: the resumable, verified download of a train into staging memory, and install-then-activate for a completed download, superseding a train that waits unbooted and recording a live activation in the `RunningSystem`. `advance(…restoring:)` is the download recovery restores a slot from. |
+| `Sources/TarwinUpdate/HttpTrainSource.swift` | §29.1: a train published by an HTTP/1.1 server as a `TrainTransport`: one range request for each read over a `TrainConnection` the update service supplies, on a kept connection, resumable at any offset (UP-040). |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdateDigest` | SHA-256 and the 256-bit digest value (`Digest.swift`), and §29.2's digest of a system-call table (`CallTable.swift`). `TarwinUpdate` re-exports the module. |
 | `Plugins/CallTableDigest` | §29.2: the build step that generates `runningSystemCallTable`, the digest of this train's table, in every build of `TarwinUpdate` (UP-037). |
@@ -38,8 +39,9 @@ is a generic protocol.
 | `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it with the platform authority, measures it and enters its kernel, which checks how it was entered. |
 
 Integration points with other kernel packages are the protocols in
-`TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift` and
-`UpdateService.swift` (`TrainTransport`).
+`TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift`,
+`UpdateService.swift` (`TrainTransport`) and `HttpTrainSource.swift`
+(`TrainConnection`).
 `UpdateMeasurements` satisfies `SoftRebootPlatform.extendPCR12` and the measure
 step of `LiveActivationPlatform.mountMeasured` (TRFS's system mount) over
 TarwinBoot's `TpmPort`; slot state uses TarwinBoot's `ProtectedSlotStore`.

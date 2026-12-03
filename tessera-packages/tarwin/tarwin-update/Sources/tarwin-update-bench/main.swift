@@ -413,6 +413,100 @@ struct BenchTransport: TrainTransport {
   }
 }
 
+/// A server that answers each range request from a `BenchTransport`.
+final class BenchHttpServer: TrainConnection {
+  var transport: BenchTransport
+  var opens = 0
+  var request: [UInt8] = []
+  var head: [UInt8] = []
+  var headSent = 0
+  var artifact = TrainArtifact.manifest
+  var next: UInt64 = 0
+  var left = 0
+
+  init(transport: BenchTransport) {
+    self.transport = transport
+    request.reserveCapacity(512)
+    head.reserveCapacity(512)
+  }
+
+  func open() -> Bool {
+    opens += 1
+    return true
+  }
+  func close() {}
+
+  func send(_ bytes: UnsafeRawBufferPointer) -> Int? {
+    request.append(contentsOf: bytes)
+    guard request.count >= 4, request.suffix(4).elementsEqual([13, 10, 13, 10]) else {
+      return bytes.count
+    }
+    // "GET <prefix><name> HTTP/1.1": the name's fourth byte from its end
+    // and its first tell the object apart.
+    let pathEnd = request[4...].firstIndex(of: 0x20)!
+    let name = request[4..<pathEnd].lastIndex(of: 0x2f)! + 1
+    switch (request[name], request[pathEnd - 3]) {
+    case (0x54, 0x4d): artifact = .manifest
+    case (0x54, _): artifact = .signature
+    case (0x42, 0x54): artifact = .bootSet
+    case (0x42, _): artifact = .bootSetSignature
+    default: artifact = .delta
+    }
+    var at = request.firstRange(of: Array("bytes=".utf8))!.upperBound
+    var first: UInt64 = 0
+    while request[at] != 0x2d {
+      first = first * 10 + UInt64(request[at] - 0x30)
+      at += 1
+    }
+    at += 1
+    var last: UInt64 = 0
+    while request[at] != 0x0d {
+      last = last * 10 + UInt64(request[at] - 0x30)
+      at += 1
+    }
+    request.removeAll(keepingCapacity: true)
+    let size: UInt64
+    switch artifact {
+    case .manifest: size = UInt64(transport.manifest.count)
+    case .signature: size = UInt64(transport.signature.count)
+    case .bootSetSignature: size = UInt64(transport.bootSetSignature.count)
+    case .bootSet: size = UInt64(transport.bootSetSize)
+    case .delta: size = UInt64(transport.payload.count - transport.bootSetSize)
+    }
+    head.removeAll(keepingCapacity: true)
+    headSent = 0
+    if first >= size {
+      left = 0
+      head.append(
+        contentsOf: "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".utf8)
+    } else {
+      let end = min(last, size - 1)
+      next = first
+      left = Int(end - first + 1)
+      head.append(
+        contentsOf:
+          "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(first)-\(end)/\(size)\r\nContent-Length: \(left)\r\n\r\n"
+          .utf8)
+    }
+    return bytes.count
+  }
+
+  func receive(into buffer: UnsafeMutableRawBufferPointer) -> Int? {
+    if headSent < head.count {
+      let count = min(buffer.count, head.count - headSent)
+      for i in 0..<count { buffer[i] = head[headSent + i] }
+      headSent += count
+      return count
+    }
+    guard left > 0 else { return 0 }
+    let room = UnsafeMutableRawBufferPointer(rebasing: buffer[0..<min(buffer.count, left)])
+    let count = transport.read(artifact, at: next, into: room)!
+    next += UInt64(count)
+    left -= count
+    return count
+  }
+}
+
 struct BenchDownloadAuthority: TrainAuthority {
   func manifestAuthentic(
     _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
@@ -460,6 +554,31 @@ for megabytes in [8, 256] {
     precondition(step == .complete)
     return UInt64(download.staged(.delta).count)
   }
+  // The same train published by an HTTP server (UP-040): one range request
+  // for each read on one connection, so the cost per byte is the copy and
+  // the hash plus a response head for each 64 KiB, at either size.
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 2048, alignment: 8)
+  let hostName = Array("updates.example".utf8)
+  let prefix = Array("/trains/next/".utf8)
+  measure("train download over HTTP \(megabytes) MiB in 64 KiB reads", units: megabytes, unit: "MiB") {
+    let server = BenchHttpServer(
+      transport: BenchTransport(
+        manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
+        bootSetSize: half, bootSetSignature: detached))
+    return hostName.withUnsafeBytes { hostName in
+      prefix.withUnsafeBytes { prefix in
+        var source = HttpTrainSource(
+          connection: server, host: hostName, prefix: prefix, slot: .b, scratch: scratch)!
+        var download = TrainDownload(staging: staging)!
+        let step = download.advance(
+          transport: &source, authority: BenchDownloadAuthority(), running: running,
+          chunk: 65536)
+        precondition(step == .complete && server.opens == 1)
+        return UInt64(download.staged(.delta).count)
+      }
+    }
+  }
+  scratch.deallocate()
   staging.deallocate()
   payload.deallocate()
 }
