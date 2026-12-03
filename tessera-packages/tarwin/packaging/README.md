@@ -534,6 +534,15 @@ metadata record and the catalog are complete. Input source order does not
 change the resulting tree: release prefixes are processed in byte order and
 catalog entries use the TRC1 canonical order.
 
+Extraction, authentication and metadata derivation of independent releases
+are independent work on disjoint bytes, so every multi-release operation -
+`mirrorrelease`, `mirrorreleasecheck` and `mirrorsitecheck` - evaluates them
+in parallel bounded to the host's processor count. Results collect in
+canonical prefix order and the first failure reported is exactly the one a
+sequential pass reports, so output bytes, error identity and reports are
+unchanged; only the wall time release automation waits on a mirror of many
+trains changes.
+
 `mirrorreleasecheck` authenticates every package again, compares each
 `<prefix>train.trm` byte for byte with freshly derived metadata, validates
 each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an

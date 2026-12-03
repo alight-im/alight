@@ -435,4 +435,41 @@ final class MirrorReleaseTests: XCTestCase {
         + "validated in \(validatedSeconds)s")
     XCTAssertEqual(validated.publicationBytes, staged.publicationBytes)
   }
+
+  /// The operation-level signal of parallel per-release authentication: one
+  /// mirror tree of several trains stages and validates in one pass whose
+  /// durations release CI reads against the sum of the trains' bytes, while
+  /// the resulting tree and report stay exactly the canonical contract.
+  func testMirrorReleaseParallelMultiTrainBenchmark() throws {
+    let armFixture = try prepareMirrorReleasePackage(imageSectors: 257, architecture: .aarch64)
+    let x64Fixture = try prepareMirrorReleasePackage(imageSectors: 257, architecture: .x64)
+    defer {
+      removeMirrorReleaseFixture(armFixture)
+      removeMirrorReleaseFixture(x64Fixture)
+    }
+    let output = mirrorReleaseOutput()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let authority = MirrorReleaseCompositeAuthority(fixtures: [
+      armFixture.authority, x64Fixture.authority,
+    ])
+    let sources = [
+      TrainMirrorReleaseSource(releasePrefix: "/trains/x64/", packagePath: x64Fixture.archive),
+      TrainMirrorReleaseSource(releasePrefix: "/trains/aarch64/", packagePath: armFixture.archive),
+    ]
+
+    var start = Date()
+    let staged = try stageTrainMirrorRelease(
+      sources: sources, output: output.path, authority: authority)
+    let stagedSeconds = Date().timeIntervalSince(start)
+    start = Date()
+    let validated = try validateTrainMirrorRelease(
+      sources: sources, mirror: output.path, authority: authority)
+    let validatedSeconds = Date().timeIntervalSince(start)
+    let megabytes = Double(staged.publicationBytes) / (1024 * 1024)
+    print(
+      "mirror release parallel benchmark: staged \(megabytes) MB across "
+        + "\(sources.count) trains in \(stagedSeconds)s, validated in \(validatedSeconds)s")
+    XCTAssertEqual(validated.catalog, staged.catalog)
+    XCTAssertEqual(validated.publicationBytes, staged.publicationBytes)
+  }
 }
