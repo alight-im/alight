@@ -104,3 +104,6 @@ page publication,
 notifications→frames→page, sleep/wake service events, malformed/stale frames,
 ping/pong, and registry open/bad-slot plus Mach endpoint delivery. They do not
 physically sleep the machine or claim battery/thermal hardware endurance.
+`PowerScaleBenchmarkTests` repeats full 32-source snapshot publication,
+environment publication, duplicate-rejection walks and record codec round trips
+over tens of thousands of frames and rejects cost growth with frame history.
