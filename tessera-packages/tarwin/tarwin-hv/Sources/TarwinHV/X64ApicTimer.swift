@@ -16,7 +16,7 @@ public struct X64ApicTimer: Sendable {
   public private(set) var encodedDivide: UInt32 = 0
   public private(set) var divisor: UInt64 = 2
   public private(set) var initialCount: UInt32 = 0
-  public private(set) var currentCount: UInt32 = 0
+  public private(set) var currentCount: UInt32 = 0  // also set by `restore`
   public private(set) var tscDeadline: UInt64 = 0
   public private(set) var deadlineArmed = false
   private var cycleRemainder: UInt64 = 0
@@ -126,6 +126,25 @@ public struct X64ApicTimer: Sendable {
     // deliverable interrupt is generated. Valid delivery is definite: a false
     // signal means the copied transition is abandoned intact.
     if fire && !masked && vector >= 16 && !signal(vector) { return false }
+    self = next
+    return true
+  }
+
+  /// The timer as register set 5 carries it (HV-028). The fraction of a
+  /// count that had elapsed is not state a guest can observe and restarts
+  /// at zero. False, with nothing changed, for values no guest could have
+  /// left: an undefined mode, a divide bit outside the encoding, or a
+  /// count above its reload value.
+  public mutating func restore(
+    lvt: UInt32, divide: UInt32, initial: UInt32, current: UInt32, deadline: UInt64
+  ) -> Bool {
+    var next = X64ApicTimer()
+    guard lvt & ~0x0007_00ff == 0, next.writeLvt(lvt), divide & ~0xb == 0, current <= initial
+    else { return false }
+    next.writeDivide(divide)
+    next.writeInitialCount(initial)
+    next.currentCount = current
+    next.writeDeadline(deadline)
     self = next
     return true
   }

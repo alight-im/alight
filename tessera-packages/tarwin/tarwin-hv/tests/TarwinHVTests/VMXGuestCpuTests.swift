@@ -484,3 +484,116 @@ private final class Guest {
   #expect(last.event == first.event)
   #expect(guest.bus.apics[0].deliverable == nil)
 }
+
+// MARK: - Register set 4 (HV-028)
+
+@Test func vmxExtendedStateMovesARunningGuestToAFreshCpu() throws {
+  let guest = try Guest()
+  // The guest enables x2APIC and its paravirtual clock, loads a system-call
+  // target, sets its counter and halts with interrupts shadowed by STI.
+  guest.wrmsr(0x1b, 0xfee0_0000 | 1 << 8 | 1 << 10 | 1 << 11)
+  guest.wrmsr(0x80f, 0x1ff)
+  guest.replay.script.append { replay, _ in
+    // SYSENTER_CS and PAT are the guest's to write without an exit.
+    replay.fields[0x482a] = 0x10
+    replay.fields[0x2804] = 0x0007_0406_0007_0106
+    replay.fields[0x4824] = 1
+    replay.stop(12, length: 1)
+  }
+  guest.cpus[0].volatile.lstar = 0xffff_ffff_8100_0000
+  guest.cpus[0].volatile.cr2 = 0x1234_5000
+  #expect(try guest.exit().reason == .wait)
+
+  var saved = [UInt64](repeating: 0, count: 24)
+  let captured = saved.withUnsafeMutableBufferPointer {
+    guest.cpus[0].captureExtended(&guest.processor, bus: guest.bus, into: $0)
+  }
+  #expect(captured)
+  typealias R = X64ExtendedRegisters
+  // The thread context's debug registers, which the caller fills.
+  saved[R.dr6] = 0xffff_0ff0
+  let valid = saved.withUnsafeBufferPointer { guest.cpus[0].validExtended($0, guest.processor) }
+  #expect(valid)
+  #expect(saved[R.activity] & R.halted != 0)
+
+  // Another machine, later: its processor's counter is elsewhere.
+  let other = try Guest()
+  other.replay.tsc = 77_000_000_000
+  saved.withUnsafeBufferPointer {
+    other.cpus[0].loadExtended(&other.processor, bus: &other.bus, from: $0)
+  }
+  var again = [UInt64](repeating: 0, count: 24)
+  let recaptured = again.withUnsafeMutableBufferPointer {
+    other.cpus[0].captureExtended(&other.processor, bus: other.bus, into: $0)
+  }
+  #expect(recaptured)
+  for i in 0..<5 { again[R.dr0 + i] = saved[R.dr0 + i] }
+  #expect(again == saved)
+  // The guest's counter continues from where it stopped, not from the new
+  // processor's: RDTSC is host TSC plus the offset the kernel wrote.
+  #expect(other.replay.fields[0x2010]! &+ other.replay.tsc == saved[R.tsc])
+  #expect(other.cpus[0].volatile.lstar == 0xffff_ffff_8100_0000)
+
+  // It was halted: it is halted still, and runs only once something
+  // arrives.
+  #expect(try other.exit().reason == .wait)
+  #expect(other.replay.entries.isEmpty)
+  #expect(other.cpus[0].volatile.cr2 == 0x1234_5000)
+}
+
+@Test func vmxExtendedStateIsRefusedWhileAnExitIsOwedItsCompletion() throws {
+  let guest = try Guest()
+  // IN from a port: the VMM owes the value.
+  guest.replay.script.append { replay, _ in replay.stop(30, qualification: 0x60 << 16 | 8, length: 1) }
+  #expect(try guest.exit().reason == .portIo)
+  var words = [UInt64](repeating: 0, count: 24)
+  let early = words.withUnsafeMutableBufferPointer {
+    guest.cpus[0].captureExtended(&guest.processor, bus: guest.bus, into: $0)
+  }
+  #expect(!early)
+  // Supplied and completed by a run that the host cuts short at once.
+  let supplied = guest.cpus[0].completion.supply(0x5a)
+  #expect(supplied)
+  guard case .preempted = guest.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  let settled = words.withUnsafeMutableBufferPointer {
+    guest.cpus[0].captureExtended(&guest.processor, bus: guest.bus, into: $0)
+  }
+  #expect(settled)
+}
+
+@Test func vmxPendingEventSurvivesExtendedStateTransfer() throws {
+  let guest = try Guest()
+  // A page fault's delivery is cut short by an exit the host handles.
+  guest.replay.script.append { replay, _ in
+    replay.stop(1)
+    replay.fields[0x4408] = 1 << 31 | 3 << 8 | 1 << 11 | 14
+    replay.fields[0x440a] = 6
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  var saved = [UInt64](repeating: 0, count: 24)
+  let captured = saved.withUnsafeMutableBufferPointer {
+    guest.cpus[0].captureExtended(&guest.processor, bus: guest.bus, into: $0)
+  }
+  #expect(captured)
+  saved[X64ExtendedRegisters.dr6] = 0xffff_0ff0
+  let other = try Guest()
+  let valid = saved.withUnsafeBufferPointer { other.cpus[0].validExtended($0, other.processor) }
+  #expect(valid)
+  saved.withUnsafeBufferPointer {
+    other.cpus[0].loadExtended(&other.processor, bus: &other.bus, from: $0)
+  }
+  guard case .preempted = other.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  // The restored vCPU's first entry delivers the same fault with its code.
+  let entry = try #require(other.replay.entries.first)
+  #expect(entry.event == 1 << 31 | 3 << 8 | 1 << 11 | 14)
+  #expect(other.replay.fields[0x4018] == 6)
+}

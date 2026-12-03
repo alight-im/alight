@@ -23,6 +23,8 @@ public struct DeviceSlotRecord: ~Copyable {
   fileprivate var process: UInt64 = 0
   fileprivate var epoch: UInt64 = 0
   fileprivate var revoked = true
+  // How many register ranges the device has: the slot's `MmioRange` objects.
+  fileprivate var rangeCount = 0
   fileprivate var power: DevicePowerController? = nil
   fileprivate var reset = DeviceResetController()
   // Under the gate: the free or retired chain, the koid index chain and the
@@ -32,6 +34,10 @@ public struct DeviceSlotRecord: ~Copyable {
   fileprivate var koid: UInt64 = 0
   fileprivate var work: UInt8 = 0
   fileprivate var workNext = -1
+  // Range objects of this slot not yet destroyed, and whether the destroyed
+  // slot waits for them before its storage is retired.
+  fileprivate var rangesAlive = 0
+  fileprivate var parked = false
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -67,6 +73,15 @@ public enum SlotCreation: Equatable {
 /// koid through a chained index, so no operation's cost grows with the
 /// number of devices or slots.
 ///
+/// A slot object carries the `MmioRange` objects of its device's register
+/// regions (Tarwin §19.3), one per enumerated aperture, in a parallel slab
+/// at sixteen per slot: a range is found from its header address by the
+/// same arithmetic, and its aperture is read from the registry on every
+/// use. The space holds one reference to each while the lease is live and
+/// drops it when the lease is revoked; a handle a driver still holds then
+/// names an object that answers `DeviceLost`. The slot's storage is not
+/// reused while one of its range objects is alive.
+///
 /// A slot object stands for one registry lease (node, group, owning process,
 /// epoch). Its handle cannot be duplicated, so when the last closeable
 /// handle goes — the driver closed it, or the driver process terminated and
@@ -92,6 +107,12 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     }
   }
 
+  /// The `MmioRange` objects one slot can carry: the most register regions
+  /// the registry describes for a device.
+  public static var rangesPerSlot: Int {
+    @_semantics("tarwin.context.any") get { MmioApertureList.capacity }
+  }
+
   /// The kernel's object space: handle lookups run in its read epoch.
   public let objects: UnsafePointer<KernelObjectSpace>
   private let koids: UnsafePointer<KoidSource>
@@ -101,6 +122,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   private let records: DeviceSlab<DeviceSlotRecord>
   private let headers: DeviceSlab<ObjectHeader>
   private let index: DeviceSlab<Int>
+  private let ranges: DeviceSlab<ObjectHeader>
 
   // The registry, hot-plug and configuration lock.
   private let plane = KernelSpinLock()
@@ -123,7 +145,8 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
 
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it: `slotRecords` and `slotHeaders` hold one
-  /// element per slot object, `slotIndex` has a power-of-two count. The
+  /// element per slot object, `slotIndex` has a power-of-two count and
+  /// `rangeHeaders` holds `rangesPerSlot` elements per slot object. The
   /// registry, the resource directory, the koid source and the object space
   /// outlive this space, and the registry is used only through it.
   // Invariant: The caller's promise above, taken once. Every slab index
@@ -135,12 +158,17 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     registry: UnsafeMutablePointer<HardwareRegistry>,
     slotRecords: UnsafeMutableBufferPointer<DeviceSlotRecord>,
     slotHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
-    slotIndex: UnsafeMutableBufferPointer<Int>
+    slotIndex: UnsafeMutableBufferPointer<Int>,
+    rangeHeaders: UnsafeMutableBufferPointer<ObjectHeader>
   ) {
     guard let records = unsafe DeviceSlab(slotRecords),
       let headers = unsafe DeviceSlab(slotHeaders), let index = unsafe DeviceSlab(slotIndex),
-      headers.count == records.count, index.count & (index.count - 1) == 0
+      let ranges = unsafe DeviceSlab(rangeHeaders),
+      headers.count == records.count, index.count & (index.count - 1) == 0,
+      ranges.count / Self.rangesPerSlot == records.count,
+      ranges.count % Self.rangesPerSlot == 0
     else { return nil }
+    self.ranges = ranges
     unsafe self.objects = objects
     unsafe self.koids = koids
     unsafe self.resources = resources
@@ -287,16 +315,36 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       return .exhausted
     }
     plane.lock()
-    let found = unsafe registry.pointee.node(node)
-    let lease = unsafe registry.pointee.assign(
-      deviceRoot: true, node: node, process: process, isolate: isolate)
-    guard let lease, let found else {
+    guard let found = unsafe registry.pointee.node(node) else {
       plane.unlock()
       free(slot)
-      guard let found else { return .missing }
+      return .missing
+    }
+    // The range objects first: a slot is never assigned without them. A
+    // header made for an assignment that is then refused was never
+    // published, and its storage is simply written again.
+    let rangeCount = found.device.mmio.count
+    for range in 0..<rangeCount {
+      guard
+        let object = unsafe ObjectHeader(
+          source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.mmioRange,
+          maximumRights: mmioRangeDriverRights)
+      else {
+        plane.unlock()
+        free(slot)
+        return .exhausted
+      }
+      ranges.initialize(slot * Self.rangesPerSlot + range, to: object)
+    }
+    let lease = unsafe registry.pointee.assign(
+      deviceRoot: true, node: node, process: process, isolate: isolate)
+    guard let lease else {
+      plane.unlock()
+      free(slot)
       return found.device.group == nil ? .unassignable : .refused
     }
     headers.initialize(slot, to: header)
+    records[slot].rangeCount = rangeCount
     records[slot].node = lease.node
     records[slot].group = lease.group
     records[slot].process = lease.process
@@ -309,6 +357,8 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     gate.lock()
     records[slot].work = 0
     records[slot].koid = koid
+    records[slot].rangesAlive = rangeCount
+    records[slot].parked = false
     let b = bucket(koid)
     records[slot].chain = index[b]
     index[b] = slot
@@ -395,6 +445,89 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     return body(lease, state, node, &records[slot].power, &records[slot].reset)
   }
 
+  // MARK: Register ranges
+
+  // Caller holds the device lock and a reference to the header.
+  // Invariant: The address is only located in the slab, never followed; a
+  // range index below the slot's count is inside the range slab.
+  @_semantics("tarwin.context.any")
+  private func inventory(_ header: UnsafePointer<ObjectHeader>) -> SlotMmioInventory? {
+    guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)), !records[slot].revoked
+    else { return nil }
+    let ranges = self.ranges
+    return unsafe SlotMmioInventory(
+      slot: header, lease: lease(slot), count: records[slot].rangeCount
+    ) { unsafe UnsafePointer(ranges.address(slot * Self.rangesPerSlot + $0)) }
+  }
+
+  // Caller holds the device lock and a reference to the header.
+  // Invariant: The address is only located in the slab, never followed. A
+  // live range object keeps its slot's storage from being reused, so the
+  // record read is the one the range was made with.
+  @_semantics("tarwin.context.any")
+  private func binding(_ header: UnsafePointer<ObjectHeader>) -> SlotMmioRangeBinding? {
+    guard let at = unsafe ranges.slot(of: UnsafeRawPointer(header)) else { return nil }
+    let slot = at / Self.rangesPerSlot
+    let aperture = at % Self.rangesPerSlot
+    guard !records[slot].revoked, aperture < records[slot].rangeCount else { return nil }
+    let lease = lease(slot)
+    return unsafe SlotMmioRangeBinding(
+      range: header, lease: lease, node: lease.node, apertureIndex: aperture)
+  }
+
+  /// Run `body` under the device lock with the registry and the lookup of a
+  /// slot object's range inventory (`DeviceSlot.mmioRanges`, Tarwin §19.2).
+  /// The lookup answers nil for a header that is not one of the space's and
+  /// for a revoked slot. The caller keeps the slot header alive (a
+  /// reference, or its process's table lock while a handle names it), and
+  /// `body` must not reenter the space.
+  // Invariant: `registry` is the pinned registry, reached only under the
+  // device lock.
+  @_semantics("tarwin.context.any")
+  public func withInventory<R>(
+    _ body: (borrowing HardwareRegistry, (UnsafePointer<ObjectHeader>) -> SlotMmioInventory?) -> R
+  ) -> R {
+    plane.lock()
+    defer { plane.unlock() }
+    return unsafe body(registry.pointee) { unsafe inventory($0) }
+  }
+
+  /// Run `body` under the device lock with the registry and the lookup of a
+  /// range object's binding (`MmioRange.map`, Tarwin §19.3): the lease it
+  /// was published under and the index of its aperture, whose geometry the
+  /// caller then reads from the registry. The lookup answers nil for a
+  /// header that is not one of the space's and for a range whose slot was
+  /// revoked. The caller holds a reference to the header, and `body` must
+  /// not reenter the space. Holding the device lock across the mapping
+  /// orders it against the group's revocation: a mapping is either made
+  /// before `revokeMaps` runs, and removed by it, or refused.
+  // Invariant: As for `withInventory`.
+  @_semantics("tarwin.context.any")
+  public func withBinding<R>(
+    _ body: (borrowing HardwareRegistry, (UnsafePointer<ObjectHeader>) -> SlotMmioRangeBinding?)
+      -> R
+  ) -> R {
+    plane.lock()
+    defer { plane.unlock() }
+    return unsafe body(registry.pointee) { unsafe binding($0) }
+  }
+
+  // Caller holds the gate: a dead, revoked slot with no range object left
+  // goes to the chain `reclaim` returns to the pool after the read epoch.
+  @_semantics("tarwin.context.any")
+  private func retire(_ slot: Int) {
+    records[slot].next = -1
+    let tail = retiredTail.load(ordering: .relaxed)
+    if tail == -1 {
+      retiredHead.store(slot, ordering: .relaxed)
+    } else {
+      records[tail].next = slot
+    }
+    retiredTail.store(slot, ordering: .relaxed)
+    waiting.wrappingAdd(1, ordering: .relaxed)
+    retired.wrappingAdd(1, ordering: .relaxed)
+  }
+
   // MARK: Lifecycle
 
   // Caller holds the gate.
@@ -426,11 +559,25 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   }
 
   /// The last reference to `header` has gone (the kernel's
-  /// `CallMachine.destroy`). True when it was one of the space's objects.
+  /// `CallMachine.destroy`). True when it was one of the space's objects, a
+  /// slot or one of a slot's register ranges.
   /// Constant work under any lock; `settle` revokes and retires it.
   // Invariant: The address is only located in the slab, never followed.
   @_semantics("tarwin.context.any")
   public func destroy(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    if let range = unsafe ranges.slot(of: UnsafeRawPointer(header)) {
+      // A range object's last reference went with a driver's handle, after
+      // the space dropped its own at revocation.
+      let slot = range / Self.rangesPerSlot
+      gate.lock()
+      records[slot].rangesAlive -= 1
+      if records[slot].rangesAlive == 0, records[slot].parked {
+        records[slot].parked = false
+        retire(slot)
+      }
+      gate.unlock()
+      return true
+    }
     guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return false }
     gate.lock()
     if records[slot].work & workDestroyed == 0 { enqueue(slot, workDead | workDestroyed) }
@@ -479,16 +626,26 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         gate.unlock()
         guard slot != -1 else { return -1 }
         plane.lock()
+        var dropped = 0
         if !records[slot].revoked {
           let lease = lease(slot)
           if unsafe !registry.pointee.holds(lease)
             || registry.pointee.revoke(lease, deviceRoot: true, provider: &teardown)
           {
             records[slot].revoked = true
+            dropped = records[slot].rangeCount
           }
         }
         let revoked = records[slot].revoked
         plane.unlock()
+        // The lease is over: the space's reference to each range object
+        // goes, once. One a driver's handle still names lives on, refusing
+        // every use, until that handle is closed.
+        var died = 0
+        for range in 0..<dropped
+        where ranges[slot * Self.rangesPerSlot + range].release() == .destroy {
+          died += 1
+        }
         guard revoked else {
           // Keep what was asked for and try the unfinished step again.
           gate.lock()
@@ -496,19 +653,18 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
           gate.unlock()
           return 0
         }
-        guard bits & workDead != 0 else { return 1 }
         gate.lock()
-        unlink(slot)
-        records[slot].next = -1
-        let tail = retiredTail.load(ordering: .relaxed)
-        if tail == -1 {
-          retiredHead.store(slot, ordering: .relaxed)
-        } else {
-          records[tail].next = slot
+        records[slot].rangesAlive -= died
+        guard bits & workDead != 0 else {
+          gate.unlock()
+          return 1
         }
-        retiredTail.store(slot, ordering: .relaxed)
-        waiting.wrappingAdd(1, ordering: .relaxed)
-        retired.wrappingAdd(1, ordering: .relaxed)
+        unlink(slot)
+        if records[slot].rangesAlive == 0 {
+          retire(slot)
+        } else {
+          records[slot].parked = true
+        }
         gate.unlock()
         live.wrappingSubtract(1, ordering: .relaxed)
         return 1

@@ -30,6 +30,19 @@ public protocol RegisterCallContext {
     _ cpu: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, X64SystemRegisters) -> HvError
   ) -> HvError
+  /// The same lock, for x64 register sets 4, 5 and 6 (the complete context,
+  /// HV-028). `pin` holds the set's whole word count. The implementation,
+  /// with the lock held: refuses a running vCPU and one whose exit is still
+  /// owed its completion as `.busy`; for a read brings its state up to date
+  /// and copies it to the caller; for a write copies the caller's words
+  /// into storage of its own first, then validates that copy
+  /// (`X64ExtendedRegisters.valid`, `X64LocalApicRegisters.restore`,
+  /// `X64VectorState.valid`) and installs it or returns `.invalid` with
+  /// nothing changed. The default refuses the sets: other architectures,
+  /// or a backing without them.
+  mutating func transferContextState(
+    _ cpu: UnsafePointer<ObjectHeader>, set: UInt64, write: Bool, pin: Pin
+  ) -> HvError
   /// Fault in, check permissions and pin the entire range in the caller's address space, or return nil.
   /// Failure must release any partial reservation. A successful pin makes both copies nonfaulting.
   mutating func pinWords(at address: UInt64, count: Int, access: RegisterBufferAccess) -> Pin?
@@ -48,12 +61,16 @@ extension RegisterCallContext {
     _ cpu: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, X64SystemRegisters) -> HvError
   ) -> HvError { .featureUnavailable }
+  public mutating func transferContextState(
+    _ cpu: UnsafePointer<ObjectHeader>, set: UInt64, write: Bool, pin: Pin
+  ) -> HvError { .featureUnavailable }
 }
 
 /// Private train ABI: (vCPU handle, set selector, user address, word count).
 /// Set 0 is the integer bank, set 1 the program state (pc, flags), set 2 the
 /// stopped exit's completion value, set 3 the x64 system state
-/// (`GuestRegisterSet`).
+/// (`GuestRegisterSet`), sets 4 to 6 the rest of an x64 vCPU's context
+/// (extended state, local APIC, vector state).
 public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
   public var context: C
   public init(_ context: C) { self.context = context }
@@ -89,6 +106,17 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
     }
   }
 
+  private func result(_ status: HvError) -> CallResult {
+    switch status {
+    case .ok: return CallResult()
+    case .busy: return error(22)
+    case .outOfMemory: return error(30)
+    case .invalid: return error(1)
+    case .featureUnavailable: return error(10)
+    default: return error(23)
+    }
+  }
+
   private mutating func transfer(
     _ cpu: UnsafePointer<ObjectHeader>, _ number: UInt64, _ get: Bool,
     _ args: UnsafeBufferPointer<UInt64>
@@ -104,6 +132,9 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
     case GuestRegisterSet.program: n = GuestRegisterSet.programWordCount
     case GuestRegisterSet.completion: n = GuestRegisterSet.completionWordCount
     case GuestRegisterSet.system: n = X64SystemRegisters.wordCount
+    case GuestRegisterSet.extended: n = X64ExtendedRegisters.wordCount
+    case GuestRegisterSet.interruptController: n = X64ApicState.wordCount
+    case GuestRegisterSet.vector: n = X64VectorState.wordCount
     default: return error(10)
     }
     let address = args[2]
@@ -114,6 +145,10 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
         at: address, count: n, access: get ? .writeToCaller : .readFromCaller)
     else { return error(1) }
     defer { context.unpin(pin) }
+    if set >= GuestRegisterSet.extended {
+      // Too large for this frame: the vCPU's backing holds the words.
+      return result(context.transferContextState(cpu, set: set, write: !get, pin: pin))
+    }
     return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 32) { scratch in
       let bank = UnsafeMutableBufferPointer(rebasing: scratch[..<n])
       if !get {
@@ -136,19 +171,11 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
             : transferCompletion(number, cpu: state, completion: &completion, words: bank)
         }
       }
-      switch status {
-      case .ok:
-        if get {
-          for i in bank.indices { bank[i] = bank[i].littleEndian }
-          context.write(pin, from: UnsafeBufferPointer(bank))
-        }
-        return CallResult()
-      case .busy: return error(22)
-      case .outOfMemory: return error(30)
-      case .invalid: return error(1)
-      case .featureUnavailable: return error(10)
-      default: return error(23)
+      if status == .ok, get {
+        for i in bank.indices { bank[i] = bank[i].littleEndian }
+        context.write(pin, from: UnsafeBufferPointer(bank))
       }
+      return result(status)
     }
   }
 }

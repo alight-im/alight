@@ -2694,11 +2694,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and `reset` run from a handle name to the composition's hardware, and
   closing the handle or the driver's death revokes the group in the
   mandatory order (`kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceTests.swift`).
-  Still open: `MmioCallContext`, `InterruptsCallContext`,
+  Narrowed by DV-097: the slot object carries its `MmioRange` objects and
+  `KernelDeviceContext` conforms to `MmioCallContext`, so `mmioRanges` and
+  `MmioRange.map` run from a handle name to the composition's
+  `DeviceCallMachine.mapRegisters`
+  (`kernel/Tests/TarwinDeviceKernelTests/MmioRangeTests.swift`).
+  Still open: `InterruptsCallContext`,
   `SlotDomainCallContext`, `FirmwareCallContext`, `DmaCreateContext` and
   `DoorbellCallContext` have no kernel conformer; the hardware behind
-  `DeviceCallMachine` (`configSpace`, `controlHardware`, `teardown`,
-  `isolate`) is supplied only by the package's tests; no linked kernel
+  `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
+  `teardown`, `isolate`) is supplied only by the package's tests; no linked kernel
   constructs the space; and no system call creates a slot (open
   question 14).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
@@ -3470,6 +3475,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   still lists it as not compiling
   (`tessera/build/tarwin-kernel/README.md:59`), and no linked kernel
   calls the hypervisor. SVM, aarch64 and rv64 have no such run.
+- HV-028, §23.3 `getRegisters`/`setRegisters` on x64: sets 4 (extended
+  processor state), 5 (the in-kernel local APIC) and 6 (the XSAVE image)
+  complete the context of a stopped vCPU, so that §24.4 snapshots and
+  migration have something to carry. Layout and validation
+  `tarwin-hv/Sources/TarwinHV/X64ContextState.swift`; APIC capture and
+  restore `X64ApicRegisters.swift` (`capture`, `restore`); the Intel run
+  path's side `VMXGuestCpu.swift` (`captureExtended`, `loadExtended`);
+  call routing `tarwin-hv/Sources/TarwinHVCalls/IntegerCalls.swift`
+  (`transferContextState`). Proven by host tests only
+  (`tests/TarwinHVCallTests/IntegerCallTests.swift`,
+  `tests/TarwinHVTests/VMXGuestCpuTests.swift`). **Gaps:** the VMX machine
+  monitor does not carry these sets (its mailbox payload is 64 words), so
+  no real processor has had a context restored through this code; no
+  kernel composition implements the hook; aarch64 and rv64 have no
+  equivalent sets (system registers, GIC/AIA state, vector state), and SVM
+  has no run path to capture from.
 
 ### §24 The reference virtual machine monitor — Partial
 

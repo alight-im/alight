@@ -266,6 +266,9 @@ public struct VMXGuestCpu {
   private var stealRecord: UInt64?
   private var kicked = false
   private var halted = false
+  /// Set 4 said the guest was halted: the next `run` reports the wait again.
+  private var resumeHalted = false
+  private var clockOrigin: UInt64
 
   /// `registers` (16 words) and `system` (the 24 words of set 3, holding
   /// valid state such as `X64SystemRegisters.reset`) are this vCPU's
@@ -291,6 +294,7 @@ public struct VMXGuestCpu {
     primary = controls.primary
     entry = controls.entry
     tscOffset = configuration.tscOffset
+    clockOrigin = configuration.clockOrigin
     // Every MSR exits except those the VMCS or `VMXVolatileState` switch.
     let bytes = bitmap.bindMemory(to: UInt8.self, capacity: 4096)
     for i in 0..<4096 { bytes[i] = 0xff }
@@ -477,6 +481,128 @@ public struct VMXGuestCpu {
     event = 0
     kicked = false
     halted = false
+    resumeHalted = false
+  }
+
+  // MARK: Register set 4 (HV-028)
+
+  /// Set 4 read: fill `words` (24) with the extended state. The VMCS is
+  /// current, the vCPU is not running, and the caller has stored the
+  /// processor's values into `volatile`. The debug registers DR0-DR3 and
+  /// DR6 travel with the vCPU thread's context: their five words are the
+  /// caller's to fill. False while the last exit is still owed its
+  /// completion, when the sets are not yet the state after the instruction.
+  public mutating func captureExtended<P: VMXProcessor>(
+    _ p: inout P, bus: X64ApicBus, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    typealias R = X64ExtendedRegisters
+    precondition(words.count == R.wordCount)
+    guard !completion.owed, !failed else { return false }
+    words[R.sysenterCs] = p.read(0x482a) & 0xffff_ffff
+    words[R.sysenterEsp] = p.read(0x6824)
+    words[R.sysenterEip] = p.read(0x6826)
+    words[R.star] = volatile.star
+    words[R.lstar] = volatile.lstar
+    words[R.cstar] = volatile.cstar
+    words[R.sfmask] = volatile.sfmask
+    words[R.kernelGsBase] = volatile.kernelGsBase
+    words[R.pat] = p.read(Field.pat)
+    words[R.tscAux] = controls.rdtscp ? volatile.tscAux : 0
+    words[R.xcr0] = volatile.xcr0
+    words[R.cr2] = volatile.cr2
+    words[R.dr7] = p.read(Field.dr7) & 0xffff_ffff
+    words[R.tsc] = guestTsc(p.timestamp())
+    let waiting = bus.waitingForStartup[configuration.index]
+    let blocked = waiting ? 0 : p.read(Field.interruptibility)
+    var activity: UInt64 = waiting ? R.awaitingStartup : 0
+    if !waiting, halted || resumeHalted { activity |= R.halted }
+    if blocked & 1 != 0 { activity |= R.blockedBySti }
+    if blocked & 2 != 0 { activity |= R.blockedByMovSs }
+    if blocked & 8 != 0 { activity |= R.nmiBlocked }
+    words[R.activity] = activity
+    var pending = UInt64(event)
+    if event >> 11 & 1 != 0 { pending |= UInt64(eventError) << 32 }
+    if event >> 8 & 7 >= 4 { pending |= UInt64(eventLength) << 32 }
+    words[R.event] = pending
+    words[R.clock] = clockRecord.map { $0 | 1 } ?? 0
+    words[R.stealTime] = stealRecord.map { $0 | 1 } ?? 0
+    words[R.clockOrigin] = clockOrigin
+    return true
+  }
+
+  /// Set 4 write: install `words`, which `validExtended` accepted. The VMCS
+  /// is current and filled (`install`), and the vCPU is not running. The
+  /// caller loads DR0-DR3 and DR6 into the thread's context and `volatile`
+  /// into the processor before the next entry.
+  public mutating func loadExtended<P: VMXProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, from words: UnsafeBufferPointer<UInt64>
+  ) {
+    typealias R = X64ExtendedRegisters
+    precondition(words.count == R.wordCount)
+    p.write(0x482a, words[R.sysenterCs])
+    p.write(0x6824, words[R.sysenterEsp])
+    p.write(0x6826, words[R.sysenterEip])
+    volatile.star = words[R.star]
+    volatile.lstar = words[R.lstar]
+    volatile.cstar = words[R.cstar]
+    volatile.sfmask = words[R.sfmask]
+    volatile.kernelGsBase = words[R.kernelGsBase]
+    p.write(Field.pat, words[R.pat])
+    volatile.tscAux = words[R.tscAux]
+    volatile.xcr0 = words[R.xcr0]
+    volatile.cr2 = words[R.cr2]
+    p.write(Field.dr7, words[R.dr7])
+    tscOffset = words[R.tsc] &- p.timestamp()
+    p.write(Field.tscOffset, tscOffset)
+    // The APIC timer counts from the next run.
+    timerStarted = false
+    let activity = words[R.activity]
+    bus.restore(cpu: configuration.index, waitingForStartup: activity & R.awaitingStartup != 0)
+    halted = false
+    resumeHalted = activity & R.halted != 0
+    kicked = false
+    var blocked: UInt64 = 0
+    if activity & R.blockedBySti != 0 { blocked |= 1 }
+    if activity & R.blockedByMovSs != 0 { blocked |= 2 }
+    if activity & R.nmiBlocked != 0 { blocked |= 8 }
+    p.write(Field.interruptibility, blocked)
+    let pending = words[R.event]
+    event = UInt32(truncatingIfNeeded: pending)
+    eventError = event >> 11 & 1 != 0 ? UInt32(truncatingIfNeeded: pending >> 32) : 0
+    eventLength = event >> 8 & 7 >= 4 ? UInt32(truncatingIfNeeded: pending >> 32) : 0
+    clockRecord = words[R.clock] & 1 != 0 ? words[R.clock] & ~1 : nil
+    stealRecord = words[R.stealTime] & 1 != 0 ? words[R.stealTime] & ~1 : nil
+    clockOrigin = words[R.clockOrigin]
+    // The guest's records continue: the clock from the restored origin,
+    // stolen time from the total the guest last read.
+    publishClock(&p)
+    if let address = stealRecord,
+      let record = p.guestRecord(physical: address, length: StealTimeAccount.recordSize)
+    {
+      steal.resume(from: record.load(as: UInt64.self))
+    }
+    completion.redirected()
+    access = nil
+  }
+
+  /// True when `words` is a set 4 this vCPU can load.
+  public func validExtended<P: VMXProcessor>(_ words: UnsafeBufferPointer<UInt64>, _ p: P) -> Bool
+  {
+    X64ExtendedRegisters.valid(
+      words, physicalBits: configuration.physicalBits,
+      components: cpuid.extendedState(host: { p.cpuid($0, $1) }), rdtscp: controls.rdtscp)
+  }
+
+  /// True when `image` is a set 6 the kernel can XRSTOR for this vCPU with
+  /// every offered component enabled. `mxcsrMask` is the processor's.
+  public func validVector<P: VMXProcessor>(
+    _ image: UnsafeRawBufferPointer, mxcsrMask: UInt32, _ p: P
+  ) -> Bool {
+    let components = cpuid.extendedState(host: { p.cpuid($0, $1) }) | 3
+    return X64VectorState.valid(
+      image, components: components,
+      areaBytes: Int(cpuid.standardArea(components, host: { p.cpuid($0, $1) })),
+      mxcsrMask: mxcsrMask)
   }
 
   /// Startup after INIT (HV-024 `.started`): real mode at `vector << 12`.
@@ -529,7 +655,7 @@ public struct VMXGuestCpu {
   public mutating func kick() { kicked = true }
 
   private func nanoseconds(sinceOrigin tsc: UInt64) -> UInt64 {
-    let product = (tsc &- configuration.clockOrigin).multipliedFullWidth(by: 1_000_000_000)
+    let product = (tsc &- clockOrigin).multipliedFullWidth(by: 1_000_000_000)
     guard product.high < configuration.tscHz else { return .max }
     return configuration.tscHz.dividingFullWidth(product).quotient
   }
@@ -1009,6 +1135,20 @@ public struct VMXGuestCpu {
       // Whatever ended the halt, a kick that arrived during it is spent.
       halted = false
       kicked = false
+    }
+    if resumeHalted {
+      // A restored guest that was halted is halted still, unless something
+      // has arrived for it since.
+      resumeHalted = false
+      advanceTimer(p.timestamp(), &bus)
+      let apic = bus.apics[configuration.index]
+      if apic.deliverable == nil && !apic.nmiPending {
+        halted = true
+        let record = ExitRecord(
+          reason: .wait, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
+        completion.exited(record, instructionLength: 0)
+        return .exit(record)
+      }
     }
     let start = p.timestamp()
     var outcome = VMXRunOutcome.preempted
