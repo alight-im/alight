@@ -305,6 +305,9 @@ extension HostedMachine {
       cpu.speculation.userHistory = 0
       cpu.bufferData.storeSeqCst(0)
       cpu.speculation.bufferWriter = 0
+      // The protection-key register is part of the lost context: every
+      // key is open again until the kernel reloads it.
+      cpu.keys.register = .open
     }
     let stay = HostedIdleStay(
       state: index, entered: entered, cause: cause ?? .interrupt, enteredAt: enteredAt,
