@@ -342,7 +342,12 @@ extension CallContext: JobControlContext {
       let value = process.withHandlesWriter { table in
         body(key, &state.jobTree.pointee, &table) { members.append($0) }
       }
-      for member in members { state.stopProcessMember(member) }
+      // A kick says only that the member's standing changed (its job was
+      // killed, frozen, thawed or given a narrower policy): it ends here
+      // only when the job tree says it is to terminate.
+      for member in members where state.jobTree.pointee.returnGate(member) == .terminate {
+        state.stopProcessMember(member)
+      }
       return .value(value)
     }
   }

@@ -38,6 +38,9 @@ struct KernelMemory: ~Copyable {
   let inventory: PhysicalMemoryInventory
   /// Processors the per-CPU structures are sized for.
   let processorCount: Int
+  /// Storage carved for the panic entries (Panic.swift).
+  let panicStorage: UInt64
+  let panicStorageBytes: Int
 }
 
 /// Processors the memory structures are sized for. Processor enumeration is
@@ -155,6 +158,8 @@ func establishKernelMemory(
   needed += MetadataCarver.bytes(KernelRegion.self, count: kernelRegionSlots)
   needed += MetadataCarver.bytes(KernelAddressLayoutIndex.self, count: 1)
   needed += MetadataCarver.bytes(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
+  guard let panicBytes = panicEntryStorageBytes(processors: processors) else { return nil }
+  needed += MetadataCarver.bytes(UInt8.self, count: panicBytes)
   needed = (needed + page - 1) & ~(page - 1)
   // The donor keeps at least one leaf for the allocator.
   guard needed <= donorBytes, donorBytes - needed >= leafBytes else { return nil }
@@ -175,7 +180,8 @@ func establishKernelMemory(
     let availability = carver.take(UInt64.self, count: availabilityWords),
     let regionSlots = carver.take(KernelRegion.self, count: kernelRegionSlots),
     let regionIndex = carver.take(KernelAddressLayoutIndex.self, count: 1)?.baseAddress,
-    let stackSlots = carver.take(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
+    let stackSlots = carver.take(KernelStackSlot.self, count: processors * stackSlotsPerProcessor),
+    let panicStorage = carver.take(UInt8.self, count: panicBytes)?.baseAddress
   else { return nil }
 
   // The memory manager's view of the map: the same entries, with the
@@ -249,7 +255,8 @@ func establishKernelMemory(
   home.initialize(
     to: KernelMemory(
       frames: frames, regions: regions, stacks: stacks, inventory: inventory,
-      processorCount: processors))
+      processorCount: processors, panicStorage: UInt64(UInt(bitPattern: panicStorage)),
+      panicStorageBytes: panicBytes))
   return home
 }
 
@@ -264,7 +271,9 @@ private func installStartupRange(
 
 /// Where the boot processor runs once the memory stage has placed it.
 struct BootProcessorStorage {
+  let threadStackBase: UInt64
   let threadStackTop: UInt64
+  let exceptionStackBase: UInt64
   let exceptionStackTop: UInt64
   let controlBlock: UInt64
 }
@@ -331,7 +340,8 @@ func placeBootProcessor(
       bytes: perCPUBlockPages * page)
   else { return nil }
   return BootProcessorStorage(
-    threadStackTop: thread.shadowBase, exceptionStackTop: exception.shadowBase,
+    threadStackBase: thread.dataBase, threadStackTop: thread.shadowBase,
+    exceptionStackBase: exception.dataBase, exceptionStackTop: exception.shadowBase,
     controlBlock: block)
 }
 

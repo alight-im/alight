@@ -1,3 +1,4 @@
+import Dispatch
 import XCTest
 @testable import TarwinObject
 
@@ -49,6 +50,35 @@ private func withLargeJobPopulation(
 }
 
 final class JobTreePerformanceTests: XCTestCase {
+  /// A process's standing costs the depth of its job: the same beside a
+  /// thousand unrelated jobs and processes as it would alone, and far less
+  /// than for a process a thousand jobs deep.
+  func testStandingBenchmarkWithLargeUnrelatedPopulation() {
+    withLargeJobPopulation { tree, target, noise in
+      var shallow: ProcessKey?
+      tree.visitMembers(of: target) { if shallow == nil { shallow = $0 } }
+      var deep: ProcessKey?
+      tree.visitMembers(of: noise[noise.count - 1]) { deep = $0 }
+      guard let shallow, let deep else { return XCTFail("no member") }
+      var best: [UInt64] = [.max, .max]
+      var seen = 0
+      let rounds = [200_000, 2_000]
+      for _ in 0..<5 {
+        var start = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<rounds[0] where tree.standing(shallow)?.gate == .run { seen += 1 }
+        best[0] = min(best[0], DispatchTime.now().uptimeNanoseconds - start)
+        start = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<rounds[1] where tree.standing(deep)?.gate == .run { seen += 1 }
+        best[1] = min(best[1], DispatchTime.now().uptimeNanoseconds - start)
+      }
+      XCTAssertEqual(seen, (rounds[0] + rounds[1]) * 5)
+      let near = Double(best[0]) / Double(rounds[0])
+      let far = Double(best[1]) / Double(rounds[1])
+      print("JobTree.standing: \(near) ns at depth 1 beside 1000 jobs, \(far) ns at depth 1000")
+      XCTAssertLessThan(near * 20, far)
+    }
+  }
+
   /// Job freeze/kill must scale with the affected subtree, not with unrelated
   /// system-wide process population. The tree below keeps a two-process target
   /// beside more than a thousand unrelated processes; every measured walk can

@@ -115,7 +115,22 @@ public struct JobInfoValues: Equatable {
   public let residentBytes: UInt64
   public let cpuTime: UInt64
 }
-public enum ReturnGate: Equatable { case run, frozen, terminate }
+public enum ReturnGate: Equatable, Sendable { case run, frozen, terminate }
+
+/// What a process's place in the job tree means for the rest of the kernel
+/// (Tarwin §11.1): whether it runs, is frozen (it uses no CPU and is first
+/// in line for memory reclamation) or is to terminate, and the policies of
+/// its job as narrowed by every ancestor. The scheduler reads `cpuShare`
+/// and `maxQos`, memory pressure `jetsamBand` and `footprint` (§13.10,
+/// §13.13), the request queues `ioRank` (§20.2).
+public struct ProcessStanding: Equatable, Sendable {
+  public let gate: ReturnGate
+  public let jetsamBand: UInt8
+  public let ioRank: UInt8
+  public let cpuShare: UInt32
+  public let maxQos: UInt8
+  public let footprint: UInt64
+}
 
 public struct JobNode {
   fileprivate var generation: UInt64 = 0
@@ -792,6 +807,27 @@ public struct JobTree: ~Copyable {
       return !jobs[$0].killed
     }
     return !alive ? .terminate : (frozen ? .frozen : .run)
+  }
+  /// The standing of one process, in one walk from its job to the root: the
+  /// cost is the depth of the job, whatever else the tree holds. Nil for a
+  /// process that is no longer a member.
+  @_semantics("tarwin.context.any")
+  public func standing(_ process: ProcessKey) -> ProcessStanding? {
+    guard valid(process) else { return nil }
+    let job = members[process.slot].job
+    var limits = jobs[job].limits!
+    var frozen = false
+    var killed = false
+    _ = walk(job) {
+      limits = limits.bounded(by: jobs[$0].limits!)
+      frozen = frozen || jobs[$0].frozen
+      killed = killed || jobs[$0].killed
+      return true
+    }
+    return ProcessStanding(
+      gate: killed ? .terminate : (frozen ? .frozen : .run), jetsamBand: limits.jetsamBand,
+      ioRank: limits.ioRank, cpuShare: limits.cpuShare, maxQos: limits.maxQos,
+      footprint: limits.footprint)
   }
   /// Identify the threads' processes to kick after a subtree policy or state
   /// change. The walk follows the intrusive child/member lists, so its cost is

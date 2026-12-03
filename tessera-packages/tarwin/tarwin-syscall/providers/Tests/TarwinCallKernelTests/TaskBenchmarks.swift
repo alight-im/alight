@@ -116,6 +116,43 @@ final class TaskBenchmarks: XCTestCase {
 
   /// Job.freeze and Job.thaw on a job with one process: the work is that
   /// job's subtree, not the tree.
+  /// The standing a kicked process is read under, and the Job.setPolicy
+  /// that narrows one job with one process.
+  func testStandingAndSetPolicyBesideManyJobsBenchmark() {
+    var reads: [Double] = []
+    var sets: [Double] = []
+    for live in [100, 20_000] {
+      let (host, launcher, root) = populated(live)
+      var kernel = taskCalls(host, launcher)
+      let job = kernel.call(TarwinCall.jobCreate, [root, host.policy()])
+      let member = host.process(handles: 2, in: host.object(job.first, of: launcher), threads: 1)
+      let tasks = host.tasks
+      let rounds = 20_000
+      var running = 0
+      reads.append(
+        perOperation(rounds) {
+          for _ in 0..<rounds where tasks.pointee.standing(of: member)?.gate == .run { running += 1 }
+        })
+      XCTAssertEqual(running, rounds * 5)
+      // Each call narrows the footprint limit by one page, so each changes
+      // the member's standing and kicks it.
+      var limit: UInt64 = 1 << 40
+      sets.append(
+        perOperation(rounds) {
+          for _ in 0..<rounds {
+            limit -= 4096
+            _ = kernel.call(TarwinCall.jobSetPolicy, [job.first, host.policy(footprint: limit)])
+          }
+        })
+      XCTAssertEqual(tasks.pointee.standing(of: member)?.footprint, limit)
+      print(
+        "TaskBenchmarks.standing beside \(live) jobs: \(reads.last!) ns; "
+          + "jobSetPolicy: \(sets.last!) ns")
+    }
+    XCTAssertLessThan(reads[1], reads[0] * 4)
+    XCTAssertLessThan(sets[1], sets[0] * 4)
+  }
+
   func testJobFreezeBesideManyJobsBenchmark() {
     var costs: [Double] = []
     for live in [100, 20_000] {

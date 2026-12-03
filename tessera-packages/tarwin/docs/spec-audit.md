@@ -1228,6 +1228,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `MemoryObjectSpace.setReclaimFirst`, decision MM-189; tested by
   `tarwin-mm/tests/TarwinMMTests/FrozenReclaimTests.swift`) but no caller
   exists: the `Job.freeze`/`Job.thaw` path does not call `setFrozen` yet.
+  What that caller reads exists: `Job.freeze` and `Job.thaw` kick each
+  member process (`CallMachine.kick`), and `KernelTaskSpace.standing(of:)`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskSpace.swift`,
+  over `JobTree.standing`; decision EX-149) answers frozen or not for the
+  work the kick queues; tested by `TaskTests.testAKickedProcessReadsItsStanding`
+  and `JobTreeTests.testAProcessStandingFollowsEveryAncestor`. The linked
+  kernel has no `CallMachine` conformer, so nothing queues that work yet.
 - §11.1, policy table read row by row at 2532 (which kernel code reads each
   field of `JobLimits`):
   memory limit, every ancestor checked before a footprint grows
@@ -1243,6 +1250,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-mm/Sources/TarwinMM/Pressure.swift:363`, whose bands come from
   its caller); `ioRank` never reaches the request queues of §20.2; `cpuShare`
   never reaches `tarwin-sched`, so no job is held to a share of CPU time.
+  The three are now readable per process, as narrowed by every ancestor,
+  through `KernelTaskSpace.standing(of:)` (`ProcessStanding`; decision
+  EX-149), and `Job.setPolicy` kicks the processes beneath a job whose
+  policy changed (`JobControlCalls.swift`, `Job.setPolicy`), so the
+  consumers can be told; the gap that remains is the composition: no
+  `CallMachine` conformer in the linked kernel passes the standing to
+  `Pressure`, the request queues or the scheduler.
   The call cannot set four of the rows either: the 64-byte `JobPolicy` of
   16-libtessera.md has no jetsam band, I/O ceiling, entitlement ceiling or
   kill on close, so `Job.create` and `Job.setPolicy` copy them from the

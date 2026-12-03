@@ -1,6 +1,8 @@
 #if arch(x86_64)
   import TarwinArchX64
+  import TarwinBoot
   import TarwinImage
+  import TarwinPanic
 
   /// Four-level entries from the architecture package's encoders.
   struct ArchTables: KernelTableEncoding {
@@ -243,7 +245,66 @@
     case .copyFixup(let resume):
       frame.storeBytes(of: resume, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
     case .interrupt, .systemCall, .machineCheck, .enableExtendedVector, .userFault, .kernelPanic:
-      archHalt()
+      // The vector and the error code are the syndrome.
+      panicOnKernelFault(
+        frame: frame, pc: frame.load(fromByteOffset: X64TrapLayout.rip, as: UInt64.self),
+        address: frame.load(fromByteOffset: X64TrapLayout.cr2, as: UInt64.self),
+        syndrome: vector << 32
+          | frame.load(fromByteOffset: X64TrapLayout.error, as: UInt64.self) & 0xffff_ffff)
     }
+  }
+
+  // MARK: Panic path (Panic.swift)
+
+  @_extern(c, "tarwin_kernel_counter")
+  func timeStampCounter() -> UInt64
+  @_extern(c, "tarwin_kernel_port_write8")
+  func portWrite8(_ port: UInt32, _ value: UInt32)
+
+  /// The trap frame from rax through cr2.
+  let archPanicRegisterWords = X64TrapLayout.cr2 / 8 + 1
+  let archPanicProgramCounterWord = X64TrapLayout.rip / 8
+  let archPanicFramePointerWord = X64TrapLayout.rbp / 8
+  let archPanicFrameLayout = FrameRecordLayout.atFramePointer
+
+  func archPanicRegisters(from frame: UnsafeRawPointer, into words: UnsafeMutablePointer<UInt64>) {
+    var index = 0
+    while index < archPanicRegisterWords {
+      words[index] = frame.load(fromByteOffset: index * 8, as: UInt64.self)
+      index += 1
+    }
+  }
+
+  /// The time-stamp counter's frequency as CPUID states it: leaf 15h's
+  /// crystal ratio, else leaf 16h's base frequency. Zero when the processor
+  /// states neither; calibration against a platform timer is not composed.
+  func archCounterFrequency(info: BootInfo, layout: KernelStartupLayout) -> UInt64 {
+    var words = InlineArray<4, UInt32>(repeating: 0)
+    return withUnsafeMutableBytes(of: &words) { bytes -> UInt64 in
+      let registers = bytes.bindMemory(to: UInt32.self)
+      guard unsafe x64ReadCPUID(leaf: 0, subleaf: 0, into: registers) else { return 0 }
+      let highest = registers[0]
+      if highest >= 0x15, unsafe x64ReadCPUID(leaf: 0x15, subleaf: 0, into: registers),
+        registers[0] != 0, registers[1] != 0, registers[2] != 0
+      {
+        return UInt64(registers[2]) * UInt64(registers[1]) / UInt64(registers[0])
+      }
+      if highest >= 0x16, unsafe x64ReadCPUID(leaf: 0x16, subleaf: 0, into: registers),
+        registers[0] & 0xffff != 0
+      {
+        return UInt64(registers[0] & 0xffff) * 1_000_000
+      }
+      return 0
+    }
+  }
+
+  func archCounter() -> UInt64 { timeStampCounter() }
+
+  /// The reset control register (a full reset with the processor), then
+  /// the keyboard controller's reset line for machines without one.
+  func archReset() {
+    portWrite8(0xcf9, 0x02)
+    portWrite8(0xcf9, 0x06)
+    portWrite8(0x64, 0xfe)
   }
 #endif

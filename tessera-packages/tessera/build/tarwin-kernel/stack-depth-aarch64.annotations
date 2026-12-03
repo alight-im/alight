@@ -12,3 +12,36 @@
 # unnoticed. A composition that creates further kernel threads names their
 # entries on this line.
 calls tarwin_aarch64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B9EDFF18B99088B1BLLyyXCvpfiyycfU_To tarwin_kernel_thread_exit
+
+# The kernel-region index is an AVL tree over the region table the memory
+# stage carves (kernelRegionSlots in MemoryStage.swift, 16). An insertion
+# descends one node per level and once more for the empty link it fills; an
+# AVL tree of at most 15 nodes has at most 5 levels.
+activations $e8TarwinMM19KernelAddressLayoutV10insertNode33_98F2BD883C12A5442E4B2B5A2B6620A3LL_4slot6probesS2i_S2iztF 6
+# The kernel-stack table is the same tree over stackSlotsPerProcessor (6)
+# slots for the one processor the composition brings up: at most 5 nodes
+# before an insertion, at most 3 levels.
+activations $e8TarwinMM16KernelStackTableV10insertNode33_7F89E0B93283D761473EB8F7EE7B41A8LL_4slotS2i_SitF 4
+
+# The panic record (Panic.swift). tarwin-trace's writer takes the record's
+# bytes from one closure and stores them through another. The composition
+# calls it in one place, tarwin_panic_platform_write_record, so each indirect
+# call has one target: the store into the panic-record region (the third
+# closure of panicPlatformWriteRecord) and, for the log tail, capturePanic's
+# reader over the published cause.
+calls $e11TarwinTrace17CrashReportWriterV4byte33_2A005CBC72AA30E1B78E2CB9DCB659BALLyys5UInt8V_ys6UInt64V_AGtXEtFTm $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
+calls $e11TarwinTrace11PanicWriterV7sectionySbs5UInt8V_s6UInt64VAfHXEyAH_AFtXEtF $e11TarwinTrace12capturePanic__8capacity3put7persist15mirrorCommittedAA0D13CaptureResultOAA0A10DiagnosticO_xs6UInt64VyAL_s5UInt8VtXEyyXESbALXEtAA0D9SnapshotsRzlFAnLXEfU2_0A6Kernel18CapturedProcessors33_3D07C14E3D15CEA3791AEB1E228EC321LLV_TG5TA $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
+calls $e11TarwinTrace11PanicWriterV7sectionySbs5UInt8V_s6UInt64VAfHXEyAH_AFtXEtF04$e11a14Trace12capturec81__8capacity3put7persist15mirrorCommittedAA0D13CaptureResultOAA0A10DiagnosticO_xs6g7VyAL_s5f15VtXEyyXESbALXEtL23D9SnapshotsRzlFAnLXEfU_AA0aR0OTf1nncnn_n $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
+
+# Spelling a section 35 code selects by subsystem through a table whose
+# address the compiler forms before the loop over the code's bytes, out of
+# the window the image reader proves; both jumps stay inside their function.
+jumps $e11TarwinTrace0A10DiagnosticO8codeByteys5UInt8Vs6UInt64VF
+jumps $e12TarwinKernel18establishPanicPath_6layout7storage6placed12entryStorage0I5Bytes10processorsSbSpyAA10BootRecordVG_0A5Image0B13StartupLayoutVAA0mJ0VAA0m9ProcessorJ0Vs6UInt64VS2itF
+
+# __stack_chk_fail (TarwinKernelAsm/Platform.S) loads SP with the top of the
+# image's boot thread stack and enters tarwin_stack_check_failed by its one
+# indirect jump: the panic for a failed guard is the root of that stack, not
+# a callee charged to the stack that failed.
+frame __stack_chk_fail 0
+jumps __stack_chk_fail

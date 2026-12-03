@@ -591,6 +591,26 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     return gate
   }
 
+  /// The standing of `process` in the job tree (Tarwin §11.1): run, frozen
+  /// or to terminate, with its job's jetsam band, I/O ceiling, CPU share, QoS
+  /// ceiling and footprint limit as narrowed by every ancestor. This is what
+  /// the work `CallMachine.kick` queues reads, outside the locks the kick ran
+  /// under, to tell the memory package that a process is frozen or thawed
+  /// (first in line for reclamation, §13.10), move it between jetsam bands,
+  /// and give the scheduler and the request queues its share and ceiling.
+  /// Nil once the process has left its job. The cost is the depth of the
+  /// process's job.
+  // Invariant: `process` is one of the space's pinned process states.
+  @_semantics("tarwin.context.any")
+  public func standing(of process: UnsafeMutablePointer<ProcessCallState>) -> ProcessStanding? {
+    // The membership key is set once, when the process is made.
+    let member = unsafe process.pointee.member
+    treeLock.lock()
+    let standing = tree.standing(member)
+    treeLock.unlock()
+    return standing
+  }
+
   /// `thread` of `process` has stopped for good and nothing uses its stacks:
   /// its object signals `TERMINATED` and the process lets go of it. When it
   /// was the last thread, the process terminates (Tarwin §11.5). False when
