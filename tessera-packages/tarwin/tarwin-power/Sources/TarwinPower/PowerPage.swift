@@ -65,46 +65,58 @@ public struct PowerPageWriter: ~Copyable {
     return true
   }
 }
-/// The owner pins the mapping throughout this read. Match the ABI reader's
-/// eight retries rather than spinning forever if refresh is interrupted.
-public func readPowerPage(_ page: UnsafeRawBufferPointer) -> PowerSample? {
+/// One consistent read of the nine page words (the record's eight and the
+/// sequence) under the sequence word. Matches the ABI reader's eight retries
+/// rather than spinning forever if a refresh is interrupted.
+func readPowerPageWords(
+  _ page: UnsafeRawBufferPointer, _ body: (InlineArray<8, UInt64>) -> Void
+) -> Bool {
   guard page.count == 4096, let base = page.baseAddress, UInt(bitPattern: base) & 4095 == 0,
     MemoryLayout<Atomic<UInt64>>.stride == 8
-  else { return nil }
+  else { return false }
   let w = base.assumingMemoryBound(to: Atomic<UInt64>.self)
-  func load(_ i: Int) -> UInt64 { w[i].load(ordering: .sequentiallyConsistent) }
   for _ in 0..<8 {
-    let seq = load(8)
+    let seq = w[8].load(ordering: .sequentiallyConsistent)
     guard seq != 0, seq & 1 == 0 else { continue }
-    let a = load(0)
-    let b = load(1)
-    let mode = load(2)
-    let empty = load(3)
-    let full = load(4)
-    let rates = load(5)
-    let gpu = load(6)
-    let now = load(7)
-    guard load(8) == seq else { continue }
+    var words = InlineArray<8, UInt64>(repeating: 0)
+    for i in 0..<8 { words[i] = w[i].load(ordering: .sequentiallyConsistent) }
+    guard w[8].load(ordering: .sequentiallyConsistent) == seq else { continue }
+    body(words)
+    return true
+  }
+  return false
+}
+
+/// The owner pins the mapping throughout this read.
+public func readPowerPage(_ page: UnsafeRawBufferPointer) -> PowerSample? {
+  var sample: PowerSample?
+  _ = readPowerPageWords(page) { words in
+    let a = words[0]
+    let b = words[1]
+    let mode = words[2]
+    let rates = words[5]
+    let gpu = words[6]
     let percent = UInt32(truncatingIfNeeded: a)
     let state = UInt32(a >> 32)
     let external = UInt32(truncatingIfNeeded: b)
     let cpuThrottle = UInt32(rates >> 32)
     guard mode <= 1, percent <= 100 || percent == .max, state <= 4, external <= 4,
       cpuThrottle <= 100, gpu <= 100
-    else { return nil }
+    else { return }
     let band: ThermalBand
     switch b >> 32 {
     case 0: band = .nominal
     case 1: band = .fair
     case 2: band = .serious
     case 3: band = .critical
-    default: return nil
+    default: return
     }
-    return PowerSample(
+    sample = PowerSample(
       percent: percent, state: state,
       external: external, thermal: band, lowPower: mode == 1,
-      timeToEmpty: empty, timeToFull: full, drawMilliwatts: UInt32(truncatingIfNeeded: rates),
-      cpuThrottle: cpuThrottle, gpuThrottle: UInt32(gpu), updated: now)
+      timeToEmpty: words[3], timeToFull: words[4],
+      drawMilliwatts: UInt32(truncatingIfNeeded: rates),
+      cpuThrottle: cpuThrottle, gpuThrottle: UInt32(gpu), updated: words[7])
   }
-  return nil
+  return sample
 }

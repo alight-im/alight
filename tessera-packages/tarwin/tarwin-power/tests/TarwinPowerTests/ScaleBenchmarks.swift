@@ -857,4 +857,104 @@ final class PowerScaleBenchmarkTests: XCTestCase {
     XCTAssertNotEqual(sink, 0)
     Self.checkScale(times, batch: batch, iterations: iterations, "firmware trip thresholds")
   }
+
+  /// One `WakeLock.acquire` call is authority, a port lookup, a reason copy
+  /// and fixed-slot work plus the deadline heap; closing it is one release.
+  /// The measured lock is the earliest deadline, the heap's worst case, so
+  /// 1,024 times more held locks may cost the ten extra heap levels and no
+  /// more; nothing depends on how many locks were ever acquired.
+  func testWakeLockCallCostDoesNotGrowWithHeldLocksOrHistory() {
+    func measure(_ held: Int) -> UInt64 {
+      withWakeLocks(held + 1) { locks in
+        var host = FakePowerHost()
+        host.wakeLockEntitled = [7]
+        host.ports[7] = [5: .port(500)]
+        host.capacity = [500: 1]
+        host.memory[0x4000] = Array("benchmark".utf8)
+        let policy = WakeLockPolicy(
+          cpu: WakeLockKindPolicy(scope: .system, defaultTimeout: 1 << 40, maximumTimeout: 0)!,
+          display: WakeLockKindPolicy(scope: .device(1), defaultTimeout: 0, maximumTimeout: 0)!,
+          audio: WakeLockKindPolicy(scope: .device(2), defaultTimeout: 0, maximumTimeout: 0)!,
+          network: WakeLockKindPolicy(scope: .device(3), defaultTimeout: 0, maximumTimeout: 0)!)!
+        let calls = PowerCallBackend(policy: policy)
+        for other in 0..<held {
+          XCTAssertNotEqual(
+            locks.acquire(UInt64(other + 100), .system, true, kind: .cpu, deadline: .max), 0)
+        }
+        var failures = 0
+        let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+          host.now = UInt64(iteration)
+          let outcome = calls.acquireWakeLock(
+            process: 7, kind: 0, reasonAddress: 0x4000, reasonLength: 9, timeout: 0, port: 5,
+            key: 1, locks: &locks, host: &host)
+          guard outcome == .ok, let handle = host.completions.last?.result,
+            let lock = host.handles.removeValue(forKey: handle), locks.release(lock)
+          else {
+            failures &+= 1
+            return
+          }
+          host.completions.removeAll(keepingCapacity: true)
+          host.audited.removeAll(keepingCapacity: true)
+        }
+        XCTAssertEqual(failures, 0)
+        Self.checkScale(
+          measured, batch: 1_000, iterations: 8_000, "WakeLock.acquire call, \(held) held")
+        return measured.min()!
+      }
+    }
+    let few = measure(16)
+    let many = measure(16_384)
+    print("WakeLock.acquire call quiet batches (ns per 1000): held16=\(few), held16384=\(many)")
+    XCTAssertLessThanOrEqual(
+      many, few * 8, "WakeLock.acquire cost grew from \(few) to \(many) ns with held locks")
+  }
+
+  /// `Power.scheduleWake` and delivery are heap operations on the registry:
+  /// logarithmic in live alarms (the measured alarm is the earliest, the
+  /// heaps' worst case), independent of delivered history.
+  func testScheduleWakeCallAndDeliveryCostDoesNotGrowAtScale() {
+    func measure(_ live: Int) -> UInt64 {
+      withWakeAlarms(live + 1) { alarms in
+        var host = FakePowerHost()
+        host.wakeEntitled = [7]
+        host.ports[7] = [5: .port(500)]
+        host.capacity = [500: live + 1]
+        let policy = WakeLockPolicy(
+          cpu: WakeLockKindPolicy(scope: .system, defaultTimeout: 1, maximumTimeout: 0)!,
+          display: WakeLockKindPolicy(scope: .device(1), defaultTimeout: 0, maximumTimeout: 0)!,
+          audio: WakeLockKindPolicy(scope: .device(2), defaultTimeout: 0, maximumTimeout: 0)!,
+          network: WakeLockKindPolicy(scope: .device(3), defaultTimeout: 0, maximumTimeout: 0)!)!
+        let calls = PowerCallBackend(policy: policy)
+        var failures = 0
+        for index in 0..<live {
+          if calls.scheduleWake(
+            process: 7, deadline: (1 << 50) + UInt64(index), tolerance: 0, port: 5, key: 0,
+            alarms: &alarms, host: &host) != .ok
+          {
+            failures &+= 1
+          }
+        }
+        let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+          host.now = UInt64(iteration) + 1
+          if calls.scheduleWake(
+            process: 7, deadline: host.now, tolerance: 0, port: 5, key: 1, alarms: &alarms,
+            host: &host) != .ok
+            || calls.deliverWakes(limit: 4, alarms: &alarms, host: &host) != 1
+          {
+            failures &+= 1
+          }
+          host.woken.removeAll(keepingCapacity: true)
+        }
+        XCTAssertEqual(failures, 0)
+        Self.checkScale(
+          measured, batch: 1_000, iterations: 8_000, "Power.scheduleWake call, \(live) live")
+        return measured.min()!
+      }
+    }
+    let few = measure(16)
+    let many = measure(16_384)
+    print("Power.scheduleWake quiet batches (ns per 1000): live16=\(few), live16384=\(many)")
+    XCTAssertLessThanOrEqual(
+      many, few * 8, "Power.scheduleWake cost grew from \(few) to \(many) ns with live alarms")
+  }
 }
