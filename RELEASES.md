@@ -148,6 +148,43 @@ again and requires the complete bytes to reproduce.
 digests bind the exact `TRM1` bytes and `TRM1` binds package bytes, while
 signer authentication remains the end-to-end package validation gate.
 
+The object tree itself is produced by publication, the release step that
+signs the boot sets of slots A and B and writes them, the whole system
+image and a delta from each earlier system volume inside the signed train
+window, each with a signed manifest for each slot, under the names a device
+asks for. The window bounds publication as well as the kernel: a train
+carrying more delta bases than the window is refused before a base, boot
+set or image byte is read or written, so release machinery chooses the
+recent bases it means to carry rather than letting every retained volume
+become another signed edition, and devices outside every published base
+take the whole image. The kernel-change record is computed from the
+previous train's manifest, and a publication already in the output is
+withdrawn before its replacement so no stale signed edition survives beside
+the new one.
+
+Publication is crash durable, not merely visibly atomic. Every object is
+streamed under a temporary name beside its destination, synchronized,
+renamed over its final name and synchronized again, and after the rename
+the object's parent and every ancestor directory entry leading to it are
+synchronized, so a power cut at any point still leaves either the old
+object or the whole new one. A partial object an interrupted publication
+left behind is removed under its temporary name before replacement
+streaming starts — never by recursive namespace removal, so damage or
+interference that placed a directory there is a refusal rather than the
+deletion of unrelated objects — and an alias synchronizes its temporary
+object before rename. Because these guarantees belong to the final medium
+rather than to one staging copy, a train can also be published directly
+into `\EFI\TARWIN\TRAIN` on writable FAT recovery or removable media
+through the same temporary-then-rename ordering; FAT has no hard links, so
+an alias copies the already ended object through the same path. Withdrawal
+on FAT removes only the train's exact manifests and `FROM-<64 lowercase
+hex digits>` edition directories before synchronizing: other files on
+recovery media are not the publisher's. The medium is treated as an
+existing raw FAT volume image or device the publisher never truncates,
+formats or partitions, written as exact positional byte ranges; a
+read-only, dirty or non-FAT volume and a range beyond the medium's end all
+refuse publication before it starts.
+
 Before upload, release automation stages the mirror's exact document tree
 with `tarwin-package-pack mirrorstage`. Staging extracts the package only
 under a temporary sibling, authenticates the extraction end to end under
