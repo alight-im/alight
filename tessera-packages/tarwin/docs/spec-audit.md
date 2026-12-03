@@ -383,10 +383,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   live-translation probe image (decision AX-047).
   `tarwin-arch-rv64/tests/check-stack-depth.sh` does it for rv64 the same
   way (decision AR-051).
-  Gap: the whole kernel image is now linked
+  Recursion through a call cycle is accepted only when every function of
+  the cycle states an `activations` bound, and is charged each frame times
+  its bound (decision KC-026). The aarch64 tool resolves symbol aliases and
+  proves compiler jump tables from the image (decision AA-051), so it reads
+  the linked aarch64 kernel: on an image linked without the modules that
+  fail the kernel-profile compile it needs the entry assembly's annotations
+  plus one fact only the composition knows, `calls
+  tarwin_aarch64_thread_entry <first thread entry> tarwin_kernel_thread_exit`.
+  Gap: the whole kernel image is linked
   (`tessera/build/tarwin-kernel/build-kernel.sh`), but that script runs no
-  `tarwin-stack-depth-*` tool on it, so no kernel build fails with
-  `TARWIN-K0002` yet. It does not run `tarwin-kernel-check` either, so
+  `tarwin-stack-depth-*` tool on it and states no such annotation, so no
+  kernel build fails with `TARWIN-K0002` yet. It does not run `tarwin-kernel-check` either, so
   rules 1 and 3 hold in the image only for the packages their own scripts
   hold to them.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
@@ -548,7 +556,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   ISAs (`tarwin-syscall/tests/check-kernel-profile.sh`), its sleeping,
   waking, cancelling and timing-out paths run on host threads
   (`providers/Tests/TarwinCallKernelTests`), and the user-trap probe runs
-  its non-sleeping paths on the three targets. Still a **Gap:** nothing in
+  its non-sleeping paths on the three targets. Since EX-135 it also conforms to `ObjectPropertyContext` and `ThreadObjectContext`, with the info record of each type asked of `CallMachine.objectInfo`. Still a **Gap:** nothing in
   `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
   context, so the linked kernel dispatches none of these calls; and the
   other protocols listed above are as they were.
@@ -1062,6 +1070,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   ports armed and brings it back, from reset when it lost its state
   (`tests/UsbHostTests/PowerTests.swift`, on QEMU's xHCI model). Gap:
   nothing outside the package calls either (see §26.3).
+- DeviceKit `Driver` conformers (DeviceKit.md section 8.2), at 2467: no
+  driver in the tree conformed to `Driver` or took a `DriverContext`. The
+  clocks now do: `drivers/rtc/Sources/RealTimeClockDriver/Driver.swift`
+  (`RealTimeClockDeviceDriver`, decisions PD-026 and PD-027) probes,
+  starts from its slot, registers the `RealTimeClock` family, services its
+  interrupt, and answers stop, suspend, resume and removal
+  (`tests/RealTimeClockDriverTests/DriverTests.swift`, on QEMU's PL031 and
+  CMOS models). Gap: `ClockSlot`, which resolves the slot handle, has no
+  conformer outside the tests, because the driver runtime that would
+  supply it does not exist; the PS/2, USB and platform packages are still
+  libraries without a `Driver`.
 
 ### §20 Storage — Partial
 

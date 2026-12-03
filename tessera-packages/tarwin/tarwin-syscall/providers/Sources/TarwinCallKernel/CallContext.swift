@@ -342,3 +342,78 @@ extension KernelCallContext: ObjectWaitParkContext {
     }
   }
 }
+
+extension KernelCallContext {
+  /// Resolve `name` inside the read epoch, requiring `kind` (zero for any)
+  /// and every right in `need`, and run `body` on the object with a
+  /// reference held for the whole body.
+  // Invariant: `space` and `process` are the pinned storage the initializer
+  // was promised. The header comes from a grant that holds a reference until
+  // the body has returned.
+  func withPinned<R>(
+    _ name: UInt64, kind: UInt32, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    let space = unsafe self.space
+    let machine = self.machine
+    let reader = unsafe process.pointee.reader
+    let found = unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) {
+      reader.pinWithinEpoch(name, kind: kind, need: need)
+    }
+    switch consume found {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      let value = unsafe body(grant.header)
+      unsafe grant.drop { unsafe destroyObject(space, machine, $0) }
+      return .value(value)
+    }
+  }
+}
+
+extension KernelCallContext: ObjectPropertyContext {
+  // Invariant: `destination` is the provider's kernel scratch; the user
+  // address goes only to the machine's fault-recoverable accessors.
+  public mutating func readBytes(
+    from address: UInt64, into destination: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    unsafe copyBytesFromUser(
+      from: address, into: destination, range: machine.userRange, primitive: machine.copy)
+  }
+
+  // Invariant: The body reads nothing through the pinned header.
+  public mutating func checkObject(named name: UInt64, need: UInt64) -> ObjectLookup<Void> {
+    unsafe withPinned(name, kind: 0, need: need) { _ in }
+  }
+
+  // Invariant: The header handed to `body` is the pinned one.
+  public mutating func withObject<R>(
+    named name: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    unsafe withPinned(name, kind: 0, need: need, body)
+  }
+
+  /// A topic is per object type and its number is the type's (Tarwin §9.5),
+  /// so a topic of another type than the object is unsupported, not a
+  /// wrong-type handle. The record itself is the owning package's.
+  // Invariant: The header is the pinned one, alive while its owner reads it.
+  public mutating func objectInfo(
+    named name: UInt64, topic: UInt32, version: UInt32, address: UInt64, bytesAvailable: UInt64
+  ) -> ObjectLookup<ObjectInfoOutcome> {
+    let machine = self.machine
+    return unsafe withPinned(name, kind: 0, need: TarwinRights.inspect) { object in
+      guard unsafe topic == object.pointee.kind else { return .unsupported }
+      return unsafe machine.objectInfo(
+        object, version: version, address: address, bytesAvailable: bytesAvailable)
+    }
+  }
+}
+
+extension KernelCallContext: ThreadObjectContext {
+  // Invariant: The header handed to `body` is the pinned one.
+  public mutating func withThread<R>(
+    named name: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    unsafe withPinned(name, kind: TarwinKind.thread, need: need, body)
+  }
+}

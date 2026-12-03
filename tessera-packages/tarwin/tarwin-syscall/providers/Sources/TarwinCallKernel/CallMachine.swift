@@ -1,4 +1,5 @@
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -44,6 +45,15 @@ public protocol CallMachine {
   /// gone: its owning package cancels its operations and retires its storage
   /// through the read epoch.
   @_semantics("tarwin.context.any") func destroy(_ header: UnsafePointer<ObjectHeader>)
+  /// Produce one version of the info topic of `object`'s own type and copy
+  /// it to the caller's buffer through the unprivileged accessors (Tarwin
+  /// §9.5). The call layer has resolved the handle with `Inspect`, holds a
+  /// reference for the whole call, and has checked that the topic is the
+  /// object's type; the object's owning package knows the record.
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+    bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome
   /// The last closeable handle to such an object has gone. Only the koid is
   /// given: the storage may already be retired.
   func lastHandleClosed(koid: UInt64, kind: UInt32)
