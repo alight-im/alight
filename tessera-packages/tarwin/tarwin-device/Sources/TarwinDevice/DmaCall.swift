@@ -36,6 +36,11 @@ private func dmaError(_ code: UInt32) -> CallResult { CallResult(status: syscall
 public struct DmaCreateQuery {
   fileprivate let domainName: UInt64, memoryName: UInt64, span: DmaSpan
 
+  /// The Memory handle and the span the call names, for a kernel that
+  /// makes the pages resident before it takes the locks `issue` runs under.
+  public var memoryHandle: UInt64 { memoryName }
+  public var memorySpan: DmaSpan { span }
+
   public func issue<B: DmaCallPlatform & ~Copyable>(
     to process: inout ProcessExecution, tree: borrowing JobTree,
     registry: borrowing HardwareRegistry, platform: inout B,

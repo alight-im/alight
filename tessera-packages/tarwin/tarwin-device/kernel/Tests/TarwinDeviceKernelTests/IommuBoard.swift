@@ -65,12 +65,19 @@ extension Board {
 /// The memory manager's side of DMA on the board.
 struct BoardPins: DmaMemoryPins {
   let board: Board
+  mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> DmaPrepared? {
+    board.prepare(memory: memory.pointee.koid, span: span)
+  }
   mutating func bytes(of memory: UnsafePointer<ObjectHeader>) -> UInt64? {
     let koid = memory.pointee.koid
-    return board.note { $0.memoryBytes[koid] }
+    return board.note {
+      if $0.preparesPins { $0.lockedMemoryQuestions += 1 }
+      return $0.memoryBytes[koid]
+    }
   }
   mutating func pin(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> UInt64 {
-    board.pin(memory: memory.pointee.koid, span: span)
+    board.note { if $0.preparesPins { $0.lockedMemoryQuestions += 1 } }
+    return board.pin(memory: memory.pointee.koid, span: span)
   }
   mutating func frame(pin: UInt64, page: UInt64) -> UInt64? {
     board.note {
@@ -110,6 +117,10 @@ struct HostDma: DeviceDmaHardware {
   func geometry(group: UInt64, epoch: UInt64) -> DmaDomainGeometry? {
     if let unit { return unit.geometry(group: group, epoch: epoch) }
     return plain.geometry(group: group, epoch: epoch)
+  }
+  mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> DmaPrepared? {
+    if unit != nil { return unit!.prepare(memory, span: span) }
+    return plain.prepare(memory, span: span)
   }
   mutating func memoryBytes(of memory: UnsafePointer<ObjectHeader>) -> UInt64? {
     if unit != nil { return unit!.memoryBytes(of: memory) }

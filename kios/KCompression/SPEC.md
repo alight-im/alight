@@ -1358,6 +1358,72 @@ entries kept move-to-front) with short (2-17) or long (18+) lengths. Lengths use
 first symbol 0-9 direct, 10 + extension, 16 * (11..13 or 14 + wide extension) + low - 150, and 15
 meaning 330.
 
+Decoder acceptance: the source is at least 12 bytes and below 2^32; the destination capacity is
+clamped to 2^32 - 1. A block header is read only when its four bytes lie inside the source, and a
+payload must end inside it. A verbatim payload must fit the remaining capacity. A stream that
+ends before any byte is written returns 0.
+
+Coder arithmetic (all tables hold 16-bit values on the 2^14 scale; x is the low 14 bits of the
+lane state):
+- Binary flag with probability p: the bit is 1 when x >= p. For 1, start = p, width = 0x4000 - p
+  and p decreases by p >> 5; for 0, start = 0, width = p and p increases by (0x4000 - p) >> 5.
+  The lane state becomes (state >> 14) * width + x - start.
+- 16-symbol table: entry e is the cumulative frequency at the end of symbol e (the last entry is
+  0x4000). The symbol is the number of entries not above x, modulo 16; start is the previous
+  entry (0 for symbol 0) and the width is the entry less start; the state update is the same as
+  for a flag. Every entry then moves by (target - entry) >> rate, an arithmetic shift of the
+  16-bit signed difference, where the target is 32 * (e + 1) for entries below the symbol and
+  C - 32 * (15 - e) for the others, C = 0x403f at rate 6 and 0x407f at rate 7.
+- Raw bits (at most 31 at a time) are the low bits of the lane state, which shifts right by the
+  count. The stream's first byte is 8 raw bits, read only by the block at output position 0.
+- Block-size field: the 5-bit count n and n bits b give the code b + 2^n - 1 (0 when n is 0);
+  the delta is the code's zigzag value (code >> 1, negated when its low bit is set).
+
+Model tables and their initial values:
+
+| Table | Indexed by | Count | Rate | Initial |
+| --- | --- | --- | --- | --- |
+| literal flag (binary) | state, pos & 3 | 56 | 5 | 0x2000 |
+| command | state | 14 | 6 | frequencies * 256: states 0-8 {17, 1 x6, 17, 17, 1 x7}; states 9-13 {17, 17, 17, 1 x13} |
+| matched-literal high nibble | literal context, previous byte >> 6, matched byte >> 4 | 192 | 6 | uniform |
+| matched-literal low nibble | literal context, matched byte & 15 | 48 | 6 | uniform |
+| literal high nibble | pos & 3, previous byte >> 6 | 16 | 7 | uniform |
+| literal low nibble | pos & 3, previous byte >> 6, high nibble | 256 | 7 | uniform |
+| recent short length | pos & 3 | 4 | 6 | uniform |
+| recent long length, first symbol | pos & 3 | 4 | 6 | uniform |
+| recent long length, low symbol | pos & 3 | 4 | 6 | uniform |
+| recent long length, extension; wide extension | none | 1 each | 6 | uniform |
+| new-distance length, first symbol | command, pos & 3 | 28 | 6 | uniform |
+| new-distance length, low symbol | pos & 3 | 4 | 6 | uniform |
+| new-distance length, extension; wide extension | none | 1 each | 6 | uniform |
+| distance, high and low symbol | command | 7 x 2 | 7 | uniform |
+
+Rate is the adaptation shift used above. A uniform table has entry e equal to 0x400 * (e + 1).
+The four recent distances start at 1, the block-size total at 0 and the coder state at 0. A
+compressed block fails when a recent distance exceeds the output position at which its tokens
+start.
+
+Tokens: each position up to 32 bytes before the block end first decodes the literal flag.
+- Literal in states 0-2: the high nibble from the literal high table, then the low nibble from
+  the literal low table.
+- Literal in states 3-13: m is the byte at the most recent distance and the literal context is
+  {2, 1, 2, 1, 2, 1, 0, 0, 0, 0, 0} for states 3-13. The high nibble uses the matched-literal high
+  table; the low nibble uses the matched-literal low table when the high nibble equals m >> 4 and
+  the ordinary literal low table (rate 7) otherwise.
+- After a literal the state becomes {0, 0, 0, 2, 3, 1, 5, 1, 7, 4, 6, 8, 6, 8} for states 0-13.
+- Command 7 copies one byte from the most recent distance; the state becomes 9 from states 0-8
+  and 12 from states 9-13.
+- Commands 0-6: the length is 2 plus the length ladder, then the distance. Command 0 gives
+  distance 16 * high + low + 1. Command c >= 1 reads k = (high >> 2) + 4c - 2 raw bits r and gives
+  ((4 | high & 3) << (k + 4)) + 16r + low + 1, in 32-bit arithmetic. The distance may not exceed
+  the output position; it becomes the most recent one and the oldest is dropped. The state
+  becomes 11 from states 0-8 and 13 from states 9-13.
+- Commands 8-11 read a short length, 2 plus one symbol; commands 12-15 read 18 plus the length
+  ladder over the recent long length tables. Recent distance (command & 3) moves to the front.
+  The state becomes 10 from states 0-8 and 12 from states 9-13.
+- A match may not run into the last 32 bytes of the block, and the tokens must end exactly
+  there.
+
 Filters (after all blocks, per chunk of at least 64 bytes, absolute positions): x86 rewrites E8/E9
 operands whose top byte is 00 or ff from a big-endian 25-bit absolute target to a little-endian
 displacement from the operand; ARM64 converts BL and ADRP immediates in range from absolute to
@@ -1431,7 +1497,7 @@ Interop status: decode byte-exact against the platform on text, multi-block, LZ-
 and executables with both filters, capacity behavior and damaged streams; encode byte-exact on the
 same inputs and at tight capacities (LZRavenParityTests); the filter trial uses the byte-exact LZ4
 frame encoder. Reference models:
-probes/pydec/ravdec.py, ravenc.py and ravparse.py; working notes probes/rav_notes.txt.
+probes/pydec/ravdec.py, ravenc.py and ravparse.py.
 
 ### cosl / cosmix families (complete: training, codec files, encode, decode)
 
