@@ -35,7 +35,7 @@ public struct JobLimits: Equatable, Sendable {
     // capacity: wider policy values cannot be represented by the kernel's
     // 20-bit handle index or per-process thread table contract. Reject them
     // rather than letting a job believe it granted impossible width.
-    processes <= 1_048_576 && threadsPerProcess <= 65_536
+    processes <= 1_048_576 && threadsPerProcess <= ThreadLayout.maximumPerProcess
       && handlesPerProcess <= HandleLayout.maximumSlots && maxQos <= 5 && jetsamBand <= 6
       && denials & ~7 == 0
   }
@@ -49,6 +49,28 @@ public struct JobLimits: Equatable, Sendable {
       jetsamBand: min(jetsamBand, other.jetsamBand), ioRank: min(ioRank, other.ioRank),
       entitlements: entitlements & other.entitlements, denials: denials | other.denials,
       killOnClose: killOnClose || other.killOnClose)
+  }
+}
+
+/// Tarwin §32 "Threads per process": the width a process gets when no job
+/// policy states one, and the widest a policy may state.
+public enum ThreadLayout {
+  public static let defaultPerProcess: UInt32 = 8_192
+  public static let maximumPerProcess: UInt32 = 65_536
+}
+
+extension JobLimits {
+  /// Threads per process for a job created with `requested` beneath a job
+  /// whose effective policy allows `ceiling`. Zero states no width: the job
+  /// gets the default, or the ceiling where an ancestor is already narrower.
+  /// A stated width is returned as it is; whether it loosens the ceiling is
+  /// the caller's tightening check.
+  public static func threadsPerProcess(requested: UInt32, ceiling: UInt32) -> UInt32 {
+    requested == 0 ? min(ThreadLayout.defaultPerProcess, ceiling) : requested
+  }
+  /// Handles per process, by the same rule (§9.3.3).
+  public static func handlesPerProcess(requested: UInt32, ceiling: UInt32) -> UInt32 {
+    requested == 0 ? min(HandleLayout.defaultSlots, ceiling) : requested
   }
 }
 

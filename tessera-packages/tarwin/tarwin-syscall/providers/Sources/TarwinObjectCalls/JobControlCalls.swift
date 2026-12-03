@@ -61,18 +61,26 @@ private struct JobPolicyWire {
     denials = flags
     // Values beyond Tarwin §32 cannot be represented by the kernel and are
     // malformed policy input, not quota exhaustion at creation time.
-    guard processes <= 1_048_576, threadsPerProcess <= 65_536,
+    guard processes <= 1_048_576, threadsPerProcess <= ThreadLayout.maximumPerProcess,
       maxQos <= 5, handlesPerProcess <= HandleLayout.maximumSlots
     else { return nil }
   }
 
-  /// Resolve the two "0 = inherit" fields against the effective ceiling and
-  /// inherit every axis the wire cannot express, so the tree's tightening
-  /// equality compares only what the caller chose.
-  func limits(inheriting ceiling: JobLimits) -> JobLimits {
+  /// Resolve what the caller left unstated and inherit every axis the wire
+  /// cannot express, so the tree's tightening equality compares only what
+  /// the caller chose. A zero memoryLimit or cpuShare inherits the ceiling.
+  /// A zero maxThreads or maxHandlesPerProcess states no width: a new job
+  /// gets the §32 default (or the ceiling, where an ancestor is narrower),
+  /// and Job.setPolicy keeps the job's current width (EX-130).
+  func limits(inheriting ceiling: JobLimits, creating: Bool) -> JobLimits {
     JobLimits(
-      processes: processes, threadsPerProcess: threadsPerProcess,
-      handlesPerProcess: handlesPerProcess,
+      processes: processes,
+      threadsPerProcess: creating
+        ? JobLimits.threadsPerProcess(requested: threadsPerProcess, ceiling: ceiling.threadsPerProcess)
+        : (threadsPerProcess == 0 ? ceiling.threadsPerProcess : threadsPerProcess),
+      handlesPerProcess: creating
+        ? JobLimits.handlesPerProcess(requested: handlesPerProcess, ceiling: ceiling.handlesPerProcess)
+        : (handlesPerProcess == 0 ? ceiling.handlesPerProcess : handlesPerProcess),
       footprint: footprint == 0 ? ceiling.footprint : footprint,
       cpuShare: cpuShare == 0 ? ceiling.cpuShare : cpuShare,
       maxQos: UInt8(maxQos), jetsamBand: ceiling.jetsamBand, ioRank: ceiling.ioRank,
@@ -80,9 +88,9 @@ private struct JobPolicyWire {
       denials: denials | ceiling.denials, killOnClose: ceiling.killOnClose)
   }
 
-  /// True when every caller-chosen axis is at most the ceiling. A zero
-  /// memoryLimit or cpuShare inherits and never loosens. Loosening is
-  /// AccessDenied, per LibTessera §11.3.
+  /// True when every caller-chosen axis is at most the ceiling. An unstated
+  /// (zero) axis never loosens. Loosening is AccessDenied, per LibTessera
+  /// §11.3.
   func tightened(by ceiling: JobLimits) -> Bool {
     processes <= ceiling.processes && threadsPerProcess <= ceiling.threadsPerProcess
       && handlesPerProcess <= ceiling.handlesPerProcess
@@ -166,7 +174,7 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
         guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
           return JobControlOutcome.loose
         }
-        return tree.tighten(key, to: wire.limits(inheriting: ceiling)) ? .ok : .failed
+        return tree.tighten(key, to: wire.limits(inheriting: ceiling, creating: false)) ? .ok : .failed
       }) {
       case .value(.ok): return CallResult()
       case .value(.loose): return jobError(4)
@@ -185,7 +193,7 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
         return JobControlOutcome.loose
       }
       guard let child = tree.create(
-        header.pointee, under: key, policy: wire.limits(inheriting: ceiling))
+        header.pointee, under: key, policy: wire.limits(inheriting: ceiling, creating: true))
       else { return .noSlots }
       switch table.install(header, rights: TarwinRights.defaultCreated) {
       case .installed(let name): return .installed(name)
