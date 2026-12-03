@@ -81,6 +81,17 @@ public struct ExitCompletion: Equatable {
     return .some(value)
   }
 
+  /// True while the stopped instruction still has to be completed at the
+  /// next `run`: the register sets do not yet hold the state after it. A
+  /// wait exit owes nothing (its program counter is already past the
+  /// instruction).
+  public var owed: Bool {
+    switch pending {
+    case .none, .advance(length: 0): return false
+    default: return true
+    }
+  }
+
   /// The VMM rewrote the program state: the stopped instruction is
   /// abandoned, not completed (reset, CPU_ON, an injected jump).
   public mutating func redirected() { pending = .none }

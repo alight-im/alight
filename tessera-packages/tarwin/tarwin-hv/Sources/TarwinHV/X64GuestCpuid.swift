@@ -59,9 +59,7 @@ public struct X64GuestCpuid: Sendable {
   public func validExtendedControl(_ value: UInt64, host: (UInt32, UInt32) -> X64CpuidResult)
     -> Bool
   {
-    let avx512 = value & 0xe0
-    return value & 1 != 0 && value & ~extendedState(host: host) == 0
-      && (value & 4 == 0 || value & 2 != 0) && (avx512 == 0 || (avx512 == 0xe0 && value & 4 != 0))
+    X64ExtendedRegisters.validExtendedControl(value, components: extendedState(host: host))
   }
 
   /// The save-area size for a set of enabled components.
@@ -80,6 +78,12 @@ public struct X64GuestCpuid: Sendable {
     }
     return size
   }
+
+  /// Bytes of the standard-format XSAVE area holding `components`, the size
+  /// register set 6's image is checked against.
+  public func standardArea(_ components: UInt64, host: (UInt32, UInt32) -> X64CpuidResult)
+    -> UInt32
+  { extendedArea(components, compacted: false, host: host) }
 
   private func bits(_ count: UInt32) -> UInt32 {
     var shift: UInt32 = 0

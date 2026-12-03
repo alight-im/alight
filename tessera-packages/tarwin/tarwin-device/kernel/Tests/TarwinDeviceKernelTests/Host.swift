@@ -127,7 +127,8 @@ final class Host: @unchecked Sendable {
         objects: UnsafePointer(space), koids: UnsafePointer(koids),
         resources: UnsafePointer(resources), registry: registry,
         slotRecords: slab(DeviceSlotRecord.self, pool), slotHeaders: slab(ObjectHeader.self, pool),
-        slotIndex: slab(Int.self, buckets))!)
+        slotIndex: slab(Int.self, buckets),
+        rangeHeaders: slab(ObjectHeader.self, pool * KernelDeviceSpace.rangesPerSlot))!)
   }
 
   deinit {
@@ -318,6 +319,14 @@ final class Host: @unchecked Sendable {
     }
     func controlHardware(of node: RegistryNode) -> BoardControl {
       BoardControl(board: host.board, node: node.id)
+    }
+    var registerPageBytes: UInt64 { 4096 }
+    func mapRegisters(
+      lease: GroupLease, process: UnsafePointer<ObjectHeader>, base: UInt64, bytes: UInt64,
+      cache: DeviceCache
+    ) -> MmioMapOutcome {
+      host.board.map(
+        lease: lease, process: process.pointee.koid, base: base, bytes: bytes, cache: cache)
     }
     func isolate(group: UInt64, epoch: UInt64) -> Bool { host.board.isolate(group, epoch) }
     func teardown() -> BoardTeardown { BoardTeardown(board: host.board) }

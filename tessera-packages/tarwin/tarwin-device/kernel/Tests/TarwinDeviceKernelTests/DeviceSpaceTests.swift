@@ -23,6 +23,7 @@ struct DeviceKernel {
   var config: DeviceConfigCalls<Devices>
   var power: DevicePowerCall<Devices>
   var reset: DeviceResetCall<Devices>
+  var mmio: MmioCalls<Devices>
   var handles: HandleCalls<Context>
   /// The process's names for the DeviceRoot resource, for another resource
   /// and for itself.
@@ -38,6 +39,7 @@ struct DeviceKernel {
     config = DeviceConfigCalls(devices)
     power = DevicePowerCall(devices)
     reset = DeviceResetCall(devices)
+    mmio = MmioCalls(devices)
     handles = HandleCalls(context: context)
     root = install(UnsafePointer(host.deviceRoot), rights: ResourceDirectory.maximumRights)
     other = install(UnsafePointer(host.otherResource), rights: ResourceDirectory.maximumRights)
@@ -58,6 +60,8 @@ struct DeviceKernel {
       return config.call(number, arguments)
     case TarwinCall.deviceSlotSetPowerState: return power.call(number, arguments)
     case TarwinCall.deviceSlotReset: return reset.call(number, arguments)
+    case TarwinCall.deviceSlotMmioRanges, TarwinCall.mmioRangeMap:
+      return mmio.call(number, arguments)
     default: return handles.call(number, arguments)
     }
   }

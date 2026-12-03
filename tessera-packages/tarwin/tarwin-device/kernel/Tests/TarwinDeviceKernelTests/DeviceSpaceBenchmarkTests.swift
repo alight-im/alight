@@ -74,4 +74,69 @@ final class DeviceSpaceBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large.read, small.read * 4)
     XCTAssertLessThan(large.life, small.life * 4)
   }
+
+  /// Nanoseconds for one `MmioRange.map`, and for one listing of a slot's
+  /// three ranges with the handles closed again, while `population` other
+  /// devices with register regions are assigned.
+  private func measureRanges(population: Int) -> (map: Double, list: Double) {
+    func card(_ id: Int) -> HardwareDevice {
+      let base = 0x4000_0000 + UInt64(id) * 0x100_0000
+      return function(
+        UInt16(id), group: UInt64(id),
+        mmio: (0..<3).map {
+          MmioAperture(
+            range: DeviceRange(base: base + UInt64($0) * 0x10_0000, length: 0x4000),
+            frameBuffer: false)
+        })
+    }
+    let host = Host(slots: population + 8, devices: population + 8)
+    XCTAssertTrue(host.plug((1...population + 1).map(card)))
+    var driver = DeviceKernel(host, host.process(handles: population + 32))
+    for id in 1...population { _ = driver.slot(host.node(UInt16(id))) }
+    let standing = driver.slot(host.node(UInt16(population + 1)))
+    let listed = driver.call(TarwinCall.deviceSlotMmioRanges, [standing, Host.userBase, 16])
+    XCTAssertEqual(listed.second, 3)
+    let range = host.words[1]
+    let batches = 20
+    let rounds = 1_000
+    var map = UInt64.max
+    var list = UInt64.max
+    for _ in 0..<batches {
+      var start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard driver.call(TarwinCall.mmioRangeMap, [range, 0x1000, 0x2000, 0]).status == 0 else {
+          XCTFail("the mapping failed")
+          return (.infinity, .infinity)
+        }
+      }
+      map = min(map, Self.nanoseconds() - start)
+      host.board.note { $0.mappings.removeAll(keepingCapacity: true) }
+      start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        let made = driver.call(
+          TarwinCall.deviceSlotMmioRanges, [standing, Host.userBase + 64, 16])
+        guard made.status == 0, made.second == 3,
+          (0..<3).allSatisfy({
+            driver.call(TarwinCall.handleClose, [host.words[8 + $0]]).status == 0
+          })
+        else {
+          XCTFail("the listing failed")
+          return (.infinity, .infinity)
+        }
+      }
+      list = min(list, Self.nanoseconds() - start)
+    }
+    return (Double(map) / Double(rounds), Double(list) / Double(rounds))
+  }
+
+  func testARangeCostsTheSameHoweverManyDevicesAreAssigned() {
+    _ = measureRanges(population: 16)
+    let small = measureRanges(population: 16)
+    let large = measureRanges(population: 4_000)
+    print("KernelDeviceSpace MmioRange.map: \(small.map) ns at 16 slots, \(large.map) ns at 4000")
+    print(
+      "KernelDeviceSpace mmioRanges+close: \(small.list) ns at 16 slots, \(large.list) ns at 4000")
+    XCTAssertLessThan(large.map, small.map * 4)
+    XCTAssertLessThan(large.list, small.list * 4)
+  }
 }

@@ -28,6 +28,10 @@ struct RegisterFixture: RegisterCallContext {
   var completion = ExitCompletion()
   /// x64 system save area (24 words); nil models another architecture.
   var system: UnsafeMutablePointer<UInt64>?
+  /// x64 context storage: 24 words of set 4, 512 of set 6, then 512 the
+  /// fixture stages a write in; nil models a backing without the sets.
+  var context: UnsafeMutablePointer<UInt64>?
+  var apic: X64LocalApicRegisters?
   private mutating func event(_ id: RegisterEvent) {
     #if !hasFeature(Embedded)
       events.append(id)
@@ -86,6 +90,50 @@ struct RegisterFixture: RegisterCallContext {
     let result = body(state, registers)
     event(.unlock)
     return result
+  }
+  mutating func transferContextState(
+    _ object: UnsafePointer<ObjectHeader>, set: UInt64, write: Bool, pin: Int
+  ) -> HvError {
+    precondition(object == cpu)
+    guard let context else { return .featureUnavailable }
+    event(.lock)
+    defer { event(.unlock) }
+    guard !state.running, !completion.owed else { return .busy }
+    let staging = UnsafeMutableBufferPointer(start: context + 536, count: pin)
+    if write {
+      event(.read)
+      for i in 0..<pin { staging[i] = memory[i] }
+    }
+    switch (set, write) {
+    case (GuestRegisterSet.extended, true):
+      guard
+        X64ExtendedRegisters.valid(
+          UnsafeBufferPointer(staging), physicalBits: 40, components: 7, rdtscp: true)
+      else { return .invalid }
+      for i in 0..<pin { context[i] = staging[i] }
+    case (GuestRegisterSet.extended, false):
+      for i in 0..<pin { staging[i] = context[i] }
+    case (GuestRegisterSet.interruptController, true):
+      guard let image = X64ApicState(UnsafeBufferPointer(staging)), apic?.restore(image) == true
+      else { return .invalid }
+    case (GuestRegisterSet.interruptController, false):
+      guard let apic else { return .featureUnavailable }
+      apic.capture().copy(into: staging)
+    case (GuestRegisterSet.vector, true):
+      guard
+        X64VectorState.valid(
+          UnsafeRawBufferPointer(staging), components: 7, areaBytes: 832, mxcsrMask: 0xffbf)
+      else { return .invalid }
+      for i in 0..<pin { context[24 + i] = staging[i] }
+    case (GuestRegisterSet.vector, false):
+      for i in 0..<pin { staging[i] = context[24 + i] }
+    default: return .featureUnavailable
+    }
+    if !write {
+      event(.write)
+      for i in 0..<pin { memory[i] = staging[i] }
+    }
+    return .ok
   }
   mutating func pinWords(at address: UInt64, count: Int, access: RegisterBufferAccess) -> Int? {
     event(access == .readFromCaller ? .pinInput : .pinOutput)

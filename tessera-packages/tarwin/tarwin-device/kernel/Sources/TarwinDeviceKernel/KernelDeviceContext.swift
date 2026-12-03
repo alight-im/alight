@@ -21,6 +21,23 @@ public protocol DeviceCallMachine: CallMachine {
   func configSpace(of node: RegistryNode) -> Config?
   /// The power and reset controls of `node`.
   func controlHardware(of node: RegistryNode) -> Hardware
+  /// The page size register mappings are made in.
+  @_semantics("tarwin.context.any") var registerPageBytes: UInt64 { get }
+  /// Map `bytes` of device registers at the physical address `base` into
+  /// `process`, at an address the kernel chooses, and answer that address
+  /// (Tarwin §19.3). The mapping has the architecture's device memory
+  /// attributes for `.register` (Device-nGnRE on aarch64, uncached on x64,
+  /// I/O memory on rv64) and is write-combining for `.frameBuffer`; it is
+  /// never executable, is made in that process only and can never be
+  /// shared, inherited or remapped into another. It is recorded against
+  /// `lease` before it becomes usable, so `Teardown.revokeMaps` of the
+  /// lease's group removes it. The span is page-aligned and inside one
+  /// enumerated aperture of the leased device. Either the whole span is
+  /// mapped or nothing is.
+  func mapRegisters(
+    lease: GroupLease, process: UnsafePointer<ObjectHeader>, base: UInt64, bytes: UInt64,
+    cache: DeviceCache
+  ) -> MmioMapOutcome
   /// Attach every member of `group` to a fresh IOMMU domain and establish
   /// interrupt remapping for (group, epoch); false leaves nothing attached.
   func isolate(group: UInt64, epoch: UInt64) -> Bool
@@ -43,6 +60,7 @@ private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallS
 ///     DeviceConfigCalls(devices)
 ///     DevicePowerCall(devices)
 ///     DeviceResetCall(devices)
+///     MmioCalls(devices)
 ///
 /// The kernel's `CallMachine` routes a `DeviceSlot` to the space: `destroy`
 /// to `KernelDeviceSpace.destroy` and `lastHandleClosed` to
@@ -243,5 +261,86 @@ extension KernelDeviceContext: SlotResetContext {
       var hardware = machine.controlHardware(of: node)
       return visit(lease.epoch, state, &reset, &hardware)
     } ?? .fault
+  }
+}
+
+extension KernelDeviceContext: MmioCallContext {
+  /// `DeviceSlot.mmioRanges` (Tarwin §19.2): install handles to the slot's
+  /// range objects in the caller's table. The names are written to the
+  /// caller's array after the table and device locks are released, so the
+  /// copy may fault and be retried like any other; when it fails for good
+  /// the names are closed again and nothing was published.
+  // Invariant: `devices` and the process state are the pinned storage the
+  // initializers were promised. The scratch bytes are this frame's.
+  public mutating func withLockedMmioRanges(_ query: SlotMmioRangesQuery) -> CallResult {
+    settle()
+    let devices = unsafe self.devices
+    let owner = unsafe calls.process.pointee.koid
+    var names = InlineArray<16, UInt64>(repeating: 0)
+    var count = 0
+    var address: UInt64 = 0
+    var result = calls.withWriter { table, _ in
+      unsafe devices.pointee.withInventory { registry, lookup in
+        unsafe query.issue(owner: owner, table: &table, registry: registry, lookup: lookup) {
+          to, bytes in
+          address = to
+          count = min(bytes.count / 8, 16)
+          for index in 0..<count {
+            unsafe names[index] = bytes.loadUnaligned(fromByteOffset: index * 8, as: UInt64.self)
+          }
+          return true
+        }
+      }
+    }
+    if result.status == 0, count != 0 {
+      let copied = withUnsafeBytes(of: &names) { bytes in
+        unsafe calls.writeBytes(
+          to: address, from: UnsafeRawBufferPointer(rebasing: bytes[..<(count * 8)]))
+      }
+      if !copied {
+        result = calls.withWriter { table, lifecycle in
+          withUnsafeBytes(of: &names) { bytes in
+            unsafe query.revert(
+              names: UnsafeRawBufferPointer(rebasing: bytes[..<(count * 8)]), in: &table
+            ) { unsafe lifecycle.retire($0) }
+          }
+        }
+      }
+    }
+    settle()
+    return result
+  }
+
+  /// `MmioRange.map` (Tarwin §19.3): map part of one register region into
+  /// the calling driver. The checks and the machine's mapping run under the
+  /// device lock, so the mapping is made before the group's revocation and
+  /// removed by it, or not made.
+  // Invariant: As for `withLockedMmioRanges`; the pinned header is
+  // referenced until its grant is dropped.
+  public mutating func withLockedMmioMap(_ query: SlotMmioMapQuery) -> CallResult {
+    let devices = unsafe self.devices
+    let machine = calls.machine
+    let owner = unsafe calls.process.pointee.koid
+    let process = unsafe calls.process.pointee.header
+    switch pin({ _, reader in query.pin(reader) }) {
+    case .invalidHandle: return failure(2)
+    case .wrongType: return failure(3)
+    case .accessDenied: return failure(4)
+    case .found(let grant):
+      let header = unsafe grant.header
+      let result = unsafe devices.pointee.withBinding { registry, lookup in
+        let lease = unsafe lookup(header)?.lease
+        return unsafe query.map(
+          header, owner: owner, process: process, registry: registry,
+          pageSize: machine.registerPageBytes, lookup: lookup
+        ) { process, base, bytes, cache in
+          guard let lease else { return .unsupported }
+          return unsafe machine.mapRegisters(
+            lease: lease, process: process, base: base, bytes: bytes, cache: cache)
+        }
+      }
+      unsafe grant.drop { unsafe release($0) }
+      return result
+    }
   }
 }

@@ -471,3 +471,133 @@ public enum X64IpiEffect: Equatable, Sendable {
   /// (code segment selector `vector << 8`, instruction pointer zero).
   case started(cpu: Int, vector: UInt8)
 }
+
+// MARK: Register set 5 (HV-028)
+
+extension X64LocalApicRegisters {
+  /// The whole register state of this CPU's APIC.
+  public func capture() -> X64ApicState {
+    var s = X64ApicState()
+    s.words[0] = base
+    s.words[1] = UInt64(taskPriority)
+    s.words[2] = UInt64(logicalDestination)
+    s.words[3] = UInt64(destinationFormat)
+    s.words[4] = UInt64(spurious)
+    s.words[5] = UInt64(errorVisible)
+    s.words[6] = UInt64(errorPending)
+    s.words[7] = command
+    s.words[8] = UInt64(timer.readLvt())
+    s.words[9] = UInt64(lvtMachineCheck)
+    s.words[10] = UInt64(lvtThermal)
+    s.words[11] = UInt64(lvtPerformance)
+    s.words[12] = UInt64(lvtLint0)
+    s.words[13] = UInt64(lvtLint1)
+    s.words[14] = UInt64(lvtError)
+    s.words[15] = UInt64(timer.encodedDivide)
+    s.words[16] = UInt64(timer.initialCount)
+    s.words[17] = UInt64(timer.currentCount)
+    s.words[18] = timer.deadlineArmed ? timer.tscDeadline : 0
+    s.words[19] = nmiPending ? 1 : 0
+    func store(_ set: VectorSet, at: Int, _ s: inout X64ApicState) {
+      s.words[at] = set.a
+      s.words[at + 1] = set.b
+      s.words[at + 2] = set.c
+      s.words[at + 3] = set.d
+    }
+    store(pending, at: 20, &s)
+    store(inService, at: 24, &s)
+    store(triggerMode, at: 28, &s)
+    return s
+  }
+
+  /// Replace the whole register state with one `capture` could have
+  /// produced for this CPU. False, with nothing changed, for anything
+  /// else: a base that is not this CPU's or names an undefined mode, a
+  /// register bit the guest could not have set, a vector below 16
+  /// requested or in service, anything held by a disabled APIC.
+  public mutating func restore(_ s: X64ApicState) -> Bool {
+    var next = self
+    func low(_ index: Int) -> UInt32? { s.words[index] >> 32 == 0 ? UInt32(s.words[index]) : nil }
+    // The base goes through the mode transitions from power-on, so only a
+    // reachable mode is accepted.
+    next.reset(powerOn: true)
+    let base = s.words[0]
+    if base != next.base {
+      guard next.writeBase(base), next.base == base else { return false }
+    }
+    next.resetRegisters()
+    guard let priority = low(1), priority <= 0xff, let logical = low(2), let format = low(3),
+      let spurious = low(4), spurious & ~0x3ff == 0, let visible = low(5), let pending = low(6),
+      (visible | pending) & ~0xef == 0, let timerLvt = low(8), let divide = low(15),
+      let initial = low(16), let current = low(17), s.words[19] <= 1, s.words[32] == 0,
+      s.words[33] == 0, s.words[34] == 0, s.words[35] == 0,
+      // The delivery-status bit of the command register is never set here.
+      s.words[7] & (1 << 12) == 0
+    else { return false }
+    // In x2APIC mode the logical destination is derived and the format
+    // register does not exist; in xAPIC mode their unused bits are fixed
+    // and the command register's destination is its top byte.
+    if next.mode == .x2apic {
+      guard logical == (identifier >> 4) << 16 | 1 << (identifier & 15), format == 0xffff_ffff
+      else { return false }
+    } else {
+      guard logical & 0x00ff_ffff == 0, format | 0x0fff_ffff == format,
+        s.words[7] & 0x00ff_ffff_0000_0000 == 0
+      else { return false }
+    }
+    next.taskPriority = priority
+    next.logicalDestination = logical
+    next.destinationFormat = format
+    next.spurious = spurious
+    next.errorVisible = visible
+    next.errorPending = pending
+    next.command = s.words[7]
+    // A local-vector entry holds exactly the bits `vectorEntry` keeps, and
+    // a software-disabled APIC holds every mask set.
+    let enabled = next.softwareEnabled
+    func entry(_ index: Int, deliveryMode: Bool, pin: Bool) -> UInt32? {
+      guard let value = low(index),
+        next.vectorEntry(value, deliveryMode: deliveryMode, pin: pin) == value
+      else { return nil }
+      return value
+    }
+    guard let machineCheck = entry(9, deliveryMode: true, pin: false),
+      let thermal = entry(10, deliveryMode: true, pin: false),
+      let performance = entry(11, deliveryMode: true, pin: false),
+      let lint0 = entry(12, deliveryMode: true, pin: true),
+      let lint1 = entry(13, deliveryMode: true, pin: true),
+      let error = entry(14, deliveryMode: false, pin: false),
+      enabled || timerLvt & (1 << 16) != 0,
+      next.timer.restore(
+        lvt: timerLvt, divide: divide, initial: initial, current: current, deadline: s.words[18])
+    else { return false }
+    next.lvtMachineCheck = machineCheck
+    next.lvtThermal = thermal
+    next.lvtPerformance = performance
+    next.lvtLint0 = lint0
+    next.lvtLint1 = lint1
+    next.lvtError = error
+    // No vector below 16 is ever requested or in service, and a disabled
+    // APIC holds nothing.
+    guard (s.words[20] | s.words[24]) & 0xffff == 0 else { return false }
+    if next.mode == .disabled {
+      for index in 1..<32 where index != 3 && index != 4 && !(8...14).contains(index) {
+        guard s.words[index] == 0 else { return false }
+      }
+    }
+    next.nmiPending = s.words[19] == 1
+    func vectors(_ at: Int) -> VectorSet {
+      var set = VectorSet()
+      set.a = s.words[at]
+      set.b = s.words[at + 1]
+      set.c = s.words[at + 2]
+      set.d = s.words[at + 3]
+      return set
+    }
+    next.pending = vectors(20)
+    next.inService = vectors(24)
+    next.triggerMode = vectors(28)
+    self = next
+    return true
+  }
+}

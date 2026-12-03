@@ -152,6 +152,14 @@ public struct StealTimeAccount {
 
   public init() {}
 
+  /// Continue the account of a restored vCPU from the total its guest last
+  /// read, so the guest never sees stolen time run backwards.
+  public mutating func resume(from stolen: UInt64) {
+    self.stolen = stolen
+    waitingSince = nil
+    preempted = false
+  }
+
   /// The vCPU thread lost its CPU at `time`. `runnable` is false when the
   /// guest itself went idle (wait-for-interrupt): idle time is not stolen.
   public mutating func descheduled(at time: UInt64, runnable: Bool) {
