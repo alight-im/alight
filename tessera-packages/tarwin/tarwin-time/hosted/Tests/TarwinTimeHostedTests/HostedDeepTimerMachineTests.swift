@@ -83,6 +83,17 @@ private final class InterruptLog: @unchecked Sendable {
   }
 }
 
+/// A clock pointer whose publication protocol is already safe for machine
+/// threads. The wrapper makes that lifecycle and synchronization explicit to
+/// Swift concurrency instead of capturing the raw pointer in a CPU closure.
+private final class HostedClockHandle: @unchecked Sendable {
+  let clock: UnsafeMutablePointer<DeepTimePageClock>
+
+  init(clock: UnsafeMutablePointer<DeepTimePageClock>) {
+    self.clock = clock
+  }
+}
+
 /// The timer expirations and comparator updates CPU 1 services. The hosting
 /// thread and the test thread synchronize through this lock rather than
 /// inferring lane state while the owner is mutating it.
@@ -741,6 +752,7 @@ final class HostedDeepTimerMachineTests: XCTestCase {
     defer { page.deallocate() }
     let clock = try XCTUnwrap(makeClock(page: page))
     let storage = try XCTUnwrap(LaneStorage(laneIdentitiesBase: 1_011, utcIdentity: 202))
+    let clockHandle = HostedClockHandle(clock: clock)
     let laneLock = NSLock()
     let ready = Atomic<Bool>(false)
     let done = Atomic<Bool>(false)
@@ -751,7 +763,7 @@ final class HostedDeepTimerMachineTests: XCTestCase {
       var hardware = HostedDeadlineTimerHardware(machine: machine)
       laneLock.lock()
       let startCounter = hardware.readCounter()
-      if let clocks = clock.pointee.withKernelClocks(counter: startCounter, { clocks, _ in clocks }) {
+      if let clocks = clockHandle.clock.pointee.withKernelClocks(counter: startCounter, { clocks, _ in clocks }) {
         _ = storage.lane.pointee.arm(
           on: .boot, deadline: 10 * second, clock: clocks, counter: startCounter,
           tolerance: .strict, cookie: 10)
@@ -770,7 +782,7 @@ final class HostedDeepTimerMachineTests: XCTestCase {
         let timerInterrupts = interrupts.timerCount(for: 1)
         laneLock.lock()
         let counter = hardware.readCounter()
-        guard let clocks = clock.pointee.withKernelClocks(counter: counter, { clocks, _ in clocks })
+        guard let clocks = clockHandle.clock.pointee.withKernelClocks(counter: counter, { clocks, _ in clocks })
         else {
           laneLock.unlock()
           continue
@@ -808,7 +820,7 @@ final class HostedDeepTimerMachineTests: XCTestCase {
     machine.run(cpu: 0) {
       machine.restoreInterrupts(0)
       let counter = machine.counter()
-      let clocks = clock.pointee.withKernelClocks(counter: counter) { clocks, _ in clocks }
+      let clocks = clockHandle.clock.pointee.withKernelClocks(counter: counter) { clocks, _ in clocks }
       XCTAssertNotNil(clocks)
       guard let clocks else { return }
       laneLock.lock()
