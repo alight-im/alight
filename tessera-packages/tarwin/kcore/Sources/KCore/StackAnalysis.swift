@@ -13,6 +13,7 @@ public struct KernelStackNode: Equatable, Sendable {
   public var frameBytes: UInt32
   public var activationLimit: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(frameBytes: UInt32, activationLimit: UInt32 = 1) {
     self.frameBytes = frameBytes
     self.activationLimit = activationLimit
@@ -26,6 +27,7 @@ public struct KernelCallEdge: Equatable, Sendable {
   public var caller: UInt32
   public var callee: UInt32
 
+  @_semantics("tarwin.context.any")
   public init(caller: UInt32, callee: UInt32) {
     self.caller = caller
     self.callee = callee
@@ -55,6 +57,7 @@ public enum KernelStackAnalysisResult: Equatable, Sendable {
 /// All buffers must remain pinned, private and unaliased for the lifetime of
 /// this workspace value. Reusing one workspace is safe: every analysis rewrites
 /// the state it consumes before reading it.
+@safe
 public struct KernelStackAnalysisWorkspace: ~Copyable {
   private let offsets: UnsafeMutableBufferPointer<Int>
   private let targets: UnsafeMutableBufferPointer<Int>
@@ -71,6 +74,11 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
   /// self edge), and every per-node array has exactly one slot per node.
   /// Exact counts make accidental sharing or undersized foreign storage
   /// visible instead of silently truncating the graph.
+  // Invariant: The caller of this `@unsafe` initializer vouches that the
+  // buffers are pinned for the workspace's lifetime and used by nothing else;
+  // their sizes are checked first against the node and edge capacity, and
+  // nothing is read here.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     nodeCount: Int,
     edgeCount: Int,
@@ -92,13 +100,13 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
       longest.count == nodeCount,
       flags.count == nodeCount
     else { return nil }
-    self.offsets = offsets
-    self.targets = targets
-    self.indegrees = indegrees
-    self.queue = queue
-    self.order = order
-    self.longest = longest
-    self.flags = flags
+    unsafe self.offsets = unsafe offsets
+    unsafe self.targets = unsafe targets
+    unsafe self.indegrees = unsafe indegrees
+    unsafe self.queue = unsafe queue
+    unsafe self.order = unsafe order
+    unsafe self.longest = unsafe longest
+    unsafe self.flags = unsafe flags
     self.nodeCount = nodeCount
     self.edgeCount = edgeCount
   }
@@ -107,9 +115,12 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
   /// at `node` under the checked direct-recursion rule. This is diagnostic
   /// output owned by the workspace; the global result is the maximum of these
   /// values. Its contents are meaningless after a failed analysis.
+  // Invariant: `node` is checked below against `nodeCount`, the length of
+  // `longest` that the initializer checked.
+  @_semantics("tarwin.context.any")
   public func longestDepth(for node: Int) -> UInt64? {
     guard node >= 0, node < nodeCount else { return nil }
-    return longest[node]
+    return unsafe longest[node]
   }
 
   /// Analyze one immutable compiler-supplied call graph. The inputs are read
@@ -118,6 +129,13 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
   /// with direct self-recursion expanded by its explicit activation limit.
   /// Any malformed input or unsupported recursion shape invalidates the whole
   /// build result rather than producing a partial maximum.
+  // Invariant: The node and edge counts are checked first against the workspace
+  // capacity fixed by the initializer (`nodeCount + 1` offsets, `edgeCount`
+  // targets, `nodeCount` of every other array). Every edge endpoint is checked
+  // to be below `nodeCount` before it is used as an index; positions are prefix
+  // sums bounded by `edgeCount`; queue and order positions count nodes and stay
+  // below `nodeCount`.
+  @_semantics("tarwin.context.any")
   public mutating func analyze(
     nodes: UnsafeBufferPointer<KernelStackNode>,
     edges: UnsafeBufferPointer<KernelCallEdge>
@@ -127,36 +145,36 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
     }
 
     for index in 0..<nodeCount {
-      guard nodes[index].activationLimit != 0 else {
+      guard unsafe nodes[index].activationLimit != 0 else {
         return .failure(.invalidNode(index))
       }
-      offsets[index] = 0
-      indegrees[index] = 0
-      queue[index] = 0
-      order[index] = 0
-      longest[index] = 0
-      flags[index] = 0
+      unsafe offsets[index] = 0
+      unsafe indegrees[index] = 0
+      unsafe queue[index] = 0
+      unsafe order[index] = 0
+      unsafe longest[index] = 0
+      unsafe flags[index] = 0
     }
-    offsets[nodeCount] = 0
+    unsafe offsets[nodeCount] = 0
 
     // Count non-self outgoing edges while validating every edge and the
     // explicit bound required for direct recursion. Self edges are analyzed
     // through activation multipliers, not as ordinary adjacency, so they do
     // not make an otherwise acyclic call graph look cyclic to Kahn's walk.
     for edgeIndex in 0..<edgeCount {
-      let edge = edges[edgeIndex]
+      let edge = unsafe edges[edgeIndex]
       guard edge.caller < UInt32(nodeCount), edge.callee < UInt32(nodeCount) else {
         return .failure(.invalidEdge(edgeIndex))
       }
       let caller = Int(edge.caller)
       if caller == Int(edge.callee) {
-        flags[caller] |= 1
-        guard nodes[caller].activationLimit > 1 else {
+        unsafe flags[caller] |= 1
+        guard unsafe nodes[caller].activationLimit > 1 else {
           return .failure(.unboundedDirectRecursion(edge: edgeIndex))
         }
       } else {
-        offsets[caller] += 1
-        indegrees[Int(edge.callee)] += 1
+        unsafe offsets[caller] += 1
+        unsafe indegrees[Int(edge.callee)] += 1
       }
     }
 
@@ -165,41 +183,41 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
     // and becomes the topological order afterwards.
     var running = 0
     for node in 0..<nodeCount {
-      let count = offsets[node]
-      offsets[node] = running
+      let count = unsafe offsets[node]
+      unsafe offsets[node] = running
       running += count
     }
-    offsets[nodeCount] = running
-    for node in 0..<nodeCount { order[node] = offsets[node] }
+    unsafe offsets[nodeCount] = running
+    for node in 0..<nodeCount { unsafe order[node] = unsafe offsets[node] }
 
     for edgeIndex in 0..<edgeCount {
-      let edge = edges[edgeIndex]
+      let edge = unsafe edges[edgeIndex]
       let caller = Int(edge.caller)
       guard caller != Int(edge.callee) else { continue }
-      let position = order[caller]
-      targets[position] = Int(edge.callee)
-      order[caller] = position + 1
+      let position = unsafe order[caller]
+      unsafe targets[position] = Int(edge.callee)
+      unsafe order[caller] = position + 1
     }
 
     var queueHead = 0
     var queueTail = 0
-    for node in 0..<nodeCount where indegrees[node] == 0 {
-      queue[queueTail] = node
+    for node in 0..<nodeCount where unsafe indegrees[node] == 0 {
+      unsafe queue[queueTail] = node
       queueTail += 1
     }
 
     var processed = 0
     while queueHead < queueTail {
-      let node = queue[queueHead]
+      let node = unsafe queue[queueHead]
       queueHead += 1
-      order[processed] = node
+      unsafe order[processed] = node
       processed += 1
-      var position = offsets[node]
-      while position < offsets[node + 1] {
-        let callee = targets[position]
-        indegrees[callee] -= 1
-        if indegrees[callee] == 0 {
-          queue[queueTail] = callee
+      var position = unsafe offsets[node]
+      while unsafe position < offsets[node + 1] {
+        let callee = unsafe targets[position]
+        unsafe indegrees[callee] -= 1
+        if unsafe indegrees[callee] == 0 {
+          unsafe queue[queueTail] = callee
           queueTail += 1
         }
         position += 1
@@ -207,7 +225,7 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
     }
 
     guard processed == nodeCount else {
-      for node in 0..<nodeCount where indegrees[node] > 0 {
+      for node in 0..<nodeCount where unsafe indegrees[node] > 0 {
         return .failure(.unsupportedIndirectRecursion(node: node))
       }
       // Kahn's algorithm can fail only while an indegree remains. This branch
@@ -219,24 +237,25 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
     var reverseIndex = nodeCount
     while reverseIndex != 0 {
       reverseIndex -= 1
-      let node = order[reverseIndex]
-      let frame = UInt64(nodes[node].frameBytes)
-      let activations = flags[node] & 1 != 0
+      let node = unsafe order[reverseIndex]
+      let frame = unsafe UInt64(nodes[node].frameBytes)
+      let activations =
+        unsafe flags[node] & 1 != 0
         ? UInt64(nodes[node].activationLimit)
         : UInt64(1)
       let ownDepth = frame * activations
 
       var deepestChild: UInt64 = 0
-      var position = offsets[node]
-      while position < offsets[node + 1] {
-        let childDepth = longest[targets[position]]
+      var position = unsafe offsets[node]
+      while unsafe position < offsets[node + 1] {
+        let childDepth = unsafe longest[targets[position]]
         if childDepth > deepestChild { deepestChild = childDepth }
         position += 1
       }
 
       let (total, overflow) = ownDepth.addingReportingOverflow(deepestChild)
       guard !overflow else { return .failure(.depthOverflow(node: node)) }
-      longest[node] = total
+      unsafe longest[node] = total
       if total > maximum { maximum = total }
     }
     return .success(maximumDepth: maximum)
@@ -246,6 +265,7 @@ public struct KernelStackAnalysisWorkspace: ~Copyable {
 /// Largest depth admitted by Tarwin §8.3: exactly 80% of the architecture's
 /// kernel or per-CPU exception stack. The comparison is exact, so a depth
 /// equal to the budget passes and one byte above it fails the build.
+@_semantics("tarwin.context.any")
 public func kernelStackDepthWithinBudget(stackBytes: UInt64, maximumDepth: UInt64) -> Bool {
   // floor(stackBytes * 4 / 5), written without a widening multiply so even a
   // malformed large composition input fails closed instead of trapping.

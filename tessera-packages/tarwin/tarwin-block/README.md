@@ -13,9 +13,41 @@ state, replay epoch and client completion binding for the same operation, so a
 driver restart cannot disagree about which reservation belongs to a request.
 Scheduling order is the never-recycled request ID, not the slot address;
 terminal port work keeps its slot identity until DMA retirement and reservation
-release, while unbound scheduler completions clear the ID immediately. Slot
-scanning is bounded by the registered pending slab and never scans completion
-history.
+release, while unbound scheduler completions clear the ID immediately.
+
+No scheduler operation scans the slab. The index is threaded through the slots
+(`QueueIndex.swift`): a list of empty slots, ID buckets, the scheduled
+operations in acceptance order, two range trees (reads, and operations that
+change blocks) that find the operations overlapping a range without visiting
+the rest, a count on each operation of the earlier conflicting operations it
+waits for and of the later ones waiting on it, one ready tree per hardware
+queue and ready level whose leftmost node is the oldest unblocked operation,
+the flushes in order, and the pending replays in order. Accepting, issuing and
+completing an operation cost a few tree levels plus the operations whose
+blocks it overlaps; a restart and a removal visit each scheduled operation
+once. Per-queue state lives in the slab too, so a slab holds at least one slot
+per hardware queue. `PortBlockQueue.cancel` still walks the slab to find the
+reservation a port operation names, because `IoReservation` exposes no
+attachment to index by.
+
+`SchedulerModelTests` holds the ordering rule written as a full rescan and
+checks, on random workloads over several queues, depths and class mixes with
+restarts and cancellations, that the scheduler issues exactly what the rule
+issues. `QueueScaleBenchmarkTests` compares one accept, issue and completion
+behind 64 and behind 32,768 standing operations.
+
+## Ordering rule
+
+An operation waits for every earlier scheduled operation whose blocks it
+overlaps, unless both are reads; a flush waits for everything accepted before
+it and holds back everything accepted after it. Among operations that may
+leave, the highest class goes first and the oldest within a class. One
+Utility or Background operation at most is in flight on a hardware queue.
+Background is held to its share while foreground work exists, with two
+exceptions that keep ordering from turning the throttle into a stall:
+Background work that a later operation waits on is not held back, and
+replays after a driver restart leave in acceptance order whatever their
+class, without QoS admission.
 
 ## Block driver channel (26.11, A.4)
 

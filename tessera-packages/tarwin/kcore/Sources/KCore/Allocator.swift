@@ -14,6 +14,7 @@ public struct KernelAllocationRequest {
   public let type: UInt64
   public let context: KernelAllocationContext
 
+  @_semantics("tarwin.context.any")
   public init?(size: UInt64, alignment: UInt64, type: UInt64, context: KernelAllocationContext) {
     guard size != 0, type != 0, isPowerOfTwo(alignment) else { return nil }
     self.size = size
@@ -34,20 +35,24 @@ public struct KernelAllocationRequest {
 /// `sleepable` may wait for reclamation, while `anyContext` is legal with
 /// interrupts disabled or spinlocks held and must fail rather than sleep.
 public protocol KernelAllocator: ~Copyable {
+  @_semantics("tarwin.context.any")
   mutating func allocate(
     size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer?
 
+  @_semantics("tarwin.context.any")
   mutating func allocateCounted(
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer?
 
+  @_semantics("tarwin.context.any")
   mutating func allocateUnique(
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer?
 
+  @_semantics("tarwin.context.any")
   mutating func reallocate(
     _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
     flags: KernelAllocationContext
@@ -55,16 +60,22 @@ public protocol KernelAllocator: ~Copyable {
 
   /// Raw free, and destruction of unique and counted objects whose lifetime
   /// has already reached its end through the reference operations below.
+  @_semantics("tarwin.context.any")
   mutating func free(_ pointer: UnsafeMutableRawPointer)
 
+  @_semantics("tarwin.context.any")
   mutating func retain(_ pointer: UnsafeMutableRawPointer)
+  @_semantics("tarwin.context.any")
   mutating func release(_ pointer: UnsafeMutableRawPointer)
 
   /// Create, load and release a weak-reference token. `weakLoad` either
   /// resurrects a strong reference to a still-live object or returns nil;
   /// the token itself is released only through `weakRelease`.
+  @_semantics("tarwin.context.any")
   mutating func weakNew(_ pointer: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
+  @_semantics("tarwin.context.any")
   mutating func weakLoad(_ token: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
+  @_semantics("tarwin.context.any")
   mutating func weakRelease(_ token: UnsafeMutableRawPointer)
 }
 
@@ -72,24 +83,36 @@ extension KernelAllocator {
   /// Request-object spelling used by fixed-size kernel collections. It is a
   /// forwarding convenience, not a second allocation contract: implementations
   /// only write the §14.1 entry points above.
+  // Invariant: Forwards the caller's request unchanged to the allocator's own
+  // requirement. Nothing is dereferenced here; the returned pointer is the
+  // allocator's to vouch for.
+  @_semantics("tarwin.context.any")
   public mutating func allocate(_ request: KernelAllocationRequest) -> UnsafeMutableRawPointer? {
-    allocate(
+    unsafe allocate(
       size: request.size, alignment: request.alignment, type: request.type,
       flags: request.context)
   }
 
+  // Invariant: Forwards the caller's request unchanged to the allocator's own
+  // requirement. Nothing is dereferenced here; the returned pointer is the
+  // allocator's to vouch for.
+  @_semantics("tarwin.context.any")
   public mutating func allocateCounted(
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
   ) -> UnsafeMutableRawPointer? {
-    allocateCounted(
+    unsafe allocateCounted(
       size: request.size, alignment: request.alignment, descriptor: descriptor,
       type: request.type, flags: request.context)
   }
 
+  // Invariant: Forwards the caller's request unchanged to the allocator's own
+  // requirement. Nothing is dereferenced here; the returned pointer is the
+  // allocator's to vouch for.
+  @_semantics("tarwin.context.any")
   public mutating func allocateUnique(
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
   ) -> UnsafeMutableRawPointer? {
-    allocateUnique(
+    unsafe allocateUnique(
       size: request.size, alignment: request.alignment, descriptor: descriptor,
       type: request.type, flags: request.context)
   }

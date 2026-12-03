@@ -5,10 +5,12 @@
 public struct IntrusiveHashLink {
   fileprivate var next = -2
   fileprivate var key: UInt64 = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
 public protocol IntrusiveHashNode {
+  @_semantics("tarwin.context.any")
   var hashLink: IntrusiveHashLink { get set }
 }
 
@@ -38,77 +40,112 @@ public enum IntrusiveHashInsertResult: Equatable, Sendable {
 /// caller's lock-domain responsibility. One node pool may have only one live
 /// table owner for this link at a time; use distinct embedded links when a
 /// record belongs to several indexes.
+@safe
 public struct IntrusiveHashTable<Node: IntrusiveHashNode>: ~Copyable {
   private let nodes: UnsafeMutableBufferPointer<Node>
   private let buckets: UnsafeMutableBufferPointer<Int>
   public let seed: UInt64
   public private(set) var count = 0
 
-  public var capacity: Int { nodes.count }
-  public var bucketCount: Int { buckets.count }
+  // Invariant: Reads only a buffer's count, never the memory behind it.
+  @_semantics("tarwin.context.any")
+  public var capacity: Int { unsafe nodes.count }
+  // Invariant: Reads only a buffer's count, never the memory behind it.
+  @_semantics("tarwin.context.any")
+  public var bucketCount: Int { unsafe buckets.count }
+  @_semantics("tarwin.context.any")
   public var isEmpty: Bool { count == 0 }
-  public var isFull: Bool { count == nodes.count }
+  // Invariant: Reads only a buffer's count, never the memory behind it.
+  @_semantics("tarwin.context.any")
+  public var isFull: Bool { unsafe count == nodes.count }
 
   /// Pin the node pool and bucket heads for the table's lifetime. Every node
   /// must start detached. Initialization rewrites only the bucket-head array;
   /// payload storage is otherwise untouched.
+  // Invariant: The caller of this `@unsafe` initializer vouches that the
+  // buffers are initialized, pinned for the collection's lifetime and used by
+  // nothing else; here they are read and written only over their own `indices`.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     nodes: UnsafeMutableBufferPointer<Node>,
     buckets: UnsafeMutableBufferPointer<Int>,
     seed: UInt64 = 0
   ) {
     guard !buckets.isEmpty, buckets.count & (buckets.count - 1) == 0 else { return nil }
-    for node in nodes where node.hashLink.next != -2 { return nil }
-    for index in buckets.indices { buckets[index] = -1 }
-    self.nodes = nodes
-    self.buckets = buckets
+    for unsafe node in unsafe nodes where node.hashLink.next != -2 { return nil }
+    for index in buckets.indices { unsafe buckets[index] = -1 }
+    unsafe self.nodes = unsafe nodes
+    unsafe self.buckets = unsafe buckets
     self.seed = seed
   }
 
   /// The bucket selected for `key`. This is public so capacity planning,
   /// diagnostics and distribution tests can prove that scale is handled by
   /// fixed buckets rather than a whole-table scan.
+  // Invariant: Reads only the bucket array's count, never its memory.
+  @_semantics("tarwin.context.any")
   public func bucketIndex(for key: UInt64) -> Int {
-    Int(kernelMix64(key ^ seed) & UInt64(buckets.count - 1))
+    unsafe Int(kernelMix64(key ^ seed) & UInt64(buckets.count - 1))
   }
 
   /// Return the index of the unique node inserted under `key`, if present.
   /// Lookup walks only that key's bucket chain.
+  // Invariant: `bucketIndex(for:)` masks with `buckets.count - 1`, a power of
+  // two checked at initialization, so it indexes `buckets`; a chain holds only
+  // indices range-checked at insertion and ends in -1, tested before each use.
+  @_semantics("tarwin.context.any")
   public func find(_ key: UInt64) -> Int? {
-    var current = buckets[bucketIndex(for: key)]
+    var current = unsafe buckets[bucketIndex(for: key)]
     while current != -1 {
-      if nodes[current].hashLink.key == key { return current }
-      current = nodes[current].hashLink.next
+      if unsafe nodes[current].hashLink.key == key { return current }
+      current = unsafe nodes[current].hashLink.next
     }
     return nil
   }
 
+  @_semantics("tarwin.context.any")
   public func contains(_ key: UInt64) -> Bool {
     find(key) != nil
   }
 
   /// Key of one attached node, for diagnostics and removal composition. The
   /// index itself is intentionally not a stable cross-table identity.
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public func key(at index: Int) -> UInt64? {
-    guard nodes.indices.contains(index), nodes[index].hashLink.next != -2 else { return nil }
-    return nodes[index].hashLink.key
+    guard unsafe nodes.indices.contains(index), unsafe nodes[index].hashLink.next != -2 else {
+      return nil
+    }
+    return unsafe nodes[index].hashLink.key
   }
 
   /// Insert one detached node under a unique key. Insertion first validates
   /// uniqueness in the target chain, then publishes the node at the chain
   /// head; on duplicate or invalid input every link and bucket is unchanged.
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public mutating func insert(_ index: Int, key: UInt64) -> IntrusiveHashInsertResult {
-    guard nodes.indices.contains(index) else { return .invalidIndex }
-    guard nodes[index].hashLink.next == -2 else { return .alreadyLinked }
+    guard unsafe nodes.indices.contains(index) else { return .invalidIndex }
+    guard unsafe nodes[index].hashLink.next == -2 else { return .alreadyLinked }
     let bucket = bucketIndex(for: key)
-    var current = buckets[bucket]
+    var current = unsafe buckets[bucket]
     while current != -1 {
-      if nodes[current].hashLink.key == key { return .duplicate(existing: current) }
-      current = nodes[current].hashLink.next
+      if unsafe nodes[current].hashLink.key == key { return .duplicate(existing: current) }
+      current = unsafe nodes[current].hashLink.next
     }
-    nodes[index].hashLink.key = key
-    nodes[index].hashLink.next = buckets[bucket]
-    buckets[bucket] = index
+    unsafe nodes[index].hashLink.key = key
+    unsafe nodes[index].hashLink.next = unsafe buckets[bucket]
+    unsafe buckets[bucket] = index
     count += 1
     return .inserted
   }
@@ -116,22 +153,31 @@ public struct IntrusiveHashTable<Node: IntrusiveHashNode>: ~Copyable {
   /// Remove one attached node from its own bucket chain. False leaves every
   /// link unchanged; in particular, an index whose link belongs to another
   /// owner cannot be detached by guessing it here.
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func remove(_ index: Int) -> Bool {
-    guard nodes.indices.contains(index), nodes[index].hashLink.next != -2 else { return false }
-    let key = nodes[index].hashLink.key
+    guard unsafe nodes.indices.contains(index), unsafe nodes[index].hashLink.next != -2 else {
+      return false
+    }
+    let key = unsafe nodes[index].hashLink.key
     let bucket = bucketIndex(for: key)
     var previous = -1
-    var current = buckets[bucket]
+    var current = unsafe buckets[bucket]
     while current != -1 {
-      let next = nodes[current].hashLink.next
+      let next = unsafe nodes[current].hashLink.next
       if current == index {
         if previous == -1 {
-          buckets[bucket] = next
+          unsafe buckets[bucket] = next
         } else {
-          nodes[previous].hashLink.next = next
+          unsafe nodes[previous].hashLink.next = next
         }
-        nodes[index].hashLink = IntrusiveHashLink()
+        unsafe nodes[index].hashLink = IntrusiveHashLink()
         count -= 1
         return true
       }
@@ -142,6 +188,7 @@ public struct IntrusiveHashTable<Node: IntrusiveHashNode>: ~Copyable {
   }
 
   /// Remove and return the unique node for `key` in one lookup/removal pair.
+  @_semantics("tarwin.context.any")
   public mutating func removeFirst(_ key: UInt64) -> Int? {
     guard let index = find(key), remove(index) else { return nil }
     return index
@@ -150,11 +197,18 @@ public struct IntrusiveHashTable<Node: IntrusiveHashNode>: ~Copyable {
   /// Detach every node and reset every bucket head. This is linear in the
   /// fixed capacity and is intended for controlled teardown or re-keying, not
   /// for ordinary removal-heavy operation.
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public mutating func removeAll() {
-    for index in nodes.indices where nodes[index].hashLink.next != -2 {
-      nodes[index].hashLink = IntrusiveHashLink()
+    for index in unsafe nodes.indices where unsafe nodes[index].hashLink.next != -2 {
+      unsafe nodes[index].hashLink = IntrusiveHashLink()
     }
-    for index in buckets.indices { buckets[index] = -1 }
+    for index in unsafe buckets.indices { unsafe buckets[index] = -1 }
     count = 0
   }
 }

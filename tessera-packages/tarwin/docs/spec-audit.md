@@ -138,19 +138,30 @@ The goals are measured by section 34.2; see §34.
 
 ### §8 The Swift kernel profile — Partial
 
+- §8.1 rule 1 (`TARWIN-K0003`): `kcore/Sources/KernelProfileCheck/UnsafeCheck.swift`
+  refuses an `unsafe` expression with no `// Invariant:` comment on it, its
+  statement or an enclosing block up to the function. kcore is compiled with
+  strict memory safety, so every unsafe construct in it is written `unsafe`,
+  and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
+  To do: the other kernel packages are not yet compiled with strict memory
+  safety, so their unsafe constructs are not yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
   (`tarwin-arch-{aarch64,x64,rv64}/Sources/*/KernelFloatingPoint.swift`);
   the stage-0 objects are built for general registers only
-  (`tessera/build/tarwin-stage0/kernel-object.sh:9`). To verify: that a build
-  rejects floating-point use outside functions marked `@KernelFloatingPoint`.
-- §8.1 rule 3: **Gap.** "Every function declares its context: `@AnyContext`
-  … `@Sleepable` … The compiler checks that `@AnyContext` code calls only
-  `@AnyContext` code and never allocates with sleeping allocation flags
-  (`TARWIN-K0001`)." No function is marked `@AnyContext` or `@Sleepable` (the allocator takes
-  the context as a run-time argument instead), and `TARWIN-K0001`
-  exists only as a catalogue entry
-  (`conformance/Sources/Acceptance/DiagnosticDefinitions.swift:18`).
-  PLATFORM.md lists the compiler-enforced discipline as not implied.
+  (`tessera/build/tarwin-stage0/kernel-object.sh:9`). The kernel profile check
+  (`kcore/Sources/KernelProfileCheck/ContextCheck.swift`, `floatingPointDiagnostics`)
+  refuses a floating-point or vector type in a function not marked
+  `@_semantics("tarwin.floatingpoint")` (decision KC-020); kcore passes it.
+- §8.1 rule 3 (`TARWIN-K0001`): contexts are declared with
+  `@_semantics("tarwin.context.any")` and `@_semantics("tarwin.context.sleepable")`
+  (decision KC-020) and checked on the compiler's SIL by `tarwin-kernel-check`
+  (`kcore/Sources/KernelProfileCheck/ContextCheck.swift`): direct calls,
+  closures, protocol requirements and their witnesses, class methods, function
+  values, C and assembly symbols, and construction of
+  `KernelAllocationContext.sleepable` (decisions KC-021, KC-022). Every kcore
+  function declares its context and `kcore/tests/check-kernel-profile.sh` proves
+  each refusal on a fixture and holds kcore to the rule. To do: the other
+  kernel packages declare no contexts yet and are not yet run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
   path from the call graph and fails if any exceeds 80% of its stack
   (`TARWIN-K0002`)"): the analysis is `kcore/Sources/KCore/StackAnalysis.swift:11`.
@@ -310,13 +321,15 @@ The goals are measured by section 34.2; see §34.
   with no table or command code.
 - §19.5: see §37 A.4. §19.6: backoff
   `tarwin-device/Sources/TarwinDeviceKit/RestartBudget.swift:20`; replay
-  `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:148`. Gap: the
+  `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`. Gap: the
   restart times of §19.6 (500 ms and 1 s) are unmeasured.
 
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
-  §20.2: `tarwin-block/Sources/TarwinBlock/Queue.swift:61`.
+  §20.2: `tarwin-block/Sources/TarwinBlock/Queue.swift:282`, its index
+  `QueueIndex.swift`, checked against the rule in
+  `tarwin-block/tests/TarwinBlockTests/SchedulerModel.swift`.
 - §20.3: `trfs/Sources/TRFS/EncryptedVolume.swift:86`, sector encryption
   `XtsSector.swift`; the kernel volume's path through scheduler and ring to
   a driver that receives only ciphertext, with a power cut at every device
@@ -531,8 +544,9 @@ The goals are measured by section 34.2; see §34.
 - Run-time reporting of a code with its subject and detail through the
   kernel log ring, including `TARWIN-D0002`'s cause:
   `tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift`.
-- Gap: `TARWIN-K0001` and `TARWIN-K0003` are produced by nothing (see §8);
-  `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
+- `TARWIN-K0001` and `TARWIN-K0003` are produced by `tarwin-kernel-check`
+  (`kcore/Sources/tarwin-kernel-check/main.swift`, see §8), so far run on kcore only.
+- Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
   paths do not yet call the report.
 
 ### §36 Implementation plan — Partial

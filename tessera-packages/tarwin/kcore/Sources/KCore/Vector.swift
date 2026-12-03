@@ -8,42 +8,65 @@
 /// explicit: after the last use call `destroy(allocator:)` with the allocator
 /// that supplied the storage. Dropping a still-owning vector is a programming
 /// error because a leak in the kernel heap has no later reconciler.
+@safe
 public struct KernelVector<Element>: ~Copyable {
   private var storage: UnsafeMutableRawPointer?
   public private(set) var count: Int
   public private(set) var capacity: Int
   public let typeIdentity: UInt64
 
+  // Invariant: Stores nil; nothing is dereferenced.
+  @_semantics("tarwin.context.any")
   public init(typeIdentity: UInt64) {
     precondition(typeIdentity != 0, "kernel vector requires a nonzero type identity")
-    self.storage = nil
+    unsafe self.storage = nil
     self.count = 0
     self.capacity = 0
     self.typeIdentity = typeIdentity
   }
 
+  // Invariant: Compares the storage pointer with nil; nothing is dereferenced.
+  @_semantics("tarwin.context.any")
   deinit {
-    precondition(storage == nil, "KernelVector dropped before destroy(allocator:)")
+    unsafe precondition(storage == nil, "KernelVector dropped before destroy(allocator:)")
   }
 
+  @_semantics("tarwin.context.any")
   public var isEmpty: Bool { count == 0 }
 
+  @_semantics("tarwin.context.any")
   private static var stride: Int { MemoryLayout<Element>.stride }
+  @_semantics("tarwin.context.any")
   private static var alignment: Int { MemoryLayout<Element>.alignment }
 
+  // Invariant: `index` is checked to lie in `0..<count`; `storage` holds
+  // `capacity >= count` elements of `stride` bytes, the first `count`
+  // initialized.
+  @_semantics("tarwin.context.any")
   private func elementPointer(_ index: Int) -> UnsafeMutablePointer<Element>? {
-    guard index >= 0, index < count, let storage else { return nil }
-    return storage.advanced(by: index * Self.stride).assumingMemoryBound(to: Element.self)
+    guard index >= 0, index < count, let storage = unsafe storage else { return nil }
+    return unsafe storage.advanced(by: index * Self.stride).assumingMemoryBound(to: Element.self)
   }
 
   /// Return a copy of one initialized element. Kernel element types are value
   /// types; mutable ownership of the backing collection remains here.
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. Pointers
+  // come from `elementPointer` (index checked against `count`) or are formed at
+  // offsets below `capacity`; an element is moved out or deinitialized only
+  // while counted and initialized only where none is.
+  @_semantics("tarwin.context.any")
   public func element(_ index: Int) -> Element? {
-    elementPointer(index)?.pointee
+    unsafe elementPointer(index)?.pointee
   }
 
   /// Reserve at least `newCapacity` elements. Existing capacity is never
   /// shrunk implicitly. On failure the vector is completely unchanged.
+  // Invariant: `replacement` is a fresh allocation for the new capacity from
+  // `allocator`, freed on the failure path; the `count` initialized elements
+  // are moved exactly once into it before the old allocation, which came from
+  // the same allocator, is freed.
+  @_semantics("tarwin.context.any")
   public mutating func reserveCapacity<A: KernelAllocator>(
     _ newCapacity: Int, allocator: inout A, context: KernelAllocationContext
   ) -> Bool {
@@ -53,20 +76,21 @@ public struct KernelVector<Element>: ~Copyable {
     let (bytes, overflow) = UInt64(newCapacity).multipliedReportingOverflow(
       by: UInt64(Self.stride))
     guard !overflow, bytes != 0 else { return false }
-    guard let replacement = allocator.allocate(
-      size: bytes, alignment: UInt64(Self.alignment), type: typeIdentity, flags: context)
+    guard
+      let replacement = unsafe allocator.allocate(
+        size: bytes, alignment: UInt64(Self.alignment), type: typeIdentity, flags: context)
     else { return false }
     guard UInt(bitPattern: replacement) & UInt(Self.alignment - 1) == 0 else {
-      allocator.free(replacement)
+      unsafe allocator.free(replacement)
       return false
     }
 
-    if let old = storage {
-      replacement.assumingMemoryBound(to: Element.self).moveInitialize(
+    if let old = unsafe storage {
+      unsafe replacement.assumingMemoryBound(to: Element.self).moveInitialize(
         from: old.assumingMemoryBound(to: Element.self), count: count)
-      allocator.free(old)
+      unsafe allocator.free(old)
     }
-    storage = replacement
+    unsafe storage = unsafe replacement
     capacity = newCapacity
     return true
   }
@@ -74,6 +98,12 @@ public struct KernelVector<Element>: ~Copyable {
   /// Append one element, growing geometrically when necessary. The allocation
   /// context is selected by the caller, so use in AnyContext code cannot turn
   /// into a sleeping allocation inside the collection.
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. Pointers
+  // come from `elementPointer` (index checked against `count`) or are formed at
+  // offsets below `capacity`; an element is moved out or deinitialized only
+  // while counted and initialized only where none is.
+  @_semantics("tarwin.context.any")
   public mutating func append<A: KernelAllocator>(
     _ element: Element, allocator: inout A, context: KernelAllocationContext
   ) -> Bool {
@@ -86,39 +116,57 @@ public struct KernelVector<Element>: ~Copyable {
         else { return false }
       }
     }
-    guard let storage, count < capacity else { return false }
-    storage.advanced(by: count * Self.stride).assumingMemoryBound(to: Element.self)
+    guard let storage = unsafe storage, count < capacity else { return false }
+    unsafe storage.advanced(by: count * Self.stride).assumingMemoryBound(to: Element.self)
       .initialize(to: element)
     count += 1
     return true
   }
 
   /// Replace an initialized element and return its old value.
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. Pointers
+  // come from `elementPointer` (index checked against `count`) or are formed at
+  // offsets below `capacity`; an element is moved out or deinitialized only
+  // while counted and initialized only where none is.
+  @_semantics("tarwin.context.any")
   public mutating func replace(_ index: Int, with element: Element) -> Element? {
-    guard let pointer = elementPointer(index) else { return nil }
-    let old = pointer.move()
-    pointer.initialize(to: element)
+    guard let pointer = unsafe elementPointer(index) else { return nil }
+    let old = unsafe pointer.move()
+    unsafe pointer.initialize(to: element)
     return old
   }
 
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. Pointers
+  // come from `elementPointer` (index checked against `count`) or are formed at
+  // offsets below `capacity`; an element is moved out or deinitialized only
+  // while counted and initialized only where none is.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func popLast() -> Element? {
-    guard count != 0, let pointer = elementPointer(count - 1) else { return nil }
+    guard count != 0, let pointer = unsafe elementPointer(count - 1) else { return nil }
     count -= 1
-    return pointer.move()
+    return unsafe pointer.move()
   }
 
   /// Remove one element, preserving the order of the elements after it.
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. Pointers
+  // come from `elementPointer` (index checked against `count`) or are formed at
+  // offsets below `capacity`; an element is moved out or deinitialized only
+  // while counted and initialized only where none is.
+  @_semantics("tarwin.context.any")
   public mutating func remove(at index: Int) -> Element? {
-    guard let pointer = elementPointer(index), let base = storage else { return nil }
-    let removed = pointer.move()
+    guard let pointer = unsafe elementPointer(index), let base = unsafe storage else { return nil }
+    let removed = unsafe pointer.move()
     var destination = index
     while destination + 1 < count {
-      let source = base.advanced(by: (destination + 1) * Self.stride)
+      let source = unsafe base.advanced(by: (destination + 1) * Self.stride)
         .assumingMemoryBound(to: Element.self)
-      let target = base.advanced(by: destination * Self.stride)
+      let target = unsafe base.advanced(by: destination * Self.stride)
         .assumingMemoryBound(to: Element.self)
-      target.moveInitialize(from: source, count: 1)
+      unsafe target.moveInitialize(from: source, count: 1)
       destination += 1
     }
     count -= 1
@@ -126,12 +174,18 @@ public struct KernelVector<Element>: ~Copyable {
   }
 
   /// Deinitialize every element while keeping the allocation for reuse.
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. Pointers
+  // come from `elementPointer` (index checked against `count`) or are formed at
+  // offsets below `capacity`; an element is moved out or deinitialized only
+  // while counted and initialized only where none is.
+  @_semantics("tarwin.context.any")
   public mutating func removeAll() {
-    guard let storage else {
+    guard let storage = unsafe storage else {
       count = 0
       return
     }
-    storage.assumingMemoryBound(to: Element.self).deinitialize(count: count)
+    unsafe storage.assumingMemoryBound(to: Element.self).deinitialize(count: count)
     count = 0
   }
 
@@ -139,15 +193,19 @@ public struct KernelVector<Element>: ~Copyable {
   /// This is idempotent: a zero-capacity or already destroyed vector has no
   /// allocation to return. The allocator must be the same allocation-domain
   /// owner that supplied the storage.
+  // Invariant: `storage` is the allocation `reserveCapacity` obtained and its
+  // first `count` elements are initialized; the caller passes the allocator
+  // that made it, and the pointer is cleared so it is freed once.
+  @_semantics("tarwin.context.any")
   public mutating func destroy<A: KernelAllocator>(allocator: inout A) {
-    guard let storage else {
+    guard let storage = unsafe storage else {
       count = 0
       capacity = 0
       return
     }
-    storage.assumingMemoryBound(to: Element.self).deinitialize(count: count)
-    allocator.free(storage)
-    self.storage = nil
+    unsafe storage.assumingMemoryBound(to: Element.self).deinitialize(count: count)
+    unsafe allocator.free(storage)
+    unsafe self.storage = nil
     count = 0
     capacity = 0
   }
