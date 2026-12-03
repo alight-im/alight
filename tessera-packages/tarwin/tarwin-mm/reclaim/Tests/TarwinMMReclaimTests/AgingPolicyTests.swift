@@ -65,16 +65,42 @@ import Testing
     if clock.advance(freePages: 150, watermarks: marks) { epochs += 1 }
   }
   #expect(epochs == 4)
-  // A machine crossing the boundary mid-cycle still ages steadily: the
-  // phase carries, epochs never double up.
+  // A machine crossing the boundary mid-cycle still ages steadily: critical
+  // pressure accelerates the clock immediately, and relief keeps the passes
+  // already accrued since the last epoch instead of doubling a halving.
   clock = AgingClock()
   var sequence: [Bool] = []
   let pattern: [UInt64] = [1000, 1000, 50, 1000, 1000, 1000, 1000, 1000]
   for free in pattern {
     sequence.append(clock.advance(freePages: free, watermarks: marks))
   }
-  let total = sequence.filter { $0 }.count
-  #expect(total >= 2 && total <= 4)
+  #expect(sequence == [true, false, true, false, false, false, true, false])
+}
+
+@Test func agingClockAcceleratesImmediatelyWhenPressureBecomesCritical() {
+  guard let marks = ReclaimWatermarks(critical: 100, warning: 200, target: 400)
+  else { Issue.record(); return }
+  var clock = AgingClock()
+  _ = clock.advance(freePages: 1000, watermarks: marks)
+  _ = clock.advance(freePages: 1000, watermarks: marks)
+
+  #expect(clock.advance(freePages: 50, watermarks: marks))
+}
+
+@Test func agingClockDoesNotRestartAgingWhenPressureRelaxes() {
+  guard let marks = ReclaimWatermarks(critical: 100, warning: 200, target: 400)
+  else { Issue.record(); return }
+  var clock = AgingClock()
+  _ = clock.advance(freePages: 50, watermarks: marks)
+  _ = clock.advance(freePages: 50, watermarks: marks)
+
+  let relaxed = [
+    clock.advance(freePages: 1000, watermarks: marks),
+    clock.advance(freePages: 1000, watermarks: marks),
+    clock.advance(freePages: 1000, watermarks: marks),
+    clock.advance(freePages: 1000, watermarks: marks),
+  ]
+  #expect(relaxed == [false, false, false, true])
 }
 
 @Test func epochCounterSaturatesRatherThanWrapping() {
