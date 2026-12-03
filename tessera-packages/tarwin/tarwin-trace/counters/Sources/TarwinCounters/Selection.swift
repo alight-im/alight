@@ -93,6 +93,10 @@ public protocol CounterHardware: ~Copyable {
   /// Choose a counter outside `busy` that can count `selection` and program
   /// its event and privilege filter, leaving it stopped. Nil when the unit
   /// cannot count the event or every counter able to is busy.
+  /// `busy` also holds the counters
+  /// the session was offered and cannot use (too narrow to count unseen on
+  /// a unit without an overflow interrupt), so a unit whose counters differ
+  /// is asked again until it offers one that fits or has none left.
   mutating func claim(_ selection: CounterSelection, busy: UInt64) -> UInt8?
   /// Load `value` into the counter and let it run, interrupting on overflow
   /// when `interrupt`.

@@ -1,0 +1,268 @@
+import PlatformServices
+import SCMI
+import SCMISimulation
+import TarwinDeviceKit
+import XCTest
+
+/// The four families on the model: what the manager asks is what the
+/// platform does, and what the platform says is what the manager hears.
+final class FamilyTests: XCTestCase {
+  func testClocksAreDescribedWithTheirNamesAndRates() async throws {
+    let bench = try await Bench.started()
+    let clocks = try bench.clocks
+    XCTAssertEqual(clocks.clockCount, 3)
+    XCTAssertEqual(
+      try clocks.describe(clock: 0).get(),
+      ClockDescription(name: "uart", rates: .discrete([1_843_200, 3_686_400, 7_372_800])))
+    // A name longer than the attributes hold, and rates past 32 bits.
+    XCTAssertEqual(
+      try clocks.describe(clock: 1).get(),
+      ClockDescription(
+        name: "pll-of-the-display-pipeline",
+        rates: .range(lowest: 25_000_000, highest: 6_000_000_000, step: 125_000)))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAListOfRatesLongerThanOneAnswerArrivesWhole() async throws {
+    let rates = (1...700).map { UInt64($0) * 1_000_003 + UInt64($0) << 33 }
+    for perAnswer in [nil, 1, 7] as [Int?] {
+      var configuration = board()
+      configuration.entriesPerAnswer = perAnswer
+      configuration.clocks[0].rates = .discrete(rates)
+      let bench = try await Bench.started(configuration)
+      XCTAssertEqual(try bench.clocks.describe(clock: 0).get().rates, .discrete(rates))
+      XCTAssertEqual(bench.model.findings, [])
+    }
+  }
+
+  func testAPlatformWithoutLongNamesGivesTheShortOnes() async throws {
+    var configuration = board()
+    configuration.clockVersion = 0x1_0000
+    configuration.voltageVersion = 0x1_0000
+    configuration.resetVersion = 0x1_0000
+    configuration.powerVersion = 0x2_0000
+    let bench = try await Bench.started(configuration)
+    XCTAssertEqual(try bench.clocks.describe(clock: 1).get().name, "pll-of-the-disp")
+    XCTAssertEqual(try bench.regulators.describe(regulator: 1).get().name, "panel-negative-")
+    XCTAssertEqual(try bench.resets.describe(reset: 1).get().name, "the-reset-of-th")
+    XCTAssertEqual(try bench.domains.describe(domain: 1).get().name, "the-video-decod")
+    // The older protocols' commands are the ones sent.
+    try bench.clocks.setEnabled(clock: 0, true).get()
+    XCTAssertTrue(bench.model.clocks[0].enabled)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAClockIsEnabledDisabledAndGivenARate() async throws {
+    let bench = try await Bench.started()
+    let clocks = try bench.clocks
+    XCTAssertEqual(try clocks.isEnabled(clock: 0).get(), false)
+    try clocks.setEnabled(clock: 0, true).get()
+    XCTAssertEqual(try clocks.isEnabled(clock: 0).get(), true)
+    XCTAssertEqual(try clocks.rate(clock: 0).get(), 1_843_200)
+
+    // A rate the clock does not have goes where the rounding says.
+    XCTAssertEqual(
+      try clocks.setRate(clock: 0, hertz: 5_000_000, rounding: .down).get(), 3_686_400)
+    XCTAssertEqual(try clocks.setRate(clock: 0, hertz: 5_000_000, rounding: .up).get(), 7_372_800)
+    XCTAssertEqual(
+      try clocks.setRate(clock: 0, hertz: 4_000_000, rounding: .closest).get(), 3_686_400)
+    XCTAssertEqual(try clocks.rate(clock: 0).get(), 3_686_400)
+    // Past 32 bits.
+    XCTAssertEqual(
+      try clocks.setRate(clock: 1, hertz: 5_000_000_001, rounding: .down).get(), 5_000_000_000)
+    XCTAssertEqual(bench.model.clocks[1].hertz, 5_000_000_000)
+    // No rate that way.
+    XCTAssertTrue(isInvalid(clocks.setRate(clock: 0, hertz: 1000, rounding: .down)))
+    XCTAssertEqual(try clocks.rate(clock: 0).get(), 3_686_400)
+
+    try clocks.setEnabled(clock: 0, false).get()
+    XCTAssertEqual(
+      bench.model.clocks[0].history, ["on", "3686400 Hz", "7372800 Hz", "3686400 Hz", "off"])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAClockSomethingElseChangedIsReadAsItIs() async throws {
+    let bench = try await Bench.started()
+    let clocks = try bench.clocks
+    XCTAssertEqual(try clocks.isEnabled(clock: 2).get(), false)
+    bench.model.change {
+      $0.clocks[2].enabled = true
+      $0.clocks[2].hertz = 1
+    }
+    XCTAssertEqual(try clocks.isEnabled(clock: 2).get(), true)
+    XCTAssertEqual(try clocks.rate(clock: 2).get(), 1)
+  }
+
+  func testWhatDoesNotExistOrIsKeptFromThisSystemIsRefused() async throws {
+    var configuration = board()
+    configuration.clocks[2].denied = true
+    let bench = try await Bench.started(configuration)
+    let clocks = try bench.clocks
+    // A resource that does not exist costs the platform nothing.
+    let (_, cost) = try bench.commands {
+      XCTAssertTrue(isInvalid(clocks.describe(clock: 3)))
+      XCTAssertTrue(isInvalid(clocks.rate(clock: -1)))
+      XCTAssertTrue(isInvalid(try bench.regulators.setEnabled(regulator: 2, true)))
+      XCTAssertTrue(isInvalid(try bench.resets.pulse(reset: 2)))
+      XCTAssertTrue(isInvalid(try bench.domains.setOn(domain: 1 << 40, true)))
+    }
+    XCTAssertEqual(cost, 0)
+    XCTAssertTrue(isInvalid(clocks.describe(clock: 2)))
+    XCTAssertTrue(isInvalid(clocks.setEnabled(clock: 2, true)))
+    XCTAssertTrue(isInvalid(clocks.setRate(clock: 2, hertz: 32_768, rounding: .closest)))
+    XCTAssertFalse(bench.model.clocks[2].enabled)
+    // The others are not affected.
+    XCTAssertEqual(try clocks.rate(clock: 0).get(), 1_843_200)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testRegulatorsAreDescribedEnabledAndSet() async throws {
+    let bench = try await Bench.started()
+    let regulators = try bench.regulators
+    XCTAssertEqual(regulators.regulatorCount, 2)
+    XCTAssertEqual(
+      try regulators.describe(regulator: 0).get(),
+      RegulatorDescription(
+        name: "vdd-core", levels: .range(lowest: 600_000, highest: 1_200_000, step: 12_500)))
+    XCTAssertEqual(
+      try regulators.describe(regulator: 1).get(),
+      RegulatorDescription(
+        name: "panel-negative-bias-supply",
+        levels: .discrete([-6_000_000, -5_400_000, -4_000_000])))
+
+    XCTAssertEqual(try regulators.isEnabled(regulator: 0).get(), false)
+    XCTAssertEqual(try regulators.voltage(regulator: 0).get(), 800_000)
+    try regulators.setVoltage(regulator: 0, microvolts: 912_500).get()
+    try regulators.setEnabled(regulator: 0, true).get()
+    XCTAssertEqual(try regulators.isEnabled(regulator: 0).get(), true)
+    XCTAssertEqual(try regulators.voltage(regulator: 0).get(), 912_500)
+
+    // A negative supply.
+    XCTAssertEqual(try regulators.voltage(regulator: 1).get(), -5_400_000)
+    try regulators.setVoltage(regulator: 1, microvolts: -6_000_000).get()
+    XCTAssertEqual(bench.model.regulators[1].microvolts, -6_000_000)
+
+    // A level the supply does not have, and one no supply can be asked.
+    XCTAssertTrue(isInvalid(regulators.setVoltage(regulator: 0, microvolts: 900_001)))
+    let (_, cost) = bench.commands {
+      XCTAssertTrue(isInvalid(regulators.setVoltage(regulator: 0, microvolts: 1 << 40)))
+    }
+    XCTAssertEqual(cost, 0)
+    XCTAssertEqual(try regulators.voltage(regulator: 0).get(), 912_500)
+
+    try regulators.setEnabled(regulator: 0, false).get()
+    XCTAssertEqual(bench.model.regulators[0].history, ["912500 uV", "on", "off"])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testResetsAreHeldLetGoAndPulsed() async throws {
+    let bench = try await Bench.started()
+    let resets = try bench.resets
+    XCTAssertEqual(resets.resetCount, 2)
+    XCTAssertEqual(
+      try resets.describe(reset: 0).get(),
+      ResetDescription(name: "usb-phy", latencyMicroseconds: 150))
+    XCTAssertEqual(
+      try resets.describe(reset: 1).get(),
+      ResetDescription(name: "the-reset-of-the-ethernet-mac", latencyMicroseconds: nil))
+
+    try resets.setAsserted(reset: 0, true).get()
+    XCTAssertTrue(bench.model.resets[0].asserted)
+    XCTAssertFalse(bench.model.resets[1].asserted)
+    try resets.setAsserted(reset: 0, false).get()
+    XCTAssertFalse(bench.model.resets[0].asserted)
+    try resets.pulse(reset: 1).get()
+    XCTAssertEqual(bench.model.resets[0].history, ["assert", "release"])
+    XCTAssertEqual(bench.model.resets[1].history, ["pulse"])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testPowerDomainsAreReadAndTurnedOnAndOff() async throws {
+    var configuration = board()
+    configuration.domains.append(SimulatedSCMIPowerDomain(name: "retention", state: 0x0000_0005))
+    configuration.domains.append(SimulatedSCMIPowerDomain(name: "deep", state: 0x4000_0009))
+    var later = SimulatedSCMIPowerDomain(name: "later")
+    later.synchronous = false
+    configuration.domains.append(later)
+    let bench = try await Bench.started(configuration)
+    let domains = try bench.domains
+    XCTAssertEqual(domains.domainCount, 5)
+    XCTAssertEqual(try domains.describe(domain: 0).get(), PowerDomainDescription(name: "gpu"))
+    XCTAssertEqual(try domains.describe(domain: 1).get().name, "the-video-decoder-and-encoder")
+
+    XCTAssertEqual(try domains.state(domain: 0).get(), .off)
+    XCTAssertEqual(try domains.state(domain: 1).get(), .on)
+    XCTAssertEqual(try domains.state(domain: 2).get(), .other(identifier: 5, retains: true))
+    XCTAssertEqual(try domains.state(domain: 3).get(), .other(identifier: 9, retains: false))
+
+    try domains.setOn(domain: 0, true).get()
+    XCTAssertEqual(try domains.state(domain: 0).get(), .on)
+    try domains.setOn(domain: 2, false).get()
+    XCTAssertEqual(try domains.state(domain: 2).get(), .off)
+    XCTAssertEqual(bench.model.domains[0].history, ["on"])
+
+    // A domain the platform only changes after it answers cannot be
+    // promised to be in the state when the call returns.
+    XCTAssertTrue(isUnsupported(domains.setOn(domain: 4, true)))
+    XCTAssertEqual(try domains.state(domain: 4).get(), .off)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  /// A seeded run of everything, against what the test itself keeps.
+  func testARandomRunLeavesThePlatformAsAsked() async throws {
+    for seed in 1...6 as ClosedRange<UInt64> {
+      var random = Lehmer(state: seed)
+      var configuration = board()
+      configuration.answerNanoseconds = seed % 2 == 0 ? 40_000 : 0
+      configuration.hasInterrupt = seed % 3 == 0
+      configuration.areaBytes = [64, 128, 256][Int(seed % 3)]
+      let bench = try await Bench.started(configuration)
+      var enabled = [false, false, false]
+      var hertz: [UInt64] = [1_843_200, 148_500_000, 32_768]
+      var asserted = [false, false]
+      var on = [false, true]
+      for _ in 0..<400 {
+        switch Int.random(in: 0..<7, using: &random) {
+        case 0:
+          let clock = Int.random(in: 0..<3, using: &random)
+          enabled[clock].toggle()
+          try bench.clocks.setEnabled(clock: clock, enabled[clock]).get()
+        case 1:
+          let wanted = UInt64.random(in: 25_000_000...6_000_000_000, using: &random)
+          hertz[1] = try bench.clocks.setRate(clock: 1, hertz: wanted, rounding: .closest).get()
+          let distance = hertz[1] > wanted ? hertz[1] - wanted : wanted - hertz[1]
+          XCTAssertLessThanOrEqual(distance, 62_500)
+          XCTAssertEqual((hertz[1] - 25_000_000) % 125_000, 0)
+        case 2:
+          let clock = Int.random(in: 0..<3, using: &random)
+          XCTAssertEqual(try bench.clocks.isEnabled(clock: clock).get(), enabled[clock])
+          XCTAssertEqual(try bench.clocks.rate(clock: clock).get(), hertz[clock])
+        case 3:
+          let reset = Int.random(in: 0..<2, using: &random)
+          asserted[reset].toggle()
+          try bench.resets.setAsserted(reset: reset, asserted[reset]).get()
+        case 4:
+          let domain = Int.random(in: 0..<2, using: &random)
+          on[domain].toggle()
+          try bench.domains.setOn(domain: domain, on[domain]).get()
+        case 5:
+          let domain = Int.random(in: 0..<2, using: &random)
+          XCTAssertEqual(try bench.domains.state(domain: domain).get(), on[domain] ? .on : .off)
+        default:
+          let step = Int64.random(in: 0...48, using: &random)
+          try bench.regulators.setVoltage(regulator: 0, microvolts: 600_000 + step * 12_500).get()
+          XCTAssertEqual(try bench.regulators.voltage(regulator: 0).get(), 600_000 + step * 12_500)
+        }
+      }
+      XCTAssertEqual(bench.model.clocks.map(\.enabled), enabled)
+      XCTAssertEqual(bench.model.clocks.map(\.hertz), hertz)
+      XCTAssertEqual(bench.model.resets.map(\.asserted), asserted)
+      XCTAssertEqual(bench.model.domains.map { $0.state == 0 }, on)
+      XCTAssertEqual(bench.model.findings, [], "seed \(seed)")
+      // An interrupt for an answer that was there before anybody waited
+      // is the port loop's to complete.
+      bench.driver.interruptDelivered()
+      XCTAssertFalse(bench.model.interruptAsserted)
+    }
+  }
+}

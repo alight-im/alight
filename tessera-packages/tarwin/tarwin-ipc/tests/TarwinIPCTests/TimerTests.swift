@@ -182,7 +182,7 @@ private final class TimerScaleFixture: SignalPorts {
     (headers + minted).initialize(to: header)
     minted += 1
     let pointer = UnsafePointer(headers + minted - 1)
-    guard timers.register(koid) else {
+    guard timers.register(koid, clock: .monotonic) else {
       minted -= 1
       (headers + minted).deinitialize(count: 1)
       return nil

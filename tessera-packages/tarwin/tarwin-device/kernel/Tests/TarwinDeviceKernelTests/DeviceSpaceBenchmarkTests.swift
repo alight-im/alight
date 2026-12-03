@@ -1,6 +1,7 @@
 import Foundation
 import TarwinABI
 import TarwinDevice
+import TarwinObject
 import TarwinSyscall
 import XCTest
 
@@ -138,5 +139,56 @@ final class DeviceSpaceBenchmarkTests: XCTestCase {
       "KernelDeviceSpace mmioRanges+close: \(small.list) ns at 16 slots, \(large.list) ns at 4000")
     XCTAssertLessThan(large.map, small.map * 4)
     XCTAssertLessThan(large.list, small.list * 4)
+  }
+
+  /// Nanoseconds for one `DmaBuffer.create` with its close (pin, map, the
+  /// whole retirement), while `population` other devices are assigned and
+  /// each holds mappings of its own.
+  private func measureDma(population: Int) -> Double {
+    let host = Host(
+      slots: population + 8, devices: population + 8, mappings: 4, buffers: population * 2 + 8)
+    XCTAssertTrue(
+      host.plug((1...population + 1).map { function(UInt16($0), group: UInt64($0)) }))
+    var driver = DeviceKernel(host, host.process(handles: population * 4 + 32))
+    let memory = driver.install(
+      host.memory(bytes: 16 * 4096), rights: TarwinRights.read | TarwinRights.write)
+    for id in 1...population {
+      let slot = driver.slot(host.node(UInt16(id)))
+      let domain = driver.call(TarwinCall.deviceSlotIommuDomain, [slot]).first
+      for _ in 0..<2 {
+        XCTAssertEqual(
+          driver.call(TarwinCall.dmaBufferCreate, [domain, memory, 0, 4096, 1]).status, 0)
+      }
+    }
+    let slot = driver.slot(host.node(UInt16(population + 1)))
+    let domain = driver.call(TarwinCall.deviceSlotIommuDomain, [slot]).first
+    let batches = 20
+    let rounds = 1_000
+    var best = UInt64.max
+    for _ in 0..<batches {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        let made = driver.call(TarwinCall.dmaBufferCreate, [domain, memory, 4096, 8192, 3])
+        guard made.status == 0, driver.call(TarwinCall.handleClose, [made.first]).status == 0
+        else {
+          XCTFail("the mapping's life failed")
+          return .infinity
+        }
+      }
+      best = min(best, Self.nanoseconds() - start)
+      host.board.note {
+        $0.teardown.removeAll(keepingCapacity: true)
+        $0.dmaRecords.removeAll(keepingCapacity: true)
+      }
+    }
+    return Double(best) / Double(rounds)
+  }
+
+  func testAMappingCostsTheSameHoweverManyDevicesHoldMappings() {
+    _ = measureDma(population: 16)
+    let small = measureDma(population: 16)
+    let large = measureDma(population: 2_000)
+    print("KernelDeviceSpace DMA create+close: \(small) ns at 16 slots, \(large) ns at 2000")
+    XCTAssertLessThan(large, small * 4)
   }
 }

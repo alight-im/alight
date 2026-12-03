@@ -77,6 +77,10 @@ public struct SlotDomain: ~Copyable {
     return nil
   }
 
+  /// True while a mapping made for the DmaBuffer with this koid is still in
+  /// the domain: mapped, or part-way through its retirement.
+  public func holds(buffer: UInt64) -> Bool { mapping(forBuffer: buffer) != nil }
+
   func extent(for id: UInt64) -> (base: UInt64, bytes: UInt64)? {
     for i in 0..<count where entries[i].id == id {
       return (entries[i].retirement.base, entries[i].retirement.bytes)

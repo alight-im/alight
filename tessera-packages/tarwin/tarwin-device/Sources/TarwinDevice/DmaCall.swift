@@ -45,7 +45,24 @@ public struct DmaCreateQuery {
     let owner = process.member.id
     let job = process.header.pointee.ownerJob
     return process.withHandles(tree: tree) { table in
-      switch table.reader.pinWithinEpoch(domainName, kind: TarwinKind.iommuDomain, need: 512) {
+      issue(
+        owner: owner, job: job, table: &table, registry: registry, platform: &platform,
+        withDomain: withDomain)
+    } ?? dmaError(23)
+  }
+
+  /// The same call for a composition that holds the caller's table itself:
+  /// `owner` is the identity the slot's lease names its driver process by,
+  /// `job` the job a new DmaBuffer is charged to, and `table` that process's
+  /// table under its writer lock. `withDomain` answers its own status when
+  /// the header is not a live domain and otherwise the visitor's.
+  public func issue<B: DmaCallPlatform & ~Copyable>(
+    owner: UInt64, job: UInt64, table: inout HandleTable,
+    registry: borrowing HardwareRegistry, platform: inout B,
+    withDomain: (UnsafePointer<ObjectHeader>, (SlotDomainBinding, inout SlotDomain) -> CallResult)
+      -> CallResult
+  ) -> CallResult {
+    switch table.reader.pinWithinEpoch(domainName, kind: TarwinKind.iommuDomain, need: 512) {
       case .invalidHandle: return dmaError(2)
       case .wrongType: return dmaError(3)
       case .accessDenied: return dmaError(4)
@@ -122,7 +139,6 @@ public struct DmaCreateQuery {
           }
         }
       }
-    } ?? dmaError(23)
   }
 }
 

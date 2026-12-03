@@ -1,0 +1,613 @@
+// A Swift model of an SCMI platform at the level of its channel
+// (DeviceKit.md section 20.3): the shared memory area as both sides see it,
+// the doorbell, the completion interrupt, and behind them a platform with
+// clocks, regulators, resets and power domains that does what it is asked.
+// It is also the oracle: `findings` records what a platform would not
+// forgive (the area written while the platform holds it, a doorbell with
+// no command, a command that is not one).
+
+import PlatformServices
+import SCMI
+import Synchronization
+import TarwinDeviceKit
+
+public struct SimulatedSCMIClock: Equatable, Sendable {
+  public var name: String
+  public var rates: ClockRates
+  public var hertz: UInt64
+  public var enabled = false
+  /// The platform keeps the clock from this system.
+  public var denied = false
+  /// Every rate and enable state the clock was given, in order.
+  public var history: [String] = []
+  public init(name: String, rates: ClockRates, hertz: UInt64) {
+    self.name = name
+    self.rates = rates
+    self.hertz = hertz
+  }
+}
+
+public struct SimulatedSCMIRegulator: Equatable, Sendable {
+  public var name: String
+  public var levels: RegulatorLevels
+  public var microvolts: Int64
+  public var enabled = false
+  public var history: [String] = []
+  public init(name: String, levels: RegulatorLevels, microvolts: Int64) {
+    self.name = name
+    self.levels = levels
+    self.microvolts = microvolts
+  }
+}
+
+public struct SimulatedSCMIReset: Equatable, Sendable {
+  public var name: String
+  public var latencyMicroseconds: UInt32?
+  public var asserted = false
+  /// Whole resets the platform ran.
+  public var pulses = 0
+  public var history: [String] = []
+  public init(name: String, latencyMicroseconds: UInt32? = nil) {
+    self.name = name
+    self.latencyMicroseconds = latencyMicroseconds
+  }
+}
+
+public struct SimulatedSCMIPowerDomain: Equatable, Sendable {
+  public var name: String
+  /// The state as the protocol encodes it.
+  public var state: UInt32
+  /// Whether the platform changes the state before it answers. One that
+  /// does not refuses a command that asks for that.
+  public var synchronous = true
+  public var history: [String] = []
+  public init(name: String, state: UInt32 = 1 << 30) {
+    self.name = name
+    self.state = state
+  }
+}
+
+public struct SimulatedSCMIConfiguration: Sendable {
+  public var areaBytes: UInt64 = 128
+  public var vendor = "Tessera"
+  public var subVendor: String? = "Model"
+  public var implementationVersion: UInt32? = 7
+  public var baseVersion: UInt32 = 0x2_0000
+  public var clockVersion: UInt32 = 0x3_0000
+  public var voltageVersion: UInt32 = 0x2_0000
+  public var resetVersion: UInt32 = 0x3_0001
+  public var powerVersion: UInt32 = 0x3_0001
+  public var clocks: [SimulatedSCMIClock] = []
+  public var regulators: [SimulatedSCMIRegulator] = []
+  public var resets: [SimulatedSCMIReset] = []
+  public var domains: [SimulatedSCMIPowerDomain] = []
+  /// Protocols listed besides those with resources (a protocol the driver
+  /// does not know, one that is listed and not there).
+  public var otherProtocols: [UInt8] = []
+  /// Protocols with resources that are listed and answer nothing.
+  public var brokenProtocols: [UInt8] = []
+  /// How long the platform takes with a command. Zero is a platform that
+  /// has answered when the doorbell returns (a call into firmware).
+  public var answerNanoseconds: UInt64 = 0
+  /// Whether the platform has a completion interrupt.
+  public var hasInterrupt = false
+  /// The most protocols one answer lists; nil is as many as fit.
+  public var protocolsPerAnswer: Int?
+  /// The most rates or levels one answer brings; nil is as many as fit.
+  public var entriesPerAnswer: Int?
+  public init() {}
+}
+
+/// What the platform does wrong with the next commands.
+public enum SimulatedSCMIFault: Equatable, Sendable {
+  /// Busy this many times.
+  case busy(Int)
+  /// Never answers the next command.
+  case silent
+  /// Answers the next command after this long instead.
+  case late(nanoseconds: UInt64)
+  /// Answers the next command with another's header.
+  case otherHeader
+  /// Answers the next command with this length.
+  case length(UInt32)
+  /// Sets the area's error flag on the next command.
+  case channelError
+  /// Fails the next command with this status.
+  case status(Int32)
+  /// The next list comes in pieces that never bring it forward.
+  case endlessList
+}
+
+public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
+  struct Command: Sendable {
+    let header: UInt32
+    let parameters: [UInt32]?
+    let interrupt: Bool
+    let due: UInt64
+    let fault: SimulatedSCMIFault?
+  }
+
+  struct State: Sendable {
+    var configuration: SimulatedSCMIConfiguration
+    var area: [UInt32]
+    var pending: Command?
+    var nanoseconds: UInt64 = 0
+    var interruptAsserted = false
+    var interrupts = 0
+    var removed = false
+    var faults: [SimulatedSCMIFault] = []
+    var findings: [String] = []
+    /// Every command the platform took: protocol and message.
+    var commands: [(UInt8, UInt8)] = []
+    var accesses = 0
+  }
+  private let state: Mutex<State>
+  public let byteCount: UInt64
+
+  public init(_ configuration: SimulatedSCMIConfiguration) {
+    byteCount = configuration.areaBytes
+    var area = [UInt32](repeating: 0, count: Int(configuration.areaBytes / 4))
+    if area.count > 1 { area[1] = 1 }  // The area starts out the agent's.
+    state = Mutex(State(configuration: configuration, area: area))
+  }
+
+  // MARK: The test's side
+
+  public var findings: [String] { state.withLock { $0.findings } }
+  public var nanoseconds: UInt64 { state.withLock { $0.nanoseconds } }
+  public var interruptAsserted: Bool { state.withLock { $0.interruptAsserted } }
+  /// How many times the platform raised its interrupt.
+  public var interrupts: Int { state.withLock { $0.interrupts } }
+  public var commandCount: Int { state.withLock { $0.commands.count } }
+  /// How many times the area was read or written.
+  public var accesses: Int { state.withLock { $0.accesses } }
+  /// The commands taken since `index`, as (protocol, message).
+  public func commands(since index: Int = 0) -> [(protocol: UInt8, message: UInt8)] {
+    state.withLock { $0.commands.dropFirst(index).map { (protocol: $0.0, message: $0.1) } }
+  }
+  public var clocks: [SimulatedSCMIClock] { state.withLock { $0.configuration.clocks } }
+  public var regulators: [SimulatedSCMIRegulator] {
+    state.withLock { $0.configuration.regulators }
+  }
+  public var resets: [SimulatedSCMIReset] { state.withLock { $0.configuration.resets } }
+  public var domains: [SimulatedSCMIPowerDomain] { state.withLock { $0.configuration.domains } }
+
+  /// The platform is gone: the area and the doorbell fail.
+  public func remove() { state.withLock { $0.removed = true } }
+  public func inject(_ fault: SimulatedSCMIFault) { state.withLock { $0.faults.append(fault) } }
+  /// The kernel unmasked the interrupt after the driver completed it.
+  public func completeInterrupt() { state.withLock { $0.interruptAsserted = false } }
+  /// Something other than the driver changes a resource (firmware, another
+  /// agent).
+  public func change(_ body: (inout SimulatedSCMIConfiguration) -> Void) {
+    state.withLock { body(&$0.configuration) }
+  }
+
+  public func advance(nanoseconds: UInt64) {
+    state.withLock { state in
+      state.nanoseconds &+= nanoseconds
+      Self.finish(&state)
+    }
+  }
+
+  // MARK: The area
+
+  public func load(
+    offset: UInt64, width: MmioAccessWidth, ordering: MmioOrdering
+  ) -> Result<UInt64, DriverError> {
+    state.withLock { state in
+      guard !state.removed else { return .failure(.deviceRemoved) }
+      state.accesses += 1
+      guard width == .u32, offset % 4 == 0, offset < byteCount else {
+        state.findings.append("load of \(width) at \(offset)")
+        return .failure(.invalidRequest("not in the area"))
+      }
+      return .success(UInt64(state.area[Int(offset / 4)]))
+    }
+  }
+
+  public func store(
+    offset: UInt64, width: MmioAccessWidth, value: UInt64, ordering: MmioOrdering
+  ) -> Result<Void, DriverError> {
+    state.withLock { state in
+      guard !state.removed else { return .failure(.deviceRemoved) }
+      state.accesses += 1
+      guard width == .u32, offset % 4 == 0, offset < byteCount else {
+        state.findings.append("store of \(width) at \(offset)")
+        return .failure(.invalidRequest("not in the area"))
+      }
+      if state.area[1] & 1 == 0 {
+        state.findings.append("store at \(offset) while the platform holds the area")
+      }
+      state.area[Int(offset / 4)] = UInt32(truncatingIfNeeded: value)
+      return .success(())
+    }
+  }
+
+  // MARK: The doorbell
+
+  public func ring() -> Result<Void, DriverError> {
+    state.withLock { state in
+      guard !state.removed else { return .failure(.deviceRemoved) }
+      guard state.area[1] & 1 == 0, state.pending == nil else {
+        state.findings.append("doorbell with no command in the area")
+        return .success(())
+      }
+      let length = Int(state.area[5])
+      var parameters: [UInt32]?
+      if length >= 4, length % 4 == 0, length - 4 <= (state.area.count - 7) * 4 {
+        parameters = Array(state.area[7..<(7 + (length - 4) / 4)])
+      } else {
+        state.findings.append("command of length \(length)")
+      }
+      let header = state.area[6]
+      if header >> 8 & 3 != 0 || header >> 28 != 0 {
+        state.findings.append("command with header \(header)")
+      }
+      var fault: SimulatedSCMIFault?
+      if !state.faults.isEmpty {
+        // A list's fault waits for a list.
+        let message = UInt8(header & 0xff)
+        let id = UInt8(header >> 10 & 0xff)
+        let isList =
+          message == 0x4 && (id == SCMIProtocolID.clock || id == SCMIProtocolID.voltage)
+        if state.faults[0] != .endlessList || isList {
+          fault = state.faults.removeFirst()
+          if case .busy(let times) = fault, times > 1 {
+            state.faults.insert(.busy(times - 1), at: 0)
+          }
+        }
+      }
+      var due = state.nanoseconds &+ state.configuration.answerNanoseconds
+      if case .late(let nanoseconds) = fault { due = state.nanoseconds &+ nanoseconds }
+      state.pending = Command(
+        header: header, parameters: parameters,
+        interrupt: state.area[4] & 1 != 0 && state.configuration.hasInterrupt, due: due,
+        fault: fault)
+      Self.finish(&state)
+      return .success(())
+    }
+  }
+
+  /// Answers the command in flight when its time has come.
+  private static func finish(_ state: inout State) {
+    guard let command = state.pending, command.fault != .silent,
+      state.nanoseconds >= command.due
+    else { return }
+    state.pending = nil
+    let id = UInt8(command.header >> 10 & 0xff)
+    let message = UInt8(command.header & 0xff)
+    state.commands.append((id, message))
+    var answer: [UInt32]
+    if let parameters = command.parameters {
+      switch command.fault {
+      case .busy?: answer = [status(-6)]
+      case .status(let code)?: answer = [status(code)]
+      default:
+        answer = run(
+          &state.configuration, room: state.area.count - 7, findings: &state.findings, id,
+          message, parameters, endless: command.fault == .endlessList)
+      }
+    } else {
+      answer = [status(-10)]
+    }
+    let room = state.area.count - 7
+    if answer.count > room {
+      state.findings.append("the model's answer does not fit the area")
+      answer = [status(-10)]
+    }
+    var length = UInt32(4 + 4 * answer.count)
+    var header = command.header
+    var flags: UInt32 = 1
+    switch command.fault {
+    case .length(let other)?: length = other
+    case .otherHeader?: header ^= 1 << 18
+    case .channelError?: flags |= 2
+    default: break
+    }
+    state.area[5] = length
+    state.area[6] = header
+    for (index, value) in answer.enumerated() { state.area[7 + index] = value }
+    state.area[1] = flags
+    if command.interrupt {
+      state.interruptAsserted = true
+      state.interrupts += 1
+    }
+  }
+
+  private static func status(_ code: Int32) -> UInt32 { UInt32(bitPattern: code) }
+
+  /// A name as the sixteen characters of an answer: cut to fifteen.
+  private static func shortName(_ name: String) -> [UInt32] { words(name, count: 4) }
+  private static func words(_ name: String, count: Int) -> [UInt32] {
+    var values = [UInt32](repeating: 0, count: count)
+    for (index, byte) in name.utf8.prefix(count * 4 - 1).enumerated() {
+      values[index / 4] |= UInt32(byte) << UInt32(8 * (index % 4))
+    }
+    return values
+  }
+
+  private static func listed(_ configuration: SimulatedSCMIConfiguration) -> [UInt8] {
+    var protocols = configuration.otherProtocols
+    if !configuration.domains.isEmpty { protocols.append(SCMIProtocolID.powerDomain) }
+    if !configuration.clocks.isEmpty { protocols.append(SCMIProtocolID.clock) }
+    if !configuration.resets.isEmpty { protocols.append(SCMIProtocolID.reset) }
+    if !configuration.regulators.isEmpty { protocols.append(SCMIProtocolID.voltage) }
+    return protocols
+  }
+
+  /// One piece of a list starting at `skip`, `width` values an entry.
+  private static func piece(
+    room: Int, perAnswer: Int?, _ entries: [[UInt32]], isRange: Bool, skip: Int, endless: Bool
+  ) -> [UInt32] {
+    guard skip <= entries.count else { return [status(-2)] }
+    let width = entries.first?.count ?? 1
+    let fits = (room - 2) / width
+    var count = min(entries.count - skip, fits, perAnswer ?? fits)
+    if isRange { count = entries.count - skip }
+    var remaining = entries.count - skip - count
+    if endless {
+      count = 0
+      remaining = 1
+    }
+    let flags = UInt32(count) | (isRange ? 1 << 12 : 0) | UInt32(remaining) << 16
+    return [0, flags] + entries[skip..<(skip + count)].flatMap { $0 }
+  }
+
+  /// Runs one command. Nothing here copies the lists of resources: a
+  /// command costs the model the same however many there are.
+  private static func run(
+    _ configuration: inout SimulatedSCMIConfiguration, room: Int, findings: inout [String],
+    _ id: UInt8, _ message: UInt8, _ parameters: [UInt32], endless: Bool
+  ) -> [UInt32] {
+    let perAnswer = configuration.entriesPerAnswer
+    func expects(_ count: Int) -> Bool {
+      if parameters.count != count {
+        findings.append(
+          "command \(message) of protocol \(id) with \(parameters.count) parameters")
+      }
+      return parameters.count == count
+    }
+    guard listed(configuration).contains(id) || id == SCMIProtocolID.base,
+      !configuration.brokenProtocols.contains(id)
+    else { return [status(-1)] }
+
+    switch (id, message) {
+    case (SCMIProtocolID.base, 0x0):
+      return expects(0) ? [0, configuration.baseVersion] : [status(-10)]
+    case (SCMIProtocolID.base, 0x1):
+      return expects(0) ? [0, UInt32(listed(configuration).count) | 1 << 8] : [status(-10)]
+    case (SCMIProtocolID.base, 0x3):
+      return expects(0) ? [0] + shortName(configuration.vendor) : [status(-10)]
+    case (SCMIProtocolID.base, 0x4):
+      guard expects(0) else { return [status(-10)] }
+      return configuration.subVendor.map { [0] + shortName($0) } ?? [status(-1)]
+    case (SCMIProtocolID.base, 0x5):
+      guard expects(0) else { return [status(-10)] }
+      return configuration.implementationVersion.map { [0, $0] } ?? [status(-1)]
+    case (SCMIProtocolID.base, 0x6):
+      guard expects(1) else { return [status(-10)] }
+      let all = listed(configuration)
+      let skip = Int(parameters[0])
+      guard skip <= all.count else { return [status(-2)] }
+      let fits = (room - 2) * 4
+      let count = min(all.count - skip, fits, configuration.protocolsPerAnswer ?? fits)
+      var values = [UInt32](repeating: 0, count: (count + 3) / 4)
+      for index in 0..<count {
+        values[index / 4] |= UInt32(all[skip + index]) << UInt32(8 * (index % 4))
+      }
+      return [0, UInt32(count)] + values
+
+    case (SCMIProtocolID.clock, 0x0):
+      return expects(0) ? [0, configuration.clockVersion] : [status(-10)]
+    case (SCMIProtocolID.clock, 0x1):
+      return expects(0) ? [0, UInt32(configuration.clocks.count)] : [status(-10)]
+    case (SCMIProtocolID.clock, 0x3), (SCMIProtocolID.clock, 0x4), (SCMIProtocolID.clock, 0x6),
+      (SCMIProtocolID.clock, 0x8):
+      guard expects(message == 0x4 ? 2 : 1) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      let clock = configuration.clocks[Int(parameters[0])]
+      guard !clock.denied else { return [status(-3)] }
+      let major = configuration.clockVersion >> 16
+      switch message {
+      case 0x3:
+        let long = clock.name.utf8.count > 15 && major >= 2
+        return [0, (clock.enabled ? 1 : 0) | (long ? 1 << 29 : 0)] + shortName(clock.name)
+          + (major >= 2 ? [0] : [])
+      case 0x4:
+        switch clock.rates {
+        case .discrete(let rates):
+          return piece(
+            room: room, perAnswer: perAnswer,
+            rates.map { [UInt32(truncatingIfNeeded: $0), UInt32($0 >> 32)] },
+            isRange: false, skip: Int(parameters[1]), endless: endless)
+        case .range(let lowest, let highest, let step):
+          return piece(
+            room: room, perAnswer: perAnswer,
+            [lowest, highest, step].map { [UInt32(truncatingIfNeeded: $0), UInt32($0 >> 32)] },
+            isRange: true, skip: Int(parameters[1]), endless: endless)
+        }
+      case 0x6: return [0, UInt32(truncatingIfNeeded: clock.hertz), UInt32(clock.hertz >> 32)]
+      default:
+        guard major >= 2 else { return [status(-1)] }
+        return [0, 0] + words(clock.name, count: 16)
+      }
+    case (SCMIProtocolID.clock, 0x5):
+      guard expects(4) else { return [status(-10)] }
+      guard parameters[1] < configuration.clocks.count else { return [status(-4)] }
+      let index = Int(parameters[1])
+      let clock = configuration.clocks[index]
+      guard !clock.denied else { return [status(-3)] }
+      guard parameters[0] & 1 == 0 else { return [status(-1)] }  // No delayed answers.
+      let wanted = UInt64(parameters[2]) | UInt64(parameters[3]) << 32
+      guard let hertz = rounded(wanted, clock.rates, mode: parameters[0] >> 2 & 3) else {
+        return [status(-2)]
+      }
+      configuration.clocks[index].hertz = hertz
+      configuration.clocks[index].history.append("\(hertz) Hz")
+      return [0]
+    case (SCMIProtocolID.clock, 0x7):
+      let major = configuration.clockVersion >> 16
+      guard expects(major >= 3 ? 3 : 2) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      guard !configuration.clocks[index].denied else { return [status(-3)] }
+      let wanted = parameters[1] & 3
+      guard wanted <= 1 else { return [status(-2)] }
+      configuration.clocks[index].enabled = wanted == 1
+      configuration.clocks[index].history.append(wanted == 1 ? "on" : "off")
+      return [0]
+
+    case (SCMIProtocolID.voltage, 0x0):
+      return expects(0) ? [0, configuration.voltageVersion] : [status(-10)]
+    case (SCMIProtocolID.voltage, 0x1):
+      return expects(0) ? [0, UInt32(configuration.regulators.count)] : [status(-10)]
+    case (SCMIProtocolID.voltage, 0x3...0x9):
+      let counts: [UInt8: Int] = [0x3: 1, 0x4: 2, 0x5: 2, 0x6: 1, 0x7: 3, 0x8: 1, 0x9: 1]
+      guard expects(counts[message]!) else { return [status(-10)] }
+      guard parameters[0] < configuration.regulators.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let regulator = configuration.regulators[index]
+      let major = configuration.voltageVersion >> 16
+      switch message {
+      case 0x3:
+        let long = regulator.name.utf8.count > 15 && major >= 2
+        return [0, long ? 1 << 30 : 0] + shortName(regulator.name)
+      case 0x4:
+        func word(_ level: Int64) -> [UInt32] { [UInt32(bitPattern: Int32(clamping: level))] }
+        switch regulator.levels {
+        case .discrete(let levels):
+          return piece(
+            room: room, perAnswer: perAnswer, levels.map(word), isRange: false,
+            skip: Int(parameters[1]), endless: endless)
+        case .range(let lowest, let highest, let step):
+          return piece(
+            room: room, perAnswer: perAnswer, [lowest, highest, step].map(word), isRange: true,
+            skip: Int(parameters[1]),
+            endless: endless)
+        }
+      case 0x5:
+        let mode = parameters[1] & 0xf
+        guard mode == 0 || mode == 7 else { return [status(-2)] }
+        configuration.regulators[index].enabled = mode == 7
+        configuration.regulators[index].history.append(mode == 7 ? "on" : "off")
+        return [0]
+      case 0x6: return [0, regulator.enabled ? 7 : 0]
+      case 0x7:
+        let level = Int64(Int32(bitPattern: parameters[2]))
+        let reachable: Bool
+        switch regulator.levels {
+        case .discrete(let levels): reachable = levels.contains(level)
+        case .range(let lowest, let highest, let step):
+          reachable =
+            level >= lowest && level <= highest && (step == 0 || (level - lowest) % step == 0)
+        }
+        guard reachable else { return [status(-2)] }
+        configuration.regulators[index].microvolts = level
+        configuration.regulators[index].history.append("\(level) uV")
+        return [0]
+      case 0x8: return [0, UInt32(bitPattern: Int32(clamping: regulator.microvolts))]
+      default:
+        guard major >= 2 else { return [status(-1)] }
+        return [0, 0] + words(regulator.name, count: 16)
+      }
+
+    case (SCMIProtocolID.reset, 0x0):
+      return expects(0) ? [0, configuration.resetVersion] : [status(-10)]
+    case (SCMIProtocolID.reset, 0x1):
+      return expects(0) ? [0, UInt32(configuration.resets.count)] : [status(-10)]
+    case (SCMIProtocolID.reset, 0x3), (SCMIProtocolID.reset, 0x4), (SCMIProtocolID.reset, 0x6):
+      guard expects(message == 0x4 ? 3 : 1) else { return [status(-10)] }
+      guard parameters[0] < configuration.resets.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let reset = configuration.resets[index]
+      let major = configuration.resetVersion >> 16
+      switch message {
+      case 0x3:
+        let long = reset.name.utf8.count > 15 && major >= 3
+        return [0, long ? 1 << 29 : 0, reset.latencyMicroseconds ?? 0xffff_ffff]
+          + shortName(reset.name)
+      case 0x4:
+        guard parameters[1] & 4 == 0 else { return [status(-1)] }  // No delayed answers.
+        guard parameters[2] == 0 else { return [status(-2)] }
+        if parameters[1] & 1 != 0 {
+          configuration.resets[index].pulses += 1
+          configuration.resets[index].asserted = false
+          configuration.resets[index].history.append("pulse")
+        } else {
+          let asserted = parameters[1] & 2 != 0
+          configuration.resets[index].asserted = asserted
+          configuration.resets[index].history.append(asserted ? "assert" : "release")
+        }
+        return [0]
+      default:
+        guard major >= 3 else { return [status(-1)] }
+        return [0, 0] + words(reset.name, count: 16)
+      }
+
+    case (SCMIProtocolID.powerDomain, 0x0):
+      return expects(0) ? [0, configuration.powerVersion] : [status(-10)]
+    case (SCMIProtocolID.powerDomain, 0x1):
+      return expects(0) ? [0, UInt32(configuration.domains.count), 0, 0, 0] : [status(-10)]
+    case (SCMIProtocolID.powerDomain, 0x3), (SCMIProtocolID.powerDomain, 0x5),
+      (SCMIProtocolID.powerDomain, 0x8):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.domains.count else { return [status(-4)] }
+      let domain = configuration.domains[Int(parameters[0])]
+      let major = configuration.powerVersion >> 16
+      switch message {
+      case 0x3:
+        let long = domain.name.utf8.count > 15 && major >= 3
+        return [0, (domain.synchronous ? 1 << 29 : 1 << 30) | (long ? 1 << 27 : 0)]
+          + shortName(domain.name)
+      case 0x5: return [0, domain.state]
+      default:
+        guard major >= 3 else { return [status(-1)] }
+        return [0, 0] + words(domain.name, count: 16)
+      }
+    case (SCMIProtocolID.powerDomain, 0x4):
+      guard expects(3) else { return [status(-10)] }
+      guard parameters[1] < configuration.domains.count else { return [status(-4)] }
+      let index = Int(parameters[1])
+      let wantsDelayed = parameters[0] & 1 != 0
+      guard configuration.domains[index].synchronous, !wantsDelayed else { return [status(-1)] }
+      guard parameters[2] == 0 || parameters[2] == 1 << 30 else { return [status(-2)] }
+      configuration.domains[index].state = parameters[2]
+      configuration.domains[index].history.append(parameters[2] == 0 ? "on" : "off")
+      return [0]
+    default:
+      return [status(-1)]
+    }
+  }
+
+  /// The rate a clock takes when asked for `wanted`.
+  private static func rounded(_ wanted: UInt64, _ rates: ClockRates, mode: UInt32) -> UInt64? {
+    let below: UInt64?
+    let above: UInt64?
+    switch rates {
+    case .discrete(let rates):
+      below = rates.last { $0 <= wanted }
+      above = rates.first { $0 >= wanted }
+    case .range(let lowest, let highest, let step):
+      guard step > 0 else { return wanted == lowest ? lowest : nil }
+      below = wanted < lowest ? nil : min(lowest + (wanted - lowest) / step * step, highest)
+      if wanted > highest {
+        above = nil
+      } else if wanted <= lowest {
+        above = lowest
+      } else {
+        let up = lowest + (wanted - lowest + step - 1) / step * step
+        above = up <= highest ? up : nil
+      }
+    }
+    switch mode {
+    case 0: return below
+    case 1: return above
+    case 2:
+      guard let below else { return above }
+      guard let above else { return below }
+      return wanted - below <= above - wanted ? below : above
+    default: return nil
+    }
+  }
+}

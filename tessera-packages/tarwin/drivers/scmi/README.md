@@ -1,0 +1,72 @@
+# SCMI
+
+The platform service families of the power plane (DeviceKit.md 14.3) and
+the driver of Arm's System Control and Management Interface, the firmware
+interface through which ARM SoCs give an operating system its clocks,
+supplies, resets and power domains. A device whose clock, supply, reset or
+domain firmware names by a number on the SCMI node gets it through these
+families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
+
+- `PlatformServices` is the families: `Clock` (`ClockController`),
+  `Regulator` (`RegulatorController`), `Reset` (`ResetController`) and
+  `PowerDomain` (`PowerDomainController`). A controller's driver registers
+  one implementation per family on its node, and each resource is a number
+  on that controller. The manager is the only client.
+- `SCMIChannel` is one channel to the platform over the shared memory
+  transport: a command is written into the area, the area is handed over,
+  the doorbell is rung, and the answer is read when the platform hands the
+  area back. It waits on the platform's completion interrupt when there is
+  one and polls otherwise; every wait is bounded. An answer has to be the
+  answer to the command sent (its header, a length inside the area). A
+  busy platform is asked again a few times. After a command the platform
+  never answered, nothing is written until the platform gives the area
+  back, so a late answer is never taken for another command's and a
+  command is never written over one the platform still holds.
+- `SCMIPlatform` is the protocols: base (what the platform is and which
+  protocols it has), clock, voltage domain, reset domain and power domain,
+  in the versions of SCMI 1.0 to 3.2. An operation on a resource is one
+  or two commands whatever the number of resources. What a resource is
+  (its name, long names included, its rates or levels, which may come in
+  several answers) is asked when first wanted and kept. Statuses become
+  `DriverError`s: not supported is `unsupported`; not found, denied and
+  bad parameters are `invalidRequest`; the rest is `hardware`.
+- `SCMIDriver` is the DeviceKit `Driver`: it matches `arm,scmi` and
+  `arm,scmi-smc`, asks the platform what it is, registers a family for
+  each of the four protocols the platform has, refuses commands while
+  suspended (the platform keeps what it was asked) and ends the families
+  on stop and removal. `SCMIEnvironment` is what it needs from the
+  driver's process: the area, the doorbell (`SCMIDoorbell`: a mailbox, or
+  a call into firmware), the interrupt and time.
+- `SCMISimulation` is a model of a platform at the level of the channel:
+  the area, the doorbell, the interrupt, time, and a platform with
+  resources behind them, with faults to inject (busy, silent, late,
+  malformed answers) and an oracle (`findings`: the area written while
+  the platform holds it, a doorbell with no command, a malformed
+  command).
+
+## Evidence
+
+`tests/SCMITests` runs the driver on the model: `FamilyTests` the four
+families, with a seeded run of every operation checked against what the
+test keeps; `DriverTests` the lifecycle and the channel against a platform
+that misbehaves; `ScaleTests` what each operation costs the platform, the
+same with 2 and with 60,000 resources of each kind (counts asserted, times
+printed).
+
+    swift test --filter SCMITests
+
+No emulator available here implements SCMI, so the model is written from
+the specification (Arm DEN 0056) and nothing holds it to a real platform.
+
+## Not here
+
+- Delayed responses and notifications, which need the platform's own
+  channel to the agent: commands are the synchronous ones, and a power
+  domain the platform only changes after answering is `unsupported`.
+- The other protocols (performance, sensors, system power, pin control,
+  powercap), other transports (virtio, OP-TEE, ACPI PCC), per-protocol
+  channels, and a clock's parents and duty cycle.
+- A conformer of `SCMIEnvironment`, and the manager code that maps a
+  device's `clocks`, `resets`, `power-domains` and supply properties onto
+  these families: the driver runtime does not exist yet.
+- Real hardware: nothing has run against a real SCMI platform.

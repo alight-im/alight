@@ -5,28 +5,66 @@ public enum TimerArmResult: Equatable {
   case armed, invalidArgument, invalidHandle, wrongType, denied, notEntitled, limit
 }
 
+/// The clock a timer object's deadlines are read on (Tarwin §17.1), with the
+/// values of `Timer.create`'s clock word. Monotonic stops while the system
+/// sleeps; Boot counts the sleep.
+public enum TimerClock: UInt64 {
+  case monotonic = 0
+  case boot = 1
+}
+
+/// One index per heap, held inline: the table never allocates.
+struct TimerHeapWords {
+  var w0 = -1, w1 = -1, w2 = -1, w3 = -1, w4 = -1
+  subscript(_ heap: Int) -> Int {
+    get {
+      switch heap {
+      case 0: return w0
+      case 1: return w1
+      case 2: return w2
+      case 3: return w3
+      default: return w4
+      }
+    }
+    set {
+      switch heap {
+      case 0: w0 = newValue
+      case 1: w1 = newValue
+      case 2: w2 = newValue
+      case 3: w3 = newValue
+      default: w4 = newValue
+      }
+    }
+  }
+}
+
 public struct TimerSlot {
   fileprivate var object: UInt64 = 0
   fileprivate var port: UInt64 = 0
   fileprivate var operation: PortOperation?
+  /// The clock of the object, fixed when it is registered. `next` and
+  /// `latest` are instants on it.
+  fileprivate var clock = TimerClock.monotonic
+  /// The current arming is a wake source (§17.2 rule 2).
+  fileprivate var wake = false
   fileprivate var next: UInt64 = 0
   /// End of the coalescing window, saturating at the end of time. A timer may
-  /// fire at any instant in [next, latest]; the timer-wheel program index is
-  /// ordered by this field rather than by the exact deadline.
+  /// fire at any instant in [next, latest]; programming is ordered by this
+  /// field rather than by the exact deadline.
   fileprivate var latest: UInt64 = 0
   fileprivate var slack: UInt64 = 0
   fileprivate var period: UInt64 = 0
   fileprivate var counted: UInt64 = 0
   /// Bucket heads live in every slot, including free ones; the object chains
-  /// link only registered timer objects. The first heapCount slots also use
-  /// deadlineHeapEntry as the fixed embedded heap array, independently of
-  /// whether the object registration in the same physical slot is armed.
+  /// link only registered timer objects.
   fileprivate var objectHead = -1, objectPrev = -1, objectNext = -1
   fileprivate var freeNext = -1
-  fileprivate var deadlineHeapEntry = -1, deadlineIndex = -1
-  /// Parallel fixed array metadata for the window-end heap. The first
-  /// heapCount physical slots carry both heap arrays in independent fields.
-  fileprivate var latestHeapEntry = -1, latestIndex = -1
+  /// Storage of the heaps: for each heap, the first `count` physical slots
+  /// hold its array in this field, whatever object occupies the slot.
+  fileprivate var heapEntry = TimerHeapWords()
+  /// Where this slot's armed timer sits in the heaps it is in, by role
+  /// (exact deadline, window end, wake window end); -1 when in none.
+  fileprivate var exactPosition = -1, windowPosition = -1, wakePosition = -1
   fileprivate var fireDeferredNext = -1
   public init() {}
   public var armed: Bool { operation != nil }
@@ -36,15 +74,31 @@ public struct TimerSlot {
 /// never in user-reachable memory. Completions are reserved in the destination
 /// port at arm time, so a fire never needs space and a cancellation never
 /// discards a packet. Exact-object chains make registration and cancellation
-/// independent of unrelated timer objects, and the embedded deadline heap
-/// makes a not-yet-due fire tick independent of unrelated armings. The clock
-/// infrastructure calls fireDue after each tick; callbacks enqueue work and
-/// never re-enter the table or the ports.
+/// independent of unrelated timer objects, and the embedded heaps make a
+/// not-yet-due fire tick independent of unrelated armings.
+///
+/// A timer is on the clock its object was created with. The table is driven
+/// with Monotonic instants and keeps the time the system has slept, which is
+/// the difference between the two clocks (§17.1), so a Boot timer whose
+/// deadline passed during a sleep is due at the first turn after it. The
+/// kernel calls `systemSlept(for:)` on resume and `fireDue` at the instant
+/// `nextDeadline` names. Before a sleep it reads `nextWakeBoot` for its wake
+/// alarm and refuses the sleep while `monotonicWakeSources` is nonzero.
+/// Callbacks enqueue work and never re-enter the table or the ports.
 public struct TimerTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<TimerSlot>
   private var freeHead = -1
-  private var heapCount = 0
+  /// Heaps 0 and 1 order the armed Monotonic timers by exact deadline and by
+  /// window end, 2 and 3 the armed Boot timers the same way, 4 the armed
+  /// Boot wake sources by window end.
+  private var heapCounts = TimerHeapWords(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0)
   public private(set) var count = 0
+  /// Total time the system has slept: Boot minus Monotonic.
+  public private(set) var slept: UInt64 = 0
+  /// Armed wake sources on the Monotonic clock. Sleep cannot carry one
+  /// across its deadline, because its clock stops for exactly the sleep, so
+  /// the kernel does not enter system sleep while there is one (TS-088).
+  public private(set) var monotonicWakeSources = 0
 
   public init(storage: UnsafeMutableBufferPointer<TimerSlot>) {
     slots = storage
@@ -92,208 +146,189 @@ public struct TimerTable: ~Copyable {
     return nil
   }
 
-  private func deadline(of index: Int) -> UInt64 { slots[index].next }
+  private static let wakeHeap = 4
 
-  private func deadlineBefore(_ left: Int, _ right: Int) -> Bool {
-    deadline(of: left) < deadline(of: right)
+  private static func exactHeap(_ clock: TimerClock) -> Int { clock == .monotonic ? 0 : 2 }
+  private static func windowHeap(_ clock: TimerClock) -> Int { clock == .monotonic ? 1 : 3 }
+
+  private func key(_ heap: Int, _ element: Int) -> UInt64 {
+    heap == 0 || heap == 2 ? slots[element].next : slots[element].latest
   }
 
-  private mutating func swapDeadlineEntries(_ left: Int, _ right: Int) {
-    let leftElement = slots[left].deadlineHeapEntry
-    let rightElement = slots[right].deadlineHeapEntry
-    slots[left].deadlineHeapEntry = rightElement
-    slots[right].deadlineHeapEntry = leftElement
-    if rightElement >= 0 { slots[rightElement].deadlineIndex = left }
-    if leftElement >= 0 { slots[leftElement].deadlineIndex = right }
+  private func position(_ heap: Int, of element: Int) -> Int {
+    switch heap {
+    case 0, 2: return slots[element].exactPosition
+    case 1, 3: return slots[element].windowPosition
+    default: return slots[element].wakePosition
+    }
   }
 
-  private mutating func siftDeadlineUp(_ start: Int) {
+  private mutating func place(_ heap: Int, _ element: Int, at position: Int) {
+    slots[position].heapEntry[heap] = element
+    switch heap {
+    case 0, 2: slots[element].exactPosition = position
+    case 1, 3: slots[element].windowPosition = position
+    default: slots[element].wakePosition = position
+    }
+  }
+
+  private mutating func siftUp(_ heap: Int, _ start: Int) {
+    let element = slots[start].heapEntry[heap]
+    let value = key(heap, element)
     var child = start
     while child > 0 {
       let parent = (child - 1) / 2
-      let childElement = slots[child].deadlineHeapEntry
-      let parentElement = slots[parent].deadlineHeapEntry
-      guard childElement >= 0, parentElement >= 0,
-        deadlineBefore(childElement, parentElement)
-      else { return }
-      swapDeadlineEntries(child, parent)
+      let above = slots[parent].heapEntry[heap]
+      guard value < key(heap, above) else { break }
+      place(heap, above, at: child)
       child = parent
     }
+    place(heap, element, at: child)
   }
 
-  private mutating func siftDeadlineDown(_ start: Int) {
+  private mutating func siftDown(_ heap: Int, _ start: Int) {
+    let count = heapCounts[heap]
+    let element = slots[start].heapEntry[heap]
+    let value = key(heap, element)
     var parent = start
     while true {
-      let left = parent * 2 + 1
-      let right = left + 1
-      var smallest = parent
-      let parentElement = slots[parent].deadlineHeapEntry
-      if left < heapCount {
-        let leftElement = slots[left].deadlineHeapEntry
-        if parentElement >= 0, leftElement >= 0, deadlineBefore(leftElement, parentElement) {
-          smallest = left
+      var child = parent * 2 + 1
+      guard child < count else { break }
+      var below = slots[child].heapEntry[heap]
+      if child + 1 < count {
+        let other = slots[child + 1].heapEntry[heap]
+        if key(heap, other) < key(heap, below) {
+          child += 1
+          below = other
         }
       }
-      let smallestElement = slots[smallest].deadlineHeapEntry
-      if right < heapCount {
-        let rightElement = slots[right].deadlineHeapEntry
-        if smallestElement >= 0, rightElement >= 0, deadlineBefore(rightElement, smallestElement) {
-          smallest = right
-        }
-      }
-      guard smallest != parent else { return }
-      swapDeadlineEntries(parent, smallest)
-      parent = smallest
+      guard key(heap, below) < value else { break }
+      place(heap, below, at: parent)
+      parent = child
     }
+    place(heap, element, at: parent)
   }
 
-  private func latest(of index: Int) -> UInt64 { slots[index].latest }
-
-  private func latestBefore(_ left: Int, _ right: Int) -> Bool {
-    latest(of: left) < latest(of: right)
+  private mutating func push(_ heap: Int, _ element: Int) {
+    let end = heapCounts[heap]
+    precondition(end < slots.count, "timer heap exceeds its fixed object table")
+    heapCounts[heap] = end + 1
+    place(heap, element, at: end)
+    siftUp(heap, end)
   }
 
-  private mutating func swapLatestEntries(_ left: Int, _ right: Int) {
-    let leftElement = slots[left].latestHeapEntry
-    let rightElement = slots[right].latestHeapEntry
-    slots[left].latestHeapEntry = rightElement
-    slots[right].latestHeapEntry = leftElement
-    if rightElement >= 0 { slots[rightElement].latestIndex = left }
-    if leftElement >= 0 { slots[leftElement].latestIndex = right }
-  }
-
-  private mutating func siftLatestUp(_ start: Int) {
-    var child = start
-    while child > 0 {
-      let parent = (child - 1) / 2
-      let childElement = slots[child].latestHeapEntry
-      let parentElement = slots[parent].latestHeapEntry
-      guard childElement >= 0, parentElement >= 0,
-        latestBefore(childElement, parentElement)
-      else { return }
-      swapLatestEntries(child, parent)
-      child = parent
+  private mutating func pop(_ heap: Int, _ element: Int) {
+    let at = position(heap, of: element)
+    let last = heapCounts[heap] - 1
+    precondition(at >= 0 && at <= last, "timer heap and arming state disagree")
+    heapCounts[heap] = last
+    let moved = slots[last].heapEntry[heap]
+    slots[last].heapEntry[heap] = -1
+    switch heap {
+    case 0, 2: slots[element].exactPosition = -1
+    case 1, 3: slots[element].windowPosition = -1
+    default: slots[element].wakePosition = -1
     }
+    guard at != last else { return }
+    place(heap, moved, at: at)
+    siftUp(heap, at)
+    siftDown(heap, position(heap, of: moved))
   }
 
-  private mutating func siftLatestDown(_ start: Int) {
-    var parent = start
-    while true {
-      let left = parent * 2 + 1
-      let right = left + 1
-      var smallest = parent
-      let parentElement = slots[parent].latestHeapEntry
-      if left < heapCount {
-        let leftElement = slots[left].latestHeapEntry
-        if parentElement >= 0, leftElement >= 0, latestBefore(leftElement, parentElement) {
-          smallest = left
-        }
-      }
-      let smallestElement = slots[smallest].latestHeapEntry
-      if right < heapCount {
-        let rightElement = slots[right].latestHeapEntry
-        if smallestElement >= 0, rightElement >= 0, latestBefore(rightElement, smallestElement) {
-          smallest = right
-        }
-      }
-      guard smallest != parent else { return }
-      swapLatestEntries(parent, smallest)
-      parent = smallest
-    }
+  /// Put an armed timer into the heaps of its clock and, when it is a wake
+  /// source, among the wake sources.
+  private mutating func enqueue(_ index: Int) {
+    let clock = slots[index].clock
+    push(Self.exactHeap(clock), index)
+    push(Self.windowHeap(clock), index)
+    guard slots[index].wake else { return }
+    if clock == .boot { push(Self.wakeHeap, index) } else { monotonicWakeSources += 1 }
   }
 
-  private mutating func insertDeadline(_ index: Int) {
-    precondition(heapCount < slots.count, "timer heap exceeds its fixed object table")
-    let position = heapCount
-    heapCount += 1
-    slots[position].deadlineHeapEntry = index
-    slots[index].deadlineIndex = position
-    slots[position].latestHeapEntry = index
-    slots[index].latestIndex = position
-    siftDeadlineUp(position)
-    siftLatestUp(position)
+  /// Take an armed timer out of everything `enqueue` put it in. The slot's
+  /// clock and wake mark must be what they were then.
+  private mutating func dequeue(_ index: Int) {
+    guard slots[index].exactPosition >= 0 else { return }
+    let clock = slots[index].clock
+    pop(Self.exactHeap(clock), index)
+    pop(Self.windowHeap(clock), index)
+    guard slots[index].wake else { return }
+    if clock == .boot { pop(Self.wakeHeap, index) } else { monotonicWakeSources -= 1 }
   }
 
-  /// Remove one armed timer from both heaps. The two arrays always cover the
-  /// same elements: exact deadlines for delivery order and window ends for
-  /// coalesced programming.
-  private mutating func removeDeadline(_ index: Int) {
-    let position = slots[index].deadlineIndex
-    let latestPosition = slots[index].latestIndex
-    guard position >= 0, position < heapCount,
-      latestPosition >= 0, latestPosition < heapCount
-    else { return }
-    let last = heapCount - 1
-    heapCount -= 1
-    if position != last {
-      let moved = slots[last].deadlineHeapEntry
-      slots[position].deadlineHeapEntry = moved
-      if moved >= 0 { slots[moved].deadlineIndex = position }
-      if moved >= 0, position < heapCount {
-        if deadline(of: moved) < deadline(of: index) { siftDeadlineUp(position) }
-        else { siftDeadlineDown(position) }
-      }
-    }
-    if latestPosition != last {
-      let moved = slots[last].latestHeapEntry
-      slots[latestPosition].latestHeapEntry = moved
-      if moved >= 0 { slots[moved].latestIndex = latestPosition }
-      if moved >= 0, latestPosition < heapCount {
-        if latest(of: moved) < latest(of: index) { siftLatestUp(latestPosition) }
-        else { siftLatestDown(latestPosition) }
-      }
-    }
-    slots[last].deadlineHeapEntry = -1
-    slots[last].latestHeapEntry = -1
-    slots[index].deadlineIndex = -1
-    slots[index].latestIndex = -1
+  private func top(_ heap: Int) -> Int? {
+    heapCounts[heap] == 0 ? nil : slots[0].heapEntry[heap]
   }
 
-  /// Earliest closing coalescing window. Timer-wheel programming uses this
-  /// instant: every timer whose window ended earlier has already become due,
-  /// while all exact-deadline work that can share this wakeup is visible to
-  /// fireDue through the parallel exact-deadline heap. With zero slack this is
-  /// exactly the earliest armed deadline.
+  /// The Monotonic instant at which the Boot clock reads `boot` if the
+  /// system stays awake; zero when it already has.
+  private func monotonic(forBoot boot: UInt64) -> UInt64 {
+    boot > slept ? boot - slept : 0
+  }
+
+  /// Earliest closing coalescing window over both clocks, as a Monotonic
+  /// instant. Timer programming uses this instant: every timer whose window
+  /// ended earlier has already become due, while all exact-deadline work
+  /// that can share this wakeup is visible to fireDue through the
+  /// exact-deadline heaps. With zero slack this is exactly the earliest
+  /// armed deadline.
   public var nextDeadline: UInt64? {
-    guard heapCount != 0 else { return nil }
-    let index = slots[0].latestHeapEntry
-    guard index >= 0, slots[index].operation != nil else { return nil }
+    var result: UInt64?
+    if let index = top(Self.windowHeap(.monotonic)) { result = slots[index].latest }
+    if let index = top(Self.windowHeap(.boot)) {
+      let instant = monotonic(forBoot: slots[index].latest)
+      result = result.map { min($0, instant) } ?? instant
+    }
+    return result
+  }
+
+  /// Earliest closing window among the armed Boot wake sources, as a Boot
+  /// instant: what the wake alarm of a system sleep is set to (§17.2 rule 2,
+  /// §26.2). Timers that are not wake sources are not in it, so a sleep
+  /// defers them. Nil when no timer object needs the system woken.
+  public var nextWakeBoot: UInt64? {
+    guard let index = top(Self.wakeHeap) else { return nil }
     return slots[index].latest
   }
 
-  /// Register a freshly minted timer object. False when the table is full.
-  public mutating func register(_ object: UInt64) -> Bool {
+  /// The system slept for `duration` and the Monotonic clock did not advance
+  /// through it. Called on resume, before the turn that fires what the sleep
+  /// made due.
+  public mutating func systemSlept(for duration: UInt64) {
+    slept = duration > .max - slept ? .max : slept + duration
+  }
+
+  /// Register a freshly minted timer object on its clock. False when the
+  /// table is full.
+  public mutating func register(_ object: UInt64, clock: TimerClock) -> Bool {
     guard object != 0, index(of: object) == nil else { return false }
     let i = freeHead
     guard i >= 0 else { return false }
     freeHead = slots[i].freeNext
     slots[i].freeNext = -1
     slots[i].object = object
+    slots[i].clock = clock
     linkObject(i, koid: object)
     count += 1
     return true
   }
 
-  /// Clear one registration while preserving bucket metadata and any embedded
-  /// heap-array storage owned by the same physical slot. Those indexes are
-  /// independent of the object payload occupying the slot.
+  /// Clear one registration while preserving bucket metadata and the
+  /// heap-array storage the same physical slot holds. Those are independent
+  /// of the object occupying the slot.
   private mutating func releaseRegistration(_ i: Int) {
     unlinkObject(i, koid: slots[i].object)
-    let heapEntry = slots[i].deadlineHeapEntry
-    let latestHeapEntry = slots[i].latestHeapEntry
     slots[i].object = 0
     slots[i].port = 0
     slots[i].operation = nil
+    slots[i].clock = .monotonic
+    slots[i].wake = false
     slots[i].next = 0
     slots[i].latest = 0
     slots[i].slack = 0
     slots[i].period = 0
     slots[i].counted = 0
-    slots[i].deadlineIndex = -1
-    slots[i].latestIndex = -1
     slots[i].fireDeferredNext = -1
-    slots[i].deadlineHeapEntry = i < heapCount ? heapEntry : -1
-    slots[i].latestHeapEntry = i < heapCount ? latestHeapEntry : -1
     slots[i].freeNext = freeHead
     freeHead = i
     count -= 1
@@ -314,8 +349,9 @@ public struct TimerTable: ~Copyable {
   /// operation as Cancelled through the port that issued it.
   private mutating func disarm(_ i: Int) -> (UInt64, PortOperation)? {
     guard let op = slots[i].operation else { return nil }
-    removeDeadline(i)
+    dequeue(i)
     slots[i].operation = nil
+    slots[i].wake = false
     slots[i].counted = 0
     return (slots[i].port, op)
   }
@@ -385,7 +421,8 @@ public struct TimerTable: ~Copyable {
     slots[i].slack = slack
     slots[i].period = period
     slots[i].counted = 0
-    insertDeadline(i)
+    slots[i].wake = wake
+    enqueue(i)
     return .armed
   }
 
@@ -433,7 +470,8 @@ public struct TimerTable: ~Copyable {
     slots[i].slack = slack
     slots[i].period = period
     slots[i].counted = 0
-    insertDeadline(i)
+    slots[i].wake = wake
+    enqueue(i)
     return .armed
   }
 
@@ -446,8 +484,10 @@ public struct TimerTable: ~Copyable {
     return true
   }
 
-  /// Fire due timers in deadline order. One-shot timers complete with
-  /// result0 = 1 and result1 = the actual fire instant. Periodic timers
+  /// Fire due timers in deadline order, at the Monotonic instant `now`. A
+  /// Boot timer is due when the Boot clock (`now` plus the time slept) has
+  /// reached its deadline. One-shot timers complete with result0 = 1 and
+  /// result1 = the actual fire instant on the timer's clock. Periodic timers
   /// publish one MORE packet per fire with the number of expirations since
   /// the packet the consumer last had a chance to read; while that packet
   /// stays unread the expirations keep counting instead of overwriting it.
@@ -457,32 +497,46 @@ public struct TimerTable: ~Copyable {
   /// possible when arithmetic saturates at the end of time) are reinserted
   /// after the turn, so each timer armed at entry is considered at most once.
   public mutating func fireDue<P: SignalPorts & ~Copyable>(_ now: UInt64, ports: inout P) {
-    var pending = heapCount
+    let bootNow = now > .max - slept ? UInt64.max : now + slept
+    var pendingMonotonic = heapCounts[Self.exactHeap(.monotonic)]
+    var pendingBoot = heapCounts[Self.exactHeap(.boot)]
     var deferredHead = -1
-    while pending != 0, heapCount != 0 {
-      let i = slots[0].deadlineHeapEntry
-      guard i >= 0, slots.indices.contains(i), slots[i].object != 0,
-        slots[i].operation != nil
+    while true {
+      var i = -1
+      var instant = now
+      if pendingMonotonic != 0, let head = top(Self.exactHeap(.monotonic)),
+        slots[head].next <= now
+      {
+        i = head
+      }
+      if pendingBoot != 0, let head = top(Self.exactHeap(.boot)), slots[head].next <= bootNow,
+        i < 0 || monotonic(forBoot: slots[head].next) < slots[i].next
+      {
+        i = head
+        instant = bootNow
+      }
+      guard i >= 0 else { break }
+      guard slots[i].object != 0, slots[i].operation != nil
       else { preconditionFailure("timer deadline heap and arming state disagree") }
-      guard slots[i].next <= now else { break }
-      pending -= 1
-      removeDeadline(i)
+      if slots[i].clock == .boot { pendingBoot -= 1 } else { pendingMonotonic -= 1 }
+      dequeue(i)
       let port = slots[i].port
       let op = slots[i].operation!
       if slots[i].period == 0 {
         slots[i].operation = nil
+        slots[i].wake = false
         slots[i].counted = 0
         let wake = ports.withPort(port) { $0.finish(op, at: now) {
           var packet = PortPacket()
           packet.result0 = 1
-          packet.result1 = now
+          packet.result1 = instant
           return packet
         } }
         if let wake, wake > 0 { ports.wake(port: port, count: wake) }
         continue
       }
       let period = slots[i].period
-      let elapsed = now - slots[i].next
+      let elapsed = instant - slots[i].next
       let expirations = elapsed / period + 1
       let (advanced, overflow) = period.multipliedReportingOverflow(by: expirations)
       let next = overflow || slots[i].next > .max - advanced ? UInt64.max : slots[i].next + advanced
@@ -491,7 +545,7 @@ public struct TimerTable: ~Copyable {
       slots[i].counted = slots[i].counted > .max - expirations ? .max : slots[i].counted + expirations
       var packet = PortPacket()
       packet.result0 = slots[i].counted
-      packet.result1 = now
+      packet.result1 = instant
       var wakeCount = 0
       let pulse = ports.withPort(port) { $0.more(op, at: now, packet) }
       var remainsArmed = true
@@ -501,15 +555,16 @@ public struct TimerTable: ~Copyable {
       case .inFlight, nil: break
       case .inactive:
         slots[i].operation = nil
+        slots[i].wake = false
         slots[i].counted = 0
         remainsArmed = false
       }
       if remainsArmed {
-        if slots[i].next <= now {
+        if slots[i].next <= instant {
           slots[i].fireDeferredNext = deferredHead
           deferredHead = i
         } else {
-          insertDeadline(i)
+          enqueue(i)
         }
       }
       if wakeCount > 0 { ports.wake(port: port, count: wakeCount) }
@@ -518,7 +573,7 @@ public struct TimerTable: ~Copyable {
       let i = deferredHead
       deferredHead = slots[i].fireDeferredNext
       slots[i].fireDeferredNext = -1
-      insertDeadline(i)
+      enqueue(i)
     }
   }
 }

@@ -34,8 +34,9 @@ public struct DeviceSlotRecord: ~Copyable {
   fileprivate var koid: UInt64 = 0
   fileprivate var work: UInt8 = 0
   fileprivate var workNext = -1
-  // Range objects of this slot not yet destroyed, and whether the destroyed
-  // slot waits for them before its storage is retired.
+  // Range, domain and DMA buffer objects of this slot not yet destroyed
+  // and retired, and whether the destroyed slot waits for them before its
+  // storage is retired.
   fileprivate var rangesAlive = 0
   fileprivate var parked = false
   @_semantics("tarwin.context.any")
@@ -122,7 +123,20 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   private let records: DeviceSlab<DeviceSlotRecord>
   private let headers: DeviceSlab<ObjectHeader>
   private let index: DeviceSlab<Int>
-  private let ranges: DeviceSlab<ObjectHeader>
+  // Nil in a space built without range storage: its slots list no ranges.
+  private let ranges: DeviceSlab<ObjectHeader>?
+  // DMA storage, all or none: one domain header per slot object, a fixed
+  // run of mapping entries per slot object, and one pool of buffer objects.
+  private let domains: DeviceSlab<ObjectHeader>?
+  // Under the device lock: each slot object's I/O address space; koid zero
+  // while the slot has none.
+  private let spaces: DeviceSlab<SlotDomain>?
+  private let entries: DeviceSlab<DomainEntry>?
+  private let buffers: DeviceSlab<ObjectHeader>?
+  private let bufferRecords: DeviceSlab<DmaBufferRecord>?
+  /// The DMA mappings one slot's domain can hold at once; zero in a space
+  /// built without DMA storage.
+  public let mappingsPerSlot: Int
 
   // The registry, hot-plug and configuration lock.
   private let plane = KernelSpinLock()
@@ -138,6 +152,19 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   private let graceTicket = Atomic<UInt64>(0)
   private let waiting = Atomic<Int>(0)
   private let graceCount = Atomic<Int>(0)
+  // The DmaBuffer pool's chains, linked through `DmaBufferRecord.next`.
+  private let bufferFree = Atomic<Int>(-1)
+  private let bufferWorkHead = Atomic<Int>(-1)
+  private let bufferWorkTail = Atomic<Int>(-1)
+  private let bufferRetiredHead = Atomic<Int>(-1)
+  private let bufferRetiredTail = Atomic<Int>(-1)
+  private let bufferGraceHead = Atomic<Int>(-1)
+  private let bufferGraceTail = Atomic<Int>(-1)
+  // Buffers on the work chain (counted in `pending` too), on the retired
+  // chain and in the grace batch (both counted in `retired` too).
+  private let bufferWork = Atomic<Int>(0)
+  private let bufferWaiting = Atomic<Int>(0)
+  private let bufferGraceCount = Atomic<Int>(0)
   // Read without the gate.
   private let live = Atomic<Int>(0)
   private let pending = Atomic<Int>(0)
@@ -145,8 +172,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
 
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it: `slotRecords` and `slotHeaders` hold one
-  /// element per slot object, `slotIndex` has a power-of-two count and
-  /// `rangeHeaders` holds `rangesPerSlot` elements per slot object. The
+  /// element per slot object and `slotIndex` has a power-of-two count. The
   /// registry, the resource directory, the koid source and the object space
   /// outlive this space, and the registry is used only through it.
   // Invariant: The caller's promise above, taken once. Every slab index
@@ -158,17 +184,119 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     registry: UnsafeMutablePointer<HardwareRegistry>,
     slotRecords: UnsafeMutableBufferPointer<DeviceSlotRecord>,
     slotHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    slotIndex: UnsafeMutableBufferPointer<Int>
+  ) {
+    unsafe self.init(
+      objects: objects, koids: koids, resources: resources, registry: registry,
+      slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
+      rangeHeaders: nil, dma: nil)
+  }
+
+  /// A space whose slots carry the `MmioRange` objects of their devices'
+  /// register regions (Tarwin §19.3): as above, and `rangeHeaders` holds
+  /// `rangesPerSlot` elements per slot object. The space built without
+  /// them gives every slot an empty range list.
+  // Invariant: As for the initializer above.
+  @_semantics("tarwin.context.any")
+  public init?(
+    objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
+    resources: UnsafePointer<ResourceDirectory>,
+    registry: UnsafeMutablePointer<HardwareRegistry>,
+    slotRecords: UnsafeMutableBufferPointer<DeviceSlotRecord>,
+    slotHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
     slotIndex: UnsafeMutableBufferPointer<Int>,
     rangeHeaders: UnsafeMutableBufferPointer<ObjectHeader>
   ) {
+    unsafe self.init(
+      objects: objects, koids: koids, resources: resources, registry: registry,
+      slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
+      rangeHeaders: rangeHeaders, dma: nil)
+  }
+
+  /// A space whose slots carry an `IommuDomain` and whose drivers can make
+  /// `DmaBuffer` objects (Tarwin §19.4). Besides the storage above:
+  /// `domainHeaders` and `domainStates` hold one element per slot object,
+  /// `domainEntries` an equal nonzero number of elements per slot object
+  /// (the mappings one domain can hold at once), and `bufferHeaders` and
+  /// `bufferRecords` one element per `DmaBuffer` object that can exist in
+  /// the machine.
+  // Invariant: As for the initializer above.
+  @_semantics("tarwin.context.any")
+  public init?(
+    objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
+    resources: UnsafePointer<ResourceDirectory>,
+    registry: UnsafeMutablePointer<HardwareRegistry>,
+    slotRecords: UnsafeMutableBufferPointer<DeviceSlotRecord>,
+    slotHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    slotIndex: UnsafeMutableBufferPointer<Int>,
+    rangeHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    domainHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    domainStates: UnsafeMutableBufferPointer<SlotDomain>,
+    domainEntries: UnsafeMutableBufferPointer<DomainEntry>,
+    bufferHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    bufferRecords: UnsafeMutableBufferPointer<DmaBufferRecord>
+  ) {
+    unsafe self.init(
+      objects: objects, koids: koids, resources: resources, registry: registry,
+      slotRecords: slotRecords, slotHeaders: slotHeaders, slotIndex: slotIndex,
+      rangeHeaders: rangeHeaders,
+      dma: (domainHeaders, domainStates, domainEntries, bufferHeaders, bufferRecords))
+  }
+
+  // Invariant: As for the public initializers, whose promises this takes.
+  @_semantics("tarwin.context.any")
+  private init?(
+    objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
+    resources: UnsafePointer<ResourceDirectory>,
+    registry: UnsafeMutablePointer<HardwareRegistry>,
+    slotRecords: UnsafeMutableBufferPointer<DeviceSlotRecord>,
+    slotHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
+    slotIndex: UnsafeMutableBufferPointer<Int>,
+    rangeHeaders: UnsafeMutableBufferPointer<ObjectHeader>?,
+    dma: (
+      UnsafeMutableBufferPointer<ObjectHeader>, UnsafeMutableBufferPointer<SlotDomain>,
+      UnsafeMutableBufferPointer<DomainEntry>,
+      UnsafeMutableBufferPointer<ObjectHeader>, UnsafeMutableBufferPointer<DmaBufferRecord>
+    )?
+  ) {
     guard let records = unsafe DeviceSlab(slotRecords),
       let headers = unsafe DeviceSlab(slotHeaders), let index = unsafe DeviceSlab(slotIndex),
-      let ranges = unsafe DeviceSlab(rangeHeaders),
-      headers.count == records.count, index.count & (index.count - 1) == 0,
-      ranges.count / Self.rangesPerSlot == records.count,
-      ranges.count % Self.rangesPerSlot == 0
+      headers.count == records.count, index.count & (index.count - 1) == 0
     else { return nil }
-    self.ranges = ranges
+    var rangeSlab: DeviceSlab<ObjectHeader>? = nil
+    if let rangeHeaders = unsafe rangeHeaders {
+      guard let ranges = unsafe DeviceSlab(rangeHeaders),
+        ranges.count / Self.rangesPerSlot == records.count,
+        ranges.count % Self.rangesPerSlot == 0
+      else { return nil }
+      rangeSlab = ranges
+    }
+    var domainSlab: DeviceSlab<ObjectHeader>? = nil
+    var spaceSlab: DeviceSlab<SlotDomain>? = nil
+    var entrySlab: DeviceSlab<DomainEntry>? = nil
+    var bufferSlab: DeviceSlab<ObjectHeader>? = nil
+    var bufferRecordSlab: DeviceSlab<DmaBufferRecord>? = nil
+    if let dma = unsafe dma {
+      guard let domains = unsafe DeviceSlab(dma.0), let spaces = unsafe DeviceSlab(dma.1),
+        let entries = unsafe DeviceSlab(dma.2),
+        let buffers = unsafe DeviceSlab(dma.3), let bufferRecords = unsafe DeviceSlab(dma.4),
+        domains.count == records.count, spaces.count == records.count,
+        entries.count % records.count == 0, bufferRecords.count == buffers.count
+      else { return nil }
+      domainSlab = domains
+      spaceSlab = spaces
+      entrySlab = entries
+      bufferSlab = buffers
+      bufferRecordSlab = bufferRecords
+    }
+    // Every refusal is above: nothing below fails.
+    ranges = rangeSlab
+    domains = domainSlab
+    spaces = spaceSlab
+    entries = entrySlab
+    buffers = bufferSlab
+    bufferRecords = bufferRecordSlab
+    mappingsPerSlot = entrySlab.map { $0.count / records.count } ?? 0
     unsafe self.objects = objects
     unsafe self.koids = koids
     unsafe self.resources = resources
@@ -182,6 +310,17 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     }
     freeHead.store(0, ordering: .relaxed)
     for bucket in 0..<index.count { index.initialize(bucket, to: -1) }
+    if let spaces = spaceSlab, let entries = entrySlab, let buffers = bufferSlab,
+      let bufferRecords = bufferRecordSlab
+    {
+      for slot in 0..<spaces.count { spaces.initialize(slot, to: Self.noDomain()) }
+      for entry in 0..<entries.count { entries.initialize(entry, to: .vacant) }
+      for buffer in 0..<buffers.count {
+        bufferRecords.initialize(buffer, to: DmaBufferRecord())
+        bufferRecords[buffer].next = buffer + 1 < buffers.count ? buffer + 1 : -1
+      }
+      bufferFree.store(0, ordering: .relaxed)
+    }
   }
 
   /// Slot objects that exist: created and not yet destroyed and revoked.
@@ -304,6 +443,25 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     _ authority: DeviceRootAuthority, node: UInt64, process: UInt64, ownerJob: UInt64,
     isolate: (_ group: UInt64, _ epoch: UInt64) -> Bool
   ) -> SlotCreation {
+    createSlot(
+      authority, node: node, process: process, ownerJob: ownerJob, isolate: isolate,
+      geometry: { _, _ in nil })
+  }
+
+  /// The same, for a machine with DMA: after `isolate` succeeds, `geometry`
+  /// answers the I/O address space of the domain it made, and the slot then
+  /// carries an `IommuDomain` object over it (Tarwin §19.4 rule 1). nil, an
+  /// address space that is not whole pages, or a space built without DMA
+  /// storage leaves the slot without a domain.
+  // Invariant: As above; a domain's entries are the run of the entry slab
+  // that belongs to the slot, which nothing else reaches while the slot is
+  // off the free chain.
+  @_semantics("tarwin.context.any")
+  public func createSlot(
+    _ authority: DeviceRootAuthority, node: UInt64, process: UInt64, ownerJob: UInt64,
+    isolate: (_ group: UInt64, _ epoch: UInt64) -> Bool,
+    geometry: (_ group: UInt64, _ epoch: UInt64) -> DmaDomainGeometry?
+  ) -> SlotCreation {
     let slot = takeFree()
     guard slot != -1 else { return .exhausted }
     guard
@@ -323,7 +481,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     // The range objects first: a slot is never assigned without them. A
     // header made for an assignment that is then refused was never
     // published, and its storage is simply written again.
-    let rangeCount = found.device.mmio.count
+    let rangeCount = ranges == nil ? 0 : found.device.mmio.count
     for range in 0..<rangeCount {
       guard
         let object = unsafe ObjectHeader(
@@ -334,10 +492,28 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         free(slot)
         return .exhausted
       }
-      ranges.initialize(slot * Self.rangesPerSlot + range, to: object)
+      ranges?.initialize(slot * Self.rangesPerSlot + range, to: object)
+    }
+    var space: DmaDomainGeometry? = nil
+    if let domains {
+      guard
+        let object = unsafe ObjectHeader(
+          source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.iommuDomain,
+          maximumRights: TarwinRights.manage)
+      else {
+        plane.unlock()
+        free(slot)
+        return .exhausted
+      }
+      domains.initialize(slot, to: object)
     }
     let lease = unsafe registry.pointee.assign(
-      deviceRoot: true, node: node, process: process, isolate: isolate)
+      deviceRoot: true, node: node, process: process,
+      isolate: { group, epoch in
+        guard isolate(group, epoch) else { return false }
+        space = geometry(group, epoch)
+        return true
+      })
     guard let lease else {
       plane.unlock()
       free(slot)
@@ -352,12 +528,29 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     records[slot].revoked = false
     records[slot].power = DevicePowerController(supported: found.device.powerStates)
     records[slot].reset = DeviceResetController()
+    var children = rangeCount
+    if let domains, let spaces, let entries {
+      if let space, space.aperture.valid(),
+        space.pageBytes != 0, space.pageBytes & (space.pageBytes - 1) == 0,
+        space.aperture.base & (space.pageBytes - 1) == 0,
+        space.aperture.length & (space.pageBytes - 1) == 0
+      {
+        unsafe spaces[slot] = SlotDomain(
+          group: lease.group, koid: domains[slot].koid, epoch: lease.epoch,
+          aperture: space.aperture, page: space.pageBytes,
+          storage: UnsafeMutableBufferPointer(
+            start: entries.address(slot * mappingsPerSlot), count: mappingsPerSlot))
+        children += 1
+      } else {
+        spaces[slot] = Self.noDomain()
+      }
+    }
     plane.unlock()
     let koid = headers[slot].koid
     gate.lock()
     records[slot].work = 0
     records[slot].koid = koid
-    records[slot].rangesAlive = rangeCount
+    records[slot].rangesAlive = children
     records[slot].parked = false
     let b = bucket(koid)
     records[slot].chain = index[b]
@@ -454,7 +647,9 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   private func inventory(_ header: UnsafePointer<ObjectHeader>) -> SlotMmioInventory? {
     guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)), !records[slot].revoked
     else { return nil }
-    let ranges = self.ranges
+    guard let ranges else {
+      return unsafe SlotMmioInventory(slot: header, lease: lease(slot), count: 0) { _ in header }
+    }
     return unsafe SlotMmioInventory(
       slot: header, lease: lease(slot), count: records[slot].rangeCount
     ) { unsafe UnsafePointer(ranges.address(slot * Self.rangesPerSlot + $0)) }
@@ -466,7 +661,7 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   // record read is the one the range was made with.
   @_semantics("tarwin.context.any")
   private func binding(_ header: UnsafePointer<ObjectHeader>) -> SlotMmioRangeBinding? {
-    guard let at = unsafe ranges.slot(of: UnsafeRawPointer(header)) else { return nil }
+    guard let at = unsafe ranges?.slot(of: UnsafeRawPointer(header)) else { return nil }
     let slot = at / Self.rangesPerSlot
     let aperture = at % Self.rangesPerSlot
     guard !records[slot].revoked, aperture < records[slot].rangeCount else { return nil }
@@ -510,6 +705,207 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     plane.lock()
     defer { plane.unlock() }
     return unsafe body(registry.pointee) { unsafe binding($0) }
+  }
+
+  // MARK: DMA
+
+  // A slot's domain while it has none: no group, no address space, no
+  // mapping storage.
+  @_semantics("tarwin.context.any")
+  private static func noDomain() -> SlotDomain {
+    unsafe SlotDomain(
+      group: 0, koid: 0, epoch: 0, aperture: DeviceRange(base: 0, length: 0), page: 0,
+      storage: UnsafeMutableBufferPointer(start: nil, count: 0))
+  }
+
+  // Caller holds the device lock and keeps the slot header alive.
+  // Invariant: The address is only located in the slab, never followed; the
+  // domain header of a live slot was initialised when the slot was made.
+  @_semantics("tarwin.context.any")
+  private func domainBinding(_ header: UnsafePointer<ObjectHeader>) -> SlotDomainBinding? {
+    guard let domains, let spaces,
+      let slot = unsafe headers.slot(of: UnsafeRawPointer(header)),
+      !records[slot].revoked, spaces[slot].koid != 0
+    else { return nil }
+    return unsafe SlotDomainBinding(
+      slot: header, domain: UnsafePointer(domains.address(slot)), lease: lease(slot),
+      backing: spaces[slot])
+  }
+
+  /// Run `body` under the device lock with the registry and the lookup of a
+  /// slot object's domain (`DeviceSlot.iommuDomain`, Tarwin §19.2). The
+  /// lookup answers nil for a header that is not one of the space's, for a
+  /// revoked slot and for a slot without a domain. The caller keeps the
+  /// slot header alive, and `body` must not reenter the space.
+  // Invariant: `registry` is the pinned registry, reached only under the
+  // device lock.
+  @_semantics("tarwin.context.any")
+  public func withDomainLookup<R>(
+    _ body: (borrowing HardwareRegistry, (UnsafePointer<ObjectHeader>) -> SlotDomainBinding?) -> R
+  ) -> R {
+    plane.lock()
+    defer { plane.unlock() }
+    return unsafe body(registry.pointee) { unsafe domainBinding($0) }
+  }
+
+  /// Run `body` under the device lock with the registry, for
+  /// `DmaBuffer.create` (Tarwin §19.4). Inside, `visitDomain` reaches the
+  /// domain a domain object names; `body` may also call `allocateBuffer`
+  /// and `destroy` and must not otherwise reenter the space. Holding the
+  /// device lock across the mapping orders it against the group's
+  /// revocation: a mapping is either made before the domain is sealed, and
+  /// retired with it, or refused.
+  // Invariant: `registry` is the pinned registry, reached only under the
+  // device lock.
+  @_semantics("tarwin.context.any")
+  public func withDomains<R>(_ body: (borrowing HardwareRegistry) -> R) -> R {
+    plane.lock()
+    defer { plane.unlock() }
+    return unsafe body(registry.pointee)
+  }
+
+  /// Inside `withDomains` only: run `body` on the slot object's index (for
+  /// `allocateBuffer`), the binding the domain was published under and the
+  /// domain itself. nil when the header is not one of the space's domains
+  /// or its slot was revoked. The caller holds a reference to the header.
+  // Invariant: The address is only located in the slab, never followed; a
+  // live domain object keeps its slot's storage from being reused. The
+  // caller holds the device lock, by the rule above.
+  @_semantics("tarwin.context.any")
+  public func visitDomain(
+    _ header: UnsafePointer<ObjectHeader>,
+    _ body: (Int, SlotDomainBinding, inout SlotDomain) -> CallResult
+  ) -> CallResult? {
+    guard let domains, let spaces, let slot = unsafe domains.slot(of: UnsafeRawPointer(header)),
+      !records[slot].revoked, spaces[slot].koid == domains[slot].koid,
+      let binding = unsafe SlotDomainBinding(
+        slot: UnsafePointer(headers.address(slot)), domain: header, lease: lease(slot),
+        backing: spaces[slot])
+    else { return nil }
+    return body(slot, binding, &spaces[slot])
+  }
+
+  /// A fresh `DmaBuffer` object for a mapping in the domain of slot object
+  /// `slot`, charged to `job`, with one reference the caller owns; nil when
+  /// the pool is empty. Call it only inside a `visitDomain` body, with
+  /// that visit's index. Constant work.
+  // Invariant: A buffer taken from the free chain is reached by nothing
+  // else; `koids` is the pinned source the initializer was promised.
+  @_semantics("tarwin.context.any")
+  public func allocateBuffer(slot: Int, job: UInt64) -> UnsafePointer<ObjectHeader>? {
+    guard let buffers, let bufferRecords else { return nil }
+    gate.lock()
+    let buffer = bufferFree.load(ordering: .relaxed)
+    guard buffer != -1 else {
+      gate.unlock()
+      return nil
+    }
+    bufferFree.store(bufferRecords[buffer].next, ordering: .relaxed)
+    gate.unlock()
+    guard
+      let object = unsafe ObjectHeader(
+        source: koids.pointee, ownerJob: job, kind: TarwinKind.dmaBuffer,
+        maximumRights: TarwinRights.manage)
+    else {
+      gate.lock()
+      bufferRecords[buffer].next = bufferFree.load(ordering: .relaxed)
+      bufferFree.store(buffer, ordering: .relaxed)
+      gate.unlock()
+      return nil
+    }
+    buffers.initialize(buffer, to: object)
+    gate.lock()
+    bufferRecords[buffer].owner = slot
+    bufferRecords[buffer].next = -1
+    records[slot].rangesAlive += 1
+    gate.unlock()
+    return unsafe UnsafePointer(buffers.address(buffer))
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private func enqueueBuffer(_ buffer: Int, _ bufferRecords: DeviceSlab<DmaBufferRecord>) {
+    bufferRecords[buffer].next = -1
+    let tail = bufferWorkTail.load(ordering: .relaxed)
+    if tail == -1 {
+      bufferWorkHead.store(buffer, ordering: .relaxed)
+    } else {
+      bufferRecords[tail].next = buffer
+    }
+    bufferWorkTail.store(buffer, ordering: .relaxed)
+    bufferWork.wrappingAdd(1, ordering: .relaxed)
+    pending.wrappingAdd(1, ordering: .relaxed)
+  }
+
+  // One closed DmaBuffer from the work chain: retire its mapping, if the
+  // domain still holds it, and then its storage. 1 when it finished, 0 when
+  // a step is unfinished and it went back on the chain, -1 when the chain
+  // was empty.
+  // Invariant: A buffer on the work chain was destroyed and not yet
+  // retired, so its header and its owner slot's domain are still in place.
+  @_semantics("tarwin.context.any")
+  private func settleBuffer<D: DeviceDmaHardware>(dma: UnsafeMutablePointer<D>) -> Int {
+    guard let buffers, let bufferRecords, let spaces else { return -1 }
+    gate.lock()
+    let buffer = bufferWorkHead.load(ordering: .relaxed)
+    if buffer != -1 {
+      let next = bufferRecords[buffer].next
+      bufferWorkHead.store(next, ordering: .relaxed)
+      if next == -1 { bufferWorkTail.store(-1, ordering: .relaxed) }
+      bufferWork.wrappingSubtract(1, ordering: .relaxed)
+      pending.wrappingSubtract(1, ordering: .relaxed)
+    }
+    let slot = buffer == -1 ? -1 : bufferRecords[buffer].owner
+    gate.unlock()
+    guard buffer != -1 else { return -1 }
+    plane.lock()
+    var gone = true
+    if spaces[slot].holds(buffer: buffers[buffer].koid) {
+      let lease = lease(slot)
+      let group = lease.group
+      let epoch = lease.epoch
+      // A domain being revoked retires the mapping itself; until it has,
+      // this refuses and the buffer waits.
+      gone = spaces[slot].retireBuffer(
+        buffers[buffer],
+        detach: { _, base, bytes in
+          unsafe dma.pointee.detach(group: group, epoch: epoch, base: base, bytes: bytes)
+        },
+        invalidate: { _, base, bytes in
+          unsafe dma.pointee.invalidateTranslations(
+            group: group, epoch: epoch, base: base, bytes: bytes)
+        },
+        drainAtcs: { _, base, bytes in
+          unsafe dma.pointee.invalidateDeviceCaches(
+            group: group, epoch: epoch, base: base, bytes: bytes)
+        },
+        drainWrites: { _, base, bytes in
+          unsafe dma.pointee.drainWrites(group: group, epoch: epoch, base: base, bytes: bytes)
+        },
+        recordUnmap: { base, bytes in
+          unsafe dma.pointee.recordDmaUnmap(lease: lease, iova: base, bytes: bytes)
+        },
+        releasePin: { unsafe dma.pointee.release(.memoryPin($0)) })
+    }
+    plane.unlock()
+    gate.lock()
+    if gone {
+      bufferRecords[buffer].next = -1
+      let tail = bufferRetiredTail.load(ordering: .relaxed)
+      if tail == -1 {
+        bufferRetiredHead.store(buffer, ordering: .relaxed)
+      } else {
+        bufferRecords[tail].next = buffer
+      }
+      bufferRetiredTail.store(buffer, ordering: .relaxed)
+      bufferWaiting.wrappingAdd(1, ordering: .relaxed)
+      retired.wrappingAdd(1, ordering: .relaxed)
+      childGone(slot)
+    } else {
+      enqueueBuffer(buffer, bufferRecords)
+    }
+    gate.unlock()
+    return gone ? 1 : 0
   }
 
   // Caller holds the gate: a dead, revoked slot with no range object left
@@ -560,21 +956,35 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
 
   /// The last reference to `header` has gone (the kernel's
   /// `CallMachine.destroy`). True when it was one of the space's objects, a
-  /// slot or one of a slot's register ranges.
+  /// slot, one of a slot's register ranges, a slot's domain or a DMA
+  /// buffer.
   /// Constant work under any lock; `settle` revokes and retires it.
   // Invariant: The address is only located in the slab, never followed.
   @_semantics("tarwin.context.any")
   public func destroy(_ header: UnsafePointer<ObjectHeader>) -> Bool {
-    if let range = unsafe ranges.slot(of: UnsafeRawPointer(header)) {
+    if let range = unsafe ranges?.slot(of: UnsafeRawPointer(header)) {
       // A range object's last reference went with a driver's handle, after
       // the space dropped its own at revocation.
       let slot = range / Self.rangesPerSlot
       gate.lock()
-      records[slot].rangesAlive -= 1
-      if records[slot].rangesAlive == 0, records[slot].parked {
-        records[slot].parked = false
-        retire(slot)
-      }
+      childGone(slot)
+      gate.unlock()
+      return true
+    }
+    if let slot = unsafe domains?.slot(of: UnsafeRawPointer(header)) {
+      // A domain object's last reference went with a driver's handle,
+      // after the space dropped its own at revocation.
+      gate.lock()
+      childGone(slot)
+      gate.unlock()
+      return true
+    }
+    if let buffers, let bufferRecords,
+      let buffer = unsafe buffers.slot(of: UnsafeRawPointer(header))
+    {
+      // The driver closed a DmaBuffer: `settle` retires its mapping.
+      gate.lock()
+      enqueueBuffer(buffer, bufferRecords)
       gate.unlock()
       return true
     }
@@ -583,6 +993,17 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     if records[slot].work & workDestroyed == 0 { enqueue(slot, workDead | workDestroyed) }
     gate.unlock()
     return true
+  }
+
+  // Caller holds the gate: one range, domain or buffer object of a slot is
+  // gone for good.
+  @_semantics("tarwin.context.any")
+  private func childGone(_ slot: Int) {
+    records[slot].rangesAlive -= 1
+    if records[slot].rangesAlive == 0, records[slot].parked {
+      records[slot].parked = false
+      retire(slot)
+    }
   }
 
   /// Carry out pending closes and destructions, attempting at most `limit`
@@ -604,11 +1025,41 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   public func settle<P: GroupTeardown & ~Copyable>(
     limit: Int, cpu: Int, teardown: inout P
   ) -> Int {
+    var none = NoDeviceDma()
+    return settle(limit: limit, cpu: cpu, teardown: &teardown, dma: &none)
+  }
+
+  /// The same, for a machine with DMA. `dma` retires the mappings of a
+  /// closed `DmaBuffer` and, when a group is revoked, of its whole domain:
+  /// `teardown.retireDma` then stops the group's requesters and drains what
+  /// they had in flight, after which every mapping is detached, invalidated
+  /// in the translation unit and in the devices' caches, waited out and
+  /// only then unpinned (Tarwin §19.4 rule 3), before the group is reset.
+  // Invariant: As above. The pointers to `teardown` and `dma` are used only
+  // inside the closures that made them, on this CPU.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func settle<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware>(
+    limit: Int, cpu: Int, teardown: inout P, dma: inout D
+  ) -> Int {
     var done = 0
     var attempts = 0
     // An object whose teardown cannot finish yet goes back on the chain, so
     // one call visits no more objects than were waiting when it began.
-    let limit = min(limit, pending.load(ordering: .acquiring))
+    // Closed buffers go first: a slot's revocation finds fewer mappings.
+    let waitingBuffers = min(limit, bufferWork.load(ordering: .acquiring))
+    while attempts < waitingBuffers {
+      attempts += 1
+      let outcome = unsafe objects.pointee.reclaimer.domain.withRead(slot: cpu) { () -> Int in
+        withUnsafeMutablePointer(to: &dma) { unsafe settleBuffer(dma: $0) }
+      }
+      guard outcome != -1 else { break }
+      done += outcome
+    }
+    let limit = min(
+      limit - attempts,
+      pending.load(ordering: .acquiring) - bufferWork.load(ordering: .acquiring))
+    attempts = 0
     while attempts < limit, pending.load(ordering: .acquiring) != 0 {
       attempts += 1
       let outcome = unsafe objects.pointee.reclaimer.domain.withRead(slot: cpu) { () -> Int in
@@ -627,13 +1078,25 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         guard slot != -1 else { return -1 }
         plane.lock()
         var dropped = 0
+        var domain = false
         if !records[slot].revoked {
           let lease = lease(slot)
-          if unsafe !registry.pointee.holds(lease)
-            || registry.pointee.revoke(lease, deviceRoot: true, provider: &teardown)
-          {
+          let over = withUnsafeMutablePointer(to: &dma) { dma in
+            // A group the registry tore down itself (its devices left the
+            // machine) has no requester left: only its mappings remain.
+            guard unsafe registry.pointee.holds(lease) else {
+              return unsafe revokeDomain(spaces, slot, lease, stopped: true, dma: dma)
+            }
+            return withUnsafeMutablePointer(to: &teardown) { teardown in
+              var steps = unsafe DomainTeardown(
+                teardown: teardown, dma: dma, spaces: spaces, slot: slot, lease: lease)
+              return unsafe registry.pointee.revoke(lease, deviceRoot: true, provider: &steps)
+            }
+          }
+          if over {
             records[slot].revoked = true
             dropped = records[slot].rangeCount
+            if let spaces { domain = spaces[slot].koid != 0 }
           }
         }
         let revoked = records[slot].revoked
@@ -642,10 +1105,14 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         // goes, once. One a driver's handle still names lives on, refusing
         // every use, until that handle is closed.
         var died = 0
-        for range in 0..<dropped
-        where ranges[slot * Self.rangesPerSlot + range].release() == .destroy {
-          died += 1
+        if let ranges {
+          for range in 0..<dropped
+          where ranges[slot * Self.rangesPerSlot + range].release() == .destroy {
+            died += 1
+          }
         }
+        // The same for its domain object, whose mappings are all retired.
+        if domain, let domains, domains[slot].release() == .destroy { died += 1 }
         guard revoked else {
           // Keep what was asked for and try the unfinished step again.
           gate.lock()
@@ -687,19 +1154,32 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   public func reclaim() -> Int {
     guard retired.load(ordering: .acquiring) != 0 else { return 0 }
     var freed = 0
+    var freedBuffers = 0
     gate.lock()
     let ticket = graceTicket.load(ordering: .relaxed)
     if ticket != 0, unsafe objects.pointee.reclaimer.domain.finishGracePeriod(ticket) {
-      records[graceTail.load(ordering: .relaxed)].next = freeHead.load(ordering: .relaxed)
-      freeHead.store(graceHead.load(ordering: .relaxed), ordering: .relaxed)
+      if graceHead.load(ordering: .relaxed) != -1 {
+        records[graceTail.load(ordering: .relaxed)].next = freeHead.load(ordering: .relaxed)
+        freeHead.store(graceHead.load(ordering: .relaxed), ordering: .relaxed)
+      }
       graceHead.store(-1, ordering: .relaxed)
       graceTail.store(-1, ordering: .relaxed)
       graceTicket.store(0, ordering: .relaxed)
       freed = graceCount.load(ordering: .relaxed)
       graceCount.store(0, ordering: .relaxed)
+      if let bufferRecords, bufferGraceHead.load(ordering: .relaxed) != -1 {
+        bufferRecords[bufferGraceTail.load(ordering: .relaxed)].next =
+          bufferFree.load(ordering: .relaxed)
+        bufferFree.store(bufferGraceHead.load(ordering: .relaxed), ordering: .relaxed)
+        bufferGraceHead.store(-1, ordering: .relaxed)
+        bufferGraceTail.store(-1, ordering: .relaxed)
+        freedBuffers = bufferGraceCount.load(ordering: .relaxed)
+        bufferGraceCount.store(0, ordering: .relaxed)
+      }
     }
     if graceTicket.load(ordering: .relaxed) == 0,
-      retiredHead.load(ordering: .relaxed) != -1,
+      retiredHead.load(ordering: .relaxed) != -1
+        || bufferRetiredHead.load(ordering: .relaxed) != -1,
       let next = unsafe objects.pointee.reclaimer.domain.beginGracePeriod()
     {
       graceHead.store(retiredHead.load(ordering: .relaxed), ordering: .relaxed)
@@ -709,9 +1189,89 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
       graceTicket.store(next, ordering: .relaxed)
       graceCount.store(waiting.load(ordering: .relaxed), ordering: .relaxed)
       waiting.store(0, ordering: .relaxed)
+      bufferGraceHead.store(bufferRetiredHead.load(ordering: .relaxed), ordering: .relaxed)
+      bufferGraceTail.store(bufferRetiredTail.load(ordering: .relaxed), ordering: .relaxed)
+      bufferRetiredHead.store(-1, ordering: .relaxed)
+      bufferRetiredTail.store(-1, ordering: .relaxed)
+      bufferGraceCount.store(bufferWaiting.load(ordering: .relaxed), ordering: .relaxed)
+      bufferWaiting.store(0, ordering: .relaxed)
     }
     gate.unlock()
-    if freed != 0 { retired.wrappingSubtract(freed, ordering: .relaxed) }
+    if freed + freedBuffers != 0 {
+      retired.wrappingSubtract(freed + freedBuffers, ordering: .relaxed)
+    }
     return freed
+  }
+}
+// Caller holds the device lock. Retire every mapping of a slot's domain
+// (Tarwin §19.4 rule 3, at teardown): seal it against new mappings, then,
+// once the group's requesters are stopped and drained, detach each
+// mapping, complete the unit's and the devices' invalidations, wait out
+// writes in flight and only then give its pin back. False while a step is
+// unfinished; what remains stays quarantined and is tried again.
+// Invariant: `dma` points at the caller's hardware for this call.
+@_semantics("tarwin.context.any")
+private func revokeDomain<D: DeviceDmaHardware>(
+  _ spaces: DeviceSlab<SlotDomain>?, _ slot: Int, _ lease: GroupLease, stopped: Bool,
+  dma: UnsafeMutablePointer<D>
+) -> Bool {
+  guard let spaces, spaces[slot].koid != 0 else { return stopped }
+  let group = lease.group
+  let epoch = lease.epoch
+  return spaces[slot].revokeAll(
+    group: group, epoch: epoch, requestersStoppedAndDrained: stopped,
+    detach: { _, base, bytes in
+      guard unsafe dma.pointee.detach(group: group, epoch: epoch, base: base, bytes: bytes)
+      else { return false }
+      unsafe dma.pointee.recordDmaUnmap(lease: lease, iova: base, bytes: bytes)
+      return true
+    },
+    invalidate: { _, base, bytes in
+      unsafe dma.pointee.invalidateTranslations(
+        group: group, epoch: epoch, base: base, bytes: bytes)
+    },
+    drainAtcs: { _, base, bytes in
+      unsafe dma.pointee.invalidateDeviceCaches(
+        group: group, epoch: epoch, base: base, bytes: bytes)
+    },
+    drainWrites: { _, base, bytes in
+      unsafe dma.pointee.drainWrites(group: group, epoch: epoch, base: base, bytes: bytes)
+    },
+    releaseReservation: { unsafe dma.pointee.release($0) },
+    retired: { _, _ in })
+}
+
+
+/// The registry's teardown steps for a group whose slot carries a domain:
+/// the composition's, with the domain's mappings retired between stopping
+/// the group's requesters and resetting it.
+// Invariant: Both pointers are the `settle` caller's values, used on its
+// CPU inside the closures that made them.
+@unsafe
+private struct DomainTeardown<P: GroupTeardown & ~Copyable, D: DeviceDmaHardware>: GroupTeardown {
+  let teardown: UnsafeMutablePointer<P>
+  let dma: UnsafeMutablePointer<D>
+  let spaces: DeviceSlab<SlotDomain>?
+  let slot: Int
+  let lease: GroupLease
+
+  @_semantics("tarwin.context.any")
+  mutating func maskInterrupts(group: UInt64) -> Bool {
+    unsafe teardown.pointee.maskInterrupts(group: group)
+  }
+  @_semantics("tarwin.context.any")
+  mutating func revokeMaps(group: UInt64) -> Bool {
+    unsafe teardown.pointee.revokeMaps(group: group)
+  }
+  @_semantics("tarwin.context.any")
+  mutating func retireDma(group: UInt64) -> Bool {
+    // Seal the domain before asking whether the requesters are quiet, so
+    // no mapping is made behind the answer.
+    unsafe revokeDomain(
+      spaces, slot, lease, stopped: teardown.pointee.retireDma(group: group), dma: dma)
+  }
+  @_semantics("tarwin.context.any")
+  mutating func reset(group: UInt64) -> Bool {
+    unsafe teardown.pointee.reset(group: group)
   }
 }
