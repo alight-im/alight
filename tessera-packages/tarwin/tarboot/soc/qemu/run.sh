@@ -17,6 +17,7 @@
 # and change them between runs through tpm_offline in common.sh).
 #
 # TARBOOT_DEVELOPER_MODE=1 has the chain declare developer mode.
+# TARBOOT_RECOVERY_KEY=1 has it declare the recovery key combination held.
 #
 # The machine runs, across any restarts tarboot asks for, until the kernel
 # powers it off, tarboot stops, or <seconds> pass. Prints the serial console.
@@ -100,6 +101,7 @@ serve_tpm
 $chain tree "$work/virt.dtb" "$work/soc.dtb" "$arch" \
   tarwin,verified-boot=flag tarwin,iommu-covers-all=flag \
   ${TARBOOT_DEVELOPER_MODE:+tarwin,developer-mode=flag} \
+  ${TARBOOT_RECOVERY_KEY:+tarwin,recovery-key=flag} \
   tarwin,devicetree-specification=cells:0,4 \
   tarwin,boot-storage=cells:1,1,4,64,0 \
   tarwin,utc=u64:"$utc" \

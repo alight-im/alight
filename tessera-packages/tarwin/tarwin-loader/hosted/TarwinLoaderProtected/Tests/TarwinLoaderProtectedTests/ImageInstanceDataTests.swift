@@ -30,10 +30,14 @@ final class ImageDataWorld {
     ImagePageProtection([.present, .read, .write]).rawValue,
   ]
 
-  init(processes: Int = 4, objectSlots: Int = 6, frames: Int = 16, records: Bool = false) throws {
-    code = try CodeImageFixture(data: true, records: records)
+  init(
+    processes: Int = 4, objectSlots: Int = 6, frames: Int = 16, records: Bool = false,
+    tls: Bool = false, pagesPerObject: Int = 4
+  ) throws {
+    code = try CodeImageFixture(data: true, records: records, tls: tls)
     world = try ImageMemoryWorld(
-      storage: code.pristine, processes: processes, objectSlots: objectSlots, frames: frames)
+      storage: code.pristine, processes: processes, objectSlots: objectSlots, frames: frames,
+      pagesPerObject: pagesPerObject)
     state.initialize(to: ImageDataState())
     staging.initializeMemory(as: UInt8.self, repeating: 0)
   }

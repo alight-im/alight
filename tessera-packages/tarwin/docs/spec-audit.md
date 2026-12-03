@@ -1460,7 +1460,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §6.2 rule 3, read at 2453: recovery by key combination, failed-boot
   counter or request `tarboot/Sources/Tarboot/FirmwareInput.swift` and
   `UEFIKernelBoot.swift:291` (Ctrl-R, `isTarbootRecoveryKey`,
-  `FirmwareInput.swift:15`); leaving boot services
+  `FirmwareInput.swift:15`); on a SoC chain the chain's
+  `tarwin,recovery-key` declaration (`SoCChainEvidence.swift`,
+  `tarboot/soc/Boot.swift`, BO-078; `soc/qemu/slots.sh` "recovery key
+  held"); leaving boot services
   `tarboot/Sources/Tarboot/FirmwareExit.swift`. No shell exists in
   `tarboot`.
 - §6.6: entropy fields `tarwin-boot/Sources/TarwinBoot/BootInfo.swift:16`.
@@ -1713,11 +1716,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`UEFIKernelBoot.swift:293`, Ctrl-R, BO-016; `chooseSlot`,
     `tarwin-boot/Sources/TarwinBoot/Slots.swift:23`, which returns
     recovery when neither slot has an attempt left; the request byte of
-    the slot state, BO-036). **Gap:** the raw payload passes
-    `recoveryRequested: false` (`tarboot/soc/Boot.swift:236`) and reads
-    no input: on a SoC chain a key combination selects nothing, and no
-    decision says what stands for one there. Recovery by counter and
-    by request work on that path (`soc/qemu/slots.sh`).
+    the slot state, BO-036). The raw payload: counter and request
+    the same way, and the key combination as the chain's
+    `tarwin,recovery-key` declaration (BO-078, `SoCChainEvidence.swift`,
+    `tarboot/soc/Boot.swift`), each exercised by `soc/qemu/slots.sh`.
+    **Gap:** the payload reads no input itself, and no chain for a
+    real device exists that reads its keys and makes the declaration;
+    the QEMU harness makes it.
   - §6.3 ("kernel options allowed by the image's signature"; Appendix
     A.1 offset 200, "only options the boot set's signature allows").
     The parser takes the allowance as two arguments, a mask of options
@@ -2066,9 +2071,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     "lays out static TLS (TVISA.md section 19.2)": `StaticTLSLayout`
     (`StaticTLSLayout.swift:15`), `reserveInitialImageTLS` and
     `reserveLateImageTLS` (`ImageTLSReservation.swift:48`, `:97`),
-    `initializeTLSBlock` (`TLSTemplate.swift:86`). **Gap:** none has a
-    caller, and no thread-creation path of any kernel builds a TLS
-    block from an image's template.
+    `initializeTLSBlock` (`TLSTemplate.swift:86`). The binders take an
+    image's reservation, and `ProcessMainThreadArea.make`
+    (`loader-memory/Sources/TarwinLoaderMemory/MainThreadArea.swift`,
+    LD-140) builds a new process's main-thread control block and
+    static TLS area over the memory manager from the layout and the
+    process's relocated templates (hosted tests
+    `MainThreadAreaTests`, both block directions). **Gap:** no kernel
+    composition calls it (no `ProcessLaunchMachine` conformer uses
+    the loader), and nothing copies a later image's template into the
+    surplus of threads that already exist (TVISA.md section 19.2).
     "and then makes relocated data read-only": `planImageLoadProtections`
     is called by `TarwinLoaderKernel` and `TarwinLoaderMemory`
     (`ImageInstanceLoad.swift`, step 5 of its order), which stand as
