@@ -5,12 +5,23 @@ import Foundation
 //
 //   tarwin-boot-e2e evaluate <architecture> <configuration> <console capture> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-entry <architecture> <configuration> <outcome> [<ledger>] [--record]
+//   tarwin-boot-e2e tarboot <architecture> <configuration> <build outcome> <console capture|-> <kernel stage> [<ledger>] [--record]
+//   tarwin-boot-e2e tarboot-state <console capture>
+//   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
+//   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
+//   tarwin-boot-e2e counter <monitor socket>
+//   tarwin-boot-e2e end-machine <monitor socket>
 //   tarwin-boot-e2e benchmark [<megabytes>]
 //
 // `evaluate` reads the firmware console capture of one QEMU boot, prints where
 // the section 6 chain stopped and, given a ledger, compares it with the
 // recorded boundary. `kernel-entry` does the same for the outcome of the
-// signed kernel entry, which `run.sh` establishes. Both exit 0 when they agree (or the boot was recorded
+// signed kernel entry, which `run.sh` establishes. `tarboot` evaluates a boot
+// through one of tarboot's own images from its console and the stage the
+// kernel published (`kernel-stage` reads that out of the running machine);
+// `staged-kernel` a composed kernel entered directly. A kernel stage is
+// `none`, `physical`, `virtual`, `established` or the published word in
+// hexadecimal. All exit 0 when they agree (or the boot was recorded
 // with `--record`), 1 when they differ and 2 when it could not run.
 
 func fail(_ message: String) -> Never {
@@ -109,6 +120,75 @@ func kernelEntry(_ arguments: [String]) -> Never {
   settle(outcome.chainResult, for: key, ledger: positional[3], record: record)
 }
 
+/// The kernel stage an argument names; `.some(nil)` for `none`.
+func stageArgument(_ text: String) -> KernelStage?? {
+  switch text {
+  case "none", "unreadable": return .some(nil)
+  case "physical": return .physical
+  case "virtual": return .virtual
+  case "established": return .established
+  default:
+    guard let word = UInt64(text, radix: 16), let stage = KernelStage(word: word) else { return nil }
+    return stage
+  }
+}
+
+func tarboot(_ arguments: [String]) -> Never {
+  let leftMemory = arguments.contains("--left-memory")
+  let (positional, record) = split(arguments.filter { $0 != "--left-memory" })
+  guard positional.count == 5 || positional.count == 6,
+    let architecture = Architecture(rawValue: positional[0]),
+    let build = BuildOutcome(rawValue: positional[2]), let stage = stageArgument(positional[4])
+  else {
+    fail(
+      "usage: tarboot <aarch64|x64|rv64> <configuration> <"
+        + BuildOutcome.allCases.map(\.rawValue).joined(separator: "|")
+        + "> <console|-> <kernel stage> [<ledger>] [--record] [--left-memory]")
+  }
+  let key = BoundaryLedger.Key(architecture: architecture, configuration: positional[1])
+  var console = TarbootConsole()
+  if positional[3] != "-" {
+    guard let capture = FileManager.default.contents(atPath: positional[3]) else {
+      fail("cannot read console capture " + positional[3])
+    }
+    console = TarbootConsole(console: capture)
+    for code in console.diagnostics { print("  TARWIN-B" + String(format: "%04d", code)) }
+    if let refusal = console.refusal { print("  tarboot: " + refusal) }
+  }
+  let result = console.chainResult(build: build, stage: stage, leftMemory: leftMemory)
+  print(key.architecture.rawValue + " " + key.configuration + ": " + describe(result))
+  guard positional.count == 6 else { exit(0) }
+  settle(result, for: key, ledger: positional[5], record: record)
+}
+
+/// What a tarboot console shows so far, for a runner deciding whether to keep
+/// waiting: `running`, `refused` or `installed`.
+func tarbootState(_ arguments: [String]) -> Never {
+  guard arguments.count == 1 else { fail("usage: tarboot-state <console capture>") }
+  let console = TarbootConsole(console: FileManager.default.contents(atPath: arguments[0]) ?? Data())
+  print(console.kernelInstalled ? "installed" : console.finished ? "refused" : "running")
+  exit(0)
+}
+
+func stagedKernel(_ arguments: [String]) -> Never {
+  let (positional, record) = split(arguments)
+  guard positional.count == 5 || positional.count == 6,
+    let architecture = Architecture(rawValue: positional[0]),
+    let build = BuildOutcome(rawValue: positional[2]), let stage = stageArgument(positional[3]),
+    let exceptions = Int(positional[4]), exceptions >= 0
+  else {
+    fail(
+      "usage: staged-kernel <aarch64|x64|rv64> <configuration> <"
+        + BuildOutcome.allCases.map(\.rawValue).joined(separator: "|")
+        + "> <kernel stage> <exceptions> [<ledger>] [--record]")
+  }
+  let key = BoundaryLedger.Key(architecture: architecture, configuration: positional[1])
+  let result = stagedKernelResult(build: build, stage: stage, exceptions: exceptions)
+  print(key.architecture.rawValue + " " + key.configuration + ": " + describe(result))
+  guard positional.count == 6 else { exit(0) }
+  settle(result, for: key, ledger: positional[5], record: record)
+}
+
 /// Reading a console capture is one pass over its bytes: the time per byte
 /// does not grow with the capture. Measures two sizes and reports both rates.
 func benchmark(_ arguments: [String]) -> Never {
@@ -144,6 +224,46 @@ func benchmark(_ arguments: [String]) -> Never {
     exit(1)
   }
   print("rate holds as the capture doubles")
+
+  // A tarboot console is read the same way, a line at a time.
+  func measure(_ what: String, _ sizes: [Int], _ body: (Int) -> Void) {
+    var rates: [Double] = []
+    for size in sizes {
+      let clock = ContinuousClock()
+      let elapsed = clock.measure { body(size) }
+      let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+      let rate = Double(size) / seconds
+      rates.append(rate)
+      print("\(what), \(size) MiB: \(String(format: "%.4f", seconds)) s, \(String(format: "%.0f", rate)) MiB/s")
+    }
+    if rates[1] < rates[0] / 2 {
+      print("FAIL: \(what) rate fell as the input doubled")
+      exit(1)
+    }
+  }
+  let consoles = [megabytes / 2, megabytes].map { capture($0 << 20) }
+  var next = 0
+  measure("tarboot console", [megabytes / 2, megabytes]) { _ in
+    let console = TarbootConsole(console: consoles[next])
+    next += 1
+    if console.started { print("FAIL: firmware chatter read as tarboot's start"); exit(1) }
+  }
+  // The stage word is found by one read per page: the cost is the page
+  // count of the span, far below reading it. Spans of 256 MiB and more,
+  // with the word in the last page.
+  let pages = [megabytes * 8, megabytes * 16]
+  measure("kernel stage word", pages) { size in
+    let bytes = size << 20
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+    defer { memory.deallocate() }
+    memory.initializeMemory(as: UInt8.self, repeating: 0)
+    memory.storeBytes(
+      of: (KernelStage.mark | 3).littleEndian,
+      toByteOffset: bytes - KernelStage.pageGranule + KernelStage.wordOffsetInPage, as: UInt64.self)
+    guard let found = KernelStage.find(inPages: UnsafeRawBufferPointer(memory)),
+      found.stage == .established
+    else { print("FAIL: the stage word was not found"); exit(1) }
+  }
   exit(0)
 }
 
@@ -151,6 +271,12 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 switch arguments.first {
 case "evaluate": evaluate(Array(arguments.dropFirst()))
 case "kernel-entry": kernelEntry(Array(arguments.dropFirst()))
+case "tarboot": tarboot(Array(arguments.dropFirst()))
+case "tarboot-state": tarbootState(Array(arguments.dropFirst()))
+case "staged-kernel": stagedKernel(Array(arguments.dropFirst()))
+case "kernel-stage": kernelStage(Array(arguments.dropFirst()))
+case "counter": programCounter(Array(arguments.dropFirst()))
+case "end-machine": endMachine(Array(arguments.dropFirst()))
 case "benchmark": benchmark(Array(arguments.dropFirst()))
-default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|benchmark …")
+default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|staged-kernel|kernel-stage|counter|end-machine|benchmark …")
 }

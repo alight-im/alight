@@ -9,6 +9,10 @@ records the exact stage each boot stops at.
     ./run.sh --record        # rewrite boundaries.tsv from what the boots did
     ./run.sh --keep x64      # keep the work directory (console captures, logs)
 
+`TARWIN_E2E_SECONDS` bounds one boot (default 120) and
+`TARWIN_E2E_KERNEL_SECONDS` how long the composed kernel is given to publish
+its last stage (default 20).
+
 `run.sh` fails when a boot stops anywhere other than its recorded boundary:
 earlier is a regression, later means the record is out of date and is
 rewritten with `--record` in the same request as the change that moved it.
@@ -36,8 +40,40 @@ For each architecture `run.sh`:
    (configuration `signed-w0`, `tarboot/tests/FirmwareProbe`), the only image
    in the tree that authenticates a boot set in the guest and enters the
    kernel. Its runner compares the kernel's self-test result on the display.
-5. **Evaluates** (`tarwin-boot-e2e`): reads the console capture, places the
-   boot on the stage ladder below and compares it with `boundaries.tsv`.
+5. **Composes the kernel** (`compose-kernel.sh`) with the tree's own
+   composition, `tessera/build/tarwin-kernel/build-kernel.sh`: every kernel
+   package compiled as Embedded Swift in the kernel profile and linked into
+   one Tarwin kernel image. Packages that do not compile in the kernel profile
+   are left out (`TARWIN_KERNEL_PARTIAL=1`), and the boots of that image carry
+   `kernel-composition-partial`. A module whose compile ended in a compiler
+   crash or without a diagnostic is not counted as left out: the composition
+   is run again, and `run.sh` stops without a verdict if the compiler still
+   fails.
+6. **Enters the composed kernel directly** (configuration `staged-kernel`, all
+   three architectures) with the composition's own check, `boot-check.sh`:
+   the image is staged as tarboot hands it over and entered under QEMU; the
+   check reads the stage word the kernel publishes in its boot record
+   (physical, virtual, established) and the exceptions it took.
+7. **Boots the composed kernel through tarboot** (aarch64; tarboot has no x64
+   or rv64 image yet). `assemble-kernel-boot-set.sh` signs the composed kernel
+   and the other members of a complete boot set (init, DeviceKit manager,
+   LibTessera, the NVMe driver, `boot.json`, the system image root) under a
+   fresh disposable identity and packs them with `tarboot-set`. Two chains run
+   it, each with tarboot's own runner:
+   - `soc-chain`: tarboot's raw payload (`tarboot/soc`), the SoC chain of
+     section 6.2 after a ROM and a first stage that its runner plays.
+   - `tarboot-uefi`: tarboot's UEFI application (`tarboot/uefi`) under EDK II,
+     with an NVMe system disk and a TPM.
+   tarboot announces each step on the console and refuses with a section 35
+   code (`TARWIN-Bnnnn`). After it installs the kernel it prints nothing more,
+   so `observed-qemu.sh` stands in for the runner's QEMU and gives the
+   machine a monitor socket; `tarwin-boot-e2e kernel-stage` stops the
+   machine, translates the program counter to a physical address, saves the
+   memory around it and finds the kernel's stage word there (all of memory if
+   not), then lets it run or ends it.
+8. **Evaluates** (`tarwin-boot-e2e`): reads the console capture or the
+   observed stage, places the boot on the stage ladder below and compares it
+   with `boundaries.tsv`.
 
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,
@@ -59,6 +95,7 @@ misses.
 | `kernel-placement` | 6.2 step 5 |
 | `firmware-exit` | 6.2 step 7 |
 | `kernel-entry` | 6.6 |
+| `kernel-bootstrap` | 7.6, 13.14: running at the randomized virtual base on the kernel's own tables, trap vectors installed (stage word `established`) |
 | `kernel-core` | 6.1: boot-critical drivers, memory, scheduler |
 | `early-processes` | 6.1: init, DeviceKit manager, boot-device drivers |
 | `system-image` | 6.1: the TRFS system image is mounted |
@@ -84,24 +121,50 @@ table, the display and a boot seed, and loads slot A's boot set and signature
   minimum is 6.4.
 
 No EDK II release reports UEFI 2.9, so on QEMU this boundary is the
-firmware's, not a missing subsystem. Past it the tree has a second boundary:
-tarboot is a library, and no image calls `enterMeasuredKernelOnUEFI`. The
-guest here ends at `firmware-admission` and reports `chain-ends` if a
-firmware ever passes.
+firmware's, not a missing subsystem. The guest here ends at
+`firmware-admission` and reports `chain-ends` if a firmware ever passes.
 
-**Signed kernel entry (`signed-w0`):**
+**tarboot's UEFI application (`tarboot-uefi`):** on aarch64 it stops at the
+same place by its own verdict. EDK II starts the application from the NVMe
+disk, it prints `tarboot`, then `TARWIN-B0004` and `Secure Boot state is
+unreadable`, and returns to the firmware: reached `boot-services`, stopped
+before `firmware-admission` (`mandatory-hardware-missing`). x64 and rv64 have
+no application (`no-kernel-entry-path`).
 
-- aarch64: `boot-image-unbuildable`. The boot set assembles and verifies on
-  the host, but `tarboot/tests/FirmwareProbe/run.sh` fails to compile
-  `TarwinLoader` for the guest: `tarwin-loader` imports `TarwinSecurity`,
-  which that script does not build as a module. When it builds and the
-  kernel's self-test is confirmed, the boot reaches `kernel-core` and stops
-  before `early-processes` (the W0 boot set holds a kernel and nothing else).
-- x64: `no-kernel-entry-path`. The x64 kernel image and signed boot set
-  assemble; the kernel-entering image exists for aarch64 only.
-- rv64: `kernel-image-unbuildable`. `tessera/build/tarwin-stage0` has no rv64
-  kernel object, so there is no boot set to sign. The rv64 guest image itself
-  builds and boots.
+**tarboot's raw payload (`soc-chain`):** on aarch64 this is the furthest
+boot through the whole chain. The payload is entered at EL2 after the played
+ROM and first stage, admits the platform, selects slot A, loads and
+authenticates the complete boot set, measures it, places the composed kernel
+and enters it (`tarboot: kernel measured and installed`); the kernel then
+publishes the `established` stage, read out of the running machine: reached
+`kernel-bootstrap`, stopped before `kernel-core` (`chain-ends`, and
+`kernel-composition-partial`). The early members of the set (init, the
+DeviceKit manager, LibTessera, the NVMe driver) are tarboot's stand-in image
+and the system image member is a hash: the tree builds none of them as
+boot-set images, and the kernel starts no process. rv64 has no
+payload (`no-kernel-entry-path`).
+
+**The composed kernel entered directly (`staged-kernel`):** the composition
+links only without the packages that do not compile in the kernel profile
+(`kernel-composition-partial`; `run.sh` prints which). The boundary each
+architecture reaches is in `boundaries.tsv`: a kernel that publishes the
+`established` stage reached `kernel-bootstrap` and stops before `kernel-core`
+(`chain-ends`: after its bootstrap the boot processor idles; the composition
+starts no allocator, scheduler or first process yet). One that stops earlier
+names the stage it stopped at (`kernel-stopped-at-physical-stage`,
+`kernel-stopped-at-virtual-stage`).
+
+**Signed W0 kernel entry (`signed-w0`):** `kernel-image-unbuildable` on all
+three architectures. `tessera/build/tarwin-stage0/kernel-object.sh` compiles
+a fixed list of `TarwinMM` sources, and `Zstd.swift` now needs
+`ZstdEntropy.swift`, which the list does not name; rv64 has no kernel object
+at all. With no W0 boot set the `stock` boots report `boot-set-unavailable`.
+When the object builds again, aarch64 goes on to tarboot's kernel-entering
+diagnostic image and x64 stops at `no-kernel-entry-path`.
+
+A Cairn workspace does not carry the executable bit, so `run.sh` starts
+every script through its interpreter. tarboot's UEFI runner starts its build
+script by path; `run.sh` runs it from a copy of tarboot with the bit set.
 
 ## Requirements
 
@@ -113,6 +176,9 @@ firmware ever passes.
   in the directories QEMU itself searches, or in `QEMU_FIRMWARE`.
 - `swtpm` (the signed kernel entry provisions a TPM counter).
 - OpenSSL 3.5 or later with ML-DSA, as `openssl` on PATH or `OPENSSL`.
+- QEMU 10.1 or later for the composed kernel (`boot-check.sh` uses
+  `-cpu max` features), `llvm-nm` (the toolchain's), `python3`, and for
+  `tarboot-uefi` what tarboot's UEFI runner needs (`mtools`, `swtpm`).
 - For rv64, built EDK II BaseTools in `EDK_BASETOOLS` (`GenFw` turns the
   linked ELF into PE32+; LLVM has no RISC-V PE/COFF target).
 
@@ -124,7 +190,8 @@ runs. All Swift builds run at lowered priority with two jobs.
     nice -n 10 swift test -j 2 --filter BootChainEvidenceTests
     nice -n 10 swift run -j 2 -c release tarwin-boot-e2e benchmark
 
-`BootChainEvidence` reads marker lines out of a console capture in one pass,
-places a boot on the ladder and compares it with the ledger. The benchmark
-reads captures of two sizes and fails if the rate drops as the capture
-doubles.
+`BootChainEvidence` reads marker lines out of a console capture in one pass
+(the guest's report or tarboot's console), finds the kernel's stage word in
+saved memory with one read per page, places a boot on the ladder and
+compares it with the ledger. The benchmark runs each at two sizes and fails
+if the rate drops as the input doubles.

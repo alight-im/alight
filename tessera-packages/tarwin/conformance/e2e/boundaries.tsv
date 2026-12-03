@@ -2,9 +2,17 @@
 # architecture, firmware configuration, last stage reached, boundary stage, reasons.
 # Written by `run.sh --record`; do not edit by hand.
 aarch64	stock	boot-services	firmware-admission	acpi-version-below-minimum,firmware-mode-unreadable,uefi-revision-below-minimum
-aarch64	signed-w0	-	firmware-start	boot-image-unbuildable
+aarch64	signed-w0	-	firmware-start	kernel-image-unbuildable
 x64	stock	boot-services	firmware-admission	acpi-version-below-minimum,firmware-mode-unreadable,uefi-revision-below-minimum
 x64	secure-capable	boot-services	firmware-admission	acpi-version-below-minimum,firmware-in-setup-mode,secure-boot-not-enforcing,uefi-revision-below-minimum
-x64	signed-w0	-	firmware-start	no-kernel-entry-path
+x64	signed-w0	-	firmware-start	kernel-image-unbuildable
 rv64	signed-w0	-	firmware-start	kernel-image-unbuildable
 rv64	stock	boot-services	firmware-admission	firmware-mode-unreadable,uefi-revision-below-minimum
+aarch64	staged-kernel	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
+aarch64	soc-chain	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
+aarch64	tarboot-uefi	boot-services	firmware-admission	mandatory-hardware-missing
+x64	staged-kernel	kernel-entry	kernel-bootstrap	kernel-composition-partial,kernel-stopped-at-virtual-stage
+x64	tarboot-uefi	-	firmware-start	no-kernel-entry-path
+rv64	staged-kernel	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
+rv64	soc-chain	-	firmware-start	no-kernel-entry-path
+rv64	tarboot-uefi	-	firmware-start	no-kernel-entry-path

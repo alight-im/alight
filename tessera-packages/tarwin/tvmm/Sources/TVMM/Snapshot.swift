@@ -1,0 +1,432 @@
+// Snapshots of complete machine state on TRFS (Tarwin §24.4, decision
+// VM-044). A snapshot is three files in the machine's snapshot directory:
+// the guest memory image (file offset = offset into guest RAM), the stopped
+// CPU and device state as a canonical state-frame stream, and a manifest
+// written last, whose atomic rename is the commit. An incremental snapshot
+// starts as a TRFS clone of its parent's memory image and rewrites only the
+// pages dirtied since; the clone shares every other extent, so no snapshot
+// depends on another one continuing to exist.
+
+/// The snapshot directory of one machine: the file operations tvmm needs
+/// from TRFS. False or nil is a definite refusal with nothing changed,
+/// except `write`, after which the file's content is undefined until the
+/// snapshot is abandoned.
+public protocol TvmmSnapshotVolume: AnyObject {
+  /// A new empty file. Refused when the name exists.
+  func create(_ name: String) -> Bool
+  /// A TRFS clone of `source` under the new name `name`.
+  func clone(_ source: String, as name: String) -> Bool
+  /// Set the file's size; bytes never written read as zero.
+  func resize(_ name: String, bytes: UInt64) -> Bool
+  func write(_ name: String, offset: UInt64, _ bytes: [UInt8]) -> Bool
+  /// Exactly `count` bytes, or nil when the range is not wholly in the file.
+  func read(_ name: String, offset: UInt64, count: Int) -> [UInt8]?
+  func size(_ name: String) -> UInt64?
+  /// The file's content and size are durable on return.
+  func synchronize(_ name: String) -> Bool
+  /// Atomic and durable: `to` did not exist, and afterwards holds what
+  /// `from` held, or the rename did not happen.
+  func rename(_ from: String, to: String) -> Bool
+  /// Removing a name that does not exist succeeds.
+  func remove(_ name: String) -> Bool
+}
+
+public enum TvmmSnapshotError: Error, Equatable, Sendable {
+  /// The request itself cannot describe a snapshot.
+  case invalid
+  /// A snapshot with this identifier is already committed.
+  case exists
+  /// No committed snapshot has this identifier.
+  case missing
+  /// The parent, or the machine being restored into, has another shape.
+  case mismatch
+  /// The machine is not stopped for a capture, or did not give its state.
+  case machine
+  /// The volume refused an operation.
+  case volume
+  /// A committed snapshot's bytes are not what was committed.
+  case corrupt
+}
+
+/// What a snapshot is a snapshot of.
+public struct TvmmSnapshotShape: Equatable, Sendable {
+  public let memoryBytes: UInt64
+  public let pageShift: UInt8
+  public let cpuCount: Int
+  public let requiredDevices: UInt64
+
+  public init?(memoryBytes: UInt64, pageShift: UInt8, cpuCount: Int, requiredDevices: UInt64) {
+    guard pageShift >= 12, pageShift <= 16, memoryBytes != 0,
+      memoryBytes & (UInt64(1) << pageShift - 1) == 0, cpuCount > 0, cpuCount <= 512
+    else { return nil }
+    self.memoryBytes = memoryBytes
+    self.pageShift = pageShift
+    self.cpuCount = cpuCount
+    self.requiredDevices = requiredDevices
+  }
+
+  var pageBytes: Int { 1 << Int(pageShift) }
+  var pageCount: UInt64 { memoryBytes >> UInt64(pageShift) }
+}
+
+public struct TvmmSnapshotManifest: Equatable, Sendable {
+  public let identifier: UInt64
+  /// The snapshot this one was taken incrementally from, 0 for a full one.
+  /// A record of origin only: the clone needs nothing from its parent.
+  public let parent: UInt64
+  public let shape: TvmmSnapshotShape
+  public let stateBytes: UInt64
+  public let stateDigest: [UInt8]
+
+  static let byteCount = 112
+
+  func encoded() -> [UInt8] {
+    var bytes: [UInt8] = [0x54, 0x56, 0x53, 0x4e, 1, shape.pageShift]
+    func put(_ value: UInt64, _ width: Int) {
+      for index in 0..<width { bytes.append(UInt8(truncatingIfNeeded: value >> UInt64(8 * index))) }
+    }
+    put(UInt64(shape.cpuCount), 2)
+    put(identifier, 8)
+    put(parent, 8)
+    put(shape.memoryBytes, 8)
+    put(shape.requiredDevices, 8)
+    put(stateBytes, 8)
+    bytes += stateDigest
+    bytes += TPM2SHA256.hash(bytes)
+    return bytes
+  }
+
+  static func decode(_ bytes: [UInt8]) -> TvmmSnapshotManifest? {
+    guard bytes.count == byteCount, Array(bytes[0..<5]) == [0x54, 0x56, 0x53, 0x4e, 1],
+      TPM2SHA256.hash(Array(bytes[0..<80])) == Array(bytes[80..<112])
+    else { return nil }
+    func word(_ offset: Int, _ width: Int) -> UInt64 {
+      var value: UInt64 = 0
+      for index in 0..<width { value |= UInt64(bytes[offset + index]) << UInt64(8 * index) }
+      return value
+    }
+    guard
+      let shape = TvmmSnapshotShape(
+        memoryBytes: word(24, 8), pageShift: bytes[5], cpuCount: Int(word(6, 2)),
+        requiredDevices: word(32, 8)),
+      word(8, 8) != 0, word(16, 8) != word(8, 8)
+    else { return nil }
+    return TvmmSnapshotManifest(
+      identifier: word(8, 8), parent: word(16, 8), shape: shape, stateBytes: word(40, 8),
+      stateDigest: Array(bytes[48..<80]))
+  }
+}
+
+/// The source of one capture: a machine with every vCPU stopped, DMA
+/// drained and inputs frozen.
+public struct TvmmSnapshotSource {
+  /// The bytes of `pageCount` guest pages from page `firstPage` of RAM.
+  public var readMemory: (_ firstPage: UInt64, _ pageCount: Int) -> [UInt8]?
+  public var cpuState: (Int) -> [UInt8]?
+  public var deviceState: (Int) -> [UInt8]?
+
+  public init(
+    readMemory: @escaping (UInt64, Int) -> [UInt8]?, cpuState: @escaping (Int) -> [UInt8]?,
+    deviceState: @escaping (Int) -> [UInt8]?
+  ) {
+    self.readMemory = readMemory
+    self.cpuState = cpuState
+    self.deviceState = deviceState
+  }
+}
+
+/// The machine a snapshot is restored into: created with the snapshot's
+/// shape and never run.
+public struct TvmmSnapshotTarget {
+  public var writeMemory: (_ firstPage: UInt64, _ bytes: [UInt8]) -> Bool
+  public var applyCpu: (_ index: Int, _ state: [UInt8]) -> Bool
+  public var applyDevice: (_ index: Int, _ state: [UInt8]) -> Bool
+
+  public init(
+    writeMemory: @escaping (UInt64, [UInt8]) -> Bool,
+    applyCpu: @escaping (Int, [UInt8]) -> Bool, applyDevice: @escaping (Int, [UInt8]) -> Bool
+  ) {
+    self.writeMemory = writeMemory
+    self.applyCpu = applyCpu
+    self.applyDevice = applyDevice
+  }
+}
+
+public struct TvmmSnapshotStore {
+  private let volume: any TvmmSnapshotVolume
+
+  public init(volume: any TvmmSnapshotVolume) { self.volume = volume }
+
+  private static func stem(_ identifier: UInt64) -> String {
+    let digits = Array("0123456789abcdef")
+    var name = ""
+    for nibble in (0..<16).reversed() { name.append(digits[Int(identifier >> UInt64(4 * nibble) & 15)]) }
+    return name
+  }
+  static func memoryName(_ identifier: UInt64) -> String { stem(identifier) + ".memory" }
+  static func stateName(_ identifier: UInt64) -> String { stem(identifier) + ".state" }
+  static func manifestName(_ identifier: UInt64) -> String { stem(identifier) + ".manifest" }
+  private static func pendingName(_ identifier: UInt64) -> String { stem(identifier) + ".pending" }
+
+  /// Whether one page of a chunk is all zero, a word at a time: page sizes
+  /// are multiples of eight bytes.
+  private static func zero(_ bytes: [UInt8], page: Int, shift: Int) -> Bool {
+    bytes.withUnsafeBytes { raw in
+      var offset = page << shift
+      let end = offset + 1 << shift
+      while offset < end {
+        if raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self) != 0 { return false }
+        offset += 8
+      }
+      return true
+    }
+  }
+
+  /// The manifest of a committed snapshot.
+  public func manifest(_ identifier: UInt64) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
+    guard identifier != 0, volume.size(Self.manifestName(identifier)) != nil else {
+      return .failure(.missing)
+    }
+    guard
+      let bytes = volume.read(
+        Self.manifestName(identifier), offset: 0, count: TvmmSnapshotManifest.byteCount),
+      volume.size(Self.manifestName(identifier)) == UInt64(TvmmSnapshotManifest.byteCount),
+      let manifest = TvmmSnapshotManifest.decode(bytes), manifest.identifier == identifier
+    else { return .failure(.corrupt) }
+    return .success(manifest)
+  }
+
+  private func abandon(_ identifier: UInt64) {
+    _ = volume.remove(Self.pendingName(identifier))
+    _ = volume.remove(Self.stateName(identifier))
+    _ = volume.remove(Self.memoryName(identifier))
+  }
+
+  /// Capture the stopped machine as snapshot `identifier`. `checkpoint` is
+  /// the machine's transfer in its stopped phase, for this identifier as
+  /// epoch; it is captured when this returns success and untouched in
+  /// phase otherwise. With `parent`, `dirty` is the machine's dirty bitmap
+  /// since that snapshot was captured (one bit per page of RAM) and only
+  /// those pages are written; without one, `dirty` is nil and all of RAM
+  /// is written. A failure leaves no snapshot and no files.
+  public func capture(
+    identifier: UInt64, shape: TvmmSnapshotShape, parent: UInt64 = 0, dirty: [UInt64]? = nil,
+    checkpoint: inout Checkpoint, source: TvmmSnapshotSource
+  ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
+    guard identifier != 0, identifier != parent, (parent == 0) == (dirty == nil) else {
+      return .failure(.invalid)
+    }
+    guard checkpoint.phase == .stopped, checkpoint.epoch == identifier,
+      checkpoint.requiredCpus == UInt64(shape.cpuCount),
+      checkpoint.requiredDevices == shape.requiredDevices, checkpoint.nextCpu == 0,
+      checkpoint.savedDevices == 0
+    else { return .failure(.machine) }
+    guard volume.size(Self.manifestName(identifier)) == nil else { return .failure(.exists) }
+
+    var runs: MigrationDirtyRunIterator?
+    if let dirty {
+      switch manifest(parent) {
+      case .failure(let error): return .failure(error)
+      case .success(let found):
+        guard found.shape.memoryBytes == shape.memoryBytes, found.shape.pageShift == shape.pageShift
+        else { return .failure(.mismatch) }
+      }
+      guard
+        let iterator = MigrationDirtyRunIterator(
+          words: dirty, firstPage: 0, pageCount: shape.pageCount, pageShift: shape.pageShift)
+      else { return .failure(.invalid) }
+      runs = iterator
+    }
+
+    // Whatever an earlier attempt at this identifier left is not a snapshot.
+    abandon(identifier)
+    var staged = checkpoint
+    let result = write(
+      identifier: identifier, shape: shape, parent: parent, runs: &runs, checkpoint: &staged,
+      source: source)
+    switch result {
+    case .success: checkpoint = staged
+    case .failure: abandon(identifier)
+    }
+    return result
+  }
+
+  private func write(
+    identifier: UInt64, shape: TvmmSnapshotShape, parent: UInt64,
+    runs: inout MigrationDirtyRunIterator?, checkpoint: inout Checkpoint,
+    source: TvmmSnapshotSource
+  ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
+    let memory = Self.memoryName(identifier)
+    let page = UInt64(shape.pageShift)
+    if runs != nil {
+      guard volume.clone(Self.memoryName(parent), as: memory) else { return .failure(.volume) }
+      while let run = runs?.nextRun() {
+        guard let bytes = source.readMemory(run.firstPage, Int(run.pageCount)),
+          bytes.count == Int(run.pageCount) << Int(page)
+        else { return .failure(.machine) }
+        guard volume.write(memory, offset: run.firstPage << page, bytes) else {
+          return .failure(.volume)
+        }
+      }
+    } else {
+      guard volume.create(memory), volume.resize(memory, bytes: shape.memoryBytes) else {
+        return .failure(.volume)
+      }
+      // Pages that are zero stay holes of the image.
+      let chunkPages = max(1, Int(MigrationWireLimit.bytes) >> Int(page))
+      var first: UInt64 = 0
+      while first < shape.pageCount {
+        let count = Int(min(UInt64(chunkPages), shape.pageCount - first))
+        guard let bytes = source.readMemory(first, count), bytes.count == count << Int(page)
+        else { return .failure(.machine) }
+        var index = 0
+        while index < count {
+          var end = index
+          while end < count, !Self.zero(bytes, page: end, shift: Int(page)) { end += 1 }
+          if end > index {
+            guard
+              volume.write(
+                memory, offset: (first + UInt64(index)) << page,
+                Array(bytes[(index << Int(page))..<(end << Int(page))]))
+            else { return .failure(.volume) }
+          }
+          index = end + 1
+        }
+        first += UInt64(count)
+      }
+    }
+    guard volume.synchronize(memory) else { return .failure(.volume) }
+
+    let state = Self.stateName(identifier)
+    guard volume.create(state) else { return .failure(.volume) }
+    var digest = TPM2SHA256()
+    var offset: UInt64 = 0
+    var volumeFailed = false
+    var staged = checkpoint
+    let emitted = emitMigrationStateFrames(
+      epoch: identifier, firstSequence: 0, cpuCount: shape.cpuCount,
+      requiredDevices: shape.requiredDevices, cpuState: source.cpuState,
+      deviceState: source.deviceState
+    ) { frame, bytes in
+      switch frame.content {
+      case .cpu(let index, _): guard staged.cpuSaved(UInt64(index)) else { return false }
+      case .device(let index, _):
+        guard staged.devicesSaved(UInt64(1) << UInt64(index)) else { return false }
+      case .finish: break
+      }
+      guard volume.write(state, offset: offset, bytes) else {
+        volumeFailed = true
+        return false
+      }
+      digest.add(bytes)
+      offset += UInt64(bytes.count)
+      return true
+    }
+    guard emitted else { return .failure(volumeFailed ? .volume : .machine) }
+    guard volume.synchronize(state) else { return .failure(.volume) }
+
+    let manifest = TvmmSnapshotManifest(
+      identifier: identifier, parent: parent, shape: shape, stateBytes: offset,
+      stateDigest: digest.finish())
+    let pending = Self.pendingName(identifier)
+    guard volume.create(pending), volume.write(pending, offset: 0, manifest.encoded()),
+      volume.synchronize(pending)
+    else { return .failure(.volume) }
+    // The memory image holds the final dirty pages, the state stream every
+    // CPU, controller and timer, and both are durable: sealing may only
+    // refuse a machine that did not give all of its state.
+    var sealed = staged
+    guard sealed.seal(true, true, true) else { return .failure(.machine) }
+    guard volume.rename(pending, to: Self.manifestName(identifier)) else {
+      return .failure(.volume)
+    }
+    checkpoint = sealed
+    return .success(manifest)
+  }
+
+  /// Walk the state stream of a committed snapshot, checked against its
+  /// manifest. Nothing reaches `apply` from a stream that is not whole.
+  private func state(
+    _ manifest: TvmmSnapshotManifest, apply: ((MigrationStateFrameContent) -> Bool)?
+  ) -> TvmmSnapshotError? {
+    let name = Self.stateName(manifest.identifier)
+    guard volume.size(name) == manifest.stateBytes else { return .corrupt }
+    guard
+      var receiver = MigrationStateReceiver(
+        epoch: manifest.identifier, cpuCount: manifest.shape.cpuCount,
+        requiredDevices: manifest.shape.requiredDevices)
+    else { return .corrupt }
+    var digest = TPM2SHA256()
+    var offset: UInt64 = 0
+    let window = 36 + Int(MigrationStateWireLimit.payloadBytes)
+    var refused = false
+    while offset < manifest.stateBytes {
+      let count = Int(min(UInt64(window), manifest.stateBytes - offset))
+      guard let bytes = volume.read(name, offset: offset, count: count),
+        case .success(let decoded) = decodeMigrationStateFrame(bytes)
+      else { return .corrupt }
+      let accepted = receiver.accept(decoded.frame) { content in
+        guard let apply else { return true }
+        if !apply(content) { refused = true }
+        return !refused
+      }
+      if refused { return .machine }
+      guard accepted else { return .corrupt }
+      digest.add(Array(bytes[0..<decoded.consumed]))
+      offset += UInt64(decoded.consumed)
+    }
+    guard receiver.finished, digest.finish() == manifest.stateDigest else { return .corrupt }
+    return nil
+  }
+
+  /// Restore snapshot `identifier` into a machine of shape `shape` that
+  /// has not run. The snapshot is verified whole before the machine is
+  /// touched; a failure after that leaves a machine that must be discarded.
+  public func restore(
+    identifier: UInt64, shape: TvmmSnapshotShape, target: TvmmSnapshotTarget
+  ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
+    let found: TvmmSnapshotManifest
+    switch manifest(identifier) {
+    case .failure(let error): return .failure(error)
+    case .success(let manifest): found = manifest
+    }
+    guard found.shape == shape else { return .failure(.mismatch) }
+    let memory = Self.memoryName(identifier)
+    guard volume.size(memory) == shape.memoryBytes else { return .failure(.corrupt) }
+    if let error = state(found, apply: nil) { return .failure(error) }
+
+    let chunk = UInt64(max(shape.pageBytes, Int(MigrationWireLimit.bytes)))
+    var offset: UInt64 = 0
+    while offset < shape.memoryBytes {
+      let count = Int(min(chunk, shape.memoryBytes - offset))
+      guard let bytes = volume.read(memory, offset: offset, count: count) else {
+        return .failure(.volume)
+      }
+      guard target.writeMemory(offset >> UInt64(shape.pageShift), bytes) else {
+        return .failure(.machine)
+      }
+      offset += UInt64(count)
+    }
+    let error = state(found) { content in
+      switch content {
+      case .cpu(let index, let payload): return target.applyCpu(Int(index), payload)
+      case .device(let index, let payload): return target.applyDevice(Int(index), payload)
+      case .finish: return true
+      }
+    }
+    if let error { return .failure(error) }
+    return .success(found)
+  }
+
+  /// Delete a snapshot. The manifest goes first, so a deletion that stops
+  /// part way leaves no snapshot rather than a damaged one. Snapshots
+  /// taken from this one keep every byte: their images are clones.
+  public func remove(_ identifier: UInt64) -> Result<Void, TvmmSnapshotError> {
+    guard identifier != 0, volume.size(Self.manifestName(identifier)) != nil else {
+      return .failure(.missing)
+    }
+    guard volume.remove(Self.manifestName(identifier)) else { return .failure(.volume) }
+    abandon(identifier)
+    return .success(())
+  }
+}

@@ -108,11 +108,16 @@ public struct JobPolicy: Equatable, Sendable {
     public static let denyNetwork = Flags(rawValue: 1 << 1)
     public static let denyJit = Flags(rawValue: 1 << 2)
   }
-  /// Zero in any limit means "inherit the parent's".
+  /// The most processes the job and the jobs beneath it may hold. It is a
+  /// count, not an option: zero admits no process.
   public var maxProcesses: UInt32 = 0
+  /// Threads and handles a process of the job may have. Zero states no
+  /// width: a new job gets the system default, lowered to its parent's.
   public var maxThreads: UInt32 = 0
   public var maxHandlesPerProcess: UInt32 = 0
+  /// Bytes; zero inherits the parent's.
   public var memoryLimit: UInt64 = 0
+  /// A relative weight; zero inherits the parent's.
   public var cpuShare: UInt32 = 0
   public var maxQos: UInt32 = 0
   public var flags = Flags(rawValue: 0)

@@ -13,10 +13,17 @@ public struct HostedUserAccess: OptionSet, Sendable {
   /// The page's allocation tags are checked (section 13.11). The host
   /// memory must be a `HostedTaggedMemory`'s; not for shadow-stack pages.
   public static let tagged = HostedUserAccess(rawValue: 8)
+  /// Instructions may be fetched from the page (section 7.4). The hardware
+  /// maps a page writable and executable if it is told to; whether any is,
+  /// is what `writableExecutablePageCount` reports. Not for shadow-stack
+  /// pages.
+  public static let execute = HostedUserAccess(rawValue: 16)
 
   var isValid: Bool {
-    !(contains(.shadowStack) && (contains(.write) || contains(.tagged)))
+    !(contains(.shadowStack) && (contains(.write) || contains(.tagged) || contains(.execute)))
   }
+
+  var isWritableExecutable: Bool { contains(.write) && contains(.execute) }
 }
 
 struct HostedTranslation {
@@ -71,6 +78,15 @@ public final class HostedAddressSpace: @unchecked Sendable {
   /// Serialises the consumption of user shadow-stack restore tokens.
   let shadowTokens = HostMonitor()
   private var pages: [UInt: HostedTranslation] = [:]
+  private var writableExecutable = 0
+
+  /// How many pages are mapped both writable and executable, which
+  /// section 7.4 says a process never has.
+  public var writableExecutablePageCount: Int {
+    monitor.lock()
+    defer { monitor.unlock() }
+    return writableExecutable
+  }
 
   public init(machine: HostedMachine) {
     self.machine = machine
@@ -128,6 +144,7 @@ public final class HostedAddressSpace: @unchecked Sendable {
       cursor += UInt(pageBytes)
       tags = tags.map { $0 + (pageBytes >> 4) }
     }
+    if access.isWritableExecutable { writableExecutable += pageCount }
     return true
   }
 
@@ -140,6 +157,7 @@ public final class HostedAddressSpace: @unchecked Sendable {
     for page in range {
       if let found = pages.removeValue(forKey: page) {
         removed.append((user: page << UInt(pageShift), host: found.host))
+        if found.access.isWritableExecutable { writableExecutable -= 1 }
       }
     }
     machine.memoryErrors.removeMappings(space: identity, removed)
@@ -153,10 +171,11 @@ public final class HostedAddressSpace: @unchecked Sendable {
   func dropRetired(userAddress: UInt, host: UInt) -> Bool {
     let page = userAddress >> UInt(pageShift)
     monitor.lock()
-    guard pages[page]?.host == host else {
+    guard let found = pages[page], found.host == host else {
       monitor.unlock()
       return false
     }
+    if found.access.isWritableExecutable { writableExecutable -= 1 }
     pages[page] = nil
     machine.memoryErrors.removeMappings(space: identity, [(user: userAddress, host: host)])
     monitor.unlock()
@@ -188,6 +207,8 @@ public final class HostedAddressSpace: @unchecked Sendable {
       tags.append(pageTags)
     }
     for (index, page) in range.enumerated() {
+      if pages[page]?.access.isWritableExecutable == true { writableExecutable -= 1 }
+      if access.isWritableExecutable { writableExecutable += 1 }
       pages[page]?.access = access
       pages[page]?.tags = tagged ? tags[index] : nil
     }

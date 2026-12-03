@@ -131,6 +131,24 @@ the code it would run on hardware in its host tests:
   `userShadowRestore`, consumed once) are the only writers besides the
   kernel's `storeUserShadowWord`. `takeShadowStackFault` takes the
   exception a fault raises.
+- Execution protection (sections 6.7, 7.4, 10.3 and 25.2,
+  `ExecutionProtection.swift`): pages carry `.execute`, and user code runs
+  only from such a page (`userFetch`). A CPU comes online with no controls
+  and enables its own with `setExecutionControls`: `.neverExecuteUser` and
+  `.neverAccessUser` make a kernel fetch or a direct kernel access of user
+  memory a fault (`kernelFetch`, `kernelDirectLoad`, `kernelDirectStore`;
+  the user copies are the one way through), `.branchTargets` makes a
+  kernel indirect branch fault unless it reaches a landing pad
+  (`HostedBranchTarget`) in code declared with `declareKernelCode`, and
+  `.pointerSigning` turns `signPointer` and `authenticatePointer` on, under
+  the per-thread keys of `installPointerKeys`. User branch tracking is per
+  thread (`setUserBranchTracking`, `userIndirectBranch`). With a control
+  off the hardware lets the access through and counts it
+  (`kernelUserExecutionCount`, `kernelUserAccessCount`,
+  `untrackedKernelBranchCount`), and `writableExecutablePageCount` on an
+  address space or a translation table is how many pages are mapped both
+  writable and executable. `HostedTranslationUnit` has the same checks for
+  kernel-maintained tables. `takeExecutionFault` takes the exception.
 - Protected data (sections 25.2 and 25.2.1): `HostedProtectedMemory` is
   pages the kernel only ever sees read-only. The calling CPU's writable
   alias (`openAlias(containing:)`, `store`, `closeAlias()`) is one page
