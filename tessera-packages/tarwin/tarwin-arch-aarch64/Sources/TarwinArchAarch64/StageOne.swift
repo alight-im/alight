@@ -166,3 +166,89 @@ public func armWalkIndex(_ va: UInt64, level: UInt8) -> UInt64 {
   if level > 3 { return 2048 }
   return (va >> (14 + (3 - UInt64(level)) * 11)) & (level == 0 ? 1 : 2047)
 }
+
+/// What a kernel-half leaf permits. Nothing writable is executable and
+/// nothing in the kernel half is reachable from EL0 (Tarwin §13.14).
+public enum ArmKernelLeafAccess: UInt8, Equatable, Sendable {
+  /// Privileged read and execute, mapped as a guarded page: with
+  /// SCTLR_EL2.BT set, an indirect branch into it must land on a BTI.
+  case code
+  /// Privileged read only.
+  case readOnly
+  /// Privileged read and write, never executable.
+  case data
+}
+
+/// The permission and type-independent bits of a kernel-half leaf in the
+/// EL2&0 regime, 48-bit descriptors: access flag, privileged-only access
+/// permission, UXN always, and the guarded-page bit on code or PXN on
+/// everything else. Under the guarded (permission-indirection) layout the
+/// same four bits {UXN, PXN, DBM, AP[1]} are the PIIndex: code is index 8,
+/// read-only data sets bit 51 instead of PXN to select index 10, and
+/// writable data is index 12. The entry is global (nG clear): the kernel half
+/// is the same under every address-space identifier.
+@_semantics("tarwin.context.any")
+func armKernelLeafPermissions(_ access: ArmKernelLeafAccess, layout: ArmPermissionLayout) -> UInt64 {
+  let uxn = UInt64(1) << 54
+  switch access {
+  case .code: return 0x480 | uxn | (1 << 50)
+  case .readOnly: return 0x480 | uxn | (layout == .guarded ? 1 << 51 : 1 << 53)
+  case .data: return 0x400 | uxn | (1 << 53)
+  }
+}
+
+/// A kernel-half final-level page of normal write-back memory, 16 KiB
+/// granule, inner shareable. Zero refuses: a misaligned frame or one at or
+/// above 2^48. Frame zero is a frame; the descriptor stays nonzero.
+@_semantics("tarwin.context.any")
+public func armKernelPage(
+  _ pa: UInt64, access: ArmKernelLeafAccess, layout: ArmPermissionLayout = .direct
+) -> UInt64 {
+  if pa & 0x3fff != 0 || pa >= UInt64(1) << 48 { return 0 }
+  return pa | 3 | 0x300 | armKernelLeafPermissions(access, layout: layout)
+}
+
+/// The 32 MiB level-two block form of `armKernelPage`: the same fields with
+/// the block descriptor type. With `.data` under the direct layout it is
+/// `armKernelDirectMapBlock32MiB`.
+@_semantics("tarwin.context.any")
+public func armKernelBlock32MiB(
+  _ pa: UInt64, access: ArmKernelLeafAccess, layout: ArmPermissionLayout = .direct
+) -> UInt64 {
+  if pa & (armBlock32MiBSize - 1) != 0 || pa > (UInt64(1) << 48) - armBlock32MiBSize { return 0 }
+  return pa | 1 | 0x300 | armKernelLeafPermissions(access, layout: layout)
+}
+
+/// A kernel-half page of device registers: Device-nGnRnE (MAIR index 1 of
+/// `armCacheMair`), privileged only, never executable at either level, read
+/// only unless `write`. Device memory has no shareability of its own; the
+/// field holds the outer-shareable encoding. There is no block form and no
+/// executable form: registers are mapped a page at a time, exactly the
+/// frames a device owns.
+@_semantics("tarwin.context.any")
+public func armKernelDevicePage(
+  _ pa: UInt64, write: Bool, layout: ArmPermissionLayout = .direct
+) -> UInt64 {
+  if pa & 0x3fff != 0 || pa >= UInt64(1) << 48 { return 0 }
+  let type: UInt64 = 3 | (armCacheAttrIndex(.device) << 2) | 0x200
+  return pa | type | armKernelLeafPermissions(write ? .data : .readOnly, layout: layout)
+}
+
+/// The descriptor of a next-level table at `pa`: no hierarchical permission
+/// or attribute bits, so every permission is the leaf's own. Zero refuses a
+/// misaligned table and one at or above 2^48. Frame zero is a frame here
+/// too: its descriptor is nonzero.
+@_semantics("tarwin.context.any")
+public func armTableDescriptor(_ pa: UInt64) -> UInt64 {
+  if pa & 0x3fff != 0 || pa >= UInt64(1) << 48 { return 0 }
+  return pa | 3
+}
+
+/// The table a descriptor found at walk `level` (0 the root, 3 the last)
+/// names, or nil when the entry is invalid, a block, or at the last level,
+/// where the same low bits are a page.
+@_semantics("tarwin.context.any")
+public func armTableDescriptorTarget(_ entry: UInt64, level: UInt8) -> UInt64? {
+  guard level < 3, entry & 3 == 3 else { return nil }
+  return entry & ((UInt64(1) << 48) - 1) & ~0x3fff
+}

@@ -91,6 +91,31 @@ public struct WakeAlarms: ~Copyable {
     return (Int(value % stride), value / stride + 1)
   }
 
+  /// The registry slot an alarm identifier names in a registry of `limit`
+  /// slots, for an owner that keeps its own per-alarm storage beside the
+  /// registry. It says nothing about whether the alarm is live.
+  public static func slot(of id: UInt64, limit: Int) -> Int? {
+    guard id != 0, limit > 0 else { return nil }
+    return Int((id - 1) % UInt64(limit))
+  }
+
+  /// The identifier the next successful `schedule` returns, zero when the
+  /// registry is full. The owner of the completion reservation needs it
+  /// before the alarm exists, to tie the reservation to the alarm. Slots
+  /// whose generation is spent leave the free list here exactly as they do
+  /// in `schedule`.
+  public mutating func upcomingID() -> UInt64 {
+    while freeHead >= 0 {
+      let slot = freeHead
+      let generation = slots[slot].generation
+      if generation != 0, let id = makeID(slot: slot, generation: generation) { return id }
+      slots[slot].generation = 0
+      freeHead = slots[slot].nextFree
+      slots[slot].nextFree = -1
+    }
+    return 0
+  }
+
   private func liveSlot(_ id: UInt64) -> Int? {
     guard let decoded = decode(id), slots[decoded.slot].generation == decoded.generation,
       slots[decoded.slot].alarm?.id == id

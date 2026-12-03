@@ -40,6 +40,40 @@ final class WakeAlarmTests: XCTestCase {
     }
   }
 
+  func testTheUpcomingIdentifierIsTheOneTheNextScheduleReturns() {
+    withWakeAlarms(3) { alarms in
+      var seen: [UInt64] = []
+      // Through fills, cancellations and reuse the prediction always holds,
+      // and it names the slot the owner keeps its own storage under.
+      for round in 0..<12 {
+        let expected = alarms.upcomingID()
+        XCTAssertNotEqual(expected, 0)
+        XCTAssertEqual(alarms.upcomingID(), expected, "asking does not consume the identifier")
+        let id = alarms.schedule(
+          process: 1, port: 2, key: UInt64(round), deadline: UInt64(100 + round), tolerance: 0)
+        XCTAssertEqual(id, expected)
+        XCTAssertFalse(seen.contains(id), "an identifier is never issued twice")
+        seen.append(id)
+        let slot = WakeAlarms.slot(of: id, limit: alarms.limit)
+        XCTAssertNotNil(slot)
+        XCTAssertTrue((0..<alarms.limit).contains(slot ?? -1))
+        if round % 3 != 0 { XCTAssertTrue(alarms.cancel(id)) }
+        if alarms.count == alarms.limit {
+          XCTAssertEqual(alarms.upcomingID(), 0, "a full registry has no next identifier")
+          XCTAssertEqual(
+            alarms.schedule(process: 1, port: 2, key: 0, deadline: 1, tolerance: 0), 0)
+          XCTAssertTrue(alarms.cancel(id))
+        }
+      }
+      // Two live alarms never share a slot.
+      let a = alarms.schedule(process: 1, port: 2, key: 0, deadline: 1, tolerance: 0)
+      let b = alarms.schedule(process: 1, port: 2, key: 0, deadline: 1, tolerance: 0)
+      XCTAssertNotEqual(
+        WakeAlarms.slot(of: a, limit: alarms.limit), WakeAlarms.slot(of: b, limit: alarms.limit))
+      XCTAssertNil(WakeAlarms.slot(of: 0, limit: alarms.limit))
+    }
+  }
+
   func testCancellationGenerationsAndSaturation() {
     withWakeAlarms(1) { alarms in
       XCTAssertEqual(alarms.schedule(process: 0, port: 109, key: 9, deadline: 10, tolerance: 0), 0)

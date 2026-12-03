@@ -298,3 +298,27 @@ the sites from the real state machine and zone registry, and measure an
 entry on 64- and 65,536-record logs and a disabled one) and
 `SWIFTC=swiftc sh check-profile.sh` for the non-allocating three-ISA
 object check.
+
+### In the kernel (§26.2)
+
+The nested package `power-kernel` (product `TarwinPowerKernel`) is what a
+kernel links to run the power calls (PW-080 to PW-085). Pin a
+`KernelPowerState` (the `WakeLocks` table and the `WakeAlarms`), the object
+slabs and the power page, make one `KernelPowerSpace`, and register
+
+    PowerCalls(context: KernelPowerContext(calls: calls, space: power))
+
+for call numbers 86, 87 and 134. The kernel's `CallMachine` conforms to
+`PowerCallMachine` and routes a `WakeLock` from `destroy`,
+`lastHandleClosed` and `objectInfo` to the space's `destroy`,
+`lastHandleClosed` and `info`; it calls `settle` after a call that closed
+handles, `reclaim` from a tick while `retiredCount` is nonzero, `service`
+from the timer it programs for `powerDeadlineChanged`, and `cancelWake` for
+a cancelled port operation that `ownsWake` recognizes. Suspend admission
+and the power service read through `withState`; thermal or battery policy
+revokes with `revoke`. In `power-kernel/`, run
+`swift test --filter TarwinPowerKernelTests` (the calls run through the
+real providers, handle tables and completion ports on host threads, and a
+benchmark holds acquire + close, admission and schedule + wake level from
+16 to 4,096 standing locks and alarms) and `SWIFTC=swiftc sh
+check-embedded.sh` for the non-allocating three-ISA build.
