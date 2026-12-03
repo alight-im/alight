@@ -682,8 +682,10 @@ the code it would run on hardware in its host tests:
   attention button, power controller, indicators, physical slot number
   and command-completion/link-active capabilities its features declare;
   insertion and removal latch presence and link changes, the link trains
-  over `linkTrainingTicks`, and a slot-control command completes after
-  `slotCommandTicks`. `pressAttentionButton` is the test's finger;
+  over `linkTrainingTicks`, and every write to a hot-plug slot's control
+  register is a command, even one that leaves its value unchanged, that
+  completes after `slotCommandTicks`. `pressAttentionButton` is the test's
+  finger;
   `injectSlotPowerFault` removes power, cold-resets the card and stays
   faulted until `clearSlotPowerFault`. A removed or unpowered card
   answers nothing, decodes nothing and can send nothing.
