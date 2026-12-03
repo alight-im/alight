@@ -24,7 +24,7 @@ let package = Package(
     .target(
       name: "TarwinReadOnlyFS",
       dependencies: ["TarwinFsWire", .product(name: "TarwinIPC", package: "tarwin-ipc")]),
-    .target(name: "TarwinFAT", dependencies: ["TarwinReadOnlyFS"]),
+    .target(name: "TarwinFAT", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
     .target(name: "TarwinExFAT", dependencies: ["TarwinReadOnlyFS"]),
     .target(name: "TarwinArchive", dependencies: ["TarwinReadOnlyFS"]),
     .testTarget(

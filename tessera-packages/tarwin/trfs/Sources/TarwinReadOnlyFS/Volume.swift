@@ -53,3 +53,13 @@ public protocol ReadOnlyVolume {
 extension ReadOnlyVolume {
   public func linkTarget(node: UInt64) throws -> [UInt8]? { nil }
 }
+
+/// A partition a writable server owns for the mount's lifetime. `write`
+/// takes any byte range inside the partition: a medium over sectors reads
+/// and rewrites the partial sectors at the range's ends itself. A write that
+/// returned true is ordered before every later write; `flush` returns once
+/// everything written so far is on stable media.
+public protocol MutableVolumeMedia: VolumeMedia {
+  mutating func write(at: UInt64, bytes: [UInt8]) -> Bool
+  mutating func flush() -> Bool
+}
