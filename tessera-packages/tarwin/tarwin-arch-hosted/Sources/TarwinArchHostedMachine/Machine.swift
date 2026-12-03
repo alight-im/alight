@@ -147,6 +147,9 @@ final class HostedCPU: @unchecked Sendable {
   var protectedAlias: HostedOpenAlias?
   /// The CPU's idle states and residency counts (section 12.7), under `monitor`.
   var idle = HostedCPUIdleState()
+  /// The vector units the CPU has (section 5.1); under `monitor`, and
+  /// changed only while the CPU is offline.
+  var processorUnits = HostedProcessorUnits.full
   var tagging = HostedCPUTagState()
   var execution = HostedCPUExecutionState()
   var debug = HostedDebugRegisters()
@@ -434,6 +437,7 @@ public final class HostedMachine: @unchecked Sendable {
     }
     cpu.online = true
     cpu.parkWanted = false
+    let units = cpu.processorUnits
     cpu.monitor.unlock()
     cpu.mask = 1
     cpu.inNonMaskable = false
@@ -441,7 +445,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.perCPUBase = 0
     cpu.space = nil
     cpu.tlb.flushAll()
-    cpu.frames.reset()
+    cpu.frames.reset(units: units)
     cpu.exceptions = HostedCPUExceptionState()
     cpu.tagging = HostedCPUTagState()
     cpu.execution = HostedCPUExecutionState()

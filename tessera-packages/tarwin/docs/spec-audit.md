@@ -78,7 +78,12 @@ sections 13 and 20 and added "Reserved extents" to TRFS.md, was read at
 the exception dispatch of the linked kernel and the crash report of a
 memory error are its new entries), the changes of 2737 and 2742 were
 folded into sections 34 and 28, and the entries the changes of 2722 and
-2744 brought to sections 31 and 11 were checked against their sources.
+2744 brought to sections 31 and 11 were checked against their sources. At
+2765 section 7 was re-read for the header check, the record order and
+the one call a kernel loads an image through, and the entries the
+changes of 2753 (section 28, OB-060 and OB-061) and 2756 (section 19,
+the GPIO family) wrote were read at 2778 against their sources and
+stand as written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -658,6 +663,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-loader/Sources/TarwinLoader/SealedCodePaging.swift` (policy and
   object state, hosted tests; not yet called by the memory-object or process
   packages).
+- Re-read at 2765. §7.1 rule 1 ("Type `ET_DYN`, little-endian, machine
+  `EM_AARCH64`, `EM_X86_64` or `EM_RISCV`"): the header check is
+  `tarwin-loader/Sources/TarwinLoader/Image.swift:32` (class 64-bit,
+  little-endian, kind 3, the machine equal to the target loaded for).
+  §7.3 ("The `.tirload` section holds, in order"): the directory reads the
+  eight tables in the specification's order
+  (`LoaderRecords.swift:8`, `:19`); a ninth, "Dispatch fields", follows
+  the feature table only under version 2 of the section
+  (`tarwin-loader/IMAGE-WIRE.md:77`), a table §7.3 does not list (it
+  carries the field layout TVISA.md gives dispatch sets; recorded here,
+  not a deviation of the eight).
+  §7.2 ("The loader is part of the kernel. To load an image into a
+  process, it"): since 2744 the place a kernel does so is one call,
+  `ProcessLaunchMachine.prepareProcess`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift:61`,
+  called at `:187`). **Gap, unchanged in substance:** no source but the
+  host test machine implements it; the linked kernel compiles
+  `TarwinLoader` and uses it for its own placement only
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:74`,
+  `ImageBoundaries.swift:150`), so the five steps have run in sequence
+  over one image only in the hosted loader
+  (`tarwin-loader/hosted`, used by
+  `tessera/build/tarwin-hosted/Sources/TarwindKernel/LaunchImage.swift`),
+  the W1 bootstrap (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ProcessImages.swift`)
+  and the execution probe above.
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
   role yet; the hosted loader still carries its own sealed-code model
   (`HostedImageCache.entry` in
