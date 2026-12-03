@@ -19,6 +19,8 @@ import TarwinBoot
 //     virtual base is what tarboot slid the image's one relocated slot by;
 //   - the 512-bit entropy seed is present, the event log is present, and the
 //     boot set is still where the block says;
+//   - section 6.4: the event log records the SHA-256 of that boot set on
+//     PCR 8, then the boot configuration on PCR 9, each once;
 //   - every other CPU is held off by PSCI, or stopped through SBI HSM.
 // then "BOOT-TEST PASS" or "BOOT-TEST FAIL", and powers the machine off.
 
@@ -218,6 +220,12 @@ public func bootTestMain(
     check(
       info.bootSetSize >= 24 && set[0] == 0x54 && set[1] == 0x49 && set[2] == 0x52
         && set[3] == 0x41, "boot set present")
+    // Section 6.4: the log names, on PCR 8, the digest of the very boot set
+    // this kernel was handed, and the configuration on PCR 9 after it.
+    check(
+      eventLogRecordsBootSet(
+        bytes(info.logAddress, info.logSize), bootSet: bytes(info.bootSet, info.bootSetSize)),
+      "the event log records this boot set on PCR 8 and the configuration on PCR 9")
     console.text("  slot=")
     console.put(info.slot == 0 ? 0x41 : info.slot == 1 ? 0x42 : info.slot == 2 ? 0x52 : 0x3f)
     console.line("")
