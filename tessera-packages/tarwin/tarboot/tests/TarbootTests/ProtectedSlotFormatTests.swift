@@ -36,14 +36,16 @@ private func repairCRC(_ bytes: inout [UInt8]) {
         for aConfirmed in [false, true] {
           for bConfirmed in [false, true] {
             for recovery in [false, true] {
-              let state = ProtectedSlotConfiguration(
-                active: active,
-                a: SlotState(tries: aTries, confirmed: aConfirmed),
-                b: SlotState(tries: bTries, confirmed: bConfirmed),
-                recoveryRequested: recovery)
-              #expect(encoded(state) != nil)
-              if let bytes = encoded(state) {
-                #expect(decoded(bytes) == state)
+              for developer in [false, true] {
+                let state = ProtectedSlotConfiguration(
+                  active: active,
+                  a: SlotState(tries: aTries, confirmed: aConfirmed),
+                  b: SlotState(tries: bTries, confirmed: bConfirmed),
+                  recoveryRequested: recovery, developerMode: developer)
+                #expect(encoded(state) != nil)
+                if let bytes = encoded(state) {
+                  #expect(decoded(bytes) == state)
+                }
               }
             }
           }
@@ -70,6 +72,23 @@ private func repairCRC(_ bytes: inout [UInt8]) {
   #expect(larger[protectedSlotFormatBytes...].allSatisfy { $0 == 0xa5 })
 }
 
+@Test func developerModeIsItsOwnByteAndLeavesOlderObjectsReadable() {
+  let state = ProtectedSlotConfiguration(
+    active: 1, a: SlotState(tries: 2, confirmed: true), b: SlotState(tries: 3, confirmed: false))
+  var developer = state
+  developer.developerMode = true
+  guard let plain = encoded(state), let marked = encoded(developer) else {
+    Issue.record("both states encode")
+    return
+  }
+  // Only the mode's byte and the checksum differ, so an object written before
+  // the mode existed reads as outside developer mode.
+  let differing = plain.indices.filter { plain[$0] != marked[$0] }
+  #expect(differing.filter { $0 < 12 }.count == 1)
+  #expect(decoded(plain)?.developerMode == false)
+  #expect(decoded(marked)?.developerMode == true)
+}
+
 @Test func protectedSlotFormatRejectsMalformedBytes() {
   let state = ProtectedSlotConfiguration(
     active: 1, a: SlotState(tries: 1, confirmed: true), b: SlotState(tries: 0, confirmed: false))
@@ -85,7 +104,7 @@ private func repairCRC(_ bytes: inout [UInt8]) {
     #expect(decoded(changed) == nil)
   }
 
-  for (index, value) in [(4, 0), (4, 2), (5, 2), (6, 4), (8, 4), (7, 2), (9, 2), (10, 2), (11, 1)] {
+  for (index, value) in [(4, 0), (4, 2), (5, 2), (6, 4), (8, 4), (7, 2), (9, 2), (10, 2), (11, 2)] {
     bytes = good!
     bytes[index] = UInt8(value)
     // Restore the CRC so structural validation, not the checksum, rejects the value.

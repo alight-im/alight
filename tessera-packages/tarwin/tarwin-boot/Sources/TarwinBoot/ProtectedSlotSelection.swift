@@ -10,20 +10,28 @@ public enum BootSlot: UInt8, Equatable, Sendable {
 /// request of BO-036. It is separate from the transient Ctrl-R input sample:
 /// tarboot consumes this bit before booting recovery for it, while a key
 /// request needs no protected-state mutation.
+///
+/// `developerMode` is the device's developer mode (decision BO-077): set and
+/// cleared by the running system, read by tarboot on every boot, measured
+/// and reported in the boot information block. No boot transition changes
+/// it: selection, charging, arming and confirmation carry it over.
 public struct ProtectedSlotConfiguration: Equatable, Sendable {
   public var active: UInt8
   public var a: SlotState
   public var b: SlotState
   public var recoveryRequested: Bool
+  public var developerMode: Bool
 
   public init(
     active: UInt8, a: SlotState, b: SlotState,
-    recoveryRequested: Bool = false
+    recoveryRequested: Bool = false,
+    developerMode: Bool = false
   ) {
     self.active = active
     self.a = a
     self.b = b
     self.recoveryRequested = recoveryRequested
+    self.developerMode = developerMode
   }
 }
 
@@ -154,6 +162,40 @@ public func requestProtectedRecoveryBoot<S: ProtectedSlotStore>(
   _ = store.write(next)
   guard store.read() == next else { return .persistenceUncertain }
   return .requested
+}
+
+/// Result of changing the device's developer mode in protected state.
+public enum ProtectedDeveloperModeChange: Equatable, Sendable {
+  /// The protected state holds the requested mode.
+  case stored
+  /// The persistent state is malformed. Nothing was written.
+  case rejected
+  /// The write or its fresh readback was uncertain; reread before deciding.
+  case persistenceUncertain
+}
+
+/// Turn the device's developer mode on or off (section 6.6, decision BO-077).
+///
+/// The caller is the running system acting for the person at the device; this
+/// primitive only persists the mode, beside the slot state in the same
+/// authenticated object, so an unauthenticated firmware variable cannot turn
+/// it on. It takes effect on the next boot, where `tarboot` measures and
+/// reports it. Slot state and a pending recovery request are kept as they
+/// are. A state already in the requested mode needs no write; an exact
+/// committed readback is accepted even when the write's acknowledgement was
+/// lost.
+public func setProtectedDeveloperMode<S: ProtectedSlotStore>(
+  _ store: inout S, enabled: Bool
+) -> ProtectedDeveloperModeChange {
+  guard let current = store.read(), current.active <= 1,
+    current.a.tries <= 3, current.b.tries <= 3
+  else { return .rejected }
+  if current.developerMode == enabled { return .stored }
+  var next = current
+  next.developerMode = enabled
+  _ = store.write(next)
+  guard store.read() == next else { return .persistenceUncertain }
+  return .stored
 }
 
 /// Result of recording that the booted system reached its services.

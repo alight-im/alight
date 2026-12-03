@@ -31,7 +31,9 @@ Class drivers use the `UsbDevice` operations: `control`, `transfer` (waited
 for), `submit` and `submitControl` (completed through `service()`),
 `submitIsochronous`, `cancel`, `clearHalt`, `setInterface`. Transfers are
 bounded (`UsbHostLimits.transferBytes`) and refused before the wire when
-the endpoint cannot carry them. A stall, transaction error or babble halts
+the endpoint cannot carry them. A queued control request the device does
+not answer in the host's time limit is taken back by `service()` and
+completes `timedOut` (PD-078). A stall, transaction error or babble halts
 the endpoint until `clearHalt`; the default control endpoint recovers on
 its own, and a refused control request does not disturb the ones queued
 behind it. A waited transfer that times out is taken back from the

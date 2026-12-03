@@ -38,6 +38,7 @@ extension XHCIController {
         throw .hardware(status, "host controller stopped running")
       }
       try settleBus(&events)
+      try expireControls()
     } catch { return .failure(error) }
     let done = completions
     completions = []

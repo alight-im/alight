@@ -26,7 +26,9 @@ PD-073 to PD-077 record what the specifications leave open.
   dropped: a client that does not read keeps the receive transfers off the
   bus, and a device that does not take bytes keeps the client's requests in
   its ring. A line request takes effect after every byte written before it
-  has reached the device. `suspend` takes the transfers off the bus and
+  has reached the device; one the device never answers is answered
+  `failed` when the USB host's time limit takes it back, and the port goes
+  on. `suspend` takes the transfers off the bus and
   `resume` puts them back, bytes that were under way first.
 - `UsbSerialNodeDriver` is the DeviceKit driver of the function's node:
   probe, start within a bring-up budget, the registered `Serial` endpoint,
@@ -48,11 +50,6 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
-- A device that never answers a class control request holds that request
-  for good after bring-up: ring control requests of a `UsbDevice` session
-  have no time limit and an interface-scoped session may not cancel
-  endpoint 0. The node driver's bring-up budget covers start; a time limit
-  for ring control requests belongs in the USB core (`drivers/usb`).
 - Remote wake on ring indicate or received bytes: the function is suspended
   with no wake armed.
 - Vendor serial bridges that are not CDC ACM (FTDI, CP210x, CH34x, PL2303)

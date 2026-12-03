@@ -40,8 +40,10 @@ case $arch in
     aarch64)
         triple=aarch64-none-none-elf; asmtriple=aarch64-none-elf; asmflags=
         # BTI landing pads at every indirect-branch target: kernel code is
-        # mapped as guarded pages.
-        forward="-Xcc -mbranch-protection=bti"
+        # mapped as guarded pages. General-purpose registers only (section
+        # 8.1 rule 2): compiled kernel code cannot name a floating-point or
+        # vector register, so only the entry assembly touches that state.
+        forward="-Xcc -mbranch-protection=bti -Xcc -mgeneral-regs-only"
         vector=tarwin_aarch64_vectors
         emulation=aarch64elf; page=16384
         archdir=tarwin-arch-aarch64; archmodule=TarwinArchAarch64
@@ -53,7 +55,9 @@ case $arch in
         # become a jump table (its dispatch would be a NOTRACK jump). A call
         # that does not return is followed by a trap, so nothing, and no
         # reading of the image, runs on into the function placed after it.
-        forward="-Xcc -fcf-protection=branch -Xllvm -min-jump-table-entries=2147483647 -Xllvm -trap-unreachable"
+        # No x87, MMX or SSE in compiled code (section 8.1 rule 2), and no
+        # red zone, which an interrupt taken on the same stack would overwrite.
+        forward="-Xcc -fcf-protection=branch -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone -Xllvm -min-jump-table-entries=2147483647 -Xllvm -trap-unreachable"
         vector=tarwin_x64_vector_stub_base
         emulation=elf_x86_64; page=4096
         archdir=tarwin-arch-x64; archmodule=TarwinArchX64
@@ -282,6 +286,14 @@ if [ -f "$here/stack-depth-$arch.annotations" ]; then
 else
     # An architecture whose composition has not stated its stack facts.
     echo "build-kernel: $arch stack depth NOT CHECKED (TARWIN-K0002): no stack-depth-$arch.annotations" >&2
+fi
+
+# Section 8.1 rule 2 on the whole link: outside the entry routines that
+# save and restore it, nothing names a floating-point or vector register.
+if [ "$arch" = aarch64 ]; then
+    echo "REGISTERS $arch"
+    OBJDUMP=$objdump sh "$tarwin/$archdir/tests/check-image-general-registers.sh" \
+        "$out/tarwin-kernel-$arch$variant.elf"
 fi
 
 # Indirect-branch tracking runs without NOTRACK: an untracked indirect jump

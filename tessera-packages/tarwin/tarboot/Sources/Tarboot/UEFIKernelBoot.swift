@@ -190,9 +190,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// hold and memory-map evidence publish one proof-bound TBIB; and only then
   /// is the caller's architecture entry boundary invoked.
   ///
-  /// `initialBootInfo` supplies the producing train, security policy bits other
-  /// than Secure Boot, panic-record provenance and any platform fields the
-  /// composition cannot discover. This composition itself supplies or
+  /// `initialBootInfo` supplies the producing train, the soft-reboot bit,
+  /// panic-record provenance and any platform fields the composition cannot
+  /// discover. The other security bits are the composition's: Secure Boot
+  /// from firmware, developer mode from the protected slot object, debug
+  /// image from the signed boot configuration and standard installation from
+  /// `standardInstallation`, asked once after the boot set was admitted. This composition itself supplies or
   /// overwrites the UEFI system-table, framebuffer, entropy, firmware-table,
   /// event-log, boot-set, memory-map, slot, option and kernel-base fields.
   /// `framebuffer` is populated when GOP is present; absence of GOP on a
@@ -256,6 +259,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     trustedFeatures: UnsafeRawBufferPointer,
     processVScale: UInt8?,
     kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
+    standardInstallation: () -> Bool = { false },
     refusedBootSet: (RefusedBootSetCharge) -> Void,
     processorHold: () -> SecondaryProcessorHold?,
     enterKernel: (PreparedMeasuredKernelHandoff) -> Bool
@@ -291,7 +295,15 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     // whether leaving the active slot is the TARWIN-B0003 fallback. A key
     // request selects recovery without consulting slot state at all.
     let recoveryKey = firmware.recoveryKeyRequested()
-    let stateBeforeSelection = recoveryKey ? nil : protectedStore.read()
+    let protectedState = protectedStore.read()
+    let stateBeforeSelection = recoveryKey ? nil : protectedState
+    // Section 6.6, decision BO-077: developer mode is the protected object's
+    // statement; an unreadable object states nothing. It is measured with
+    // the boot set below and reported in the security state.
+    let developerMode = protectedState?.developerMode ?? false
+    info.security = bootSecurityState(
+      info.security, debugImage: false, developerMode: developerMode,
+      standardInstallation: false)
     let selection = selectProtectedBootSlot(&protectedStore, recoveryRequested: recoveryKey)
     if let fallback = bootDiagnostic(forSelection: selection, before: stateBeforeSelection) {
       firmware.report(fallback)
@@ -341,7 +353,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       flagBit: flagBit,
       archiveSignature: { archiveBytes in archiveSignature(archiveBytes, signature) },
       measure: { bootSet, configuration in
-        firmware.measureBootSet(bootSet, configuration: configuration)
+        firmware.measureBootSet(
+          bootSet, configuration: configuration, developerMode: developerMode)
       },
       machine: machine,
       currentTrain: currentTrain,
@@ -428,6 +441,9 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     info.logSize = UInt64(logSize)
 
     guard let hold = processorHold() else { return .processorHoldUnavailable }
+    // Section 25.5 rule 2: the class of the signature the boot set was
+    // admitted under, known only after authentication.
+    if standardInstallation() { info.security |= 8 }
 
     let ownedKernelReservation = kernelReservation
     let kernelPlacement = consume ownedKernelReservation.placement

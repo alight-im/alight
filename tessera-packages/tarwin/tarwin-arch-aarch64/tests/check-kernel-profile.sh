@@ -110,4 +110,51 @@ object_has_landing_pads() { # module
 }
 object KCore -emit-module -emit-module-path "$out/object/KCore.swiftmodule" "$kcore"/Sources/KCore/*.swift
 object TarwinArchAarch64 -I "$out/object" "$root"/Sources/TarwinArchAarch64/*.swift
+# The whole-link form of rule 2 (`check-image-general-registers.sh`, run by
+# the kernel build) must refuse what it exists to refuse: a function outside
+# the listed floating-point routines that names such a register, and a
+# listed routine that names none.
+image_check() { # name, assembly on standard input
+  name=$1
+  cat >"$out/$name.S"
+  clang --target=aarch64-none-elf -march=armv8.2-a+sve -c "$out/$name.S" -o "$out/$name.o"
+  sh "$here/check-image-general-registers.sh" "$out/$name.o" "$out/image.symbols" >"$out/$name.out" 2>&1
+}
+printf 'bracket_save\n' >"$out/image.symbols"
+image_check image-clean <<'ASM' || { cat "$out/image-clean.out" >&2; echo "the image check refused a conforming image" >&2; exit 1; }
+.text
+.globl bracket_save
+.type bracket_save, %function
+bracket_save: stp q0, q1, [x0]
+ ret
+.globl ordinary
+.type ordinary, %function
+ordinary: add x0, x0, x1
+ ldr w2, [x0, #8]
+ ret
+ASM
+for body in 'fmov d0, x0' 'movi v3.16b, #0' 'str z1, [x0]' 'ldr q2, [x1]' 'mrs x0, fpcr'; do
+  if image_check image-stranger <<ASM
+.text
+.globl bracket_save
+.type bracket_save, %function
+bracket_save: stp q0, q1, [x0]
+ ret
+.globl ordinary
+.type ordinary, %function
+ordinary: $body
+ ret
+ASM
+  then echo "the image check accepted \`$body\` outside the floating-point routines" >&2; exit 1; fi
+  grep -q '^ordinary: ' "$out/image-stranger.out" \
+    || { cat "$out/image-stranger.out" >&2; echo "the image check did not name the function using \`$body\`" >&2; exit 1; }
+done
+if image_check image-stale <<'ASM'
+.text
+.globl bracket_save
+.type bracket_save, %function
+bracket_save: mov x0, x1
+ ret
+ASM
+then echo "the image check kept an exemption for a routine that names no such register" >&2; exit 1; fi
 echo "aarch64 kernel profile holds"
