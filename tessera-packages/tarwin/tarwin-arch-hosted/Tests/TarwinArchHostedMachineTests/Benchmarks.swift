@@ -1167,4 +1167,37 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("read units+offer", small: small.0, large: large.0)
     assertFlat("use of an offered unit", small: small.1, large: large.1)
   }
+
+  /// Section 17.1: a read of the second reference, of a CPU's counter and
+  /// of the real-time clock cost the same on a machine of any size and
+  /// after any number of earlier boots on its reset domain.
+  func testTimeHardwareReadsDoNotGrowWithMachineSizeOrBoots() throws {
+    func measure(cpus: Int, boots: Int) throws -> (Double, Double, Double) {
+      let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+      for _ in 0..<boots {
+        let earlier = try XCTUnwrap(HostedMachine(cpuCount: 1, resetDomain: domain))
+        earlier.setRealTimeClock(seconds: 1)
+        XCTAssertTrue(earlier.reset(.warm))
+      }
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, resetDomain: domain))
+      let timer = try XCTUnwrap(HostedReferenceTimer(frequency: 3_579_545, bits: 24))
+      XCTAssertTrue(
+        machine.installTimeHardware(
+          HostedTimeHardware(reference: timer, counterSkew: Array(repeating: 0, count: cpus))))
+      XCTAssertTrue(machine.setRealTimeClock(seconds: 1_800_000_000))
+      return machine.run(cpu: cpus - 1) {
+        var sum: UInt64 = 0
+        let reference = nanosPerOperation(200_000) { sum &+= machine.readReferenceTimer() ?? 0 }
+        let counter = nanosPerOperation(200_000) { sum &+= machine.readCounter() ?? 0 }
+        let clock = nanosPerOperation(200_000) { sum &+= machine.readRealTimeClock() ?? 0 }
+        XCTAssertNotEqual(sum, 0)
+        return (reference, counter, clock)
+      }!
+    }
+    let small = try measure(cpus: 1, boots: 0)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, boots: 2_000)
+    assertFlat("read the second reference", small: small.0, large: large.0)
+    assertFlat("read a CPU's counter", small: small.1, large: large.1)
+    assertFlat("read the real-time clock", small: small.2, large: large.2)
+  }
 }

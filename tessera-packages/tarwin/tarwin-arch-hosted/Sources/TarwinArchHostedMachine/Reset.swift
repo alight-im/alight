@@ -53,9 +53,23 @@ public final class HostedResetDomain: @unchecked Sendable {
   var entries: UInt64 = 0
   var entry: HostedKernelEntry?
   var carriedWatchdog: HostedCarriedWatchdog?
+  /// The real-time clock (`TimeHardware.swift`): its time, in nanoseconds,
+  /// when the attached machine's counter read `rtcAnchor`; nil until set.
+  var rtcNanos: UInt64?
+  var rtcAnchor: UInt64 = 0
+  var rtcOnHostCounter = false
+  /// The host's clock when a machine counting it went away.
+  var rtcIdleSince: UInt64?
+  var isAttached: Bool { attached }
+  /// Whether the machine that was boot `boot` still runs on the domain.
+  func runs(boot: UInt64) -> Bool { attached && boots == boot }
   func withState<R>(_ body: (HostedResetDomain) -> R) -> R { monitor.withLock { body(self) } }
-  /// The machine is gone without a reset. Called inside `withState`.
-  func detachForKernelEntry() { attached = false }
+  /// The machine is gone without a reset, its counter at `counter`. Called
+  /// inside `withState`.
+  func detachForKernelEntry(at counter: UInt64) {
+    settleRealTime(at: counter)
+    attached = false
+  }
 
   /// A domain with a zeroed reserved region of at least `reservedBytes`
   /// (rounded up to host pages; zero for none). Nil when the size is
@@ -107,19 +121,21 @@ public final class HostedResetDomain: @unchecked Sendable {
     return record
   }
 
-  /// A machine boots on the domain. False while another still runs on it.
-  func attach() -> Bool {
+  /// A machine boots on the domain: which boot it is, or nil while another
+  /// still runs on it.
+  func attach() -> UInt64? {
     monitor.lock()
     defer { monitor.unlock() }
-    guard !attached else { return false }
+    guard !attached else { return nil }
     attached = true
     boots &+= 1
-    return true
+    return boots
   }
 
-  /// The machine went away without resetting.
-  func detach() {
+  /// The machine went away without resetting, its counter at `counter`.
+  func detach(at counter: UInt64) {
     monitor.lock()
+    settleRealTime(at: counter)
     attached = false
     monitor.unlock()
   }
@@ -137,6 +153,8 @@ public final class HostedResetDomain: @unchecked Sendable {
     entry = nil
     carriedWatchdog = nil
     if kind == .cold, let region { region.initializeMemory(as: UInt8.self, repeating: 0, count: reservedBytes) }
+    // The real-time clock is battery-backed: it counts on through either.
+    settleRealTime(at: counter)
     attached = false
     monitor.unlock()
   }
