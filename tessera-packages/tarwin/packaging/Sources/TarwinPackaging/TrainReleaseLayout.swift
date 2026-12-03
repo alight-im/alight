@@ -299,11 +299,13 @@ private func writeSmallReleaseObject(_ bytes: [UInt8], to url: URL, path: String
 }
 
 private func measureReleaseTree(_ root: URL) throws -> [TrainReleaseObjectInventory] {
-  var objects: [TrainReleaseObjectInventory] = []
-  for name in trainReleaseLayoutObjectNames {
-    objects.append(try hashReleaseObject(releaseObjectURL(root, name), path: name))
+  // Every artifact is hashed on disjoint bytes. Keep the inventory order and
+  // the lowest-index failure exactly sequential while using the host's
+  // processors for what is otherwise six serial whole-object passes.
+  try parallelSourceMap(count: trainReleaseLayoutObjectNames.count) { index in
+    let name = trainReleaseLayoutObjectNames[index]
+    return try hashReleaseObject(releaseObjectURL(root, name), path: name)
   }
-  return objects
 }
 
 private func releaseInventory(
@@ -351,11 +353,26 @@ private func stageReleaseTree(
   let archiveURL = releaseObjectURL(staging, trainReleaseRecoveryArchiveObjectName)
   let signatureURL = releaseObjectURL(staging, trainReleaseRecoverySignatureObjectName)
 
-  _ = try packTrainPublication(directory: extraction.path, output: packageURL.path)
-  _ = try emitTrainReleaseMetadata(package: packageURL.path, output: metadataURL.path)
-  try stageRecoveryVolumeAndDiskImages(
-    from: extraction, volumeOutput: imageURL.path, diskOutput: diskImageURL.path,
-    recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
+  // Package/metadata emission and recovery-image generation write disjoint
+  // artifacts from read-only authenticated input. They are the two large
+  // independent halves of release staging, so they run as parallel lanes;
+  // lane zero remains first in failure order exactly as the serial contract
+  // reported it, and a failed staging tree is removed before it can publish.
+  let lanes: [Result<Void, Error>] = parallelSourceResults(count: 2) { index in
+    if index == 0 {
+      _ = try packTrainPublication(directory: extraction.path, output: packageURL.path)
+      _ = try emitTrainReleaseMetadata(package: packageURL.path, output: metadataURL.path)
+    } else {
+      try stageRecoveryVolumeAndDiskImages(
+        from: extraction, volumeOutput: imageURL.path, diskOutput: diskImageURL.path,
+        recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
+    }
+  }
+  var firstStagingError: Error?
+  for lane in lanes {
+    if case .failure(let error) = lane, firstStagingError == nil { firstStagingError = error }
+  }
+  if let firstStagingError { throw firstStagingError }
   try writeSmallReleaseObject(
     recoveryBootSet.archive, to: archiveURL, path: trainReleaseRecoveryArchiveObjectName)
   try writeSmallReleaseObject(
@@ -465,6 +482,11 @@ private func exactReleaseFileBytes(_ first: URL, _ second: URL) -> Bool {
   }
 }
 
+private enum ReleaseExactArtifactLaneResult {
+  case package(TrainReleaseMetadata)
+  case recoveryImages
+}
+
 /// Reproduce every deterministic artifact from the authenticated extraction
 /// and compare it byte for byte with the artifact being validated. This is
 /// stronger than accepting any well-formed container with the same logical
@@ -480,48 +502,69 @@ private func checkExactReleaseArtifacts(
   do { try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true) }
   catch { throw TrainReleaseLayoutError.unwritable(work.path) }
 
-  let package = releaseObjectURL(root, trainReleasePackageObjectName)
-  let reproducedPackage = work.appendingPathComponent(trainReleasePackageObjectName)
-  _ = try packTrainPublication(directory: extraction.path, output: reproducedPackage.path)
-  guard exactReleaseFileBytes(reproducedPackage, package) else {
-    throw TrainReleaseLayoutError.artifactMismatch(trainReleasePackageObjectName)
+  // The package/metadata chain and the recovery-image chain read the same
+  // authenticated extraction but write and validate disjoint artifacts. Run
+  // those independent chains in parallel, then inspect them in the original
+  // serial order so the first reported failure and the validation result are
+  // unchanged while releasecheck no longer serializes two large I/O lanes.
+  let lanes: [Result<ReleaseExactArtifactLaneResult, Error>] = parallelSourceResults(
+    count: 2
+  ) { index in
+    if index == 0 {
+      let package = releaseObjectURL(root, trainReleasePackageObjectName)
+      let reproducedPackage = work.appendingPathComponent(trainReleasePackageObjectName)
+      _ = try packTrainPublication(directory: extraction.path, output: reproducedPackage.path)
+      guard exactReleaseFileBytes(reproducedPackage, package) else {
+        throw TrainReleaseLayoutError.artifactMismatch(trainReleasePackageObjectName)
+      }
+
+      let metadataURL = releaseObjectURL(root, trainReleaseMetadataObjectName)
+      let reproducedMetadata = work.appendingPathComponent(trainReleaseMetadataObjectName)
+      let metadata = try emitTrainReleaseMetadata(
+        package: reproducedPackage.path, output: reproducedMetadata.path)
+      guard exactReleaseFileBytes(reproducedMetadata, metadataURL) else {
+        throw TrainReleaseLayoutError.artifactMismatch(trainReleaseMetadataObjectName)
+      }
+      return .package(metadata)
+    }
+
+    let imagePath = releaseObjectURL(root, trainReleaseRecoveryImageObjectName).path
+    try checkBootableVolumeImage(
+      imagePath, against: extraction,
+      recoveryArchive: recoveryBootSet.archive, recoverySignature: recoveryBootSet.signature)
+
+    let diskImagePath = releaseObjectURL(root, trainReleaseRecoveryDiskImageObjectName).path
+    guard let diskMedium = RecoveryVolumeImageFile(updatingAt: diskImagePath) else {
+      throw TrainReleaseLayoutError.unreadable(trainReleaseRecoveryDiskImageObjectName)
+    }
+    defer { try? diskMedium.close() }
+    try checkBootableDiskImage(
+      medium: diskMedium, image: diskImagePath, against: extraction,
+      recoveryArchive: recoveryBootSet.archive, recoverySignature: recoveryBootSet.signature,
+      recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
+
+    let reproducedImage = work.appendingPathComponent(trainReleaseRecoveryImageObjectName)
+    let reproducedDiskImage = work.appendingPathComponent(trainReleaseRecoveryDiskImageObjectName)
+    try stageRecoveryVolumeAndDiskImages(
+      from: extraction, volumeOutput: reproducedImage.path,
+      diskOutput: reproducedDiskImage.path,
+      recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
+    guard exactReleaseFileBytes(
+      reproducedImage, releaseObjectURL(root, trainReleaseRecoveryImageObjectName))
+    else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryImageObjectName) }
+    guard exactReleaseFileBytes(
+      reproducedDiskImage, releaseObjectURL(root, trainReleaseRecoveryDiskImageObjectName))
+    else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryDiskImageObjectName) }
+    return .recoveryImages
   }
-
-  let metadataURL = releaseObjectURL(root, trainReleaseMetadataObjectName)
-  let reproducedMetadata = work.appendingPathComponent(trainReleaseMetadataObjectName)
-  let metadata = try emitTrainReleaseMetadata(
-    package: reproducedPackage.path, output: reproducedMetadata.path)
-  guard exactReleaseFileBytes(reproducedMetadata, metadataURL) else {
-    throw TrainReleaseLayoutError.artifactMismatch(trainReleaseMetadataObjectName)
+  var firstError: Error?
+  for lane in lanes {
+    if case .failure(let error) = lane, firstError == nil { firstError = error }
   }
-
-  let imagePath = releaseObjectURL(root, trainReleaseRecoveryImageObjectName).path
-  try checkBootableVolumeImage(
-    imagePath, against: extraction,
-    recoveryArchive: recoveryBootSet.archive, recoverySignature: recoveryBootSet.signature)
-
-  let diskImagePath = releaseObjectURL(root, trainReleaseRecoveryDiskImageObjectName).path
-  guard let diskMedium = RecoveryVolumeImageFile(updatingAt: diskImagePath) else {
-    throw TrainReleaseLayoutError.unreadable(trainReleaseRecoveryDiskImageObjectName)
+  if let firstError { throw firstError }
+  guard case .success(.package(let metadata)) = lanes[0] else {
+    throw ParallelSourceEvaluationError.missingResult
   }
-  defer { try? diskMedium.close() }
-  try checkBootableDiskImage(
-    medium: diskMedium, image: diskImagePath, against: extraction,
-    recoveryArchive: recoveryBootSet.archive, recoverySignature: recoveryBootSet.signature,
-    recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
-
-  let reproducedImage = work.appendingPathComponent(trainReleaseRecoveryImageObjectName)
-  let reproducedDiskImage = work.appendingPathComponent(trainReleaseRecoveryDiskImageObjectName)
-  try stageRecoveryVolumeAndDiskImages(
-    from: extraction, volumeOutput: reproducedImage.path,
-    diskOutput: reproducedDiskImage.path,
-    recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
-  guard exactReleaseFileBytes(
-    reproducedImage, releaseObjectURL(root, trainReleaseRecoveryImageObjectName))
-  else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryImageObjectName) }
-  guard exactReleaseFileBytes(
-    reproducedDiskImage, releaseObjectURL(root, trainReleaseRecoveryDiskImageObjectName))
-  else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryDiskImageObjectName) }
   return metadata
 }
 
