@@ -192,6 +192,18 @@ public enum HostedGuestInstruction: Equatable, Sendable {
   /// Where the predictor would send a guest branch that something else
   /// trained, or zero.
   case samplePredictor(register: Int)
+  /// A confidential guest asks the hardware for an attestation report
+  /// (section 23.6 item 2, `ConfidentialGuests.swift`): the challenge is
+  /// the `HostedAttestationReport.challengeByteCount` bytes at the address
+  /// in the first register, and the report is written at the address in
+  /// the second. Both are private memory. No instruction of any other
+  /// guest.
+  case attest(challenge: Int, report: Int)
+  /// A guest hypervisor enters its own guest (section 23.6 item 1). The
+  /// hardware never runs that guest itself: on a guest CPU with nested
+  /// virtualization on, the instruction leaves the guest with
+  /// `HostedGuestExit.nestedEntry`; on any other it is no instruction.
+  case enterGuest
 
   /// Bytes an encoded instruction takes in guest memory.
   public static let byteCount = 16
@@ -226,6 +238,8 @@ public enum HostedGuestInstruction: Equatable, Sendable {
     case .reset: return (word(20), 0)
     case .sampleBuffers(let register): return (word(21, register), 0)
     case .samplePredictor(let register): return (word(22, register), 0)
+    case .attest(let challenge, let report): return (word(23, challenge, report), 0)
+    case .enterGuest: return (word(24), 0)
     }
   }
 
@@ -271,6 +285,8 @@ public enum HostedGuestInstruction: Equatable, Sendable {
     case 20: self = .reset
     case 21: self = .sampleBuffers(register: a)
     case 22: self = .samplePredictor(register: a)
+    case 23: self = .attest(challenge: a, report: b)
+    case 24: self = .enterGuest
     default: return nil
     }
   }
@@ -312,6 +328,10 @@ public enum HostedGuestException: Equatable, Sendable {
   /// The bytes at the program counter are no instruction.
   case undefinedInstruction
   case misalignedProgramCounter
+  /// A confidential guest fetched an instruction from memory the host
+  /// shares with it, or named such memory for an attestation: the host
+  /// could have chosen what it runs or signs.
+  case unprotectedAccess
 }
 
 /// Why the hardware left the guest (section 23.3). The program counter is
@@ -339,6 +359,11 @@ public enum HostedGuestExit: Equatable, Sendable {
   case reset
   /// The instruction budget given to `enter` ran out.
   case budget
+  /// A guest hypervisor executed `enterGuest` on a guest CPU with nested
+  /// virtualization on. The program counter is left at the instruction:
+  /// the kernel runs the inner guest itself and, when that guest needs
+  /// its hypervisor, skips the instruction and enters this one again.
+  case nestedEntry
 }
 
 /// One list register: a virtual interrupt the kernel's controller has
@@ -353,28 +378,64 @@ public enum HostedListRegister: Equatable, Sendable {
 /// One guest CPU's state. While it is in the guest it belongs to the
 /// hardware: every accessor then answers nil or false, and the kernel
 /// kicks the CPU out of the guest first.
+///
+/// The state of a confidential guest's CPU (`isConfidential`, made by
+/// `HostedConfidentialGuest.makeCPU`) is the hardware's at all times. The
+/// kernel reads and writes only the registers the guest's last exit
+/// disclosed, never sees or sets the program counter or the interrupt
+/// mask, and skips only an instruction whose effect the guest asked it
+/// to supply (`ConfidentialGuests.swift`).
 public final class HostedGuestCPU: @unchecked Sendable {
   public static let registerCount = 31
   public static let listRegisterCount = 4
   /// What `acknowledgeInterrupt` reads when nothing is pending.
   public static let spuriousInterrupt: UInt64 = 1023
+  /// System registers `nestedRegisterBase ..< nestedRegisterBase +
+  /// pageBytes / 8` are the ones a guest hypervisor keeps its own
+  /// guest's state in (section 23.6 item 1).
+  public static let nestedRegisterBase: UInt32 = 0x8000_0000
+  /// Registers `0 ..< hypercallRegisterCount` are what a confidential
+  /// guest discloses, and takes back, over a hypercall.
+  public static let hypercallRegisterCount = 7
 
   private let lock = HostMonitor()
   private var running = false
-  fileprivate var registers = [UInt64](repeating: 0, count: HostedGuestCPU.registerCount)
-  fileprivate var pc: UInt64 = 0
-  fileprivate var masked = true
-  fileprivate var vector: UInt64 = 0
-  fileprivate var link: UInt64 = 0
-  fileprivate var linkMasked = true
-  fileprivate var lists = [HostedListRegister](
+  var registers = [UInt64](repeating: 0, count: HostedGuestCPU.registerCount)
+  var pc: UInt64 = 0
+  var masked = true
+  var vector: UInt64 = 0
+  var link: UInt64 = 0
+  var linkMasked = true
+  var lists = [HostedListRegister](
     repeating: .empty, count: HostedGuestCPU.listRegisterCount)
-  fileprivate var offset: UInt64 = 0
-  fileprivate var maintenance = false
-  fileprivate var executed: UInt64 = 0
-  fileprivate var file: HostedGuestInterruptFile?
+  var offset: UInt64 = 0
+  var maintenance = false
+  var executed: UInt64 = 0
+  var file: HostedGuestInterruptFile?
+  /// The confidential guest this is a CPU of.
+  let owner: HostedConfidentialGuest?
+  /// Registers the last exit lets the kernel read, and write, as bits.
+  var disclosed: UInt32 = 0
+  var accepted: UInt32 = 0
+  /// Whether the last exit left an instruction the kernel may complete.
+  var completable = false
+  /// Where the hardware keeps a guest hypervisor's registers, nil when
+  /// nested virtualization is off for this guest CPU.
+  var nestedRegisterPage: UInt64?
 
-  public init() {}
+  public init() { owner = nil }
+
+  init(owner: HostedConfidentialGuest, entry: UInt64) {
+    self.owner = owner
+    pc = entry
+  }
+
+  /// Whether this is a confidential guest's CPU.
+  public var isConfidential: Bool { owner != nil }
+
+  /// Whether nested virtualization is on for this guest CPU
+  /// (`HostedVirtualizationUnit.setNestedVirtualization`).
+  public var hasNestedVirtualization: Bool { lock.withLock { nestedRegisterPage != nil } }
 
   /// The interrupt file the hardware delivers from while the CPU is in
   /// the guest (`DirectInjection.swift`); nil for none.
@@ -390,60 +451,80 @@ public final class HostedGuestCPU: @unchecked Sendable {
     } ?? false
   }
 
-  fileprivate func begin() -> Bool {
+  func begin() -> Bool {
     lock.withLock {
       guard !running else { return false }
       running = true
+      // What the last exit disclosed is withdrawn by the next entry.
+      disclosed = 0
+      accepted = 0
+      completable = false
       return true
     }
   }
 
-  fileprivate func end() { lock.withLock { running = false } }
+  func end() { lock.withLock { running = false } }
 
-  private func idle<R>(_ body: () -> R?) -> R? { lock.withLock { running ? nil : body() } }
+  func idle<R>(_ body: () -> R?) -> R? { lock.withLock { running ? nil : body() } }
 
   /// True while a CPU is in the guest with this state.
   public var isInGuest: Bool { lock.withLock { running } }
 
   public func register(_ index: Int) -> UInt64? {
-    idle { index >= 0 && index < Self.registerCount ? registers[index] : nil }
+    idle {
+      guard index >= 0, index < Self.registerCount else { return nil }
+      if owner != nil, disclosed & (UInt32(1) << UInt32(index)) == 0 { return nil }
+      return registers[index]
+    }
   }
 
   @discardableResult
   public func setRegister(_ index: Int, _ value: UInt64) -> Bool {
     idle { () -> Bool? in
       guard index >= 0, index < Self.registerCount else { return false }
+      if owner != nil, accepted & (UInt32(1) << UInt32(index)) == 0 { return false }
       registers[index] = value
       return true
     } ?? false
   }
 
-  public var programCounter: UInt64? { idle { pc } }
+  public var programCounter: UInt64? { idle { owner == nil ? pc : nil } }
 
   @discardableResult
   public func setProgramCounter(_ value: UInt64) -> Bool {
     idle { () -> Bool? in
+      guard owner == nil else { return false }
       pc = value
       return true
     } ?? false
   }
 
-  /// Moves past the instruction a trap left the program counter at.
+  /// Moves past the instruction a trap left the program counter at. On
+  /// a confidential guest's CPU only once, and only after an exit whose
+  /// instruction the guest left to the host: a load or store of shared
+  /// memory, or a system register access.
   @discardableResult
   public func skipInstruction() -> Bool {
     idle { () -> Bool? in
+      if owner != nil {
+        guard completable else { return false }
+        completable = false
+        accepted = 0
+      }
       pc &+= UInt64(HostedGuestInstruction.byteCount)
       return true
     } ?? false
   }
 
   /// Whether the guest has its interrupts masked. A guest CPU starts masked.
-  public var interruptsMasked: Bool? { idle { masked } }
+  public var interruptsMasked: Bool? { idle { owner == nil ? masked : nil } }
 
   /// What the guest's counter reads below the machine's (section 23.4).
   @discardableResult
   public func setCounterOffset(_ value: UInt64) -> Bool {
     idle { () -> Bool? in
+      // A confidential guest's time does not move under it once it runs.
+      if let owner, !owner.isNew { return false }
       offset = value
       return true
     } ?? false
@@ -473,14 +554,14 @@ public final class HostedGuestCPU: @unchecked Sendable {
   }
 
   /// Instructions the guest has completed.
-  public var instructionCount: UInt64? { idle { executed } }
+  public var instructionCount: UInt64? { idle { owner == nil ? executed : nil } }
 
-  fileprivate var hasPending: Bool {
+  var hasPending: Bool {
     for list in lists { if case .pending = list { return true } }
     return file?.deliverableNow ?? false
   }
 
-  fileprivate var listsEmpty: Bool { !lists.contains { $0 != .empty } }
+  var listsEmpty: Bool { !lists.contains { $0 != .empty } }
 }
 
 extension HostedMachine {
@@ -511,7 +592,17 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   public let hasBroadcast: Bool
   /// Whether guest CPUs can have interrupt files (`makeInterruptFile`).
   public let hasDirectInjection: Bool
-  private let pageShift: UInt64
+  /// Whether a guest can be given virtualization of its own
+  /// (`setNestedVirtualization`, section 23.6 item 1).
+  public let hasNestedVirtualization: Bool
+  /// Whether the unit makes confidential guests
+  /// (`makeConfidentialGuest`, section 23.6 item 2).
+  public let hasConfidentialGuests: Bool
+  let pageShift: UInt64
+  /// Frames the kernel has given to confidential guests.
+  let granules = HostedGranuleTable()
+  /// What the hardware authenticates attestation reports with.
+  let platformKey: [UInt8]
 
   private struct Entry {
     var valid = false
@@ -572,7 +663,8 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// cache, a power of two. Nil for a geometry the unit cannot have.
   public init?(
     machine: HostedMachine, guestAddressBits: Int = 40, identifierBits: Int = 16,
-    cacheEntries: Int = 256, broadcast: Bool = true, directInjection: Bool = true
+    cacheEntries: Int = 256, broadcast: Bool = true, directInjection: Bool = true,
+    nested: Bool = true, confidential: Bool = true
   ) {
     let page = hostPageBytes()
     guard
@@ -587,12 +679,41 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     identifierCount = 1 << identifierBits
     hasBroadcast = broadcast
     hasDirectInjection = directInjection
+    hasNestedVirtualization = nested
+    var key = [UInt8](repeating: 0, count: 32)
+    // Without host entropy there is no key to vouch with, so no
+    // confidential guests either.
+    let keyed = key.withUnsafeMutableBytes { hostedFillEntropy($0) }
+    platformKey = key
+    hasConfidentialGuests = confidential && keyed
     processors = (0..<machine.cpuCount).map { _ in Processor(entryCount: cacheEntries) }
   }
 
   /// A new, empty set of stage-two tables.
   public func makeSpace() -> HostedGuestSpace {
     HostedGuestSpace(pageBytes: pageBytes, addressLimit: UInt64(1) << UInt64(guestAddressBits))
+  }
+
+  /// Turns nested virtualization on for a guest CPU, with the guest
+  /// physical page where the hardware keeps the guest hypervisor's
+  /// registers, or off with nil. On, the guest's reads and writes of
+  /// system registers `HostedGuestCPU.nestedRegisterBase` onward go to
+  /// that page through stage two instead of leaving the guest, register
+  /// `n` of them at byte `8 * n`, and `enterGuest` leaves it with
+  /// `nestedEntry`. False on a unit without nested virtualization, for a
+  /// confidential guest's CPU, a page that is not a guest page, or while
+  /// the CPU is in the guest.
+  @discardableResult
+  public func setNestedVirtualization(_ guest: HostedGuestCPU, registerPage: UInt64?) -> Bool {
+    if let registerPage {
+      guard hasNestedVirtualization, guest.owner == nil, pages(registerPage, 1) != nil else {
+        return false
+      }
+    }
+    return guest.idle { () -> Bool? in
+      guest.nestedRegisterPage = registerPage
+      return true
+    } ?? false
   }
 
   private func current() -> Processor? {
@@ -691,6 +812,70 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   private struct AccessFault: Error {
     let address: UInt64
     let isPermission: Bool
+    /// In a confidential guest's private memory.
+    var isPrivate = false
+  }
+
+  /// Moves `count` bytes of one guest access, all or nothing. The part
+  /// of a confidential guest's access below its private limit goes to
+  /// its private memory, which only the hardware reaches; the rest, and
+  /// every access of another guest, goes through stage two.
+  private func move(
+    _ guest: HostedGuestCPU, _ processor: Processor, _ space: HostedGuestSpace,
+    _ identifier: UInt16, _ address: UInt64, _ count: Int, _ need: HostedGuestAccess,
+    _ buffer: UnsafeMutableRawPointer, toGuest: Bool
+  ) -> AccessFault? {
+    guard let owner = guest.owner, address < owner.privateLimit else {
+      switch resolve(processor, space, identifier, address, count, need) {
+      case .failure(let fault): return fault
+      case .success(let pages):
+        transfer(pages, address, count, buffer, toGuest: toGuest)
+        return nil
+      }
+    }
+    let inside = Int(min(UInt64(count), owner.privateLimit - address))
+    var fault: AccessFault?
+    let missing = owner.withPrivate(address, inside) { privatePages in
+      var shared: (UInt, UInt?)?
+      if inside < count {
+        switch resolve(processor, space, identifier, owner.privateLimit, count - inside, need) {
+        case .failure(let found):
+          fault = found
+          return
+        case .success(let pages): shared = pages
+        }
+      }
+      privatePages.transfer(buffer, toGuest: toGuest)
+      if let shared {
+        transfer(shared, owner.privateLimit, count - inside, buffer + inside, toGuest: toGuest)
+      }
+    }
+    if let missing { return AccessFault(address: missing, isPermission: false, isPrivate: true) }
+    return fault
+  }
+
+  /// What the kernel is told of a data access that faulted. Of a fault
+  /// in private memory only the page and the kind of access.
+  private func dataFault(
+    _ guest: HostedGuestCPU, _ fault: AccessFault, _ access: HostedGuestAccess, width: Int,
+    register: Int, value: UInt64
+  ) -> HostedGuestExit {
+    if fault.isPrivate {
+      return .stageTwoFault(
+        HostedStageTwoFault(
+          address: fault.address, access: access, isPermission: false, width: 0, register: 0,
+          value: 0))
+    }
+    if guest.owner != nil {
+      // Shared memory is the host's to emulate: it supplies what a load
+      // reads, and was given what a store wrote.
+      guest.completable = true
+      if access == .read { guest.accepted = UInt32(1) << UInt32(register) }
+    }
+    return .stageTwoFault(
+      HostedStageTwoFault(
+        address: fault.address, access: access, isPermission: fault.isPermission, width: width,
+        register: register, value: value))
   }
 
   /// Translates every page of an access before any byte moves, so a
@@ -752,7 +937,8 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   /// The world switch is the kernel's with interrupts masked: nil, having
   /// run nothing, when the caller executes for no CPU of the machine, has
   /// ordinary interrupts unmasked, the identifier is not one the unit
-  /// has, the guest CPU is in the guest on another CPU, or its interrupt
+  /// has, the guest CPU is a confidential guest's that is not active or
+  /// is another unit's, the guest CPU is in the guest on another CPU, or its interrupt
   /// file is another machine's or in use by another CPU. A physical
   /// interrupt pending for the CPU ends the guest before its next
   /// instruction, so one pending at entry runs nothing.
@@ -763,6 +949,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     instructionBudget: UInt64 = .max
   ) -> HostedGuestExit? {
     guard let cpu = machine.current(), cpu.mask != 0, Int(identifier) < identifierCount,
+      guest.owner.map({ $0.unit === self && $0.isActive }) ?? true,
       guest.begin()
     else { return nil }
     defer { guest.end() }
@@ -780,6 +967,8 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     while true {
       if machine.physicalInterruptPending(on: cpu) { return .hostInterrupt }
       if remaining == 0 { return .budget }
+      // A confidential guest destroyed under a CPU stops there.
+      if let owner = guest.owner, !owner.isActive { return .shutdown }
       if !guest.masked, guest.hasPending {
         guest.link = guest.pc
         guest.linkMasked = false
@@ -789,7 +978,13 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
       processor.lock.lock()
       let exit = step(guest, processor, space, identifier, cpu, identity)
       processor.lock.unlock()
-      if let exit { return exit }
+      if let exit {
+        // Destroyed during the instruction: its memory was not missing.
+        if case .stageTwoFault = exit, let owner = guest.owner, !owner.isActive {
+          return .shutdown
+        }
+        return exit
+      }
       guest.executed &+= 1
       remaining &-= 1
     }
@@ -804,16 +999,17 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     let size = HostedGuestInstruction.byteCount
     guard pc & UInt64(size - 1) == 0 else { return .exception(.misalignedProgramCounter) }
     var words: (UInt64, UInt64) = (0, 0)
-    switch resolve(processor, space, identifier, pc, size, .execute) {
-    case .failure(let fault):
+    if let owner = guest.owner, pc >= owner.privateLimit {
+      return .exception(.unprotectedAccess)
+    }
+    let fetchFault = withUnsafeMutableBytes(of: &words) {
+      move(guest, processor, space, identifier, pc, size, .execute, $0.baseAddress!, toGuest: false)
+    }
+    if let fault = fetchFault {
       return .stageTwoFault(
         HostedStageTwoFault(
           address: fault.address, access: .execute, isPermission: fault.isPermission, width: 0,
           register: 0, value: 0))
-    case .success(let pages):
-      withUnsafeMutableBytes(of: &words) {
-        transfer(pages, pc, size, $0.baseAddress!, toGuest: false)
-      }
     }
     guard
       let instruction = HostedGuestInstruction(
@@ -825,36 +1021,30 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     case .add(let register, let value): guest.registers[register] &+= value
     case .load(let register, let base, let offset, let width):
       let address = guest.registers[base] &+ offset
-      switch resolve(processor, space, identifier, address, width, .read) {
-      case .failure(let fault):
-        return .stageTwoFault(
-          HostedStageTwoFault(
-            address: fault.address, access: .read, isPermission: fault.isPermission, width: width,
-            register: register, value: 0))
-      case .success(let pages):
-        var value = UInt64(0)
-        withUnsafeMutableBytes(of: &value) {
-          transfer(pages, address, width, $0.baseAddress!, toGuest: false)
-        }
-        guest.registers[register] = UInt64(littleEndian: value)
-        machine.leaveGuestData(guest.registers[register], on: cpu, guest: identity)
+      var value = UInt64(0)
+      let fault = withUnsafeMutableBytes(of: &value) {
+        move(
+          guest, processor, space, identifier, address, width, .read, $0.baseAddress!,
+          toGuest: false)
       }
+      if let fault {
+        return dataFault(guest, fault, .read, width: width, register: register, value: 0)
+      }
+      guest.registers[register] = UInt64(littleEndian: value)
+      machine.leaveGuestData(guest.registers[register], on: cpu, guest: identity)
     case .store(let register, let base, let offset, let width):
       let address = guest.registers[base] &+ offset
       let stored = width == 8 ? guest.registers[register] : guest.registers[register] & (UInt64(1) << UInt64(width * 8) - 1)
-      switch resolve(processor, space, identifier, address, width, .write) {
-      case .failure(let fault):
-        return .stageTwoFault(
-          HostedStageTwoFault(
-            address: fault.address, access: .write, isPermission: fault.isPermission, width: width,
-            register: register, value: stored))
-      case .success(let pages):
-        var value = stored.littleEndian
-        withUnsafeMutableBytes(of: &value) {
-          transfer(pages, address, width, $0.baseAddress!, toGuest: true)
-        }
-        machine.leaveGuestData(stored, on: cpu, guest: identity)
+      var value = stored.littleEndian
+      let fault = withUnsafeMutableBytes(of: &value) {
+        move(
+          guest, processor, space, identifier, address, width, .write, $0.baseAddress!,
+          toGuest: true)
       }
+      if let fault {
+        return dataFault(guest, fault, .write, width: width, register: register, value: stored)
+      }
+      machine.leaveGuestData(stored, on: cpu, guest: identity)
     case .branch(let to):
       next = to
       machine.trainPredictor(on: cpu, guest: identity, target: to)
@@ -866,11 +1056,38 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     case .hypercall(let immediate):
       guest.pc = next
       guest.executed &+= 1
+      if guest.owner != nil {
+        guest.disclosed = UInt32(1) << UInt32(HostedGuestCPU.hypercallRegisterCount) - 1
+        guest.accepted = guest.disclosed
+      }
       return .hypercall(immediate)
-    case .readSystemRegister(let id, let register):
-      return .systemRegister(id: id, isWrite: false, register: register)
-    case .writeSystemRegister(let id, let register):
-      return .systemRegister(id: id, isWrite: true, register: register)
+    case .readSystemRegister(let id, let register), .writeSystemRegister(let id, let register):
+      let isWrite: Bool
+      if case .writeSystemRegister = instruction { isWrite = true } else { isWrite = false }
+      let base = HostedGuestCPU.nestedRegisterBase
+      if let page = guest.nestedRegisterPage, id >= base, Int(id - base) < pageBytes / 8 {
+        // A guest hypervisor's register: kept in the guest's own page.
+        let address = page + UInt64(id - base) * 8
+        var value = isWrite ? guest.registers[register].littleEndian : 0
+        let fault = withUnsafeMutableBytes(of: &value) {
+          move(
+            guest, processor, space, identifier, address, 8, isWrite ? .write : .read,
+            $0.baseAddress!, toGuest: isWrite)
+        }
+        if let fault {
+          return dataFault(
+            guest, fault, isWrite ? .write : .read, width: 8, register: register,
+            value: isWrite ? guest.registers[register] : 0)
+        }
+        if !isWrite { guest.registers[register] = UInt64(littleEndian: value) }
+      } else {
+        if guest.owner != nil {
+          guest.completable = true
+          let bit = UInt32(1) << UInt32(register)
+          if isWrite { guest.disclosed = bit } else { guest.accepted = bit }
+        }
+        return .systemRegister(id: id, isWrite: isWrite, register: register)
+      }
     case .waitForInterrupt: if !guest.hasPending { return .waitForInterrupt }
     case .readCounter(let register): guest.registers[register] = machine.counter() &- guest.offset
     case .maskInterrupts: guest.masked = true
@@ -913,6 +1130,22 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
       guest.registers[register] = machine.bufferDataSampled(on: cpu, byGuest: identity)
     case .samplePredictor(let register):
       guest.registers[register] = machine.predictorTargetSampled(on: cpu, byGuest: identity)
+    case .attest(let challenge, let report):
+      guard let owner = guest.owner else { return .exception(.undefinedInstruction) }
+      switch owner.attest(
+        challenge: guest.registers[challenge], report: guest.registers[report], key: platformKey)
+      {
+      case .written: break
+      case .unprotected: return .exception(.unprotectedAccess)
+      case .missing(let address, let access):
+        return .stageTwoFault(
+          HostedStageTwoFault(
+            address: address, access: access, isPermission: false, width: 0, register: 0,
+            value: 0))
+      }
+    case .enterGuest:
+      guard guest.nestedRegisterPage != nil else { return .exception(.undefinedInstruction) }
+      return .nestedEntry
     }
     guest.pc = next
     return nil

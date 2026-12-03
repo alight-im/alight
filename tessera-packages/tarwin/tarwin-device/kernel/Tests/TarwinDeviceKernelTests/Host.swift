@@ -414,8 +414,8 @@ final class Host: @unchecked Sendable {
       host.record { $0.signalChanges += 1 }
     }
     // The device half: the board is the hardware.
-    func configSpace(of node: RegistryNode) -> BoardConfig? {
-      host.board.hasConfig(node.id) ? BoardConfig(board: host.board, node: node.id) : nil
+    func configSpace(of node: RegistryNode) -> BoardSpace? {
+      host.board.hasConfig(node.id) ? BoardSpace(board: host.board, node: node.id) : nil
     }
     func controlHardware(of node: RegistryNode) -> BoardControl {
       BoardControl(board: host.board, node: node.id)

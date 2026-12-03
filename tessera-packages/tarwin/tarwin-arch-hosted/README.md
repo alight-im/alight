@@ -376,6 +376,27 @@ the code it would run on hardware in its host tests:
   and `nextPending` are the kernel's for its emulated controller and for
   saving a guest. A unit without direct injection has list registers
   only.
+- Confidential guests (section 23.6 item 2, `ConfidentialGuests.swift`):
+  `makeConfidentialGuest` is a guest whose memory and CPU state the
+  kernel cannot read or change. Guest physical addresses below
+  `privateLimit` are private: `populate` gives a page by frame, which the
+  hardware clears and holds, with contents only before `activate`;
+  `reclaim` returns the frame cleared and, on an active guest, leaves the
+  address unusable. Addresses from `privateLimit` up are shared: the
+  ordinary `HostedGuestSpace` passed to `enter`. A CPU from `makeCPU`
+  discloses registers only as its last exit allows (the first seven over
+  a hypercall, the one a shared load or a system register read fills or
+  a write sends), never its program counter, and is skipped only past
+  an instruction the guest left to the host. A private fault names the
+  page and the kind of access alone. `measurement` is what the guest was
+  built from; the guest's `attest` instruction gets it, with a challenge,
+  in a `HostedAttestationReport` that `verifyAttestationReport` checks.
+- Nested virtualization (section 23.6 item 1): `setNestedVirtualization`
+  gives a guest CPU a register page in guest memory. The guest's
+  accesses to system registers `HostedGuestCPU.nestedRegisterBase` onward
+  then go to that page without leaving the guest, and its `enterGuest`
+  leaves with `nestedEntry` for the kernel to run the inner guest; off,
+  the registers trap and `enterGuest` is undefined.
 - PCI Express hierarchy (sections 19.1, 19.2 and 19.6, `PCIExpress.swift`,
   `PCIExpressMemory.swift`): `HostedPCIHostBridge` is one segment with its
   ECAM configuration space (`configuration`, mapped with `mapDeviceMemory`)

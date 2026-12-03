@@ -82,12 +82,18 @@ public struct PciFunctionEvidence: Equatable {
   public let acsCapability: UInt16?
   /// The ACS control register read back after enumeration enabled it.
   public let acsControl: UInt16
+  /// Where the function's ACS, ATS, PRI and PASID capabilities are: the
+  /// registers a driver's configuration write may never reach (section
+  /// 19.2). Nil when the extended capability list is malformed, so that no
+  /// filter can be built and the function gets no configuration access.
+  public let securityCapabilities: PciConfigSecurityCapabilityList?
 
   public init(
     function: PciFunction, segment: UInt16, subsystem: UInt32 = 0, isBridge: Bool = false,
     secondaryBus: UInt8? = nil, portType: PciPortType, bars: [PciMemoryBar] = [],
     interruptPin: UInt8 = 0, powerStates: UInt8 = DevicePowerState.d0.bit,
-    wakeCapable: Bool = false, acsCapability: UInt16? = nil, acsControl: UInt16 = 0
+    wakeCapable: Bool = false, acsCapability: UInt16? = nil, acsControl: UInt16 = 0,
+    securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList()
   ) {
     self.function = function
     self.segment = segment
@@ -101,6 +107,7 @@ public struct PciFunctionEvidence: Equatable {
     self.wakeCapable = wakeCapable
     self.acsCapability = acsCapability
     self.acsControl = acsControl
+    self.securityCapabilities = securityCapabilities
   }
 
   public var requester: UInt16 {
@@ -227,21 +234,32 @@ public func probePciFunction<A: PciEnumerationAccess>(
 
   var acsCapability: UInt16?
   var acsControl: UInt16 = 0
+  var security: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList()
   if portType != .conventional {
-    var offset: UInt32 = 0x100
-    var steps = 0
-    while offset >= 0x100, steps < 480 {
-      let word = read(&access, offset)
-      if word == 0 || word == 0xffff_ffff { break }
-      if word & 0xffff == 0x000d, acsCapability == nil {
-        let capability = UInt16(read(&access, offset + 4) & 0xffff)
-        let wanted = capability & PciAcs.enabled
-        write(&access, offset + 4, UInt32(capability) | UInt32(wanted) << 16)
-        acsCapability = capability
-        acsControl = UInt16(read(&access, offset + 4) >> 16)
+    let head = read(&access, 0x100)
+    // All ones: the function implements no extended space.
+    if head != 0xffff_ffff {
+      // The scan bounds the chain, refuses a cycle and admits a capability
+      // only where its first two dwords lie inside the 4 KiB space.
+      switch PciConfigWriteFilter.scanSecurityCapabilities(read: { offset, _ in
+        read(&access, offset)
+      }) {
+      case .success(let found):
+        security = found
+        for index in 0..<found.count where found[index].kind == .acs {
+          let offset = found[index].offset
+          let capability = UInt16(read(&access, offset + 4) & 0xffff)
+          let wanted = capability & PciAcs.enabled
+          write(&access, offset + 4, UInt32(capability) | UInt32(wanted) << 16)
+          acsCapability = capability
+          acsControl = UInt16(read(&access, offset + 4) >> 16)
+          break
+        }
+      case .failure:
+        // A chain the kernel cannot parse proves nothing: no ACS assurance,
+        // and no configuration write filter can be built for the function.
+        security = nil
       }
-      offset = (word >> 20) & 0xffc
-      steps += 1
     }
   }
 
@@ -249,7 +267,7 @@ public func probePciFunction<A: PciEnumerationAccess>(
     function: function, segment: segment, subsystem: subsystem, isBridge: header == 1,
     secondaryBus: secondary, portType: portType, bars: bars, interruptPin: pin,
     powerStates: powerStates, wakeCapable: wake, acsCapability: acsCapability,
-    acsControl: acsControl)
+    acsControl: acsControl, securityCapabilities: security)
 }
 
 /// The IOMMU groups of one host bridge's functions (section 19.2: a slot is

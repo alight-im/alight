@@ -324,6 +324,34 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertFalse(refusing.acsEnforces(PciAcs.port))
   }
 
+  /// Enumeration records where the capabilities a driver may never write
+  /// are, and a chain it cannot parse yields no evidence and no read beyond
+  /// the function's configuration space.
+  func testProbeRecordsSecurityCapabilitiesAndRefusesAnUnparsableChain() {
+    var sim = SimMachine()
+    let endpoint = SimFunction(device: 0x1041, classCode: 0x020000).express(0)
+    sim.add(endpoint.extended(0x000f).acs(implements: allAcs).extended(0x001b), bus: 1, device: 0)
+    var last = endpoint.extended(0x0001)
+    last.words[0x100 / 4] |= 0xffc << 20
+    last.words[0xffc / 4] = 0x0001_000d
+    sim.add(last, bus: 1, device: 1)
+    func probe(_ device: UInt32) -> PciFunctionEvidence {
+      let words = sim.functions[SimMachine.key(0, 1, device, 0)]!.words
+      return probePciFunction(
+        PciFunction(
+          bus: 1, device: device, functionNumber: 0, identity: words[0], classRevision: words[2],
+          parent: -1), segment: 0, access: &sim)
+    }
+    let good = probe(0)
+    XCTAssertEqual(good.securityCapabilities?.map(\.kind), [.ats, .acs, .pasid])
+    XCTAssertEqual(good.securityCapabilities?.map(\.offset), [0x100, 0x110, 0x120])
+    XCTAssertNotNil(good.acsCapability)
+    let bad = probe(1)
+    XCTAssertNil(bad.securityCapabilities)
+    XCTAssertNil(bad.acsCapability)
+    XCTAssertFalse(bad.acsEnforces(PciAcs.function))
+  }
+
   // MARK: Groups
 
   private func host(_ firmware: UInt64? = nil, windows: [MachinePciWindow] = []) -> MachinePciHost {

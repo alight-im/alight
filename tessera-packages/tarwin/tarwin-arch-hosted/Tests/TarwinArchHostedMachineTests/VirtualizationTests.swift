@@ -63,7 +63,8 @@ final class VirtualizationTests: XCTestCase {
       .writeSystemRegister(id: 12, register: 0), .waitForInterrupt, .readCounter(register: 2),
       .maskInterrupts, .unmaskInterrupts, .setInterruptVector(0x8000),
       .acknowledgeInterrupt(register: 1), .endInterrupt(register: 1), .returnFromInterrupt,
-      .breakpoint, .shutdown, .reset,
+      .breakpoint, .shutdown, .reset, .sampleBuffers(register: 6), .samplePredictor(register: 7),
+      .attest(challenge: 1, report: 2), .enterGuest,
     ]
     for instruction in all {
       let (first, second) = instruction.encoded

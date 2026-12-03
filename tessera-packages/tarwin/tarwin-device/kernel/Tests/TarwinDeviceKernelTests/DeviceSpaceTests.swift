@@ -99,8 +99,10 @@ struct DeviceKernel {
   mutating func read(_ slot: UInt64, _ offset: UInt64) -> CallResult {
     call(TarwinCall.deviceSlotConfigRead, [slot, offset, 4])
   }
-  mutating func write(_ slot: UInt64, _ offset: UInt64, _ value: UInt64) -> CallResult {
-    call(TarwinCall.deviceSlotConfigWrite, [slot, offset, 4, value])
+  mutating func write(_ slot: UInt64, _ offset: UInt64, _ value: UInt64, width: UInt64 = 4)
+    -> CallResult
+  {
+    call(TarwinCall.deviceSlotConfigWrite, [slot, offset, width, value])
   }
 }
 
@@ -164,6 +166,36 @@ extension Host {
 }
 
 final class DeviceSpaceTests: XCTestCase {
+  /// Section 19.2's filter as the kernel classifies it from the function: a
+  /// driver brings its device up through its slot, and cannot move a BAR,
+  /// turn off ACS or the IOMMU's control, or start a reset behind
+  /// `DeviceSlot.reset`.
+  func testADriverBringsItsFunctionUpThroughTheClassifiedFilter() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let node = host.node(1)
+    host.board.classified.insert(node)
+    host.board.registers[node] = [
+      0x00: 0x1041_1af4, 0x04: 0x0010_0000, 0x10: 0xfe00_0004, 0x34: 0x40,
+      0x40: 0x0002_5010,  // PCI Express, then a vendor capability at 0x50
+      0x50: 0x0010_0009,  // 16 bytes
+      0x100: 0x1101_000d, 0x110: 0x0001_000f,
+    ]
+    let slot = driver.slot(node)
+    XCTAssertEqual(driver.write(slot, 0x04, 0x0006, width: 2).status, 0)
+    XCTAssertEqual(host.board.registers[node]?[0x04], 0x0010_0006)
+    XCTAssertEqual(driver.write(slot, 0x54, 0x1234_5678).status, 0)
+    XCTAssertEqual(driver.read(slot, 0x54).first, 0x1234_5678)
+    let writes = host.board.configWrites
+    XCTAssertEqual(driver.write(slot, 0x10, 0xd000_0004).status, status(4))
+    XCTAssertEqual(driver.write(slot, 0x48, 0x8000, width: 2).status, status(4))
+    XCTAssertEqual(driver.write(slot, 0x104, 0).status, status(4))
+    XCTAssertEqual(driver.write(slot, 0x116, 0, width: 2).status, status(4))
+    XCTAssertEqual(host.board.configWrites, writes)
+    XCTAssertEqual(host.board.registers[node]?[0x10], 0xfe00_0004)
+  }
+
   func testASlotReachesItsDeviceAndOnlyItsDevice() {
     let host = Host(slots: 4)
     XCTAssertTrue(host.plug([function(1, group: 7), function(2, group: 8)]))
