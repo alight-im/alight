@@ -1,0 +1,35 @@
+// swift-tools-version: 6.2
+import PackageDescription
+
+// The scheduler as a kernel runs it (Tarwin.md sections 12 and 17.2): every
+// processor's run queue, timer queue and one-shot timer, the placement
+// coordinator and the deadline ledger behind the scheduler lock, over the
+// boundary an architecture and the thread objects fill in. It is a package
+// of its own because the lock is kcore's, which TarwinSched does not
+// import. Its tests run it with host threads as processors, and
+// `check-embedded.sh` holds it to the kernel profile for the three
+// targets; the QEMU scheduling probes under `../tests` do not run it yet.
+let package = Package(
+  name: "TarwinSchedKernel",
+  platforms: [.macOS(.v26)],
+  products: [.library(name: "TarwinSchedKernel", targets: ["TarwinSchedKernel"])],
+  dependencies: [
+    .package(path: ".."),
+    .package(path: "../../tarwin-time"),
+    .package(path: "../../kcore"),
+  ],
+  targets: [
+    .target(
+      name: "TarwinSchedKernel",
+      dependencies: [
+        .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "KCore", package: "kcore"),
+      ],
+      swiftSettings: [.strictMemorySafety(), .enableExperimentalFeature("RawLayout")]),
+    .testTarget(
+      name: "TarwinSchedKernelTests",
+      dependencies: ["TarwinSchedKernel"],
+      path: "tests/TarwinSchedKernelTests"),
+  ],
+  swiftLanguageModes: [.v6])

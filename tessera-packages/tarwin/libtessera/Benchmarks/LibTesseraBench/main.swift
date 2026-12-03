@@ -362,6 +362,23 @@ for entries: UInt32 in [64, 65_536] {
         }
       }
     }
+    // An endpoint operation with an address (section 21.2, NET-060): five
+    // operands, the most a record holds without an argument block.
+    var destination = NetAddress(ipv4: (127, 0, 0, 1), port: 9000)
+    withUnsafePointer(to: &destination) { destination in
+      measure("ring submission, Endpoint.sendTo (\(entries) entries)", iterations: iterations) {
+        i in
+        while true {
+          do {
+            try ring.endpointSendTo(
+              Handle(raw: 9), buffers: buffers, address: destination, key: UInt64(i))
+            return
+          } catch {
+            while kernelReader.drain(budget: 64, capture: { _ in true }).count == 64 { taken += 64 }
+          }
+        }
+      }
+    }
   }
   precondition(taken > 0)
   memory.deallocate()

@@ -1,0 +1,109 @@
+import KCore
+import TarwinSched
+import TarwinSchedKernel
+import TarwinTime
+
+// `KernelScheduler` is generic over its platform, so compiling the module
+// alone proves nothing about the code a kernel gets. This instantiates
+// every operation over a platform whose boundary is external symbols, which
+// `check-embedded.sh` compiles with heap allocation disabled. It is not
+// linked or run.
+
+struct CheckMachine: SchedulerMachine {
+  mutating func save(thread: UInt64) {}
+  mutating func restore(thread: UInt64) {}
+  mutating func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  mutating func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
+  mutating func enterIdle() {}
+  mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+}
+
+@_extern(c, "check_counter") func checkCounter() -> UInt64
+@_extern(c, "check_mask") func checkMask() -> UInt64
+@_extern(c, "check_restore") func checkRestore(_ state: UInt64)
+@_extern(c, "check_cpu") func checkCPU() -> Int
+@_extern(c, "check_deadline") func checkDeadline(_ set: Bool, _ deadline: UInt64) -> Bool
+@_extern(c, "check_switch") func checkSwitch(_ from: UInt64, _ to: UInt64, _ cpu: Int)
+@_extern(c, "check_reschedule") func checkReschedule(_ cpu: Int) -> Bool
+@_extern(c, "check_pause") func checkPause()
+@_extern(c, "check_record") func checkRecord(_ thread: UInt64) -> UnsafeMutableRawPointer?
+@_extern(c, "check_fault") func checkFault(_ fault: UInt8)
+
+enum CheckPlatform: KernelSchedulerPlatform {
+  typealias Machine = CheckMachine
+  static func counterTicks() -> UInt64 { checkCounter() }
+  static func maskInterrupts() -> UInt64 { checkMask() }
+  static func restoreInterrupts(_ state: UInt64) { checkRestore(state) }
+  static func enableInterrupts() { checkRestore(0) }
+  static func currentCPU() -> Int { checkCPU() }
+  static func setDeadline(_ monotonic: UInt64?) -> Bool {
+    checkDeadline(monotonic != nil, monotonic ?? 0)
+  }
+  static func switchThread(from: UInt64, to: UInt64, on cpu: Int) { checkSwitch(from, to, cpu) }
+  static func sendReschedule(to cpu: Int) -> Bool { checkReschedule(cpu) }
+  static func spinHint() { checkPause() }
+  static func waitForInterrupt() { checkPause() }
+  // Invariant: The external boundary returns the address of the thread's
+  // scheduler record, or nothing.
+  static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {
+    unsafe checkRecord(thread)?.assumingMemoryBound(to: KernelSchedulerThread.self)
+  }
+  static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
+    SchedulerThreadPlacement(
+      job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0, jobLimitPpb: 0, entitled: false)
+  }
+  static func fault(_ fault: KernelSchedulerFault) -> Never {
+    checkFault(fault.rawValue)
+    while true { checkPause() }
+  }
+}
+
+// Invariant: The caller passes memory, processor descriptions and a clock
+// under `KernelScheduler.compose`'s contract; they are passed on unchanged.
+public func checkSchedulerInstance(
+  _ memory: UnsafeMutableRawPointer, _ bytes: Int,
+  _ cpus: UnsafePointer<KernelSchedulerCPU>, _ count: Int, _ clocks: UnsafePointer<SystemClocks>
+) -> UInt64 {
+  guard
+    let scheduler = unsafe KernelScheduler<CheckPlatform>.compose(
+      in: UnsafeMutableRawBufferPointer(start: memory, count: bytes),
+      cpus: UnsafeBufferPointer(start: cpus, count: count), clocks: clocks,
+      threadsPerCPU: 4_096, timerSlots: 256, now: 0, machine: { _ in CheckMachine() })
+  else { return 0 }
+  var seen: UInt64 = 0
+  if scheduler.create(thread: 1, qos: SchedClass.normal) { seen += 1 }
+  if case .admitted = scheduler.createDeadline(
+    thread: 2, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000)
+  {
+    seen += 1
+  }
+  if scheduler.wake(1) { seen += 1 }
+  scheduler.yield()
+  if scheduler.park() { seen += 1 }
+  if scheduler.sleep(until: 1, tolerance: .strict) == .deadline { seen += 1 }
+  if scheduler.sleep(until: 1) == .deadline { seen += 1 }
+  if scheduler.block(1) { seen += 1 }
+  if case .reclassified = scheduler.reclassify(1, qos: SchedClass.background) { seen += 1 }
+  if case .reclassified = scheduler.reclassifyDeadline(
+    1, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000)
+  {
+    seen += 1
+  }
+  seen += scheduler.serviceTime(1) ?? 0
+  seen += UInt64(scheduler.resident(of: 1) ?? 0)
+  if scheduler.setOnline(0, true) { seen += 1 }
+  if scheduler.setThermalHeadroom(0, true) { seen += 1 }
+  if scheduler.balance(cluster: 0) { seen += 1 }
+  if case .removed = scheduler.remove(1) { seen += 1 }
+  seen += scheduler.counters.reschedulesSent
+  seen += scheduler.processorCounts(0)?.pulls ?? 0
+  seen += UInt64(scheduler.withRunQueue(0) { $0.capacity } ?? 0)
+  seen += UInt64(scheduler.withCoordinator { coordinator, _ in coordinator.publishedLoad(cpu: 0) })
+  scheduler.timerInterrupt()
+  scheduler.rescheduleInterrupt()
+  scheduler.interruptThreadWork()
+  scheduler.threadStarted()
+  if seen == .max { scheduler.idle() }
+  return seen
+}

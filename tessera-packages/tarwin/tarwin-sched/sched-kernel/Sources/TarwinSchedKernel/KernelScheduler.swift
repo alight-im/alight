@@ -1,0 +1,551 @@
+import KCore
+import TarwinSched
+import TarwinTime
+
+/// One whole processor, in parts per billion of reserved time.
+@usableFromInline let processorPpb: UInt64 = 1_000_000_000
+
+/// The scheduler of a running kernel (Tarwin.md sections 12 and 17.2).
+///
+/// Every processor has its own run queue (`SchedulerHeart`), its own timer
+/// queue and its own one-shot timer. `SchedulerSMPCoordinator` decides where
+/// a thread wakes, what an idle processor pulls and what periodic balancing
+/// moves (section 12.8), over the placement board the run queues publish
+/// their load on and the clusters' deadline ledger (section 12.3).
+///
+/// One lock, the scheduler lock, serializes all of it. It is taken with
+/// interrupts masked and held across the register switch: the thread that
+/// resumes releases it, so a thread's registers are saved before another
+/// processor can restore them. A processor learns that another one changed
+/// its run queue from the reschedule interrupt, and until it has taken it,
+/// it may still be on a thread its run queue no longer has running. Three
+/// rules follow:
+///
+/// - a thread that enters the scheduler first lets its processor catch up
+///   with its run queue (`enter`);
+/// - a thread whose registers are still live on a processor is not moved to
+///   another one: the move is refused and tried again later;
+/// - every change to another processor's run queue is followed by a
+///   reschedule interrupt to it, which also reprograms its timer.
+///
+/// A processor's timer is programmed for the earlier of its run queue's
+/// next event and its timer queue's next wake, and is off when neither
+/// needs it: there is no periodic tick (sections 12.7 rule 2 and 17.2
+/// rule 3).
+///
+/// The value is a set of pointers into the memory `compose` laid out; copies
+/// name the same scheduler.
+@safe
+public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sendable {
+  public typealias Machine = Platform.Machine
+  public typealias Heart = SchedulerHeart<Machine>
+  public typealias Coordinator = SchedulerSMPCoordinator<Machine>
+
+  /// Processors the scheduler runs.
+  public let cpuCount: Int
+  let clocks: UnsafePointer<SystemClocks>
+  let lockStorage: UnsafeMutablePointer<RawSpinLock>
+  let processors: UnsafeMutablePointer<KernelSchedulerProcessor>
+  let hearts: UnsafeMutablePointer<Heart>
+  let timerQueues: UnsafeMutablePointer<OneShotTimers>
+  let environments: UnsafeMutablePointer<SchedulerCPUEnvironment>
+  let coordinator: UnsafeMutablePointer<Coordinator>
+  let ledger: UnsafeMutablePointer<DeadlineClusterLedger>
+  let counterStorage: UnsafeMutablePointer<KernelSchedulerCounters>
+
+  // MARK: Composition
+
+  /// Run-queue slots a processor needs beyond the ones a run queue holds
+  /// inline, to host `threads` threads.
+  @_semantics("tarwin.context.any")
+  static func extensionSlots(threads: Int) -> Int? {
+    guard threads > 0 else { return nil }
+    let extra = threads > inlineThreads ? threads - inlineThreads : 0
+    return BootstrapCPU.canExtend(by: extra) ? extra : nil
+  }
+
+  /// Threads a run queue holds without storage of its own.
+  @_semantics("tarwin.context.any")
+  static var inlineThreads: Int { 64 }
+
+  /// Bytes `compose` needs for `cpus` processors that each may host
+  /// `threadsPerCPU` threads and `timerSlots` sleeping threads, or nil for a
+  /// count the scheduler does not take.
+  @_semantics("tarwin.context.any")
+  public static func storageBytes(cpus: Int, threadsPerCPU: Int, timerSlots: Int) -> Int? {
+    guard cpus > 0, cpus <= Coordinator.maximumCPUs, timerSlots > 0, timerSlots <= 1 << 20,
+      let cells = SchedulerPlacementBoard.cellCount(cpus: cpus),
+      let extra = extensionSlots(threads: threadsPerCPU)
+    else { return nil }
+    var bytes = 0
+    @_semantics("tarwin.context.any")
+    func add(_ stride: Int, _ alignment: Int, _ count: Int) {
+      bytes = (bytes + alignment - 1) & ~(alignment - 1)
+      bytes += stride * count
+    }
+    add(MemoryLayout<RawSpinLock>.stride, MemoryLayout<RawSpinLock>.alignment, 1)
+    add(MemoryLayout<KernelSchedulerCounters>.stride, MemoryLayout<KernelSchedulerCounters>.alignment, 1)
+    add(MemoryLayout<KernelSchedulerProcessor>.stride, MemoryLayout<KernelSchedulerProcessor>.alignment, cpus)
+    add(MemoryLayout<Heart>.stride, MemoryLayout<Heart>.alignment, cpus)
+    add(MemoryLayout<OneShotTimers>.stride, MemoryLayout<OneShotTimers>.alignment, cpus)
+    add(MemoryLayout<SchedulerCPUEnvironment>.stride, MemoryLayout<SchedulerCPUEnvironment>.alignment, cpus)
+    add(
+      MemoryLayout<SchedulerCPUReference<Machine>>.stride,
+      MemoryLayout<SchedulerCPUReference<Machine>>.alignment, cpus)
+    add(MemoryLayout<SchedulerPlacementCell>.stride, MemoryLayout<SchedulerPlacementCell>.alignment, cells)
+    add(MemoryLayout<TimerSlot>.stride, MemoryLayout<TimerSlot>.alignment, cpus * timerSlots)
+    add(MemoryLayout<SchedulerQueueSlot>.stride, MemoryLayout<SchedulerQueueSlot>.alignment, cpus * extra)
+    add(MemoryLayout<Coordinator>.stride, MemoryLayout<Coordinator>.alignment, 1)
+    add(MemoryLayout<DeadlineClusterSlot>.stride, MemoryLayout<DeadlineClusterSlot>.alignment, cpus)
+    add(MemoryLayout<DeadlineClusterLedger>.stride, MemoryLayout<DeadlineClusterLedger>.alignment, 1)
+    // The memory given need not be aligned for the first reservation.
+    return bytes + 64
+  }
+
+  /// Lay the scheduler out in `memory`: a run queue and a timer queue for
+  /// each processor of `cpus`, the placement board, the coordinator and the
+  /// ledger, with every cluster's capacity that of its processors. A
+  /// processor hosts up to `threadsPerCPU` threads, and `timerSlots` of them
+  /// may sleep to a deadline on it at once. Nil when
+  /// the memory is too small, a count is out of range or the topology is one
+  /// the coordinator refuses. Nothing is running yet: the boot processor
+  /// goes on to start the others and then calls `idle`, as each of them
+  /// does.
+  // Invariant: The caller gives memory it owns, valid for its count, that
+  // nothing else uses and that is never freed, and a clock that outlives the
+  // scheduler and is written only while every processor is stopped. Each
+  // reservation is aligned for its type and checked against the end of the
+  // memory before it is initialized, and no two overlap.
+  @_semantics("tarwin.context.any")
+  public static func compose(
+    in memory: UnsafeMutableRawBufferPointer, cpus: UnsafeBufferPointer<KernelSchedulerCPU>,
+    clocks: UnsafePointer<SystemClocks>, threadsPerCPU: Int, timerSlots: Int, now: UInt64,
+    machine: (Int) -> Machine
+  ) -> KernelScheduler? {
+    let count = cpus.count
+    guard
+      let needed = storageBytes(cpus: count, threadsPerCPU: threadsPerCPU, timerSlots: timerSlots),
+      memory.count >= needed, let base = memory.baseAddress,
+      let cellCount = SchedulerPlacementBoard.cellCount(cpus: count),
+      let extra = extensionSlots(threads: threadsPerCPU)
+    else { return nil }
+    var used = UInt(bitPattern: base)
+    @_semantics("tarwin.context.any")
+    func reserve<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutablePointer<T> {
+      let alignment = UInt(MemoryLayout<T>.alignment)
+      let start = (used + alignment - 1) & ~(alignment - 1)
+      used = start + UInt(MemoryLayout<T>.stride * count)
+      return unsafe UnsafeMutablePointer<T>(bitPattern: start)!
+    }
+    let lock = unsafe reserve(RawSpinLock.self, 1)
+    unsafe lock.initialize(to: RawSpinLock())
+    let counters = unsafe reserve(KernelSchedulerCounters.self, 1)
+    unsafe counters.initialize(to: KernelSchedulerCounters())
+    let processors = unsafe reserve(KernelSchedulerProcessor.self, count)
+    let hearts = unsafe reserve(Heart.self, count)
+    let queues = unsafe reserve(OneShotTimers.self, count)
+    let environments = unsafe reserve(SchedulerCPUEnvironment.self, count)
+    let references = unsafe reserve(SchedulerCPUReference<Machine>.self, count)
+    let cells = unsafe reserve(SchedulerPlacementCell.self, cellCount)
+    let slots = unsafe reserve(TimerSlot.self, count * timerSlots)
+    let queueSlots = unsafe reserve(SchedulerQueueSlot.self, count * extra)
+    guard
+      let board = unsafe SchedulerPlacementBoard(
+        storage: UnsafeMutableBufferPointer(start: cells, count: cellCount), cpus: count)
+    else { return nil }
+    for cpu in 0..<count {
+      unsafe (processors + cpu).initialize(to: KernelSchedulerProcessor())
+      // Built in place: a run queue is too large for a kernel stack.
+      unsafe (hearts + cpu).initialize(
+        to: Heart(
+          now: now, identity: UInt64(cpu), machine: machine(cpu),
+          extending: UnsafeMutableBufferPointer(start: queueSlots + cpu * extra, count: extra)))
+      unsafe (hearts + cpu).pointee.attachPlacementBoard(board, slot: cpu)
+      guard
+        let queue = unsafe OneShotTimers(
+          storage: UnsafeMutableBufferPointer(start: slots + cpu * timerSlots, count: timerSlots),
+          identity: UInt64(cpu) + 1, domain: .monotonic, wakesSystem: false)
+      else { return nil }
+      unsafe (queues + cpu).initialize(to: queue)
+      unsafe (environments + cpu).initialize(
+        to: SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 0))
+      let described = unsafe cpus[cpu]
+      unsafe (references + cpu).initialize(
+        to: SchedulerCPUReference(
+          heart: hearts + cpu, cluster: described.cluster, features: described.features,
+          capacity: described.capacity, energy: described.energy,
+          efficiency: described.efficiency, isolatedSiblings: described.isolatedSiblings))
+    }
+    let coordinator = unsafe reserve(Coordinator.self, 1)
+    // In place: the coordinator is larger than a kernel stack.
+    guard
+      unsafe Coordinator.compose(
+        at: coordinator, cpus: UnsafeBufferPointer(start: references, count: count), board: board)
+    else { return nil }
+    let ledgerSlots = unsafe reserve(DeadlineClusterSlot.self, count)
+    let ledger = unsafe reserve(DeadlineClusterLedger.self, 1)
+    unsafe ledger.initialize(
+      to: DeadlineClusterLedger(
+        storage: UnsafeMutableBufferPointer(start: ledgerSlots, count: count)))
+    // A cluster's capacity is its processors' (section 12.3). Each cluster
+    // is added where its first processor stands, with the members after it.
+    for cpu in 0..<count {
+      let cluster = unsafe cpus[cpu].cluster
+      var first = true
+      var members: UInt64 = 0
+      for other in 0..<count where unsafe cpus[other].cluster == cluster {
+        if other < cpu { first = false }
+        members += 1
+      }
+      if first {
+        guard unsafe ledger.pointee.addCluster(cluster, capacityPpb: members * processorPpb)
+        else { return nil }
+      }
+    }
+    guard used <= UInt(bitPattern: base) + UInt(memory.count) else { return nil }
+    return unsafe KernelScheduler(
+      cpuCount: count, clocks: clocks, lockStorage: lock, processors: processors, hearts: hearts,
+      timerQueues: queues, environments: environments, coordinator: coordinator, ledger: ledger,
+      counterStorage: counters)
+  }
+
+  // MARK: What the scheduler holds
+
+  // Invariant: For every accessor below, `compose` initialized the storage
+  // for `cpuCount` processors and nothing frees it; a `cpu` passed is one
+  // the platform or a run queue named, below `cpuCount`. A processor's
+  // record is written by that processor alone; everything else is used
+  // under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  func processor(_ cpu: Int) -> UnsafeMutablePointer<KernelSchedulerProcessor> {
+    unsafe processors + cpu
+  }
+  // Invariant: The storage is what `compose` laid out and the processor
+  // index is below `cpuCount`, as stated above the accessors.
+  @_semantics("tarwin.context.any")
+  func heart(_ cpu: Int) -> UnsafeMutablePointer<Heart> { unsafe hearts + cpu }
+  // Invariant: The storage is what `compose` laid out and the processor
+  // index is below `cpuCount`, as stated above the accessors.
+  @_semantics("tarwin.context.any")
+  func timers(_ cpu: Int) -> UnsafeMutablePointer<OneShotTimers> { unsafe timerQueues + cpu }
+  // Invariant: The storage is what `compose` laid out and the processor
+  // index is below `cpuCount`, as stated above the accessors.
+  @_semantics("tarwin.context.any")
+  var environmentBuffer: UnsafeBufferPointer<SchedulerCPUEnvironment> {
+    unsafe UnsafeBufferPointer(start: environments, count: cpuCount)
+  }
+
+  /// A processor's counts. Exact for the caller's own processor with
+  /// interrupts masked, a moment old otherwise.
+  // Invariant: as the accessors above; `cpu` is checked.
+  @_semantics("tarwin.context.any")
+  public func processorCounts(_ cpu: Int) -> KernelSchedulerProcessor? {
+    guard cpu >= 0, cpu < cpuCount else { return nil }
+    return unsafe processor(cpu).pointee
+  }
+
+  /// The composition's counts.
+  // Invariant: as the accessors above.
+  @_semantics("tarwin.context.any")
+  public var counters: KernelSchedulerCounters { unsafe counterStorage.pointee }
+
+  /// Run `body` on a processor's run queue. The caller holds the scheduler
+  /// lock (between `enter` and `leave`) and follows any change it makes to
+  /// another processor's run queue with `notify`.
+  // Invariant: as the accessors above; `cpu` is checked.
+  @_semantics("tarwin.context.any")
+  public func withRunQueue<R>(_ cpu: Int, _ body: (inout Heart) -> R) -> R? {
+    guard cpu >= 0, cpu < cpuCount else { return nil }
+    return unsafe body(&heart(cpu).pointee)
+  }
+
+  /// Run `body` on the coordinator and the ledger, for the placement and
+  /// frequency operations this type does not wrap. The caller holds the
+  /// scheduler lock.
+  // Invariant: as the accessors above.
+  @_semantics("tarwin.context.any")
+  public func withCoordinator<R>(
+    _ body: (borrowing Coordinator, inout DeadlineClusterLedger) -> R
+  ) -> R {
+    unsafe body(coordinator.pointee, &ledger.pointee)
+  }
+
+  // MARK: Time
+
+  // Invariant: `clocks` is the clock `compose` was given.
+  @_semantics("tarwin.context.any")
+  func time(at counter: UInt64) -> SystemTime {
+    guard let time = unsafe clocks.pointee.read(counter: counter) else {
+      Platform.fault(.clockUnreadable)
+    }
+    return time
+  }
+
+  /// The Monotonic clock, in nanoseconds.
+  @_semantics("tarwin.context.any")
+  public func monotonic() -> UInt64 { time(at: Platform.counterTicks()).monotonic }
+
+  // MARK: The scheduler lock
+
+  /// Mask interrupts and take the scheduler lock. The result is the
+  /// interrupt state to restore.
+  // Invariant: as the accessors above; the processor is the caller's, with
+  // interrupts masked.
+  @_semantics("tarwin.context.any")
+  func lock() -> UInt64 {
+    let mask = Platform.maskInterrupts()
+    let cpu = Platform.currentCPU()
+    let now = monotonic()
+    guard unsafe processor(cpu).pointee.budget.enter(.spinlock, at: now) else {
+      Platform.fault(.preemptionWindow)
+    }
+    unsafe processor(cpu).pointee.disabledSince = now
+    unsafe lockStorage.pointee.lock(pause: Platform.spinHint)
+    return mask
+  }
+
+  /// Release the scheduler lock on the processor the caller is on now, which
+  /// after a switch is not always the one it took the lock on. Interrupts
+  /// stay masked.
+  // Invariant: as the accessors above; the processor is the caller's, with
+  // interrupts masked.
+  @_semantics("tarwin.context.any")
+  func unlock() {
+    let cpu = Platform.currentCPU()
+    let now = monotonic()
+    guard case .closed(let status) = unsafe processor(cpu).pointee.budget.exit(.spinlock, at: now),
+      status != .nonMonotonicClock
+    else { Platform.fault(.preemptionWindow) }
+    let since = unsafe processor(cpu).pointee.disabledSince
+    let held = now &- since
+    if unsafe held > processor(cpu).pointee.longestDisabled {
+      unsafe processor(cpu).pointee.longestDisabled = held
+    }
+    unsafe processor(cpu).pointee.disabledWindows &+= 1
+    if status == .exceeded { unsafe processor(cpu).pointee.disabledWindowsOverBudget &+= 1 }
+    unsafe lockStorage.pointee.unlock()
+    Platform.preemptionWindowClosed(
+      PreemptionWindow(kind: .spinlock, enteredAt: since, exitedAt: now, status: status), on: cpu)
+  }
+
+  /// Take the scheduler lock as a thread about to ask something of the
+  /// scheduler. Another processor may have changed this one's run queue and
+  /// the reschedule interrupt not have arrived yet; the processor catches
+  /// up first, so the caller continues only as the thread its run queue has
+  /// running. The result goes to `leave`.
+  // Invariant: as the accessors above.
+  @_semantics("tarwin.context.any")
+  public func enter() -> UInt64 {
+    let mask = lock()
+    while true {
+      let cpu = Platform.currentCPU()
+      if unsafe processor(cpu).pointee.onProcessor == heart(cpu).pointee.running { return mask }
+      settle(cpu)
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  public func leave(_ mask: UInt64) {
+    unlock()
+    Platform.restoreInterrupts(mask)
+  }
+
+  // MARK: Completing a scheduler operation
+
+  /// Complete a scheduler operation on this processor: program its timer
+  /// for the earlier of its run queue's next event and its timers' next
+  /// wake, or leave it off when neither needs it, and put the thread its
+  /// run queue chose on it. The caller holds the scheduler lock, and
+  /// continues, still holding it but perhaps on another processor, when the
+  /// scheduler chooses it again. True when the processor ran something else
+  /// meanwhile.
+  // Invariant: as the accessors above; `cpu` is the caller's processor.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func settle(_ cpu: Int, startedAt: UInt64? = nil) -> Bool {
+    let counter = Platform.counterTicks()
+    let now = time(at: counter)
+    let plan = unsafe combinedWakeProgramming(
+      schedulerSliceEnd: heart(cpu).pointee.nextSliceEnd(now: now.monotonic),
+      timerWake: timers(cpu).pointee.nextWake(
+        clock: clocks.pointee, counter: counter, preparingSleep: false
+      ).including(Platform.timerObjectsWake(on: cpu, at: now)),
+      at: now)
+    switch plan {
+    case .none:
+      guard Platform.setDeadline(nil) else { Platform.fault(.timerRefused) }
+    case .atMonotonic(let deadline):
+      guard Platform.setDeadline(deadline) else { Platform.fault(.timerRefused) }
+    case .unavailable:
+      Platform.fault(.timerUnrepresentable)
+    }
+    let from = unsafe processor(cpu).pointee.onProcessor
+    let to = unsafe heart(cpu).pointee.running
+    if let startedAt {
+      let spent = Platform.counterTicks() &- startedAt
+      if unsafe spent > counterStorage.pointee.longestThreadWorkTicks {
+        unsafe counterStorage.pointee.longestThreadWorkTicks = spent
+      }
+    }
+    if from == to { return false }
+    unsafe processor(cpu).pointee.onProcessor = to
+    Platform.switchThread(from: from, to: to, on: cpu)
+    return true
+  }
+
+  /// Tell `cpu` that its run queue changed. The caller holds the scheduler
+  /// lock on processor `here`.
+  // Invariant: as the accessors above.
+  @_semantics("tarwin.context.any")
+  public func notify(_ cpu: Int, from here: Int) {
+    guard cpu != here else { return }
+    guard Platform.sendReschedule(to: cpu) else { Platform.fault(.rescheduleRefused) }
+    unsafe counterStorage.pointee.reschedulesSent &+= 1
+  }
+
+  /// Whether `thread`, resident on `from`, may change run queue: not while
+  /// its registers are still on that processor.
+  // Invariant: as the accessors above; the coordinator passes processors of
+  // its own table.
+  @_semantics("tarwin.context.any")
+  func frameMayMove(_ thread: UInt64, _ from: Int, _ to: Int) -> Bool {
+    if unsafe processor(from).pointee.onProcessor == thread {
+      unsafe counterStorage.pointee.liveFrameRefusals &+= 1
+      return false
+    }
+    return true
+  }
+
+  // Invariant: the platform's record is the thread's own and stays in place
+  // while the run queues hold the thread; it is written under the scheduler
+  // lock, which the caller holds.
+  @_semantics("tarwin.context.any")
+  func setResident(_ thread: UInt64, _ cpu: Int) {
+    guard let record = unsafe Platform.record(of: thread) else {
+      Platform.fault(.threadRecordMissing)
+    }
+    unsafe record.pointee.resident = cpu
+  }
+
+  /// Wake a sleeping or suspended thread wherever section 12.8 puts it, and
+  /// tell that processor. The caller holds the scheduler lock on processor
+  /// `here`. A thread that sleeps to a deadline keeps its timer: the thread
+  /// takes it back when it runs. False when the thread does not exist or is
+  /// not waiting.
+  // Invariant: as the accessors above and `setResident`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func wakeLocked(_ thread: UInt64, now: UInt64, from here: Int) -> Bool {
+    guard let record = unsafe Platform.record(of: thread) else { return false }
+    let resident = unsafe record.pointee.resident
+    let facts = Platform.placement(of: thread)
+    let outcome = unsafe coordinator.pointee.wake(
+      thread: thread, resident: resident, now: now, job: facts.job,
+      requiredFeatures: facts.requiredFeatures, demand: facts.demand,
+      jobUsedPpb: facts.jobUsedPpb, jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled,
+      environments: environmentBuffer, ledger: &ledger.pointee,
+      migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
+    switch outcome {
+    case .woke(let cpu, _):
+      notify(cpu, from: here)
+      return true
+    case .migrated(_, let to, _):
+      unsafe record.pointee.resident = to
+      notify(to, from: here)
+      return true
+    case .rejected:
+      return false
+    }
+  }
+
+  // MARK: Interrupts
+
+  /// The timer interrupt, on the per-CPU exception stack. Threads may not
+  /// be switched there: the architecture's entry silences the timer, calls
+  /// this and asks for `interruptThreadWork`.
+  // Invariant: as the accessors above; the processor is the caller's.
+  @_semantics("tarwin.context.any")
+  public func timerInterrupt() {
+    unsafe processor(Platform.currentCPU()).pointee.timerInterrupts &+= 1
+  }
+
+  /// The reschedule interrupt, on the per-CPU exception stack; the
+  /// architecture's entry asks for `interruptThreadWork`.
+  // Invariant: as the accessors above; the processor is the caller's.
+  @_semantics("tarwin.context.any")
+  public func rescheduleInterrupt() {
+    unsafe processor(Platform.currentCPU()).pointee.rescheduleInterrupts &+= 1
+  }
+
+  /// Runs on the interrupted thread's kernel stack with interrupts masked:
+  /// wake the threads whose timers are due, fire the timer objects, let the
+  /// scheduler choose, switch.
+  // Invariant: as the accessors above and `setResident`; the processor is
+  // the caller's.
+  @_semantics("tarwin.context.any")
+  public func interruptThreadWork() {
+    let counter = Platform.counterTicks()
+    _ = lock()
+    let cpu = Platform.currentCPU()
+    let now = time(at: Platform.counterTicks())
+    while let due = unsafe timers(cpu).pointee.takeExpiration(at: now) {
+      // The timer is gone from the queue: the thread has none to take back.
+      if let record = unsafe Platform.record(of: due.cookie) {
+        unsafe record.pointee.sleepTimer = nil
+      }
+      wakeLocked(due.cookie, now: now.monotonic, from: cpu)
+    }
+    Platform.fireTimerObjects(on: cpu, at: now)
+    _ = unsafe heart(cpu).pointee.dispatch(now: now.monotonic)
+    settle(cpu, startedAt: counter)
+    unlock()
+  }
+
+  /// What a processor does when it has no thread: pull one that waits on
+  /// another processor, and otherwise sleep until an interrupt. Every
+  /// processor ends its start here, with interrupts masked and no lock
+  /// held; this context is the one the processor continues whenever it has
+  /// nothing to run.
+  // Invariant: as the accessors above and `setResident`; the processor is
+  // the caller's.
+  @_semantics("tarwin.context.any")
+  public func idle() -> Never {
+    _ = lock()
+    while true {
+      let cpu = Platform.currentCPU()
+      var again = false
+      if unsafe heart(cpu).pointee.running == 0, unsafe environments[cpu].online {
+        let outcome = unsafe coordinator.pointee.pullIntoIdleCPU(
+          cpu, now: monotonic(), environments: environmentBuffer, ledger: &ledger.pointee,
+          placement: { thread, _ in Platform.placement(of: thread) },
+          migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
+        switch outcome {
+        case .migrated(let thread, _, let to, _):
+          setResident(thread, to)
+          unsafe processor(cpu).pointee.pulls &+= 1
+        case .rejected(.machineFrameMigrationFailed):
+          // The thread is still on the processor that was told to give it up.
+          again = true
+        case .rejected:
+          break
+        }
+      }
+      // Having run threads and become idle again, look for work again.
+      if settle(cpu) { continue }
+      unlock()
+      if !again { Platform.waitForInterrupt() }
+      Platform.enableInterrupts()
+      Platform.spinHint()
+      _ = lock()
+    }
+  }
+
+  /// The first thing a new thread does. A thread starts holding the
+  /// scheduler lock its first switch was made under, with interrupts
+  /// masked.
+  @_semantics("tarwin.context.any")
+  public func threadStarted() {
+    unlock()
+    Platform.enableInterrupts()
+  }
+}
