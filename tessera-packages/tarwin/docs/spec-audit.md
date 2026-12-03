@@ -2034,9 +2034,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   stores from several CPUs ordered; its tests run image lifetimes,
   entitlement narrowing, the directory seal and stores from four CPUs at
   once, and check that the host refuses a write to the pages outside the
-  gate. Not yet composed: the hosted kernel (`tessera/build/tarwin-hosted`)
-  does not construct it, and the hosted loader's page-in does not call
-  `withImageRecord`.
+  gate. Page-in of signed code runs against those records in
+  `tarwin-loader/hosted/TarwinLoaderProtected` (`HostedProtectedData.pageIn`,
+  LD-123), tested from four CPUs with one handed a modified page. Not yet
+  composed: the hosted kernel (`tessera/build/tarwin-hosted`) does not
+  construct it, and `HostedImageLoader` maps whole verified segments
+  without it.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
