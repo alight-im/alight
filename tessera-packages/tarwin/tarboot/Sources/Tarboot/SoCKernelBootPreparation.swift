@@ -249,6 +249,7 @@ private func validSoCBootLayout(
   processVScale: UInt8?,
   kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
   afterAdmission: (ProtectedBootSetAdmission) -> Bool,
+  standardInstallation: () -> Bool = { false },
   overlayScratch: UnsafeMutableRawBufferPointer
 ) -> SoCKernelBootPreparation {
   guard processorHoldMatches(machine: machine, hold: processorHold)
@@ -328,6 +329,8 @@ private func validSoCBootLayout(
       var info = bootInfoForMeasuredKernel(
         initialBootInfo, measured: measured,
         virtualBase: reservation.virtualBase, physicalBase: reservation.physicalBase)
+      // Section 25.5 rule 2: the class of the signature the set was admitted under.
+      info.security = (info.security & ~UInt8(8)) | (standardInstallation() ? 8 : 0)
       info.bootSet = layout.bootSet.base
       info.bootSetSize = UInt64(archive.count)
       info.mapAddress = layout.bootInformation.base + 4096

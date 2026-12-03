@@ -420,6 +420,23 @@ import Testing
               }
             }
           }
+          // Developer mode is one more extension of PCR 9, behind the
+          // configuration (decision BO-077).
+          for developerMode in [false, true] {
+            calls = []
+            failAt = 0
+            guard var fw = FirmwareBootServices(image: s.baseAddress!, system: s.baseAddress!)
+            else { Issue.record("invalid firmware fixture"); return }
+            var archive: UInt8 = 8
+            var config: UInt8 = 9
+            let measured = withUnsafeBytes(of: &archive) { a in
+              withUnsafeBytes(of: &config) { c in
+                fw.measureBootSet(a, configuration: c, developerMode: developerMode)
+              }
+            }
+            #expect(measured)
+            #expect(calls == (developerMode ? [8, 9, 9] : [8, 9]))
+          }
           let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 8)
           for invalidArchive in [false, true] {
             calls = []

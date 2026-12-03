@@ -12,6 +12,9 @@
 # 4. runs the payload twice (run.sh) and requires the kernel's own verdict,
 #    `BOOT-TEST PASS`, both times, at two different placements (section 7.6).
 #
+# 5. runs a set flagged `debug` on a chain in developer mode and requires the
+#    security state to say so and the kernel to find developer mode measured.
+#
 # Exit status 0 only then. Needs what run.sh needs, plus an OpenSSL with
 # ML-DSA (3.5 or later) as `openssl` on PATH or named by OPENSSL.
 set -eu
@@ -36,3 +39,20 @@ done
 set -- $bases
 [ "$1" != "$2" ] || { echo "boot.sh: both boots placed the kernel identically" >&2; exit 1; }
 echo "boot.sh: two boots to kernel entry at different placements"
+
+# Section 6.6: the security state. Both boots above were of a release set
+# under verified boot and nothing else; a set whose signed configuration
+# carries the `debug` flag, on a chain in developer mode, reports both, and
+# the kernel finds developer mode measured (decision BO-077).
+state() { sed -n 's/^ *security=0*\([0-9a-fA-F]\)[[:space:]]*$/\1/p' "$1" | tr -d '\r'; }
+[ "$(state "$work/console.1")" = 1 ] || {
+  echo "boot.sh: a release set under verified boot reported another security state" >&2; exit 1; }
+pack_set DEBUG A 1 "" '"debug"'
+TARBOOT_PREBUILT=1 TARBOOT_DEVELOPER_MODE=1 "$here/run.sh" "$set/DEBUG.TIR" "$set/DEBUG.SIG" \
+  "$utc" "$work" "$seconds" > "$work/console.debug"
+cat "$work/console.debug"
+grep -q '^BOOT-TEST PASS' "$work/console.debug" || {
+  echo "boot.sh: the debug set in developer mode did not reach the kernel's PASS" >&2; exit 1; }
+[ "$(state "$work/console.debug")" = 7 ] || {
+  echo "boot.sh: the debug set in developer mode reported another security state" >&2; exit 1; }
+echo "boot.sh: debug image and developer mode reported and measured"

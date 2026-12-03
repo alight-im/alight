@@ -263,8 +263,10 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
       driverNames: UnsafeBufferPointer(driverName),
       authenticationScratch: scratch,
       digestScratch: &digestScratch,
-      allowedKernelOptions: 0,
-      flagBit: { _ in nil },
+      // Section 6.3: what the signature verified just before allows. The mask
+      // is the same for every signer class, so it needs no verified signer.
+      allowedKernelOptions: allowedBootKernelOptions(signer: nil),
+      flagBit: { name in bootFlagBit(name, signer: signer) },
       archiveSignature: { archive, signature in
         guard let sizes = bootSignatureAuthenticationBufferSizes(envelope: signature),
           let buffers = workspace(sizes)
@@ -295,6 +297,7 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
         else { return false }
         return sameSignerClass(kernelSigner, signer)
       },
+      standardInstallation: { bootIsStandardInstallation(signer: signer) },
       refusedBootSet: { charge in
         guard charge == .restart else { return }
         console.reason("the boot set was refused; restarting to select again")

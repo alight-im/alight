@@ -1,0 +1,15 @@
+# Entry-assembly routines that name floating-point or vector registers or
+# their control registers (Tarwin section 8.1 rule 2). Everything else in a
+# linked kernel is held to general-purpose registers by
+# tests/check-image-general-registers.sh.
+tarwin_vector_common
+tarwin_aarch64_context_switch_common
+tarwin_aarch64_fp_save
+tarwin_aarch64_fp_restore
+tarwin_aarch64_eret_frame
+tarwin_aarch64_sve_save
+tarwin_aarch64_sve_restore
+tarwin_aarch64_streaming_sve_save
+tarwin_aarch64_streaming_sve_restore
+tarwin_aarch64_sme_za_save
+tarwin_aarch64_sme_za_restore

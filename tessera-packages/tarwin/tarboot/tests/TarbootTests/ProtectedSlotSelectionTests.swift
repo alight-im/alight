@@ -336,3 +336,56 @@ private func refusedBoots(from initial: ProtectedSlotConfiguration) -> [Protecte
   store = TestSlotStore(state: initial, writesSucceed: false)
   #expect(chargeRefusedBootSet(&store, selection: .slot(.a)) == .restart)
 }
+
+@Test func developerModeIsStoredOnceAndSurvivesEveryBootTransition() {
+  let fresh = SlotState(tries: 3, confirmed: false)
+  let good = SlotState(tries: 2, confirmed: true)
+  let initial = ProtectedSlotConfiguration(active: 0, a: fresh, b: good, recoveryRequested: true)
+  var store = TestSlotStore(state: initial)
+  #expect(setProtectedDeveloperMode(&store, enabled: true) == .stored)
+  #expect(store.operations == ["read", "write", "read"])
+  // Nothing but the mode changed.
+  var expected = initial
+  expected.developerMode = true
+  #expect(store.state == expected)
+  // Asking again writes nothing; turning it off restores the first state.
+  store = TestSlotStore(state: expected)
+  #expect(setProtectedDeveloperMode(&store, enabled: true) == .stored)
+  #expect(store.operations == ["read"])
+  #expect(setProtectedDeveloperMode(&store, enabled: false) == .stored)
+  #expect(store.state == initial)
+
+  // Malformed or absent state is refused unwritten; an uncommitted or
+  // unreadable write is uncertain; a committed write whose acknowledgement
+  // was lost is stored.
+  store = TestSlotStore(state: nil)
+  #expect(setProtectedDeveloperMode(&store, enabled: true) == .rejected)
+  store = TestSlotStore(state: .init(active: 2, a: fresh, b: good))
+  #expect(setProtectedDeveloperMode(&store, enabled: true) == .rejected)
+  #expect(store.operations == ["read"])
+  store = TestSlotStore(state: initial, commitWrite: false)
+  #expect(setProtectedDeveloperMode(&store, enabled: true) == .persistenceUncertain)
+  store = TestSlotStore(state: initial, loseReadback: true)
+  #expect(setProtectedDeveloperMode(&store, enabled: true) == .persistenceUncertain)
+  store = TestSlotStore(state: initial, writesSucceed: false)
+  #expect(setProtectedDeveloperMode(&store, enabled: true) == .stored)
+
+  // Selection, a refused set, recovery, arming an update and confirmation
+  // all leave the mode as it was.
+  let developer = ProtectedSlotConfiguration(active: 0, a: fresh, b: good, developerMode: true)
+  store = TestSlotStore(state: developer)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: false) == .slot(.a))
+  #expect(store.state?.developerMode == true)
+  store = TestSlotStore(state: store.state)
+  #expect(confirmProtectedBootSuccess(&store, slot: .a) == .confirmed)
+  #expect(store.state?.developerMode == true)
+  store = TestSlotStore(state: store.state)
+  #expect(chargeRefusedBootSet(&store, selection: .slot(.a)) == .restart)
+  #expect(store.state?.developerMode == true)
+  store = TestSlotStore(state: store.state)
+  #expect(requestProtectedRecoveryBoot(&store) == .requested)
+  #expect(store.state?.developerMode == true)
+  store = TestSlotStore(state: store.state)
+  #expect(selectProtectedBootSlot(&store, recoveryRequested: false) == .recovery)
+  #expect(store.state?.developerMode == true && store.state?.recoveryRequested == false)
+}

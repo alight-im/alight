@@ -26,6 +26,9 @@ struct PendingTransfer {
   let setupTRB: UInt64?
   let trbCount: Int
   var shortTransferred: Int?
+  /// A queued control request only: the microframe by which the device has
+  /// to have answered it. Nothing else has a time limit of the host's.
+  var deadline: UInt64 = .max
   /// Isochronous transfers only: one entry per packet, in bus order, and
   /// the packet each transfer descriptor's address stands for.
   var packets: [IsochronousPacket] = []
@@ -142,6 +145,11 @@ public final class XHCIController {
   var completions: [UsbCompletion] = []
   var hubsToScan: Set<UInt8> = []
   var nextTransfer: UInt64 = 1
+  /// Queued control requests in the order of their deadlines, which is the
+  /// order they were queued in, and the ones among them not yet finished.
+  var controlDeadlines: [(deadline: UInt64, slot: UInt8, id: UInt64)] = []
+  var controlDeadlineHead = 0
+  var timedControls: Set<UInt64> = []
   var frameEpoch: UInt64 = 0
   var lastFrame: UInt32 = 0
   var wrapCounted = false
@@ -538,7 +546,9 @@ public final class XHCIController {
       status = .babble
       slot.halted.insert(dci)
     case Completion.stopped, Completion.stoppedLengthInvalid:
-      status = .cancelled
+      // Stopped under a control request whose time ran out: the host took
+      // it back, nobody cancelled it.
+      status = transfer.deadline <= microframe ? .timedOut : .cancelled
     default:
       status = .controller(code)
       slot.halted.insert(dci)
@@ -561,6 +571,7 @@ public final class XHCIController {
     _ transfer: PendingTransfer, slot: Slot, dci: UInt8, status: UsbTransferStatus, moved: Int,
     microframe: UInt64
   ) throws(DriverError) {
+    if transfer.deadline != .max { timedControls.remove(transfer.id) }
     if transfer.stream == 0 {
       slot.rings[dci]?.outstanding -= transfer.trbCount
     } else {
@@ -663,9 +674,12 @@ public final class XHCIController {
     let stamp = dead ? 0 : try microframe
     for transfer in slot.pending[dci] ?? [] {
       if transfer.stream != 0 { slot.streams[dci]?.dirty.insert(transfer.stream) }
+      // A control request taken back because its time ran out says so; what
+      // was queued behind it on the endpoint is cancelled like any other.
+      let expired = status == .cancelled && transfer.deadline <= stamp
       try finish(
-        transfer, slot: slot, dci: dci, status: status, moved: transfer.shortTransferred ?? 0,
-        microframe: stamp)
+        transfer, slot: slot, dci: dci, status: expired ? .timedOut : status,
+        moved: transfer.shortTransferred ?? 0, microframe: stamp)
     }
     slot.pending[dci] = []
     slot.rings[dci]?.outstanding = 0
@@ -750,6 +764,11 @@ public final class XHCIController {
     } else {
       guard length <= 0xffff else { throw .invalidRequest("control data exceeds wLength") }
     }
+    // Read before anything is written to the ring: a failed read leaves
+    // nothing half queued.
+    let deadline =
+      setup != nil && !synchronous
+      ? try microframe + UsbHostLimits.timeoutMicroseconds / 125 : UInt64.max
     let (buffer, bufferBytes) = try takeBuffer(length)
     if case .output(let bytes) = data, !bytes.isEmpty {
       if case .failure(let error) = memory.write(buffer, bytes) {
@@ -827,9 +846,44 @@ public final class XHCIController {
       dataTRBs: dataTRBs, lastTRB: last, setupTRB: setupTRB, trbCount: trbCount,
       shortTransferred: nil)
     transfer.stream = stream
+    if setup != nil, !synchronous {
+      // A waited-for request is taken back by its caller; a queued one has
+      // nobody waiting, so the host gives it the same time and takes it
+      // back from `service()`.
+      transfer.deadline = deadline
+      controlDeadlines.append((transfer.deadline, slot.id, id))
+      timedControls.insert(id)
+    }
     slot.pending[dci, default: []].append(transfer)
     try write32(doorbells + 4 * UInt64(slot.id), UInt32(dci) | UInt32(stream) << 16)
     return id
+  }
+
+  /// Takes back the queued control requests whose device has not answered
+  /// in time: each completes with `timedOut`, and the default endpoint is
+  /// usable again. The frame counter's wrap event brings `service()` here
+  /// at least every two seconds, so no timer is needed. Costs nothing per
+  /// request that finished in time beyond stepping over its entry.
+  func expireControls() throws(DriverError) {
+    guard controlDeadlineHead < controlDeadlines.count else { return }
+    let now = try microframe
+    while controlDeadlineHead < controlDeadlines.count {
+      let entry = controlDeadlines[controlDeadlineHead]
+      if timedControls.contains(entry.id) {
+        guard entry.deadline <= now else { break }
+        // A suspended device's endpoints are stopped already and hold nothing.
+        if let slot = slots[entry.slot] { try stop(slot, dci: 1) }
+        timedControls.remove(entry.id)
+      }
+      controlDeadlineHead += 1
+    }
+    if controlDeadlineHead == controlDeadlines.count {
+      controlDeadlines.removeAll(keepingCapacity: true)
+      controlDeadlineHead = 0
+    } else if controlDeadlineHead >= 64, controlDeadlineHead * 2 >= controlDeadlines.count {
+      controlDeadlines.removeFirst(controlDeadlineHead)
+      controlDeadlineHead = 0
+    }
   }
 
   func perform(

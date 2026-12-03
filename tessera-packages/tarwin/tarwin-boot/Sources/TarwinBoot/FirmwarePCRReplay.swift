@@ -151,9 +151,61 @@ public func replayMeasuredPCR(
   return pos == bytes.count ? result : nil
 }
 
+/// The statement `tarboot` measures into PCR 9, directly behind the boot
+/// configuration, on a boot in developer mode (section 25.5 rule 3, decision
+/// BO-077). The event's data is this text and its digest the SHA-256 of it.
+/// A boot outside developer mode records no such event, so PCR 9 of the two
+/// differs for the same boot set.
+public let developerModeMeasurementLabel: StaticString = "Tarwin developer mode"
+
+/// SHA-256 of `developerModeMeasurementLabel`, the digest PCR 9 is extended
+/// with in developer mode.
+@available(macOS 26, *)
+public func developerModeMeasurementDigest() -> InlineArray<32, UInt8>? {
+  bootMeasurementSHA256(
+    UnsafeRawBufferPointer(
+      start: developerModeMeasurementLabel.utf8Start,
+      count: developerModeMeasurementLabel.utf8CodeUnitCount))
+}
+
+/// Whether a handed-off event log says the boot was in developer mode: true
+/// when it holds the developer-mode statement once, on PCR 9, extended, with
+/// the statement's digest, behind the boot configuration's event; false when
+/// it holds none. Nil for a log that does not walk to its end or holds the
+/// statement any other way. Like `eventLogRecordsBootSet` this reads the log,
+/// not the TPM.
+@available(macOS 26, *)
+public func eventLogDeveloperMode(_ log: UnsafeRawBufferPointer) -> Bool? {
+  guard let format = EventLogFormat(log), let statement = developerModeMeasurementDigest()
+  else { return nil }
+  var pos = format.firstEvent
+  var configurationSeen = false
+  var found = false
+  while pos < log.count {
+    guard let event = format.event(log, at: pos) else { return nil }
+    func matches(_ label: StaticString) -> Bool {
+      guard label.utf8CodeUnitCount == event.payload.count else { return false }
+      for i in 0..<event.payload.count
+      where log[event.payload.lowerBound + i] != label.utf8Start[i] {
+        return false
+      }
+      return true
+    }
+    if matches("Tarwin boot configuration") { configurationSeen = true }
+    if matches(developerModeMeasurementLabel) {
+      guard event.type == 13, event.pcr == 9, configurationSeen, !found else { return nil }
+      for i in 0..<32 where log[event.sha256 + i] != statement[i] { return nil }
+      found = true
+    }
+    pos = event.payload.upperBound
+  }
+  return pos == log.count ? found : nil
+}
+
 /// Replay the complete copied firmware log for the fixed cold PC Client profile.
 /// Static PCRs 8 and 9 start at zero. The exact archive and configuration
-/// measurements must occur once, in order, before the successful exit event.
+/// measurements must occur once, in order, before the successful exit event;
+/// the developer-mode statement may follow the configuration once.
 @available(macOS 26, *)
 public func replayColdFirmwarePCRs(
   _ bytes: UnsafeRawBufferPointer, archive: borrowing InlineArray<32, UInt8>,
@@ -166,6 +218,7 @@ public func replayColdFirmwarePCRs(
   var pos = format.firstEvent
   var nextPCR: UInt32 = 8
   var exitConfirmed = false
+  var developerMode = false
   while pos < bytes.count {
     guard let event = format.event(bytes, at: pos), event.pcr != 10 else { return nil }
     func matches(_ label: StaticString) -> Bool {
@@ -178,6 +231,16 @@ public func replayColdFirmwarePCRs(
     }
     let isArchive = matches("Tarwin boot set")
     let isConfiguration = matches("Tarwin boot configuration")
+    let isDeveloperMode = matches(developerModeMeasurementLabel)
+    if isDeveloperMode {
+      // Decision BO-077: at most once, directly behind the configuration,
+      // carrying the digest of the fixed statement.
+      guard event.type == 13, event.pcr == 9, nextPCR == 10, !developerMode, !exitConfirmed,
+        let statement = developerModeMeasurementDigest()
+      else { return nil }
+      for i in 0..<32 where bytes[event.sha256 + i] != statement[i] { return nil }
+      developerMode = true
+    }
     if dedicatedBanks && matches("Exit Boot Services Returned with Success") {
       guard nextPCR == 10, !exitConfirmed, event.pcr == 5, event.type == 0x8000_0007
       else { return nil }
@@ -193,7 +256,7 @@ public func replayColdFirmwarePCRs(
       nextPCR += 1
     }
     if event.type != 3 && (event.pcr == 8 || event.pcr == 9) {
-      guard !dedicatedBanks || isArchive || isConfiguration else { return nil }
+      guard !dedicatedBanks || isArchive || isConfiguration || isDeveloperMode else { return nil }
       var digest = InlineArray<32, UInt8>(repeating: 0)
       for i in 0..<32 { digest[i] = bytes[event.sha256 + i] }
       if event.pcr == 8 {

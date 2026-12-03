@@ -40,7 +40,10 @@ private struct SoCPreparationFixture {
   var nvme: [UInt8]
   var ufs: [UInt8]
 
-  init(nativeMembers: [InventoryMember]? = nil, overlays: [[UInt8]] = []) {
+  init(
+    nativeMembers: [InventoryMember]? = nil, overlays: [[UInt8]] = [],
+    configuration: String? = nil
+  ) {
     kernel = kernelImageFixture()
     let drivers = validInventoryDrivers()
     nvme = drivers.nvme
@@ -48,6 +51,8 @@ private struct SoCPreparationFixture {
     archive = soCRealDigestArchive(
       extraMembers: (nativeMembers ?? bootSetNativeImageMembers())
         + [InventoryMember(path: "kernel", payload: kernel)]
+        + (configuration.map { [InventoryMember(path: "boot.json", payload: Array($0.utf8))] }
+          ?? [])
         + overlays.enumerated().map {
           InventoryMember(path: "dtoverlays/\($0.offset)", payload: $0.element)
         },
@@ -70,6 +75,7 @@ private func withSoCKernelBootResult(
   initialBootInfo: BootInfo = soCInitialBootInfo(),
   omitPinnedBootInformation: Bool = false,
   measurementSucceeds: Bool = true,
+  signer: BootSignerClass? = nil,
   events: inout [String],
   memory: inout [UInt8],
   body: (SoCKernelBootPreparation) -> Void
@@ -126,6 +132,7 @@ private func withSoCKernelBootResult(
                           let overlayScratch = UnsafeMutableRawBufferPointer.allocate(
                             byteCount: 16384, alignment: 8)
                           defer { overlayScratch.deallocate() }
+                          var verified: BootSignerClass?
                           let result = prepareMeasuredKernelBootOnSoC(
                             platform: admittedTestPlatform(),
                             processorHold: soCSingleX64ProcessorHold(),
@@ -148,10 +155,12 @@ private func withSoCKernelBootResult(
                             driverNames: drivers,
                             scratch: scratch,
                             digestScratch: &digestScratch,
-                            allowedKernelOptions: 0,
-                            flagBit: { _ in nil },
+                            allowedKernelOptions: allowedBootKernelOptions(signer: signer),
+                            flagBit: { bootFlagBit($0, signer: verified) },
                             archiveSignature: { bytes in
                               events.append("signature")
+                              // The class is known once the signature verified.
+                              verified = signer
                               return bytes.count == fixture.archive.data.count
                                 && bytes.baseAddress == archive.baseAddress
                             },
@@ -174,6 +183,9 @@ private func withSoCKernelBootResult(
                               events.append("floor")
                               if case .normal(.a, _) = admission { return true }
                               return false
+                            },
+                            standardInstallation: {
+                              bootIsStandardInstallation(signer: verified)
                             },
                             overlayScratch: overlayScratch)
                           body(result)
@@ -429,4 +441,76 @@ private struct SoCTransferPhysicalMemory: ByteSource {
   }
   #expect(refused)
   #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
+}
+
+private func soCBootConfiguration(flags: String = "", options: String = "") -> String {
+  "{\"flags\":[\(flags)],\"kernelOptions\":[\(options)],\"securityVersion\":7,\"slot\":\"A\"}"
+}
+
+/// The security state the kernel is handed for a boot set with this
+/// configuration under this signer class, or nil when the boot is refused.
+private func soCSecurityState(
+  configuration: String, signer: BootSignerClass?, initial: UInt8
+) -> UInt8? {
+  let fixture = SoCPreparationFixture(configuration: configuration)
+  var info = soCInitialBootInfo()
+  info.security = initial
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var state: UInt8?
+  withSoCKernelBootResult(
+    fixture, initialBootInfo: info, signer: signer, events: &events, memory: &memory
+  ) { result in
+    guard case .prepared(let value) = result else { return }
+    state = value.bootInfo.security
+  }
+  guard let state else { return nil }
+  // The block the kernel reads carries the same state.
+  let published = memory.withUnsafeBytes { physical in
+    readHandoff(
+      block: UnsafeRawBufferPointer(rebasing: physical[0x22000..<0x23000]), at: 0x22000,
+      map: UnsafeRawBufferPointer(rebasing: physical[0x23000..<0x26000]), at: 0x23000)
+  }
+  #expect(published?.security == state)
+  return state
+}
+
+@Test func soCKernelBootReportsDebugImageAndStandardInstallationFromWhatWasSigned() {
+  let plain = soCBootConfiguration()
+  let debug = soCBootConfiguration(flags: "\"debug\"")
+  // Verified boot and developer mode are the caller's evidence and are kept;
+  // a debug bit the caller set is not evidence and does not survive.
+  let release = soCSecurityState(configuration: plain, signer: .tesseraRelease, initial: 1 | 2 | 4)
+  let releaseDebug = soCSecurityState(configuration: debug, signer: .tesseraRelease, initial: 1)
+  let user = soCSecurityState(configuration: plain, signer: .userPlatform, initial: 1)
+  let userDebug = soCSecurityState(configuration: debug, signer: .userPlatform, initial: 1 | 8)
+  guard let release, let releaseDebug, let user, let userDebug else {
+    Issue.record("a release or user-platform boot set boots with or without the debug flag")
+    return
+  }
+  #expect(release & 2 == 0 && releaseDebug & 2 != 0)
+  #expect(user & 2 == 0 && userDebug & 2 != 0)
+  #expect(release & 8 == 0 && releaseDebug & 8 == 0)
+  #expect(user & 8 != 0 && userDebug & 8 != 0)
+  #expect(release & 5 == 5 && releaseDebug & 5 == 1)
+  // A standard-installation bit the caller set does not survive a release set.
+  #expect(soCSecurityState(configuration: plain, signer: .tesseraRelease, initial: 8).map { $0 & 8 } == 0)
+}
+
+@Test func soCKernelBootRefusesFlagsAndOptionsTheSignatureDoesNotAllow() {
+  let debug = soCBootConfiguration(flags: "\"debug\"")
+  // Signer classes that do not sign boot sets, and no verified signature.
+  for signer in [BootSignerClass.developer, .device, nil] as [BootSignerClass?] {
+    #expect(soCSecurityState(configuration: debug, signer: signer, initial: 1) == nil)
+  }
+  // A flag this train does not define, and any kernel option.
+  for signer in [BootSignerClass.tesseraRelease, .userPlatform] {
+    #expect(
+      soCSecurityState(
+        configuration: soCBootConfiguration(flags: "\"serial\""), signer: signer, initial: 1)
+        == nil)
+    #expect(
+      soCSecurityState(
+        configuration: soCBootConfiguration(options: "0"), signer: signer, initial: 1) == nil)
+  }
 }

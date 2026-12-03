@@ -57,6 +57,7 @@ public func encodeProtectedSlotConfiguration(
   writeProtectedSlotByte(configuration.b.tries, at: 8, into: output)
   writeProtectedSlotByte(configuration.b.confirmed ? 1 : 0, at: 9, into: output)
   writeProtectedSlotByte(configuration.recoveryRequested ? 1 : 0, at: 10, into: output)
+  writeProtectedSlotByte(configuration.developerMode ? 1 : 0, at: 11, into: output)
   let crc = protectedSlotCRC(UnsafeRawBufferPointer(rebasing: output[..<12]))
   writeProtectedSlotCRC(crc, at: 12, into: output)
   return true
@@ -76,7 +77,7 @@ public func decodeProtectedSlotConfiguration(
   guard bytes.count == protectedSlotFormatBytes,
     bytes[0] == 0x54, bytes[1] == 0x53, bytes[2] == 0x4c, bytes[3] == 0x54,
     bytes[4] == 1, bytes[5] <= 1, bytes[6] <= 3, bytes[8] <= 3,
-    bytes[11] == 0,
+    let developerMode = slotFlags(bytes[11]),
     let aConfirmed = slotFlags(bytes[7]), let bConfirmed = slotFlags(bytes[9]),
     let recoveryRequested = slotFlags(bytes[10])
   else { return nil }
@@ -87,6 +88,7 @@ public func decodeProtectedSlotConfiguration(
     active: bytes[5],
     a: SlotState(tries: bytes[6], confirmed: aConfirmed),
     b: SlotState(tries: bytes[8], confirmed: bConfirmed),
-    recoveryRequested: recoveryRequested)
+    recoveryRequested: recoveryRequested,
+    developerMode: developerMode)
   return validProtectedSlot(configuration) ? configuration : nil
 }

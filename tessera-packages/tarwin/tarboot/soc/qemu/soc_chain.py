@@ -256,14 +256,15 @@ def state(path):
     tpm.command(0x8001, 0x145, struct.pack(">H", 0))
     if slot[:5] != b"TSLT\x01" or struct.unpack("<I", slot[12:])[0] != zlib.crc32(slot[:12]):
         sys.exit("soc_chain.py: the slot variable is malformed")
-    print("active=%s a=%d%s b=%d%s recovery=%d floor=%d" % (
+    print("active=%s a=%d%s b=%d%s recovery=%d floor=%d%s" % (
         "AB"[slot[5]], slot[6], "+" if slot[7] else "-", slot[8], "+" if slot[9] else "-",
-        slot[10], floor))
+        slot[10], floor, " developer=1" if slot[11] else ""))
 
 
 def update(path, changes):
     """Rewrite fields of the slot variable, as the running system would:
-    active=a|b, a=<tries>+|- and b=<tries>+|- (+ is confirmed), recovery=0|1."""
+    active=a|b, a=<tries>+|- and b=<tries>+|- (+ is confirmed), recovery=0|1,
+    developer=0|1 (developer mode, decision BO-077)."""
     tpm = offline(path)
     slot = bytearray(read_index(tpm, SLOT_INDEX, 16)[:12])
     for change in changes:
@@ -275,6 +276,8 @@ def update(path, changes):
             slot[at], slot[at + 1] = int(value[:-1]), "-+".index(value[-1])
         elif name == "recovery":
             slot[10] = int(value)
+        elif name == "developer":
+            slot[11] = int(value)
         else:
             sys.exit("soc_chain.py: unknown slot field " + name)
     slot += struct.pack("<I", zlib.crc32(slot))

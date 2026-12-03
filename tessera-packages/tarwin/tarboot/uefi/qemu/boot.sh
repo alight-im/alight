@@ -11,6 +11,8 @@
 #    platform stand-in (platform/), on the EFI system partition with the set,
 # 3. runs the machine twice (run.sh) and requires the kernel's own verdict,
 #    `BOOT-TEST PASS`, both times, at two different placements (section 7.6).
+# 4. sets developer mode in the protected slot object and requires the next
+#    boot to report and measure it and to leave it set (decision BO-077).
 #
 # Exit status 0 only then. Needs what run.sh needs with Secure Boot: EDK2_CODE,
 # an EDK2_VARS that enforces Secure Boot, and SECURE_BOOT_KEY and
@@ -43,3 +45,23 @@ done
 set -- $bases
 [ "$1" != "$2" ] || { echo "boot.sh: both boots placed the kernel identically" >&2; exit 1; }
 echo "boot.sh: two boots to kernel entry at different placements"
+
+# Section 6.6: the security state. Both boots above were under Secure Boot
+# and nothing else. With developer mode set in the protected slot object, as
+# the running system sets it, the next boot reports it, the kernel finds it
+# measured, and the object still holds it afterwards (decision BO-077).
+state() { sed -n 's/^ *security=0*\([0-9a-fA-F]\)[[:space:]]*$/\1/p' "$1" | tr -d '\r'; }
+[ "$(state "$work/console.1")" = 1 ] || {
+  echo "boot.sh: a release set under Secure Boot reported another security state" >&2; exit 1; }
+. "$here/tpm.sh"
+tpm_offline "$work/uefi" update developer=1
+TARBOOT_TPM=keep TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 "$uefi/run.sh" "$work/root.der" \
+  "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$seconds" > "$work/console.developer"
+cat "$work/console.developer"
+grep -q '^BOOT-TEST PASS' "$work/console.developer" || {
+  echo "boot.sh: the boot in developer mode did not reach the kernel's PASS" >&2; exit 1; }
+[ "$(state "$work/console.developer")" = 5 ] || {
+  echo "boot.sh: the boot in developer mode reported another security state" >&2; exit 1; }
+tpm_offline "$work/uefi" state | grep -q ' developer=1$' || {
+  echo "boot.sh: booting dropped developer mode from the protected slot object" >&2; exit 1; }
+echo "boot.sh: developer mode reported, measured and kept"

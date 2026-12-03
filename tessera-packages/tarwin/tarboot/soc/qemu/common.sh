@@ -94,8 +94,8 @@ grep -q 'relative relocations 1$' "$set/kernel.layout" || {
 python3 "$here/overlay.py" "$set/overlay.dtbo"
 }
 
-pack_set() { # name, slot (A, B or recovery), security version, [kernel image]
-  printf '{"flags":[],"kernelOptions":[],"securityVersion":%s,"slot":"%s"}' "$3" "$2" \
+pack_set() { # name, slot (A, B or recovery), security version, [kernel image], [flags]
+  printf '{"flags":[%s],"kernelOptions":[],"securityVersion":%s,"slot":"%s"}' "${5:-}" "$3" "$2" \
     > "$set/boot.json"
   "$pack" "$set/$1.TIR" kernel="${4:-$set/kernel}" boot.json="$set/boot.json" \
     tessera.init="$set/tessera.init" devicekit.manager="$set/devicekit.manager" \

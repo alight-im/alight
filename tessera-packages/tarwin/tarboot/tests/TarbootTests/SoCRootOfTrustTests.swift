@@ -106,6 +106,60 @@ private func sha256(_ bytes: [UInt8]) -> [UInt8] {
   }
 }
 
+@Test func soCMeasurementInDeveloperModeExtendsPCR9OnceMore() {
+  let bootSet = [UInt8]((0..<700).map { UInt8(truncatingIfNeeded: $0 &* 5) })
+  let configuration = Array("{\"flags\":[]}".utf8)
+  func measure(developerMode: Bool) -> (log: [UInt8], commands: [[UInt8]])? {
+    var storage = [UInt8](repeating: 0xff, count: 512)
+    var tpm = ScriptedTPM(replies: [extended, extended, extended])
+    let used: UInt64? = storage.withUnsafeMutableBytes { log in
+      guard var state = beginSoCEventLog(log) else { return nil }
+      let ok = bootSet.withUnsafeBytes { set in
+        configuration.withUnsafeBytes { config in
+          measureSoCBootSet(
+            &tpm, state: &state, log: log, bootSet: set, configuration: config,
+            developerMode: developerMode)
+        }
+      }
+      return ok ? state.used : nil
+    }
+    guard let used else { return nil }
+    // The size announced to the kernel ahead of measurement is the real one.
+    #expect(used == socBootEventLogBytes(developerMode: developerMode))
+    return (Array(storage[..<Int(used)]), tpm.commands)
+  }
+  guard let plain = measure(developerMode: false), let developer = measure(developerMode: true)
+  else {
+    Issue.record("both boots measure")
+    return
+  }
+  // Developer mode is one more extension of PCR 9 behind the same two.
+  #expect(plain.commands.count == 2 && developer.commands.count == 3)
+  #expect(Array(developer.commands[..<2]) == plain.commands)
+  #expect(Array(developer.log[..<plain.log.count]) == plain.log)
+  // The kernel reads the mode back from the log, and both logs still record
+  // the boot set.
+  plain.log.withUnsafeBytes { #expect(eventLogDeveloperMode($0) == false) }
+  developer.log.withUnsafeBytes { #expect(eventLogDeveloperMode($0) == true) }
+  for log in [plain.log, developer.log] {
+    log.withUnsafeBytes { raw in
+      bootSet.withUnsafeBytes { #expect(eventLogRecordsBootSet(raw, bootSet: $0)) }
+    }
+  }
+  // A TPM that refuses the third extension fails the boot.
+  var storage = [UInt8](repeating: 0, count: 512)
+  var refusing = ScriptedTPM(replies: [extended, extended, reply(code: 0x101)])
+  storage.withUnsafeMutableBytes { log in
+    guard var state = beginSoCEventLog(log) else { return }
+    let ok = bootSet.withUnsafeBytes { set in
+      measureSoCBootSet(
+        &refusing, state: &state, log: log, bootSet: set, configuration: set,
+        developerMode: true)
+    }
+    #expect(!ok && state.stopped)
+  }
+}
+
 @Test func soCMeasurementFailureIsTerminal() {
   let bytes = [UInt8](repeating: 3, count: 64)
   var storage = [UInt8](repeating: 0, count: 512)
@@ -129,7 +183,7 @@ private func sha256(_ bytes: [UInt8]) -> [UInt8] {
 @Test func soCMeasurementBenchmark() {
   let bootSet = [UInt8](repeating: 0x5a, count: 16 << 20)
   var storage = [UInt8](repeating: 0, count: 512)
-  var tpm = ScriptedTPM(replies: [extended, extended])
+  var tpm = ScriptedTPM(replies: [extended, extended, extended])
   let clock = ContinuousClock()
   var ok = false
   let elapsed = clock.measure {
@@ -138,7 +192,7 @@ private func sha256(_ bytes: [UInt8]) -> [UInt8] {
       ok = bootSet.withUnsafeBytes { set in
         measureSoCBootSet(
           &tpm, state: &state, log: log, bootSet: set,
-          configuration: UnsafeRawBufferPointer(rebasing: set[..<64]))
+          configuration: UnsafeRawBufferPointer(rebasing: set[..<64]), developerMode: true)
       }
     }
   }
