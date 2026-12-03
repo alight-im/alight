@@ -145,3 +145,28 @@ private func sha256(_ bytes: [UInt8]) -> [UInt8] {
   #expect(ok)
   print("SoC boot-set measurement: \(bootSet.count) bytes in \(elapsed)")
 }
+
+@Test func soCPlatformHierarchyIsClosedWithAnUnkeptSecret() {
+  let random = [UInt8]((1...32).map { UInt8($0 &* 5) })
+  let drawn: [UInt8] = [0x80, 0x01, 0, 0, 0, 44, 0, 0, 0, 0, 0, 32] + random
+  let changed: [UInt8] = [0x80, 0x02, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+  var tpm = ScriptedTPM(replies: [drawn, changed])
+  let clock = ContinuousClock()
+  var locked = false
+  let elapsed = clock.measure { locked = lockSoCPlatformHierarchy(&tpm) }
+  #expect(locked)
+  print("SoC platform hierarchy lock: \(elapsed)")
+  // The new authorization is what the TPM drew, sent once, and no copy of it
+  // stays in the command buffer.
+  #expect(tpm.commands.count == 2)
+  #expect(Array(tpm.commands[1].suffix(32)) == random)
+  #expect(!(0...(tpm.data.count - 32)).contains { Array(tpm.data[$0..<$0 + 32]) == random })
+
+  // A TPM that refuses the change, or gives no randomness, leaves the boot
+  // unable to continue.
+  var refused = ScriptedTPM(replies: [drawn, reply(code: 0x9a2)])
+  #expect(!lockSoCPlatformHierarchy(&refused))
+  var dry = ScriptedTPM(replies: [reply(code: 0x101)])
+  #expect(!lockSoCPlatformHierarchy(&dry))
+  #expect(dry.commands.count == 1)
+}

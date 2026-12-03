@@ -274,6 +274,12 @@ A slot's domain is a first-stage Sv39 address space with its own nonzero address
 
 The suite drives these against an independent model of the architectural device directory → process directory → table walk at every directory depth and both context formats. Second-stage translation for guests, MSI page tables, the page-request queue, device-ID discovery and execution against a physical or emulated unit remain composition and integration evidence.
 
+## AMD-Vi: host I/O page tables
+
+`firmwareAmdVi` reads a checksum-valid ACPI IVRS and returns the register window of the unit that covers a requester, whether that unit forwards address-translation-cache traffic, and the device-table index (the requester or its firmware-named alias) to bind. `AmdViUnit`, `AmdViDomain` and `AmdViBinding` (DV-088) follow the other backends' shape: `start` on a disabled unit with every device held off the bus writes the whole device table blocked, programs the command buffer and event log, enables the unit and invalidates everything; a domain is a three-level table with exact read/write leaf permissions; `bind` then `activate` replaces a blocked entry, and `retire` blocks the entry, invalidates the entry, the domain and the device's cache in order, and only then frees the entry for another slot. `detach` leaves a not-present marker that keeps the address quarantined until `drainDetached` has invalidated it. `nextFault` consumes one event and classifies it as device behaviour (outside its domain, unassigned, an invalid request, unresponsive to invalidation) or as the unit's own integrity failure, reporting lost records.
+
+Tests model the unit independently, including its device-entry, page and device caches, and check what a device can reach. Mapping and draining are benchmarked flat with 60,000 pages mapped. Not implemented: PASID process tables, interrupt remapping, page-request handling; nothing has run on physical hardware.
+
 ## Physical device registry
 
 The PCI walker takes reusable scratch for all 256 bus numbers and streams

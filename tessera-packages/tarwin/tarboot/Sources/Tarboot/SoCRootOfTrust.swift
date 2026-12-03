@@ -46,7 +46,7 @@ public func tpmNVIndexName(index: UInt32, attributes: UInt32, dataBytes: UInt16)
   put(attributes, at: 6, bytes: 4, &area)
   put(0, at: 10, bytes: 2, &area)
   put(UInt32(dataBytes), at: 12, bytes: 2, &area)
-  return unsafe withUnsafeBytes(of: &area) { bootMeasurementSHA256($0) }
+  return withUnsafeBytes(of: &area) { bootMeasurementSHA256($0) }
 }
 
 /// Name of the BO-012 protected slot index at `socProtectedSlotNVIndex`.
@@ -117,13 +117,13 @@ public func measureSoCBootSet<P: TpmPort>(
     var second = bootMeasurementSHA256(configuration)
   else { return false }
   var window = RawByteWindow(log)
-  let one = unsafe withUnsafeBytes(of: &first) { digest in
+  let one = withUnsafeBytes(of: &first) { digest in
     extendAndRecord(
       &port, state: &state, log: &window, pcr: 8, digest: RawBytesView(bytes: digest),
       event: LabelBytes(text: "Tarwin boot set"))
   }
   guard one else { return false }
-  return unsafe withUnsafeBytes(of: &second) { digest in
+  return withUnsafeBytes(of: &second) { digest in
     extendAndRecord(
       &port, state: &state, log: &window, pcr: 9, digest: RawBytesView(bytes: digest),
       event: LabelBytes(text: "Tarwin boot configuration"))
@@ -149,7 +149,7 @@ public struct SoCProtectedSlotBytes<P: TpmPort>: ProtectedSlotByteStore {
   public mutating func read(into bytes: inout InlineArray<16, UInt8>) -> Bool {
     var name = self.name
     var staged = InlineArray<16, UInt8>(repeating: 0)
-    let read = unsafe withUnsafeBytes(of: &name) { nameBytes in
+    let read = withUnsafeBytes(of: &name) { nameBytes in
       withUnsafeMutableBytes(of: &staged) { output in
         readTPMProtectedSlotBytes(
           &port.pointee, index: socProtectedSlotNVIndex, name: nameBytes,
@@ -164,7 +164,7 @@ public struct SoCProtectedSlotBytes<P: TpmPort>: ProtectedSlotByteStore {
   public mutating func write(_ bytes: InlineArray<16, UInt8>) -> Bool {
     var name = self.name
     var value = bytes
-    return unsafe withUnsafeBytes(of: &name) { nameBytes in
+    return withUnsafeBytes(of: &name) { nameBytes in
       withUnsafeBytes(of: &value) { input in
         writeTPMProtectedSlotBytes(
           &port.pointee, index: socProtectedSlotNVIndex, name: nameBytes,
@@ -172,4 +172,38 @@ public struct SoCProtectedSlotBytes<P: TpmPort>: ProtectedSlotByteStore {
       }
     }
   }
+}
+
+/// Close the platform hierarchy for the rest of this boot: replace its
+/// authorization with 32 bytes drawn from the TPM that are kept nowhere.
+/// After this nothing the kernel or anything above it runs can advance the
+/// anti-rollback counter or delete and redefine Tarwin's NV indices; the
+/// authorization returns to empty at the next TPM reset, for the next
+/// `tarboot`. False means the hierarchy may still be open and the boot must
+/// stop.
+@available(macOS 26, *)
+public func lockSoCPlatformHierarchy<P: TpmPort>(_ port: inout P) -> Bool {
+  let commandBytes: UInt64 = 61
+  var secret = InlineArray<32, UInt8>(repeating: 0)
+  guard port.byteCount() >= commandBytes, readTPMEntropy32(&port, into: &secret) else {
+    return false
+  }
+  defer {
+    secret = .init(repeating: 0)
+    for index in 0..<commandBytes { port.putByte(index, value: 0) }
+  }
+  // TPM2_HierarchyChangeAuth(TPM_RH_PLATFORM) under an empty password session.
+  let head: InlineArray<29, UInt8> = [
+    0x80, 0x02, 0, 0, 0, 61, 0, 0, 0x01, 0x29,
+    0x40, 0, 0, 0x0c,
+    0, 0, 0, 9, 0x40, 0, 0, 0x09, 0, 0, 0, 0, 0,
+    0, 32,
+  ]
+  for index in 0..<29 { port.putByte(UInt64(index), value: head[index]) }
+  for index in 0..<32 { port.putByte(UInt64(29 + index), value: secret[index]) }
+  guard port.submit(commandBytes) >= 10, port.byteAt(0) == 0x80, port.byteAt(1) == 0x02 else {
+    return false
+  }
+  for index in 6..<10 where port.byteAt(UInt64(index)) != 0 { return false }
+  return true
 }

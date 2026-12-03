@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""The part of a SoC boot chain that QEMU does not play.
+
+A real chain verifies tarboot, loads the boot sets, enrolls the roots and
+describes all of it in the device tree (decisions BO-051, BO-053), on a
+device whose TPM was provisioned at manufacture (BO-054). QEMU's `virt`
+machine only loads a kernel and a tree, so the harness does the rest:
+
+  soc_chain.py provision <swtpm data socket> <active slot: a|b>
+  soc_chain.py root <BOOT.SIG> <output DER>
+  soc_chain.py revocations <year> <month> <week> <output>
+  soc_chain.py tree <input dtb> <output dtb> <property>=<value>...
+
+`tree` values: `flag`, `cells:<u32>,...`, `u64:<n>,...`.
+"""
+import base64
+import json
+import socket
+import struct
+import sys
+import zlib
+
+# ---- flattened device tree -------------------------------------------------
+
+BEGIN, END_NODE, PROP, NOP, END = 1, 2, 3, 4, 9
+
+
+class Node:
+    def __init__(self, name):
+        self.name, self.props, self.children = name, [], []
+
+    def child(self, name):
+        return next((c for c in self.children if c.name == name), None)
+
+    def prop(self, name):
+        return next((v for n, v in self.props if n == name), None)
+
+    def set(self, name, value):
+        self.props = [(n, v) for n, v in self.props if n != name] + [(name, value)]
+
+
+def parse_tree(blob):
+    magic, total, off_struct, off_strings, off_rsv, version, last, cpu, size_strings, size_struct = \
+        struct.unpack(">10I", blob[:40])
+    assert magic == 0xD00DFEED
+    reserved, at = [], off_rsv
+    while True:
+        base, size = struct.unpack(">QQ", blob[at:at + 16])
+        at += 16
+        if base == 0 and size == 0:
+            break
+        reserved.append((base, size))
+    strings = blob[off_strings:off_strings + size_strings]
+    at, stack, root = off_struct, [], None
+    while True:
+        token = struct.unpack(">I", blob[at:at + 4])[0]
+        at += 4
+        if token == BEGIN:
+            end = blob.index(b"\0", at)
+            node = Node(blob[at:end].decode())
+            at = (end + 4) & ~3
+            if stack:
+                stack[-1].children.append(node)
+            else:
+                root = node
+            stack.append(node)
+        elif token == END_NODE:
+            stack.pop()
+        elif token == PROP:
+            length, name_at = struct.unpack(">II", blob[at:at + 8])
+            at += 8
+            name = strings[name_at:strings.index(b"\0", name_at)].decode()
+            stack[-1].props.append((name, blob[at:at + length]))
+            at = (at + length + 3) & ~3
+        elif token == END:
+            return root, reserved, cpu
+
+
+def write_tree(root, reserved, cpu):
+    strings, offsets, body = bytearray(), {}, bytearray()
+
+    def name_offset(name):
+        if name not in offsets:
+            offsets[name] = len(strings)
+            strings.extend(name.encode() + b"\0")
+        return offsets[name]
+
+    def pad():
+        while len(body) % 4:
+            body.append(0)
+
+    def emit(node):
+        body.extend(struct.pack(">I", BEGIN) + node.name.encode() + b"\0")
+        pad()
+        for name, value in node.props:
+            body.extend(struct.pack(">III", PROP, len(value), name_offset(name)) + value)
+            pad()
+        for child in node.children:
+            emit(child)
+        body.extend(struct.pack(">I", END_NODE))
+
+    emit(root)
+    body.extend(struct.pack(">I", END))
+    rsv = b"".join(struct.pack(">QQ", b, s) for b, s in reserved) + bytes(16)
+    off_rsv = 40
+    off_struct = off_rsv + len(rsv)
+    off_strings = off_struct + len(body)
+    total = off_strings + len(strings)
+    header = struct.pack(">10I", 0xD00DFEED, total, off_struct, off_strings, off_rsv, 17, 16,
+                         cpu, len(strings), len(body))
+    return header + rsv + bytes(body) + bytes(strings)
+
+
+def lift_tpm(root):
+    """QEMU hangs its TPM under the platform bus; tarboot looks for platform
+    devices at the root (BO-051), as SoC trees have them."""
+    for bus in root.children:
+        ranges = bus.prop("ranges")
+        if not bus.name.startswith("platform-bus@") or ranges is None:
+            continue
+        for device in list(bus.children):
+            compatible = device.prop("compatible") or b""
+            if b"tcg,tpm-tis-mmio" not in compatible.split(b"\0"):
+                continue
+            # The bus has one address and one size cell and one range
+            # (child, 2-cell parent, size).
+            child, high, low, _ = struct.unpack(">4I", ranges[:16])
+            offset, size = struct.unpack(">II", device.prop("reg")[:8])
+            base = (high << 32 | low) + offset - child
+            lifted = Node("tpm@%x" % base)
+            lifted.set("compatible", b"tcg,tpm-tis-mmio\0")
+            lifted.set("reg", struct.pack(">QQ", base, size))
+            bus.children.remove(device)
+            root.children.append(lifted)
+            return
+    sys.exit("soc_chain.py: the tree has no TPM under the platform bus")
+
+
+def tree(source, destination, assignments):
+    root, reserved, cpu = parse_tree(open(source, "rb").read())
+    lift_tpm(root)
+    chosen = root.child("chosen")
+    if chosen is None:
+        chosen = Node("chosen")
+        root.children.append(chosen)
+    for assignment in assignments:
+        name, _, value = assignment.partition("=")
+        kind, _, numbers = value.partition(":")
+        if kind == "flag":
+            chosen.set(name, b"")
+        elif kind == "cells":
+            chosen.set(name, b"".join(struct.pack(">I", int(n, 0)) for n in numbers.split(",")))
+        elif kind == "u64":
+            chosen.set(name, b"".join(struct.pack(">Q", int(n, 0)) for n in numbers.split(",")))
+        else:
+            sys.exit("soc_chain.py: unknown value kind in " + assignment)
+    open(destination, "wb").write(write_tree(root, reserved, cpu))
+
+
+# ---- TPM manufacture -------------------------------------------------------
+
+PLATFORM = 0x4000000C
+SLOT_INDEX, FLOOR_INDEX = 0x01505401, 0x01505402
+PLATFORMCREATE, NO_DA, AUTHREAD = 1 << 30, 1 << 25, 1 << 18
+WRITEALL, AUTHWRITE, PPWRITE, COUNTER = 1 << 12, 1 << 2, 1 << 0, 1 << 4
+PASSWORD = struct.pack(">IIHBH", 9, 0x40000009, 0, 0, 0)  # one empty password session
+
+
+class TPM:
+    def __init__(self, path):
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socket.connect(path)
+
+    def command(self, tag, code, body, accept=(0,)):
+        self.socket.sendall(struct.pack(">HII", tag, 10 + len(body), code) + body)
+        reply = b""
+        while len(reply) < 10 or len(reply) < struct.unpack(">I", reply[2:6])[0]:
+            chunk = self.socket.recv(4096)
+            if not chunk:
+                sys.exit("soc_chain.py: the TPM closed the connection")
+            reply += chunk
+        result = struct.unpack(">I", reply[6:10])[0]
+        if result not in accept:
+            sys.exit("soc_chain.py: TPM command %#x failed with %#x" % (code, result))
+        return reply
+
+
+def define(tpm, index, attributes, size):
+    public = struct.pack(">IHIHH", index, 0x000B, attributes, 0, size)
+    tpm.command(0x8002, 0x12A, struct.pack(">I", PLATFORM) + PASSWORD
+                + struct.pack(">H", 0) + struct.pack(">H", len(public)) + public)
+
+
+def provision(path, active):
+    tpm = TPM(path)
+    tpm.command(0x8001, 0x144, struct.pack(">H", 0), accept=(0, 0x100))
+    define(tpm, SLOT_INDEX, PLATFORMCREATE | NO_DA | AUTHREAD | WRITEALL | AUTHWRITE, 16)
+    define(tpm, FLOOR_INDEX, PLATFORMCREATE | NO_DA | AUTHREAD | COUNTER | PPWRITE, 8)
+    # Revision 1 slot variable: active slot, three tries each, none confirmed.
+    slot = b"TSLT" + bytes([1, 0 if active == "a" else 1, 3, 0, 3, 0, 0, 0])
+    slot += struct.pack("<I", zlib.crc32(slot))
+    tpm.command(0x8002, 0x137, struct.pack(">II", SLOT_INDEX, SLOT_INDEX) + PASSWORD
+                + struct.pack(">H", 16) + slot + struct.pack(">H", 0))
+    # A counter index reads only after its first increment.
+    tpm.command(0x8002, 0x134, struct.pack(">II", PLATFORM, FLOOR_INDEX) + PASSWORD)
+    tpm.command(0x8001, 0x145, struct.pack(">H", 0))  # orderly shutdown
+
+
+# ---- trust material --------------------------------------------------------
+
+def root(signature, destination):
+    """The DER root certificate that anchors a TSG1 envelope's chains."""
+    blob = open(signature, "rb").read()
+    magic, length = struct.unpack("<II", blob[:8])
+    if magic != 0x31475354:
+        sys.exit("soc_chain.py: not a TSG1 envelope")
+    chains = json.loads(blob[8:8 + length])  # the envelope's existing wire format
+    roots = {base64.b64decode(chains[key][-1]) for key in ("ed25519", "mldsa65")}
+    if len(roots) != 1:
+        sys.exit("soc_chain.py: the two chains do not share a root")
+    open(destination, "wb").write(roots.pop())
+
+
+def revocations(year, month, week, destination):
+    """An empty TRV1 revocation list for a train."""
+    open(destination, "wb").write(
+        b"TRV1" + bytes([int(year), int(month), int(week), 0]) + bytes(12))
+
+
+if __name__ == "__main__":
+    command, arguments = sys.argv[1], sys.argv[2:]
+    if command == "provision":
+        provision(*arguments)
+    elif command == "root":
+        root(*arguments)
+    elif command == "revocations":
+        revocations(*arguments)
+    elif command == "tree":
+        tree(arguments[0], arguments[1], arguments[2:])
+    else:
+        sys.exit(__doc__)
