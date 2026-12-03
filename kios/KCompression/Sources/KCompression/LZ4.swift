@@ -173,59 +173,10 @@ enum KCompressionLZ4 {
         guard let outputBase = output.baseAddress else { throw CompressionCodecError.invalid }
         var inputOffset = 0
         var outputOffset = 0
-        let fastInputLimit = inputCount &- 18
-        let fastOutputLimit = outputCapacity &- 80
 
         while inputOffset < inputCount {
-            let fastToken = inputBase[inputOffset]
-            if inputOffset <= fastInputLimit,
-               outputOffset <= fastOutputLimit,
-               fastToken < 0xF0
-            {
-                inputOffset = inputOffset &+ 1
-                let literalLength = Int(fastToken >> 4)
-                copy16(from: inputBase.advanced(by: inputOffset), to: outputBase.advanced(by: outputOffset))
-                inputOffset = inputOffset &+ literalLength
-                outputOffset = outputOffset &+ literalLength
-
-                let distance = Int(load16(inputBase, at: inputOffset))
-                inputOffset = inputOffset &+ 2
-                guard distance > 0, distance <= outputOffset &+ history else { throw CompressionCodecError.invalid }
-
-                let matchNibble = Int(fastToken & 0x0F)
-                var matchLength = matchNibble + minMatch
-                if matchNibble == 15 {
-                    let extra = Int(inputBase[inputOffset])
-                    inputOffset = inputOffset &+ 1
-                    matchLength = matchLength &+ extra
-                    if extra == 255 {
-                        while true {
-                            guard inputOffset < inputCount else { throw CompressionCodecError.truncated }
-                            let continued = Int(inputBase[inputOffset])
-                            inputOffset = inputOffset &+ 1
-                            matchLength = matchLength &+ continued
-                            if continued != 255 { break }
-                        }
-                    }
-                }
-
-                if matchLength <= 64, distance >= 32 {
-                    let target = outputBase.advanced(by: outputOffset)
-                    let source = target.advanced(by: -distance)
-                    copy32(from: source, to: target)
-                    copy32(from: source.advanced(by: 32), to: target.advanced(by: 32))
-                    outputOffset = outputOffset &+ matchLength
-                    continue
-                }
-
-                let writableMatch = min(matchLength, outputCapacity &- outputOffset)
-                if writableMatch > 0 {
-                    copyMatch(outputBase: outputBase, outputOffset: outputOffset, outputCapacity: outputCapacity, distance: distance, length: writableMatch)
-                    outputOffset = outputOffset &+ writableMatch
-                }
-                if writableMatch < matchLength { return .outputFull(outputOffset) }
-                continue
-            }
+            LZ4FastSequences.decode(
+                inputBase, &inputOffset, inputCount, outputBase, &outputOffset, outputCapacity, history: history)
 
             let token = inputBase[inputOffset]
             inputOffset = inputOffset &+ 1
