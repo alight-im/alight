@@ -55,7 +55,13 @@ kernel's channel pair and its write, read and peek handlers
 bootstrap channel. `MemoryKernelTests` creates, reads, writes, slices,
 resizes, locks, maps, protects, queries, reserves and unmaps memory through
 the memory manager's object space, address space and call handlers
-(`TarwinMM`).
+(`TarwinMM`). `NetworkKernelTests` creates, binds, listens, connects, accepts
+and sets options on endpoints through the kernel's endpoint calls and its
+network worker on a loopback interface (`TarwinNet`). Its stream and
+datagram transfers are marked as a known issue: a buffer list is 16 bytes
+an entry (an address and a length, what `TarwinKernelCalls.EndpointIoCalls`
+admits at entry), while `TarwinNet.EndpointSyncCalls` reads 24 bytes an
+entry. The transfers pass unchanged once `TarwinNet` reads 16.
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 

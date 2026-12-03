@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2550** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2557** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -37,7 +37,8 @@ clause by clause, caller by caller, at 2541, which added open question
 11; the changes of 2543, 2545 and 2547 were folded into sections 13, 34
 and 25 at 2548; at 2550 section 10 was re-read clause by clause, the
 change of 2550 was folded into sections 13 and 25, which added open
-question 12, and the specification gained TW-033). Line numbers
+question 12, and the specification gained TW-033; sections 16 and 20
+were re-read clause by clause, caller by caller, at 2557). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1293,6 +1294,35 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Since 2525 `tarwin-ipc/tests/TarwinIPCTests/ChannelCallTableModelTests.swift`
   runs random histories of replies, deadlines, cancellations and closes
   against a direct statement of "ends exactly once" (host evidence).
+- Re-read clause by clause at 2557. Present: §16.1 the 64 KiB and
+  64-handle limits (`tarwin-ipc/Sources/TarwinIPC/ServiceCall.swift:106`,
+  64 grant slots a message `ChannelQueue.swift:69`), `ShouldWait` on a full
+  queue (`ChannelQueue.swift:136`), `WRITABLE` in the end's signal word
+  (`ChannelPair.swift:372`); §16.2 `PEER_CLOSED` on the surviving end of an
+  event pair (`tarwin-object/Sources/TarwinObject/EventEndpoints.swift:176`);
+  §16.4 rule 2: the scheduler side of the direct switch is `BootstrapCPU`
+  of `tarwin-sched`
+  (`tarwin-ipc/Sources/TarwinIPCChannels/SchedulerBridge.swift:9`).
+- **Gap, §16.1 ("for messages of 16 KiB or more whose buffers are
+  page-aligned, transfers the pages copy-on-write"):** the queue side is
+  there (`channelCopyOnWriteEligible` `ChannelTransfers.swift:50`,
+  `ChannelPair.sendCopyOnWrite` `ChannelPair.swift:244`), and it captures
+  and releases pages through `ChannelPageTransfers`
+  (`ChannelTransfers.swift:21`). Every conformer in the sources refuses:
+  `NoChannelPageTransfers` (`ChannelQueue.swift:7`),
+  `NoServicePageTransfers` (`ServiceQueued.swift:7`) and
+  `ChannelWriteNoPageTransfers`
+  (`tarwin-syscall/channel-calls/Sources/TarwinChannelCalls/Write.swift:23`,
+  whose comment says it "is not a conforming production transfer owner").
+  `tarwin-mm` has no capture of a user range for a channel. So every
+  message is copied; the conformers that capture are in tests.
+- **Gap, §16.1 ("default 1,024 messages"):** `ChannelQueue.defaultMessages`
+  (`ChannelQueue.swift:45`) is read by the conformance guest and by tests
+  only. The queue's depth is whatever storage its creator passes, and the
+  one creator outside tests and the guest is the hosted kernel, with 8
+  messages and 64 KiB a direction
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:150`). No
+  kernel composition creates a channel (`ChannelCreateContext`, §10).
 
 ### §17 Time and timers — Mechanism
 
@@ -1605,6 +1635,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   is one transaction published by one anchor (`TrfsVolume.writeRange`,
   `trfs/Sources/TRFS/FileData.swift`, `trfs/tests/TRFSTests/RangeWrite.swift`),
   replacing the page-at-a-time commit of ST-001.
+- Re-read caller by caller at 2557. The rules are present in `tarwin-block`
+  and `trfs`; what joins them to threads and to memory is not:
+  - **Gap, §20.2 ("queued by the issuing thread's QoS"):** the queue orders
+    by the class carried in each command (`Queue.swift:113`, `:303`). A
+    TRFS volume's commands carry the class its block link was made with
+    (`trfs/Sources/TRFSBlock/BlockVolume.swift:27`, `:64`); `at(_:)`
+    (`:47`), which gives a link of another class, has no caller in any
+    source. Nothing reads a thread's class into a command, so all I/O of a
+    volume is one class and the bypass and throttle rules have nothing to
+    separate. (`ioRank`, the job control of §11.3, also stops short of
+    the queue: §11.)
+  - **Gap, §20.3 ("Its pager supplies the pages of file memory
+    objects"):** `TrfsFilePager` conforms to the memory manager's
+    `FilePager` (`trfs/Sources/TRFS/FilePager.swift:43`) and is constructed
+    only in tests (`trfs/tests/TRFSTests/FilePager.swift:51`,
+    `tarwin-mm/hosted/Integration/Tests/HostedPagerIntegrationTests/FilePagerTests.swift:81`).
+    No source makes a file memory object over a mounted volume.
+  - **Gap, §20.3 ("kernel objects derived through the security service
+    (section 25.7)"):** `trfs` does not depend on `tarwin-security`
+    (`trfs/Package.swift:17`); a volume's key is a key object number
+    and the key bytes handed in by whoever mounts it
+    (`trfs/Sources/TRFS/Aes256Xts.swift:33`). The security package has
+    the other half: storage-pair key objects and
+    `KernelKeyring.withStoragePair`, which lends the two halves to "the
+    kernel's storage transform"
+    (`tarwin-security/Sources/TarwinSecurity/Keyring.swift:417`,
+    derivation `VolumeKeys.swift`). Its only caller is a test, so no
+    mounted volume takes its key from a key object. See §25.7.
+  - §20.4: the `Node` and `File` calls end at context protocols without a
+    kernel conformer (§10, boundary protocols below).
 
 ### §21 Networking — Partial
 

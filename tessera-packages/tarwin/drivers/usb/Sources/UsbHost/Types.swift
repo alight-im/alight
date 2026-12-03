@@ -78,6 +78,8 @@ public struct UsbDeviceInfo: Sendable {
   /// for class drivers that read class-specific descriptors.
   public let configurationBytes: [UInt8]
   public let isHub: Bool
+  /// The link power management switched on for the device at enumeration.
+  public let linkPower: UsbLinkPower
   /// The device node and one node per interface (DeviceKit.md 10.2).
   public let node: NodeDescriptionInput
   public let interfaces: [NodeDescriptionInput]

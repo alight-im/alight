@@ -61,7 +61,9 @@ public enum Rv64PerCPULayout {
   public static let threadWork = 72
   /// Top of the kernel stack of the thread this hart runs.
   public static let threadStackTop = 80
-  public static let minimumSize = 88
+  /// This hart's `RvEntrySpeculationControl` word (Tarwin section 25.8).
+  public static let speculation = 88
+  public static let minimumSize = 96
   public static let alignment = 16
 
   /// The block is kernel-private, pinned, aligned and large enough for every
@@ -77,7 +79,9 @@ public enum Rv64PerCPULayout {
 /// slots start at zero because no trap frame is active. `kernelSSP` is the
 /// supervisor shadow-stack pointer belonging to the exception stack; its
 /// backing topology and shadow-page publication remain composition
-/// obligations rather than facts this memory write can prove.
+/// obligations rather than facts this memory write can prove. The speculation
+/// word is the one `rvSpeculationAdmission` resolved for this hart; until the
+/// composition has it, the default is the form that assumes the most.
 // Invariant: The guard proved the block holds `Rv64PerCPULayout.minimumSize /
 // 8` words at a non-nil base, and every index written is an
 // `Rv64PerCPULayout` offset below that size. The caller of this `@unsafe`
@@ -85,7 +89,8 @@ public enum Rv64PerCPULayout {
 @_semantics("tarwin.context.any")
 @unsafe public func initializeRv64PerCPUControlBlock(
   _ words: UnsafeMutableBufferPointer<UInt64>,
-  exceptionStackTop: UInt64, kernelSSP: UInt64, sv57: Bool = false
+  exceptionStackTop: UInt64, kernelSSP: UInt64,
+  speculation: RvEntrySpeculationControl = .unidentified, sv57: Bool = false
 ) -> Bool {
   guard words.count >= Rv64PerCPULayout.minimumSize / 8,
     let base = words.baseAddress,
@@ -107,6 +112,7 @@ public enum Rv64PerCPULayout {
   unsafe words[Rv64PerCPULayout.kernelSSP / 8] = kernelSSP
   unsafe words[Rv64PerCPULayout.threadWork / 8] = 0
   unsafe words[Rv64PerCPULayout.threadStackTop / 8] = 0
+  unsafe words[Rv64PerCPULayout.speculation / 8] = speculation.rawValue
   return true
 }
 
