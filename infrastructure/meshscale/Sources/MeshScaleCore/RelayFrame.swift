@@ -22,6 +22,11 @@ public enum RelayFrame: Sendable, Equatable {
   case ping
   case pong
   case error(String)
+  /// Server → client: prove the key `hello` claimed before anything
+  /// routes. Ephemeral public key and nonce, 32 bytes each.
+  case challenge(ephemeralPublicKey: Data, nonce: Data)
+  /// Client → server: the proof answer.
+  case proof(Data)
 
   public static let maximumDatagramSize = 65535
 
@@ -50,6 +55,13 @@ public enum RelayFrame: Sendable, Equatable {
     case .error(let message):
       body.append(0x06)
       body.append(Data(message.utf8))
+    case .challenge(let ephemeralPublicKey, let nonce):
+      body.append(0x07)
+      body.append(ephemeralPublicKey)
+      body.append(nonce)
+    case .proof(let mac):
+      body.append(0x08)
+      body.append(mac)
     }
     return body
   }
@@ -89,6 +101,16 @@ public enum RelayFrame: Sendable, Equatable {
     case 0x06:
       guard let message = String(data: body[cursor...], encoding: .utf8) else { return nil }
       self = .error(message)
+    case 0x07:
+      guard body.distance(from: cursor, to: body.endIndex) == 64
+      else { return nil }
+      self = .challenge(
+        ephemeralPublicKey: Data(body[cursor ..< cursor + 32]),
+        nonce: Data(body[(cursor + 32)...]))
+    case 0x08:
+      guard body.distance(from: cursor, to: body.endIndex) == 32
+      else { return nil }
+      self = .proof(Data(body[cursor...]))
     default:
       return nil
     }

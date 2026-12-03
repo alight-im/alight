@@ -15,6 +15,8 @@ struct ModelRebootPlatform: SoftRebootPlatform {
   var failPlacement = false
   var processesStayStopped = false
   var devicesStayStopped = false
+  /// How the machine answers a restart through firmware.
+  var restartAnswer = FirmwareRestart.accepted
   var reuseEntropy: InlineArray<8, UInt64>? = nil
   var blockAddress: UInt64 = 0x40_0000
   var blockCapacity = 4096
@@ -123,6 +125,14 @@ struct ModelRebootPlatform: SoftRebootPlatform {
   }
 }
 
+extension ModelRebootPlatform: TrainSwitchPlatform {
+  mutating func restartThroughFirmware() -> FirmwareRestart {
+    events.append("restart")
+    return restartAnswer
+  }
+  mutating func resetMachine() { events.append("reset") }
+}
+
 /// The block `tarboot` gave the running kernel.
 func carriedBootInfo(_ producer: TarwinTrainVersion) -> BootInfo {
   var info = emptyBootInfo()
@@ -181,6 +191,15 @@ struct RebootWorld {
       manifest: fixture.decoded, path: path, target: .b, running: fixture.running,
       carried: carriedBootInfo(fixture.running.train), terminationBudget: budget,
       authority: authority, slots: &slots, platform: &platform)
+  }
+
+  /// The switch to the train, as `installed` reports its installation (by
+  /// default: installed in slot B with the path the installation chose).
+  mutating func switchTrain(_ installed: TrainUpdateOutcome? = nil) -> TrainSwitch {
+    switchToInstalledTrain(
+      installed ?? .installed(slot: .b, path: path), manifest: fixture.decoded,
+      running: fixture.running, carried: carriedBootInfo(fixture.running.train),
+      terminationBudget: budget, authority: authority, slots: &slots, platform: &platform)
   }
 
   /// Decode the block the new kernel was handed, with TarwinBoot's decoder.

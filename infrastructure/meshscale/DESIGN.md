@@ -107,18 +107,30 @@ file per distinct suffix.
 ## Signal and relay
 
 The signal channel is a length-prefixed TCP stream of JSON
-`SignalMessage`s (`hello`, `envelope`, `forward`, `error`) — deliberately
-simpler than WebSocket, sharing its framing with the relay. Peers
-register their public key; envelopes (`SignalEnvelope`) are ChaChaPoly-
-sealed to the recipient's key so the server routes without reading.
-Envelopes carry candidate endpoints; the responder replies with its own
-set, and both sides start punching UDP.
+`SignalMessage`s (`hello`, `challenge`, `proof`, `envelope`, `forward`,
+`error`) — deliberately simpler than WebSocket, sharing its framing with
+the relay. Peers register their public key; envelopes (`SignalEnvelope`)
+are ChaChaPoly-sealed to the recipient's key so the server routes without
+reading. Envelopes carry candidate endpoints; the responder replies with
+its own set, and both sides start punching UDP.
 
-The relay speaks `RelayFrame`s (`hello`, `packet`, `delivered`, `ping`,
-`pong`, `error`) on the same framing, optionally TLS-wrapped (NIOSSL). A
-peer bound to a relay advertises `relay:<host>:<port>` as an endpoint;
-`RelayTransport` slots into the engine as just another
-`WireGuardTransport`.
+Registration proves possession. `hello` only claims; the server answers
+`challenge` (a fresh ephemeral X25519 public key and nonce), the peer
+replies `proof` — HMAC over the nonce keyed by the ephemeral–static
+shared secret, computable only by the holder of the claimed key's private
+half. Until the proof verifies the connection routes nothing, and a
+closing channel gives up only what it itself holds, so an impostor's
+dropped connection never evicts the real peer. This is stronger than the
+management token the design note first sketched: a token is copyable
+bearer state and couples the servers to management, while possession is
+per-connection proof of the exact key material the rendezvous payloads
+are sealed to — and the servers stay standalone.
+
+The relay speaks `RelayFrame`s (`hello`, `challenge`, `proof`, `packet`,
+`delivered`, `ping`, `pong`, `error`) on the same framing and the same
+proof protocol, optionally TLS-wrapped (NIOSSL). A peer bound to a relay
+advertises `relay:<host>:<port>` as an endpoint; `RelayTransport` slots
+into the engine as just another `WireGuardTransport`.
 
 ### Reaching a mesh from anywhere (the ACS deployment)
 
@@ -138,13 +150,12 @@ home control plane runs all three:
 - WireGuard (51820/udp) open on every machine, so devices outside AWS get
   direct paths and use the relay only behind NATs that refuse to punch.
 
-Signal and relay do not yet authenticate `hello`: anyone who can reach
-them may register a public key or peer ID. Payloads stay sealed
-(envelopes to the recipient's key, relay frames WireGuard-encrypted), so
-this exposes metadata and allows a peer's registration to be displaced
-(denial of service) or the relay to be used for traffic between
-registered IDs; it does not expose traffic. The fix is a `hello` that
-carries the peer's management token, checked against management.
+Registration is proof-gated as described above, but the channels are
+still plaintext TCP: a machine-in-the-middle could relay the challenge
+exchange. The residual exposures are metadata (who is online, who talks
+to whom) and connection-level interference — never payloads, which stay
+sealed end to end. Closing the remainder means encrypting the channels
+themselves; the relay already supports TLS.
 
 ## Federation: many control planes, one massive mesh
 
