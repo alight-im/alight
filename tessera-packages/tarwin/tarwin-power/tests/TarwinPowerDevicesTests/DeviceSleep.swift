@@ -439,13 +439,16 @@ final class DeviceSleepTests: XCTestCase {
     let machine = Machine([hardware(1), hardware(2, parent: 1, wake: true)])
     let slots = UnsafeMutableBufferPointer<WakeSourceSlot>.allocate(capacity: 4)
     let buckets = UnsafeMutableBufferPointer<Int>.allocate(capacity: 4)
+    let devices = UnsafeMutableBufferPointer<Int>.allocate(capacity: 4)
     defer {
       slots.deallocate()
       buckets.deallocate()
+      devices.deallocate()
     }
     slots.initialize(repeating: WakeSourceSlot())
     buckets.initialize(repeating: -1)
-    var sources = WakeSourceRegistry(slots: slots, ownerBuckets: buckets)!
+    devices.initialize(repeating: -1)
+    var sources = WakeSourceRegistry(slots: slots, ownerBuckets: buckets, deviceBuckets: devices)!
     let plain = machine.id(1)
     let capable = machine.id(2)
     XCTAssertEqual(

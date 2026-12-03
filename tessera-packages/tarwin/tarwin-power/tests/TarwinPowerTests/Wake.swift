@@ -24,9 +24,13 @@ func withWakeSources<Result>(
   var bucketCount = 1
   while bucketCount < capacity { bucketCount <<= 1 }
   var ownerBuckets = [Int](repeating: -1, count: bucketCount)
+  let deviceBuckets = UnsafeMutableBufferPointer<Int>.allocate(capacity: bucketCount)
+  deviceBuckets.initialize(repeating: -1)
+  defer { deviceBuckets.deallocate() }
   return try slots.withUnsafeMutableBufferPointer { buffer in
     try ownerBuckets.withUnsafeMutableBufferPointer { ownerBuffer in
-      var registry = WakeSourceRegistry(slots: buffer, ownerBuckets: ownerBuffer)!
+      var registry = WakeSourceRegistry(
+        slots: buffer, ownerBuckets: ownerBuffer, deviceBuckets: deviceBuckets)!
       return try body(&registry)
     }
   }

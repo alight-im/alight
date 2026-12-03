@@ -427,6 +427,34 @@ DeviceKit.md section 16.3.
 `WakeSourceRegistry.registerDeviceSource` registers an interrupt or network
 pattern only for a registry device marked wake-capable (§26.2).
 
+### Packets that match a wake pattern
+
+A network device that matches patterns in hardware raises its wake interrupt.
+For one that cannot, the kernel matches what the device receives while the
+machine sleeps (§26.2, PW-105, PW-106). `WakeSourceRegistry` takes a third
+piece of pinned storage, `deviceBuckets`, and chains each device's network
+patterns under it; `matchPacket(device:token:count:byteAt:)` (or
+`rawPacket:`) returns the wake of the newest pattern of that device that is
+armed for the sleep `token` and matches, reading that device's chain only.
+`armedPatternCount(device:token:)` says whether the device has anything to
+match for the sleep.
+
+The device's receive path holds one pinned `PacketWakeWatch`. The sleep path
+calls `open(token:)` once the patterns are armed and `close(token:)` when
+they are disarmed. The receive path calls
+`received(gate:kick:match:)` for every packet; `match` is handed the sleep's
+token and calls `matchPacket` under the lock that serializes the registry.
+With the watch closed that is one atomic load. A match signals the gate with
+cause `networkPattern`; the packet is delivered to the stack either way.
+
+`tests/TarwinPowerTests/PacketWake.swift` holds the behavior and measures a
+match with 16 and with 4,096 devices holding patterns (about 0.25 ns per
+packet apiece in a debug build on the development machine).
+
+Not joined yet: no receive path calls `PacketWakeWatch.received`. tarwin-net's
+ingress packet-filter hook sees every received packet and is where a join
+would attach, and no network driver registers with `wakeOnPattern` set.
+
 Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
 suspend and resume on planes of 64 and 4,096 devices and plane construction
 on 256 and 4,096. Run `SWIFTC=swiftc sh check-devices-profile.sh` for the
