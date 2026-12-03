@@ -608,5 +608,37 @@ final class HostMachMessageTests: XCTestCase {
       on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
     XCTAssertEqual(message.notification, .sendPossible(port: send.rawName))
   }
+
+  func testConstructedQueueLimitBoundsBackpressure() throws {
+    let service = try HostPort.receive(queueLimit: 1)
+    let send = try service.makeSend()
+    let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+    try HostMachTransport.sendSimple(payload: empty, id: 940, to: send, timeoutMilliseconds: 1_000)
+    XCTAssertThrowsError(
+      try HostMachTransport.sendSimple(payload: empty, id: 941, to: send, timeoutMilliseconds: 0))
+    _ = try HostMachTransport.receiveSimple(
+      on: service, maximumPayloadBytes: 0, timeoutMilliseconds: 1_000)
+    try HostMachTransport.sendSimple(payload: empty, id: 942, to: send, timeoutMilliseconds: 0)
+    XCTAssertEqual(try service.queueLimit(), 1)
+  }
+
+  func testQueueLimitMutationAppliesToSubsequentSends() throws {
+    let service = try HostPort.receive(queueLimit: 1)
+    let send = try service.makeSend()
+    let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+    try HostMachTransport.sendSimple(payload: empty, id: 950, to: send, timeoutMilliseconds: 1_000)
+    try service.setQueueLimit(2)
+    try HostMachTransport.sendSimple(payload: empty, id: 951, to: send, timeoutMilliseconds: 0)
+    XCTAssertThrowsError(
+      try HostMachTransport.sendSimple(payload: empty, id: 952, to: send, timeoutMilliseconds: 0))
+    XCTAssertEqual(try service.queueLimit(), 2)
+  }
+
+  func testQueueLimitOperationsRequireAReceiveRight() throws {
+    let service = try HostPort.receive()
+    let send = try service.makeSend()
+    XCTAssertThrowsError(try send.queueLimit())
+    XCTAssertThrowsError(try send.setQueueLimit(1))
+  }
 }
 #endif

@@ -48,6 +48,37 @@ int th_mach_receive_guarded_option(void) {
   return MACH_RCV_GUARDED_DESC;
 }
 
+kern_return_t th_mach_port_construct_receive(mach_port_t *name,
+    mach_port_context_t context, uint32_t flags, mach_port_msgcount_t queue_limit) {
+  mach_port_options_t options;
+  memset(&options, 0, sizeof(options));
+  options.flags = flags;
+  options.mpl.mpl_qlimit = queue_limit;
+  return mach_port_construct(mach_task_self(), &options, context, name);
+}
+
+kern_return_t th_mach_port_set_queue_limit(mach_port_t name,
+    mach_port_msgcount_t queue_limit) {
+  mach_port_limits_t limits;
+  memset(&limits, 0, sizeof(limits));
+  limits.mpl_qlimit = queue_limit;
+  return mach_port_set_attributes(mach_task_self(), name, MACH_PORT_LIMITS_INFO,
+      (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT);
+}
+
+kern_return_t th_mach_port_queue_limit(mach_port_t name,
+    mach_port_msgcount_t *queue_limit) {
+  mach_port_limits_t limits;
+  mach_msg_type_number_t count = MACH_PORT_LIMITS_INFO_COUNT;
+  memset(&limits, 0, sizeof(limits));
+  kern_return_t result = mach_port_get_attributes(mach_task_self(), name,
+      MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits, &count);
+  if (result != KERN_SUCCESS) return result;
+  if (count != MACH_PORT_LIMITS_INFO_COUNT) return KERN_INVALID_ARGUMENT;
+  *queue_limit = limits.mpl_qlimit;
+  return KERN_SUCCESS;
+}
+
 void th_mach_audit_identity(const audit_token_t *token, th_audit_identity *identity) {
   identity->audit_user_id = audit_token_to_auid(*token);
   identity->effective_user_id = audit_token_to_euid(*token);
