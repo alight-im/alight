@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2517** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2531** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -25,7 +25,12 @@ section 30, the package layering of section 36.1 was rechecked at 2471, the chan
 and the live panic probe rerun, the changes of 2499 and 2500 were folded
 into sections 30 and 21, and sections 14, 15 and 17 were re-read clause by
 clause; the changes of 2506, 2511, 2512 and 2516 were folded into
-sections 34, 31, 21 and 26 at 2517). Line numbers
+sections 34, 31, 21 and 26 at 2517; at 2524 section 12 was re-read clause
+by clause, the changes of 2522 and 2523 were folded into sections 34 and
+25, the specification gained TW-032, and the end of this file, cut off at
+2505, was restored: see "Editing this file"; the changes of 2525 and 2527 were folded into
+sections 16 and 31 and the call-context conformers of section 10 were
+recounted at 2531). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -34,6 +39,18 @@ of what it does not yet prove ([coverage](coverage.md),
 as present was found by name or by its defining constant at the cited file; it
 was not re-tested here. A clause recorded as a gap had no source match for the
 terms listed in the entry.
+
+## Editing this file
+
+This file is longer than 2,000 lines. Change it
+with a patch to the lines concerned, never by reading it whole and writing
+it back: a write made from a partial or an older copy loses what others
+landed. The push that landed as main sequence 2505 cut the file in the
+middle of the Appendix A entry and removed the three sections after the
+ledger; they were missing until 2524. The push that landed as 2520 put
+older text back into sections 12 and 19 and removed three rows of
+`decisions.md`. The file
+ends with the line "End of the audit."; a copy that does not is cut.
 
 ## Status words
 
@@ -582,6 +599,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
   context, so the linked kernel dispatches none of these calls; and the
   other protocols listed above are as they were.
+  Recounted at 2531 by matching each protocol name in the inheritance
+  clause of every type and extension declaration outside tests (generic
+  constraints left out): of the thirty-seven, eight are met by
+  `KernelCallContext` (`EventNamespace`, `HandleCallContext`,
+  `ObjectPropertyContext`, `ThreadObjectContext`, `WaitCallContext` and
+  `ObjectWaitParkContext`, and through those two `WaitQueueContext` and
+  `ObjectWaitContext`), twelve only by the hosted kernel, and seventeen by
+  nothing: `ChannelCallContext`, `CrashReporterContext`,
+  `CurrentProcessContext`, `DebugCallContext`, `EndpointIoContext`,
+  `FileIoContext`, `LogCallContext`, `MemoryObjectContext`,
+  `NamespaceContext`, `ObjectWaitAsyncContext`, `PresenceContext`,
+  `RandomCallContext`, `StreamContext`, `SystemInfoContext`,
+  `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`.
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -663,7 +693,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   constants `jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true`,
   `tessera/build/tarwin-hosted/Sources/TarwindKernel/Scheduling.swift:71`,
   so there neither the cap nor the entitlement is enforced.) The entitlement's
-  name is an open question (5).
+  two names are one entitlement since TW-025 (§25.4).
 - **Gap, §12.9** ("Preemption is disabled only while a spinlock is held and
   in per-CPU critical sections, which MUST NOT exceed 20 µs on reference
   devices; the continuous-integration tracing checks this"): the bound and
@@ -740,7 +770,47 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
   CPU's `vulnerableToSiblingLeak` to it.
 
+- Re-read clause by clause at 2524 against `tarwin-sched/Sources/TarwinSched/`.
+  §12.1: the seven classes are `SchedClass` (`Dispatch.swift:1`), `Idle`
+  lowest and `Deadline` highest; "throttled under thermal pressure" is
+  `ThermalThrottlePolicy` (`PowerAndBalance.swift:232`, applied by
+  `SchedulerHeart.applyThermalThrottlePolicy`, `SchedulerHeart.swift:355`).
+  §12.2 rule 1: the three bounds, 100 ms, 250 ms and 1 s, are
+  `starvationBound` (`Dispatch.swift:12`), served through a ready-age heap
+  per bounded class (`BootstrapCPU.swift:223`). Rule 3: the waiter and
+  owner graph is `WaitPropagation.swift` (`begin` `:265`, `end` `:512`,
+  `propagatedClass` `:538`). §12.4: the boost before a miss is
+  `boostNeeded` (`WorkInterval.swift:226`). §12.6 rule 1: ACPI CPPC and
+  the device tree's `capacity-dmips-mhz` (`FirmwareModel.swift:5`, `:127`,
+  `:108`); rule 2: `Utility` on a performance core only when it is idle
+  with thermal headroom, `Background` never (`Placement.swift:43` to
+  `:45`); rule 3: a CPU lacking a required feature is no candidate
+  (`SMPCoordinator.swift:900`). §12.7 rule 1: decayed utilization plus QoS
+  boost and work-interval demand under an absolute thermal ceiling
+  (`PowerAndBalance.swift:19`, `:65`, `:122`); rule 2: `selectIdleState`
+  (`PowerAndBalance.swift:302`) takes the predicted idle time and the
+  tolerated wake latency. §12.10 rule 2: the bracket is
+  `SchedulerHeart.enterKernelFloatingPoint` (`SchedulerHeart.swift:210`)
+  and its leave. **Gaps**, all of composition: the bracket has no caller
+  outside the conformance guest
+  (`conformance/guest/Sources/GuestCases/Scheduling.swift:772`);
+  `SchedulerMachine` is conformed to only by the guest, the scheduling
+  probes and the package's own accounting wrapper
+  (`CPUAccountingMachine.swift:36`), so no kernel drives a frequency, an
+  idle state or a thermal policy through it; `buildCPUCapacityModels`
+  (`FirmwareModel.swift:304`) is called by no source outside
+  `tarwin-sched` and tests, so no firmware table reaches the model. The two gaps
+  above (§12.3 rule 3, §12.9) stand unchanged: `PreemptionBudgetMonitor`
+  is still named by no source outside `PreemptionBudget.swift`.
+
 ### §13 Virtual memory — Mechanism
+
+- Corrected at 2524 (TW-032): §13.3 and §25.4 now state that creating a
+  `Contiguous` object and setting a cache policy require `tessera.driver`
+  and fail with `NotEntitled` without it. That is what
+  `tarwin-mm/Sources/TarwinMM/MemoryCalls.swift:1074` and `:1776` do
+  (MM-068), and what 16-libtessera.md requires of `Memory.create` and
+  `Memory.setCachePolicy`.
 
 - §13.1: address-space identifiers across `tarwin-mm` and the arch packages.
   §13.2: `tarwin-mm/Sources/TarwinMM/LargePages.swift`. §13.3:
@@ -939,6 +1009,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   blocking form; host tests and the conformance guest are the only callers.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
+  Since 2525 `tarwin-ipc/tests/TarwinIPCTests/ChannelCallTableModelTests.swift`
+  runs random histories of replies, deadlines, cancellations and closes
+  against a direct statement of "ends exactly once" (host evidence).
 
 ### §17 Time and timers — Mechanism
 
@@ -1499,7 +1572,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `TarwinSecurity/CodeImage.swift:72`. They agree on bits 0 to 9, and
   `tarwin-security/tests/EntitlementParityTests` holds them together:
   each governed name, translated from a signed note, passes the object
-  layer's check for its own authority and no other.
+  layer's check for its own authority and no other. (3) **Gap against
+  TW-032** (2524): `tessera.driver` is "granted only to images of profile
+  `system` or `driver`", but `kernelEntitlementPermitted`
+  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:382`)
+  restricts `.networkRaw` alone, so an `app`-profile image whose signed
+  note names `tessera.driver` is admitted with bit 8 set (SE-054 leaves it
+  to the signer's policy, written before the specification named the
+  entitlement).
 - §25.5: installation kind, developer mode and debug image in the
   attestation statement
   `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
@@ -1519,7 +1599,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `conformance/tests/SecurityConformanceTests/SpeculationModels.swift`.
   Machine-wide admission against the table
   `tarwin-security/Sources/TarwinSecurity/SpeculationAdmission.swift`
-  (SE-051; no boot path calls it yet).
+  (SE-051; no boot path calls it yet). At 2523 the hosted machine models
+  the predictor state and the same boundaries (AH-023,
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Speculation.swift`:
+  `hostedSpeculationAdmission` `:103`, `admitSpeculation` `:154`,
+  `crossProcessBoundary` `:223`; the entry mitigation is applied in
+  `takeException` on entries from user mode). **Gap:** none of the three
+  is called outside `tarwin-arch-hosted`; the hosted kernel
+  (`tessera/build/tarwin-hosted`) admits no CPU and takes no barrier
+  between jobs.
 - §25.2, §34.1 "Security" on target:
   `tarwin-security/tests/SecurityExecutionProbe/run.sh` runs the freestanding
   security module in a bare-metal guest for each ISA with the hardware
@@ -1992,6 +2080,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel package code for those rows and adds nothing on a target; the
   target evidence for §31 is still the probe of LT-018, which composes the
   handle, log, time and system-information providers only.
+  At 2527 `ChannelKernelTests.swift` does the same for channels: wire
+  messages and handles through the kernel's channel pair and its write,
+  read and peek handlers, and the kernel-built startup message read from a
+  bootstrap channel (host evidence).
 
 ### §32 Limits — Partial
 
@@ -2090,7 +2182,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`conformance/fuzz/Sources/HardeningFuzz/HardeningFuzz.swift:22`,
   `Sources/PanicFuzz/PanicFuzz.swift:18`), and since 2506 `probe`
   (`Sources/ProbeFuzz/`: signed manifests, native probe images, attachment
-  requests, map helpers, rings and hook hits, §27). Nine targets in all
+  requests, map helpers, rings and hook hits, §27) and since 2522
+  `probe-verifier` (`Sources/ProbeFuzz/ProbeVerifierFuzz.swift`, FZ-013:
+  term graphs with each forbidden construct of §27.2, held to the
+  verifier's refusal and to its worst-case count). Ten targets in all
   (its README's table); its one open finding is still the chipset
   watchdog's (§30). **Gap:** it is a host program
   over the packages' public products; its coverage signal is the behavior
@@ -2169,4 +2264,168 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - A.1: `tarwin-boot/Sources/TarwinBoot/BootInfo.swift`. A.3:
   `tarwin-syscall/Sources/TarwinABI/Registers.swift`. A.4:
   `tarwin-ipc/Sources/TarwinIPC/Ring.swift`. A.5:
-  `trfs/Sources/TarwinFsWire/Record.swift` (see 
+  `trfs/Sources/TarwinFsWire/Record.swift` (see §20 for the open check).
+- Read field by field at 2462. A.1: every offset of the table is in
+  `packedBootWord` (`tarwin-boot/Sources/TarwinBoot/BootInfo.swift:109`;
+  magic, train and revision in the first word, slot at most 2 and
+  security bits 5 to 7 refused at `:105`); the eleven memory-map types in
+  table order are `PhysicalMemoryMapKind`
+  (`tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:6`), 32-byte
+  entries `tarwin-boot/Sources/TarwinBoot/MemoryMap.swift:24`. A.4: magic,
+  version and the eight index and idle offsets
+  `tarwin-ipc/Sources/TarwinIPC/Ring.swift:3`, entries at 4,096 `:13`,
+  entry size 64 or 128 `:23`.
+- A.2: the regions are `userRegion`
+  (`tarwin-mm/Sources/TarwinMM/Mapping.swift:5`); image placement is
+  `ImagePlacementSpace`
+  (`tarwin-loader/Sources/TarwinLoader/ImagePlacement.swift:26`), which
+  refuses a draw among fewer than 2^28 positions (`:3`, `:68`; §13.9).
+  The specification was corrected at 2462 (TW-030): A.2 gave images
+  `2^32` to `2^40`, which cannot hold the 2^28 page-aligned positions
+  §13.9 requires (2^42 bytes at 16 KiB, 2^40 at 4 KiB); the boundary is
+  now `2^43`. **Gap:** the two packages disagree. The loader's window is
+  `2^32` to `2^43` (`ImagePlacement.swift:2`), while `userRegion` still
+  ends the image region at `2^40` (`Mapping.swift:13`, `:14`) and
+  `ImageReservations` accepts only that region
+  (`tarwin-mm/Sources/TarwinMM/ImageReservations.swift:34`), so a
+  reservation the loader draws at or above `2^40` is refused by the
+  memory manager. To verify: the two composed in one kernel; only
+  `tarwin-loader/w0/Sources/TarwinW0Verify/UserPlacement.swift:61`
+  constructs `ImagePlacementSpace`.
+
+### §38 Appendix B: decisions — Mechanism
+
+- TW-023 (Swift only) holds for the kernel packages. TW-002 is superseded.
+- Train-specific choices are in [decisions.md](decisions.md).
+
+## Boundary protocols and what conforms to them
+
+Read at main sequence 2449. A kernel package states what it needs from the
+machine or from the rest of the kernel as a public protocol: a platform, a
+register block, a call context. A rule that ends at such a protocol runs in
+a kernel only when something there conforms to it. Method: every
+`public protocol` in the sources (not tests, tools, hosted variants or
+benchmarks) of the kernel packages was collected, then every `struct`,
+`class`, `enum`, `actor` and `extension` declaration under
+`tessera-packages/tarwin` and `tessera-packages/tessera/build` was searched
+for the name in its inheritance clause. A protocol is placed in the first
+column that applies. "In a kernel or package source" counts a conformer in
+`tessera/build/tarwin-kernel` or in any package's own sources, which can be
+an adapter in the same package; those 36 were not examined further and are
+given as a count. "On-target evidence only" is the conformance guest, a
+probe under a `tests/…Probe` folder run on QEMU, or the W1 bootstrap
+(`tessera/build/tarwin`, `tarwin-stage0`); several of those also have a
+hosted conformer. The search matches declarations by text, so a conformance
+spread over more than four lines before its brace would be missed. Driver
+packages, `tvmm`, `libtessera` and `tarboot` are left out.
+
+| Package | In a kernel or package source | On-target evidence only | Hosted kernel only | Host tests and tools only, or none |
+| --- | --- | --- | --- | --- |
+| `kcore` | 4 | — | `KernelRwLockBackend` | `IntrusiveDoublyNode`, `IntrusiveHashNode`, `IntrusiveHeapNode`, `IntrusiveNode`, `IntrusiveTreeNode`, `KernelSleepLockBackend` |
+| `tarwin-arch-aarch64` | — | `ArmWatchdogIO` | — | — |
+| `tarwin-arch-x64` | 1 | — | — | — |
+| `tarwin-boot` | 5 | — | — | — |
+| `tarwin-device` | 4 | `IoPorts`, `VirtBootFenceBus` | — | `AcpiHost`, `AmdViMemory`, `AmdViRegisters`, `ColdVirtReadRegisters`, `ColdVirtRegisters`, `ConfigSpaceBackend`, `DeviceKitFamilyType`, `DevicePowerHardware`, `DeviceResetHardware`, `DmaCallPlatform`, `DmaCreateContext`, `DmaPoolBackend`, `DoorbellCallContext`, `DoorbellVmLifetime`, `Driver`, `DriverContextBackend`, `DriverLog`, `DriverRestartPlatform`, `FirmwareCallContext`, `InterruptCallContext`, `InterruptSourceBackend`, `InterruptVectorBackend`, `InterruptsCallContext`, `MmioCallContext`, `MsiConfigPlatform`, `MsiXTablePlatform`, `PowerControl`, `RiscvIommuMemory`, `RiscvIommuRegisters`, `SlotConfigContext`, `SlotDomainCallContext`, `SlotPowerContext`, `SlotResetContext`, `Smmuv3Memory`, `Smmuv3Registers`, `VirtBootFenceReadBus`, `VtdRegisters`, `VtdTableMemory` |
+| `tarwin-gpu` | — | `FenceScheduler` | — | `GpuRecoveryEvidence` |
+| `tarwin-hv` | — | — | — | `RegisterCallContext`, `VirtualMachineCallContext` |
+| `tarwin-image` | 1 | — | — | — |
+| `tarwin-ipc` | 5 | `PortNamespace`, `SignalCaller`, `SignalPorts` | `PortNotifications`, `PortWaitScheduler`, `PortWaitUserOutput`, `TimerCaller` | `PortEnterCaller`, `PortRingBackend`, `PortRingCallBackend`, `PortRingChannelBackend`, `RingChannelCallLookup`, `RingChannelCallWake`, `RingChannelEvents`, `RingChannelLookup`, `RingChannelResponseLookup`, `RingChannelResponsePorts`, `RingChannelResponseTarget`, `RingPollMachine`, `RingPollingPolicy`, `RingSubmissionMemory`, `ServiceReceiveContext`, `ServiceReplyContext` |
+| `tarwin-loader` | 1 | — | — | `CPUFeatureByteProvider`, `ConfirmedW0Store` |
+| `tarwin-mm` | 2 | — | `MemoryCallContext` | — |
+| `tarwin-net` | — | — | `EndpointCallContext` | `StreamShutdownContext` |
+| `tarwin-panic` | 1 | `PanicPlatform`, `WatchdogRegisterIO` | — | — |
+| `tarwin-power` | 1 | — | — | `PowerCallHost`, `PowerCallUserMemory` |
+| `tarwin-sched` | — | `SchedulerMachine` | — | `SchedulerCPUAccountingBinding`, `SchedulerCounterSource` |
+| `tarwin-security` | — | — | — | `KernelRandomCallContext` |
+| `tarwin-syscall` | 3 | `ChannelNamespace`, `ChannelUserInput`, `ChannelUserOutput`, `CurrentProcessContext`, `EventNamespace`, `ExitingProcessContext`, `HandleCallContext`, `HandleRetirement`, `UserCopyPrimitive` | `ChannelCreateContext`, `CurrentThreadContext`, `JobControlContext`, `ObjectPropertyContext`, `ObjectWaitContext`, `PinnedWaitWord`, `ProcessControlContext`, `ProcessLaunchContext`, `ThreadControlContext`, `ThreadExitContext`, `ThreadManagementContext`, `ThreadObjectContext`, `ThreadSpawnContext`, `TimeCallClock`, `WaitQueueContext` | `ChannelCallContext`, `CrashReporterContext`, `DebugCallContext`, `EndpointIoContext`, `FileIoContext`, `LogCallContext`, `MemoryObjectContext`, `NamespaceContext`, `ObjectWaitAsyncContext`, `ObjectWaitParkContext`, `PresenceContext`, `RandomCallContext`, `StreamContext`, `SystemInfoContext`, `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`, `WaitCallContext` |
+| `tarwin-trace` | — | `PanicSnapshots` | — | `CrashSnapshot`, `KernelObserverPlatform` |
+| `tarwin-update` | 1 | — | — | `BootSetStore`, `LiveActivationPlatform`, `RequiredDriverInventory`, `SectorMedia`, `SoftRebootPlatform`, `TrainAuthority` |
+| `trfs` | 7 | — | — | `ReadOnlyShares`, `TrfsBlockLink`, `TrfsSnapshotFrames`, `VolumeMedia` |
+
+What follows from it, by section: §10 (the call providers, as listed
+there), §16 (`Service*Context`, the ring-channel lookups and
+`RingPollMachine`, `RingPollingPolicy`), §18.2 and §19 (every slot call
+context, the IOMMU register blocks, `DriverRestartPlatform`), §23
+(`VirtualMachineCallContext`, `RegisterCallContext`), §25
+(`KernelRandomCallContext`), §26 (`PowerCallHost`, `PowerCallUserMemory`),
+§27 and §28 (`KernelObserverPlatform`, `CrashSnapshot`), §29
+(`BootSetStore`, `LiveActivationPlatform`, `SoftRebootPlatform`,
+`TrainAuthority`, `RequiredDriverInventory`), §30 (`PanicPlatform`,
+`WatchdogRegisterIO`, on a probe only) and §12 (`SchedulerMachine`, on the
+conformance guest only; `SchedulerCPUAccountingBinding` and
+`SchedulerCounterSource` in tests only).
+
+## Corrections made to the specification
+
+| Date (main sequence) | Section | Correction |
+| --- | --- | --- |
+| 2173 | §4.3 rule 3 | Verified boot is section 6.4, not 25.6 |
+| 2173 | §6.2 step 2, §7.2 step 1, §25.3 table | Trust stores are section 25.3; standard installations are section 25.5 |
+| 2173 | §10.4 | Rings are section 19.5 and doorbells section 22.3, not 19.6 |
+| 2422 | §36.1, Appendix B | Packages beyond the table take the lowest layer their dependencies allow and are recorded in `docs/decisions.md` (TW-024); the table had no rule for `tarwin-panic`, `tarwin-update`, `tarwin-image`, `tarwin-task`, `tarwin-arch-hosted` |
+| 2443 | §25.4, Appendix B | `tessera.scheduling.realtime` and LibTessera's `tessera.thread.realtime` are one entitlement; either name grants the `Deadline` class (TW-025) |
+| 2443 | §13.4 rule 1, Appendix B | Write and Execute together fail with `NotEntitled` for every process; LibTessera's `tessera.jit` is granted to no image (TW-026) |
+| 2443 | §18.5, Appendix B | A process ended by an uncorrectable memory error reports `Crashed`; `MemoryError` is the cause in its crash report, not a termination reason LibTessera does not define (TW-027) |
+| 2443 | §30.1, §35, Appendix B | A kernel stack-protector failure panics with `TARWIN-P0003` (TW-028); neither section named its code |
+| 2461 | §21.3 rule 1, §25.4, Appendix B | `tessera.network.raw` (raw and ICMP endpoints, system images only) added to the endpoint rule and to the list of kernel-enforced entitlements (TW-029); LibTessera named it and `tarwin-net` enforced it (EX-114), but the "complete list" did not have it |
+| 2462 | Appendix A.2, Appendix B | Image region `2^32` to `2^43`, heap spans, stacks and mappings `2^43` to `2^46` (TW-030); the region to `2^40` could not hold the 28 bits of image entropy of §13.9 at either page size |
+| 2465 | §31, Appendix B | The row "GPU and fences" no longer names a `GpuDevice` object; it states that LibTessera has no GPU or fence type and that Tarwin's part is section 22 (TW-031) |
+| 2524 | §13.3, §25.4, Appendix B | `tessera.driver` added to the list of kernel-enforced entitlements: `Contiguous` memory objects and cache policy, images of profile `system` or `driver` only (TW-032); LibTessera required it for both operations and `tarwin-mm` enforced it (MM-068), but the "complete list" did not have it |
+| 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
+
+## Open questions about the specification
+
+1. §1.2 names `TIR.md`, `TVISA.md`, `LibTessera.md` and `MosaicDisplay.md`,
+   which are not in `tessera/roadmap/`; the LibTessera interface there is a
+   PDF and `16-libtessera.md`.
+2. §36.1 put §29, §30 and the kernel image's link in no package. Resolved
+   at 2422 by TW-024 (see Corrections); the layering gap of `tarwin-mm` is
+   in §36.
+3. §29.3 step 4 measures "from step 3 to the system services running
+   again", but Appendix A.1 has no field that carries the start instant
+   across the jump; `tarwin-update` passes it to the trampoline entry
+   (UP-014). The block may need a field for it.
+4. Resolved at 2443 by TW-028: a kernel stack-protector failure is
+   `TARWIN-P0003`, which is what
+   `tarwin-security/stack-protector/StackProtectorRuntime.swift:12` and
+   `tarwin-panic/Sources/TarwinPanic/PanicCause.swift:10` already do.
+5. Resolved at 2443. §9.5, §12.3 rule 3 and §25.4 named
+   `tessera.scheduling.realtime` and `tessera.tir.dynamic` where
+   `tessera/roadmap/16-libtessera.md` names `tessera.thread.realtime` and
+   `tessera.jit`. TW-025 makes the two real-time names one entitlement
+   (implementation gap in §25); TW-026 states that `tessera.jit` is granted
+   to no image, which is what `tarwin-mm` already does (§13).
+6. Resolved at 2443 by TW-027 (see §18.5): the termination reason is
+   `Crashed` and the crash report carries `MemoryError`.
+7. Resolved at 2524 by TW-032. `tessera.driver` (MM-068, kernel
+   entitlement bit 8) gates `Memory.create(Contiguous)` and
+   `Memory.setCachePolicy`; 16-libtessera.md requires it for both and lists
+   it as "system only", and §25.4 had no row for it. The row is added, for
+   images of profile `system` or `driver`; the remaining implementation
+   gap is in §25.
+8. x64 I/O ports. §19.2 lists what a `DeviceSlot` gives (MMIO ranges,
+   interrupts, IOMMU domain, configuration access, power, reset, firmware
+   calls) and DeviceKit.md's driver interface has the same resources; none
+   is an I/O port range. Devices that decode only ports on x64 (the 8042
+   of `drivers/ps2`, legacy serial ports, the CMOS clock, PCI I/O BARs)
+   therefore have no specified access path, while §23.3 already names
+   port I/O as a guest exit. Open: whether a slot grants port ranges that
+   the kernel enforces through the task's I/O permission bitmap, or the
+   kernel performs each access by a call, or such devices are served by a
+   kernel-side shim. Not changed in the specification: each choice adds a
+   kernel object or call that LibTessera's object-type list (16-libtessera.md
+   section 3.2) would have to carry.
+9. Calls for the `Power` resource. §9.4 says the resource grants "system
+   sleep, reboot, shutdown, CPU and device power policy" and §10.5 rule 2
+   puts dedicated polling CPUs under its policy, but §10 and
+   16-libtessera.md section 23 number only `Power.read`,
+   `Power.scheduleWake`, `WakeLock.acquire` and `DeviceSlot.setPowerState`
+   (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`). The power
+   service therefore has no specified way to ask for a sleep, a restart, a
+   polling CPU or a frequency ceiling. The kernel side exists behind
+   `PowerAuthority` (`tarwin-power/Sources/TarwinPowerPolicy`, PW-043).
+   Open: whether these are new calls on the resource handle (numbers and
+   LibTessera names to assign) or operations of an existing call. Not
+   changed in the specification: the numbering is LibTessera's contract.
+
+End of the audit.
