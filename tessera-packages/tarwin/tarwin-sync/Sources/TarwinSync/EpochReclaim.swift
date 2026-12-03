@@ -32,7 +32,7 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
   /// Readers enter this domain (`domain.withRead(slot:)`, with their CPU's
   /// slot) around every access to storage that may be retired here.
   public let domain: EpochDomain
-  private let gate = KernelSpinLock()
+  private let gate = KernelSpinLock(class: .epochReclaim)
   // Invariant: An empty chain; no pointer is formed or followed.
   private let pendingHead = unsafe Atomic<UnsafeMutablePointer<EpochRetired>?>(nil)
   // Invariant: An empty chain; no pointer is formed or followed.

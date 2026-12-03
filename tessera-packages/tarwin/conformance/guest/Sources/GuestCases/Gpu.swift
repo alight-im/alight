@@ -1156,6 +1156,65 @@ private func fences(_ context: inout CaseContext) {
 
 // MARK: - gpu.address-spaces
 
+/// Where a process GPU address space sits (§13.9, Appendix A.2): drawn among
+/// 2^24 positions of the reservation, apart from the process's other spaces.
+/// The words are fixed so the capture is the same on every run; the image has
+/// no generator of its own.
+private func drawnReservations(_ context: inout CaseContext, process: ProcessKey) {
+  let storage = UnsafeMutableBufferPointer<GpuAddressReservationRecord>.allocate(capacity: 4)
+  storage.initialize(repeating: GpuAddressReservationRecord())
+  defer {
+    storage.deinitialize()
+    storage.deallocate()
+  }
+  guard
+    var table = GpuAddressReservations(
+      process: process, pageBytes: 16384, granuleBytes: 16384, storage: storage)
+  else { return context.fail("the reservation table could not be built") }
+  let region = gpuAddressReservationRegion
+  let positions = UInt64(1) << UInt64(gpuAddressReservationEntropyBits)
+  let bytes = UInt64(1) << 40
+  func inside(_ held: GpuAddressReservation) -> Bool {
+    held.base >= region.lowerBound && held.bytes <= region.upperBound - held.base
+      && held.base % 16384 == 0
+  }
+  var distinct = true
+  var contained = true
+  var previous = UInt64.max
+  var word: UInt64 = 0
+  while word < positions {
+    if let held = table.reserve(bytes: bytes, randomWord: word | (word << 24)) {
+      if !inside(held) { contained = false }
+      if held.base == previous { distinct = false }
+      previous = held.base
+      if !table.release(held) { contained = false }
+    } else {
+      contained = false
+    }
+    word += 65_521
+  }
+  context.expect(contained, "every drawn GPU address space lies inside the reservation")
+  context.expect(distinct, "different draws give different positions")
+  guard let top = table.reserve(bytes: bytes, randomWord: positions - 1),
+    let wrapped = table.reserve(bytes: bytes, randomWord: positions - 1),
+    let next = table.reserve(bytes: bytes, randomWord: 0)
+  else { return context.fail("a reservation with room in the region was refused") }
+  context.expect(
+    inside(top) && wrapped.base == region.lowerBound && next.base == wrapped.base + bytes,
+    "a taken position gives the next free range, from the start of the region at its end")
+  context.expect(
+    table.reserve(bytes: region.upperBound - region.lowerBound, randomWord: 1) == nil
+      && table.reserve(bytes: 16384 + 4096, randomWord: 1) == nil,
+    "a size that cannot be drawn with full entropy is refused")
+  context.expect(
+    table.release(wrapped) && !table.release(wrapped) && !table.holds(wrapped)
+      && table.reserve(bytes: bytes, randomWord: 0)?.base == region.lowerBound,
+    "a released reservation is free for the next draw, once")
+  context.expect(
+    top.geometry(pageBytes: 4096)?.contains(address: top.base + bytes - 4096, bytes: 4096)
+      == true, "a reservation is the geometry of its address space")
+}
+
 private func addressSpaces(_ context: inout CaseContext) {
   let gpuBase: UInt64 = 0x1_0000_0000
   context.expect(
@@ -1185,6 +1244,7 @@ private func addressSpaces(_ context: inout CaseContext) {
       var uncharged = GpuAllocation(id: 32, bytes: 8192, backing: .system)
     else { return context.fail("the address-space inputs could not be built") }
     defer { objects.release(&context) }
+    drawnReservations(&context, process: client.member)
     context.expect(
       geometry.contains(address: gpuBase + 0xf000, bytes: 0x1000)
         && !geometry.contains(address: gpuBase + 0x1_0000, bytes: 0x1000)

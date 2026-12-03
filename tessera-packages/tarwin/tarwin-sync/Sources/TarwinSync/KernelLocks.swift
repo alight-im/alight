@@ -15,14 +15,35 @@ public enum TarwinSyncDiagnostic {
 /// once, to take it. Waiting CPUs therefore keep the line shared instead of
 /// pulling it exclusive on every turn of the loop, so the holder's release
 /// and the cost of a handover do not grow with the number of CPUs spinning.
+///
+/// A lock made with a class takes part in the debug image's lock-order
+/// validation (`LockOrderDebug`); in any other image the class is dropped
+/// and the lock is the flag alone.
 public struct KernelSpinLock: ~Copyable, Sendable {
   private let locked = Atomic<Bool>(false)
+  #if TARWIN_LOCK_ORDER
+    private let lockClass: UInt16
+  #endif
 
   @_semantics("tarwin.context.any")
-  public init() {}
+  public init() {
+    #if TARWIN_LOCK_ORDER
+      lockClass = 0
+    #endif
+  }
+
+  @_semantics("tarwin.context.any")
+  public init(class lockClass: LockClass) {
+    #if TARWIN_LOCK_ORDER
+      self.lockClass = lockClass.raw
+    #endif
+  }
 
   @_semantics("tarwin.context.any")
   public borrowing func lock() {
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.acquire(lockClass)
+    #endif
     while true {
       if locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged {
         return
@@ -33,12 +54,20 @@ public struct KernelSpinLock: ~Copyable, Sendable {
 
   @_semantics("tarwin.context.any")
   public borrowing func tryLock() -> Bool {
-    locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged
+    guard locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged
+    else { return false }
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.hold(lockClass)
+    #endif
+    return true
   }
 
   @_semantics("tarwin.context.any")
   public borrowing func unlock() {
     locked.store(false, ordering: .releasing)
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.release(lockClass)
+    #endif
   }
 
   @_semantics("tarwin.context.any")

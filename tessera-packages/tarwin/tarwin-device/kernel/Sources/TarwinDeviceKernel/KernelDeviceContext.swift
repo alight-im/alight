@@ -1,0 +1,247 @@
+import TarwinABI
+import TarwinCallKernel
+import TarwinDevice
+import TarwinObject
+import TarwinSyscall
+
+/// What the device calls need from the kernel besides the call machine: the
+/// platform's access to one device's hardware. Every function runs under the
+/// device lock with preemption disabled, so none may sleep, allocate or
+/// reenter the device space. The values returned are handles onto pinned
+/// platform state; the context uses each for one call and drops it.
+public protocol DeviceCallMachine: CallMachine {
+  associatedtype Config: SlotConfigSpace
+  /// One type serves both control providers: their context protocols name
+  /// the same associated type.
+  associatedtype Hardware: DevicePowerHardware & DeviceResetHardware
+  associatedtype Teardown: GroupTeardown
+
+  /// The filtered configuration space of `node` (Tarwin §19.2), or nil when
+  /// the device has none.
+  func configSpace(of node: RegistryNode) -> Config?
+  /// The power and reset controls of `node`.
+  func controlHardware(of node: RegistryNode) -> Hardware
+  /// Attach every member of `group` to a fresh IOMMU domain and establish
+  /// interrupt remapping for (group, epoch); false leaves nothing attached.
+  func isolate(group: UInt64, epoch: UInt64) -> Bool
+  /// The teardown of a revoked group: mask and drain its interrupts, revoke
+  /// its register mappings, retire its DMA, reset it (Tarwin §19.6 step 1).
+  func teardown() -> Teardown
+  /// Append a configuration access to the device recordings of its lease
+  /// (Tarwin §33). Called outside the device lock.
+  func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload)
+}
+
+@_semantics("tarwin.context.any")
+private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 5)) }
+
+/// The kernel's side of the `DeviceSlot` providers of TarwinDevice: it
+/// resolves a slot name in the calling process's table inside the object
+/// space's read epoch, and runs the operation on the device the slot object
+/// leases, under the device lock. A kernel registers the providers over it:
+///
+///     DeviceConfigCalls(devices)
+///     DevicePowerCall(devices)
+///     DeviceResetCall(devices)
+///
+/// The kernel's `CallMachine` routes a `DeviceSlot` to the space: `destroy`
+/// to `KernelDeviceSpace.destroy` and `lastHandleClosed` to
+/// `KernelDeviceSpace.lastHandleClosed`. The revocation those queue is
+/// carried out by the next device call and by `settle` from the timer tick.
+@safe
+public struct KernelDeviceContext<M: DeviceCallMachine> {
+  public var calls: KernelCallContext<M>
+  public let devices: UnsafePointer<KernelDeviceSpace>
+  /// The most pending revocations one call attempts before it returns.
+  public let settleLimit: Int
+
+  /// `devices` is pinned kernel storage that outlives the call, built over
+  /// the object space `calls` uses.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init(
+    calls: KernelCallContext<M>, devices: UnsafePointer<KernelDeviceSpace>, settleLimit: Int = 16
+  ) {
+    self.calls = calls
+    unsafe self.devices = devices
+    self.settleLimit = settleLimit
+  }
+
+  /// Carry out pending slot revocations, at most `settleLimit` attempts. The
+  /// caller holds no handle-table lock.
+  // Invariant: `devices` is the pinned storage the initializer was promised.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func settle() -> Int {
+    guard unsafe devices.pointee.pendingCount != 0 else { return 0 }
+    var teardown = calls.machine.teardown()
+    return unsafe devices.pointee.settle(
+      limit: settleLimit, cpu: calls.machine.cpuSlot, teardown: &teardown)
+  }
+
+  /// Create the `DeviceSlot` of the registry node `node` for a driver
+  /// process and install its handle in the caller's table (Tarwin §19.2).
+  /// `root` names the caller's `DeviceRoot` resource, whose authority is its
+  /// registered identity and no right bit; `driver` names the driver's
+  /// process with `MANAGE`. The slot's operations then
+  /// answer only that process, to which the caller transfers the handle.
+  /// Returns the new name, or: 2 a name is invalid, 3 a name is of the
+  /// wrong type, 4 a right is missing or the resource is not `DeviceRoot`,
+  /// 10 the node is in no IOMMU group and can never have a slot, 20 no node
+  /// has that identifier, 22 the node cannot be assigned now (its group is
+  /// assigned or still torn down, could not be isolated, or the machine is
+  /// being reconciled), 30 no slot object or handle is free.
+  // Invariant: `devices` and the process state are the pinned storage the
+  // initializers were promised. Each pinned header is referenced until its
+  // grant is dropped; a fresh slot is the caller's alone until its handle is
+  // installed.
+  public mutating func createSlot(root: UInt64, node: UInt64, driver: UInt64) -> CallResult {
+    let devices = unsafe self.devices
+    let machine = calls.machine
+    settle()
+    var failed: CallResult? = nil
+    var authority: DeviceRootAuthority? = nil
+    var process: UInt64 = 0
+    calls.withRead { reader, lifecycle in
+      switch reader.pinWithinEpoch(root, kind: TarwinKind.resource, need: 0) {
+      case .invalidHandle: failed = failure(2)
+      case .wrongType: failed = failure(3)
+      case .accessDenied: failed = failure(4)
+      case .found(let grant):
+        unsafe authority = devices.pointee.authority(resource: grant.header)
+        unsafe grant.drop { unsafe lifecycle.retire($0) }
+        if authority == nil { failed = failure(4) }
+      }
+      guard failed == nil else { return }
+      switch reader.pinWithinEpoch(driver, kind: TarwinKind.process, need: TarwinRights.manage) {
+      case .invalidHandle: failed = failure(2)
+      case .wrongType: failed = failure(3)
+      case .accessDenied: failed = failure(4)
+      case .found(let grant):
+        unsafe process = grant.header.pointee.koid
+        unsafe grant.drop { unsafe lifecycle.retire($0) }
+      }
+    }
+    if let failed { return failed }
+    guard let authority else { return failure(4) }
+    let job = unsafe calls.process.pointee.job
+    var made = unsafe devices.pointee.createSlot(
+      authority, node: node, process: process, ownerJob: job,
+      isolate: { machine.isolate(group: $0, epoch: $1) })
+    if made == .exhausted {
+      // The pool may only be waiting for readers to leave: one call starts
+      // a grace period, the next ends it.
+      unsafe devices.pointee.reclaim()
+      unsafe devices.pointee.reclaim()
+      unsafe made = devices.pointee.createSlot(
+        authority, node: node, process: process, ownerJob: job,
+        isolate: { machine.isolate(group: $0, epoch: $1) })
+    }
+    let slot: Int
+    switch made {
+    case .created(let index): slot = index
+    case .exhausted: return failure(30)
+    case .missing: return failure(20)
+    case .unassignable: return failure(10)
+    case .refused: return failure(22)
+    }
+    let header = unsafe devices.pointee.header(of: slot)
+    let result = calls.withWriter { table, lifecycle -> CallResult in
+      let result: CallResult
+      switch unsafe table.install(header, rights: KernelDeviceSpace.slotRights) {
+      case .installed(let name): result = CallResult(first: name)
+      case .limit: result = failure(30)
+      case .invalidHandle: result = failure(2)
+      case .accessDenied: result = failure(4)
+      }
+      unsafe devices.pointee.publish(slot, retire: { unsafe lifecycle.retire($0) })
+      return result
+    }
+    settle()
+    return result
+  }
+
+  // The parts the three provider contexts share.
+
+  // Invariant: The process state is the pinned storage the call context was
+  // promised.
+  @_semantics("tarwin.context.any")
+  func pin(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult {
+    settle()
+    var calls = self.calls
+    let process = unsafe calls.process.pointee.koid
+    // The pin is move-only and the epoch's closure returns copyable values,
+    // so it leaves through a captured slot.
+    var pinned: PinResult? = nil
+    calls.withRead { reader, _ in pinned = visit(process, reader) }
+    return pinned.take() ?? .invalidHandle
+  }
+
+  // Invariant: The header is the one whose last reference the provider just
+  // released.
+  @_semantics("tarwin.context.any")
+  mutating func release(_ header: UnsafePointer<ObjectHeader>) {
+    calls.withRead { _, lifecycle in unsafe lifecycle.retire(header) }
+    settle()
+  }
+}
+
+extension KernelDeviceContext: SlotConfigContext {
+  public func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult { pin(visit) }
+
+  // Invariant: Handed on to `release` under the provider's contract.
+  public mutating func retire(_ header: UnsafePointer<ObjectHeader>) { unsafe release(header) }
+
+  public mutating func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
+    calls.machine.recordConfig(lease: lease, payload: payload)
+  }
+
+  /// A revoked slot, a device that left the machine and a machine being
+  /// reconciled all answer `fault`, without touching hardware.
+  // Invariant: `devices` is the pinned storage the initializer was promised;
+  // the provider holds a reference to the header.
+  public mutating func withConfig(
+    _ header: UnsafePointer<ObjectHeader>,
+    _ visit: (GroupLease, DeviceSlotState, inout M.Config) -> ConfigReply
+  ) -> ConfigReply {
+    let machine = calls.machine
+    return unsafe devices.pointee.withSlot(header) { lease, state, node, _, _ in
+      guard var space = machine.configSpace(of: node) else { return .unsupported }
+      return visit(lease, state, &space)
+    } ?? .fault
+  }
+}
+
+extension KernelDeviceContext: SlotPowerContext {
+  // Invariant: As for `withConfig`.
+  public mutating func withPower(
+    _ header: UnsafePointer<ObjectHeader>,
+    _ visit: (UInt64, DeviceSlotState, UInt8, inout DevicePowerController, inout M.Hardware) ->
+      DeviceControlReply
+  ) -> DeviceControlReply {
+    let machine = calls.machine
+    return unsafe devices.pointee.withSlot(header) { lease, state, node, power, _ in
+      // A device that does not report D0 has no power states to move between.
+      guard var controller = power else { return .completion(.unsupported) }
+      var hardware = machine.controlHardware(of: node)
+      let reply = visit(lease.epoch, state, node.device.powerStates, &controller, &hardware)
+      power = controller
+      return reply
+    } ?? .fault
+  }
+}
+
+extension KernelDeviceContext: SlotResetContext {
+  // Invariant: As for `withConfig`.
+  public mutating func withReset(
+    _ header: UnsafePointer<ObjectHeader>,
+    _ visit: (UInt64, DeviceSlotState, inout DeviceResetController, inout M.Hardware) ->
+      DeviceControlReply
+  ) -> DeviceControlReply {
+    let machine = calls.machine
+    return unsafe devices.pointee.withSlot(header) { lease, state, node, _, reset in
+      var hardware = machine.controlHardware(of: node)
+      return visit(lease.epoch, state, &reset, &hardware)
+    } ?? .fault
+  }
+}

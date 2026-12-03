@@ -159,6 +159,43 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     return true
   }
 
+  /// The context holds `lockClass` without having waited for it (a try-lock
+  /// that succeeded): it becomes the innermost held class, so what is taken
+  /// inside it is ordered after it, but no order is recorded for it. False
+  /// when the context or class is out of range or the stack is full.
+  @_semantics("tarwin.context.any")
+  public borrowing func hold(context: Int, class lockClass: Int) -> Bool {
+    guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
+      return false
+    }
+    let depth = Int(depths[context])
+    guard depth < depthLimit else { return false }
+    stacks[context &* depthLimit &+ depth] = UInt16(truncatingIfNeeded: lockClass)
+    depths[context] = UInt16(truncatingIfNeeded: depth &+ 1)
+    return true
+  }
+
+  /// Release `lockClass` wherever it is in the context's held classes (the
+  /// innermost one of that class): locks may be released in any order
+  /// without risk of deadlock. False when the context does not hold it.
+  @_semantics("tarwin.context.any")
+  public borrowing func leave(context: Int, class lockClass: Int) -> Bool {
+    guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
+      return false
+    }
+    let depth = Int(depths[context])
+    let base = context &* depthLimit
+    var at = depth &- 1
+    while at >= 0, Int(stacks[base &+ at]) != lockClass { at &-= 1 }
+    guard at >= 0 else { return false }
+    while at < depth &- 1 {
+      stacks[base &+ at] = stacks[base &+ at &+ 1]
+      at &+= 1
+    }
+    depths[context] = UInt16(truncatingIfNeeded: depth &- 1)
+    return true
+  }
+
   /// Number of classes the context holds. Called from that context.
   @_semantics("tarwin.context.any")
   public borrowing func heldDepth(context: Int) -> Int? {

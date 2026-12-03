@@ -183,6 +183,48 @@ Firmware inventory must report D0 in every slot's power capability mask; a devic
 
 `DeviceResetController` serializes `DeviceSlot.reset` in the same ownership boundary. Its wire kinds are function = 1, bus = 2 and platform = 3; the kernel never substitutes a broader or narrower kind. A start whose completion is uncertain remains pending and is polled idempotently, so a second kind cannot overlap it. Kernel restart teardown still performs the interrupt, MMIO and DMA fencing of §19.6 before invoking the platform reset primitive; the driver-initiated reset call only serializes the exact request and its completion evidence. Physical power and reset timing remain hardware integration evidence.
 
+## Kernel slot objects
+
+`kernel/` is a package of its own, `TarwinDeviceKernel` (DV-096): the owner of
+`DeviceSlot` objects in the native kernel. It is separate because the kernel
+call context it joins (`tarwin-syscall/providers`) is above this package.
+
+`KernelDeviceSpace` holds the registry, its lock and a fixed pool of slot
+objects in storage the composition supplies at boot. A slot object is one
+group lease. It is found from its header address by arithmetic and from its
+koid through a chained index, so no operation's cost grows with the number of
+devices or slots. Closing the last handle, or the death of the process that
+held it, only queues the object; `settle` then revokes the group in the
+section 19.2 order through the composition's `GroupTeardown` and leaves the
+object queued while a step cannot finish, so a group with DMA in flight stays
+unassignable. The object's storage returns to the pool after the object
+space's read epoch.
+
+`KernelDeviceContext` is the context of one thread's device calls.
+`DeviceConfigCalls`, `DevicePowerCall` and `DeviceResetCall` compose over it
+directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
+assigns a node's group to a driver process and installs the slot handle in the
+manager's table; the slot answers only that driver process, and its handle
+cannot be duplicated. A composition supplies the hardware through
+`DeviceCallMachine` (configuration space, power and reset controls, group
+isolation and teardown), routes `CallMachine.destroy` and
+`CallMachine.lastHandleClosed` for `DeviceSlot` to the space, and calls
+`settle` and `reclaim` from its timer tick while `pendingCount` or
+`retiredCount` is nonzero. The MMIO, interrupt, DMA, domain, doorbell and
+firmware providers have no kernel context yet, no linked kernel composes the
+space, and no system call number reaches `createSlot`.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinDeviceKernelTests\.DeviceSpaceTests'
+sh check-embedded.sh
+```
+
+`DeviceSpaceBenchmarkTests` measures a configuration read through a slot and a
+slot's whole life (create, write, close with the full teardown) with 16 and
+with 4,000 other devices assigned, and requires the cost not to grow with the
+population.
+
 ## Transparent driver restart sequencing
 
 `DeviceRestartCoordinator` is the kernel-side ordering machine for Tarwin.md §19.6. The block and network implementations retain the requests; the coordinator proves that outstanding work is preserved, interrupts are quiesced, MMIO is revoked, DMA is retired and the device is reset before a replacement slot is admitted. Every platform step is idempotent and an uncertain result leaves the group fenced at that step for retry. A replacement must present the same IOMMU group and a strictly newer slot epoch. Replay restores ordered block work before network queues resume; only then do user-space streams receive one `OVERRUN` gap. Storage, network, display, audio and input downtimes are measured against their §19.6/DeviceKit budgets without converting a late restart into an application error. Termination and watchdog restarts produce one typed TARWIN-D0002 event; a restart caused by DMA outside the domain produces TARWIN-D0003 with the fenced group and epoch. Surprise removal instead completes every pending operation with `DeviceRemoved` and permanently rejects replacement for that coordinator. The device suite injects an uncertain acknowledgement at each teardown and resume primitive and proves only that primitive is retried: no earlier destructive operation repeats, no replacement is admitted early, and recovery does not become an application error. The data-path replay itself is supplied by `tarwin-block` and `tarwin-net`; physical reset timing remains hardware integration evidence.

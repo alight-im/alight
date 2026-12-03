@@ -81,7 +81,7 @@ struct ProcessDirectory {
 public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   public let space: UnsafePointer<KernelObjectSpace>
   var tree: JobTree
-  let treeLock = KernelSpinLock()
+  let treeLock = KernelSpinLock(class: .callJobTree)
   // Raised whenever a job's policy is tightened; a process narrows its
   // handle table when it sees a value it has not applied.
   let policyGeneration = Atomic<UInt64>(1)
@@ -92,7 +92,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   private let processSlots: PinnedSlab<ProcessSlot>
   private let processHeaders: PinnedSlab<ObjectHeader>
   let directory: ProcessDirectory
-  private let gate = KernelSpinLock()
+  private let gate = KernelSpinLock(class: .callTaskGate)
   private let jobFree = Atomic<Int>(-1)
   private let processFree = Atomic<Int>(-1)
   private let released = Atomic<Int>(-1)

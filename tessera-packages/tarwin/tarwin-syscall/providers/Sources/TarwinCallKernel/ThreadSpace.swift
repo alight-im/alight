@@ -48,7 +48,7 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
   private let slots: PinnedSlab<ThreadPoolSlot>
   private let headers: PinnedSlab<ObjectHeader>
   private let records: PinnedSlab<ThreadExecution>
-  private let gate = KernelSpinLock()
+  private let gate = KernelSpinLock(class: .callThreadGate)
   private let freeHead = Atomic<Int>(0)
   private let live = Atomic<Int>(0)
 

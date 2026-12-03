@@ -5,7 +5,7 @@ import Synchronization
 /// when the sequence changed or was odd.
 public struct KernelSeqLock: ~Copyable, Sendable {
   private let sequence = Atomic<UInt64>(0)
-  private let writerGate = KernelSpinLock()
+  private let writerGate = KernelSpinLock(class: .seqLockWriter)
 
   @_semantics("tarwin.context.any")
   public init() {}

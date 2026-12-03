@@ -34,7 +34,7 @@ public struct WaitWake: Equatable, Sendable {
 /// FIFO blocking for a condition. The queue only changes a waiter from queued
 /// to ready; the scheduler performs the actual state transition after return.
 public struct KernelWaitQueue: ~Copyable {
-  private let gate = KernelSpinLock()
+  private let gate = KernelSpinLock(class: .waitQueueState)
   private let sleepers: PinnedSlab<WaitQueueSleeper>
   private let head: PinnedCell<Int>
   private let tail: PinnedCell<Int>

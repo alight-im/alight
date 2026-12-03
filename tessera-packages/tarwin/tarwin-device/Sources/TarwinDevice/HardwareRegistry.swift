@@ -658,6 +658,14 @@ public struct HardwareRegistry: ~Copyable {
     else { return nil }
     return slots[Int(entry)]
   }
+  /// True while `lease` is still the assignment of its group, in any phase
+  /// of its teardown and also while a reconciliation is staged. Once it is
+  /// false nothing is left for `revoke` to do: the group was revoked to the
+  /// end, reassigned, or left the machine and was torn down by `commit`.
+  public func holds(_ lease: GroupLease) -> Bool {
+    guard lease.process != 0, let entry = slotEntry(lease.group) else { return false }
+    return slots[Int(entry)].epoch == lease.epoch && slots[Int(entry)].owner == lease.process
+  }
   public mutating func revoke<P: GroupTeardown & ~Copyable>(
     _ lease: GroupLease, deviceRoot: Bool, provider: inout P
   ) -> Bool {
