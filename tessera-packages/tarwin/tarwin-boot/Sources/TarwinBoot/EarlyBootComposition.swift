@@ -150,9 +150,21 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of flattened-device-tree `/psci`
   /// validation when the handoff carries the device-tree root.
   case psciTreeAdmission(AArch64PSCITreeFailure)
+  /// The complete device tree whose `/psci` mechanism was admitted is not
+  /// owned the way the immutable handoff memory map requires. Without this
+  /// binding, allocator-owned or unbacked tree bytes could become
+  /// startup-mechanism authority merely because they parsed in one reading.
+  case psciTreeOwnership(DeviceTreeOwnershipFailure)
   /// The unchanged failure evidence of fixed-ACPI-table PSCI validation
   /// when the handoff carries only the ACPI root.
   case psciACPIAdmission(AArch64PSCIACPIFailure)
+  /// The complete checksum-covered ACPI root chain whose fixed-table PSCI
+  /// evidence was admitted is not owned the way the immutable handoff
+  /// memory map requires. The processor-inventory binding covers the MADT
+  /// chain only: allocator overlap or missing non-allocator backing of the
+  /// root, XSDT or fixed table is exact refusal evidence before the
+  /// mechanism artifact exists.
+  case psciACPIOwnership(ACPIAArch64PSCIOwnershipFailure)
   /// rv64 publication over the SBI HSM `hart_start` transport requires the
   /// admitted HSM presence evidence. Startup over a machine-mode interface
   /// whose extension was never probed present is not exact evidence.
@@ -609,28 +621,47 @@ public struct EarlyBootComposition {
   }
 
   /// Admit aarch64's PSCI CPU_ON mechanism as boot evidence through the
-  /// immutable handoff's firmware roots. The device-tree root is the
-  /// authoritative description when the block carries one, exactly as it
-  /// is for the processor inventory; the fixed ACPI table is the evidence
-  /// only when no device-tree root exists, because Tarwin has no other
-  /// firmware table the mechanism can live in. Both paths prove presence
-  /// and the SMC conduit an EL2 kernel requires; neither carries a
-  /// mechanism address to bind, because the doorbell is an architectural
-  /// secure-monitor call rather than memory firmware owns. Validation is
-  /// one-shot, changes no machine state and is therefore not an IM-044
-  /// phase, but aarch64 publication over the PSCI transport cannot occur
-  /// without this artifact.
+  /// immutable handoff's firmware roots and the immutable handoff memory
+  /// map. The device-tree root is the authoritative description when the
+  /// block carries one, exactly as it is for the processor inventory; the
+  /// fixed ACPI table is the evidence only when no device-tree root
+  /// exists, because Tarwin has no other firmware table the mechanism can
+  /// live in. Both paths prove presence and the SMC conduit an EL2 kernel
+  /// requires; neither carries a mechanism address to bind, because the
+  /// doorbell is an architectural secure-monitor call rather than memory
+  /// firmware owns. `map` must be the same pinned memory-map byte extent
+  /// handoff admission validated: after the one-pass mechanism scan the
+  /// complete consumed tree extent, or the complete checksum-covered root,
+  /// XSDT and fixed-table chain, is bound against that ownership evidence
+  /// before the artifact exists, so allocator-owned or unbacked bytes can
+  /// never become startup-mechanism authority. Validation is one-shot,
+  /// changes no machine state and is therefore not an IM-044 phase, but
+  /// aarch64 publication over the PSCI transport cannot occur without this
+  /// artifact.
   @_semantics("tarwin.context.any")
-  public mutating func admitAArch64PSCI<S: ByteSource>(
-    _ source: S
+  @unsafe public mutating func admitAArch64PSCI<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
   ) -> Result<Void, EarlyBootCompositionFailure> {
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard aarch64PSCIDiscovery == nil else { return .failure(.psciAlreadyAdmitted) }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
     if info.deviceTree != 0 {
       let tree = WindowedSource(source: source, base: info.deviceTree)
-      switch TarwinBoot.admitTreePSCI(tree) {
+      let treeBytes: UInt64
+      switch TarwinBoot.scanTreePSCI(tree) {
       case .failure(let failure):
         return .failure(.psciTreeAdmission(failure))
+      case .success(let consumed):
+        treeBytes = consumed
+      }
+      switch bindDeviceTreeOwnership(
+        base: info.deviceTree, bytes: treeBytes, map: map, mapCount: info.mapCount)
+      {
+      case .failure(let failure):
+        return .failure(.psciTreeOwnership(failure))
       case .success:
         aarch64PSCIDiscovery = .deviceTree
         return .success(())
@@ -639,9 +670,16 @@ public struct EarlyBootComposition {
     // One of the two roots is nonzero in every admitted handoff, so the
     // fixed-table path always has its root; a zero root inside the table
     // discovery itself remains the unchanged null-RSDP chain evidence.
-    switch TarwinBoot.admitACPIAArch64PSCI(source, rsdp: info.rsdp) {
+    let location: ACPIAArch64PSCILocation
+    switch TarwinBoot.locateACPIAArch64PSCI(source, rsdp: info.rsdp) {
     case .failure(let failure):
       return .failure(.psciACPIAdmission(failure))
+    case .success(let found):
+      location = found
+    }
+    switch bindACPIAArch64PSCIOwnership(location: location, map: map, mapCount: info.mapCount) {
+    case .failure(let failure):
+      return .failure(.psciACPIOwnership(failure))
     case .success:
       aarch64PSCIDiscovery = .acpiFixedTable
       return .success(())

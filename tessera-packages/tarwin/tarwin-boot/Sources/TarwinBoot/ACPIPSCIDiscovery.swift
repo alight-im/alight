@@ -51,7 +51,21 @@ private enum ACPIAArch64PSCIConstants {
   static let psciUseHVCBit: UInt16 = 2
 }
 
-/// Locate and admit aarch64's PSCI mechanism through the fixed ACPI table.
+/// The checksum-valid fixed table found through the checksum-valid RSDP
+/// and XSDT chain, carrying the exact chain extents the one-pass discovery
+/// consumed. The root and XSDT extents are the checksum-covered chain bytes
+/// and the fixed-table extent is its declared length, so memory-ownership
+/// binding never has to re-read mutable table memory to learn how long the
+/// chain was.
+struct ACPIAArch64PSCILocation: Equatable, Sendable {
+  let fadtAddress: UInt64
+  let fadtBytes: UInt64
+  let xsdtEntryIndex: Int
+  let rsdpAddress: UInt64
+  let xsdtAddress: UInt64
+  let xsdtBytes: UInt64
+}
+
 /// The complete root chain is revalidated at the point of use with the
 /// same rigor processor discovery applies — both RSDP checksum forms, the
 /// XSDT checksum over exactly its declared bytes and the refusal of any
@@ -61,10 +75,11 @@ private enum ACPIAArch64PSCIConstants {
 /// PSCI compliance with the SMC conduit and carry zero reserved bits.
 /// Validation writes nothing and changes no machine state.
 @_semantics("tarwin.context.any")
-public func admitACPIAArch64PSCI<S: ByteSource>(
+func locateACPIAArch64PSCI<S: ByteSource>(
   _ source: S, rsdp: UInt64
-) -> Result<Void, AArch64PSCIACPIFailure> {
-  func firmware(_ failure: ACPIFirmwareDiscoveryFailure) -> Result<Void, AArch64PSCIACPIFailure>
+) -> Result<ACPIAArch64PSCILocation, AArch64PSCIACPIFailure> {
+  func firmware(_ failure: ACPIFirmwareDiscoveryFailure)
+    -> Result<ACPIAArch64PSCILocation, AArch64PSCIACPIFailure>
   { .failure(.firmware(failure)) }
   let windowBytes = source.byteCount()
   guard rsdp != 0 else { return firmware(.nullRSDP) }
@@ -126,6 +141,7 @@ public func admitACPIAArch64PSCI<S: ByteSource>(
   }
 
   var fadtAddress: UInt64?
+  var fadtEntryIndex = 0
   var position: UInt64 = ACPIFirmwareTableLayout.sdtHeaderBytes
   var entryIndex = 0
   while position < UInt64(xsdtLength) {
@@ -142,6 +158,7 @@ public func admitACPIAArch64PSCI<S: ByteSource>(
         return .failure(.duplicateFADT(entryIndex: entryIndex))
       }
       fadtAddress = entry
+      fadtEntryIndex = entryIndex
     }
     position += 8
     entryIndex += 1
@@ -178,5 +195,24 @@ public func admitACPIAArch64PSCI<S: ByteSource>(
   guard flags & ACPIAArch64PSCIConstants.psciUseHVCBit == 0 else {
     return .failure(.psciConduitNotSMC)
   }
-  return .success(())
+  return .success(ACPIAArch64PSCILocation(
+    fadtAddress: fadtAddress, fadtBytes: UInt64(fadtLength),
+    xsdtEntryIndex: fadtEntryIndex, rsdpAddress: rsdp,
+    xsdtAddress: xsdtPointer, xsdtBytes: UInt64(xsdtLength)))
+}
+
+/// Locate and admit aarch64's PSCI mechanism through the fixed ACPI table,
+/// keeping only the mechanism answer. This is the compatibility surface for
+/// callers that do not bind memory ownership; the early-boot composition
+/// uses the locating form above so the complete checksum-covered chain can
+/// be proven against the immutable handoff memory map before the mechanism
+/// artifact exists.
+@_semantics("tarwin.context.any")
+public func admitACPIAArch64PSCI<S: ByteSource>(
+  _ source: S, rsdp: UInt64
+) -> Result<Void, AArch64PSCIACPIFailure> {
+  switch locateACPIAArch64PSCI(source, rsdp: rsdp) {
+  case .success: return .success(())
+  case .failure(let failure): return .failure(failure)
+  }
 }

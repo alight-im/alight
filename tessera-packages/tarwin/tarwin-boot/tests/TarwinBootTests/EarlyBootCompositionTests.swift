@@ -1105,12 +1105,16 @@ private func admitCompositionDeviceTreeInventory(
 }
 
 private func admitCompositionPSCI(
+  fixture: CompositionFixture,
   into composition: inout EarlyBootComposition, memory: HostBytes? = nil
 ) -> EarlyBootCompositionFailure? {
-  if case .failure(let failure) = composition.admitAArch64PSCI(
-    memory ?? compositionDeviceTreeMemory())
-  { return failure }
-  return nil
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitAArch64PSCI(
+      memory ?? compositionDeviceTreeMemory(), map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  return failure
 }
 
 private func publishARMCompositionPopulation(
@@ -1149,7 +1153,7 @@ private func publishARMCompositionPopulation(
   let scratch = CompositionDeviceTreeInventoryScratch()
   try #require(admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   #expect(composition.admittedDeviceTreeProcessorCount == 2)
-  try #require(admitCompositionPSCI(into: &composition) == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
   #expect(composition.aarch64PSCIDiscovery == .deviceTree)
 
   let failure = publishARMCompositionPopulation(
@@ -1189,7 +1193,7 @@ private func publishARMCompositionPopulation(
     Issue.record("valid arm64 ACPI inventory refused: \(acpiAdmissionFailure)")
     return
   }
-  try #require(admitCompositionPSCI(into: &composition, memory: acpiMemory) == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition, memory: acpiMemory) == nil)
   #expect(composition.aarch64PSCIDiscovery == .acpiFixedTable)
   let inventory = [
     FirmwareProcessor(hardwareID: 0, acpiUID: 0),
@@ -1412,7 +1416,7 @@ private func splitACPIOwnershipFixture() -> CompositionFixture {
   }
   // The PSCI artifact is admitted so the family mismatch, not the missing
   // transport evidence, is the refusal under test.
-  try #require(admitCompositionPSCI(into: &composition) == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
   #expect(
     publishARMCompositionPopulation(
       inventory: compositionDeviceTreeInventory(), composition: &composition)
@@ -1827,13 +1831,13 @@ private func compositionDrive(
 }
 
 @Test func psciAdmissionRequiresTheHandoffAndIsOneShot() throws {
-  var composition = EarlyBootComposition()
-  #expect(admitCompositionPSCI(into: &composition) == .ordering(.handoffNotAdmitted))
-
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  #expect(admitCompositionPSCI(fixture: fixture, into: &composition) == .ordering(.handoffNotAdmitted))
+
   try #require(admitComposition(fixture, into: &composition) == nil)
-  try #require(admitCompositionPSCI(into: &composition) == nil)
-  #expect(admitCompositionPSCI(into: &composition) == .psciAlreadyAdmitted)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
+  #expect(admitCompositionPSCI(fixture: fixture, into: &composition) == .psciAlreadyAdmitted)
 }
 
 @Test func psciTreeAdmissionFailureSurfacesExactlyThroughComposition() throws {
@@ -1842,8 +1846,100 @@ private func compositionDrive(
   try #require(admitComposition(fixture, into: &composition) == nil)
   let hvcTree = bootInventoryMachine(cpus: [bootInventoryCPU(0), bootInventoryCPU(1)])
   #expect(
-    admitCompositionPSCI(into: &composition, memory: compositionDeviceTreeMemory(tree: hvcTree))
+    admitCompositionPSCI(fixture: fixture, into: &composition, memory: compositionDeviceTreeMemory(tree: hvcTree))
       == .psciTreeAdmission(.absentPSCINode))
+}
+
+@Test func psciAdmissionRejectsASubstitutedMemoryMapBeforeParsing() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitAArch64PSCI(
+      compositionDeviceTreeMemory(), map: map, at: fixture.mapAddress + 32)
+    { failure = exact }
+  }
+  #expect(
+    failure == .memoryMapAddressMismatch(
+      admitted: fixture.mapAddress, presented: fixture.mapAddress + 32))
+  #expect(composition.aarch64PSCIDiscovery == nil)
+}
+
+@Test func psciTreeInUsableMemoryIsExactOwnershipEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var map = fixture.map
+  map[6 * 32 + 16] = 0
+  var failure: EarlyBootCompositionFailure?
+  map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitAArch64PSCI(
+      compositionDeviceTreeMemory(), map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .psciTreeOwnership(.deviceTreeInUsableMemory))
+  #expect(composition.aarch64PSCIDiscovery == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
+}
+
+@Test func uncoveredPSCITreeMemoryIsExactOwnershipEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var map = fixture.map
+  map[6 * 32 + 16] = 2
+  var failure: EarlyBootCompositionFailure?
+  map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitAArch64PSCI(
+      compositionDeviceTreeMemory(), map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .psciTreeOwnership(.uncoveredDeviceTree))
+  #expect(composition.aarch64PSCIDiscovery == nil)
+}
+
+@Test func psciACPIChainInUsableMemoryIsExactOwnershipEvidence() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.deviceTree = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let acpiMemory = compositionACPIMemory(
+    records: compositionGICC(mpidr: 0, uid: 0) + compositionGICC(mpidr: 1, uid: 1),
+    includeFADT: true)
+  var map = fixture.map
+  map[6 * 32 + 16] = 0
+  var failure: EarlyBootCompositionFailure?
+  map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitAArch64PSCI(
+      acpiMemory, map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .psciACPIOwnership(.rsdpInUsableMemory))
+  #expect(composition.aarch64PSCIDiscovery == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition, memory: acpiMemory) == nil)
+}
+
+@Test func psciFADTAloneInUsableMemoryIsNamedPerTable() throws {
+  // The split fixture backs the RSDP and XSDT below 0x50880 while the kind-0
+  // extent above it covers the fixed table: the MADT chain the inventory
+  // binding names is not part of PSCI evidence, so the refusal is the fixed
+  // table's own exact ownership evidence.
+  let fixture = splitACPIOwnershipFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let acpiMemory = compositionACPIMemory(
+    records: compositionGICC(mpidr: 0, uid: 0) + compositionGICC(mpidr: 1, uid: 1),
+    includeFADT: true)
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitAArch64PSCI(
+      acpiMemory, map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .psciACPIOwnership(.fadtInUsableMemory))
+  #expect(composition.aarch64PSCIDiscovery == nil)
 }
 
 @Test func armPublicationWithoutThePSCIArtifactIsNamedExactly() throws {
