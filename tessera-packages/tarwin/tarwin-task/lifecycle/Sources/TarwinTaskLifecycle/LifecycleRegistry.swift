@@ -575,11 +575,43 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return applyStandingUnderTurn(standing, of: token)
   }
 
+  /// Access the exact live process generation `token` names while the object
+  /// space's read epoch prevents its fixed process slot from being recycled.
+  /// The lifecycle gate proves both the generation and the process address
+  /// inside that epoch; a queued worker entry may have been live when it was
+  /// popped yet still lose a concurrent termination race before this access.
+  /// Nil means the entry no longer names that exact live process. The body
+  /// runs inside the epoch and must not sleep, so reclamation is delayed only
+  /// by the constant task-space access it protects.
+  // Invariant: `tasks` is the kernel's pinned task space, `machine.cpuSlot` is
+  // the current CPU's epoch-reader slot and the process storage is pinned.
+  @_semantics("tarwin.context.any")
+  mutating func withLiveProcessInEpoch<R, M: CallMachine>(
+    token: LifecycleProcessToken,
+    process expectedProcess: UnsafeMutablePointer<ProcessCallState>,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M,
+    _ body: (UnsafeMutablePointer<ProcessCallState>) -> R
+  ) -> R? {
+    let space = unsafe tasks.pointee.space
+    return unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) { () -> R? in
+      gate.lock()
+      guard isLive(token),
+        unsafe records[token.slot].process == UInt(bitPattern: expectedProcess)
+      else {
+        gate.unlock()
+        return nil
+      }
+      gate.unlock()
+      return body(expectedProcess)
+    }
+  }
+
   /// Reread the current standing inside the publication turn and apply that
   /// state. This is the exact level-state edge: a worker whose kick was
   /// ordered before a job mutation either publishes first, or rereads the
   /// mutated standing after it; it can never publish its older snapshot
-  /// behind the newer one.
+  /// behind the newer one. The caller proves the process object is live, as
+  /// the task space does when it invokes a kick synchronously.
   // Invariant: `process` and `tasks` are the pinned objects of the task space.
   @_semantics("tarwin.context.sleepable")
   mutating func applyCurrentStanding(
@@ -589,6 +621,30 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard memoryTurn.lock() else { return nil }
     defer { memoryTurn.unlock() }
     guard let standing = unsafe tasks.pointee.standing(of: process) else { return nil }
+    return applyStandingUnderTurn(standing, of: token)
+  }
+
+  /// The deferred-worker form of `applyCurrentStanding`. Its process pointer
+  /// came out of an intrusive queue rather than a synchronous task-space edge,
+  /// so the exact live-generation proof and the standing lookup run in one
+  /// object-space read epoch. The publication turn still orders the reread
+  /// against job mutations, while the epoch keeps the fixed task-space slot
+  /// from being recycled between queue pop and lookup (TA-021).
+  // Invariant: `tasks` is the kernel's pinned task space and `machine.cpuSlot`
+  // is the current CPU's epoch-reader slot.
+  @_semantics("tarwin.context.sleepable")
+  mutating func applyCurrentStandingInEpoch<M: CallMachine>(
+    of token: LifecycleProcessToken, process: UnsafeMutablePointer<ProcessCallState>,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
+  ) -> LifecycleStandingApplication? {
+    guard memoryTurn.lock() else { return nil }
+    defer { memoryTurn.unlock() }
+    let read: ProcessStanding?? = unsafe withLiveProcessInEpoch(
+      token: token, process: process, tasks: tasks, machine: machine
+    ) { process in
+      unsafe tasks.pointee.standing(of: process)
+    }
+    guard let standing = read.flatMap({ $0 }) else { return nil }
     return applyStandingUnderTurn(standing, of: token)
   }
 
@@ -1579,8 +1635,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     while result.popped < maximum {
       guard let kick = unsafe takeStandingKick() else { break }
       result.popped += 1
-      guard let application = unsafe applyCurrentStanding(
-        of: kick.token, process: kick.process, tasks: tasks)
+      guard let application = unsafe applyCurrentStandingInEpoch(
+        of: kick.token, process: kick.process, tasks: tasks, machine: machine)
       else {
         result.missing += 1
         continue
@@ -1636,7 +1692,12 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
         result.missing += 1
         continue
       }
-      if unsafe tasks.pointee.setFootprint(of: violation.process, to: currentFootprint) {
+      let accountingAccepted = unsafe withLiveProcessInEpoch(
+        token: violation.token, process: violation.process, tasks: tasks, machine: machine
+      ) { process in
+        unsafe tasks.pointee.setFootprint(of: process, to: currentFootprint)
+      } ?? false
+      if accountingAccepted {
         result.resolved += 1
       } else if unsafe terminateForMemory(
         violation.koid, reason: .footprintLimit, tasks: tasks, machine: machine)

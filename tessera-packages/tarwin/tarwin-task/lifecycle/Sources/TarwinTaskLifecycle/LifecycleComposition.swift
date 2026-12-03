@@ -110,8 +110,8 @@ extension TaskLifecycleRegistry {
     while result.popped < maximum {
       guard let kick = unsafe takeStandingKick() else { break }
       result.popped += 1
-      guard let application = unsafe applyCurrentStanding(
-        of: kick.token, process: kick.process, tasks: tasks)
+      guard let application = unsafe applyCurrentStandingInEpoch(
+        of: kick.token, process: kick.process, tasks: tasks, machine: machine)
       else {
         result.missing += 1
         continue
