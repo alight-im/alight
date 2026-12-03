@@ -67,35 +67,39 @@ public struct PowerCalls<C: PowerCallContext>: CallProvider {
     }
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard argumentCount(for: number) != nil else { return Self.error(10) }
     guard words.count == Int(argumentCount(for: number)!) else { return Self.error(1) }
     switch number {
     case TarwinCall.powerRead:
-      let address = words[0]
+      let address = unsafe words[0]
       guard userBufferInRange(
         address, 64, context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
       var storage = InlineArray<64, UInt8>(repeating: 0)
       let copied = withUnsafeMutableBytes(of: &storage) { raw -> Bool in
-        context.copyPowerInfo(into: raw)
-        return context.writeBytes(to: address, from: UnsafeRawBufferPointer(raw))
+        unsafe context.copyPowerInfo(into: raw)
+        return unsafe context.writeBytes(to: address, from: UnsafeRawBufferPointer(raw))
       }
       guard copied else { return Self.error(1) }
       return CallResult()
     case TarwinCall.wakeLockAcquire:
-      guard let kind = UInt32(exactly: words[0]), kind <= 3 else { return Self.error(1) }
+      guard let kind = unsafe UInt32(exactly: words[0]), kind <= 3 else { return Self.error(1) }
       // The audit reason is bounded like a log subsystem field: 64 bytes.
-      guard words[2] <= 64,
-        userBufferInRange(
+      guard unsafe words[2] <= 64,
+        unsafe userBufferInRange(
           words[1], words[2], context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
-      return Self.map(
+      return unsafe Self.map(
         context.acquireWakeLock(
           kind: kind, reason: words[1]..<(words[1] + words[2]),
           timeout: words[3], port: words[4], key: words[5]))
     case TarwinCall.powerScheduleWake:
-      return Self.map(
+      return unsafe Self.map(
         context.scheduleWake(deadline: words[0], tolerance: words[1], port: words[2], key: words[3]))
     default:
       preconditionFailure("arity table and dispatch disagree")

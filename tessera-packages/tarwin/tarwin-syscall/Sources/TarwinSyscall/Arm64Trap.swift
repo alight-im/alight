@@ -8,6 +8,8 @@ public enum Arm64TrapOutcome {
 /// stack. All control registers and the 31 GPRs are hardware-saved or
 /// captured by that vector. Other banks, SP, ELR and SPSR are never edited.
 /// The RX range belongs to the verified LibTessera in the current process.
+// Invariant: `gprs` holds exactly 31 registers (the first guard), so indices 0
+// to 16 are inside it; `scratch` is handed on under dispatchCall's contract.
 public func dispatchArm64EL0<P: CallProvider>(
   esr: UInt64, spsr: UInt64, elr: UInt64,
   gprs: UnsafeMutableBufferPointer<UInt64>, libraryCode: Range<UInt64>, userRange: Range<UInt64>,
@@ -21,18 +23,18 @@ public func dispatchArm64EL0<P: CallProvider>(
     return callOriginAllowed(isa: .aarch64, savedPC: elr, libraryCode: libraryCode)
       ? .otherSynchronousException : .terminateBadOrigin
   }
-  let regs = CallRegisters(gprs[0], gprs[1], gprs[2], gprs[3], gprs[4], gprs[5], gprs[6], gprs[7])
-  switch dispatchCall(
+  let regs = unsafe CallRegisters(gprs[0], gprs[1], gprs[2], gprs[3], gprs[4], gprs[5], gprs[6], gprs[7])
+  switch unsafe dispatchCall(
     isa: .aarch64, savedPC: elr, libraryCode: libraryCode, userRange: userRange,
     number: gprs[16], registers: regs, scratch: scratch, provider: &provider)
   {
   case .terminateBadOrigin: return .terminateBadOrigin
   case .stopCaller: return .stopCaller
   case .returned(let r):
-    gprs[0] = r.status
-    gprs[1] = r.detail
-    gprs[2] = r.first
-    gprs[3] = r.second
+    unsafe gprs[0] = r.status
+    unsafe gprs[1] = r.detail
+    unsafe gprs[2] = r.first
+    unsafe gprs[3] = r.second
     return .resumeEL0
   }
 }

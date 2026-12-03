@@ -42,20 +42,24 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.threadSpawn else { return Self.error(10) }
-    guard words.count == 3, words[0] != 0 else { return Self.error(1) }
-    let optionsAddress = words[2]
+    guard words.count == 3, unsafe words[0] != 0 else { return Self.error(1) }
+    let optionsAddress = unsafe words[2]
     guard userBufferInRange(
       optionsAddress, 40, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     var storage = InlineArray<40, UInt8>(repeating: 0)
     let copied = withUnsafeMutableBytes(of: &storage) { raw in
-      context.readBytes(from: optionsAddress, into: raw)
+      unsafe context.readBytes(from: optionsAddress, into: raw)
     }
     guard copied else { return Self.error(1) }
     let fields = withUnsafeBytes(of: &storage) { raw in
-      (
+      unsafe (
         stackSize: wireUInt64(raw, at: 0), guardSize: wireUInt64(raw, at: 8),
         qos: wireUInt32(raw, at: 16), flags: wireUInt32(raw, at: 20),
         nameAddress: wireUInt64(raw, at: 24), nameCount: wireUInt64(raw, at: 32)
@@ -71,11 +75,11 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
     else { return Self.error(1) }
     var nameStorage = InlineArray<64, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &nameStorage) { raw in
-      let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
-      guard context.readBytes(from: nameAddress, into: scratch),
-        validUTF8(UnsafeRawBufferPointer(scratch))
+      let scratch = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
+      guard unsafe context.readBytes(from: nameAddress, into: scratch),
+        unsafe validUTF8(UnsafeRawBufferPointer(scratch))
       else { return Self.error(1) }
-      switch context.spawn(
+      switch unsafe context.spawn(
         entry: words[0], argument: words[1], stackSize: fields.stackSize, guardSize: fields.guardSize,
         qos: qos, detached: flags & 1 != 0, name: UnsafeRawBufferPointer(scratch)
       ) {

@@ -1,6 +1,8 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
+// Tarwin section 8.1 rule 1: every provider module is compiled with strict
+// memory safety (decision EX-131).
 // Keep the ABI-only package usable by handlers that do not need OS atomics.
 let package = Package(
   name: "TarwinProviders", platforms: [.macOS(.v15)],
@@ -23,7 +25,7 @@ let package = Package(
       .product(name: "TarwinABI", package: "TarwinSyscall"),
       .product(name: "TarwinSyscall", package: "TarwinSyscall"),
       .product(name: "KCore", package: "kcore"),
-    ]),
+    ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(name: "TarwinProviderTests", dependencies: ["TarwinKernelCalls", "TarwinSyncCalls"]),
     .target(
       name: "TarwinObjectCalls",
@@ -32,12 +34,14 @@ let package = Package(
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "KCore", package: "kcore"),
-      ]),
+      ],
+      swiftSettings: [.strictMemorySafety()]),
     .target(
       name: "TarwinSyncCalls",
       dependencies: [
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
-      ]),
+      ],
+      swiftSettings: [.strictMemorySafety()]),
   ])

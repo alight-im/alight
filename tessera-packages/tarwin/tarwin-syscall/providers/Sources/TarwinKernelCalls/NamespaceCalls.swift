@@ -118,6 +118,8 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
     return nil
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number), words.count == Int(count) else {
       return Self.error(argumentCount(for: number) == nil ? 10 : 1)
@@ -127,77 +129,77 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
       // Traverse cannot be preflighted statically: whether the path descends
       // is content. The boundary enforces it per component; the handle's
       // type and the port are still proved before any user memory is read.
-      if let failure = preflightResult(words[0], Self.nodeKind, 0, words[4]) { return failure }
-      if let failure = pathChecked(words[1], words[2], singleComponent: false) { return failure }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 0, words[4]) { return failure }
+      if let failure = unsafe pathChecked(words[1], words[2], singleComponent: false) { return failure }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeList:
-      if let failure = preflightResult(words[0], Self.nodeKind, 2048, words[4]) { return failure }
-      guard words[3] <= UInt64(UInt32.max), words[3] == 0 || context.spanInRange(words[2], words[3])
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 2048, words[4]) { return failure }
+      guard unsafe words[3] <= UInt64(UInt32.max), unsafe words[3] == 0 || context.spanInRange(words[2], words[3])
       else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeCreate:
-      if let failure = preflightResult(words[0], Self.nodeKind, 4096, words[6]) { return failure }
-      guard words[3] <= 1, words[4] & ~3 == 0 else { return Self.error(1) }
-      if let failure = pathChecked(words[1], words[2], singleComponent: true) { return failure }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 4096, words[6]) { return failure }
+      guard unsafe words[3] <= 1, unsafe words[4] & ~3 == 0 else { return Self.error(1) }
+      if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeDelete:
-      if let failure = preflightResult(words[0], Self.nodeKind, 8192, words[4]) { return failure }
-      guard words[3] & ~3 == 0 else { return Self.error(1) }
-      if let failure = pathChecked(words[1], words[2], singleComponent: true) { return failure }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 8192, words[4]) { return failure }
+      guard unsafe words[3] & ~3 == 0 else { return Self.error(1) }
+      if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeRename:
       // Both directories are proved before user memory: Delete on the
       // source, Create on the destination.
-      if let failure = preflightResult(words[0], Self.nodeKind, 8192, words[7]) { return failure }
-      if let failure = preflightResult(words[3], Self.nodeKind, 4096, words[7]) { return failure }
-      guard words[6] & ~3 == 0 else { return Self.error(1) }
-      if let failure = pathChecked(words[1], words[2], singleComponent: true) { return failure }
-      if let failure = pathChecked(words[4], words[5], singleComponent: true) { return failure }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 8192, words[7]) { return failure }
+      if let failure = unsafe preflightResult(words[3], Self.nodeKind, 4096, words[7]) { return failure }
+      guard unsafe words[6] & ~3 == 0 else { return Self.error(1) }
+      if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
+      if let failure = unsafe pathChecked(words[4], words[5], singleComponent: true) { return failure }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeInfo, TarwinCall.nodeDisplayPath:
-      if let failure = preflightResult(words[0], Self.nodeKind, 256, words[3]) { return failure }
-      guard words[2] <= UInt64(UInt32.max), words[2] == 0 || context.spanInRange(words[1], words[2])
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 256, words[3]) { return failure }
+      guard unsafe words[2] <= UInt64(UInt32.max), unsafe words[2] == 0 || context.spanInRange(words[1], words[2])
       else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeSetAttributes:
       // SetProperty | Write, per spec.
-      if let failure = preflightResult(words[0], Self.nodeKind, 1024 + 8, words[2]) {
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 1024 + 8, words[2]) {
         return failure
       }
-      guard context.spanInRange(words[1], 32) else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      guard unsafe context.spanInRange(words[1], 32) else { return Self.error(1) }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.sharedContainerOpen:
       // The id buffer names the container; the entitlement check is the
       // boundary's because it depends on the caller's entitlement set. A zero
       // handle with a zero kind preflights the completion port only.
-      if let failure = preflightResult(0, 0, 0, words[3]) { return failure }
-      guard words[1] <= 4096, words[1] == 0 || context.spanInRange(words[0], words[1])
+      if let failure = unsafe preflightResult(0, 0, 0, words[3]) { return failure }
+      guard unsafe words[1] <= 4096, unsafe words[1] == 0 || context.spanInRange(words[0], words[1])
       else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.fileOpen:
       // OpenMode bits 0-5; rights derive from the mode: Read mode needs Read,
       // Write/Append/Truncate need Write.
-      guard words[1] & ~0x3F == 0 else { return Self.error(1) }
+      guard unsafe words[1] & ~0x3F == 0 else { return Self.error(1) }
       var need: UInt64 = 0
-      if words[1] & 1 != 0 { need |= 4 }
-      if words[1] & 0xE != 0 { need |= 8 }
-      if let failure = preflightResult(words[0], Self.nodeKind, need, words[2]) { return failure }
-      return Self.map(context.forward(number: number, words: words))
+      if unsafe words[1] & 1 != 0 { need |= 4 }
+      if unsafe words[1] & 0xE != 0 { need |= 8 }
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, need, words[2]) { return failure }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeWatch:
       // WatchMask bits 0-4 and 8. Whether Recursive's Traverse or the
       // Enumerate/Read requirement applies is type-dependent and so the
       // boundary's; the object type is still proved here.
-      guard words[1] & ~0x11F == 0 else { return Self.error(1) }
-      if let failure = preflightResult(words[0], Self.nodeKind, 0, 0) { return failure }
-      let (outcome, handle) = context.watch(node: words[0], mask: words[1])
+      guard unsafe words[1] & ~0x11F == 0 else { return Self.error(1) }
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 0, 0) { return failure }
+      let (outcome, handle) = unsafe context.watch(node: words[0], mask: words[1])
       if let outcome { return Self.map(outcome) }
       return CallResult(first: handle)
     default:
       // Watch.read: synchronous non-blocking drain into validated memory.
-      if let failure = preflightResult(words[0], Self.watchKind, 4, 0) { return failure }
-      guard words[2] <= UInt64(UInt32.max), words[2] == 0 || context.spanInRange(words[1], words[2])
+      if let failure = unsafe preflightResult(words[0], Self.watchKind, 4, 0) { return failure }
+      guard unsafe words[2] <= UInt64(UInt32.max), unsafe words[2] == 0 || context.spanInRange(words[1], words[2])
       else { return Self.error(1) }
-      let (outcome, size) = context.watchRead(watch: words[0], out: words[1], outBytes: words[2])
+      let (outcome, size) = unsafe context.watchRead(watch: words[0], out: words[1], outBytes: words[2])
       if let outcome { return Self.map(outcome) }
       return CallResult(first: size)
     }

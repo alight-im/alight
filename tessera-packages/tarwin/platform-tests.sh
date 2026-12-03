@@ -48,6 +48,7 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
             module=$(basename "$src")
             "$bin/swiftc" -target "$target" -enable-experimental-feature Embedded \
                 -enable-experimental-feature Extern -enable-experimental-feature Volatile \
+                -enable-experimental-feature RawLayout \
                 -no-allocations -wmo -Osize -parse-as-library -module-name "$module" \
                 -I "$modules" -emit-object -o "$dest/$module.o" "$src"/*.swift
         done

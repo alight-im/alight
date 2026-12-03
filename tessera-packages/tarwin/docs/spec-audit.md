@@ -173,7 +173,9 @@ The goals are measured by section 34.2; see §34.
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
   `tarwin-arch-aarch64`, `tarwin-arch-x64`, `tarwin-arch-rv64` and
   `tarwin-time` are each held to the same rule by
-  their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
+  their own `tests/check-kernel-profile.sh`, as are `tarwin-sync`,
+  `tarwin-object` and `tarwin-syscall` (decisions SY-019, SY-020, OC-003,
+  EX-131). To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
@@ -215,6 +217,10 @@ The goals are measured by section 34.2; see §34.
   to 5 the same way, compiled with strict memory safety (decision SY-019).
   `tarwin-object/tests/check-kernel-profile.sh` does the same for
   `TarwinObject` (decision OC-003).
+  `TarwinSyncObjects` is held by the `tarwin-sync` script (decision SY-020),
+  and `tarwin-syscall/tests/check-kernel-profile.sh` holds `TarwinABI`,
+  `TarwinSyscall` and the three provider modules (decision EX-131); its
+  `channel-calls` and `first-entry` packages are not yet run through it.
   To do: the other kernel packages declare no contexts yet and are not yet
   run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
@@ -312,6 +318,10 @@ The goals are measured by section 34.2; see §34.
   sibling queues of every multithreaded core of a leaking model from the
   firmware topology and the hardening decision, and settles one core per
   scheduler operation (TS-102).
+- §8.3 kernel stack: the run queue is initialized and borrowed in place
+  (TS-107); `tarwin-sched/tests/bootstrap-stack.sh` holds every function
+  of the module to a 4 KiB static frame on the three ISAs. It measures
+  frames, not the depth of a call chain.
 - Gaps: §12.11 targets are unmeasured (no target run). The boot path does
   not call `SchedulerCoreTopology.build` yet: it has to pass the required
   `coreScheduling` mitigation
@@ -381,6 +391,10 @@ The goals are measured by section 34.2; see §34.
   A queued blocking call raises the server that received it to the caller's
   class (§12.2 rule 3) through
   `tarwin-ipc/Sources/TarwinIPCChannels/QueuedServiceWaits.swift` (IP-050).
+  §16.4.4 round trip: `tarwin-ipc/tests/TarwinIPCTests/DirectSwitchBenchmarkTests.swift`
+  times it on the host through the production scheduler boundary and, apart
+  from that, the IPC state machine alone (IP-052). Gap: no measurement on a
+  reference device.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
 
 ### §17 Time and timers — Mechanism

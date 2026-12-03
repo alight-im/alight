@@ -29,10 +29,12 @@ public struct ProcessControlCalls<C: ProcessControlContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard argumentCount(for: number) != nil else { return Self.error(10) }
     guard words.count == 1 else { return Self.error(1) }
-    let lookup = context.withProcess(named: words[0], need: TarwinRights.manage) {
+    let lookup = unsafe context.withProcess(named: words[0], need: TarwinRights.manage) {
       process, tree, stop in
       switch number {
       case TarwinCall.processKill:

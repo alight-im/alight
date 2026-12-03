@@ -48,22 +48,26 @@ public struct EventCalls<C: EventNamespace>: CallProvider {
     }
     return CallResult(status: syscallStatus(code, 1))
   }
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number) else {
       return CallResult(status: syscallStatus(10, 1))
     }
     guard words.count == Int(count) else { return Self.result(.invalidMask) }
     if number == TarwinCall.objectSignal {
-      guard let set = UInt32(exactly: words[1]), let clear = UInt32(exactly: words[2]) else {
+      guard let set = unsafe UInt32(exactly: words[1]), let clear = unsafe UInt32(exactly: words[2]) else {
         return Self.result(.invalidMask)
       }
-      let name = words[0]
-      return context.withEvent(named: name) { record, table, notify in
-        Self.result(record.signal(name: name, set: set, clear: clear, in: table, notify: notify))
+      let name = unsafe words[0]
+      return unsafe context.withEvent(named: name) { record, table, notify in
+        unsafe Self.result(record.signal(name: name, set: set, clear: clear, in: table, notify: notify))
       }
     }
     let pair = number == TarwinCall.eventPairCreate
-    guard let initial = UInt32(exactly: pair ? 0 : words[0]),
+    guard let initial = unsafe UInt32(exactly: pair ? 0 : words[0]),
       initial & ~EventEndpoints.writableSignals == 0
     else { return Self.result(.invalidMask) }
     return context.withNewEvent(pair: pair) { record, table in

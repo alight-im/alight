@@ -44,27 +44,31 @@ public struct SystemInfoCalls<C: SystemInfoContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1), detail: detail)
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.systemInfo else { return Self.error(10) }
-    guard words.count == 4, let topic = UInt32(exactly: words[0]), topic <= 5,
-      let version = UInt32(exactly: words[1]), version == 1
+    guard words.count == 4, let topic = unsafe UInt32(exactly: words[0]), topic <= 5,
+      let version = unsafe UInt32(exactly: words[1]), version == 1
     else { return Self.error(1) }
     let required = systemInfoTopicSize(topic)
-    let address = words[2], available = words[3]
+    let address = unsafe words[2], available = unsafe words[3]
     guard userBufferInRange(
       address, min(available, required), context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     var storage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
       UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     return withUnsafeMutableBytes(of: &storage) { raw in
-      let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(required)])
-      context.copyInfo(topic: topic, version: version, into: scratch)
+      let scratch = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(required)])
+      unsafe context.copyInfo(topic: topic, version: version, into: scratch)
       guard available >= required else {
         // Report the required size without writing: a partial struct is
         // meaningless to versioned readers.
         return Self.error(7, detail: required)
       }
-      guard context.writeBytes(to: address, from: UnsafeRawBufferPointer(scratch)) else {
+      guard unsafe context.writeBytes(to: address, from: UnsafeRawBufferPointer(scratch)) else {
         return Self.error(1)
       }
       return CallResult(first: required)

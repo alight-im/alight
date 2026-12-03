@@ -17,10 +17,12 @@ public struct ProcessExitCalls<C: ExitingProcessContext>: CallProvider {
   public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     false
   }
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.processExit else { return CallResult(status: syscallStatus(10, 1)) }
     guard words.count == 1 else { return CallResult(status: syscallStatus(1, 1)) }
-    let cause = TaskExit(.exited, code: Int64(bitPattern: words[0]))
+    let cause = unsafe TaskExit(.exited, code: Int64(bitPattern: words[0]))
     let stopping = context.withExitingCaller { process, tree, stop in
       process.exit != nil || process.requestExit(cause, tree: tree, stop: stop)
     }

@@ -14,9 +14,13 @@ public struct TimeCalls<C: TimeCallClock>: CallProvider {
     number == TarwinCall.timeRead ? 1 : nil
   }
   public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.timeRead else { return CallResult(status: syscallStatus(10, 1)) }
-    guard words.count == 1, let selector = UInt32(exactly: words[0]), selector <= 4 else {
+    guard words.count == 1, let selector = unsafe UInt32(exactly: words[0]), selector <= 4 else {
       return CallResult(status: syscallStatus(1, 1))
     }
     guard let value = clock.read(clock: selector) else {
@@ -67,17 +71,21 @@ public struct TimeDetailsCalls<C: TimeDetailsSource>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     switch number {
     case TarwinCall.timeResolution:
-      guard words.count == 1, let selector = UInt32(exactly: words[0]), selector <= 4 else {
+      guard words.count == 1, let selector = unsafe UInt32(exactly: words[0]), selector <= 4 else {
         return Self.error(1)
       }
       guard let value = context.resolution(clock: selector) else { return Self.error(23) }
       return CallResult(first: value)
     case TarwinCall.timeRealtimeDetails:
       guard words.count == 1 else { return Self.error(1) }
-      let address = words[0]
+      let address = unsafe words[0]
       guard userBufferInRange(
         address, 32, context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
@@ -91,7 +99,7 @@ public struct TimeDetailsCalls<C: TimeDetailsSource>: CallProvider {
       put64(16, state.lastSet)
       put64(24, state.errorBound)
       let copied = withUnsafeBytes(of: &wire) { raw in
-        context.writeBytes(to: address, from: raw)
+        unsafe context.writeBytes(to: address, from: raw)
       }
       guard copied else { return Self.error(1) }
       return CallResult()

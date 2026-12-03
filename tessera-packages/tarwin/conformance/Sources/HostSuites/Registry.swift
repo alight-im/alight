@@ -576,6 +576,13 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-allocator-guest", suite: "memory",
+    path: "conformance/check-allocator-guest.sh",
+    relatedCases: [
+      "allocator.type-isolation", "allocator.zero-tag-quarantine", "allocator.failure",
+    ],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
     additionalSuites: ["hypervisor"], requirements: [.qemu]),

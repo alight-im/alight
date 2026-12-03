@@ -360,6 +360,12 @@ public final class NetPump {
     return id
   }
 
+  /// Connections the table holds, in any state.
+  public var connectionCount: Int { table.count }
+
+  /// The multipath session a connection is a subflow of.
+  public func session(of id: UInt64) -> UInt64? { connectionSession[id]?.session }
+
   /// Remove and discard a connection: pacing state and timer die with it.
   public func remove(_ id: UInt64) {
     if let binding = connectionSession[id] {
@@ -1358,11 +1364,15 @@ public final class NetPump {
   /// An automatically attached MP_JOIN remains internal to its session.
   /// `initialForPath`, when supplied, chooses an ISS for the exact tuple;
   /// otherwise `initial` supplies the caller's unpredictable ISS.
+  /// `canPromoteListener` is asked with the pump listener id a completed
+  /// handshake belongs to: false leaves the handshake unfinished, so the
+  /// owner of the accept queue can bound it per listener.
   @discardableResult
   public func inputListening(
     _ segment: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
+    canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool
   ) -> Bool {
     // Token uniqueness queries hit the independently class-boxed multiset:
@@ -1377,7 +1387,8 @@ public final class NetPump {
       let nextListener = listenerNext[id]
       let result = box.listener.input(
         segment, path: path, interface: interface, epoch: epoch, at: now,
-        permit: permit, initial: { initialForPath?(path) ?? initial() }, canPromote: canPromote,
+        permit: permit, initial: { initialForPath?(path) ?? initial() },
+        canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
         emit: { p, bytes in
           self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
         },
@@ -2292,6 +2303,7 @@ public final class NetPump {
     interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
+    canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool,
     icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
@@ -2310,7 +2322,7 @@ public final class NetPump {
       _ = inputWire(
         frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
         permit: permit, initial: initial, initialForPath: initialForPath,
-        canPromote: canPromote, accept: accept,
+        canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
         datagramPermit: datagramPermit, publish: publish, looped: true,
         icmp6ErrorSource: icmp6ErrorSource)
       count += 1
@@ -2537,6 +2549,7 @@ public final class NetPump {
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
+    canPromoteListener: ((UInt64) -> Bool)? = nil,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false,
     icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil
@@ -2615,7 +2628,7 @@ public final class NetPump {
       let listening = inputListening(
         segment, path: path, interface: UInt64(interface), epoch: epoch, at: now,
         permit: permit, initial: initial, initialForPath: initialForPath,
-        canPromote: canPromote, accept: accept,
+        canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
         publish: publish)
       if listening { return .listener }
       // No connection, no listener: RFC 793 §3.4 reset, paced like all

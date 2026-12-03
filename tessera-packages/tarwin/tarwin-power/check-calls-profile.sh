@@ -13,7 +13,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     name=$1
     shift
     nice -n 10 "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \
-      -enable-experimental-feature Embedded -no-allocations -parse-as-library -emit-module \
+      -enable-experimental-feature Embedded -enable-experimental-feature RawLayout \
+      -no-allocations -parse-as-library -emit-module \
       -module-name "$name" "$@" -emit-module-path "$out/$target/$name.swiftmodule"
   }
   module TarwinTime "$here/../tarwin-time/Sources/TarwinTime"/*.swift

@@ -70,32 +70,34 @@ public struct MemoryObjectCalls<C: MemoryObjectContext>: CallProvider {
     }
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let page = context.memoryPageSize
     switch number {
     case TarwinCall.memoryCreate:
       guard words.count == 2 else { return Self.error(1) }
-      let options = words[1]
-      guard words[0] != 0, words[0] % page == 0, options & ~0x1f == 0 else { return Self.error(1) }
-      return Self.result(context.memoryCreate(size: words[0], options: UInt32(options)))
+      let options = unsafe words[1]
+      guard unsafe words[0] != 0, unsafe words[0] % page == 0, options & ~0x1f == 0 else { return Self.error(1) }
+      return unsafe Self.result(context.memoryCreate(size: words[0], options: UInt32(options)))
     case TarwinCall.memoryResize:
-      guard words.count == 2, words[1] % page == 0 else { return Self.error(1) }
-      return Self.result(context.memoryResize(memory: words[0], size: words[1]))
+      guard words.count == 2, unsafe words[1] % page == 0 else { return Self.error(1) }
+      return unsafe Self.result(context.memoryResize(memory: words[0], size: words[1]))
     case TarwinCall.memorySlice:
-      guard words.count == 4, words[1] % page == 0, words[2] % page == 0, words[3] & ~1 == 0
+      guard words.count == 4, unsafe words[1] % page == 0, unsafe words[2] % page == 0, unsafe words[3] & ~1 == 0
       else { return Self.error(1) }
-      return Self.result(context.memorySlice(
+      return unsafe Self.result(context.memorySlice(
         parent: words[0], offset: words[1], length: words[2], options: UInt32(words[3])))
     case TarwinCall.memoryRead:
       guard words.count == 4,
-        userBufferInRange(words[2], words[3], context.userRange.lowerBound, context.userRange.upperBound)
+        unsafe userBufferInRange(words[2], words[3], context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
-      return Self.result(context.memoryRead(memory: words[0], offset: words[1], into: words[2], count: words[3]))
+      return unsafe Self.result(context.memoryRead(memory: words[0], offset: words[1], into: words[2], count: words[3]))
     case TarwinCall.memoryWrite:
       guard words.count == 4,
-        userBufferInRange(words[2], words[3], context.userRange.lowerBound, context.userRange.upperBound)
+        unsafe userBufferInRange(words[2], words[3], context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
-      return Self.result(context.memoryWrite(memory: words[0], offset: words[1], from: words[2], count: words[3]))
+      return unsafe Self.result(context.memoryWrite(memory: words[0], offset: words[1], from: words[2], count: words[3]))
     default: return Self.error(10)
     }
   }

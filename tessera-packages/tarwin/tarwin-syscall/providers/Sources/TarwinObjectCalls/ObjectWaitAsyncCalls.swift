@@ -49,13 +49,17 @@ public struct ObjectWaitAsyncCalls<C: ObjectWaitAsyncContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.objectWaitAsync else { return Self.error(10) }
     guard words.count == 5 else { return Self.error(1) }
-    guard let signals = UInt32(exactly: words[1]), signals != 0,
-      let option = UInt8(exactly: words[2]), let mode = SignalWaitMode(rawValue: option)
+    guard let signals = unsafe UInt32(exactly: words[1]), signals != 0,
+      let option = unsafe UInt8(exactly: words[2]), let mode = SignalWaitMode(rawValue: option)
     else { return Self.error(1) }
-    switch context.armObjectWait(
+    switch unsafe context.armObjectWait(
       source: words[0], signals: signals, mode: mode, port: words[3], key: words[4])
     {
     case .armed: return CallResult()

@@ -58,18 +58,26 @@ public struct ObjectPropertyCalls<C: ObjectPropertyContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1), detail: detail)
   }
 
+  // Invariant: The dispatcher's `words` buffer is handed on unchanged; nothing
+  // is read through it here.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number), words.count == Int(count) else {
       return Self.error(argumentCount(for: number) == nil ? 10 : 1)
     }
-    if number == TarwinCall.objectSetName { return setName(words) }
-    return info(words)
+    if number == TarwinCall.objectSetName { return unsafe setName(words) }
+    return unsafe info(words)
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. An object header comes from
+  // a pinned handle, a held grant or a fresh mint and is alive for the whole
+  // use. Buffers are kernel scratch, sliced only inside the size they were made
+  // with; a user address is never turned into a pointer and goes to the
+  // context's fault-recoverable copy.
   private mutating func setName(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    let name = words[0]
-    let address = words[1]
-    let count = words[2]
+    let name = unsafe words[0]
+    let address = unsafe words[1]
+    let count = unsafe words[2]
     guard count <= 64,
       userBufferInRange(address, count, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
@@ -86,14 +94,14 @@ public struct ObjectPropertyCalls<C: ObjectPropertyContext>: CallProvider {
       }
     }
     let valid = withUnsafeMutableBytes(of: &storage) { raw -> Bool in
-      let exact = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(count)])
-      guard count == 0 || context.readBytes(from: address, into: exact) else { return false }
-      return validUTF8(UnsafeRawBufferPointer(exact))
+      let exact = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(count)])
+      guard unsafe count == 0 || context.readBytes(from: address, into: exact) else { return false }
+      return unsafe validUTF8(UnsafeRawBufferPointer(exact))
     }
     guard valid else { return Self.error(1) }
-    let lookup: ObjectLookup<Void> = context.withObject(named: name, need: TarwinRights.setProperty) { object in
+    let lookup: ObjectLookup<Void> = unsafe context.withObject(named: name, need: TarwinRights.setProperty) { object in
       withUnsafeBytes(of: storage) { raw in
-        object.pointee.setDiagnosticName(UnsafeRawBufferPointer(rebasing: raw[..<Int(count)]))
+        unsafe object.pointee.setDiagnosticName(UnsafeRawBufferPointer(rebasing: raw[..<Int(count)]))
       }
     }
     switch lookup {
@@ -104,13 +112,17 @@ public struct ObjectPropertyCalls<C: ObjectPropertyContext>: CallProvider {
     }
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   private mutating func info(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    let name = words[0]
-    guard let topic = UInt32(exactly: words[1]), let version = UInt32(exactly: words[2]) else {
+    let name = unsafe words[0]
+    guard let topic = unsafe UInt32(exactly: words[1]), let version = unsafe UInt32(exactly: words[2]) else {
       return Self.error(1)
     }
-    let address = words[3]
-    let count = words[4]
+    let address = unsafe words[3]
+    let count = unsafe words[4]
     guard userBufferInRange(address, count, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     let lookup = context.objectInfo(
