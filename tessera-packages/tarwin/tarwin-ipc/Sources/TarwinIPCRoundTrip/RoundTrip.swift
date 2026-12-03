@@ -4,7 +4,7 @@
 /// `ipc.unix-socket` and `ipc.futex` budgets; `linux/ping-pong.c` beside the
 /// package is the `linux` system of each and measures the same way.
 ///
-/// The workload is written against the three system calls and a clock and
+/// The workload is written against three system calls and a clock and
 /// nothing else, so the same loops run over LibTessera on a device and over
 /// the kernel's service context in the tests.
 public protocol RoundTripKernel: ~Copyable {
@@ -18,10 +18,24 @@ public protocol RoundTripKernel: ~Copyable {
   /// a request (the peer closed).
   mutating func receive(request: UnsafeMutableRawBufferPointer)
     -> (transaction: UInt64, bytes: Int)?
-  /// `Service.reply`.
-  mutating func reply(transaction: UInt64, response: UnsafeRawBufferPointer) -> Bool
+  /// `Service.reply` in its waiting form: answer `transaction` with the
+  /// first `responseBytes` of `message`, then take the next request into
+  /// `message`, in one system call.
+  mutating func replyAndReceive(
+    transaction: UInt64, message: UnsafeMutableRawBufferPointer, responseBytes: Int
+  ) -> RoundTripNext
   /// The Monotonic clock, in nanoseconds.
   mutating func now() -> UInt64
+}
+
+/// How a server's reply-and-wait ended.
+public enum RoundTripNext {
+  /// The reply was accepted and the next request is in the buffer.
+  case request(transaction: UInt64, bytes: Int)
+  /// The reply was accepted; the wait ended without a request.
+  case replied
+  /// Nothing was replied.
+  case failed
 }
 
 /// The message both systems exchange: 64 bytes each way, the size section
@@ -63,13 +77,23 @@ public enum RoundTripServer {
   ) -> UInt64 {
     precondition(scratch.count >= RoundTripMessage.byteCount)
     var served: UInt64 = 0
-    while let request = kernel.receive(request: scratch) {
-      guard request.bytes == RoundTripMessage.byteCount else { break }
+    guard var request = kernel.receive(request: scratch) else { return 0 }
+    while request.bytes == RoundTripMessage.byteCount {
       RoundTripMessage.answer(scratch)
-      let reply = UnsafeRawBufferPointer(
-        start: scratch.baseAddress, count: RoundTripMessage.byteCount)
-      guard kernel.reply(transaction: request.transaction, response: reply) else { break }
-      served &+= 1
+      // One system call a request: the reply and the wait for the next.
+      switch kernel.replyAndReceive(
+        transaction: request.transaction, message: scratch,
+        responseBytes: RoundTripMessage.byteCount)
+      {
+      case .failed: return served
+      case .request(let transaction, let bytes):
+        served &+= 1
+        request = (transaction, bytes)
+      case .replied:
+        served &+= 1
+        guard let next = kernel.receive(request: scratch) else { return served }
+        request = next
+      }
     }
     return served
   }

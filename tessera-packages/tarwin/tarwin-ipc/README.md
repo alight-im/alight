@@ -523,12 +523,23 @@ Figures from a development host are not gate results: section 34.2 measures
 on the reference devices.
 
 `kernel/Tests/TarwinIPCKernelTests/RoundTripWorkloadTests.swift` runs the
-workload through the kernel's service context. It shows what the workload's
-server costs today: `Service.reply` and `Service.receive` are two system
-calls, so after a reply switches back to the caller the server still has to
-run once more to wait again. A server that outranks its client does so before
-the next call and every call switches directly (four switches a round trip);
-a server that does not is found not waiting, and the call takes the queued
-path. Removing that needs one system call that replies and waits, which
-touches the call numbers (`tarwin-syscall`), the scheduler boundary
-(`tarwin-sched`) and LibTessera.
+workload through the kernel's service context. The workload's server answers
+and waits in one system call: `Service.reply` in its waiting form (decision
+IP-082; `ServiceReplyWait` in `Sources/TarwinIPCObservers/ServiceCalls.swift`
+builds its words), which replies, then returns the next request in the buffers
+the reply left from.
+
+Below the call, `DirectSwitchCPU.replyAndWait`
+(`Sources/TarwinIPCChannels/DirectSwitch.swift`) is the scheduler operation
+that publishes the reply, switches to the caller and leaves the server parked
+as a receiver in one step; `ServiceWaiters.adopt` then registers it, so the
+next call switches straight to a server that never ran in between (two
+switches a round trip, whatever the two threads' classes).
+`tests/TarwinIPCTests/ServiceWaiterTests.swift` shows that over the test
+scheduler. `TarwinSched.BootstrapCPU` does not have the operation yet and
+gets the default, which replies and leaves the server schedulable: there the
+one system call replies and then receives, saving a kernel entry per request
+but not the server's extra run, so a server that does not outrank its client
+is still found not waiting and that call takes the queued path. Closing this
+needs `BootstrapCPU.replyAndWait` in `tarwin-sched`; nothing else here
+changes when it arrives.

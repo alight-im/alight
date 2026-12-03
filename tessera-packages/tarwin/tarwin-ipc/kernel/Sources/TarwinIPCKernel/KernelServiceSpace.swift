@@ -64,9 +64,40 @@ public enum KernelServiceStart: Equatable {
   case failed(code: UInt32)
 }
 
+/// Where a thread that replies and waits takes its next request
+/// (`KernelServiceSpace.reply`): the buffers `receive` is given.
+@safe public struct KernelServiceWait {
+  var bytes: UnsafeMutableRawBufferPointer
+  var names: UnsafeMutableBufferPointer<UInt64>
+  var size: UnsafeMutablePointer<ChannelSize>
+  var areaBytes: UnsafeMutableRawBufferPointer?
+  var areaNames: UnsafeMutableBufferPointer<UInt64>?
+  var areaTransit: UnsafeMutableBufferPointer<ObjectGrant>?
+
+  // Invariant: The caller keeps every buffer pinned while the thread may be
+  // parked, as for `KernelServiceSpace.receive`.
+  public init(
+    bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>,
+    size: UnsafeMutablePointer<ChannelSize>,
+    areaBytes: UnsafeMutableRawBufferPointer? = nil,
+    areaNames: UnsafeMutableBufferPointer<UInt64>? = nil,
+    areaTransit: UnsafeMutableBufferPointer<ObjectGrant>? = nil
+  ) {
+    unsafe self.bytes = bytes
+    unsafe self.names = names
+    unsafe self.size = size
+    unsafe self.areaBytes = areaBytes
+    unsafe self.areaNames = areaNames
+    unsafe self.areaTransit = areaTransit
+  }
+}
+
 public enum KernelServiceReply: Equatable {
   /// The reply is in the caller's buffers and the CPU runs the caller again.
   case switched
+  /// As `switched`, and the replying thread is parked as a receiver of the
+  /// service, as after a `receive` that returned `.parked` (IP-082).
+  case switchedAndParked
   /// The reply is in the channel; wake `caller`, a thread blocked in
   /// Channel.call (0 when the call was asynchronous).
   case queued(caller: UInt64)
@@ -514,13 +545,22 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   /// channel, where the caller installs them itself (IP-065), and fails
   /// `.wouldBlock` when that end is full. Any other call is answered through
   /// the channel.
+  ///
+  /// With `wait`, the replying thread asks to be left waiting for its next
+  /// request on the end (IP-082) into the buffers `wait` names, as `receive`
+  /// would park it. It is, and the result is `.switchedAndParked`, when the
+  /// call was served on this CPU's donated context, nothing is queued for
+  /// the end, there is room to record the receiver and the scheduler parks
+  /// a replying server. Every other reply ends as it does without `wait`
+  /// and the thread calls `receive` itself.
   // Invariant: As for `receive`. `receiver`, when given, is a locked table
-  // distinct from `sender`.
+  // distinct from `sender`. The buffers of `wait` are pinned as `receive`
+  // requires of its own.
   @_semantics("tarwin.context.any")
   public func reply(
     endpoint: UnsafePointer<ObjectHeader>, pair: inout ChannelPair, transaction: UInt64,
     message: ServiceMessage, sender: inout HandleTable,
-    receiver: UnsafeMutablePointer<HandleTable>?,
+    receiver: UnsafeMutablePointer<HandleTable>?, wait: KernelServiceWait? = nil,
     cpu: inout CPU, on index: UInt32, now: UInt64,
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
@@ -533,13 +573,34 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
         endpoint: endpoint.pointee.koid, pair: pair, end: end)
     else { return .notFound }
     if locals[Int(index)].active.contains(service: service, transaction: transaction) {
+      // The area a parked server takes its next request in, decided before
+      // the reply: nothing may fail once the caller has its answer.
+      var area: ServiceArea? = nil
+      if let wait = wait,
+        unsafe locals[Int(index)].waiters.canAdopt(
+          service: service, pair: pair, parking: tables.pointee.parking, on: index)
+      {
+        unsafe area = ServiceArea(
+          bytes: .init(rebasing: (wait.areaBytes ?? wait.bytes).prefix(min(128, wait.bytes.count))),
+          names: .init(rebasing: (wait.areaNames ?? wait.names).prefix(min(4, wait.names.count))),
+          size: wait.size, table: sender,
+          transit: wait.areaTransit.map {
+            unsafe .init(start: $0.baseAddress, count: min(min($0.count, 4), wait.names.count))
+          })
+      }
+      var parked: CPU.Receiver? = nil
       let result = unsafe locals[Int(index)].active.reply(
         service: service, transaction: transaction, channel: &pair, now: now, cpu: &cpu,
-        message: message, sender: &sender, peer: receiver,
+        message: message, sender: &sender, peer: receiver, wait: area != nil, parked: &parked,
         invalidate: invalidate, retire: retire, notify: notify)
       switch result {
       case .replied:
         unsafe tables.pointee.serving.unpark(service: service.service, cpu: index)
+        if let parked, let area = area {
+          unsafe locals[Int(index)].waiters.adopt(
+            parked, service: service, into: area, parking: &tables.pointee.parking, on: index)
+          return .switchedAndParked
+        }
         return .switched
       case .notFound: return .notFound
       case .rejected: return .rejected
