@@ -107,7 +107,7 @@ extension TvmmNat {
 
   private func segmentFrame(
     key: NatStreamKey, sequence: UInt32, acknowledgment: UInt32, flags: UInt8, window: UInt16,
-    options: [UInt8] = [], payload: ArraySlice<UInt8> = []
+    options: [UInt8] = [], payload: ArraySlice<UInt8> = [], partial: Bool = false
   ) -> [UInt8] {
     var message: [UInt8] = []
     message.reserveCapacity(20 + options.count + payload.count)
@@ -121,17 +121,21 @@ extension TvmmNat {
     message.natPut32(0)
     message += options
     message += payload
-    return packet(
-      proto: 6, source: key.remote, destination: key.guest,
-      payload: sealed(message, proto: 6, source: key.remote, destination: key.guest, checksumAt: 16)[
-        ...])
+    let whole =
+      partial
+      ? unsealed(message, proto: 6, source: key.remote, destination: key.guest, checksumAt: 16)
+      : sealed(message, proto: 6, source: key.remote, destination: key.guest, checksumAt: 16)
+    return packet(proto: 6, source: key.remote, destination: key.guest, payload: whole[...])
   }
 
   /// Refuse a segment that belongs to no connection.
   private func refuse(
     _ key: NatStreamKey, sequence: UInt32, acknowledgment: UInt32, flags: UInt8, length: Int
   ) {
-    guard flags & Self.rst == 0 else { return }
+    // Nothing is answered in the guest's own name: a reset is sent from
+    // the far end of the refused connection, and the guest is no far end
+    // of its own link.
+    guard flags & Self.rst == 0, key.remote != configuration.guest else { return }
     if flags & Self.ack != 0 {
       queue(segmentFrame(key: key, sequence: acknowledgment, acknowledgment: 0, flags: Self.rst, window: 0))
     } else {
@@ -403,29 +407,38 @@ extension TvmmNat {
   // MARK: Segments to the guest
 
   /// The stream's next segment, in a frame of at most `maximumBytes`.
-  func segment(of stream: NatStream, maximumBytes: Int) -> [UInt8]? {
+  func segment(of stream: NatStream, offer: NetRxOffer) -> NetRxPacket? {
     let windowField = UInt16(stream.window >> Int(stream.shift))
     switch stream.state {
     case .connecting: return nil
     case .answering:
       guard !stream.answered else { return nil }
+      var options: [UInt8] = [2, 4]
+      options.natPut16(UInt16(configuration.mtu - 40))
+      if stream.scaled { options += [1, 3, 3, UInt8(stream.shift)] }
+      guard 54 + options.count <= offer.frameBytes else { return nil }
       stream.answered = true
       stream.sendNext = stream.initial &+ 1
       stream.sendHighest = stream.sendNext
       stream.told = min(NatStream.buffer, 0xffff)
-      var options: [UInt8] = [2, 4]
-      options.natPut16(UInt16(configuration.mtu - 40))
-      if stream.scaled { options += [1, 3, 3, UInt8(stream.shift)] }
       expect(stream)
       // The window of a SYN is never scaled.
-      return segmentFrame(
-        key: stream.key, sequence: stream.initial, acknowledgment: stream.next,
-        flags: Self.syn | Self.ack, window: UInt16(stream.told), options: options)
+      return NetRxPacket(
+        frame: segmentFrame(
+          key: stream.key, sequence: stream.initial, acknowledgment: stream.next,
+          flags: Self.syn | Self.ack, window: UInt16(stream.told), options: options))
     case .open:
+      // Without room for the headers nothing of this connection fits.
+      guard offer.frameBytes >= 54 else { return nil }
       let offset = stream.sent
+      var most = min(stream.segmentBytes, offer.frameBytes - 54)
+      // A reader that takes large packets and whole segments takes many
+      // segments as one packet, which it divides itself if it must.
+      if offer.checksum, most == stream.segmentBytes {
+        most = max(most, min(offer.largeBytes, NetSegmenter.largeLimit) - 54)
+      }
       let count = min(
-        stream.outgoing.count - offset, max(0, stream.guestWindow - offset), stream.segmentBytes,
-        maximumBytes - 54)
+        stream.outgoing.count - offset, max(0, stream.guestWindow - offset), most)
       var flags = Self.ack
       let sequence = stream.sendNext
       var payload: ArraySlice<UInt8> = []
@@ -446,9 +459,18 @@ extension TvmmNat {
       if stream.sendNext != sequence { expect(stream) }
       stream.acknowledge = false
       stream.told = stream.window
-      return segmentFrame(
+      let frame = segmentFrame(
         key: stream.key, sequence: sequence, acknowledgment: stream.next, flags: flags,
-        window: windowField, payload: payload)
+        window: windowField, payload: payload, partial: offer.checksum)
+      guard offer.checksum else { return NetRxPacket(frame: frame) }
+      guard count > stream.segmentBytes else {
+        return NetRxPacket(frame: frame, checksumStart: 34, checksumOffset: 16)
+      }
+      // Each segment the packet stands for has an identification of its own.
+      identification &+= UInt16((count - 1) / stream.segmentBytes)
+      return NetRxPacket(
+        frame: frame, checksumStart: 34, checksumOffset: 16, headerLength: 54,
+        segmentSize: UInt16(stream.segmentBytes))
     }
   }
 

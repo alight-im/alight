@@ -13,12 +13,12 @@ import Testing
 // it lets through. Every test drives the device as a driver does, through
 // the function's registers and split queues in guest memory.
 
-private let station: [UInt8] = [2, 0, 0x54, 0x45, 0x53, 1]
-private let peer: [UInt8] = [2, 0, 0x54, 0x45, 0x53, 0xfe]
+let netStation: [UInt8] = [2, 0, 0x54, 0x45, 0x53, 1]
+let netPeer: [UInt8] = [2, 0, 0x54, 0x45, 0x53, 0xfe]
 
 /// A driver for one virtio-net function: negotiation, queue placement,
 /// chains and kicks.
-private final class NetDriver {
+final class NetDriver {
   let host = NetPort()
   let device: VirtioNet
   let bridge: VirtioPCIBridge
@@ -38,9 +38,10 @@ private final class NetDriver {
 
   var controlQueue: Int { device.pairCount * 2 }
 
-  init(pairs: Int) throws {
+  init(pairs: Int, profile: VirtioNetProfile? = nil) throws {
     device = try #require(
-      VirtioNet(queueSize: 16, vectors: 8, profile: netProfile(pairs: pairs), host: host))
+      VirtioNet(
+        queueSize: 16, vectors: 8, profile: profile ?? netProfile(pairs: pairs), host: host))
     bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
     try #require(bridge.install(device.function, slot: 0))
     try #require(bridge.configWrite(offset: 16, width: 4, value: base))
@@ -169,12 +170,12 @@ private let routerAddress: [UInt8] = [10, 0, 2, 2]
 
 private func outbound(port: UInt16) -> [UInt8] {
   datagram(
-    to: peer, from: station, sourceAddress: guestAddress, destinationAddress: routerAddress,
+    to: netPeer, from: netStation, sourceAddress: guestAddress, destinationAddress: routerAddress,
     sourcePort: port, destinationPort: 53)
 }
-private func inbound(port: UInt16, to destination: [UInt8] = station, mark: UInt8 = 0) -> [UInt8] {
+private func inbound(port: UInt16, to destination: [UInt8] = netStation, mark: UInt8 = 0) -> [UInt8] {
   datagram(
-    to: destination, from: peer, sourceAddress: routerAddress, destinationAddress: guestAddress,
+    to: destination, from: netPeer, sourceAddress: routerAddress, destinationAddress: guestAddress,
     sourcePort: 53, destinationPort: port, mark: mark)
 }
 
@@ -210,7 +211,7 @@ private func inbound(port: UInt16, to destination: [UInt8] = station, mark: UInt
   #expect(driver.command(0, 0, [1]) == 1)
   #expect(driver.command(1, 0, [0, 0, 0, 0, 0, 0, 0, 0]) == 1)
   #expect(driver.command(1, 1, [2, 9, 9, 9, 9, 9]) == 1)
-  #expect(driver.device.mac == station && driver.device.activePairs == 1)
+  #expect(driver.device.mac == netStation && driver.device.activePairs == 1)
 
   // A driver that did not take the control queue has no such queue, and
   // without it no pair but the first.
@@ -341,12 +342,12 @@ private func inbound(port: UInt16, to destination: [UInt8] = station, mark: UInt
     return got
   }
 
-  #expect(reaches(station) && reaches(everyone))
+  #expect(reaches(netStation) && reaches(everyone))
   #expect(!reaches(other) && !reaches(group))
 
   // The address tables: unicast, then multicast.
   #expect(driver.command(1, 0, [1, 0, 0, 0] + other + [1, 0, 0, 0] + group) == 0)
-  #expect(reaches(other) && reaches(group) && reaches(station))
+  #expect(reaches(other) && reaches(group) && reaches(netStation))
   // A table that does not hold what it counts changes nothing.
   #expect(driver.command(1, 0, [2, 0, 0, 0] + other + [0, 0, 0, 0]) == 1)
   #expect(driver.command(1, 0, [0, 0, 0, 0]) == 1)
@@ -367,7 +368,7 @@ private func inbound(port: UInt16, to destination: [UInt8] = station, mark: UInt
   #expect(!reaches(everyone))
   #expect(driver.command(0, 5, [0]) == 0)
   #expect(driver.command(0, 4, [1]) == 0)
-  #expect(!reaches(station) && reaches(everyone))
+  #expect(!reaches(netStation) && reaches(everyone))
   #expect(driver.command(0, 4, [0]) == 0)
   #expect(driver.command(0, 0, [1]) == 0)
   #expect(reaches(other) && reaches(group))
@@ -390,7 +391,7 @@ private func inbound(port: UInt16, to destination: [UInt8] = station, mark: UInt
   // A group address is no station's.
   #expect(driver.command(1, 1, [3, 0x11, 0x22, 0x33, 0x44, 0x55]) == 1)
   #expect(driver.command(1, 1, Array(renamed.prefix(5))) == 1)
-  #expect(driver.device.mac == station)
+  #expect(driver.device.mac == netStation)
   #expect(driver.command(1, 1, renamed) == 0)
   #expect(driver.device.mac == renamed)
   for index in 0..<6 {
@@ -398,7 +399,7 @@ private func inbound(port: UInt16, to destination: [UInt8] = station, mark: UInt
   }
   // Frames for the new address arrive; those for the old no longer do.
   let buffer = driver.postReceive(0)
-  driver.host.incoming = [inbound(port: 1, to: station), inbound(port: 2, to: renamed)]
+  driver.host.incoming = [inbound(port: 1, to: netStation), inbound(port: 2, to: renamed)]
   driver.device.linkReady()
   #expect(driver.used(0) == 1)
   #expect(driver.frame(at: buffer, length: driver.usedLength(0, 0)) == inbound(port: 2, to: renamed))
@@ -428,7 +429,7 @@ private func inbound(port: UInt16, to destination: [UInt8] = station, mark: UInt
 
   // It filters as the first did, into the buffer posted before.
   host.incoming = [
-    inbound(port: 1, to: station), inbound(port: 2, to: [UInt8](repeating: 0xff, count: 6)),
+    inbound(port: 1, to: netStation), inbound(port: 2, to: [UInt8](repeating: 0xff, count: 6)),
     inbound(port: 3, to: group),
   ]
   device.linkReady()
@@ -468,14 +469,14 @@ private func controlTimerNanoseconds() -> UInt64 {
     let port = UInt16(truncatingIfNeeded: flow)
     let address: [UInt8] = [10, UInt8(flow >> 16), 2, 15]
     let sent = datagram(
-      to: peer, from: station, sourceAddress: address, destinationAddress: routerAddress,
+      to: netPeer, from: netStation, sourceAddress: address, destinationAddress: routerAddress,
       sourcePort: port, destinationPort: 53)
     let answer = datagram(
-      to: station, from: peer, sourceAddress: routerAddress, destinationAddress: address,
+      to: netStation, from: netPeer, sourceAddress: routerAddress, destinationAddress: address,
       sourcePort: 53, destinationPort: port)
     steering.sent(sent, pair: 1 + flow % 7)
     if steering.pair(for: answer, active: 8) == 1 + flow % 7 { steered += 1 }
-    if filter.accepts(answer, station: station) { accepted += 1 }
+    if filter.accepts(answer, station: netStation) { accepted += 1 }
     if (flow + 1) % 10_000 == 0 {
       let end = controlTimerNanoseconds()
       times.append(end - start)

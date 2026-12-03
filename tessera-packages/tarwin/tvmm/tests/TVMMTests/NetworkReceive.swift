@@ -1,0 +1,332 @@
+import Testing
+
+@testable import TVMM
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+// §24.3 virtio-net "with offloads", toward the guest (VM-057): checksums
+// left to the guest, TCP packets larger than a segment and packets spread
+// over several receive buffers. The device is driven as a driver does;
+// what it wrote is read back out of the guest's buffers and judged as a
+// guest's stack would judge it.
+
+private let checksumBit: UInt64 = 1 << 1
+private let largeBit: UInt64 = 1 << 7
+private let mergeBit: UInt64 = 1 << 15
+
+private func offloadProfile() -> VirtioNetProfile {
+  VirtioNetProfile(
+    mac: netStation, mtu: 1500, pairs: 1, checksum: true, tso4: true, tso6: true,
+    receiveChecksum: true, receiveTso4: true, mergeable: true)
+}
+
+private func onesSum(_ bytes: ArraySlice<UInt8>, _ initial: UInt32 = 0) -> UInt16 {
+  var total = UInt64(initial)
+  var index = bytes.startIndex
+  while index + 1 < bytes.endIndex {
+    total += UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
+    index += 2
+  }
+  if index < bytes.endIndex { total += UInt64(bytes[index]) << 8 }
+  while total >> 16 != 0 { total = total & 0xffff + total >> 16 }
+  return UInt16(total)
+}
+private func half(_ bytes: [UInt8], _ at: Int) -> Int { Int(bytes[at]) << 8 | Int(bytes[at + 1]) }
+private func word(_ bytes: [UInt8], _ at: Int) -> UInt32 {
+  UInt32(half(bytes, at)) << 16 | UInt32(half(bytes, at + 2))
+}
+
+/// A TCP/IPv4 packet from the link's far end to the guest, as a link that
+/// leaves the checksum to the guest gives it: the field holds the sum of
+/// the pseudo-header alone.
+private func stream(payload: [UInt8], segment: Int, sequence: UInt32 = 0xffff_fff0) -> NetRxPacket {
+  var frame = netStation + netPeer + [0x08, 0x00]
+  let length = 40 + payload.count
+  frame += [0x45, 0, UInt8(length >> 8), UInt8(length & 255), 0x12, 0x34, 0, 0, 64, 6, 0, 0]
+  frame += [10, 0, 2, 2, 10, 0, 2, 15]
+  let check = ~onesSum(frame[14..<34])
+  frame[24] = UInt8(check >> 8)
+  frame[25] = UInt8(check & 255)
+  frame += [0, 80, 0x9c, 0x40]
+  frame += (0..<4).map { UInt8(truncatingIfNeeded: sequence >> (24 - $0 * 8)) }
+  frame += [0, 0, 0, 1, 0x50, 0x19, 0xff, 0xff, 0, 0, 0, 0]
+  let pseudo = onesSum(frame[26..<34], UInt32(6 + 20 + payload.count))
+  frame[50] = UInt8(pseudo >> 8)
+  frame[51] = UInt8(pseudo & 255)
+  frame += payload
+  return NetRxPacket(
+    frame: frame, checksumStart: 34, checksumOffset: 16,
+    headerLength: payload.count > segment ? 54 : 0,
+    segmentSize: payload.count > segment ? UInt16(segment) : 0)
+}
+
+/// Whether a frame is a whole TCP/IPv4 segment a stack accepts: lengths
+/// that agree and both checksums right.
+private func sound(_ frame: [UInt8]) -> Bool {
+  guard frame.count >= 54, half(frame, 12) == 0x0800, half(frame, 16) == frame.count - 14,
+    onesSum(frame[14..<34]) == 0xffff
+  else { return false }
+  return onesSum(frame[34...], UInt32(half(frame, 26) + half(frame, 28) + half(frame, 30))
+    + UInt32(half(frame, 32) + 6 + frame.count - 34)) == 0xffff
+}
+
+private func payload(_ count: Int) -> [UInt8] {
+  (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 8) }
+}
+
+extension NetDriver {
+  /// The `index`th chain the device gave back on a queue: the descriptor
+  /// it began with.
+  fileprivate func usedHead(_ queue: Int, _ index: Int) -> Int {
+    Int(vword(host.bytes, 0x1000 + queue * 0x200 + 0x140 + 4 + (index % Int(size)) * 8, 4))
+  }
+
+  /// What the device put into the receive buffers it gave back from
+  /// `index` on, as a driver reads it: the header of each packet and the
+  /// packet, which with mergeable buffers lies in as many buffers as the
+  /// header says.
+  fileprivate func received(from index: Int, buffers: [UInt64], merged: Bool) -> [(header: [UInt8], frame: [UInt8])] {
+    var packets: [(header: [UInt8], frame: [UInt8])] = []
+    var at = index
+    while at < used(0) {
+      let first = Int(buffers[at])
+      let header = Array(host.bytes[first..<(first + 12)])
+      var frame = Array(host.bytes[(first + 12)..<(first + usedLength(0, at))])
+      let count = merged ? Int(header[10]) | Int(header[11]) << 8 : 1
+      for more in 1..<max(count, 1) where at + more < used(0) {
+        let next = Int(buffers[at + more])
+        frame += host.bytes[next..<(next + usedLength(0, at + more))]
+      }
+      packets.append((header, frame))
+      at += max(count, 1)
+    }
+    return packets
+  }
+
+  /// Post `count` single-descriptor receive buffers; where each is.
+  fileprivate func postBuffers(_ count: Int, bytes: Int, kick kicked: Bool = true) -> [UInt64] {
+    var buffers: [UInt64] = []
+    for _ in 0..<count {
+      let buffer = allocate(bytes)
+      post(0, [(buffer, bytes, true)])
+      buffers.append(buffer)
+    }
+    if kicked { kick(0) }
+    return buffers
+  }
+}
+
+private func sequenceOf(_ frame: [UInt8]) -> UInt32 { word(frame, 38) }
+
+/// The stream bytes plain segments carry, checked to follow one another.
+private func reassembled(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]? {
+  var bytes: [UInt8] = []
+  for frame in frames {
+    guard sound(frame), sequenceOf(frame) == sequence &+ UInt32(bytes.count) else { return nil }
+    bytes += frame[54...]
+  }
+  return bytes
+}
+
+@Test func virtioNetDriverThatTookNoOffloadReceivesWholeSegments() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start()
+  let buffers = driver.postBuffers(8, bytes: 1600)
+  let data = payload(5000)
+  // The sequence numbers wrap inside the packet.
+  driver.host.incomingPackets = [stream(payload: data, segment: 1460), stream(payload: [1, 2, 3], segment: 1460)]
+  driver.device.linkReady()
+
+  #expect(driver.host.offers.allSatisfy { !$0.checksum && $0.largeBytes == 0 })
+  let packets = driver.received(from: 0, buffers: buffers, merged: false)
+  #expect(packets.count == 5)
+  // Nothing is left to this guest: no header says so, every frame is whole.
+  #expect(packets.allSatisfy { $0.header[0] == 0 && $0.header[1] == 0 })
+  #expect(packets.allSatisfy { $0.frame.count <= 1514 })
+  #expect(reassembled(packets.prefix(4).map(\.frame), from: 0xffff_fff0) == data)
+  #expect(reassembled([packets[4].frame], from: 0xffff_fff0) == [1, 2, 3])
+  // The end of the data is said once, by the last segment.
+  #expect(packets.prefix(3).allSatisfy { $0.frame[47] & 0x09 == 0 } && packets[3].frame[47] & 0x09 == 0x09)
+  // Each segment is a packet of its own to whoever reassembles fragments.
+  #expect(Set(packets.prefix(4).map { half($0.frame, 18) }).count == 4)
+}
+
+@Test func virtioNetGivesALargePacketWholeAcrossMergeableBuffers() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit | largeBit | mergeBit)
+  let buffers = driver.postBuffers(12, bytes: 2048)
+  let large = stream(payload: payload(16_000), segment: 1460)
+  let small = stream(payload: payload(100), segment: 1460)
+  driver.host.incomingPackets = [large, small]
+  driver.device.linkReady()
+
+  #expect(driver.host.offers.allSatisfy { $0.checksum && $0.largeBytes >= large.frame.count })
+  let packets = driver.received(from: 0, buffers: buffers, merged: true)
+  try #require(packets.count == 2)
+  #expect(packets[0].frame == large.frame && packets[1].frame == small.frame)
+  // The buffers were taken in the order the driver gave them, each full
+  // before the next.
+  #expect((0..<driver.used(0)).map { driver.usedHead(0, $0) } == Array(0..<driver.used(0)))
+  #expect(driver.used(0) == (12 + large.frame.count + 2047) / 2048 + 1)
+
+  // What the header tells the guest's stack: finish the checksum from
+  // the TCP header on, and the packet is segments of this size.
+  let header = packets[0].header
+  #expect(header[0] & 1 == 1 && header[1] == 1)
+  let start = Int(header[6]) | Int(header[7]) << 8
+  let field = start + (Int(header[8]) | Int(header[9]) << 8)
+  let segment = Int(header[4]) | Int(header[5]) << 8
+  let headers = Int(header[2]) | Int(header[3]) << 8
+  #expect(segment == 1460 && headers == 54)
+  // A guest that finishes it as virtio says gets a checksum that holds.
+  var finished = packets[1].frame
+  let value = ~onesSum(finished[start...])
+  finished[field] = UInt8(value >> 8)
+  finished[field + 1] = UInt8(value & 255)
+  #expect(sound(finished))
+  #expect(packets[1].header[0] & 1 == 1 && packets[1].header[1] == 0)
+}
+
+@Test func virtioNetDividesALargePacketTheBuffersCannotHold() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit | largeBit | mergeBit)
+  // Room for three segments, not for the packet.
+  var buffers = driver.postBuffers(3, bytes: 1600)
+  let data = payload(8000)
+  driver.host.incomingPackets = [stream(payload: data, segment: 1460), stream(payload: [9], segment: 1460)]
+  driver.device.linkReady()
+  #expect(driver.used(0) == 3)
+  // The rest comes as the guest gives buffers, before what the link has next.
+  buffers += driver.postBuffers(2, bytes: 1600)
+  #expect(driver.used(0) == 5)
+  buffers += driver.postBuffers(4, bytes: 1600)
+  let packets = driver.received(from: 0, buffers: buffers, merged: true)
+  #expect(packets.count == 7)
+  #expect(packets.allSatisfy { $0.header[10] == 1 && $0.header[11] == 0 })
+  #expect(reassembled(packets.prefix(6).map(\.frame), from: 0xffff_fff0) == data)
+  #expect(packets[6].frame == stream(payload: [9], segment: 1460).frame)
+}
+
+@Test func virtioNetWaitsForBuffersWithAFrameLargerThanOne() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | mergeBit)
+  var buffers = driver.postBuffers(1, bytes: 256)
+  let frame = netStation + netPeer + [0x88, 0xb5] + payload(600)
+  driver.host.incoming = [frame, netStation + netPeer + [0x88, 0xb5, 1, 2, 3]]
+  driver.device.linkReady()
+  // Neither ring moves for a frame the buffers there are cannot hold.
+  #expect(driver.used(0) == 0)
+  buffers += driver.postBuffers(1, bytes: 256)
+  #expect(driver.used(0) == 0)
+  buffers += driver.postBuffers(2, bytes: 256)
+  let packets = driver.received(from: 0, buffers: buffers, merged: true)
+  #expect(packets.map(\.frame) == [frame, netStation + netPeer + [0x88, 0xb5, 1, 2, 3]])
+  #expect(packets[0].header[10] == 3 && packets[1].header[10] == 1)
+  #expect(driver.device.receivedFrames == [2])
+}
+
+@Test func virtioNetGivesALargePacketInOneBufferThatHoldsIt() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  // A driver without mergeable buffers posts buffers for the largest packet.
+  try driver.start(features: NetDriver.everything | checksumBit | largeBit)
+  let first = driver.allocate(20_000)
+  driver.post(0, [(first, 4096, true), (first + 4096, 15_904, true)])
+  let second = driver.allocate(1600)
+  driver.post(0, [(second, 1600, true)])
+  let third = driver.allocate(1600)
+  driver.post(0, [(third, 1600, true)])
+  driver.kick(0)
+  let large = stream(payload: payload(12_000), segment: 1000)
+  // The second does not fit the buffer that is next: it goes as segments.
+  let other = stream(payload: payload(1800), segment: 1000)
+  driver.host.incomingPackets = [large, other]
+  driver.device.linkReady()
+  let packets = driver.received(from: 0, buffers: [first, second, third], merged: false)
+  try #require(packets.count == 3)
+  #expect(packets[0].frame == large.frame && packets[0].header[1] == 1)
+  #expect(reassembled([packets[1].frame, packets[2].frame], from: 0xffff_fff0) == payload(1800))
+}
+
+@Test func virtioNetDropsWhatALinkMisdescribesAndKeepsTheQueue() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit | largeBit | mergeBit)
+  let buffers = driver.postBuffers(6, bytes: 2048)
+  let good = stream(payload: payload(3000), segment: 1460)
+  var notStream = good
+  notStream.frame[23] = 17
+  var shortHeaders = good
+  shortHeaders.headerLength = 40
+  var elsewhere = good
+  elsewhere.checksumStart = 20
+  var outside = stream(payload: payload(10), segment: 1460)
+  outside.checksumStart = 60
+  var noSize = good
+  noSize.segmentSize = 0
+  driver.host.incomingPackets = [notStream, shortHeaders, elsewhere, outside, noSize, good]
+  driver.device.linkReady()
+  let packets = driver.received(from: 0, buffers: buffers, merged: true)
+  #expect(packets.map(\.frame) == [good.frame])
+  #expect(driver.host.incomingPackets.isEmpty)
+}
+
+private func receiveTimerNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+/// §1.3/workspace scale rule: what a packet costs the receive path is its
+/// own bytes, whatever the device has received before, and a large packet
+/// costs less per byte than the segments it stands for.
+@Test func virtioNetReceiveCostDoesNotGrowWithReceivedPackets() throws {
+  func run(large: Bool, rounds: Int) throws -> (times: [UInt64], bytes: Int) {
+    let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+    try driver.start(
+      features: NetDriver.everything | mergeBit | (large ? checksumBit | largeBit : 0))
+    let packet = stream(payload: payload(14_600), segment: 1460)
+    var times: [UInt64] = []
+    var bytes = 0
+    var posted = 0
+    // The buffers are reused, as a driver's are.
+    let memory = (0..<12).map { _ in driver.allocate(2048) }
+    var start = receiveTimerNanoseconds()
+    for round in 0..<rounds {
+      for buffer in memory { driver.post(0, [(buffer, 2048, true)]) }
+      posted += memory.count
+      driver.host.incomingPackets = [packet]
+      driver.kick(0)
+      // Whatever was not needed stays posted; take it back by posting less.
+      let left = posted - driver.used(0)
+      try #require(left >= 0 && driver.host.incomingPackets.isEmpty)
+      bytes += packet.frame.count - 54
+      // Use up what is left so each round starts with the same queue.
+      if left > 0 {
+        driver.host.incoming = (0..<left).map { _ in netStation + netPeer + [0x88, 0xb5, 0] }
+        driver.device.linkReady()
+        try #require(driver.used(0) == posted)
+      }
+      if (round + 1) % 200 == 0 {
+        let end = receiveTimerNanoseconds()
+        times.append(end - start)
+        start = end
+      }
+    }
+    return (times, bytes)
+  }
+  let whole = try run(large: true, rounds: 2000)
+  let divided = try run(large: false, rounds: 2000)
+  let wholeBest = try #require(whole.times.min())
+  let dividedBest = try #require(divided.times.min())
+  print(
+    "virtio-net receive, 14600-byte packets: whole \(wholeBest / 200) ns each, as segments \(dividedBest / 200) ns each; batches \(whole.times)")
+  let samples = whole.times.dropFirst()
+  let half = samples.count / 2
+  let early = try #require(samples.prefix(half).min())
+  let late = try #require(samples.suffix(half).min())
+  #expect(late <= max(early * 2, 2_000_000))
+  #expect(wholeBest < dividedBest)
+}

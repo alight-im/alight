@@ -3,8 +3,10 @@ import PackageDescription
 
 // The memory package over each architecture: the user translation formats
 // of aarch64, x64 and rv64 for TarwinMM's live page table (Tarwin.md
-// sections 13.1 and 13.2), and the tagged kernel heap of section 14.3 over
-// aarch64's memory tagging. It is a package of its own because it joins
+// sections 13.1 and 13.2), the tagged kernel heap of section 14.3 over
+// aarch64's memory tagging, and the mapping changes behind the unmapped
+// guard pages of section 14.4 over each architecture's kernel tables
+// (`tests/LargeRangeProbe*/run.sh` run them on machines). It is a package of its own because it joins
 // TarwinMM, which depends on kcore alone, to the architecture packages. The
 // formats are plain encodings and are tested hosted; the heap binding is
 // freestanding kernel code. `check-embedded.sh` compiles everything for

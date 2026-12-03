@@ -340,6 +340,9 @@ final class NatLink: DeviceHost, NetHost {
   func receiveFrame(maximumBytes: Int) -> NetFrameAnswer {
     engine.receiveFrame(maximumBytes: maximumBytes).map { .frame($0) } ?? .wait
   }
+  func receivePacket(_ offer: NetRxOffer) -> NetPacketAnswer {
+    engine.receivePacket(offer).map { .packet($0) } ?? .wait
+  }
   func schedule(queue: Int, waiting: Bool) {
     // Waiting is for a frame: the engine says when it has one.
     guard !waiting else { return }
