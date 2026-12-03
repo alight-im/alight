@@ -44,6 +44,10 @@ final class Host: @unchecked Sendable {
   /// The scheduler's QoS of each thread slot and what was donated per fence.
   var qos: [UInt32]
   private(set) var donations: [UInt64: [UInt32]] = [:]
+  /// The group each donation named, and the group each thread slot
+  /// registered to handle completions for.
+  private(set) var donationGroups: [UInt64: UInt64] = [:]
+  private(set) var completionThreads: [Int: UInt64] = [:]
   /// The fence-signal trace events the kernel was handed, per fence.
   private(set) var signalEvents: [UInt64: [UInt64]] = [:]
   let threadCount: Int
@@ -214,6 +218,16 @@ final class Host: @unchecked Sendable {
     condition.lock()
     defer { condition.unlock() }
     return signalEvents.values.flatMap { $0 }.sorted()
+  }
+  func donatedGroup(_ koid: UInt64) -> UInt64? {
+    condition.lock()
+    defer { condition.unlock() }
+    return donationGroups[koid]
+  }
+  func completionGroup(thread: Int) -> UInt64? {
+    condition.lock()
+    defer { condition.unlock() }
+    return completionThreads[thread]
   }
   func donated(_ koid: UInt64) -> [UInt32] {
     condition.lock()
@@ -399,8 +413,24 @@ final class Host: @unchecked Sendable {
       return copy.storeUserWord(object.pointee.koid, to: address) ? .written(8) : .fault
     }
     var waitPriority: UInt32 { host.qos[threadSlot] }
-    func donate(fence koid: UInt64, priority: UInt32) {
-      host.record { $0.donations[koid, default: []].append(priority) }
+    func donate(fence koid: UInt64, group: UInt64, priority: UInt32) {
+      host.record {
+        $0.donations[koid, default: []].append(priority)
+        $0.donationGroups[koid] = group
+      }
+    }
+    func completionThread(group: UInt64, register: Bool) -> UInt32 {
+      var status: UInt32 = 0
+      host.record {
+        if !register {
+          $0.completionThreads[threadSlot] = nil
+        } else if let other = $0.completionThreads[threadSlot], other != group {
+          status = 22
+        } else {
+          $0.completionThreads[threadSlot] = group
+        }
+      }
+      return status
     }
     func fenceSignaled(fence koid: UInt64, value: UInt64) {
       host.record { $0.signalEvents[koid, default: []].append(value) }

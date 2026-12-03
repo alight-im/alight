@@ -77,8 +77,9 @@ struct KernelFenceMachine<M: FenceCallMachine>: FenceMachine {
       ticket, reason: .woken, change: { machine.schedule($0, deadline: .max) })
   }
 
-  func donate(fence koid: UInt64, priority: UInt32) {
-    machine.donate(fence: koid, priority: priority)
+  // Invariant: `space` is the pinned fence space; `index` is the pool's.
+  func donate(fence koid: UInt64, index: Int, priority: UInt32) {
+    machine.donate(fence: koid, group: unsafe space.pointee.group(of: index), priority: priority)
   }
 
   func signaled(fence koid: UInt64, value: UInt64) {
@@ -157,6 +158,7 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
     unsafe space.pointee.reclaim(machine: machine)
 
     var owner = -1
+    var group: UInt64 = 0
     let admitted = unsafe calls.resolve(slot, kind: TarwinKind.deviceSlot, need: TarwinRights.manage) {
       header in
       guard let index = unsafe space.pointee.owner(of: header),
@@ -168,6 +170,7 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
         return failure(22)
       }
       owner = index
+      group = lease.group
       return CallResult()
     }
     guard admitted.status == 0 else { return admitted }
@@ -203,7 +206,7 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
         // A revocation that ran since the slot was admitted closed it.
         return unsafe space.pointee.admits(owner: owner) ? failure(30) : failure(70)
       }
-      unsafe space.pointee.record(pin: pin, fence: index)
+      unsafe space.pointee.record(pin: pin, group: group, fence: index)
       unsafe header = fence
       return CallResult()
     }
@@ -221,6 +224,40 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
       if unsafe header.pointee.release() == .destroy { unsafe lifecycle.retire(header) }
       return result
     }
+  }
+
+  /// The calling thread starts (`register`) or stops handling completions
+  /// for the device behind a slot its process holds (Tarwin §22.4): while it
+  /// is registered, a wait on any fence made for that device lends it the
+  /// waiter's QoS. `slot` names the caller's `DeviceSlot` with `MANAGE`.
+  /// Returns: 2 the name is invalid, 3 it is of the wrong type, 4 the right
+  /// is missing or the slot is another process's, 22 the thread handles
+  /// another device's completions, 30 the device has no room for one more
+  /// thread, 70 the slot's lease is revoked or its device gone. Stopping
+  /// needs no live lease, so a driver leaves a removed device cleanly; it
+  /// ends the thread's registration whichever device it was for.
+  // Invariant: `space` is the pinned storage the initializer was promised;
+  // the slot's header is referenced for the body.
+  public mutating func setCompletionThread(slot: UInt64, register: Bool) -> CallResult {
+    let space = unsafe self.space
+    let machine = calls.machine
+    let process = unsafe calls.process.pointee.koid
+    var group: UInt64 = 0
+    let found = unsafe calls.resolve(slot, kind: TarwinKind.deviceSlot, need: TarwinRights.manage) {
+      header in
+      guard
+        let lease = unsafe space.pointee.devices.pointee.withSlot(
+          header, { lease, _, _, _, _ in lease })
+      else { return register ? failure(70) : CallResult() }
+      guard lease.process == process else { return failure(4) }
+      group = lease.group
+      return CallResult()
+    }
+    guard found.status == 0 else { return found }
+    // Stopping names the thread and not the group, so it works on a slot
+    // whose lease is gone.
+    let code = machine.completionThread(group: group, register: register)
+    return code == 0 ? CallResult() : failure(code)
   }
 }
 

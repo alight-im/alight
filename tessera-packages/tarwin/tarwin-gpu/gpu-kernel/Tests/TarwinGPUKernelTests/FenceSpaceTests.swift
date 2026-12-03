@@ -311,6 +311,62 @@ final class FenceSpaceTests: XCTestCase {
     XCTAssertEqual(host.donated(koid).last, 0)
   }
 
+  func testADonationNamesTheGroupOfTheFencesDevice() {
+    let host = Host(slots: 4)
+    var (driver, slot, memory, _) = driver(host)
+    let other = driver.slot(host.node(2))
+    let first = driver.fence(slot, memory, word: 0)
+    let second = driver.fence(other, memory, word: 1)
+    var koids: [UInt64] = [0, 0]
+    _ = driver.fences.calls.withObject(named: first, need: 0) { koids[0] = $0.pointee.koid }
+    _ = driver.fences.calls.withObject(named: second, need: 0) { koids[1] = $0.pointee.koid }
+    host.qos[1] = 3
+    host.qos[2] = 5
+    let process = driver.process
+    let a = Running { () -> UInt64 in
+      var client = FenceKernel(host, process, thread: 1)
+      return client.wait(first, 1)
+    }
+    let b = Running { () -> UInt64 in
+      var client = FenceKernel(host, process, thread: 2)
+      return client.wait(second, 1)
+    }
+    waitUntil { host.isBlocked(1) && host.isBlocked(2) }
+    // Each wait reaches the completion threads of its own fence's device.
+    XCTAssertEqual(host.donatedGroup(koids[0]), 7)
+    XCTAssertEqual(host.donatedGroup(koids[1]), 8)
+    XCTAssertEqual(driver.signal(first, 1), 0)
+    XCTAssertEqual(driver.signal(second, 1), 0)
+    XCTAssertEqual(a.result(), 0)
+    XCTAssertEqual(b.result(), 0)
+  }
+
+  func testADriverRegistersItsCompletionThreadForItsOwnDevice() {
+    let host = Host(slots: 4)
+    var (driver, slot, _, _) = driver(host, thread: 3)
+    let other = driver.slot(host.node(2))
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: slot, register: true).status, 0)
+    XCTAssertEqual(host.completionGroup(thread: 3), 7)
+    // One thread handles one device's completions.
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: true).status, status(22))
+    XCTAssertEqual(host.completionGroup(thread: 3), 7)
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: slot, register: false).status, 0)
+    XCTAssertNil(host.completionGroup(thread: 3))
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: true).status, 0)
+    XCTAssertEqual(host.completionGroup(thread: 3), 8)
+
+    // Neither a name that is not a slot nor a slot without Manage registers.
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: driver.me, register: true).status, status(3))
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: 0xdead, register: true).status, status(2))
+    XCTAssertEqual(host.completionGroup(thread: 3), 8)
+
+    // A removed device takes no new thread, and its thread still stops.
+    XCTAssertTrue(host.plug([function(1, group: 7)], reason: .surprise))
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: true).status, status(70))
+    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: false).status, 0)
+    XCTAssertNil(host.completionGroup(thread: 3))
+  }
+
   func testClosingTheLastHandleReturnsTheFenceAndItsWord() {
     let host = Host(slots: 4, fences: 2)
     var (driver, slot, memory, object) = driver(host)

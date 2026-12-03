@@ -67,7 +67,7 @@ final class FenceWorld: @unchecked Sendable {
     func withHandleEpoch<R: ~Copyable>(_ body: () -> R) -> R { body() }
     func blocked(thread slot: Int) { world.lock.withLock { world.blocks += 1 } }
     func ready(thread slot: Int) { world.wake[slot].signal() }
-    func donate(fence koid: UInt64, priority: UInt32) {
+    func donate(fence koid: UInt64, index: Int, priority: UInt32) {
       world.lock.withLock { world.donations.append(priority) }
     }
     func signaled(fence koid: UInt64, value: UInt64) {

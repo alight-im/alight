@@ -62,7 +62,9 @@ public protocol FenceMachine {
   /// Under a fence's lock: the highest QoS among the fence's remaining
   /// waiters, zero when none remain. The scheduler applies it to the threads
   /// the fence's driver registered for completion handling (section 22.4).
-  func donate(fence koid: UInt64, priority: UInt32)
+  /// `index` is the fence's index in the pool, by which the kernel finds
+  /// what it recorded for the fence at creation (its driver's device).
+  func donate(fence koid: UInt64, index: Int, priority: UInt32)
   /// A `Fence.signal` of the calling thread advanced the fence with this
   /// koid to `value`: the fence-signal event of the kernel trace (section
   /// 28.2). Called once per signal that answers success and for no other
@@ -568,7 +570,7 @@ private struct PoolScheduler<M: FenceMachine>: FenceScheduler {
     if let thread = pool.woken(ticket, reason) { machine.ready(thread: thread) }
   }
   mutating func donate(fence: UInt64, priority: UInt32) {
-    machine.donate(fence: fence, priority: priority)
+    machine.donate(fence: fence, index: slot, priority: priority)
   }
 }
 
