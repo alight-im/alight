@@ -10,7 +10,7 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 swiftc=${SWIFTC:-swiftc}
 command -v "$swiftc" > /dev/null || { echo "check-kernel-profile: $swiftc not found on PATH" >&2; exit 2; }
-files="NetBytes TimerQueue Sha256 Ipv4 Ipv6Chain Datagram Rss Pacing AccEcn BbrControl CubicControl PragueControl TcpSegment TcpReset TcpReceiveCoalescing TcpFastOpen IpHeader UdpOutput RawOutput Icmp IcmpGeneration TcpSegmentation WordMap MultipathTokens AcceptQueue LiaControl UdpOffload FlowTable TcpReceive IpReassembly Neighbors RssIngress"
+files="NetBytes TimerQueue Sha256 Ipv4 Ipv6Chain Datagram Rss Pacing AccEcn BbrControl CubicControl PragueControl TcpSegment TcpReset TcpReceiveCoalescing TcpFastOpen IpHeader UdpOutput RawOutput Icmp IcmpGeneration TcpSegmentation WordMap MultipathTokens AcceptQueue LiaControl UdpOffload FlowTable TcpReceive IpReassembly Neighbors RssIngress PacketFilter"
 set --
 for file in $files; do set -- "$@" "$here/Sources/TarwinNet/$file.swift"; done
 # A parameter or property of array, dictionary or set type compiles without

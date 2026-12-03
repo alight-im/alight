@@ -354,7 +354,9 @@ record per datagram with unit bitmaps, NET-040), `Neighbors`
 (`LinkAddress`, `NeighborLink` writing ARP and neighbor-discovery frames,
 and `NeighborCache`: keyed index, deadline heap and stale list in the
 owner's words, NET-041), `RssIngress` (`RssLanes`: per-lane frame records
-taken round-robin through a bitmap of the lanes holding frames, NET-042).
+taken round-robin through a bitmap of the lanes holding frames, NET-042),
+`PacketFilter` (the hook context and its scalar facts over a view of the
+frame, NET-043).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

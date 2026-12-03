@@ -77,6 +77,18 @@ public protocol MemoryCallContext: AnyObject {
   /// unchanged. The default below is correct only for compositions such as
   /// the hosted harness where no guest translations are ever published.
   func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool
+  /// Take the write permission off every published translation of the
+  /// frames behind this page-aligned object range, in every address space
+  /// and through every object that shares those frames (the object and its
+  /// shared slices), and complete the TLB shootdown before returning. It runs
+  /// before a copy-on-write snapshot of the range is taken: the snapshot
+  /// shares the frames, so a translation that stayed writable would let its
+  /// owner change the snapshot without the write fault that copies. False
+  /// leaves every translation as it was. The default below is correct only
+  /// where no translations are published, as for `revokeCallerTranslations`.
+  func revokeWritableTranslations(
+    of object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> Bool
   /// Draw 64 bits from the kernel's random generator for the placement of
   /// one mapping or reservation the caller gave no address for (§13.9).
   /// nil when the composition has no generator; such a call then fails
@@ -90,6 +102,14 @@ public protocol MemoryCallContext: AnyObject {
 
 extension MemoryCallContext {
   public func drawPlacementEntropy() -> UInt64? { nil }
+
+  public func revokeWritableTranslations(
+    of object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> Bool {
+    validExtent(offset, length: length)
+      && alignedTo(offset, alignment: UInt64(memory.objects.pageSize))
+      && alignedTo(length, alignment: UInt64(memory.objects.pageSize))
+  }
 
   public func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
     validExtent(base, length: size) && alignedTo(base, alignment: UInt64(memory.objects.pageSize))
@@ -349,11 +369,15 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       guard let binding = self.context.memory.reserveBinding(
         options: inheritedOptions, parentKoid: parentKoid)
       else { return memoryCallError(32) }
+      // A snapshot shares the parent's frames, so the parent's writers must
+      // fault from here on.
       let child = options == 0
         ? self.context.memory.objects.sliceShared(
           parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
-        : self.context.sliceMemoryObjectCopyOnWrite(
-          parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+        : self.context.revokeWritableTranslations(of: parent, offset: offset, length: length)
+          ? self.context.sliceMemoryObjectCopyOnWrite(
+            parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+          : nil
       guard let child else {
         self.context.memory.cancelEmptyReservation(binding)
         return memoryCallError(30)
@@ -680,6 +704,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       // Memory.query; entries share frames copy-on-write rather than copying
       // their contents eagerly.
       guard context.memory.hasInternalObjectSlot(),
+        let pages = context.memory.objects.info(object)?.pages,
+        context.revokeWritableTranslations(
+          of: object, offset: 0, length: UInt64(pages) * UInt64(context.memory.objects.pageSize)),
         let clone = context.cloneMemoryObject(object)
       else { return memoryCallError(30) }
       let result = mapInternalObject(

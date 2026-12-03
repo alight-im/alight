@@ -348,24 +348,26 @@ public final class NetWorker {
     // Egress transports already paid for their exact 5-tuple queue identity;
     // do not hash the packet again merely to expose the same scalar context.
     // Ingress has no upstream identity, so its first hook hit derives it here.
-    let facts = packetFilterFacts(bytes, includeFlow: flow == nil)
-    let context = PacketFilterContext(
-      interface: interface, direction: direction, bytes: bytes,
-      transportProtocol: facts.transportProtocol, flow: flow ?? facts.flow)
-    for attachment in packetFilters where attachment.direction == direction {
-      switch attachment.handler(context) {
-      case .pass:
-        continue
-      case .drop:
-        return .drop
-      case .redirect(let endpoint):
-        return .redirect(endpoint)
-      case .mark(let mark):
-        packetMarkSink?(context, mark)
-        return .pass(mark: mark)
+    return bytes.withPacketBytes { view in
+      let facts = packetFilterFacts(view, includeFlow: flow == nil)
+      let context = PacketFilterContext(
+        interface: interface, direction: direction, bytes: view,
+        transportProtocol: facts.transportProtocol, flow: flow ?? facts.flow)
+      for attachment in packetFilters where attachment.direction == direction {
+        switch attachment.handler(context) {
+        case .pass:
+          continue
+        case .drop:
+          return .drop
+        case .redirect(let endpoint):
+          return .redirect(endpoint)
+        case .mark(let mark):
+          packetMarkSink?(context, mark)
+          return .pass(mark: mark)
+        }
       }
+      return .pass(mark: 0)
     }
-    return .pass(mark: 0)
   }
 
   private func withPacketMark(_ egress: NetEgress, _ mark: UInt64) -> NetEgress {

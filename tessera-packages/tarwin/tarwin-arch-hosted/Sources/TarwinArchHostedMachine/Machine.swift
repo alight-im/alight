@@ -147,6 +147,7 @@ final class HostedCPU: @unchecked Sendable {
   var idle = HostedCPUIdleState()
   var tagging = HostedCPUTagState()
   var execution = HostedCPUExecutionState()
+  var debug = HostedDebugRegisters()
   /// The execution controls the CPU has enabled (section 6.7), readable
   /// from any thread.
   let executionControls = KernelAtomicUInt32(0)
@@ -262,6 +263,7 @@ public final class HostedMachine: @unchecked Sendable {
   let frequency = HostedFrequencyState()
   let tagging = HostedTagState()
   let execution = HostedExecutionState()
+  let debugger = HostedDebugState()
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
@@ -429,6 +431,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.exceptions = HostedCPUExceptionState()
     cpu.tagging = HostedCPUTagState()
     cpu.execution = HostedCPUExecutionState()
+    cpu.debug = HostedDebugRegisters()
     cpu.executionControls.storeSeqCst(0)
     cpu.speculation.model = speculationConfig.monitor.withLock { speculationConfig.model }
     cpu.siblingLeak.storeSeqCst(cpu.speculation.model.leaksAcrossThreads ? 2 : 1)

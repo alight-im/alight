@@ -1,9 +1,13 @@
 #!/bin/sh
-# Build the live panic probe image into the directory given: this package,
-# kcore, the panic-record half of tarwin-trace and the stack protector's
-# runtime of tarwin-security compiled as kernel code is
-# (Embedded Swift, no allocation), linked with the entry assembly at the
-# start of the sbsa-ref machine's RAM.
+# Build the live panic probe for one machine (aarch64: QEMU's sbsa-ref; x64:
+# QEMU's q35) into the directory given: this package, kcore, the panic-record
+# half of tarwin-trace and the stack protector's runtime of tarwin-security
+# compiled as kernel code is (Embedded Swift, no allocation), linked with
+# the machine's entry assembly. The aarch64 image is loaded at the start of
+# the machine's RAM; the x64 image is the machine's firmware, a ROM whose
+# reset code copies the probe into RAM.
+#
+#   build.sh <aarch64|x64> <directory>
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -11,16 +15,30 @@ root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 trace=$(CDPATH= cd -- "$root/../tarwin-trace/Sources/TarwinTrace" && pwd)
 security=$(CDPATH= cd -- "$root/../tarwin-security" && pwd)
-out=$1
+arch=$1
+out=$2
 
-clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
+case $arch in
+  aarch64)
+    target=aarch64-none-none-elf; asmtarget=aarch64-none-elf
+    archflags="-Xcc -mgeneral-regs-only" ;;
+  x64)
+    # The interrupt frame saves the vector state, so compiled Swift may use
+    # it for copies as it does by default on this target.
+    target=x86_64-unknown-none-elf; asmtarget=x86_64-none-elf
+    archflags="-Xcc -mno-red-zone" ;;
+  *) echo "usage: build.sh <aarch64|x64> <directory>" >&2; exit 2 ;;
+esac
+
+clang --target="$asmtarget" -c "$here/$arch/Boot.S" -o "$out/Boot.o"
 
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  # shellcheck disable=SC2086
+  nice -n 10 swiftc -wmo -parse-as-library -target "$target" \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
-    -Osize -no-allocations -Xcc -mgeneral-regs-only \
+    -Osize -no-allocations $archflags \
     -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
     -module-name "$module" "$@" -c -o "$out/$module.o"
 }
@@ -52,16 +70,21 @@ object TarwinSecurity -emit-module -emit-module-path "$out/TarwinSecurity.swiftm
 # One frame compiled the way kernel frames are, with the stack protector on.
 # The rest of the probe is not: its boot routine is live while the guard is
 # installed, and its interrupt and panic paths must not depend on it.
-nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
-  -enable-experimental-feature Embedded -Osize -no-allocations -Xcc -mgeneral-regs-only \
+# shellcheck disable=SC2086
+nice -n 10 swiftc -wmo -parse-as-library -target "$target" \
+  -enable-experimental-feature Embedded -Osize -no-allocations $archflags \
   -Xfrontend -function-sections -module-name ProtectedFrame \
   -emit-module -emit-module-path "$out/ProtectedFrame.swiftmodule" \
   "$here/ProtectedFrame.swift" -c -o "$out/ProtectedFrame.o"
 llvm-nm --undefined-only "$out/ProtectedFrame.o" | grep -q ' __stack_chk_fail$' || {
   echo "the protected frame was compiled without a stack guard check" >&2; exit 1; }
-object LivePanicProbe -I "$out" "$here/Probe.swift"
+object LivePanicProbe -I "$out" "$here/Probe.swift" "$here/$arch/Machine.swift"
 
-cat >"$out/layout.ld" <<'LAYOUT'
+objects="$out/Boot.o $out/LivePanicProbe.o $out/TarwinPanicEntry.o $out/TarwinPanicRecord.o
+  $out/TarwinPanic.o $out/TarwinSecurity.o $out/ProtectedFrame.o $out/TarwinTrace.o $out/KCore.o"
+
+if [ "$arch" = aarch64 ]; then
+  cat >"$out/layout.ld" <<'LAYOUT'
 ENTRY(_start)
 SECTIONS {
   . = 0x10000000000;
@@ -77,8 +100,44 @@ SECTIONS {
   /DISCARD/ : { *(.swift_modhash) *(.comment) *(.note*) *(.eh_frame*) }
 }
 LAYOUT
+  # shellcheck disable=SC2086
+  ld.lld --gc-sections -T "$out/layout.ld" $objects -o "$out/live-panic-probe.elf"
+  exit 0
+fi
 
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/LivePanicProbe.o" \
-  "$out/TarwinPanicEntry.o" "$out/TarwinPanicRecord.o" "$out/TarwinPanic.o" "$out/TarwinSecurity.o" \
-  "$out/ProtectedFrame.o" "$out/TarwinTrace.o" "$out/KCore.o" \
+# x64: the probe runs from RAM at 1 MiB; `.reset` is the last page below
+# 4 GiB, where the processor starts.
+cat >"$out/layout.ld" <<'LAYOUT'
+ENTRY(_start32)
+SECTIONS {
+  . = 0x100000;
+  .text : { KEEP(*(.text.boot)) *(.text*) }
+  .rodata : { *(.rodata*) }
+  . = ALIGN(4096);
+  .data : { *(.data*) *(.got*) }
+  . = ALIGN(4096);
+  probe_image_words = (. - 0x100000) / 4;
+  probe_bss_start = .;
+  .bss : { *(.bss*) *(COMMON) }
+  . = ALIGN(4096);
+  probe_bss_end = .;
+  .reset 0xfffff000 : { KEEP(*(.reset)) }
+  /DISCARD/ : { *(.swift_modhash) *(.comment) *(.note*) *(.eh_frame*) }
+}
+LAYOUT
+# shellcheck disable=SC2086
+ld.lld --gc-sections -z max-page-size=4096 -T "$out/layout.ld" $objects \
   -o "$out/live-panic-probe.elf"
+
+# The firmware image: 2 MiB ending at 4 GiB, the probe's loaded bytes at its
+# start and the reset page at its end.
+llvm-objcopy -O binary -j .text -j .rodata -j .data "$out/live-panic-probe.elf" "$out/image.bin"
+llvm-objcopy -O binary -j .reset "$out/live-panic-probe.elf" "$out/reset.bin"
+image=$(wc -c <"$out/image.bin")
+reset=$(wc -c <"$out/reset.bin")
+if [ "$reset" -ne 4096 ] || [ "$image" -gt $((0x200000 - 4096)) ]; then
+  echo "the probe does not fit its firmware image ($image bytes, reset page $reset)" >&2; exit 1
+fi
+dd if=/dev/zero of="$out/live-panic-probe.rom" bs=4096 count=512 2>/dev/null
+dd if="$out/image.bin" of="$out/live-panic-probe.rom" conv=notrunc 2>/dev/null
+dd if="$out/reset.bin" of="$out/live-panic-probe.rom" bs=4096 seek=511 conv=notrunc 2>/dev/null

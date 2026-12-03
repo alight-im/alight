@@ -149,6 +149,17 @@ the code it would run on hardware in its host tests:
   address space or a translation table is how many pages are mapped both
   writable and executable. `HostedTranslationUnit` has the same checks for
   kernel-maintained tables. `takeExecutionFault` takes the exception.
+- Debug registers (sections 11.4, 18.4 and 28.5, `DebugHardware.swift`):
+  each CPU has breakpoint and watchpoint registers and single-step, each
+  for user code, kernel code or both (`setBreakpoint`, `setWatchpoint`,
+  `setSingleStep`). `debugFetch` and `debugAccess` are an instruction and
+  a load or store about to happen; an event means it did not. A thread's
+  registers are one value (`HostedDebugRegisters`) the kernel saves and
+  loads with it (`debugRegisters`, `installDebugRegisters`).
+  `takeDebugEvent` delivers a user event as the breakpoint exception and
+  enters the kernel debugger (`setDebugHandler`) for a kernel one; with
+  no debugger installed, as in a release image, a kernel event is a kernel
+  fault.
 - Protected data (sections 25.2 and 25.2.1): `HostedProtectedMemory` is
   pages the kernel only ever sees read-only. The calling CPU's writable
   alias (`openAlias(containing:)`, `store`, `closeAlias()`) is one page

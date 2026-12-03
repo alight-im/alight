@@ -9,7 +9,7 @@ import XCTest
 /// memory emulated by a flat byte dictionary, exactly the EndpointCalls
 /// test pattern. The provider under test decodes arguments, gates rights
 /// and entitlements, and drives the composition state as the kernel will.
-private final class MockMemoryContext: MemoryCallContext {
+final class MockMemoryContext: MemoryCallContext {
   var memory: MemoryComposition {
     _read { yield compositionPtr!.pointee }
     _modify { yield &compositionPtr!.pointee }
@@ -43,6 +43,8 @@ private final class MockMemoryContext: MemoryCallContext {
   var decommitAction: ((MemoryObjectHandle, Range<Int>) -> Bool)?
   var revokedTranslationRanges: [(base: UInt64, size: UInt64)] = []
   var translationRevocationSucceeds = true
+  var revokedWritableRanges: [(object: MemoryObjectHandle, offset: UInt64, length: UInt64)] = []
+  var writableRevocationSucceeds = true
   var translationRevocationAction: ((UInt64, UInt64) -> Bool)?
 
   func setup() {
@@ -194,6 +196,13 @@ private final class MockMemoryContext: MemoryCallContext {
 
   func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
     spacePtr!.pointee.objectRangeIsMapped(object, offset: offset, length: length)
+  }
+
+  func revokeWritableTranslations(
+    of object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> Bool {
+    revokedWritableRanges.append((object, offset, length))
+    return writableRevocationSucceeds
   }
 
   func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
@@ -2845,5 +2854,44 @@ private struct TestTable: MatchTable {
   func previous(_ bucket: UInt16) -> UInt16 { slots[Int(bucket)] }
   mutating func record(_ bucket: UInt16, positionPlusOne: UInt16) {
     slots[Int(bucket)] = positionPlusOne
+  }
+}
+
+extension MemoryCallTests {
+  /// A copy-on-write snapshot shares its parent's frames, so the parent's
+  /// writable translations are taken away first; a snapshot whose writers
+  /// cannot be stopped is not made.
+  func testACopyOnWriteSnapshotFirstStopsTheWritersOfItsParent() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else { return XCTFail("context") }
+    var provider = MemorySyncCalls(context)
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [2 * 4096, 0])
+    XCTAssertEqual(parent.status, 0)
+
+    // A shared slice is the same memory: nobody's write permission changes.
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySlice, [parent.first, 0, 4096, 0]).status, 0)
+    XCTAssertTrue(context.revokedWritableRanges.isEmpty)
+
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySlice, [parent.first, 4096, 4096, 1]).status, 0)
+    XCTAssertEqual(context.revokedWritableRanges.count, 1)
+    XCTAssertEqual(context.revokedWritableRanges.last?.offset, 4096)
+    XCTAssertEqual(context.revokedWritableRanges.last?.length, 4096)
+
+    let privateMap = [
+      parent.first, 0, 4096, MemoryCallConstants.protectionRead, MemoryCallConstants.mapPrivate,
+      UInt64(1) << 43,
+    ]
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryMap, privateMap).status, 0)
+    XCTAssertEqual(context.revokedWritableRanges.count, 2)
+    XCTAssertEqual(context.revokedWritableRanges.last?.offset, 0)
+    XCTAssertEqual(context.revokedWritableRanges.last?.length, 2 * 4096)
+
+    context.writableRevocationSucceeds = false
+    let privateViews = context.memory.internalObjectCount()
+    XCTAssertNotEqual(
+      invoke(&provider, TarwinCall.memorySlice, [parent.first, 4096, 4096, 1]).status, 0)
+    XCTAssertNotEqual(invoke(&provider, TarwinCall.memoryMap, privateMap).status, 0)
+    XCTAssertEqual(context.memory.internalObjectCount(), privateViews)
   }
 }

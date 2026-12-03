@@ -36,18 +36,18 @@ public enum PacketFilterVerdict: Equatable, Sendable {
 /// bytes themselves are never exposed as a mutable or raw-memory object to
 /// the consumer; `read` is the bounded network-byte-order accessor the probe
 /// dispatcher can use for its packet helper.
-public struct PacketFilterContext: Equatable, Sendable {
+public struct PacketFilterContext {
   public let interface: UInt32
   public let direction: PacketFilterDirection
   public let transportProtocol: UInt8
   public let flow: UInt64
-  /// Hook input bytes. Internal storage keeps the verified-probe module one
-  /// accessor away from packet memory while this composition layer avoids a
-  /// second copy of frames it already owns for the synchronous hit.
-  let bytes: [UInt8]
+  /// Hook input bytes: a view of the frame where it already lies, so the
+  /// synchronous hit copies nothing. It is good for the handler call only;
+  /// a handler keeps scalars it read, never the context.
+  let bytes: PacketBytes
 
   public init(
-    interface: UInt32, direction: PacketFilterDirection, bytes: [UInt8],
+    interface: UInt32, direction: PacketFilterDirection, bytes: PacketBytes,
     transportProtocol: UInt8, flow: UInt64
   ) {
     self.interface = interface
@@ -63,17 +63,22 @@ public struct PacketFilterContext: Equatable, Sendable {
   /// outside the packet, a mis-sized width or arithmetic overflow is a
   /// defined miss rather than partial evidence.
   public func read(at index: UInt64, width: UInt64) -> UInt64? {
-    guard width == 1 || width == 2 || width == 4 || width == 8,
-      index <= UInt64(bytes.count), width <= UInt64(bytes.count) - index
-    else { return nil }
-    var value: UInt64 = 0
-    var offset: UInt64 = 0
-    while offset < width {
-      value = (value << 8) | UInt64(bytes[Int(index + offset)])
-      offset += 1
-    }
-    return value
+    packetFilterRead(bytes, at: index, width: width)
   }
+}
+
+/// The bounded big-endian read both filter contexts offer.
+func packetFilterRead(_ bytes: PacketBytes, at index: UInt64, width: UInt64) -> UInt64? {
+  guard width == 1 || width == 2 || width == 4 || width == 8,
+    index <= UInt64(bytes.count), width <= UInt64(bytes.count) - index
+  else { return nil }
+  var value: UInt64 = 0
+  var offset: UInt64 = 0
+  while offset < width {
+    value = (value << 8) | UInt64(bytes[Int(index + offset)])
+    offset += 1
+  }
+  return value
 }
 
 /// Best-effort scalar transport facts for a not-yet-validated interface
@@ -83,7 +88,7 @@ public struct PacketFilterContext: Equatable, Sendable {
 /// non-initial fragments the flow uses zero ports; collisions there share
 /// only a scalar identity, never delivery correctness.
 func packetFilterFacts(
-  _ packet: [UInt8], includeFlow: Bool = true
+  _ packet: PacketBytes, includeFlow: Bool = true
 ) -> (transportProtocol: UInt8, flow: UInt64) {
   guard packet.count >= 20 else { return (0, 0) }
   if packet[0] >> 4 == 4 {
@@ -91,8 +96,9 @@ func packetFilterFacts(
     guard header >= 20, packet.count >= header else { return (0, 0) }
     let proto = packet[9]
     guard includeFlow else { return (proto, 0) }
-    let source = Array(packet[12..<16])
-    let destination = Array(packet[16..<20])
+    guard let source = NetAddress(packet, at: 12, family: .v4),
+      let destination = NetAddress(packet, at: 16, family: .v4)
+    else { return (0, 0) }
     let total = Int(word(packet, 2))
     let end = total >= header ? min(total, packet.count) : packet.count
     var sourcePort: UInt16 = 0
@@ -105,7 +111,7 @@ func packetFilterFacts(
     return (
       proto,
       flowKey(
-        family: .v4, source: source, destination: destination,
+        source: source, destination: destination,
         sourcePort: sourcePort, destinationPort: destinationPort,
         transportProtocol: proto)
     )
@@ -132,8 +138,9 @@ func packetFilterFacts(
     return (0, 0)
   }
   guard includeFlow else { return (proto, 0) }
-  let source = Array(packet[8..<24])
-  let destination = Array(packet[24..<40])
+  guard let source = NetAddress(packet, at: 8, family: .v6),
+    let destination = NetAddress(packet, at: 24, family: .v6)
+  else { return (0, 0) }
   var sourcePort: UInt16 = 0
   var destinationPort: UInt16 = 0
   if let offset = transportOffset, (proto == 6 || proto == 17), end - offset >= 4 {
@@ -143,7 +150,7 @@ func packetFilterFacts(
   return (
     proto,
     flowKey(
-      family: .v6, source: source, destination: destination,
+      source: source, destination: destination,
       sourcePort: sourcePort, destinationPort: destinationPort,
       transportProtocol: proto)
   )

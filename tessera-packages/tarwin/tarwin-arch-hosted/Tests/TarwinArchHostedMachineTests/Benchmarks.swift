@@ -953,4 +953,54 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("kernel fetch of user memory refused", small: small.2, large: large.2)
     assertFlat("sign+authenticate a pointer", small: small.3, large: large.3)
   }
+
+  func testDebugChecksDoNotGrowWithMachineSizeOrOtherCPUsRegisters() throws {
+    func measure(cpus: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      var full = HostedDebugRegisters()
+      for index in 0..<HostedMachine.breakpointRegisterCount {
+        full.setBreakpoint(index, HostedBreakpoint(address: UInt64(index + 1) << 20, scope: .user))
+      }
+      for index in 0..<HostedMachine.watchpointRegisterCount {
+        full.setWatchpoint(
+          index,
+          HostedWatchpoint(address: UInt64(index + 1) << 24, byteCount: 8, kind: .access, scope: .user))
+      }
+      // Every other CPU has all of its registers set.
+      for cpu in 0..<cpus - 1 {
+        machine.run(cpu: cpu) { _ = machine.installDebugRegisters(full) }
+      }
+      return machine.run(cpu: cpus - 1) {
+        var stops = 0
+        let idle = nanosPerOperation(200_000) {
+          if machine.debugFetch(at: 0x4000, origin: .user) != nil { stops += 1 }
+          if machine.debugAccess(at: 0x4000, byteCount: 8, write: true, origin: .user) != nil {
+            stops += 1
+          }
+        }
+        XCTAssertEqual(stops, 0)
+        machine.installDebugRegisters(full)
+        let fetch = nanosPerOperation(200_000) {
+          if machine.debugFetch(at: 0x4000, origin: .user) != nil { stops += 1 }
+        }
+        let access = nanosPerOperation(200_000) {
+          if machine.debugAccess(at: 0x4000, byteCount: 8, write: true, origin: .user) != nil {
+            stops += 1
+          }
+        }
+        XCTAssertEqual(stops, 0)
+        let switching = nanosPerOperation(200_000) {
+          let saved = machine.debugRegisters!
+          machine.installDebugRegisters(saved)
+        }
+        return (idle, fetch, access, switching)
+      }!
+    }
+    let small = try measure(cpus: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount)
+    assertFlat("fetch+access with no debug registers set", small: small.0, large: large.0)
+    assertFlat("fetch against every breakpoint", small: small.1, large: large.1)
+    assertFlat("access against every watchpoint", small: small.2, large: large.2)
+    assertFlat("save+load debug registers", small: small.3, large: large.3)
+  }
 }
