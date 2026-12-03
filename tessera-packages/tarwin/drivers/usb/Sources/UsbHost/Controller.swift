@@ -30,6 +30,9 @@ struct PendingTransfer {
   /// the packet each transfer descriptor's address stands for.
   var packets: [IsochronousPacket] = []
   var packetIndex: [UInt64: Int] = [:]
+  /// The bulk stream the transfer belongs to; zero on an endpoint without
+  /// streams.
+  var stream: UInt16 = 0
 }
 
 /// One packet of an isochronous transfer: a transfer descriptor of its own.
@@ -74,6 +77,8 @@ final class Slot {
   /// Link power management: what the device can do, what was worked out
   /// for it and what is switched on (LinkPower.swift).
   var link = LinkState()
+  /// Endpoints running bulk streams, by device context index (Streams.swift).
+  var streams: [UInt8: StreamSet] = [:]
 
   init(
     id: UInt8, rootPort: UInt8, route: UInt32, path: [UInt8], speed: UsbSpeed,
@@ -112,6 +117,9 @@ public final class XHCIController {
   /// What the root ports themselves need to leave U1 and U2, in
   /// microseconds (HCSPARAMS3).
   let rootExitLatency: (u1: UInt32, u2: UInt32)
+  /// Entries in the largest primary stream array the controller takes; zero
+  /// when it has no bulk streams.
+  let streamArrayEntries: Int
 
   var command: ProducerRing
   let eventBase: UInt64
@@ -241,6 +249,8 @@ public final class XHCIController {
     runtime = runtimeOffset
     doorbells = doorbellOffset
     contextBytes = parameters & 1 << 2 != 0 ? 64 : 32
+    let streamArraySize = parameters >> 12 & 0xf
+    streamArrayEntries = streamArraySize == 0 ? 0 : 1 << Int(streamArraySize + 1)
     self.slotCount = slotCount
     self.portCount = portCount
 
@@ -534,6 +544,10 @@ public final class XHCIController {
       slot.halted.insert(dci)
     }
     if status != .completed, !onData { moved = transfer.shortTransferred ?? 0 }
+    // The stream's ring is left where the transfer broke off.
+    if status != .completed, transfer.stream != 0 {
+      slot.streams[dci]?.dirty.insert(transfer.stream)
+    }
     slot.pending[dci]!.remove(at: position)
     // A control endpoint's halt ends with the request that caused it: the
     // requests queued behind it are other callers' and still run.
@@ -547,7 +561,11 @@ public final class XHCIController {
     _ transfer: PendingTransfer, slot: Slot, dci: UInt8, status: UsbTransferStatus, moved: Int,
     microframe: UInt64
   ) throws(DriverError) {
-    slot.rings[dci]?.outstanding -= transfer.trbCount
+    if transfer.stream == 0 {
+      slot.rings[dci]?.outstanding -= transfer.trbCount
+    } else {
+      slot.streams[dci]?.retire(transfer.stream, transfer.trbCount)
+    }
     var data: [UInt8] = []
     var moved = min(moved, transfer.length)
     var packets: [UsbPacketResult] = []
@@ -637,23 +655,46 @@ public final class XHCIController {
     guard let ring = slot.rings[dci] else { return }
     try run(
       TRB(type: TRBType.resetEndpoint, flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
-    try discard(slot, dci: dci, status: .cancelled)
-    try run(
-      TRB(
-        parameter: ring.enqueueAddress | UInt64(ring.cycle), type: TRBType.setDequeue,
-        flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+    try rewind(slot, dci: dci, ring)
     slot.halted.remove(dci)
   }
 
   func discard(_ slot: Slot, dci: UInt8, status: UsbTransferStatus) throws(DriverError) {
     let stamp = dead ? 0 : try microframe
     for transfer in slot.pending[dci] ?? [] {
+      if transfer.stream != 0 { slot.streams[dci]?.dirty.insert(transfer.stream) }
       try finish(
         transfer, slot: slot, dci: dci, status: status, moved: transfer.shortTransferred ?? 0,
         microframe: stamp)
     }
     slot.pending[dci] = []
     slot.rings[dci]?.outstanding = 0
+  }
+
+  /// Cancels everything queued on a stopped endpoint and moves the
+  /// controller's dequeue pointer to where the next transfer will be
+  /// written: on the endpoint's ring, or on the ring of every stream a
+  /// transfer was left on.
+  func rewind(_ slot: Slot, dci: UInt8, _ ring: ProducerRing) throws(DriverError) {
+    try discard(slot, dci: dci, status: .cancelled)
+    guard let set = slot.streams[dci] else {
+      try run(
+        TRB(
+          parameter: ring.enqueueAddress | UInt64(ring.cycle), type: TRBType.setDequeue,
+          flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+      return
+    }
+    for stream in set.dirty.sorted() {
+      guard let ring = set.ring(stream) else { continue }
+      // Stream context type 1: the pointer is a transfer ring.
+      try run(
+        TRB(
+          parameter: ring.enqueueAddress | 1 << 1 | UInt64(ring.cycle),
+          status: UInt32(stream) << 16, type: TRBType.setDequeue,
+          flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+      slot.streams[dci]?.reset(stream)
+    }
+    slot.streams[dci]?.dirty = []
   }
 
   /// Stops an endpoint and cancels every transfer queued on it.
@@ -665,19 +706,21 @@ public final class XHCIController {
       TRB(
         type: TRBType.stopEndpoint,
         flags: UInt32(slot.id) << 24 | UInt32(dci) << 16 | (suspending ? 1 << 23 : 0)))
-    try discard(slot, dci: dci, status: .cancelled)
-    try run(
-      TRB(
-        parameter: ring.enqueueAddress | UInt64(ring.cycle), type: TRBType.setDequeue,
-        flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+    try rewind(slot, dci: dci, ring)
   }
 
   private func enqueue(
     _ slot: Slot, endpoint: UInt8, setup: UsbSetup?, data: UsbTransferData, tag: UInt64,
-    synchronous: Bool
+    synchronous: Bool, stream: UInt16 = 0
   ) throws(DriverError) -> UInt64 {
     let dci = Self.dci(endpoint)
     guard slot.rings[dci] != nil else { throw .invalidRequest("no such endpoint") }
+    // An endpoint running streams moves data on a stream and nowhere else.
+    if let set = slot.streams[dci] {
+      guard set.ring(stream) != nil else { throw .invalidRequest("no such stream") }
+    } else {
+      guard stream == 0 else { throw .invalidRequest("endpoint has no streams") }
+    }
     guard !asleep, !slot.suspended else { throw .invalidRequest("device is suspended") }
     if slot.halted.contains(dci) {
       // Control endpoints recover from a protocol stall on their own; other
@@ -714,7 +757,7 @@ public final class XHCIController {
         throw error
       }
     }
-    var ring = slot.rings[dci]!
+    var ring = slot.streams[dci]?.ring(stream) ?? slot.rings[dci]!
     // Split data at 64 KiB boundaries, as a TRB's buffer may not cross one.
     var chunks: [(address: UInt64, length: Int)] = []
     var offset = 0
@@ -775,23 +818,26 @@ public final class XHCIController {
       dead = true
       throw error
     }
-    slot.rings[dci] = ring
+    if stream == 0 { slot.rings[dci] = ring } else { slot.streams[dci]!.store(stream, ring) }
     let id = nextTransfer
     nextTransfer += 1
-    slot.pending[dci, default: []].append(
-      PendingTransfer(
-        id: id, tag: tag, synchronous: synchronous, endpoint: endpoint, isInput: isInput,
-        isControl: setup != nil, buffer: buffer, bufferBytes: bufferBytes, length: length,
-        dataTRBs: dataTRBs, lastTRB: last, setupTRB: setupTRB, trbCount: trbCount, shortTransferred: nil))
-    try write32(doorbells + 4 * UInt64(slot.id), UInt32(dci))
+    var transfer = PendingTransfer(
+      id: id, tag: tag, synchronous: synchronous, endpoint: endpoint, isInput: isInput,
+      isControl: setup != nil, buffer: buffer, bufferBytes: bufferBytes, length: length,
+      dataTRBs: dataTRBs, lastTRB: last, setupTRB: setupTRB, trbCount: trbCount,
+      shortTransferred: nil)
+    transfer.stream = stream
+    slot.pending[dci, default: []].append(transfer)
+    try write32(doorbells + 4 * UInt64(slot.id), UInt32(dci) | UInt32(stream) << 16)
     return id
   }
 
   func perform(
     _ slot: Slot, endpoint: UInt8, setup: UsbSetup?, data: UsbTransferData,
-    timeout: UInt64
+    timeout: UInt64, stream: UInt16 = 0
   ) throws(DriverError) -> UsbCompletion {
-    let id = try enqueue(slot, endpoint: endpoint, setup: setup, data: data, tag: 0, synchronous: true)
+    let id = try enqueue(
+      slot, endpoint: endpoint, setup: setup, data: data, tag: 0, synchronous: true, stream: stream)
     do throws(DriverError) {
       try waitFor(timeout) { self.finished[id] != nil }
     } catch {
@@ -823,28 +869,33 @@ public final class XHCIController {
     } catch { return .failure(error) }
   }
 
-  /// A bulk or interrupt transfer, waited for.
+  /// A bulk or interrupt transfer, waited for. `stream` names the bulk
+  /// stream on an endpoint that runs streams and is zero on any other.
   public func transfer(
-    slot: UInt8, endpoint: UInt8, _ data: UsbTransferData,
+    slot: UInt8, endpoint: UInt8, _ data: UsbTransferData, stream: UInt16 = 0,
     timeoutMicroseconds: UInt64 = UsbHostLimits.timeoutMicroseconds
   ) -> Result<UsbCompletion, DriverError> {
     guard let slot = slots[slot] else { return .failure(.deviceRemoved) }
     guard endpoint & 0x0f != 0 else { return .failure(.invalidRequest("not a data endpoint")) }
     do throws(DriverError) {
       return .success(
-        try perform(slot, endpoint: endpoint, setup: nil, data: data, timeout: timeoutMicroseconds))
+        try perform(
+          slot, endpoint: endpoint, setup: nil, data: data, timeout: timeoutMicroseconds,
+          stream: stream))
     } catch { return .failure(error) }
   }
 
   /// Queues a bulk or interrupt transfer; its completion comes back from
   /// `service()` carrying `tag`.
-  public func submit(slot: UInt8, endpoint: UInt8, _ data: UsbTransferData, tag: UInt64)
-    -> Result<Void, DriverError>
-  {
+  public func submit(
+    slot: UInt8, endpoint: UInt8, _ data: UsbTransferData, stream: UInt16 = 0, tag: UInt64
+  ) -> Result<Void, DriverError> {
     guard let slot = slots[slot] else { return .failure(.deviceRemoved) }
     guard endpoint & 0x0f != 0 else { return .failure(.invalidRequest("not a data endpoint")) }
     do throws(DriverError) {
-      _ = try enqueue(slot, endpoint: endpoint, setup: nil, data: data, tag: tag, synchronous: false)
+      _ = try enqueue(
+        slot, endpoint: endpoint, setup: nil, data: data, tag: tag, synchronous: false,
+        stream: stream)
       return .success(())
     } catch { return .failure(error) }
   }

@@ -85,7 +85,16 @@ lets a class driver that cannot afford the latency switch it off. It is
 off while a device is suspended, comes back with the resume, and is
 planned again when `setInterface` changes the endpoints (PD-032).
 
-Not implemented: bulk streams.
+Bulk streams (`Streams.swift`) let a SuperSpeed bulk endpoint carry several
+transfers at once, which USB Attached SCSI needs. A class driver asks per
+endpoint with `enableStreams(slot:endpoint:count:)` and is told how many
+streams it has (`streamLimit` says beforehand); from then on every
+`transfer` and `submit` on the endpoint names its stream, and
+`disableStreams` switches it back. Each stream has a transfer ring of its
+own, found by the controller through a one-level stream context array.
+Cancelling, a halt and a suspend take back what is queued on every stream
+of the endpoint and point the controller at each such ring afresh;
+`setInterface`, removal and a controller restart give the rings back.
 
 ## UsbDeviceRing
 
@@ -158,6 +167,12 @@ and `testInterruptCostStaysFlat`. `DriverTests` run `XHCIHostDriver` through
 a `DriverContext` on the same machine: publication, a class driver's
 session, unplugging, sleep and wake, stop and removal.
 `HostileControllerTests` feed bring-up arbitrary registers and memory.
+
+`StreamTests` run QEMU's USB Attached SCSI device: commands side by side
+on their own streams, data out on a stream, what an endpoint refuses, and
+streams across a cancel, a suspend and a switch back; the benchmark is
+`testStreamTransferCostStaysFlat`. QEMU's controller has no secondary
+stream arrays, and the driver uses none.
 
 `LinkPowerTests` check the plans against worked paths and, on QEMU, that a
 SuperSpeed disk gets its sleep states, loses them while suspended or when

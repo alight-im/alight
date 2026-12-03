@@ -48,10 +48,22 @@ public struct UsbDeviceRingClient: ~Copyable {
   }
 
   /// A bulk or interrupt transfer; the endpoint address gives the direction.
-  public mutating func transfer(endpoint: UInt8, offset: UInt32, length: UInt32, tag: UInt64)
-    -> RingStep
-  {
-    send(.transfer, endpoint: endpoint, tag: tag, offset: offset, length: length)
+  /// `stream` names the bulk stream on an endpoint switched to streams.
+  public mutating func transfer(
+    endpoint: UInt8, offset: UInt32, length: UInt32, stream: UInt16 = 0, tag: UInt64
+  ) -> RingStep {
+    send(
+      .transfer, endpoint: endpoint, tag: tag, offset: offset, length: length,
+      count: UInt32(stream))
+  }
+
+  /// Switches a bulk endpoint to streams; the completion's byte count is
+  /// how many it has.
+  public mutating func enableStreams(endpoint: UInt8, count: UInt16, tag: UInt64) -> RingStep {
+    send(.enableStreams, endpoint: endpoint, tag: tag, count: UInt32(count))
+  }
+  public mutating func disableStreams(endpoint: UInt8, tag: UInt64) -> RingStep {
+    send(.disableStreams, endpoint: endpoint, tag: tag)
   }
 
   /// An isochronous transfer of `packets` packets whose lengths are the
