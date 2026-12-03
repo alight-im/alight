@@ -550,4 +550,77 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(state.executed, 1)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
   }
+
+  func testUnalignedStageOneRootIsMalformedControlBeforeExecution() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(memory, pc: 0x4000, translationMode: 2)
+    let stageOne = X64StageOneConfiguration()
+    _ = memory.store64(
+      0x1000 + NestedRegisterLayout.stage1Configuration * 8,
+      NestedStageOneDescription(
+        mode: 2, packedConfiguration: NestedStageOneDescription.x64(
+          configuration: stageOne, rootIntermediateAddress: 0).packedConfiguration,
+        rootIntermediateAddress: 0)?.packedConfiguration ?? 0)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1Root * 8, 0x2001)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    guard case .controlFailure(.control(let error)) = result else {
+      XCTFail("expected malformed control, got \(result)")
+      return
+    }
+    XCTAssertEqual(error.slot, NestedRegisterLayout.stage1Root)
+    XCTAssertEqual(error.reason, .badStageOneRoot)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4000)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), 0)
+  }
+
+  func testUnadmittedInnerPortIOIsAFeatureFailureNotReservedControl() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    writeControl(memory, pc: 0x4000)
+    _ = memory.store64(
+      0x1000 + NestedRegisterLayout.formatControl * 8,
+      controlWord(architecture: .x64VMX, portIO: true))
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(
+      architecture: .x64VMX, registerPageBase: 0x1000, supportsPortIO: false)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    guard case .controlFailure(.control(let error)) = result else {
+      XCTFail("expected unadmitted-feature control failure, got \(result)")
+      return
+    }
+    XCTAssertEqual(error.slot, NestedRegisterLayout.formatControl)
+    XCTAssertEqual(error.reason, .unadmittedFeature)
+  }
+
+  func testUnadmittedInnerCounterScalingIsAFeatureFailureNotBadScale() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    writeControl(memory, pc: 0x4000)
+    _ = memory.store64(
+      0x1000 + NestedRegisterLayout.counterScale * 8, UInt64(2) << 32)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(
+      architecture: .x64VMX, registerPageBase: 0x1000, supportsCounterScaling: false)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    guard case .controlFailure(.control(let error)) = result else {
+      XCTFail("expected unadmitted-feature control failure, got \(result)")
+      return
+    }
+    XCTAssertEqual(error.slot, NestedRegisterLayout.counterScale)
+    XCTAssertEqual(error.reason, .unadmittedFeature)
+  }
 }

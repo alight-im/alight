@@ -58,7 +58,32 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     }
   }
 
+  static func hasAlignedRoot(
+    mode: UInt64, packedConfiguration: UInt64, rootIntermediateAddress: UInt64
+  ) -> Bool {
+    let rootAlignment: UInt64
+    switch mode {
+    case 1:
+      let granuleShift = UInt8(truncatingIfNeeded: packedConfiguration >> 21)
+      rootAlignment = granuleShift == 14 ? 16384 : 4096
+    case 2, 3:
+      rootAlignment = 4096
+    default:
+      rootAlignment = 1
+    }
+    return nestedAligned(rootIntermediateAddress, to: rootAlignment)
+  }
+
   public init?(mode: UInt64, packedConfiguration: UInt64, rootIntermediateAddress: UInt64) {
+    // A root table address is part of the control image, not a faulting
+    // guest access: an address whose low bits cannot select a naturally
+    // aligned root table is malformed before an inner CPU is formed. Keep
+    // the walkers' own alignment guards as well because they are public
+    // walkers, but never let control reach them in that state.
+    guard Self.hasAlignedRoot(
+      mode: mode, packedConfiguration: packedConfiguration,
+      rootIntermediateAddress: rootIntermediateAddress)
+    else { return nil }
     let first = UInt8(truncatingIfNeeded: packedConfiguration)
     let physical = UInt8(truncatingIfNeeded: packedConfiguration >> 8)
     let flag = { (bit: UInt64) in packedConfiguration & (1 << bit) != 0 }

@@ -82,6 +82,10 @@ public struct NestedControlError: Error, Equatable, Sendable {
     case badTranslationMode
     case badStageOneConfiguration
     case badListRegister
+    case badStageOneRoot
+    /// Architecturally well-formed control asks for a feature the machine
+    /// did not admit for this outer virtual machine.
+    case unadmittedFeature
   }
 
   public init(slot: UInt64, value: UInt64, reason: Reason) {
@@ -254,12 +258,21 @@ public struct NestedControlState: Equatable, Sendable {
     guard mode == 0 || mode == requiredMode else {
       return .failure(error(NestedRegisterLayout.translationMode, .badTranslationMode))
     }
-    if mode != 0,
-      NestedStageOneDescription(
-        mode: mode, packedConfiguration: words[Int(NestedRegisterLayout.stage1Configuration)],
-        rootIntermediateAddress: words[Int(NestedRegisterLayout.stage1Root)]) == nil
-    {
-      return .failure(error(NestedRegisterLayout.stage1Configuration, .badStageOneConfiguration))
+    if mode != 0 {
+      let stage1Configuration = words[Int(NestedRegisterLayout.stage1Configuration)]
+      let stage1Root = words[Int(NestedRegisterLayout.stage1Root)]
+      guard NestedStageOneDescription.hasAlignedRoot(
+        mode: mode, packedConfiguration: stage1Configuration,
+        rootIntermediateAddress: stage1Root)
+      else {
+        return .failure(error(NestedRegisterLayout.stage1Root, .badStageOneRoot))
+      }
+      guard NestedStageOneDescription(
+        mode: mode, packedConfiguration: stage1Configuration,
+        rootIntermediateAddress: stage1Root) != nil
+      else {
+        return .failure(error(NestedRegisterLayout.stage1Configuration, .badStageOneConfiguration))
+      }
     }
     var state = TVISAGuestState()
     for index in 0..<4 {
