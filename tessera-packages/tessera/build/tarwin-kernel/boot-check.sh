@@ -6,11 +6,12 @@
 # The image is staged by tarwin-image-stage exactly as tarboot hands a kernel
 # over (Tarwin §6.6, §7.6): relocated for a drawn virtual base, placed at a
 # drawn physical position, entered at its physical entry with a TBIB. The
-# check passes when the kernel published the `established` stage in its boot
+# check passes when the kernel published the `memory` stage in its boot
 # record: it admitted the handoff, built its tables, crossed to its virtual
 # base, drew the startup ranges, mapped the direct map, dropped the
-# transition window and installed its trap vectors — and took no exception
-# on the way.
+# transition window, installed its trap vectors, handed physical memory to
+# the page allocator and moved the first thread onto its placed stack — and
+# took no exception on the way.
 #
 # qemu-system-<arch>, llvm-nm and swift are found on PATH; TARWIN_IMAGE_STAGE
 # names a built tarwin-image-stage. The emulated processor has to implement
@@ -69,5 +70,5 @@ value=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | 
 # exception either; any exception record means the kernel faulted.
 faults=$(grep -c -E 'Taking exception|riscv_cpu_do_interrupt|check_exception|^ *[0-9]+: v=' "$log" || true)
 echo "stage word $word = ${value:-unreadable}, exceptions $faults"
-[ "$value" = 54415257494e0003 ] && [ "$faults" = 0 ] || { echo "boot-check: $arch did not establish" >&2; exit 1; }
-echo "boot-check: $arch established"
+[ "$value" = 54415257494e0004 ] && [ "$faults" = 0 ] || { echo "boot-check: $arch did not reach the memory stage" >&2; exit 1; }
+echo "boot-check: $arch reached the memory stage"

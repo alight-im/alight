@@ -40,6 +40,9 @@ private let anchor: Address = {}
 /// Entry of the first thread: the virtual stage of the bootstrap.
 private let virtualStage: Address = { bootstrapAtVirtualBase() }
 
+/// Where the first thread continues on its placed stack: the memory stage.
+private let memoryStage: Address = { bootstrapOnPlacedStack() }
+
 private struct AddressSlots {
   var anchor: Address
   var codeStart: Address
@@ -60,6 +63,7 @@ private struct AddressSlots {
   var exceptionStack: Address
   var exceptionStackTop: Address
   var virtualStage: Address
+  var memoryStage: Address
   var trapVector: Address
   var offsetsStart: Address
   var offsetsEnd: Address
@@ -78,12 +82,17 @@ nonisolated(unsafe) private var slots = AddressSlots(
   contexts: bootContexts, contextsEnd: bootContextsEnd, shadowStack: bootShadowStack,
   shadowStackTop: bootShadowStackTop, threadStack: bootThreadStack,
   threadStackTop: bootThreadStackTop, exceptionStack: bootExceptionStack,
-  exceptionStackTop: bootExceptionStackTop, virtualStage: virtualStage, trapVector: trapVector,
+  exceptionStackTop: bootExceptionStackTop, virtualStage: virtualStage, memoryStage: memoryStage,
+  trapVector: trapVector,
   offsetsStart: imageOffsetsStart, offsetsEnd: imageOffsetsEnd, cpu: bootCPU)
 
 /// Virtual address at which the first thread starts.
 @inline(never)
 func virtualStageEntryAddress() -> UInt64 { value(slots.virtualStage) }
+
+/// Virtual address at which the first thread continues on its placed stack.
+@inline(never)
+func memoryStageEntryAddress() -> UInt64 { value(slots.memoryStage) }
 
 /// Virtual address of the architecture package's trap entry.
 @inline(never)

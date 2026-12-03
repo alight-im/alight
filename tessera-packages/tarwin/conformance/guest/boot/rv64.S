@@ -91,6 +91,18 @@ guest_boot_lottery:
 guest_idle_wait:
     wfi
     ret
+    // guest_sbi_value(argument, function, extension): the value an SBI call
+    // returns, or -1 when the call failed.
+    .global guest_sbi_value
+guest_sbi_value:
+    mv      a6, a1
+    mv      a7, a2
+    ecall
+    bnez    a0, 1f
+    mv      a0, a1
+    ret
+1:  li      a0, -1
+    ret
     .global guest_counter
 guest_counter:
     rdtime  a0

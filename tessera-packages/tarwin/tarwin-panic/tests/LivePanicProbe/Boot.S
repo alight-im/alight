@@ -149,12 +149,18 @@ probe_stall:
 probe_stall_end:
 
 /* void probe_hang(void): a CPU that neither schedules nor takes any
- * interrupt.  Never returns. */
+ * interrupt.  Never returns.  Its timer is turned off and it waits rather
+ * than spins: under instruction counting a spinning CPU is handed the whole
+ * of the time to the machine's next timer deadline, so the clock would leap
+ * for the CPUs still running. */
 .balign 16
 .globl probe_hang
 probe_hang:
     msr daifset, #0xf
-1:  b 1b
+    msr CNTPS_CTL_EL1, xzr
+    isb
+1:  wfi
+    b 1b
 
 .macro accessor name
 .balign 16

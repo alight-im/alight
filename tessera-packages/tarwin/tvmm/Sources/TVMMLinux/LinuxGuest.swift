@@ -5,7 +5,8 @@ import TarwinBoot
 
 // One Linux guest on a Linux host: tvmm's machine (the runtime, the PCI
 // bridge, the virtio devices, the vCPU backend and the machine owner) over
-// the KVM call gate, booted directly from a kernel image.
+// a host call gate (KVM, or Tarwin's own hypervisor code in the VMX machine
+// monitor), booted directly from a kernel image.
 //
 // The machine: RAM from zero, a virtio console in slot 1, virtio disks
 // from slot 2, the ECAM segment and the PCI memory window below 4 GiB, the
@@ -53,6 +54,15 @@ public enum LinuxGuest {
   public static func run(_ configuration: LinuxGuestConfiguration)
     -> Result<TvmmMachineEnd, LinuxGuestError>
   {
+    guard let gate = KvmCallGate() else { return .failure(.noHypervisor) }
+    return run(configuration, gate: gate)
+  }
+
+  /// The same guest over any gate that answers the §23.3 calls and hands
+  /// out guest memory.
+  public static func run<Gate: TvmmHostGate>(_ configuration: LinuxGuestConfiguration, gate: Gate)
+    -> Result<TvmmMachineEnd, LinuxGuestError>
+  {
     // One aperture of RAM below the ECAM segment. Every vCPU has an xAPIC
     // identifier, which bounds their number.
     guard configuration.memoryBytes % 4096 == 0, configuration.memoryBytes >= 64 << 20,
@@ -67,7 +77,6 @@ public enum LinuxGuest {
     guard let image = TvmmLinuxImage(image: configuration.kernel) else {
       return .failure(.kernelImage)
     }
-    guard let gate = KvmCallGate() else { return .failure(.noHypervisor) }
     // The guest's CPUs are threads of this process: their number is not
     // bound by the host's, so the host is described as the guest sees it.
     let count = configuration.cpus

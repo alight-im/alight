@@ -51,7 +51,9 @@
 
   /// Two machine contexts in the reserved storage: the one the physical
   /// stage is saved into and never resumed from, and the first thread's.
-  func archPrepareFirstThread(_ storage: BootStorage, entry: UInt64) -> (save: UInt64, restore: UInt64)? {
+  func archPrepareThread(
+    _ storage: BootStorage, entry: UInt64, stackTop: UInt64
+  ) -> (save: UInt64, restore: UInt64)? {
     guard let bytes = Rv64MachineContextLayout.size(vlenb: rv64VectorLengthBytes()) else {
       return nil
     }
@@ -60,15 +62,15 @@
     let save = (storage.contexts + alignment - 1) & ~(alignment - 1)
     let restore = save + each
     guard restore + each <= storage.contextsEnd, entry != 0,
-      storage.threadStackTop & 15 == 0, storage.shadowStackTop & 7 == 0
+      stackTop & 15 == 0, storage.shadowStackTop & 7 == 0
     else { return nil }
     // The switch refuses a save area that is not a context of this vector
     // length, so the area the physical stage is saved into is one too.
     initializeRv64MachineContext(
-      save, stackTop: storage.threadStackTop, entry: entry, argument: 0,
+      save, stackTop: stackTop, entry: entry, argument: 0,
       shadowSP: storage.shadowStackTop)
     initializeRv64MachineContext(
-      restore, stackTop: storage.threadStackTop, entry: entry, argument: 0,
+      restore, stackTop: stackTop, entry: entry, argument: 0,
       shadowSP: storage.shadowStackTop)
     return (save, restore)
   }
@@ -77,13 +79,15 @@
     switchRv64MachineContext(save: save, restore: restore)
   }
 
-  func archInstallTraps(_ storage: BootStorage) -> Bool {
-    let block = storage.cpu
+  func archInstallTraps(
+    block: UInt64, exceptionStackTop: UInt64, threadStackTop: UInt64, shadowStack: UInt64,
+    shadowStackTop: UInt64
+  ) -> Bool {
     guard let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(block)),
       initializeRv64PerCPUControlBlock(
         UnsafeMutableBufferPointer(start: words, count: Rv64PerCPULayout.minimumSize / 8),
-        exceptionStackTop: storage.exceptionStackTop,
-        kernelSSP: storage.shadowStack + (storage.shadowStackTop - storage.shadowStack) / 2),
+        exceptionStackTop: exceptionStackTop,
+        kernelSSP: shadowStack + (shadowStackTop - shadowStack) / 2),
       installRv64PerCPUBase(block)
     else { return false }
     return installRv64TrapVector(address: trapVectorAddress())

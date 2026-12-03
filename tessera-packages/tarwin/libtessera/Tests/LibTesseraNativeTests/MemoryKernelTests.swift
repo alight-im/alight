@@ -31,6 +31,11 @@ final class MemoryKernel: MemoryCallContext {
     _modify { yield &composition.pointee }
   }
 
+  /// The kernel's generator for the placement of a mapping or reservation
+  /// the caller named no address for (section 13.9).
+  private var generator = SystemRandomNumberGenerator()
+  func drawPlacementEntropy() -> UInt64? { generator.next() }
+
   init() {
     var held: [UnsafeMutableRawPointer] = []
     func slab<T>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -284,6 +289,27 @@ private func failure<T>(
       failure {
         try tessera.memoryMap(memory, offset: 3 * pageSize, length: 2 * pageSize, protection: .read, hint: mappingFloor)
       } != nil)
+  }
+}
+
+/// LibTessera names no address unless its caller does; the kernel then
+/// draws the place (section 13.9, TW-034), which is how a thread's stack is
+/// reserved.
+@Test func aMappingAndAReservationWithoutAnAddressArePlacedByTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let memory = try tessera.memoryCreate(size: pageSize)
+    let mapped = try tessera.memoryMap(memory, offset: 0, length: pageSize, protection: .read)
+    let reserved = try tessera.memoryReserve(length: 4 * pageSize, alignment: pageSize)
+    #expect(mapped + pageSize <= reserved || reserved + 4 * pageSize <= mapped)
+    #expect(try tessera.memoryQuery(address: mapped).length == pageSize)
+    let hole = try tessera.memoryQuery(address: reserved + pageSize)
+    #expect(hole.base == reserved && hole.length == 4 * pageSize)
+    let inside = try tessera.memoryMap(
+      memory, offset: 0, length: pageSize, protection: .read, options: .fixed,
+      hint: reserved + pageSize)
+    #expect(inside == reserved + pageSize)
   }
 }
 

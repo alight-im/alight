@@ -179,6 +179,24 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
     return what
   }
 
+  @_silgen_name("guest_psci")
+  private func psci(_ function: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64
+
+  // PSCI 0.2 and later always have CPU_SUSPEND; from 1.0 PSCI_FEATURES says
+  // which power-state format it takes. State 0 is a standby state in both.
+  private func firmwareIdleState() -> GuestFirmwareIdle? {
+    let version = Int32(truncatingIfNeeded: psci(0x8400_0000, 0, 0, 0))
+    guard version >= 2 else { return nil }
+    guard version >= 0x1_0000 else { return GuestFirmwareIdle(parameter: 0, extendedFormat: false) }
+    let features = Int32(truncatingIfNeeded: psci(0x8400_000a, 0xc400_0001, 0, 0))
+    guard features >= 0 else { return nil }
+    return GuestFirmwareIdle(parameter: 0, extendedFormat: features & 2 != 0)
+  }
+
+  private func firmwareIdleWait(_ parameter: UInt32) -> Bool {
+    Int32(truncatingIfNeeded: psci(0xc400_0001, UInt64(parameter), 0, 0)) == 0
+  }
+
   private func secondaryPrepare() -> Bool { interruptControllerEnable(resumeInterrupt) }
 
   private func secondaryDrain() { _ = interruptConsume(resumeInterrupt) {} }
@@ -331,6 +349,23 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
     if claimed == UInt32(alarmInterrupt) { deviceLower() }
     mmioWrite32(claimRegister, claimed)
     return claimed == UInt32(alarmInterrupt) ? .device : .other
+  }
+
+  @_silgen_name("guest_sbi_value")
+  private func sbiValue(_ a: UInt64, _ function: UInt64, _ ext: UInt64) -> Int64
+
+  // Hart suspend is in the hart state management extension from SBI 0.3.
+  // Type 0 is the default retentive suspend.
+  private func firmwareIdleState() -> GuestFirmwareIdle? {
+    let version = sbiValue(0, 0, 0x10)
+    guard version >= 0, version & 0x7fff_ffff >= 3, sbiValue(0x48_534d, 3, 0x10) > 0 else {
+      return nil
+    }
+    return GuestFirmwareIdle(parameter: 0, extendedFormat: false)
+  }
+
+  private func firmwareIdleWait(_ parameter: UInt32) -> Bool {
+    sbi(UInt64(parameter), 0, 0, 3, 0x48_534d) == 0
   }
 
   private func secondaryPrepare() -> Bool {
@@ -557,6 +592,11 @@ private func scale(_ value: UInt64, _ multiplier: UInt64, _ divisor: UInt64) -> 
     return .none
   }
 
+  // The machine's firmware offers no idle state; HLT is the only one.
+  private func firmwareIdleState() -> GuestFirmwareIdle? { nil }
+
+  private func firmwareIdleWait(_ parameter: UInt32) -> Bool { false }
+
   private func secondaryPrepare() -> Bool {
     localEnable()
     return true
@@ -619,7 +659,37 @@ public func guestLowPowerPrepare() -> Bool {
 /// interrupt, so the caller checks what woke it.
 public func guestIdleWait() { idleWait() }
 
+/// An idle state the machine's firmware enters for a processor: the
+/// parameter of PSCI `CPU_SUSPEND` on aarch64 (and whether power states use
+/// the extended format), the suspend type of SBI `hart_suspend` on rv64.
+public struct GuestFirmwareIdle {
+  public let parameter: UInt32
+  public let extendedFormat: Bool
+}
+
+/// The firmware's retention idle state, or nil on a machine whose firmware
+/// has none.
+public func guestFirmwareIdle() -> GuestFirmwareIdle? { firmwareIdleState() }
+
+/// One wait in a firmware idle state. Like `guestIdleWait` it returns for any
+/// enabled interrupt. False when firmware refused the state.
+public func guestFirmwareIdleWait(_ parameter: UInt32) -> Bool { firmwareIdleWait(parameter) }
+
 // MARK: - The other processors
+
+/// The firmware idle state parked processors wait in, plus one; zero for the
+/// processor's own wait.
+private let parkState = KernelAtomicUInt32(0)
+private let parkRefusals = KernelAtomicUInt32(0)
+
+/// Chooses the state processors park in from now on: a firmware idle state's
+/// parameter, or nil for the processor's own wait.
+public func guestParkState(firmware parameter: UInt32?) {
+  parkState.storeRelease(parameter.map { $0 &+ 1 } ?? 0)
+}
+
+/// Waits by parked processors that firmware refused.
+public func guestParkRefusals() -> Int { Int(parkRefusals.loadAcquire()) }
 
 private let parkRequested = KernelAtomicUInt32(0)
 private let parked = KernelAtomicUInt32(0)
@@ -634,7 +704,13 @@ func secondaryParkPoint(_ ready: inout Bool) {
   }
   _ = parked.wrappingAddRelease(1)
   while parkRequested.loadAcquire() != 0 {
-    idleWait()
+    let state = parkState.loadAcquire()
+    if state == 0 {
+      idleWait()
+    } else if !firmwareIdleWait(state &- 1) {
+      _ = parkRefusals.wrappingAddRelease(1)
+      idleWait()
+    }
     secondaryDrain()
   }
   _ = parked.wrappingAddRelease(.max)

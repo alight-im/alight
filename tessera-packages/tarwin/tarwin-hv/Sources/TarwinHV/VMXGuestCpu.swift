@@ -793,18 +793,17 @@ public struct VMXGuestCpu {
     let vectoring = UInt32(truncatingIfNeeded: p.read(Field.vectoring))
     if p.resolve(violation: address, write: q & 2 != 0) {
       // The event whose delivery the fault interrupted is delivered again.
-      if vectoring >> 31 != 0 {
-        event = vectoring & ~(1 << 12)
-        eventError = UInt32(truncatingIfNeeded: p.read(Field.vectoringError))
-        eventLength = UInt32(truncatingIfNeeded: p.read(Field.length))
-      }
       return .resume
     }
     let rip = p.read(Field.rip)
     let fault = ExitRecord(
       reason: .exception, address: address, width: 0, write: q & 2 != 0, data: rip,
       registerIndex: 0)
-    guard vectoring >> 31 == 0 else { return .exit(fault, length: 0) }
+    guard vectoring >> 31 == 0 else {
+      // Delivery reached memory nothing backs: the fault replaces the event.
+      event = 0
+      return .exit(fault, length: 0)
+    }
     let cpu = configuration.index
     let apic = bus.apics[cpu]
     let local = apic.mode == .xapic && address >> 12 == X64LocalApicRegisters.defaultBase >> 12
@@ -1034,9 +1033,20 @@ public struct VMXGuestCpu {
         failed = true
         return .failed
       }
-      // Delivered, or reported back in the vectoring field; the exit
-      // cleared the entry field's valid bit.
+      // The entry's event was delivered, or the exit interrupted its
+      // delivery and reports it back: then it is delivered again, whatever
+      // the exit was (a host interrupt, the slice's end, a fault).
       event = 0
+      let vectoring = UInt32(truncatingIfNeeded: p.read(Field.vectoring))
+      if vectoring >> 31 != 0 {
+        event = vectoring & ~(1 << 12)
+        if event >> 11 & 1 != 0 {
+          eventError = UInt32(truncatingIfNeeded: p.read(Field.vectoringError))
+        }
+        if event >> 8 & 7 >= 4 {
+          eventLength = UInt32(truncatingIfNeeded: p.read(Field.length))
+        }
+      }
       let step = handle(reason & 0xffff, &p, &bus, effect)
       if case .resume = step { continue }
       switch step {

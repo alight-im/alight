@@ -549,4 +549,52 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("frequency read", small: small.1, large: large.1)
     assertFlat("operating-point residency read", small: small.2, large: large.2)
   }
+
+  /// Sections 13.11 and 14.3. A tag check reads the tags of the granules
+  /// the access touches: neither how much memory is tagged, how many
+  /// tagged regions the machine has, nor how many pages are mapped may show.
+  func testTagChecksDoNotGrowWithTaggedMemory() throws {
+    func measure(regions: Int, pages: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+      let others = try (1..<regions).map { _ in
+        try XCTUnwrap(HostedTaggedMemory(machine: machine, pageCount: 1))
+      }
+      let memory = try XCTUnwrap(HostedTaggedMemory(machine: machine, pageCount: pages))
+      let space = HostedAddressSpace(machine: machine)
+      let user: UInt = 0x1_0000_0000
+      XCTAssertTrue(space.map(user, host: memory.base, pageCount: pages, access: [.read, .write, .tagged]))
+      defer { _ = space.unmap(user, pageCount: pages) }
+      let offset = (pages - 1) * memory.pageBytes + 64
+      XCTAssertTrue(memory.setTags(6, at: offset, byteCount: 64))
+      let pointer = HostedMemoryTag.pointer(UInt64(user) + UInt64(offset), tag: 6)!
+      let kernel = memory.pointer(at: offset)!
+      let last = others.last ?? memory
+      let far = last.pointer(at: 0)!
+      var buffer = [UInt8](repeating: 0, count: 64)
+      return machine.run(cpu: 0) {
+        machine.activate(space)
+        machine.setUserTagChecking(.synchronous)
+        machine.setKernelTagChecking(true)
+        let copy = HostedUserCopy(machine: machine)
+        let word = nanosPerOperation(200_000) { _ = copy.loadUserWord(from: pointer) }
+        let block = nanosPerOperation(100_000) {
+          buffer.withUnsafeMutableBytes { _ = copy.copyIn(from: pointer, to: $0) }
+        }
+        let own = nanosPerOperation(200_000) { _ = machine.kernelAccess(kernel, byteCount: 64, .read) }
+        // Alternating regions defeats the CPU's one-region cache: the
+        // lookup is a search of the sorted regions.
+        let search = nanosPerOperation(100_000) {
+          _ = machine.kernelAccess(kernel, byteCount: 8, .read)
+          _ = machine.kernelAccess(far, byteCount: 8, .read)
+        }
+        return (word, block, own, search)
+      }!
+    }
+    let small = try measure(regions: 1, pages: 1)
+    let large = try measure(regions: 2_048, pages: 4_096)
+    assertFlat("tag-checked user word load", small: small.0, large: large.0)
+    assertFlat("tag-checked 64-byte copy in", small: small.1, large: large.1)
+    assertFlat("tag-checked kernel access", small: small.2, large: large.2)
+    assertFlat("tag-checked kernel access, region search", small: small.3, large: large.3)
+  }
 }

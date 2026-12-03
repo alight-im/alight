@@ -202,4 +202,91 @@ public struct GuestDeviceMachine {
       translationUnit: unitRegisters.pair(0), translationUnitLength: unitRegisters.pair(2),
       requesterBase: map.at(0), streamBase: map.at(2), requesterCount: map.at(3))
   }
+
+  /// One wired interrupt line of the machine's interrupt controller, as the
+  /// host bridge's `interrupt-map` routes a device's interrupt pin.
+  public struct GuestDeviceLine {
+    /// The controller's identifier for the line.
+    public let interrupt: UInt32
+    fileprivate let distributor: UInt
+  }
+
+  private func cells(_ tree: Tree, _ node: UInt, _ name: StaticString) -> UInt? {
+    guard let property = tree.property(node, name), property.length == 4 else { return nil }
+    return UInt(property.at(0))
+  }
+
+  /// Where the bridge's `interrupt-map` sends interrupt pin `pin` (1 is
+  /// INTA) of device `device` on the bridge's first bus. Nil when the map
+  /// has no entry for it, or names anything but a level-sensitive shared
+  /// peripheral interrupt of a GICv3.
+  public func guestDeviceLine(device: UInt32, pin: UInt32) -> GuestDeviceLine? {
+    guard pin >= 1, pin <= 4, device < 32, let tree = Tree(guestDeviceTree),
+      let bridge = tree.node(compatible: "pci-host-ecam-generic"),
+      let map = tree.property(bridge, "interrupt-map"),
+      let mask = tree.property(bridge, "interrupt-map-mask"), mask.length == 16
+    else { return nil }
+    let address = device << 11 & mask.at(0)
+    let wanted = pin & mask.at(3)
+    var index: UInt = 0
+    while index &+ 5 <= map.cells() {
+      guard let parent = tree.node(handle: map.at(index &+ 4)),
+        let parentInterruptCells = cells(tree, parent, "#interrupt-cells")
+      else { return nil }
+      // A controller without `#address-cells` has no unit address.
+      let parentAddressCells = cells(tree, parent, "#address-cells") ?? 0
+      let specifier = index &+ 5 &+ parentAddressCells
+      guard specifier &+ parentInterruptCells <= map.cells() else { return nil }
+      if map.at(index) == address, map.at(index &+ 3) == wanted {
+        guard parentInterruptCells == 3, tree.node(compatible: "arm,gic-v3") == parent,
+          let registers = tree.property(parent, "reg"), registers.length >= 16,
+          map.at(specifier) == 0, map.at(specifier &+ 1) < 988,
+          map.at(specifier &+ 2) & 0xf == 4
+        else { return nil }
+        return GuestDeviceLine(
+          interrupt: 32 &+ map.at(specifier &+ 1), distributor: UInt(registers.pair(0)))
+      }
+      index = specifier &+ parentInterruptCells
+    }
+    return nil
+  }
+#endif
+
+#if arch(arm64)
+  @_silgen_name("guest_interrupt_take") private func interruptTake() -> UInt64
+  @_silgen_name("guest_interrupt_end") private func interruptEnd(_ interrupt: UInt64)
+  @_silgen_name("guest_processor_affinity") private func processorAffinity() -> UInt64
+
+  extension GuestDeviceLine {
+    private var word: UInt { UInt(interrupt / 32) &* 4 }
+    private var bit: UInt32 { 1 << (interrupt % 32) }
+
+    /// Leaves the line disabled, in group 1, level-sensitive and routed to
+    /// the calling processor. The controller's distributor and this
+    /// processor's interface must be on (`guestLowPowerPrepare`).
+    public func prepare() {
+      disable()
+      mmioWrite32(distributor &+ 0x80 &+ word, mmioRead32(distributor &+ 0x80 &+ word) | bit)
+      mmioWrite8(distributor &+ 0x400 &+ UInt(interrupt), 0x80)
+      let configuration = distributor &+ 0xc00 &+ UInt(interrupt / 16) &* 4
+      mmioWrite32(configuration, mmioRead32(configuration) & ~(2 << (interrupt % 16 &* 2)))
+      let affinity = processorAffinity() & 0xff_00ff_ffff
+      mmioWrite32(distributor &+ 0x6000 &+ UInt(interrupt) &* 8, UInt32(truncatingIfNeeded: affinity))
+      mmioWrite32(
+        distributor &+ 0x6004 &+ UInt(interrupt) &* 8, UInt32(truncatingIfNeeded: affinity >> 32))
+    }
+    public func enable() { mmioWrite32(distributor &+ 0x100 &+ word, bit) }
+    public func disable() { mmioWrite32(distributor &+ 0x180 &+ word, bit) }
+    public var enabled: Bool { mmioRead32(distributor &+ 0x100 &+ word) & bit != 0 }
+  }
+
+  /// Acknowledges the highest-priority pending interrupt at this processor's
+  /// interface. Nil when nothing is pending. What is returned is active
+  /// until `guestDeviceInterruptEnd`.
+  public func guestDeviceInterruptTake() -> UInt32? {
+    let taken = interruptTake() & 0xff_ffff
+    return taken < 1020 ? UInt32(taken) : nil
+  }
+
+  public func guestDeviceInterruptEnd(_ interrupt: UInt32) { interruptEnd(UInt64(interrupt)) }
 #endif

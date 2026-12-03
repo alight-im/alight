@@ -64,12 +64,15 @@ public protocol KernelTableEncoding {
   func child(_ entry: UInt64, level: Int) -> UInt64?
 }
 
-/// Translation tables built in a fixed pool of zeroed table pages.
+/// Translation tables built in a fixed pool of zeroed table pages and, once
+/// the kernel has a frame allocator, in frames it supplies.
 ///
 /// The pool is addressed through `storage` while its tables record
 /// `physical` addresses, so the same builder runs before translation is on
-/// and under any later mapping of the pool. Nothing is ever remapped: an
-/// occupied slot, a refused encoding or an exhausted pool fails the
+/// and under any later mapping of the pool. A table outside the pool is
+/// reached through the direct map named by `reachFrames`, which is the only
+/// way such a table is ever written. Nothing is ever remapped: an occupied
+/// slot, a refused encoding or an exhausted supply of table pages fails the
 /// operation, and the caller must not activate a root after a failure.
 public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
   public let encoding: Encoding
@@ -77,6 +80,10 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
   private let physical: UInt64
   private let pageCount: Int
   public private(set) var usedPages = 0
+  /// Virtual address of physical address zero in the direct map, and the
+  /// physical bytes it covers; zero bytes until `reachFrames`.
+  private var directBase: UInt64 = 0
+  private var directBytes: UInt64 = 0
 
   /// `storage` must be page aligned at `physical`, exclusively owned and a
   /// whole number of pages; it is zeroed here.
@@ -118,10 +125,14 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
 
   private func words(_ table: UInt64) -> UnsafeMutablePointer<UInt64>? {
     let page = encoding.format.pageBytes
-    guard table >= physical, table & (page - 1) == 0,
-      (table - physical) >> encoding.format.pageShift < UInt64(usedPages)
-    else { return nil }
-    return storage + Int((table - physical) / 8)
+    guard table & (page - 1) == 0 else { return nil }
+    if table >= physical, (table - physical) >> encoding.format.pageShift < UInt64(pageCount) {
+      guard (table - physical) >> encoding.format.pageShift < UInt64(usedPages) else { return nil }
+      return storage + Int((table - physical) / 8)
+    }
+    // A table in a supplied frame, through the direct map.
+    guard table != 0, directBytes >= page, table <= directBytes - page else { return nil }
+    return UnsafeMutablePointer<UInt64>(bitPattern: UInt(directBase + table))
   }
 
   /// A fresh empty table page, usable as a root.
@@ -132,11 +143,54 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
     return address
   }
 
+  /// Name the direct map: physical address `p` below `physicalBytes` is
+  /// readable and writable at `directMapBase + p`. From here on a mapping
+  /// may place its tables in frames the caller supplies, and walks follow
+  /// tables wherever they are. The caller vouches that the direct map is
+  /// live under the active root; it is named once.
+  @unsafe public mutating func reachFrames(directMapBase: UInt64, physicalBytes: UInt64) -> Bool {
+    let page = encoding.format.pageBytes
+    guard directBytes == 0, physicalBytes >= page, directMapBase & (page - 1) == 0,
+      directMapBase != 0, directMapBase <= UInt64.max - (physicalBytes - 1)
+    else { return false }
+    directBase = directMapBase
+    directBytes = physicalBytes
+    return true
+  }
+
+  /// The next table page: from the pool while it lasts, then a frame from
+  /// `frame`, zeroed through the direct map before any entry names it.
+  private mutating func nextTable(_ frame: () -> UInt64?) -> UInt64? {
+    if let pooled = allocateTable() { return pooled }
+    let page = encoding.format.pageBytes
+    guard let address = frame(), address != 0, address & (page - 1) == 0,
+      // Never a page of the pool: its tables are live.
+      address >= physical + UInt64(pageCount) << encoding.format.pageShift || address + page <= physical,
+      let slots = words(address)
+    else { return nil }
+    for index in 0..<encoding.format.entriesPerTable { slots[index] = 0 }
+    return address
+  }
+
   /// Map `bytes` at `virtual` to `physical` under `root` with the largest
   /// leaves the alignment and the format allow.
   public mutating func map(
     root: UInt64, virtual: UInt64, physical target: UInt64, bytes: UInt64,
     protection: KernelImageProtection
+  ) -> Bool {
+    map(
+      root: root, virtual: virtual, physical: target, bytes: bytes, protection: protection,
+      tableFrame: { nil })
+  }
+
+  /// `map`, taking table pages from `tableFrame` once the pool is used up.
+  /// `tableFrame` returns the physical address of a page-aligned frame inside
+  /// the direct map that nothing else owns, or nil when there is none. A
+  /// frame taken for a mapping that then fails stays linked into the tables
+  /// as an empty table; it is not handed back.
+  public mutating func map(
+    root: UInt64, virtual: UInt64, physical target: UInt64, bytes: UInt64,
+    protection: KernelImageProtection, tableFrame: () -> UInt64?
   ) -> Bool {
     let format = encoding.format
     let pageMask = format.pageBytes - 1
@@ -153,7 +207,10 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
         if (va | pa) & (span - 1) == 0 && left >= span { break }
         level -= 1
       }
-      guard install(root: root, virtual: va, physical: pa, level: level, protection: protection)
+      guard
+        install(
+          root: root, virtual: va, physical: pa, level: level, protection: protection,
+          tableFrame: tableFrame)
       else { return false }
       let step = format.span(level)
       va &+= step
@@ -165,7 +222,7 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
 
   private mutating func install(
     root: UInt64, virtual: UInt64, physical target: UInt64, level: Int,
-    protection: KernelImageProtection
+    protection: KernelImageProtection, tableFrame: () -> UInt64?
   ) -> Bool {
     let format = encoding.format
     var table = root
@@ -175,7 +232,7 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
       let index = format.index(virtual, level: at)
       let entry = slots[index]
       if entry == 0 {
-        guard let next = allocateTable() else { return false }
+        guard let next = nextTable(tableFrame) else { return false }
         let encoded = encoding.table(next)
         guard encoded != 0 else { return false }
         slots[index] = encoded

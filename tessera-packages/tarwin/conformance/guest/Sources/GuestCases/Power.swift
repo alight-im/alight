@@ -10,6 +10,13 @@ import TarwinTime
 // really park in their wait-for-interrupt state, the boot processor really
 // idles there, and only the machine's wake timer interrupt ends the idle.
 //
+// Every processor waits in the state the machine's idle table names for a
+// suspend (§26.1 "CPUs in their deepest idle state"): a firmware retention
+// state where the machine's firmware has one (PSCI `CPU_SUSPEND` standby on
+// aarch64, SBI `hart_suspend` on rv64 from SBI 0.3), the processor's own
+// wait otherwise. The capture says how many states the machine had and which
+// one the suspend used.
+//
 // What an emulated machine cannot show stays unshown: there is no memory
 // controller to put into self-refresh and no drain to measure, and the one
 // device with state to quiesce is the serial port.
@@ -33,6 +40,15 @@ private struct MachineSuspendPlatform: SuspendPlatform, ~Copyable {
   var parkTime: UInt64 = 0
   var idleTime: UInt64 = 0
   var resumeTime: UInt64 = 0
+  /// The boot processor's suspend state: its index in the idle table and how
+  /// it is entered.
+  let bootState: Int
+  let bootEntry: IdleEntry
+  /// How the other processors enter theirs.
+  let secondaryEntry: IdleEntry
+  let book: UnsafePointer<IdleResidencyBook>
+  /// Idle entries the residency book or the firmware refused.
+  var refusedEntries: UInt64 = 0
 
   mutating func bootNow() -> UInt64 { guestBootNanoseconds() }
 
@@ -65,6 +81,11 @@ private struct MachineSuspendPlatform: SuspendPlatform, ~Copyable {
   mutating func parkSecondaryCPUs(_ mode: SleepMode, token: UInt64) -> Bool {
     if !serialDown { orderViolations &+= 1 }
     let began = guestBootNanoseconds()
+    if case .firmwareCall(let parameter) = secondaryEntry {
+      guestParkState(firmware: parameter)
+    } else {
+      guestParkState(firmware: nil)
+    }
     guard guestParkProcessors() else { return false }
     parkTime &+= guestBootNanoseconds() &- began
     secondariesParked = true
@@ -90,7 +111,20 @@ private struct MachineSuspendPlatform: SuspendPlatform, ~Copyable {
     var unexplained = 0
     while gate.pointee.armed(token) {
       idleEntries &+= 1
-      guestIdleWait()
+      if !book.pointee.enter(cpu: 0, state: bootState, at: guestBootNanoseconds()) {
+        refusedEntries &+= 1
+      }
+      if case .firmwareCall(let parameter) = bootEntry {
+        if !guestFirmwareIdleWait(parameter) {
+          refusedEntries &+= 1
+          guestIdleWait()
+        }
+      } else {
+        guestIdleWait()
+      }
+      if book.pointee.leave(cpu: 0, at: guestBootNanoseconds()) != bootState {
+        refusedEntries &+= 1
+      }
       if guestParkedProcessors() != secondaries { parksWithRunningSecondary &+= 1 }
       if guestWakeAlarmTake() {
         // This processor took the wake timer's interrupt: it is the trusted
@@ -152,6 +186,30 @@ private func staticBytes(_ text: StaticString) -> [UInt8] {
   return bytes
 }
 
+/// The machine's idle table: every processor has its architectural wait and,
+/// where the firmware offers one, a retention state. The emulated machines'
+/// firmware tables carry no idle-state nodes, so the latencies are this
+/// board's: an emulated processor enters and leaves either state at once.
+private func machineIdleStates(processors: Int) -> (states: [CPUIdleState], ranges: [CPUIdleRange])? {
+  var states = [CPUIdleState.architectural]
+  if let firmware = guestFirmwareIdle() {
+    #if arch(riscv64)
+      let losesContext = sbiSuspendLosesContext(suspendType: firmware.parameter)
+    #else
+      let losesContext = psciSuspendLosesContext(
+        powerState: firmware.parameter, extendedFormat: firmware.extendedFormat)
+    #endif
+    guard
+      let state = CPUIdleState(
+        deviceTree: .firmwareCall(firmware.parameter), entryLatencyUS: 1, exitLatencyUS: 1,
+        minResidencyUS: 10, localTimerStops: false, losesContext: losesContext)
+    else { return nil }
+    states.append(state)
+  }
+  guard let range = CPUIdleRange(start: 0, count: states.count) else { return nil }
+  return (states, [CPUIdleRange](repeating: range, count: processors))
+}
+
 /// Runs `cycles` suspend-to-idle cycles through the kernel's suspend path on
 /// this machine and leaves the counter record the controller reads.
 private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
@@ -167,6 +225,59 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   else {
     context.fail("the machine has no Boot clock or wake alarm the suspend path can use")
     return
+  }
+
+  // The guest restores no processor context and has no timer but each
+  // processor's own, so a suspend may only use states that keep both.
+  let capabilities = IdleCapabilities(wakesWithoutLocalTimer: false, restoresContext: false)
+  guard
+    let table = machineIdleStates(processors: context.actors),
+    let bookBytes = IdleResidencyBook.byteCount(
+      cpuCount: context.actors, widestCount: table.states.count)
+  else {
+    context.fail("the machine's idle states do not form a table")
+    return
+  }
+  let idleStates = UnsafeMutableBufferPointer<CPUIdleState>.allocate(capacity: table.states.count)
+  _ = idleStates.initialize(from: table.states)
+  let idleRanges = UnsafeMutableBufferPointer<CPUIdleRange>.allocate(capacity: table.ranges.count)
+  _ = idleRanges.initialize(from: table.ranges)
+  let bookMemory = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: bookBytes, alignment: MemoryLayout<UInt64>.alignment)
+  let book = UnsafeMutablePointer<IdleResidencyBook>.allocate(capacity: 1)
+  defer {
+    idleStates.deallocate()
+    idleRanges.deallocate()
+    bookMemory.deallocate()
+    book.deallocate()
+  }
+  guard
+    let idle = CPUIdleStateSet(
+      states: UnsafeBufferPointer(idleStates), ranges: UnsafeBufferPointer(idleRanges)),
+    let residencyBook = IdleResidencyBook(
+      initializing: bookMemory, cpuCount: context.actors, widestCount: table.states.count),
+    let bootState = idle.suspendState(cpu: 0, capabilities: capabilities),
+    let bootEntry = idle.state(cpu: 0, index: bootState)?.entry
+  else {
+    context.fail("the machine's idle table names no state a suspend can use")
+    return
+  }
+  book.initialize(to: residencyBook)
+  defer { book.deinitialize(count: 1) }
+  // Every processor of the machine has the same states; one that named a
+  // different suspend state would be a table the machine did not give.
+  var secondaryEntry = bootEntry
+  var cpu = 1
+  while cpu < context.actors {
+    guard
+      let index = idle.suspendState(cpu: cpu, capabilities: capabilities),
+      let entry = idle.state(cpu: cpu, index: index)?.entry
+    else {
+      context.fail("a processor has no state a suspend can use")
+      return
+    }
+    secondaryEntry = entry
+    cpu &+= 1
   }
 
   let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
@@ -208,7 +319,9 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
     return
   }
 
-  var platform = MachineSuspendPlatform(gate: gate, secondaries: context.actors &- 1)
+  var platform = MachineSuspendPlatform(
+    gate: gate, secondaries: context.actors &- 1, bootState: bootState, bootEntry: bootEntry,
+    secondaryEntry: secondaryEntry, book: book)
   let began = guestBootNanoseconds()
   var state = SystemPowerStateMachine(bootNow: began)
   var entries: UInt64 = 0
@@ -231,6 +344,8 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
     }
   }
   let ended = guestBootNanoseconds()
+  guestParkState(firmware: nil)
+  let idled = book.pointee.residency(cpu: 0, state: bootState)
 
   let record = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 512)
   record.initialize(repeating: 0)
@@ -268,6 +383,12 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   context.capture.note("processor-park-ns", platform.parkTime)
   context.capture.note("boot-processor-idle-ns", platform.idleTime)
   context.capture.note("processor-resume-ns", platform.resumeTime)
+  context.capture.note("idle-states", UInt64(table.states.count))
+  context.capture.note("suspend-idle-state", UInt64(bootState))
+  context.capture.note("suspend-idle-state-ns", idled?.nanoseconds ?? 0)
+  context.capture.note("suspend-idle-state-entries", idled?.entries ?? 0)
+  context.capture.note("refused-idle-entries", platform.refusedEntries)
+  context.capture.note("refused-processor-parks", UInt64(guestParkRefusals()))
   context.capture.note("trace-sleep-entries", entries)
   context.capture.note("trace-timer-wakes", timerWakes)
   if let failure = tally.firstFailure {
@@ -289,6 +410,19 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   context.expect(
     state.state == .running && residency?.sleepEntries == cycles && residency?.wakes == cycles,
     "the machine ended Running with one counted wake per entry")
+  context.expect(
+    bootState == table.states.count &- 1,
+    "the suspend used the deepest idle state the machine can return from")
+  context.expect(
+    platform.refusedEntries == 0 && guestParkRefusals() == 0,
+    "every processor entered the suspend's idle state each time")
+  // The residency book and the Boot clock around the idle agree: every wait
+  // is counted in the suspend state, and none of the idle time is outside
+  // the boot processor's idle.
+  context.expect(
+    idled?.entries == platform.idleEntries && (idled?.nanoseconds ?? .max) <= platform.idleTime
+      && (idled?.nanoseconds ?? 0) != 0,
+    "the boot processor's idle-state residency accounts for every idle")
   // Idle time is real: the machine spent at least the planned intervals idle.
   context.expect(
     (residency?.suspendToIdle ?? 0) >= cycles &* plan.sleepInterval,

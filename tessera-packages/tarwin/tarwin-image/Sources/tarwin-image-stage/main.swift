@@ -12,7 +12,9 @@ import TarwinImage
 //   +0          entry code: establishes the entry-state register that carries
 //               the boot information block and jumps to the kernel entry
 //   +1 page     the boot information block (TBIB)
-//   +2 pages    the memory map
+//   +2 pages    the memory map: staging code and the kernel's placement
+//               reserved, the block and the map boot information, the boot
+//               set as itself, everything else in --ram usable
 //   +3 pages    an empty boot set
 //   +4 pages    x64 only: six pages of identity tables for the low 4 GiB
 //   ...         the kernel, installed by tarboot's own loader at a physical
@@ -149,7 +151,22 @@ info.year = train.year
 info.month = train.month
 info.week = train.week
 info.mapAddress = load + 2 * page
-info.mapCount = 1
+// The memory map tarboot publishes (Appendix A.1): ascending, disjoint, with
+// the kernel's placement and the staging code reserved, never usable, the
+// block and the map as boot information and the boot set as itself.
+var map: [(base: UInt64, bytes: UInt64, kind: UInt32)] = []
+let handoffEnd = load + handoffPages * page
+let kernelEnd = staged.physicalBase + UInt64(staged.memory.count)
+for (base, end, kind) in [
+  (ramStart, load, UInt32(0)), (load, load + page, 1), (load + page, load + 3 * page, 8),
+  (load + 3 * page, load + 4 * page, 7), (load + 4 * page, handoffEnd, 1),
+  (handoffEnd, staged.physicalBase, 0), (staged.physicalBase, kernelEnd, 1),
+  (kernelEnd, ramStart + ramBytes, 0),
+] where base < end {
+  map.append((base, end - base, kind))
+}
+guard UInt64(map.count) * 32 <= page else { fail("the memory map does not fit its page") }
+info.mapCount = UInt64(map.count)
 info.bootSet = load + 3 * page
 info.bootSetSize = page
 if architecture == .x64 {
@@ -178,8 +195,11 @@ var image = [UInt8](repeating: 0, count: Int(staged.physicalBase - load))
   for byte in 0..<4 { image[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
 }
 for offset in 0..<4096 { image[Int(page) + offset] = bootInfoByte(info, offset: UInt64(offset)) }
-put64(ramStart, at: Int(2 * page))
-put64(ramBytes, at: Int(2 * page) + 8)
+for (index, entry) in map.enumerated() {
+  put64(entry.base, at: Int(2 * page) + index * 32)
+  put64(entry.bytes, at: Int(2 * page) + index * 32 + 8)
+  put32(entry.kind, at: Int(2 * page) + index * 32 + 16)
+}
 image.append(contentsOf: staged.memory)
 
 // Entry code. Data, not source: the handoff register and one jump.

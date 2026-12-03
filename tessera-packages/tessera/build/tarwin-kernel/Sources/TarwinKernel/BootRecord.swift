@@ -16,6 +16,11 @@ struct BootRecord {
   /// Set by the virtual stage once the startup ranges are drawn.
   var layout: KernelStartupLayout?
   var stage: BootStage
+  /// Physical address of the TBIB block the boot chain handed off.
+  var handoff: UInt64
+  /// Address of the kernel's memory authorities (`KernelMemory`), zero
+  /// until the memory stage establishes them.
+  var memory: UInt64
 }
 
 enum BootStage: UInt8 {
@@ -25,6 +30,9 @@ enum BootStage: UInt8 {
   case virtual = 2
   /// Transition window dropped, direct map live, traps installed.
   case established = 3
+  /// Page allocator and kernel regions established; the boot processor runs
+  /// on its stack and control block in the randomized startup ranges.
+  case memory = 4
 }
 
 /// Offset in the record page of the word that publishes the stage reached
@@ -46,7 +54,7 @@ public func withKernelBootLayout<R>(
 ) -> R? {
   let storage = bootStorage()
   guard let record = UnsafePointer<BootRecord>(bitPattern: UInt(storage.record)),
-    record.pointee.stage == .established, let layout = record.pointee.layout
+    record.pointee.stage.rawValue >= BootStage.established.rawValue, let layout = record.pointee.layout
   else { return nil }
   return body(record.pointee.image, layout)
 }
