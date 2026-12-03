@@ -1,82 +1,24 @@
 import LibTesseraTarwin
 import Synchronization
 import TarwinABI
-import TarwinCounterCalls
-import TarwinCounters
 import TarwinObject
 import TarwinProbe
 import TarwinSyscall
 import TarwinTrace
 
-// The kernel side of the section 27.4 and 28.3 calls as one process sees
-// it: the kernel's entry dispatcher, its handle table and resource
-// directory, its session objects (`TarwinTrace`), its counter scheduling
-// (`TarwinCounters`, `TarwinCounterCalls`) and its probe attachment
-// (`TarwinProbe`), over storage the test owns. User memory is this
-// process's address space, so a user address is a host pointer.
+// The kernel side of `Probe.attach` (section 27.4) as one process sees it:
+// the kernel's entry dispatcher, its handle table and resource directory
+// and its probe attachment (`TarwinProbe`), over storage the test owns.
+// User memory is this process's address space, so a user address is a host
+// pointer. The performance-session calls have the kernel's own provider and
+// are run against it in SessionKernel.swift.
 //
-// The kernel has no provider that decodes these calls' words yet, so the
-// decoding here is the layout LibTessera sends (LT-034, LT-035) and the
-// error numbers answered are this file's. What stands in for hardware: a
-// counter unit that advances when a test says events happened, and a
+// The kernel has no provider that decodes this call's words yet, so the
+// decoding here is the layout LibTessera sends (LT-035) and the error
+// numbers answered are this file's. What stands in for hardware: a
 // signature check that accepts the images a test signed.
 // This file does not import LibTesseraNative, whose domain types carry the
 // same names as the kernel's.
-
-/// Counters that advance when the test says events happened in user mode
-/// or in the kernel.
-final class CounterUnit {
-  var selections: [CounterSelection?]
-  var values: [UInt64]
-  var running: [Bool]
-  init(count: Int) {
-    selections = Array(repeating: nil, count: count)
-    values = Array(repeating: 0, count: count)
-    running = Array(repeating: false, count: count)
-  }
-  func run(_ events: UInt64, kernel: Bool) {
-    for index in values.indices {
-      guard running[index], let selection = selections[index],
-        kernel ? selection.kernel : selection.user
-      else { continue }
-      values[index] &+= events
-    }
-  }
-  var runningCount: Int { running.count { $0 } }
-}
-
-struct CounterUnitHardware: CounterHardware {
-  let unit: CounterUnit
-  var slots: UInt8 { UInt8(unit.values.count) }
-  var overflowInterrupt: Bool { false }
-  func width(_ slot: UInt8) -> UInt8 { 64 }
-  mutating func claim(_ selection: CounterSelection, busy: UInt64) -> UInt8? {
-    for index in unit.values.indices where busy & (1 << UInt64(index)) == 0 {
-      unit.selections[index] = selection
-      return UInt8(index)
-    }
-    return nil
-  }
-  mutating func start(_ slot: UInt8, value: UInt64, interrupt: Bool) {
-    unit.values[Int(slot)] = value
-    unit.running[Int(slot)] = true
-  }
-  mutating func stop(_ slot: UInt8) { unit.running[Int(slot)] = false }
-  func read(_ slot: UInt8) -> UInt64 { unit.values[Int(slot)] }
-  mutating func overflowed() -> UInt64 { 0 }
-  mutating func release(_ slot: UInt8) { unit.selections[Int(slot)] = nil }
-  mutating func detachSampling(
-    _ slot: UInt8, _ selection: CounterSelection, remaining: UInt64
-  ) -> Bool { false }
-  mutating func endSampling(_ slot: UInt8) {}
-  mutating func sampled() -> UInt64 { 0 }
-  mutating func takeSample(_ slot: UInt8) -> PreciseSample? { nil }
-}
-
-final class SessionBox {
-  var session: PerformanceSession
-  init(_ session: consuming PerformanceSession) { self.session = session }
-}
 
 final class AttachmentBox {
   var attachment = ProbeAttachment()
@@ -92,14 +34,6 @@ final class InstrumentWorld {
   let source = KoidSource()
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   var named: [UInt64: UnsafeMutablePointer<ObjectHeader>] = [:]
-
-  /// The calling process, and who owns each thread and process object.
-  let caller: UInt64 = 7
-  var owners: [UInt64: UInt64] = [:]
-  let counterMemory: UnsafeMutableRawBufferPointer
-  let unit = CounterUnit(count: 4)
-  var cpu: CpuCounters<CounterUnitHardware>
-  var sessions: [UInt64: SessionBox] = [:]
 
   /// Probe state: the shape of each map object, the images whose signature
   /// verifies, what is attached to which hook point, and what is pinned.
@@ -122,11 +56,6 @@ final class InstrumentWorld {
     resourceSlots = .allocate(capacity: TarwinResourceKind.kindCount)
     resourceSlots.initialize(repeating: ResourceSlot())
     directory = ResourceDirectory(slots: resourceSlots)!
-    let bytes = CounterSessions.regionBytes(capacity: 64)!
-    counterMemory = .allocate(byteCount: Int(bytes), alignment: 64)
-    cpu = CpuCounters(
-      hardware: CounterUnitHardware(unit: unit),
-      sessions: CounterSessions(region: counterMemory, capacity: 64)!)
   }
   deinit {
     table.pointee.drain { _ in }
@@ -140,7 +69,6 @@ final class InstrumentWorld {
     cells.deallocate()
     resourceSlots.deinitialize()
     resourceSlots.deallocate()
-    counterMemory.deallocate()
   }
 
   private func install(kind: UInt32, maximum: UInt64) -> (UnsafeMutablePointer<ObjectHeader>, UInt64)?
@@ -167,15 +95,6 @@ final class InstrumentWorld {
     return other
   }
 
-  /// A thread or process object owned by the caller or by someone else: a
-  /// handle to it and its kernel object identifier.
-  func target(thread: Bool, own: Bool) -> (handle: UInt64, koid: UInt64) {
-    let (header, name) = install(
-      kind: thread ? TarwinKind.thread : TarwinKind.process, maximum: InstrumentWorld.rights)!
-    owners[header.pointee.koid] = own ? caller : caller + 1
-    return (name, header.pointee.koid)
-  }
-
   /// The boot registration of a resource and the caller's handle to it.
   func resource(_ kind: TarwinResourceKind) -> UInt64 {
     let (header, name) = install(kind: TarwinKind.resource, maximum: ResourceDirectory.maximumRights)!
@@ -198,10 +117,6 @@ final class InstrumentWorld {
       kind: ProbeMapKind(rawValue: kind)!, capacity: capacity, elementSize: elementSize)
     return name
   }
-
-  /// The scheduler put this thread of this process on the CPU.
-  func switched(thread: UInt64, process: UInt64) { cpu.switched(thread: thread, process: process) }
-  func run(_ events: UInt64, kernel: Bool = false) { unit.run(events, kernel: kernel) }
 
   /// A probe image as the compile service emits it, for hook family `hook`
   /// at point `point`, declaring `maps`. Signed when `sign` is set.
@@ -317,11 +232,7 @@ struct InstrumentCalls: CallProvider {
 
   func argumentCount(for number: UInt64) -> UInt32? {
     switch number {
-    case TarwinCall.performanceSessionCreate: return 2
-    case TarwinCall.performanceSessionStart: return 4
-    case TarwinCall.performanceSessionRead, TarwinCall.performanceSessionStop,
-      TarwinCall.handleClose:
-      return 1
+    case TarwinCall.handleClose: return 1
     case TarwinCall.probeAttach: return 7
     default: return nil
     }
@@ -343,58 +254,10 @@ struct InstrumentCalls: CallProvider {
 
   mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     switch number {
-    case TarwinCall.performanceSessionCreate: return create(scope: words[0], name: words[1])
     case TarwinCall.handleClose: return close(words[0])
     case TarwinCall.probeAttach: return attach(words)
-    default: break
+    default: return error(10)
     }
-    guard case .success(let header) = object(words[0], kind: TarwinKind.performanceSession),
-      let box = world.sessions[header.pointee.koid]
-    else { return error(world.named[words[0]] == nil ? 2 : 3) }
-    var selection: CounterSelection?
-    if number == TarwinCall.performanceSessionStart {
-      selection = CounterSelection(word: words[1], raw: words[2], period: words[3])
-      guard selection != nil else { return error(1) }
-    }
-    guard box.session.usable(by: world.caller) else { return error(4) }
-    guard
-      let answer = performanceSessionCall(
-        number, &box.session, caller: world.caller, selection: selection, on: &world.cpu,
-        elsewhere: {})
-    else { return error(23) }
-    return CallResult(first: answer)
-  }
-
-  private func create(scope: UInt64, name: UInt64) -> CallResult {
-    var session: PerformanceSession?
-    switch scope {
-    case 1, 2:
-      let made = object(name, kind: scope == 1 ? TarwinKind.thread : TarwinKind.process)
-      guard case .success(let target) = made else {
-        if case .failure(let code) = made { return error(code) }
-        return error(1)
-      }
-      let koid = target.pointee.koid
-      session = createOwnedPerformanceSession(
-        TarwinCall.performanceSessionCreate, scope == 1 ? .thread : .process, koid,
-        world.owners[koid] ?? 0, world.caller)
-    case 3:
-      let made = object(name, kind: TarwinKind.resource)
-      guard case .success(let debug) = made else {
-        if case .failure(let code) = made { return error(code) }
-        return error(1)
-      }
-      session = createSystemPerformanceSession(
-        TarwinCall.performanceSessionCreate, 0, world.caller, debugResource: debug.pointee,
-        resources: world.directory)
-    default: return error(1)
-    }
-    guard let session else { return error(4) }
-    guard
-      let (header, handle) = world.installSession()
-    else { return error(33) }
-    world.sessions[header.pointee.koid] = SessionBox(session)
-    return CallResult(first: handle)
   }
 
   private func close(_ name: UInt64) -> CallResult {
@@ -402,10 +265,6 @@ struct InstrumentCalls: CallProvider {
     guard outcome.closed else { return error(2) }
     world.named[name] = nil
     guard outcome.lastHandle else { return CallResult() }
-    if outcome.kind == TarwinKind.performanceSession, let box = world.sessions[outcome.koid] {
-      _ = performanceSessionDestroyed(&box.session, on: &world.cpu, elsewhere: {})
-      world.sessions[outcome.koid] = nil
-    }
     if outcome.kind == TarwinKind.probe, let box = world.attachments[outcome.koid] {
       let world = world
       let detached = box.attachment.detachForLastHandleClose(
@@ -488,20 +347,6 @@ struct InstrumentCalls: CallProvider {
 }
 
 extension InstrumentWorld {
-  fileprivate func installSession() -> (UnsafeMutablePointer<ObjectHeader>, UInt64)? {
-    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
-    header.initialize(
-      to: ObjectHeader(
-        source: source, ownerJob: 1, kind: TarwinKind.performanceSession,
-        maximumRights: InstrumentWorld.rights)!)
-    headers.append(header)
-    guard case .installed(let name) = table.pointee.install(header, rights: InstrumentWorld.rights)
-    else { return nil }
-    precondition(header.pointee.release() == .stillLive)
-    named[name] = header
-    return (header, name)
-  }
-
   /// A probe object no handle names yet.
   fileprivate func makeProbeObject() -> UnsafeMutablePointer<ObjectHeader>? {
     let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)

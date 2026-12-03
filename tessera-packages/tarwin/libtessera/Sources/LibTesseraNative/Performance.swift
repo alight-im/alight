@@ -61,8 +61,9 @@ public struct CounterSelection: Sendable, Equatable {
 
 extension LibTessera {
   /// A session on one thread of the caller, or on one process the caller
-  /// owns. The handle is useful to its creator only: a session transferred
-  /// to another process counts nothing for it.
+  /// owns. The handle is useful to its creator only: a session sent to
+  /// another process is refused there with `AccessDenied`, though that
+  /// handle too keeps the session alive.
   public mutating func performanceSessionCreate(
     scope: CounterScope, target: Handle
   ) throws(TesseraError) -> Handle {
