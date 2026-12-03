@@ -61,6 +61,16 @@ public func syscallExecutionShape(of number: UInt64) -> SyscallExecutionShape {
   }
 }
 
+/// `Channel.call` is one call number with two forms (IP-056): a handle name
+/// is never zero, so a zero port word — the eleventh argument — selects the
+/// blocking form and anything else the asynchronous submission. The
+/// number-only classification above answers for the asynchronous form, the
+/// only shape the number alone can imply; conformance evidence for the call
+/// is scored through this operand-aware resolution instead.
+public func syscallChannelCallShape(port: UInt64) -> SyscallExecutionShape {
+  port == 0 ? .blocking : .asynchronousSubmission
+}
+
 /// Events outside the call's own object that can race its sleep. A job freeze
 /// is deliberately not cancellation: section 11.1 stops a thread at its next
 /// return to user space, so a thread already parked in the kernel remains
