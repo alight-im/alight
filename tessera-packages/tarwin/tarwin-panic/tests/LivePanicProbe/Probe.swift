@@ -9,6 +9,11 @@
 //   x64/      QEMU's q35: local APICs (the forced stop is an NMI), the time
 //             stamp counter, the chipset's TCO watchdog through a Watchdog
 //             Action Table.
+//   rv64/     QEMU's virt, the run in supervisor mode: the core-local
+//             interruptor behind a firmware that turns a posted forced stop
+//             into a trap the supervisor cannot mask (the pseudo-NMI), the
+//             machine's time register, a 6300ESB watchdog on the PCI bus
+//             through a Watchdog Action Table.
 //
 // The panic runs through the linked kernel's entries (`TarwinPanicEntry`):
 // this file defines the `tarwin_panic_platform_*` symbols for the machine,
@@ -223,7 +228,7 @@ func capture(_ cpu: UInt32, _ frame: UnsafePointer<UInt64>) {
   }
   guard let stack = stackBounds(cpu) else { return }
   _ = walkFrames(
-    pc: frame[framePC], framePointer: frame[frameFP], stack: stack, layout: .atFramePointer,
+    pc: frame[framePC], framePointer: frame[frameFP], stack: stack, layout: frameLayout,
     limit: Int(frameLimit), read: { word($0).pointee },
     emit: { tarwinPanicCaptureFrame(cpu, $0) })
 }
@@ -566,7 +571,7 @@ func primary() {
     // watchdog timeout after the last service.
     require(panicSize(recordCapacity, { byte(recordRegion + $0).pointee }) == 0, 501)
     let lastService = word(ledger + 16).pointee
-    let timeout = WatchdogPolicy.standard.timeoutNanoseconds
+    let timeout = watchdogResetNanoseconds
     require(bootTime >= lastService &+ timeout && bootTime < lastService &+ timeout + second, 502)
     say("watchdog: machine reset ")
     say((bootTime - lastService) / 1_000_000)

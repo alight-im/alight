@@ -57,6 +57,9 @@ let framePC = 32
 let frameMark = 19
 let stallMark: UInt64 = 0x5441_5257_4e49_0002
 let forcedStopName: StaticString = "pseudo-NMI"
+let frameLayout: FrameRecordLayout = .atFramePointer
+/// How long after its last service the watchdog resets the machine.
+var watchdogResetNanoseconds: UInt64 { WatchdogPolicy.standard.timeoutNanoseconds }
 
 func prepareMachine() {}
 

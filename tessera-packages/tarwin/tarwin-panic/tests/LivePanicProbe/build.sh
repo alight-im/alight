@@ -1,13 +1,14 @@
 #!/bin/sh
 # Build the live panic probe for one machine (aarch64: QEMU's sbsa-ref; x64:
-# QEMU's q35) into the directory given: this package, kcore, the panic-record
+# QEMU's q35; rv64: QEMU's virt) into the directory given: this package, kcore, the panic-record
 # half of tarwin-trace and the stack protector's runtime of tarwin-security
 # compiled as kernel code is (Embedded Swift, no allocation), linked with
-# the machine's entry assembly. The aarch64 image is loaded at the start of
-# the machine's RAM; the x64 image is the machine's firmware, a ROM whose
-# reset code copies the probe into RAM.
+# the machine's entry assembly. The aarch64 and rv64 images are loaded at the
+# start of the machine's RAM (the rv64 one as the machine's firmware); the
+# x64 image is the machine's firmware, a ROM whose reset code copies the
+# probe into RAM.
 #
-#   build.sh <aarch64|x64> <directory>
+#   build.sh <aarch64|x64|rv64> <directory>
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -27,10 +28,15 @@ case $arch in
     # it for copies as it does by default on this target.
     target=x86_64-unknown-none-elf; asmtarget=x86_64-none-elf
     archflags="-Xcc -mno-red-zone" ;;
-  *) echo "usage: build.sh <aarch64|x64> <directory>" >&2; exit 2 ;;
+  rv64)
+    # The image is linked above 2 GiB.
+    target=riscv64-none-none-eabi; asmtarget=riscv64-unknown-elf
+    archflags="-Xcc -mcmodel=medany"; asmflags="-march=rv64gc -mabi=lp64 -mno-relax" ;;
+  *) echo "usage: build.sh <aarch64|x64|rv64> <directory>" >&2; exit 2 ;;
 esac
 
-clang --target="$asmtarget" -c "$here/$arch/Boot.S" -o "$out/Boot.o"
+# shellcheck disable=SC2086
+clang --target="$asmtarget" ${asmflags:-} -c "$here/$arch/Boot.S" -o "$out/Boot.o"
 
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
@@ -83,18 +89,19 @@ object LivePanicProbe -I "$out" "$here/Probe.swift" "$here/$arch/Machine.swift"
 objects="$out/Boot.o $out/LivePanicProbe.o $out/TarwinPanicEntry.o $out/TarwinPanicRecord.o
   $out/TarwinPanic.o $out/TarwinSecurity.o $out/ProtectedFrame.o $out/TarwinTrace.o $out/KCore.o"
 
-if [ "$arch" = aarch64 ]; then
-  cat >"$out/layout.ld" <<'LAYOUT'
+if [ "$arch" != x64 ]; then
+  if [ "$arch" = aarch64 ]; then base=0x10000000000; else base=0x80000000; fi
+  cat >"$out/layout.ld" <<LAYOUT
 ENTRY(_start)
 SECTIONS {
-  . = 0x10000000000;
+  . = $base;
   .text : { KEEP(*(.text.boot)) *(.text*) }
   .rodata : { *(.rodata*) *(.srodata*) }
   . = ALIGN(4096);
-  .data : { *(.data*) *(.got*) }
+  .data : { *(.data*) *(.sdata*) *(.got*) }
   . = ALIGN(16);
   probe_bss_start = .;
-  .bss : { *(.bss*) *(COMMON) }
+  .bss : { *(.bss*) *(.sbss*) *(COMMON) }
   . = ALIGN(16);
   probe_bss_end = .;
   /DISCARD/ : { *(.swift_modhash) *(.comment) *(.note*) *(.eh_frame*) }
