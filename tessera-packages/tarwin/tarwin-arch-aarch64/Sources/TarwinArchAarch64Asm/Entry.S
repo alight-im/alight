@@ -2234,6 +2234,43 @@ tarwin_aarch64_read_cntpct:
     mrs x0, cntpct_el0
     ret
 
+/* Counter access and offset controls of the fixed EL2&0 host regime.  They
+ * are separate from CNTHP deadline control: CNTHCTL owns which counter and
+ * timer registers EL0 may use, while CNTVOFF is exact machine evidence. In
+ * the fixed E2H+TGE host regime it is not subtracted from direct host or
+ * user counter reads.  Writes carry ISB before any
+ * subsequent counter read or user return depends on the new state.
+ */
+.balign 16
+.globl tarwin_aarch64_read_cnthctl
+tarwin_aarch64_read_cnthctl:
+    bti c
+    mrs x0, cnthctl_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cnthctl
+tarwin_aarch64_write_cnthctl:
+    bti c
+    msr cnthctl_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cntvoff
+tarwin_aarch64_read_cntvoff:
+    bti c
+    mrs x0, cntvoff_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cntvoff
+tarwin_aarch64_write_cntvoff:
+    bti c
+    msr cntvoff_el2, x0
+    isb
+    ret
+
 .balign 16
 .globl tarwin_aarch64_read_cnthp_ctl
 tarwin_aarch64_read_cnthp_ctl:
