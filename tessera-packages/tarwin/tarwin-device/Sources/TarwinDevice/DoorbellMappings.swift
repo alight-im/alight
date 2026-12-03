@@ -87,8 +87,10 @@ public struct DoorbellMappings: ~Copyable {
     let i = low
     guard i < pages.count, pages[i].offset == offset else { return .notDesignated }
     guard pages[i].client == nil else { return .busy }
+    // The process handle names the client and carries no authority over it
+    // (Tarwin.md sections 22.1 rule 2 and 22.3, TW-037): no right is asked.
     switch caller.pinWithinEpoch(
-      processName, kind: TarwinKind.process, need: TarwinRights.manage)
+      processName, kind: TarwinKind.process, need: 0)
     {
     case .accessDenied: return .denied
     case .invalidHandle: return .invalidHandle
