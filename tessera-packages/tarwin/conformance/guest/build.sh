@@ -55,6 +55,16 @@ else
     trap 'rm -rf "$work"' EXIT
 fi
 
+# True when a path under the given roots is newer than the product named
+# first. A search that fails counts as newer: an unreadable source tree must
+# never leave an old product in use.
+newer() {
+    product=$1
+    shift
+    found=$(find "$@" -newer "$product" -print -quit) || return 0
+    [ -n "$found" ]
+}
+
 # Kernel modules the on-target cases exercise, in dependency order.
 kernel_modules="
 tarwin-syscall/Sources/TarwinABI
@@ -63,7 +73,9 @@ kcore/Sources/KCore
 tarwin-time/Sources/TarwinTime
 tarwin-sched/Sources/TarwinSched
 tarwin-object/Sources/TarwinObject
+tarwin-trace/Sources/TarwinTrace
 tarwin-security/Sources/TarwinSecurity
+tarwin-loader/Sources/TarwinLoader
 tarwin-ipc/Sources/TarwinIPC
 tarwin-ipc/Sources/TarwinIPCChannels
 tarwin-mm/Sources/TarwinMM
@@ -78,6 +90,24 @@ drivers/tvgpu/Sources/TvGpuGuest
 ../ember/Sources/Ember
 ../ember/Sources/EmberTvGpu
 "
+
+# The image the Loader and code signing cases judge: the signed initial
+# process of the loader's interoperability boot set, the bytes the loader's
+# own tests authenticate, with the root certificate of its chain written
+# beside it for the cases to pin. The loader package owns the archive and the
+# host program that reads it.
+loader_extract="$root/tarwin-loader/tests/LoaderExecutionProbe/Extract.swift"
+loader_archive="$root/tarwin-loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR"
+loader_fixture="$work/loader-fixture"
+mkdir -p "$loader_fixture"
+if [ ! -s "$loader_fixture/loader-image.elf" ] || [ ! -s "$loader_fixture/loader-root.der" ] \
+    || newer "$loader_fixture/loader-image.elf" "$loader_extract" "$loader_archive" \
+        "$here/build.sh"; then
+    rm -f "$loader_fixture/loader-image.elf" "$loader_fixture/loader-root.der"
+    "$nicecmd" -n 10 "$swiftc" -O "$loader_extract" -o "$loader_fixture/extract"
+    "$loader_fixture/extract" "$loader_archive" \
+        "$loader_fixture/loader-image.elf" "$loader_fixture/loader-root.der"
+fi
 
 allocating=
 for arch in "$@"; do
@@ -119,7 +149,7 @@ for arch in "$@"; do
         module=${path##*/}
         built="$dir/$module.swiftmodule"
         if [ -z "$stale" ] && [ -f "$built" ] \
-            && [ -z "$(find "$root/$path" "$here/build.sh" -newer "$built" -print -quit)" ]; then
+            && ! newer "$built" "$root/$path" "$here/build.sh"; then
             [ ! -f "$dir/$module.allocates" ] || allocating="$allocating $arch:$module"
             continue
         fi
@@ -153,8 +183,11 @@ for arch in "$@"; do
         -o "$dir/GuestMain.o"
     # shellcheck disable=SC2086
     "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -c "$here/boot/$arch.S" -o "$dir/boot.o"
+    # shellcheck disable=SC2086
+    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -I "$loader_fixture" \
+        -c "$here/boot/loader-fixture.S" -o "$dir/loader-fixture.o"
     "$nicecmd" -n 10 "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
-        -o "$dir/guest.elf" "$dir/boot.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
+        -o "$dir/guest.elf" "$dir/boot.o" "$dir/loader-fixture.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
     # Publish atomically: the adapter hashes the image before and after a run.
     cp "$dir/guest.elf" "$images/.$build.$arch.elf.tmp"
     mv "$images/.$build.$arch.elf.tmp" "$images/$build.$arch.elf"

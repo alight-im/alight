@@ -777,16 +777,15 @@ public func monitorMain() -> UInt32 {
   }
   let arena = UnsafeMutableBufferPointer(
     start: UnsafeMutablePointer<UInt64>(bitPattern: cpuTable(4)), count: tableBytes / 8)
-  var identifiers: [UInt32] = []
-  var running: [Bool] = []
-  for index in 0..<Monitor.capacity {
-    identifiers.append(UInt32(index))
-    running.append(index == 0)
-  }
+  let apicStorage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: X64ApicBus.storageBytes(cpus: Monitor.capacity),
+    alignment: X64ApicBus.storageAlignment)
   guard
     let tables = unsafe GuestRadixTables(
       format: .ept, arena: arena, physicalBase: UInt64(cpuTable(4))),
-    let bus = X64ApicBus(identifiers: identifiers, running: running)
+    let bus = unsafe X64ApicBus(
+      storage: apicStorage, cpus: Monitor.capacity, identifier: { UInt32($0) },
+      running: { $0 == 0 })
   else { return 0x21 }
   let tscHz = calibrated()
   log("monitor: time-stamp counter Hz ", tscHz)

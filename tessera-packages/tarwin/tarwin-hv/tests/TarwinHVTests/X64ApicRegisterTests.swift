@@ -246,7 +246,7 @@ func guestStartsItsOtherProcessorsWithInitThenStartup(extended: Bool) throws {
   #expect(send(&bus, from: 0, command: to(2) | 6 << 8 | 0x9a) == [.started(cpu: 2, vector: 0x9a)])
   // The customary second startup message is ignored by a started CPU.
   #expect(send(&bus, from: 0, command: to(2) | 6 << 8 | 0x9a).isEmpty)
-  #expect(bus.waitingForStartup == [false, true, false, true])
+  #expect(bus.startupWaits == [false, true, false, true])
 
   // INIT stops a running CPU and resets its APIC; it starts again.
   bus.access(cpu: 2) { apic in
@@ -358,6 +358,35 @@ func guestStartsItsOtherProcessorsWithInitThenStartup(extended: Bool) throws {
   #expect(X64ApicBus(identifiers: [0, 1, 1], running: [true, false, false]) == nil)
   #expect(X64ApicBus(identifiers: [], running: []) == nil)
   #expect(X64ApicBus(identifiers: [0, 1], running: [true]) == nil)
+  // More CPUs than a machine may have, storage too small, and storage
+  // that is not aligned are all refused before anything is written.
+  #expect(X64ApicBus.storageBytes(cpus: X64ApicBus.cpuLimit + 1) == 0)
+  let bytes = X64ApicBus.storageBytes(cpus: 2)
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: bytes + X64ApicBus.storageAlignment, alignment: X64ApicBus.storageAlignment)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0xa5)
+  let short = UnsafeMutableRawBufferPointer(rebasing: storage[..<(bytes - 1)])
+  #expect(unsafe X64ApicBus(storage: short, cpus: 2, identifier: { UInt32($0) }, running: { _ in true }) == nil)
+  let skewed = UnsafeMutableRawBufferPointer(rebasing: storage[1...])
+  #expect(unsafe X64ApicBus(storage: skewed, cpus: 2, identifier: { UInt32($0) }, running: { _ in true }) == nil)
+  #expect(storage.allSatisfy { $0 == 0xa5 })
+}
+
+@Test func busFindsEveryCpuWhateverOrderTheMachineNumbersThemIn() throws {
+  // Identifiers in an order that is neither ascending nor descending.
+  let identifiers: [UInt32] = (0..<257).map { UInt32(($0 * 101) % 257) * 3 }
+  var bus = try #require(
+    X64ApicBus(identifiers: identifiers, running: identifiers.map { _ in true }))
+  for (cpu, identifier) in identifiers.enumerated() {
+    #expect(bus.cpu(identifier: identifier) == cpu)
+    #expect(bus.cpu(identifier: identifier + 1) == nil)
+  }
+  // A copy names the same machine.
+  let copy = bus
+  #expect(!copy.apics[5].softwareEnabled)
+  bus.access(cpu: 5) { apic in #expect(wp(&apic, svr, 0x1ff) == .done) }
+  #expect(copy.apics[5].softwareEnabled)
 }
 
 /// A message to one processor costs the same in a machine of 512 as in a

@@ -79,6 +79,8 @@ private func tarwinRoot() -> URL {
     "integration.qemu-objects-ipc-guest", "integration.qemu-scheduling-guest",
     "integration.qemu-allocator-guest", "integration.qemu-memory-guest",
     "integration.qemu-gpu-guest",
+    "integration.qemu-probes-guest", "integration.qemu-loader-guest",
+    "integration.qemu-trace-guest", "integration.qemu-devices-guest",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })

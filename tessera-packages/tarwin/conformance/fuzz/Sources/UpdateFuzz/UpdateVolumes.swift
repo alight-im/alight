@@ -310,7 +310,8 @@ extension UpdateFuzz {
       return cluster >= 0xfff8 ? out : nil
     }
 
-    /// A directory's entries, to its end.
+    /// A directory's entries as far as its chain holds: a name is looked up
+    /// from the front, so what lies before a damaged link is still there.
     func directory(_ cluster: Int?) -> [UInt8]? {
       guard let cluster else {
         return rootAt + rootEntries * 32 <= image.count
@@ -319,15 +320,15 @@ extension UpdateFuzz {
       var out: [UInt8] = []
       var at = cluster
       var visited = 0
-      while true {
-        guard isData(at), visited < 4096, let next = link(at) else { return nil }
+      while isData(at), visited < 4096 {
         let start = dataAt + (at - 2) * unit
-        guard start + unit <= image.count else { return nil }
+        guard start + unit <= image.count else { break }
         out += image[start..<(start + unit)]
         visited += 1
-        if next >= 0xfff8 { return out }
+        guard let next = link(at), next < 0xfff8 else { break }
         at = next
       }
+      return out.isEmpty ? nil : out
     }
 
     func find(_ name: [UInt8], in entries: [UInt8]) -> (attributes: UInt8, cluster: Int, size: Int)? {
@@ -706,6 +707,9 @@ extension UpdateFuzz {
     out.append([5, 0, 0x00, 0x01, 0, 0, 0x41, 0xfe, 0x55, 0, 0, 0])
     out.append([5, 0, 0x00, 0x01, 0, 5, 0x40 | 90, 0x06, 0, 0, 0])
     out.append([5, 0, 0x00, 0x01, 0, 1, 12, 0x0b, 0, 0, 0])
+    // The link of a directory's first cluster, whose entries still stand.
+    out.append([5, 0, 0x00, 0x01, 0, 1, 4, 0x05, 0, 0, 0])
+    out.append([5, 0, 0x00, 0x01, 0, 1, 6, 0x52, 0, 0, 0])
     // Interrupted installations: shape, the operation power is cut at, the
     // operation that fails, and which unflushed writes survive.
     for shape: UInt8 in [0, 1, 0x40, 0x41] { out.append([5, 1, shape, 0, 0]) }

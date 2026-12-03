@@ -16,6 +16,8 @@ sh conformance/check-scheduling-guest.sh
 sh conformance/check-allocator-guest.sh
 sh conformance/check-memory-guest.sh
 sh conformance/check-probes-guest.sh
+sh conformance/check-loader-guest.sh
+sh conformance/check-trace-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 sh conformance/check-devices-guest.sh
@@ -41,7 +43,7 @@ packages' cases still run on target while the compile gate fails for it.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait, processor parking and the wake-capable alarm device the power cases use. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases and `Probes.swift` the Probes cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases, `Probes.swift` the Probes cases, `Loader.swift` the Loader and code signing cases and `Trace.swift` the Trace cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -254,6 +256,77 @@ on x64 and rv64):
 None of the three QEMU machines enforces memory tags and the image runs
 without translation, so these checks observe the publication the fault entry
 returns and the bytes and tags of the frames behind it.
+
+The Loader and code signing cases run the kernel's loader (`TarwinLoader`)
+over a signed native image the guest carries as data: the signed initial
+process of the loader's interoperability boot set
+(`tarwin-loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR`), which
+`build.sh` extracts with the loader's own host program and links in with the
+root certificate of its chain (`boot/loader-fixture.S`). The cases pin that
+certificate as their only trust anchor.
+
+| Key | What the machine does |
+| --- | --- |
+| `loader.relocations` | A loader-record directory with a nonempty RELR table and a nonempty authenticated table is applied to memory. The relative pass adds the image base to the anchor and each slot the bitmap selects and to nothing else, and refuses a slot that would wrap before writing anything. The authenticated pass validates each type tag and, on aarch64, stores each target signed by the PACIA instruction under the slot's address and tag (the case authenticates it back with AUTIA and checks another slot's modifier does not); on x64 and rv64 it stores the rebased target. An untagged record is refused with nothing written. The capture is the relocation coverage record the controller scores. |
+| `loader.image-integrity` | The image is admitted under the pinned root. One changed bit in the executable segment, at the entry instruction, in either signature, in the build identifier, in the train note or at any of 24 positions spread over the file is refused, as is a truncated image, a chain under another root and a signer class the profile does not accept. |
+| `loader.page-integrity` | Every page of the executable segment verifies at page-in against the signed page index and is refused as `CodeSignatureInvalid` with one changed bit. A page under another page's proof, a truncated proof and changed padding are refused; bytes past the file extent are zeroed; after one invalid page the image stays invalid. |
+| `loader.expiry-revocation` | The image is refused past its delivery unit's expiry train, outside its certificates' validity, and when its build identifier is on the revocation list; a revocation of another identifier does not refuse it. |
+| `loader.train-target` | The image is refused on an earlier train than it was built for, on a CPU missing one or all of its target's features, and as an image of another instruction set; a tampered image is refused for its signature whatever else is wrong. |
+
+The fixture is an aarch64 image. On x64 and rv64 the same loader code judges
+that aarch64 image, so those machines prove the admission logic on their
+instruction set, not the admission of an image of their own; only
+`loader.relocations` uses each machine's own relocation form. No process is
+created and no page table is written: a page-in is the loader's check of a
+frame the case owns. On aarch64 the instruction key is installed and enabled
+only around each PACIA or AUTIA, so the rest of the image runs unsigned.
+
+`device.dma-isolation` (aarch64 only, `check-devices-guest.sh`) runs the
+kernel's DMA path of §19.4 against a machine with a translation unit and
+bus-mastering devices: the machine is started with an SMMUv3 in front of its
+PCI host bridge and two `edu` test devices, which copy between memory and a
+buffer of their own at whatever bus address their registers name. The bridge,
+its memory window, the unit and the requester-to-stream map are read from the
+device tree; the bridge is enumerated with the kernel's ECAM walk. The unit is
+fenced (`Smmuv3Unit.abortUntranslated`) and started by the kernel's SMMUv3
+backend, each device's stream is bound to its own domain during
+`HardwareRegistry.assign`, and every mapping is made by `dma_buffer_create`
+arriving through the system-call dispatcher and retired by closing the
+DmaBuffer handle. The stream tables, context descriptors, translation tables,
+commands and event records are the ones the backend writes and QEMU's unit
+walks. The case shows that a requester no domain is bound to reaches nothing
+and is reported; that a mapped range is reachable byte for byte at an address
+the kernel chose; that outside it a read returns no memory contents, a write
+changes nothing and the event names the stream, address and direction; that
+a device-read mapping refuses device writes and a direction the Memory handle
+lacks is denied (including the device-write mapping this unit could only make
+device-readable); that the second device reaches nothing of the first's
+domain at the same bus addresses and the reverse; that an address stops
+translating before the close of its DmaBuffer returns; and that a retired
+stream is aborted again while the other keeps working. It needs QEMU 8.0 or
+later (the unit's global bypass register). The Memory objects are the case's
+own pages, no driver process runs, and the x64 (VT-d, AMD-Vi) and rv64
+backends have no case: `device.interrupts`, `device.restart-under-load`,
+`device.virtio`, `device.network-ring` and `device.block-ring` are not run on
+target.
+
+The Trace cases run `TarwinTrace` (§28) on the machine. Every ring lies
+between two guard pages the kernel is never told about, is written through
+the kernel's emit and log sites and is read back through the mapped region
+with the views and parsers the trace and logger services use.
+
+| Key | What the machine does |
+| --- | --- |
+| `trace.log-filter-ring` | An entry the log list disables reads no clock and evaluates no message. A level threshold, an ordered list (first matching entry decides, unlisted is off, a list for another subsystem is refused), a sampled entry and a replaced list each decide what reaches the logger. A long message is cut and marked. The logger's cursor keeps an entry it could not deliver and stops at a head or record the kernel could not have published. A full ring loses and counts the new entry. Every processor logs at once while one drains: each processor's entries arrive whole and in order, and the lost count equals the writes that were refused. |
+| `trace.counters-ownership` | A thread's or process's counters are open to its owner only, with or without the Debug resource; system-wide counters take the Debug resource. A session obeys its creator alone: another caller programs, reads and releases nothing. Runs accumulate and saturate; destroying a session releases its counter exactly once. |
+| `trace.per-cpu-events` | Each processor has its own ring. A class nobody traces evaluates nothing. Each of the nine kernel event classes is published and decoded back to the event emitted. An event of another class, an unencodable event and an unknown processor record nothing; an emission that interrupts another on the same ring is counted lost. Every processor writes its ring while another processor reads it: complete, in order, losses counted exactly. A full ring and an impossible tail lose the new event and overwrite nothing. |
+| `trace.user-ring` | A disabled category evaluates nothing; a thread cannot write another thread's ring. Begin, counter, flow, instant and end events are read back with their fields; a shape no trace operation produces takes no slot. A full ring drops and counts; a reused slot carries nothing of its previous record. Threads on different processors each fill their own ring. |
+| `trace.monotonic` | With the machine's clock: on every processor's ring the instants of successive events never go backwards and lie between the readings around them; an event whose reading is older than the ring's newest record is recorded at that record's instant; events emitted one after another on different processors carry instants in that order; a ring producer refuses an older record. |
+| `trace.counter-callchains` | A frame-pointer chain is sampled caller by caller while the shadow stack agrees and ends at a return address that is not code, a mismatch, or a frame that points backwards, off the stack or at no frame. A sample is written only through a counting session, by its owner, for a thread in its scope, from the statistical extension where the processor has one; the record holds both chains exactly, and a deeper chain is cut at the record's bound. |
+
+There is no trace service, logger service or user thread in the image, and
+no PMU: the reader is the case, the counter unit a session programs and the
+stack a sample walks are memory the case builds (decision AC-033).
 
 `device.dma-isolation` (aarch64 only, `check-devices-guest.sh`) runs the
 kernel's DMA path of §19.4 against a machine with a translation unit and

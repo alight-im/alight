@@ -162,6 +162,24 @@ and measure the polling operations on 16 and 4,096 CPUs) and
 three ISAs. No system call reaches these operations yet: Tarwin §10 assigns
 none (spec-audit open question 9), and no kernel composition pins the policy.
 
+### The hosted machine as the suspend platform
+
+The `TarwinPowerHosted` product makes tarwin-arch-hosted's machine a
+`SuspendPlatform`, so a hosted kernel runs the same suspend path as a board
+(PW-063). Make one `HostedWakeSources(machine:gate:lines:)` with the
+controller's pinned gate and the lines that wake the machine (routed to the
+CPU that suspends it), call its `interrupt(_:)` from the machine's interrupt
+handler for every interrupt, and give `HostedSuspendPlatform(wake:gate:devices:)`
+your `HostedDevicePower` for the power plane. Then `SystemSleep.suspend(_:on:)`
+and `runSuspendCycles` park the other virtual CPUs, put memory into
+self-refresh and idle the calling CPU until the wake alarm, a wake line or
+`HostedWakeSources.signal` ends it. It is a host target (threads, an array of
+lines), not part of the Embedded kernel build.
+
+`swift test --filter TarwinPowerHostedTests` runs the §34.1 cycle runner over
+a four-CPU machine, wakes by line and by a non-interrupt producer, a CPU that
+never parks, and measures a cycle's cost beyond its sleep on 2 and 8 CPUs.
+
 ## Devices in a transition (§26.3)
 
 The `TarwinPowerDevices` product connects system sleep and shutdown to the

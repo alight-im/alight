@@ -131,16 +131,35 @@ private func x64MMIO(
 }
 
 @Test func x64MMIODecodeIsBoundedAtMaximumInstructionLength() {
+  // What bounds the decode is how much of guest memory it reads: each byte
+  // of the instruction once, and nothing at or past the architectural
+  // fifteen however many prefixes the guest stacks up.
+  func decode(_ bytes: [UInt8], length: UInt64?) -> (access: X64MMIOAccess?, fetched: [UInt64]) {
+    var fetched: [UInt64] = []
+    let access = X64MMIOAccess(
+      qualification: 0x41, guestPhysicalAddress: 0xfeed_0000, instructionLength: length,
+      longMode: true, defaultOperand16: false, readGPR: { _ in 0 },
+      fetch: { offset in
+        fetched.append(offset)
+        return offset < UInt64(bytes.count) ? bytes[Int(offset)] : nil
+      },
+      registered: { _, _ in true })
+    return (access, fetched)
+  }
   let longest: [UInt8] = [
     0x66, 0x67, 0x64, 0x48, 0x8b, 0x84, 0x8c, 0x78, 0x56, 0x34, 0x12,
   ]
-  var checksum: UInt64 = 0
-  let start = ContinuousClock.now
-  for _ in 0..<500 {
-    if let access = x64MMIO(longest, qualification: 0x41, length: 11) {
-      checksum &+= access.address &+ access.width &+ UInt64(access.instructionLength)
-    }
+  let whole = decode(longest, length: 11)
+  #expect(whole.access?.instructionLength == 11)
+  #expect(whole.fetched == whole.fetched.sorted() && Set(whole.fetched).count == whole.fetched.count)
+  #expect(whole.fetched.allSatisfy { $0 < 11 })
+
+  // Segment prefixes without end, with the hardware's length and without.
+  let endless = [UInt8](repeating: 0x64, count: 64)
+  for length in [nil, UInt64(15)] {
+    let refused = decode(endless, length: length)
+    #expect(refused.access == nil)
+    #expect(refused.fetched.allSatisfy { $0 < 15 })
+    #expect(refused.fetched.count <= 15)
   }
-  #expect(ContinuousClock.now - start < .milliseconds(20))
-  #expect(checksum != 0)
 }
