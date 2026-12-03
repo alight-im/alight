@@ -55,7 +55,7 @@ private struct LocalContext: HandleCallContext {
     body(&table.pointee, &life)
   }
   mutating func withRead<R>(_ body: (HandleReadView, inout Lifecycle) -> R) -> R {
-    epoch.pointee.withRead { body(table.pointee.reader, &life) }
+    epoch.pointee.withRead(slot: 0) { body(table.pointee.reader, &life) }
   }
 }
 private struct RegisterGate<P: CallProvider>: NativeGate {
@@ -972,10 +972,13 @@ private func exercise(_ bytes: UnsafeMutableRawBufferPointer, _ challenge: UInt6
         }
       }) == .ok, size.bytes == 8, size.handles == 1, received != sent, output == challenge
   else { return false }
-  let epoch = EpochDomain()
-  guard
+  // One reader slot: the probe runs on the boot CPU only. It outlives the
+  // domain, which never leaves this closure.
+  var readers = EpochReaderSlot()
+  return withUnsafeMutablePointer(to: &readers) { slot -> Bool in
+  guard let epoch = EpochDomain(slots: .init(start: slot, count: 1)),
     case .found(let observed) = receiver.reader.pin(
-      received, kind: TarwinKind.event, need: 4, in: epoch)
+      received, kind: TarwinKind.event, need: 4, in: epoch, slot: 0)
   else { return false }
   let good = observed.rights == 7 && observed.header == UnsafePointer(hdr)
   observed.drop(retire: { _ in })
@@ -993,6 +996,7 @@ private func exercise(_ bytes: UnsafeMutableRawBufferPointer, _ challenge: UInt6
         return epoch.finishGracePeriod(ticket)
       }
     }
+  }
 }
 
 private func intervalDemand(_ arena: inout Arena, _ id: UInt64) -> Bool {

@@ -33,7 +33,9 @@ public struct PerCPUCaches: ~Copyable {
     lines: UnsafeMutableBufferPointer<CacheLine>, objects: UnsafeMutableBufferPointer<UInt>,
     cpuCount: Int, linesPerCPU: Int, capacityPerLine: Int
   ) {
-    guard (1...64).contains(cpuCount), (1...64).contains(linesPerCPU),
+    // §32 allows 4,096 CPUs. Lines and capacity stay small fixed fronts: a
+    // line lookup walks one CPU's lines, never another CPU's.
+    guard (1...4096).contains(cpuCount), (1...64).contains(linesPerCPU),
       (1...64).contains(capacityPerLine),
       lines.count == cpuCount * linesPerCPU,
       objects.count == lines.count * capacityPerLine

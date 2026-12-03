@@ -121,10 +121,14 @@ The goals are measured by section 34.2; see §34.
 - §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift:40`;
   relative relocations `tarboot/Sources/Tarboot/BootLoader/RelativeRelocations.swift:69`;
   independent region slides `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1471`.
-- Gaps: §7.4 ("memory objects sealed by the compile service"): sealed code
-  exists only in the hosted loader
-  (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift:34`);
-  no kernel check of the compile-service role was found. §7.6 ("The direct
+- §7.4: compile-service role and sealed Code objects
+  `tarwin-security/Sources/TarwinSecurity/CompileService.swift` (policy and
+  object state, hosted tests; not yet called by the memory-object or process
+  packages).
+- Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
+  role yet; the hosted loader still carries its own sealed-code model
+  (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift:34`).
+  §7.6 ("The direct
   map, the allocator's regions and the per-CPU areas are randomized
   separately at startup"; also §13.14): the slide helper exists but
   `tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift` does not draw one per
@@ -224,9 +228,9 @@ The goals are measured by section 34.2; see §34.
 
 - §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
   §14.3: quarantine and retagging `AllocatorStructure.swift:22`, `:193`.
-- Gap: §14.4 per-CPU caches accept at most 64 CPUs
-  (`AllocatorStructure.swift:36`), while §32 sets "CPUs | 4,096" and the
-  scheduler is sized for it (`tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:164`).
+- §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
+  4,096 CPUs (`AllocatorStructure.swift:36`, `BuddySet.swift`); page-list
+  fallback to another CPU is indexed, not a walk of every CPU (MM-184).
 - To verify: §14.2 ("Virtual address ranges given to a zone are never reused
   by another zone").
 
@@ -310,11 +314,13 @@ The goals are measured by section 34.2; see §34.
 - §21.2: registered receive buffers `Receive.swift:36`.
 - §21.3 rule 1: entitlement checks `NetWorker.swift:445`.
 - §21.5: departure-time queueing `InterfaceTx.swift:112`.
-- Gaps: §21.3 rule 2 ("which interfaces an application may use") has no
-  source match in `tarwin-net`; §21.3's packet-filter
-  probes are not called from the stack (see §27); group membership reports
-  are left to an owner outside the stack (`Receive.swift:152`); §21.6 targets
-  are unmeasured.
+- §21.3 rule 2: per-application interface policy
+  `tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift` (NET-027); filters
+  run on the packet-filter hook chain (NET-026); group membership reports are
+  owned by `NetPump`.
+- Gaps: the hosted composition does not yet supply
+  `EndpointCallContext.callerApplication()`, so its endpoints are all
+  application 0; §21.6 targets are unmeasured.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -344,12 +350,16 @@ The goals are measured by section 34.2; see §34.
   and scaling in both hardware encodings `SVMHost.swift` (`X64TscScaling`).
   The x64 QEMU stage-two probe classifies its real VMMCALL and nested-fault
   exits through `svmExit`.
+  §23.4 paravirtual clock and §23.7 guest side (hypervisor detection, clock
+  and steal-time readers, kick/yield hints, spin policy), with the
+  kernel-handled hypercall and MSR decode for all three architectures
+  `Paravirtual.swift:1`.
 - **Gaps:** the `vmrun` entry sequence itself belongs to `tarwin-arch-x64`
-  and exists only in the QEMU probe; §23.4's "the paravirtual clock" has no
-  source match; §23.4's "GICv4.1 direct injection where
+  and exists only in the QEMU probe; §23.4's "GICv4.1 direct injection where
   present" is not used (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`);
-  §23.7 ("steal-time accounting and paravirtual spin and yield hints") has no
-  code; §23.8 targets are unmeasured.
+  the paravirtual records are computed and decoded but no scheduler calls
+  `StealTimeAccount` yet (that wiring is `tarwin-sched`'s vCPU thread hook);
+  §23.8 targets are unmeasured.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -374,17 +384,28 @@ The goals are measured by section 34.2; see §34.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
 - Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
-  idle" (see §12); the stack protector of §25.2 is a
-  declared fact (`SecurityEnforcement.swift:36`), not a checked build
-  property; the compile-service role of §25.3 rule 1 (see §7).
+  idle" (see §12); the stack protector of §25.2 has a
+  runtime and a build gate
+  (`tarwin-security/stack-protector/StackProtectorRuntime.swift`,
+  `tarwin-security/check-stack-protector-embedded.sh`), but every kernel
+  build script still passes `-Xfrontend -disable-stack-protector` (for
+  example `conformance/e2e/build-guest.sh`), nothing calls
+  `installKernelStackGuard`, and the panic package does not define
+  `tarwin_stack_check_failed`; the compile-service role of §25.3 rule 1 is
+  not wired into process start (see §7).
 
 ### §26 Power and thermal management — Mechanism
 
-- §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`. §26.2:
-  `Wake.swift:9`, `WakeSources.swift`. §26.4: `Thermal.swift:2`. §26.5:
-  `EnergyLedger.swift:6`.
-- Gap: no suspend or wake on a target; the 10,000-cycle gate of §34.1 ran as
-  software transactions on the host only.
+- §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
+  table and connected-standby maintenance phases `PowerState.swift`. §26.2:
+  `Wake.swift:9`, `WakeSources.swift`. §26.4: `Thermal.swift:2`; thresholds
+  from firmware trip points `ThermalFirmware.swift`. §26.5:
+  `EnergyLedger.swift:6`. §34.1 Power suite: the cycle runner, the
+  `SuspendPlatform` boundary and the `power.10000-cycles` counter record
+  `SuspendCycleSuite.swift`.
+- Gap: no suspend or wake on a target. No architecture or board implements
+  `SuspendPlatform` yet, so the 10,000-cycle gate of §34.1 ran through the
+  real admission and suspend path against a host platform only.
 
 ### §27 Probes — Partial
 
@@ -396,10 +417,14 @@ The goals are measured by section 34.2; see §34.
   (`ProbeHookPoint.hit`, `filterPacket`, `filterEndpoint`, `ProbeHookDirectory`),
   typed contexts `HookContext.swift`; §27.4 rule 3 publish and drain through a
   point `HookAttach.swift`.
-- **Gap:** the hook-site interface exists but no kernel package calls it yet.
-  `tarwin-sched`, `tarwin-net`, `tarwin-block`, `tarwin-syscall`,
-  `tarwin-object` and `trfs` register no `ProbeHookPoint`, so none of §27.3's
-  hook types fires in a kernel path.
+- Scheduler events: `tarwin-sched` raises every committed switch, wake-up
+  and migration through `SchedulerMachine.schedulerEvent`
+  (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the
+  cases map one-to-one onto `ProbeSchedulerEvent`. No kernel composition
+  forwards them to a `ProbeHookPoint` or the `tarwin-trace` rings yet.
+- **Gap:** `tarwin-net`, `tarwin-block`, `tarwin-syscall`, `tarwin-object`
+  and `trfs` register no `ProbeHookPoint`, so §27.3's other hook types do not
+  fire in a kernel path.
 
 ### §28 Observability and debugging — Partial
 
@@ -410,10 +435,14 @@ The goals are measured by section 34.2; see §34.
   `PanicCapture.swift`. §28.4 rule 3:
   `tarwin-trace/debug-image/Sources/TarwinDebugImage/KernelDump.swift`.
   §28.5: `tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift`.
+  §28.2 event payloads, per-class gate and emit site:
+  `tarwin-trace/Sources/TarwinTrace/KernelEvents.swift` (`KernelEvent`,
+  `KernelTraceGate`, `KernelTraceProducer.emit`); export by class and phase
+  `tarwin-trace/export/Sources/PerfettoExport/Drain.swift`.
 - **Gap:** §28.2's kernel events ("context switches, wake-ups, interrupts,
   system calls, page faults, block and network I/O, fence signals, power
-  state changes") are emitted by no package: only the exporter imports
-  `TarwinTrace`.
+  state changes") have a defined payload and emit site, but no kernel path
+  calls it yet: only the exporter imports `TarwinTrace`.
 
 ### §29 Updates and soft reboot — Gap
 
@@ -448,9 +477,10 @@ The goals are measured by section 34.2; see §34.
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
-  channel queue, ring entries, CPUs in the scheduler, probe budget.
+  channel queue, ring entries, CPUs in the scheduler and the allocator
+  (see §14), probe budget.
 - **Gaps:** "NUMA nodes | 64": no NUMA code anywhere (only the conformance
-  catalogue key); "CPUs | 4,096" is not met by the allocator caches (see §14).
+  catalogue key).
 
 ### §33 Versioning — Partial
 
@@ -470,8 +500,12 @@ The goals are measured by section 34.2; see §34.
 
 - Every code is catalogued with its response
   (`conformance/Sources/Acceptance/DiagnosticDefinitions.swift`).
+- Run-time reporting of a code with its subject and detail through the
+  kernel log ring, including `TARWIN-D0002`'s cause:
+  `tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift`.
 - Gap: `TARWIN-K0001` and `TARWIN-K0003` are produced by nothing (see §8);
-  `TARWIN-D0001` to `-D0003` appear almost only in the catalogue.
+  `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
+  paths do not yet call the report.
 
 ### §36 Implementation plan — Partial
 

@@ -1,24 +1,59 @@
 import Synchronization
 
+/// One CPU's reader counters for an `EpochDomain` (Tarwin §15.1). Each slot
+/// is 128 bytes, so the counters of two slots never share a 64-byte cache
+/// line whatever the storage's alignment; storage aligned to 128 bytes also
+/// keeps them apart on CPUs with 128-byte lines.
+public struct EpochReaderSlot: ~Copyable, Sendable {
+  fileprivate let even = Atomic<UInt64>(0)
+  fileprivate let odd = Atomic<UInt64>(0)
+  private let padding: (
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+  ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  public init() {}
+}
+
 /// Remove a batch from publication before starting its grace period.
 /// Retirements after the flip belong to a later batch.
-public struct EpochDomain: ~Copyable, Sendable {
+///
+/// Readers count themselves in the slot of the CPU they entered on, so two
+/// CPUs resolving handles never write the same cache line and a read costs
+/// the same on one CPU as on 4,096. A grace period ends when every slot's
+/// counter for the flipped bank is zero: every CPU has left the epochs that
+/// could see the batch.
+///
+/// The slot index only spreads contention. A reader leaves through the slot
+/// it entered, the counters are atomic, and an index beyond the slot count is
+/// reduced into it, so a reader that is preempted, migrated or interrupted by
+/// a nested reader on the same slot stays exact.
+public struct EpochDomain: ~Copyable, @unchecked Sendable {
   // Bit zero: grace period in flight. Bit one: current reader bank.
   private let state = Atomic<UInt64>(0)
-  private let even = Atomic<UInt64>(0)
-  private let odd = Atomic<UInt64>(0)
-  public init() {}
+  private let slots: UnsafeMutableBufferPointer<EpochReaderSlot>
 
-  public borrowing func withRead<R: ~Copyable>(_ body: () -> R) -> R {
+  /// `slots` is initialized, pinned storage with one slot per CPU that may
+  /// read. It stays valid, and no slot is deinitialized, until the domain is
+  /// gone and every reader has left.
+  public init?(slots: UnsafeMutableBufferPointer<EpochReaderSlot>) {
+    guard !slots.isEmpty, slots.baseAddress != nil else { return nil }
+    self.slots = slots
+  }
+
+  public var slotCount: Int { slots.count }
+
+  public borrowing func withRead<R: ~Copyable>(slot: Int, _ body: () -> R) -> R {
+    // Invariant: the buffer is non-empty and the index is reduced into it.
+    let own = slots.baseAddress! + Int(UInt(bitPattern: slot) % UInt(slots.count))
     while true {
       let epoch = state.load(ordering: .sequentiallyConsistent) >> 1
       if epoch & 1 == 0 {
-        even.wrappingAdd(1, ordering: .sequentiallyConsistent)
-        defer { even.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
+        own.pointee.even.wrappingAdd(1, ordering: .sequentiallyConsistent)
+        defer { own.pointee.even.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
         if state.load(ordering: .sequentiallyConsistent) >> 1 == epoch { return body() }
       } else {
-        odd.wrappingAdd(1, ordering: .sequentiallyConsistent)
-        defer { odd.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
+        own.pointee.odd.wrappingAdd(1, ordering: .sequentiallyConsistent)
+        defer { own.pointee.odd.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
         if state.load(ordering: .sequentiallyConsistent) >> 1 == epoch { return body() }
       }
     }
@@ -37,14 +72,25 @@ public struct EpochDomain: ~Copyable, Sendable {
 
   /// True exactly once for a given batch, and only after all readers that
   /// might have observed it have exited. New readers do not delay it.
+  ///
+  /// The scan is one load per slot. It is sound without a snapshot: a reader
+  /// that validated in the flipped bank incremented its slot before the flip,
+  /// so this scan, which starts after the flip, sees it until it leaves; a
+  /// reader that increments the flipped bank later fails its recheck and
+  /// retreats without running its body.
   public borrowing func finishGracePeriod(_ ticket: UInt64) -> Bool {
     guard ticket & 1 == 1, state.load(ordering: .sequentiallyConsistent) == ticket else {
       return false
     }
-    let readers =
-      ticket & 2 != 0
-      ? even.load(ordering: .sequentiallyConsistent) : odd.load(ordering: .sequentiallyConsistent)
-    guard readers == 0 else { return false }
+    let flippedEven = ticket & 2 != 0
+    let base = slots.baseAddress!
+    for i in 0..<slots.count {
+      let readers =
+        flippedEven
+        ? (base + i).pointee.even.load(ordering: .sequentiallyConsistent)
+        : (base + i).pointee.odd.load(ordering: .sequentiallyConsistent)
+      if readers != 0 { return false }
+    }
     return state.compareExchange(
       expected: ticket, desired: ticket - 1, ordering: .sequentiallyConsistent
     ).exchanged

@@ -201,6 +201,14 @@ rule; a peer address is never wire source evidence, including in directly
 constructed worker composition. Strict listener ownership is not shared by
 ReuseAddress.
 
+Rule 2 (per-application interface policy) is implemented in
+`ApplicationPolicy.swift` (decision NET-027). The network service presents the
+Network resource and bars or allows an application on a worker's interface; a
+denial refuses new traffic and removes the application's existing transport
+state without emitting a packet. The syscall context supplies the caller's
+application through `callerApplication()`, which defaults to 0; a composition
+that wants per-application policy must implement it.
+
 13. Endpoint option coverage is now mostly wired. Implemented and
     boundary-tested: NoDelay, KeepAlive×4, datagram ReceiveBuffer/SendBuffer
     budgets, Ttl/HopLimit including live stream mutation, Broadcast, Linger,

@@ -51,18 +51,24 @@ private func container(_ header: UnsafePointer<ObjectHeader>) -> UnsafeMutablePo
 }
 
 private final class Box: @unchecked Sendable {
-  let reclaimer = EpochReclaimer()
+  let slots = EpochSlots()
+  let reclaimer: EpochReclaimer
+  init() { reclaimer = EpochReclaimer(slots: slots.buffer)! }
 }
 
 private final class Shared: @unchecked Sendable {
-  let reclaimer = EpochReclaimer()
+  let slots = EpochSlots()
+  let reclaimer: EpochReclaimer
   let view: HandleReadView
   let name = Atomic<UInt64>(0)
   let object = Atomic<UnsafeMutablePointer<Retirable>?>(nil)
   let pins = Atomic<UInt64>(0)
   let violations = Atomic<UInt64>(0)
   let stop = Atomic<Bool>(false)
-  init(_ view: HandleReadView) { self.view = view }
+  init(_ view: HandleReadView) {
+    self.view = view
+    reclaimer = EpochReclaimer(slots: slots.buffer)!
+  }
 }
 
 final class EpochReclaimTests: XCTestCase {
@@ -78,7 +84,7 @@ final class EpochReclaimTests: XCTestCase {
     let leave = DispatchSemaphore(value: 0)
     let left = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-      shared.reclaimer.domain.withRead {
+      shared.reclaimer.domain.withRead(slot: 5) {
         entered.signal()
         _ = leave.wait(timeout: .now() + 10)
       }
@@ -98,7 +104,7 @@ final class EpochReclaimTests: XCTestCase {
     XCTAssertEqual(left.wait(timeout: .now() + 10), .success)
     // A reader that entered after the first flip never delays the first
     // batch, even though it is still inside.
-    shared.reclaimer.domain.withRead {
+    shared.reclaimer.domain.withRead(slot: 5) {
       XCTAssertEqual(shared.reclaimer.advance(limit: 8) { returned.append($0) }, 1)
     }
     XCTAssertEqual(returned, [early])
@@ -110,7 +116,8 @@ final class EpochReclaimTests: XCTestCase {
   }
 
   func testAdvanceHandsBackOldestFirstAndNeverMoreThanTheLimit() {
-    let reclaimer = EpochReclaimer()
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
     let nodes = (0..<10).map { _ in node() }
     for p in nodes { reclaimer.retire(p) }
     var returned: [UnsafeMutablePointer<EpochRetired>] = []
@@ -138,11 +145,11 @@ final class EpochReclaimTests: XCTestCase {
     let ids = KoidSource()
     let group = DispatchGroup()
     let launched = DispatchSemaphore(value: 0)
-    for _ in 0..<3 {
+    for slot in 0..<3 {
       DispatchQueue.global().async(group: group) {
         launched.signal()
         while !shared.stop.load(ordering: .acquiring) {
-          shared.reclaimer.domain.withRead {
+          shared.reclaimer.domain.withRead(slot: slot) {
             if let seen = shared.object.load(ordering: .acquiring),
               seen.pointee.reclaimed.load(ordering: .acquiring)
             {
@@ -152,7 +159,7 @@ final class EpochReclaimTests: XCTestCase {
           let name = shared.name.load(ordering: .acquiring)
           guard
             case .found(let grant) = shared.view.pin(
-              name, kind: 0, need: 0, in: shared.reclaimer.domain)
+              name, kind: 0, need: 0, in: shared.reclaimer.domain, slot: slot)
           else { continue }
           // The pin outlives the epoch it was taken in.
           let owner = container(grant.header)
@@ -211,7 +218,10 @@ final class EpochReclaimTests: XCTestCase {
     let nodes = UnsafeMutablePointer<EpochRetired>.allocate(capacity: count)
     nodes.initialize(repeating: EpochRetired(), count: count)
     defer { nodes.deallocate() }
-    let reclaimer = EpochReclaimer()
+    // Every CPU the kernel supports has a slot: the grace-period scan is the
+    // only step that grows with it, and it runs once per batch, not per node.
+    let slots = EpochSlots(4096)
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
     var handed = 0
     measure {
       for i in 0..<count { reclaimer.retire(nodes + i) }
