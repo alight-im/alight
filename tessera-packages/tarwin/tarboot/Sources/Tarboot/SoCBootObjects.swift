@@ -30,7 +30,7 @@ public struct SoCBootObjects: Equatable, Sendable {
   }
 }
 
-private func treeName<S: ByteSource>(
+func treeName<S: ByteSource>(
   _ tree: S, at: UInt64, length: UInt64, _ key: StaticString
 ) -> Bool {
   guard length == UInt64(key.utf8CodeUnitCount) else { return false }
@@ -42,7 +42,7 @@ private func treeName<S: ByteSource>(
   return true
 }
 
-private func treeBig<S: ByteSource>(_ tree: S, at: UInt64, bytes: UInt64) -> UInt64 {
+func treeBig<S: ByteSource>(_ tree: S, at: UInt64, bytes: UInt64) -> UInt64 {
   var value: UInt64 = 0
   var i: UInt64 = 0
   while i < bytes {
@@ -52,7 +52,7 @@ private func treeBig<S: ByteSource>(_ tree: S, at: UInt64, bytes: UInt64) -> UIn
   return value
 }
 
-private func spansOverlap(_ a: SoCMemorySpan, _ b: SoCMemorySpan) -> Bool {
+func spansOverlap(_ a: SoCMemorySpan, _ b: SoCMemorySpan) -> Bool {
   a.base < b.base + b.length && b.base < a.base + a.length
 }
 

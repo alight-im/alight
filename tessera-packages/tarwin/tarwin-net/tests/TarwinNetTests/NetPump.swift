@@ -176,11 +176,15 @@ final class NetPumpRateTests: XCTestCase {
     pump.connect(id, at: 0) { e in sink.publish(e) }
     let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
     XCTAssertTrue(pump.input(syn, at: 1_000_000))
+    // Two one-byte writes are two segments only without small-segment
+    // avoidance, which would hold the second until the first is acknowledged.
+    _ = pump.withConnectionAccess(id) { $0.corkSmallWrites = false }
     // No explicit setRate: rearm after input already synchronized the rate.
     _ = pump.write(id, [1][...], at: 2_000_000) { e in sink.publish(e) }
     _ = pump.write(id, [2][...], at: 2_000_000) { e in sink.publish(e) }
     let dataPackets = sink.packets.filter { tcpSegment($0.bytes)?.payload.isEmpty == false }
     XCTAssertEqual(dataPackets.count, 2)
+    guard dataPackets.count == 2 else { return }
     // Second departure strictly after the first — the finite rate spaces
     // them even at identical `now`.
     XCTAssertGreaterThan(dataPackets[1].notBefore, dataPackets[0].notBefore)

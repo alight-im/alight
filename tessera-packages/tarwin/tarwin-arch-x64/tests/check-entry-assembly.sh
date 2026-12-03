@@ -162,8 +162,8 @@ PY
 # The standalone kernel-FP bracket uses exactly the ordinary eager mask in
 # both save and restore paths; optional lazy components are outside it.
 test "$(grep -Fc 'mov $7, %eax' "$root/Sources/TarwinArchX64Asm/Entry.S")" -ge 4
-# The process-boundary switch writes IA32_PRED_CMD.IBPB exactly once and
-# then tail-enters the unchanged ordinary context-switch primitive.
+# The process-boundary switch writes IA32_PRED_CMD.IBPB exactly once, fills
+# the return stack and then tail-enters the unchanged ordinary primitive.
 python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
 import sys
 text = open(sys.argv[1]).read()
@@ -174,8 +174,9 @@ body = [line for line in body if line]
 for required in ('mov $0x49, %ecx', 'mov $1, %eax', 'xor %edx, %edx', 'wrmsr', 'jmp tarwin_x64_context_switch'):
     if required not in body:
         raise SystemExit('process prediction barrier is missing ' + required)
-if body.index('wrmsr') != body.index('jmp tarwin_x64_context_switch') - 1:
-    raise SystemExit('IBPB is not immediately followed by the ordinary switch tail')
+if body[body.index('wrmsr') + 1:body.index('jmp tarwin_x64_context_switch') + 1] != [
+        'call tarwin_x64_fill_return_stack', 'jmp tarwin_x64_context_switch']:
+    raise SystemExit('IBPB is not followed by return-stack filling and the ordinary switch tail')
 PY
 # The complete eager-vector switch performs one mask-exact save/restore pair
 # inside the integer/CET transition, and its process-boundary form carries the
@@ -190,7 +191,7 @@ body = [line for line in body if line]
 for required in ('mov %rdx, %r9', 'mov %rcx, %r10', 'wrmsr', 'mov %r9, %rdx', 'mov %r10, %rcx', 'jmp tarwin_x64_context_switch_xsave'):
     if required not in body:
         raise SystemExit('extended process switch is missing ' + required)
-if not (body.index('wrmsr') < body.index('mov %r9, %rdx') < body.index('jmp tarwin_x64_context_switch_xsave')):
+if not (body.index('wrmsr') < body.index('call tarwin_x64_fill_return_stack') < body.index('mov %r9, %rdx') < body.index('jmp tarwin_x64_context_switch_xsave')):
     raise SystemExit('extended process switch does not restore storage operands after IBPB')
 start = text.index('tarwin_x64_context_switch_xsave:')
 end = text.index('/* Standalone ordinary floating-point/vector copies', start)

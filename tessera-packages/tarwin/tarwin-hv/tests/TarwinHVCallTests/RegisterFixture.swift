@@ -26,6 +26,8 @@ struct RegisterFixture: RegisterCallContext {
   var program: UnsafeMutablePointer<UInt64>?
   var programArchitecture = GuestProgramRegisters.Architecture.arm64
   var completion = ExitCompletion()
+  /// x64 system save area (24 words); nil models another architecture.
+  var system: UnsafeMutablePointer<UInt64>?
   private mutating func event(_ id: RegisterEvent) {
     #if !hasFeature(Embedded)
       events.append(id)
@@ -68,6 +70,20 @@ struct RegisterFixture: RegisterCallContext {
       state,
       GuestProgramRegisters(architecture: programArchitecture, pc: program, flags: program + 1),
       &completion)
+    event(.unlock)
+    return result
+  }
+  mutating func withSystemStateLocked(
+    _ object: UnsafePointer<ObjectHeader>,
+    _ body: (VirtualCpuState, X64SystemRegisters) -> HvError
+  ) -> HvError {
+    precondition(object == cpu)
+    guard let system,
+      let registers = X64SystemRegisters(
+        words: system, cr4Allowed: 0x0037_07ff, physicalBits: 40)
+    else { return .featureUnavailable }
+    event(.lock)
+    let result = body(state, registers)
     event(.unlock)
     return result
   }

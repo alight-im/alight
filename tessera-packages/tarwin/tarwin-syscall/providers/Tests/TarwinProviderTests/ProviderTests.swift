@@ -418,6 +418,38 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(r.code, 0)
     XCTAssertEqual(c.parked, 1)
   }
+  func testWait64ComparesAllSixtyFourBitsAndWait32RefusesWiderValues() {
+    let c = QueueContext()
+    func result(_ number: UInt64, _ words: [UInt64]) -> UInt32 {
+      words.withUnsafeBufferPointer {
+        switch SplitWaitCalls(context: c).begin(number: number, words: $0) {
+        case .completed(let r): return r.code
+        case .blocked: XCTFail(); return .max
+        }
+      }
+    }
+    let wide: UInt64 = 1 << 40
+    c.value = wide
+    // The word still holds the expected value, so the wait arms and the
+    // already-passed deadline ends it.
+    XCTAssertEqual(result(TarwinCall.syncWait64, [4096, wide, 1]), 25)
+    // A difference only in the upper half is a difference.
+    XCTAssertEqual(result(TarwinCall.syncWait64, [4096, 0, 100]), 23)
+    XCTAssertEqual(result(TarwinCall.syncWait64, [4096, wide | 1, 100]), 23)
+    // A 32-bit wait cannot name a value its word could never hold.
+    XCTAssertEqual(result(TarwinCall.syncWait32, [4096, wide, 100]), 1)
+    // A 64-bit word is 8-aligned; 4-aligned is enough only for 32 bits.
+    XCTAssertEqual(result(TarwinCall.syncWait64, [0, wide, 100]), 1)
+    XCTAssertEqual(result(TarwinCall.syncWait64, [4096, wide]), 1)
+    c.fault = true
+    XCTAssertEqual(result(TarwinCall.syncWait64, [4096, wide, 100]), 1)
+    c.fault = false
+    let r = [UInt64(4096), wide, 100].withUnsafeBufferPointer {
+      WaitCalls(context: c).invoke(number: TarwinCall.syncWait64, words: $0)
+    }
+    XCTAssertEqual(r.code, 0)
+    XCTAssertEqual(c.parked, 1)
+  }
   func testObjectWaitImmediateBlockedAndInvalid() {
     let c = QueueContext()
     let calls = ObjectWaitCalls(context: c)
@@ -2114,6 +2146,21 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.nodeInfo, [11, 0x2000, 128, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.2, 256)
     XCTAssertEqual(invoke(TarwinCall.nodeInfo, [11, 0xFFF0, 128, 22, 33]).code, 1)
+    let forwarded = calls.context.forwards.count
+    XCTAssertEqual(invoke(TarwinCall.nodeDisplayPath, [11, 0x2000, 128, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 256)
+    XCTAssertEqual(calls.context.forwards.last?.0, TarwinCall.nodeDisplayPath)
+    XCTAssertEqual(calls.context.forwards.last?.1 ?? [], [11, 0x2000, 128, 22, 33])
+    // An empty buffer asks for the size; a buffer outside user memory or a
+    // length no path can have is refused before the service sees it.
+    XCTAssertEqual(invoke(TarwinCall.nodeDisplayPath, [11, 0, 0, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.nodeDisplayPath, [11, 0xFFF0, 128, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeDisplayPath, [11, 0x2000, 1 << 32, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeDisplayPath, [11, 0x2000, 128, 22]).code, 1)
+    XCTAssertEqual(calls.context.forwards.count, forwarded + 2)
+    calls.context.preflightOutcome = .accessDenied
+    XCTAssertEqual(invoke(TarwinCall.nodeDisplayPath, [11, 0x2000, 128, 22, 33]).code, 4)
+    calls.context.preflightOutcome = nil
     XCTAssertEqual(invoke(TarwinCall.nodeSetAttributes, [11, 0x2000, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.2, 1032)
     XCTAssertEqual(invoke(TarwinCall.nodeSetAttributes, [11, 0xFFF0, 22, 33]).code, 1)

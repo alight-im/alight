@@ -24,6 +24,12 @@ public protocol RegisterCallContext {
     _ cpu: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, GuestProgramRegisters, inout ExitCompletion) -> HvError
   ) -> HvError
+  /// The same lock, for register set 3 (x64 system state). The default
+  /// refuses it: other architectures, or a backing without the save area.
+  mutating func withSystemStateLocked(
+    _ cpu: UnsafePointer<ObjectHeader>,
+    _ body: (VirtualCpuState, X64SystemRegisters) -> HvError
+  ) -> HvError
   /// Fault in, check permissions and pin the entire range in the caller's address space, or return nil.
   /// Failure must release any partial reservation. A successful pin makes both copies nonfaulting.
   mutating func pinWords(at address: UInt64, count: Int, access: RegisterBufferAccess) -> Pin?
@@ -38,11 +44,16 @@ extension RegisterCallContext {
     _ cpu: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, GuestProgramRegisters, inout ExitCompletion) -> HvError
   ) -> HvError { .featureUnavailable }
+  public mutating func withSystemStateLocked(
+    _ cpu: UnsafePointer<ObjectHeader>,
+    _ body: (VirtualCpuState, X64SystemRegisters) -> HvError
+  ) -> HvError { .featureUnavailable }
 }
 
 /// Private train ABI: (vCPU handle, set selector, user address, word count).
 /// Set 0 is the integer bank, set 1 the program state (pc, flags), set 2 the
-/// stopped exit's completion value (`GuestRegisterSet`).
+/// stopped exit's completion value, set 3 the x64 system state
+/// (`GuestRegisterSet`).
 public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
   public var context: C
   public init(_ context: C) { self.context = context }
@@ -92,6 +103,7 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
       n = count
     case GuestRegisterSet.program: n = GuestRegisterSet.programWordCount
     case GuestRegisterSet.completion: n = GuestRegisterSet.completionWordCount
+    case GuestRegisterSet.system: n = X64SystemRegisters.wordCount
     default: return error(10)
     }
     let address = args[2]
@@ -112,6 +124,10 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
       if set == GuestRegisterSet.integer {
         status = context.withStateLocked(cpu) { state, registers in
           registers.transfer(number, cpu: state, words: bank)
+        }
+      } else if set == GuestRegisterSet.system {
+        status = context.withSystemStateLocked(cpu) { state, system in
+          system.transfer(number, cpu: state, words: bank)
         }
       } else {
         status = context.withProgramStateLocked(cpu) { state, program, completion in

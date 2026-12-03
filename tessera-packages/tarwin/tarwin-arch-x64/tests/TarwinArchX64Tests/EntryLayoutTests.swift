@@ -34,8 +34,11 @@ import Testing
     start: raw.assumingMemoryBound(to: UInt64.self), count: bytes / 8)
   let exceptionTop = UInt64(0xffff_8000_0001_0000)
   let syscallTop = UInt64(0xffff_8000_0002_0000)
+  let speculation = X64EntrySpeculationControl(branchHistory: .long, fillReturnStack: true)!
   #expect(initializeX64PerCPUControlBlock(
-    words, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop))
+    words, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop,
+    speculation: speculation))
+  #expect(words[X64PerCPULayout.speculation / 8] == speculation.rawValue)
   #expect(words[X64PerCPULayout.exceptionStackTop / 8] == exceptionTop)
   #expect(words[X64PerCPULayout.exceptionNesting / 8] == 0)
   #expect(words[X64PerCPULayout.syscallStackTop / 8] == syscallTop)
@@ -43,12 +46,12 @@ import Testing
   #expect(words[X64PerCPULayout.userSS / 8] == X64SegmentLayout.userData)
   #expect(words[X64PerCPULayout.userCS / 8] == X64SegmentLayout.userCode)
   #expect(!initializeX64PerCPUControlBlock(
-    words, exceptionStackTop: exceptionTop + 8, syscallStackTop: syscallTop))
+    words, exceptionStackTop: exceptionTop + 8, syscallStackTop: syscallTop, speculation: .none))
   #expect(!initializeX64PerCPUControlBlock(
-    words, exceptionStackTop: exceptionTop, syscallStackTop: 4096))
+    words, exceptionStackTop: exceptionTop, syscallStackTop: 4096, speculation: .none))
   let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: 4)
   #expect(!initializeX64PerCPUControlBlock(
-    short, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop))
+    short, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop, speculation: .none))
 }
 
 @Test func kernelFloatingPointBracketStorageValidationIsExact() {

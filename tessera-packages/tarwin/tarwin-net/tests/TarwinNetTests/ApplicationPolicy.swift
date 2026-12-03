@@ -239,6 +239,36 @@ final class ApplicationPolicyTests: XCTestCase {
     }
   }
 
+  func testDenialDropsGroupMembershipWithoutALeaveMessage() {
+    withAuthority { authority in
+      let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (7, nil) })
+      worker.updateInterfaceAddresses([
+        InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
+      ])
+      let group: [UInt8] = [239, 1, 2, 3]
+      XCTAssertTrue(worker.createEndpoint(koid: 1, proto: 1, application: 7))
+      XCTAssertNil(
+        worker.bindDatagramEndpoint(
+          1, process: 1, local: [0, 0, 0, 0], port: 5000, packets: 8, bytes: 4096,
+          entitlements: all))
+      XCTAssertTrue(worker.joinGroup(1, group))
+      var now: UInt64 = 1
+      while now < 3_000_000_000 {
+        worker.runPass(at: now)
+        now += 250_000_000
+      }
+      _ = worker.drainDriver()
+      worker.setApplicationInterfaceAccess(application: 7, allowed: false, authority: authority)
+      XCTAssertEqual(worker.pump.groupHolderCount(group, interface: 1), 0)
+      XCTAssertFalse(worker.joinGroup(1, group))
+      while now < 6_000_000_000 {
+        worker.runPass(at: now)
+        now += 250_000_000
+      }
+      XCTAssertTrue(worker.drainDriver().isEmpty)
+    }
+  }
+
   func testSyscallCreateAttributesTheCallersApplication() {
     let worker = makeWorker()
     XCTAssertTrue(worker.createEndpoint(koid: 1))
