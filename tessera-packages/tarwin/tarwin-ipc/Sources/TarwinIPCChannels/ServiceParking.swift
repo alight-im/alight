@@ -259,11 +259,29 @@ extension ServiceWaiters where CPU: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> ServiceRoutedSubmission<CPU> {
+    withUnsafeMutablePointer(to: &receiver) {
+      submitCall(
+        service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
+        now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
+        invalidate: invalidate, retire: retire, notify: notify, parking: &parking,
+        on: cpuIndex, direct: direct)
+    }
+  }
+
+  /// `submitCall` with the receiver's table as `peer`, nil when not locked.
+  public mutating func submitCall(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
+    parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
+  ) -> ServiceRoutedSubmission<CPU> {
     let before = count
     let submission = submitCall(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender,
-      receiver: &receiver, invalidate: invalidate, retire: retire, notify: notify,
+      peer: peer, invalidate: invalidate, retire: retire, notify: notify,
       direct: direct)
     switch consume submission {
     case .direct(let call):
@@ -321,6 +339,25 @@ extension ActiveServiceCalls where CPU: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void,
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
+    withUnsafeMutablePointer(to: &receiver) {
+      submitTracked(
+        service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
+        now: now, cpu: &cpu, waiters: &waiters, message: message, replyTo: area,
+        sender: &sender, peer: $0, invalidate: invalidate, retire: retire, notify: notify,
+        parking: &parking, on: cpuIndex, direct: direct)
+    }
+  }
+
+  /// `submitTracked` with the receiver's table as `peer`, nil when not locked.
+  public mutating func submitTracked(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    waiters: inout ServiceWaiters<CPU>, message: ServiceMessage, replyTo area: ServiceArea,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void,
+    parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
+  ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
     switch reserve(service: service, transaction: transaction) {
     case .invalid: return (.invalid, .none)
     case .duplicate: return (.duplicate, .none)
@@ -329,7 +366,7 @@ extension ActiveServiceCalls where CPU: ~Copyable {
       let submission = waiters.submitCall(
         service: service, pair: &pair, from: end,
         transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
-        message: message, replyTo: area, sender: &sender, receiver: &receiver,
+        message: message, replyTo: area, sender: &sender, peer: peer,
         invalidate: invalidate, retire: retire, notify: notify,
         parking: &parking, on: cpuIndex, direct: direct)
       switch consume submission {

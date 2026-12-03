@@ -367,10 +367,13 @@ import Testing
     var f = makeFixture(trains: Array(all[8..<60]))
     #expect(updatePath(manifest: f.decoded, running: f.running) == .softReboot)
     f.running.train = all[8]
+    f.running.kernelTrain = all[8]
     #expect(updatePath(manifest: f.decoded, running: f.running) == .softReboot)
     f.running.train = all[7]
+    f.running.kernelTrain = all[7]
     #expect(updatePath(manifest: f.decoded, running: f.running) == .fullReboot)
     f.running.train = all[58]
+    f.running.kernelTrain = all[58]
     f.running.softRebootAvailable = false
     #expect(updatePath(manifest: f.decoded, running: f.running) == .fullReboot)
   }

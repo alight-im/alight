@@ -114,15 +114,32 @@ public struct ChannelPair: ~Copyable {
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
+    withUnsafeMutablePointer(to: &receiver) {
+      directCall(
+        service: service, from: end, waiting: waiting, transaction: transaction,
+        deadline: deadline, now: now, cpu: &cpu, message: message, replyTo: area,
+        sender: &sender, peer: $0, invalidate: invalidate)
+    }
+  }
+
+  /// `directCall` with the waiting receiver's table as `peer`, nil when its
+  /// lock is not held: only a request without handles is then delivered, to
+  /// a receiver of another process (IP-065).
+  public func directCall<CPU: DirectSwitchCPU & ~Copyable>(
+    service: ServiceEnd, from end: ChannelEnd, waiting: WaitingService<CPU>,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, invalidate: (UInt64) -> Void
+  ) -> DirectServiceCall<CPU>? {
     guard service.bound(to: self), service.end != end,
       transaction != 0, deadline == .max || now < deadline,
       serviceRequestTransactionValid(message.bytes, transaction: transaction),
-      sender.owns(area.table), !receiver.owns(area.table), directWaitingOpen(at: service.end),
+      sender.owns(area.table), !(peer.map { $0.pointee.owns(area.table) } ?? sender.owns(waiting.area.table)), directWaitingOpen(at: service.end),
       let loan = cpu.call(
         service.service, waiting: waiting.wait, now: now,
         deliver: {
           message.deliver(
-            to: waiting.area, sender: &sender, receiver: &receiver, invalidate: invalidate)
+            to: waiting.area, sender: &sender, peer: peer, invalidate: invalidate)
         })
     else { return nil }
     return DirectServiceCall<CPU>(

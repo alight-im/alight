@@ -2156,24 +2156,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   IP-061 to IP-064): bindings made on the first receive or call, receive,
   call start, reply, deadlines, thread exit, and the teardown of a closed
   end across CPUs, over the production `BootstrapCPU`
-  (`kernel/Tests/TarwinIPCKernelTests/ServiceSpaceTests.swift`). Gap: no
-  kernel context conforms to `BlockingChannelCallCaller`,
-  `ServiceReceiveContext` and `ServiceReplyContext` over that space yet
-  (locking the peer process's handle table, user memory, parking and
-  switching the thread, sending the service notification), so the calls do
-  not run in a booted kernel; host tests and the conformance guest are the
-  only callers. One constraint that context has to settle: a direct
-  switch moves handles between the caller's table and the receiver's, and
-  the engine asks for both tables held
-  (`tarwin-ipc/Sources/TarwinIPCChannels/DirectServiceCall.swift:20`), but
-  both are guarded by locks of one class (`callProcess`,
-  `tarwin-syscall/providers/Sources/TarwinCallKernel/LockClasses.swift:10`)
-  and the lock-order validator refuses a class taken twice
-  (`tarwin-sync/Sources/TarwinSync/LockOrder.swift:27`). Until the call
-  kernel offers an ordered pair of process locks, a call between two
-  processes can only take the direct path for messages without handles,
-  with the engine changed not to need the receiver's table for those, and
-  `direct: false` (IP-064) for the rest. LibTessera's wrapper is the `channelCall` overload
+  (`kernel/Tests/TarwinIPCKernelTests/ServiceSpaceTests.swift`). The kernel
+  context of the three calls is `KernelServiceContext`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift`,
+  IP-065 to IP-069): it conforms to `BlockingChannelCallCaller`,
+  `ServiceReceiveContext` and `ServiceReplyContext`, and to the contexts of
+  the channel and handle providers so that a close by any call tears down
+  the bound services. A system call holds only its own process's handle
+  table (process locks are one class,
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/LockClasses.swift:10`),
+  so a message without handles switches directly and a message with
+  handles takes the channel path (IP-065).
+  `kernel/Tests/TarwinIPCKernelTests/ServiceContextTests.swift` runs the
+  providers over it on the production `BootstrapCPU`: direct round trip on
+  the caller's context, queued call with class inheritance, handles, large
+  messages, a call inside one process, a receiver on another CPU, both
+  closes and both deadlines; `ServiceContextBenchmarkTests.swift` measures
+  the round trip with 16 and 8,192 other services bound. Gap: nothing in
+  the kernel image implements `ServiceCallMachine` (IP-067: the context
+  switch, the service notification interrupt, the timer's `expire`) or
+  registers these providers, so the calls still do not run in a booted
+  kernel, and the 0.6 µs figure of rule 4 is unmeasured on reference
+  devices. LibTessera's wrapper is the `channelCall` overload
   without a port and `channelRequest` on top of it
   (`libtessera/Sources/LibTesseraNative/Channels.swift`, LT-021), run
   against `BlockingChannelCalls` in

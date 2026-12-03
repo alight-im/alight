@@ -231,8 +231,9 @@ final class Staging {
     _ live: inout LiveSnapshots, _ platform: inout TrfsLivePlatform
   ) -> TrainUpdateOutcome {
     var snapshots = world.volumes
+    var running = fixture.running
     return applyDownloadedTrain(
-      download, running: fixture.running, authority: world.authority, drivers: world.drivers,
+      download, running: &running, authority: world.authority, drivers: world.drivers,
       snapshots: &snapshots, bootSets: &world.bootSets, slots: &world.slots, live: &live,
       platform: &platform)
   }
