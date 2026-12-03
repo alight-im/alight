@@ -112,7 +112,7 @@ private final class RestoreCompositionHarness {
   let bindings = UnsafeMutableBufferPointer<MemoryComposition.Binding>.allocate(capacity: 1)
   let internalObjects = UnsafeMutableBufferPointer<MemoryComposition.InternalObject>.allocate(capacity: 1)
   let compositionPointer = UnsafeMutablePointer<MemoryComposition>.allocate(capacity: 1)
-  private(set) var object = MemoryObjectHandle(slot: -1, generation: 0)
+  private(set) var object: MemoryObjectHandle?
   private(set) var expectedIdentity = VirtBackingIdentity.inactive
 
   var memory: MemoryComposition {
@@ -193,7 +193,7 @@ final class VirtRestoreHandoffTests: XCTestCase {
     guard let fixture = RestoreCompositionHarness(swapped: false) else {
       return XCTFail("compressed restoration fixture")
     }
-    let object = fixture.object
+    guard let object = fixture.object else { return XCTFail("fixture object") }
     let expected = fixture.expectedIdentity
     guard expected.backing.kind == .compressedBlock else {
       return XCTFail("fixture must begin compressed")
@@ -214,7 +214,7 @@ final class VirtRestoreHandoffTests: XCTestCase {
     guard let fixture = RestoreCompositionHarness(swapped: true) else {
       return XCTFail("swap restoration fixture")
     }
-    let object = fixture.object
+    guard let object = fixture.object else { return XCTFail("fixture object") }
     let expected = fixture.expectedIdentity
     guard expected.backing.kind == .swapSlot else {
       return XCTFail("fixture must begin swapped")
@@ -233,7 +233,7 @@ final class VirtRestoreHandoffTests: XCTestCase {
     guard let fixture = RestoreCompositionHarness(swapped: false) else {
       return XCTFail("stale restoration fixture")
     }
-    let object = fixture.object
+    guard let object = fixture.object else { return XCTFail("fixture object") }
     let expected = fixture.expectedIdentity
     let stale = VirtBackingIdentity(
       object: expected.object + 1, page: expected.page, backing: expected.backing)
