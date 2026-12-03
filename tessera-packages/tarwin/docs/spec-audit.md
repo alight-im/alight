@@ -776,6 +776,26 @@ probes, the end-to-end boots, and the tests of `tvmm`, `trfs`,
 `tarwin-arch-aarch64` and the GPU guest. `decisions.md` has 1,979 distinct
 identifiers: nine added, and one of the 1,971 of 7912 lost, AH-061,
 which the change of 8015 dropped (section 38).
+
+At 8240 the five changes that landed between 8117 and 8240 were taken
+up (the other 118 are in other packages, and 8233 is this file's own).
+Folded, because they wrote no entry here: 8156 (NET-065,
+`MpMappingRing`) into section 21; 8166 (UP-048, a soft reboot that
+fails in step 3 undoes the stop) into section 29, which answers open
+question 33 as far as an implementation can; 8221 (IP-080, the
+handles of a direct call in the receiving thread's message area) into
+section 16. The entries their own changes wrote were found in place
+and read against the sources: 8146 (BO-079, landing pads in
+`tarboot`'s rv64 images) in section 6, 8201 (TS-138, the SMP
+scheduling probes run `TarwinSchedKernel`) in section 12; both stand.
+Run here: `MpMappingRingTests` (11 passed), the `SoftReboot`,
+`DeviceQuiesce`, `ProcessStop` and `HostedSoftReboot` suites of
+`tarwin-update` (39 passed), `ServiceTransitTests` (3 passed),
+`ServiceContextTests` with its benchmark (18 passed). Not run: the
+QEMU probes (`SoftRebootProbe`, the three SMP scheduling probes,
+`tarboot`'s boots), `check-kernel-profile.sh` and `check-embedded.sh`.
+`decisions.md` has 1,985 distinct identifiers: six added, none of the
+1,979 of 8116 lost; AH-061 is still missing (section 38).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -5613,7 +5633,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   table (process locks are one class,
   `tarwin-syscall/providers/Sources/TarwinCallKernel/LockClasses.swift:10`),
   so a message without handles switches directly and a message with
-  handles takes the channel path (IP-065).
+  handles takes the channel path (IP-065; superseded at 8221 by IP-080,
+  see "Folded at 8240" at the end of this section: up to four handles
+  now travel with the direct switch).
   `kernel/Tests/TarwinIPCKernelTests/ServiceContextTests.swift` runs the
   providers over it on the production `BootstrapCPU`: direct round trip on
   the caller's context, queued call with class inheritance, handles, large
@@ -6029,6 +6051,53 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     writer's footprint (the limit acts through jetsam), which the
     specification permits: §14.5 does not say an allocation fails at
     a job's limit.
+
+- Folded at 8240 (IP-080, the change of 8221; read, tests run), §16.4
+  rule 3 ("Messages of up to 128 bytes and 4 handles travel in
+  registers and a per-thread message area, with no copy through kernel
+  buffers"). Until this change the native kernel's context sent every
+  message that carried a handle through the channel's queue (IP-065),
+  so the handle half of rule 3 was not met there.
+  - `ServiceArea.transit`
+    (`tarwin-ipc/Sources/TarwinIPCChannels/DirectServiceCall.swift:86`)
+    is storage for four `ObjectGrant`s per thread slot, held by
+    `KernelServiceAreas`
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift:102`,
+    `grants(_:)` `:135`). `deliver` (`DirectServiceCall.swift:28`),
+    when the receiver's table is not locked, moves the handles out of
+    the sender's table into that storage (`:53` to `:68`); the capability
+    itself waits there, never a name. The thread the area belongs to
+    installs them in its own process's table, all or none
+    (`ServiceTransit.install`, `:117`; `takeArea`,
+    `KernelServiceContext.swift:743`), and a reply's handles are
+    installed the same way by the caller (`:527` to `:540`).
+  - Not in the specification, chosen by IP-080 and recorded here: what
+    happens when the receiving table has no room. §16.4 names no such
+    case. A `Channel.call` whose reply's handles do not fit fails with
+    `TooManyHandles` and the handles are closed. A `Service.receive`
+    fails with `TooManyHandles` and the request stays in the thread's
+    area (the thread keeps a reference to the end, `:773` to `:781`)
+    for that thread's next `Service.receive` on the same end;
+    meanwhile its `Service.receive` on another end or its
+    `Channel.call` fails with `BadState` (`:398`, `:426`). A retained
+    request whose call is no longer being served is dropped with its
+    handles by the thread's next call (`owesRequest`, `:793`), a call
+    that ends before its caller took a direct reply closes the reply's
+    handles (`:605` to `:609`), and `KernelServiceAreas.discard(slot:retire:)`
+    (`:147`) closes what a thread that ended left.
+  - Run here: `ServiceTransitTests` (3 passed),
+    `ServiceContextTests` (16 passed: one and four handles with the
+    direct switch, a full table on either side, a retained request
+    whose call ended, discard) and `ServiceContextBenchmarkTests` (2
+    passed: the round trip with and without a handle, 16 against 8,192
+    bound services). `check-embedded.sh` was not run.
+  - **Standing:** no source outside `tarwin-ipc` names
+    `KernelServiceAreas`, `ServiceTransit` or `discard(slot:` (searched
+    every package), so no kernel calls `discard` when a thread ends,
+    and the gap above is unchanged: nothing in the kernel image
+    implements `ServiceCallMachine` or registers these providers. The
+    rule is met by the mechanism, in no booted kernel. The section
+    stays Mechanism.
 
 ### §17 Time and timers — Partial
 
@@ -9063,6 +9132,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     "until the connection is converted" (NET-064), so a running
     connection still allocates for every segment, and `TarwinNet` is
     still not in the linked kernel. It changes no status.
+
+- Folded at 8240 (NET-065, the change of 8156; read, tests run), §21.1
+  ("The kernel implements ... TCP", with it MPTCP subflows) under the
+  kernel profile of §8 and the performance rule that a segment may not
+  cost more as unacknowledged data grows. The mappings a subflow has
+  bound and its peer has not acknowledged are `MpMappingRing`
+  (`tarwin-net/Sources/TarwinNet/MpMappings.swift:45`): two-word
+  records in words the owner supplies (`init(formatting:mappings:)`
+  `:66`), in order of subflow sequence number. `append` (`:146`)
+  refuses a mapping that starts before the end of the last one, is
+  longer than the length limit or does not fit;
+  `mapping(startingAt:)` (`:166`) and `continuesMapping(at:)` (`:187`)
+  find by bisection; `removeAcknowledged(through:each:)` (`:214`)
+  drops from the head. The file is in the list
+  `check-kernel-profile.sh` compiles (`:14`).
+  - Run here: `MpMappingRingTests` (11 passed, among them agreement
+    with an array model across sequence wrap and the two cost tests:
+    lookup, and binding with acknowledging, do not grow with the
+    number of mappings). `check-kernel-profile.sh` was not run.
+  - **Standing:** the connection holds the ring through
+    `MpMappingQueue` (`TcpConnection.swift:334`), the growing form of
+    `LegacyArrayForms.swift:3763`, which allocates its words and
+    reallocates to grow (`:3788`), "until the connection is
+    converted" (NET-065). A running subflow therefore no longer reads
+    or rebuilds the whole table for a segment, and still allocates
+    when its mappings outgrow the ring. `TarwinNet` is still not in
+    the linked kernel. It changes no status.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -12588,6 +12684,63 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (UP-045 and UP-046 are in both). No module of `tarwin-update` is
     in the linked kernel's list. The section stays Mechanism.
 
+- Folded at 8240 (UP-048, the change of 8166; read, tests run), §29.3
+  step 3 with §26.3 (a reboot through firmware is a shutdown in
+  order). The two gaps recorded above under UP-041 and UP-044 (a
+  failure of parking, placement or the boot block handed over with
+  devices quiesced, processes stopped and interrupts masked, and the
+  resume left to a caller that did not exist) are closed in the
+  sequence itself.
+  - `softReboot` undoes step 3 in the reverse of its order before it
+    returns (`undoStop`,
+    `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:319` to
+    `:328`): `releaseSecondaryCPUs`, `unmaskInterrupts`,
+    `resumeProcesses`, `resumeDevices`, then `unloadBootSet`. Devices
+    come after processes because the DeviceKit manager is a process;
+    they are asked even when a process stays stopped. A quiesce that
+    fails has stopped nothing else, so only `resumeDevices` is called
+    (`:291` to `:295`). A failure before step 3 (measurement, slot
+    selection) now also frees the reserved memory (`:278`, `:285`).
+  - The outcome is `fullRebootRequired` when processes and devices
+    run again and the new `resetRequired` (`:162`) when one stays
+    stopped: the shutdown in order cannot complete and the machine is
+    reset as it stands.
+  - `SoftRebootDeviceKit.resumeDevices`
+    (`Sources/TarwinUpdateDevices/DeviceQuiesce.swift:226`, the former
+    `restoreDevices`) after a full quiesce asks the manager to resume
+    each device with reason `restart`, a device before those that
+    depend on it; a device that does not answer leaves it and its
+    dependents stopped and is asked again by the next call.
+    `SoftRebootJobStop.resumeProcesses`
+    (`Sources/TarwinUpdateProcesses/ProcessStop.swift:73`) thaws the
+    root job through the scheduler's `SoftRebootThreadRelease` (`:23`).
+    `HostedSoftRebootPlatform` restores the interrupt state its first
+    mask found and releases the CPUs it parked
+    (`Sources/TarwinUpdateHosted/HostedSoftReboot.swift:185` to `:191`).
+  - Run here: `SoftRebootTests` (11, among them
+    `aFailureAfterTheStopUndoesStepThreeInReverse`,
+    `aQuiesceThatFailsAsksOnlyTheDevicesBack`,
+    `aStopThatCannotBeUndoneAsksForAResetOfTheMachineAsItStands`),
+    `DeviceQuiesceTests` (10), `ProcessStopTests` (12) and
+    `HostedSoftRebootTests` (6): 39 passed. Not run:
+    `tests/SoftRebootProbe`, whose old kernel now parks its second
+    processor, releases it and restores interrupts on the three
+    instruction sets (`Old.swift:343` to `:349`); it has no processes
+    or devices to resume (`:120` to `:127` return true).
+  - Not in the specification, chosen by UP-048: all of the above.
+    §29.3 still names no failure of step 3; open question 33 is
+    updated with the choice. Nothing in the specification contradicts
+    it, so no text was changed.
+  - **Standing.** No source outside `tarwin-update` matches
+    `resetRequired` or conforms to `SoftRebootThreadRelease`
+    (searched every package): no scheduler gives a stopped thread
+    back, and nothing acts on either outcome by starting the shutdown
+    of §26.3 or resetting the machine. `softReboot` is still called
+    only by the tests and the QEMU probe. UP-047 is now a row of
+    `docs/decisions.md` (`:1633` at 8240), as is UP-048 (`:1634`); the
+    sentence above that UP-047 is only in `tarwin-update/decisions.md`
+    is superseded. The section stays Mechanism.
+
 ### §30 Panics, watchdogs and recovery — Partial
 
 - Package `tarwin-panic` (depends on kcore only; host tests
@@ -14551,6 +14704,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-arch-hosted` writes it again. LT-034 and LT-035 are still
   missing.
 
+- **Recounted by script at 8240.** `docs/decisions.md` has 1,985
+  distinct identifiers: none of the 1,979 of 8116 was lost (8166 and
+  8221 landed "merged" and kept every row) and six were added:
+  BO-079, IP-080, NET-065, TS-138, UP-047, UP-048. UP-047, a row of
+  `tarwin-update/decisions.md` only since 7770, came with 8166.
+  AH-061 is still missing, so the gap of the count at 8116 stands,
+  as do LT-034 and LT-035.
+
 ## Boundary protocols and what conforms to them
 
 Read at main sequence 2449; the table was made again by script at 3717
@@ -15141,6 +15302,13 @@ is the later reading.
    an addition to §29.3, not a correction. UP-044 (at 6370) adds the
    means, `resumeProcesses`, and leaves the call to whoever asked for
    the soft reboot; the specification still names no such caller.
+   UP-048 (at 8240) makes the choice in the sequence: a failure after
+   the stop undoes step 3 in reverse (processors, interrupts,
+   processes, devices) and then asks for the reboot through firmware,
+   and only when a process or a device stays stopped is the machine
+   reset as it stands (`resetRequired`; section 29). The question
+   stays open for the specification alone: whether §29.3 should
+   require the undo, which is still an addition, not a correction.
 34. Where the slot state is kept on a UEFI machine. §6.5 rule 1 has
    "The slot state in a protected firmware variable (or the SoC's
    equivalent)", and rule 3 keeps the anti-rollback counter "in the
