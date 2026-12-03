@@ -687,6 +687,20 @@ stand: 7376 (ST-067) in section 20, 7382 (AC-042, EX-163) in section
 tests were not run here. `decisions.md` has 1,952 distinct
 identifiers: the 1,947 of 7347 and ST-067, AC-042, LD-141, LT-036 and
 UP-046; EX-163 is a row of `tarwin-syscall/decisions.md` only.
+At 7531 the three changes that landed between 7432 and 7531 were
+taken up (the other 97 are in other packages; none touched
+`tessera/build/tarwin-kernel` or `tessera/roadmap`). Folded: 7515 (the
+System calls guest composes the port, signal-observer and timer calls;
+46 calls pass under each key) into section 34. The entries their own
+changes wrote were read against the sources: 7434 (TS-136, TS-137,
+`TarwinSchedKernel`) in section 12, which stands and gained four
+findings on sections 12.7, 12.8 and 12.9, with its tests run here
+(`KernelSchedulerTests` and `KernelSchedulerBenchmarks`, 14 tests
+passed); 7473 (VM-054, virtio-vsock) in section 24, which stands with
+one quotation corrected. Not run: `sched-kernel/check-embedded.sh`,
+every test of `tvmm`, the System calls guest. `decisions.md` has 1,955
+distinct identifiers: the 1,952 of 7431 and TS-136, TS-137 and VM-054
+(compared by script, none lost).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3821,6 +3835,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the module itself has not run on a target. `sleep(until:)` is the first
   caller of `timerTolerance(forSchedulingClass:)` (open question 19; the
   system-call waits that take no slack do not call it yet).
+- Read against its sources at 7531 (the entry above, written by the
+  change of 7434); it stands, and its tests were run here
+  (`KernelSchedulerTests`, 10 tests, and `KernelSchedulerBenchmarks`,
+  4 tests, passed; `check-embedded.sh` was not run). No source outside
+  `tarwin-sched/sched-kernel` names `TarwinSchedKernel`,
+  `KernelScheduler` or `KernelSchedulerPlatform` (searched every
+  `.swift` and `.sh` file of `tessera-packages`), so the only
+  conformers of the platform are the two of its tests. What the module
+  does not yet do of the sections it cites:
+  - **Gap, §12.8** ("and periodically within clusters"):
+    `balance(cluster:)` (`Threads.swift:353`) is one round, and nothing
+    in the module calls it; no period is armed on any timer queue, so
+    periodic balancing happens only if the linking kernel schedules it,
+    and the boundary does not say so.
+  - **Gap, §12.7 rule 2** ("The idle governor chooses CPU idle states
+    from predicted idle duration and the wake-up latency the current
+    QoS mix tolerates"): `idle()` (`KernelScheduler.swift:512`) ends in
+    `Platform.waitForInterrupt()`, which takes no argument
+    (`Platform.swift:94`, "The idle governor's state goes here"). The
+    module has just computed the processor's next wake in `settle` and
+    knows its run queue's classes, and passes neither on, and it does
+    not call `selectIdleState`; a platform has to find both again.
+  - **Gap, §12.7 rule 1** (frequency "chosen per cluster by the
+    scheduler"): the module runs no frequency pass
+    (`runClusterFrequencyPass` has no caller in it); `withCoordinator`
+    (`KernelScheduler.swift:267`) is left for the kernel to do so.
+  - **§12.9** ("MUST NOT exceed 20 µs"): this is the first non-test
+    source that puts a lock's hold through `PreemptionBudgetMonitor`
+    (`lock`, `unlock`, `KernelScheduler.swift:295`, `:313`), which
+    narrows the composition gap recorded below. An exceeded window is
+    counted (`disabledWindowsOverBudget`) and handed to
+    `Platform.preemptionWindowClosed`, whose default does nothing
+    (`Platform.swift:130`); no test reads the counter. Two things make
+    the window grow with load: it opens before the lock is taken, so
+    it includes the wait for a lock every processor shares; and
+    `interruptThreadWork` (`:486`) wakes every due sleeper of the
+    processor, each through wake placement, in one window with no
+    bound on their number. `testInterruptThreadWorkBenchmarkAtThreadLimit`
+    measures the interrupt with nothing due, so neither is measured.
 - §12.2: fairness and starvation bound
   `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:124`.
 - §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
@@ -9507,10 +9560,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tvmm run --sockets`). A Linux guest connects to a host port, is
     refused where nothing listens, serves a host program, and is told
     its connections are gone in a machine restored from a snapshot
-    (`tests/TVMMTests/LinuxSockets.swift`). **Standing:** "seqpacket"
-    is carried by the device model but the switch joins stream sockets
-    only; the Tessera guest has no socket driver; the §24.5 Android
+    (`tests/TVMMTests/LinuxSockets.swift`). **Standing:** the seqpacket
+    feature is carried by the device model (`VsockPCI.swift:39`) but
+    the machine offers it to no guest (`HostMachine.swift:346`,
+    `seqpacket: false`) and the switch joins stream sockets only; the Tessera guest has no socket driver; the §24.5 Android
     agent that would use the channel does not exist.
+    Read against its sources at 7531; it stands (slot 28 is
+    `HostMachine.socketSlot`, `:213`; the transport reset of a restored
+    machine is `:539`). The row VM-054 of `decisions.md` says section
+    24.3 lists virtio-vsock with the words "Stream and seqpacket"; the
+    specification's row is "virtio-console, virtio-rng, virtio-vsock"
+    with an empty note and no file of the roadmap folder has those
+    words, so the socket types are the decision's choice, not a
+    requirement it quotes. Its tests were not run here.
   - **Gap, §24.2 Firmware.** "a virtual TPM": `VirtualTPM` is named only
     by `VirtualTPMFIFO.swift`, which nothing constructs, and neither
     `X64Acpi.swift` nor `MachineFirmware.swift` describes a TPM to the
@@ -13314,6 +13376,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `conformance/guest/Sources/GuestCases/Syscalls.swift` and a test
   host only. The guest was not built or run here, so the counts of 37
   and 144 are the change's own.
+  **Update at 7531 (the change of 7515, no decision row; read, not
+  run):** the image also composes the port, signal-observer and timer
+  calls of `tarwin-ipc/kernel` (`TarwinIPCKernel`, with
+  `TarwinIPCObservers`) over its port, observer and timer spaces, so
+  46 calls pass under each key (`conformance/syscall-boundary.tsv` has
+  92 rows): the 37 above and `Object.waitAsync`, `Port.create`, `post`,
+  `wait` and `cancel`, `Timer.create`, `set`, `setPeriodic` and
+  `cancel`. 135 of the 181 calls of the generated table
+  (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`) remain
+  `not-composed`; `Port.enter` is one of them because the image has no
+  Memory object for a ring (`conformance/guest/README.md`, "The System
+  calls cases"). This is the first run on the three targets of sections
+  16.3, 9.6 and 17.2's calls through the dispatcher. What it does not
+  show: the timer cases set the case's own clock word and call the
+  shard's firing themselves (`Syscalls.swift:636`, `timerInterrupt`;
+  `world.clock`), so no machine timer interrupt and no clock of section
+  17.1 is involved, and the scheduler's side is still the recording
+  model. The counts are the record's, compared here with the file at
+  7514 by script: nine symbols added, none removed.
 
 - §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
   fuzzer gained the harness `nvme-controller`
@@ -13699,6 +13780,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - **Recounted by script at 7347.** `docs/decisions.md` has 1,947
   distinct identifiers: none of the 1,944 of 7266 was lost and three
   were added (AH-059, DV-108, DV-109).
+
+- **Recounted by script at 7531.** `docs/decisions.md` has 1,955
+  distinct identifiers: none of the 1,947 of 7347 was lost and eight
+  were added (AC-042, LD-141, LT-036, ST-067, UP-046 by 7431; TS-136,
+  TS-137, VM-054 since).
 
 ## Boundary protocols and what conforms to them
 
