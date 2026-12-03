@@ -310,7 +310,7 @@ final class RingChannelCallExecutorTests: XCTestCase {
     }
     XCTAssertEqual(failures, 0)
     XCTAssertEqual(batchTimes.count, iterations / batch)
-    if let first = batchTimes.first, let last = batchTimes.last {
+    if let (first, last) = steadyEnds(batchTimes) {
       print("ring Channel.call synchronous failure: \(Double(last) / Double(batch)) ns per operation")
       print("ring Channel.call batch times (ns per \(batch)): \(batchTimes)")
       XCTAssertLessThanOrEqual(last, first * 3)

@@ -17,3 +17,8 @@ jumps tarwin_aarch64_enable_translation
 # A first-level entry does so on the per-CPU exception stack and a nested
 # one below the interrupted frame; 848 bytes is the cost in both cases.
 frame tarwin_vector_common 848
+# When thread work is requested the exit path copies that frame to the
+# interrupted thread's kernel stack and calls tarwin_aarch64_thread_work
+# there (decision AA-046). The check charges the call to the exception path,
+# which bounds the exception stack from above; on a thread's stack the same
+# 848 bytes and the thread-work path lie below whatever the thread had pushed.

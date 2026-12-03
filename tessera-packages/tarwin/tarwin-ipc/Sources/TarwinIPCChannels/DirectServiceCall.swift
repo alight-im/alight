@@ -100,15 +100,19 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     transaction: UInt64, channel: borrowing ChannelPair, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, sender: borrowing HandleTable, receiver: borrowing HandleTable
   ) -> Bool {
+    // A reply that fits the caller's message area never waits for channel
+    // space, whatever else is true of it. Deciding that first keeps the
+    // common reply from validating its header and channel twice: `reply`
+    // makes every other check itself.
+    let inline = message.bytes.count <= 128 && message.names.count <= 4
+      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
+      && receiver.freeCount >= message.names.count
+    guard !inline else { return false }
     guard let open = channel.serviceOpen(openService), open,
       deadline == .max || now < deadline,
       receiver.owns(replyArea.table), sender.owns(serverTable),
       serviceReplyTransactionValid(message.bytes, transaction: transaction)
     else { return false }
-    let inline = message.bytes.count <= 128 && message.names.count <= 4
-      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
-      && receiver.freeCount >= message.names.count
-    guard !inline else { return false }
     var next = call
     guard next.reply(transaction, cpu.running, now) else { return false }
     return !channel.canSend(

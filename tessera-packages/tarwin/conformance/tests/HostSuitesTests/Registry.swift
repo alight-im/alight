@@ -76,7 +76,7 @@ private func tarwinRoot() -> URL {
   #expect(Set(scripts.map(\.id)) == [
     "platform.embedded-compile", "platform.entry-assembly", "integration.qemu-stage-two", "integration.qemu-storage",
     "integration.qemu-metal-guest", "integration.qemu-limits-guest",
-    "integration.qemu-objects-ipc-guest",
+    "integration.qemu-objects-ipc-guest", "integration.qemu-scheduling-guest",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })

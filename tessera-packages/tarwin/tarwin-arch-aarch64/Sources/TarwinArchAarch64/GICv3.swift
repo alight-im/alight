@@ -976,6 +976,22 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
       return true
     }
 
+    /// Make one ordinary SPI a non-secure Group 1 interrupt: its GICD_IGROUPR
+    /// bit set and its GICD_IGRPMODR bit clear. Interrupts reset to Group 0,
+    /// which the CPU interface signals as FIQ and `ICC_IAR1` never returns, so
+    /// this precedes enabling. The registers are shared by 32 interrupts and
+    /// have no set/clear form; the caller serializes distributor programming.
+    @_semantics("tarwin.context.any")
+    public func assignSPIToGroup1(_ id: UInt32) -> Bool {
+      guard armGICInterruptClass(id) == .spi,
+        let group = armGICIndexedOffset(base: .group, id: id),
+        let modifier = armGICIndexedOffset(base: .groupModifier, id: id)
+      else { return false }
+      mmioStore32(address(modifier.offset), mmioLoad32(address(modifier.offset)) & ~modifier.mask)
+      mmioStore32(address(group.offset), mmioLoad32(address(group.offset)) | group.mask)
+      return mmioLoad32(address(group.offset)) & group.mask != 0
+    }
+
     @_semantics("tarwin.context.any")
     public func writePriority(_ id: UInt32, _ priority: UInt8) -> Bool {
       guard let offset = armGICDistributorPriorityOffset(for: id) else { return false }
@@ -1029,6 +1045,23 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
     @_semantics("tarwin.context.any")
     public func wakeReadComplete() -> Bool {
       ArmGICRedistributorWaker.isAwake(read32(.waker))
+    }
+
+    /// Make one SGI or PPI of this CPU a non-secure Group 1 interrupt: its
+    /// GICR_IGROUPR0 bit set and its GICR_IGRPMODR0 bit clear, read back.
+    /// Private interrupts reset to Group 0, which the CPU interface signals
+    /// as FIQ and `ICC_IAR1` never returns, so this precedes enabling. Only
+    /// the CPU that owns the redistributor programs it.
+    @_semantics("tarwin.context.any")
+    public func assignPrivateToGroup1(_ id: UInt32) -> Bool {
+      guard let kind = armGICInterruptClass(id), kind == .sgi || kind == .ppi,
+        let bit = armGICIndexedBit(id), bit.word == 0
+      else { return false }
+      let group = sgiBase + 0x80
+      let modifier = sgiBase + 0xd00
+      mmioStore32(modifier, mmioLoad32(modifier) & ~bit.mask)
+      mmioStore32(group, mmioLoad32(group) | bit.mask)
+      return mmioLoad32(group) & bit.mask != 0
     }
 
     @_semantics("tarwin.context.any")

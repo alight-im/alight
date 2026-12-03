@@ -97,11 +97,7 @@ public struct ServiceTransactionTable: ~Copyable {
   /// Split-mix boot-unique identifiers before reducing them modulo the fixed
   /// slot count. Exact stored fields remain authoritative after bucketing.
   private func bucket(_ key: UInt64) -> Int {
-    var x = key &+ 0x9e37_79b9_7f4a_7c15
-    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
-    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
-    x ^= x >> 31
-    return Int(x % UInt64(slots.count))
+    fixedBucket(key, slots: slots.count)
   }
 
   private func cancellationBucket(port: UInt64, key: UInt64) -> Int {

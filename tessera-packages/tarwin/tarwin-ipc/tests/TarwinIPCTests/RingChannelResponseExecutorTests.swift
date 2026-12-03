@@ -443,7 +443,7 @@ final class RingChannelResponseExecutorTests: XCTestCase {
     }
     XCTAssertEqual(failures, 0)
     XCTAssertEqual(batchTimes.count, iterations / batch)
-    if let first = batchTimes.first, let last = batchTimes.last {
+    if let (first, last) = steadyEnds(batchTimes) {
       print("matched Channel.call response: \(Double(last) / Double(batch)) ns per operation")
       print("matched response batch times (ns per \(batch)): \(batchTimes)")
       XCTAssertLessThanOrEqual(last, first * 3)

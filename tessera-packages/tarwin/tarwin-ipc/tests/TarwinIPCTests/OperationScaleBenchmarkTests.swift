@@ -27,7 +27,7 @@ final class OperationScaleBenchmarkTests: XCTestCase {
     file: StaticString = #filePath, line: UInt = #line
   ) {
     XCTAssertEqual(batchTimes.count, iterations / batch, file: file, line: line)
-    guard let first = batchTimes.first, let last = batchTimes.last else { return }
+    guard let (first, last) = steadyEnds(batchTimes) else { return }
     let perOp = Double(last) / Double(batch)
     print("\(name): \(perOp) ns per operation")
     print("\(name) batch times (ns per \(batch)): \(batchTimes)")

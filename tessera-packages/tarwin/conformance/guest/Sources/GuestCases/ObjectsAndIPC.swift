@@ -16,14 +16,14 @@ import TarwinObject
 /// What a case observed, held without the heap so that a case can prove it
 /// returned the heap to where it started; the capture, which grows on the
 /// heap, is written only after that comparison.
-private struct Observations {
-  private var names = InlineArray<64, StaticString>(repeating: "")
-  private var held = InlineArray<64, Bool>(repeating: false)
+struct Observations {
+  private var names = InlineArray<96, StaticString>(repeating: "")
+  private var held = InlineArray<96, Bool>(repeating: false)
   private var count = 0
   private var overflowed = false
 
   @discardableResult mutating func expect(_ holds: Bool, _ what: StaticString) -> Bool {
-    if count < 64 {
+    if count < 96 {
       names[count] = what
       held[count] = holds
       count &+= 1
@@ -46,7 +46,7 @@ private struct Observations {
 }
 
 /// Runs a case body between two readings of the heap.
-private func measured(_ context: inout CaseContext, _ body: (inout Observations) -> Void) {
+func measured(_ context: inout CaseContext, _ body: (inout Observations) -> Void) {
   let heap = HeapMark()
   var checks = Observations()
   body(&checks)

@@ -83,6 +83,7 @@ undefined="$out/undefined"
 llvm-nm -u "$out/Entry.o" | awk '{print $2}' | sort >"$undefined"
 cat >"$out/expected-undefined" <<'EOF'
 tarwin_aarch64_exception_dispatch
+tarwin_aarch64_thread_work
 tarwin_kernel_bootstrap
 tarwin_kernel_secondary_bootstrap
 tarwin_kernel_thread_exit
@@ -91,12 +92,12 @@ cmp "$out/expected-undefined" "$undefined"
 
 # The public assembly header is the link contract for composition code. Every
 # exported primitive must be named there, and every primitive named there must
-# exist in the object apart from the two composition-supplied entry points.
+# exist in the object apart from the composition-supplied entry points.
 grep '^.globl' "$root/Sources/TarwinArchAarch64Asm/Entry.S" | awk '{print $2}' | sort \
   >"$out/object-symbols"
 grep -oE 'tarwin_[A-Za-z0-9_]+' \
   "$root/Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Asm.h" \
-  | grep -vE '^tarwin_(kernel_bootstrap|aarch64_exception_dispatch)$' | sort -u \
+  | grep -vE '^tarwin_(kernel_bootstrap|aarch64_exception_dispatch|aarch64_thread_work)$' | sort -u \
   >"$out/header-symbols"
 cmp "$out/object-symbols" "$out/header-symbols"
 

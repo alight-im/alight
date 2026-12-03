@@ -12,6 +12,7 @@ transcript to the first serial port and powers the machine off.
 sh conformance/guest/build.sh <build> <image-directory> [aarch64|x64|rv64 ...]
 sh conformance/check-limits-guest.sh
 sh conformance/check-objects-ipc-guest.sh
+sh conformance/check-scheduling-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -28,7 +29,7 @@ to keep them between builds.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases and `Scheduling.swift` the Scheduling cases. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -64,6 +65,28 @@ They call the packages directly: threads, processes and the system-call
 boundary are not part of the image, so synchronous calls, cancellation and
 peer death have no case. Each case also checks that it left the heap as it
 found it.
+
+The Scheduling cases run the kernel's scheduler on the machine. Each gives a
+processor's run queue a clock the case advances and a machine boundary that
+records every frame save and restore, idle entry and accounting edge the
+scheduler asks for, then dispatches at each instant the run queue names as
+its next timer event:
+
+| Key | What the machine does |
+| --- | --- |
+| `sched.fairness` | Equal threads of one class receive equal service with no idle time; service rises with relative priority and every thread still runs; a shorter slice goes first without changing the share; priorities and slices out of range are refused. |
+| `sched.precedence-starvation` | Each higher class takes the processor at wake; with all four classes always runnable, service follows precedence and Default, Utility and Background never wait past their §12.2 bounds, receiving one quantum each time. |
+| `sched.deadline-admission-budget` | Reservations are refused without the entitlement, above the job's cap and past 90% of the cluster, and released by removal; a deadline thread gets its budget every period ahead of user-interactive work and no more; the earlier deadline runs first. |
+| `sched.inheritance-donation` | A synchronous call runs a background server at once, in the caller's class and on the caller's account, unpreempted by a default thread, until one reply returns the processor; each kind of wait raises its owner, through a chain, until the wait ends; the run queue acts on a raise and its end at once. |
+| `sched.work-interval` | Owner-only membership, start and completion; work charged to the active interval only; the group is boosted once the remaining time no longer covers the expected work and until that work is done; the run queue acts on the boost. |
+| `sched.heterogeneous-placement` | On two performance and two efficiency cores: background stays on efficiency cores, utility uses a performance core only when idle with thermal headroom, foreground work goes to the cheapest core meeting its demand, and never to a core missing a required ISA feature. |
+| `sched.kernel-floating-point` | Brackets nest to the frame limit and unwind last-in first-out; inside one, a preempting wake does not switch and the thread cannot block; the deferred switch happens when the outermost bracket closes. |
+| `sched.lazy-extended-vector` | Each extended-vector unit traps on a thread's first use only; the switch mask holds exactly the units used; migration to another processor's run queue preserves it. |
+
+Time in these cases is the case's clock, not the machine's, so they prove the
+scheduler's decisions on each instruction set, not latency: the §12.11 targets
+and the §12.9 critical-section bound (`sched.preemption-critical-section`)
+need a running kernel and have no case.
 
 ## Adding a case
 
