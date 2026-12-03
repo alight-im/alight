@@ -227,7 +227,11 @@ public actor MeshAgent {
     // The pair-key broker: when the device carries an ACS enrollment,
     // transport keys rotate hourly through the authority. The broker
     // starts now and learns its peers with the first map.
-    if let authority = configuration.acsAuthorityURL,
+    if FileManager.default.fileExists(
+      atPath: configuration.stateDir.appending(path: "acs-bootstrap").path()) {
+      await completeACSEnrollment()
+    }
+    if let authority = acsAuthority(),
        let device = loadACSDevice()?.keyDevice(authorityURL: authority) {
       let broker = PairKeyBroker(device: device, engine: engine)
       self.broker = broker
@@ -570,6 +574,26 @@ public actor MeshAgent {
       config: response.config)
     selfPeer = response.peer
     try persistState()
+    // The key authority's half of enrollment. The bootstrap rides the
+    // answer home exactly once — so it is persisted before anything is
+    // attempted, and only its successful trade deletes it. A crash or a
+    // failed network anywhere in between is retried at the next bring-up,
+    // never lost.
+    if let bootstrap = response.acsBootstrap, let authority = response.acsAuthority {
+      do {
+        try bootstrap.write(
+          to: configuration.stateDir.appending(path: "acs-bootstrap"),
+          atomically: true, encoding: .utf8)
+        try authority.write(
+          to: configuration.stateDir.appending(path: "acs-authority"),
+          atomically: true, encoding: .utf8)
+      } catch {
+        #log(.error, "acs bootstrap could not persist; rotating keys are off this enrollment", in: "meshscale.agent") {
+          "error" => "\(error)"
+        }
+      }
+      await completeACSEnrollment()
+    }
     #log(.info, "enrolled", in: "meshscale.agent") {
       "name" => response.peer.meshName(zone: response.config.dns.zone).fqdn
       "address" => response.peer.address.description
@@ -657,6 +681,37 @@ public actor MeshAgent {
     return selfPeer.meshName(zone: enrollment.config.dns.zone).fqdn
   }
 
+  /// Trades a persisted ACS bootstrap for the device key. Runs at
+  /// enrollment and at every bring-up while a bootstrap waits: the trade
+  /// is one network call, and until it lands the transport stays classical
+  /// — never broken, never silently unrotated.
+  private func completeACSEnrollment() async {
+    let bootstrapPath = configuration.stateDir.appending(path: "acs-bootstrap")
+    let authorityPath = configuration.stateDir.appending(path: "acs-authority")
+    do {
+      let bootstrap = try String(contentsOf: bootstrapPath, encoding: .utf8)
+      let authority = try String(contentsOf: authorityPath, encoding: .utf8)
+      guard let authorityURL = URL(string: authority) else {
+        throw MeshScaleError.malformed("acs authority url is invalid")
+      }
+      let acsEnrollment = try await ACSKeyClient(baseURL: authorityURL).enroll(bootstrap: bootstrap)
+      let state = ACSDeviceState(
+        device: acsEnrollment.device, user: acsEnrollment.user,
+        organization: acsEnrollment.organization,
+        deviceKeyHex: acsEnrollment.key.map { String(format: "%02x", $0) }.joined())
+      try JSONEncoder().encode(state).write(
+        to: configuration.stateDir.appending(path: "acs-device.json"))
+      try FileManager.default.removeItem(at: bootstrapPath)
+      #log(.info, "acs enrollment complete; transport keys rotate hourly", in: "meshscale.agent") {
+        "device" => acsEnrollment.device
+      }
+    } catch {
+      #log(.notice, "acs enrollment not yet complete; will retry at the next bring-up", in: "meshscale.agent") {
+        "error" => "\(error)"
+      }
+    }
+  }
+
   // MARK: - State
 
   private var identityPath: URL {
@@ -664,6 +719,23 @@ public actor MeshAgent {
   }
   private var enrollmentPath: URL {
     configuration.stateDir.appending(path: "enrollment.json")
+  }
+
+  /// The authority this device's credentials came from: configuration
+  /// wins, the enrollment's own answer is the fallback — an agent enrolled
+  /// through an ACS-integrated mesh already knows where it belongs.
+  private func acsAuthority() -> URL? {
+    if let configured = configuration.acsAuthorityURL { return configured }
+    let path = configuration.stateDir.appending(path: "acs-authority")
+    guard FileManager.default.fileExists(atPath: path.path()) else { return nil }
+    do {
+      return URL(string: try String(contentsOf: path, encoding: .utf8))
+    } catch {
+      #log(.error, "acs authority file unreadable; rotating keys are off until it is fixed", in: "meshscale.agent") {
+        "error" => "\(error)"
+      }
+      return nil
+    }
   }
 
   /// The device's ACS enrollment, if it was bootstrapped — `acs-device.json`

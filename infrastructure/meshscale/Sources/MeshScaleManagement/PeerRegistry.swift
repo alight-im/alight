@@ -99,7 +99,10 @@ public actor PeerRegistry {
       peer.dnsName = dnsName
       peer.endpoints = endpoints
       peer.metadata = metadata
-      peer.acsDevice = acsDevice
+      // Nil means the caller doesn't know — never an erasure. The
+      // identity is stable for the peer's life: rotation pairs are pulled
+      // against it, so churn would break handshakes mesh-wide.
+      if let acsDevice { peer.acsDevice = acsDevice }
       peer.lastSeen = Date()
       peers[peer.id] = peer
       bump()
@@ -123,6 +126,13 @@ public actor PeerRegistry {
       tokens = tokens.filter { $0.value != peerID }
       bump()
     }
+  }
+
+  /// The peer a WireGuard key belongs to, when one enrolled before —
+  /// re-enrollment must reuse the peer's ACS identity rather than mint
+  /// the device twice.
+  public func peer(forPublicKey publicKey: WireGuardPublicKey) -> Peer? {
+    peers.values.first { $0.publicKey == publicKey }
   }
 
   /// Resolves a peer token to its peer.

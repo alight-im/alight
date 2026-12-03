@@ -34,6 +34,10 @@ import NIOPosix
 ///   MESH_ALIGHT_ACCOUNT_URL  the Alight Account service minting ACS
 ///                        sessions; published in v1/health so the console
 ///                        signs in with it (needs TCS_ADDRESS and TCS_TOKEN)
+///   MESH_ACS_AUTHORITY   the ACS key authority URL; with
+///                        MESH_ACS_ADMIN_TOKEN every enrolling device is
+///                        minted there and transport keys rotate hourly
+///   MESH_ACS_ADMIN_TOKEN admin credential for device creation
 ///   MESH_LOG_URL         a log service to send entries to as well as
 ///                        standard error; MESH_LOG_TOKEN its bearer token
 let env = ProcessInfo.processInfo.environment
@@ -79,6 +83,22 @@ if let endpoint = env["MESH_ENDPOINT"] {
   }
 }
 
+/// The key authority: with both halves configured, enrollment mints every
+/// device in ACS and the mesh's transport keys rotate hourly. One half
+/// without the other is a misconfiguration worth failing on — a mesh that
+/// silently runs classical when its operator asked for rotation is a lie.
+var acsBridge: ACSHTTPBridge?
+if let authority = env["MESH_ACS_AUTHORITY"], let token = env["MESH_ACS_ADMIN_TOKEN"],
+   let url = URL(string: authority) {
+  acsBridge = ACSHTTPBridge(baseURL: url, adminToken: token)
+  #log(.info, "key authority enabled; transport keys rotate hourly", in: "meshscale.mgmt") {
+    "authority" => authority
+  }
+} else if env["MESH_ACS_AUTHORITY"] != nil || env["MESH_ACS_ADMIN_TOKEN"] != nil {
+  #log(.error, "key authority needs both MESH_ACS_AUTHORITY and MESH_ACS_ADMIN_TOKEN", in: "meshscale.mgmt")
+  exit(2)
+}
+
 let stateDirectory = env["MESH_STATE_DIR"] ?? env["STATE_DIRECTORY"]
 let registry = try PeerRegistry(
   dns: dns, pool: pool,
@@ -102,7 +122,8 @@ let service = ManagementService(
     identity: identity,
     federationSecret: env["MESH_FED_SECRET"],
     tlsCertificate: env["MESH_TLS_CERT"], tlsPrivateKey: env["MESH_TLS_KEY"],
-    alightAccountURL: tcsBridge == nil ? nil : env["MESH_ALIGHT_ACCOUNT_URL"]))
+    alightAccountURL: tcsBridge == nil ? nil : env["MESH_ALIGHT_ACCOUNT_URL"],
+    acsBridge: acsBridge, acsAuthorityURL: env["MESH_ACS_AUTHORITY"]))
 
 if let logShipper {
   try await logShipper.sending { try await service.run() }
