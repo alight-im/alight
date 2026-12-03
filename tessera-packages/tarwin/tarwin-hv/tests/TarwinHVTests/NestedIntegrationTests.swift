@@ -34,6 +34,24 @@ final class NestedIntegrationTests: XCTestCase {
     }
   }
 
+  /// A minimal hardware-outer CPU contract implementation: the first entry
+  /// stops at `enterGuest`, the composition completes it, and the next entry
+  /// reports the outer hypercall after one completed outer instruction.
+  private struct ScriptedOuterCPU: NestedOuterHardwareCPU {
+    var nestedEntryCompleted = false
+
+    mutating func enter(instructionBudget: UInt64) -> NestedOuterHardwareRun {
+      if nestedEntryCompleted {
+        return NestedOuterHardwareRun(exit: .hypercall(9), outerInstructionsExecuted: 1)
+      }
+      return NestedOuterHardwareRun(exit: .nestedEntry, outerInstructionsExecuted: 0)
+    }
+
+    mutating func completeNestedEntry() {
+      nestedEntryCompleted = true
+    }
+  }
+
   /// One contiguous physical machine: a radix-table arena at its base and
   /// guest RAM after it, both inside one direct-map window.
   private final class PhysicalMachine {
@@ -623,5 +641,47 @@ final class NestedIntegrationTests: XCTestCase {
     let codeLeaf = machine.readWord(ram + 0xb000 + index(0x10_0000, 0) * 8)
     XCTAssertTrue(codeLeaf & 1 << 6 != 0)
     XCTAssertTrue(codeLeaf & 1 << 7 == 0)
+  }
+
+  /// Hardware outer composition uses the exact nested engine while the outer
+  /// CPU remains a hardware implementation. Here that composition is driven
+  /// through every real x64/rv64 stage-two radix format rather than a flat
+  /// memory model: the reflected inner hypercall completes the hardware
+  /// outer `enterGuest`, the inner control record is written through the
+  /// table-backed mapping, and the following outer hypercall is the one exit
+  /// the VMM consumes.
+  func testHardwareOuterComposesThroughRealRadixTables() {
+    for format in [GuestRadixFormat.sv48x4, .npt, .ept] {
+      guard let machine = PhysicalMachine(),
+        let tables = buildOuterMachine(machine, format: format)
+      else {
+        XCTFail("machine construction failed")
+        continue
+      }
+      let view = tables.makeNestedStageTwoView()
+      let architecture = nestedArchitecture(format)
+      let ram = PhysicalMachine.ramPA
+      machine.writeInstruction(ram, .enterGuest)
+      machine.writeInstruction(ram + 16, .hypercall(9))
+      machine.writeInstruction(ram + 0x4000, .hypercall(3))
+      writeControl(
+        machine, architecture: architecture,
+        interceptMask: UInt64(1) << NestedExitCause.hypercall, pc: 0x4000)
+
+      var cpu = ScriptedOuterCPU()
+      var hardware = HarnessHardware()
+      let coordinator = NestedOuterHardwareCoordinator(
+        architecture: architecture, registerPageBase: 0x1000)
+      let result = coordinator.run(
+        cpu: &cpu, stage2: view, memory: machine.memory, hardware: &hardware)
+
+      XCTAssertEqual(result, .exit(.hypercall(9)))
+      XCTAssertTrue(cpu.nestedEntryCompleted)
+      let page = ram + 0x1000
+      XCTAssertEqual(
+        machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+      XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.programCounter * 8), 0x4010)
+      XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.executed * 8), 1)
+    }
   }
 }
