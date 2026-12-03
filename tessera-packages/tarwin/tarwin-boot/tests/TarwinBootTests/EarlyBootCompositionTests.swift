@@ -2475,3 +2475,121 @@ private func publishRV64CompositionPopulation(
   }
   #expect(doorbells == [1] && report?.enteredSecondaryCount == 1)
 }
+
+private func rawStatesController(
+  _ inventory: [FirmwareProcessor], states: UnsafeMutableBufferPointer<UInt8>,
+  body: (inout CPUStartupController) -> Void
+) {
+  inventory.withUnsafeBufferPointer { processors in
+    guard var controller = CPUStartupController(
+      family: .x64, transport: .x64InitSipiSipi, processors: processors, states: states,
+      bootHardwareID: 11)
+    else { return }
+    body(&controller)
+  }
+}
+
+@Test func startupStateCannotOverwriteTheBootBlock() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let handoff = CompositionWritableHandoff(fixture: fixture)
+  var composition = EarlyBootComposition()
+  try #require(admitWritableComposition(fixture, handoff: handoff, into: &composition) == nil)
+  try #require(establishWritableCompositionInventory(fixture, handoff: handoff, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitWritableCompositionACPIInventory(
+      fixture: fixture, handoff: handoff, into: &composition, scratch: acpiScratch) == nil)
+
+  guard let blockBase = handoff.block.baseAddress else { return }
+  let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+    start: blockBase.assumingMemoryBound(to: UInt8.self), count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  publication.withUnsafeMutableBufferPointer { output in
+    rawStatesController(compositionInventory(), states: overlappingStates) { controller in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: output)
+      { failure = exact }
+    }
+  }
+  #expect(failure == .startupStateOverlapsBootBlock && composition.publishedProcessorCount == nil)
+}
+
+@Test func startupStateCannotOverwriteTheMemoryMap() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let handoff = CompositionWritableHandoff(fixture: fixture)
+  var composition = EarlyBootComposition()
+  try #require(admitWritableComposition(fixture, handoff: handoff, into: &composition) == nil)
+  try #require(establishWritableCompositionInventory(fixture, handoff: handoff, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitWritableCompositionACPIInventory(
+      fixture: fixture, handoff: handoff, into: &composition, scratch: acpiScratch) == nil)
+
+  guard let mapBase = handoff.map.baseAddress else { return }
+  let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+    start: mapBase.assumingMemoryBound(to: UInt8.self), count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  publication.withUnsafeMutableBufferPointer { output in
+    rawStatesController(compositionInventory(), states: overlappingStates) { controller in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: output)
+      { failure = exact }
+    }
+  }
+  #expect(failure == .startupStateOverlapsMap && composition.publishedProcessorCount == nil)
+}
+
+@Test func startupStateCannotOverwriteTheMemoryInventoryArtifact() throws {
+  let usableRegions = twoUsableRegions()
+  let fixture = compositionFixture(usableRegions: usableRegions)
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  var doorbells = 0
+  fixture.inventoryScratch.regions.withUnsafeMutableBufferPointer { regions in
+    guard let base = regions.baseAddress else { return }
+    let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: UInt8.self),
+      count: compositionInventory().count)
+    rawStatesController(compositionInventory(), states: overlappingStates) { controller in
+      if case .failure(let exact) = compositionDrive(
+        &composition, controller: &controller, issued: { _ in doorbells += 1 })
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .composition(.startupStateOverlapsMemoryInventory)
+      && doorbells == 0 && composition.secondaryStartupReport == nil)
+}
+
+@Test func startupStateCannotOverwriteTheProcessorInventoryArtifact() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+
+  guard let inventoryBase = acpiScratch.storage.baseAddress else { return }
+  let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+    start: UnsafeMutableRawPointer(inventoryBase).assumingMemoryBound(to: UInt8.self),
+    count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  publication.withUnsafeMutableBufferPointer { output in
+    rawStatesController(compositionInventory(), states: overlappingStates) { controller in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: output)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .startupStateOverlapsProcessorInventory
+      && composition.publishedProcessorCount == nil)
+}
