@@ -37,7 +37,11 @@ the devices' own IPv6 addresses (`[2600:…]:51820`); Magic DNS answers AAAA
 the `AddressAllocator`; re-enrollment with the same public key returns the
 same address. `NetworkMap` distributes peers, ACLs, DNS config and
 external routes under a monotonically increasing serial; agents long-poll
-`GET /v1/network-map?serial=&wait=30` for updates.
+`GET /v1/network-map?serial=&wait=30` for updates. The server holds a poll
+at most 90 seconds (`ManagementService.longestNetworkMapHold`), whatever
+`wait` asks: management is published through a Cloudflare Tunnel, whose
+edge answers 524 to an origin silent for 100 seconds, so every poll ends
+in the server's own answer.
 
 ## Magic DNS
 
@@ -115,6 +119,32 @@ The relay speaks `RelayFrame`s (`hello`, `packet`, `delivered`, `ping`,
 peer bound to a relay advertises `relay:<host>:<port>` as an endpoint;
 `RelayTransport` slots into the engine as just another
 `WireGuardTransport`.
+
+### Reaching a mesh from anywhere (the ACS deployment)
+
+Management is plain HTTP(S), so it can sit behind any HTTP proxy; signal
+and relay are long-lived TCP streams, so they cannot. In ACS
+(`infrastructure/alight-cloud-services`, `scripts/acs_deploy/boot.py`) the
+home control plane runs all three:
+
+- management at `https://mesh-<home><suffix>.alight.im` (and the entry
+  `mesh<suffix>.alight.im`) through the region's Cloudflare Tunnel, to
+  `https://localhost:9771` verified against the environment CA; every
+  region's ACS `health` publishes it as `meshScale`, which is how the
+  MeshScale Console finds it;
+- signal and relay advertised (`MESH_SIGNAL_URL`, `MESH_RELAY_URL`) at the
+  control plane's own public IPv6 address, `[address]:9772` and `:9773`,
+  open to the Internet in its security group;
+- WireGuard (51820/udp) open on every machine, so devices outside AWS get
+  direct paths and use the relay only behind NATs that refuse to punch.
+
+Signal and relay do not yet authenticate `hello`: anyone who can reach
+them may register a public key or peer ID. Payloads stay sealed
+(envelopes to the recipient's key, relay frames WireGuard-encrypted), so
+this exposes metadata and allows a peer's registration to be displaced
+(denial of service) or the relay to be used for traffic between
+registered IDs; it does not expose traffic. The fix is a `hello` that
+carries the peer's management token, checked against management.
 
 ## Federation: many control planes, one massive mesh
 
