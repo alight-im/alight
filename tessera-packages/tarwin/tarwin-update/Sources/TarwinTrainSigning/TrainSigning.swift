@@ -219,6 +219,20 @@ public struct TrainSigningIdentity: Sendable {
     return output + chain + ed + ml
   }
 
+  /// The certificate chain document that proves this identity's leaf keys,
+  /// as a signature note or envelope carries it.
+  public var certificateChain: [UInt8] { chain }
+
+  /// The Ed25519 and ML-DSA-65 signatures of `message`: the two values a
+  /// native image's signature note holds (§7.1 note 2) over the message
+  /// `TarwinImageLink.prepareImageSignature` states for the image.
+  public func signatures(over message: [UInt8]) -> (ed25519: [UInt8], mldsa65: [UInt8])? {
+    guard let signed = envelope(over: message) else { return nil }
+    let values = signed.dropFirst(8 + chain.count)
+    guard values.count == 64 + mldsa65SignatureByteCount else { return nil }
+    return (Array(values.prefix(64)), Array(values.dropFirst(64)))
+  }
+
   /// The detached signature of a train manifest: what publishes the train.
   /// Tarwin §33.6: a train is signed only with a change log that records it,
   /// so `changes` (the bytes of `TARWIN-CHANGES.md`) must conform and hold

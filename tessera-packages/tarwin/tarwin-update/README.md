@@ -30,6 +30,7 @@ is a generic protocol.
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
 | `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). §29.3: where a boot set holds the kernel image soft reboot places. |
+| `Sources/TarwinUpdateAuthority/SoftRebootKernel.swift` | §29.3 steps 2 and 3: the next kernel image admitted (`admitSoftRebootKernel`: architecture, train, CPU target and its own signature, as `tarboot` admits one) and installed at a fresh physical and virtual base (`placeSoftRebootKernel`), and the entered kernel's check of its installed code (`installedKernelCodeMatches`) (UP-047). |
 | `Sources/TarwinUpdateAuthority/SoftRebootArrival.swift` | §29.3 step 4: `acceptSoftReboot`, what the entered kernel holds its entry to before it trusts it: the block and its train window (§33.4), the boot set in memory against PCR 12's last event and the TPM, and its own image against the boot set's kernel (UP-045). Allocates nothing; the hosted arrival and the QEMU probe's new kernel both call it. |
 | `Sources/TarwinUpdateHosted` | Hosted: §29.3 on the hosted machine. `HostedSoftRebootPlatform` composes the sequence's platform from the hosted architecture port, the reserved-memory layout, a boot-set store and the measurements; `acceptHostedSoftReboot` is what the entered kernel checks first (UP-034). |
 | `Sources/TarwinUpdateDevices` | §29.3 step 3, "DeviceKit quiesces every device": `SoftRebootDeviceKit` stops every device of the kernel's registry through the power subsystem's restart transition and the DeviceKit manager link, and leaves devices running when one will not stop (UP-041). Embedded-Swift compatible. |
@@ -41,6 +42,7 @@ is a generic protocol.
 | `Sources/TarwinCallTableSource`, `Sources/tarwin-call-table-digest` | Hosted: reads `tarwin-syscall`'s generated call index and writes the source that states its digest (UP-030); the build runs it, and `--print` prints the digest for release tooling. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
 | `Sources/tarwin-probe-train` | Hosted: packs and signs the train the soft-reboot probe reboots into (UP-033). |
+| `tests/KernelImageFixture` | Hosted: a kernel image linked by `tarwin-image` and signed with a train signing identity, for the tests and the benchmark of UP-047. |
 | `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it with the platform authority, measures it and enters its kernel, which checks how it was entered. |
 
 Integration points with other kernel packages are the protocols in

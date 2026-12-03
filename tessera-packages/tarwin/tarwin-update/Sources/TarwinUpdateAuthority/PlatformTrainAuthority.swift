@@ -216,5 +216,42 @@ public struct PlatformTrainAuthority<Roots: EnrolledSigningRoots>: TrainAuthorit
       kernel: kernel)
   }
 
+  /// Decision BO-052, for a soft reboot (§29.3 step 2): whether `kernel`, the
+  /// kernel member of `bootSet` with the notes its inspection found, carries
+  /// its own valid signature by a signer of the class that signed the boot
+  /// set. `tarboot` makes this check before it installs a kernel image; a
+  /// soft reboot has the running kernel make it. It is the `signature`
+  /// argument of `admitSoftRebootKernel`.
+  public func kernelImageAdmitted(
+    kernel: UnsafeRawBufferPointer, notes: ImageNotes, bootSet: BootSetObjects
+  ) -> Bool {
+    guard let setWorkspace = workspace(for: bootSet.signature) else { return false }
+    var scratch = BootBlake3Scratch()
+    guard
+      let setSigner = verifyBootSetArchiveSignature(
+        archive: ArchiveBytes(bytes: bootSet.archive), envelope: bootSet.signature,
+        revocations: revocations, at: now, transcriptScratch: transcript,
+        digestScratch: &scratch, workspace: setWorkspace,
+        trustStore: { roots.signerClass(ofRoot: $0) }),
+      trainSignerAdmitted(setSigner, trust: trust),
+      let note = notes.signature, note.lowerBound >= 0, note.upperBound <= kernel.count,
+      let kernelWorkspace = workspace(for: UnsafeRawBufferPointer(rebasing: kernel[note])),
+      let count = bootKernelSigningTranscriptBytes(kernel: kernel, notes: notes),
+      count <= configurationScratchBytes
+    else { return false }
+    var kernelScratch = BootBlake3Scratch()
+    guard
+      let kernelSigner = authenticateBootKernelImage(
+        kernel: kernel, notes: notes, revocations: revocations, at: now,
+        transcriptScratch: slice(mldsaWorkBytes, configurationScratchBytes),
+        digestScratch: &kernelScratch, workspace: kernelWorkspace,
+        trustStore: { roots.signerClass(ofRoot: $0) })
+    else { return false }
+    switch (setSigner, kernelSigner) {
+    case (.tesseraRelease, .tesseraRelease), (.userPlatform, .userPlatform): return true
+    default: return false
+    }
+  }
+
   public func securityFloor() -> UInt64 { floor }
 }
