@@ -4,26 +4,15 @@
 // architecture boundary under it, and its Boot.S the reset code and the
 // memory. `../SchedulingProbe` is the same idea on one processor.
 //
-// Every processor has its own run queue (`SchedulerHeart`), its own timer
-// queue and its own one-shot timer. `SchedulerSMPCoordinator` decides where a
-// thread wakes, what an idle processor pulls and what periodic balancing
-// moves (section 12.8), over the placement board the run queues publish
-// their load on and the cluster's deadline ledger (section 12.3).
-//
-// One lock, the scheduler composition lock, serializes all of it. It is
-// taken with interrupts masked and held across the register switch: the
-// thread that resumes releases it, so a thread's registers are saved before
-// another processor can restore them. A processor learns that another one
-// changed its run queue from the reschedule interrupt, and until it has
-// taken it, it may still be on a thread its run queue no longer has
-// running. Three rules follow, and the probe holds itself to them:
-//
-// - a thread that enters the scheduler first lets its processor catch up
-//   with its run queue (`enter`);
-// - a thread whose registers are still live on a processor is not moved to
-//   another one: the move is refused and tried again later;
-// - every change to another processor's run queue is followed by a
-//   reschedule interrupt to it, which also reprograms its timer.
+// The scheduler is the kernel's: `KernelScheduler` of `../../sched-kernel`
+// (`TarwinSchedKernel`), which keeps every processor's run queue, timer
+// queue and one-shot timer, the placement coordinator and the cluster's
+// deadline ledger behind the scheduler lock. The probe is that module's
+// platform (`ProbePlatform`): the counter, the interrupt mask, the timer,
+// the register switch and the reschedule interrupt of the architecture
+// under it, and one scheduler record a thread. Nothing here decides
+// anything about scheduling; the probe starts threads, asks the scheduler
+// what a kernel asks of it, and checks what the threads then got.
 //
 // The controller thread sets up each situation, sleeps on a timer while it
 // plays out, and then reads what happened:
@@ -42,7 +31,10 @@
 //   processor it wakes on, two deadline threads that together need more
 //   than one processor both get their budget, and admission is against the
 //   cluster: reservations past 90% of its processors are refused
-//   (section 12.3).
+//   (section 12.3);
+// - a thread asleep to a deadline that another thread wakes first is told
+//   so, and a thread removed from the scheduler is gone from its run queue
+//   (section 17.2).
 //
 // The longest time a processor spent with interrupts masked for the
 // scheduler lock is reported through `PreemptionBudgetMonitor`
@@ -74,6 +66,7 @@
 //   `threadWork()` on the thread's own.
 import KCore
 import TarwinSched
+import TarwinSchedKernel
 import TarwinTime
 
 @_extern(c, "probe_fail") func reportFailure(_ code: UInt64)
@@ -95,13 +88,17 @@ let millisecond: UInt64 = 1_000_000
 let stackBytes: UInt64 = 32768
 let idleStackBytes: UInt64 = 262144
 let threadLimit: UInt64 = 16
+/// Threads the scheduler may be told of. Those from `threadLimit` on have a
+/// scheduler record and nothing else: they are admitted and removed, never
+/// woken.
+let recordLimit: UInt64 = 20
 let timerSlots = 16
 let cpuCount = 4
 /// One whole processor, in parts per billion of reserved time.
-let processorPpb: UInt64 = 1_000_000_000
+let wholeProcessorPpb: UInt64 = 1_000_000_000
 /// Every thread belongs to one job, which caps nothing.
 let job: UInt64 = 1
-let jobLimitPpb = UInt64(cpuCount) * processorPpb
+let jobLimitPpb = UInt64(cpuCount) * wholeProcessorPpb
 
 /// What a thread does when it runs.
 enum Mode {
@@ -109,6 +106,8 @@ enum Mode {
   static let spin: UInt64 = 1
   /// Sleep until each release, work, and stop after the last one.
   static let periodic: UInt64 = 2
+  /// Sleep to a deadline far away, record how the sleep ended, and stop.
+  static let nap: UInt64 = 3
 }
 
 /// A word of a thread's record, shared between the thread, the scheduler's
@@ -128,9 +127,10 @@ enum Field {
   static let work = 9
   static let releasesLeft = 10
   static let finished = 11
-  /// Wake-ups after which the scheduler had already chosen the thread.
+  /// Wake-ups whose own dispatch chose the thread.
   static let ranAtOnce = 12
-  /// The processor whose run queue holds the thread.
+  /// The processor whose run queue holds the thread, as the scheduler's
+  /// migration events have it.
   static let resident = 13
   /// Times the thread changed run queue.
   static let migrations = 14
@@ -147,14 +147,17 @@ func word(_ thread: UInt64, _ field: Int) -> UnsafeMutablePointer<UInt64> {
 }
 
 /// The architecture boundary of one processor's run queue. The registers
-/// themselves are switched by `settle` once the scheduler operation is
-/// complete; this records what the scheduler asked for and holds it to the
-/// order a machine relies on.
+/// themselves are switched by `ProbePlatform.switchThread` once the
+/// scheduler operation is complete; this records what the scheduler asked
+/// for and holds it to the order a machine relies on.
 struct ProbeMachine: SchedulerMachine {
   var live: UInt64 = 0
   var consistent = true
   var switches: UInt64 = 0
   var accounted: UInt64 = 0
+  /// The thread this run queue woke last and when, until its next switch.
+  var woken: UInt64 = 0
+  var wokenAt: UInt64 = 0
 
   mutating func save(thread: UInt64) {
     if live != thread { consistent = false }
@@ -182,8 +185,14 @@ struct ProbeMachine: SchedulerMachine {
     case .wakeUp(_, let thread, let at):
       guard thread < threadLimit else { return }
       word(thread, Field.wokenAt).pointee = at
-    case .contextSwitch(let cpu, _, _, let to, _, _):
+      woken = thread
+      wokenAt = at
+    case .contextSwitch(let cpu, _, _, let to, _, let at):
       switches &+= 1
+      // A wake-up is followed by its dispatch at the same instant: a switch
+      // to the woken thread then is the wake-up's own.
+      if to != 0, to == woken, at == wokenAt { word(to, Field.ranAtOnce).pointee &+= 1 }
+      woken = 0
       if to != 0, to < threadLimit, cpu < UInt64(cpuCount) {
         word(to, Field.ranOn).pointee |= 1 << cpu
       }
@@ -196,45 +205,15 @@ struct ProbeMachine: SchedulerMachine {
   }
 }
 
-typealias Heart = SchedulerHeart<ProbeMachine>
-typealias Coordinator = SchedulerSMPCoordinator<ProbeMachine>
-
-/// What one processor keeps for itself. Only that processor writes it, with
-/// interrupts masked; `onProcessor` is also read by the others under the
-/// scheduler lock.
-struct ProcessorState {
-  /// The thread whose stack the processor is on; zero is its idle context.
-  var onProcessor: UInt64 = 0
-  var timerInterrupts: UInt64 = 0
-  var rescheduleInterrupts: UInt64 = 0
-  /// Monotonic time at which the processor reached its idle loop.
-  var readyAt: UInt64 = 0
-  /// Threads this processor pulled when it became idle.
-  var pulls: UInt64 = 0
-  /// Section 12.9: the window in which this processor cannot be preempted.
-  var budget = PreemptionBudgetMonitor()
-  var disabledSince: UInt64 = 0
-  var longestDisabled: UInt64 = 0
-  var disabledWindows: UInt64 = 0
-  var disabledWindowsOverBudget: UInt64 = 0
-}
 
 // Kernel state, carved out of the arena Boot.S reserves by the boot
 // processor before any other processor or thread exists. The addresses never
 // change afterwards.
 nonisolated(unsafe) var arenaUsed: UInt64 = 0
 nonisolated(unsafe) var clocksAddress: UInt = 0
-nonisolated(unsafe) var lockAddress: UInt = 0
-nonisolated(unsafe) var statesAddress: UInt = 0
-nonisolated(unsafe) var heartsAddress: UInt = 0
-nonisolated(unsafe) var timersAddress: UInt = 0
-nonisolated(unsafe) var environmentsAddress: UInt = 0
-nonisolated(unsafe) var coordinatorAddress: UInt = 0
-nonisolated(unsafe) var ledgerAddress: UInt = 0
-/// Reschedule interrupts sent; written under the scheduler lock.
-nonisolated(unsafe) var reschedulesSent: UInt64 = 0
-/// Moves refused because the thread's registers were still on a processor.
-nonisolated(unsafe) var liveFrameRefusals: UInt64 = 0
+nonisolated(unsafe) var schedulerAddress: UInt = 0
+nonisolated(unsafe) var recordsAddress: UInt = 0
+nonisolated(unsafe) var readyAddress: UInt = 0
 
 // Invariant: Boot.S reserves `probe_arena_bytes()` zeroed bytes at
 // `probe_arena_address()`. Each reservation is aligned for its type and
@@ -250,275 +229,100 @@ func reserve<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutablePointer
 }
 
 // Invariant: `runProbe` reserves and initializes each of these before it
-// starts another processor or a thread, and nothing frees them. A `cpu`
-// passed is below `cpuCount`. The clock is never written again; the
-// per-processor state is written by its processor alone; everything else is
-// used under the scheduler lock.
+// starts another processor or a thread, and nothing frees them. The clock
+// and the scheduler's value are never written again. A thread's record is
+// the scheduler's, read here only under the scheduler lock; a processor's
+// ready word is written once, by that processor.
 var clocks: UnsafeMutablePointer<SystemClocks> {
   unsafe UnsafeMutablePointer<SystemClocks>(bitPattern: clocksAddress)!
 }
-var schedulerLock: UnsafeMutablePointer<RawSpinLock> {
-  unsafe UnsafeMutablePointer<RawSpinLock>(bitPattern: lockAddress)!
+var scheduler: KernelScheduler<ProbePlatform> {
+  unsafe UnsafeMutablePointer<KernelScheduler<ProbePlatform>>(bitPattern: schedulerAddress)!
+    .pointee
 }
-func state(_ cpu: Int) -> UnsafeMutablePointer<ProcessorState> {
-  unsafe UnsafeMutablePointer<ProcessorState>(bitPattern: statesAddress)! + cpu
-}
-func heart(_ cpu: Int) -> UnsafeMutablePointer<Heart> {
-  unsafe UnsafeMutablePointer<Heart>(bitPattern: heartsAddress)! + cpu
-}
-func timers(_ cpu: Int) -> UnsafeMutablePointer<OneShotTimers> {
-  unsafe UnsafeMutablePointer<OneShotTimers>(bitPattern: timersAddress)! + cpu
-}
-var environments: UnsafeMutableBufferPointer<SchedulerCPUEnvironment> {
-  unsafe UnsafeMutableBufferPointer(
-    start: UnsafeMutablePointer<SchedulerCPUEnvironment>(bitPattern: environmentsAddress),
-    count: cpuCount)
-}
-var coordinator: UnsafeMutablePointer<Coordinator> {
-  unsafe UnsafeMutablePointer<Coordinator>(bitPattern: coordinatorAddress)!
-}
-var ledger: UnsafeMutablePointer<DeadlineClusterLedger> {
-  unsafe UnsafeMutablePointer<DeadlineClusterLedger>(bitPattern: ledgerAddress)!
+func readyAt(_ cpu: Int) -> UnsafeMutablePointer<UInt64> {
+  unsafe UnsafeMutablePointer<UInt64>(bitPattern: readyAddress)! + cpu
 }
 
-func time(at counter: UInt64) -> SystemTime {
-  guard let time = unsafe clocks.pointee.read(counter: counter) else { fail(0x18) }
-  return time
-}
+/// What `KernelScheduler` stands on in this probe: the architecture's
+/// `platform…` functions and one record a thread.
+enum ProbePlatform: KernelSchedulerPlatform {
+  typealias Machine = ProbeMachine
 
-func monotonic() -> UInt64 { time(at: platformCounterTicks()).monotonic }
+  static func counterTicks() -> UInt64 { platformCounterTicks() }
+  static func maskInterrupts() -> UInt64 { platformMaskInterrupts() }
+  static func restoreInterrupts(_ state: UInt64) { platformRestoreInterrupts(state) }
+  static func enableInterrupts() { platformEnableInterrupts() }
+  static func currentCPU() -> Int { platformCurrentCPU() }
+  static func setDeadline(_ monotonic: UInt64?) -> Bool { platformSetDeadline(monotonic) }
+  static func sendReschedule(to cpu: Int) -> Bool { platformSendReschedule(to: cpu) }
+  static func spinHint() { platformSpinHint() }
+  static func waitForInterrupt() { platformWaitForInterrupt() }
 
-// MARK: The scheduler lock
-
-/// Mask interrupts and take the scheduler lock. The result is the interrupt
-/// state to restore.
-func lockScheduler() -> UInt64 {
-  let mask = platformMaskInterrupts()
-  let cpu = platformCurrentCPU()
-  let now = monotonic()
-  guard unsafe state(cpu).pointee.budget.enter(.spinlock, at: now) else { fail(0x11) }
-  unsafe state(cpu).pointee.disabledSince = now
-  unsafe schedulerLock.pointee.lock(pause: platformSpinHint)
-  return mask
-}
-
-/// Release the scheduler lock on the processor the caller is on now, which
-/// after a switch is not always the one it took the lock on. Interrupts stay
-/// masked.
-func releaseScheduler() {
-  let cpu = platformCurrentCPU()
-  let now = monotonic()
-  guard case .closed(let status) = unsafe state(cpu).pointee.budget.exit(.spinlock, at: now),
-    status != .nonMonotonicClock
-  else { fail(0x12) }
-  let held = unsafe now &- state(cpu).pointee.disabledSince
-  if unsafe held > state(cpu).pointee.longestDisabled {
-    unsafe state(cpu).pointee.longestDisabled = held
+  /// The scheduler switches registers only to the thread its run queue's
+  /// machine boundary was last told to restore.
+  static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {
+    guard scheduler.withRunQueue(cpu, { $0.machine.live == to }) == true else { fail(0x1c) }
+    platformSwitch(from: from, to: to, on: cpu)
   }
-  unsafe state(cpu).pointee.disabledWindows &+= 1
-  if status == .exceeded { unsafe state(cpu).pointee.disabledWindowsOverBudget &+= 1 }
-  unsafe schedulerLock.pointee.unlock()
-}
 
-/// Take the scheduler lock as a thread about to ask something of the
-/// scheduler. Another processor may have changed this one's run queue and
-/// the reschedule interrupt not have arrived yet; the processor catches up
-/// first, so the caller continues only as the thread its run queue has
-/// running.
-func enter() -> UInt64 {
-  let mask = lockScheduler()
-  while true {
-    let cpu = platformCurrentCPU()
-    if unsafe state(cpu).pointee.onProcessor == heart(cpu).pointee.running { return mask }
-    settle(cpu)
+  // Invariant: `runProbe` reserves and initializes `recordLimit` records at
+  // `recordsAddress` before the scheduler exists, and nothing frees or moves
+  // them; the thread is checked against that count.
+  static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {
+    guard thread != 0, thread < recordLimit else { return nil }
+    return unsafe UnsafeMutablePointer<KernelSchedulerThread>(bitPattern: recordsAddress)!
+      + Int(thread)
+  }
+
+  static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
+    SchedulerThreadPlacement(
+      job: job, requiredFeatures: 0, demand: 0, jobUsedPpb: 0, jobLimitPpb: jobLimitPpb,
+      entitled: true)
+  }
+
+  static func fault(_ fault: KernelSchedulerFault) -> Never {
+    fail(0x60 &+ UInt64(fault.rawValue))
   }
 }
 
-func leave(_ mask: UInt64) {
-  releaseScheduler()
-  platformRestoreInterrupts(mask)
-}
+func monotonic() -> UInt64 { scheduler.monotonic() }
 
-// MARK: Completing a scheduler operation
-
-/// Complete a scheduler operation on this processor: program its timer for
-/// the earlier of its run queue's next event and its timer queue's next
-/// wake, or leave it off when neither needs it, and put the thread its run
-/// queue chose on it. The caller holds the scheduler lock, and continues,
-/// still holding it but perhaps on another processor, when the scheduler
-/// chooses it again. True when the processor ran something else meanwhile.
-@discardableResult
-func settle(_ cpu: Int, startedAt: UInt64? = nil) -> Bool {
-  let counter = platformCounterTicks()
-  let now = time(at: counter)
-  let plan = unsafe combinedWakeProgramming(
-    schedulerSliceEnd: heart(cpu).pointee.nextSliceEnd(now: now.monotonic),
-    timerWake: timers(cpu).pointee.nextWake(
-      clock: clocks.pointee, counter: counter, preparingSleep: false),
-    at: now)
-  switch plan {
-  case .none:
-    guard platformSetDeadline(nil) else { fail(0x19) }
-  case .atMonotonic(let deadline):
-    guard platformSetDeadline(deadline) else { fail(0x1a) }
-  case .unavailable:
-    fail(0x1b)
-  }
-  let from = unsafe state(cpu).pointee.onProcessor
-  let to = unsafe heart(cpu).pointee.running
-  guard unsafe heart(cpu).pointee.machine.live == to else { fail(0x1c) }
-  if let startedAt {
-    let spent = platformCounterTicks() &- startedAt
-    if spent > longestThreadWorkTicks { longestThreadWorkTicks = spent }
-  }
-  if from == to { return false }
-  unsafe state(cpu).pointee.onProcessor = to
-  platformSwitch(from: from, to: to, on: cpu)
-  return true
-}
-
-/// Longest stretch, in counter ticks, from the start of interrupt thread work
-/// to the switch it ends in; written under the scheduler lock.
-nonisolated(unsafe) var longestThreadWorkTicks: UInt64 = 0
-
-/// Tell `cpu` that its run queue changed. The caller holds the scheduler
-/// lock on processor `here`.
-func notify(_ cpu: Int, from here: Int) {
-  guard cpu != here else { return }
-  guard platformSendReschedule(to: cpu) else { fail(0x1e) }
-  reschedulesSent &+= 1
-}
-
-/// Whether `thread`, resident on `from`, may change run queue: not while
-/// its registers are still on that processor.
-func frameMayMove(_ thread: UInt64, _ from: Int, _ to: Int) -> Bool {
-  if unsafe state(from).pointee.onProcessor == thread {
-    liveFrameRefusals &+= 1
-    return false
-  }
-  return true
-}
-
-func placement(_ thread: UInt64, _ migration: BootstrapCPU.Migration) -> SchedulerThreadPlacement {
-  SchedulerThreadPlacement(
-    job: job, requiredFeatures: 0, demand: 0, jobUsedPpb: 0, jobLimitPpb: jobLimitPpb,
-    entitled: true)
-}
-
-/// Wake a sleeping thread wherever section 12.8 puts it. The caller holds
-/// the scheduler lock on processor `here`.
-func wakeThread(_ thread: UInt64, now: UInt64, from here: Int) {
-  let resident = Int(word(thread, Field.resident).pointee)
-  let outcome = unsafe coordinator.pointee.wake(
-    thread: thread, resident: resident, now: now, job: job, requiredFeatures: 0, demand: 0,
-    jobUsedPpb: 0, jobLimitPpb: jobLimitPpb, entitled: true,
-    environments: UnsafeBufferPointer(environments), ledger: &ledger.pointee,
-    migrateMachineFrame: frameMayMove)
-  let cpu: Int
-  switch outcome {
-  case .woke(let target, _):
-    guard target == resident else { fail(0x24) }
-    cpu = target
-  case .migrated(let from, let to, _):
-    guard from == resident, word(thread, Field.resident).pointee == UInt64(to) else { fail(0x25) }
-    cpu = to
-  case .rejected:
-    fail(0x26)
-  }
-  if unsafe heart(cpu).pointee.running == thread { word(thread, Field.ranAtOnce).pointee &+= 1 }
-  notify(cpu, from: here)
-}
+// MARK: Interrupts
 
 /// The timer interrupt, on the per-CPU exception stack. Threads may not be
 /// switched there: the architecture's entry silences the timer, calls this
 /// and asks for thread work.
-func timerInterrupt() {
-  unsafe state(platformCurrentCPU()).pointee.timerInterrupts &+= 1
-}
+func timerInterrupt() { scheduler.timerInterrupt() }
 
 /// The reschedule interrupt, on the per-CPU exception stack; the
 /// architecture's entry asks for thread work.
-func rescheduleInterrupt() {
-  unsafe state(platformCurrentCPU()).pointee.rescheduleInterrupts &+= 1
-}
+func rescheduleInterrupt() { scheduler.rescheduleInterrupt() }
 
-/// Runs on the interrupted thread's kernel stack with interrupts masked:
-/// wake the threads whose timers are due, let the scheduler choose, switch.
+/// Runs on the interrupted thread's kernel stack with interrupts masked. The
+/// probe checks that it is that stack, the stack of the thread the scheduler
+/// has on this processor, before the scheduler does its work on it.
 func threadWork() {
-  let counter = platformCounterTicks()
-  _ = lockScheduler()
   let cpu = platformCurrentCPU()
-  let current = unsafe state(cpu).pointee.onProcessor
+  guard let counts = scheduler.processorCounts(cpu) else { fail(0x23) }
+  let current = counts.onProcessor
   let top = current == 0 ? idleStackTop(UInt64(cpu)) : threadStackTop(current)
   let bytes = current == 0 ? idleStackBytes : stackBytes
   let sp = stackPointer()
   guard sp < top, sp >= top - bytes else { fail(0x22) }
-  let now = time(at: platformCounterTicks())
-  while let due = unsafe timers(cpu).pointee.takeExpiration(at: now) {
-    wakeThread(due.cookie, now: now.monotonic, from: cpu)
-  }
-  unsafe heart(cpu).pointee.dispatch(now: now.monotonic)
-  settle(cpu, startedAt: counter)
-  releaseScheduler()
-}
-
-/// What a processor does when it has no thread: pull one that waits on
-/// another processor, and otherwise sleep until an interrupt. The caller
-/// holds no lock and has interrupts masked.
-func idle(_ cpu: Int) -> Never {
-  _ = lockScheduler()
-  while true {
-    var again = false
-    if unsafe heart(cpu).pointee.running == 0, unsafe environments[cpu].online {
-      let outcome = unsafe coordinator.pointee.pullIntoIdleCPU(
-        cpu, now: monotonic(), environments: UnsafeBufferPointer(environments),
-        ledger: &ledger.pointee, placement: placement, migrateMachineFrame: frameMayMove)
-      switch outcome {
-      case .migrated(let thread, _, let to, _):
-        guard to == cpu, word(thread, Field.resident).pointee == UInt64(cpu) else { fail(0x27) }
-        unsafe state(cpu).pointee.pulls &+= 1
-      case .rejected(.machineFrameMigrationFailed):
-        // The thread is still on the processor that was told to give it up.
-        again = true
-      case .rejected:
-        break
-      }
-    }
-    // Having run threads and become idle again, look for work again.
-    if settle(cpu) { continue }
-    releaseScheduler()
-    if !again { platformWaitForInterrupt() }
-    platformEnableInterrupts()
-    platformSpinHint()
-    _ = lockScheduler()
-  }
+  scheduler.interruptThreadWork()
 }
 
 // MARK: What a thread may ask for
 
 /// Sleep until `deadline` on the Monotonic clock.
-func sleep(_ thread: UInt64, until deadline: UInt64, _ tolerance: TimerTolerance) {
-  let mask = enter()
-  let cpu = platformCurrentCPU()
-  let now = time(at: platformCounterTicks())
-  if deadline > now.monotonic {
-    guard
-      unsafe timers(cpu).pointee.arm(
-        deadline: deadline, at: now, tolerance: tolerance, cookie: thread) != nil,
-      unsafe heart(cpu).pointee.blockRunning(now: now.monotonic) != nil
-    else { fail(0x28) }
-    settle(cpu)
-  }
-  leave(mask)
+func sleep(until deadline: UInt64, _ tolerance: TimerTolerance) {
+  guard scheduler.sleep(until: deadline, tolerance: tolerance) != .refused else { fail(0x28) }
 }
 
 /// Sleep until another thread wakes this one.
 func park() {
-  let mask = enter()
-  let cpu = platformCurrentCPU()
-  guard unsafe heart(cpu).pointee.blockRunning(now: monotonic()) != nil else { fail(0x29) }
-  settle(cpu)
-  leave(mask)
+  guard scheduler.park() else { fail(0x29) }
 }
 
 func busy(for duration: UInt64) {
@@ -541,7 +345,7 @@ func worker(_ thread: UInt64) -> Never {
         continue
       }
       release &+= word(thread, Field.period).pointee
-      sleep(thread, until: release, .strict)
+      sleep(until: release, .strict)
       let now = monotonic()
       guard now >= release else { fail(0x2a) }
       let jitter = now &- release
@@ -556,114 +360,98 @@ func worker(_ thread: UInt64) -> Never {
       busy(for: word(thread, Field.work).pointee)
       word(thread, Field.counter).pointee &+= 1
       word(thread, Field.releasesLeft).pointee &-= 1
+    case Mode.nap:
+      // Ten seconds is past the end of the probe: only a wake-up ends this.
+      let end = scheduler.sleep(until: monotonic() &+ 10_000 * millisecond, tolerance: .strict)
+      word(thread, Field.finished).pointee = end == .woken ? 1 : 2
+      park()
     default:
       fail(0x2b)
     }
   }
 }
 
+
 // MARK: What the controller does
 
-func prepare(_ thread: UInt64, mode: UInt64, on cpu: Int) {
-  word(thread, Field.mode).pointee = mode
+/// The processor whose run queue holds a thread. The scheduler's record and
+/// its migration events agree on it.
+func resident(_ thread: UInt64) -> Int {
+  guard let record = unsafe ProbePlatform.record(of: thread), thread < threadLimit else {
+    fail(0x24)
+  }
+  let mask = scheduler.enter()
+  let recorded = unsafe record.pointee.resident
+  let seen = word(thread, Field.resident).pointee
+  scheduler.leave(mask)
+  guard seen == UInt64(recorded) else { fail(0x25) }
+  return recorded
+}
+
+/// Give a thread the scheduler has just created, and so still has asleep on
+/// processor `cpu`, its first context, and wake it.
+func launch(_ thread: UInt64, on cpu: Int) {
   word(thread, Field.resident).pointee = UInt64(cpu)
   guard platformPrepare(thread) else { fail(0x30) }
+  guard scheduler.wake(thread) else { fail(0x26) }
 }
 
 func start(_ thread: UInt64, qos: UInt8, mode: UInt64) {
-  let mask = enter()
-  let cpu = platformCurrentCPU()
-  prepare(thread, mode: mode, on: cpu)
-  guard unsafe heart(cpu).pointee.create(id: thread, qos: qos) else { fail(0x31) }
-  wakeThread(thread, now: monotonic(), from: cpu)
-  settle(cpu)
-  leave(mask)
+  word(thread, Field.mode).pointee = mode
+  guard scheduler.create(thread: thread, qos: qos), let cpu = scheduler.resident(of: thread)
+  else { fail(0x31) }
+  launch(thread, on: cpu)
 }
 
 func startDeadline(_ thread: UInt64, budget: UInt64, period: UInt64, mode: UInt64) {
-  let mask = enter()
-  let cpu = platformCurrentCPU()
-  prepare(thread, mode: mode, on: cpu)
+  word(thread, Field.mode).pointee = mode
   guard
-    case .admitted = unsafe coordinator.pointee.createDeadline(
-      thread: thread, cpu: cpu, budget: budget, period: period, deadline: period,
-      jobUsedPpb: 0, jobLimitPpb: jobLimitPpb, entitled: true, ledger: &ledger.pointee)
+    case .admitted(let cpu) = scheduler.createDeadline(
+      thread: thread, budget: budget, period: period, deadline: period)
   else { fail(0x32) }
-  wakeThread(thread, now: monotonic(), from: cpu)
-  settle(cpu)
-  leave(mask)
+  launch(thread, on: cpu)
 }
 
 /// Take a runnable thread off the run queue where it stands, and wait until
 /// its processor has let go of it.
 func stop(_ thread: UInt64) {
-  let mask = enter()
-  let cpu = platformCurrentCPU()
-  let resident = Int(word(thread, Field.resident).pointee)
-  guard unsafe heart(resident).pointee.block(thread, now: monotonic()) != nil else { fail(0x33) }
-  notify(resident, from: cpu)
-  settle(cpu)
-  leave(mask)
-  while unsafe state(resident).pointee.onProcessor == thread { platformSpinHint() }
+  guard scheduler.block(thread) else { fail(0x33) }
 }
 
 func resume(_ thread: UInt64) {
-  let mask = enter()
-  let cpu = platformCurrentCPU()
-  wakeThread(thread, now: monotonic(), from: cpu)
-  settle(cpu)
-  leave(mask)
+  guard scheduler.wake(thread) else { fail(0x34) }
 }
 
 func service(_ thread: UInt64) -> UInt64 {
-  let mask = enter()
-  let resident = Int(word(thread, Field.resident).pointee)
-  guard let service = unsafe heart(resident).pointee.serviceTime(thread, now: monotonic()) else {
-    fail(0x35)
-  }
-  leave(mask)
+  guard let service = scheduler.serviceTime(thread) else { fail(0x35) }
   return service
 }
 
 /// Take a processor out of placement, or put it back.
 func setOnline(_ cpu: Int, _ online: Bool) {
-  let mask = enter()
-  unsafe environments[cpu] = SchedulerCPUEnvironment(
-    online: online, thermalHeadroom: true, runningSiblingJob: 0)
-  unsafe coordinator.pointee.setOnline(cpu: cpu, online)
-  leave(mask)
+  guard scheduler.setOnline(cpu, online) else { fail(0x36) }
 }
 
 /// One round of periodic balancing in the cluster. True when a thread moved.
-func balance() -> Bool {
-  let mask = enter()
-  let cpu = platformCurrentCPU()
-  var moved = false
-  let outcome = unsafe coordinator.pointee.balanceCluster(
-    0, now: monotonic(), environments: UnsafeBufferPointer(environments),
-    ledger: &ledger.pointee, placement: placement, migrateMachineFrame: frameMayMove)
-  if case .migrated(let thread, let from, let to, _) = outcome {
-    guard word(thread, Field.resident).pointee == UInt64(to) else { fail(0x36) }
-    notify(from, from: cpu)
-    notify(to, from: cpu)
-    moved = true
-  }
-  settle(cpu)
-  leave(mask)
-  return moved
-}
+func balance() -> Bool { scheduler.balance(cluster: 0) }
 
-func rest(_ duration: UInt64) { sleep(1, until: monotonic() &+ duration, .strict) }
-
-func resident(_ thread: UInt64) -> Int { Int(word(thread, Field.resident).pointee) }
+func rest(_ duration: UInt64) { sleep(until: monotonic() &+ duration, .strict) }
 
 func timerInterrupts() -> UInt64 {
   var total: UInt64 = 0
-  for cpu in 0..<cpuCount { total &+= unsafe state(cpu).pointee.timerInterrupts }
+  for cpu in 0..<cpuCount { total &+= scheduler.processorCounts(cpu)?.timerInterrupts ?? 0 }
   return total
 }
 
-/// The Default threads of the probe.
+/// Reserved time the cluster's ledger holds.
+func reservedPpb() -> UInt64 {
+  let mask = scheduler.enter()
+  let held = scheduler.withCoordinator { _, ledger in ledger.usedPpb(of: 0) }
+  scheduler.leave(mask)
+  guard let held else { fail(0x37) }
+  return held
+}
+
 let firstSpinner: UInt64 = 2
 let lastSpinner: UInt64 = 6
 
@@ -721,7 +509,7 @@ func shares(
 
 func pulls() -> UInt64 {
   var total: UInt64 = 0
-  for cpu in 0..<cpuCount { total &+= unsafe state(cpu).pointee.pulls }
+  for cpu in 0..<cpuCount { total &+= scheduler.processorCounts(cpu)?.pulls ?? 0 }
   return total
 }
 
@@ -761,7 +549,7 @@ func controller() -> Never {
   do {
     var cpu = 1
     while cpu < cpuCount {
-      guard unsafe state(cpu).pointee.readyAt != 0 else { fail(0x40) }
+      guard unsafe readyAt(cpu).pointee != 0 else { fail(0x40) }
       cpu &+= 1
     }
     note("processors", UInt64(cpuCount))
@@ -847,6 +635,24 @@ func controller() -> Never {
     note("wake.interactive.migrations", word(7, Field.migrations).pointee)
   }
 
+  // A sleep that something else ends (section 17.2, `KernelSleepEnd`): a
+  // thread asleep to a deadline far away is woken by the controller, is
+  // told it was woken and not that its deadline came, and takes its timer
+  // back, so that when it is then removed the scheduler has nothing of it
+  // left: it cannot be woken or removed again.
+  do {
+    start(15, qos: SchedClass.interactive, mode: Mode.nap)
+    rest(5 * millisecond)
+    guard word(15, Field.finished).pointee == 0 else { fail(0x5b) }
+    resume(15)
+    rest(5 * millisecond)
+    guard word(15, Field.finished).pointee == 1 else { fail(0x5c) }
+    guard case .removed = scheduler.remove(15) else { fail(0x5d) }
+    guard !scheduler.wake(15) else { fail(0x5e) }
+    if case .removed = scheduler.remove(15) { fail(0x5f) }
+    note("sleep.woken-before-deadline", 1)
+  }
+
   // Periodic balancing (section 12.8): with two processors out of
   // placement, the four Default threads wake on the other two and share
   // them. Back in placement, the two processors sleep on, having nothing to
@@ -888,11 +694,11 @@ func controller() -> Never {
     // processor while it balances, so the rounds end when both processors
     // have work, not when nothing is left to move.
     func reached() -> Bool {
-      let held = enter()
-      let both = unsafe heart(away.0).pointee.runnableLoad != 0
-        && heart(away.1).pointee.runnableLoad != 0
-      leave(held)
-      return both
+      let held = scheduler.enter()
+      let first = scheduler.withRunQueue(away.0) { $0.runnableLoad } ?? 0
+      let second = scheduler.withRunQueue(away.1) { $0.runnableLoad } ?? 0
+      scheduler.leave(held)
+      return first != 0 && second != 0
     }
     var moves: UInt64 = 0
     while moves < 8, !reached(), balance() { moves &+= 1 }
@@ -940,49 +746,42 @@ func controller() -> Never {
   // Admission (section 12.3 rule 1) is against the cluster, four
   // processors here. Threads 12, 13 and 14 hold 20%, 60% and 60%. Two
   // reservations of 80% and one of 60% more reach 90% of the cluster and
-  // are admitted, all on one processor's run queue; anything further is
-  // refused on every processor. Removing them gives the capacity back.
+  // are admitted, on whichever run queue the controller is at; anything
+  // further is refused on every processor. Removing them gives the
+  // capacity back.
   do {
-    let mask = enter()
-    let cpu = platformCurrentCPU()
-    let held = unsafe ledger.pointee.usedPpb(of: 0) ?? 0
-    func admit(_ thread: UInt64, on cpu: Int, tenths: UInt64) -> Bool {
-      if case .admitted = unsafe coordinator.pointee.createDeadline(
-        thread: thread, cpu: cpu, budget: tenths * millisecond, period: 10 * millisecond,
-        deadline: 10 * millisecond, jobUsedPpb: 0, jobLimitPpb: jobLimitPpb, entitled: true,
-        ledger: &ledger.pointee)
+    func admit(_ thread: UInt64, tenths: UInt64) -> Bool {
+      if case .admitted = scheduler.createDeadline(
+        thread: thread, budget: tenths * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
       {
         return true
       }
       return false
     }
-    guard held == processorPpb / 10 * 14 else { fail(0x53) }
-    guard admit(16, on: cpu, tenths: 8), admit(17, on: cpu, tenths: 8),
-      admit(18, on: cpu, tenths: 6)
-    else { fail(0x54) }
-    var refused = true
-    for other in 0..<cpuCount where admit(19, on: other, tenths: 1) { refused = false }
-    guard refused else { fail(0x55) }
-    let now = monotonic()
-    var removed = true
-    var thread: UInt64 = 16
-    while thread <= 18 {
-      if case .removed = unsafe coordinator.pointee.removeThread(
-        thread, resident: cpu, now: now, ledger: &ledger.pointee)
-      {
-      } else {
-        removed = false
-      }
-      thread &+= 1
+    func remove(_ thread: UInt64) -> Bool {
+      if case .removed = scheduler.remove(thread) { return true }
+      return false
     }
-    guard removed, unsafe ledger.pointee.usedPpb(of: 0) == held, admit(19, on: cpu, tenths: 1)
+    let held = reservedPpb()
+    guard held == wholeProcessorPpb / 10 * 14 else { fail(0x53) }
+    guard admit(16, tenths: 8), admit(17, tenths: 8), admit(18, tenths: 6) else { fail(0x54) }
+    var refused = true
+    let mask = scheduler.enter()
+    for other in 0..<cpuCount {
+      let outcome = scheduler.withCoordinator { coordinator, ledger in
+        coordinator.createDeadline(
+          thread: 19, cpu: other, budget: millisecond, period: 10 * millisecond,
+          deadline: 10 * millisecond, jobUsedPpb: 0, jobLimitPpb: jobLimitPpb, entitled: true,
+          ledger: &ledger)
+      }
+      if case .admitted = outcome { refused = false }
+    }
+    scheduler.leave(mask)
+    guard refused, !admit(19, tenths: 1) else { fail(0x55) }
+    guard remove(16), remove(17), remove(18), reservedPpb() == held, admit(19, tenths: 1)
     else { fail(0x56) }
-    guard
-      case .removed = unsafe coordinator.pointee.removeThread(
-        19, resident: cpu, now: now, ledger: &ledger.pointee)
-    else { fail(0x57) }
-    settle(cpu)
-    leave(mask)
+    guard remove(19), reservedPpb() == held else { fail(0x57) }
     note("deadline.admission.cluster.held.ppb", held)
   }
 
@@ -993,21 +792,22 @@ func controller() -> Never {
   var longestDisabled: UInt64 = 0
   var windows: UInt64 = 0
   var overBudget: UInt64 = 0
-  let mask = enter()
+  let mask = scheduler.enter()
   for cpu in 0..<cpuCount {
-    if unsafe !heart(cpu).pointee.machine.consistent { consistent = false }
-    switches &+= unsafe heart(cpu).pointee.machine.switches
-    reschedules &+= unsafe state(cpu).pointee.rescheduleInterrupts
-    windows &+= unsafe state(cpu).pointee.disabledWindows
-    overBudget &+= unsafe state(cpu).pointee.disabledWindowsOverBudget
-    if unsafe state(cpu).pointee.longestDisabled > longestDisabled {
-      longestDisabled = unsafe state(cpu).pointee.longestDisabled
-    }
+    guard let machine = scheduler.withRunQueue(cpu, { ($0.machine.consistent, $0.machine.switches) }),
+      let counts = scheduler.processorCounts(cpu)
+    else { fail(0x58) }
+    if !machine.0 { consistent = false }
+    switches &+= machine.1
+    reschedules &+= counts.rescheduleInterrupts
+    windows &+= counts.disabledWindows
+    overBudget &+= counts.disabledWindowsOverBudget
+    if counts.longestDisabled > longestDisabled { longestDisabled = counts.longestDisabled }
   }
-  let sent = reschedulesSent
-  let refusals = liveFrameRefusals
-  let workTicks = longestThreadWorkTicks
-  leave(mask)
+  let sent = scheduler.counters.reschedulesSent
+  let refusals = scheduler.counters.liveFrameRefusals
+  let workTicks = scheduler.counters.longestThreadWorkTicks
+  scheduler.leave(mask)
   guard consistent else { fail(0x58) }
   // Every reschedule interrupt sent was taken, bar those still on their way.
   guard reschedules != 0, reschedules <= sent, sent &- reschedules <= UInt64(cpuCount) else {
@@ -1032,8 +832,7 @@ func controller() -> Never {
 /// first switch was made under, with interrupts masked.
 @_cdecl("probe_thread_entry")
 func threadEntry(_ thread: UInt64) -> Never {
-  releaseScheduler()
-  platformEnableInterrupts()
+  scheduler.threadStarted()
   if thread == 1 { controller() }
   worker(thread)
 }
@@ -1041,12 +840,12 @@ func threadEntry(_ thread: UInt64) -> Never {
 /// A processor other than the boot processor, once the architecture has
 /// brought it and its interrupts up, with interrupts masked.
 func runSecondary(_ cpu: Int) -> Never {
-  unsafe state(cpu).pointee.readyAt = monotonic()
-  idle(cpu)
+  unsafe readyAt(cpu).pointee = monotonic()
+  scheduler.idle()
 }
 
 /// The boot processor, once the architecture has brought it and its
-/// interrupts up: build the kernel state, start the other processors and
+/// interrupts up: compose the scheduler, start the other processors and
 /// the controller, and become this processor's idle context. A result is a
 /// failure number.
 func runProbe() -> UInt64 {
@@ -1059,78 +858,52 @@ func runProbe() -> UInt64 {
   let clockStorage = reserve(SystemClocks.self, 1)
   unsafe clockStorage.initialize(to: clock)
   clocksAddress = UInt(bitPattern: clockStorage)
-  let lockStorage = reserve(RawSpinLock.self, 1)
-  unsafe lockStorage.initialize(to: RawSpinLock())
-  lockAddress = UInt(bitPattern: lockStorage)
-  let stateStorage = reserve(ProcessorState.self, cpuCount)
-  let heartStorage = reserve(Heart.self, cpuCount)
-  let timerStorage = reserve(OneShotTimers.self, cpuCount)
-  let environmentStorage = reserve(SchedulerCPUEnvironment.self, cpuCount)
-  let references = reserve(SchedulerCPUReference<ProbeMachine>.self, cpuCount)
-  guard let cellCount = SchedulerPlacementBoard.cellCount(cpus: cpuCount) else { return 0x09 }
-  let cells = reserve(SchedulerPlacementCell.self, cellCount)
+  let records = reserve(KernelSchedulerThread.self, Int(recordLimit))
+  unsafe records.initialize(repeating: KernelSchedulerThread(), count: Int(recordLimit))
+  recordsAddress = UInt(bitPattern: records)
+  let ready = reserve(UInt64.self, cpuCount)
+  unsafe ready.initialize(repeating: 0, count: cpuCount)
+  readyAddress = UInt(bitPattern: ready)
+  // One cluster of equal processors.
+  let described = reserve(KernelSchedulerCPU.self, cpuCount)
+  unsafe described.initialize(
+    repeating: KernelSchedulerCPU(
+      cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
+      isolatedSiblings: false),
+    count: cpuCount)
   guard
-    let board = unsafe SchedulerPlacementBoard(
-      storage: UnsafeMutableBufferPointer(start: cells, count: cellCount), cpus: cpuCount)
+    let bytes = KernelScheduler<ProbePlatform>.storageBytes(
+      cpus: cpuCount, threadsPerCPU: Int(recordLimit), timerSlots: timerSlots)
   else { return 0x09 }
-  for cpu in 0..<cpuCount {
-    unsafe (stateStorage + cpu).initialize(to: ProcessorState())
-    unsafe (heartStorage + cpu).initialize(
-      to: Heart(now: 0, identity: UInt64(cpu), machine: ProbeMachine()))
-    unsafe (heartStorage + cpu).pointee.attachPlacementBoard(board, slot: cpu)
-    let slots = reserve(TimerSlot.self, timerSlots)
-    guard
-      let queue = unsafe OneShotTimers(
-        storage: UnsafeMutableBufferPointer(start: slots, count: timerSlots),
-        identity: UInt64(cpu) + 1, domain: .monotonic, wakesSystem: false)
-    else { return 0x0a }
-    unsafe (timerStorage + cpu).initialize(to: queue)
-    unsafe (environmentStorage + cpu).initialize(
-      to: SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 0))
-    // One cluster of equal processors.
-    unsafe (references + cpu).initialize(
-      to: SchedulerCPUReference(
-        heart: heartStorage + cpu, cluster: 0, features: .max, capacity: 1_000, energy: 1,
-        efficiency: false, isolatedSiblings: false))
-  }
-  statesAddress = UInt(bitPattern: stateStorage)
-  heartsAddress = UInt(bitPattern: heartStorage)
-  timersAddress = UInt(bitPattern: timerStorage)
-  environmentsAddress = UInt(bitPattern: environmentStorage)
-  let coordinatorStorage = reserve(Coordinator.self, 1)
-  // In place: the coordinator is larger than a kernel stack.
+  let memory = reserve(UInt64.self, (bytes + 7) / 8)
   guard
-    unsafe Coordinator.compose(
-      at: coordinatorStorage, cpus: UnsafeBufferPointer(start: references, count: cpuCount),
-      board: board)
+    let composed = unsafe KernelScheduler<ProbePlatform>.compose(
+      in: UnsafeMutableRawBufferPointer(start: memory, count: bytes),
+      cpus: UnsafeBufferPointer(start: described, count: cpuCount),
+      clocks: UnsafePointer(clockStorage), threadsPerCPU: Int(recordLimit),
+      timerSlots: timerSlots, now: 0, machine: { _ in ProbeMachine() })
   else { return 0x0b }
-  coordinatorAddress = UInt(bitPattern: coordinatorStorage)
-  let ledgerSlots = reserve(DeadlineClusterSlot.self, 1)
-  let ledgerStorage = reserve(DeadlineClusterLedger.self, 1)
-  unsafe ledgerStorage.initialize(
-    to: DeadlineClusterLedger(storage: UnsafeMutableBufferPointer(start: ledgerSlots, count: 1)))
-  ledgerAddress = UInt(bitPattern: ledgerStorage)
-  guard unsafe ledger.pointee.addCluster(0, capacityPpb: UInt64(cpuCount) * processorPpb) else {
-    return 0x0c
-  }
+  let schedulerStorage = reserve(KernelScheduler<ProbePlatform>.self, 1)
+  unsafe schedulerStorage.initialize(to: composed)
+  schedulerAddress = UInt(bitPattern: schedulerStorage)
 
   // The other processors, one at a time, each to its idle loop.
   for cpu in 1..<cpuCount {
     guard platformStartCPU(cpu) else { return 0x0d }
     var spins: UInt64 = 0
-    while unsafe state(cpu).pointee.readyAt == 0 {
+    while unsafe readyAt(cpu).pointee == 0 {
       spins &+= 1
       if spins > 100_000_000 { return 0x0e }
       platformSpinHint()
     }
   }
 
-  _ = lockScheduler()
-  prepare(1, mode: 0, on: 0)
-  guard unsafe heart(0).pointee.create(id: 1, qos: SchedClass.interactive) else { return 0x0f }
-  wakeThread(1, now: monotonic(), from: 0)
-  releaseScheduler()
-  // The controller runs from here; this context continues whenever this
-  // processor has nothing to run.
-  idle(0)
+  // The controller. Waking it puts it on a processor: when that is this
+  // one, the wake returns only once this processor has nothing to run.
+  guard scheduler.create(thread: 1, qos: SchedClass.interactive),
+    let home = scheduler.resident(of: 1)
+  else { return 0x0f }
+  launch(1, on: home)
+  // This context continues whenever this processor has nothing to run.
+  scheduler.idle()
 }
