@@ -9,9 +9,9 @@ import TarwinSched
 // scheduler decided: who ran, for how long, in which class and on whose
 // account.
 //
-// The §12.11 latency targets and the §12.9 critical-section bound are
-// measurements of a running kernel on reference devices and have no case
-// here.
+// The §12.9 critical-section bound is measured on the machine's own clock in
+// `PreemptionBound.swift`. The §12.11 latency targets are measurements of a
+// running kernel on reference devices and have no case here.
 
 private let millisecond: UInt64 = 1_000_000
 private let second: UInt64 = 1_000_000_000
@@ -20,7 +20,7 @@ private let second: UInt64 = 1_000_000_000
 /// invariants a real one relies on, so a scheduler that saved a frame twice,
 /// restored over a live frame or switched while kernel floating-point state
 /// was live is caught by the machine rather than by a later symptom.
-private struct RecordingMachine: SchedulerMachine {
+struct RecordingMachine: SchedulerMachine {
   var live: UInt64 = 0
   var consistent = true
   var switches = 0
@@ -875,5 +875,5 @@ func schedulingCases() -> [GuestCase] {
     GuestCase("sched.heterogeneous-placement") { context in scheduled(&context, placement) },
     GuestCase("sched.kernel-floating-point") { context in scheduled(&context, kernelFloatingPoint) },
     GuestCase("sched.lazy-extended-vector") { context in scheduled(&context, lazyVector) },
-  ]
+  ] + preemptionBoundCases()
 }

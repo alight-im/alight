@@ -32,7 +32,7 @@ public enum SlotRecoveryResult: Equatable, Sendable {
   case refused(SlotRecoveryRefusal)
 }
 
-private func wellFormed(_ configuration: ProtectedSlotConfiguration?) -> ProtectedSlotConfiguration?
+func wellFormed(_ configuration: ProtectedSlotConfiguration?) -> ProtectedSlotConfiguration?
 {
   guard let configuration, configuration.active <= 1, configuration.a.tries <= 3,
     configuration.b.tries <= 3

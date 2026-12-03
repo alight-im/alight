@@ -18,10 +18,25 @@ let package = Package(
     // SHA-256 and the system-call table digest, apart so that the build step
     // below can use them.
     .target(name: "TarwinUpdateDigest"),
+    // §33: the train version, its windows and the change log, apart for the
+    // same reason.
+    .target(
+      name: "TarwinUpdateVersion",
+      dependencies: ["TarwinUpdateDigest", .product(name: "TarwinBoot", package: "tarwin-boot")]),
     .target(
       name: "TarwinUpdate",
-      dependencies: ["TarwinUpdateDigest", .product(name: "TarwinBoot", package: "tarwin-boot")],
-      plugins: ["CallTableDigest"]),
+      dependencies: [
+        "TarwinUpdateDigest", "TarwinUpdateVersion",
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+      ],
+      plugins: ["CallTableDigest", "RunningTrain"]),
+    // Generates `runningTrainWindow` from `TARWIN-CHANGES.md` in every build
+    // of `TarwinUpdate`.
+    .plugin(
+      name: "RunningTrain", capability: .buildTool(), dependencies: ["tarwin-train-window"]),
+    .executableTarget(
+      name: "tarwin-train-window",
+      dependencies: ["TarwinUpdateVersion", .product(name: "TarwinBoot", package: "tarwin-boot")]),
     // Generates `runningSystemCallTable` from the system-call package's table
     // in every build of `TarwinUpdate`.
     .plugin(

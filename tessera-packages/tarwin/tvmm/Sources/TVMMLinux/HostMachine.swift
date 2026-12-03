@@ -28,7 +28,8 @@ public struct HostMachineConfiguration {
   /// The embedder's hold on the running machine, if it wants one.
   public var control: HostMachineControl?
   /// Start from this snapshot instead of a boot image (§24.4). The
-  /// configuration must be the one the snapshot was taken from.
+  /// configuration must be the one the snapshot was taken from; each disk
+  /// the guest can write is made to hold what it held at the snapshot.
   public var restore: HostMachineRestore?
 
   public init(memoryBytes: UInt64) { self.memoryBytes = memoryBytes }
@@ -78,8 +79,9 @@ public final class HostMachineControl: Sendable {
   /// be the last snapshot this control took of this machine, in the same
   /// volume (`.mismatch` otherwise): that is the one the machine's dirty
   /// state is relative to. With `stopping`, a machine whose snapshot was
-  /// taken ends there as stopped, so that the snapshot is its last state
-  /// (what its disks hold is what the snapshot expects of them).
+  /// taken ends there as stopped, so that the snapshot is its last state.
+  /// What each disk the guest can write holds at that instant is part of
+  /// the snapshot.
   public func snapshot(
     identifier: UInt64, parent: UInt64 = 0, stopping: Bool = false,
     to volume: any TvmmSnapshotVolume
@@ -225,10 +227,17 @@ enum HostMachine {
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
     }
+    // A disk the guest can write is captured with it; one it can only read
+    // is the same under every snapshot.
+    var captured: UInt64 = 0
+    for (index, disk) in disks.enumerated() where !disk.features.readOnly {
+      captured |= UInt64(1) << UInt64(index)
+    }
     guard
       let shape = TvmmSnapshotShape(
         memoryBytes: ramAperture.length, pageShift: 12, cpuCount: count,
-        requiredDevices: functions.reduce(0) { $0 | UInt64(1) << UInt64($1.slot) })
+        requiredDevices: functions.reduce(0) { $0 | UInt64(1) << UInt64($1.slot) },
+        disks: captured)
     else { return .failure(.host) }
 
     // The boot image, unless the machine starts from a snapshot.
@@ -246,6 +255,9 @@ enum HostMachine {
           lane.serialized {
             functions.first { $0.slot == slot }?.function.restoreStoppedState(state) ?? false
           }
+        },
+        applyDisk: { index, name in
+          index < disks.count && disks[index].revert(from: restore.volume, name: name)
         })
       let store = TvmmSnapshotStore(volume: restore.volume)
       if case .failure(let error) = store.restore(
@@ -398,7 +410,10 @@ enum HostMachine {
           let source = TvmmSnapshotSource(
             readMemory: { page, pages in ram.read(page << 12, count: pages << 12) },
             cpuState: { $0 < count ? states[$0] : nil },
-            deviceState: { slot in functions.first { $0.slot == slot }?.function.stoppedState() })
+            deviceState: { slot in functions.first { $0.slot == slot }?.function.stoppedState() },
+            captureDisk: { index, name in
+              index < disks.count && disks[index].capture(into: volume, as: name)
+            })
           let taken = TvmmSnapshotStore(volume: volume).capture(
             identifier: identifier, shape: shape, parent: parent,
             dirty: parent == 0 ? nil : dirty, checkpoint: &checkpoint, source: source)

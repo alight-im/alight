@@ -126,3 +126,110 @@ public func checkChangeLog(
   guard requiredSeen else { return .missingEntry(required) }
   return .conforming(entries: entries)
 }
+
+/// The train of a `## ` line, when the line that starts at `start` is one:
+/// `.none` for any other line, `.some(nil)` for a `## ` line that names no
+/// train.
+private func entryTrain(
+  _ text: UnsafeRawBufferPointer, start: Int, end: Int
+) -> TarwinTrainVersion?? {
+  var trimmed = end
+  while trimmed > start && (text[trimmed - 1] == 0x0d || text[trimmed - 1] == 0x20) {
+    trimmed -= 1
+  }
+  guard trimmed - start >= 3, text[start] == 0x23, text[start + 1] == 0x23,
+    text[start + 2] == 0x20
+  else { return .none }
+  return .some(
+    TarwinTrainVersion(text: UnsafeRawBufferPointer(rebasing: text[(start + 3)..<trimmed])))
+}
+
+/// The newest train a change log records: the train a build from this log
+/// is, unless the build names an older one. Nil when the log has no entry or
+/// a `## ` line that is not a train.
+public func newestChangeLogTrain(_ text: UnsafeRawBufferPointer) -> TarwinTrainVersion? {
+  var newest: TarwinTrainVersion? = nil
+  var start = 0
+  while start < text.count {
+    var end = start
+    while end < text.count && text[end] != 0x0a { end += 1 }
+    if let entry = entryTrain(text, start: start, end: end) {
+      guard let train = entry else { return nil }
+      if newest.map({ $0.precedes(train) }) ?? true { newest = train }
+    }
+    start = end + 1
+  }
+  return newest
+}
+
+/// Tarwin §33.4 with §33.6: the trains whose boot information blocks the
+/// kernel of `train` accepts are the up-to-52 trains the change log records
+/// ending at `train`. The log is the release's record of every train, so it
+/// is the train sequence; nothing is derived from the calendar (UP-039).
+///
+/// Nil when the log does not record `train`, or when a `## ` line that is
+/// read is not a train or repeats one of the trains kept. Entries may run in
+/// either direction. A log that runs newest first is read only as far as the
+/// window reaches, so the cost does not grow with the years of trains below
+/// it; `checkChangeLog` is what reads and judges the whole log.
+public func changeLogTrainWindow(
+  _ text: UnsafeRawBufferPointer, endingAt train: TarwinTrainVersion
+) -> TrainWindow? {
+  let limit = packedTrain(train)
+  // The largest recorded trains not after `train`, ascending in the last
+  // `held` places.
+  var kept = InlineArray<52, UInt32>(repeating: 0)
+  let capacity = TrainWindow.capacity
+  var held = 0
+  var previous: UInt32 = 0
+  var newestFirst = true
+  var start = 0
+  scan: while start < text.count {
+    var end = start
+    while end < text.count && text[end] != 0x0a { end += 1 }
+    if let entry = entryTrain(text, start: start, end: end) {
+      guard let recorded = entry else { return nil }
+      let packed = packedTrain(recorded)
+      if previous != 0 && packed >= previous { newestFirst = false }
+      previous = packed
+      if packed <= limit {
+        // Where it belongs among those kept: a log in either order puts it
+        // at one end, found without a search.
+        var place = capacity - held
+        if held != 0 && packed > kept[capacity - 1] {
+          place = capacity
+        } else {
+          while place < capacity && kept[place] < packed { place += 1 }
+          if place < capacity && kept[place] == packed { return nil }
+        }
+        if held < capacity {
+          // Make room below `place`.
+          var i = capacity - held
+          while i < place {
+            kept[i - 1] = kept[i]
+            i += 1
+          }
+          kept[place - 1] = packed
+          held += 1
+        } else if place == 0 {
+          // Older than the whole window. In a log that runs newest first
+          // so is everything below it.
+          if newestFirst { break scan }
+        } else {
+          // Full: the oldest leaves.
+          var i = 1
+          while i < place {
+            kept[i - 1] = kept[i]
+            i += 1
+          }
+          kept[place - 1] = packed
+        }
+      }
+    }
+    start = end + 1
+  }
+  guard held != 0, kept[capacity - 1] == limit else { return nil }
+  var packed = InlineArray<52, UInt32>(repeating: 0)
+  for i in 0..<held { packed[i] = kept[capacity - held + i] }
+  return TrainWindow(packed: packed, count: held)
+}

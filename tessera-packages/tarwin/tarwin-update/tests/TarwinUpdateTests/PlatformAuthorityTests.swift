@@ -29,8 +29,9 @@ private let user = identity(0x40)
 /// The manifest signature the release publishes `fixture`'s train with,
 /// holding a change log that records the train.
 private func signed(_ signer: TrainSigningIdentity, _ fixture: TrainFixture) -> [UInt8] {
-  signer.sign(manifest: fixture.manifest, changes: changeLog(recording: [fixture.decoded.train]))
-    .signature!
+  signer.sign(
+    manifest: fixture.manifest, changes: changeLog(recording: trains(of: fixture.decoded.window))
+  ).signature!
 }
 
 /// The installation's trust store: the roots it enrolled, by class.
@@ -357,10 +358,10 @@ struct Device {
     var device = Device()
     let manifest = device.fixture.manifest
     let train = device.fixture.decoded.train
-    let earlier = trainSequence(3).filter { $0.precedes(train) }
-    // Recorded, alone or among the trains before it: signed, and the
+    let recorded = trains(of: device.fixture.decoded.window)
+    // Recorded with the trains before it, in either order: signed, and the
     // installation takes the signature.
-    for log in [changeLog(recording: [train]), changeLog(recording: earlier + [train])] {
+    for log in [changeLog(recording: recorded), changeLog(recording: recorded.reversed())] {
       let outcome = release.sign(manifest: manifest, changes: log)
       guard case .signed(let signature) = outcome else {
         Issue.record("not signed: \(outcome)")
@@ -371,9 +372,32 @@ struct Device {
     }
     // No entry for the train, or no log at all.
     #expect(
-      release.sign(manifest: manifest, changes: changeLog(recording: earlier))
+      release.sign(manifest: manifest, changes: changeLog(recording: Array(recorded.dropLast())))
         == .changeLog(.missingEntry(train)))
     #expect(release.sign(manifest: manifest, changes: []) == .changeLog(.missingEntry(train)))
+  }
+
+  /// §33.4: the trains a manifest lists are the ones the log records.
+  @Test func aManifestWhoseTrainsAreNotTheLogsIsNotSigned() {
+    let device = Device()
+    let manifest = device.fixture.manifest
+    let recorded = trains(of: device.fixture.decoded.window)
+    #expect(recorded.count >= 2)
+    // The log has a train the manifest leaves out though its window still
+    // reaches it.
+    let older = train(25, 1, 1)
+    #expect(
+      release.sign(manifest: manifest, changes: changeLog(recording: [older] + recorded))
+        == .trainWindow)
+    // The manifest lists a train the log never recorded.
+    #expect(
+      release.sign(manifest: manifest, changes: changeLog(recording: Array(recorded.dropFirst())))
+        == .trainWindow)
+    // Trains after the manifest's own are not its concern.
+    let later = train(recorded.last!.year + 1, 1, 1)
+    #expect(
+      release.sign(manifest: manifest, changes: changeLog(recording: recorded + [later]))
+        .signature != nil)
   }
 
   @Test func anIncompleteEntryOfAnyTrainInTheLogSignsNothing() {

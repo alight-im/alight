@@ -299,6 +299,35 @@ private final class HostedSystem {
     }
   }
 
+  /// §33.4 with §33.6: the entered kernel's window is the one its train's
+  /// change log gives it, so it accepts a producer the log records among the
+  /// 52 trains ending at its own and no other (UP-039).
+  @Test func theEnteredKernelTakesItsWindowFromItsTrainsChangeLog() throws {
+    let producer = try HostedSystem().device.fixture.running.kernelTrain
+    // The releases since the producer's train: the log of the kernel entered
+    // 51 trains later still reaches it, the next train's no longer does.
+    var released = [producer]
+    for candidate in trainSequence(400) where released.count < 53 && producer.precedes(candidate) {
+      released.append(candidate)
+    }
+    try #require(released.count == 53)
+    for (kernel, reaches) in [(51, true), (52, false)] {
+      var system = try HostedSystem()
+      #expect(try system.reboot() == .entered)
+      let log = changeLog(recording: Array(released[...kernel]))
+      let window = try #require(
+        log.withUnsafeBytes { changeLogTrainWindow($0, endingAt: released[kernel]) })
+      let arrival = acceptHostedSoftReboot(
+        memory: system.memory, window: window, softRebootPCR: system.softRebootPCR,
+        initialPCR: .init(repeating: 0))
+      switch arrival {
+      case .accepted(let arrived): #expect(reaches && arrived.info.security & 0x10 != 0)
+      case .refused(let refusal): #expect(!reaches && refusal == .handoff)
+      }
+      system.shutDown()
+    }
+  }
+
   @Test func theEnteredKernelRefusesWhatWasNotMeasuredOrIsOutsideItsWindow() throws {
     // A device that was not quiesced wrote into the placed kernel.
     var system = try HostedSystem()

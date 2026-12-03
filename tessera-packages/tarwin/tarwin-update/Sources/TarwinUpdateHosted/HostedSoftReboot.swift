@@ -313,3 +313,17 @@ public func acceptHostedSoftReboot(
       entry: entry, info: info,
       kernel: PhysicalExtent(base: info.kernelPhysical, length: UInt64(image.size))))
 }
+
+/// The same for the kernel that owns `window`, by default the window this
+/// build states from `TARWIN-CHANGES.md` (UP-039): the kernel of the build's
+/// train accepting an entry from the trains that train's log records.
+public func acceptHostedSoftReboot(
+  memory: HostedPhysicalMemory, window: TrainWindow = runningTrainWindow,
+  softRebootPCR: InlineArray<32, UInt8>, initialPCR: InlineArray<32, UInt8>
+) -> HostedSoftRebootArrivalResult {
+  window.withHistory {
+    acceptHostedSoftReboot(
+      memory: memory, currentTrain: window.current, trainHistory: $0,
+      softRebootPCR: softRebootPCR, initialPCR: initialPCR)
+  }
+}

@@ -13,6 +13,7 @@ sh conformance/guest/build.sh <build> <image-directory> [aarch64|x64|rv64 ...]
 sh conformance/check-limits-guest.sh
 sh conformance/check-objects-ipc-guest.sh
 sh conformance/check-scheduling-guest.sh
+sh conformance/check-preemption-guest.sh
 sh conformance/check-allocator-guest.sh
 sh conformance/check-memory-guest.sh
 sh conformance/check-probes-guest.sh
@@ -131,8 +132,32 @@ its next timer event:
 
 Time in these cases is the case's clock, not the machine's, so they prove the
 scheduler's decisions on each instruction set, not latency: the §12.11 targets
-and the §12.9 critical-section bound (`sched.preemption-critical-section`)
-need a running kernel and have no case.
+need a running kernel on a reference device and have no case.
+
+`sched.preemption-critical-section` (`PreemptionBound.swift`,
+`check-preemption-guest.sh`) is the one Scheduling case on the machine's own
+clock. Each processor composes a 1,024-thread run queue and a 1,024-slot
+timer queue behind kcore's interrupt-masking ticket locks, built over the
+scheduler's `PreemptionAccountedMask`, and drives creation, wake-up,
+dispatch, block, reclassification, the next-slice query, per-CPU sections
+(the utilization sample, a kernel floating-point bracket with a lock hold
+nested inside), timer arming, batched expiry and exit. With more than one
+processor they also contend for one shared run queue, so spinning for a held
+lock with preemption already off is inside the window. The scheduler's
+`PreemptionBudgetMonitor` judges every window as it closes; the capture is
+the `tarwin-trace-bound-health` block followed by the raw trace (per-processor
+totals, a histogram of window lengths, the first windows and each new
+longest one, in nanoseconds).
+
+The check script runs it with one processor and QEMU's instruction counter
+as the clock (`-icount shift=0`, one nanosecond per instruction), because an
+emulator's wall clock measures the host's scheduler: a host thread descheduled
+mid-window is not a kernel critical section. The result is therefore a
+deterministic ceiling on the path length of every window (the longest is
+about 4,000 to 7,500 instructions, depending on the instruction set), not a
+timing of a reference device, and with one processor no lock is contended.
+`TARWIN_PREEMPTION_REAL_TIME=1` runs every processor on the host's clock
+instead, which is meaningful only on a quiet host with a core per processor.
 
 The Allocator cases run the kernel's small-object arena over storage the case
 fills with a non-zero pattern first:

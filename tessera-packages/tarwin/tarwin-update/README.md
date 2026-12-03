@@ -7,8 +7,10 @@ is a generic protocol.
 
 | File | Holds |
 | --- | --- |
-| `Sources/TarwinUpdate/Versioning.swift` | §33: train ordering and `YY.M.W` text, the 52-train boot-block window and admission, the twelve-version Driver API window and blocking-driver report, LibTessera/system-call admission, hypervisor-domain availability. |
-| `Sources/TarwinUpdate/ChangeLog.swift` | §33.6: validator for `TARWIN-CHANGES.md`. |
+| `Sources/TarwinUpdateVersion/Versioning.swift` | §33: train ordering and `YY.M.W` text, the 52-train boot-block window and admission, the twelve-version Driver API window and blocking-driver report, LibTessera/system-call admission, hypervisor-domain availability. |
+| `Sources/TarwinUpdateVersion/ChangeLog.swift` | §33.6: validator for `TARWIN-CHANGES.md`. §33.4: the train window the log gives a train (`changeLogTrainWindow`, UP-039). `TarwinUpdate` re-exports the module. |
+| `Plugins/RunningTrain`, `Sources/tarwin-train-window` | §33.1, §33.4: the build step that generates `runningTrainWindow`, the trains `TARWIN-CHANGES.md` records ending at the train being built, in every build of `TarwinUpdate`; `--print` prints the window for release tooling (UP-039). |
+| `Sources/TarwinUpdate/RunningTrain.swift` | §33.1, §33.4: the train this build is and the admission of the block its kernel was entered with. |
 | `Sources/TarwinUpdate/TrainManifest.swift` | The signed train manifest (`TTRN`). |
 | `Sources/TarwinUpdate/SystemDelta.swift` | The system image delta (`TDLT`): the sectors a train appended to the system volume; reader and writer. |
 | `Sources/TarwinUpdate/SystemVolume.swift` | The slot system volumes on TRFS media: snapshot selection, delta application published by the anchor, and the release-side delta packer. |
@@ -28,7 +30,7 @@ is a generic protocol.
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
 | `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). §29.3: where a boot set holds the kernel image soft reboot places. |
 | `Sources/TarwinUpdateHosted` | Hosted: §29.3 on the hosted machine. `HostedSoftRebootPlatform` composes the sequence's platform from the hosted architecture port, the reserved-memory layout, a boot-set store and the measurements; `acceptHostedSoftReboot` is what the entered kernel checks first (UP-034). |
-| `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. §33.6: a manifest is signed only with a change log that records its train (UP-038). |
+| `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. §33.6: a manifest is signed only with a change log that records its train (UP-038) and gives the trains it lists (UP-039). |
 | `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |
 | `Sources/TarwinCallTableSource`, `Sources/tarwin-call-table-digest` | Hosted: reads `tarwin-syscall`'s generated call index and writes the source that states its digest (UP-030); the build runs it, and `--print` prints the digest for release tooling. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
@@ -51,12 +53,14 @@ nice -n 10 swift test -j 2 --filter TarwinUpdateTests
 nice -n 10 swift run -j 2 -c release tarwin-update-bench
 nice -n 10 swift run -j 2 tarwin-changes-check 26.11.1
 nice -n 10 swift run -j 2 tarwin-call-table-digest --print
+nice -n 10 swift run -j 2 tarwin-train-window --print
 ```
 
 The library also compiles freestanding for the three reference ISAs with the
 flags of `../conformance/check-embedded.sh` (Embedded Swift, `-no-allocations`),
-after `KCore`, `TarwinBoot` and `TarwinUpdateDigest`, with the source
-`tarwin-call-table-digest` writes added to it; `TarwinUpdateAuthority` does
+after `KCore`, `TarwinBoot`, `TarwinUpdateDigest` and `TarwinUpdateVersion`,
+with the sources `tarwin-call-table-digest` and `tarwin-train-window` write
+added to it; `TarwinUpdateAuthority` does
 too, after `TarwinSecurity`, `Tarboot` and `TarwinUpdate`
 (`tests/SoftRebootProbe/build.sh` compiles them this way).
 

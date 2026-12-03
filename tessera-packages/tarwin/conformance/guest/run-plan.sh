@@ -16,7 +16,9 @@
 # on some architectures only; without it every accepted architecture runs.
 # TARWIN_QEMU_HARDWARE is extra QEMU options for a plan whose cases need
 # hardware the plain boards lack (an IOMMU, PCI devices), given to every
-# machine of the run.
+# machine of the run. TARWIN_QEMU_X64_ACCEL names the x64 accelerator, for a
+# plan that needs one in particular (instruction counting needs `tcg`);
+# without it x64 uses KVM where the host offers it.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 [ $# -ge 2 ] || { echo "usage: run-plan.sh <label> <case-key>..." >&2; exit 2; }
@@ -39,8 +41,11 @@ done
 collection=5C1F0D1E-8A43-4A57-9D55-0F2F6B1C7A10
 printf 'tarwin-conformance-definitions\tv5\t26.11.1\t%s\n' "$collection" > "$work/definitions.tsv"
 
-x64accel=tcg
-if [ -w /dev/kvm ]; then x64accel=kvm; fi
+x64accel=${TARWIN_QEMU_X64_ACCEL:-}
+if [ -z "$x64accel" ]; then
+    x64accel=tcg
+    if [ -w /dev/kvm ]; then x64accel=kvm; fi
+fi
 
 for arch in $archs; do
     case $arch in
