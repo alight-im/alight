@@ -39,7 +39,8 @@ public struct WaitAsyncCalls<C: SignalCaller>: CallProvider {
     case .invalidHandle: code = 2
     case .wrongType: code = 3
     case .denied: code = 4
-    case .limit: code = 33
+    // A system call arms under locks it may wait for, so it is never busy.
+    case .limit, .busy: code = 33
     }
     return CallResult(status: syscallStatus(code, 1))
   }

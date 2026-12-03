@@ -126,9 +126,8 @@ does. The context settles before `Object.waitAsync` returns; a kernel calls
 `settle` on its way out of every other call and from its timer tick while
 `pendingCount` is nonzero.
 
-Signal waits submitted through a port's ring and cancellation of an observer
-when the name it was armed through is closed are not in the native kernel
-yet.
+Cancellation of an observer when the name it was armed through is closed is
+not in the native kernel yet.
 
 ```sh
 cd kernel
@@ -229,8 +228,37 @@ and `reclaim` from its timer tick while `pendingCount` or `retiredCount` is
 nonzero. `systemSlept(for:)`, `nextWakeBoot` and `monotonicWakeSources` cover
 every shard for suspend and resume.
 
-Timers armed through a port's submission ring are not in the native kernel
-yet.
+### Waits and timers through a port's ring
+
+`KernelRingSignals` and `KernelRingTimers` are the `waitSignal` and
+`setTimer` halves of a machine's `PortRingBackend`: its ring backend calls
+them with what the interpreter hands it. A wait or timer armed this way is
+an observer of the observer space or an arming of the timer space like one
+armed by `Object.waitAsync` or `Timer.set`, completing in the ring's own
+port, and is delivered, rearmed, cancelled and dropped with its port through
+the same reports.
+
+A ring turn holds the caller's handle table and the port, and an observer
+list or a timer shard is locked before a port everywhere else. So the turn
+takes them only without waiting. When a delivery or a fire holds the lock
+the backend answers `busy`: `CorePortRingWork` completes nothing, leaves the
+record in the submission ring and reports `scheduleTurn` for the port, and a
+later turn carries the same record out. A timer that is armed on another
+port is busy as well: that arming is owed its Cancelled completion on a port
+the turn cannot lock, so the turn hands it to `KernelTimerSpace.superseded`,
+the next `settle` withdraws and completes it, and the turn after that arms
+the timer. `timerDeadlineChanged` is called from a turn with the handle
+table and the port locked.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.RingObjectTests'
+```
+
+`RingObjectBenchmarkTests` measures a ring wait through to its completion, a
+ring timer through to its completion and the replacement of an arming on
+another port, with 16 and with 16,384 other objects observed and timers
+armed, and fails when the second costs more.
 
 ```sh
 cd kernel

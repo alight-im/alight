@@ -22,6 +22,8 @@ public struct TimerRecord: ~Copyable {
   // The arming `Port.cancel` reached last. A timer has one arming at a
   // time, so an earlier report is about an arming that has already ended.
   fileprivate var cancel: PortOperation? = nil
+  // The arming a ring turn found in the way of the one it carries.
+  fileprivate var withdraw: PortOperation? = nil
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -44,6 +46,7 @@ private let workQueued: UInt8 = 1  // on the work chain
 private let workCancel: UInt8 = 2  // `Port.cancel` reached its arming
 private let workDead: UInt8 = 4  // its last reference has gone
 private let workDestroyed: UInt8 = 8  // `destroy` was called; sticky
+private let workWithdraw: UInt8 = 16  // a ring turn replaces its arming
 
 /// The kernel's timer objects (Tarwin §17.2, §9.2).
 ///
@@ -235,6 +238,30 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
     _ body: (inout TimerTable) -> R
   ) -> R {
     shards[shard].lock.lock()
+    let result = body(&tables[shard])
+    let sooner = refresh(shard)
+    shards[shard].lock.unlock()
+    if let sooner { earlier(shard, sooner) }
+    return result
+  }
+
+  /// `withShard` for a caller that holds a port's lock: a ring turn arming a
+  /// timer its submission ring carried (Tarwin §10.5 rule 2). A shard's
+  /// lock is ordered before a port's, because a fire holds the shard and
+  /// then takes the port, so this never waits for a shard: nil when its
+  /// lock is held, and `body` has not run.
+  @_semantics("tarwin.context.any")
+  public func tryWithShard<R>(
+    _ shard: Int, earlier: (_ shard: Int, _ deadline: UInt64) -> Void,
+    _ body: (inout TimerTable) -> R
+  ) -> R? {
+    var held = false
+    // A few attempts cover a holder that is only passing through.
+    for _ in 0..<64 where shards[shard].lock.tryLock() {
+      held = true
+      break
+    }
+    guard held else { return nil }
     let result = body(&tables[shard])
     let sooner = refresh(shard)
     shards[shard].lock.unlock()
@@ -439,6 +466,23 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
     gate.unlock()
   }
 
+  /// A ring turn is replacing `operation`, a timer's arming on a port other
+  /// than the turn's own, whose lock it cannot take under its own. `settle`
+  /// withdraws the arming and completes it as Cancelled, as `Timer.set`
+  /// does to the arming it replaces; the turn arms the timer when it comes
+  /// round again.
+  @_semantics("tarwin.context.any")
+  public func superseded(_ operation: PortOperation) {
+    guard operation.kind == 2 else { return }
+    gate.lock()
+    let slot = find(operation.source)
+    if slot != -1, records[slot].work & workDestroyed == 0 {
+      records[slot].withdraw = operation
+      enqueue(slot, workWithdraw)
+    }
+    gate.unlock()
+  }
+
   /// The last reference to `header` has gone (the kernel's
   /// `CallMachine.destroy`). True when it was one of the space's timers.
   /// Constant work under any lock; `settle` disarms and retires it.
@@ -471,6 +515,7 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
       let slot = workHead.load(ordering: .relaxed)
       var bits: UInt8 = 0
       var cancel: PortOperation? = nil
+      var withdraw: PortOperation? = nil
       var koid: UInt64 = 0
       if slot != -1 {
         let next = records[slot].workNext
@@ -480,6 +525,8 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
         records[slot].work = bits & workDestroyed
         cancel = records[slot].cancel
         records[slot].cancel = nil
+        withdraw = records[slot].withdraw
+        records[slot].withdraw = nil
         koid = records[slot].koid
         pending.wrappingSubtract(1, ordering: .relaxed)
       }
@@ -497,8 +544,11 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
         if dead {
           table.unregister(koid, at: now, ports: &ports)
           shards[shard].members -= 1
-        } else if let cancel {
-          table.cancelled(cancel, at: now, ports: &ports)
+        } else {
+          // Each is about one arming, and a timer has one at a time: the
+          // one that no longer names it does nothing.
+          if let cancel { table.cancelled(cancel, at: now, ports: &ports) }
+          if let withdraw { table.withdraw(withdraw, at: now, ports: &ports) }
         }
       }
       guard dead else { continue }

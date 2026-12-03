@@ -50,6 +50,17 @@ private let eventConsumed: UInt8 = 1  // its MORE packet was taken
 private let eventCancelled: UInt8 = 2  // `Port.cancel` reached it
 private let eventClosed: UInt8 = 4  // its port was shut
 
+/// What `KernelObserverSpace.tryWithList` did.
+public enum ObserverListAttempt<R> {
+  /// The body ran on the object's list.
+  case ran(R)
+  /// The object has no list and the pool has none left, or the object is
+  /// being destroyed.
+  case exhausted
+  /// The list's lock is held; nothing was done.
+  case busy
+}
+
 /// The kernel's asynchronous signal observers (Tarwin §9.6): for each object
 /// that has any, the list `Object.waitAsync` arms and a signal change
 /// delivers in arming order.
@@ -261,25 +272,106 @@ public struct KernelObserverSpace: ~Copyable, @unchecked Sendable {
         records[slot].lock.unlock()
         continue
       }
-      if !records[slot].live {
-        guard unsafe header.pointee.retainIfLive() else {
-          _ = unsafe releaseLocked(slot)
-          records[slot].lock.unlock()
-          return nil
-        }
-        unsafe records[slot].header = header
-        let per = Self.observersPerObject
-        lists.initialize(
-          slot, to: unsafe SignalObservers(object: header, storage: slots.region(slot * per, per)))
-        records[slot].live = true
-        live.wrappingAdd(1, ordering: .relaxed)
+      return unsafe runLocked(slot, header, retire: retire, body)
+    }
+  }
+
+  // Caller holds the record's lock, and the record is in the index under
+  // the koid of `header`. Makes the list when the record has none, runs
+  // `body`, gives back a list left empty and drops the lock.
+  // Invariant: As for `withList`.
+  @_semantics("tarwin.context.any")
+  private func runLocked<R>(
+    _ slot: Int, _ header: UnsafePointer<ObjectHeader>,
+    retire: (UnsafePointer<ObjectHeader>) -> Void, _ body: (inout SignalObservers) -> R
+  ) -> R? {
+    if !records[slot].live {
+      guard unsafe header.pointee.retainIfLive() else {
+        _ = unsafe releaseLocked(slot)
+        records[slot].lock.unlock()
+        return nil
       }
-      lists[slot].generation = generation.wrappingAdd(1, ordering: .relaxed).newValue
-      let result = body(&lists[slot])
-      let held = unsafe lists[slot].count == 0 ? releaseLocked(slot) : nil
-      records[slot].lock.unlock()
-      unsafe drop(held, retire)
-      return result
+      unsafe records[slot].header = header
+      let per = Self.observersPerObject
+      lists.initialize(
+        slot, to: unsafe SignalObservers(object: header, storage: slots.region(slot * per, per)))
+      records[slot].live = true
+      live.wrappingAdd(1, ordering: .relaxed)
+    }
+    lists[slot].generation = generation.wrappingAdd(1, ordering: .relaxed).newValue
+    let result = body(&lists[slot])
+    let held = unsafe lists[slot].count == 0 ? releaseLocked(slot) : nil
+    records[slot].lock.unlock()
+    unsafe drop(held, retire)
+    return result
+  }
+
+  // Take a record's lock without waiting behind a holder that will not let
+  // go: a few attempts cover a holder that is only passing through.
+  @_semantics("tarwin.context.any")
+  private func tryRecord(_ slot: Int) -> Bool {
+    for _ in 0..<64 where records[slot].lock.tryLock() { return true }
+    return false
+  }
+
+  /// `withList` for a caller that holds a port's lock: a ring turn arming a
+  /// wait its submission ring carried (Tarwin §10.5 rule 2). A list's lock
+  /// is ordered before a port's, because a delivery holds the list and then
+  /// takes the port, so this never waits for a list: when the list's lock
+  /// is held it answers `busy` and nothing has changed. The caller holds a
+  /// reference to `header` (its handle table's, under that table's lock).
+  // Invariant: As for `withList`.
+  @_semantics("tarwin.context.any")
+  public func tryWithList<R>(
+    for header: UnsafePointer<ObjectHeader>,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    _ body: (inout SignalObservers) -> R
+  ) -> ObserverListAttempt<R> {
+    let koid = unsafe header.pointee.koid
+    let b = bucket(koid)
+    // A record found in the index can change hands before its lock is
+    // taken; each such turn is another object's release, so they end.
+    while true {
+      buckets[b].lock.lock()
+      var slot = find(b, koid)
+      if slot == -1 {
+        gate.lock()
+        slot = freeHead.load(ordering: .relaxed)
+        if slot != -1 { freeHead.store(records[slot].freeNext, ordering: .relaxed) }
+        gate.unlock()
+        guard slot != -1 else {
+          buckets[b].lock.unlock()
+          return .exhausted
+        }
+        // A free record's lock is held only by a path that found it under
+        // its last object and is about to let go without taking a bucket,
+        // so trying it under the bucket's lock cannot deadlock. The record
+        // enters the index only once its lock is held, so a failure leaves
+        // nothing behind.
+        guard tryRecord(slot) else {
+          gate.lock()
+          records[slot].freeNext = freeHead.load(ordering: .relaxed)
+          freeHead.store(slot, ordering: .relaxed)
+          gate.unlock()
+          buckets[b].lock.unlock()
+          return .busy
+        }
+        records[slot].koid.store(koid, ordering: .releasing)
+        records[slot].chain = buckets[b].head
+        buckets[b].head = slot
+        buckets[b].lock.unlock()
+      } else {
+        buckets[b].lock.unlock()
+        guard tryRecord(slot) else { return .busy }
+        guard records[slot].koid.load(ordering: .acquiring) == koid else {
+          records[slot].lock.unlock()
+          continue
+        }
+      }
+      guard let result = unsafe runLocked(slot, header, retire: retire, body) else {
+        return .exhausted
+      }
+      return .ran(result)
     }
   }
 

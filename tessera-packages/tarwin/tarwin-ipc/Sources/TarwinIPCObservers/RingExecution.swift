@@ -83,7 +83,11 @@ public protocol PortRingAsyncCallBackend: ~Copyable {
 /// Backend boundary for every operation carried by a port
 /// submission ring. Signal and timer implementations resolve objects in the
 /// submitting process, enforce handle rights and invoke the observer/timer
-/// machinery. Channel semantics are the PortRingChannelBackend contract.
+/// machinery. Both run under the port's lock, so an implementation whose
+/// observer or timer lock is ordered before a port's takes it only without
+/// waiting and answers `busy` when it cannot: the interpreter leaves the
+/// record in the ring and schedules another turn. Channel semantics are the
+/// PortRingChannelBackend contract.
 public protocol PortRingBackend: PortRingChannelBackend, PortRingAsyncCallBackend, ~Copyable {
   mutating func waitSignal(
     process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode,
@@ -105,7 +109,7 @@ private func signalError(_ result: SignalArmResult) -> UInt32 {
   case .invalidHandle: return 2
   case .wrongType: return 3
   case .denied: return 4
-  case .limit: return 33
+  case .limit, .busy: return 33
   }
 }
 
@@ -117,7 +121,7 @@ private func timerError(_ result: TimerArmResult) -> UInt32 {
   case .wrongType: return 3
   case .denied: return 4
   case .notEntitled: return 5
-  case .limit: return 33
+  case .limit, .busy: return 33
   }
 }
 
@@ -195,6 +199,14 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
     }
   }
 
+  /// The backend could not attempt the operation now. The record stays in
+  /// the ring, and the port is owed a turn that does not wait for the
+  /// process to enter again.
+  private mutating func retryLater(port: UInt64) -> Bool {
+    backend.portEvent(.scheduleTurn(port))
+    return false
+  }
+
   public mutating func capture(
     process: UInt64, port: UInt64, record: borrowing RingRecord,
     table: inout HandleTable, at now: UInt64, queue: inout CompletionPort
@@ -247,6 +259,7 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
         for _ in 0..<result.wake { backend.wakeOne(port: port) }
         return true
       }
+      if result.status == .busy { return retryLater(port: port) }
       return postAndWake(
         port: port, queue: &queue, key: key, kind: 1,
         error: signalError(result.status), at: now)
@@ -256,6 +269,7 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
         period: periodic ? timer.period : 0, slack: timer.slack, wake: timer.wake,
         key: key, table: &table, at: now, port: port, queue: &queue)
       if result == .armed { return true }
+      if result == .busy { return retryLater(port: port) }
       return postAndWake(
         port: port, queue: &queue, key: key, kind: 2,
         error: timerError(result), at: now)

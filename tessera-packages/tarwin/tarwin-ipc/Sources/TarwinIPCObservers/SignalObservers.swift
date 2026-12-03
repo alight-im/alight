@@ -8,6 +8,11 @@ public typealias SignalWaitMode = TarwinObject.SignalWaitMode
 
 public enum SignalArmResult: Equatable {
   case armed, invalidArgument, invalidHandle, wrongType, denied, limit
+  /// Only from a ring backend: the wait was not attempted, because arming it
+  /// needs a lock whose holder may be waiting for the port the ring turn
+  /// holds. Nothing changed; the submission stays in the ring and is
+  /// carried out on a later turn.
+  case busy
 }
 
 public struct SignalRingArmResult: Equatable {

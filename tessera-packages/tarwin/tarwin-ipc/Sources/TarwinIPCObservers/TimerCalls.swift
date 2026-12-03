@@ -60,7 +60,8 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
     case .wrongType: return timerError(3)
     case .denied: return timerError(4)
     case .notEntitled: return timerError(5)
-    case .limit: return timerError(33)
+    // A system call arms under locks it may wait for, so it is never busy.
+    case .limit, .busy: return timerError(33)
     }
   }
 
