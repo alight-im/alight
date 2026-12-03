@@ -309,6 +309,8 @@ extension HostedMachine {
       // The protection-key register is part of the lost context: every
       // key is open again until the kernel reloads it.
       cpu.keys.register = .open
+      // So is the CPU's performance request: firmware's again.
+      resetPerformanceRequest(of: cpu)
     }
     let stay = HostedIdleStay(
       state: index, entered: entered, cause: cause ?? .interrupt, enteredAt: enteredAt,

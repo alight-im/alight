@@ -137,6 +137,11 @@ extension HostedClusterState {
     guard (drawingBits[bit / 64] & mask != 0) != draws else { return }
     drawingBits[bit / 64] ^= mask
     drawing += draws ? 1 : -1
+    // The hardware coordinates the requests of the CPUs that execute.
+    if performance?.coordination == .everyCPU {
+      performance!.setVoting(draws, member: bit)
+      followVotes()
+    }
     powerChanged()
   }
 }

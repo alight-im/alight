@@ -57,6 +57,10 @@ public enum HostedFrequencyRefusal: Equatable, Sendable {
   case noSuchPoint
   /// The machine has reset.
   case machineReset
+  /// The cluster has no request of its own: each of its CPUs has a
+  /// register and the hardware runs the cluster at the highest of them
+  /// (`writePerformanceRequest`).
+  case perCPURequests
 }
 
 public enum HostedFrequencyResult: Equatable, Sendable {
@@ -106,11 +110,16 @@ final class HostedClusterState: @unchecked Sendable {
   var femtojoules: UInt128 = 0
   /// The cluster's power as each thermal zone sensing it feels it.
   var lags: [HostedPowerLag] = []
+  let bootPoint: Int
+  /// The request registers of the cluster's CPUs, when firmware describes
+  /// any (`PerformanceRequests.swift`).
+  var performance: HostedClusterPerformance?
 
   init(_ description: HostedClusterDescription, now: UInt64) {
     cpus = description.cpus
     points = description.points
     latency = description.transitionLatency
+    bootPoint = description.bootPoint
     current = description.bootPoint
     target = description.bootPoint
     ceiling = description.points.count - 1
@@ -147,6 +156,19 @@ final class HostedClusterState: @unchecked Sendable {
     stamp = time
   }
 
+  /// Asks for `point` at `now`, and answers when the cluster runs at it.
+  /// Called with `monitor` held, settled at `now`.
+  func retarget(_ point: Int, now: UInt64) -> UInt64 {
+    if point != target {
+      target = point
+      let (at, overflow) = now.addingReportingOverflow(latency)
+      // A change that would complete past the end of the counter never does.
+      effectiveAt = overflow ? .max - 1 : at
+      if latency == 0 { settle(now) }
+    }
+    return effectiveAt == .max ? now : effectiveAt
+  }
+
   /// The index of the point at exactly `hz`, by binary search.
   func point(at hz: UInt64) -> Int? {
     var low = 0
@@ -181,6 +203,11 @@ final class HostedFrequencyState: @unchecked Sendable {
   /// The line raised when the hardware limit changes what a cluster runs
   /// at; -1 when there is none.
   var limitLine = -1
+  /// Set once the request registers are described; `performance` of each
+  /// cluster is read under the cluster's monitor.
+  let performanceInstalled = KernelAtomicUInt32(0)
+  let refusedRequests = KernelAtomicUInt64(0)
+  let foreignRequests = KernelAtomicUInt64(0)
 }
 
 extension HostedMachine {
@@ -232,7 +259,7 @@ extension HostedMachine {
     return true
   }
 
-  private func clusterState(_ cluster: Int) -> HostedClusterState? {
+  func clusterState(_ cluster: Int) -> HostedClusterState? {
     guard frequency.installed.loadSeqCst() != 0, cluster >= 0, cluster < frequency.clusters.count
     else { return nil }
     return frequency.clusters[cluster]
@@ -266,7 +293,8 @@ extension HostedMachine {
   /// counts from when it was made. Asking for the point already asked for
   /// changes nothing and answers with that request's time. While the
   /// hardware limit is below the point, the request stands and the
-  /// cluster runs at the limit.
+  /// cluster runs at the limit. On a cluster whose CPUs share one request
+  /// register this is a write of that register.
   @discardableResult
   public func requestFrequency(cluster: Int, hz: UInt64) -> HostedFrequencyResult {
     guard let state = clusterState(cluster) else { return .refused(.noSuchCluster) }
@@ -274,17 +302,14 @@ extension HostedMachine {
     guard let point = state.point(at: hz) else { return .refused(.noSuchPoint) }
     state.monitor.lock()
     defer { state.monitor.unlock() }
+    if let performance = state.performance, performance.coordination == .everyCPU {
+      return .refused(.perCPURequests)
+    }
+    // The shared register then holds this request.
+    state.performance?.requests[0] = UInt8(point)
     let now = counter()
     state.settle(now)
-    if point == state.target {
-      return .accepted(effectiveAt: state.effectiveAt == .max ? now : state.effectiveAt)
-    }
-    state.target = point
-    let (at, overflow) = now.addingReportingOverflow(state.latency)
-    // A change that would complete past the end of the counter never does.
-    state.effectiveAt = overflow ? .max - 1 : at
-    if state.latency == 0 { state.settle(now) }
-    return .accepted(effectiveAt: state.effectiveAt == .max ? now : state.effectiveAt)
+    return .accepted(effectiveAt: state.retarget(point, now: now))
   }
 
   /// What a cluster runs at right now.
