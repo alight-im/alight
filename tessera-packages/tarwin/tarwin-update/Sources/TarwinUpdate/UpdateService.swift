@@ -17,9 +17,26 @@ public enum TrainArtifact: UInt8, Equatable, Sendable {
   case bootSetSignature = 4
 }
 
+/// The form in which a train's system image is asked for (§29.1). A delta
+/// extends one snapshot, so a train is published once for each snapshot a
+/// delta is offered from, and once with its whole system image. The manifest,
+/// its signature and the system image belong to an edition; the boot set's
+/// two objects are the same in every edition of a train for a slot.
+public enum TrainEdition: Equatable, Sendable {
+  /// The delta that extends the snapshot with this root.
+  case delta(from: Digest256)
+  /// The whole system image: a delta from a formatted, empty volume.
+  case wholeImage
+}
+
 /// Where a train's bytes come from. The transport is untrusted: everything
 /// it delivers is checked against the signed manifest.
 public protocol TrainTransport {
+  /// Name the edition the reads that follow are for. A download says so at
+  /// the start of every step, so a source made anew after an interruption
+  /// serves the same edition. An edition that is not published has a
+  /// manifest that ends at offset zero.
+  mutating func ask(for edition: TrainEdition)
   /// Copy bytes of `artifact` starting at `offset` into `buffer` and return
   /// how many were delivered: zero when the artifact ends at `offset`, nil
   /// when the transfer was interrupted and may be tried again.
@@ -37,6 +54,15 @@ public enum TrainDownloadRefusal: Equatable, Sendable {
   /// The source served the manifest for the slot the system is running
   /// from; its boot set cannot boot from the other one.
   case wrongSlot
+  /// The manifest's delta extends a snapshot other than the one the slot
+  /// holds, or is not the whole image that was asked for. Refused before
+  /// the boot set or the delta is fetched.
+  case baseNotHeld
+  /// No delta from the snapshot the inactive slot holds is published, and
+  /// the whole image cannot replace that slot's volume, because the system
+  /// image that runs now was activated from it without a reboot (§29.2).
+  /// The slot is free again once the system has booted from it.
+  case systemImageInUse
   /// The train's boot set and delta do not fit the staging memory.
   case stagingTooSmall
   /// The source ended before the size the manifest signs.
@@ -73,6 +99,10 @@ public struct TrainDownload {
   var signatureSize = 0
   var hash = SHA256()
   var done = false
+  /// The root the slot held when this download chose its edition.
+  var held = Digest256.zero
+  /// The edition being downloaded; nil until a step chooses it.
+  public private(set) var edition: TrainEdition? = nil
   /// The authenticated manifest, once the signature has been checked.
   public private(set) var manifest: TrainManifest? = nil
 
@@ -118,6 +148,7 @@ public struct TrainDownload {
     manifest = nil
     hash = SHA256()
     done = false
+    edition = nil
   }
 
   private mutating func begin(_ next: TrainArtifact) {
@@ -151,34 +182,70 @@ public struct TrainDownload {
 
   /// Continue the download until it completes, is interrupted or is
   /// refused. `chunk` is the most bytes asked of the transport at once.
+  ///
+  /// `holding` is the root of the snapshot the inactive slot's system volume
+  /// publishes (`SystemSnapshotStore.publishedRoot(of:)`), nil when it has
+  /// none. The train is asked for by that root (§29.1): the delta from it
+  /// when one is published, the whole system image otherwise. A manifest
+  /// whose delta extends any other snapshot is refused before the boot set
+  /// or the delta is fetched. A step with another root than the download
+  /// began with starts the download again.
   public mutating func advance<T: TrainTransport, A: TrainAuthority>(
-    transport: inout T, authority: borrowing A, running: RunningSystem, chunk: Int
+    transport: inout T, authority: borrowing A, running: RunningSystem, holding: Digest256?,
+    chunk: Int
   ) -> TrainDownloadStep {
-    advance(
-      transport: &transport, authority: authority, slot: otherSlot(running.slot),
-      after: running.train, chunk: chunk)
+    let slot = otherSlot(running.slot)
+    return advance(
+      transport: &transport, authority: authority, slot: slot, after: running.train,
+      holding: holding ?? .zero, replaceable: running.imageSlot != slot, chunk: chunk)
   }
 
   /// Continue the download of the train recovery reinstalls or repairs
   /// `slot` with (§30.3). Recovery runs neither slot's train, so the train
   /// need not be newer than anything; it must be the one published for
-  /// `slot`. Everything else is as for an update.
+  /// `slot`, with its whole system image. Everything else is as for an
+  /// update.
   public mutating func advance<T: TrainTransport, A: TrainAuthority>(
     transport: inout T, authority: borrowing A, restoring slot: BootSlot, chunk: Int
   ) -> TrainDownloadStep {
-    advance(transport: &transport, authority: authority, slot: slot, after: nil, chunk: chunk)
+    advance(
+      transport: &transport, authority: authority, slot: slot, after: nil, holding: .zero,
+      replaceable: true, chunk: chunk)
   }
 
   private mutating func advance<T: TrainTransport, A: TrainAuthority>(
     transport: inout T, authority: borrowing A, slot: BootSlot, after: TarwinTrainVersion?,
-    chunk: Int
+    holding: Digest256, replaceable: Bool, chunk: Int
   ) -> TrainDownloadStep {
     guard chunk > 0 else { return .refused(.transportFault(artifact)) }
+    if edition != nil, holding != held { restart() }
     if done { return .complete }
+    if edition == nil {
+      held = holding
+      if holding.isZero {
+        guard replaceable else { return .refused(.systemImageInUse) }
+        edition = .wholeImage
+      } else {
+        edition = .delta(from: holding)
+      }
+    }
+    transport.ask(for: edition ?? .wholeImage)
     if artifact == .manifest {
-      if let stop = fill(
+      var stop = fill(
         &transport, base: 0, limit: UInt64(trainManifestBytes), chunk: chunk, exact: true)
-      {
+      if stop == .refused(.truncated(.manifest)), received == 0, edition != .wholeImage {
+        // No delta from the snapshot the slot holds is published: the
+        // train's whole system image is taken instead.
+        guard replaceable else {
+          restart()
+          return .refused(.systemImageInUse)
+        }
+        edition = .wholeImage
+        transport.ask(for: .wholeImage)
+        stop = fill(
+          &transport, base: 0, limit: UInt64(trainManifestBytes), chunk: chunk, exact: true)
+      }
+      if let stop {
         if case .refused = stop { restart() }
         return stop
       }
@@ -212,6 +279,14 @@ public struct TrainDownload {
       guard decoded.slot == slot else {
         restart()
         return .refused(.wrongSlot)
+      }
+      // The delta's base is checked here, on the signed manifest, so that a
+      // delta the slot cannot take is never fetched.
+      let expected: Digest256
+      if case .delta(let root) = edition { expected = root } else { expected = .zero }
+      guard decoded.baseRoot == expected else {
+        restart()
+        return .refused(.baseNotHeld)
       }
       let room = UInt64(staging.count - bootSetOffset)
       guard decoded.bootSetSize <= room,
@@ -298,7 +373,7 @@ public enum TrainUpdateOutcome: Equatable {
 /// names the activated train, so the train that follows it is compared with
 /// what runs now and can be activated the same way.
 public func applyDownloadedTrain<
-  A: TrainAuthority, D: RequiredDriverInventory, S: SystemSnapshotStore, B: BootSetStore,
+  A: TrainAuthority, D: RequiredDriverInventory, S: SystemVolumeFormatter, B: BootSetStore,
   P: ProtectedSlotStore, L: LiveActivationPlatform & ~Copyable
 >(
   _ download: borrowing TrainDownload, running: inout RunningSystem, authority: borrowing A,

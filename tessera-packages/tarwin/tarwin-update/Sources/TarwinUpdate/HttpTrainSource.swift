@@ -72,6 +72,8 @@ public struct HttpTrainSource<C: TrainConnection>: TrainTransport {
   let prefix: UnsafeRawBufferPointer
   let slot: BootSlot
   let scratch: UnsafeMutableRawBufferPointer
+  /// The edition the reads are for.
+  var edition = TrainEdition.wholeImage
   /// Why the last read returned nil; nil after a read that delivered bytes
   /// or found the object's end.
   public private(set) var lastFailure: HttpTrainFailure? = nil
@@ -93,7 +95,7 @@ public struct HttpTrainSource<C: TrainConnection>: TrainTransport {
     // the fixed words.
     guard scratch.count >= httpTrainScratchMinimum,
       host.count <= scratch.count, prefix.count <= scratch.count - host.count,
-      scratch.count - host.count - prefix.count >= 160
+      scratch.count - host.count - prefix.count >= 240
     else { return nil }
     self.connection = connection
     self.host = host
@@ -101,6 +103,11 @@ public struct HttpTrainSource<C: TrainConnection>: TrainTransport {
     self.slot = slot
     self.scratch = scratch
   }
+
+  /// The objects of the delta from the snapshot with root R are under
+  /// `FROM-<R as 64 lowercase hexadecimal digits>/` below the prefix; the
+  /// whole image's, and the boot set of every edition, are at the prefix.
+  public mutating func ask(for edition: TrainEdition) { self.edition = edition }
 
   /// The connection, for the caller that set it up.
   public var underlying: C {
@@ -187,6 +194,18 @@ public struct HttpTrainSource<C: TrainConnection>: TrainTransport {
     }
     put("GET ")
     put(prefix)
+    if case .delta(let root) = edition, artifact != .bootSet, artifact != .bootSetSignature {
+      put("FROM-")
+      for i in 0..<32 {
+        let byte = root.byte(i)
+        let high = byte >> 4
+        let low = byte & 15
+        scratch[at] = high < 10 ? 0x30 + high : 0x57 + high
+        scratch[at + 1] = low < 10 ? 0x30 + low : 0x57 + low
+        at += 2
+      }
+      put("/")
+    }
     put(trainObjectName(artifact, slot: slot))
     put(" HTTP/1.1\r\nHost: ")
     put(host)

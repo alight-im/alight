@@ -862,15 +862,23 @@ public struct EspTrainSource<M: EspMedia>: TrainTransport {
   let slot: BootSlot
   var artifact: TrainArtifact = .manifest
   var file: EspFile? = nil
+  var whole = true
 
   public init(volume: consuming EspBootSets<M>, slot: BootSlot) {
     self.volume = volume
     self.slot = slot
   }
 
+  /// Carried media hold a train's whole system image and no delta: the
+  /// manifest, its signature and the image of any other edition are absent.
+  public mutating func ask(for edition: TrainEdition) { whole = edition == .wholeImage }
+
   public mutating func read(
     _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
   ) -> Int? {
+    if !whole, artifact == .manifest || artifact == .signature || artifact == .delta {
+      return 0
+    }
     if file == nil || self.artifact != artifact {
       file = nil
       switch volume.open(artifact, slot: slot) {

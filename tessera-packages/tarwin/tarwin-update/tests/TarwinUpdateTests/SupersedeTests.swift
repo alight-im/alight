@@ -154,7 +154,8 @@ private func nextBoot(_ world: InstallWorld, _ trains: [TrainFixture]) -> (BootS
       var download = TrainDownload(staging: staging.memory)!
       var transport = ModelTransport(fixture)
       let step = download.advance(
-        transport: &transport, authority: world.authority, running: running, chunk: 4096)
+        transport: &transport, authority: world.authority, running: running,
+        holding: world.root(of: .b), chunk: 4096)
       guard step == .complete else {
         Issue.record("download: \(step)")
         return .downloadIncomplete

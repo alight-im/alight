@@ -104,6 +104,8 @@ public struct TrfsSlotVolumes<M: SectorMedia>: SystemSnapshotStore {
     systemVolumeState(slot == .a ? a : b, scratch: scratch)
   }
 
+  public mutating func publishedRoot(of slot: BootSlot) -> Digest256? { state(of: slot)?.root }
+
   public mutating func begin(slot: BootSlot, extent: SystemDeltaExtent) -> SystemSnapshotStart {
     self.extent = nil
     sealed = false

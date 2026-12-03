@@ -13,6 +13,11 @@ public struct RunningSystem {
   /// it is, because the kernel is the same image.
   public var kernelTrain: TarwinTrainVersion
   public var slot: BootSlot
+  /// The slot whose system volume holds the system image new processes
+  /// start from: the booted slot, until an image installed in the other
+  /// slot is activated without a reboot (§29.2). That volume must keep its
+  /// sectors while the image runs, so an update only appends to it.
+  public var imageSlot: BootSlot
   /// Digest of the running kernel image, as measured at boot.
   public var kernelDigest: Digest256
   /// Digest of the running system-call table.
@@ -28,6 +33,7 @@ public struct RunningSystem {
     self.train = train
     self.kernelTrain = kernelTrain ?? train
     self.slot = slot
+    self.imageSlot = slot
     self.kernelDigest = kernelDigest
     self.systemCallTable = systemCallTable
     self.softRebootAvailable = softRebootAvailable
@@ -37,7 +43,10 @@ public struct RunningSystem {
 extension RunningSystem {
   /// Record that `manifest`'s system image was activated without a reboot:
   /// its train is what runs now, on the kernel that was running before.
-  public mutating func activated(_ manifest: TrainManifest) { train = manifest.train }
+  public mutating func activated(_ manifest: TrainManifest) {
+    train = manifest.train
+    imageSlot = manifest.slot
+  }
 }
 
 public enum UpdatePath: Equatable, Sendable {
