@@ -101,6 +101,23 @@ private func ed25519Signature(seed: [UInt8], _ message: [UInt8]) -> [UInt8]? {
   return ok ? signature : nil
 }
 
+/// What signing a train manifest came to.
+public enum TrainManifestSigning: Equatable {
+  /// The detached signature that publishes the train.
+  case signed([UInt8])
+  /// The bytes are not a train manifest.
+  case malformedManifest
+  /// The change log does not record the manifest's train as §33.6 requires.
+  case changeLog(ChangeLogFinding)
+  case signingFailed
+
+  /// The signature, when there is one.
+  public var signature: [UInt8]? {
+    if case .signed(let bytes) = self { return bytes }
+    return nil
+  }
+}
+
 /// A signing identity: the root an installation enrolls and the leaf keys
 /// that sign with it.
 public struct TrainSigningIdentity: Sendable {
@@ -199,16 +216,26 @@ public struct TrainSigningIdentity: Sendable {
     return output + chain + ed + ml
   }
 
-  /// The detached signature of a train manifest.
-  public func sign(manifest: [UInt8]) -> [UInt8]? {
+  /// The detached signature of a train manifest: what publishes the train.
+  /// Tarwin §33.6: a train is signed only with a change log that records it,
+  /// so `changes` (the bytes of `TARWIN-CHANGES.md`) must conform and hold
+  /// the entry of the train the manifest names (UP-038).
+  public func sign(manifest: [UInt8], changes: [UInt8]) -> TrainManifestSigning {
+    guard let train = manifest.withUnsafeBytes({ TrainManifest(decoding: $0)?.train }) else {
+      return .malformedManifest
+    }
+    let finding = changes.withUnsafeBytes { checkChangeLog($0, required: train) }
+    guard case .conforming = finding else { return .changeLog(finding) }
     var message = [UInt8](repeating: 0, count: trainManifestSigningTranscriptBytes)
     let written = manifest.withUnsafeBytes { manifest in
       message.withUnsafeMutableBytes {
         writeTrainManifestSigningTranscript(manifest: manifest, into: $0)
       }
     }
-    guard written == message.count else { return nil }
-    return envelope(over: message)
+    guard written == message.count, let signature = envelope(over: message) else {
+      return .signingFailed
+    }
+    return .signed(signature)
   }
 
   /// The detached signature of a boot set archive (`BOOT-A.SIG`,

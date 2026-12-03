@@ -66,7 +66,7 @@ public struct TvmmSnapshotShape: Equatable, Sendable {
   }
 
   var pageBytes: Int { 1 << Int(pageShift) }
-  var pageCount: UInt64 { memoryBytes >> UInt64(pageShift) }
+  public var pageCount: UInt64 { memoryBytes >> UInt64(pageShift) }
 }
 
 public struct TvmmSnapshotManifest: Equatable, Sendable {

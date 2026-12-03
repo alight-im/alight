@@ -14,6 +14,7 @@ public struct UsageError: Error, Sendable {
 ///            [--boot-set <path>]
 ///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
 ///            [--net nat|none|tap]
+///            [--snapshots <dir>] [--restore <id>]
 public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
   /// guest outbound connectivity through the host's address; `none` leaves
@@ -40,6 +41,11 @@ public struct RunSpec: Equatable, Sendable {
   /// Guest disks in attach order — boot first, as the runtime emits them.
   public var volumes: [URL]
   public var network: Network
+  /// The machine's snapshot directory (§24.4). With it, the running
+  /// machine takes a snapshot there each time the process is sent SIGUSR2.
+  public var snapshots: URL?
+  /// Start from this snapshot in `snapshots` instead of booting.
+  public var restore: UInt64?
 
   public init(instance: String, vcpus: Int, memoryMiB: UInt64, directory: URL) {
     self.instance = instance
@@ -67,11 +73,21 @@ public let usage = """
              [--boot-set <path>]
              [--ip <addr>] [--volume <img>]... [--rootfs <img>]
              [--net nat|none|tap]
+             [--snapshots <dir>] [--restore <id>]
     tvmm --version
 
   --kernel is a Linux kernel image. With --boot-set it is a Tarwin kernel
   image and the guest is a Tessera guest: the kernel is entered through
   the Tarwin boot protocol with that boot set (KVM backend).
+
+  --snapshots names the machine's snapshot directory (KVM backend). Each
+  SIGUSR2 sent to the running tvmm takes a snapshot of the complete
+  machine there, numbered one past the directory's highest, and reports
+  it on stderr; after the first it stores only what changed since the
+  one before, where the file system can clone a file. --restore <id>
+  starts the machine from that snapshot instead of booting; the other
+  arguments must be those of the machine it was taken from, and its
+  volumes as they were when it was taken.
 
   --dir holds the guest's inputs: user-data and authorized_keys seed
   cloud-init (a cidata-labelled FAT image is generated as seed.img),
@@ -131,6 +147,14 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
       throw UsageError("--net must be nat, none or tap (got '\(net)')")
     }
     spec.network = mode
+  }
+  spec.snapshots = value(args, "--snapshots").map { URL(fileURLWithPath: $0) }
+  if let restore = value(args, "--restore") {
+    guard let identifier = UInt64(restore), identifier != 0 else {
+      throw UsageError("--restore must be a snapshot number")
+    }
+    guard spec.snapshots != nil else { throw UsageError("--restore needs --snapshots") }
+    spec.restore = identifier
   }
   return .run(spec)
 }

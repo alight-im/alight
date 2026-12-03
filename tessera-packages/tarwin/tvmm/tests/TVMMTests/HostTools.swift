@@ -51,6 +51,25 @@ func runTakesATesseraGuestByItsBootSet() throws {
 }
 
 @Test
+func runTakesASnapshotDirectoryAndASnapshotToStartFrom() throws {
+  let base = ["run", "--instance", "i", "--vcpus", "2", "--memory-mib", "512", "--dir", "/d",
+    "--kernel", "/k"]
+  guard case .run(let plain) = try parseCommandLine(base),
+    case .run(let kept) = try parseCommandLine(base + ["--snapshots", "/s"]),
+    case .run(let restored) = try parseCommandLine(base + ["--snapshots", "/s", "--restore", "7"])
+  else { Issue.record("expected run"); return }
+  #expect(plain.snapshots == nil && plain.restore == nil)
+  #expect(kept.snapshots?.path == "/s" && kept.restore == nil)
+  #expect(restored.snapshots?.path == "/s" && restored.restore == 7)
+  // A snapshot to start from needs the directory it is in, and a number.
+  for extra in [["--restore", "7"], ["--snapshots", "/s", "--restore", "0"],
+    ["--snapshots", "/s", "--restore", "x"]]
+  {
+    #expect(throws: UsageError.self) { try parseCommandLine(base + extra) }
+  }
+}
+
+@Test
 func runRejectsBadInvocations() throws {
   for argv in [
     // A boot set without a kernel, or with Linux boot inputs.

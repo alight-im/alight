@@ -26,6 +26,7 @@ private enum Status {
   static let invalidHandle: UInt64 = 2
   static let wrongType: UInt64 = 3
   static let unsupported: UInt64 = 10
+  static let busy: UInt64 = 22
   static let badState: UInt64 = 23
   static let outOfMemory: UInt64 = 30
   static let limit: UInt64 = 32
@@ -95,6 +96,8 @@ private final class Cpu {
   var loadSupplied = false
   var loadIsPort = false
   var loadWidth = 0
+  /// The last exit was an instruction KVM completes at the next entry.
+  var owed = false
   init(fd: Int32, machine: Machine, state: UnsafeMutableRawPointer, stateLength: Int) {
     self.fd = fd
     self.machine = machine
@@ -438,6 +441,11 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
           words[at + 4] = words[at + 4] & 0x00ff_ffff | index << 24
           words[at + 5] |= 1 << 21 | 1 << 24 | 1 << 31  // x2APIC, TSC deadline, hypervisor
         case 0xb, 0x1f: words[at + 6] = index
+        case 0x4000_0001:
+          // Of KVM's paravirtual features, those the Tarwin contract has:
+          // the clock, its stability and steal time. The others keep
+          // state in MSRs no register set carries.
+          words[at + 3] &= 1 << 3 | 1 << 5 | 1 << 24
         default: break
         }
       }
@@ -475,10 +483,27 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     case 1: expected = 2
     case 2: expected = 1
     case 3: expected = 24
+    case 4: expected = 24
+    case 5: expected = 36
+    case 6: expected = 512
     default: return fail(Status.unsupported)
     }
     guard r.a3 == expected, let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(r.a2))
     else { return fail(Status.invalidArgument) }
+    if r.a1 >= 4 {
+      // A settled vCPU only (HV-028).
+      guard !cpu.owed, !cpu.loadPending else { return fail(Status.busy) }
+      let ok: Bool
+      switch (r.a1, write) {
+      case (4, false): ok = getExtended(cpu, words)
+      case (4, true): ok = setExtended(cpu, words)
+      case (5, false): ok = getApic(cpu, words)
+      case (5, true): ok = setApic(cpu, words)
+      case (6, false): ok = KVM.call(cpu.fd, KVM.getXsave, UnsafeMutableRawPointer(words)) == 0
+      default: ok = KVM.call(cpu.fd, KVM.setXsave, UnsafeMutableRawPointer(words)) == 0
+      }
+      return ok ? done() : fail(write ? Status.invalidArgument : Status.badState)
+    }
 
     if r.a1 == 2 {
       if !write {
@@ -595,6 +620,233 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     return KVM.call(cpu.fd, KVM.setSregs, state) == 0 ? done() : fail(Status.invalidArgument)
   }
 
+  // MARK: Register sets 4 and 5 (HV-028)
+
+  /// The MSRs of set 4, in word order, then the time-stamp counter and
+  /// KVM's clock and steal-time enable registers.
+  private static let extendedMsrs: [(word: Int, msr: UInt32)] = [
+    (0, 0x174), (1, 0x175), (2, 0x176), (3, 0xc000_0081), (4, 0xc000_0082), (5, 0xc000_0083),
+    (6, 0xc000_0084), (7, 0xc000_0102), (8, 0x277), (9, 0xc000_0103), (18, 0x10),
+    (21, 0x4b56_4d01), (22, 0x4b56_4d03),
+  ]
+
+  /// Read or write MSRs: `values` in and out, false unless KVM took all.
+  private func msrs(_ cpu: Cpu, _ list: [UInt32], _ values: inout [UInt64], write: Bool) -> Bool {
+    var block = [UInt64](repeating: 0, count: 1 + list.count * 2)
+    block[0] = UInt64(list.count)
+    for (index, msr) in list.enumerated() {
+      block[1 + index * 2] = UInt64(msr)
+      block[2 + index * 2] = values[index]
+    }
+    let taken = block.withUnsafeMutableBytes {
+      KVM.call(cpu.fd, write ? KVM.setMsrs : KVM.getMsrs, $0.baseAddress!)
+    }
+    guard taken == Int32(list.count) else { return false }
+    for index in list.indices { values[index] = block[2 + index * 2] }
+    return true
+  }
+
+  /// A fixed-size KVM structure read into, or written from, zeroed bytes.
+  private func structure(
+    _ fd: Int32, _ request: UInt, _ size: Int, _ body: (UnsafeMutableRawPointer) -> Void = { _ in }
+  ) -> [UInt8]? {
+    var bytes = [UInt8](repeating: 0, count: size)
+    let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+      body(raw.baseAddress!)
+      return KVM.call(fd, request, raw.baseAddress!) == 0
+    }
+    return ok ? bytes : nil
+  }
+
+  /// The guest's counter frequency in hertz.
+  private func counterHertz(_ cpu: Cpu) -> UInt64? {
+    let khz = KVM.call(cpu.fd, KVM.getTscKhz)
+    return khz > 0 ? UInt64(khz) * 1000 : nil
+  }
+
+  private func getExtended(_ cpu: Cpu, _ words: UnsafeMutablePointer<UInt64>) -> Bool {
+    var values = [UInt64](repeating: 0, count: Self.extendedMsrs.count)
+    guard msrs(cpu, Self.extendedMsrs.map(\.msr), &values, write: false),
+      let xcrs = structure(cpu.fd, KVM.getXcrs, 392),
+      let sregs = structure(cpu.fd, KVM.getSregs, 312),
+      let debug = structure(cpu.fd, KVM.getDebugRegs, 128),
+      let events = structure(cpu.fd, KVM.getVcpuEvents, 64),
+      let mp = structure(cpu.fd, KVM.getMpState, 4),
+      let clock = structure(cpu.machine.fd, KVM.getClock, 48),
+      let hertz = counterHertz(cpu)
+    else { return false }
+    func word(_ bytes: [UInt8], _ at: Int) -> UInt64 {
+      bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: UInt64.self) }
+    }
+    for index in 0..<24 { words[index] = 0 }
+    for (index, entry) in Self.extendedMsrs.enumerated() { words[entry.word] = values[index] }
+    words[10] = 1
+    let count = Int(word(xcrs, 0) & 0xffff_ffff)
+    for index in 0..<min(count, 16) where word(xcrs, 8 + index * 16) & 0xffff_ffff == 0 {
+      words[10] = word(xcrs, 16 + index * 16)
+    }
+    words[11] = word(sregs, 232)
+    for index in 0..<6 { words[12 + index] = word(debug, index * 8) }
+    var activity: UInt64 = 0
+    switch mp[0] {
+    case 3: activity |= 1  // halted
+    case 1, 2: activity |= 2  // waiting for startup
+    default: break
+    }
+    if events[11] & 2 != 0 { activity |= 4 }  // STI
+    if events[11] & 1 != 0 { activity |= 8 }  // MOV SS
+    if events[14] != 0 { activity |= 16 }
+    words[19] = activity
+    // What KVM was about to deliver: an exception, an external interrupt
+    // or an NMI. A software interrupt is not held: KVM re-executes it.
+    if events[0] != 0 || events[3] != 0 {
+      let code = UInt64(word(events, 0) >> 32)
+      words[20] =
+        1 << 31 | 3 << 8 | UInt64(events[1]) | (events[2] != 0 ? 1 << 11 | code << 32 : 0)
+    } else if events[8] != 0, events[10] == 0 {
+      words[20] = 1 << 31 | UInt64(events[9])
+    } else if events[12] != 0 {
+      words[20] = 1 << 31 | 2 << 8 | 2
+    }
+    // The counter value at which the machine's clock read zero.
+    let elapsed = word(clock, 0).multipliedFullWidth(by: hertz)
+    let cycles = (1_000_000_000 as UInt64).dividingFullWidth(
+      (elapsed.high % 1_000_000_000, elapsed.low)
+    ).quotient
+    words[23] = words[18] &- cycles
+    return true
+  }
+
+  private func setExtended(_ cpu: Cpu, _ words: UnsafeMutablePointer<UInt64>) -> Bool {
+    let activity = words[19]
+    let event = words[20]
+    guard activity >> 5 == 0, activity & 3 != 3, let hertz = counterHertz(cpu) else { return false }
+    var values = Self.extendedMsrs.map { words[$0.word] }
+    guard msrs(cpu, Self.extendedMsrs.map(\.msr), &values, write: true) else { return false }
+    var ok =
+      structure(cpu.fd, KVM.setXcrs, 392) {
+        $0.storeBytes(of: 1, as: UInt32.self)
+        $0.storeBytes(of: words[10], toByteOffset: 16, as: UInt64.self)
+      } != nil
+    // CR2 is the one field of `kvm_sregs` that set 3 does not carry.
+    if ok, var sregs = structure(cpu.fd, KVM.getSregs, 312) {
+      sregs.withUnsafeMutableBytes { $0.storeBytes(of: words[11], toByteOffset: 232, as: UInt64.self) }
+      ok = sregs.withUnsafeMutableBytes { KVM.call(cpu.fd, KVM.setSregs, $0.baseAddress!) == 0 }
+    } else {
+      ok = false
+    }
+    ok =
+      ok
+      && structure(cpu.fd, KVM.setDebugRegs, 128) {
+        for index in 0..<6 { $0.storeBytes(of: words[12 + index], toByteOffset: index * 8, as: UInt64.self) }
+      } != nil
+    // A CPU waiting for startup is one KVM has not initialized.
+    let mp: UInt32 = activity & 2 != 0 ? 1 : activity & 1 != 0 ? 3 : 0
+    ok = ok && structure(cpu.fd, KVM.setMpState, 4) { $0.storeBytes(of: mp, as: UInt32.self) } != nil
+    // The pending count of NMIs is set 5's; it is kept across this write.
+    guard ok, var events = structure(cpu.fd, KVM.getVcpuEvents, 64) else { return false }
+    let pendingNmi = events[13]
+    for index in 0..<16 { events[index] = 0 }
+    if event >> 31 & 1 != 0 {
+      let vector = UInt8(event & 0xff)
+      switch event >> 8 & 7 {
+      case 3:
+        events[0] = 1
+        events[1] = vector
+        events[2] = event >> 11 & 1 != 0 ? 1 : 0
+        for index in 0..<4 { events[4 + index] = UInt8(truncatingIfNeeded: event >> UInt64(32 + 8 * index)) }
+      case 0:
+        events[8] = 1
+        events[9] = vector
+      case 2: events[12] = 1
+      default: return false  // a software event: KVM takes none from outside
+      }
+    }
+    events[11] = (activity & 4 != 0 ? 2 : 0) | (activity & 8 != 0 ? 1 : 0)
+    events[13] = pendingNmi
+    events[14] = activity & 16 != 0 ? 1 : 0
+    events[20] = 1 | 4  // the NMI count and the interrupt shadow are valid
+    events[21] = 0
+    events[22] = 0
+    events[23] = 0
+    guard events.withUnsafeMutableBytes({ KVM.call(cpu.fd, KVM.setVcpuEvents, $0.baseAddress!) == 0 })
+    else { return false }
+    // The machine's clock, from the counter and the origin.
+    let cycles = (words[18] &- words[23]).multipliedFullWidth(by: 1_000_000_000)
+    guard cycles.high < hertz else { return false }
+    let nanoseconds = hertz.dividingFullWidth(cycles).quotient
+    return structure(cpu.machine.fd, KVM.setClock, 48) {
+      $0.storeBytes(of: nanoseconds, as: UInt64.self)
+    } != nil
+  }
+
+  /// Set 5 word to its register's offset in the xAPIC page.
+  private static let apicRegisters: [(word: Int, offset: Int)] = [
+    (1, 0x80), (2, 0xd0), (3, 0xe0), (4, 0xf0), (5, 0x280), (8, 0x320), (9, 0x2f0), (10, 0x330),
+    (11, 0x340), (12, 0x350), (13, 0x360), (14, 0x370), (15, 0x3e0), (16, 0x380), (17, 0x390),
+  ]
+
+  private func getApic(_ cpu: Cpu, _ words: UnsafeMutablePointer<UInt64>) -> Bool {
+    var values: [UInt64] = [0, 0]
+    guard msrs(cpu, [0x1b, 0x6e0], &values, write: false),
+      let page = structure(cpu.fd, KVM.getLapic, 1024),
+      let events = structure(cpu.fd, KVM.getVcpuEvents, 64)
+    else { return false }
+    func register(_ offset: Int) -> UInt64 {
+      UInt64(page.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) })
+    }
+    for index in 0..<36 { words[index] = 0 }
+    words[0] = values[0]
+    for entry in Self.apicRegisters { words[entry.word] = register(entry.offset) }
+    words[7] = register(0x300) | register(0x310) << 32
+    words[18] = values[1]
+    words[19] = events[13] != 0 ? 1 : 0
+    // IRR, ISR and TMR: eight registers each, two to a word.
+    for (first, base) in [(20, 0x200), (24, 0x100), (28, 0x180)] {
+      for index in 0..<4 {
+        words[first + index] =
+          register(base + index * 0x20) | register(base + index * 0x20 + 0x10) << 32
+      }
+    }
+    return true
+  }
+
+  private func setApic(_ cpu: Cpu, _ words: UnsafeMutablePointer<UInt64>) -> Bool {
+    guard words[19] <= 1, (32..<36).allSatisfy({ words[$0] == 0 }),
+      Self.apicRegisters.allSatisfy({ words[$0.word] >> 32 == 0 })
+    else { return false }
+    // The mode first: it decides how KVM reads the page.
+    var base = [words[0]]
+    guard msrs(cpu, [0x1b], &base, write: true),
+      var page = structure(cpu.fd, KVM.getLapic, 1024)
+    else { return false }
+    page.withUnsafeMutableBytes { raw in
+      func store(_ offset: Int, _ value: UInt64) {
+        raw.storeBytes(of: UInt32(truncatingIfNeeded: value), toByteOffset: offset, as: UInt32.self)
+      }
+      for entry in Self.apicRegisters { store(entry.offset, words[entry.word]) }
+      store(0x300, words[7])
+      store(0x310, words[7] >> 32)
+      for (first, base) in [(20, 0x200), (24, 0x100), (28, 0x180)] {
+        for index in 0..<4 {
+          store(base + index * 0x20, words[first + index])
+          store(base + index * 0x20 + 0x10, words[first + index] >> 32)
+        }
+      }
+    }
+    guard page.withUnsafeMutableBytes({ KVM.call(cpu.fd, KVM.setLapic, $0.baseAddress!) == 0 })
+    else { return false }
+    // The deadline after the timer's mode, which decides whether it arms.
+    var deadline = [words[18]]
+    guard msrs(cpu, [0x6e0], &deadline, write: true),
+      var events = structure(cpu.fd, KVM.getVcpuEvents, 64)
+    else { return false }
+    events[13] = UInt8(words[19])
+    events[20] = 1 | 4
+    for index in 21..<24 { events[index] = 0 }
+    return events.withUnsafeMutableBytes { KVM.call(cpu.fd, KVM.setVcpuEvents, $0.baseAddress!) == 0 }
+  }
+
   private func run(_ r: CallRegisters) -> CallResult {
     let cpu: Cpu
     switch owned(r.a0) {
@@ -607,6 +859,9 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     guard !cpu.loadPending || cpu.loadSupplied else { return fail(Status.badState) }
     cpu.loadPending = false
     cpu.loadSupplied = false
+    // Whatever the last exit was owed, this entry completes first, even
+    // one that an exit request ends before any guest code runs.
+    cpu.owed = false
 
     var record = [UInt64](repeating: 0, count: TvmmExitWire.wordCount)
     while true {
@@ -625,6 +880,7 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       case KVM.Exit.mmio:
         let width = cpu.state.load(fromByteOffset: 48, as: UInt32.self)
         let write = cpu.state.load(fromByteOffset: 52, as: UInt8.self) != 0
+        cpu.owed = true
         record[0] = 1
         record[1] = cpu.state.load(fromByteOffset: 32, as: UInt64.self)
         record[2] = UInt64(width)
@@ -645,6 +901,7 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
         let width = Int(cpu.state.load(fromByteOffset: 33, as: UInt8.self))
         let count = UInt64(cpu.state.load(fromByteOffset: 36, as: UInt32.self))
         // The generic words repeat the port, width and direction.
+        cpu.owed = true
         record[0] = 2
         record[6] = UInt64(cpu.state.load(fromByteOffset: 34, as: UInt16.self))
         record[1] = record[6]

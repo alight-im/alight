@@ -19,6 +19,9 @@ public struct TarwinGuestConfiguration: Sendable {
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
   public var control: HostMachineControl?
+  /// Start from this snapshot of a machine of the same configuration
+  /// instead of entering the kernel (§24.4).
+  public var restore: HostMachineRestore?
   /// Called once the image is in guest memory, before the guest runs, with
   /// the kernel's physical and virtual bases.
   public var placed: (@Sendable (_ physical: UInt64, _ virtual: UInt64) -> Void)?
@@ -69,6 +72,7 @@ public enum TarwinGuest {
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
     machine.control = configuration.control
+    machine.restore = configuration.restore
     return HostMachine.run(machine, gate: gate) { parts in
       let tables = TvmmTarwinX64Boot.firmwareTables
       guard

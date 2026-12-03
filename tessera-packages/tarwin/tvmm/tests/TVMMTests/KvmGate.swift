@@ -269,6 +269,68 @@ func kvmGateExitRoundTripBenchmark() throws {
       + "\(each(idleElapsed)) ns per canceled run")
 }
 
+// MARK: Complete vCPU context (HV-028, VM-046)
+
+/// A guest that leaves a value in CR2 and in a register, stops at a port
+/// write, and afterwards stores both to memory.
+private let contextCode: [UInt8] = [
+  0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,  // mov rax, imm64
+  0x0f, 0x22, 0xd0,  // mov cr2, rax
+  0x48, 0xc7, 0xc2, 0x21, 0x43, 0x65, 0x07,  // mov rdx, 0x07654321
+  0xe6, 0x80,  // out 0x80, al
+  0x0f, 0x20, 0xd1,  // mov rcx, cr2
+  0x48, 0x89, 0x0e,  // mov [rsi], rcx
+  0x48, 0x89, 0x56, 0x08,  // mov [rsi + 8], rdx
+  0x0f, 0x0b,  // ud2
+]
+
+@Test(.enabled(if: kvmAvailable))
+func kvmStoppedCpuStateMovesAGuestToAFreshMachineOnceSettled() throws {
+  let first = try Guest(code: contextCode)
+  let out = try #require(first.cpu.run())
+  #expect(out.reason == .portIo)
+  // The port write is still owed its completion: not a settled vCPU.
+  #expect(first.cpu.stoppedState() == nil)
+  #expect(first.cpu.completePortOutput(port: 0x80, width: 1, data: out.data))
+  #expect(first.cpu.requestExit())
+  #expect(first.cpu.run()?.reason == .canceled)
+  let record = try #require(first.cpu.stoppedState())
+
+  // A machine that never ran: same memory, a vCPU in its reset state.
+  let second = try Guest(code: contextCode)
+  second.ram.copyMemory(from: UnsafeRawBufferPointer(first.ram))
+  // A record that is not whole is refused, and the vCPU does not run.
+  #expect(!second.cpu.restoreStoppedState(Array(record.dropLast())))
+  #expect(second.cpu.run() == nil)
+  try #require(second.cpu.restoreStoppedState(record))
+  #expect(second.cpu.run()?.reason == .shutdown)
+  #expect(second.ram.load(fromByteOffset: Int(scratch), as: UInt64.self) == 0x1122_3344_5566_7788)
+  #expect(second.ram.load(fromByteOffset: Int(scratch) + 8, as: UInt64.self) == 0x0765_4321)
+  // The first machine was not disturbed by having its state taken.
+  #expect(first.cpu.run()?.reason == .shutdown)
+  #expect(first.ram.load(fromByteOffset: Int(scratch), as: UInt64.self) == 0x1122_3344_5566_7788)
+}
+
+/// Taking and installing a whole vCPU context through the gate.
+@Test(.enabled(if: kvmAvailable))
+func kvmStoppedCpuStateBenchmark() throws {
+  let guest = try Guest(code: contextCode)
+  let record = try #require(guest.cpu.stoppedState())
+  let rounds = 2_000
+  let start = ContinuousClock.now
+  for _ in 0..<rounds {
+    guard guest.cpu.restoreStoppedState(record), guest.cpu.stoppedState() != nil else {
+      Issue.record("the context did not round trip")
+      break
+    }
+  }
+  let elapsed = ContinuousClock.now - start
+  let each =
+    (elapsed.components.seconds * 1_000_000_000 + elapsed.components.attoseconds / 1_000_000_000)
+    / Int64(rounds)
+  print("kvm gate: \(each) ns per vCPU context capture + restore (\(record.count) bytes)")
+}
+
 // MARK: A Linux guest
 
 let linuxKernel = ProcessInfo.processInfo.environment["TVMM_LINUX_KERNEL"]

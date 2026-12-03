@@ -83,7 +83,6 @@ private struct CompositeIdleState {
   var enabledParentState: UInt32
 }
 
-private let processorDevice = acpiName("ACPI0007")
 private let processorContainer = acpiName("ACPI0010")
 
 /// Read every CPU's idle states from an ACPI namespace (Tarwin §26.1,
@@ -112,25 +111,7 @@ public func acpiIdleStates<Host: AcpiHost>(
   guard !processorUIDs.isEmpty, ranges.count >= processorUIDs.count else {
     return .failure(.capacity)
   }
-  var cpuOfUID: [UInt64: Int] = [:]
-  cpuOfUID.reserveCapacity(processorUIDs.count)
-  for (cpu, uid) in processorUIDs.enumerated() {
-    guard cpuOfUID.updateValue(cpu, forKey: uid) == nil else { return .failure(.processors) }
-  }
-
-  // The namespace node of each kernel CPU.
-  var nodes = [AcpiNodeID?](repeating: nil, count: processorUIDs.count)
-  let candidates = acpi.namespaceObjects { $0 == .processor || $0 == .device }
-  for candidate in candidates {
-    guard case .value(.integer(let uid)) = acpi.ownValue(candidate, acpiName("_UID")),
-      let cpu = cpuOfUID[uid]
-    else { continue }
-    if acpi.kind(of: candidate) == .device {
-      guard acpi.hardwareIdentifier(of: candidate, is: processorDevice) else { continue }
-    }
-    guard nodes[cpu] == nil else { return .failure(.processors) }
-    nodes[cpu] = candidate
-  }
+  guard let nodes = acpi.processorNodes(processorUIDs) else { return .failure(.processors) }
 
   var containers: [AcpiNodeID: [LowPowerIdleEntry]?] = [:]
   var table: [CPUIdleState] = []
@@ -139,7 +120,7 @@ public func acpiIdleStates<Host: AcpiHost>(
   var distinct: [UInt64: [CPUIdleRange]] = [:]
   var stateCount = 0
   for cpu in 0..<processorUIDs.count {
-    guard let node = nodes[cpu] else { return .failure(.processors) }
+    let node = nodes[cpu]
     table.removeAll(keepingCapacity: true)
     if let failure = readProcessor(
       &acpi, node, platform: platform, containers: &containers, into: &table)

@@ -644,8 +644,32 @@ do {
   var revocations = [UInt8](repeating: 0, count: 20)
   revocations.replaceSubrange(0..<7, with: [0x54, 0x52, 0x56, 0x31, 26, 11, 1])
   let driver = Array("drivers/nvme".utf8)
-  let manifestBytes = [UInt8](repeating: 0x33, count: trainManifestBytes)
-  let manifestSignature = signer.sign(manifest: manifestBytes)!
+  // A train signed as the release signs one: against a change log that
+  // records it (§33.6), here ten years of weekly trains.
+  let released = trains(520)
+  let some = SHA256.hash(UnsafeRawBufferPointer(start: nil, count: 0))
+  let described = TrainManifest(
+    window: released.suffix(52).withUnsafeBufferPointer { TrainWindow(history: $0)! }, slot: .b,
+    kernelChanged: true, firmwareChanged: false, tarbootChanged: false, securityVersion: 3,
+    bootSetSize: 1, bootSetDigest: some, bootSetSignatureSize: 1, bootSetSignatureDigest: some,
+    kernelDigest: some, systemCallTable: some, baseRoot: .zero, targetRoot: some,
+    deltaSize: UInt64(systemDeltaHeaderBytes),
+    deltaDigest: some)!
+  var manifestBytes = [UInt8](repeating: 0, count: trainManifestBytes)
+  precondition(manifestBytes.withUnsafeMutableBytes { described.encode(into: $0) })
+  var log = "# Changes\n\n"
+  for train in released {
+    log += "## \(train.year).\(train.month).\(train.week)\n\n"
+    for raw in 0..<UInt8(ChangeLogHeading.count) {
+      log += "**\(ChangeLogHeading(rawValue: raw)!.name):** a change of this train.\n\n"
+    }
+  }
+  let changes = Array(log.utf8)
+  var manifestSignature: [UInt8] = []
+  measure("train signing against a change log of 520 trains", units: 1, unit: "train") {
+    manifestSignature = signer.sign(manifest: manifestBytes, changes: changes).signature!
+    return UInt64(manifestSignature.count)
+  }
   let work = UnsafeMutableRawBufferPointer.allocate(
     byteCount: platformTrainAuthorityWorkBytes(signatureBytes: manifestSignature.count),
     alignment: 8)

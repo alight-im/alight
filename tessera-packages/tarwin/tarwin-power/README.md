@@ -89,9 +89,7 @@ neither is left out of the model, so time at its frequency is unmodelled
 (PW-073). Malformed tables refuse the read with a
 `DeviceTreeOperatingPointFailure` (PW-074). For the scheduler,
 `firmwareCapacity` gives each CPU's capacity evidence and
-`deviceTreeSchedulerPowerStates` its firmware power states (PW-075). ACPI
-machines have no decoder for `_CPC` or `_PSS` yet: there the model is still
-filled by the board. Run
+`deviceTreeSchedulerPowerStates` its firmware power states (PW-075). Run
 `swift test --filter DeviceTreeOperatingPointTests` (encoded trees checked
 against `CPUEnergyModelSet`, tarwin-sched's dynamic-power formula and its
 capacity and frequency model builders, and the read measured on 16 and 4,096
@@ -141,9 +139,23 @@ processor object refuses the read with an `AcpiIdleFailure` (PW-067).
 `acpiThermalZones` hands every `ThermalZone` object to the board with its
 `_CRT`, `_HOT`, `_PSV` and `_AC0`…`_AC9` trips and its `_TZP` period, and
 `acpiThermalTemperature` evaluates a zone's `_TMP` for `ThermalZones.record`
-(PW-068). The board's part stays what only it knows: telling the firmware
-through `_OSC` that the OS takes `_LPI` before the read, the CPUID leaf, and
-whether the local timer keeps counting. Unlike the devicetree decoders these
+(PW-068). `acpiPerformanceStates` reads the CPU energy model there: each
+processor's `_PSS` (megahertz and milliwatts as hertz and microwatts,
+ascending in frequency, a state without stated power left out of the model)
+into the `energyPoints` and `energyRanges` that `CPUEnergyModelSet` takes,
+with one `AcpiCPUPerformance` per kernel CPU carrying its `_PCT` control and
+status registers, its `_PSD` domain and coordination type, and its `_CPC`
+(revisions 1 to 3) as `AcpiCollaborativeControl`, whose entries are numbers
+or the registers the port reads (PW-076 to PW-078). `acpiPerformanceLimit`
+evaluates a processor's `_PPC` to the highest frequency firmware allows now,
+`acpiSchedulerPowerStates` gives the scheduler's firmware power states and
+`AcpiCollaborativeControl.firmwareCapacity` its CPPC capacity evidence.
+Malformed objects refuse the read with an `AcpiPerformanceFailure` (PW-079).
+A processor with `_CPC` alone has no energy model: CPPC states no power.
+The board's part stays what only it knows: what a register's address means
+on its processor (a model-specific register, a platform channel), telling
+the firmware through `_OSC` that the OS takes `_LPI` before the read, the
+CPUID leaf, and whether the local timer keeps counting. Unlike the devicetree decoders these
 allocate, as the AML interpreter under them does; they run at boot and on a
 thermal poll, never on the idle path. Run
 `swift test --filter TarwinPowerACPITests` (definition blocks compiled by

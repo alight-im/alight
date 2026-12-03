@@ -159,4 +159,68 @@ public struct PCICommon {
     }
     return service(idx, queues[idx])
   }
+
+  // MARK: Stopped state (VM-046)
+
+  func encodeState(into out: inout StateWriter) {
+    out.put(UInt64(devicePage), 4)
+    out.put(UInt64(driverPage), 4)
+    out.put(requested, 8)
+    out.put(UInt64(select), 2)
+    out.put(UInt64(configVector), 2)
+    out.put(UInt64(generation), 1)
+    out.put(transport.accepted, 8)
+    out.put(transport.status, 1)
+    out.put(UInt64(queues.count), 2)
+    for queue in queues {
+      out.put(UInt64(queue.size), 2)
+      out.put(UInt64(queue.vector), 2)
+      out.put(queue.enabled)
+      out.put(queue.descriptor, 8)
+      out.put(queue.driver, 8)
+      out.put(queue.device, 8)
+    }
+  }
+
+  /// The transport a record describes, built over this one's construction.
+  /// Nil unless a driver could have brought this transport to that state.
+  func decodedState(from input: inout StateReader, ram: GuestAperture) -> PCICommon? {
+    var next = self
+    next.devicePage = UInt32(input.take(4))
+    next.driverPage = UInt32(input.take(4))
+    next.requested = input.take(8)
+    next.select = UInt16(input.take(2))
+    next.configVector = UInt16(input.take(2))
+    next.generation = UInt8(input.take(1))
+    next.transport.accepted = input.take(8)
+    next.transport.status = input.take(1)
+    guard Int(input.take(2)) == sizes.count, !input.failed else { return nil }
+    let status = next.transport.status
+    let accepted = next.transport.accepted
+    // The status values `writeStatus` can reach, with or without FAILED.
+    guard [0, 1, 3, 11, 15].contains(status & 0x7f), status & 0x70 == 0,
+      accepted & ~next.transport.offered == 0,
+      status & 8 == 0 ? accepted == 0 : accepted == next.requested && accepted & (1 << 32) != 0,
+      status & 0x7f != 0 || (next.requested == 0 && status == 0),
+      next.configVector == .max || next.configVector < vectors
+    else { return nil }
+    for index in sizes.indices {
+      var queue = SplitQueueLayout(size: UInt16(input.take(2)))
+      queue.vector = UInt16(input.take(2))
+      queue.enabled = input.flag()
+      queue.descriptor = input.take(8)
+      queue.driver = input.take(8)
+      queue.device = input.take(8)
+      guard !input.failed, queue.size != 0, queue.size.nonzeroBitCount == 1,
+        queue.size <= sizes[index], queue.vector == .max || queue.vector < vectors
+      else { return nil }
+      if queue.enabled {
+        guard status & 8 != 0, queue.valid(in: ram, eventIndex: accepted & (1 << 29) != 0) else {
+          return nil
+        }
+      }
+      next.queues[index] = queue
+    }
+    return next
+  }
 }

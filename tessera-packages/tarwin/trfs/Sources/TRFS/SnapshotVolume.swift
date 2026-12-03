@@ -520,8 +520,47 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     _ tree: TrfsSnapshot, _ directory: UInt64,
     _ body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer) -> Bool
   ) -> Bool? {
+    forEachIndexed(tree, directory, from: 0) { child, kind, name, _ in body(child, kind, name) }
+  }
+
+  /// Enumerate one directory from a cursor, so a listing that is read in
+  /// several calls costs each call only the entries it returns. Cursor 0
+  /// starts the directory; `body` receives with every entry the cursor that
+  /// resumes after it, or 0 when no entry can follow. In an indexed snapshot
+  /// the cursor is a position in the directory's key order and resuming is
+  /// one index descent; a snapshot answered from the record chain has no
+  /// such order and the cursor counts entries, so resuming walks past them.
+  /// Results and `body`'s obligations are those of `forEachEntry(of:in:body:)`.
+  public func forEachEntry(
+    of directory: UInt64, in root: TrfsSnapshot, from cursor: UInt64,
+    body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer, UInt64) -> Bool
+  ) -> Bool? {
+    guard inode(directory, root)?.0 == .directory, let mode = mode(root) else { return nil }
+    if case .tree(let tree) = mode { return forEachIndexed(tree, directory, from: cursor, body) }
+    var ordinal: UInt64 = 0
+    return forEachEntry(of: directory, in: root) { child, kind, name in
+      ordinal += 1
+      if ordinal <= cursor { return true }
+      return body(child, kind, name, ordinal)
+    }
+  }
+
+  /// The directory that holds the directory `id`, or nil when `id` is the
+  /// root, is not a directory, or the snapshot is answered from the record
+  /// chain, which does not store it.
+  public func parent(ofDirectory id: UInt64, in root: TrfsSnapshot) -> UInt64? {
+    guard let hit = inodeHit(id, root), hit.subtype == TrfsNodeKind.directory.rawValue,
+      hit.parent != 0
+    else { return nil }
+    return hit.parent
+  }
+
+  private func forEachIndexed(
+    _ tree: TrfsSnapshot, _ directory: UInt64, from cursor: UInt64,
+    _ body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer, UInt64) -> Bool
+  ) -> Bool? {
     let end = TrfsIndexKey(directory, 2, 0)
-    var from = TrfsIndexKey(directory, 1, 0)
+    var from = TrfsIndexKey(directory, 1, cursor)
     while true {
       var o: Int
       switch indexCeil(tree, from, before: end) {
@@ -543,7 +582,8 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
               proceed = false
               return
             }
-            proceed = body(child, kind, UnsafeRawBufferPointer(start: base, count: count))
+            proceed = body(
+              child, kind, UnsafeRawBufferPointer(start: base, count: count), key.key &+ 1)
           }
           if !proceed { return false }
           guard p.word(0) == Self.indexMagic, page[8] == 0, o + 32 <= 32 + indexUsed,

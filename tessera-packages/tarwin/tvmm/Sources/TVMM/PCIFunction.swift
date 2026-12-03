@@ -21,6 +21,13 @@ public protocol VirtioPCIBackend: AnyObject {
   /// mutating access. Backends that gate optional virtqueues on negotiated
   /// features snapshot them here rather than reentering `common` during pin.
   func transportStateDidChange()
+  /// The device model's own stopped state (its queues' positions and
+  /// whatever else a guest could observe), or nil when the model cannot be
+  /// snapshotted. Called with every vCPU stopped and no request in flight.
+  func stoppedState() -> [UInt8]?
+  /// Install such a state into a model no guest has touched, pinning the
+  /// queues `queues` has enabled. False leaves the model as `reset` does.
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool
 }
 
 extension VirtioPCIBackend {
@@ -29,6 +36,8 @@ extension VirtioPCIBackend {
     false
   }
   public func transportStateDidChange() {}
+  public func stoppedState() -> [UInt8]? { nil }
+  public func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool { false }
 }
 
 /// One virtio shared-memory region published by a PCI shared-memory capability.
@@ -340,5 +349,79 @@ public final class VirtioPCIFunction {
         || msix.writeTable(offset: at - table + 4, value: UInt32(value >> 32), inject: inject)
     }
     return false
+  }
+
+  // MARK: Stopped state (VM-046)
+
+  /// The configuration-space bytes a guest can change, besides the command
+  /// register, the BAR and the MSI-X control word, which are held decoded.
+  private static let guestBytes: [Int] = [0x3c, 0x88] + Array(0x8c..<0x94) + Array(0xa6...0xb1)
+
+  func modelState() -> [UInt8]? { backend.stoppedState() }
+
+  func encodeTransport(into out: inout StateWriter) {
+    out.put(UInt64(command), 2)
+    out.put(UInt64(base), 4)
+    out.put(UInt64(isr), 1)
+    for at in Self.guestBytes { out.put(UInt64(config[at]), 1) }
+    msix.encodeState(into: &out)
+    common.encodeState(into: &out)
+  }
+
+  func decodeTransport(from input: inout StateReader) -> Bool {
+    let nextCommand = UInt16(input.take(2))
+    let nextBase = UInt32(input.take(4))
+    let nextIsr = UInt8(input.take(1))
+    var nextConfig = config
+    for at in Self.guestBytes { nextConfig[at] = UInt8(input.take(1)) }
+    let enabled = input.flag()
+    let masked = input.flag()
+    guard Int(input.take(2)) == msix.count, !input.failed else { return false }
+    var entries: [(address: UInt64, data: UInt32, masked: Bool, pending: Bool)] = []
+    for _ in 0..<msix.count {
+      entries.append((input.take(8), UInt32(input.take(4)), input.flag(), input.flag()))
+    }
+    let single = nextConfig[0xa6]
+    guard nextCommand & ~0x406 == 0, nextBase & (barSize - 1) == 0, nextIsr <= 3,
+      single & 0x7e == 0, single & 0x80 != 0, nextConfig[0xa8] & 3 == 0,
+      !(enabled && single & 1 != 0),
+      let nextCommon = common.decodedState(from: &input, ram: backend.ram)
+    else { return false }
+    var nextMsix = msix
+    guard nextMsix.restore(enabled: enabled, functionMasked: masked, entries: entries) else {
+      return false
+    }
+    command = nextCommand
+    base = nextBase
+    isr = nextIsr
+    config = nextConfig
+    put(4, 2, UInt32(nextCommand))
+    put(16, 4, nextBase)
+    put(0x9a, 2, UInt32(msix.count - 1) | (enabled ? 0x8000 : 0) | (masked ? 0x4000 : 0))
+    msix = nextMsix
+    common = nextCommon
+    return true
+  }
+
+  /// What `decodeTransport` replaces, as it stands.
+  typealias TransportState = (
+    command: UInt16, base: UInt32, isr: UInt8, config: [UInt8], msix: GuestMSIX, common: PCICommon
+  )
+  var transportState: TransportState { (command, base, isr, config, msix, common) }
+
+  func restoreModel(_ bytes: [UInt8]) -> Bool {
+    guard backend.restoreStoppedState(bytes, queues: common.queues) else { return false }
+    backend.transportStateDidChange()
+    updateLine()
+    return true
+  }
+
+  /// A refused record leaves nothing of itself: the device model is
+  /// reset and the function is as it was before the record, `before`.
+  func abandonRestore(to before: TransportState) {
+    (command, base, isr, config, msix, common) = before
+    _ = backend.reset()
+    backend.transportStateDidChange()
+    updateLine()
   }
 }

@@ -18,6 +18,11 @@ public enum TvmmRegisterSet {
   /// x64 only, 24 words: control registers, EFER, descriptor tables and
   /// segments (`TvmmX64SystemState`).
   public static let system: UInt64 = 3
+  /// x64 complete-context sets of a settled vCPU (HV-028): extended
+  /// processor state, the in-kernel local APIC, and the XSAVE image.
+  public static let extended: UInt64 = 4
+  public static let interruptController: UInt64 = 5
+  public static let vector: UInt64 = 6
 }
 
 /// The §23.3 `VirtualCpu` calls for one process. Every method is one system
@@ -298,6 +303,64 @@ public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
 
   /// Make a running or about-to-run vCPU return a canceled exit.
   public func requestExit() -> Bool { port.requestExit(cpu: handle) }
+
+  // MARK: Stopped state (VM-046)
+
+  /// The x64 register sets of a stopped vCPU's complete context, in the
+  /// order a restore writes them: the mode before the registers it gives
+  /// meaning to, and the pending event and activity last.
+  private static let contextSets: [(set: UInt64, words: Int)] = [
+    (TvmmRegisterSet.system, 24), (TvmmRegisterSet.integer, 16), (TvmmRegisterSet.program, 2),
+    (TvmmRegisterSet.interruptController, 36), (TvmmRegisterSet.vector, 512),
+    (TvmmRegisterSet.extended, 24),
+  ]
+
+  /// The vCPU's complete context, on the thread that owns it, once it is
+  /// settled: its last `run` returned canceled, or it has never run. Nil
+  /// when the kernel refuses a set (the vCPU still owes an exit its
+  /// completion) and on architectures without the context sets.
+  public func stoppedState() -> [UInt8]? {
+    guard architecture == .x64, flushBank() else { return nil }
+    var out = StateWriter()
+    out.put(1, 1)
+    out.put(started)
+    for (set, count) in Self.contextSets {
+      var words = [UInt64](repeating: 0, count: count)
+      let ok = words.withUnsafeMutableBufferPointer {
+        port.registers(cpu: handle, set: set, into: $0)
+      }
+      guard ok else { return nil }
+      for word in words { out.put(word, 8) }
+    }
+    return out.bytes
+  }
+
+  /// Install a context `stoppedState` produced into this vCPU, which has
+  /// not run, on the thread that owns it. False when the record is not
+  /// whole or the kernel refuses part of it; the vCPU then does not run
+  /// (`run` returns nil) until a record is installed.
+  public func restoreStoppedState(_ bytes: [UInt8]) -> Bool {
+    guard architecture == .x64 else { return false }
+    // Until a whole record is installed the vCPU is powered off here:
+    // `run` enters nothing.
+    bank = nil
+    bankDirty = false
+    started = false
+    var input = StateReader(bytes)
+    guard input.take(1) == 1 else { return false }
+    let wasStarted = input.flag()
+    var sets: [[UInt64]] = []
+    for (_, count) in Self.contextSets { sets.append((0..<count).map { _ in input.take(8) }) }
+    guard input.finished else { return false }
+    for (index, (set, _)) in Self.contextSets.enumerated() {
+      let ok = sets[index].withUnsafeBufferPointer {
+        port.setRegisters(cpu: handle, set: set, from: $0)
+      }
+      guard ok else { return false }
+    }
+    started = wasStarted
+    return true
+  }
 }
 
 /// Why one vCPU's loop ended.

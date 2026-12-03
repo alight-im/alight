@@ -1,5 +1,6 @@
 #if os(Linux) && arch(x86_64)
 import Foundation
+import Glibc
 import TVMM
 import TVMMHost
 
@@ -16,6 +17,17 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
   if spec.network != .none {
     note("the KVM backend has no network device yet: the guest runs without one")
   }
+  var snapshots: SnapshotService?
+  if let directory = spec.snapshots {
+    guard let service = SnapshotService(directory: directory, note: note) else {
+      note("--snapshots: \(directory.path) is not a directory tvmm can use")
+      return 2
+    }
+    snapshots = service
+  }
+  let restore = spec.restore.flatMap { identifier in
+    snapshots.map { HostMachineRestore(volume: $0.volume, identifier: identifier) }
+  }
   let result: Result<TvmmMachineEnd, LinuxGuestError>
   if let bootSet = spec.bootSet {
     var configuration = TarwinGuestConfiguration(
@@ -24,9 +36,11 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     configuration.cpus = spec.vcpus
     configuration.disks = spec.volumes.map(\.path)
     configuration.consoleInput = 0
+    configuration.control = snapshots?.control
+    configuration.restore = restore
     result = TarwinGuest.run(configuration)
   } else {
-    result = try runLinux(spec, kernel: kernel)
+    result = try runLinux(spec, kernel: kernel, control: snapshots?.control, restore: restore)
   }
   switch result {
   case .success(.shutdown), .success(.reset), .success(.stopped):
@@ -40,9 +54,75 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
   }
 }
 
-private func runLinux(_ spec: RunSpec, kernel: URL) throws -> Result<
-  TvmmMachineEnd, LinuxGuestError
-> {
+/// Snapshots on request (§24.4): a thread that waits for SIGUSR2 and has
+/// the running machine take one each time. The signal is blocked in the
+/// calling thread, and so in every thread made after, before the machine
+/// exists; only this thread ever receives it.
+private final class SnapshotService: @unchecked Sendable {
+  let control = HostMachineControl()
+  let volume: LinuxSnapshotDirectory
+  private var waiter: HostThread?
+
+  init?(directory: URL, note: @escaping (String) -> Void) {
+    guard let volume = LinuxSnapshotDirectory(path: directory.path) else { return nil }
+    self.volume = volume
+    var signals = sigset_t()
+    sigemptyset(&signals)
+    sigaddset(&signals, SIGUSR2)
+    guard pthread_sigmask(SIG_BLOCK, &signals, nil) == 0 else { return nil }
+    // One past the highest snapshot the directory holds, read once.
+    var next: UInt64 = 1
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] {
+      let parts = name.split(separator: ".")
+      if parts.count == 2, let identifier = UInt64(parts[0], radix: 16), identifier < .max {
+        next = max(next, identifier + 1)
+      }
+    }
+    let (control, first) = (self.control, next)
+    final class Box: @unchecked Sendable {
+      let volume: LinuxSnapshotDirectory
+      let note: (String) -> Void
+      init(_ volume: LinuxSnapshotDirectory, _ note: @escaping (String) -> Void) {
+        self.volume = volume
+        self.note = note
+      }
+    }
+    let box = Box(volume, note)
+    waiter = HostThread {
+      var signals = sigset_t()
+      sigemptyset(&signals)
+      sigaddset(&signals, SIGUSR2)
+      var next = first
+      var last: UInt64 = 0
+      var cloning = true
+      while true {
+        var received: Int32 = 0
+        guard sigwait(&signals, &received) == 0 else { continue }
+        var taken = control.snapshot(
+          identifier: next, parent: cloning ? last : 0, to: box.volume)
+        if case .failure(.volume) = taken, cloning, last != 0 {
+          // A file system without clones: every snapshot is a full one.
+          cloning = false
+          taken = control.snapshot(identifier: next, to: box.volume)
+        }
+        switch taken {
+        case .success(let manifest):
+          box.note("snapshot \(manifest.identifier) taken")
+          last = manifest.identifier
+          next += 1
+        case .failure(let error):
+          box.note("snapshot \(next) not taken: \(error)")
+          last = 0
+        }
+      }
+    }
+    guard waiter != nil else { return nil }
+  }
+}
+
+private func runLinux(
+  _ spec: RunSpec, kernel: URL, control: HostMachineControl?, restore: HostMachineRestore?
+) throws -> Result<TvmmMachineEnd, LinuxGuestError> {
   var configuration = LinuxGuestConfiguration(
     kernel: [UInt8](try Data(contentsOf: kernel)), memoryBytes: spec.memoryMiB << 20)
   if let initrd = spec.initialRamdisk {
@@ -52,6 +132,8 @@ private func runLinux(_ spec: RunSpec, kernel: URL) throws -> Result<
   configuration.cpus = spec.vcpus
   configuration.disks = spec.volumes.map(\.path)
   configuration.consoleInput = 0
+  configuration.control = control
+  configuration.restore = restore
   return LinuxGuest.run(configuration)
 }
 #endif

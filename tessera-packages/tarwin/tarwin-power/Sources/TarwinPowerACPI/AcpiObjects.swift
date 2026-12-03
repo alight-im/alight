@@ -86,12 +86,49 @@ extension AcpiInterpreter {
   }
 }
 
+private let processorDevice = acpiName("ACPI0007")
+
+extension AcpiInterpreter {
+  /// The namespace node of each kernel CPU, in the order of `uids` (each
+  /// CPU's ACPI processor UID from the MADT): the one `Processor` object, or
+  /// device whose `_HID` is `ACPI0007`, whose own `_UID` is that integer.
+  /// Nil when a UID is named twice or a CPU has no such object or two. The
+  /// namespace is walked once.
+  mutating func processorNodes(_ uids: [UInt64]) -> [AcpiNodeID]? {
+    var cpuOfUID: [UInt64: Int] = [:]
+    cpuOfUID.reserveCapacity(uids.count)
+    for (cpu, uid) in uids.enumerated() {
+      guard cpuOfUID.updateValue(cpu, forKey: uid) == nil else { return nil }
+    }
+    var nodes = [AcpiNodeID?](repeating: nil, count: uids.count)
+    let candidates = namespaceObjects { $0 == .processor || $0 == .device }
+    for candidate in candidates {
+      guard case .value(.integer(let uid)) = ownValue(candidate, acpiName("_UID")),
+        let cpu = cpuOfUID[uid]
+      else { continue }
+      if kind(of: candidate) == .device {
+        guard hardwareIdentifier(of: candidate, is: processorDevice) else { continue }
+      }
+      guard nodes[cpu] == nil else { return nil }
+      nodes[cpu] = candidate
+    }
+    var found: [AcpiNodeID] = []
+    found.reserveCapacity(uids.count)
+    for node in nodes {
+      guard let node else { return nil }
+      found.append(node)
+    }
+    return found
+  }
+}
+
 /// A Generic Register Descriptor (ACPI 6.5 §6.4.3.7) as `_CST` and `_LPI`
 /// carry it in a Buffer.
 struct AcpiRegister: Equatable {
   let space: UInt8
   let bitWidth: UInt8
   let bitOffset: UInt8
+  let accessSize: UInt8
   let address: UInt64
 
   static let systemIO: UInt8 = 1
@@ -103,6 +140,7 @@ struct AcpiRegister: Equatable {
     space = bytes[3]
     bitWidth = bytes[4]
     bitOffset = bytes[5]
+    accessSize = bytes[6]
     var address: UInt64 = 0
     for index in 0..<8 { address |= UInt64(bytes[7 + index]) << (8 * UInt64(index)) }
     self.address = address

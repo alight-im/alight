@@ -19,6 +19,9 @@ public struct LinuxGuestConfiguration {
   public var consoleInput: Int32?
   /// The embedder's hold on the running machine, if it wants one.
   public var control: HostMachineControl?
+  /// Start from this snapshot of a machine of the same configuration
+  /// instead of booting the kernel (§24.4).
+  public var restore: HostMachineRestore?
 
   public init(kernel: [UInt8], memoryBytes: UInt64) {
     self.kernel = kernel
@@ -37,6 +40,8 @@ public enum LinuxGuestError: Error, Equatable, Sendable {
   /// The kernel, initrd and command line do not fit the guest's memory.
   case layout
   case host
+  /// The snapshot the machine was to start from could not be restored.
+  case snapshot(TvmmSnapshotError)
 }
 
 public enum LinuxGuest {
@@ -63,6 +68,7 @@ public enum LinuxGuest {
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
     machine.control = configuration.control
+    machine.restore = configuration.restore
     return HostMachine.run(machine, gate: gate) { parts in
       // Firmware description and the boot image.
       let ecam = HostMachine.ecam

@@ -6,6 +6,7 @@ import KCore
 import TarwinFirmware
 import TarwinPower
 import TarwinPowerACPI
+import TarwinSched
 
 public struct ProfileHost: AcpiHost {
   public let hook: @convention(c) (UInt32, UInt64, UInt64) -> UInt64
@@ -38,7 +39,12 @@ public func acpiProfile(
   _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int, _ uids: UnsafePointer<UInt64>,
   _ cpus: Int, _ substates: UInt32, _ states: UnsafeMutablePointer<CPUIdleState>,
   _ stateCount: Int, _ ranges: UnsafeMutablePointer<CPUIdleRange>,
-  _ trips: UnsafeMutablePointer<ThermalTrip>, _ tripCount: Int
+  _ trips: UnsafeMutablePointer<ThermalTrip>, _ tripCount: Int,
+  _ performance: UnsafeMutablePointer<AcpiPerformanceState>, _ performanceCount: Int,
+  _ performanceCPUs: UnsafeMutablePointer<AcpiCPUPerformance>,
+  _ energy: UnsafeMutablePointer<CPUEnergyPoint>, _ energyCount: Int,
+  _ energyRanges: UnsafeMutablePointer<CPUEnergyRange>,
+  _ powerStates: UnsafeMutablePointer<CPUFirmwarePowerState>
 ) -> Int {
   var acpi = AcpiInterpreter(host: host)
   guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
@@ -67,5 +73,27 @@ public func acpiProfile(
   }
   if case .success(let count) = zones { total += count }
   if let last, let reading = acpiThermalTemperature(&acpi, zone: last) { total += reading }
+  let performanceStates = UnsafeMutableBufferPointer(start: performance, count: performanceCount)
+  if case .success(let tables) = acpiPerformanceStates(
+    &acpi, processorUIDs: Array(UnsafeBufferPointer(start: uids, count: cpus)), states: performanceStates,
+    cpus: UnsafeMutableBufferPointer(start: performanceCPUs, count: cpus),
+    energyPoints: UnsafeMutableBufferPointer(start: energy, count: energyCount),
+    energyRanges: UnsafeMutableBufferPointer(start: energyRanges, count: cpus))
+  {
+    total += tables.stateCount + tables.energyPointCount
+    for cpu in 0..<tables.cpuCount {
+      if let limit = acpiPerformanceLimit(
+        &acpi, cpu: performanceCPUs[cpu], states: UnsafeBufferPointer(performanceStates))
+      {
+        total &+= Int(truncatingIfNeeded: limit)
+      }
+      if performanceCPUs[cpu].collaborative?.firmwareCapacity != nil { total += 1 }
+      let range = energyRanges[cpu]
+      total +=
+        acpiSchedulerPowerStates(
+          UnsafeBufferPointer(start: energy + range.start, count: range.count),
+          into: UnsafeMutableBufferPointer(start: powerStates, count: energyCount)) ?? 0
+    }
+  }
   return total
 }
