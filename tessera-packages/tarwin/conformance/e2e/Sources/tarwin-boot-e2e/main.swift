@@ -8,6 +8,7 @@ import Foundation
 //   tarwin-boot-e2e tarboot <architecture> <configuration> <build outcome> <console capture|-> <kernel stage> [<ledger>] [--record]
 //   tarwin-boot-e2e tarboot-state <console capture>
 //   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
+//   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic> <kernel stage> <previous panic word> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
 //   tarwin-boot-e2e counter <monitor socket>
 //   tarwin-boot-e2e end-machine <monitor socket>
@@ -19,9 +20,11 @@ import Foundation
 // signed kernel entry, which `run.sh` establishes. `tarboot` evaluates a boot
 // through one of tarboot's own images from its console and the stage the
 // kernel published (`kernel-stage` reads that out of the running machine);
-// `staged-kernel` a composed kernel entered directly. A kernel stage is
-// `none`, `physical`, `virtual`, `established`, `memory`, `scheduled` or the published word in
-// hexadecimal. All exit 0 when they agree (or the boot was recorded
+// `staged-kernel` a composed kernel entered directly, and `kernel-probe` one
+// of its conformance variants (the previous panic word is the hexadecimal
+// word the kernel published for the panic record it found, or `unreadable`).
+// A kernel stage is `none`, `physical`, `virtual`, `established`, `memory`,
+// `scheduled`, `preempted` or the published word in hexadecimal. All exit 0 when they agree (or the boot was recorded
 // with `--record`), 1 when they differ and 2 when it could not run.
 
 func fail(_ message: String) -> Never {
@@ -129,6 +132,7 @@ func stageArgument(_ text: String) -> KernelStage?? {
   case "established": return .established
   case "memory": return .memory
   case "scheduled": return .scheduled
+  case "preempted": return .preempted
   default:
     guard let word = UInt64(text, radix: 16), let stage = KernelStage(word: word) else { return nil }
     return stage
@@ -192,6 +196,30 @@ func stagedKernel(_ arguments: [String]) -> Never {
   print(key.architecture.rawValue + " " + key.configuration + ": " + describe(result))
   guard positional.count == 6 else { exit(0) }
   settle(result, for: key, ledger: positional[5], record: record)
+}
+
+func kernelProbe(_ arguments: [String]) -> Never {
+  let (positional, record) = split(arguments)
+  guard positional.count == 7 || positional.count == 8,
+    let architecture = Architecture(rawValue: positional[0]),
+    let build = BuildOutcome(rawValue: positional[2]),
+    let probe = KernelProbe(rawValue: positional[3]), let stage = stageArgument(positional[4]),
+    positional[5] == "unreadable" || UInt64(positional[5], radix: 16) != nil,
+    let exceptions = Int(positional[6]), exceptions >= 0
+  else {
+    fail(
+      "usage: kernel-probe <aarch64|x64|rv64> <configuration> <"
+        + BuildOutcome.allCases.map(\.rawValue).joined(separator: "|") + "> <"
+        + KernelProbe.allCases.map(\.rawValue).joined(separator: "|")
+        + "> <kernel stage> <previous panic word|unreadable> <exceptions> [<ledger>] [--record]")
+  }
+  let key = BoundaryLedger.Key(architecture: architecture, configuration: positional[1])
+  let result = kernelProbeResult(
+    build: build, probe: probe, stage: stage, previousPanic: UInt64(positional[5], radix: 16),
+    exceptions: exceptions)
+  print(key.architecture.rawValue + " " + key.configuration + ": " + describe(result))
+  guard positional.count == 8 else { exit(0) }
+  settle(result, for: key, ledger: positional[7], record: record)
 }
 
 /// Reading a console capture is one pass over its bytes: the time per byte
@@ -279,9 +307,10 @@ case "kernel-entry": kernelEntry(Array(arguments.dropFirst()))
 case "tarboot": tarboot(Array(arguments.dropFirst()))
 case "tarboot-state": tarbootState(Array(arguments.dropFirst()))
 case "staged-kernel": stagedKernel(Array(arguments.dropFirst()))
+case "kernel-probe": kernelProbe(Array(arguments.dropFirst()))
 case "kernel-stage": kernelStage(Array(arguments.dropFirst()))
 case "counter": programCounter(Array(arguments.dropFirst()))
 case "end-machine": endMachine(Array(arguments.dropFirst()))
 case "benchmark": benchmark(Array(arguments.dropFirst()))
-default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|staged-kernel|kernel-stage|counter|end-machine|benchmark …")
+default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|staged-kernel|kernel-probe|kernel-stage|counter|end-machine|benchmark …")
 }

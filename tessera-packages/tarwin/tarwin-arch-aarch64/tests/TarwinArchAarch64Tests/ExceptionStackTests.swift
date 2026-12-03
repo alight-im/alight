@@ -38,7 +38,8 @@ import Testing
   #expect(valid.stackPhysical == stackPA..<stackPA + 2 * page)
   #expect(valid.stackTop == stackVA + 2 * page)
 
-  let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 7)
+  let wordCount = ArmPerCPUExceptionLayout.minimumSize / 8
+  let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
   defer { words.deallocate() }
   words.initialize(repeating: .max)
   let loop = ArmEntrySpeculationControl.branchLoop(iterations: 32)!
@@ -46,7 +47,10 @@ import Testing
   #expect(words[4] == 2 | 32 << 8)
   #expect(words[5] == 0)
   #expect(words[6] == 0)
-  let short = UnsafeMutableBufferPointer<UInt64>(start: words.baseAddress, count: 6)
+  // The kernel-GCS gate is clear and no exception shadow stack is named.
+  #expect(words[ArmPerCPUExceptionLayout.userGCS / 8] == 0)
+  #expect(words[ArmPerCPUExceptionLayout.exceptionShadowStack / 8] == 0)
+  let short = UnsafeMutableBufferPointer<UInt64>(start: words.baseAddress, count: wordCount - 1)
   #expect(!valid.initializeControlWords(short, speculation: .none))
   #expect(words[0] == valid.stackTop)
   #expect(words[1] == 0)

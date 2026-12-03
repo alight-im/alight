@@ -2,7 +2,7 @@ import KCore
 
 /// The exception-entry control words as one per-CPU variable (Tarwin §8.4).
 ///
-/// The entry assembly reads and writes these seven words at fixed offsets
+/// The entry assembly reads and writes these eight words at fixed offsets
 /// from TPIDR_EL1 (`TARWIN_PERCPU_*` in `TarwinArchAarch64Layout.h`, mirrored
 /// by `ArmPerCPUExceptionLayout`); the stored properties are in that order,
 /// so the type's layout is the assembly's. `ArmPerCPUSection` declares it
@@ -13,7 +13,9 @@ public struct ArmPerCPUControl {
   public var exceptionStackTop: UInt64
   /// Exception frames active on this CPU; owned by the entry assembly.
   public var exceptionNesting: UInt64
-  /// `ArmPerCPUExceptionLayout.userGCSActive` once user GCS execution is on.
+  /// `ArmPerCPUExceptionLayout.userGCSActive` once user GCS execution is on
+  /// and `kernelGCSActive` once this CPU's kernel runs on a guarded control
+  /// stack.
   public var userGCS: UInt64
   /// The value `armMTEExceptionControl` computed, zero until MTE is admitted.
   public var memoryTagging: UInt64
@@ -23,6 +25,9 @@ public struct ArmPerCPUControl {
   public var threadWork: UInt64
   /// Kernel stack top of the thread this CPU runs.
   public var threadStackTop: UInt64
+  /// Pointer of this CPU's exception shadow stack, written with
+  /// `kernelGCSActive` by `armEnterKernelShadowStack` and zero before.
+  public var exceptionShadowStack: UInt64
 
   @_semantics("tarwin.context.any")
   public init(
@@ -36,6 +41,7 @@ public struct ArmPerCPUControl {
     self.speculation = speculation.rawValue
     threadWork = 0
     self.threadStackTop = threadStackTop
+    exceptionShadowStack = 0
   }
 }
 

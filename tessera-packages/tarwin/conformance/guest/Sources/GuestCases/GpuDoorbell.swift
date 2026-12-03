@@ -8,6 +8,8 @@ import TvGpuGuest
 
 #if arch(arm64)
   import TarwinArchAarch64
+#elseif arch(riscv64)
+  import TarwinArchRv64
 #endif
 
 // `gpu.doorbell-revocation` (Tarwin.md sections 22.3 and 34.1): a write-only,
@@ -23,9 +25,19 @@ import TvGpuGuest
 // address space, and a client at user level that touches the page. The
 // kernel's exceptions are read from the kernel's own exception registers.
 //
-// Only aarch64 has a case: the image boots there at EL2. On the x64 and rv64
-// machines it boots at the kernel's level with nothing it can put beneath
-// itself, so the key gets no frame on them.
+// aarch64 and rv64 have a case. On aarch64 the image boots at EL2 and the
+// world is a kernel at EL1 and a client at EL0 under a stage-2 translation;
+// the device model's refusal reaches the kernel as a synchronous external
+// abort. On rv64 the image is in HS-mode, the world is a kernel in VS-mode
+// and a client in VU-mode under a G-stage translation, and the refusal
+// reaches the kernel as an access fault; the hart needs the hypervisor
+// extension, which the machine of the plan turns on (check-gpu-guest.sh).
+// On the x64 machine the image has nothing it can put beneath itself, so
+// the key gets no frame there.
+//
+// Each architecture supplies the same names below: the world's entry and
+// registers, the client's tables, the hosting machine's exits and the leaves
+// its port makes. The case itself is written once, after them.
 
 #if arch(arm64)
   @_silgen_name("guest_world_enter")
@@ -70,7 +82,7 @@ import TvGpuGuest
 
     init?() {
       let bytes = 6 * Int(pageBytes)
-      guard let memory = UnsafeMutableRawPointer.allocateZeroed(bytes) else { return nil }
+      guard let memory = allocateZeroed(bytes) else { return nil }
       words = memory.assumingMemoryBound(to: UInt64.self)
     }
     var root: UInt64 { UInt64(UInt(bitPattern: words)) }
@@ -98,15 +110,6 @@ import TvGpuGuest
       return true
     }
     mutating func leaf(_ address: UInt64) -> UInt64 { slot(address)?.pointee ?? 0 }
-  }
-
-  extension UnsafeMutableRawPointer {
-    fileprivate static func allocateZeroed(_ bytes: Int) -> UnsafeMutableRawPointer? {
-      let memory = UnsafeMutableRawBufferPointer.allocate(
-        byteCount: bytes, alignment: Int(pageBytes))
-      memory.initializeMemory(as: UInt8.self, repeating: 0)
-      return memory.baseAddress
-    }
   }
 
   /// The hosting machine: the stage-2 translation, the doorbell device model
@@ -193,6 +196,291 @@ import TvGpuGuest
     }
   }
 
+  extension Probe {
+    static func unmapped(_ address: UInt64) -> Probe {
+      .dataAbort(status: 0x07, address: address, store: true)
+    }
+    static func refusedStore(_ address: UInt64) -> Probe {
+      .dataAbort(status: 0x10, address: address, store: true)
+    }
+    static func refusedLoad(_ address: UInt64) -> Probe {
+      .dataAbort(status: 0x10, address: address, store: false)
+    }
+    static func notExecutable(_ address: UInt64) -> Probe {
+      .fetchAbort(status: 0x0f, address: address)
+    }
+    static func refusedFetch(_ address: UInt64) -> Probe {
+      .fetchAbort(status: 0x10, address: address)
+    }
+  }
+
+  private typealias WorldStageTwo = ArmStageTwo
+  private func worldPresent() -> Bool { true }
+  private func worldStageTwo(_ arena: UnsafeMutableBufferPointer<UInt64>) -> ArmStageTwo? {
+    unsafe ArmStageTwo(arena: arena, physicalBase: UInt64(UInt(bitPattern: arena.baseAddress)))
+  }
+  private func kernelCodeLeaf(_ page: UInt64) -> UInt64 {
+    page | 3 | 0x80 | 0x300 | 0x400 | (1 << 54)
+  }
+  private func clientCodeLeaf(_ page: UInt64) -> UInt64 {
+    armUserPage(page, write: false, execute: true, lpa2: false)
+  }
+  /// The leaf the port makes for a user mapping of device memory.
+  private func deviceLeaf(_ physical: UInt64, execute: Bool) -> UInt64 {
+    armUserPageCached(
+      physical, write: !execute, execute: execute, lpa2: false, cachePolicy: .device)
+  }
+  private func deviceLeafFacts(_ leaf: UInt64) -> DoorbellTranslationFacts {
+    DoorbellTranslationFacts(
+      writeWithoutRead: false,
+      uncached: armUserLeafMatchesCachePolicy(leaf, cachePolicy: .device),
+      neverExecutable: leaf & (3 << 53) == 3 << 53)
+  }
+  /// Turn the world's translations on; the answer is what `worldLeave` needs.
+  private func worldInstall(stageTwoRoot: UInt64, tablesRoot: UInt64, kernelPage: UInt64) -> UInt64 {
+    let control: [UInt64] = [
+      stageTwoRoot | (1 << 48), ArmStageTwo.vtcr, 0x8000_0001, tablesRoot,
+      28 | (3 << 12) | (2 << 14) | (1 << 23) | (2 << 32), armCacheMair, 0x30d0_0801, kernelPage,
+    ]
+    return control.withUnsafeBufferPointer { worldConfigure($0.baseAddress!) }
+  }
+  private func worldLeave(_ token: UInt64) { worldRestore(token, 0x30d0_0800) }
+#elseif arch(riscv64)
+  @_silgen_name("guest_world_enter")
+  private func worldEnter(_ registers: UnsafeMutablePointer<UInt64>)
+  @_silgen_name("guest_world_present") private func worldHypervisor() -> UInt64
+  @_silgen_name("guest_world_configure")
+  private func worldConfigure(_ words: UnsafePointer<UInt64>) -> UInt64
+  @_silgen_name("guest_world_restore") private func worldRestore(_ enables: UInt64)
+  @_silgen_name("guest_world_invalidate") private func worldInvalidate()
+  @_silgen_name("guest_world_kernel_exception")
+  private func worldKernelException(_ words: UnsafeMutablePointer<UInt64>)
+  @_silgen_name("guest_world_deliver")
+  private func worldDeliver(_ cause: UInt64, _ value: UInt64, _ pc: UInt64, _ level: UInt64)
+  @_silgen_name("guest_world_kernel_page") private func worldKernelPage() -> UInt64
+  @_silgen_name("guest_world_client_page") private func worldClientPage() -> UInt64
+
+  private let pageBytes: UInt64 = 4096
+  /// Where the device's doorbell page is in the world's physical address
+  /// space, and where the kernel maps it in the client.
+  private let doorbellPhysical: UInt64 = 0x3000_0000
+  private let doorbellAddress: UInt64 = 0x1_0000_0000
+  /// An executable alias of the same page that no kernel would make. It is
+  /// here to reach the device model with a fetch.
+  private let aliasAddress: UInt64 = 0x1_0200_0000
+
+  /// What the kernel saw a client routine end with.
+  private enum Probe: Equatable {
+    /// The routine reached its system call, which names it.
+    case completed(UInt64)
+    /// A trap the kernel took from the client: its cause and its address.
+    case fault(cause: UInt64, address: UInt64)
+    /// Anything else: the world did something the case has no account of.
+    case lost
+
+    // Page faults are the client's own translation refusing; access faults
+    // are what the hosting machine delivers when the device refuses.
+    static func unmapped(_ address: UInt64) -> Probe { .fault(cause: 15, address: address) }
+    static func refusedStore(_ address: UInt64) -> Probe { .fault(cause: 7, address: address) }
+    static func refusedLoad(_ address: UInt64) -> Probe { .fault(cause: 5, address: address) }
+    static func notExecutable(_ address: UInt64) -> Probe { .fault(cause: 12, address: address) }
+    static func refusedFetch(_ address: UInt64) -> Probe { .fault(cause: 1, address: address) }
+  }
+
+  /// The client's Sv39 tables: a root and the tables under it.
+  private struct ClientTables {
+    private static let pages = 10
+    let words: UnsafeMutablePointer<UInt64>
+    var used = 1
+
+    init?() {
+      guard let memory = allocateZeroed(Self.pages * Int(pageBytes)) else { return nil }
+      words = memory.assumingMemoryBound(to: UInt64.self)
+    }
+    var root: UInt64 { UInt64(UInt(bitPattern: words)) }
+    var bytes: UInt64 { UInt64(Self.pages) * pageBytes }
+
+    private mutating func slot(_ address: UInt64) -> UnsafeMutablePointer<UInt64>? {
+      guard address < 1 << 38, address % pageBytes == 0 else { return nil }
+      var table = 0
+      for level in [2, 1] {
+        let entry = words + table * 512 + Int((address >> (12 + 9 * UInt64(level))) & 511)
+        if entry.pointee == 0 {
+          guard used < Self.pages else { return nil }
+          entry.pointee = (((root + UInt64(used) * pageBytes) >> 12) << 10) | 1
+          used += 1
+        }
+        table = Int(((entry.pointee >> 10) << 12) - root) / Int(pageBytes)
+      }
+      return words + table * 512 + Int((address >> 12) & 511)
+    }
+    mutating func set(_ address: UInt64, _ leaf: UInt64) -> Bool {
+      guard leaf != 0, let entry = slot(address) else { return false }
+      entry.pointee = leaf
+      return true
+    }
+    mutating func clear(_ address: UInt64) -> Bool {
+      guard let entry = slot(address), entry.pointee != 0 else { return false }
+      entry.pointee = 0
+      return true
+    }
+    mutating func leaf(_ address: UInt64) -> UInt64 { slot(address)?.pointee ?? 0 }
+  }
+
+  /// The hosting machine: the G-stage translation, the doorbell device model
+  /// and the exits of the world it runs.
+  private struct Machine: ~Copyable {
+    var stageTwo: GuestRadixTables
+    var doorbell: TvGpuDoorbellPage
+    let kernelVectors: UInt64
+    /// Accesses the machine handed to the device model, by kind.
+    var stores = 0
+    var loads = 0
+    var fetches = 0
+
+    /// The scalar load or store the client was executing at `pc`, when it
+    /// is one whose address is `address`: its width and whether it stores.
+    /// The client's code page is mapped where it lies in the machine, so the
+    /// instruction is read in place.
+    private func access(pc: UInt64, address: UInt64, registers: UnsafePointer<UInt64>)
+      -> (bytes: Int, store: Bool)?
+    {
+      let page = worldClientPage()
+      guard pc % 4 == 0, pc >= page, pc - page <= pageBytes - 4,
+        let code = UnsafePointer<UInt32>(bitPattern: UInt(pc))
+      else { return nil }
+      let instruction = UInt64(code.pointee)
+      let store = instruction & 0x7f == 0x23
+      guard store || instruction & 0x7f == 0x03 else { return nil }
+      let kind = (instruction >> 12) & 7
+      guard kind < (store ? 4 : 7) else { return nil }
+      let field = store ? ((instruction >> 25) << 5) | ((instruction >> 7) & 31) : instruction >> 20
+      let displacement = field & 0x800 == 0 ? field : field | ~UInt64(0xfff)
+      let base = Int((instruction >> 15) & 31)
+      guard (base == 0 ? 0 : registers[base]) &+ displacement == address else { return nil }
+      return (1 << Int(kind & 3), store)
+    }
+
+    /// Run one client routine from user level until the kernel has an
+    /// outcome for it. `value` is what the routine stores, and what a load
+    /// would have to overwrite.
+    mutating func run(routine: UInt64, address: UInt64, value: inout UInt64) -> Probe {
+      let registers = UnsafeMutablePointer<UInt64>.allocate(capacity: 40)
+      registers.initialize(repeating: 0, count: 40)
+      defer { registers.deallocate() }
+      registers[10] = address
+      registers[11] = value
+      registers[32] = worldClientPage() + routine * 16
+      // A world that keeps trapping without an outcome is cut off.
+      for _ in 0..<64 {
+        worldEnter(registers)
+        let cause = registers[34]
+        let user = registers[33] == 0
+        if cause == 10 {
+          // The kernel reporting that it took a trap.
+          guard !user else { return .lost }
+          value = registers[11]
+          return kernelOutcome(routine: registers[17])
+        }
+        // A guest-page fault: the address the world's own translation
+        // produced has no G-stage backing.
+        let physical = (registers[36] << 2) | (registers[35] & 3)
+        guard physical >= doorbellPhysical, physical - doorbellPhysical < pageBytes
+        else { return .lost }
+        var deliver: UInt64 = 0
+        if cause == 21 || cause == 23 {
+          guard
+            let access = access(pc: registers[32], address: registers[35], registers: registers),
+            access.store == (cause == 23)
+          else { return .lost }
+          if access.store { stores += 1 } else { loads += 1 }
+          let outcome = doorbell.access(
+            access.store ? .store : .load, offset: physical - doorbellPhysical,
+            bytes: access.bytes)
+          if outcome == .edge {
+            registers[32] += 4
+            continue
+          }
+          // An access fault on the access, to the kernel.
+          deliver = access.store ? 7 : 5
+        } else if cause == 20 {
+          fetches += 1
+          guard doorbell.access(.fetch, offset: physical - doorbellPhysical, bytes: 4) != .edge
+          else { return .lost }
+          deliver = 1
+        } else {
+          return .lost
+        }
+        worldDeliver(deliver, registers[35], registers[32], user ? 0 : 1)
+        registers[32] = kernelVectors
+        registers[33] = 1
+      }
+      return .lost
+    }
+
+    private func kernelOutcome(routine: UInt64) -> Probe {
+      let words = UnsafeMutablePointer<UInt64>.allocate(capacity: 4)
+      defer { words.deallocate() }
+      worldKernelException(words)
+      // Only a trap from the client is an outcome.
+      guard words[3] & 0x100 == 0 else { return .lost }
+      switch words[0] {
+      case 8: return .completed(routine)
+      case 1, 5, 7, 12, 13, 15: return .fault(cause: words[0], address: words[1])
+      default: return .lost
+      }
+    }
+  }
+
+  private typealias WorldStageTwo = GuestRadixTables
+  private func worldPresent() -> Bool { worldHypervisor() != 0 }
+  private func worldStageTwo(_ arena: UnsafeMutableBufferPointer<UInt64>) -> GuestRadixTables? {
+    unsafe GuestRadixTables(
+      format: .sv48x4, arena: arena, physicalBase: UInt64(UInt(bitPattern: arena.baseAddress)))
+  }
+  private func kernelCodeLeaf(_ page: UInt64) -> UInt64 {
+    rvKernelPage(page, write: false, execute: true)
+  }
+  // The world's kernel publishes its leaves with the accessed and dirty bits
+  // set: it accounts no first access in this case.
+  private func clientCodeLeaf(_ page: UInt64) -> UInt64 {
+    rvUserPage(page, write: false, execute: true) | 0x40
+  }
+  /// The leaf the port makes for a user mapping of device memory.
+  private func deviceLeaf(_ physical: UInt64, execute: Bool) -> UInt64 {
+    let leaf = rvUserPageCached(
+      physical, write: !execute, execute: execute, cachePolicy: .device)
+    return leaf == 0 ? 0 : leaf | (execute ? 0x40 : 0xc0)
+  }
+  private func deviceLeafFacts(_ leaf: UInt64) -> DoorbellTranslationFacts {
+    // A leaf that admits stores admits loads: W without R is reserved.
+    DoorbellTranslationFacts(
+      writeWithoutRead: false,
+      uncached: rvUserLeafMatchesCachePolicy(leaf, cachePolicy: .device),
+      neverExecutable: leaf & 8 == 0)
+  }
+  /// Turn the world's translations on; the answer is what `worldLeave` needs.
+  /// The kernel takes the client's system calls and the page faults of its
+  /// own translation itself; everything else comes to the hosting machine.
+  private func worldInstall(stageTwoRoot: UInt64, tablesRoot: UInt64, kernelPage: UInt64) -> UInt64 {
+    let control: [UInt64] = [
+      (9 << 60) | (stageTwoRoot >> 12), (8 << 60) | (tablesRoot >> 12), kernelPage,
+      (1 << 8) | (1 << 12) | (1 << 13) | (1 << 15),
+    ]
+    return control.withUnsafeBufferPointer { worldConfigure($0.baseAddress!) }
+  }
+  private func worldLeave(_ token: UInt64) { worldRestore(token) }
+#endif
+
+#if arch(arm64) || arch(riscv64)
+  /// Zeroed memory at the alignment the largest table root of either
+  /// architecture needs.
+  private func allocateZeroed(_ bytes: Int) -> UnsafeMutableRawPointer? {
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 16384)
+    memory.initializeMemory(as: UInt8.self, repeating: 0)
+    return memory.baseAddress
+  }
+
   private func header(_ ids: borrowing KoidSource, _ kind: UInt32)
     -> UnsafeMutablePointer<ObjectHeader>?
   {
@@ -211,7 +499,8 @@ import TvGpuGuest
   private func doorbellRevocation(_ context: inout CaseContext) {
     // The hosting machine.
     let arenaWords = 8 * 2048
-    guard let arena = UnsafeMutableRawPointer.allocateZeroed(arenaWords * 8),
+    guard context.expect(worldPresent(), "the processor can host a world beneath the image"),
+      let arena = allocateZeroed(arenaWords * 8),
       var tables = ClientTables(),
       let capabilities = TvGpuParavirtualCapabilities(
         device: 55, slotEpoch: 1, features: TvGpuParavirtualFeature.validMask,
@@ -220,10 +509,9 @@ import TvGpuGuest
         capabilities: capabilities, client: 7, context: 9, profileVersion: 1,
         requestedFeatures: 0, commandCapacity: 64, receiptCapacity: 64),
       let model = TvGpuDoorbellPage(negotiation: negotiation, pageBytes: pageBytes),
-      var stageTwo = unsafe ArmStageTwo(
-        arena: UnsafeMutableBufferPointer(
-          start: arena.assumingMemoryBound(to: UInt64.self), count: arenaWords),
-        physicalBase: UInt64(UInt(bitPattern: arena)))
+      var stageTwo = worldStageTwo(
+        UnsafeMutableBufferPointer(
+          start: arena.assumingMemoryBound(to: UInt64.self), count: arenaWords))
     else { return context.fail("the hosting machine could not be built") }
     let kernelPage = worldKernelPage()
     let clientPage = worldClientPage()
@@ -236,28 +524,23 @@ import TvGpuGuest
             ipa: clientPage, bytes: pageBytes, pinnedPA: clientPage, permissions: 5)
           && stageTwo.install(
             ipa: tables.root, bytes: tables.bytes, pinnedPA: tables.root, permissions: 3),
-        "the hosting machine maps the world's memory at stage 2"),
+        "the hosting machine maps the world's memory beneath it"),
       context.expect(
-        stageTwo.leaf(doorbellPhysical) == nil, "the doorbell page has no stage-2 backing")
+        stageTwo.leaf(doorbellPhysical) == nil, "the doorbell page has no backing beneath the world")
     else { return }
     var machine = Machine(stageTwo: stageTwo, doorbell: model, kernelVectors: kernelPage)
 
     // The kernel: its own vector page, the client's code, and the registry
     // state of one driver slot with one designated doorbell page.
-    let kernelLeaf: UInt64 = kernelPage | 3 | 0x80 | 0x300 | 0x400 | (1 << 54)
     guard
       context.expect(
-        tables.set(kernelPage, kernelLeaf)
-          && tables.set(
-            clientPage, armUserPage(clientPage, write: false, execute: true, lpa2: false)),
+        tables.set(kernelPage, kernelCodeLeaf(kernelPage))
+          && tables.set(clientPage, clientCodeLeaf(clientPage)),
         "the kernel builds the client's address space")
     else { return }
-    let control: [UInt64] = [
-      machine.stageTwo.rootPA | (1 << 48), ArmStageTwo.vtcr, 0x8000_0001, tables.root,
-      28 | (3 << 12) | (2 << 14) | (1 << 23) | (2 << 32), armCacheMair, 0x30d0_0801, kernelPage,
-    ]
-    let hostControl = control.withUnsafeBufferPointer { worldConfigure($0.baseAddress!) }
-    defer { worldRestore(hostControl, 0x30d0_0800) }
+    let hostControl = worldInstall(
+      stageTwoRoot: machine.stageTwo.rootPA, tablesRoot: tables.root, kernelPage: kernelPage)
+    defer { worldLeave(hostControl) }
 
     let ids = KoidSource()
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
@@ -292,12 +575,8 @@ import TvGpuGuest
     // The leaf the architecture port makes for a user mapping of device
     // memory that is writable and not executable, and what that leaf alone
     // enforces: this translation has no store-only user leaf.
-    let leaf = armUserPageCached(
-      doorbellPhysical, write: true, execute: false, lpa2: false, cachePolicy: .device)
-    let facts = DoorbellTranslationFacts(
-      writeWithoutRead: false,
-      uncached: armUserLeafMatchesCachePolicy(leaf, cachePolicy: .device),
-      neverExecutable: leaf & (3 << 53) == 3 << 53)
+    let leaf = deviceLeaf(doorbellPhysical, execute: false)
+    let facts = deviceLeafFacts(leaf)
     context.expect(
       leaf != 0 && facts == .nativeStageOne,
       "the port's device leaf is uncached and never executable, and admits loads")
@@ -329,9 +608,9 @@ import TvGpuGuest
       "a page of ordinary device memory is refused and nothing is mapped")
     context.expect(
       machine.run(routine: 0, address: doorbellAddress, value: &value)
-        == .dataAbort(status: 0x07, address: doorbellAddress, store: true)
+        == .unmapped(doorbellAddress)
         && machine.stores == 0,
-      "without a grant the client's store is a translation fault and reaches no device")
+      "without a grant the client's store faults in its own translation and reaches no device")
 
     // The paravirtual GPU's page: every access goes to its device model,
     // which faults loads and fetches (the negotiated trapped-doorbell bit).
@@ -359,7 +638,7 @@ import TvGpuGuest
     value = 0x5eed
     context.expect(
       machine.run(routine: 1, address: doorbellAddress, value: &value)
-        == .dataAbort(status: 0x10, address: doorbellAddress, store: false)
+        == .refusedLoad(doorbellAddress)
         && machine.loads == 1,
       "a load reaches the device model and comes back to the kernel as a fault")
     context.expect(
@@ -370,16 +649,15 @@ import TvGpuGuest
     // through a leaf no kernel makes is faulted by the device model.
     context.expect(
       machine.run(routine: 4, address: doorbellAddress, value: &value)
-        == .fetchAbort(status: 0x0f, address: doorbellAddress)
+        == .notExecutable(doorbellAddress)
         && machine.fetches == 0,
-      "executing the mapping is a permission fault in the client's own translation")
-    let alias = armUserPageCached(
-      doorbellPhysical, write: false, execute: true, lpa2: false, cachePolicy: .device)
+      "executing the mapping faults in the client's own translation")
+    let alias = deviceLeaf(doorbellPhysical, execute: true)
     context.expect(tables.set(aliasAddress, alias), "an executable alias is forced for the test")
     worldInvalidate()
     context.expect(
       machine.run(routine: 4, address: aliasAddress, value: &value)
-        == .fetchAbort(status: 0x10, address: aliasAddress)
+        == .refusedFetch(aliasAddress)
         && machine.fetches == 1 && machine.doorbell.isOpen,
       "a fetch from the page is faulted by the device model")
     context.expect(tables.clear(aliasAddress), "the alias is removed")
@@ -411,9 +689,9 @@ import TvGpuGuest
     let before = machine.stores
     context.expect(
       machine.run(routine: 0, address: doorbellAddress, value: &value)
-        == .dataAbort(status: 0x07, address: doorbellAddress, store: true)
+        == .unmapped(doorbellAddress)
         && machine.stores == before,
-      "after revocation the client's store is a translation fault and reaches no device")
+      "after revocation the client's store faults in its own translation and reaches no device")
     context.expect(
       !machine.doorbell.takeEdge() && !machine.doorbell.isOpen,
       "the edge stored before revocation is discarded and the page is stopped")
@@ -431,12 +709,12 @@ import TvGpuGuest
     machine.doorbell = second
     context.expect(
       machine.run(routine: 2, address: doorbellAddress, value: &value)
-        == .dataAbort(status: 0x10, address: doorbellAddress + 8, store: true)
+        == .refusedStore(doorbellAddress + 8)
         && !machine.doorbell.isOpen,
       "a store beside the notification bytes faults and closes the page")
     context.expect(
       machine.run(routine: 0, address: doorbellAddress, value: &value)
-        == .dataAbort(status: 0x10, address: doorbellAddress, store: true)
+        == .refusedStore(doorbellAddress)
         && !machine.doorbell.takeEdge(),
       "a closed page takes no further notification")
     guard let third = TvGpuDoorbellPage(negotiation: negotiation, pageBytes: pageBytes)
@@ -444,7 +722,7 @@ import TvGpuGuest
     machine.doorbell = third
     context.expect(
       machine.run(routine: 3, address: doorbellAddress, value: &value)
-        == .dataAbort(status: 0x10, address: doorbellAddress, store: true)
+        == .refusedStore(doorbellAddress)
         && !machine.doorbell.isOpen,
       "a store of the wrong width faults and closes the page")
     context.expect(tables.clear(doorbellAddress), "the second lane's mapping is removed")

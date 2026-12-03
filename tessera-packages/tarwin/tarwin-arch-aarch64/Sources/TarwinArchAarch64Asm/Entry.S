@@ -68,8 +68,11 @@
  * the vector table.  Offset 8 is the nesting count, owned exclusively by the
  * entry/exit paths below and updated with exclusive access instructions because
  * a dispatcher may unmask interrupts while still running on the per-CPU stack.
- * Offset 16 is nonzero only after FEAT_GCS has been proven machine-wide and
- * user GCS execution has been enabled; it gates every optional GCSPR_EL0 access.
+ * Offset 16 is nonzero only after FEAT_GCS has been proven machine-wide: bit 0
+ * says user GCS execution has been enabled and gates every optional GCSPR_EL0
+ * access; bit 1 says this CPU's kernel runs on a guarded control stack and
+ * gates every GCSPR_EL2 access of the entry and exit paths, and only then is
+ * offset 56, the pointer of this CPU's exception shadow stack, read.
  * Offset 24 is the exact MTE gate described by ArmPerCPUExceptionLayout.
  */
 
@@ -1357,6 +1360,29 @@ tarwin_vector_common:
     sub sp, sp, #TARWIN_FRAME_ALLOC
     str x10, [sp, #TARWIN_FRAME_KIND]
 
+    /* Tarwin §8.3: exceptions run on the per-CPU stack and on the shadow
+     * stack beside it.  When this CPU's kernel runs on a guarded control
+     * stack, keep the interrupted GCSPR_EL2 in the frame and, on the first
+     * exception this CPU takes, continue on the exception shadow stack, which
+     * is empty whenever the nesting count is zero.  A nested exception stays
+     * on it.  The interrupted thread's shadow stack is therefore never
+     * written by an exception, and one that overflowed is not needed to
+     * report its own fault.  x15 is still the nesting depth before this
+     * entry and x9 the per-CPU base.
+     */
+    str xzr, [sp, #TARWIN_FRAME_KERNEL_GCSPR]
+    ldr x13, [x9, #TARWIN_PERCPU_USER_GCS]
+    tbz x13, #TARWIN_PERCPU_GCS_KERNEL, 22f
+    mrs x14, s3_4_c2_c5_1          /* GCSPR_EL2 */
+    str x14, [sp, #TARWIN_FRAME_KERNEL_GCSPR]
+    cbnz x15, 22f
+    ldr x13, [x9, #TARWIN_PERCPU_EXCEPTION_GCS]
+    cbz x13, tarwin_vector_no_percpu
+    tst x13, #7
+    b.ne tarwin_vector_no_percpu
+    msr s3_4_c2_c5_1, x13          /* GCSPR_EL2 */
+    isb
+22:
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -1457,7 +1483,7 @@ tarwin_vector_common:
     mrs x9, tpidr_el1
     cbz x9, tarwin_vector_no_percpu
     ldr x10, [x9, #TARWIN_PERCPU_USER_GCS]
-    cbz x10, 1f
+    tbz x10, #TARWIN_PERCPU_GCS_USER, 1f
     mrs x11, s3_3_c2_c5_1          /* GCSPR_EL0 */
     str x11, [sp, #TARWIN_FRAME_USER_GCSPR]
 1:  stp q0, q1, [sp, #(TARWIN_FRAME_Q0 + 0)]
@@ -1539,7 +1565,18 @@ tarwin_vector_common:
     /* The exception stack is free from here: the nesting count is zero and
      * the frame no longer lives on it. */
     mov sp, x11
-    mov x0, sp
+    /* Thread work runs on the thread's own shadow stack as well: it may
+     * switch threads, and the exception shadow stack belongs to the next
+     * first-level entry of this CPU.  The pointer is the one this frame
+     * interrupted; for a frame from user code that is where the thread's
+     * kernel shadow stack stood when it last left the kernel. */
+    ldr x12, [x9, #TARWIN_PERCPU_USER_GCS]
+    tbz x12, #TARWIN_PERCPU_GCS_KERNEL, 10f
+    ldr x12, [sp, #TARWIN_FRAME_KERNEL_GCSPR]
+    cbz x12, tarwin_vector_no_percpu
+    msr s3_4_c2_c5_1, x12          /* GCSPR_EL2 */
+    isb
+10: mov x0, sp
     ldr x1, [sp, #TARWIN_FRAME_KIND]
     bl tarwin_aarch64_thread_work
     /* The work may return with interrupts unmasked, and on another CPU. */
@@ -1572,7 +1609,19 @@ tarwin_vector_common:
     mrs x10, tpidr_el1
     cbz x10, tarwin_vector_no_percpu
     ldr x11, [x10, #TARWIN_PERCPU_USER_GCS]
-    cbz x11, 1f
+    /* Return to the kernel shadow stack this frame interrupted.  After
+     * thread work the register already holds that value, since the work's
+     * calls and returns balance; a nested frame holds a pointer into the
+     * exception shadow stack.  No call follows before eret, so nothing is
+     * pushed after this write.  A zero pointer under the gate means the
+     * guarded control stack was turned on inside an exception, which the
+     * enable routine's contract excludes.
+     */
+    tbz x11, #TARWIN_PERCPU_GCS_KERNEL, 11f
+    ldr x12, [x9, #TARWIN_FRAME_KERNEL_GCSPR]
+    cbz x12, tarwin_vector_no_percpu
+    msr s3_4_c2_c5_1, x12          /* GCSPR_EL2 */
+11: tbz x11, #TARWIN_PERCPU_GCS_USER, 1f
     ldr x12, [x9, #TARWIN_FRAME_USER_GCSPR]
     ldr x13, [x9, #TARWIN_FRAME_KIND]
     cmp x13, #8
@@ -1674,7 +1723,7 @@ tarwin_aarch64_eret_frame:
     mrs x10, tpidr_el1
     cbz x10, tarwin_aarch64_bad_frame
     ldr x11, [x10, #TARWIN_PERCPU_USER_GCS]
-    cbz x11, 1f
+    tbz x11, #TARWIN_PERCPU_GCS_USER, 1f
     ldr x12, [x18, #TARWIN_FRAME_USER_GCSPR]
     cbz x12, tarwin_aarch64_bad_frame
     msr s3_3_c2_c5_1, x12          /* GCSPR_EL0 */
@@ -2999,6 +3048,68 @@ tarwin_aarch64_write_gcspr:
 tarwin_aarch64_gcsb_dsync:
     bti c
     .inst 0xd503227f               /* gcsb dsync */
+    ret
+
+/* Turn the guarded control stack on for this CPU's kernel and continue on it
+ * (Tarwin §8.3).  FEAT_GCS is proven machine-wide before any call.
+ *   x0 = initial GCSPR_EL2 of the calling thread's shadow stack
+ *   x1 = initial GCSPR_EL2 of this CPU's exception shadow stack
+ *   x2 = continuation, x3 = its argument, x4 = its stack top
+ * Both pointers are eight-byte aligned and lie in storage the kernel root
+ * maps with the guarded control-stack permission.  Returns zero, with nothing
+ * changed, when an argument is malformed, no per-CPU block is installed or
+ * the CPU is inside an exception.  Otherwise it does not return: once
+ * GCSCR_EL2.PCRSEL and RVCHKEN are set a ret pops an entry and compares it
+ * with x30, and the frames of this routine's callers were never pushed.  So
+ * those frames are abandoned: SP is loaded with the continuation's stack top
+ * and the continuation is entered by a jump, with an empty control stack and
+ * a zero link register.  Everything it calls pushes and pops in order; it
+ * must not return, and a return faults.  No instruction ever writes a
+ * control-stack entry except a call: GCSPUSHM and GCSSTR stay disabled.
+ *
+ * Exceptions are masked from the first register write until the per-CPU gate
+ * and exception pointer are published, so the entry path never sees one
+ * without the other; the caller's DAIF is restored before the continuation.
+ */
+.balign 16
+.globl tarwin_aarch64_gcs_enter
+tarwin_aarch64_gcs_enter:
+    bti c
+    cbz x0, 9f
+    cbz x1, 9f
+    cbz x2, 9f
+    cbz x4, 9f
+    orr x9, x0, x1
+    tst x9, #7
+    b.ne 9f
+    tst x2, #3
+    b.ne 9f
+    tst x4, #15
+    b.ne 9f
+    mrs x9, tpidr_el1
+    cbz x9, 9f
+    mrs x10, daif
+    msr daifset, #0xf
+    ldr x11, [x9, #TARWIN_PERCPU_EXCEPTION_NESTING]
+    cbz x11, 1f
+    msr daif, x10
+    b 9f
+1:  msr s3_4_c2_c5_1, x0           /* GCSPR_EL2 */
+    mov x11, #TARWIN_GCSCR_KERNEL
+    msr s3_4_c2_c5_0, x11          /* GCSCR_EL2 */
+    isb
+    str x1, [x9, #TARWIN_PERCPU_EXCEPTION_GCS]
+    ldr x11, [x9, #TARWIN_PERCPU_USER_GCS]
+    orr x11, x11, #(1 << TARWIN_PERCPU_GCS_KERNEL)
+    str x11, [x9, #TARWIN_PERCPU_USER_GCS]
+    mov sp, x4
+    mov x29, xzr
+    mov x30, xzr
+    msr daif, x10
+    mov x0, x3
+    mov x16, x2
+    br x16
+9:  mov x0, xzr
     ret
 
 /* Optional FEAT_MTE primitives.  Every entry point is called only after the

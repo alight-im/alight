@@ -77,20 +77,31 @@ and compositor path run on a second processor, and every composed pixel is
 compared.
 
 `gpu.doorbell-revocation` has three parties at three privilege levels and
-exists on aarch64 only (decision GP-046). The image, at EL2, is the hosting
-machine: its stage-2 translation (`ArmStageTwo`) maps the world's few pages
-and leaves the doorbell page unbacked, and every stage-2 abort on that page
-is decoded (`ArmMMIOAccess`) and given to the paravirtual GPU's doorbell
-model, which completes the store or has the machine deliver an external
-abort. A kernel at EL1 owns the client's page tables, built with the aarch64
-port's leaf encodings (the build links `TarwinArchAarch64` on that
-architecture), and grants and revokes the page through `DoorbellEnforcement`,
-`grantDoorbell` and the device registry's `DoorbellMappings`. A client at EL0
-stores to, loads from and jumps to the page; what the kernel saw is read
-from the kernel's exception registers. `boot/aarch64.S` holds the world
-switch, the kernel's vector page and the client's routines. Set
-`TARWIN_GUEST_ARCHS` to run a plan on some machines only
-(`check-gpu-guest.sh` runs this key with `TARWIN_GUEST_ARCHS=aarch64`).
+exists on aarch64 and rv64 (decisions GP-046, GP-057). The image is the
+hosting machine: its second-stage translation maps the world's few pages and
+leaves the doorbell page unbacked, and every fault of that translation on the
+page is decoded and given to the paravirtual GPU's doorbell model, which
+completes the store or has the machine deliver a fault to the world's kernel.
+The kernel owns the client's page tables, built with the architecture port's
+leaf encodings (the build links `TarwinArchAarch64` or `TarwinArchRv64`), and
+grants and revokes the page through `DoorbellEnforcement`, `grantDoorbell` and
+the device registry's `DoorbellMappings`. The client stores to, loads from
+and jumps to the page; what the kernel saw is read from the kernel's trap
+registers.
+
+| | aarch64 | rv64 |
+|---|---|---|
+| hosting machine | EL2, `ArmStageTwo` | HS-mode, Sv48x4 `GuestRadixTables` |
+| kernel, client | EL1, EL0 | VS-mode, VU-mode |
+| access decoded from | the syndrome (`ArmMMIOAccess`) | the instruction, read from the client's code page |
+| the device's refusal | synchronous external abort | access fault |
+| the client's own translation refusing | translation or permission fault | page fault |
+
+`boot/aarch64.S` and `boot/rv64.S` hold the world switch, the kernel's vector
+page and the client's routines. The rv64 hart needs the hypervisor extension:
+the case fails where it is missing, and `check-gpu-guest.sh` turns it on for
+this key (`TARWIN_QEMU_HARDWARE="-cpu rv64,h=true"`, `x-h` before QEMU 7.0).
+Set `TARWIN_GUEST_ARCHS` to run a plan on some machines only.
 
 `limits.mappings` measures the §32 mappings per process on `TarwinMM`'s
 process address space, whose mapping records are storage the caller hands it.

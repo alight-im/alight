@@ -124,6 +124,15 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   case kernelStoppedAtMemoryStage = "kernel-stopped-at-memory-stage"
   /// The kernel took an exception while bootstrapping.
   case kernelException = "kernel-exception"
+  /// The preemption probe reached its scheduler stage, and its two threads
+  /// were not seen preempting each other (sections 12.9 and 17).
+  case preemptionUnobserved = "preemption-unobserved"
+  /// The panic probe took no exception: the fault it provokes never happened.
+  case probeFaultNotTaken = "probe-fault-not-taken"
+  /// The panic probe faulted, and the boot that followed published no panic
+  /// cause: the record was not written, not kept across the reset or not
+  /// read back, or the machine did not reset (sections 30.1 and 28.4).
+  case panicRecordUnrecovered = "panic-record-unrecovered"
   /// The kernel published a stage this harness does not know.
   case kernelStageUnknown = "kernel-stage-unknown"
   /// Everything the booted image implements passed; nothing in the tree

@@ -57,7 +57,17 @@ For each architecture `run.sh`:
    the image is staged as tarboot hands it over and entered under QEMU; the
    check reads the stage word the kernel publishes in its boot record
    (physical, virtual, established, memory, scheduled) and the exceptions it
-   took.
+   took. The composition's two conformance variants are composed and entered
+   the same way (`compose-kernel.sh <arch> … preempt|probe`, the same kernel
+   packages around another composition):
+   - `preempt-probe`: two kernel threads that never yield, each waiting to
+     see the other make progress. The kernel publishes the `preempted` stage
+     once the timer has taken the processor from each of them repeatedly
+     (sections 12.9 and 17).
+   - `panic-probe`: one kernel-mode fault after the bootstrap. The kernel
+     panics, writes the panic record and resets through firmware; the boot
+     after the reset publishes the cause it found in the record (sections
+     30.1 and 28.4).
 7. **Boots the composed kernel through tarboot**, through each image tarboot
    has: the raw payload on aarch64 and rv64, the UEFI application on all
    three. `assemble-kernel-boot-set.sh` signs the composed kernel
@@ -203,6 +213,22 @@ yet, so section 6.1's kernel step is not complete). One that stops earlier
 names the stage it stopped at (`kernel-stopped-at-physical-stage`,
 `kernel-stopped-at-virtual-stage`, `kernel-stopped-at-established-stage`,
 `kernel-stopped-at-memory-stage`).
+
+**The kernel's conformance compositions (`preempt-probe`, `panic-probe`):**
+each is the composed kernel built in one of its two probe variants and
+entered directly, as `staged-kernel` is, so it is placed where the
+composition stops (`kernel-bootstrap`, before `kernel-core`) and never
+further. What it adds is the reason. `preempt-probe` reports `chain-ends`
+only when the kernel published its `preempted` stage (two kernel threads that
+never yield, each preempted by the timer repeatedly) with no exception;
+otherwise `preemption-unobserved` beside the stage it stopped at.
+`panic-probe` reports `chain-ends` only when the kernel took the fault it is
+built to take and, entered again over the same memory, recovered its own
+panic record; otherwise `probe-fault-not-taken` or
+`panic-record-unrecovered`. On aarch64 both probes pass (`chain-ends`,
+`kernel-composition-partial`): the timer preempts both threads, and the
+kernel faults, is reset and finds its panic record. `boundaries.tsv` holds
+what each other boot reached.
 
 On x64 and rv64 the composition itself now fails
 (`kernel-composition-unbuildable`, reached nothing): every module but the

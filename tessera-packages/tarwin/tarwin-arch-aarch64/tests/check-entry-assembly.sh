@@ -47,6 +47,7 @@ for symbol in \
   tarwin_aarch64_read_gcspr \
   tarwin_aarch64_write_gcspr \
   tarwin_aarch64_gcsb_dsync \
+  tarwin_aarch64_gcs_enter \
   tarwin_aarch64_read_cntpct \
   tarwin_aarch64_read_cnthp_ctl \
   tarwin_aarch64_write_cnthp_ctl \
@@ -156,9 +157,32 @@ llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x12,[[:space:]]*\[(x9|
 # opt-in GCS switch form may read or write that architected register; the
 # ordinary form must remain usable on hardware without FEAT_GCS.
 test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcspr_el2')" -ge 4
-# GCSCR_EL2 has its two accessors and, in the suspend path, one save and one
-# restore behind the block's guarded-control-stack bank bit.
-llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcscr_el2' | grep -qx 4
+# GCSCR_EL2 has its two accessors, in the suspend path one save and one
+# restore behind the block's guarded-control-stack bank bit, and the one
+# write that turns the kernel's guarded control stack on.
+llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcscr_el2' | grep -qx 5
+gcs_enter=$(llvm-objdump -d "$out/Entry.o" \
+  | sed -n '/<tarwin_aarch64_gcs_enter>:/,/^$/p')
+test "$(printf '%s\n' "$gcs_enter" | grep -cEi 'msr.*gcscr_el2')" -eq 1
+# It publishes the exception shadow stack (offset 0x38) before the gate bit
+# (offset 0x10), and enters the continuation on its own stack by a jump: no
+# instruction of the routine pushes a control-stack entry.
+printf '%s\n' "$gcs_enter" | grep -Eq 'str[[:space:]]+x1,[[:space:]]*\[x9,[[:space:]]*#0x38\]'
+printf '%s\n' "$gcs_enter" | grep -Eq 'orr[[:space:]]+x11,[[:space:]]*x11,[[:space:]]*#0x2'
+printf '%s\n' "$gcs_enter" | grep -Eq 'mov[[:space:]]+sp,[[:space:]]*x4'
+printf '%s\n' "$gcs_enter" | grep -Eq 'br[[:space:]]+x16'
+! printf '%s\n' "$gcs_enter" | grep -Eq '[[:space:]](bl|blr)[[:space:]]'
+# Kernel GCS in the exception path (Tarwin section 8.3): the entry keeps the
+# interrupted GCSPR_EL2 in the frame word at 0x138 and the exit and the
+# thread-work path load it back, every access behind bit 1 of the per-CPU
+# gate word. No path may test that word for zero: bit 0 alone is user GCS.
+vector=$(llvm-objdump -d "$out/Entry.o" \
+  | sed -n '/<tarwin_vector_common>:/,/<tarwin_aarch64_eret_frame>:/p')
+printf '%s\n' "$vector" | grep -Eq 'str[[:space:]]+x14,[[:space:]]*\[sp,[[:space:]]*#0x138\]'
+test "$(printf '%s\n' "$vector" | grep -cE 'ldr[[:space:]]+x12,[[:space:]]*\[(x9|sp),[[:space:]]*#0x138\]')" -eq 2
+test "$(printf '%s\n' "$vector" | grep -cE 'tbz[[:space:]]+[wx]1[0-9],[[:space:]]*#0x1,')" -ge 3
+test "$(printf '%s\n' "$vector" | grep -cEi 'msr[[:space:]]+gcspr_el2')" -eq 3
+printf '%s\n' "$vector" | grep -Eq 'ldr[[:space:]]+x13,[[:space:]]*\[x9,[[:space:]]*#0x38\]'
 suspend=$(llvm-objdump -d "$out/Entry.o" \
   | sed -n '/<tarwin_aarch64_cpu_suspend>:/,/<tarwin_aarch64_suspend_resume_entry_address>:/p')
 test "$(printf '%s\n' "$suspend" | grep -cEi '(mrs|msr).*gcscr_el2')" -eq 2

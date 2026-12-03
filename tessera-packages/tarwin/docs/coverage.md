@@ -71,13 +71,14 @@ device-local aperture, fences, address spaces, the user-mode queue pair, present
 deadlines) and Ember presenting through the paravirtual GPU, with waiters, the queue's
 device end and Ember's device model on processors of their own. This is emulator
 evidence with no address space and no GPU hardware. The same script then runs
-`gpu.doorbell-revocation` on the aarch64 machine alone: the image, at EL2, runs a
-kernel at EL1 and a client at EL0 under a stage-2 translation that leaves the
+`gpu.doorbell-revocation` on the aarch64 and rv64 machines: the image (at EL2, or in
+HS-mode on a hart whose hypervisor extension the plan turns on) runs a kernel (EL1,
+VS-mode) and a client (EL0, VU-mode) under a second-stage translation that leaves the
 doorbell page unbacked and gives each access to the paravirtual GPU's doorbell
 model. The client's stores complete as one coalesced edge, its load and its fetch
 come back to the kernel as faults, and after the slot's grant record revokes the
-mapping a store is a translation fault that reaches no device. The x64 and rv64
-machines have no such case (decision GP-046).
+mapping a store faults in the client's own translation and reaches no device. The
+x64 machine has no such case (decisions GP-046, GP-057).
 
 | Hosted QEMU (arm64, x64, rv64) | Demonstrated | Still unverified |
 | --- | --- | --- |

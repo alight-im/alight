@@ -29,6 +29,8 @@
 .equ TARWIN_FRAME_FPCR, 288
 .equ TARWIN_FRAME_FPSR, 296
 .equ TARWIN_FRAME_USER_GCSPR, 304
+/* Interrupted GCSPR_EL2; zero unless kernel GCS is on. */
+.equ TARWIN_FRAME_KERNEL_GCSPR, 312
 .equ TARWIN_FRAME_Q0, 320
 .equ TARWIN_VECTOR_TEMP, 96
 
@@ -40,7 +42,14 @@
 .equ TARWIN_PERCPU_SPECULATION, 32
 .equ TARWIN_PERCPU_THREAD_WORK, 40
 .equ TARWIN_PERCPU_THREAD_STACK_TOP, 48
-.equ TARWIN_PERCPU_CONTROL_SIZE, 56
+/* Read only when TARWIN_PERCPU_GCS_KERNEL is set. */
+.equ TARWIN_PERCPU_EXCEPTION_GCS, 56
+.equ TARWIN_PERCPU_CONTROL_SIZE, 64
+/* Bits of the word at TARWIN_PERCPU_USER_GCS. */
+.equ TARWIN_PERCPU_GCS_USER, 0        /* user GCS execution is on */
+.equ TARWIN_PERCPU_GCS_KERNEL, 1      /* this CPU's kernel runs on a guarded control stack */
+/* GCSCR_EL2: PCRSEL and RVCHKEN; PUSHMEn, STREn and EXLOCKEN clear. */
+.equ TARWIN_GCSCR_KERNEL, 0x21
 
 /* Forms of the per-CPU entry speculation word (bits 7:0). */
 .equ TARWIN_SPECULATION_NONE, 0
