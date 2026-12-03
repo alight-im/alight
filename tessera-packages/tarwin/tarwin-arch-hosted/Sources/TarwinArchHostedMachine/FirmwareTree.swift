@@ -215,7 +215,7 @@ private struct HostedTreeIdleState: Hashable {
 private func hexadecimal(_ value: UInt64) -> String { String(value, radix: 16) }
 
 /// Microseconds that are never less than the ticks (nanoseconds) given.
-private func microseconds(_ ticks: UInt64) -> UInt32? {
+func microseconds(_ ticks: UInt64) -> UInt32? {
   let (sum, overflow) = ticks.addingReportingOverflow(999)
   return UInt32(exactly: overflow ? UInt64.max / 1_000 + 1 : sum / 1_000)
 }
@@ -223,7 +223,7 @@ private func microseconds(_ ticks: UInt64) -> UInt32? {
 /// Whether `text` can be a node name, a compatible string or other text of
 /// the tree: printable ASCII, and for a node name only the specification's
 /// characters and at most 31 of them.
-private func isTreeText(_ text: String, nodeName: Bool = false) -> Bool {
+func isTreeText(_ text: String, nodeName: Bool = false) -> Bool {
   let bytes = text.utf8
   guard !bytes.isEmpty else { return false }
   if nodeName {
@@ -238,7 +238,7 @@ private func isTreeText(_ text: String, nodeName: Bool = false) -> Bool {
 }
 
 /// Sorted by base, or nil when two of the ranges share a byte.
-private func disjoint(_ ranges: [HostedFirmwareRange]) -> [HostedFirmwareRange]? {
+func disjoint(_ ranges: [HostedFirmwareRange]) -> [HostedFirmwareRange]? {
   let sorted = ranges.sorted { $0.base < $1.base }
   for index in sorted.indices.dropFirst() where sorted[index].base <= sorted[index - 1].last {
     return nil
@@ -247,7 +247,7 @@ private func disjoint(_ ranges: [HostedFirmwareRange]) -> [HostedFirmwareRange]?
 }
 
 /// Whether `range` lies whole inside one of `sorted` (disjoint, ascending).
-private func contains(_ sorted: [HostedFirmwareRange], _ range: HostedFirmwareRange) -> Bool {
+func contains(_ sorted: [HostedFirmwareRange], _ range: HostedFirmwareRange) -> Bool {
   var low = 0
   var high = sorted.count
   while low < high {
