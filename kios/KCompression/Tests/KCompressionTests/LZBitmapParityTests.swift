@@ -15,6 +15,27 @@ final class LZBitmapParityTests: XCTestCase {
         return bytes
     }
 
+    /// The whole-row literal placement gives, for every mask, the row a byte-by-byte walk
+    /// gives: set lanes take the packed literals in order, clear lanes keep the copied byte.
+    func testLiteralExpansionMatchesByteByBytePlacement() {
+        let literals: UInt64 = 0x8877_6655_4433_2211
+        let copied: UInt64 = 0xF8F7_F6F5_F4F3_F2F1
+        LZBitmapLiteralExpansion.steps.withUnsafeBufferPointer { steps in
+            for mask in 0..<256 {
+                var expected: UInt64 = 0
+                var next = 0
+                for lane in 0..<8 {
+                    let source = mask >> lane & 1 != 0 ? literals >> UInt64(8 * next) : copied >> UInt64(8 * lane)
+                    if mask >> lane & 1 != 0 { next += 1 }
+                    expected |= (source & 0xFF) << UInt64(8 * lane)
+                }
+                let merged = LZBitmapLiteralExpansion.merge(
+                    literals, into: copied, steps: steps.baseAddress! + mask * LZBitmapLiteralExpansion.wordsPerMask)
+                XCTAssertEqual(merged, expected, "mask \(mask)")
+            }
+        }
+    }
+
 #if canImport(Compression)
     func testAppleDecodesKCompressionEncodedOutput() {
         for size in [1, 100, 300, 4_096, 4_097, 8_192, 40_000] {

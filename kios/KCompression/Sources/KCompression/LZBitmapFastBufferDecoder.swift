@@ -142,35 +142,41 @@ private struct Decoder {
         var literal = distanceCursor + 2 * distanceBits.nonzeroBitCount
         let distances = groups
         let masks = groups + 16
-        masks.update(repeating: 0, count: 16)
+        // Both lists are read for every group and the value kept only where the group's bit
+        // is set; the reads stay inside the block's 52 header bytes.
         for group in 0..<16 {
-            if distanceBits >> group & 1 != 0 {
-                distance = readUInt16(at: distanceCursor)
-                distanceCursor += 2
-            }
+            let hasDistance = distanceBits >> group & 1
+            let listed = readUInt16(at: distanceCursor)
+            distance = hasDistance != 0 ? listed : distance
+            distanceCursor += 2 * hasDistance
             distances[group] = distance
-            if literalBits >> group & 1 != 0 {
-                masks[group] = Int(source[maskCursor])
-                maskCursor += 1
-            }
+            let hasMask = literalBits >> group & 1
+            masks[group] = hasMask != 0 ? Int(source[maskCursor]) : 0
+            maskCursor += hasMask
         }
-        for quarter in stride(from: 0, to: 16, by: 4) {
-            for lane in 0..<4 where distances[quarter + lane] > output + 8 * lane && masks[quarter + lane] != 0xff {
-                return .finished(0)
-            }
-            for group in quarter..<quarter + 4 {
-                let mask = masks[group]
-                let origin = mask == 0xff ? 0 : output - distances[group]
-                var bytes = UInt64(littleEndian: UnsafeRawPointer(destination + origin).loadUnaligned(as: UInt64.self))
-                for bit in 0..<8 where mask >> bit & 1 != 0 {
-                    let shift = UInt64(8 * bit)
-                    bytes = bytes & ~(0xff << shift) | UInt64(source[literal]) << shift
-                    literal += 1
+        // The fast path has 180 source bytes from the block's start, the most a block takes,
+        // so the 8-byte literal load of every group stays inside the source.
+        let valid = LZBitmapLiteralExpansion.steps.withUnsafeBufferPointer { steps in
+            guard let steps = steps.baseAddress else { return false }
+            for quarter in stride(from: 0, to: 16, by: 4) {
+                for lane in 0..<4 where distances[quarter + lane] > output + 8 * lane && masks[quarter + lane] != 0xff {
+                    return false
                 }
-                UnsafeMutableRawPointer(destination + output).storeBytes(of: bytes.littleEndian, as: UInt64.self)
-                output += 8
+                for group in quarter..<quarter + 4 {
+                    let mask = masks[group]
+                    let origin = mask == 0xff ? 0 : output - distances[group]
+                    let copied = UInt64(littleEndian: UnsafeRawPointer(destination + origin).loadUnaligned(as: UInt64.self))
+                    let literals = UInt64(littleEndian: UnsafeRawPointer(source + literal).loadUnaligned(as: UInt64.self))
+                    let bytes = LZBitmapLiteralExpansion.merge(
+                        literals, into: copied, steps: steps + mask * LZBitmapLiteralExpansion.wordsPerMask)
+                    literal += mask.nonzeroBitCount
+                    UnsafeMutableRawPointer(destination + output).storeBytes(of: bytes.littleEndian, as: UInt64.self)
+                    output += 8
+                }
             }
+            return true
         }
+        guard valid else { return .finished(0) }
         input = literal
         return .proceed
     }
