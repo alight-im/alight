@@ -42,15 +42,40 @@ enum PlainLZ77BufferDecoder {
         while true {
             var flags = readUInt32(source + flagPosition)
             var index = flagPosition + 4
-            for _ in 0..<32 {
-                defer { flags <<= 1 }
+            // A zero flag word is 32 literals. While the source holds all of them and the
+            // next flag word, and the destination has room, a group moves as four words.
+            while flags == 0, count - index >= 36, capacity - position >= 32 {
+                let input = UnsafeRawPointer(source + index)
+                let output = UnsafeMutableRawPointer(destination + position)
+                let first = input.loadUnaligned(as: UInt64.self)
+                let second = input.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+                let third = input.loadUnaligned(fromByteOffset: 16, as: UInt64.self)
+                let fourth = input.loadUnaligned(fromByteOffset: 24, as: UInt64.self)
+                output.storeBytes(of: first, as: UInt64.self)
+                output.storeBytes(of: second, toByteOffset: 8, as: UInt64.self)
+                output.storeBytes(of: third, toByteOffset: 16, as: UInt64.self)
+                output.storeBytes(of: fourth, toByteOffset: 24, as: UInt64.self)
+                position += 32
+                flags = readUInt32(source + index + 32)
+                index += 36
+            }
+            var itemsLeft = 32
+            while itemsLeft > 0 {
                 if flags & 0x8000_0000 == 0 {
-                    guard index < count, position < capacity else { return 0 }
-                    destination[position] = source[index]
-                    position += 1
-                    index += 1
+                    // A run of clear bits is a run of literals: move as many as the source
+                    // and the destination allow in one copy, then fail if that was not all.
+                    let run = min(flags.leadingZeroBitCount, itemsLeft)
+                    let movable = min(run, count - index, capacity - position)
+                    ExactCopy.copy(from: source + index, to: destination + position, count: movable)
+                    position += movable
+                    index += movable
+                    guard movable == run else { return 0 }
+                    flags = run == 32 ? 0 : flags << UInt32(run)
+                    itemsLeft -= run
                     continue
                 }
+                flags <<= 1
+                itemsLeft -= 1
                 guard count - index >= 2 else { return index == count ? position : 0 }
                 let token = Int(source[index]) | Int(source[index + 1]) << 8
                 var next = index + 2
@@ -90,7 +115,7 @@ enum PlainLZ77BufferDecoder {
                 guard offset <= position else { return 0 }
                 length += 3
                 guard length <= capacity - position else { return 0 }
-                LZNT1BufferDecoder.copyMatch(destination + position, offset: offset, length: length)
+                RepeatingMatchCopy.copy(to: destination + position, offset: offset, length: length)
                 position += length
                 index = next
             }

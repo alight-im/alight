@@ -8,7 +8,8 @@ import PackageDescription
 // of its own because the lock is kcore's, which TarwinSched does not
 // import. Its tests run it with host threads as processors, and
 // `check-embedded.sh` holds it to the kernel profile for the three
-// targets; the QEMU scheduling probes under `../tests` do not run it yet.
+// targets; the QEMU multiprocessor scheduling probes under `../tests` run it
+// on four processors of each.
 let package = Package(
   name: "TarwinSchedKernel",
   platforms: [.macOS(.v26)],

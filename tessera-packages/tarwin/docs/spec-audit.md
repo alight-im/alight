@@ -3957,12 +3957,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   runs hosted with host threads as processors
   (`sched-kernel/tests/TarwinSchedKernelTests`), and
   `sched-kernel/check-embedded.sh` instantiates every operation for the
-  three targets under the kernel profile. What stands: no linked kernel
+  three targets under the kernel profile. The SMP scheduling probes under
+  `tarwin-sched/tests` run it on four processors of aarch64, rv64 and x64
+  on QEMU (TS-138): `SMPSchedulingProbe/Scenario.swift` is its platform
+  and holds no scheduler code of its own. What stands: no linked kernel
   composes it (`tessera/build/tarwin-kernel` still runs one processor on
-  its own queue), and the SMP scheduling probes under `tarwin-sched/tests`
-  still carry their own copy of the composition in
-  `SMPSchedulingProbe/Scenario.swift` instead of running this module, so
-  the module itself has not run on a target. `sleep(until:)` is the first
+  its own queue). `sleep(until:)` is the first
   caller of `timerTolerance(forSchedulingClass:)` (open question 19; the
   system-call waits that take no slack do not call it yet).
 - Read against its sources at 7531 (the entry above, written by the

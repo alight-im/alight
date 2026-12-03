@@ -262,13 +262,7 @@ private struct StreamDecoder {
 
     /// Copies `length` bytes from `distance` back; overlapping copies repeat.
     private mutating func copyMatch(distance: Int, length: Int) {
-        let base = output.baseAddress!
-        let target = base + outputPosition
-        if distance >= length {
-            target.update(from: target - distance, count: length)
-        } else {
-            for offset in 0 ..< length { target[offset] = target[offset - distance] }
-        }
+        RepeatingMatchCopy.copy(to: output.baseAddress! + outputPosition, offset: distance, length: length)
         outputPosition += length
     }
 }
