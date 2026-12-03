@@ -27,6 +27,8 @@ struct HostedTLB {
   var entries = [HostedTLBEntry](repeating: HostedTLBEntry(), count: slots)
   var hits: UInt64 = 0
   var misses: UInt64 = 0
+  /// The machine's poison epoch the entries were filled under.
+  var epoch: UInt64 = 0
 
   mutating func flushAll() {
     for index in 0..<Self.slots { entries[index].space = 0 }
@@ -57,6 +59,13 @@ public final class HostedAddressSpace: @unchecked Sendable {
     self.machine = machine
     identity = machine.nextSpaceIdentity()
     pageShift = hostPageBytes().trailingZeroBitCount
+    machine.memoryErrors.register(self)
+  }
+
+  deinit {
+    let shift = UInt(pageShift)
+    machine.memoryErrors.unregister(
+      space: identity, pages.map { (user: $0.key << shift, host: $0.value.host) })
   }
 
   public var pageBytes: Int { 1 << pageShift }
@@ -71,8 +80,9 @@ public final class HostedAddressSpace: @unchecked Sendable {
   }
 
   /// Maps `pageCount` user pages at `address` onto host memory. False for
-  /// an unaligned or out-of-range request, or when any page is already
-  /// mapped; nothing is changed then.
+  /// an unaligned or out-of-range request, when any page is already
+  /// mapped, or when any of the host pages is retired (section 18.5);
+  /// nothing is changed then.
   public func map(
     _ address: UInt, host: UnsafeMutableRawPointer, pageCount: Int, access: HostedUserAccess
   ) -> Bool {
@@ -82,6 +92,11 @@ public final class HostedAddressSpace: @unchecked Sendable {
     monitor.lock()
     defer { monitor.unlock() }
     for page in range where pages[page] != nil { return false }
+    guard
+      machine.memoryErrors.addMappings(
+        space: identity, user: address, host: UInt(bitPattern: host), count: pageCount,
+        pageBytes: UInt(pageBytes))
+    else { return false }
     var cursor = UInt(bitPattern: host)
     for page in range {
       pages[page] = HostedTranslation(host: cursor, access: access)
@@ -95,11 +110,32 @@ public final class HostedAddressSpace: @unchecked Sendable {
   public func unmap(_ address: UInt, pageCount: Int) -> Int? {
     guard let range = range(address, pageCount) else { return nil }
     monitor.lock()
-    var removed = 0
-    for page in range where pages.removeValue(forKey: page) != nil { removed += 1 }
+    var removed: [(user: UInt, host: UInt)] = []
+    for page in range {
+      if let found = pages.removeValue(forKey: page) {
+        removed.append((user: page << UInt(pageShift), host: found.host))
+      }
+    }
+    machine.memoryErrors.removeMappings(space: identity, removed)
     monitor.unlock()
-    if removed != 0 { invalidate(range) }
-    return removed
+    if !removed.isEmpty { invalidate(range) }
+    return removed.count
+  }
+
+  /// Removes the mapping of a retired host page at `userAddress`, if the
+  /// address still maps that page, and invalidates it everywhere.
+  func dropRetired(userAddress: UInt, host: UInt) -> Bool {
+    let page = userAddress >> UInt(pageShift)
+    monitor.lock()
+    guard pages[page]?.host == host else {
+      monitor.unlock()
+      return false
+    }
+    pages[page] = nil
+    machine.memoryErrors.removeMappings(space: identity, [(user: userAddress, host: host)])
+    monitor.unlock()
+    invalidate(page..<(page + 1))
+    return true
   }
 
   /// Replaces the access of mapped pages and invalidates them everywhere.
@@ -125,10 +161,14 @@ public final class HostedAddressSpace: @unchecked Sendable {
     }
   }
 
+  /// The page's translation, or nil when it is unmapped or its host page
+  /// is poisoned: consuming poison is a failed access, never bad data.
   func walk(_ page: UInt) -> HostedTranslation? {
     monitor.lock()
-    defer { monitor.unlock() }
-    return pages[page]
+    let found = pages[page]
+    monitor.unlock()
+    guard let found, machine.memoryErrors.poisonedCount.loadAcquire() != 0 else { return found }
+    return machine.memoryErrors.isPoisoned(found.host) ? nil : found
   }
 }
 
@@ -148,6 +188,12 @@ extension HostedCPU {
 
   func translate(_ space: HostedAddressSpace, page: UInt) -> HostedTranslation? {
     let slot = Int(page) & (HostedTLB.slots - 1)
+    let epoch = space.machine.memoryErrors.epoch.loadAcquire()
+    if tlb.epoch != epoch {
+      // A page was poisoned since the cache was filled (section 18.5).
+      tlb.flushAll()
+      tlb.epoch = epoch
+    }
     if tlb.entries[slot].space == space.identity, tlb.entries[slot].page == page {
       tlb.hits &+= 1
       return tlb.entries[slot].translation

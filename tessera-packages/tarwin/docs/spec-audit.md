@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2453** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2456** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -15,7 +15,9 @@ sections 19 to 21, 29 and 31; those of 2444 to 2448 into sections 20 and
 30; sections 5, 18, 19, 22 and 26 to 28 were re-read clause by clause at
 2449, with the boundary protocols of every kernel package and the module
 list of the linked kernel; the changes of 2450 and 2451 were folded into
-sections 29 and 30). Line numbers
+sections 29 and 30; section 6 was re-cited at 2453; sections 7, 23 and 24
+were re-read clause by clause at 2456, and the change of 2456 was folded
+into sections 19 and 26). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -221,6 +223,18 @@ The goals are measured by section 34.2; see §34.
 
 ### §7 Images and the loader — Mechanism
 
+- §7.1, read at 2456: the profile is checked when an image is inspected.
+  Page size per machine `tarwin-loader/Sources/TarwinLoader/Image.swift:7`;
+  a `PT_LOAD` that is misaligned, carries a flag other than R, W and X, or
+  is both writable and executable is refused (`Image.swift:68`), as is one
+  that shares a protection page with the segment before it (`LoadOrder`);
+  `PT_DYNAMIC` and `PT_INTERP` are refused (`Image.swift:121`). The seven
+  note types are captured once each, a repeat being an error
+  (`ELF64.swift:13`); sections `ELFSections.swift`.
+- §7.2 step 2: CPU features `TargetSupport.swift:114` (`TVISA-RT-0004`);
+  `svec` mode `SVecAdmission.swift:18` (`TVISA-RT-0002`). Step 4: trap-site
+  and unwind tables are validated by `ImageExceptionTables.swift:525`;
+  registration with a process is `ImageLoadRegistration.swift`.
 - §7.2 step 1: train, expiry and signature admission
   `tarwin-loader/Sources/TarwinLoader/TrainAdmission.swift:68`; revocation and
   the 182-day developer limit `RevocationAdmission.swift:35`.
@@ -711,6 +725,11 @@ The goals are measured by section 34.2; see §34.
   reference device. The conformance guest's `ipc.call` case
   (`conformance/guest/Sources/GuestCases/SynchronousIPC.swift`) runs the
   direct switch, the donation and both size boundaries on QEMU machines.
+  The asynchronous `Channel.call` system call is
+  `tarwin-ipc/Sources/TarwinIPCObservers/AsyncChannelCalls.swift`, over the
+  submission path ring records use (IP-054). Gap: no system call reaches the
+  blocking call (`ActiveServiceCalls.submitTracked`, `QueuedServiceWaits`);
+  only the conformance guest composes it.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
 
@@ -869,9 +888,16 @@ The goals are measured by section 34.2; see §34.
   settings (`Interfaces.swift`) and isochronous transfers
   (`Isochronous.swift`), and the `UsbDevice` family for class drivers in
   other processes over an A.4 ring pair (`Sources/UsbDeviceRing`). Its
-  README lists what it does not do: bulk streams, link power management and
-  selective suspend. Evidence is QEMU's xHCI model under qtest
+  README lists what it does not do: bulk streams and link power management
+  (U1/U2, L1). Evidence is QEMU's xHCI model under qtest
   (`tests/UsbHostTests/ControllerTests.swift`), not hardware.
+  At 2456 (DeviceKit.md section 16, decisions PD-022 and PD-023):
+  `drivers/usb/Sources/UsbHost/Power.swift:70` suspends one device to U3
+  with remote wakeup, a hub only after everything below it, and `:267`
+  (`suspendController(wake:)`) puts the controller to sleep with its root
+  ports armed and brings it back, from reset when it lost its state
+  (`tests/UsbHostTests/PowerTests.swift`, on QEMU's xHCI model). Gap:
+  nothing outside the package calls either (see §26.3).
 
 ### §20 Storage — Partial
 
@@ -985,6 +1011,30 @@ The goals are measured by section 34.2; see §34.
 
 ### §23 The hypervisor — Partial
 
+- §23.1: creation is refused without the entitlement or the resource
+  (`tarwin-hv/Sources/TarwinHV/Guest.swift:78`, `admitGuest`); the
+  entitlement is read from the signed set at
+  `tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:349`.
+- §23.3 `dirtyLog`: bitmap `DirtyLog.swift`, ring `DirtyRing.swift`.
+- §23.6, read at 2456 ("on hardware with FEAT_NV2, VMCS shadowing or
+  nested SVM, or the RISC-V nested H facilities, `configuration.nested`
+  exposes virtualization to the guest; elsewhere it is unavailable";
+  "Arm CCA realms, AMD SEV-SNP and Intel TDX, behind
+  `configuration.confidential`"): **Gap.** Only the admission exists:
+  `admitGuest` refuses `nested` or `confidential` when the host's
+  `GuestCapabilities` (`Guest.swift:50`) lacks them, and requires
+  attestation and separate support for the combination (HV-002). The
+  aarch64 package detects FEAT_NV2 and FEAT_RME
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ProcessorFeatures.swift:131`);
+  x64 and rv64 detect neither nested nor confidential support. No source
+  in `tarwin-hv` or the architecture packages implements either mode (no
+  NV2 guest state, VMCS shadowing, realm, SEV-SNP or TDX), and nothing
+  turns detected features into `GuestCapabilities`: its one construction outside
+  tests is the conformance guest's limit case, with both false
+  (`conformance/guest/Sources/GuestCases/Limits.swift:393`). Both modes
+  are optional, so reporting them unavailable conforms; a kernel
+  composition has to build the capabilities from the CPU for that to be
+  what happens.
 - §23.3: calls `tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:53`; all
   ten exit kinds `tarwin-hv/Sources/TarwinHV/Guest.swift:150`.
   A vCPU stopped at a wait exit is re-entered only when its controller has
@@ -1054,6 +1104,26 @@ The goals are measured by section 34.2; see §34.
   to VM-042), with secondary x64 vCPUs started by the guest's INIT and
   startup messages (VM-042). That is the device models and the call
   contract on another kernel's hypervisor, not evidence for Tarwin's own.
+- Read at 2456, §24.2 and §24.3 by element: ballooning and free-page
+  reporting `tvmm/Sources/TVMM/Balloon.swift:23`, `:71`; topology
+  `CpuTopology.swift`; PCIe bridge and MSI-X `PCIBridge.swift`, `MSIX.swift`;
+  virtual TPM `VirtualTPM.swift`; block discard and write-zeroes
+  `Block.swift:1`; network queue pairs and segmentation offloads
+  `NetworkPCI.swift:85`, a bridged attachment refused without the
+  `Hypervisor` resource `Network.swift:17`; precise time `Rtc.swift:1`;
+  CPU hot-plug `CpuHotplug.swift:13` and its notification log
+  `HotplugQueue.swift`.
+- **Gaps, read at 2456.** §24.4 "Snapshots of complete machine state to
+  TRFS (incremental, using TRFS clones), restore": `Checkpoint.swift:6` is
+  the phase machine of a transfer and takes the clone's durability as a
+  flag from its caller (`seal`); nothing in `tvmm/Sources` constructs a
+  `Checkpoint`, writes machine state to a TRFS file or takes a clone
+  (the only source match for TRFS is a comment in `BlockPCI.swift:4`).
+  §24.4 "per-VM resource limits through its job": no source in `tvmm`
+  creates a job or sets a limit. §24.3 virtio-input "multi-touch": the
+  device model passes events through (`Input.swift:1`); multi-touch
+  contacts are composed only for the Android agent
+  (`tvmm/Sources/AndroidWire/Input.swift:206`).
 - Gaps: on macOS the `tvmm` executable still runs on Apple's Virtualization
   framework (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); no guest has run through the native
   backend on a booted Tarwin (§24.1): the system-call binding exists and is
@@ -1158,6 +1228,19 @@ The goals are measured by section 34.2; see §34.
   `conformance/check-power-guest.sh` runs the 10,000 cycles of §34.1 there:
   secondaries parked in WFI/HLT and resumed by IPI, the boot processor idle
   until its wake timer interrupt.
+- §26.3 ("On system suspend, the kernel asks DeviceKit to suspend devices
+  in dependency order and resumes them in reverse order"), read at 2456:
+  the order is planned by `planSuspend`
+  (`tarwin-power/Sources/TarwinPower/PowerPlane.swift:26`, called from
+  `SystemSleep.swift:45`); the runtime-idle decision of DeviceKit.md
+  section 16.2 (idle delay, power assertions) is
+  `tarwin-device/Sources/TarwinDeviceKit/Power.swift:29`. Gap: the one
+  driver with a system-sleep path, the xHCI host
+  (`drivers/usb/Sources/UsbHost/Power.swift:267`), is called by no device
+  manager or `SuspendPlatform`; the only callers of `suspendController`
+  and `resumeController` are its own tests, and nothing applies the
+  runtime-idle decision to its `suspend(slot:remoteWakeup:)`.
+  DeviceKit.md section 16.3's 300 ms bound is unmeasured.
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
   wake by device interrupt or network pattern have not run on hardware; the

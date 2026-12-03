@@ -84,6 +84,17 @@ the code it would run on hardware in its host tests:
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
+- Exceptions (section 18.4): `takeException` with a `HostedTrapFrame` and a
+  cause saves the interrupted mask, masks, runs the kernel's handler with
+  the disposition (system call, user fault, machine check, kernel panic)
+  and restores on return; nesting is bounded per stack.
+- Memory errors (section 18.5): `injectMemoryError` is the hardware
+  reporting a corrected or uncorrected error in a host page (error
+  interrupt or non-maskable machine check, records in a fixed bank). An
+  uncorrected error poisons the page for checked user access at once.
+  `resolveMemoryError` says what the section requires (count, retire,
+  terminate the mappers, panic) from who holds the page;
+  `retirePage` unmaps it everywhere for good.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; memory tagging and shadow stacks are not offered.
 
