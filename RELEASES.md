@@ -190,8 +190,34 @@ including a probe at each object's end. A truncated, overlong or substituted
 object fails the check, as do coded responses and unreachable or stalled
 servers; object integrity comes from the signed manifests, never from the
 channel. The mirror prefix uses the device's exact spelling, starting and
-ending with `/`, and the port defaults to 80. Release automation treats an
-upload as published only after this check passes.
+ending with `/`, and the port defaults to 80. Release automation treats
+the object-payload half of an upload as published only after this check
+passes.
+
+`mirrorcheck` proves the object payload, but a device never starts from the
+objects: it discovers the train through `catalog.trc` at the mirror document
+root and the canonical metadata at `<prefix>train.trm` before selecting
+anything. `tarwin-package-pack mirrordiscoverycheck` closes that half of the
+distribution loop. The package authenticates end to end under installation
+trust first, so discovery validation never describes bytes the artifact did
+not authenticate. The canonical `TRM1` metadata is derived from that
+authenticated extraction, then both documents are fetched as bounded whole
+documents over the same plain HTTP/1.1 transport. The mirror document root
+is a URL path starting and ending with `/` and the release prefix is the
+catalog layout prefix exactly as it appears in the catalog. The served
+`train.trm` must reproduce the canonical metadata bytes exactly, and the
+served `catalog.trc` must decode as a canonical `TRC1` record carrying an
+entry for that prefix whose train, security version, kernel architecture,
+system root, package size and digest match the authenticated train. The
+entry's metadata size and SHA-256 must bind the exact metadata bytes the
+mirror served. A tampered, truncated, overlong, coded or missing document,
+a catalog without the prefix, an entry whose train facts diverge and an
+entry that does not bind the served metadata all fail closed. Discovery
+documents are small bounded records, so each fetch carries a hard size
+ceiling a hostile mirror cannot stream past. Object-payload validation and
+discovery-document validation are separate halves of the same mirror
+release contract: a train mirror is publication-complete only when both
+checks pass.
 
 - **`RELEASE.md`** describes actual changes for the release week, not a
   cumulative changelog. Keep claims tied to source changes and validation
@@ -232,7 +258,7 @@ base that cannot be confirmed as an ancestor of the tested head — detection
 treats every package as dirty rather than risking an unvalidated gap, while
 a scan that produces no deliberate answer at all is a detector defect that
 fails the run instead of silently paying the full matrix on every batch.
-The weekly full matrix is the whole-tree backstop. A manual dispatch
+A schedule-cadenced full matrix is the whole-tree backstop. A manual dispatch
 defaults to the full matrix. Pull requests still receive an independent
 verdict against their own base. When a main validation range dirties a package
 registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs build its
@@ -251,9 +277,13 @@ succeeded, not automatically on the newest validation run. Mirror CI is
 deliberately Linux-only; macOS arm64 builds are the release workflow's job.
 
 Those binary jobs are incremental without being cache-trusting. SwiftPM object
-caches are keyed by toolchain, purpose, architecture and a fingerprint of the
-package's local dependency closure. Restore prefers the newest generation for
-exactly that input and then any generation for the same package and toolchain.
+caches are split by purpose and keyed by architecture, a content fingerprint
+of the compiler, linker, Swift runtime modules, clang resources and system
+package inventory, and a fingerprint of the package's local dependency
+closure. Because `swift:` image tags are mutable even when their version text
+is not, the content fingerprint is the toolchain input. Restore prefers the
+newest generation for exactly that input and then any generation for the same
+package and toolchain.
 An unchanged input does not save a duplicate generation. When a package has
 external dependency resolution that its own `Package.resolved` does not pin,
 or a manifest interpolates a local dependency path the static graph cannot
@@ -272,11 +302,11 @@ compile or test failure carrying incremental-cache corruption signatures is
 retried once from a clean tree; genuine compile errors match no corruption
 signature, fail once and stay red.
 
-The weekly full matrix and an explicit full manual dispatch are the exception
-to restoration: they do not restore incremental object trees. Exact reuse can
-leave unchanged inputs uncompiled, so the environmental backstop would
-otherwise only relink and test what a previous environment compiled. Those
-cold builds still save their green trees for later incremental ranges.
+A schedule-cadenced full matrix and an explicit full manual dispatch are the
+exception to restoration: they do not restore incremental object trees.
+Exact reuse can leave unchanged inputs uncompiled, so the environmental
+backstop would otherwise only relink and test what a previous environment
+compiled. Those cold builds still save their green trees for later incremental ranges.
 
 Registration alone does not make a package buildable in the mirror. Before
 matrix creation the workflow omits a package whose transitive local
@@ -341,24 +371,39 @@ binary distribution channel, and pull requests never become validation
 checkpoints because their merge commits are ephemeral rather than durable
 mirror history. The hourly schedule uses the checkpoint chain described
 above, so overlapping synthetic mirror commits are covered once in one
-range rather than once each. The weekly schedule and a full manual
-dispatch have no validation base, so detection treats every package as dirty.
-A successful full run therefore rebuilds every registered Linux product whose
-package closure is present on both architectures and refreshes the 30-day
-artifact retention window even when no validation range touched the package,
-while giving the closure-complete Linux matrix a standing verdict on
-environmental drift (toolchain, runner-image and dependency-host changes)
-outside any individual range.
+range rather than once each. The weekly schedule is only an extra trigger:
+because schedule payloads do not identify their cron entry and queued runs
+can start late, detection consults the full-validation checkpoint artifact
+instead. A green scheduled full run publishes that checkpoint; when it is
+absent, untrusted, unreadable or older than the cadence slack, a later
+scheduled batch becomes full unless a live one-day attempt lease is
+throttling a full-matrix retry. Both artifact lookups prove provenance
+from the owning run: only this workflow's scheduled event on the same branch
+counts, and the checkpoint must come from completed success. The lease never
+becomes green evidence, and only scheduled runs publish either artifact, so
+a manual full dispatch of another branch cannot reset main's whole-tree
+clock. An explicit full manual dispatch also has no validation base, so
+detection treats every package as dirty. A successful full run therefore
+rebuilds every registered Linux product whose package closure is present on
+both architectures and refreshes the 30-day artifact retention window even
+when no validation range touched the package, while giving the
+closure-complete Linux matrix a standing verdict on environmental drift
+(toolchain, runner-image and dependency-host changes) outside any individual
+range.
 
 Every CI run is independent: `ci.yml` deliberately has no concurrency group,
 so a later dispatch never retires a queued or in-flight validation, matrix
 fan-out bounds only how many legs run at once, and every job carries a
 bounded timeout. Detection enforces that uncancelled shape before choosing
 a validation base: a workflow or job `concurrency` key, a job without a
-bounded `timeout-minutes` or a matrix strategy that does not explicitly set
-`fail-fast: false` fails the run. A reintroduced cancellation surface
-therefore cannot become checkpoint evidence while silently weakening every
-later range that depends on complete verdicts. Transient network loss is
+bounded `timeout-minutes`, a matrix strategy that does not explicitly set
+`fail-fast: false`, a job-level `continue-on-error` or a `ci` aggregate that
+does not run unconditionally over detection and both matrix results fails the
+run. Step-level `continue-on-error` remains legitimate on retried
+environmental operations; the failure is the job-level result rewrite. A
+reintroduced cancellation or silent result-rewriting surface therefore cannot
+become checkpoint evidence while silently weakening every later range that
+depends on complete verdicts. Transient network loss is
 isolated from source verdicts rather than ignored: checkouts and artifact
 uploads retry once, compile and test failures with SwiftPM dependency-fetch
 outage signatures retry once, and validation-base fetches are bounded and
@@ -387,7 +432,11 @@ package path registered in `.github/scripts/detect_dirty.swift`'s
 `releaseProducts` and a tag of the form
 `<package>-<major>.<minor>[.patch]`. The plan refuses unknown or unmirrored
 packages, malformed or conflicting tags, missing executable products and any
-local dependency absent from the mirror checkout. Because the private
+local dependency absent from the mirror checkout. Release-product
+classification is total and fail-closed: every executable product a
+registered package declares must either be registered for publication or
+explicitly excluded as internal tooling, so a newly added user-facing tool
+cannot drift out of the release contract unnoticed. Because the private
 monorepo can resolve a dependency the public checkout would merely lack, the
 plan also classifies every package in the release export closure against
 `GITHUB_MIRROR_ALLOW_LIST.txt` and refuses any dependency the mirror does
@@ -407,10 +456,10 @@ accepted unsafe flags are the explicitly vetted input-free
 compiler's builtin module, and `-O`, KwiftDB's deterministic optimisation
 override in debug validation builds; a target using any other unsafe flag,
 or an empty unsafe-flag list, is not release-exportable. Registered Tarwin
-packages run their release validation
-suites on Linux and macOS before the build matrix starts. Tarwin packaging
-registers its complete `TarwinPackagingTests` target rather than enumerating
-suites, so every publication, recovery-media, archive and metadata contract
+packages run their release validation suites on Linux and macOS before the
+build matrix starts. Tarwin packaging registers its complete
+`TarwinPackagingTests` target rather than enumerating suites, so every
+publication, recovery-media, archive, metadata and mirror-discovery contract
 remains release evidence as the target grows, as does the large-object
 throughput benchmark. A validation filter names a whole test target or one
 suite type, never an individual method, so a release runs a complete target
@@ -449,12 +498,18 @@ timestamps when a product links through an archive. The release job
 aggregates the explicit result of every dependency: planning and validation
 must succeed, a platform matrix may skip only when it planned no binaries, and
 publication never runs after a failed, cancelled or unexpectedly skipped leg.
-It validates executable object format and machine architecture, requires
-exactly the planned artifact set, publishes `checksums.txt`, reconciles the
-uploaded asset set and downloads it back for a byte-for-byte comparison.
-Checkouts, artifact uploads and downloads, read-only tag and asset-state
-checks, and the publication mutations each retry once across a transient
-network failure; partial downloads are discarded before retrying.
+Each builder stages a name-bound SHA-256 sidecar beside the exact binary it
+produced. The release job requires exactly one binary and one sidecar per
+planned artifact after the artifact download, verifies each sidecar's shape,
+name binding and hash before removing it from the publication set, validates
+executable object format and machine architecture, publishes `checksums.txt`,
+reconciles the uploaded asset set and downloads it back for a byte-for-byte
+comparison. Checkouts, artifact uploads and downloads, read-only tag and
+asset-state checks, and the publication mutations each retry once across a
+transient network failure; partial downloads are discarded before retrying.
+The verification scratch is emptied before the first download as well, so it
+is evidence rather than a cache and stale bytes cannot stand in for what
+GitHub serves now.
 Publication is idempotent, so a response lost after GitHub applied a tag
 creation, release creation or upload resumes through the applied state
 rather than being hidden as a false release verdict. Before creating the
@@ -489,8 +544,9 @@ workflow itself still parses. Only a manual dispatch can enter the release
 path, write permission is confined to the final publication job while every
 compile and test step runs read-only, and every job carries a bounded timeout
 so one hung compile or upload cannot occupy a runner for the default hours.
-Dispatch inputs reach validation through the environment rather than shell
-interpolation, so a malformed tag is data to refuse, never script source.
+Every dynamic value, including dispatch inputs, plan outputs and matrix
+entries, reaches shell through the environment rather than interpolation, so
+malformed release data is data to refuse, never script source.
 
 Binaries are staged from SwiftPM's own `--show-bin-path`, never by searching
 `.build`, so a stale or wrong-architecture artifact cannot be picked up; an
