@@ -21,6 +21,42 @@ public struct KernelImageVersion: Equatable, Sendable {
   }
 }
 
+/// What an image is in the boot set (§6.3, §7.1 note 7): its profile and
+/// image kind. The kernel is the default; the other roles are the early
+/// images a boot set carries beside it, linked the same way when they are
+/// self-contained (no imports).
+public enum ImageRole: Equatable, Sendable {
+  case kernel
+  /// `tessera.init`, `devicekit.manager`: profile `system`, an executable.
+  case systemExecutable
+  /// `LibTessera`: profile `system`, a framework; it has no entry point.
+  case systemFramework
+  /// A boot-device driver: profile `driver`.
+  case driver
+
+  public init?(_ text: String) {
+    switch text {
+    case "kernel": self = .kernel
+    case "system-executable": self = .systemExecutable
+    case "system-framework": self = .systemFramework
+    case "driver": self = .driver
+    default: return nil
+    }
+  }
+
+  /// Note 7 descriptor: profile, image kind.
+  var profileDescriptor: [UInt8] {
+    switch self {
+    case .kernel: return [3, 4]
+    case .systemExecutable: return [1, 0]
+    case .systemFramework: return [1, 1]
+    case .driver: return [2, 3]
+    }
+  }
+
+  var hasEntry: Bool { self != .systemFramework }
+}
+
 public enum KernelScalableVectors: Equatable, Sendable {
   case agnostic
   case fixed(vscale: UInt8)
@@ -37,6 +73,8 @@ public struct KernelImageMetadata: Equatable, Sendable {
   /// The complete TVISA feature set of the target.
   public var features: [String]
   public var scalableVectors: KernelScalableVectors
+  /// Note 7; the kernel unless set otherwise.
+  public var role: ImageRole = .kernel
 
   public init(
     buildTrain: KernelImageVersion, tirVersion: KernelImageVersion,

@@ -6,7 +6,8 @@
 #
 # Prints the serial console. Needs qemu-system-aarch64 (8.2 or later; QEMU
 # names another binary), swtpm and python3 on PATH, and the Embedded Swift
-# toolchain build.sh uses.
+# toolchain build.sh uses. TARBOOT_PREBUILT=1 uses the payload already built
+# in <work directory>/build instead of building it.
 set -eu
 archive=${1:?usage: run.sh <BOOT.TIR> <BOOT.SIG> <trusted UTC seconds> <work directory> [<seconds>]}
 signature=${2:?}
@@ -17,7 +18,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 qemu=${QEMU:-qemu-system-aarch64}
 chain="python3 $here/soc_chain.py"
 mkdir -p "$work/tpm"
-"$here/../build.sh" aarch64 "$work/build"
+[ "${TARBOOT_PREBUILT:-}" = 1 ] || "$here/../build.sh" aarch64 "$work/build"
 
 # Factory: a TPM with Tarwin's two NV indices, slot A active.
 rm -rf "$work/tpm" && mkdir -p "$work/tpm"

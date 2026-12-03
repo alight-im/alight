@@ -8,12 +8,14 @@ let package = Package(
     .library(name: "TarwinImage", targets: ["TarwinImage"]),
     .library(name: "TarwinImageLink", targets: ["TarwinImageLink"]),
     .executable(name: "tarwin-image-link", targets: ["tarwin-image-link"]),
+    .executable(name: "tarwin-image-sign", targets: ["tarwin-image-sign"]),
     .executable(name: "tarwin-image-stage", targets: ["tarwin-image-stage"]),
   ],
   dependencies: [
     .package(path: "../tarwin-loader"),
     .package(path: "../tarboot"),
     .package(path: "../tarwin-boot"),
+    .package(path: "../tarwin-security"),
   ],
   targets: [
     // Kernel-linkable: no allocation, no Foundation. Compiled into the kernel
@@ -25,6 +27,8 @@ let package = Package(
       name: "TarwinImageLink",
       dependencies: ["TarwinImage", .product(name: "TarwinLoader", package: "tarwin-loader")]),
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),
+    // Hosted: adds the signature note to a linked image; holds no key.
+    .executableTarget(name: "tarwin-image-sign", dependencies: ["TarwinImageLink"]),
     // Hosted: stages a kernel image into a flat memory image the way tarboot
     // hands it off, for booting a linked kernel under an emulator.
     .executableTarget(
@@ -42,6 +46,7 @@ let package = Package(
         "TarwinImage", "TarwinImageLink",
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
       path: "tests/TarwinImageLinkTests"),
   ],

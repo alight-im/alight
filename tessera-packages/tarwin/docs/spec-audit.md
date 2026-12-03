@@ -92,11 +92,16 @@ The goals are measured by section 34.2; see §34.
   `soc/build.sh`; decisions BO-051 to BO-055). On QEMU `virt` at EL2 with
   swtpm (`soc/qemu/run.sh`) it admits the platform and both CPUs, selects the
   slot from the TPM, verifies the hybrid boot-set signature against the
-  enrolled root, prints TARWIN-B0001 for a tampered set, and stops at the
-  boot-set inventory because no producer in the tree yet assembles a set with
-  every section 6.3 member (`devicekit.manager`, a boot storage driver); the
-  measurement, placement and section 6.6 transfer steps have therefore run
-  only in host tests. The PE32+ application for aarch64 is `tarboot/uefi`
+  enrolled root and prints TARWIN-B0001 for a tampered set. `soc/qemu/boot.sh`
+  packs a complete section 6.3 set (`tarboot-set`, decision BO-061), each
+  image linked by `tarwin-image-link` and signed (`tarwin-image-sign`), and
+  boots it: the payload admits the early images, measures, places and
+  relocates the kernel and transfers under section 6.6 to a test kernel
+  (`soc/qemu/kernel`) that checks EL2, MMU off, masked interrupts, the block
+  through `readHandoff`, its physical and relocated virtual base and the
+  held CPU, twice at different placements. The early images in that set are
+  stand-ins and the kernel is the test kernel, not Tarwin. The PE32+
+  application for aarch64 is `tarboot/uefi`
   (`aarch64/Main.swift`, built by `uefi/build.sh`; decisions BO-057, BO-058).
   Under EDK II on QEMU `virt` at EL2 with Secure Boot enforcing and swtpm
   (`uefi/qemu/run.sh`) firmware loads it only when signed, it reads the
@@ -602,6 +607,8 @@ The goals are measured by section 34.2; see §34.
   §25.7: key objects `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`;
   in-kernel keyring and its operations
   `tarwin-security/Sources/TarwinSecurity/Keyring.swift:60`.
+  ML-DSA-65 key generation and signing for kernel-held keys
+  `tarwin-security/Sources/TarwinSecurity/MLDSA65Signing.swift:1`.
 - §25.8: prediction barrier on process switch
   `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
 - §25.2, §34.1 "Security" on target:
@@ -683,6 +690,11 @@ The goals are measured by section 34.2; see §34.
   **Gap:** no booted kernel image constructs it yet; the scheduler, block
   and file sites are adapted, the system-call, page-fault, interrupt,
   network, fence and audit paths do not call their report functions.
+- Network hook seams: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
+  (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
+  NET-034) take the handlers a `ProbeHookPoint` supplies; the composition
+  that registers the points and passes `filterPacket`/`filterEndpoint` as
+  those handlers is not built yet.
 - **Gap:** `tarwin-net`, `tarwin-syscall` and `tarwin-object` register no
   `ProbeHookPoint`, so §27.3's other hook types do not fire in a kernel
   path.

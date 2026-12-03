@@ -25,6 +25,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinSecurity/SHA512.swift" \
         "$root/Sources/TarwinSecurity/Ed25519.swift" \
         "$root/Sources/TarwinSecurity/Ed25519Signing.swift" \
+        "$root/Sources/TarwinSecurity/SHAKE.swift" \
+        "$root/Sources/TarwinSecurity/MLDSA65.swift" \
+        "$root/Sources/TarwinSecurity/MLDSA65Signing.swift" \
+        "$root/Sources/TarwinSecurity/DeviceSignature.swift" \
         -o "$out/keys-$target.o"
     echo "Compiled security keys: $target"
 done

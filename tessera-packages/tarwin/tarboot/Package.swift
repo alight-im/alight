@@ -4,7 +4,11 @@ import PackageDescription
 let package = Package(
   name: "Tarboot",
   platforms: [.macOS(.v13)],
-  products: [.library(name: "Tarboot", targets: ["Tarboot"])],
+  products: [
+    .library(name: "Tarboot", targets: ["Tarboot"]),
+    .library(name: "TarbootSet", targets: ["TarbootSet"]),
+    .executable(name: "tarboot-set", targets: ["tarboot-set"]),
+  ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"),
     .package(path: "../tarwin-security"),
@@ -14,10 +18,15 @@ let package = Package(
       .product(name: "KCore", package: "kcore"), .product(name: "TarwinBoot", package: "tarwin-boot"),
       .product(name: "TarwinSecurity", package: "tarwin-security"),
     ]),
+    // Hosted: packs the boot-set archive tarboot reads.
+    .target(name: "TarbootSet", dependencies: [
+      "Tarboot", .product(name: "KCore", package: "kcore"),
+    ]),
+    .executableTarget(name: "tarboot-set", dependencies: ["TarbootSet"]),
     .testTarget(
       name: "TarbootTests",
       dependencies: [
-        "Tarboot", .product(name: "TarwinBoot", package: "tarwin-boot"),
+        "Tarboot", "TarbootSet", .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
       path: "tests/TarbootTests",
