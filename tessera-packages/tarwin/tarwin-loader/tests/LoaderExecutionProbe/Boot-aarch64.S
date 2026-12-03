@@ -45,7 +45,24 @@ _start:
     adrp x7, probe_library_bytes
     add x7, x7, :lo12:probe_library_bytes
     ldr x7, [x7]
+    /* Arguments nine through twelve are the closure image and its root. */
+    sub sp, sp, #32
+    adrp x8, probe_closure_image
+    add x8, x8, :lo12:probe_closure_image
+    str x8, [sp]
+    adrp x8, probe_closure_image_bytes
+    add x8, x8, :lo12:probe_closure_image_bytes
+    ldr x8, [x8]
+    str x8, [sp, #8]
+    adrp x8, probe_closure_root
+    add x8, x8, :lo12:probe_closure_root
+    str x8, [sp, #16]
+    adrp x8, probe_closure_root_bytes
+    add x8, x8, :lo12:probe_closure_root_bytes
+    ldr x8, [x8]
+    str x8, [sp, #24]
     bl probe_main
+    add sp, sp, #32
     cbnz x0, fail
     adr x1, pass_message
     b report
