@@ -116,4 +116,13 @@ cat "$here/MonitorWaitProbe/stack-depth.annotations" >>"$out/wait.annotations"
 grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/monitor-wait-probe.elf" | grep -E ' T tarwin_x64_monitor_wait$' >/dev/null
 
+# The idle-wait probe links the halt and port waits the same way.
+sh "$here/IdleWaitProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/idle.annotations"
+cat "$here/IdleWaitProbe/stack-depth.annotations" >>"$out/idle.annotations"
+"$tool" "$out/idle-wait-probe.elf" --annotations "$out/idle.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/idle-wait-probe.elf" | grep -E ' T tarwin_x64_halt_wait$' >/dev/null
+llvm-nm "$out/idle-wait-probe.elf" | grep -E ' T tarwin_x64_port_wait$' >/dev/null
+
 echo "x64 stack depth: exact fixture depth, 80% boundary and every refusal passed"

@@ -8653,9 +8653,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     cannot be selected because the kernel answers the CPUID topology
     leaves from the vCPU index and §23.3's create call carries no
     topology. aarch64 and rv64 feature words are not defined.
-  - **Gap, §24.2 Memory** ("ballooning and free-page reporting"): guest
-    RAM is one memory object mapped whole (`:135` to `:146`); with no
-    `VirtioBalloon` in the machine nothing returns a page.
+  - **§24.2 Memory, closed for the KVM-hosted machine** ("ballooning
+    and free-page reporting", VM-053): every machine has a
+    `VirtioBalloon` whose host (`MemoryBalloon`, `TVMMLinux/Hosts.swift`)
+    returns inflated pages and reported extents to the host through
+    `TvmmHostGate.discard`; `HostMachineControl.setBalloon(bytes:)` and
+    `memory` are the control surface, and the device gives a
+    stopped-state record. A Linux guest reports freed memory, inflates,
+    is snapshotted and restored with the balloon up, deflates and reuses
+    the memory (`tests/TVMMTests/LinuxMemory.swift`). **Standing:**
+    `tvmm run` has no command that changes the balloon of a running
+    machine; the Tessera guest has no balloon driver; guest RAM is still
+    one memory object of the hosting kernel, not a Tarwin memory object.
   - **Gap, §24.2 Firmware.** "a virtual TPM": `VirtualTPM` is named only
     by `VirtualTPMFIFO.swift`, which nothing constructs, and neither
     `X64Acpi.swift` nor `MachineFirmware.swift` describes a TPM to the

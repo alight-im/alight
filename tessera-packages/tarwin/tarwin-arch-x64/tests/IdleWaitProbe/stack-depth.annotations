@@ -1,0 +1,15 @@
+# Composition facts of the idle-wait probe for tests/check-stack-depth.sh.
+# The first instructions of _start are 32-bit code that uses no stack; the
+# 64-bit entry it reaches jumps to its upper-half address, where RSP is loaded
+# with the probe's stack top before any push.
+foreign _start
+frame long_entry 0
+calls long_entry high_entry
+frame high_entry 0
+# Reporting an unexpected exception holds its return address and that of
+# the digit loop it calls inside itself.
+frame probe_unexpected 16
+# The probe starts no thread and no secondary CPU; the entries it links for
+# them lead to its failure exit, the symbol the link gives the kernel upcalls.
+calls tarwin_x64_thread_entry probe_fail
+calls tarwin_x64_ap64_common probe_fail

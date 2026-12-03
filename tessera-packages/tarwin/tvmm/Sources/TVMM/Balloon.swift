@@ -66,8 +66,12 @@ public protocol BalloonHost: AnyObject, PinnedQueueMemory {
 /// Virtio 1.3 traditional memory balloon, device id 5. tvmm offers the
 /// baseline inflate/deflate contract plus free-page reporting. Statistics,
 /// free-page hinting and page poison are optional virtio features and are not
-/// offered by this configuration; queues two and three consequently refuse
-/// enablement even though the fixed architectural queue positions remain.
+/// offered by this configuration.
+///
+/// The reporting queue is the one the driver enables of index four, its
+/// position among all five, and index two, its position among the queues
+/// this configuration has, which is how Linux numbers them (VM-053). The
+/// other of the two, and queue three, refuse enablement.
 public struct VirtioBalloon {
   public let function: VirtioPCIFunction
   private let backend: BalloonBackend
@@ -86,6 +90,11 @@ public struct VirtioBalloon {
     self.function = function
     backend.function = function
   }
+
+  /// The size the device asks the balloon to be, and the size the driver
+  /// last said it is, both in 4 KiB guest pages.
+  public var targetPages: UInt32 { backend.targetPages }
+  public var actualPages: UInt32 { backend.actualPages }
 
   /// Change the device-requested balloon size on the serialized VM device
   /// loop. The target is in 4 KiB guest pages, exactly as num_pages is.
@@ -177,26 +186,32 @@ private final class BalloonBackend: VirtioPCIBackend {
     self.host = host
   }
 
+  /// The queue free-page reports arrive on, once the driver enabled it.
+  var reporting: Int?
+
   private func supported(_ queue: Int) -> Bool {
     if queue == 0 || queue == 1 { return true }
     // reporting_vq exists only when VIRTIO_BALLOON_F_PAGE_REPORTING (5) was
-    // negotiated. Queues two and three belong to optional features this
-    // configuration never offers.
-    guard queue == 4 else { return false }
-    return acceptedFeatures & (1 << 5) != 0
+    // negotiated, and once. Queue three belongs to an optional feature
+    // this configuration never offers.
+    guard queue == 2 || queue == 4, acceptedFeatures & (1 << 5) != 0 else { return false }
+    return reporting == nil || reporting == queue
   }
 
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool {
     guard supported(queue), pumps[queue] == nil, host.pin(queue: queue, layout: layout)
     else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
+    if queue >= 2 { reporting = queue }
     return true
   }
 
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps.removeAll()
-    targetPages = 0
+    reporting = nil
+    // The target is the host's and outlives the driver; what the driver
+    // held it gave back by resetting.
     actualPages = 0
     acceptedFeatures = 0
     return true
@@ -257,5 +272,41 @@ private final class BalloonBackend: VirtioPCIBackend {
     guard offset == 4, width == 4, value <= UInt64(UInt32.max) else { return false }
     actualPages = UInt32(value)
     return true
+  }
+
+  // What the device holds between requests: where its queues stand, the
+  // size asked of the balloon and the size the driver said it has. The
+  // pages in the balloon are the guest's to remember; in the machine's
+  // memory they are zero pages like any other.
+  func stoppedState() -> [UInt8]? {
+    var out = StateWriter()
+    out.put(counted: encodeQueues((0..<5).map { pumps[$0] }, master: master))
+    out.put(UInt64(targetPages), 4)
+    out.put(UInt64(actualPages), 4)
+    return out.bytes
+  }
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    var input = StateReader(bytes)
+    let positions = input.counted()
+    let target = UInt32(input.take(4))
+    let actual = UInt32(input.take(4))
+    guard input.finished, pumps.isEmpty,
+      let state = decodeQueues(positions, count: 5, layouts: queues)
+    else { return false }
+    // Which queues exist depends on what the driver negotiated.
+    transportStateDidChange()
+    for (queue, position) in state.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    targetPages = target
+    actualPages = actual
+    return setBusMaster(state.master)
   }
 }

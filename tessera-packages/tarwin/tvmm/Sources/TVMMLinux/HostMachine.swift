@@ -12,7 +12,7 @@ import TarwinBoot
 // runs it.
 //
 // The machine: RAM from zero, a virtio console in slot 1, virtio disks
-// from slot 2, a virtio entropy device in slot 30, a virtio network device
+// from slot 2, a virtio memory balloon in slot 29, a virtio entropy device in slot 30, a virtio network device
 // on tvmm's NAT in slot 31 when the guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
 // in-kernel local APIC, and ACPI power control. Nothing else exists: no
 // legacy platform devices, no interrupt lines.
@@ -79,6 +79,8 @@ public final class HostMachineControl: Sendable {
     var machine: TvmmNativeMachine?
     var ram: GuestRam?
     var snapshot: Snapshot?
+    var lane: Lane?
+    var balloon: MemoryBalloon?
   }
   private let attached = Mutex(Attached())
 
@@ -88,8 +90,42 @@ public final class HostMachineControl: Sendable {
     TvmmSnapshotManifest, TvmmSnapshotError
   >
 
-  func attach(machine: TvmmNativeMachine, ram: GuestRam, snapshot: @escaping Snapshot) {
-    attached.withLock { $0 = Attached(machine: machine, ram: ram, snapshot: snapshot) }
+  func attach(
+    machine: TvmmNativeMachine, ram: GuestRam, lane: Lane, balloon: MemoryBalloon,
+    snapshot: @escaping Snapshot
+  ) {
+    attached.withLock {
+      $0 = Attached(machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon)
+    }
+  }
+
+  /// Ask the guest to give up `bytes` of its memory, a multiple of 4096
+  /// less than the machine's RAM (§24.2 ballooning): its balloon driver
+  /// takes pages out of use until that many are the host's, or returns
+  /// pages when the amount is lowered. The guest decides how fast and
+  /// how far it follows; `memory` says where it stands. False when no
+  /// machine is running or the amount is not one the machine has.
+  @discardableResult public func setBalloon(bytes: UInt64) -> Bool {
+    let held = attached.withLock { ($0.lane, $0.balloon, $0.ram) }
+    guard let lane = held.0, let balloon = held.1, let ram = held.2, bytes % 4096 == 0,
+      bytes < ram.aperture.length
+    else { return false }
+    return lane.serialized { balloon.device?.setTargetPages(UInt32(bytes >> 12)) ?? false }
+  }
+
+  /// Where the machine's memory stands; nil when no machine is running.
+  public var memory: HostMachineMemory? {
+    let held = attached.withLock { ($0.lane, $0.balloon, $0.ram) }
+    guard let lane = held.0, let balloon = held.1, let ram = held.2 else { return nil }
+    let (target, actual, released) = lane.serialized {
+      (
+        UInt64(balloon.device?.targetPages ?? 0) << 12,
+        UInt64(balloon.device?.actualPages ?? 0) << 12, balloon.releasedBytes
+      )
+    }
+    return HostMachineMemory(
+      balloonTargetBytes: target, balloonBytes: actual, releasedBytes: released,
+      residentBytes: ram.residentBytes())
   }
 
   /// Take snapshot `identifier` of the running machine into `volume`
@@ -136,6 +172,19 @@ public final class HostMachineControl: Sendable {
   }
 }
 
+/// A machine's memory as the host sees it (§24.2).
+public struct HostMachineMemory: Sendable, Equatable {
+  /// What the guest was asked to give up, and what its driver says it has.
+  public var balloonTargetBytes: UInt64
+  public var balloonBytes: UInt64
+  /// Everything the guest gave back since the machine started, through
+  /// the balloon and by reporting free pages; memory given back twice
+  /// counts twice.
+  public var releasedBytes: UInt64
+  /// How much of the guest's RAM the host holds storage for.
+  public var residentBytes: UInt64
+}
+
 /// What the machine's builder gives the boot-image installer.
 struct HostMachineParts {
   let ram: GuestRam
@@ -156,8 +205,9 @@ enum HostMachine {
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
-  /// Disks take slots 2…29; the entropy device and the network device
-  /// have the last two.
+  /// Disks take slots 2…28; the balloon, the entropy device and the
+  /// network device have the last three.
+  static let balloonSlot = 29
   static let entropySlot = 30
   static let networkSlot = 31
   /// The most one request for entropy is given; a guest that wants more
@@ -178,8 +228,8 @@ enum HostMachine {
     guard configuration.cpus >= 1, configuration.cpus <= 254 else {
       return .failure(.configuration("1 to 254 vCPUs"))
     }
-    guard configuration.disks.count <= entropySlot - 2 else {
-      return .failure(.configuration("at most \(entropySlot - 2) disks"))
+    guard configuration.disks.count <= balloonSlot - 2 else {
+      return .failure(.configuration("at most \(balloonSlot - 2) disks"))
     }
     // The guest has at most the host's processors and of their features
     // those the configuration selects (§24.2, VM-052). Each vCPU is a core
@@ -233,7 +283,9 @@ enum HostMachine {
     {
       return .failure(.hypervisor(error))
     }
-    let ram = GuestRam(aperture: ramAperture, base: bytes.baseAddress!)
+    let ram = GuestRam(aperture: ramAperture, base: bytes.baseAddress!) { offset, length in
+      gate.discard(memory: memoryHandle, offset: offset, length: length)
+    }
 
     let lane = Lane()
     func deliver(slot: Int) -> (UInt64, UInt32) -> Bool {
@@ -273,6 +325,15 @@ enum HostMachine {
       disks.append(disk)
     }
 
+    // Every machine's memory can be asked back and is given back when the
+    // guest has no use for it (§24.2, §24.3 virtio-balloon, VM-053).
+    let balloon = MemoryBalloon(memory: ram, lane: lane, deliver: deliver(slot: balloonSlot))
+    guard let balloonDevice = VirtioBalloon(queueSize: queueSize, vectors: 4, host: balloon),
+      bridge.install(balloonDevice.function, slot: balloonSlot)
+    else { return .failure(.host) }
+    balloon.device = balloonDevice
+    defer { lane.serialized { balloon.device = nil } }
+
     // Every machine has the host's entropy (§24.3 virtio-rng, VM-050).
     let entropy = EntropySource(memory: ram, lane: lane, deliver: deliver(slot: entropySlot))
     guard
@@ -311,6 +372,7 @@ enum HostMachine {
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
     }
+    functions.append((balloonSlot, balloonDevice.function))
     functions.append((entropySlot, entropyDevice.function))
     if let device = link?.device { functions.append((networkSlot, device.function)) }
     // A disk the guest can write is captured with it; one it can only read
@@ -331,7 +393,7 @@ enum HostMachine {
     var restored: [[UInt8]?] = [[UInt8]?](repeating: nil, count: count)
     if let restore = configuration.restore {
       let target = TvmmSnapshotTarget(
-        writeMemory: { page, bytes in ram.write(page << 12, bytes[...]) },
+        writeMemory: { page, bytes in ram.fill(page << 12, bytes) },
         applyCpu: { index, state in
           guard index < count else { return false }
           restored[index] = state
@@ -452,7 +514,7 @@ enum HostMachine {
       let hold = Shared(machine)
       // The snapshot the machine's dirty state is relative to.
       var last: UInt64 = 0
-      control.attach(machine: machine, ram: ram) { identifier, parent, stopping, volume in
+      control.attach(machine: machine, ram: ram, lane: lane, balloon: balloon) { identifier, parent, stopping, volume in
         guard parent == 0 || parent == last else { return .failure(.mismatch) }
         var states = [[UInt8]?](repeating: nil, count: count)
         var checkpoint = Checkpoint(

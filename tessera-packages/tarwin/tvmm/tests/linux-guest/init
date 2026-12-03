@@ -95,6 +95,28 @@ if /bin/busybox grep -q tvmm.ranges /proc/cmdline; then
   echo "tvmm-guest-disk-zeroes:$($b dd if=/dev/vda bs=1M skip=32 count=4 2>/dev/null | $b tr -d '\000' | $b wc -c):$($b dd if=/dev/vda bs=1M skip=40 count=4 2>/dev/null | $b tr -d '\000' | $b wc -c):"
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.balloon /proc/cmdline; then
+  # The memory test (tests/TVMMTests/LinuxMemory.swift): the guest fills
+  # memory and frees it, which the host sees come back; it is asked for
+  # memory through its balloon and given it back; and memory that went to
+  # the host either way is whole when the guest uses it again. Each step
+  # waits for the host, which watches the machine's memory meanwhile.
+  b=/bin/busybox
+  $b mount -t tmpfs -o size=320m tmp /tmp
+  unused() { $b awk '/^MemFree:/ { print $2 }' /proc/meminfo; }
+  $b dd if=/dev/zero of=/tmp/fill bs=1M count=128 2>/dev/null
+  echo "tvmm-guest-filled:$(unused):"
+  read -t 120 line
+  $b rm /tmp/fill
+  echo "tvmm-guest-freed:$(unused):"
+  read -t 120 line
+  echo "tvmm-guest-ballooned:$(unused):"
+  read -t 120 line
+  echo "tvmm-guest-deflated:$(unused):"
+  $b dd if=/dev/zero bs=1M count=128 2>/dev/null | $b tr '\000' x > /tmp/again
+  echo "tvmm-guest-reused:$($b wc -c < /tmp/again):$($b tr -d x < /tmp/again | $b wc -c):"
+  $b poweroff -f
+fi
 queues=$(/bin/busybox sed -n 's/.*tvmm.netqueues=\([0-9]*\).*/\1/p' /proc/cmdline)
 if [ -n "$queues" ]; then
   # The multi-queue test (tests/TVMMTests/LinuxNetwork.swift): the guest
