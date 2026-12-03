@@ -253,12 +253,15 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// the immutable handoff evidence itself or nothing backed at all —
   /// or straddle a hole no single region backs.
   case x64TrampolineOutsideUsableMemory(address: UInt64)
-  /// A transport-specific x64 startup drive was requested for a controller
-  /// admitted for the other x64 transport. The controller's transport is
+  /// A transport-specific startup drive was requested for a controller
+  /// admitted for another transport. The controller's transport is
   /// immutable admission evidence, so issuing the requested doorbell would
   /// start the same processor through a mechanism the composition never
-  /// proved for this controller.
-  case x64StartupTransportMismatch(
+  /// proved for this controller. On x64 the mismatch can be the other x64
+  /// transport; on every architecture it is also exact evidence when the
+  /// caller reaches for a drive surface of a different architecture than
+  /// the machine the controller was validated against.
+  case startupTransportMismatch(
     required: CPUStartupTransport, presented: CPUStartupTransport)
   /// The composition's one secondary-startup drive attempt is already
   /// consumed. Consumption happens before the first machine-visible
@@ -1298,7 +1301,7 @@ public struct EarlyBootComposition {
 
   /// The composition refusal that must be answered before any secondary
   /// startup issue closure can run. This is one proof shared by the raw
-  /// architecture-transaction drive and the transport-specific x64 drives:
+  /// architecture-transaction drive and the transport-specific drives:
   /// ordering and one-shot consumption outrank controller substitution,
   /// inventory mismatch and missing mechanism artifacts, and every refusal
   /// is pre-machine.
@@ -1396,7 +1399,7 @@ public struct EarlyBootComposition {
     guard controller.transport == .x64InitSipiSipi else {
       return .failure(
         .composition(
-          .x64StartupTransportMismatch(
+          .startupTransportMismatch(
             required: .x64InitSipiSipi, presented: controller.transport)))
     }
     guard let trampoline = x64TrampolinePage else {
@@ -1445,7 +1448,7 @@ public struct EarlyBootComposition {
     guard controller.transport == .x64AcpiWakeupMailbox else {
       return .failure(
         .composition(
-          .x64StartupTransportMismatch(
+          .startupTransportMismatch(
             required: .x64AcpiWakeupMailbox, presented: controller.transport)))
     }
     guard let binding = x64WakeupMailbox else {
@@ -1461,6 +1464,110 @@ public struct EarlyBootComposition {
           into: mailbox, binding: binding, mappedMailboxPhysical: mappedMailboxPhysical,
           request: request, trampolinePhysical: trampoline, entryPhysical: entryPhysical,
           now: now)
+        {
+        case .success: return .success(())
+        case .failure(let failure): return .failure(failure)
+        }
+      },
+      securityEvidence: securityEvidence,
+      kernelEntryEvidence: kernelEntryEvidence,
+      now: now)
+  }
+
+  /// Drive aarch64 secondaries through the PSCI CPU_ON secure-monitor
+  /// transaction. Unlike the raw drive, this surface has no issue closure:
+  /// the composition itself constructs exactly one validated CPU_ON
+  /// transaction per request, so a caller cannot validate the mechanism
+  /// artifact and then doorbell through a substitute closure. The entry
+  /// point and context remain caller evidence because they name kernel
+  /// memory the boot composition does not own, exactly as the transaction
+  /// defines them; `invoke` is the architecture's SMC primitive taking x0
+  /// through x3 and returning the x0 result word, performing exactly one
+  /// secure monitor call per invocation. The evidence closures are the
+  /// same non-destructive per-processor publication readers the raw drive
+  /// consumes.
+  @_semantics("tarwin.context.any")
+  public mutating func driveAArch64PSCIStartup(
+    controller: inout CPUStartupController,
+    entryPoint: UInt64,
+    contextID: UInt64,
+    invoke: (UInt64, UInt64, UInt64, UInt64) -> UInt64,
+    securityEvidence: (CPUStartupRequest) -> CPUStartupSecurityFeatureSet?,
+    kernelEntryEvidence: (CPUStartupRequest) -> Bool,
+    now: () -> UInt64
+  ) -> Result<
+    SecondaryCPUStartupDriveReport,
+    SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>
+  > {
+    if let refusal = secondaryStartupDriveRefusal(controller) {
+      return .failure(.composition(refusal))
+    }
+    guard controller.transport == .psciCPUOn else {
+      return .failure(
+        .composition(
+          .startupTransportMismatch(
+            required: .psciCPUOn, presented: controller.transport)))
+    }
+    guard aarch64PSCIDiscovery != nil else {
+      return .failure(.composition(.psciNotAdmitted))
+    }
+    return driveValidatedSecondaryStartup(
+      controller: &controller,
+      issue: { request -> Result<Void, AArch64PSCIStartFailure> in
+        switch AArch64PSCIStartTransaction.start(
+          request: request, entryPoint: entryPoint, contextID: contextID, invoke: invoke)
+        {
+        case .success: return .success(())
+        case .failure(let failure): return .failure(failure)
+        }
+      },
+      securityEvidence: securityEvidence,
+      kernelEntryEvidence: kernelEntryEvidence,
+      now: now)
+  }
+
+  /// Drive rv64 secondaries through the SBI HSM `hart_start` transaction.
+  /// Unlike the raw drive, this surface has no issue closure: the
+  /// composition itself constructs exactly one validated hart-start ECALL
+  /// per request, so a caller cannot probe the mechanism present and then
+  /// doorbell through a substitute closure. The entry point and context
+  /// remain caller evidence because they name kernel memory the boot
+  /// composition does not own, exactly as the transaction defines them;
+  /// `invoke` is the architecture's ECALL primitive taking a0, a1, a2, a6
+  /// and a7 in that order and returning the a0 error word, performing
+  /// exactly one ECALL per invocation. The evidence closures are the same
+  /// non-destructive per-processor publication readers the raw drive
+  /// consumes.
+  @_semantics("tarwin.context.any")
+  public mutating func driveRV64SBIHartStartup(
+    controller: inout CPUStartupController,
+    entryPoint: UInt64,
+    contextID: UInt64,
+    invoke: (UInt64, UInt64, UInt64, UInt64, UInt64) -> UInt64,
+    securityEvidence: (CPUStartupRequest) -> CPUStartupSecurityFeatureSet?,
+    kernelEntryEvidence: (CPUStartupRequest) -> Bool,
+    now: () -> UInt64
+  ) -> Result<
+    SecondaryCPUStartupDriveReport,
+    SecondaryStartupCompositionFailure<RV64SBIHartStartFailure>
+  > {
+    if let refusal = secondaryStartupDriveRefusal(controller) {
+      return .failure(.composition(refusal))
+    }
+    guard controller.transport == .sbiHartStart else {
+      return .failure(
+        .composition(
+          .startupTransportMismatch(
+            required: .sbiHartStart, presented: controller.transport)))
+    }
+    guard rv64SBIHSMAdmitted else {
+      return .failure(.composition(.sbiHSMNotAdmitted))
+    }
+    return driveValidatedSecondaryStartup(
+      controller: &controller,
+      issue: { request -> Result<Void, RV64SBIHartStartFailure> in
+        switch RV64SBIHartStartTransaction.start(
+          request: request, entryPoint: entryPoint, contextID: contextID, invoke: invoke)
         {
         case .success: return .success(())
         case .failure(let failure): return .failure(failure)

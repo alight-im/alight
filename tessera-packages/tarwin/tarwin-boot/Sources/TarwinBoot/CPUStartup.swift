@@ -1,6 +1,6 @@
 /// The standardized transport selected by the architecture implementation.
 /// x64 has two spec-permitted transports; inventory alone does not choose one.
-public enum CPUStartupTransport: Equatable {
+public enum CPUStartupTransport: Equatable, Sendable {
   case psciCPUOn
   case x64InitSipiSipi
   case x64AcpiWakeupMailbox
