@@ -21,6 +21,9 @@ private let everyKernelEvent: [KernelEvent] = [
   .block(device: 2, request: 9, operation: .flush, phase: .request),
   .block(device: 2, request: 9, operation: .discard, phase: .completion),
   .block(device: 2, request: 9, operation: .write, phase: .completion),
+  .block(device: 2, request: 9, operation: .forcedWrite, phase: .request),
+  .block(device: 2, request: 9, operation: .zone, phase: .completion),
+  .block(device: 2, request: 9, operation: .atomicWrite, phase: .request),
   .network(interface: 1, direction: .ingress, transportProtocol: 6, byteCount: 0),
   .network(
     interface: 1, direction: .egress, transportProtocol: 255,

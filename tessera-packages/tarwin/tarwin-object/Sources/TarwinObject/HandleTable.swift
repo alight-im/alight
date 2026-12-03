@@ -2,13 +2,27 @@ import Synchronization
 
 /// Kernel-owned transfer descriptor. Drop or move the reference exactly once.
 /// Never construct this from user data.
+@safe
 public struct ObjectGrant: ~Copyable {
   public let header: UnsafePointer<ObjectHeader>
+  /// The object this value was created for.
+  var object: ObjectHeader {
+    // Invariant: The header is pinned and alive for as long as this value
+    // exists (the initializer's contract), and all of its mutable state is
+    // atomic.
+    @_semantics("tarwin.context.any")
+    unsafeAddress { unsafe header }
+  }
   public let rights: UInt64
   fileprivate let countsHandle: Bool
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   init(header: UnsafePointer<ObjectHeader>, rights: UInt64, countsHandle: Bool) {
-    self.header = header
+    unsafe self.header = header
     self.rights = rights
     self.countsHandle = countsHandle
   }
@@ -16,37 +30,54 @@ public struct ObjectGrant: ~Copyable {
   /// A closeable handle capability moving between tables or through a message.
   /// Its handle count was established when the capability was minted and is
   /// preserved exactly once until the grant is dropped without installation.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   static func movedHandle(
     header: UnsafePointer<ObjectHeader>, rights: UInt64
   ) -> ObjectGrant {
-    ObjectGrant(header: header, rights: rights, countsHandle: true)
+    unsafe ObjectGrant(header: header, rights: rights, countsHandle: true)
   }
 
   /// Move installation is the boundary at which a boot Resource reaches its
   /// one service. The receiving capability keeps Inspect but loses Transfer,
   /// so the service cannot forward the singleton authority onward into an
   /// application or another service. Other objects retain their moved rights.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public consuming func narrowingRightsForMoveInstall() -> ObjectGrant {
     let narrowed =
-      header.pointee.kind == TarwinKind.resource
+      object.kind == TarwinKind.resource
       ? rights & ~TarwinRights.transfer : rights
-    return ObjectGrant(header: header, rights: narrowed, countsHandle: countsHandle)
+    return unsafe ObjectGrant(header: header, rights: narrowed, countsHandle: countsHandle)
   }
 
   // The final releaser schedules destruction; storage is freed after the epoch.
   // The result is true when this drop closed the object's last closeable
   // handle, including handles in transit that were dropped rather than moved.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   @discardableResult
   public consuming func drop(retire: (UnsafePointer<ObjectHeader>) -> Void) -> Bool {
-    let lastHandle = countsHandle && header.pointee.releaseHandle()
-    if header.pointee.release() == .destroy { retire(header) }
+    let lastHandle = countsHandle && object.releaseHandle()
+    if object.release() == .destroy { unsafe retire(header) }
     return lastHandle
   }
 }
 
+@safe
 public struct HandleCell: ~Copyable {
   fileprivate let published = Atomic<UInt64>(0)
-  fileprivate let object = Atomic<UnsafeRawPointer?>(nil)
+  // Invariant: An empty cell; no pointer is formed or followed.
+  fileprivate let object = unsafe Atomic<UnsafeRawPointer?>(nil)
   fileprivate let rights = Atomic<UInt64>(0)
   fileprivate var generation: UInt64 = 1
   // `borrowed` means the local name is not a closeable capability for object
@@ -60,6 +91,7 @@ public struct HandleCell: ~Copyable {
   // plus one so zero means the end. The union keeps a million-entry policy
   // table from paying for separate free and live index storage.
   fileprivate var next: Int
+  @_semantics("tarwin.context.any")
   fileprivate init(next: Int) { self.next = next }
 }
 
@@ -69,27 +101,31 @@ public enum PinResult: ~Copyable {
 }
 
 public struct HandleReadView {
-  fileprivate let cells: UnsafeBufferPointer<HandleCell>
+  fileprivate let cells: PinnedSlab<HandleCell>
 
   /// Hold the process table's read epoch for the entire call. The table
   /// and retired object headers must remain mapped until that epoch drains.
   /// A successful result is independently pinned and may leave the epoch.
+  // Invariant: A cell's object address was stored by `publish` from a header
+  // the grant kept alive, and the writer lock or the read epoch keeps that
+  // header mapped while the cell names it. The header is retained before it
+  // leaves the epoch.
+  @_semantics("tarwin.context.any")
   public func pinWithinEpoch(_ name: UInt64, kind: UInt32, need: UInt64) -> PinResult {
     let i = Int(handleIndex(name))
-    guard name != 0, i < cells.count, let base = cells.baseAddress else { return .invalidHandle }
-    let cell = base + i
-    guard cell.pointee.published.load(ordering: .sequentiallyConsistent) == name else {
+    guard name != 0, i < cells.count else { return .invalidHandle }
+    guard cells[i].published.load(ordering: .sequentiallyConsistent) == name else {
       return .invalidHandle
     }
-    let rights = cell.pointee.rights.load(ordering: .sequentiallyConsistent)
-    guard let raw = cell.pointee.object.load(ordering: .sequentiallyConsistent),
-      cell.pointee.published.load(ordering: .sequentiallyConsistent) == name
+    let rights = cells[i].rights.load(ordering: .sequentiallyConsistent)
+    guard let raw = unsafe cells[i].object.load(ordering: .sequentiallyConsistent),
+      cells[i].published.load(ordering: .sequentiallyConsistent) == name
     else { return .invalidHandle }
-    let header = raw.assumingMemoryBound(to: ObjectHeader.self)
-    guard kind == 0 || kind == header.pointee.kind else { return .wrongType }
+    let header = unsafe raw.assumingMemoryBound(to: ObjectHeader.self)
+    guard unsafe kind == 0 || kind == header.pointee.kind else { return .wrongType }
     guard rights & need == need else { return .accessDenied }
-    guard header.pointee.retainIfLive() else { return .invalidHandle }
-    return .found(ObjectGrant(header: header, rights: rights, countsHandle: false))
+    guard unsafe header.pointee.retainIfLive() else { return .invalidHandle }
+    return unsafe .found(ObjectGrant(header: header, rights: rights, countsHandle: false))
   }
 }
 
@@ -112,6 +148,7 @@ public struct HandleCloseOutcome {
   public let lastHandle: Bool
   public let koid: UInt64
   public let kind: UInt32
+  @_semantics("tarwin.context.any")
   public init(closed: Bool, lastHandle: Bool, koid: UInt64, kind: UInt32) {
     self.closed = closed
     self.lastHandle = lastHandle
@@ -125,7 +162,7 @@ public struct HandleCloseOutcome {
 /// supplies stable uninitialized storage, drains under the writer lock, waits
 /// for the last read epoch, then deinitializes and frees that storage.
 public struct HandleTable: ~Copyable {
-  private let cells: UnsafeMutableBufferPointer<HandleCell>
+  private let cells: PinnedSlab<HandleCell>
   private let salt: UInt8
   private var first = 0
   // Head of the intrusive live-handle chain. It is writer-lock state only;
@@ -135,68 +172,95 @@ public struct HandleTable: ~Copyable {
   private var unused: Int
   private var limit: Int
   public private(set) var count = 0
-  public var freeCount: Int { min(unused, max(0, limit - count)) }
+  public var freeCount: Int {
+    @_semantics("tarwin.context.any") get { min(unused, max(0, limit - count)) }
+  }
+  @_semantics("tarwin.context.any")
   mutating func tighten(to maximum: UInt32) { limit = min(limit, Int(maximum)) }
 
+  // Invariant: The caller's promise, taken once (see the type's comment): the
+  // storage is pinned, reached only through this value and stays alive for as
+  // long as it exists. Each cell is initialized here, exactly once, at an
+  // index inside `storage`.
+  @_semantics("tarwin.context.any")
   public init?(storage: UnsafeMutableBufferPointer<HandleCell>, salt: UInt8) {
     guard storage.count > 0, storage.count <= Int(HandleLayout.maximumSlots),
       let base = storage.baseAddress
     else { return nil }
-    self.cells = storage
     self.salt = salt
     self.unused = storage.count
     self.limit = storage.count
     for i in 0..<storage.count {
-      (base + i).initialize(to: HandleCell(next: i + 1 == storage.count ? -1 : i + 1))
+      unsafe (base + i).initialize(to: HandleCell(next: i + 1 == storage.count ? -1 : i + 1))
     }
+    self.cells = unsafe PinnedSlab(storage)
   }
 
-  public var reader: HandleReadView { HandleReadView(cells: UnsafeBufferPointer(cells)) }
+  public var reader: HandleReadView {
+    @_semantics("tarwin.context.any") get { HandleReadView(cells: cells) }
+  }
 
   /// Both table storages must remain pinned; this is not a lifetime check.
+  @_semantics("tarwin.context.any")
   public func owns(_ view: HandleReadView) -> Bool {
-    UnsafeBufferPointer(cells).baseAddress == view.cells.baseAddress
-      && cells.count == view.cells.count
+    cells.isSameStorage(as: view.cells)
   }
 
+  @_semantics("tarwin.context.any")
   func contains(_ name: UInt64) -> Bool { live(name) != nil }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   func soleHandle(_ name: UInt64, matches header: UnsafePointer<ObjectHeader>, rights: UInt64)
     -> Bool
   {
     guard count == 1, let cell = live(name) else { return false }
-    let held = snapshot(cell)
-    return held.header == header && held.rights == rights
+    // Invariant: The cell's object address is compared with the caller's,
+    // never followed.
+    let held = unsafe snapshot(cell)
+    // Invariant: The cell's object address is compared with the caller's,
+    // never followed.
+    return unsafe held.header == header && held.rights == rights
   }
 
-  private func live(_ name: UInt64) -> UnsafeMutablePointer<HandleCell>? {
-    let i = Int(handleIndex(name))
-    guard name != 0, i < cells.count, let base = cells.baseAddress else { return nil }
-    let c = base + i
-    return c.pointee.published.load(ordering: .sequentiallyConsistent) == name ? c : nil
+  /// The slot of a live name, or nil.
+  @_semantics("tarwin.context.any")
+  private func live(_ name: UInt64) -> Int? {
+    let c = Int(handleIndex(name))
+    guard name != 0, c < cells.count else { return nil }
+    return cells[c].published.load(ordering: .sequentiallyConsistent) == name ? c : nil
   }
 
+  @_semantics("tarwin.context.any")
   private static func packedLive(previous: Int, next: Int) -> Int {
     (previous + 1) << 32 | (next + 1)
   }
 
+  @_semantics("tarwin.context.any")
   private static func livePrevious(_ packed: Int) -> Int {
     (packed >> 32) - 1
   }
 
+  @_semantics("tarwin.context.any")
   private static func liveNext(_ packed: Int) -> Int {
     (packed & 0xffff_ffff) - 1
   }
 
+  @_semantics("tarwin.context.any")
   private func liveLinks(_ slot: Int) -> (previous: Int, next: Int) {
-    let packed = cells.baseAddress![slot].next
+    let packed = cells[slot].next
     return (Self.livePrevious(packed), Self.liveNext(packed))
   }
 
+  @_semantics("tarwin.context.any")
   private func setLiveLinks(_ slot: Int, previous: Int, next: Int) {
-    cells.baseAddress![slot].next = Self.packedLive(previous: previous, next: next)
+    cells[slot].next = Self.packedLive(previous: previous, next: next)
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func linkLive(_ slot: Int) {
     let oldHead = liveHead
     setLiveLinks(slot, previous: -1, next: oldHead)
@@ -207,6 +271,7 @@ public struct HandleTable: ~Copyable {
     liveHead = slot
   }
 
+  @_semantics("tarwin.context.any")
   private mutating func unlinkLive(_ slot: Int) {
     let links = liveLinks(slot)
     if links.previous == -1 {
@@ -221,144 +286,202 @@ public struct HandleTable: ~Copyable {
     }
   }
 
+  // Invariant: A cell's object address was stored by `publish` from a header
+  // the grant kept alive, and the writer lock or the read epoch keeps that
+  // header mapped while the cell names it.
+  @_semantics("tarwin.context.any")
   private mutating func publish(_ grant: consuming ObjectGrant, permanent: Bool = false) -> UInt64 {
     let i = first
-    let c = cells.baseAddress! + i
-    first = c.pointee.next
+    first = cells[i].next
     unused -= 1
     count += 1
     linkLive(i)
-    let name = UInt64(salt) << 56 | c.pointee.generation << 20 | UInt64(i)
-    c.pointee.borrowed = !grant.countsHandle
-    c.pointee.permanent = permanent
-    c.pointee.object.store(UnsafeRawPointer(grant.header), ordering: .sequentiallyConsistent)
-    c.pointee.rights.store(grant.rights, ordering: .sequentiallyConsistent)
-    c.pointee.published.store(name, ordering: .sequentiallyConsistent)
+    let name = UInt64(salt) << 56 | cells[i].generation << 20 | UInt64(i)
+    cells[i].borrowed = !grant.countsHandle
+    cells[i].permanent = permanent
+    unsafe cells[i].object.store(UnsafeRawPointer(grant.header), ordering: .sequentiallyConsistent)
+    cells[i].rights.store(grant.rights, ordering: .sequentiallyConsistent)
+    cells[i].published.store(name, ordering: .sequentiallyConsistent)
     return name
   }
 
   /// Takes its own reference only on success; caller retains its input.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func install(_ header: UnsafePointer<ObjectHeader>, rights: UInt64)
     -> HandleMutation
   {
-    installNamed(header, rights: rights, borrowed: false, permanent: false)
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe installNamed(header, rights: rights, borrowed: false, permanent: false)
   }
 
   /// Permanent borrowed kernel-issued names are drained only with the process
   /// table. Userspace cannot close, replace or move them.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   mutating func installBorrowed(_ header: UnsafePointer<ObjectHeader>, rights: UInt64)
     -> HandleMutation
   {
-    installNamed(header, rights: rights, borrowed: true, permanent: true)
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe installNamed(header, rights: rights, borrowed: true, permanent: true)
   }
 
   /// A borrowed but closeable local name: it never keeps the object alive as a
   /// closeable capability, yet closing or replacing it drops this process's
   /// access to that name. Process.current uses this weaker form; unlike
   /// Thread.current it is not specified as never-closed.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   mutating func installCloseableBorrowed(_ header: UnsafePointer<ObjectHeader>, rights: UInt64)
     -> HandleMutation
   {
-    installNamed(header, rights: rights, borrowed: true, permanent: false)
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe installNamed(header, rights: rights, borrowed: true, permanent: false)
   }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   private mutating func installNamed(
     _ header: UnsafePointer<ObjectHeader>, rights: UInt64, borrowed: Bool, permanent: Bool
   ) -> HandleMutation {
-    guard rights & header.pointee.maximumRights == rights else { return .accessDenied }
+    guard unsafe rights & header.pointee.maximumRights == rights else { return .accessDenied }
     guard freeCount > 0 else { return .limit }
-    guard header.pointee.retainIfLive() else { return .invalidHandle }
+    guard unsafe header.pointee.retainIfLive() else { return .invalidHandle }
     // Keep the move-only grant out of an Optional in the no-allocation kernel
     // profile: capability accounting is settled before construction, then the
     // value moves exactly once into publication.
-    if !borrowed, !header.pointee.retainHandle() {
-      _ = header.pointee.release()
+    if !borrowed, unsafe !header.pointee.retainHandle() {
+      _ = unsafe header.pointee.release()
       return .limit
     }
-    let grant = ObjectGrant(header: header, rights: rights, countsHandle: !borrowed)
+    let grant = unsafe ObjectGrant(header: header, rights: rights, countsHandle: !borrowed)
     return .installed(publish(grant, permanent: permanent))
   }
 
-  private func snapshot(_ c: UnsafeMutablePointer<HandleCell>) -> (
+  // Invariant: A cell's object address was stored by `publish` from a header
+  // the grant kept alive, and the writer lock or the read epoch keeps that
+  // header mapped while the cell names it.
+  @_semantics("tarwin.context.any")
+  private func snapshot(_ c: Int) -> (
     header: UnsafePointer<ObjectHeader>, rights: UInt64
   ) {
-    let raw = c.pointee.object.load(ordering: .sequentiallyConsistent)!
-    return (
+    let raw = unsafe cells[c].object.load(ordering: .sequentiallyConsistent)!
+    return unsafe (
       raw.assumingMemoryBound(to: ObjectHeader.self),
-      c.pointee.rights.load(ordering: .sequentiallyConsistent)
+      cells[c].rights.load(ordering: .sequentiallyConsistent)
     )
   }
 
-  private mutating func remove(_ c: UnsafeMutablePointer<HandleCell>, index: Int) -> ObjectGrant {
-    let held = snapshot(c)
-    let counted = !c.pointee.borrowed
-    unlinkLive(index)
-    c.pointee.published.store(0, ordering: .sequentiallyConsistent)
-    c.pointee.object.store(nil, ordering: .sequentiallyConsistent)
-    c.pointee.rights.store(0, ordering: .sequentiallyConsistent)
-    c.pointee.borrowed = false
-    c.pointee.permanent = false
+  // Invariant: A cell's object address was stored by `publish` from a header
+  // the grant kept alive, and the writer lock or the read epoch keeps that
+  // header mapped while the cell names it.
+  @_semantics("tarwin.context.any")
+  private mutating func remove(_ c: Int) -> ObjectGrant {
+    let held = unsafe snapshot(c)
+    let counted = !cells[c].borrowed
+    unlinkLive(c)
+    cells[c].published.store(0, ordering: .sequentiallyConsistent)
+    unsafe cells[c].object.store(nil, ordering: .sequentiallyConsistent)
+    cells[c].rights.store(0, ordering: .sequentiallyConsistent)
+    cells[c].borrowed = false
+    cells[c].permanent = false
     count -= 1
-    if c.pointee.generation != HandleLayout.lastGeneration {
-      c.pointee.generation += 1
-      c.pointee.next = first
-      first = index
+    if cells[c].generation != HandleLayout.lastGeneration {
+      cells[c].generation += 1
+      cells[c].next = first
+      first = c
       unused += 1
     } else {
-      c.pointee.next = -1
+      cells[c].next = -1
     }
-    if counted { return ObjectGrant.movedHandle(header: held.header, rights: held.rights) }
-    return ObjectGrant(header: held.header, rights: held.rights, countsHandle: false)
+    if counted { return unsafe ObjectGrant.movedHandle(header: held.header, rights: held.rights) }
+    return unsafe ObjectGrant(header: held.header, rights: held.rights, countsHandle: false)
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func installMoved(_ grant: consuming ObjectGrant) -> MoveInstallResult {
     guard freeCount > 0 else { return .limit(grant) }
     return .installed(publish(grant.narrowingRightsForMoveInstall()))
   }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func closeDetailed(
     _ name: UInt64,
     invalidate: (UInt64) -> Void = { _ in },
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> HandleCloseOutcome {
-    guard let c = live(name), !c.pointee.permanent else {
+    guard let c = live(name), !cells[c].permanent else {
       return HandleCloseOutcome(closed: false, lastHandle: false, koid: 0, kind: TarwinKind.none)
     }
-    let grant = remove(c, index: Int(handleIndex(name)))
-    let koid = grant.header.pointee.koid
-    let kind = grant.header.pointee.kind
+    let grant = remove(c)
+    // Invariant: The grant just removed from its cell holds a reference, so
+    // its header is alive until the drop below.
+    let (koid, kind) = unsafe (grant.header.pointee.koid, grant.header.pointee.kind)
     // Publish cancellation while the close still owns the object reference.
     // In-flight work can then never race ahead of the close merely because the
     // final object reference was dropped before its name was invalidated.
     invalidate(name)
-    let last = grant.drop(retire: retire)
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    let last = unsafe grant.drop(retire: retire)
     return HandleCloseOutcome(closed: true, lastHandle: last, koid: koid, kind: kind)
   }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func close(_ name: UInt64, retire: (UnsafePointer<ObjectHeader>) -> Void) -> Bool
   {
-    closeDetailed(name, retire: retire).closed
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe closeDetailed(name, retire: retire).closed
   }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func derive(_ name: UInt64, rights: UInt64, duplicate: Bool) -> HandleMutation {
     guard let c = live(name) else { return .invalidHandle }
-    guard duplicate || !c.pointee.permanent else { return .invalidHandle }
-    let source = snapshot(c)
-    guard handleMayDerive(source.rights, rights, duplicate) else { return .accessDenied }
-    let reduced = rights == UInt64.max ? source.rights : rights
+    guard duplicate || !cells[c].permanent else { return .invalidHandle }
+    let source = unsafe snapshot(c)
+    guard unsafe handleMayDerive(source.rights, rights, duplicate) else { return .accessDenied }
+    let reduced = unsafe rights == UInt64.max ? source.rights : rights
     if duplicate {
       // Duplicating a borrowed name duplicates the borrowing, not ownership:
       // userspace must not be able to convert Thread.current/Process.current
       // into a closeable capability merely because a future right set admits
       // duplication.
-      return installNamed(
-        source.header, rights: reduced, borrowed: c.pointee.borrowed,
-        permanent: c.pointee.permanent)
+      return unsafe installNamed(
+        source.header, rights: reduced, borrowed: cells[c].borrowed,
+        permanent: cells[c].permanent)
     }
     // Replacement normally reuses the old slot, even when the table is full.
-    guard unused > 0 || c.pointee.generation < HandleLayout.lastGeneration else { return .limit }
-    let held = remove(c, index: Int(handleIndex(name)))
-    let replacement = held.countsHandle
+    guard unused > 0 || cells[c].generation < HandleLayout.lastGeneration else { return .limit }
+    let held = remove(c)
+    let replacement = unsafe held.countsHandle
       ? ObjectGrant.movedHandle(header: held.header, rights: reduced)
       : ObjectGrant(header: held.header, rights: reduced, countsHandle: false)
     return .installed(publish(replacement))
@@ -367,6 +490,11 @@ public struct HandleTable: ~Copyable {
   /// Names are an immutable kernel-private copy. Preflight the entire batch
   /// before moving any references. The receiver of a moved grant must either
   /// transfer it onward or drop it, including on backpressure or peer death.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func moveForChannel(
     _ names: UnsafeBufferPointer<UInt64>,
     invalidate: (UInt64) -> Void = { _ in },
@@ -374,14 +502,20 @@ public struct HandleTable: ~Copyable {
   ) -> HandleCheck {
     guard names.count <= 64 else { return .invalidHandle }
     for i in names.indices {
-      guard let c = live(names[i]), !c.pointee.borrowed else { return .invalidHandle }
-      guard c.pointee.rights.load(ordering: .sequentiallyConsistent) & TarwinRights.transfer != 0 else {
+      // Invariant: `names` is the caller's kernel-private copy, read only
+      // inside its bounds.
+      guard let c = unsafe live(names[i]), !cells[c].borrowed else { return .invalidHandle }
+      guard cells[c].rights.load(ordering: .sequentiallyConsistent) & TarwinRights.transfer != 0 else {
         return .accessDenied
       }
-      for j in 0..<i where names[i] == names[j] { return .invalidHandle }
+      // Invariant: `names` is the caller's kernel-private copy, read only
+      // inside its bounds.
+      for j in 0..<i where unsafe names[i] == names[j] { return .invalidHandle }
     }
-    for name in names {
-      let grant = remove(live(name)!, index: Int(handleIndex(name)))
+    // Invariant: `names` is the caller's kernel-private copy, read only
+    // inside its bounds.
+    for unsafe name in unsafe names {
+      let grant = remove(live(name)!)
       invalidate(name)
       take(grant)
     }
@@ -393,6 +527,11 @@ public struct HandleTable: ~Copyable {
   /// child's authority, while the Launcher's act of installation is not a
   /// user-initiated transfer. Handles are still validated, unique and consumed
   /// exactly once under the writer lock.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func moveForKernel(
     _ names: UnsafeBufferPointer<UInt64>,
     invalidate: (UInt64) -> Void = { _ in },
@@ -400,11 +539,17 @@ public struct HandleTable: ~Copyable {
   ) -> HandleCheck {
     guard names.count <= 64 else { return .invalidHandle }
     for i in names.indices {
-      guard let c = live(names[i]), !c.pointee.borrowed else { return .invalidHandle }
-      for j in 0..<i where names[i] == names[j] { return .invalidHandle }
+      // Invariant: `names` is the caller's kernel-private copy, read only
+      // inside its bounds.
+      guard let c = unsafe live(names[i]), !cells[c].borrowed else { return .invalidHandle }
+      // Invariant: `names` is the caller's kernel-private copy, read only
+      // inside its bounds.
+      for j in 0..<i where unsafe names[i] == names[j] { return .invalidHandle }
     }
-    for name in names {
-      let grant = remove(live(name)!, index: Int(handleIndex(name)))
+    // Invariant: `names` is the caller's kernel-private copy, read only
+    // inside its bounds.
+    for unsafe name in unsafe names {
+      let grant = remove(live(name)!)
       invalidate(name)
       take(grant)
     }
@@ -414,6 +559,11 @@ public struct HandleTable: ~Copyable {
   /// Drain with the same exact closeable-handle reporting as closeDetailed.
   /// Process termination uses this path: kill-on-close is a property of the
   /// last capability disappearing, not of one particular close syscall.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func drainDetailed(
     invalidate: (UInt64) -> Void = { _ in },
     retire: (UnsafePointer<ObjectHeader>) -> Void,
@@ -425,23 +575,32 @@ public struct HandleTable: ~Copyable {
     // linked through the same word free cells use for their free chain.
     var slot = liveHead
     while slot != -1 {
-      let c = cells.baseAddress! + slot
       let next = liveLinks(slot).next
-      let name = c.pointee.published.load(ordering: .sequentiallyConsistent)
+      let name = cells[slot].published.load(ordering: .sequentiallyConsistent)
       if name != 0 {
-        let grant = remove(c, index: slot)
-        let koid = grant.header.pointee.koid
-        let kind = grant.header.pointee.kind
+        let grant = remove(slot)
+        // Invariant: The grant just removed from its cell holds a reference, so
+        // its header is alive until the drop below.
+        let (koid, kind) = unsafe (grant.header.pointee.koid, grant.header.pointee.kind)
         invalidate(name)
-        if grant.drop(retire: retire) { lastHandle(koid, kind) }
+        // Invariant: The headers and callbacks are this function's own
+        // arguments, handed on under the contract stated above it.
+        if unsafe grant.drop(retire: retire) { lastHandle(koid, kind) }
       }
       slot = next
     }
   }
 
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func drain(
     invalidate: (UInt64) -> Void = { _ in }, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) {
-    drainDetailed(invalidate: invalidate, retire: retire, lastHandle: { _, _ in })
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe drainDetailed(invalidate: invalidate, retire: retire, lastHandle: { _, _ in })
   }
 }

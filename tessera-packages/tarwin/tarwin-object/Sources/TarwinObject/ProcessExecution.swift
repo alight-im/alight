@@ -4,6 +4,7 @@ public enum ExitReason: UInt32, Sendable { case exited, killed, crashed, jobKill
 public struct TaskExit: Equatable, Sendable {
   public let reason: ExitReason
   public let code: Int64
+  @_semantics("tarwin.context.any")
   public init(_ reason: ExitReason, code: Int64) {
     self.reason = reason
     self.code = code
@@ -32,6 +33,7 @@ public struct ThreadLaunch: Equatable, Sendable {
   public static let minimumGuardBytes: UInt64 = 64 * 1024
   public static let minimumShadowBytes: UInt64 = 16 * 1024
 
+  @_semantics("tarwin.context.any")
   public init?(
     entry: UInt64, argument: UInt64, stackBase: UInt64, stackSize: UInt64,
     threadControlBlock: UInt64
@@ -51,9 +53,18 @@ public struct ThreadLaunch: Equatable, Sendable {
 
 /// Store beside the thread object at a stable kernel address. The object
 /// owns its header and this state for the entire lifetime of its handles.
+@safe
 public struct ThreadExecution: ~Copyable {
   public let process: ProcessKey
   public let header: UnsafePointer<ObjectHeader>
+  /// The object this value was created for.
+  var object: ObjectHeader {
+    // Invariant: The header is pinned and alive for as long as this value
+    // exists (the initializer's contract), and all of its mutable state is
+    // atomic.
+    @_semantics("tarwin.context.any")
+    unsafeAddress { unsafe header }
+  }
   public private(set) var phase: ThreadPhase = .created
   public private(set) var exitCode: Int64 = 0
   public private(set) var requestedQos: UInt8 = 0
@@ -71,28 +82,37 @@ public struct ThreadExecution: ~Copyable {
   fileprivate var indexRight = -1
   fileprivate var indexParent = -1
   fileprivate var indexPriority: UInt64 = 0
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public init?(header: UnsafePointer<ObjectHeader>, process: ProcessKey, job: JobKey) {
-    guard header.pointee.kind == TarwinKind.thread, header.pointee.ownerJob == job.id else {
+    guard unsafe header.pointee.kind == TarwinKind.thread, unsafe header.pointee.ownerJob == job.id else {
       return nil
     }
-    self.header = header
+    unsafe self.header = header
     self.process = process
   }
 
   /// Serialize this thread's Object.info Thread record. The scheduler owns
   /// CPU time; the thread object owns identity, lifecycle state, requested
   /// QoS and the terminal code.
+  // Invariant: `output` is the caller's writable buffer, passed on unchanged;
+  // the writer checks its size before storing.
+  @_semantics("tarwin.context.any")
   public func writeInfo(
     version: UInt32, into output: UnsafeMutableRawBufferPointer, cpuTime: UInt64
   ) -> Bool {
-    ObjectInfoWire.writeThreadV1(
-      into: output, version: version, threadId: header.pointee.koid,
+    unsafe ObjectInfoWire.writeThreadV1(
+      into: output, version: version, threadId: object.koid,
       processId: process.id, phase: phase, qos: requestedQos, exitCode: exitCode,
       cpuTime: cpuTime)
   }
   /// Bind creation parameters before admission can make the thread startable.
   /// The composition calls this after validating the user mapping, its guard,
   /// the TCB and the machine context allocation, all before publication.
+  @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func armLaunch(_ launch: ThreadLaunch) -> Bool {
     guard phase == .created, self.launch == nil else { return false }
@@ -100,12 +120,16 @@ public struct ThreadExecution: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   fileprivate mutating func join(qos: UInt8) {
     attached = true
     requestedQos = qos
   }
+  @_semantics("tarwin.context.any")
   fileprivate mutating func set(_ state: ThreadPhase) { phase = state }
+  @_semantics("tarwin.context.any")
   fileprivate mutating func cancelJoin() { attached = false }
+  @_semantics("tarwin.context.any")
   fileprivate mutating func finish(_ code: Int64) {
     phase = .terminated
     exitCode = code
@@ -114,10 +138,11 @@ public struct ThreadExecution: ~Copyable {
 }
 
 public struct ThreadSlot {
-  fileprivate var thread: UnsafeMutablePointer<ThreadExecution>?
+  fileprivate var thread: PinnedCell<ThreadExecution>?
   // Free-chain link while empty. This fixed word is the price of avoiding a
   // capacity scan on every admission; active slots do not use it.
   fileprivate var nextFree: Int32 = -1
+  @_semantics("tarwin.context.any")
   public init() { thread = nil }
 }
 public enum ThreadAdmission: Equatable { case added, invalid, denied, quota, noSpace }
@@ -129,6 +154,7 @@ public enum ProcessPhase: Equatable {
 /// task lock when an operation needs both. The caller keeps the process
 /// record, header and slot array stable until completion. A joined thread
 /// is independently pinned until the switch path acknowledges it has stopped.
+@safe
 public struct ProcessExecution: ~Copyable {
   public let member: ProcessKey
   public let job: JobKey
@@ -136,10 +162,18 @@ public struct ProcessExecution: ~Copyable {
   /// space. Never exported by Handle.info or confused with a local name.
   public let initialMap: UInt64?
   public let header: UnsafePointer<ObjectHeader>
+  /// The object this value was created for.
+  var object: ObjectHeader {
+    // Invariant: The header is pinned and alive for as long as this value
+    // exists (the initializer's contract), and all of its mutable state is
+    // atomic.
+    @_semantics("tarwin.context.any")
+    unsafeAddress { unsafe header }
+  }
   /// Entitlements decoded from the executable's signed note. Effective use is
   /// always intersected with the job ceiling; this value alone is not authority.
   public let executableEntitlements: UInt64
-  private let slots: UnsafeMutableBufferPointer<ThreadSlot>
+  private let slots: PinnedSlab<ThreadSlot>
   // High half: free-chain head plus one. Low half: koid-index root plus one.
   // Interior publication keeps read-only lookups nonmutating; the process task
   // lock remains the ordering boundary for the slot records themselves.
@@ -150,6 +184,13 @@ public struct ProcessExecution: ~Copyable {
   public private(set) var threadCount: UInt32 = 0
   public private(set) var exit: TaskExit?
   private var started = false, suspended = false, cleaning = false, finished = false
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The caller's promise, taken once (see the type's comment): the
+  // storage is pinned, reached only through this value and stays alive for as
+  // long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     header: UnsafePointer<ObjectHeader>, job: JobKey, tree: borrowing JobTree,
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
@@ -159,9 +200,10 @@ public struct ProcessExecution: ~Copyable {
       let policy = tree.policy(job), cells.count > 0,
       cells.count <= Int(policy.handlesPerProcess)
     else { return nil }
+    let slots = unsafe PinnedSlab(slots)
     for i in slots.indices where slots[i].thread != nil { return nil }
-    guard let member = tree.attach(header.pointee, to: job) else { return nil }
-    guard let table = HandleTable(storage: cells, salt: salt) else {
+    guard let member = unsafe tree.attach(header.pointee, to: job) else { return nil }
+    guard let table = unsafe HandleTable(storage: cells, salt: salt) else {
       _ = tree.detach(member)
       return nil
     }
@@ -170,7 +212,7 @@ public struct ProcessExecution: ~Copyable {
     }
     registry.store(Self.packed(freeHead: 0, indexRoot: -1), ordering: .releasing)
     handles = table
-    self.header = header
+    unsafe self.header = header
     self.job = job
     self.member = member
     self.initialMap = initialMap
@@ -178,24 +220,30 @@ public struct ProcessExecution: ~Copyable {
     self.slots = slots
   }
   public var phase: ProcessPhase {
-    if finished { return .terminated }
-    if cleaning { return .cleaning }
-    if exit != nil { return .stopping }
-    if suspended { return .suspended }
-    return started ? .running : .created
+    @_semantics("tarwin.context.any")
+    get {
+      if finished { return .terminated }
+      if cleaning { return .cleaning }
+      if exit != nil { return .stopping }
+      if suspended { return .suspended }
+      return started ? .running : .created
+    }
   }
 
   /// Serialize this process's Object.info Process record. Scheduler, memory
   /// and launcher state remain inputs; the object record supplies identity,
   /// lifecycle state, exact live thread/handle counts and terminal status.
+  // Invariant: `output` is the caller's writable buffer, passed on unchanged;
+  // the writer checks its size before storing.
+  @_semantics("tarwin.context.any")
   public func writeInfo(
     version: UInt32, into output: UnsafeMutableRawBufferPointer, appId: UInt64,
     isMain: Bool, startTime: UInt64, cpuTime: UInt64, residentBytes: UInt64,
     mappedBytes: UInt64
   ) -> Bool {
     let terminal = exit ?? TaskExit(.exited, code: 0)
-    return ObjectInfoWire.writeProcessV1(
-      into: output, version: version, processId: header.pointee.koid, jobId: job.id,
+    return unsafe ObjectInfoWire.writeProcessV1(
+      into: output, version: version, processId: object.koid, jobId: job.id,
       appId: appId, phase: phase, isMain: isMain, exitCode: terminal.code,
       startTime: startTime, cpuTime: cpuTime, threadCount: threadCount,
       handleCount: UInt32(handles.count), residentBytes: residentBytes,
@@ -204,28 +252,34 @@ public struct ProcessExecution: ~Copyable {
 
   /// Tarwin §9.5: a process may use only the entitlement bits present in both
   /// its signed executable note and every applicable job ceiling.
+  @_semantics("tarwin.context.any")
   public func effectiveEntitlements(tree: borrowing JobTree) -> UInt64? {
     guard let policy = tree.policy(job) else { return nil }
     return TarwinEntitlement.effective(
       executable: executableEntitlements,
       jobCeiling: TarwinEntitlement.jobCeiling(policy.entitlements, denials: policy.denials))
   }
+  @_semantics("tarwin.context.any")
   public func permitsEntitlement(_ required: UInt64, tree: borrowing JobTree) -> Bool {
     guard let effective = effectiveEntitlements(tree: tree) else { return false }
     return required != 0 && effective & required == required
   }
+  @_semantics("tarwin.context.any")
   private static func packed(freeHead: Int, indexRoot: Int) -> UInt64 {
     UInt64(UInt32(freeHead + 1)) << 32 | UInt64(UInt32(indexRoot + 1))
   }
+  @_semantics("tarwin.context.any")
   private static func unpackedHead(_ bits: UInt32) -> Int {
     bits == 0 ? -1 : Int(bits) - 1
   }
+  @_semantics("tarwin.context.any")
   private static func indexPriority(_ id: UInt64) -> UInt64 {
     var h = id &* 0x9E37_79B9_7F4A_7C15
     h = (h ^ (h >> 30)) &* 0xBF58_476D_1CE4_E5B9
     h = (h ^ (h >> 27)) &* 0x94D0_49BB_1331_11EB
     return h ^ (h >> 31)
   }
+  @_semantics("tarwin.context.any")
   private func registryHeads() -> (free: Int, root: Int) {
     let packed = registry.load(ordering: .acquiring)
     return (
@@ -233,13 +287,16 @@ public struct ProcessExecution: ~Copyable {
       Self.unpackedHead(UInt32(truncatingIfNeeded: packed))
     )
   }
+  @_semantics("tarwin.context.any")
   private func setRegistry(freeHead: Int, indexRoot: Int) {
     registry.store(Self.packed(freeHead: freeHead, indexRoot: indexRoot), ordering: .releasing)
   }
+  @_semantics("tarwin.context.any")
   private func setThreadIndexRoot(_ root: Int) {
     let heads = registryHeads()
     setRegistry(freeHead: heads.free, indexRoot: root)
   }
+  @_semantics("tarwin.context.any")
   private func takeFreeSlot() -> Int? {
     let heads = registryHeads()
     let slot = heads.free
@@ -249,12 +306,14 @@ public struct ProcessExecution: ~Copyable {
     setRegistry(freeHead: next, indexRoot: heads.root)
     return slot
   }
+  @_semantics("tarwin.context.any")
   private func retireSlot(_ slot: Int) {
     let heads = registryHeads()
     slots[slot].nextFree = Int32(heads.free)
     setRegistry(freeHead: slot, indexRoot: heads.root)
   }
 
+  @_semantics("tarwin.context.any")
   private func threadRotateUp(_ slot: Int) {
     let node = slots[slot].thread!
     let parent = node.pointee.indexParent
@@ -291,6 +350,7 @@ public struct ProcessExecution: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func threadIndexInsert(_ slot: Int, id: UInt64) {
     let node = slots[slot].thread!
     node.pointee.indexLeft = -1
@@ -301,14 +361,14 @@ public struct ProcessExecution: ~Copyable {
     var cursor = registryHeads().root
     while cursor != -1, let current = slots[cursor].thread {
       parent = cursor
-      cursor = id < current.pointee.header.pointee.koid
+      cursor = id < current.pointee.object.koid
         ? current.pointee.indexLeft : current.pointee.indexRight
     }
     node.pointee.indexParent = parent
     if parent == -1 {
       setThreadIndexRoot(slot)
     } else if let parentNode = slots[parent].thread {
-      if id < parentNode.pointee.header.pointee.koid {
+      if id < parentNode.pointee.object.koid {
         parentNode.pointee.indexLeft = slot
       } else {
         parentNode.pointee.indexRight = slot
@@ -322,6 +382,7 @@ public struct ProcessExecution: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func threadIndexRemove(_ slot: Int) {
     guard let node = slots[slot].thread else { return }
     while node.pointee.indexLeft != -1 || node.pointee.indexRight != -1 {
@@ -355,20 +416,23 @@ public struct ProcessExecution: ~Copyable {
     node.pointee.indexPriority = 0
   }
 
-  private func threadWithSlot(_ id: UInt64) -> (Int, UnsafeMutablePointer<ThreadExecution>)? {
+  @_semantics("tarwin.context.any")
+  private func threadWithSlot(_ id: UInt64) -> (Int, PinnedCell<ThreadExecution>)? {
     var slot = registryHeads().root
     while slot != -1, let node = slots[slot].thread {
-      let koid = node.pointee.header.pointee.koid
+      let koid = node.pointee.object.koid
       if koid == id { return (slot, node) }
       slot = id < koid ? node.pointee.indexLeft : node.pointee.indexRight
     }
     return nil
   }
-  private func thread(_ id: UInt64) -> UnsafeMutablePointer<ThreadExecution>? {
+  @_semantics("tarwin.context.any")
+  private func thread(_ id: UInt64) -> PinnedCell<ThreadExecution>? {
     threadWithSlot(id)?.1
   }
   /// Call under the process handle writer lock. At exit this gate closes to
   /// all writers; epoch-pinned readers may finish independently.
+  @_semantics("tarwin.context.any")
   public mutating func withHandles<R>(tree: borrowing JobTree, _ body: (inout HandleTable) -> R)
     -> R?
   {
@@ -381,12 +445,16 @@ public struct ProcessExecution: ~Copyable {
   /// Unconditional access for a composition that already authenticates the
   /// caller and holds the process handle writer lock. Cleanup and launch-time
   /// installation use this when the lifecycle gate itself would be circular.
+  @_semantics("tarwin.context.any")
   public mutating func withHandlesWriter<R>(_ body: (inout HandleTable) -> R) -> R {
     body(&handles)
   }
-  public var handleReader: HandleReadView { handles.reader }
+  public var handleReader: HandleReadView {
+    @_semantics("tarwin.context.any") get { handles.reader }
+  }
   /// Under tree and task locks, permit exactly one successful generation
   /// against the pinned initial root. Neither suspend nor teardown resets it.
+  @_semantics("tarwin.context.any")
   public mutating func issueArmKeys(
     root: UInt64, tree: borrowing JobTree, generate: () -> Bool
   ) -> Bool {
@@ -397,18 +465,28 @@ public struct ProcessExecution: ~Copyable {
     return true
   }
   /// Requires the table writer lock.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public func soleStartupHandle(_ name: UInt64, channel: UnsafePointer<ObjectHeader>) -> Bool {
-    phase == .created && channel.pointee.kind == TarwinKind.channel
+    unsafe phase == .created && channel.pointee.kind == TarwinKind.channel
       && handles.soleHandle(name, matches: channel, rights: 1 << 2)
   }
   /// Process.current borrows a name, not a KOID. Hold the job, process and
   /// table writer locks just as for withHandles. Never reuse a closed name.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func currentHandle(tree: borrowing JobTree) -> HandleMutation {
     guard exit == nil, tree.returnGate(member) != .terminate, let limits = tree.policy(job)
     else { return .invalidHandle }
     if handles.contains(selfName) { return .installed(selfName) }
     handles.tighten(to: limits.handlesPerProcess)
-    let result = handles.installCloseableBorrowed(
+    let result = unsafe handles.installCloseableBorrowed(
       header, rights: TarwinRights.inspect | TarwinRights.setProperty)
     if case .installed(let name) = result { selfName = name }
     return result
@@ -416,6 +494,11 @@ public struct ProcessExecution: ~Copyable {
   /// Thread.current borrows one permanent cached name per attached thread.
   /// The caller supplies the scheduler's current thread identity and holds the
   /// same locks as currentHandle.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func currentThreadHandle(_ id: UInt64, tree: borrowing JobTree) -> HandleMutation {
     guard exit == nil, tree.returnGate(member) != .terminate, let limits = tree.policy(job),
       let t = thread(id), t.pointee.attached, t.pointee.phase != .terminated
@@ -423,31 +506,38 @@ public struct ProcessExecution: ~Copyable {
     if handles.contains(t.pointee.selfName) { return .installed(t.pointee.selfName) }
     handles.tighten(to: limits.handlesPerProcess)
     let rights = TarwinRights.inspect | TarwinRights.setProperty | TarwinRights.manage
-    let result = handles.installBorrowed(t.pointee.header, rights: rights)
+    let result = unsafe handles.installBorrowed(t.pointee.header, rights: rights)
     if case .installed(let name) = result { t.pointee.selfName = name }
     return result
   }
 
   /// Privilege/stack/TLS validation and private stack allocation must succeed
   /// before join. A successful join never makes the thread runnable on its own.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The thread record is pinned beside its thread object, which this
+  // process retains from here until the thread leaves it.
+  @_semantics("tarwin.context.any")
   public mutating func join(
     _ thread: UnsafeMutablePointer<ThreadExecution>, qos: UInt8,
     realtimeEntitled: Bool, tree: borrowing JobTree
   ) -> ThreadAdmission {
+    let thread = unsafe PinnedCell(thread)
     guard exit == nil, tree.returnGate(member) != .terminate, let policy = tree.policy(job),
-      thread.pointee.process == member, thread.pointee.header.pointee.ownerJob == job.id,
+      thread.pointee.process == member, thread.pointee.object.ownerJob == job.id,
       !thread.pointee.attached, thread.pointee.phase == .created, qos <= 5
     else { return .invalid }
     guard qos <= policy.maxQos, qos != 5 || realtimeEntitled else { return .denied }
     guard threadCount < policy.threadsPerProcess else { return .quota }
     guard let free = takeFreeSlot() else { return .noSpace }
-    let header = thread.pointee.header
-    guard header.pointee.retainIfLive() else {
+    let header = unsafe thread.pointee.header
+    guard unsafe header.pointee.retainIfLive() else {
       retireSlot(free)
       return .invalid
     }
     slots[free].thread = thread
-    threadIndexInsert(free, id: header.pointee.koid)
+    unsafe threadIndexInsert(free, id: header.pointee.koid)
     thread.pointee.join(qos: qos)
     threadCount += 1
     return .added
@@ -455,21 +545,27 @@ public struct ProcessExecution: ~Copyable {
   /// Reverse admission of a thread that was never started. This is rollback,
   /// not termination: no TERMINATED signal is published and a failed first
   /// spawn cannot accidentally exit the process.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func cancelJoin(
     _ id: UInt64, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
     guard let (slot, t) = threadWithSlot(id), t.pointee.phase == .created else { return false }
-    let h = t.pointee.header
+    let h = unsafe t.pointee.header
     threadIndexRemove(slot)
     slots[slot].thread = nil
     retireSlot(slot)
     t.pointee.cancelJoin()
     threadCount -= 1
-    if h.pointee.release() == .destroy { retire(h) }
+    if unsafe h.pointee.release() == .destroy { unsafe retire(h) }
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func start(_ id: UInt64, tree: borrowing JobTree) -> Bool {
     guard exit == nil, tree.returnGate(member) != .terminate, let t = thread(id),
       t.pointee.phase == .created, t.pointee.launch != nil
@@ -478,12 +574,14 @@ public struct ProcessExecution: ~Copyable {
     started = true
     return true
   }
+  @_semantics("tarwin.context.any")
   public mutating func setBlocked(_ blocked: Bool, id: UInt64) -> Bool {
     guard exit == nil, let t = thread(id), t.pointee.phase == (blocked ? .runnable : .blocked)
     else { return false }
     t.pointee.set(blocked ? .blocked : .runnable)
     return true
   }
+  @_semantics("tarwin.context.any")
   public mutating func setSuspended(_ flag: Bool) -> Bool {
     guard exit == nil else { return false }
     suspended = flag
@@ -493,6 +591,7 @@ public struct ProcessExecution: ~Copyable {
   /// thaw/resume never erase an unrelated block or start a newly created thread.
   /// Read-only phase lookup for info production: the lane owns thread state
   /// truth, and Object.info must report it rather than a kernel-side proxy.
+  @_semantics("tarwin.context.any")
   public func threadPhase(_ id: UInt64) -> ThreadPhase? {
     thread(id)?.pointee.phase
   }
@@ -501,6 +600,7 @@ public struct ProcessExecution: ~Copyable {
   /// treap traversal costs the live thread population, never the fixed slot
   /// capacity. Call under the process task lock; the visitor is nonmutating and
   /// must not sleep, fault, allocate or reenter this process registry.
+  @_semantics("tarwin.context.any")
   public func visitActiveThreads(_ visit: (UInt64) -> Void) {
     var slot = registryHeads().root
     guard slot != -1 else { return }
@@ -509,7 +609,7 @@ public struct ProcessExecution: ~Copyable {
     }
     while slot != -1 {
       guard let node = slots[slot].thread else { return }
-      visit(node.pointee.header.pointee.koid)
+      visit(node.pointee.object.koid)
       if node.pointee.indexRight != -1 {
         slot = node.pointee.indexRight
         while slot != -1, let down = slots[slot].thread, down.pointee.indexLeft != -1 {
@@ -528,6 +628,7 @@ public struct ProcessExecution: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public func gate(_ id: UInt64, tree: borrowing JobTree) -> ThreadGate {
     guard exit == nil, let t = thread(id) else { return .stop }
     switch tree.returnGate(member) {
@@ -536,6 +637,7 @@ public struct ProcessExecution: ~Copyable {
     case .run: return !suspended && t.pointee.phase == .runnable ? .dispatch : .hold
     }
   }
+  @_semantics("tarwin.context.any")
   public mutating func requestExit(
     _ cause: TaskExit, tree: borrowing JobTree, stop: (UInt64) -> Void
   ) -> Bool {
@@ -546,20 +648,25 @@ public struct ProcessExecution: ~Copyable {
   }
   /// Call after the outgoing CPU stopped using the thread's stacks. Hold
   /// the thread observer lock across publication and non-reentrant notify.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func stopped(
     _ id: UInt64, code: Int64, tree: borrowing JobTree,
     notify: (UnsafePointer<ObjectHeader>) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
     guard let (slot, t) = threadWithSlot(id) else { return false }
-    let h = t.pointee.header
+    let h = unsafe t.pointee.header
     t.pointee.finish(code)
     threadIndexRemove(slot)
     slots[slot].thread = nil
     retireSlot(slot)
     threadCount -= 1
-    _ = h.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
-    notify(h)
-    if h.pointee.release() == .destroy { retire(h) }
+    _ = unsafe h.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
+    unsafe notify(h)
+    if unsafe h.pointee.release() == .destroy { unsafe retire(h) }
     if threadCount == 0 && exit == nil {
       exit =
         tree.returnGate(member) == .terminate
@@ -570,26 +677,40 @@ public struct ProcessExecution: ~Copyable {
   /// Hold the table writer lock. Callbacks enqueue cancellation/retirement
   /// without sleeping. One worker then waits for operations and read epochs
   /// outside locks before freeing table storage and releasing the address space.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func beginCleanup(
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     lastHandle: (UInt64, UInt32) -> Void = { _, _ in }
   ) -> Bool {
     guard threadCount == 0, exit != nil, !cleaning, !finished else { return false }
     cleaning = true
-    handles.drainDetailed(invalidate: invalidate, retire: retire, lastHandle: lastHandle)
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe handles.drainDetailed(invalidate: invalidate, retire: retire, lastHandle: lastHandle)
     return true
   }
   /// Kernel cleanup composition entry: resolve final-close job identities
   /// through the live job index and apply kill-on-close while the drained
   /// object reference itself may already be retiring. The caller holds the
   /// same job-tree lock used for every other ProcessExecution tree operation.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func beginCleanup(
     tree: borrowing JobTree,
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     kick: (ProcessKey) -> Void,
     jobTerminated: (UInt64) -> Void = { _ in }
   ) -> Bool {
-    beginCleanup(
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe beginCleanup(
       invalidate: invalidate, retire: retire,
       lastHandle: { koid, kind in
         guard kind == TarwinKind.job, let job = tree.key(ofKoid: koid) else { return }
@@ -597,6 +718,11 @@ public struct ProcessExecution: ~Copyable {
       })
   }
   /// As in stopped(), hold the process observer lock across this call.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
   public mutating func finishCleanup(
     tree: borrowing JobTree, notify: (UnsafePointer<ObjectHeader>) -> Void,
     jobTerminated: (UInt64) -> Void = { _ in }
@@ -606,8 +732,10 @@ public struct ProcessExecution: ~Copyable {
     }
     finished = true
     cleaning = false
-    _ = header.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
-    notify(header)
+    _ = object.updateSignals(clear: 0, set: TarwinSignal.terminated)
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    unsafe notify(header)
     return true
   }
 }

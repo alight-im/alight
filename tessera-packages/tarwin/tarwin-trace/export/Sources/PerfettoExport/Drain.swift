@@ -189,6 +189,9 @@ func kernelEventDescription(_ event: KernelEvent) -> (String, [(String, UInt64)]
     case .flush: verb = "flush"
     case .discard: verb = "discard"
     case .writeZeroes: verb = "write zeroes"
+    case .forcedWrite: verb = "forced write"
+    case .zone: verb = "zone"
+    case .atomicWrite: verb = "atomic write"
     }
     return (
       "block \(verb) \(phase == .request ? "request" : "completion")",
