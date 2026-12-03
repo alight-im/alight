@@ -8328,10 +8328,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `lookup`, `read`, `readDirectory`, `getAttributes`,
       `statFileSystem`, `readLink`, `flush` and `sync`, refuse every
       change as read-only and answer `watch` and the extended-attribute
-      reads as unsupported: exFAT, FAT and archive volumes are
-      read-only, so removable media cannot be written. The host-folder
-      server of `trfs/hosted` was not read. There is still no network
-      file-system server.
+      reads as unsupported: exFAT and archive volumes are read-only.
+      The host-folder server of `trfs/hosted` was not read. There is
+      still no network file-system server.
+    - FAT removable media can be written since ST-069:
+      `trfs/Sources/TarwinFAT/FileSystem.swift` (`FatFileSystem`:
+      FAT12, FAT16, FAT32, long names; create, remove, rename, write,
+      append, resize, sync, statistics) behind `FatFileServer`
+      (`FileServer.swift`, the generic ring loop `FsRequestServer` in
+      `TarwinReadOnlyFS/Server.swift`). Tests
+      `trfs/tests/FATTests/Writable.swift` (parity with dosfstools and
+      mtools, power cut at every device write, through `ServerVolume`)
+      and `WritableScale.swift` (16 GiB volume).
+      **Gap:** exFAT is still read-only. The server is not started by
+      anything: no process launcher or media hotplug path mounts a
+      partition with it. A cut inside a rename to a new name leaves
+      both names (the format has no journal).
   - The specification was corrected here: §20.1 said "block rings, one
     per hardware queue" where §19.5 and Appendix A.4 have a ring pair
     (TW-041, see Corrections).

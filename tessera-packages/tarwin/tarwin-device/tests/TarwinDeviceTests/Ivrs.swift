@@ -111,4 +111,105 @@ final class IvrsTests: XCTestCase {
       XCTAssertNil(find(cut, 0x0010), "length \(count)")
     }
   }
+
+  private func special(_ variety: UInt8, _ handle: UInt8, _ id: UInt16, setting: UInt8 = 0)
+    -> [UInt8]
+  {
+    [0x48, 0, 0, setting, handle] + u16(id) + [variety]
+  }
+  private func source(_ t: Table, _ source: FirmwareInterruptSource, segment: UInt16 = 0)
+    -> FirmwareAmdVi?
+  {
+    firmwareAmdViInterruptSource(t, segment: segment, source: source) { _ in true }
+  }
+
+  func testAnInterruptControllerIsFoundUnderTheIndexTheFirmwareNames() {
+    let t = table([
+      block(
+        base: 0xfeb8_0000,
+        range(0x0008, 0x00ff) + special(1, 0x21, 0x00a0, setting: 0xd7) + special(2, 0, 0x00a0)),
+      block(base: 0xfec8_0000, range(0x0100, 0x01ff) + special(1, 0x22, 0x0101)),
+    ])
+    let first = source(t, .ioApic(0x21))
+    XCTAssertEqual(first?.registers.base, 0xfeb8_0000)
+    XCTAssertEqual(first?.requester, 0x00a0)
+    XCTAssertEqual(source(t, .timer(0))?.requester, 0x00a0)
+    let second = source(t, .ioApic(0x22))
+    XCTAssertEqual(second?.registers.base, 0xfec8_0000)
+    XCTAssertEqual(second?.requester, 0x0101)
+    XCTAssertNil(source(t, .ioApic(0x23)), "no entry names it")
+    XCTAssertNil(source(t, .timer(0x21)), "a controller's number is not a timer's")
+    XCTAssertNil(source(t, .ioApic(0x21), segment: 1), "another segment")
+    XCTAssertNil(
+      firmwareAmdViInterruptSource(t, segment: 0, source: .ioApic(0x21)) { _ in false },
+      "registers the memory map does not reserve")
+    // The index a controller raises under is no device a driver can lease,
+    // while its neighbours still are.
+    XCTAssertNil(find(t, 0x00a0))
+    XCTAssertEqual(find(t, 0x00a1)?.requester, 0x00a1)
+  }
+
+  func testAnAmbiguousOrUncoveredInterruptControllerIsRefused() {
+    let twice = table([block(special(1, 0x21, 0x00a0) + special(1, 0x21, 0x00a1))])
+    XCTAssertNil(source(twice, .ioApic(0x21)), "named twice")
+    let units = table([
+      block(base: 0xfeb8_0000, special(1, 0x21, 0x00a0)),
+      block(base: 0xfec8_0000, special(1, 0x21, 0x00a0)),
+    ])
+    XCTAssertNil(source(units, .ioApic(0x21)), "two units claim it")
+    // A unit that covers every function does not thereby cover a controller.
+    XCTAssertNil(source(table([block([1, 0, 0, 0])]), .ioApic(0)))
+    XCTAssertNil(source(table([block(range(0, 0xffff))]), .ioApic(0)))
+    let good = table([block(special(1, 0x21, 0x00a0))])
+    XCTAssertNotNil(source(good, .ioApic(0x21)))
+    var unity = [UInt8](repeating: 0, count: 32)
+    unity[0] = 0x20
+    unity[2] = 32
+    XCTAssertNil(source(table([block(special(1, 0x21, 0x00a0)), unity]), .ioApic(0x21)))
+    XCTAssertNil(
+      source(table([block(special(1, 0x21, 0x00a0) + [0x30, 0, 0, 0])]), .ioApic(0x21)),
+      "unknown entry")
+    for count in 0..<good.bytes.count {
+      var cut = Table(bytes: Array(good.bytes.prefix(count)))
+      if count >= 10 {
+        for i in 0..<4 { cut.bytes[4 + i] = UInt8(count >> (8 * i) & 0xff) }
+        cut.bytes[9] = 0
+        cut.bytes[9] = 0 &- cut.bytes.reduce(0, &+)
+      }
+      XCTAssertNil(source(cut, .ioApic(0x21)), "length \(count)")
+    }
+  }
+
+  /// Both lookups read the table once: four times the entries cost about
+  /// four times as long, never the square.
+  func testLookupsStayLinearInTheTable() {
+    func build(_ count: Int) -> Table {
+      var entries: [UInt8] = []
+      for i in 0..<count { entries += select(UInt16(i)) }
+      // One block holds at most 65,535 bytes.
+      var blocks: [[UInt8]] = []
+      var at = 0
+      while at < entries.count {
+        let end = min(at + 60_000, entries.count)
+        blocks.append(block(Array(entries[at..<end]) + special(1, UInt8(blocks.count), 0xfff0)))
+        at = end
+      }
+      return table(blocks)
+    }
+    func time(_ t: Table) -> Double {
+      let clock = ContinuousClock()
+      var best = Double.infinity
+      for _ in 0..<5 {
+        let took = clock.measure {
+          XCTAssertNotNil(find(t, 3))
+          XCTAssertNotNil(source(t, .ioApic(0)))
+        }
+        best = min(best, Double(took.components.attoseconds) / 1e15 + Double(took.components.seconds) * 1e3)
+      }
+      return best
+    }
+    let small = time(build(10_000)), large = time(build(40_000))
+    print("IVRS lookups: 10,000 entries \(small) ms, 40,000 entries \(large) ms")
+    XCTAssertLessThan(large, small * 10)
+  }
 }
