@@ -7,6 +7,7 @@ let package = Package(
   products: [.library(name: "TarwinUpdate", targets: ["TarwinUpdate"])],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
+    .package(path: "../tarboot"),
   ],
   targets: [
     .target(
@@ -23,6 +24,7 @@ let package = Package(
       dependencies: [
         "TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TRFS", package: "trfs"), .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinFAT", package: "trfs"), .product(name: "Tarboot", package: "tarboot"),
       ],
       path: "tests/TarwinUpdateTests"),
   ]

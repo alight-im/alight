@@ -7,12 +7,12 @@ import TarwinBoot
 //
 // | Offset | Field |
 // | --- | --- |
-// | 0 | magic `54 54 52 4E` ("TTRN"), `u8` revision 1, `u8` flags, `u16` zero |
+// | 0 | magic `54 54 52 4E` ("TTRN"), `u8` revision 2, `u8` flags, `u16` zero |
 // | 8 | `u8` year, month, week of the train; `u8` window count (1...52) |
 // | 12 | `u8` year, month, week of the previous train, or zeros; `u8` zero |
 // | 16 | `u64` boot set security version |
-// | 24 | `u64` boot set size |
-// | 32 | boot set SHA-256 |
+// | 24 | `u64` boot set archive size |
+// | 32 | boot set archive SHA-256 |
 // | 64 | kernel image digest |
 // | 96 | system-call table digest |
 // | 128 | system snapshot root the delta applies to |
@@ -20,7 +20,9 @@ import TarwinBoot
 // | 192 | `u64` delta size |
 // | 200 | delta SHA-256 |
 // | 232 | 52 × (`u8` year, month, week): the trains ending at this one, zero filled |
-// | 388 | zero to 512 |
+// | 388 | `u32` size of the boot set's detached signature |
+// | 392 | SHA-256 of the boot set's detached signature |
+// | 424 | zero to 512 |
 
 public let trainManifestBytes = 512
 
@@ -37,6 +39,10 @@ public struct TrainManifest: Sendable {
   public var securityVersion: UInt64
   public var bootSetSize: UInt64
   public var bootSetDigest: Digest256
+  /// The detached signature stored beside the archive (§6.3): `tarboot`
+  /// reads both objects of a slot, so the train carries both.
+  public var bootSetSignatureSize: UInt64
+  public var bootSetSignatureDigest: Digest256
   public var kernelDigest: Digest256
   public var systemCallTable: Digest256
   public var baseRoot: Digest256
@@ -55,6 +61,7 @@ public struct TrainManifest: Sendable {
   public init?(
     window: TrainWindow, kernelChanged: Bool, firmwareChanged: Bool, tarbootChanged: Bool,
     securityVersion: UInt64, bootSetSize: UInt64, bootSetDigest: Digest256,
+    bootSetSignatureSize: UInt64, bootSetSignatureDigest: Digest256,
     kernelDigest: Digest256, systemCallTable: Digest256, baseRoot: Digest256,
     targetRoot: Digest256, deltaSize: UInt64, deltaDigest: Digest256
   ) {
@@ -65,6 +72,8 @@ public struct TrainManifest: Sendable {
     self.securityVersion = securityVersion
     self.bootSetSize = bootSetSize
     self.bootSetDigest = bootSetDigest
+    self.bootSetSignatureSize = bootSetSignatureSize
+    self.bootSetSignatureDigest = bootSetSignatureDigest
     self.kernelDigest = kernelDigest
     self.systemCallTable = systemCallTable
     self.baseRoot = baseRoot
@@ -80,6 +89,8 @@ public struct TrainManifest: Sendable {
   var consistent: Bool {
     if window.count == 1 && !kernelChanged { return false }
     if bootSetSize == 0 || deltaSize < UInt64(systemDeltaHeaderBytes) { return false }
+    if bootSetSignatureSize == 0 || bootSetSignatureSize > UInt64(UInt32.max) { return false }
+    if bootSetSignatureDigest.isZero { return false }
     if bootSetDigest.isZero || kernelDigest.isZero || systemCallTable.isZero { return false }
     if targetRoot.isZero || deltaDigest.isZero { return false }
     return baseRoot != targetRoot
@@ -91,9 +102,9 @@ public struct TrainManifest: Sendable {
   public init?(decoding bytes: UnsafeRawBufferPointer) {
     guard bytes.count == trainManifestBytes,
       bytes[0] == 0x54, bytes[1] == 0x54, bytes[2] == 0x52, bytes[3] == 0x4e,
-      bytes[4] == 1, bytes[5] & 0xf8 == 0, bytes[6] == 0, bytes[7] == 0, bytes[15] == 0
+      bytes[4] == 2, bytes[5] & 0xf8 == 0, bytes[6] == 0, bytes[7] == 0, bytes[15] == 0
     else { return nil }
-    for i in 388..<trainManifestBytes where bytes[i] != 0 { return nil }
+    for i in 424..<trainManifestBytes where bytes[i] != 0 { return nil }
     let count = Int(bytes[11])
     var packed = InlineArray<52, UInt32>(repeating: 0)
     for i in 0..<TrainWindow.capacity {
@@ -117,6 +128,8 @@ public struct TrainManifest: Sendable {
     securityVersion = littleWord(bytes, at: 16, count: 8)
     bootSetSize = littleWord(bytes, at: 24, count: 8)
     bootSetDigest = Digest256(bytes, at: 32)
+    bootSetSignatureSize = littleWord(bytes, at: 388, count: 4)
+    bootSetSignatureDigest = Digest256(bytes, at: 392)
     kernelDigest = Digest256(bytes, at: 64)
     systemCallTable = Digest256(bytes, at: 96)
     baseRoot = Digest256(bytes, at: 128)
@@ -135,7 +148,7 @@ public struct TrainManifest: Sendable {
     output[1] = 0x54
     output[2] = 0x52
     output[3] = 0x4e
-    output[4] = 1
+    output[4] = 2
     output[5] = (kernelChanged ? 1 : 0) | (firmwareChanged ? 2 : 0) | (tarbootChanged ? 4 : 0)
     output[8] = train.year
     output[9] = train.month
@@ -149,6 +162,8 @@ public struct TrainManifest: Sendable {
     putLittle(output, at: 16, count: 8, value: securityVersion)
     putLittle(output, at: 24, count: 8, value: bootSetSize)
     bootSetDigest.write(into: output, at: 32)
+    putLittle(output, at: 388, count: 4, value: bootSetSignatureSize)
+    bootSetSignatureDigest.write(into: output, at: 392)
     kernelDigest.write(into: output, at: 64)
     systemCallTable.write(into: output, at: 96)
     baseRoot.write(into: output, at: 128)

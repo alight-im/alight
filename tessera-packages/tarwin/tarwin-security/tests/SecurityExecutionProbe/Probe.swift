@@ -101,6 +101,9 @@ enum Place {
   static var gadget: UInt64 { symbol(11) }
   static var landing: UInt64 { symbol(12) }
   static var scratch: UInt64 { symbol(13) }
+  #if arch(riscv64)
+  static var shadowStack: UInt64 { symbol(14) }
+  #endif
 }
 
 // MARK: - The machine's translation format
@@ -240,6 +243,14 @@ enum Machine {
   static func executeRefused(at address: UInt64) -> Bool {
     trapCause() == 12 && trapAddress() == address
   }
+
+  /// A shadow-stack page: writable without being readable, which only
+  /// shadow-stack instructions may touch.
+  static func shadowStackLeaf(_ page: UInt64) -> UInt64 { (page >> 12) << 10 | 0xc5 }
+
+  // A software-check exception; its value says which check failed.
+  static var landingPadRefused: Bool { trapCause() == 18 && trapAddress() == 2 }
+  static var shadowStackRefused: Bool { trapCause() == 18 && trapAddress() == 3 }
 }
 #endif
 
@@ -520,8 +531,30 @@ func controlFlow(_ report: inout Report) {
     feature(3) != 0
       ? "probe-does-not-arm-indirect-branch-tracking" : "cpu-without-indirect-branch-tracking")
   #else
-  report.notRun(returns, "forged-return-address", "probe-does-not-arm-zicfiss")
-  report.notRun(branches, "mid-function-branch", "probe-does-not-arm-zicfilp")
+  if feature(1) != 0 {
+    resetObservations()
+    report.check(
+      returns, "forged-return-address", "refused-gadget-not-run",
+      attempt(Routine.forgedReturn, 0, 0) == 1 && Machine.shadowStackRefused && gadgetRan() == 0)
+    // An ordinary store cannot write the shadow stack, so the attacker's
+    // stack write cannot be repeated there.
+    resetObservations()
+    report.check(
+      returns, "shadow-stack-store", "refused",
+      attempt(Routine.store, Place.shadowStack, Place.gadget) == 1
+        && Machine.accessRefused(write: true, at: Place.shadowStack))
+  } else {
+    report.notRun(returns, "forged-return-address", "machine-does-not-arm-zicfiss")
+  }
+  if feature(0) != 0 {
+    resetObservations()
+    report.check(
+      branches, "mid-function-branch", "refused-target-not-run",
+      attempt(Routine.midFunctionBranch, 0, 0) == 1 && Machine.landingPadRefused
+        && gadgetRan() == 0)
+  } else {
+    report.notRun(branches, "mid-function-branch", "machine-does-not-arm-zicfilp")
+  }
   #endif
 }
 
@@ -724,6 +757,13 @@ func buildTables() -> Tables? {
       Machine.leaf(Place.userCode, user: true, writable: false, executable: true)),
     tables.map(Machine.aliasBase, 0, leafTable: Place.aliasTable)
   else { return nil }
+  #if arch(riscv64)
+  if feature(1) != 0 {
+    guard tables.map(Place.shadowStack, Machine.shadowStackLeaf(Place.shadowStack)) else {
+      return nil
+    }
+  }
+  #endif
   return tables
 }
 

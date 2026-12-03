@@ -152,6 +152,17 @@ the code it would run on hardware in its host tests:
   stated amount of work, and a counter with a period raises the
   non-maskable `.performance` interrupt each time it passes it
   (`takePerformanceOverflow` says which counter and where it ran).
+- CPU idle states (sections 12.7 and 26.1): `installIdleStates` gives CPUs
+  a table of states with tarwin-power's fields (entry and wake latency,
+  minimum residency, whether the local timer stops, whether context is
+  lost). `enterIdleState` stays in one until an interrupt, the wake alarm,
+  a reset or, unless the state stops it, the CPU's comparator; the CPU
+  runs again one exit latency later. A state that loses context keeps the
+  saved registers, empties the translation cache and branch predictor, and
+  is refused while interrupts are unmasked, floating-point state is live
+  or a protected alias is open. `enterSelectedIdleState` enters the state
+  the scheduler chose through `enterIdle(state:)`; `idleResidency` reads
+  the machine's own per-state counts.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; memory tagging is not offered, and host code itself
   runs without a shadow stack.

@@ -24,7 +24,7 @@ records the exception it raises.
 | Suite | Cases |
 | --- | --- |
 | `security-user-memory` | kernel read, write and execution of a user page refused; `UserCopyGate` copies in both directions inside its window; the window is closed afterwards; a fault inside the window is contained and leaves it closed |
-| `security-return` | a normal return completes; a return address overwritten on the stack never reaches the gadget |
+| `security-return` | a normal return completes; a return address overwritten on the stack never reaches the gadget; (rv64) an ordinary store to a shadow-stack page is refused |
 | `security-indirect` | an indirect call to a function entry completes; an indirect branch into the middle of a function is refused |
 | `security-code-pointer` | a signed stored pointer authenticates and is called; the same pointer moved to another slot, used under another type tag, or stored unsigned is refused |
 | `security-stack` | the kernel's guard installs once from an entropy draw; a protected frame within bounds returns; one overrun by a word reaches the kernel's `__stack_chk_fail` before it returns; later frames are unaffected |
@@ -39,14 +39,25 @@ and is never counted as passing.
 | --- | --- | --- |
 | aarch64 | PAN, WXN, PAC (instruction key A), BTI on guarded pages | — |
 | x64 | SMEP, SMAP, CR0.WP, NX | forged return (shadow stacks), mid-function branch (indirect branch tracking), code-pointer substitution |
-| rv64 | `sstatus.SUM` clear, Sv48 permissions | forged return (Zicfiss), mid-function branch (Zicfilp), code-pointer substitution |
+| rv64 | `sstatus.SUM` clear, Sv48 permissions; with a QEMU that models them, Zicfiss shadow stack and Zicfilp landing pads | code-pointer substitution; forged return and mid-function branch when QEMU has no Zicfiss or Zicfilp |
 
 ## Limits
 
-- The return, indirect-branch and code-pointer attacks are observed on
-  aarch64 only. QEMU's emulated x64 CPU has no CET and its rv64 CPU has no
-  Zicfiss or Zicfilp, so the probe carries no code for them; those rows
-  need hardware or an emulator that has the features.
+- The return and indirect-branch attacks are observed on aarch64, and on
+  rv64 when `qemu-system-riscv64` accepts `zicfiss` and `zicfilp` (QEMU 9.2
+  and later); an older QEMU reports the two rows as not run. QEMU's
+  emulated x64 CPU has no CET, so the probe carries no code for it; those
+  rows need hardware or an emulator that has the feature. Code-pointer
+  substitution is aarch64 only, the one ISA with pointer signing.
+- On rv64 the supervisor's landing pads and shadow stack are switched on by
+  M-mode, asked through the SBI firmware-features call. The firmware QEMU
+  carries may not answer it, so with those CPU features the guest boots
+  under `Firmware-rv64.S`, the harness's own M-mode stub (console, reset
+  and the two features), instead. The probe's Swift code is not compiled
+  with landing pads or shadow-stack instructions, so the two controls are
+  armed only around the assembly routine under test and disarmed in the
+  trap handler; the row shows the CPU refusing the attack, not a kernel
+  built with the instrumentation.
 - `security-stack` links the kernel's stack-protector runtime and compiles
   `TarwinSecurity` and the overrun frame with the protector on. The failure
   entry `tarwin_stack_check_failed` is the harness's (it records and

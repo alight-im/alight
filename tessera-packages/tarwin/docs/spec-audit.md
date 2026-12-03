@@ -2106,6 +2106,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `CPUIdleState` values, and no architecture port enters a state other
   than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
   MWAIT entry with context save and restore are not written).
+  The hosted machine does enter states: `installIdleStates`,
+  `enterIdleState` and `enterSelectedIdleState` in
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`
+  (AH-028, `IdleStateTests`).
 - Gap: no kernel composition implements `PowerCallHost` and
   `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
   over a `PowerCallBridge`, so the power system calls do not run in a
@@ -2315,7 +2319,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §29 Updates and soft reboot — Mechanism
 
-- Package `tarwin-update` (decisions UP-001 to UP-026), host tests
+- Package `tarwin-update` (decisions UP-001 to UP-027), host tests
   `tarwin-update/tests/TarwinUpdateTests`, benchmark
   `tarwin-update/Sources/tarwin-update-bench`.
 - §29.1: `tarwin-update/Sources/TarwinUpdate/TrainInstall.swift`
@@ -2341,8 +2345,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `applyDownloadedTrain` (`UpdateService.swift`, UP-023, UP-024: resumable
   download checked against the signed manifest, install, live activation),
   but no process runs it and no transport implements `TrainTransport`.
-  `BootSetPartition.swift` (UP-026) stores a slot's boot set on sector
-  media, but `tarboot` does not load from that layout. There is no
+  `EspBootSets.swift` (UP-027) writes a slot's archive and detached
+  signature to the EFI system partition at the paths `tarboot` opens; its
+  tests read them back through `Tarboot`'s path and the TRFS package's FAT
+  reader, but no running kernel hands it the partition's block device.
+  There is no
   block device handed to `TrfsSlotVolumes` in a running kernel, no service
   restart on the new snapshot (§29.2), and for §29.3 no DeviceKit quiesce.
   The memory reserved for soft reboot, the next kernel's memory map
@@ -2589,7 +2596,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   by `tarwin-update/Sources/TarwinUpdate/ChangeLog.swift` (`checkChangeLog`,
   UP-015).
 - Gaps: the 52-train window exists twice (`tarwin-boot` and
-  `tarwin-update`); nothing proves the two agree. `admitLibTessera` is not
+  `tarwin-update`); `VersioningTests`
+  (`bootBlockAdmissionAgreesWithTheBootDecoderOnRealBlocks`) checks that
+  the two admit the same producers. `admitLibTessera` is not
   called by the loader or the system-call entry. `checkChangeLog` runs on `TARWIN-CHANGES.md` through
   `tarwin-update/Sources/tarwin-changes-check` (UP-025), but no train build
   invokes that tool yet. Rechecked at 2464: outside

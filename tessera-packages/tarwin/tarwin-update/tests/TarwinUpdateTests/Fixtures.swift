@@ -259,21 +259,31 @@ func packDelta(base: RamDisk, target: RamDisk) -> [UInt8]? {
 let systemVolumeBlocks = 160
 
 struct ModelBootSets: BootSetStore {
+  /// Each slot's archive, and the detached signature beside it.
   var stored: [UInt8: [UInt8]] = [:]
+  var signatures: [UInt8: [UInt8]] = [:]
   var failWrite = false
   var corruptOnWrite = false
+  var corruptSignatureOnWrite = false
 
-  mutating func write(_ bootSet: UnsafeRawBufferPointer, slot: BootSlot) -> Bool {
+  mutating func write(_ bootSet: BootSetObjects, slot: BootSlot) -> Bool {
     guard !failWrite else { return false }
-    var copy = Array(bootSet)
+    var copy = Array(bootSet.archive)
     if corruptOnWrite { copy[copy.count / 2] ^= 0x10 }
     stored[slot.rawValue] = copy
+    var signature = Array(bootSet.signature)
+    if corruptSignatureOnWrite { signature[0] ^= 0x10 }
+    signatures[slot.rawValue] = signature
     return true
   }
 
-  mutating func read(slot: BootSlot, _ body: (UnsafeRawBufferPointer) -> Bool) -> Bool {
-    guard let copy = stored[slot.rawValue] else { return false }
-    return copy.withUnsafeBytes { body($0) }
+  mutating func read(slot: BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool {
+    guard let copy = stored[slot.rawValue], let signature = signatures[slot.rawValue] else {
+      return false
+    }
+    return copy.withUnsafeBytes { archive in
+      signature.withUnsafeBytes { body(BootSetObjects(archive: archive, signature: $0)) }
+    }
   }
 }
 
@@ -300,8 +310,9 @@ func bootedFromA() -> ModelSlots {
 }
 
 /// The test key chain: a manifest signature is the digest of the manifest
-/// followed by the key byte; a boot set is "signed" when it ends with the
-/// digest of everything before, and carries its claims in its first 40 bytes.
+/// followed by the key byte; a boot set's detached signature is the digest
+/// of its archive followed by another key byte, and the archive carries its
+/// claims in its first 40 bytes.
 struct ModelAuthority: TrainAuthority {
   var floor: UInt64 = 5
 
@@ -310,8 +321,10 @@ struct ModelAuthority: TrainAuthority {
   static func bootSet(securityVersion: UInt64, systemRoot: Digest256, body: [UInt8]) -> [UInt8] {
     var result = (0..<8).map { UInt8(truncatingIfNeeded: securityVersion >> ($0 * 8)) }
     result += bytes(of: systemRoot) + body
-    return result + bytes(of: digest(result))
+    return result
   }
+
+  static func signBootSet(_ archive: [UInt8]) -> [UInt8] { bytes(of: digest(archive + [0x53])) }
 
   func manifestAuthentic(
     _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
@@ -319,9 +332,9 @@ struct ModelAuthority: TrainAuthority {
     Array(signature) == ModelAuthority.sign(Array(manifest))
   }
 
-  func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims? {
-    let all = Array(bootSet)
-    guard all.count >= 72, Array(all.suffix(32)) == bytes(of: digest(Array(all.dropLast(32))))
+  func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? {
+    let all = Array(bootSet.archive)
+    guard all.count >= 40, Array(bootSet.signature) == ModelAuthority.signBootSet(all)
     else { return nil }
     var version: UInt64 = 0
     for i in 0..<8 { version |= UInt64(all[i]) << (UInt64(i) * 8) }
@@ -343,6 +356,7 @@ struct TrainFixture {
   var manifest: [UInt8]
   var signature: [UInt8]
   var bootSet: [UInt8]
+  var bootSetSignature: [UInt8]
   var delta: [UInt8]
   /// The system volume every device of the running train holds, and the
   /// one the release pipeline built for the new train.
@@ -360,6 +374,18 @@ struct TrainFixture {
       $0.deltaDigest = digest(delta)
       $0.deltaSize = UInt64(delta.count)
       if let base { $0.baseRoot = base }
+    }
+  }
+
+  /// Sign the boot set again and re-sign a manifest that names both objects.
+  mutating func resignBootSet() {
+    bootSetSignature = ModelAuthority.signBootSet(bootSet)
+    let (archive, signature) = (bootSet, bootSetSignature)
+    remanifest {
+      $0.bootSetDigest = digest(archive)
+      $0.bootSetSize = UInt64(archive.count)
+      $0.bootSetSignatureDigest = digest(signature)
+      $0.bootSetSignatureSize = UInt64(signature.count)
     }
   }
 
@@ -385,18 +411,22 @@ func makeFixture(
   let bootSet = ModelAuthority.bootSet(
     securityVersion: securityVersion, systemRoot: target,
     body: (0..<999).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+  let bootSetSignature = ModelAuthority.signBootSet(bootSet)
   let runningKernel = digest("kernel of the running train")
   let runningTable = digest("system-call table of the running train")
   let decoded = TrainManifest(
     window: window(trains), kernelChanged: kernelChanged, firmwareChanged: firmwareChanged,
     tarbootChanged: tarbootChanged, securityVersion: securityVersion,
     bootSetSize: UInt64(bootSet.count), bootSetDigest: digest(bootSet),
+    bootSetSignatureSize: UInt64(bootSetSignature.count),
+    bootSetSignatureDigest: digest(bootSetSignature),
     kernelDigest: kernelChanged ? digest("kernel of the new train") : runningKernel,
     systemCallTable: kernelChanged ? digest("table of the new train") : runningTable,
     baseRoot: base, targetRoot: target, deltaSize: UInt64(delta.count),
     deltaDigest: digest(delta))!
   var fixture = TrainFixture(
-    manifest: [], signature: [], bootSet: bootSet, delta: delta,
+    manifest: [], signature: [], bootSet: bootSet, bootSetSignature: bootSetSignature,
+    delta: delta,
     baseImage: baseDisk.live, targetImage: targetDisk.live, baseRoot: base, targetRoot: target,
     running: RunningSystem(
       train: trains[trains.count - 2], slot: .a, kernelDigest: runningKernel,
@@ -431,12 +461,15 @@ final class InstallWorld {
     var snapshots = volumes
     return fixture.manifest.withUnsafeBytes { manifest in
       fixture.signature.withUnsafeBytes { signature in
-        fixture.bootSet.withUnsafeBytes { bootSet in
-          fixture.delta.withUnsafeBytes { delta in
-            installTrain(
-              manifest: manifest, signature: signature, bootSet: bootSet, delta: delta,
-              running: fixture.running, authority: authority, drivers: drivers,
-              snapshots: &snapshots, bootSets: &bootSets, slots: &slots)
+        fixture.bootSet.withUnsafeBytes { archive in
+          fixture.bootSetSignature.withUnsafeBytes { bootSetSignature in
+            fixture.delta.withUnsafeBytes { delta in
+              installTrain(
+                manifest: manifest, signature: signature,
+                bootSet: BootSetObjects(archive: archive, signature: bootSetSignature),
+                delta: delta, running: fixture.running, authority: authority, drivers: drivers,
+                snapshots: &snapshots, bootSets: &bootSets, slots: &slots)
+            }
           }
         }
       }
