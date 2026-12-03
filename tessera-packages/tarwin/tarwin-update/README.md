@@ -13,8 +13,8 @@ is a generic protocol.
 | `Sources/TarwinUpdate/SystemDelta.swift` | The system image delta (`TDLT`): the sectors a train appended to the system volume; reader and writer. |
 | `Sources/TarwinUpdate/SystemVolume.swift` | The slot system volumes on TRFS media: snapshot selection, delta application published by the anchor, and the release-side delta packer. |
 | `Sources/TarwinUpdate/TrainInstall.swift` | §29.1: verify, apply to the inactive slot, arm; a train waiting there unbooted is kept or superseded (UP-035). |
-| `Sources/TarwinUpdate/EspBootSets.swift` | The slots' boot sets on the EFI system partition as the update's `BootSetStore`: the archive and detached signature at the paths `tarboot` opens, a replacement order that survives a power cut, lost-cluster reclaim. |
-| `Sources/TarwinUpdate/UpdateService.swift` | §29.1 and §29.2: the resumable, verified download of a train into staging memory, and install-then-activate for a completed download, superseding a train that waits unbooted and recording a live activation in the `RunningSystem`. |
+| `Sources/TarwinUpdate/EspBootSets.swift` | The slots' boot sets on the EFI system partition as the update's `BootSetStore`: the archive and detached signature at the paths `tarboot` opens, a replacement order that survives a power cut, lost-cluster reclaim. Also `EspTrainSource`, a train carried in `\EFI\TARWIN\TRAIN` of a FAT volume as a `TrainTransport` for recovery (UP-036). |
+| `Sources/TarwinUpdate/UpdateService.swift` | §29.1 and §29.2: the resumable, verified download of a train into staging memory, and install-then-activate for a completed download, superseding a train that waits unbooted and recording a live activation in the `RunningSystem`. `advance(…restoring:)` is the download recovery restores a slot from. |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdate/CallTable.swift` | §29.2: the digest of a system-call table. `RunningCallTable.swift` beside it is generated and states the digest of this train's table. |
 | `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |
@@ -25,7 +25,7 @@ is a generic protocol.
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
-| `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032). |
+| `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
 | `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). §29.3: where a boot set holds the kernel image soft reboot places. |
 | `Sources/TarwinUpdateHosted` | Hosted: §29.3 on the hosted machine. `HostedSoftRebootPlatform` composes the sequence's platform from the hosted architecture port, the reserved-memory layout, a boot-set store and the measurements; `acceptHostedSoftReboot` is what the entered kernel checks first (UP-034). |
 | `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. |

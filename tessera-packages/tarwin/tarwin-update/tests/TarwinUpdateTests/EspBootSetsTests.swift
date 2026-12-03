@@ -15,6 +15,8 @@ final class EspDisk: EspMedia, FatMedia {
   var operationsBeforeCut: Int?
   var dead = false
   var writes = 0
+  /// Reads still served before the media stops answering; nil for no limit.
+  var readsBeforeFailure: Int?
 
   init(_ image: [UInt8], blockBytes: Int = 512) {
     self.blockBytes = blockBytes
@@ -39,6 +41,10 @@ final class EspDisk: EspMedia, FatMedia {
 
   func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
     guard !dead, block < blocks, into.count == blockBytes else { return false }
+    if let left = readsBeforeFailure {
+      if left == 0 { return false }
+      readsBeforeFailure = left - 1
+    }
     let start = Int(block) * blockBytes
     live.withUnsafeBytes { into.copyMemory(from: UnsafeRawBufferPointer(rebasing: $0[start..<(start + blockBytes)])) }
     return true
@@ -80,10 +86,10 @@ private func run(_ name: String, _ arguments: [String]) -> Int32 {
   return process.terminationStatus
 }
 
-private let haveTools = ["mformat", "mmd", "mcopy"].allSatisfy { tool($0) != nil }
+let haveTools = ["mformat", "mmd", "mcopy"].allSatisfy { tool($0) != nil }
 
 /// A volume another implementation formatted and populated.
-private struct Formatted {
+struct Formatted {
   let folder: URL
   var path: String { folder.appendingPathComponent("esp.img").path }
 
@@ -108,6 +114,8 @@ private struct Formatted {
     precondition(FileManager.default.createFile(atPath: source, contents: Data(content)))
     precondition(run("mcopy", ["-i", path, "-o", source, "::/\(name)"]) == 0)
   }
+
+  func makeFolder(_ name: String) { precondition(run("mmd", ["-i", path, "::/\(name)"]) == 0) }
 
   func delete(_ name: String) { precondition(run("mdel", ["-i", path, "::/\(name)"]) == 0) }
 
@@ -134,7 +142,7 @@ private struct Formatted {
   func remove() { try? FileManager.default.removeItem(at: folder) }
 }
 
-private final class Room {
+final class Room {
   let memory: UnsafeMutableRawBufferPointer
   init(_ bytes: Int) { memory = .allocate(byteCount: bytes, alignment: 8) }
   deinit { memory.deallocate() }

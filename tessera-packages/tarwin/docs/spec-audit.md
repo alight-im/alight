@@ -104,6 +104,17 @@ into sections 28, 29, 34, 26, 8 and 30, and the entries the changes of
 2883, 2885 and 2886 wrote in sections 10, 21 and 19 were read against
 their sources and stand as written. The entry the change of 2893 wrote
 was not read against its sources in this round.
+At 2973 section 23 was re-read clause by clause, caller by caller (no
+kernel implements the contexts of the section 23.3 calls; the creation
+decision has no caller; x64 and rv64 never enter their host modes
+outside tests; a reset exit is produced by nothing and no call lets a
+monitor ask to see guest exceptions; the dirty ring is unreachable; the
+guest-side paravirtual code has no caller; `TarwinHV` now compiles in
+the kernel profile on the three targets, rebuilt here), open question 22
+was added, the change of 2913 was folded into section 8, and the entries
+the changes of 2893, 2915 and 2933 wrote in sections 31, 25 and 23 were
+read against their sources and stand as written. The changes of 2918,
+2923, 2944, 2966 and 2974 were not read in this round.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -771,7 +782,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-time` are each held to the same rule by
   their own `tests/check-kernel-profile.sh`, as are `tarwin-sync`,
   `tarwin-object` and `tarwin-syscall` (decisions SY-019, SY-020, OC-003,
-  EX-131). To do: the other kernel packages are not
+  EX-131). Since 2913 `tarwin-mm` is held to it too
+  (`tarwin-mm/tests/check-kernel-profile.sh`, decision MM-199: record
+  storage is reached through the checked `RecordTable` and `RecordCell`
+  of `tarwin-mm/Sources/TarwinMM/RecordTable.swift`, so the remaining
+  `unsafe` sites are the initializers taking storage, raw page and heap
+  bytes and pointers passed through). Run here at 2973: it
+  passes ("TarwinMM kernel profile holds"). To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
@@ -3536,6 +3553,118 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel composition implements the hook; aarch64 and rv64 have no
   equivalent sets (system registers, GIC/AIA state, vector state), and SVM
   has no run path to capture from.
+- Read at 2973, clause by clause, caller by caller. The kernel profile
+  first: `tarwin-hv/check-profile.sh` was run here at 2916 (before HV-028
+  landed) and passes on
+  `aarch64-none-none-elf`, `x86_64-unknown-none-elf` and
+  `riscv64-none-none-eabi` (`TarwinHV` and `TarwinHVCalls`, `-O
+  -no-allocations`, Embedded Swift), so HV-027's statement holds and
+  `tessera/build/tarwin-kernel/README.md:59`, which still lists
+  `TarwinHV` as not compiling there, is out of date. The rest of the
+  read found the following, each a **Gap** unless said otherwise.
+  - §23.3, the calls. `VirtualMachineCalls`
+    (`tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:113`) and
+    `IntegerRegisterCalls` (`IntegerCalls.swift:74`) decode the eleven
+    numbered calls (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:151`
+    to `:161`) over the protocols `VirtualMachineCallContext`
+    (`MachineCalls.swift:29`) and `RegisterCallContext`
+    (`IntegerCalls.swift:8`). Nothing in a kernel implements either
+    protocol: the implementers are the fuzzer's `MachineRecorder`
+    (`conformance/fuzz/Sources/HypervisorFuzz/MachineContext.swift:23`),
+    the package's test fixtures and the hosted port test's `HostedContext`
+    (`tarwin-hv/tests/TarwinHVPortTests/HostedKernel.swift:174`). Neither
+    the linked kernel (`tessera/build/tarwin-kernel`) nor the hosted one
+    composes them, so every hypervisor call from a process is refused as
+    unknown.
+  - §23.1 ("Creating virtual machines requires the entitlement
+    `tessera.hypervisor` (section 25.4) or the `Hypervisor` resource."):
+    the decision `virtualMachineCreationPermitted`
+    (`tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift:21`)
+    has no caller in any source; `admitGuest` (`Guest.swift:78`) takes the
+    answer as booleans that only tests and the conformance guest
+    (`conformance/guest/Sources/GuestCases/Limits.swift:424`) supply.
+  - §23.1 ("Tarwin runs at EL2 with VHE on aarch64, in VMX root or SVM
+    host mode on x64, and in HS-mode on rv64."): on aarch64 the linked
+    kernel does enter the VHE host regime and checks the read-back
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:94`
+    to `:129`) - conformant for that sentence. On x64 nothing outside
+    tests and the `VMXMachine` test image executes VMXON or sets
+    `EFER.SVME` and `VM_HSAVE_PA`, which
+    `tarwin-arch-x64/Sources/TarwinArchX64/GuestEntry.swift:102` states as
+    its caller's duty. On rv64 nothing outside tests writes `hgatp`,
+    `hedeleg` or `hideleg` (`tarwin-arch-rv64/Sources/TarwinArchRv64/GuestEntry.swift:33`
+    leaves `hgatp` to its caller).
+  - §23.2 ("One guest CPU, run by the thread that created it"):
+    `VirtualCpuState` refuses another thread (`Guest.swift:176`, `:206`) -
+    mechanism. `admitVcpu` (`Guest.swift:243` to `:249`) refuses a virtual
+    CPU once the machine has as many as the host has processors
+    (`count >= hostCount`). §23 and §32 ("Virtual CPUs per machine | 512")
+    state no such bound; §24.2 puts "Up to the host's count" on tvmm's
+    defaults, not on the kernel; no decision row records the choice, and
+    the conformance tests assert it
+    (`conformance/tests/HypervisorConformanceTests/Hypervisor.swift:108`
+    to `:112`, `conformance/tests/LimitsConformanceTests/Boundaries.swift:127`
+    to `:129`). A monitor that overcommits processors, which §23.8's
+    density target presumes, is refused by the kernel.
+  - §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
+    run."): `GuestExit` (`Guest.swift:149`) names the ten kinds and the
+    exit record carries them (`ExitWire.swift`, twelve words). `.reset`
+    is produced by nothing. `.shutdown` is produced on x64 only
+    (`SVMHost.swift:454`, `VMXGuestCpu.swift:1006`): `armSystemExit` and
+    `rvSystemExit` (`SystemExit.swift:4`, `:28`), which classify PSCI and
+    SBI system-reset requests, have no caller outside tests. `.debug` is
+    produced on SVM only (`SVMHost.swift:493`). "guest exception the VMM
+    asked to see": no call lets a monitor ask (§23.3 lists none, see open
+    question 22); VMX writes an empty exception bitmap
+    (`VMXGuestCpu.swift:443`), SVM takes one as a parameter that only
+    tests set (`SVMHost.swift:182`), aarch64 and rv64 classify no guest
+    exception. `svmExit` (`SVMHost.swift:423`), `runIdleAwareCpu`
+    (`Native.swift:58`), `changeMapping` (`Native.swift:97`) and
+    `admitAssignment` (`Guest.swift:105`) have no caller outside the
+    package and its tests.
+  - §23.3 ("VirtualMachine.dirtyLog(range) -> bitmap, or a dirty ring"):
+    the call returns the bitmap only, at most 64 words a call
+    (`MachineCalls.swift:92`, `:222`). The ring of decision HV-011
+    (`DirtyRing.swift`) is reached by no call and by no run path.
+  - §23.3 ("VirtualCpu.getRegisters(set), setRegisters(set, values)"):
+    on x64 the sets are now the complete context of a stopped virtual CPU
+    (HV-028, landed at 2933, entry above; `IntegerCalls.swift:127` to
+    `:137`). On aarch64 and rv64 they remain integer, program and
+    completion (`ProgramState.swift:15`): no floating-point or vector
+    state, no EL1 system registers or VS-mode CSRs, no state of the vGIC,
+    the AIA files or the virtual timers (§23.4), so a monitor there cannot
+    read what §24.4 ("Snapshots of complete machine state to TRFS
+    (incremental, using TRFS clones), restore, live migration between
+    hosts") has to save. Open question 22.
+  - §23.4 ("local APIC with APICv or AVIC posted interrupts", "TSC offset
+    and scaling"): the VMX run path writes the TSC offset
+    (`VMXGuestCpu.swift:441`) and neither TSC scaling nor APICv or posted
+    interrupts; `X64TscScaling` (`SVMHost.swift:262`) is used inside that
+    file only. The vGIC with ITS, the AIA guest interrupt file
+    (`GuestInterruptFile.swift`), the virtual timers and `GuestClock`
+    have no caller outside the package and its tests.
+  - §23.5 ("VirtualMachine.assignDevice(slot) // with the Hypervisor
+    resource or a DeviceKit grant"): `Assignment.swift:14` orders the
+    steps over five closures (reserve the stopped device, install nested
+    translation, route posted interrupts, map isolated, enable); nothing
+    in `tarwin-device` or an architecture package supplies them.
+  - §23.7 ("Tarwin detects hypervisors and uses paravirtual devices
+    (virtio and the paravirtual GPU), the paravirtual clock, steal-time
+    accounting and paravirtual spin and yield hints."): the guest side is
+    `Paravirtual.swift` (`HypervisorPresence` `:462`, `ParavirtualClock`
+    `:24`, `StealTimeClock` `:244`, `ParavirtualKick` `:264`,
+    `paravirtualSpinStep` `:540`). No source of `tarwin-time`,
+    `tarwin-sync`, `tarwin-sched`, an architecture package or the kernel
+    composition names any of them: a Tarwin guest reads no paravirtual
+    clock, accounts no steal time and gives no spin hint. The code also
+    sits in `tarwin-hv`, above the time, lock and scheduler packages that
+    would call it, so they cannot depend on it where it is.
+  - §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
+    LibTessera's versioning."): `tarwin-update/Sources/TarwinUpdate/Versioning.swift:316`
+    and `:325` hold the version comparison; `tessera/roadmap/16-libtessera.md`
+    has no hypervisor domain and `libtessera` has no hypervisor surface,
+    so tvmm reaches the calls through its own `NativeHypervisor` and
+    decision HV-015's train-private numbers. Open question 22.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -5539,5 +5668,26 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    its client) or the controller is to be reached another way. Not
    changed in DeviceKit.md: the choice fixes a protocol and its client,
    which the document reserves to itself.
+
+22. The hypervisor domain of LibTessera. §33 rule 5 has "The hypervisor
+   API is a LibTessera domain and follows LibTessera's versioning", and
+   §23.3 lists eleven operations, but 16-libtessera.md defines no
+   hypervisor domain and no numbers for it (the kernel's are
+   train-private, decision HV-015). §23.3 also leaves open what a
+   domain definition would have to fix: (a) how a monitor asks to see
+   guest exceptions ("guest exception the VMM asked to see" has no
+   operation that asks); (b) how a monitor chooses between the bitmap
+   and "a dirty ring", and how a ring is drained; (c) which register
+   sets exist and what each holds: the implementation chose integer,
+   program and completion sets and, on x64, system, extended, local
+   APIC and XSAVE sets (HV-021, HV-022, HV-028), and nothing yet for
+   aarch64 EL1 system registers, rv64 VS-mode CSRs or their vector
+   state; (d) how the state of the in-kernel interrupt controller,
+   timers and paravirtual clock (§23.4) is read and written on aarch64
+   and rv64, which §24.4's snapshots and live migration need; (e) whether the kernel bounds a
+   machine's virtual CPUs by the host's processor count, as `admitVcpu`
+   does, or only by §32's 512. Not changed in the specification: (a) to
+   (d) are LibTessera's contract; (e) is recorded as a gap in section 23
+   because §32 already states the limit.
 
 End of the audit.

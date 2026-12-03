@@ -15,6 +15,13 @@ public protocol SystemVolumeFormatter: SystemSnapshotStore {
   mutating func format(slot: BootSlot) -> Bool
 }
 
+/// A slot system volume whose sectors can be compared with an image, for a
+/// repair that rewrites only a volume that differs from it.
+public protocol SystemVolumeInspector: SystemVolumeFormatter {
+  /// Whether `sector` of `slot`'s volume reads back as exactly `bytes`.
+  mutating func holds(slot: BootSlot, sector: UInt64, _ bytes: UnsafeRawBufferPointer) -> Bool
+}
+
 /// The slot field of a boot information block (Appendix A.1, offset 176)
 /// when the kernel was started from the recovery boot set.
 public var bootInfoRecoverySlot: UInt8 { 2 }
@@ -31,6 +38,8 @@ public enum SlotReinstallRefusal: Equatable, Sendable {
   /// slot out of the boot order did not read back. Nothing else was written.
   case slotStateUncertain
   case formatFailed
+  /// The train's download has not completed.
+  case downloadIncomplete
 }
 
 public enum SlotReinstallResult: Equatable, Sendable {
@@ -61,18 +70,133 @@ public func reinstallSlot<
   authority: borrowing A, drivers: borrowing D,
   snapshots: inout S, bootSets: inout B, slots: inout P
 ) -> SlotReinstallResult {
+  var rewrote = SlotRepairWork()
+  let refusal = restoreSlot(
+    slot: slot, bootedSlot: bootedSlot, manifest: manifestBytes, signature: signature,
+    bootSet: bootSet, image: image, authority: authority, drivers: drivers,
+    snapshots: &snapshots, bootSets: &bootSets, slots: &slots, rewrote: &rewrote,
+    keepBootSet: false, volumeIntact: { _, _, _ in false })
+  if let refusal { return .refused(refusal) }
+  return .reinstalled(slot: slot)
+}
+
+/// What a repair had to write to the slot.
+public struct SlotRepairWork: Equatable, Sendable {
+  /// The volume was formatted and the whole system image written.
+  public var systemImage = false
+  /// The boot set's archive and signature were written.
+  public var bootSet = false
+  public init() {}
+}
+
+public enum SlotRepairResult: Equatable, Sendable {
+  /// `slot` holds the train whole, has a full set of tries and boots next.
+  case repaired(slot: BootSlot, rewrote: SlotRepairWork)
+  case refused(SlotReinstallRefusal)
+}
+
+/// Repair `slot` so that it holds a train, from recovery.
+///
+/// The inputs and checks are `reinstallSlot`'s. The difference is what is
+/// written: a system volume that publishes the image's snapshot and whose
+/// every sector reads back as the image's is left alone, and so is a boot set
+/// that reads back with the digests the manifest signs. Whatever does not is
+/// replaced as a reinstallation replaces it, the volume by formatting it and
+/// writing the whole image. The slot is taken out of the boot order before
+/// anything is compared or written and armed with a full set of tries at the
+/// end, so a slot that only ran out of tries is restored by the comparison
+/// alone.
+public func repairSlot<
+  A: TrainAuthority, D: RequiredDriverInventory, S: SystemVolumeInspector, B: BootSetStore,
+  P: ProtectedSlotStore
+>(
+  slot: BootSlot, bootedSlot: UInt8,
+  manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+  bootSet: BootSetObjects, image: UnsafeRawBufferPointer,
+  authority: borrowing A, drivers: borrowing D,
+  snapshots: inout S, bootSets: inout B, slots: inout P
+) -> SlotRepairResult {
+  var rewrote = SlotRepairWork()
+  let refusal = restoreSlot(
+    slot: slot, bootedSlot: bootedSlot, manifest: manifestBytes, signature: signature,
+    bootSet: bootSet, image: image, authority: authority, drivers: drivers,
+    snapshots: &snapshots, bootSets: &bootSets, slots: &slots, rewrote: &rewrote,
+    keepBootSet: true,
+    volumeIntact: { store, slot, delta in
+      // The anchor names this image, and no sector under it has changed.
+      let start = store.begin(slot: slot, extent: delta.extent)
+      store.discard()
+      guard start == .present else { return false }
+      return delta.forEachSector { store.holds(slot: slot, sector: $0, $1) }
+    })
+  if let refusal { return .refused(refusal) }
+  return .repaired(slot: slot, rewrote: rewrote)
+}
+
+/// Reinstall or repair `slot` from a completed download of the train
+/// published for it (`TrainDownload.advance(…restoring:)`): the composition
+/// of §30.3 for one slot. Recovery does this for each of the two slots with
+/// that slot's train. `repair` keeps what the slot already holds of the
+/// train (`repairSlot`); otherwise everything is written (`reinstallSlot`).
+public func restoreSlot<
+  A: TrainAuthority, D: RequiredDriverInventory, S: SystemVolumeInspector, B: BootSetStore,
+  P: ProtectedSlotStore
+>(
+  slot: BootSlot, bootedSlot: UInt8, from download: borrowing TrainDownload, repair: Bool,
+  authority: borrowing A, drivers: borrowing D,
+  snapshots: inout S, bootSets: inout B, slots: inout P
+) -> SlotRepairResult {
   guard bootedSlot == bootInfoRecoverySlot else { return .refused(.notRecovery) }
+  guard download.isComplete else { return .refused(.downloadIncomplete) }
+  let objects = BootSetObjects(
+    archive: download.staged(.bootSet), signature: download.staged(.bootSetSignature))
+  if repair {
+    return repairSlot(
+      slot: slot, bootedSlot: bootedSlot, manifest: download.staged(.manifest),
+      signature: download.staged(.signature), bootSet: objects, image: download.staged(.delta),
+      authority: authority, drivers: drivers, snapshots: &snapshots, bootSets: &bootSets,
+      slots: &slots)
+  }
+  switch reinstallSlot(
+    slot: slot, bootedSlot: bootedSlot, manifest: download.staged(.manifest),
+    signature: download.staged(.signature), bootSet: objects, image: download.staged(.delta),
+    authority: authority, drivers: drivers, snapshots: &snapshots, bootSets: &bootSets,
+    slots: &slots)
+  {
+  case .reinstalled(let slot):
+    var all = SlotRepairWork()
+    all.systemImage = true
+    all.bootSet = true
+    return .repaired(slot: slot, rewrote: all)
+  case .refused(let refusal): return .refused(refusal)
+  }
+}
+
+/// The work shared by reinstallation and repair; nil when the slot holds the
+/// train and is armed.
+func restoreSlot<
+  A: TrainAuthority, D: RequiredDriverInventory, S: SystemVolumeFormatter, B: BootSetStore,
+  P: ProtectedSlotStore
+>(
+  slot: BootSlot, bootedSlot: UInt8,
+  manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+  bootSet: BootSetObjects, image: UnsafeRawBufferPointer,
+  authority: borrowing A, drivers: borrowing D,
+  snapshots: inout S, bootSets: inout B, slots: inout P, rewrote: inout SlotRepairWork,
+  keepBootSet: Bool, volumeIntact: (inout S, BootSlot, SystemDelta) -> Bool
+) -> SlotReinstallRefusal? {
+  guard bootedSlot == bootInfoRecoverySlot else { return .notRecovery }
   let verified = verifyTrainObjects(
     manifest: manifestBytes, signature: signature, bootSet: bootSet, delta: image,
     slot: slot, after: nil, authority: authority, drivers: drivers)
   guard let manifest = verified.manifest, let delta = verified.delta else {
-    return .refused(.train(verified.refusal ?? .manifestMalformed))
+    return .train(verified.refusal ?? .manifestMalformed)
   }
-  guard delta.baseRoot.isZero, delta.extent.baseTail == 2 else { return .refused(.notAWholeImage) }
+  guard delta.baseRoot.isZero, delta.extent.baseTail == 2 else { return .notAWholeImage }
 
   // Out of the boot order first.
   guard var configuration = slots.read(), configuration.active <= 1 else {
-    return .refused(.slotStateUncertain)
+    return .slotStateUncertain
   }
   let other = otherSlot(slot)
   switch slot {
@@ -81,45 +205,51 @@ public func reinstallSlot<
   }
   configuration.active = other.rawValue
   _ = slots.write(configuration)
-  guard slots.read() == configuration else { return .refused(.slotStateUncertain) }
+  guard slots.read() == configuration else { return .slotStateUncertain }
 
   // Whatever the slot holds, the image does not build on it: a volume whose
   // anchor already names this image is rewritten too, because its sectors
   // are what a reinstallation is asked to put right.
-  guard snapshots.format(slot: slot) else { return .refused(.formatFailed) }
-  guard snapshots.begin(slot: slot, extent: delta.extent) == .append else {
-    return .refused(.train(.baseSnapshotMissing))
-  }
-  guard delta.forEachSector({ snapshots.write(sector: $0, $1) }) else {
-    snapshots.discard()
-    return .refused(.train(.deltaApplyFailed))
-  }
-  guard let root = snapshots.seal(), root == manifest.targetRoot else {
-    snapshots.discard()
-    return .refused(.train(.snapshotRootMismatch))
-  }
-  guard snapshots.publish() else {
-    snapshots.discard()
-    return .refused(.train(.snapshotPublishFailed))
+  if !volumeIntact(&snapshots, slot, delta) {
+    rewrote.systemImage = true
+    guard snapshots.format(slot: slot) else { return .formatFailed }
+    guard snapshots.begin(slot: slot, extent: delta.extent) == .append else {
+      return .train(.baseSnapshotMissing)
+    }
+    guard delta.forEachSector({ snapshots.write(sector: $0, $1) }) else {
+      snapshots.discard()
+      return .train(.deltaApplyFailed)
+    }
+    guard let root = snapshots.seal(), root == manifest.targetRoot else {
+      snapshots.discard()
+      return .train(.snapshotRootMismatch)
+    }
+    guard snapshots.publish() else {
+      snapshots.discard()
+      return .train(.snapshotPublishFailed)
+    }
   }
   let archiveSize = bootSet.archive.count
   let signatureSize = bootSet.signature.count
-  guard bootSets.write(bootSet, slot: slot),
-    bootSets.read(
-      slot: slot,
-      {
-        $0.archive.count == archiveSize && SHA256.hash($0.archive) == manifest.bootSetDigest
-          && $0.signature.count == signatureSize
-          && SHA256.hash($0.signature) == manifest.bootSetSignatureDigest
-      })
-  else { return .refused(.train(.bootSetWriteFailed)) }
+  func stored(_ found: BootSetObjects) -> Bool {
+    found.archive.count == archiveSize && SHA256.hash(found.archive) == manifest.bootSetDigest
+      && found.signature.count == signatureSize
+      && SHA256.hash(found.signature) == manifest.bootSetSignatureDigest
+  }
+  // A reinstallation writes the boot set whatever the slot holds.
+  if !keepBootSet || !bootSets.read(slot: slot, stored) {
+    rewrote.bootSet = true
+    guard bootSets.write(bootSet, slot: slot), bootSets.read(slot: slot, stored) else {
+      return .train(.bootSetWriteFailed)
+    }
+  }
 
   guard
     let update = VerifiedInactiveSlotUpdate(slot: slot, bootSetAndSystemSnapshotVerified: true)
-  else { return .refused(.train(.slotArmRejected)) }
+  else { return .train(.slotArmRejected) }
   switch armProtectedSlotUpdate(&slots, update: update) {
-  case .armed: return .reinstalled(slot: slot)
-  case .rejected: return .refused(.train(.slotArmRejected))
-  case .persistenceUncertain: return .refused(.train(.slotArmUncertain))
+  case .armed: return nil
+  case .rejected: return .train(.slotArmRejected)
+  case .persistenceUncertain: return .train(.slotArmUncertain)
   }
 }

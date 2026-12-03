@@ -138,6 +138,46 @@ func bootSetNames(_ slot: BootSlot) -> (archive: StaticString, signature: Static
   slot == .a ? ("BOOT-A  TIR", "BOOT-A  SIG") : ("BOOT-B  TIR", "BOOT-B  SIG")
 }
 
+/// The file of a train carried on a FAT volume, as an 8.3 directory name in
+/// `\EFI\TARWIN\TRAIN` (decision UP-036).
+func trainFileName(_ artifact: TrainArtifact, slot: BootSlot) -> StaticString {
+  switch (artifact, slot) {
+  case (.manifest, .a): return "TRAIN-A MAN"
+  case (.manifest, .b): return "TRAIN-B MAN"
+  case (.signature, .a): return "TRAIN-A SIG"
+  case (.signature, .b): return "TRAIN-B SIG"
+  case (.bootSet, .a): return "BOOT-A  TIR"
+  case (.bootSet, .b): return "BOOT-B  TIR"
+  case (.bootSetSignature, .a): return "BOOT-A  SIG"
+  case (.bootSetSignature, .b): return "BOOT-B  SIG"
+  case (.delta, .a): return "IMAGE-A TDL"
+  case (.delta, .b): return "IMAGE-B TDL"
+  }
+}
+
+/// A file found on the volume and how far a reader has followed its chain.
+public struct EspFile {
+  let first: UInt32
+  public let size: UInt64
+  /// The cluster holding the bytes from `index` clusters into the file.
+  var index: UInt64 = 0
+  var cluster: UInt32
+
+  init(first: UInt32, size: UInt64) {
+    self.first = first
+    self.size = size
+    cluster = first
+  }
+}
+
+public enum EspFileOpen {
+  case file(EspFile)
+  /// The volume holds no such file.
+  case absent
+  /// The volume could not be read, or the directory's chain is damaged.
+  case unreadable
+}
+
 /// The most nested a directory may be for lost clusters to be reclaimed.
 let fatReclaimDepth = 16
 
@@ -379,6 +419,94 @@ public struct EspBootSets<M: EspMedia>: BootSetStore {
       tarwin.isDirectory, layout.isData(tarwin.cluster)
     else { return nil }
     return cursor(at: tarwin.cluster)
+  }
+
+  // MARK: Reading a carried train
+
+  /// The directory `name` of the directory at `cursor`; `cursor` is left
+  /// unchanged and `unreadable` set when it could not be searched.
+  private mutating func descend(
+    _ name: StaticString, _ cursor: inout FatDirectoryCursor, unreadable: inout Bool
+  ) -> Bool {
+    let found = look(for: name, in: cursor)
+    if found.damaged {
+      unreadable = true
+      return false
+    }
+    guard let entry = found.found, entry.isDirectory, layout.isData(entry.cluster) else {
+      return false
+    }
+    cursor = self.cursor(at: entry.cluster)
+    return true
+  }
+
+  /// Find the file that holds `artifact` of the train carried for `slot`,
+  /// in `\EFI\TARWIN\TRAIN`.
+  public mutating func open(_ artifact: TrainArtifact, slot: BootSlot) -> EspFileOpen {
+    var directory = rootCursor()
+    var unreadable = false
+    guard descend("EFI        ", &directory, unreadable: &unreadable),
+      descend("TARWIN     ", &directory, unreadable: &unreadable),
+      descend("TRAIN      ", &directory, unreadable: &unreadable)
+    else { return unreadable ? .unreadable : .absent }
+    let found = look(for: trainFileName(artifact, slot: slot), in: directory)
+    if found.damaged { return .unreadable }
+    guard let entry = found.found, !entry.isDirectory else { return .absent }
+    if entry.size == 0 { return .file(EspFile(first: 0, size: 0)) }
+    guard layout.isData(entry.cluster) else { return .absent }
+    return .file(EspFile(first: entry.cluster, size: UInt64(entry.size)))
+  }
+
+  /// Copy bytes of `file` from `offset` into `buffer`: how many, zero at the
+  /// end of the file or of a chain shorter than its size, nil when the media
+  /// could not be read before any byte was delivered. Reading onward from
+  /// where the last read ended follows one link for each cluster crossed.
+  public mutating func read(
+    _ file: inout EspFile, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
+  ) -> Int? {
+    guard offset < file.size, buffer.count > 0 else { return 0 }
+    let count = Int(min(UInt64(buffer.count), file.size - offset))
+    let unit = UInt64(layout.clusterBytes)
+    let sector = layout.sectorBytes
+    let wanted = offset / unit
+    if wanted < file.index {
+      file.index = 0
+      file.cluster = file.first
+    }
+    while file.index < wanted {
+      guard let following = link(file.cluster) else { return nil }
+      guard layout.isData(following) else { return 0 }
+      file.cluster = following
+      file.index += 1
+    }
+    var done = 0
+    var position = offset
+    while done < count {
+      if position / unit != file.index {
+        guard let following = link(file.cluster) else { return done == 0 ? nil : done }
+        guard layout.isData(following) else { return done }
+        file.cluster = following
+        file.index += 1
+      }
+      let within = Int(position % unit)
+      let block = layout.sector(of: file.cluster) + UInt64(within / sector)
+      let skip = within % sector
+      let take = min(sector - skip, count - done)
+      if take == sector {
+        guard
+          media.read(
+            block, into: UnsafeMutableRawBufferPointer(rebasing: buffer[done..<(done + sector)]))
+        else { return done == 0 ? nil : done }
+      } else {
+        directorySector = nil
+        guard media.read(block, into: page) else { return done == 0 ? nil : done }
+        UnsafeMutableRawBufferPointer(rebasing: buffer[done..<(done + take)])
+          .copyMemory(from: UnsafeRawBufferPointer(rebasing: page[skip..<(skip + take)]))
+      }
+      done += take
+      position += UInt64(take)
+    }
+    return done
   }
 
   /// Rewrite an entry's first cluster and size: one sector write.
@@ -720,5 +848,43 @@ public struct EspBootSets<M: EspMedia>: BootSetStore {
       BootSetObjects(
         archive: UnsafeRawBufferPointer(archiveRoom),
         signature: UnsafeRawBufferPointer(signatureRoom)))
+  }
+}
+
+/// A train carried on a FAT volume, as the source of a download: the
+/// recovery partition or removable media holding, in `\EFI\TARWIN\TRAIN`,
+/// the manifest, its signature, the boot set's two objects and the system
+/// image published for `slot` (decision UP-036). The volume is as untrusted
+/// as any transport: the download checks every byte against the signed
+/// manifest.
+public struct EspTrainSource<M: EspMedia>: TrainTransport {
+  var volume: EspBootSets<M>
+  let slot: BootSlot
+  var artifact: TrainArtifact = .manifest
+  var file: EspFile? = nil
+
+  public init(volume: consuming EspBootSets<M>, slot: BootSlot) {
+    self.volume = volume
+    self.slot = slot
+  }
+
+  public mutating func read(
+    _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
+  ) -> Int? {
+    if file == nil || self.artifact != artifact {
+      file = nil
+      switch volume.open(artifact, slot: slot) {
+      case .file(let found): file = found
+      // A file that is not there has no bytes: the download refuses the
+      // train as truncated or unsigned.
+      case .absent: return 0
+      case .unreadable: return nil
+      }
+      self.artifact = artifact
+    }
+    guard var open = file else { return nil }
+    let count = volume.read(&open, at: offset, into: buffer)
+    file = open
+    return count
   }
 }

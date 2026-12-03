@@ -172,6 +172,18 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  func testForEachJobVisitsRootAndEveryLiveJobOnce() {
+    graph { tree, ids in
+      let child = tree.create(
+        header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let grand = tree.create(header(ids, child, TarwinKind.job), under: child, policy: ceiling)!
+      var visited: [UInt64] = []
+      tree.forEachJob { visited.append($0.id) }
+      XCTAssertEqual(visited.count, 3)
+      XCTAssertEqual(Set(visited), [tree.root.id, child.id, grand.id])
+    }
+  }
+
   func testFreezeThawAndKillTraverseOnlyAffectedSubtrees() {
     graph { tree, ids in
       var p = ceiling
