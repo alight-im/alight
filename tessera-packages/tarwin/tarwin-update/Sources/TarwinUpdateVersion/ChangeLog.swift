@@ -43,6 +43,13 @@ public enum ChangeLogFinding: Equatable {
   case missingHeading(TarwinTrainVersion, ChangeLogHeading)
   /// The train that must be recorded has no entry.
   case missingEntry(TarwinTrainVersion)
+  /// The line at this 1-based line number carries a byte that is not text:
+  /// a control byte other than the tab and the line-ending carriage return,
+  /// or the delete byte. The log is the release's permanent text record of
+  /// every train, so damage its structure check cannot see — zero bytes in
+  /// a paragraph, as the log carried on main for a time — still refuses it
+  /// (UP-072).
+  case nonTextBytes(line: Int)
 }
 
 private func lineHasHeading(
@@ -86,6 +93,17 @@ public func checkChangeLog(
     var end = start
     while end < text.count && text[end] != 0x0a { end += 1 }
     line += 1
+    // The log is a text record: a control byte anywhere but the tab and
+    // the carriage return of a line ending, or the delete byte, is damage
+    // the headings below cannot see (UP-072).
+    var position = start
+    while position < end {
+      let byte = text[position]
+      if byte == 0x7f || (byte < 0x20 && byte != 0x09 && !(byte == 0x0d && position == end - 1)) {
+        return .nonTextBytes(line: line)
+      }
+      position += 1
+    }
     var trimmed = end
     while trimmed > start && (text[trimmed - 1] == 0x0d || text[trimmed - 1] == 0x20) {
       trimmed -= 1

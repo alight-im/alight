@@ -44,4 +44,6 @@ case .missingHeading(let train, let heading):
   stop(1, "the entry for \(text(train)) has no \"\(heading.name):\" line")
 case .missingEntry(let train):
   stop(1, "no entry for \(text(train)), the train being built")
+case .nonTextBytes(let line):
+  stop(1, "line \(line): bytes that are not text; the record is damaged")
 }
