@@ -50,13 +50,18 @@ public struct BlockingCallOutput {
   public let bytes: UnsafeMutableRawBufferPointer
   public let names: UnsafeMutableBufferPointer<UInt64>
   public let size: UnsafeMutablePointer<ChannelSize>
+  /// Where a direct reply's handles wait when it is delivered without the
+  /// caller's table locked (`ServiceArea.transit`); pinned like the rest.
+  public let transit: UnsafeMutableBufferPointer<ObjectGrant>?
   public init(
     bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>,
-    size: UnsafeMutablePointer<ChannelSize>
+    size: UnsafeMutablePointer<ChannelSize>,
+    transit: UnsafeMutableBufferPointer<ObjectGrant>? = nil
   ) {
     self.bytes = bytes
     self.names = names
     self.size = size
+    self.transit = transit
   }
 
   /// The part of the output a direct reply may be delivered into: the
@@ -66,7 +71,10 @@ public struct BlockingCallOutput {
     ServiceArea(
       bytes: UnsafeMutableRawBufferPointer(start: bytes.baseAddress, count: min(bytes.count, 128)),
       names: UnsafeMutableBufferPointer(start: names.baseAddress, count: min(names.count, 4)),
-      size: size, table: table)
+      size: size, table: table,
+      transit: transit.map {
+        UnsafeMutableBufferPointer(start: $0.baseAddress, count: min(min($0.count, names.count), 4))
+      })
   }
 }
 

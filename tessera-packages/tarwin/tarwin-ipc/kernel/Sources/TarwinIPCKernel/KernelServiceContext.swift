@@ -77,41 +77,94 @@ public struct KernelServiceThread {
   var service: UInt64 = 0
   /// The last look found a message that is not the reply at the head.
   var behind = false
+  /// The end, referenced, whose direct request is still in the message
+  /// area with its handles in transit: the thread's table had no room for
+  /// them when it ran (IP-080).
+  var request: UnsafePointer<ObjectHeader>?
+  var retained: Bool { unsafe request != nil }
 
   @_semantics("tarwin.context.any")
   public init() { unsafe endpoint = nil }
 }
 
 /// The per-thread message areas of Tarwin §16.4 rule 3: 128 bytes and four
-/// handle names for each thread slot, in pinned kernel memory. A direct call
-/// or reply is written into the area of the thread it switches to, which
+/// handles for each thread slot, in pinned kernel memory. A direct call or
+/// reply is written into the area of the thread it switches to, which
 /// copies it to its own user buffer when it runs: a switch never writes
 /// through the memory of a process that is not the one running.
+///
+/// The handles of such a message leave the sender's table at the switch and
+/// wait in the area in transit; the thread the area belongs to installs
+/// them in its own process's table when it runs (IP-080). A kernel calls
+/// `discard(slot:retire:)` when a thread ends, so handles it never ran to
+/// take are closed with it.
 @safe
 public struct KernelServiceAreas: @unchecked Sendable {
   let bytes: UnsafeMutableRawBufferPointer
   let names: UnsafeMutableBufferPointer<UInt64>
+  let grants: UnsafeMutableBufferPointer<ObjectGrant>
   let threads: UnsafeMutableBufferPointer<KernelServiceThread>
 
   public static var areaBytes: Int { 128 }
   public static var areaNames: Int { 4 }
 
   /// Pinned, uninitialized kernel memory that outlives the areas: one
-  /// `KernelServiceThread` per thread slot, 128 bytes and four names each.
+  /// `KernelServiceThread` per thread slot, 128 bytes, four names and four
+  /// handles in transit each.
   // Invariant: The caller's promise above; the counts are checked.
   @_semantics("tarwin.context.any")
   public init?(
     threads: UnsafeMutableBufferPointer<KernelServiceThread>,
-    bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>
+    bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>,
+    grants: UnsafeMutableBufferPointer<ObjectGrant>
   ) {
     guard threads.count > 0, bytes.count == threads.count * 128,
-      names.count == threads.count * 4
+      names.count == threads.count * 4, grants.count == threads.count * 4
     else { return nil }
     unsafe threads.initialize(repeating: KernelServiceThread())
     unsafe names.initialize(repeating: 0)
     unsafe self.bytes = bytes
     unsafe self.names = names
+    unsafe self.grants = grants
     unsafe self.threads = threads
+  }
+
+  // Invariant: As for `bytes(_:)`. A slot's storage is initialized only in
+  // its first `size.handles` places while a message with handles is there.
+  @_semantics("tarwin.context.any")
+  func grants(_ slot: Int) -> UnsafeMutableBufferPointer<ObjectGrant> {
+    precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
+    return unsafe UnsafeMutableBufferPointer(start: grants.baseAddress! + slot * 4, count: 4)
+  }
+
+  /// Close the handles still in transit in the area of thread `slot` and
+  /// forget the message they came with. The thread is not running a
+  /// synchronous call and never will again with this state: it ended, or
+  /// its slot is about to be given to another thread.
+  // Invariant: The thread whose area this is does not run, so nothing else
+  // reads or writes the slot.
+  @_semantics("tarwin.context.any")
+  public func discard(slot: Int, retire: (UnsafePointer<ObjectHeader>) -> Void) {
+    let state = unsafe thread(slot)
+    let size = unsafe state.pointee.size
+    if size.bytes != 0, size.handles != 0 {
+      unsafe ServiceTransit.drop(grants(slot), count: size.handles, retire: retire)
+    }
+    unsafe state.pointee.size = ChannelSize()
+    if let header = unsafe state.pointee.request {
+      unsafe state.pointee.request = nil
+      if unsafe header.pointee.release() == .destroy { unsafe retire(header) }
+    }
+  }
+
+  /// The transaction of the request in the area of thread `slot`.
+  // Invariant: As for `bytes(_:)`.
+  @_semantics("tarwin.context.any")
+  func transaction(_ slot: Int) -> UInt64 {
+    let bytes = unsafe bytes(slot)
+    var transaction: UInt64 = 0
+    for index in 0..<8 { unsafe transaction |= UInt64(bytes[index]) << UInt64(index * 8) }
+    return transaction
   }
 
   // Invariant: `slot` is a thread slot of the machine the areas were sized
@@ -162,12 +215,12 @@ private func serviceError(_ status: ChannelStatus) -> ServiceCallError {
 ///     ServiceReceiveCalls(context: services)
 ///     ServiceReplyCalls(context: services)
 ///
-/// A request or reply of up to 128 bytes without handles goes straight into
+/// A request or reply of up to 128 bytes and 4 handles goes straight into
 /// the message area of a thread waiting on the same CPU, which the CPU
 /// switches to (rule 2, rule 3). The table of the other process is never
-/// locked, so a message with handles, like a larger one, takes the channel
-/// path, where the thread that receives it installs the handles in its own
-/// table (IP-065).
+/// locked (IP-065): the handles wait in the area in transit and the thread
+/// that receives the message installs them in its own table when it runs
+/// (IP-080). A larger message takes the channel path.
 ///
 /// It is also the context of the channel and handle providers of a kernel
 /// with synchronous calls, in place of `KernelChannelContext`:
@@ -343,12 +396,13 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     let slot = calls.threadSlot
     let state = unsafe areas.thread(slot)
     guard unsafe state.pointee.endpoint == nil else { return .failed(code: 23) }
+    let areas = self.areas
     let output = unsafe BlockingCallOutput(
       bytes: .init(
         rebasing: areas.bytes(slot).prefix(Int(min(128, parameters.responseByteCapacity)))),
       names: .init(
         rebasing: areas.names(slot).prefix(Int(min(4, parameters.responseHandleCapacity)))),
-      size: &state.pointee.size)
+      size: &state.pointee.size, transit: areas.grants(slot))
     var calls = self.calls
     let routing = self.routing
     let buffers = self.buffers
@@ -364,6 +418,14 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       let message = unsafe ServiceMessage(bytes: bytes, names: names)
       _ = machine.onCPU(deadline: .max) { cpu, index in
         calls.withWriter { table, lifecycle in
+          // A thread that still owes itself a retained request (IP-080) has
+          // its message area in use: a reply could not be delivered there.
+          guard
+            unsafe !Self.owesRequest(areas, slot, services, index, &lifecycle)
+          else {
+            start = .failed(code: 23)
+            return
+          }
           let (found, code) = unsafe Self.end(
             channel, need: TarwinRights.read | TarwinRights.write, table, &lifecycle)
           guard let header = unsafe found else {
@@ -461,6 +523,30 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       let bytes = unsafe UnsafeRawBufferPointer(rebasing: areas.bytes(slot).prefix(inline.bytes))
       let names = unsafe UnsafeRawBufferPointer(
         UnsafeMutableBufferPointer(rebasing: areas.names(slot).prefix(inline.handles)))
+      if inline.handles != 0 {
+        // The reply's handles waited in transit: they enter the caller's
+        // table now, or are closed with the reply the call could not take.
+        let grants = areas.grants(slot)
+        let areaNames = areas.names(slot)
+        var calls = self.calls
+        let installed = calls.withWriter { table, lifecycle in
+          if unsafe ServiceTransit.install(
+            grants, count: inline.handles, into: &table, names: areaNames)
+          {
+            return true
+          }
+          unsafe ServiceTransit.drop(
+            grants, count: inline.handles, retire: { unsafe lifecycle.retire($0) })
+          return false
+        }
+        self.calls = calls
+        guard installed else {
+          unsafe state.pointee.size = ChannelSize()
+          return .failed(code: 33, detail: 0)
+        }
+        // The handles are the table's now, whatever becomes of the copy out.
+        unsafe state.pointee.size = ChannelSize()
+      }
       guard unsafe calls.writeBytes(to: parameters.responseAddress, from: bytes),
         unsafe inline.handles == 0
           || calls.writeBytes(to: parameters.responseHandlesAddress, from: names)
@@ -478,7 +564,10 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       names: parameters.responseHandlesAddress..<parameters.responseHandlesAddress
         + parameters.responseHandleCapacity * 8
     ) { bytes, names in
-      let output = unsafe BlockingCallOutput(bytes: bytes, names: names, size: &state.pointee.size)
+      // The thread's own size is written only by a direct delivery: it says
+      // what is in the message area, handles in transit included.
+      var size = ChannelSize()
+      let output = unsafe BlockingCallOutput(bytes: bytes, names: names, size: &size)
       calls.withWriter { table, lifecycle in
         let found: Void? = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
           guard let end = unsafe pair.end(of: header) else { return }
@@ -512,6 +601,12 @@ extension KernelServiceContext: BlockingChannelCallCaller {
         service: service, transaction: wait.transaction, graph: &graph, baseClass: baseClass,
         apply: apply)
     }
+    // A direct reply the call ended without taking leaves nothing behind.
+    let areas = self.areas
+    let slot = calls.threadSlot
+    calls.withWriter { _, lifecycle in
+      areas.discard(slot: slot, retire: { unsafe lifecycle.retire($0) })
+    }
     unsafe state.pointee = KernelServiceThread()
     calls.withWriter { _, lifecycle in unsafe Self.release(header, &lifecycle) }
     settle()
@@ -541,9 +636,11 @@ extension KernelServiceContext: ServiceReceiveContext {
     let objects = unsafe calls.space
     let machine = calls.machine
     let slot = calls.threadSlot
+    let areas = self.areas
     let state = unsafe areas.thread(slot)
     let areaBytes = areas.bytes(slot)
     let areaNames = areas.names(slot)
+    let areaTransit = areas.grants(slot)
     var calls = self.calls
     let routing = self.routing
     let buffers = self.buffers
@@ -554,7 +651,6 @@ extension KernelServiceContext: ServiceReceiveContext {
       names: requestHandles..<requestHandles + UInt64(requestHandleCapacity) * 8
     ) { bytes, names in
       while outcome == nil {
-        unsafe state.pointee.size = ChannelSize()
         let (_, resume) = machine.onCPU(deadline: deadline) { cpu, index in
           calls.withWriter { table, lifecycle in
             let (found, code) = unsafe Self.end(channel, need: TarwinRights.read, table, &lifecycle)
@@ -562,6 +658,19 @@ extension KernelServiceContext: ServiceReceiveContext {
               outcome = .failed(Self.error(code))
               return
             }
+            if unsafe Self.owesRequest(areas, slot, services, index, &lifecycle) {
+              // The request this thread could not take the handles of is
+              // still its next one, on the end it came through.
+              guard unsafe header == state.pointee.request else {
+                outcome = .failed(.badState)
+                return
+              }
+              outcome = unsafe Self.takeArea(
+                state, areaBytes, areaNames, areaTransit, bytes, names, &table, header,
+                &lifecycle)
+              return
+            }
+            unsafe state.pointee.size = ChannelSize()
             let received = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
               defer {
                 unsafe Self.route(
@@ -572,7 +681,8 @@ extension KernelServiceContext: ServiceReceiveContext {
                 unsafe services.pointee.receive(
                   endpoint: header, pair: &pair, server: machine.thread, bytes: bytes,
                   names: names, size: &state.pointee.size, table: &table,
-                  areaBytes: areaBytes, areaNames: areaNames, cpu: &cpu, on: index,
+                  areaBytes: areaBytes, areaNames: areaNames, areaTransit: areaTransit,
+                  cpu: &cpu, on: index,
                   now: machine.monotonic(), graph: &graph, baseClass: baseClass, apply: apply,
                   notify: { unsafe publishChannelSignals(objects, machine, $0) })
               }
@@ -591,16 +701,16 @@ extension KernelServiceContext: ServiceReceiveContext {
         }
         guard outcome == nil else { break }
         // The thread was parked and runs again.
-        let size = unsafe state.pointee.size
-        if size.bytes != 0 {
-          unsafe bytes.baseAddress!.copyMemory(from: areaBytes.baseAddress!, byteCount: size.bytes)
-          for index in 0..<size.handles { unsafe names[index] = areaNames[index] }
-          var transaction: UInt64 = 0
-          for index in 0..<8 {
-            unsafe transaction |= UInt64(areaBytes[index]) << UInt64(index * 8)
+        if unsafe state.pointee.size.bytes != 0 {
+          // A direct call's request is in the message area. Its handles
+          // enter this process's table now that one of its threads runs.
+          outcome = calls.withWriter { table, lifecycle in
+            // The end may have been closed while the thread was parked: the
+            // request then has no end to stay with.
+            let end = unsafe Self.end(channel, need: TarwinRights.read, table, &lifecycle).0
+            return unsafe Self.takeArea(
+              state, areaBytes, areaNames, areaTransit, bytes, names, &table, end, &lifecycle)
           }
-          outcome = .received(
-            transaction: transaction, bytes: UInt64(size.bytes), handles: UInt64(size.handles))
         } else if resume == .timeout {
           outcome = .failed(.timeout)
         } else if resume == .cancelled {
@@ -611,11 +721,89 @@ extension KernelServiceContext: ServiceReceiveContext {
       }
       return done()
     }
-    unsafe state.pointee.size = ChannelSize()
+    if unsafe !state.pointee.retained { unsafe state.pointee.size = ChannelSize() }
     self.calls = calls
     settle()
     guard written != nil, let outcome else { return .failed(.invalidArgument) }
     return outcome
+  }
+
+  /// Give the running thread the request in its message area: install the
+  /// handles that came in transit in `table`, its process's, and copy the
+  /// message to its buffers. A table without room for the handles, or
+  /// buffers too small for a request retained from an earlier receive,
+  /// leave the request in the area for the thread's next Service.receive on
+  /// `end`, the end it came through; without an end to keep it for (the
+  /// name was closed meanwhile) the handles are closed with the request.
+  // Invariant: `state` and the area buffers are the thread's own slot of the
+  // pinned areas; `bytes` and `names` are the caller's pinned user buffers.
+  // The first `size.handles` transit slots are initialized. `end`, when
+  // given, is named by the locked `table`.
+  @_semantics("tarwin.context.any")
+  private static func takeArea(
+    _ state: UnsafeMutablePointer<KernelServiceThread>,
+    _ areaBytes: UnsafeMutableRawBufferPointer, _ areaNames: UnsafeMutableBufferPointer<UInt64>,
+    _ transit: UnsafeMutableBufferPointer<ObjectGrant>,
+    _ bytes: UnsafeMutableRawBufferPointer, _ names: UnsafeMutableBufferPointer<UInt64>,
+    _ table: inout HandleTable, _ end: UnsafePointer<ObjectHeader>?,
+    _ lifecycle: inout KernelRetirement<M>
+  ) -> ServiceReceiveOutcome {
+    let size = unsafe state.pointee.size
+    let failure: ServiceCallError
+    if size.bytes > bytes.count || size.handles > names.count {
+      failure = .bufferTooSmall(requiredBytes: UInt64(size.bytes))
+    } else if size.handles != 0,
+      unsafe !ServiceTransit.install(transit, count: size.handles, into: &table, names: areaNames)
+    {
+      failure = .tooManyHandles
+    } else {
+      if let held = unsafe state.pointee.request {
+        unsafe state.pointee.request = nil
+        unsafe release(held, &lifecycle)
+      }
+      unsafe bytes.baseAddress!.copyMemory(from: areaBytes.baseAddress!, byteCount: size.bytes)
+      for index in 0..<size.handles { unsafe names[index] = areaNames[index] }
+      var transaction: UInt64 = 0
+      for index in 0..<8 {
+        unsafe transaction |= UInt64(areaBytes[index]) << UInt64(index * 8)
+      }
+      unsafe state.pointee.size = ChannelSize()
+      return .received(
+        transaction: transaction, bytes: UInt64(size.bytes), handles: UInt64(size.handles))
+    }
+    if unsafe state.pointee.request == nil {
+      if let end = unsafe end, unsafe end.pointee.retainIfLive() {
+        unsafe state.pointee.request = end
+      } else {
+        unsafe ServiceTransit.drop(
+          transit, count: size.handles, retire: { unsafe lifecycle.retire($0) })
+        unsafe state.pointee.size = ChannelSize()
+      }
+    }
+    return .failed(failure)
+  }
+
+  /// Whether the thread of `slot` still has a retained request to take: the
+  /// call it came with is still being served on this CPU. A retained
+  /// request whose call ended (its caller's deadline passed, or either end
+  /// closed) is discarded here, its handles closed.
+  // Invariant: `services` is the pinned service space; the slot is the
+  // running thread's own and its retained end is referenced by it.
+  @_semantics("tarwin.context.any")
+  private static func owesRequest(
+    _ areas: KernelServiceAreas, _ slot: Int,
+    _ services: UnsafePointer<KernelServiceSpace<M.CPU>>, _ index: UInt32,
+    _ lifecycle: inout KernelRetirement<M>
+  ) -> Bool {
+    guard let header = unsafe areas.thread(slot).pointee.request else { return false }
+    let transaction = areas.transaction(slot)
+    let caller = unsafe services.pointee.channels.pointee.withPair(header) { pair in
+      unsafe services.pointee.directCaller(
+        endpoint: header, pair: pair, transaction: transaction, on: index)
+    }
+    if case .some(.some) = caller { return true }
+    areas.discard(slot: slot, retire: { unsafe lifecycle.retire($0) })
+    return false
   }
 }
 
