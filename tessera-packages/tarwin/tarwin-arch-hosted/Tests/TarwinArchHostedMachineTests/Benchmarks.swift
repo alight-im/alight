@@ -403,6 +403,74 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("device map+unmap", small: small.1, large: large.1)
   }
 
+  func testAssignedDeviceDMADoesNotGrowWithGuestMemoryDevicesOrGuestMappings() throws {
+    func measure(pages: Int, devices: Int, mappings: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))
+      let hardware = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+      let space = hardware.makeSpace()
+      let unit = try XCTUnwrap(HostedIOMMU())
+      let pageBytes = unit.pageBytes
+      let page = UInt64(pageBytes)
+      let ram: UInt64 = 0x100_0000
+      // Guest tables for `mappings` consecutive pages, then one data page.
+      let bits = 36
+      let levels = try XCTUnwrap(unit.guestStageLevels(addressBits: bits))
+      let perTable = pageBytes / 8
+      let leaves = (mappings + perTable - 1) / perTable
+      let tablePages = levels + leaves
+      let memory = GuestPages(tablePages + 1)
+      XCTAssertTrue(space.map(ram, host: memory.page(0), pageCount: tablePages + 1, access: [.read, .write]))
+      // The rest of the machine's memory, every page onto the data page.
+      for index in 0..<pages {
+        XCTAssertTrue(
+          space.map(
+            ram + UInt64(tablePages + 1 + index) * page, host: memory.page(tablePages), pageCount: 1,
+            access: [.read, .write]))
+      }
+      // Levels above the last: table `level` points at table `level + 1`,
+      // and the last of them at each leaf table.
+      func put(_ table: Int, _ index: Int, _ entry: UInt64) {
+        memory.page(table).storeBytes(of: entry.littleEndian, toByteOffset: index * 8, as: UInt64.self)
+      }
+      for level in 0..<(levels - 2) {
+        put(level, 0, HostedGuestDMAEntry.table(at: ram + UInt64(level + 1) * page))
+      }
+      for leaf in 0..<leaves {
+        put(levels - 2, leaf, HostedGuestDMAEntry.table(at: ram + UInt64(levels - 1 + leaf) * page))
+      }
+      for mapping in 0..<mappings {
+        put(
+          levels - 1 + mapping / perTable, mapping % perTable,
+          HostedGuestDMAEntry.page(at: ram + UInt64(tablePages) * page, access: [.deviceRead, .deviceWrite]))
+      }
+      for device in 0..<devices {
+        XCTAssertTrue(unit.assign(device: UInt64(device) << 8, to: space))
+        XCTAssertTrue(unit.bindGuestStage(device: UInt64(device) << 8, root: ram, addressBits: bits))
+      }
+      let device = UInt64(devices - 1) << 8
+      let top = UInt64(mappings - 1) * page
+      var word: UInt64 = 7
+      let hit = nanosPerOperation(200_000) {
+        _ = withUnsafeBytes(of: &word) { unit.deviceWrite(device: device, address: top, from: $0) }
+      }
+      XCTAssertEqual(memory.word(tablePages), 7)
+      let walk = nanosPerOperation(100_000) {
+        _ = unit.invalidateGuestStage(device: device, address: top, pageCount: 1)
+        _ = withUnsafeBytes(of: &word) { unit.deviceWrite(device: device, address: top, from: $0) }
+      }
+      let stageTwo = nanosPerOperation(100_000) {
+        _ = unit.invalidateStageTwo(space, guestAddress: ram + UInt64(tablePages) * page, pageCount: 1)
+        _ = withUnsafeBytes(of: &word) { unit.deviceWrite(device: device, address: top, from: $0) }
+      }
+      return (hit, walk, stageTwo)
+    }
+    let small = try measure(pages: 1, devices: 1, mappings: 1)
+    let large = try measure(pages: 200_000, devices: 2_048, mappings: 100_000)
+    assertFlat("assigned DMA write, cached", small: small.0, large: large.0)
+    assertFlat("assigned DMA write, both stages walked", small: small.1, large: large.1)
+    assertFlat("assigned DMA stage-two invalidate+write", small: small.2, large: large.2)
+  }
+
   func testDeviceDMADoesNotGrowWithMappingsDomainsOrDevices() throws {
     func measure(domains: Int, devices: Int, pages: Int) throws -> (Double, Double, Double) {
       let unit = try XCTUnwrap(HostedIOMMU(domainCapacity: domains))

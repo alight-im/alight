@@ -18,7 +18,10 @@
 # hardware the plain boards lack (an IOMMU, PCI devices), given to every
 # machine of the run. TARWIN_QEMU_X64_ACCEL names the x64 accelerator, for a
 # plan that needs one in particular (instruction counting needs `tcg`);
-# without it x64 uses KVM where the host offers it.
+# without it x64 uses KVM where the host offers it. TARWIN_GUEST_SCORING names
+# the test that scores the captures, for a plan whose cases are not all
+# expected to pass yet (the System calls suite, scored against its recorded
+# boundary); the machines must still execute the whole plan.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 [ $# -ge 2 ] || { echo "usage: run-plan.sh <label> <case-key>..." >&2; exit 2; }
@@ -74,6 +77,17 @@ for arch in $archs; do
         cp "$serial" "$TARWIN_GUEST_KEEP/$arch.serial.log"
     fi
     passed=$(grep -a -c "^case-begin	[a-z0-9.-]*	pass	" "$serial" || true)
+    if [ -n "${TARWIN_GUEST_SCORING:-}" ]; then
+        # The plan's own scoring test decides what each capture must show;
+        # here the machine only has to have run the whole plan.
+        grep -a -q "^end	tarwin-qemu-suite	complete$" "$serial" || {
+            echo "$label: $arch did not complete the plan" >&2
+            grep -a "^case-begin\|^end	tarwin-qemu-suite" "$serial" >&2 || true
+            exit 1
+        }
+        echo "$label: $arch executed the plan"
+        continue
+    fi
     if [ "$passed" -ne "$planned" ] || ! grep -a -q "^end	tarwin-qemu-suite	complete$" "$serial" \
         || grep -a -q "^FAILED " "$serial"; then
         echo "$label: $arch executed $passed of $planned cases successfully" >&2
@@ -87,5 +101,9 @@ done
 printf 'check\n' > "$work/build.txt"
 printf '%s\n' "$archs" > "$work/archs.txt"
 TARWIN_GUEST_EVIDENCE="$work" nice -n 10 swift test --package-path "$here/.." -j 2 \
-    --filter guestCapturesPassTheAdapterParserAndTheControllerCheckers
-echo "$label: every capture passed the adapter parser and the controller's checker"
+    --filter "${TARWIN_GUEST_SCORING:-guestCapturesPassTheAdapterParserAndTheControllerCheckers}"
+if [ -n "${TARWIN_GUEST_SCORING:-}" ]; then
+    echo "$label: the captures passed $TARWIN_GUEST_SCORING"
+else
+    echo "$label: every capture passed the adapter parser and the controller's checker"
+fi

@@ -1,6 +1,6 @@
 // Train 26.11.1 system-call inventory used by the acceptance definitions.
-// `syscallCallDefinitionsMatchesGeneratedTable` pins this list to the
-// generated TarwinCall table; never reorder or edit one without the other.
+// `syscallCallDefinitionsMatchGeneratedTableExactly` (AcceptanceTests) holds this
+// list to the generated TarwinCall table; never edit one without the other.
 struct SyscallCallDefinition: Equatable {
   let symbol: String
   let number: UInt64
@@ -181,4 +181,6 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "interruptComplete", number: 65804),
   SyscallCallDefinition(symbol: "mmioRangeGrantDoorbell", number: 65805),
   SyscallCallDefinition(symbol: "mmioRangeMap", number: 65806),
+  SyscallCallDefinition(symbol: "processCreate", number: 66048),
+  SyscallCallDefinition(symbol: "processStart", number: 66049),
 ]

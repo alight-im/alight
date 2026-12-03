@@ -137,11 +137,11 @@ public final class HostedGuestSpace: @unchecked Sendable {
     }
   }
 
-  fileprivate func walk(_ page: UInt64) -> HostedStageTwoEntry? { lock.withLock { pages[page] } }
+  func walk(_ page: UInt64) -> HostedStageTwoEntry? { lock.withLock { pages[page] } }
 
   /// The hardware's dirty update during a store's walk: the entry as it
   /// is now, marked dirty when it still allows the store.
-  fileprivate func walkForStore(_ page: UInt64) -> HostedStageTwoEntry? {
+  func walkForStore(_ page: UInt64) -> HostedStageTwoEntry? {
     lock.withLock {
       guard var entry = pages[page] else { return nil }
       if entry.access.contains(.write), !entry.dirty {

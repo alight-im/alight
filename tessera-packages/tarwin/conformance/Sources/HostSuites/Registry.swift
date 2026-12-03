@@ -316,6 +316,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "TarwinTimeTests",
     relatedCases: ["sched.deadline-admission-budget", "limits.timers"]),
   HostSuiteEntry(
+    "time.hosted", suite: "scheduling", package: "tarwin-time/hosted",
+    filter: "TarwinTimeHostedTests",
+    relatedCases: ["sched.deadline-admission-budget", "limits.timers"]),
+  HostSuiteEntry(
     "memory.core", suite: "memory", package: "tarwin-mm", filter: "TarwinMMTests",
     relatedCases: memoryCases + allocatorCases, additionalSuites: ["allocator"]),
   HostSuiteEntry(
@@ -588,6 +592,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "power.log", suite: "power", package: "tarwin-power/log",
     filter: "TarwinPowerLogTests", relatedCases: powerCases),
   HostSuiteEntry(
+    "power.kernel", suite: "power", package: "tarwin-power/power-kernel",
+    filter: "TarwinPowerKernelTests", relatedCases: powerCases),
+  HostSuiteEntry(
     "security.entitlement-parity", suite: "security", package: "tarwin-security",
     filter: "EntitlementParityTests", relatedCases: ["security.capability-only"]),
   HostSuiteEntry(
@@ -714,6 +721,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-boot-guest.sh", relatedCases: ["boot.ab-fallback"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-syscalls-guest", suite: "system-calls",
+    path: "conformance/check-syscalls-guest.sh",
+    relatedCases: ["syscall.valid-index", "syscall.invalid-index"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
     additionalSuites: ["hypervisor"], requirements: [.qemu]),
@@ -744,6 +756,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "gpu.kernel", suite: "gpu", package: "tarwin-gpu/gpu-kernel",
     filter: "TarwinGPUKernelTests", relatedCases: gpuCases),
+  HostSuiteEntry(
+    "gpu.donation", suite: "gpu", package: "tarwin-gpu/gpu-donation",
+    filter: "TarwinGPUDonationTests", relatedCases: ["gpu.fences"]),
+  HostSuiteEntry(
+    "drivers.hid-sensors", suite: "devices", package: "drivers/hid-sensors",
+    filter: "HIDSensorsTests", relatedCases: deviceCases),
   HostSuiteEntry(
     "memory.calls", suite: "memory", package: "tarwin-mm/calls",
     filter: "TarwinMMCallsTests", relatedCases: memoryCases),
@@ -786,6 +804,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "PinctrlSingleTests", relatedCases: deviceCases),
   HostSuiteEntry(
     "fuzz.input", suite: "devices", package: "conformance/fuzz", filter: "InputFuzzTests",
+    relatedCases: deviceCases),
+  HostSuiteEntry(
+    "fuzz.usb", suite: "devices", package: "conformance/fuzz", filter: "UsbFuzzTests",
     relatedCases: deviceCases),
   HostSuiteEntry(
     "drivers.usb-net", suite: "network", package: "drivers/usb-net",
@@ -1031,6 +1052,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.boot.x64-transfer", suite: "boot-update",
     path: "tarboot/tests/X64TransferProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu], takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "probe.boot.rv64-transfer", suite: "boot-update",
+    path: "tarboot/tests/RV64TransferProbe/run.sh",
     relatedCases: ["security.cpu-admission"],
     additionalSuites: ["platform"],
     requirements: [.qemu], takesWorkDirectory: true),
