@@ -447,6 +447,47 @@ func makeFixture(
   return fixture
 }
 
+let initOfFollowing: [UInt8] = (0..<7000).map { UInt8(truncatingIfNeeded: $0 &* 17 &+ 3) }
+
+/// The train after `previous`'s, as its release publishes it for a system
+/// whose inactive slot holds `previous`'s train: the delta builds on that
+/// train's snapshot. `running` is what such a system reports.
+func makeFollowing(
+  _ previous: TrainFixture, running: RunningSystem, kernelChanged: Bool = true
+) -> TrainFixture {
+  let trains = trainSequence(4)
+  let baseDisk = RamDisk(previous.targetImage)
+  let targetDisk = RamDisk(previous.targetImage)
+  let target = withVolume(targetDisk) { volume in
+    guard
+      case .directory(let bin) = volume.lookup(1, name: Array("bin".utf8), in: volume.snapshot!)
+    else { preconditionFailure() }
+    putFile(&volume, bin, "init", initOfFollowing)
+  }
+  let delta = packDelta(base: baseDisk, target: targetDisk)!
+  let bootSet = ModelAuthority.bootSet(
+    securityVersion: 8, systemRoot: target,
+    body: (0..<1500).map { UInt8(truncatingIfNeeded: $0 &* 29 &+ 5) })
+  let bootSetSignature = ModelAuthority.signBootSet(bootSet)
+  let decoded = TrainManifest(
+    window: window(trains), slot: .b, kernelChanged: kernelChanged, firmwareChanged: false,
+    tarbootChanged: false, securityVersion: 8,
+    bootSetSize: UInt64(bootSet.count), bootSetDigest: digest(bootSet),
+    bootSetSignatureSize: UInt64(bootSetSignature.count),
+    bootSetSignatureDigest: digest(bootSetSignature),
+    kernelDigest: kernelChanged ? digest("kernel of the following train") : running.kernelDigest,
+    systemCallTable: kernelChanged
+      ? digest("table of the following train") : running.systemCallTable,
+    baseRoot: previous.targetRoot, targetRoot: target, deltaSize: UInt64(delta.count),
+    deltaDigest: digest(delta))!
+  var fixture = TrainFixture(
+    manifest: [], signature: [], bootSet: bootSet, bootSetSignature: bootSetSignature,
+    delta: delta, baseImage: previous.targetImage, targetImage: targetDisk.live,
+    baseRoot: previous.targetRoot, targetRoot: target, running: running, decoded: decoded)
+  fixture.remanifest { _ in }
+  return fixture
+}
+
 final class InstallWorld {
   var authority = ModelAuthority()
   var drivers = ModelDrivers()
@@ -468,7 +509,7 @@ final class InstallWorld {
 
   var volumes: TrfsSlotVolumes<RamDisk> { TrfsSlotVolumes(a: diskA, b: diskB, scratch: scratch)! }
 
-  func install(_ fixture: TrainFixture) -> TrainInstallResult {
+  func install(_ fixture: TrainFixture, pending: PendingTrainPolicy = .keep) -> TrainInstallResult {
     var snapshots = volumes
     return fixture.manifest.withUnsafeBytes { manifest in
       fixture.signature.withUnsafeBytes { signature in
@@ -479,7 +520,7 @@ final class InstallWorld {
                 manifest: manifest, signature: signature,
                 bootSet: BootSetObjects(archive: archive, signature: bootSetSignature),
                 delta: delta, running: fixture.running, authority: authority, drivers: drivers,
-                snapshots: &snapshots, bootSets: &bootSets, slots: &slots)
+                snapshots: &snapshots, bootSets: &bootSets, slots: &slots, pending: pending)
             }
           }
         }

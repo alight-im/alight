@@ -122,7 +122,9 @@ public enum TrainInstallRefusal: Equatable, Sendable {
   case deltaMismatch
   /// Slot state cannot be read; nothing was changed.
   case slotStateUnreadable
-  /// A previously installed train is armed and has not booted yet.
+  /// A previously installed train is armed and has not booted yet, and it
+  /// is to be kept or the running slot is not a confirmed one to fall back
+  /// to while it is replaced.
   case updatePending
   /// The snapshot the delta applies to is not retained on this system.
   case baseSnapshotMissing
@@ -214,12 +216,31 @@ func verifyTrainObjects<A: TrainAuthority, D: RequiredDriverInventory>(
   return (manifest, delta, nil)
 }
 
+/// What an installation does with a train that is installed in the inactive
+/// slot and has not booted.
+public enum PendingTrainPolicy: Equatable, Sendable {
+  /// Refuse the new train (`updatePending`) and change nothing.
+  case keep
+  /// Replace it with the new train.
+  case supersede
+}
+
 /// Install a downloaded train into the slot the system is not running from.
 ///
 /// Every check of the manifest, boot set and delta completes before the
 /// inactive slot is touched. The slot is armed only after its snapshot is
 /// published with the signed root and its boot set reads back intact, so an
 /// interruption at any point leaves the running slot bootable and selected.
+///
+/// A train may arrive while an earlier one is installed in that slot and has
+/// not booted: the system activated it without a reboot (§29.2), or its
+/// reboot has not happened yet. With `pending` as `.supersede`, which is what
+/// the update service asks for, the new train replaces it when the running
+/// slot is confirmed and the slot's volume holds the snapshot the delta
+/// builds on. The slot is first taken out of the boot order, so that no
+/// instant has the next boot pointing at a slot that is being rewritten, and
+/// armed again when it holds the new train whole. If nothing of the slot was
+/// changed when the installation fails, its earlier arming is put back.
 public func installTrain<
   A: TrainAuthority, D: RequiredDriverInventory, S: SystemSnapshotStore, B: BootSetStore,
   P: ProtectedSlotStore
@@ -227,7 +248,8 @@ public func installTrain<
   manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
   bootSet: BootSetObjects, delta deltaBytes: UnsafeRawBufferPointer,
   running: RunningSystem, authority: borrowing A, drivers: borrowing D,
-  snapshots: inout S, bootSets: inout B, slots: inout P
+  snapshots: inout S, bootSets: inout B, slots: inout P,
+  pending: PendingTrainPolicy = .keep
 ) -> TrainInstallResult {
   let verified = verifyTrain(
     manifest: manifestBytes, signature: signature, bootSet: bootSet, delta: deltaBytes,
@@ -236,22 +258,46 @@ public func installTrain<
     return .refused(verified.refusal ?? .manifestMalformed)
   }
   guard let configuration = slots.read() else { return .refused(.slotStateUnreadable) }
-  guard configuration.active == running.slot.rawValue else { return .refused(.updatePending) }
   let target = otherSlot(running.slot)
+  let superseding = configuration.active != running.slot.rawValue
+  if superseding {
+    // Only a confirmed running slot is a fallback worth returning to.
+    let fallback = running.slot == .a ? configuration.a : configuration.b
+    guard pending == .supersede, configuration.active == target.rawValue,
+      fallback.confirmed, fallback.tries <= 3
+    else { return .refused(.updatePending) }
+  }
 
-  switch snapshots.begin(slot: target, extent: delta.extent) {
-  case .unavailable:
-    return .refused(.baseSnapshotMissing)
-  case .present:
-    break
-  case .append:
-    guard delta.forEachSector({ snapshots.write(sector: $0, $1) }) else {
-      snapshots.discard()
-      return .refused(.deltaApplyFailed)
+  let start = snapshots.begin(slot: target, extent: delta.extent)
+  if start == .unavailable { return .refused(.baseSnapshotMissing) }
+  if superseding {
+    var withdrawn = configuration
+    withdrawn.active = running.slot.rawValue
+    switch target {
+    case .a: withdrawn.a = SlotState(tries: 0, confirmed: false)
+    case .b: withdrawn.b = SlotState(tries: 0, confirmed: false)
     }
-    guard let root = snapshots.seal(), root == manifest.targetRoot else {
+    _ = slots.write(withdrawn)
+    guard slots.read() == withdrawn else {
       snapshots.discard()
-      return .refused(.snapshotRootMismatch)
+      return .refused(.slotArmUncertain)
+    }
+  }
+  if start == .append {
+    var refusal: TrainInstallRefusal?
+    if !delta.forEachSector({ snapshots.write(sector: $0, $1) }) {
+      refusal = .deltaApplyFailed
+    } else if let root = snapshots.seal() {
+      if root != manifest.targetRoot { refusal = .snapshotRootMismatch }
+    } else {
+      refusal = .snapshotRootMismatch
+    }
+    if let refusal {
+      snapshots.discard()
+      // Nothing is published and the boot set is untouched: the slot still
+      // holds the superseded train whole, so it boots next as before.
+      if superseding { _ = slots.write(configuration) }
+      return .refused(refusal)
     }
     guard snapshots.publish() else {
       snapshots.discard()

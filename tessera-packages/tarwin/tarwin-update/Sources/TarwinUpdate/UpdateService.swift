@@ -275,12 +275,14 @@ public enum TrainUpdateOutcome: Equatable {
 /// Install a completely downloaded train and, when the train records no
 /// kernel or system-call-table change, activate its system image without
 /// rebooting. A live activation that is refused with nothing changed leaves
-/// the train installed for the next boot.
+/// the train installed for the next boot. After an activation `running`
+/// names the activated train, so the train that follows it is compared with
+/// what runs now and can be activated the same way.
 public func applyDownloadedTrain<
   A: TrainAuthority, D: RequiredDriverInventory, S: SystemSnapshotStore, B: BootSetStore,
   P: ProtectedSlotStore, L: LiveActivationPlatform & ~Copyable
 >(
-  _ download: borrowing TrainDownload, running: RunningSystem, authority: borrowing A,
+  _ download: borrowing TrainDownload, running: inout RunningSystem, authority: borrowing A,
   drivers: borrowing D, snapshots: inout S, bootSets: inout B, slots: inout P,
   live: inout LiveSnapshots, platform: inout L
 ) -> TrainUpdateOutcome {
@@ -291,7 +293,7 @@ public func applyDownloadedTrain<
       archive: download.staged(.bootSet), signature: download.staged(.bootSetSignature)),
     delta: download.staged(.delta), running: running,
     authority: authority, drivers: drivers, snapshots: &snapshots, bootSets: &bootSets,
-    slots: &slots)
+    slots: &slots, pending: .supersede)
   switch result {
   case .refused(let refusal):
     return .refused(refusal)
@@ -300,7 +302,9 @@ public func applyDownloadedTrain<
     switch activateSystemSnapshot(
       manifest: manifest, path: path, snapshots: &live, platform: &platform)
     {
-    case .activated: return .activated(slot: slot)
+    case .activated:
+      running.activated(manifest)
+      return .activated(slot: slot)
     case .rebootRequired: return .rebootRequired(slot: slot)
     // Nothing changed: the train takes effect when the armed slot boots.
     case .notEligible, .refused: return .installed(slot: slot, path: .fullReboot)

@@ -12,9 +12,9 @@ is a generic protocol.
 | `Sources/TarwinUpdate/TrainManifest.swift` | The signed train manifest (`TTRN`). |
 | `Sources/TarwinUpdate/SystemDelta.swift` | The system image delta (`TDLT`): the sectors a train appended to the system volume; reader and writer. |
 | `Sources/TarwinUpdate/SystemVolume.swift` | The slot system volumes on TRFS media: snapshot selection, delta application published by the anchor, and the release-side delta packer. |
-| `Sources/TarwinUpdate/TrainInstall.swift` | §29.1: verify, apply to the inactive slot, arm. |
+| `Sources/TarwinUpdate/TrainInstall.swift` | §29.1: verify, apply to the inactive slot, arm; a train waiting there unbooted is kept or superseded (UP-035). |
 | `Sources/TarwinUpdate/EspBootSets.swift` | The slots' boot sets on the EFI system partition as the update's `BootSetStore`: the archive and detached signature at the paths `tarboot` opens, a replacement order that survives a power cut, lost-cluster reclaim. |
-| `Sources/TarwinUpdate/UpdateService.swift` | §29.1 and §29.2: the resumable, verified download of a train into staging memory, and install-then-activate for a completed download. |
+| `Sources/TarwinUpdate/UpdateService.swift` | §29.1 and §29.2: the resumable, verified download of a train into staging memory, and install-then-activate for a completed download, superseding a train that waits unbooted and recording a live activation in the `RunningSystem`. |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdate/CallTable.swift` | §29.2: the digest of a system-call table. `RunningCallTable.swift` beside it is generated and states the digest of this train's table. |
 | `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |

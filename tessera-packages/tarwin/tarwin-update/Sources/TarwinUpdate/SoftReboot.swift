@@ -187,7 +187,7 @@ public func softReboot<A: TrainAuthority, S: ProtectedSlotStore, P: SoftRebootPl
   platform: inout P
 ) -> SoftRebootOutcome {
   guard path == .softReboot, running.softRebootAvailable, target != running.slot,
-    manifest.window.contains(running.train)
+    manifest.window.contains(running.kernelTrain)
   else { return .aborted(.notEligible) }
   guard terminationBudget != 0 else { return .aborted(.noTerminationBudget) }
   // Nothing is asked of applications unless the slot is armed for this boot.
@@ -251,7 +251,7 @@ public func softReboot<A: TrainAuthority, S: ProtectedSlotStore, P: SoftRebootPl
   guard handoff.block.count >= 4096,
     bootBlockFits(handoff.blockAddress, capacity: UInt64(handoff.block.count)),
     let info = softRebootBootInfo(
-      carried: carried, producer: running.train, slot: target,
+      carried: carried, producer: running.kernelTrain, slot: target,
       bootSetSize: UInt64(bootSet.count), handoff: handoff)
   else { return .fullRebootRequired(.bootBlock) }
   for offset in 0..<4096 {

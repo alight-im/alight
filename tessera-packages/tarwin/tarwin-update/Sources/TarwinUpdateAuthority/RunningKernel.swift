@@ -64,12 +64,17 @@ public func kernelImageDigest(ofBootSet archive: UnsafeRawBufferPointer) -> Dige
 /// the boot information block names, offset 80) and the system-call table
 /// this train's kernel serves. Nil when that boot set has no kernel image to
 /// name, in which case no train is compared with it.
+///
+/// `train` is the train of the boot set the system was started from and
+/// `kernelTrain` the train this kernel was built for. They differ when the
+/// boot set's train kept the kernel of the one before it; left out, the
+/// kernel is taken to be that train's own.
 public func runningSystem(
   train: TarwinTrainVersion, slot: BootSlot, bootSet: UnsafeRawBufferPointer,
-  softRebootAvailable: Bool
+  softRebootAvailable: Bool, kernelTrain: TarwinTrainVersion? = nil
 ) -> RunningSystem? {
   guard let kernel = kernelImageDigest(ofBootSet: bootSet) else { return nil }
   return RunningSystem(
     train: train, slot: slot, kernelDigest: kernel, systemCallTable: runningSystemCallTable,
-    softRebootAvailable: softRebootAvailable)
+    softRebootAvailable: softRebootAvailable, kernelTrain: kernelTrain)
 }

@@ -170,11 +170,26 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
+    withUnsafeMutablePointer(to: &receiver) {
+      directCall(
+        service: service, pair: pair, from: end, transaction: transaction, deadline: deadline,
+        now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
+        invalidate: invalidate)
+    }
+  }
+
+  /// `directCall` with the receiver's table as `peer`, nil when not locked.
+  public mutating func directCall(
+    service: ServiceEnd, pair: borrowing ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, invalidate: (UInt64) -> Void
+  ) -> DirectServiceCall<CPU>? {
     guard let index = firstIndex(of: service.service), let waiting = slots[index].waiting,
       let call = pair.directCall(
         service: service, from: end, waiting: waiting,
         transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
-        message: message, replyTo: area, sender: &sender, receiver: &receiver,
+        message: message, replyTo: area, sender: &sender, peer: peer,
         invalidate: invalidate)
     else { return nil }
     clear(index)
@@ -192,6 +207,23 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
+    direct: Bool = true
+  ) -> ServiceSubmission<CPU> {
+    withUnsafeMutablePointer(to: &receiver) {
+      submitCall(
+        service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
+        now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
+        invalidate: invalidate, retire: retire, notify: notify, direct: direct)
+    }
+  }
+
+  /// `submitCall` with the receiver's table as `peer`, nil when not locked.
+  public mutating func submitCall(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, invalidate: (UInt64) -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
     direct: Bool = true
   ) -> ServiceSubmission<CPU> {
@@ -222,7 +254,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     if direct, let call = directCall(
       service: service, pair: pair, from: end, transaction: transaction,
       deadline: deadline, now: now, cpu: &cpu, message: message, replyTo: area,
-      sender: &sender, receiver: &receiver, invalidate: invalidate)
+      sender: &sender, peer: peer, invalidate: invalidate)
     {
       return .direct(call)
     }

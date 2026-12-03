@@ -115,6 +115,29 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
+    withUnsafeMutablePointer(to: &receiver) {
+      start(
+        service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
+        cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
+        queued: &queued, message: message, output: output, sender: &sender, peer: $0,
+        invalidate: invalidate, retire: retire, notify: notify, direct: direct)
+    }
+  }
+
+  /// `start` with the server process's table as `peer`, nil when its lock is
+  /// not held (IP-065): a request without handles still switches directly to
+  /// a receiver of another process; one with handles is queued.
+  public static func start(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    caller: UInt64, deadline: UInt64, now: UInt64,
+    cpu: inout CPU, on cpuIndex: UInt32, waiters: inout ServiceWaiters<CPU>,
+    active: inout ActiveServiceCalls<CPU>, parking: inout ServiceParking,
+    queued: inout QueuedServiceWaits,
+    message: ServiceMessage, output: BlockingCallOutput,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
+  ) -> BlockingCallStart {
     guard caller != 0, message.bytes.count >= 24 else { return .failed(code: 1) }
     let transaction = blockingCallWord(message.bytes)
     guard serviceRequestTransactionValid(message.bytes, transaction: transaction),
@@ -126,7 +149,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     let (submission, wake) = active.submitTracked(
       service: service, pair: &pair, from: end, transaction: transaction,
       deadline: deadline, now: now, cpu: &cpu, waiters: &waiters, message: message,
-      replyTo: output.area(table: sender), sender: &sender, receiver: &receiver,
+      replyTo: output.area(table: sender), sender: &sender, peer: peer,
       invalidate: invalidate, retire: retire, notify: notify,
       parking: &parking, on: cpuIndex, direct: direct)
     switch submission {

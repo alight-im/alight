@@ -29,6 +29,9 @@ final class Host: @unchecked Sendable {
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let ports: UnsafeMutablePointer<KernelPortSpace>
   let threadCount: Int
+  /// The CPUs of a test with synchronous calls: its threads give their CPU
+  /// up when they sleep.
+  weak var rig: ServiceRig?
 
   private let condition = NSCondition()
   private var ends: [WaitEnd?]
@@ -262,7 +265,7 @@ final class Host: @unchecked Sendable {
     condition.unlock()
   }
 
-  fileprivate func park(_ ticket: SleepTicket, queue: UnsafePointer<AddressQueue>) -> WaitEnd {
+  func park(_ ticket: SleepTicket, queue: UnsafePointer<AddressQueue>) -> WaitEnd {
     condition.lock()
     while ends[ticket.slot] == nil {
       let deadline = deadlines[ticket.slot]
@@ -353,7 +356,8 @@ final class Host: @unchecked Sendable {
       host.schedule(event, deadline: deadline)
     }
     func park(_ ticket: SleepTicket) -> WaitEnd {
-      host.park(
+      if let rig = host.rig, rig.runs(thread) { return rig.park(self, ticket) }
+      return host.park(
         ticket,
         queue: objectWait ? host.space.pointee.objectWaits : host.space.pointee.addressWaits)
     }

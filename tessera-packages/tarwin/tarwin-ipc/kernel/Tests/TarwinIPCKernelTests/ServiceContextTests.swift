@@ -1,0 +1,450 @@
+import Foundation
+import TarwinABI
+import TarwinCallKernel
+import TarwinChannelCalls
+import TarwinIPC
+import TarwinIPCChannels
+import TarwinIPCKernel
+import TarwinIPCObservers
+import TarwinKernelCalls
+import TarwinObject
+import TarwinObjectCalls
+import TarwinSched
+import TarwinSyscall
+import XCTest
+
+typealias Services = KernelServiceContext<Host.Machine, Memory, ChannelWriteNoPageTransfers>
+
+/// The synchronous calls of one kernel thread, composed over the kernel's
+/// service context the way a kernel composes them. Each thread slot has its
+/// own window of the user memory: what it sends at the start, what it
+/// receives in the second half.
+struct ServiceThread {
+  let host: Host
+  let slot: Int
+  var calls: BlockingChannelCalls<Services>
+  var receives: ServiceReceiveCalls<Services>
+  var replies: ServiceReplyCalls<Services>
+  var handles: HandleCalls<Services>
+
+  init(_ rig: ServiceRig, _ process: UnsafeMutablePointer<ProcessCallState>, slot: Int) {
+    host = rig.host
+    self.slot = slot
+    let context = Services(
+      calls: rig.host.context(process, thread: slot, objectWait: true),
+      services: UnsafePointer(rig.services), areas: rig.areas, memory: Memory(host: rig.host),
+      transfers: ChannelWriteNoPageTransfers())
+    calls = BlockingChannelCalls(context: context)
+    receives = ServiceReceiveCalls(context: context)
+    replies = ServiceReplyCalls(context: context)
+    handles = HandleCalls(context: context)
+  }
+
+  private var window: Int { slot * 4096 }
+  private var memory: UnsafeMutableRawPointer { UnsafeMutableRawPointer(host.words) + window }
+  private var address: UInt64 { Host.userBase + UInt64(window) }
+
+  private func put(_ bytes: [UInt8], _ names: [UInt64]) {
+    for (index, byte) in bytes.enumerated() {
+      memory.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+    }
+    for (index, name) in names.enumerated() {
+      memory.storeBytes(of: name, toByteOffset: 1024 + index * 8, as: UInt64.self)
+    }
+  }
+
+  private func got(_ bytes: UInt64, _ handles: UInt64) -> (bytes: [UInt8], names: [UInt64]) {
+    ( (0..<Int(bytes)).map { memory.load(fromByteOffset: 2048 + $0, as: UInt8.self) },
+      (0..<Int(handles)).map { memory.load(fromByteOffset: 3072 + $0 * 8, as: UInt64.self) })
+  }
+
+  struct Message: Equatable {
+    var status: UInt64
+    var transaction: UInt64 = 0
+    var bytes: [UInt8] = []
+    var names: [UInt64] = []
+  }
+
+  /// Channel.call: the reply, or the call's failure.
+  mutating func call(
+    _ channel: UInt64, _ request: [UInt8], handles names: [UInt64] = [], deadline: UInt64 = .max,
+    capacity: UInt64 = 1024
+  ) -> Message {
+    put(request, names)
+    let result = calls.call(
+      TarwinCall.channelCall,
+      [
+        channel, address, UInt64(request.count), address + 1024, UInt64(names.count),
+        address + 2048, capacity, address + 3072, 8, deadline, 0, 0,
+      ])
+    guard result.status == 0 else { return Message(status: result.status) }
+    let reply = got(result.first, result.second)
+    return Message(status: 0, bytes: reply.bytes, names: reply.names)
+  }
+
+  /// Service.receive: the next request, or the call's failure.
+  mutating func receive(_ channel: UInt64, deadline: UInt64 = .max, capacity: UInt64 = 1024)
+    -> Message
+  {
+    let result = receives.call(
+      TarwinCall.serviceReceive, [channel, address + 2048, capacity, address + 3072, 8, deadline])
+    guard result.status == 0 else { return Message(status: result.status) }
+    let request = got(result.second >> 32, result.second & 0xffff_ffff)
+    return Message(
+      status: 0, transaction: result.first, bytes: request.bytes, names: request.names)
+  }
+
+  mutating func reply(
+    _ channel: UInt64, transaction: UInt64, _ response: [UInt8], handles names: [UInt64] = []
+  ) -> UInt64 {
+    put(response, names)
+    return replies.call(
+      TarwinCall.serviceReply,
+      [channel, transaction, address, UInt64(response.count), address + 1024, UInt64(names.count)]
+    ).status
+  }
+
+  mutating func close(_ name: UInt64) -> UInt64 {
+    handles.call(TarwinCall.handleClose, [name]).status
+  }
+}
+
+private func status(_ code: UInt32) -> UInt64 { syscallStatus(code, 1) }
+
+/// Two processes, a channel between them, and kernel threads on the rig's
+/// CPUs: the server's threads use end B, the client's end A.
+final class ServiceWorld {
+  static let rights =
+    TarwinRights.read | TarwinRights.write | TarwinRights.wait | TarwinRights.transfer
+    | TarwinRights.duplicate
+  let host: Host
+  let rig: ServiceRig
+  let client: UnsafeMutablePointer<ProcessCallState>
+  let server: UnsafeMutablePointer<ProcessCallState>
+
+  init(cpus: Int = 1, channels: Int = 8, bindings: Int = 8, queued: Int = 8) {
+    host = Host(channels: channels, messages: 4, queueBytes: 1024, userWords: 8 * 512)
+    rig = ServiceRig(host: host, cpus: cpus, bindings: bindings, queued: queued)
+    client = host.process(handles: 16)
+    server = host.process(handles: 16)
+  }
+
+  struct Channel {
+    let a: UInt64
+    let b: UInt64
+    let endA: UnsafePointer<ObjectHeader>
+    let endB: UnsafePointer<ObjectHeader>
+  }
+
+  /// A channel with end A named in `first` and end B in `second`. Called
+  /// before the threads run.
+  func channel(
+    _ first: UnsafeMutablePointer<ProcessCallState>? = nil,
+    _ second: UnsafeMutablePointer<ProcessCallState>? = nil
+  ) -> Channel {
+    let slot = host.channels.pointee.create(ownerJob: 1)!
+    let ends = host.channels.pointee.ends(of: slot)
+    func install(_ header: UnsafePointer<ObjectHeader>, _ process: UnsafeMutablePointer<ProcessCallState>)
+      -> UInt64
+    {
+      var calls = host.context(process, thread: 7)
+      return calls.withWriter { table, _ in
+        guard case .installed(let name) = table.install(header, rights: Self.rights) else {
+          XCTFail("a handle table was full")
+          return 0
+        }
+        return name
+      }
+    }
+    let a = install(ends.a, first ?? client)
+    let b = install(ends.b, second ?? server)
+    host.channels.pointee.publish(slot, retire: { _ in XCTFail("an installed end was destroyed") })
+    return Channel(a: a, b: b, endA: ends.a, endB: ends.b)
+  }
+
+  /// The object `name` names in `process`.
+  func koid(of name: UInt64, in process: UnsafeMutablePointer<ProcessCallState>) -> UInt64? {
+    var calls = host.context(process, thread: 7)
+    return calls.withWriter { table, lifecycle -> UInt64? in
+      guard case .found(let grant) = table.reader.pinWithinEpoch(
+        name, kind: TarwinKind.channel, need: 0)
+      else { return nil }
+      let koid = grant.header.pointee.koid
+      grant.drop { lifecycle.retire($0) }
+      return koid
+    }
+  }
+}
+
+final class ServiceContextTests: XCTestCase {
+  private let server = 0
+  private let client = 1
+  private let other = 2
+
+  func testACallRunsAParkedReceiverOnTheCallersContextAndTheReplySwitchesBack() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let request = serviceWire(7, response: false, fill: 3)
+    let answer = serviceWire(7, response: true, fill: 9)
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (ServiceThread.Message, UInt64, UInt64, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      // The server runs, charged to the caller's scheduling context.
+      let running = rig.cpus[0].running
+      let charged = rig.cpus[0].charging
+      return (got, running, charged, thread.reply(channel.b, transaction: got.transaction, answer))
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> (ServiceThread.Message, UInt64) in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      let reply = thread.call(channel.a, request)
+      return (reply, rig.cpus[0].charging)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(
+      served.0, ServiceThread.Message(status: 0, transaction: 7, bytes: request, names: []))
+    XCTAssertEqual(served.1, 1)
+    XCTAssertEqual(served.2, 2)
+    XCTAssertEqual(served.3, 0)
+    XCTAssertEqual(called.0, ServiceThread.Message(status: 0, bytes: answer, names: []))
+    XCTAssertEqual(called.1, 2)
+    // Server parks, client calls, server serves, client resumes with the
+    // reply, and the server runs on once the client is done: nothing else.
+    XCTAssertEqual(rig.ran(on: 0), [1, 2, 1, 2, 1])
+    XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
+  func testACallWithNoReceiverWaitsAndItsServerInheritsTheCallersClass() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let request = serviceWire(4, response: false, byteCount: 40, fill: 1)
+    let answer = serviceWire(4, response: true, byteCount: 32, fill: 2)
+
+    let calling = rig.thread(client, on: 0, qos: SchedClass.interactive) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request)
+    }
+    waitUntil { world.host.isBlocked(self.client) }
+    XCTAssertEqual(rig.services.pointee.queuedCount, 1)
+    let serving = rig.thread(server, on: 0, qos: SchedClass.background) {
+      () -> (ServiceThread.Message, UInt8?, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      let inherited = rig.inheritedClass(of: 1)
+      return (got, inherited, thread.reply(channel.b, transaction: got.transaction, answer))
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(
+      served.0, ServiceThread.Message(status: 0, transaction: 4, bytes: request, names: []))
+    XCTAssertEqual(served.1, SchedClass.interactive)
+    XCTAssertEqual(served.2, 0)
+    XCTAssertEqual(called, ServiceThread.Message(status: 0, bytes: answer, names: []))
+    XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
+  func testAMessageWithAHandleTakesTheChannelPathAndItsReceiverInstallsIt() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    // A second channel whose end B the client gives to the server, which
+    // gives it back in its reply.
+    let gift = world.channel(world.client, world.client)
+    let giftKoid = world.koid(of: gift.b, in: world.client)
+    XCTAssertNotNil(giftKoid)
+    let request = serviceWire(9, response: false, fill: 5)
+    let answer = serviceWire(9, response: true, fill: 6)
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (ServiceThread.Message, UInt64?, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      let koid = got.names.first.flatMap { world.koid(of: $0, in: world.server) }
+      return (
+        got, koid,
+        thread.reply(channel.b, transaction: got.transaction, answer, handles: got.names)
+      )
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request, handles: [gift.b])
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0.status, 0)
+    XCTAssertEqual(served.0.bytes, request)
+    XCTAssertEqual(served.0.names.count, 1)
+    XCTAssertEqual(served.1, giftKoid)
+    XCTAssertEqual(served.2, 0)
+    XCTAssertEqual(called.status, 0)
+    XCTAssertEqual(called.bytes, answer)
+    XCTAssertEqual(called.names.count, 1)
+    XCTAssertEqual(called.names.first.flatMap { world.koid(of: $0, in: world.client) }, giftKoid)
+    // The handle left each sender when it was sent.
+    XCTAssertNil(world.koid(of: gift.b, in: world.client))
+    XCTAssertNil(served.0.names.first.flatMap { world.koid(of: $0, in: world.server) })
+  }
+
+  func testAMessageLargerThanTheMessageAreaTakesTheChannelPath() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let request = serviceWire(11, response: false, byteCount: 300, fill: 7)
+    let answer = serviceWire(11, response: true, byteCount: 400, fill: 8)
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (ServiceThread.Message, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      return (got, thread.reply(channel.b, transaction: got.transaction, answer))
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(
+      served.0, ServiceThread.Message(status: 0, transaction: 11, bytes: request, names: []))
+    XCTAssertEqual(served.1, 0)
+    XCTAssertEqual(called, ServiceThread.Message(status: 0, bytes: answer, names: []))
+  }
+
+  func testACallWithinOneProcessIsServedThroughTheChannel() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel(world.client, world.client)
+    let request = serviceWire(2, response: false, fill: 1)
+    let answer = serviceWire(2, response: true, fill: 2)
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (ServiceThread.Message, UInt64) in
+      var thread = ServiceThread(rig, world.client, slot: self.server)
+      let got = thread.receive(channel.b)
+      return (got, thread.reply(channel.b, transaction: got.transaction, answer))
+    }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(
+      served.0, ServiceThread.Message(status: 0, transaction: 2, bytes: request, names: []))
+    XCTAssertEqual(served.1, 0)
+    XCTAssertEqual(called, ServiceThread.Message(status: 0, bytes: answer, names: []))
+  }
+
+  func testAReceiverParkedOnAnotherCPUIsWokenForTheRequest() {
+    let world = ServiceWorld(cpus: 2)
+    let rig = world.rig
+    let channel = world.channel()
+    let request = serviceWire(6, response: false, fill: 4)
+    let answer = serviceWire(6, response: true, fill: 5)
+    let serving = rig.thread(server, on: 1, qos: SchedClass.interactive) {
+      () -> (ServiceThread.Message, UInt64) in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      return (got, thread.reply(channel.b, transaction: got.transaction, answer))
+    }
+    waitUntil { rig.parked(channel.endB, on: 1) == 1 }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, request)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(
+      served.0, ServiceThread.Message(status: 0, transaction: 6, bytes: request, names: []))
+    XCTAssertEqual(served.1, 0)
+    XCTAssertEqual(called, ServiceThread.Message(status: 0, bytes: answer, names: []))
+    XCTAssertEqual(rig.notified, [1])
+    // Each thread ran on its own CPU only.
+    XCTAssertEqual(Set(rig.ran(on: 1)), [1])
+    XCTAssertEqual(Set(rig.ran(on: 0)), [2])
+  }
+
+  func testClosingTheServiceEndFailsAWaitingCallWithPeerClosed() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let calling = rig.thread(client, on: 0, qos: SchedClass.interactive) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(channel.a, serviceWire(3, response: false))
+    }
+    waitUntil { world.host.isBlocked(self.client) }
+    let closing = rig.thread(server, on: 0, qos: SchedClass.background) { () -> UInt64 in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      return thread.close(channel.b)
+    }
+    XCTAssertEqual(closing.result(), 0)
+    XCTAssertEqual(calling.result(), ServiceThread.Message(status: status(27)))
+    XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+    XCTAssertEqual(rig.services.pointee.bindingCount, 0)
+  }
+
+  func testClosingTheCallersEndEndsAParkedReceiversWaitWithPeerClosed() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      return thread.receive(channel.b)
+    }
+    waitUntil { rig.parked(channel.endB, on: 0) == 1 }
+    let closing = rig.thread(client, on: 0, qos: SchedClass.background) { () -> UInt64 in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.close(channel.a)
+    }
+    XCTAssertEqual(closing.result(), 0)
+    XCTAssertEqual(serving.result(), ServiceThread.Message(status: status(27)))
+  }
+
+  func testAReceiveDeadlineEndsTheWaitAndTheReceiverIsNotSwitchedToAfterwards() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      return thread.receive(
+        channel.b, deadline: DispatchTime.now().uptimeNanoseconds + 20_000_000)
+    }
+    XCTAssertEqual(serving.result(), ServiceThread.Message(status: status(25)))
+    XCTAssertEqual(rig.parked(channel.endB, on: 0), 0)
+    // A call after it finds nobody to switch to and times out in turn.
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(
+        channel.a, serviceWire(8, response: false),
+        deadline: DispatchTime.now().uptimeNanoseconds + 20_000_000)
+    }
+    XCTAssertEqual(calling.result(), ServiceThread.Message(status: status(25)))
+    XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
+  func testTheCallsRefuseANameThatIsNotAChannelTheyMayUse() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let running = rig.thread(client, on: 0, qos: SchedClass.normal) { () -> [UInt64] in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      let request = serviceWire(1, response: false)
+      return [
+        thread.call(0x7777, request).status,
+        thread.receive(0x7777).status,
+        thread.reply(0x7777, transaction: 1, serviceWire(1, response: true)),
+        // A reply to a call nobody made.
+        thread.reply(channel.a, transaction: 99, serviceWire(99, response: true)),
+      ]
+    }
+    guard let results = running.result() else { return }
+    XCTAssertEqual(Array(results[0..<3]), [status(2), status(2), status(2)])
+    XCTAssertNotEqual(results[3], 0)
+  }
+}

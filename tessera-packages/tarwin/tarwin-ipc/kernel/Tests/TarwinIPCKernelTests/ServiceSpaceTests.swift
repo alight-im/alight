@@ -206,7 +206,7 @@ final class ServiceMachine {
   /// The blocking Channel.call on end A by `caller`, running on `cpu`.
   func call(
     _ channel: Channel, _ request: [UInt8], on cpu: Int, caller: UInt64 = ServiceMachine.client,
-    deadline: UInt64 = .max, direct: Bool = true
+    deadline: UInt64 = .max, direct: Bool = true, peerHeld: Bool = true
   ) -> KernelServiceStart {
     now += 1
     return request.withUnsafeBytes { bytes in
@@ -214,7 +214,7 @@ final class ServiceMachine {
         services.pointee.startCall(
           pair: &pair, from: .a, caller: caller, deadline: deadline,
           message: ServiceMessage(bytes: bytes, names: .init(start: nil, count: 0)),
-          output: output, sender: &clientTable.pointee, receiver: &serverTable.pointee,
+          output: output, sender: &clientTable.pointee, peer: peerHeld ? serverTable : nil,
           direct: direct, cpu: &cpus[cpu], on: UInt32(cpu), now: now,
           invalidate: { _ in }, retire: { self.drop($0) }, notify: { _ in })
       }!
@@ -222,16 +222,16 @@ final class ServiceMachine {
   }
 
   /// Service.reply on end B from the server, running on `cpu`.
-  func reply(_ channel: Channel, _ reply: [UInt8], transaction: UInt64, on cpu: Int)
-    -> KernelServiceReply
-  {
+  func reply(
+    _ channel: Channel, _ reply: [UInt8], transaction: UInt64, on cpu: Int, peerHeld: Bool = true
+  ) -> KernelServiceReply {
     now += 1
     return reply.withUnsafeBytes { bytes in
       host.channels.pointee.withPair(channel.b) { pair in
         services.pointee.reply(
           endpoint: channel.b, pair: &pair, transaction: transaction,
           message: ServiceMessage(bytes: bytes, names: .init(start: nil, count: 0)),
-          sender: &serverTable.pointee, receiver: clientTable, cpu: &cpus[cpu], on: UInt32(cpu),
+          sender: &serverTable.pointee, receiver: peerHeld ? clientTable : nil, cpu: &cpus[cpu], on: UInt32(cpu),
           now: now, invalidate: { _ in }, retire: { self.drop($0) }, notify: { _ in })
       }!
     }
@@ -379,7 +379,27 @@ final class ServiceSpaceTests: XCTestCase {
     XCTAssertEqual(machine.runWork(on: 1), 0)
   }
 
-  func testARequestIsQueuedWhenTheReceiversTableIsNotHeld() {
+  func testAMessageWithoutHandlesSwitchesWithoutTheOtherProcesssTable() {
+    let machine = M()
+    machine.threads(server: 0, client: 0)
+    let channel = machine.channel()
+    parkServer(machine, channel, server: 0, client: 0)
+    let request = serviceWire(7, response: false, fill: 3)
+    guard case .started(.switched(transaction: 7), _, notify: nil) =
+      machine.call(channel, request, on: 0, peerHeld: false)
+    else { return XCTFail("the call did not switch") }
+    XCTAssertEqual(machine.cpus[0].running, M.server)
+    XCTAssertEqual(machine.cpus[0].charging, M.client)
+    XCTAssertEqual(Array(machine.serverBytes[0..<64]), request)
+    let answer = serviceWire(7, response: true, fill: 9)
+    XCTAssertEqual(
+      machine.reply(channel, answer, transaction: 7, on: 0, peerHeld: false), .switched)
+    XCTAssertEqual(machine.cpus[0].running, M.client)
+    XCTAssertEqual(machine.collect(channel, transaction: 7, donated: true), .reply(bytes: 64, handles: 0))
+    XCTAssertEqual(Array(machine.response[0..<64]), answer)
+  }
+
+  func testARequestIsQueuedWhenADirectSwitchIsNotAllowed() {
     let machine = M()
     machine.threads(server: 0, client: 0)
     let channel = machine.channel()
