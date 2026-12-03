@@ -27,8 +27,22 @@ public struct HostMachineConfiguration {
   public var consoleInput: Int32?
   /// The embedder's hold on the running machine, if it wants one.
   public var control: HostMachineControl?
+  /// Start from this snapshot instead of a boot image (§24.4). The
+  /// configuration must be the one the snapshot was taken from.
+  public var restore: HostMachineRestore?
 
   public init(memoryBytes: UInt64) { self.memoryBytes = memoryBytes }
+}
+
+/// A committed snapshot in a snapshot directory. The volume is used by
+/// the thread that builds the machine, and only until the machine runs.
+public struct HostMachineRestore: @unchecked Sendable {
+  public var volume: any TvmmSnapshotVolume
+  public var identifier: UInt64
+  public init(volume: any TvmmSnapshotVolume, identifier: UInt64) {
+    self.volume = volume
+    self.identifier = identifier
+  }
 }
 
 /// An embedder's hold on a machine from outside its vCPU threads: it can
@@ -39,13 +53,39 @@ public final class HostMachineControl: Sendable {
   private struct Attached: @unchecked Sendable {
     var machine: TvmmNativeMachine?
     var ram: GuestRam?
+    var snapshot: Snapshot?
   }
   private let attached = Mutex(Attached())
 
   public init() {}
 
-  func attach(machine: TvmmNativeMachine, ram: GuestRam) {
-    attached.withLock { $0 = Attached(machine: machine, ram: ram) }
+  typealias Snapshot = (UInt64, UInt64, Bool, any TvmmSnapshotVolume) -> Result<
+    TvmmSnapshotManifest, TvmmSnapshotError
+  >
+
+  func attach(machine: TvmmNativeMachine, ram: GuestRam, snapshot: @escaping Snapshot) {
+    attached.withLock { $0 = Attached(machine: machine, ram: ram, snapshot: snapshot) }
+  }
+
+  /// Take snapshot `identifier` of the running machine into `volume`
+  /// (§24.4): the machine is held stopped while its memory, vCPUs and
+  /// devices are written, and runs on afterwards. Called from a thread
+  /// that runs none of its vCPUs, one snapshot at a time. `.machine` when
+  /// no machine is running or it could not be stopped.
+  ///
+  /// With `parent`, the snapshot is incremental: only the pages written
+  /// since snapshot `parent` are stored over a clone of it. `parent` must
+  /// be the last snapshot this control took of this machine, in the same
+  /// volume (`.mismatch` otherwise): that is the one the machine's dirty
+  /// state is relative to. With `stopping`, a machine whose snapshot was
+  /// taken ends there as stopped, so that the snapshot is its last state
+  /// (what its disks hold is what the snapshot expects of them).
+  public func snapshot(
+    identifier: UInt64, parent: UInt64 = 0, stopping: Bool = false,
+    to volume: any TvmmSnapshotVolume
+  ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
+    guard let take = attached.withLock({ $0.snapshot }) else { return .failure(.machine) }
+    return take(identifier, parent, stopping, volume)
   }
   func detach() { attached.withLock { $0 = Attached() } }
 
@@ -179,11 +219,45 @@ enum HostMachine {
       disks.append(disk)
     }
 
-    // The boot image.
-    let boot: HostMachineEntry
-    switch install(HostMachineParts(ram: ram, topology: topology, power: power)) {
-    case .failure(let error): return .failure(error)
-    case .success(let entry): boot = entry
+    // What a snapshot holds of this machine: its RAM, every vCPU and the
+    // function in each occupied slot.
+    var functions: [(slot: Int, function: VirtioPCIFunction)] = [(1, consoleDevice.function)]
+    for (index, disk) in disks.enumerated() {
+      if let device = disk.device { functions.append((2 + index, device.function)) }
+    }
+    guard
+      let shape = TvmmSnapshotShape(
+        memoryBytes: ramAperture.length, pageShift: 12, cpuCount: count,
+        requiredDevices: functions.reduce(0) { $0 | UInt64(1) << UInt64($1.slot) })
+    else { return .failure(.host) }
+
+    // The boot image, unless the machine starts from a snapshot.
+    var boot: HostMachineEntry?
+    var restored: [[UInt8]?] = [[UInt8]?](repeating: nil, count: count)
+    if let restore = configuration.restore {
+      let target = TvmmSnapshotTarget(
+        writeMemory: { page, bytes in ram.write(page << 12, bytes[...]) },
+        applyCpu: { index, state in
+          guard index < count else { return false }
+          restored[index] = state
+          return true
+        },
+        applyDevice: { slot, state in
+          lane.serialized {
+            functions.first { $0.slot == slot }?.function.restoreStoppedState(state) ?? false
+          }
+        })
+      let store = TvmmSnapshotStore(volume: restore.volume)
+      if case .failure(let error) = store.restore(
+        identifier: restore.identifier, shape: shape, target: target)
+      {
+        return .failure(.snapshot(error))
+      }
+    } else {
+      switch install(HostMachineParts(ram: ram, topology: topology, power: power)) {
+      case .failure(let error): return .failure(error)
+      case .success(let entry): boot = entry
+      }
     }
 
     // The machine. Its first vCPU belongs to this thread; each other one
@@ -220,8 +294,21 @@ enum HostMachine {
           others.answered += 1
           lane.wakeAll()
           while others.phase == .making { lane.sleep() }
-          if case .success = made { return others.phase == .running }
-          return false
+          guard case .success(let cpu) = made, others.phase == .running else { return false }
+          // A machine that starts from a snapshot: this thread owns the
+          // vCPU, so it installs the vCPU's state.
+          if let state = others.restore?[index] {
+            guard cpu.restoreStoppedState(state) else {
+              others.refused = true
+              others.restoredCount += 1
+              lane.wakeAll()
+              return false
+            }
+          }
+          others.restoredCount += 1
+          lane.wakeAll()
+          while others.phase == .running, !others.released { lane.sleep() }
+          return others.phase == .running && !others.refused
         }
         if run { _ = machine.runCpu(index: index) }
       }
@@ -235,21 +322,91 @@ enum HostMachine {
         topology: topology, ram: ramAperture, ecam: ecam, pciMemory: pciMemory, executable: [],
         bridge: bridge, bootCpus: bootCpus, power: power)
     else { return .failure(.host) }
-    let prepared = lane.serialized {
-      runtime.prepareInitialBoot(entry: boot.entry, state: boot.state, system: boot.system)
-        && boot.registers.allSatisfy { cpu.writeIntegerRegister($0.index, value: $0.value) }
+    if let boot {
+      let prepared = lane.serialized {
+        runtime.prepareInitialBoot(entry: boot.entry, state: boot.state, system: boot.system)
+          && boot.registers.allSatisfy { cpu.writeIntegerRegister($0.index, value: $0.value) }
+      }
+      guard prepared else { return .failure(.host) }
+    } else {
+      guard let state = restored[0], lane.serialized({ cpu.restoreStoppedState(state) }) else {
+        return .failure(.snapshot(.machine))
+      }
     }
-    guard prepared, machine.attach(runtime) else { return .failure(.host) }
-    lane.serialized {
+    guard machine.attach(runtime) else { return .failure(.host) }
+    // Every vCPU has its state before any of them runs.
+    let refused: Bool = lane.serialized {
+      if boot == nil { others.restore = restored }
       others.phase = .running
       lane.wakeAll()
+      while others.restoredCount < threads.count { lane.sleep() }
+      if others.refused { others.phase = .abandoned }
+      others.released = true
+      lane.wakeAll()
+      return others.refused
     }
+    guard !refused else { return .failure(.snapshot(.machine)) }
 
     if let input = configuration.consoleInput, !console.read(from: input) {
       return .failure(.host)
     }
     if let control = configuration.control {
-      control.attach(machine: machine, ram: ram)
+      let hold = Shared(machine)
+      // The snapshot the machine's dirty state is relative to.
+      var last: UInt64 = 0
+      control.attach(machine: machine, ram: ram) { identifier, parent, stopping, volume in
+        guard parent == 0 || parent == last else { return .failure(.mismatch) }
+        var states = [[UInt8]?](repeating: nil, count: count)
+        var checkpoint = Checkpoint(
+          epoch: identifier, requiredDevices: shape.requiredDevices, requiredCpus: UInt64(count))
+        let result = hold.machine.withStoppedCpus(
+          perCpu: { cpu in
+            states[cpu.index] = cpu.stoppedState()
+            return states[cpu.index] != nil
+          },
+          endAfter: { (taken: Result<TvmmSnapshotManifest, TvmmSnapshotError>) in
+            if case .success = taken { return stopping }
+            return false
+          }
+        ) { () -> Result<TvmmSnapshotManifest, TvmmSnapshotError> in
+          // Stopped: every vCPU is out of the guest and settled, the
+          // devices complete their requests inside the calls that made
+          // them, and nothing else is on the lane.
+          guard checkpoint.start(identifier), checkpoint.stopped(true, true, true) else {
+            return .failure(.machine)
+          }
+          // What was written since the last snapshot: by the guest (the
+          // hypervisor's log) and by the device models (the VMM's own).
+          // Both are read, and start anew, at every snapshot.
+          var dirty = [UInt64](repeating: 0, count: Int((shape.pageCount + 63) / 64))
+          let logged = hypervisor.dirtyLog(
+            machine: machineHandle, guestAddress: ramAperture.base, length: ramAperture.length,
+            pageSize: 4096
+          ) { address, words in
+            let first = Int((address - ramAperture.base) >> 18)
+            for (index, word) in words.enumerated() where first + index < dirty.count {
+              dirty[first + index] |= word
+            }
+          }
+          let written = ram.takeWritten()
+          last = 0
+          guard case .success = logged else { return .failure(.machine) }
+          if parent != 0 {
+            guard let written else { return .failure(.machine) }
+            for index in dirty.indices { dirty[index] |= written[index] }
+          }
+          let source = TvmmSnapshotSource(
+            readMemory: { page, pages in ram.read(page << 12, count: pages << 12) },
+            cpuState: { $0 < count ? states[$0] : nil },
+            deviceState: { slot in functions.first { $0.slot == slot }?.function.stoppedState() })
+          let taken = TvmmSnapshotStore(volume: volume).capture(
+            identifier: identifier, shape: shape, parent: parent,
+            dirty: parent == 0 ? nil : dirty, checkpoint: &checkpoint, source: source)
+          if case .success = taken { last = identifier }
+          return taken
+        }
+        return result ?? .failure(.machine)
+      }
     }
     // Before the vCPU threads are joined and the memory is released.
     defer { configuration.control?.detach() }
@@ -271,5 +428,11 @@ private final class Others: @unchecked Sendable {
   var phase = Phase.making
   var answered = 0
   var handles: [UInt64] = []
+  /// The vCPU states of the snapshot the machine starts from, if any.
+  var restore: [[UInt8]?]?
+  var restoredCount = 0
+  var refused = false
+  /// Every vCPU has its state: the threads may run.
+  var released = false
 }
 #endif

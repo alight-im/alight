@@ -37,6 +37,14 @@ image uses the harness's published test-vector cipher, not production keys.
 
 Directory moves publish source whiteout and destination entry in one anchor and reject moves beneath their own subtree. Replace or exchange of an existing directory is outside the v1 format; file/link replace and exchange follow the normative atomic rules. The byte-level confinement layer does not implement user-visible NFC normalization or namespace-service grant policy: those belong to the service/composition layer before a path reaches the kernel object.
 
+## Node, File and Watch objects in the native kernel
+
+`trfs/kernel` (`TRFSKernel`) owns the kernel objects of Tarwin section 20.4 for mounted TRFS volumes. `KernelFileSpace` keeps them in storage composition pins: each object is a header in the kernel object space plus the payload `TrfsNamespace` checks (volume, mount incarnation, object ID, rights, open mode). `create` makes an object with its creator's reference, `publish` drops that reference once a handle is installed, `destroy` runs when the last reference went (it releases the File's locks, ends its waiting locks as `Cancelled` and returns a Watch's queue), and `reclaim` frees the slot after a grace period of the object space's read epoch. Only the registered `Namespace` resource authorizes minting (`authorizesNamespace`).
+
+Byte-range locks: `lock` either takes the range, or keeps the caller's completion reservation and returns `waiting`; `unlock`, a close and `cancelLock` hand each finished reservation back to the caller to post. Watches: `post` routes one event to the watches of a node (or to the mount's recursive watches), raising `Readable`; `overflowRecursive` marks events that could not be routed; `drain` and `finishDrain` bracket a `Watch.read` so the copy to user memory runs outside the space's lock. `KernelMount` bundles a volume, its namespace and the working storage one operation needs.
+
+`sh kernel/check-embedded.sh` compiles TRFS and `TRFSKernel` as allocation-free Embedded Swift for the three targets. `FileSpaceBenchmarkTests` shows object churn, locking and event delivery cost the same with 16 and with 16,384 live objects.
+
 ## Positional file data I/O
 
 `TrfsFileData` composes the volume's authenticated page operations into positional contiguous and scatter/gather File-like byte ranges. Writes grow sparsely beyond EOF, merge unaligned edge pages through a caller-owned private 4 KiB page and publish the whole range, contiguous or scatter/gather, under one anchor: a failure before it publishes none of the write, and a write costs two flushes whatever its size. Offset `UInt64.max` is the normative append position and uses the serialized EOF as its atomic reservation. Reads are short only at true EOF; media or integrity damage is never converted into EOF, zeros or a prefix of the failing page. A multi-page read is not one transaction; a multi-page write is.

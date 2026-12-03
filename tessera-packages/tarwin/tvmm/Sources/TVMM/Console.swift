@@ -113,4 +113,21 @@ private final class ConsoleBackend: VirtioPCIBackend {
   func setINTx(asserted: Bool) { host.setINTx(asserted: asserted) }
   func readConfig(offset: Int, width: Int) -> UInt64? { nil }
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+
+  func stoppedState() -> [UInt8]? { encodeQueues(pumps, master: master) }
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard let state = decodeQueues(bytes, count: pumps.count, layouts: queues) else { return false }
+    for (queue, position) in state.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    // What the guest queued before the state was taken is served now.
+    return setBusMaster(state.master)
+  }
 }

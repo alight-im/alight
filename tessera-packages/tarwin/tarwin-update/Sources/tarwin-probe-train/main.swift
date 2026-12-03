@@ -94,8 +94,19 @@ guard let old = TarwinTrainVersion(year: 26, month: 11, week: 1),
     deltaDigest: sha256(Array("system image delta of train 26.11.2".utf8)))
 else { stop(1, "cannot describe the train") }
 var record = [UInt8](repeating: 0, count: trainManifestBytes)
-guard record.withUnsafeMutableBytes({ manifest.encode(into: $0) }),
-  let recordSignature = signer.sign(manifest: record)
+guard record.withUnsafeMutableBytes({ manifest.encode(into: $0) }) else {
+  stop(1, "cannot encode the manifest")
+}
+// The probe's train is not a release: the change log it is signed with
+// records the two trains the probe invents.
+var changes = "# Soft-reboot probe changes\n\n"
+for train in [old, new] {
+  changes += "## \(train.year).\(train.month).\(train.week)\n\n"
+  for raw in 0..<UInt8(ChangeLogHeading.count) {
+    changes += "\(ChangeLogHeading(rawValue: raw)!.name): none.\n\n"
+  }
+}
+guard case .signed(let recordSignature) = signer.sign(manifest: record, changes: Array(changes.utf8))
 else { stop(1, "cannot sign the manifest") }
 
 // An empty revocation list of the running train.

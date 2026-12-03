@@ -138,3 +138,68 @@ func thermalZoneBlock(count: Int) -> [UInt8] {
   }
   return definitionBlock(scope: "_TZ_", zones)
 }
+
+/// The performance tables a read gave, copied out of the pinned storage.
+struct DecodedPerformance: Equatable {
+  var tables: AcpiPerformanceTables
+  var states: [AcpiPerformanceState]
+  var cpus: [AcpiCPUPerformance]
+  var energyPoints: [CPUEnergyPoint]
+  var energyRanges: [CPUEnergyRange]
+
+  func states(cpu: Int) -> [AcpiPerformanceState] {
+    Array(states[cpus[cpu].stateStart..<cpus[cpu].stateStart + cpus[cpu].stateCount])
+  }
+  func energy(cpu: Int) -> [CPUEnergyPoint] {
+    Array(energyPoints[energyRanges[cpu].start..<energyRanges[cpu].start + energyRanges[cpu].count])
+  }
+}
+
+func performance(
+  _ acpi: inout Firmware, uids: [UInt64], stateCapacity: Int = 32, energyCapacity: Int = 32,
+  cpuCapacity: Int? = nil
+) -> Result<DecodedPerformance, AcpiPerformanceFailure> {
+  let states = UnsafeMutableBufferPointer<AcpiPerformanceState>.allocate(capacity: stateCapacity)
+  let cpus = UnsafeMutableBufferPointer<AcpiCPUPerformance>.allocate(
+    capacity: cpuCapacity ?? max(uids.count, 1))
+  let points = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: energyCapacity)
+  let ranges = UnsafeMutableBufferPointer<CPUEnergyRange>.allocate(
+    capacity: cpuCapacity ?? max(uids.count, 1))
+  defer {
+    states.deallocate()
+    cpus.deallocate()
+    points.deallocate()
+    ranges.deallocate()
+  }
+  return acpiPerformanceStates(
+    &acpi, processorUIDs: uids, states: states, cpus: cpus, energyPoints: points,
+    energyRanges: ranges
+  ).map {
+    DecodedPerformance(
+      tables: $0, states: Array(states[0..<$0.stateCount]), cpus: Array(cpus[0..<$0.cpuCount]),
+      energyPoints: Array(points[0..<$0.energyPointCount]),
+      energyRanges: Array(ranges[0..<$0.cpuCount]))
+  }
+}
+
+/// A definition block of `count` processor devices under `\_SB`, each with
+/// `_UID` `firstUID` plus its position and `_PSS` and `_PCT` methods
+/// returning the objects of the fixture processor
+/// `sources[position % sources.count]` (a four-character device name under
+/// `\_SB`).
+func performanceBlock(count: Int, firstUID: UInt32, like sources: [String]) -> [UInt8] {
+  var devices: [UInt8] = []
+  for position in 0..<count {
+    var body = numberedName(0x43, position)
+    body += [0x08] + Array("_HID".utf8) + [0x0d] + Array("ACPI0007".utf8) + [0]
+    body += dword("_UID", firstUID + UInt32(position))
+    for object in ["_PSS", "_PCT"] {
+      var method = Array(object.utf8) + [0x00, 0xa4, 0x5c, 0x2f, 3]
+      method += Array("_SB_".utf8) + Array(sources[position % sources.count].utf8)
+      method += Array(object.utf8)
+      body += [0x14] + package(method)
+    }
+    devices += [0x5b, 0x82] + package(body)
+  }
+  return definitionBlock(scope: "_SB_", devices)
+}

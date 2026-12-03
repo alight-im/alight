@@ -74,6 +74,7 @@ let package = Package(
       dependencies: [
         "TarwinPower",
         .product(name: "TarwinFirmware", package: "tarwin-device"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
       ]),
     .testTarget(
       name: "TarwinPowerACPITests",

@@ -33,6 +33,19 @@ func trainSequence(_ count: Int) -> [TarwinTrainVersion] {
   return result
 }
 
+/// A change log that records `trains`, oldest first, with every heading of
+/// §33.6: what the release holds when it signs a fixture's train.
+func changeLog(recording trains: [TarwinTrainVersion]) -> [UInt8] {
+  var text = "# Tarwin changes\n\n"
+  for train in trains {
+    text += "## \(train.year).\(train.month).\(train.week)\n\n"
+    for raw in 0..<UInt8(ChangeLogHeading.count) {
+      text += "\(ChangeLogHeading(rawValue: raw)!.name): none.\n\n"
+    }
+  }
+  return Array(text.utf8)
+}
+
 func window(_ trains: [TarwinTrainVersion]) -> TrainWindow {
   trains.withUnsafeBufferPointer { TrainWindow(history: $0)! }
 }

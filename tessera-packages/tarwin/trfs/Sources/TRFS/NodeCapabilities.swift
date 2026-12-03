@@ -306,6 +306,29 @@ public struct TrfsNamespace {
     return nil
   }
 
+  /// `forEachEntry` from a cursor: 0 starts the directory, and `body`
+  /// receives with every entry the cursor that resumes after it (0 when no
+  /// entry can follow). True when the walk reached the directory's end.
+  public func forEachEntry<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability, from cursor: UInt64,
+    body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer, UInt64) -> Bool
+  ) -> Result<Bool, TrfsNamespaceError> {
+    if let error = valid(node: directory) { return .failure(error) }
+    guard directory.rights & TrfsRights.enumerate != 0 else { return .failure(.accessDenied) }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
+    guard volumeIO.kind(of: directory.object, in: snapshot) == .directory else {
+      return .failure(.notDirectory)
+    }
+    guard
+      let completed = volumeIO.forEachEntry(
+        of: directory.object, in: snapshot, from: cursor, body: body)
+    else { return .failure(.damaged) }
+    return .success(completed)
+  }
+
+  /// Whether `object` is one this namespace refuses to delete or displace.
+  public func protects(_ object: UInt64) -> Bool { isProtected(object) }
+
 #if !hasFeature(Embedded)
   public func list<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability
