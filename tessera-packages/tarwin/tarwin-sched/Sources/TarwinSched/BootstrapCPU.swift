@@ -2141,10 +2141,9 @@ public struct BootstrapCPU: ~Copyable {
   public mutating func attachPlacementBoard(_ board: SchedulerPlacementBoard, slot: Int) {
     placementBoard = board
     placementSlot = slot
-    // The slot may hold what an earlier queue published. Claim the opposite
-    // loaded state as the previous one, so this write also sets the slot's
-    // place among the unloaded ones.
-    placementPublished = runnableLoad == 0 ? 1 : 0
+    // The slot may hold what an earlier queue published.
+    board.claim(slot: slot)
+    placementPublished = 0
     publishPlacement()
   }
 

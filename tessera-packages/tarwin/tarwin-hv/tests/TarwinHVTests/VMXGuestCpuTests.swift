@@ -1,0 +1,450 @@
+import Testing
+
+@testable import TarwinHV
+
+// A processor that replays VM exits: each `enter` runs the next scripted
+// step, which plays the guest (changes registers and guest-owned VMCS
+// fields) and reports how it stopped. An exhausted script stops with a host
+// interrupt, so `run` returns.
+private final class Replay {
+  var fields: [UInt32: UInt64] = [:]
+  var memory = [UInt8](repeating: 0, count: 0x20000)
+  var tsc: UInt64 = 1_000_000
+  var script: [(Replay, UnsafeMutablePointer<UInt64>) -> Void] = []
+  /// (event injected, primary controls, preemption timer) of every entry.
+  var entries: [(event: UInt64, primary: UInt64, timer: UInt64)] = []
+  var hostEcx1: UInt32 = 1 << 5 | 1 << 26 | 1 << 0
+  var failEntry = false
+
+  func stop(_ reason: UInt64, qualification: UInt64 = 0, length: UInt64 = 2) {
+    fields[0x4402] = reason
+    fields[0x6400] = qualification
+    fields[0x440c] = length
+    fields[0x4408] = 0
+  }
+}
+
+private struct Processor: VMXProcessor {
+  let replay: Replay
+  mutating func read(_ field: UInt32) -> UInt64 { replay.fields[field] ?? 0 }
+  mutating func write(_ field: UInt32, _ value: UInt64) { replay.fields[field] = value }
+  mutating func enter(
+    launched: Bool, registers: UnsafeMutablePointer<UInt64>, state: inout VMXVolatileState
+  ) -> Bool {
+    guard !replay.failEntry else { return false }
+    let event = replay.fields[0x4016] ?? 0
+    replay.entries.append((event, replay.fields[0x4002] ?? 0, replay.fields[0x482e] ?? 0))
+    replay.fields[0x4016] = event & 0x7fff_ffff
+    replay.tsc += 100
+    if replay.script.isEmpty {
+      replay.stop(1)
+    } else {
+      replay.script.removeFirst()(replay, registers)
+    }
+    return true
+  }
+  func cpuid(_ leaf: UInt32, _ subleaf: UInt32) -> X64CpuidResult {
+    switch leaf {
+    case 0: return X64CpuidResult(0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69)
+    case 1: return X64CpuidResult(0x306c3, 0, replay.hostEcx1, 1 << 25 | 1 << 26)
+    case 0xd: return subleaf == 0 ? X64CpuidResult(7, 0, 0, 0) : X64CpuidResult(256, 576, 0, 0)
+    case 0x8000_0000: return X64CpuidResult(0x8000_0008, 0, 0, 0)
+    default: return .zero
+    }
+  }
+  func timestamp() -> UInt64 { replay.tsc }
+  func readGuest(physical: UInt64, width: Int) -> UInt64? {
+    guard physical + UInt64(width) <= UInt64(replay.memory.count) else { return nil }
+    var value: UInt64 = 0
+    for i in 0..<width { value |= UInt64(replay.memory[Int(physical) + i]) << UInt64(8 * i) }
+    return value
+  }
+  func guestRecord(physical: UInt64, length: Int) -> UnsafeMutableRawPointer? { nil }
+  func isDevice(physical: UInt64, width: UInt64) -> Bool { physical >= 0xd000_0000 }
+  mutating func resolve(violation physical: UInt64, write: Bool) -> Bool { false }
+}
+
+private final class Guest {
+  let replay = Replay()
+  var processor: Processor
+  var bus: X64ApicBus
+  var cpus: [VMXGuestCpu] = []
+  var effects: [VMXGuestEffect] = []
+  let storage: UnsafeMutablePointer<UInt64>
+  let bitmaps: UnsafeMutableRawPointer
+
+  init(cpuCount: Int = 1) throws {
+    processor = Processor(replay: replay)
+    let all: UInt64 = 0xffff_ffff_0000_0000
+    let controls = try #require(
+      VMXGuestControls(
+        VMXCapabilities(
+          basic: 1 << 55 | 6 << 50 | 7, pin: all, primary: all, secondary: all, entry: all,
+          exit: all, misc: 5, cr0Fixed0: 1 << 5 | 1 << 31 | 1, cr4Fixed0: 1 << 13)))
+    bus = try #require(
+      X64ApicBus(
+        identifiers: (0..<cpuCount).map { UInt32($0) }, running: (0..<cpuCount).map { $0 == 0 }))
+    storage = .allocate(capacity: 40 * cpuCount)
+    storage.initialize(repeating: 0, count: 40 * cpuCount)
+    bitmaps = .allocate(byteCount: 4096 * cpuCount, alignment: 4096)
+    for index in 0..<cpuCount {
+      let system = storage + 40 * index + 16
+      X64SystemRegisters.reset(into: UnsafeMutableBufferPointer(start: system, count: 24))
+      let configuration = VMXGuestConfiguration(
+        index: index, cpuCount: cpuCount, physicalBits: 40,
+        cr4Allowed: 1 << 5 | 1 << 7 | 1 << 9 | 1 << 18, eptPointer: 0x8000 | 0x1e,
+        msrBitmap: 0x9000, tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0)
+      var cpu = try #require(
+        VMXGuestCpu(
+          controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
+          registers: storage + 40 * index, system: system, bitmap: bitmaps + 4096 * index))
+      cpu.install(&processor)
+      cpus.append(cpu)
+    }
+  }
+  deinit {
+    storage.deallocate()
+    bitmaps.deallocate()
+  }
+
+  func registers(_ cpu: Int = 0) -> UnsafeMutablePointer<UInt64> { storage + 40 * cpu }
+
+  func run(_ cpu: Int = 0, slice: UInt64 = 1_000_000) -> VMXRunOutcome {
+    cpus[cpu].run(&processor, bus: &bus, slice: slice) { self.effects.append($0) }
+  }
+  func exit(_ cpu: Int = 0) throws -> ExitRecord {
+    guard case .exit(let record) = run(cpu) else {
+      Issue.record("the run did not end in an exit for the VMM")
+      throw CancellationError()
+    }
+    return record
+  }
+  /// The guest executes WRMSR.
+  func wrmsr(_ index: UInt64, _ value: UInt64) {
+    replay.script.append { replay, r in
+      r[2] = index
+      r[0] = value & 0xffff_ffff
+      r[3] = value >> 32
+      replay.stop(32)
+    }
+  }
+  func halt() { replay.script.append { replay, _ in replay.stop(12, length: 1) } }
+}
+
+@Test func vmxGuestSeesTheHypervisorLeavesAndNoVirtualizationExtensions() throws {
+  let guest = try Guest()
+  for leaf: UInt64 in [0x4000_0000, 1] {
+    guest.replay.script.append { replay, r in
+      r[0] = leaf
+      r[2] = 0
+      replay.stop(10)
+    }
+    guest.replay.script.append { replay, _ in replay.stop(2) }
+    let start = guest.cpus[0].pc
+    #expect(try guest.exit().reason == .shutdown)
+    #expect(guest.cpus[0].pc == start + 2)
+    let r = guest.registers()
+    if leaf == 1 {
+      // VMX is hidden, the hypervisor mark and x2APIC are shown, and
+      // OSXSAVE follows the guest's CR4, which has it clear.
+      #expect(r[2] >> 5 & 1 == 0)
+      #expect(r[2] >> 31 & 1 == 1)
+      #expect(r[2] >> 21 & 1 == 1)
+      #expect(r[2] >> 27 & 1 == 0)
+      #expect(r[2] >> 26 & 1 == 1)
+    } else {
+      let expected = try #require(X64HypervisorLeaves.cpuid(leaf: 0x4000_0000))
+      #expect(r[0] == UInt64(expected.0) && r[1] == UInt64(expected.1))
+    }
+  }
+}
+
+@Test func vmxPortOutputAndInputRoundTripThroughTheVMM() throws {
+  let guest = try Guest()
+  // OUT 0x3f8, AL with AL = 0x41.
+  guest.replay.script.append { replay, r in
+    r[0] = 0x1241
+    replay.stop(30, qualification: 0x3f8 << 16, length: 1)
+  }
+  let out = try guest.exit()
+  #expect(out.reason == .portIo && out.write && out.address == 0x3f8 && out.data == 0x41)
+  let pc = guest.cpus[0].pc
+  // IN AL, 0x60: the VMM supplies the byte through set 2.
+  guest.replay.script.append { replay, _ in
+    replay.stop(30, qualification: 0x60 << 16 | 1 << 3, length: 2)
+  }
+  let input = try guest.exit()
+  #expect(guest.cpus[0].pc == pc + 1)
+  #expect(input.reason == .portIo && !input.write)
+  // Entering without the value is refused; nothing ran.
+  let entered = guest.replay.entries.count
+  guard case .incomplete = guest.run() else {
+    Issue.record("a pending load was not refused")
+    return
+  }
+  #expect(guest.replay.entries.count == entered)
+  let checked1 = guest.cpus[0].completion.supply(0xab)
+  #expect(checked1)
+  guard case .preempted = guest.run() else {
+    Issue.record("the host interrupt did not preempt the guest")
+    return
+  }
+  #expect(guest.registers()[0] == 0x12ab)
+  #expect(guest.cpus[0].pc == pc + 3)
+}
+
+@Test func vmxHaltWaitsAndAMessageIsInjectedWhenTheGuestCanTakeIt() throws {
+  let guest = try Guest()
+  guest.wrmsr(0x1b, 0xfee0_0000 | 1 << 8 | 1 << 10 | 1 << 11)
+  guest.wrmsr(0x80f, 0x1ff)
+  guest.halt()
+  #expect(try guest.exit().reason == .wait)
+  let checked2 = guest.cpus[0].interruptPending(now: guest.replay.tsc, bus: &guest.bus)
+  #expect(!checked2)
+  // A device message for vector 0x51 arrives; interrupts are disabled.
+  let checked3 = guest.bus.deliver(address: 0xfee0_0000, data: 0x51) { _ in }
+  #expect(checked3)
+  let checked4 = guest.cpus[0].interruptPending(now: guest.replay.tsc, bus: &guest.bus)
+  #expect(checked4)
+  // The guest enables interrupts; the window exit follows.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x6820] = 0x202
+    replay.stop(7)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  let entries = guest.replay.entries.suffix(2)
+  let first = try #require(entries.first), last = try #require(entries.last)
+  // Not injected while it could not be taken, with the window requested;
+  // injected once, as an external interrupt, when it could.
+  #expect(first.event >> 31 & 1 == 0 && first.primary >> 2 & 1 == 1)
+  #expect(last.event == 1 << 31 | 0x51 && last.primary >> 2 & 1 == 0)
+  // A halt with something already pending does not reach the VMM.
+  let checked5 = guest.bus.deliver(address: 0xfee0_0000, data: 0x61) { _ in }
+  #expect(checked5)
+  guest.cpus[0].flags = 2
+  guest.halt()
+  guard case .preempted = guest.run() else {
+    Issue.record("a halt with a pending interrupt went to the VMM")
+    return
+  }
+}
+
+@Test func vmxApicTimerDeadlineBoundsTheGuestSliceAndFires() throws {
+  let guest = try Guest()
+  guest.wrmsr(0x1b, 0xfee0_0000 | 1 << 8 | 1 << 10 | 1 << 11)
+  guest.wrmsr(0x80f, 0x1ff)
+  guest.wrmsr(0x832, 0xec | 2 << 17)
+  let deadline = guest.replay.tsc + 100_000
+  guest.wrmsr(0x6e0, deadline)
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x6820] = 0x202
+    replay.stop(52)
+  }
+  guest.replay.script.append { replay, _ in
+    // The deadline passes while the guest runs.
+    replay.tsc = deadline + 10
+    replay.stop(52)
+  }
+  guard case .preempted = guest.run(slice: 1 << 40) else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  let entries = guest.replay.entries
+  let armed = entries[entries.count - 2], fired = try #require(entries.last)
+  // The guest cannot run past its timer: the preemption timer (in units
+  // of 32 TSC ticks here) ends the entry by then.
+  #expect(armed.timer <= 100_000 >> 5 && armed.timer > 0)
+  #expect(armed.event >> 31 & 1 == 0)
+  #expect(fired.event == 1 << 31 | 0xec)
+  #expect(guest.cpus[0].timerDeadline(bus: guest.bus) == nil)
+}
+
+@Test func vmxEnablingPagingWithLongModeEnabledEntersLongMode() throws {
+  let guest = try Guest()
+  guest.wrmsr(0xc000_0080, 1 << 8 | 1 << 11)
+  // MOV CR0, RAX after the guest set CR4.PAE itself.
+  guest.replay.script.append { replay, r in
+    replay.fields[0x6804] = (replay.fields[0x6804] ?? 0) | 1 << 5
+    r[0] = 1 << 31 | 1 << 5 | 1
+    replay.stop(28, qualification: 0, length: 3)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("expected the host interrupt")
+    return
+  }
+  #expect((guest.replay.fields[0x4012] ?? 0) >> 9 & 1 == 1)
+  #expect((guest.replay.fields[0x2806] ?? 0) >> 10 & 1 == 1)
+  guest.cpus[0].captureSystem(&guest.processor)
+  let system = guest.registers() + 16
+  #expect(system[0] >> 31 & 1 == 1 && system[3] >> 10 & 1 == 1 && system[2] == 1 << 5)
+  // Changing LME under paging is refused with #GP, as the processor does.
+  guest.wrmsr(0xc000_0080, 1 << 11)
+  _ = guest.run()
+  #expect(guest.replay.entries.last?.event == 1 << 31 | 3 << 8 | 1 << 11 | 13)
+}
+
+@Test func vmxApicPageIsAnsweredInKernelAndDeviceMemoryGoesToTheVMM() throws {
+  let guest = try Guest(cpuCount: 2)
+  // Flat 32-bit protected mode on CPU 1's state, with identifier 1.
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  // MOV EAX, [disp32] twice: the APIC identifier register, then a device.
+  func load(_ at: Int, _ address: UInt32) {
+    guest.replay.memory[at] = 0x8b
+    guest.replay.memory[at + 1] = 0x05
+    for i in 0..<4 { guest.replay.memory[at + 2 + i] = UInt8(address >> UInt32(8 * i) & 0xff) }
+  }
+  load(0x1000, 0xfee0_0020)
+  load(0x1006, 0xd000_0010)
+  for address: UInt64 in [0xfee0_0020, 0xd000_0010] {
+    guest.replay.script.append { replay, _ in
+      replay.fields[0x2400] = address
+      replay.stop(48, qualification: 1 | 1 << 7, length: 6)
+    }
+  }
+  let record = try guest.exit(1)
+  #expect(guest.registers(1)[0] == 1 << 24)
+  #expect(record.reason == .mmio && !record.write && record.address == 0xd000_0010)
+  #expect(record.width == 4 && guest.cpus[1].pc == 0x1006)
+  let checked6 = guest.cpus[1].completion.supply(0x1_2345_6789)
+  #expect(checked6)
+  _ = guest.run(1)
+  #expect(guest.registers(1)[0] == 0x2345_6789 && guest.cpus[1].pc == 0x100c)
+}
+
+@Test func vmxUnknownRegisterFaultsAndFailuresEndTheCpu() throws {
+  let guest = try Guest()
+  guest.replay.script.append { replay, r in
+    r[2] = 0x48
+    replay.stop(31)
+  }
+  let pc = guest.cpus[0].pc
+  _ = guest.run()
+  // #GP with no error code pushed in real mode; the instruction is not skipped.
+  #expect(guest.replay.entries.last?.event == 1 << 31 | 3 << 8 | 13)
+  #expect(guest.cpus[0].pc == pc)
+  guest.replay.script.append { replay, _ in replay.stop(2) }
+  #expect(try guest.exit().reason == .shutdown)
+  // A VM-entry failure quarantines the vCPU: it is never entered again.
+  guest.replay.script.append { replay, _ in replay.stop(1 << 31 | 33) }
+  guard case .failed = guest.run() else {
+    Issue.record("a failed entry was not reported")
+    return
+  }
+  let entered = guest.replay.entries.count
+  guard case .failed = guest.run() else {
+    Issue.record("a failed vCPU ran again")
+    return
+  }
+  #expect(guest.replay.entries.count == entered && guest.cpus[0].failed)
+}
+
+@Test func vmxInitAndStartupMessagesStartASecondProcessorInRealMode() throws {
+  let guest = try Guest(cpuCount: 2)
+  let checked7 = guest.cpus[1].interruptPending(now: guest.replay.tsc, bus: &guest.bus)
+  #expect(!checked7)
+  guest.wrmsr(0x1b, 0xfee0_0000 | 1 << 8 | 1 << 10 | 1 << 11)
+  guest.wrmsr(0x830, 1 << 32 | 5 << 8 | 1 << 14)
+  guest.wrmsr(0x830, 1 << 32 | 6 << 8 | 0x9a)
+  _ = guest.run()
+  #expect(
+    guest.effects == [.ipi(.initialized(cpu: 1)), .ipi(.started(cpu: 1, vector: 0x9a))])
+  guest.cpus[1].initialize()
+  guest.cpus[1].start(vector: 0x9a)
+  _ = guest.run(1)
+  // CS (VMCS segment 1): selector, base; RIP zero.
+  #expect(guest.replay.entries.count > 3)
+  #expect(guest.replay.fields[0x802] == 0x9a00 && guest.replay.fields[0x6808] == 0x9a000)
+  #expect(guest.cpus[1].pc == 0)
+}
+
+@Test func vmxControlsRefuseAProcessorWithoutAnUnrestrictedGuest() {
+  let all: UInt64 = 0xffff_ffff_0000_0000
+  func controls(secondary: UInt64 = all, pin: UInt64 = all) -> VMXGuestControls? {
+    VMXGuestControls(
+      VMXCapabilities(
+        basic: 1 << 55 | 6 << 50 | 7, pin: pin, primary: all, secondary: secondary, entry: all,
+        exit: all, misc: 5, cr0Fixed0: 1 << 5, cr4Fixed0: 1 << 13))
+  }
+  #expect(controls() != nil)
+  #expect(controls(secondary: all & ~(1 << 39)) == nil)
+  #expect(controls(secondary: all & ~(1 << 33)) == nil)
+  #expect(controls(pin: all & ~(1 << 38)) == nil)
+  // Optional instructions are enabled only where the processor has them.
+  #expect(controls(secondary: all & ~(1 << 35))?.rdtscp == false)
+}
+
+@Test func x64GuestWalkFollowsFourLevelTablesAndLargePages() {
+  var tables: [UInt64: UInt64] = [:]
+  let linear: UInt64 = 0xffff_8000_0020_3456
+  tables[0x1000 + 256 * 8] = 0x2000 | 3
+  tables[0x2000] = 0x3000 | 3
+  tables[0x3000 + 8] = 0x40_0000 | 0x83
+  let read: (UInt64, Int) -> UInt64? = { address, _ in tables[address] }
+  #expect(
+    x64GuestTranslate(linear: linear, paging: .long, cr3: 0x1000, read: read) == 0x40_3456)
+  tables[0x3000 + 8] = 0x4000 | 3
+  tables[0x4000 + 3 * 8] = 0x7000 | 1
+  #expect(x64GuestTranslate(linear: linear, paging: .long, cr3: 0x1000, read: read) == 0x7456)
+  // Not present, and not canonical.
+  #expect(x64GuestTranslate(linear: linear + 0x1000, paging: .long, cr3: 0x1000, read: read) == nil)
+  #expect(x64GuestTranslate(linear: 1 << 50, paging: .long, cr3: 0x1000, read: read) == nil)
+  #expect(x64GuestTranslate(linear: 0x1234, paging: .none, cr3: 0, read: read) == 0x1234)
+}
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// An exit the kernel handles itself costs the same on the millionth as on
+/// the first, whatever came before it.
+@Test func vmxInKernelExitCostDoesNotGrowWithExits() throws {
+  let guest = try Guest()
+  func now() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+  guest.wrmsr(0x1b, 0xfee0_0000 | 1 << 8 | 1 << 10 | 1 << 11)
+  _ = guest.run()
+  let batch = 20_000
+  var times: [UInt64] = []
+  for _ in 0..<8 {
+    var left = batch
+    // One step replays itself: CPUID, an APIC register read, a hypercall.
+    func step(_ replay: Replay, _ r: UnsafeMutablePointer<UInt64>) {
+      left -= 1
+      if left > 0 { replay.script.append(step) }
+      switch left % 3 {
+      case 0:
+        r[0] = 1
+        replay.stop(10)
+      case 1:
+        r[2] = 0x802
+        replay.stop(31)
+      default:
+        r[0] = ParavirtualABI.x64Kick
+        r[2] = 0
+        replay.stop(18, length: 3)
+      }
+    }
+    guest.replay.script.append(step)
+    let start = now()
+    _ = guest.run(slice: .max)
+    times.append(now() - start)
+    guest.replay.entries.removeAll(keepingCapacity: true)
+    guest.effects.removeAll(keepingCapacity: true)
+  }
+  let early = try #require(times.prefix(3).min()), late = try #require(times.suffix(3).min())
+  print("vmx in-kernel exit handling: \(late / UInt64(batch)) ns per replayed exit")
+  #expect(late < early * 3)
+}

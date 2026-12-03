@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2456** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2461** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -17,7 +17,7 @@ sections 19 to 21, 29 and 31; those of 2444 to 2448 into sections 20 and
 list of the linked kernel; the changes of 2450 and 2451 were folded into
 sections 29 and 30; section 6 was re-cited at 2453; sections 7, 23 and 24
 were re-read clause by clause at 2456, and the change of 2456 was folded
-into sections 19 and 26). Line numbers
+into sections 19 and 26; section 25 was re-read by entitlement at 2461). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -552,9 +552,12 @@ The goals are measured by section 34.2; see §34.
   `PowerAndBalance.swift:511`; wake-up placement reads the placement board
   (`PlacementBoard.swift:33`, `SMPCoordinator.swift:909`, TS-109) and costs
   the same on 16 and 4,096 CPUs
-  (`SMPWakePlacementTests.testWakeCostIsIndependentOfCPUCount`). Gap: idle
-  pull and the coordinator's reclassify, remove and deadline operations
-  still visit every CPU. §12.9: `PreemptionBudget.swift:17`; on
+  (`SMPWakePlacementTests.testWakeCostIsIndependentOfCPUCount`), and so
+  does idle pull (TS-110,
+  `SMPIdlePullTests.testPullCostIsIndependentOfCPUCount`). Gap: the
+  coordinator's reclassify, remove, deadline and work-interval operations
+  still search every CPU for the thread, and periodic balancing reads
+  every CPU of the cluster it balances. §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
@@ -1064,7 +1067,13 @@ The goals are measured by section 34.2; see §34.
   §23.4 "local APICs" as the guest sees them: xAPIC page and x2APIC MSRs,
   interrupt-command routing across vCPUs and INIT/startup bring-up,
   `X64ApicRegisters.swift` (`X64LocalApicRegisters`, `X64ApicBus`; HV-024).
-  To verify: its use from an x64 run path with a real guest; host tests only.
+  The Intel run path composing these (control-register, CPUID, MSR, port,
+  halt, hypercall and stage-two exits, interrupt and NMI injection, the APIC
+  timer by preemption timer): `VMXGuestCpu.swift`, `X64GuestCpuid.swift`,
+  `X64GuestWalk.swift` (HV-025), proven by replayed exits in
+  `tests/TarwinHVTests/VMXGuestCpuTests.swift`.
+  To verify: `VMXGuestCpu` on a VMX processor with a real guest; nothing has
+  executed it outside host tests.
 - **Gaps:** nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
   yet (its stage-two probes still carry their own entry stubs); aarch64 has
   no guest-entry routine in its architecture package; GICv4.1 direct injection
@@ -1154,7 +1163,40 @@ The goals are measured by section 34.2; see §34.
   (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:352`),
   so an image signed with the name LibTessera documents is still refused
   the `Deadline` class.
-- §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`.
+- §25.4 by entitlement, read at 2461: the signed note becomes a mask in
+  `kernelEntitlementMask`
+  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:332`);
+  the decisions are `deadlineSchedulingPermitted`,
+  `virtualMachineCreationPermitted` and
+  `extendedMemoryFootprintLimitPermitted`
+  (`EntitlementOperations.swift:11`, `:21`, `:32`) and the Ember query
+  `emberEntitlementGranted` (`CanonicalEntitlements.swift:368`). The
+  intersection with the job ceiling (§9.5) is
+  `tarwin-object/Sources/TarwinObject/Entitlements.swift:43`.
+  **Gaps.** (1) None of those five functions is called outside tests: the
+  packages that enforce an entitlement read a word from their call
+  context (`callerEntitlements()` in
+  `tarwin-mm/Sources/TarwinMM/MemoryCalls.swift:32` and
+  `tarwin-net/Sources/TarwinNet/EndpointCalls.swift:14`, a flag in
+  `tarwin-hv/Sources/TarwinHV/Guest.swift:80` and
+  `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:625`), and no
+  kernel composition derives that word from a verified note. The hosted
+  kernel answers from the launch request's string set
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift:16`,
+  `MemoryObjects.swift:152`), not from the image. (2) The bit assignment
+  is written twice, in `TarwinObject/Entitlements.swift:4` and in
+  `TarwinSecurity/CodeImage.swift:72`. (3) `kernelEntitlementMask` maps
+  no name to bit 8 (`tessera.driver`, MM-068) or bit 9
+  (`tessera.network.raw`, EX-114; in §25.4 since TW-029), so no signed
+  image can pass the checks at `MemoryCalls.swift:1074`, `:1776` and
+  `EndpointCalls.swift:195`, and nothing limits `tessera.network.raw` to
+  system images.
+- §25.5: installation kind, developer mode and debug image in the
+  attestation statement
+  `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
+  `AttestationTranscript.swift:123`.
+- §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`;
+  DICE certificate chain `tarwin-security/Sources/TarwinSecurity/DiceAttestation.swift:1`.
   §25.7: key objects `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`;
   in-kernel keyring and its operations
   `tarwin-security/Sources/TarwinSecurity/Keyring.swift:60`.
@@ -1186,7 +1228,7 @@ The goals are measured by section 34.2; see §34.
   §25.2: process start does not allocate a code-signing or entitlement
   record, and `tarwin-object`'s `ResourceDirectory` and entitlement masks
   are ordinary kernel memory; §25.8 "Core scheduling: SMT siblings run threads of the same job or
-  idle" (see §12); the stack protector of §25.2 has a
+  idle" exists as scheduler code that no kernel runs (`SchedulerCoreTopologyBuild.build`, `tarwin-sched/Sources/TarwinSched/CoreTopology.swift:92`, is called only from its tests; see §12); the stack protector of §25.2 has a
   runtime and a build gate
   (`tarwin-security/stack-protector/StackProtectorRuntime.swift`,
   `tarwin-security/check-stack-protector-embedded.sh`). The linked kernel
@@ -1673,6 +1715,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2443 | §13.4 rule 1, Appendix B | Write and Execute together fail with `NotEntitled` for every process; LibTessera's `tessera.jit` is granted to no image (TW-026) |
 | 2443 | §18.5, Appendix B | A process ended by an uncorrectable memory error reports `Crashed`; `MemoryError` is the cause in its crash report, not a termination reason LibTessera does not define (TW-027) |
 | 2443 | §30.1, §35, Appendix B | A kernel stack-protector failure panics with `TARWIN-P0003` (TW-028); neither section named its code |
+| 2461 | §21.3 rule 1, §25.4, Appendix B | `tessera.network.raw` (raw and ICMP endpoints, system images only) added to the endpoint rule and to the list of kernel-enforced entitlements (TW-029); LibTessera named it and `tarwin-net` enforced it (EX-114), but the "complete list" did not have it |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification
@@ -1699,3 +1742,11 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    to no image, which is what `tarwin-mm` already does (§13).
 6. Resolved at 2443 by TW-027 (see §18.5): the termination reason is
    `Crashed` and the crash report carries `MemoryError`.
+7. `tessera.driver` (decision MM-068, kernel entitlement bit 8) gates
+   `Memory.create(Contiguous)` and `Memory.setCachePolicy` in `tarwin-mm`.
+   Neither §13.3, §25.4 nor DeviceKit.md names such an entitlement (MM-068
+   says it matches §25.4, which has no such row), and the Tessera note of type 7
+   (§7.1) already marks an image as profile `driver`. Open: whether the gate
+   should be that profile, a slot grant, or a named entitlement added to
+   §25.4. Not changed in the specification, since the three give different
+   authority to non-driver system images.

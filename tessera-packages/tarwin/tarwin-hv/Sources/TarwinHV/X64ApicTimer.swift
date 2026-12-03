@@ -18,7 +18,7 @@ public struct X64ApicTimer: Sendable {
   public private(set) var initialCount: UInt32 = 0
   public private(set) var currentCount: UInt32 = 0
   public private(set) var tscDeadline: UInt64 = 0
-  private var deadlineArmed = false
+  public private(set) var deadlineArmed = false
   private var cycleRemainder: UInt64 = 0
 
   public init() {}
