@@ -79,6 +79,10 @@ public protocol SystemSnapshotStore {
   /// Compare `slot`'s published snapshot with `extent` and, for `.append`,
   /// start an installation into it.
   mutating func begin(slot: BootSlot, extent: SystemDeltaExtent) -> SystemSnapshotStart
+  /// The root of the snapshot `slot`'s volume publishes: what a train is
+  /// asked for by (§29.1). Zero for a formatted, empty volume; nil when the
+  /// volume has nothing a mount would select.
+  mutating func publishedRoot(of slot: BootSlot) -> Digest256?
   /// Store one sector of the installation; nothing published can change.
   mutating func write(sector: UInt64, _ bytes: UnsafeRawBufferPointer) -> Bool
   /// Make the written sectors durable and return the hash of the head record
@@ -128,6 +132,12 @@ public enum TrainInstallRefusal: Equatable, Sendable {
   case updatePending
   /// The snapshot the delta applies to is not retained on this system.
   case baseSnapshotMissing
+  /// The train's whole system image would replace the volume the running
+  /// system image was activated from without a reboot (§29.2).
+  case systemImageInUse
+  /// The inactive slot's volume could not be emptied for a whole image. The
+  /// slot is out of the boot order.
+  case formatFailed
   case deltaApplyFailed
   /// The built snapshot's root is not the one the train signed.
   case snapshotRootMismatch
@@ -241,8 +251,17 @@ public enum PendingTrainPolicy: Equatable, Sendable {
 /// instant has the next boot pointing at a slot that is being rewritten, and
 /// armed again when it holds the new train whole. If nothing of the slot was
 /// changed when the installation fails, its earlier arming is put back.
+///
+/// A train that comes with its whole system image (§29.1: no delta from the
+/// snapshot the slot holds is published) does not build on what the slot
+/// holds. Unless the slot's volume already publishes the train's snapshot,
+/// the slot is taken out of the boot order, its volume is formatted and the
+/// image is written to it; an interruption then leaves a slot `tarboot`
+/// does not select, and repeating the installation completes it. The volume
+/// of a system image that was activated without a reboot is never replaced
+/// this way, because processes run from it.
 public func installTrain<
-  A: TrainAuthority, D: RequiredDriverInventory, S: SystemSnapshotStore, B: BootSetStore,
+  A: TrainAuthority, D: RequiredDriverInventory, S: SystemVolumeFormatter, B: BootSetStore,
   P: ProtectedSlotStore
 >(
   manifest manifestBytes: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
@@ -268,9 +287,16 @@ public func installTrain<
     else { return .refused(.updatePending) }
   }
 
-  let start = snapshots.begin(slot: target, extent: delta.extent)
-  if start == .unavailable { return .refused(.baseSnapshotMissing) }
-  if superseding {
+  var start = snapshots.begin(slot: target, extent: delta.extent)
+  // A whole image replaces whatever the slot's volume holds.
+  let replacing =
+    start == .unavailable && delta.baseRoot.isZero && delta.extent.baseTail == 2
+  if start == .unavailable && !replacing { return .refused(.baseSnapshotMissing) }
+  if replacing && running.imageSlot == target {
+    snapshots.discard()
+    return .refused(.systemImageInUse)
+  }
+  if superseding || replacing {
     var withdrawn = configuration
     withdrawn.active = running.slot.rawValue
     switch target {
@@ -282,6 +308,11 @@ public func installTrain<
       snapshots.discard()
       return .refused(.slotArmUncertain)
     }
+  }
+  if replacing {
+    guard snapshots.format(slot: target) else { return .refused(.formatFailed) }
+    start = snapshots.begin(slot: target, extent: delta.extent)
+    guard start == .append else { return .refused(.baseSnapshotMissing) }
   }
   if start == .append {
     var refusal: TrainInstallRefusal?
@@ -296,7 +327,8 @@ public func installTrain<
       snapshots.discard()
       // Nothing is published and the boot set is untouched: the slot still
       // holds the superseded train whole, so it boots next as before.
-      if superseding { _ = slots.write(configuration) }
+      // A formatted volume holds no train: the slot stays out of the order.
+      if superseding && !replacing { _ = slots.write(configuration) }
       return .refused(refusal)
     }
     guard snapshots.publish() else {

@@ -15,12 +15,39 @@ struct ModelTransport: TrainTransport {
   /// Claim this many more bytes than were asked for.
   var overrun = 0
   var requests: [(artifact: TrainArtifact, offset: UInt64, count: Int)] = []
+  /// The edition `artifacts` are: the only one this source publishes unless
+  /// `whole` holds the train with its whole system image as well.
+  var edition: TrainEdition
+  var whole: [TrainArtifact: [UInt8]]?
+  /// The editions the download asked for, in order, without repeats.
+  var asked: [TrainEdition] = []
 
-  init(_ fixture: TrainFixture) {
-    artifacts = [
+  static func objects(_ fixture: TrainFixture) -> [TrainArtifact: [UInt8]] {
+    [
       .manifest: fixture.manifest, .signature: fixture.signature, .bootSet: fixture.bootSet,
       .delta: fixture.delta, .bootSetSignature: fixture.bootSetSignature,
     ]
+  }
+
+  init(_ fixture: TrainFixture) {
+    artifacts = ModelTransport.objects(fixture)
+    edition =
+      fixture.decoded.baseRoot.isZero ? .wholeImage : .delta(from: fixture.decoded.baseRoot)
+  }
+
+  mutating func ask(for edition: TrainEdition) {
+    if asked.last != edition { asked.append(edition) }
+  }
+
+  /// What the edition asked for holds of `artifact`: the boot set is the
+  /// same in every edition, everything else belongs to one.
+  func published(_ artifact: TrainArtifact) -> [UInt8] {
+    let now = asked.last ?? .wholeImage
+    if now == edition || artifact == .bootSet || artifact == .bootSetSignature {
+      return artifacts[artifact] ?? []
+    }
+    if now == .wholeImage, let whole { return whole[artifact] ?? [] }
+    return []
   }
 
   mutating func read(
@@ -30,7 +57,7 @@ struct ModelTransport: TrainTransport {
       if left == 0 { return nil }
       readsBeforeDrop = left - 1
     }
-    let source = artifacts[artifact] ?? []
+    let source = published(artifact)
     let start = min(Int(offset), source.count)
     let count = min(buffer.count, most, source.count - start)
     for i in 0..<count { buffer[i] = source[start + i] }
@@ -71,7 +98,7 @@ final class Staging {
     #expect(Array(download.staged(.bootSet)).isEmpty)
     #expect(
       download.advance(
-        transport: &transport, authority: ModelAuthority(), running: fixture.running, chunk: 4096)
+        transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 4096)
         == .complete)
     #expect(download.isComplete)
     #expect(Array(download.staged(.manifest)) == fixture.manifest)
@@ -91,7 +118,7 @@ final class Staging {
     while true {
       transport.readsBeforeDrop = 3
       let step = download.advance(
-        transport: &transport, authority: ModelAuthority(), running: fixture.running, chunk: 2048)
+        transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 2048)
       if step == .complete { break }
       guard case .interrupted(let artifact, let offset) = step else {
         Issue.record("unexpected step \(step)")
@@ -127,7 +154,7 @@ final class Staging {
     var transport = ModelTransport(fixture)
     #expect(
       download.advance(
-        transport: &transport, authority: ModelAuthority(), running: fixture.running, chunk: 4096)
+        transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 4096)
         == .refused(.manifestSignature))
     #expect(transport.delivered(.bootSet) == 0 && transport.delivered(.delta) == 0)
     #expect(download.manifest == nil && !download.isComplete)
@@ -142,7 +169,8 @@ final class Staging {
     current.train = fixture.decoded.train
     #expect(
       download.advance(
-        transport: &transport, authority: ModelAuthority(), running: current, chunk: 4096)
+        transport: &transport, authority: ModelAuthority(), running: current, holding: fixture.baseRoot,
+        chunk: 4096)
         == .refused(.trainNotNewer))
     #expect(transport.delivered(.bootSet) == 0)
 
@@ -152,7 +180,7 @@ final class Staging {
     var otherTransport = ModelTransport(other)
     #expect(
       wrong.advance(
-        transport: &otherTransport, authority: ModelAuthority(), running: fixture.running,
+        transport: &otherTransport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
         chunk: 4096) == .refused(.wrongSlot))
     #expect(otherTransport.delivered(.bootSet) == 0)
 
@@ -160,7 +188,7 @@ final class Staging {
     var cramped = TrainDownload(staging: small.memory)!
     #expect(
       cramped.advance(
-        transport: &transport, authority: ModelAuthority(), running: fixture.running, chunk: 4096)
+        transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 4096)
         == .refused(.stagingTooSmall))
     #expect(transport.delivered(.bootSet) == 0 && transport.delivered(.delta) == 0)
     #expect(TrainDownload(staging: UnsafeMutableRawBufferPointer(rebasing: small.memory[0..<64])) == nil)
@@ -176,14 +204,14 @@ final class Staging {
       transport.damage = (artifact, size / 2, 1)
       #expect(
         download.advance(
-          transport: &transport, authority: ModelAuthority(), running: fixture.running,
+          transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
           chunk: 4096) == .refused(.corrupt(artifact)))
       #expect(!download.isComplete && Array(download.staged(artifact)).isEmpty)
       let manifestReads = transport.delivered(.manifest)
       let bootSetReads = transport.delivered(.bootSet)
       #expect(
         download.advance(
-          transport: &transport, authority: ModelAuthority(), running: fixture.running,
+          transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
           chunk: 4096) == .complete)
       #expect(transport.delivered(.manifest) == manifestReads)
       #expect(transport.delivered(artifact) == 2 * size)
@@ -202,7 +230,7 @@ final class Staging {
     short.artifacts[.delta] = Array(fixture.delta.dropLast(5))
     #expect(
       download.advance(
-        transport: &short, authority: ModelAuthority(), running: fixture.running, chunk: 4096)
+        transport: &short, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 4096)
         == .refused(.truncated(.delta)))
 
     var lying = ModelTransport(fixture)
@@ -210,7 +238,7 @@ final class Staging {
     var second = TrainDownload(staging: staging.memory)!
     #expect(
       second.advance(
-        transport: &lying, authority: ModelAuthority(), running: fixture.running, chunk: 64)
+        transport: &lying, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 64)
         == .refused(.transportFault(.manifest)))
   }
 }
@@ -221,7 +249,7 @@ final class Staging {
     var transport = ModelTransport(fixture)
     #expect(
       download.advance(
-        transport: &transport, authority: ModelAuthority(), running: fixture.running, chunk: 4096)
+        transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 4096)
         == .complete)
     return download
   }
@@ -282,7 +310,7 @@ final class Staging {
     var transport = ModelTransport(fixture)
     transport.readsBeforeDrop = 4
     let step = download.advance(
-      transport: &transport, authority: ModelAuthority(), running: fixture.running, chunk: 512)
+      transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot, chunk: 512)
     guard case .interrupted = step else {
       Issue.record("expected an interruption, got \(step)")
       return

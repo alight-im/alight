@@ -8,6 +8,8 @@ import Testing
 /// ways a network and an untrusted server do.
 final class ModelTrainServer: TrainConnection {
   var objects: [String: [UInt8]] = [:]
+  /// The edition last published.
+  private(set) var edition = TrainEdition.wholeImage
   /// The most bytes one receive delivers.
   var piece = Int.max
   /// The server honours `Range`.
@@ -49,14 +51,27 @@ final class ModelTrainServer: TrainConnection {
   private var closeWhenDrained = false
 
   init(_ fixture: TrainFixture, prefix: String = "/trains/next/") {
+    publish(fixture, prefix: prefix)
+  }
+
+  /// Publish `fixture` as an edition of the train under `prefix`: where a
+  /// source asks for the delta from the fixture's base, or at the prefix
+  /// when the fixture carries a whole image. The boot set is at the prefix.
+  func publish(_ fixture: TrainFixture, prefix: String = "/trains/next/") {
+    edition =
+      fixture.decoded.baseRoot.isZero ? .wholeImage : .delta(from: fixture.decoded.baseRoot)
     let slot = fixture.decoded.slot == .a ? "A" : "B"
-    objects = [
-      "\(prefix)TRAIN-\(slot).MAN": fixture.manifest,
-      "\(prefix)TRAIN-\(slot).SIG": fixture.signature,
-      "\(prefix)BOOT-\(slot).TIR": fixture.bootSet,
-      "\(prefix)BOOT-\(slot).SIG": fixture.bootSetSignature,
-      "\(prefix)IMAGE-\(slot).TDL": fixture.delta,
-    ]
+    let base = fixture.decoded.baseRoot
+    let hex = bytes(of: base).map { byte in
+      let text = String(byte, radix: 16)
+      return byte < 16 ? "0" + text : text
+    }.joined()
+    let edition = base.isZero ? prefix : "\(prefix)FROM-\(hex)/"
+    objects["\(edition)TRAIN-\(slot).MAN"] = fixture.manifest
+    objects["\(edition)TRAIN-\(slot).SIG"] = fixture.signature
+    objects["\(prefix)BOOT-\(slot).TIR"] = fixture.bootSet
+    objects["\(prefix)BOOT-\(slot).SIG"] = fixture.bootSetSignature
+    objects["\(edition)IMAGE-\(slot).TDL"] = fixture.delta
   }
 
   func open() -> Bool {
@@ -208,6 +223,9 @@ final class HttpSource {
     source = HttpTrainSource(
       connection: server, host: UnsafeRawBufferPointer(self.host),
       prefix: UnsafeRawBufferPointer(self.prefix), slot: slot, scratch: self.scratch)
+    // Reads made directly are for the edition the server publishes; a
+    // download says which one it wants itself.
+    source?.ask(for: server.edition)
   }
 
   deinit {
@@ -237,7 +255,7 @@ final class HttpSource {
     let staging = Staging(stagingSize(fixture))
     var download = TrainDownload(staging: staging.memory)!
     let step = download.advance(
-      transport: &http.source!, authority: ModelAuthority(), running: fixture.running,
+      transport: &http.source!, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
       chunk: chunk)
     var staged: [TrainArtifact: [UInt8]] = [:]
     for artifact in [TrainArtifact.manifest, .signature, .bootSet, .bootSetSignature, .delta] {
@@ -300,7 +318,7 @@ final class HttpSource {
     server.breakEvery = 2500
     while true {
       let step = download.advance(
-        transport: &http.source!, authority: ModelAuthority(), running: fixture.running,
+        transport: &http.source!, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
         chunk: 4096)
       if step == .complete { break }
       guard case .interrupted = step else {
@@ -384,20 +402,20 @@ final class HttpSource {
     server.status = 503
     #expect(
       download.advance(
-        transport: &http.source!, authority: ModelAuthority(), running: fixture.running,
+        transport: &http.source!, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
         chunk: 4096) == .interrupted(.manifest, offset: 0))
     #expect(http.source!.lastFailure == .status(503))
     server.status = nil
     server.down = true
     #expect(
       download.advance(
-        transport: &http.source!, authority: ModelAuthority(), running: fixture.running,
+        transport: &http.source!, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
         chunk: 4096) == .interrupted(.manifest, offset: 0))
     #expect(http.source!.lastFailure == .unreachable)
     server.down = false
     #expect(
       download.advance(
-        transport: &http.source!, authority: ModelAuthority(), running: fixture.running,
+        transport: &http.source!, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
         chunk: 4096) == .complete)
     #expect(http.source!.lastFailure == nil)
     #expect(Array(download.staged(.delta)) == fixture.delta)
@@ -489,5 +507,35 @@ final class HttpSource {
     let server = ModelTrainServer(fixture, prefix: long)
     let roomy = HttpSource(server, slot: slot, prefix: long, scratch: 4096)
     #expect(roomy.read(.manifest, at: 0, count: 32) == Array(fixture.manifest[0..<32]))
+  }
+
+  @Test func aTrainIsAskedForByTheRootTheInactiveSlotHolds() {
+    // §29.1: the delta's objects are under the root's name, the boot set is
+    // the train's.
+    let fixture = makeFixture()
+    let server = ModelTrainServer(fixture)
+    let http = HttpSource(server, slot: fixture.decoded.slot)
+    let result = download(fixture, http)
+    #expect(result.step == .complete && result.staged[.delta] == fixture.delta)
+    let hex = bytes(of: fixture.baseRoot).map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }
+      .joined()
+    for request in server.requests {
+      let ofTheTrain = request.path.hasSuffix(".TIR") || request.path.hasSuffix("BOOT-B.SIG")
+      #expect(request.path.contains("/FROM-\(hex)/") == !ofTheTrain, "\(request.path)")
+    }
+  }
+
+  @Test func theWholeImageIsTakenWhenTheServerHasNoDeltaFromThatRoot() {
+    let whole = makeWholeImageFixture(slot: .b)
+    let server = ModelTrainServer(whole)
+    let http = HttpSource(server, slot: .b)
+    // The slot holds the running train's image, which this train publishes
+    // no delta from.
+    let result = download(whole, http)
+    #expect(result.step == .complete)
+    #expect(result.staged[.manifest] == whole.manifest && result.staged[.delta] == whole.delta)
+    #expect(server.requests.first!.path.contains("/FROM-"))
+    #expect(server.requests.dropFirst().allSatisfy { !$0.path.contains("/FROM-") })
+    #expect(server.servedBytes(".TDL") == whole.delta.count)
   }
 }

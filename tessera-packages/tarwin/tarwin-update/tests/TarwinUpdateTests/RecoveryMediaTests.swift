@@ -239,7 +239,8 @@ struct RecoveryMediaTests {
     running.slot = .a
     #expect(
       download.advance(
-        transport: &transport, authority: ModelAuthority(), running: running, chunk: 4096)
+        transport: &transport, authority: ModelAuthority(), running: running, holding: fixture.baseRoot,
+        chunk: 4096)
         == .refused(.trainNotNewer))
     #expect(
       download.advance(

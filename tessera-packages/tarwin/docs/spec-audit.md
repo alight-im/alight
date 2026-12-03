@@ -7163,17 +7163,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `TarwinKernel` names a type of it, so `GpuFootprint`,
   `DeviceMemoryTable`, `GpuAddressReservations`, `PresentationQueue` and
   `KernelFences` run only in the guest cases and host tests.
-- Gap, §22.1 rule 1 ("which the driver maps into client processes (for
-  CPU access through resizable BARs) on Ember's request"):
+- §22.1 rule 1 ("which the driver maps into client processes (for
+  CPU access through resizable BARs) on Ember's request"): implemented
+  for the native call context by `KernelDeviceMemorySpace` and
+  `KernelGpuMemoryContext`
+  (`tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelDeviceMemorySpace.swift`,
+  `KernelDeviceMemoryContext.swift`; GP-054): a driver describes whole
+  pages of a memory aperture of its slot for a client, the bytes are
+  charged to that client (rule 2) through
+  `DeviceMemoryCallMachine.chargeDeviceMemory`, and the memory is mapped
+  into client processes and unmapped with the slot (§19.6 step 1) or the
+  client. Tests: `DeviceMemorySpaceTests`,
+  `DeviceMemorySpaceBenchmarkTests`. Gap: the operations have no call
+  number (open question 17), and no kernel image implements
+  `DeviceMemoryCallMachine`, so the footprint (§13.13) and the client
+  address space are reached only in host tests. The portable
   `DeviceMemoryTable.mapCpu`
-  (`tarwin-gpu/Sources/TarwinGPU/DeviceMemory.swift:242`) validates the
-  mapping and hands it to a platform callback; nothing implements the
-  callback. No call registers a device-local object or maps one into a
-  client: `MmioRange.map` maps for the caller only
-  (`tarwin-device/Sources/TarwinDevice/MmioCalls.swift:157`), and
-  `PhysicalMemoryUse` (`tarwin-mm/Sources/TarwinMM/MemoryObject.swift:20`)
-  has `mmioRange` and `firmwareTable`, neither made from a part of an
-  aperture. The specification names no call for it: open question 17.
+  (`tarwin-gpu/Sources/TarwinGPU/DeviceMemory.swift:242`) still hands
+  its mapping to a platform callback the guest cases supply.
   §19.3 had forbidden the sharing that this rule requires; corrected
   (TW-036).
 - §22.1 rule 2 and §22.3 with TW-037 ("DeviceKit passes it without
@@ -11109,7 +11116,9 @@ is the later reading.
    over part of an aperture, maps one into a client, or charges an
    allocation. The kernel side exists as operations with no number
    (`KernelFences.create`, `DeviceMemoryTable.register` and `mapCpu`,
-   `GpuFootprint.charge`). After TW-037 the specification excludes
+   `GpuFootprint.charge`, and for the native call context
+   `KernelGpuMemoryContext.describeMemory`, `mapMemory`, `unmapMemory`
+   and `releaseMemory`, GP-054). After TW-037 the specification excludes
    `Manage` and `Inspect` on the client's `Process` handle and names no
    other right; the kernel asks none (GP-050).
    Not changed here for the reason of question 14: call numbers are
