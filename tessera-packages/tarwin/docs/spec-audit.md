@@ -687,7 +687,8 @@ ends with the line "End of the audit."; a copy that does not is cut.
      script reports as "did not reach the established stage". Read, not
      rerun: the script signs its boot set with ML-DSA-65 through
      OpenSSL, and this machine's OpenSSL 3.0.2 has no such algorithm.
-     See §36.2.
+     See §36.2. (Changed at 5447: the script passes at stage 3 or later
+     and was run on aarch64 to stage 5; see the §6 entry.)
    Since 5274 (IM-026 to IM-032, read at 5284) the bootstrap has a
    sixth stage, "scheduled" (stage word 5), after "memory": the boot
    processor gets its clock from the machine's counter, its local timer
@@ -1346,8 +1347,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   log it was handed records the SHA-256 of the boot set in memory on PCR 8
   and the configuration on PCR 9, each once (decision BO-074); host test
   `aLogRecordsTheBootSetOnlyWithItsDigestOnceAndInOrder`.
-  Gap: no run reads PCR 8 and 9 back from the TPM after the boot and
-  compares them with the log's replay.
+  The same kernel then reads PCR 8 and PCR 9 from the TPM and requires
+  what the log replays to from the reset value (`registersHoldTheLog`,
+  `replayMeasuredPCR`, `matchesFirmwarePCRs`; decision BO-075), finding the
+  TPM in the device tree or, under UEFI, in the DSDT. Run at 5447 on QEMU
+  10.1 against swtpm: raw payload aarch64 and rv64 (`soc/qemu/boot.sh`) and
+  the UEFI application on aarch64 (`uefi/qemu/boot.sh`) print
+  "ok   the TPM's PCR 8 and PCR 9 hold what the event log replays to".
+  Not run: the UEFI application on x64 and rv64.
 - §6.5: tries and success flag `tarwin-boot/Sources/TarwinBoot/Slots.swift:4`,
   `BootSuccess.swift:16`; rollback counters
   `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift:77`; a refused set
@@ -1524,8 +1531,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     got less far than the kernel of 5273, although it got further. The
     aarch64 results recorded above for 3100 and 3525 ("to the same
     `memory` stage") describe kernels before 5274. Not run here.
-  - `tarboot/soc/qemu/tarwin.sh:43` still passes only on `stage 3`, as
-    recorded in Overall 1 since 2604; it now trails by two stages.
+  - `tarboot/soc/qemu/tarwin.sh` passed only on `stage 3` until 5447 and
+    so failed on every kernel since 2604. It now passes at the established
+    stage or a later one and follows `TARBOOT_ARCH`. Run at 5447 on QEMU
+    10.1 with a composed aarch64 kernel linked from main that day: two
+    boots through the raw payload, `stage 5` (`scheduled`) at two
+    different virtual bases.
+  - **Gap (rv64, §5.1):** the same run with the composed rv64 kernel fails.
+    The kernel is entered, turns translation on and takes an illegal
+    instruction on `ssamoswap.d` in `tarwin_rv64_context_init`
+    (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:338`) with its
+    stage word at 1: QEMU 10.1's OpenSBI is v1.5.1, which has no FWFT
+    extension, so nothing can turn supervisor shadow stacks on, and the
+    trap goes to the vector `tarboot` left in `stvec`. `tarboot` admits
+    that machine because the processor has Zicfiss
+    (`RV64ProcessorAdmission.swift:190`); it does not check that the
+    firmware has enabled it for supervisor mode or offers FWFT to do so,
+    which section 5.1's "Zicfiss and Zicfilp in supervisor mode" needs.
+    The boot-test kernel does not use shadow stacks, so `boot.sh` and
+    `slots.sh` pass on rv64.
   - §6.7: no secondary processor is started
     (`kernelSecondaryBootstrap` halts, `ArchAarch64.swift:355`); the
     gap above stands.

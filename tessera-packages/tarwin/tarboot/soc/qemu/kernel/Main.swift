@@ -20,7 +20,8 @@ import TarwinBoot
 //   - the 512-bit entropy seed is present, the event log is present, and the
 //     boot set is still where the block says;
 //   - section 6.4: the event log records the SHA-256 of that boot set on
-//     PCR 8, then the boot configuration on PCR 9, each once;
+//     PCR 8, then the boot configuration on PCR 9, each once, and the TPM's
+//     PCR 8 and PCR 9 hold what that log replays to;
 //   - every other CPU is held off by PSCI, or stopped through SBI HSM.
 // then "BOOT-TEST PASS" or "BOOT-TEST FAIL", and powers the machine off.
 
@@ -123,6 +124,19 @@ func treeConsole(_ address: UInt64) -> Console {
 /// handoff): RSDP, XSDT, then the table with signature "SPCR" whose
 /// interface is a PL011 (3) or the SBSA generic UART (14) in memory space.
 func tableConsoleBase(rsdp: UInt64) -> UInt64? {
+  // "SPCR"
+  guard let table = firmwareTable(rsdp: rsdp, signature: 0x5243_5053, least: 52) else {
+    return nil
+  }
+  let interface = table.byteAt(36)
+  guard interface == 3 || interface == 14, table.byteAt(40) == 0 else { return nil }
+  let base = little(table, at: 44, bytes: 8)
+  return base == 0 ? nil : base
+}
+
+/// A table of the firmware's XSDT by its signature, with at least `least`
+/// bytes.
+func firmwareTable(rsdp: UInt64, signature: UInt64, least: UInt64) -> PhysicalBytes? {
   guard rsdp != 0 else { return nil }
   let root = PhysicalBytes(base: rsdp, count: 36)
   let xsdt = little(root, at: 24, bytes: 8)
@@ -135,15 +149,84 @@ func tableConsoleBase(rsdp: UInt64) -> UInt64? {
     let address = little(entries, at: offset, bytes: 8)
     offset += 8
     guard address != 0 else { continue }
-    let table = PhysicalBytes(base: address, count: 52)
-    guard little(table, at: 0, bytes: 4) == 0x5243_5053, little(table, at: 4, bytes: 4) >= 52
+    let header = PhysicalBytes(base: address, count: 8)
+    let bytes = little(header, at: 4, bytes: 4)
+    guard little(header, at: 0, bytes: 4) == signature, bytes >= least, bytes < 1 << 24
     else { continue }
-    let interface = table.byteAt(36)
-    guard interface == 3 || interface == 14, table.byteAt(40) == 0 else { return nil }
-    let base = little(table, at: 44, bytes: 8)
-    return base == 0 ? nil : base
+    return PhysicalBytes(base: address, count: bytes)
   }
   return nil
+}
+
+/// The TIS register window of the machine's TPM. A device tree names it at
+/// its root (the raw payload's handoff). Under ACPI the TPM2 table of a
+/// memory-mapped TIS device carries no address; the window is the first
+/// fixed 32-bit memory range of the device whose hardware ID is "MSFT0101"
+/// in the DSDT. The DSDT is searched for those bytes rather than interpreted:
+/// this is the test kernel of one machine, whose firmware describes the
+/// device with exactly that pair.
+func tpmWindowBase(deviceTree: UInt64, rsdp: UInt64) -> UInt64? {
+  if deviceTree != 0 {
+    let header = PhysicalBytes(base: deviceTree, count: 8)
+    let treeBytes =
+      UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
+      | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
+    return socDeviceWindow(
+      PhysicalBytes(base: deviceTree, count: treeBytes), compatible: "tcg,tpm-tis-mmio")?.base
+  }
+  // "FACP": the fixed table, whose 64-bit field names the DSDT.
+  guard let fixed = firmwareTable(rsdp: rsdp, signature: 0x5043_4146, least: 148) else {
+    return nil
+  }
+  let address = little(fixed, at: 140, bytes: 8)
+  guard address != 0 else { return nil }
+  let length = little(PhysicalBytes(base: address, count: 8), at: 4, bytes: 4)
+  guard length >= 36, length < 1 << 24 else { return nil }
+  let code = PhysicalBytes(base: address, count: length)
+  let name: StaticString = "MSFT0101"
+  var at: UInt64 = 36
+  while at + 8 <= length {
+    var named = true
+    for index in 0..<8 where code.byteAt(at + UInt64(index)) != name.utf8Start[index] {
+      named = false
+      break
+    }
+    if named {
+      // Memory32Fixed: tag 0x86, length 9, read-write flag, base, size.
+      var resource = at + 8
+      while resource + 12 <= length, resource < at + 256 {
+        if code.byteAt(resource) == 0x86, code.byteAt(resource + 1) == 9,
+          code.byteAt(resource + 2) == 0
+        {
+          let base = little(code, at: resource + 4, bytes: 4)
+          return base == 0 ? nil : base
+        }
+        resource += 1
+      }
+      return nil
+    }
+    at += 1
+  }
+  return nil
+}
+
+/// Section 6.4 on the machine: whether the TPM's SHA-256 PCR 8 and PCR 9
+/// hold exactly what the handed-off event log replays to from their reset
+/// value. The log alone says what tarboot meant to measure; this says the
+/// registers an attestation would quote agree with it.
+func registersHoldTheLog(_ log: UnsafeRawBufferPointer, tpm base: UInt64) -> Bool {
+  let reset = InlineArray<32, UInt8>(repeating: 0)
+  guard let archive = replayMeasuredPCR(log, index: 8, initial: reset),
+    let configuration = replayMeasuredPCR(log, index: 9, initial: reset)
+  else { return false }
+  var scratch = InlineArray<128, UInt8>(repeating: 0)
+  return withUnsafeMutableBytes(of: &scratch) { bytes in
+    guard
+      var port = TPMFIFO(
+        registers: TISWindow(base: base), scratch: bytes, pollLimit: 20_000_000)
+    else { return false }
+    return matchesFirmwarePCRs(&port, archive: archive, configuration: configuration)
+  }
 }
 
 @_cdecl("boottest_main")
@@ -226,6 +309,10 @@ public func bootTestMain(
       eventLogRecordsBootSet(
         bytes(info.logAddress, info.logSize), bootSet: bytes(info.bootSet, info.bootSetSize)),
       "the event log records this boot set on PCR 8 and the configuration on PCR 9")
+    let tpm = tpmWindowBase(deviceTree: claimed.deviceTree, rsdp: claimed.rsdp)
+    check(
+      tpm.map { registersHoldTheLog(bytes(info.logAddress, info.logSize), tpm: $0) } ?? false,
+      "the TPM's PCR 8 and PCR 9 hold what the event log replays to")
     console.text("  slot=")
     console.put(info.slot == 0 ? 0x41 : info.slot == 1 ? 0x42 : info.slot == 2 ? 0x52 : 0x3f)
     console.line("")

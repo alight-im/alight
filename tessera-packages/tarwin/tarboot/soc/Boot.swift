@@ -62,17 +62,6 @@ struct Arena {
   }
 }
 
-/// Locality 0 of a TCG TIS FIFO interface behind a memory-mapped window.
-struct TISWindow: TPMFIFORegisters {
-  let base: UInt64
-  mutating func access() -> UInt8 { mmioRead8(base) }
-  mutating func setAccess(_ value: UInt8) { mmioWrite8(base, value) }
-  mutating func status() -> UInt32 { mmioRead32(base + 0x18) }
-  mutating func setStatus(_ value: UInt8) { mmioWrite8(base + 0x18, value) }
-  mutating func receive() -> UInt8 { mmioRead8(base + 0x24) }
-  mutating func send(_ value: UInt8) { mmioWrite8(base + 0x24, value) }
-}
-
 typealias PayloadTPM = TPMFIFO<TISWindow>
 
 func physical(_ span: SoCMemorySpan) -> UnsafeRawBufferPointer {

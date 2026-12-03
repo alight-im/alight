@@ -12,35 +12,36 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   `Main.swift` (processor admission, the hold on the other processors, the
   restart and the kernel entry of that architecture). The aarch64 image is
   entered at EL2; the rv64 image in HS-mode by SBI firmware.
-- `Console.swift`, `Runtime.swift`: PL011 or 16550 console; the few C symbols
-  Embedded Swift expects.
+- `Console.swift`, `Runtime.swift`: PL011 or 16550 console and the TPM's
+  memory-mapped FIFO window; the few C symbols Embedded Swift expects.
 - `build.sh <aarch64|rv64> <output directory>`: builds `tarboot.img`, for
   strict alignment: with the MMU off an unaligned access faults (decision
   BO-063).
 - `qemu/run.sh`: boots the image on QEMU `virt` against swtpm (aarch64 at
   EL2; with `TARBOOT_ARCH=rv64` the rv64 image after QEMU's OpenSBI, QEMU
   10.1 or later), with `qemu/soc_chain.py` playing the SoC chain and the
-  factory (decisions BO-051, BO-053, BO-054, BO-068). `boot.sh` and
-  `slots.sh` follow `TARBOOT_ARCH`; `tarwin.sh` is aarch64 only.
+  factory (decisions BO-051, BO-053, BO-054, BO-068). `boot.sh`,
+  `slots.sh` and `tarwin.sh` follow `TARBOOT_ARCH`.
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the image to `qemu/kernel`, a test kernel
   that reports the state it was entered in (decision BO-061). Passes when two
   boots reach `BOOT-TEST PASS` at different placements. Needs an OpenSSL with
   ML-DSA (`OPENSSL`). The set carries a device-tree overlay
   (`qemu/overlay.py`); the test kernel requires the node it adds in the tree
-  it is handed (decision BO-070).
+  it is handed (decision BO-070). It also reads PCR 8 and PCR 9 from the TPM
+  and requires what the event log it was handed replays to (decision BO-075).
 
 - `qemu/slots.sh <work directory>`: section 6.5 on the machine. Boots sets
   for slot A, slot B and recovery through refusals and the restarts they
   cause (decision BO-062) and checks, per scenario, which set the kernel was
   entered from, the section 35 codes printed and the TPM's slot variable and
   anti-rollback counter afterwards.
-- `qemu/tarwin.sh <work directory> <directory holding tarwin-kernel-aarch64.elf>`:
+- `qemu/tarwin.sh <work directory> <directory holding tarwin-kernel-<arch>.elf>`:
   boots the composed Tarwin kernel (`tessera/build/tarwin-kernel`) as the
   kernel of a signed set and reads the stage it reached from its boot record
   with `qemu/kernel_stage.py`, through the QEMU monitor (decision BO-065).
-  Passes when two boots reach the established stage at different virtual
-  bases. Needs QEMU 10.1 or later (`QEMU`), which that kernel requires.
+  Passes when two boots reach the established stage or a later one at
+  different virtual bases. Needs QEMU 10.1 or later (`QEMU`), which that kernel requires.
 - `qemu/common.sh`, `qemu/tpm.sh`: what `boot.sh` and `slots.sh` share
   (building and signing the sets; reaching the TPM between runs).
 
