@@ -188,14 +188,25 @@ final class BlockVolumeTests: XCTestCase {
   }
 
   func testPowerCutAtEveryDeviceWriteRemountsTheLastAcknowledgedState() throws {
-    let whole = Drive(limits: Kernel.limits(), ram: Ram())
+    try powerCuts(Kernel.limits())
+  }
+
+  /// The same history on a device with forced unit access and discard: the
+  /// anchor is then one command, and nothing acknowledged depends on a
+  /// flush that follows it.
+  func testPowerCutWithForcedUnitAccessAnchorsRemountsTheLastAcknowledgedState() throws {
+    try powerCuts(Kernel.limits(fua: true, discard: true))
+  }
+
+  private func powerCuts(_ limits: BlockLimits) throws {
+    let whole = Drive(limits: limits, ram: Ram())
     let complete = script(Kernel(whole))
     XCTAssertTrue(complete.other)
     let writes = whole.deviceWrites
     XCTAssertGreaterThan(writes, 8)
 
     for cut in 0..<writes {
-      let drive = Drive(limits: Kernel.limits(), ram: Ram())
+      let drive = Drive(limits: limits, ram: Ram())
       drive.cutAtWrite = cut
       let kernel = Kernel(drive)
       let progress = script(kernel)
@@ -205,7 +216,7 @@ final class BlockVolumeTests: XCTestCase {
       XCTAssertTrue(kernel.cache.bytes.allSatisfy { $0 == 0 })
 
       // Reboot on what reached stable media.
-      let rebooted = Kernel(Drive(limits: Kernel.limits(), ram: Ram(), stable: drive.stable))
+      let rebooted = Kernel(Drive(limits: limits, ram: Ram(), stable: drive.stable))
       let media = try XCTUnwrap(rebooted.sealed())
       var volume = TrfsVolume(media: media, scratch: rebooted.scratch)!
       guard volume.mount() else {
@@ -233,6 +244,152 @@ final class BlockVolumeTests: XCTestCase {
         XCTAssertTrue(content == first || content == second, "cut \(cut) exposed mixed bytes")
       }
     }
+  }
+
+  /// Section 20.1: where the device has forced unit access, a publication's
+  /// anchor is one such write and no flush follows it; the sectors it names
+  /// are flushed first. The same history on a device without the command
+  /// ends in the same volume, with one more command per transaction.
+  func testAnAnchorIsOneForcedUnitAccessWriteWhereTheDeviceHasOne() throws {
+    func history(_ limits: BlockLimits) throws -> (Drive, TrfsSnapshot) {
+      let drive = Drive(limits: limits, ram: Ram())
+      let kernel = Kernel(drive)
+      let media = try XCTUnwrap(kernel.sealed())
+      XCTAssertTrue(kernel.provision(media))
+      var volume = TrfsVolume(media: media, scratch: kernel.scratch)!
+      XCTAssertTrue(volume.formatBlank())
+      drive.served.removeAll()
+      let id = try XCTUnwrap(volume.create(1, name: fileName, kind: .file))
+      XCTAssertTrue(first.withUnsafeBytes { volume.writePage(id, index: 0, bytes: $0) })
+      XCTAssertEqual(drive.violations, 0)
+      XCTAssertTrue(drive.grants.isEmpty)
+      return (drive, try XCTUnwrap(volume.snapshot))
+    }
+    let (forced, root) = try history(Kernel.limits(fua: true))
+    let (plain, same) = try history(Kernel.limits())
+    XCTAssertEqual(root.digest, same.digest)
+
+    let changes = forced.served.filter { $0.op != .read }
+    let anchors = changes.indices.filter { changes[$0].op == .fua }
+    XCTAssertEqual(anchors.count, 2)  // two transactions
+    let anchorEnd = Kernel.firstLBA + 16
+    for at in anchors {
+      XCTAssertLessThan(changes[at].lba, anchorEnd)
+      XCTAssertEqual(changes[at].blocks, 8)
+      // What the anchor names was flushed before it; nothing is flushed after.
+      XCTAssertEqual(changes[at - 1].op, .flush)
+      if at + 1 < changes.count { XCTAssertNotEqual(changes[at + 1].op, .flush) }
+    }
+    XCTAssertEqual(changes.last?.op, .fua)
+    // No anchor is written any other way, and the driver saw only ciphertext.
+    XCTAssertFalse(changes.contains { $0.op == .write && $0.lba < anchorEnd })
+    XCTAssertFalse(forced.seen.contains { contains($0, Data("TRFS".utf8)) })
+    // The device without the command is never sent it.
+    XCTAssertFalse(plain.served.contains { $0.op == .fua })
+    XCTAssertEqual(
+      plain.served.filter { $0.op != .read }.count, changes.count + anchors.count)
+
+    // What was acknowledged is on stable media with the cache lost.
+    let rebooted = Kernel(Drive(limits: Kernel.limits(fua: true), ram: Ram(), stable: forced.stable))
+    var volume = TrfsVolume(media: try XCTUnwrap(rebooted.sealed()), scratch: rebooted.scratch)!
+    XCTAssertTrue(volume.mount())
+    XCTAssertEqual(volume.snapshot?.digest, root.digest)
+  }
+
+  /// Section 20.1: the volume tells its device which sectors hold nothing —
+  /// everything past the anchors when it is formatted, and the swap extent
+  /// once per boot — as discards confined to the partition, and only when
+  /// the device has the command.
+  func testFormatAndTheSwapExtentTellTheDeviceWhatIsFree() throws {
+    let limits = Kernel.limits(fua: true, discard: true)
+    let drive = Drive(limits: limits, ram: Ram())
+    let outside = drive.stable
+    let kernel = Kernel(drive)
+    let media = try XCTUnwrap(kernel.sealed())
+    XCTAssertTrue(kernel.provision(media))
+    var volume = TrfsVolume(media: media, scratch: kernel.scratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let end = Kernel.firstLBA + (Kernel.lbaCount / 8) * 8
+    var discards = drive.served.filter { $0.op == .discard }
+    XCTAssertEqual(discards.count, 1)
+    XCTAssertEqual(discards[0].lba, Kernel.firstLBA + 16)
+    XCTAssertEqual(discards[0].lba + discards[0].blocks, end)
+    XCTAssertEqual(discards[0].payload.vectors, 0)
+    XCTAssertTrue(drive.grants.isEmpty)
+
+    let name = Array("swap".utf8)
+    let extent = try XCTUnwrap(
+      name.withUnsafeBytes { volume.openExtent(in: 1, nameBytes: $0, sectors: 6) })
+    let staging = kernel.ram.page()
+    let store = try XCTUnwrap(TrfsSwapStore(extent: extent, slotBytes: 4096, staging: staging))
+    let frame = Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 / 3 + 1) })
+    staging.copyBytes(from: frame)
+    XCTAssertTrue(store.commit(2, bytes: 4096, to: volume))
+    let id = try XCTUnwrap(volume.create(1, name: fileName, kind: .file))
+    XCTAssertTrue(first.withUnsafeBytes { volume.writePage(id, index: 0, bytes: $0) })
+    let root = try XCTUnwrap(volume.snapshot)
+
+    // The next boot: the extent is the same one, and the device is told.
+    drive.cache.removeAll()
+    var boot = TrfsVolume(media: media, scratch: kernel.scratch)!
+    XCTAssertTrue(boot.mount())
+    let again = try XCTUnwrap(
+      name.withUnsafeBytes { boot.openExtent(in: 1, nameBytes: $0, sectors: 6) })
+    XCTAssertEqual(again.first, extent.first)
+    let reopened = try XCTUnwrap(TrfsSwapStore(extent: again, slotBytes: 4096, staging: staging))
+    drive.served.removeAll()
+    XCTAssertTrue(reopened.discardAll(on: boot))
+    discards = drive.served.filter { $0.op == .discard }
+    XCTAssertEqual(drive.served.count, 1)
+    XCTAssertEqual(discards.first?.lba, Kernel.firstLBA + extent.first * 8)
+    XCTAssertEqual(discards.first?.blocks, extent.sectors * 8)
+    // The last boot's frame is gone from the device; the volume is whole.
+    XCTAssertTrue(reopened.load(2, into: staging, from: boot))
+    XCTAssertNotEqual(Data(staging), frame)
+    XCTAssertEqual(boot.readPage(id, index: 0, in: root, into: kernel.spare), 4096)
+    XCTAssertEqual(Data(kernel.spare), first)
+    staging.copyBytes(from: frame)
+    XCTAssertTrue(reopened.commit(2, bytes: 4096, to: boot))
+    XCTAssertTrue(reopened.load(2, into: staging, from: boot))
+    XCTAssertEqual(Data(staging), frame)
+    for lba in 0..<Int(limits.capacity)
+    where UInt64(lba) < Kernel.firstLBA || UInt64(lba) >= end {
+      XCTAssertEqual(drive.cache[UInt64(lba)] ?? drive.stable[lba], outside[lba])
+    }
+
+    // A mount that may not write describes the extent and does not discard
+    // it.
+    guard case .file(let swapFile) = boot.lookup(1, name: name, in: root) else {
+      return XCTFail("the swap file is gone")
+    }
+    drive.served.removeAll()
+    var pinned = TrfsVolume(media: media, scratch: kernel.scratch)!
+    XCTAssertTrue(pinned.mount(expected: root.digest))
+    guard case .extent(let seen) = pinned.extent(of: swapFile, in: root) else {
+      return XCTFail("the pinned root does not describe the extent")
+    }
+    XCTAssertEqual(seen.first, extent.first)
+    XCTAssertFalse(pinned.discardExtent(seen))
+    XCTAssertTrue(drive.served.filter { $0.op == .discard }.isEmpty)
+
+    // A failed discard changes nothing for the volume.
+    drive.discardFails = true
+    XCTAssertFalse(reopened.discardAll(on: boot))
+    XCTAssertNotNil(boot.create(1, name: Array("after".utf8), kind: .file))
+    XCTAssertFalse(kernel.channel.pointee.removed)
+
+    // A device without the command is never sent it, and formats as before.
+    let bare = Drive(limits: Kernel.limits(), ram: Ram())
+    let other = Kernel(bare)
+    let plain = try XCTUnwrap(other.sealed())
+    XCTAssertTrue(other.provision(plain))
+    var unaided = TrfsVolume(media: plain, scratch: other.scratch)!
+    XCTAssertTrue(unaided.formatBlank())
+    let swap = try XCTUnwrap(
+      name.withUnsafeBytes { unaided.openExtent(in: 1, nameBytes: $0, sectors: 6) })
+    XCTAssertFalse(unaided.discardExtent(swap))
+    XCTAssertFalse(bare.served.contains { $0.op == .discard || $0.op == .fua })
+    XCTAssertEqual(bare.violations, 0)
   }
 
   func testMediaErrorsRemovalAndUnflushableDevicesFailClosed() throws {

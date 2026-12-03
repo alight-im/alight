@@ -5,6 +5,23 @@ public protocol TrfsMedia {
   func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
   func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool
   func flush() -> Bool
+  /// Write one sector and return only once it, and nothing else, is known to
+  /// be on stable media: a forced-unit-access write where the device has
+  /// one, a write and a flush otherwise. The anchor of a publication is
+  /// written this way, after the flush of what it names.
+  func writeDurable(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool
+  /// Tell the device that `count` sectors from `first` hold nothing the
+  /// volume will read before it writes them again. Advisory: false means the
+  /// device was not told (it has no such command, or the command failed) and
+  /// changes nothing for the volume.
+  @discardableResult func discard(_ first: UInt64, count: UInt64) -> Bool
+}
+
+extension TrfsMedia {
+  public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    write(block, from: bytes) && flush()
+  }
+  @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool { false }
 }
 
 public struct TrfsDigest: Equatable {
@@ -191,11 +208,9 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     page.put(24, io.blocks)
     a.head.put(page, 32)
     TrfsSHA256.hash(.init(rebasing: p[..<4064])).put(page, 4064)
-    if !io.write(a.generation & 1, from: p) {
-      noteFailure(.media)
-      return false
-    }
-    if !io.flush() {
+    // One forced-unit-access write where the device has one; the sectors
+    // the anchor names were flushed before this.
+    if !io.writeDurable(a.generation & 1, from: p) {
       noteFailure(.media)
       return false
     }
@@ -208,6 +223,9 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     for slot in UInt64(0)...1 {
       guard io.read(slot, into: page), blank(0, 4096) else { return false }
     }
+    // Nothing beyond the anchors belongs to the new volume. Told before the
+    // anchor is written, so a crash in between leaves a blank volume.
+    io.discard(2, count: io.blocks - 2)
     let a = TrfsAnchor(generation: 1, tail: 2, head: .empty)
     guard publish(a) else { return false }
     incarnation += 1
@@ -1574,6 +1592,14 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   {
     guard let block = extentSector(e, sector, bytes.count) else { return false }
     return io.write(block, from: bytes)
+  }
+  /// Tell the device that an extent holds nothing: what an earlier boot left
+  /// in it means nothing to this one. The caller states that no sector of
+  /// the extent written under this mount is still needed; the swap store
+  /// calls this once, before its first frame. Advisory, like the media's.
+  @discardableResult public func discardExtent(_ e: TrfsExtent) -> Bool {
+    guard extentSector(e, 0, 4096) != nil else { return false }
+    return io.discard(e.first, count: e.sectors)
   }
   /// The extent of the file `name` in `directory`, at least `sectors` long,
   /// for the mount in progress. An existing extent that is long enough is
