@@ -345,6 +345,19 @@ the code it would run on hardware in its host tests:
   and `nextPending` are the kernel's for its emulated controller and for
   saving a guest. A unit without direct injection has list registers
   only.
+- Serial port (sections 4, 6 and 28.5, `SerialPort.swift`): a 16550A
+  behind eight byte-wide registers, mapped with `mapDeviceMemory` like any
+  device: the UART behind a debug image's early console and behind the
+  kernel debugger's serial line. `HostedSerialPort` has the divisor
+  latch, both FIFOs with the receive trigger levels, the line and modem
+  status, loopback and the scratch register, and drives a wired line as a
+  level for received data, the character timeout, an emptied transmitter
+  and a receive overrun, in the order the part reports them. The test is
+  the far end of the wire: `receive` sends the kernel bytes,
+  `takeTransmitted` takes what the kernel sent. Made with a
+  `wireCapacity` the far end paces the transmitter, so a driver that does
+  not wait for the transmitter loses bytes (`droppedTransmitCount`) as it
+  does on hardware.
 - Heterogeneous cores (section 5.1, `ProcessorUnits.swift`):
   `installProcessorUnits` says which lazy vector units offline CPUs have
   and how long their vectors are. A CPU reads only its own
