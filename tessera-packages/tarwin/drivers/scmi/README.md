@@ -33,7 +33,11 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   associations, which may come in several answers) is asked when first
   wanted and kept; pin-group membership is inverted once for per-pin
   answers, and a state's firmware handle is indexed rather than found by
-  scanning the states. Ownership is requested pin by pin even for a state
+  scanning the states. Device-tree pin states name pins, groups and
+  functions by string while the protocol numbers them and has no reverse
+  lookup, so each resource kind a state uses is enumerated once at startup
+  and indexed by name; later states and operations never scan it.
+  Ownership is requested pin by pin even for a state
   made of groups, so replacing a state can carry a pin across the boundary
   between one state that names a group and another that names the pin
   directly without dropping it.
@@ -46,7 +50,13 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   suspended (the platform keeps what it was asked) and ends the families
   on stop and removal. `SCMIEnvironment` is what it needs from the
   driver's process: the area, the doorbell (`SCMIDoorbell`: a mailbox, or
-  a call into firmware), the interrupt and time.
+  a call into firmware), the interrupt, time and the interface's
+  pin-control state description. `scmiPinControlDescription(deviceTree:path:)`
+  reads the `protocol@19` node's direct `-pins` children out of a flattened
+  device tree, including their phandles, string pin/group/function names
+  and the generic bias, Schmitt, drive-strength, slew-rate and low-power
+  configuration the family can represent. Electrical evidence the family
+  cannot represent is refused rather than silently dropped.
 - `SCMISimulation` is a model of a platform at the level of the channel:
   the area, the doorbell, the interrupt, time, and a platform with
   resources behind them, with faults to inject (busy, silent, late,
@@ -58,9 +68,10 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
 
 `tests/SCMITests` runs the driver on the model: `FamilyTests` the five
 families, with a seeded run of every operation checked against what the
-test keeps; `DriverTests` the lifecycle and the channel against a platform
-that misbehaves; `ScaleTests` what each operation costs the platform, the
-same with 2 and with 60,000 resources of each kind, pin-control operations
+test keeps; `DescriptionTests` the flattened-device-tree pin states;
+`DriverTests` the lifecycle and the channel against a platform that
+misbehaves; `ScaleTests` what each operation costs the platform, the same
+with 2 and with 60,000 resources of each kind, pin-control operations
 included (counts asserted, times printed).
 
     swift test --filter SCMITests
@@ -76,9 +87,7 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 - The other protocols (performance, sensors, system power and powercap),
   other transports (virtio, OP-TEE, ACPI PCC), per-protocol channels, and a
   clock's parents and duty cycle.
-- A conformer of `SCMIEnvironment`, the device-tree parsing that turns
-  `protocol@19` state nodes into `SCMIPinControlDescription`, and the
-  manager code that maps a device's `clocks`, `resets`, `power-domains`,
-  `pinctrl-N` and supply properties onto these families: the driver
-  runtime does not exist yet.
+- A conformer of `SCMIEnvironment`, and the manager code that maps a
+  device's `clocks`, `resets`, `power-domains`, `pinctrl-N` and supply
+  properties onto these families: the driver runtime does not exist yet.
 - Real hardware: nothing has run against a real SCMI platform.
