@@ -1,5 +1,6 @@
 import KCore
 import TarwinDevice
+import TarwinFirmware
 import XCTest
 
 private struct InterruptBlob: ByteSource {

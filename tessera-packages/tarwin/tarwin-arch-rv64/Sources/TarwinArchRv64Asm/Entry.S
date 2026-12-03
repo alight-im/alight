@@ -982,18 +982,149 @@ tarwin_rv64_populate_user_copy_faults:
     ret
 
 /* Translation and ordering primitives. */
+/* The fences select "every address" and "every address space" by naming
+   register x0, not by a register that holds zero: `sfence.vma a0, a1` with
+   a0 = 0 fences only the page at address zero, and with any rs2 register
+   it leaves global translations alone. Each routine therefore branches to
+   the instruction form its operands mean.
+
+   sfence_vma(va, asid, every_asid): va = 0 is every address; a nonzero
+   every_asid ignores asid and also removes global translations. */
 .globl tarwin_rv64_sfence_vma
 tarwin_rv64_sfence_vma:
+    bnez a2, 2f
+    beqz a0, 1f
     sfence.vma a0, a1
     ret
+1:  sfence.vma zero, a1
+    ret
+2:  beqz a0, 3f
+    sfence.vma a0, zero
+    ret
+3:  sfence.vma zero, zero
+    ret
+/* sinval_vma(va, asid, every_asid): one leaf translation at a nonzero va.
+   Svinval orders nothing by itself; SFENCE.W.INVAL before and
+   SFENCE.INVAL.IR after are what make earlier stores visible to the
+   invalidation and the invalidation visible to later instructions. */
 .globl tarwin_rv64_sinval_vma
 tarwin_rv64_sinval_vma:
+    sfence.w.inval
+    bnez a2, 1f
     sinval.vma a0, a1
+    j 2f
+1:  sinval.vma a0, zero
+2:  sfence.inval.ir
     ret
+/* hfence_gvma(gpa >> 2, vmid): a zero first operand is every guest
+   physical address of the VMID. */
 .globl tarwin_rv64_hfence_gvma
 tarwin_rv64_hfence_gvma:
+    beqz a0, 1f
     hfence.gvma a0, a1
     ret
+1:  hfence.gvma zero, a1
+    ret
+.globl tarwin_rv64_read_satp
+tarwin_rv64_read_satp:
+    csrr a0, satp
+    ret
+
+/* uint64_t tarwin_rv64_enter_translation(transition_satp, continuation,
+ *                                         stack_top, argument)
+ *
+ * Move the boot hart from satp = 0 (section 6.6) to the kernel's own
+ * tables. `transition_satp` names a root that maps this routine's pages at
+ * the physical addresses they run at now and holds the kernel half, so the
+ * instructions after the satp write are fetched at the same addresses
+ * through the new root. The routine then moves to `stack_top` and jumps to
+ * `continuation`, which begins with a landing pad, with `argument` in a0
+ * and ra and fp zero: the continuation never returns.
+ *
+ * Nothing is changed and 0 is returned when interrupts are enabled, satp
+ * is not zero, the mode is neither Sv48 nor Sv57, the continuation or the
+ * stack is not in the upper half, the stack is not 16-byte aligned, or the
+ * hart does not take the value (a mode it lacks leaves satp unchanged). It
+ * does not return otherwise.
+ */
+.balign 16
+.globl tarwin_rv64_enter_translation
+.type tarwin_rv64_enter_translation,@function
+tarwin_rv64_enter_translation:
+    lpad 0
+    csrr t0, sstatus
+    andi t0, t0, 2                /* SIE */
+    bnez t0, 9f
+    csrr t0, satp
+    bnez t0, 9f
+    srli t0, a0, 60
+    addi t0, t0, -9               /* 0 is Sv48, 1 is Sv57 */
+    sltiu t0, t0, 2
+    beqz t0, 9f
+    bgez a1, 9f
+    bgez a2, 9f
+    andi t0, a2, 15
+    bnez t0, 9f
+    csrw satp, a0
+    csrr t0, satp
+    bne t0, a0, 8f
+    sfence.vma zero, zero
+    mv sp, a2
+    mv a0, a3
+    mv ra, zero
+    mv fp, zero
+    jr a1
+8:  csrw satp, zero
+9:  mv a0, zero
+    ret
+.globl tarwin_rv64_enter_translation_end
+tarwin_rv64_enter_translation_end:
+.size tarwin_rv64_enter_translation, . - tarwin_rv64_enter_translation
+
+/* The addresses the routine occupies, as the hart executing this sees
+   them: physical before translation is on. */
+.globl tarwin_rv64_enter_translation_start_address
+tarwin_rv64_enter_translation_start_address:
+    lla a0, tarwin_rv64_enter_translation
+    ret
+.globl tarwin_rv64_enter_translation_end_address
+tarwin_rv64_enter_translation_end_address:
+    lla a0, tarwin_rv64_enter_translation_end
+    ret
+
+/* uint64_t tarwin_rv64_retire_transition_root(kernel_satp, transition_satp)
+ *
+ * Replace the transition root with the kernel root, which has no identity
+ * mapping, and remove every cached translation. Returns 1 when done. 0,
+ * with nothing changed, unless satp is `transition_satp`, the kernel value
+ * differs from it and selects the same mode, and this code, the stack, the
+ * return address and the trap vector are all in the upper half: nothing the
+ * hart needs next may be reached through the identity mapping.
+ */
+.balign 16
+.globl tarwin_rv64_retire_transition_root
+.type tarwin_rv64_retire_transition_root,@function
+tarwin_rv64_retire_transition_root:
+    lpad 0
+    csrr t0, satp
+    bne t0, a1, 9f
+    beq a0, a1, 9f
+    xor t0, a0, a1
+    srli t0, t0, 60
+    bnez t0, 9f
+    auipc t0, 0
+    bgez t0, 9f
+    bgez sp, 9f
+    bgez ra, 9f
+    csrr t0, stvec
+    bgez t0, 9f
+    csrw satp, a0
+    sfence.vma zero, zero
+    li a0, 1
+    ret
+9:  mv a0, zero
+    ret
+.size tarwin_rv64_retire_transition_root, . - tarwin_rv64_retire_transition_root
 /* SATP replacement is exactly the CSR write. ASID-aware root switches must
    not pay a whole-context TLB flush: the memory composition performs
    SFENCE.VMA only when it reuses an ASID, changes translation mode, or

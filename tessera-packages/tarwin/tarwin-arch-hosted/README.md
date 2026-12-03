@@ -69,16 +69,25 @@ the code it would run on hardware in its host tests:
   `KernelRwLockBackend`), so kcore's locks work unchanged.
 - `HostedKernelStack` (guard page below, measured depth) and
   `HostedMachineContext` with `switchContext(to:)` (section 8.3).
+- `HostedSchedulerMachine`: the scheduler's machine boundary (sections
+  11.3 and 12.10). Each thread has a frame with its floating-point and
+  vector registers, saved eagerly at every switch; SVE, SME and AMX state
+  is lazy per thread (`useExtendedUnit` traps once, the switch mask follows
+  the thread across CPUs); kernel floating-point brackets nest in per-CPU
+  frames; accounting runs are charged in counter ticks. A thread may
+  continue on a `HostedMachineContext` of its own: `restore` selects it and
+  `completeSwitch()` changes the stack once the scheduler is done.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; memory tagging and shadow stacks are not offered.
 
-Higher layers' boundaries (`SchedulerCounterSource`, `UserCopyPrimitive`)
-are matched member for member without importing them, so the conformance
-is an empty extension in the higher package. Choices the specification
-leaves open are rows `AH-001` onward in `../docs/decisions.md`.
+Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
+`UserCopyPrimitive`) are matched member for member without importing them,
+so the conformance is an empty extension in the higher package. Choices
+the specification leaves open are rows `AH-001` onward in
+`../docs/decisions.md`.
 
 Tests and benchmarks: `swift test --filter TarwinArchHostedMachineTests`
 (`HostedMachineBenchmarks` prints the cost of each operation at a small

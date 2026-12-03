@@ -206,6 +206,53 @@ def provision(path, active):
     tpm.command(0x8001, 0x145, struct.pack(">H", 0))  # orderly shutdown
 
 
+def offline(path):
+    tpm = TPM(path)
+    tpm.command(0x8001, 0x144, struct.pack(">H", 0), accept=(0, 0x100))
+    return tpm
+
+
+def read_index(tpm, index, size):
+    reply = tpm.command(0x8002, 0x14E, struct.pack(">II", index, index) + PASSWORD
+                        + struct.pack(">HH", size, 0))
+    return reply[16:16 + size]
+
+
+def state(path):
+    """Print the protected slot variable and the anti-rollback counter."""
+    tpm = offline(path)
+    slot = read_index(tpm, SLOT_INDEX, 16)
+    floor = struct.unpack(">Q", read_index(tpm, FLOOR_INDEX, 8))[0]
+    tpm.command(0x8001, 0x145, struct.pack(">H", 0))
+    if slot[:5] != b"TSLT\x01" or struct.unpack("<I", slot[12:])[0] != zlib.crc32(slot[:12]):
+        sys.exit("soc_chain.py: the slot variable is malformed")
+    print("active=%s a=%d%s b=%d%s recovery=%d floor=%d" % (
+        "AB"[slot[5]], slot[6], "+" if slot[7] else "-", slot[8], "+" if slot[9] else "-",
+        slot[10], floor))
+
+
+def update(path, changes):
+    """Rewrite fields of the slot variable, as the running system would:
+    active=a|b, a=<tries>+|- and b=<tries>+|- (+ is confirmed), recovery=0|1."""
+    tpm = offline(path)
+    slot = bytearray(read_index(tpm, SLOT_INDEX, 16)[:12])
+    for change in changes:
+        name, value = change.split("=")
+        if name == "active":
+            slot[5] = "ab".index(value)
+        elif name in ("a", "b"):
+            at = 6 if name == "a" else 8
+            slot[at], slot[at + 1] = int(value[:-1]), "-+".index(value[-1])
+        elif name == "recovery":
+            slot[10] = int(value)
+        else:
+            sys.exit("soc_chain.py: unknown slot field " + name)
+    slot += struct.pack("<I", zlib.crc32(slot))
+    tpm.command(0x8002, 0x137, struct.pack(">II", SLOT_INDEX, SLOT_INDEX) + PASSWORD
+                + struct.pack(">H", 16) + bytes(slot) + struct.pack(">H", 0))
+    tpm.command(0x8001, 0x145, struct.pack(">H", 0))
+
+
 # ---- trust material --------------------------------------------------------
 
 def root(signature, destination):
@@ -231,6 +278,10 @@ if __name__ == "__main__":
     command, arguments = sys.argv[1], sys.argv[2:]
     if command == "provision":
         provision(*arguments)
+    elif command == "state":
+        state(*arguments)
+    elif command == "update":
+        update(arguments[0], arguments[1:])
     elif command == "root":
         root(*arguments)
     elif command == "revocations":

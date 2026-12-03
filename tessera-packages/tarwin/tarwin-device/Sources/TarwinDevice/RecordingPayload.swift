@@ -44,7 +44,8 @@ public enum DeviceRecordingPayload: Equatable, Sendable {
     }
   }
 
-  var wellFormed: Bool {
+  /// The payload has a shape a recorder could have produced.
+  public var wellFormed: Bool {
     func mmio(_ address: UInt64, _ width: UInt8, _ value: UInt64) -> Bool {
       guard width == 1 || width == 2 || width == 4 || width == 8 else { return false }
       let bits = UInt64(width) * 8

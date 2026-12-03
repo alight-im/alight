@@ -212,7 +212,10 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// `eventLogPages` is installation policy: capture either covers the complete
   /// pre-exit log plus final-events suffix or the boot fails; no truncated log
   /// is published. `processorHold` is invoked only after successful firmware
-  /// exit and must sample the live machine at that point. `enterKernel` is the
+  /// exit and must sample the live machine at that point. `refusedBootSet`
+  /// is told how a refused boot set was charged to its slot
+  /// (`chargeRefusedBootSet`) while boot services still run; on `.restart`
+  /// the application resets the machine so selection runs again. `enterKernel` is the
   /// narrow nonreturning architecture boundary, normally one of
   /// `transferAArch64MeasuredKernel`, `transferX64MeasuredKernel` or
   /// `transferRV64MeasuredKernel` with fresh live entry evidence.
@@ -251,6 +254,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     trustedFeatures: UnsafeRawBufferPointer,
     processVScale: UInt8?,
     kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
+    refusedBootSet: (RefusedBootSetCharge) -> Void,
     processorHold: () -> SecondaryProcessorHold?,
     enterKernel: (PreparedMeasuredKernelHandoff) -> Bool
   ) -> UEFIMeasuredKernelBoot {
@@ -300,7 +304,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
         handleScratch: handleScratch),
       let archiveBase = bootPair.archiveContents.baseAddress,
       bootPair.signatureContents.baseAddress != nil
-    else { return .bootObjectUnavailable }
+    else {
+      // A slot whose boot set cannot be read is charged like one whose set
+      // was refused (decision BO-062).
+      refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
+      return .bootObjectUnavailable
+    }
     let archive = UnsafeRawBufferPointer(start: archiveBase, count: bootPair.archiveBytes)
     let signature = bootPair.signatureContents
 
@@ -372,6 +381,15 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       // TARWIN-B0001/B0002: the set is rejected with nothing measured,
       // installed or entered, and the console names why.
       if let rejection = bootDiagnostic(for: preparation) { firmware.report(rejection) }
+      // Decision BO-062: a set refused for what it holds is charged to its
+      // slot, and the caller restarts the machine when that leaves another
+      // selection to make. Boot services are still running here.
+      switch preparation {
+      case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused,
+        .kernelGeometryRefused:
+        refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
+      default: break
+      }
       return uefiPreparationFailure(preparation)
     }
     guard let kernelReservation = ownedKernel else { return .kernelReservationUnavailable }

@@ -84,6 +84,13 @@ public final class TvmmNativeMachine {
         cpu.poweredOn = { [unowned self] in
           if poweredOffSleepers > 0 { lane.wakeAll() }
         }
+        // An x64 CPU of the boot set other than the first is present and
+        // waits in the kernel for the guest's startup message.
+        if topology.architecture == .x64, index != 0, index < topology.bootCount,
+          !cpu.awaitStartup()
+        {
+          return .failure(.badState)
+        }
         if let runtime, index >= topology.bootCount,
           !runtime.installCpu(index: index, backend: cpu)
         {

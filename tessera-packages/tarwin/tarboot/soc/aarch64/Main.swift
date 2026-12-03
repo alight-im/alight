@@ -77,6 +77,7 @@ func physical(_ span: SoCMemorySpan) -> UnsafeRawBufferPointer {
 func halt(_ console: Console, _ reason: StaticString) -> Never {
   console.text("tarboot: ")
   console.line(reason)
+  console.line("tarboot: stopped")
   stopProcessor()
 }
 
@@ -117,32 +118,58 @@ func sameSignerClass(_ a: BootSignerClass, _ b: BootSignerClass) -> Bool {
   }
 }
 
+/// A boot set refused after selection ends this attempt (decision BO-062):
+/// the slot is charged in protected state and the machine restarts, so
+/// selection counts the slot down and then leaves it. When nothing else can
+/// be selected the processor stops.
+func rejectBootSet<S: ProtectedSlotStore>(
+  _ console: Console, _ reason: StaticString, _ store: inout S,
+  _ selection: ProtectedBootSelection
+) -> Never {
+  console.text("tarboot: ")
+  console.line(reason)
+  guard chargeRefusedBootSet(&store, selection: selection) == .restart else {
+    halt(console, "no other boot set can be selected")
+  }
+  console.line("tarboot: restarting to select again")
+  _ = secureMonitorCall(0x8400_0009, 0, 0, 0)  // PSCI SYSTEM_RESET
+  stopProcessor()
+}
+
 /// Print why no kernel was entered, with the section 35 code where one is
 /// defined (B0001 invalid signature, B0002 below the rollback floor).
-func refusePreparation(_ console: Console, _ result: borrowing SoCKernelBootPreparation) -> Never {
+func refusePreparation<S: ProtectedSlotStore>(
+  _ console: Console, _ result: borrowing SoCKernelBootPreparation, _ store: inout S,
+  _ selection: ProtectedBootSelection
+) -> Never {
   switch result {
   case .authenticationRefused(let refusal):
     switch refusal {
     case .archiveSignatureInvalid:
       console.diagnostic(.bootSetSignatureInvalid)
-      halt(console, "the boot set signature is invalid")
-    case .missing: halt(console, "the signed boot set lacks a mandatory member")
-    case .digestInvalid: halt(console, "a boot set member does not match its digest")
+      rejectBootSet(console, "the boot set signature is invalid", &store, selection)
+    case .missing:
+      rejectBootSet(console, "the signed boot set lacks a mandatory member", &store, selection)
+    case .digestInvalid:
+      rejectBootSet(console, "a boot set member does not match its digest", &store, selection)
     case .invalidDriverPolicy: halt(console, "no boot driver policy for this storage")
-    default: halt(console, "the signed boot set is malformed")
+    default: rejectBootSet(console, "the signed boot set is malformed", &store, selection)
     }
   case .rollback:
     console.diagnostic(.bootSetBelowRollbackFloor)
-    halt(console, "the boot set is below the anti-rollback version")
+    rejectBootSet(console, "the boot set is below the anti-rollback version", &store, selection)
   case .invalidMemoryLayout: halt(console, "the memory layout is unusable")
   case .processorHoldUnavailable: halt(console, "secondary CPUs are not held")
   case .selectionUnavailable: halt(console, "slot selection is unavailable")
-  case .slotMismatch: halt(console, "the boot set is signed for another slot")
+  case .slotMismatch:
+    rejectBootSet(console, "the boot set is signed for another slot", &store, selection)
   case .securityFloorUnavailable: halt(console, "the anti-rollback counter is unreadable")
   case .securityFloorAdvanceFailed: halt(console, "the anti-rollback counter did not advance")
-  case .nativeImageRefused: halt(console, "a boot set image was refused")
+  case .nativeImageRefused:
+    rejectBootSet(console, "a boot set image was refused", &store, selection)
   case .measurementFailed: halt(console, "measured boot failed")
-  case .kernelGeometryRefused: halt(console, "the kernel image geometry was refused")
+  case .kernelGeometryRefused:
+    rejectBootSet(console, "the kernel image geometry was refused", &store, selection)
   case .kernelPlacementUnavailable: halt(console, "no memory for the kernel")
   default: halt(console, "the kernel could not be prepared")
   }
@@ -252,7 +279,7 @@ public func payloadMain(
     console.diagnostic(fallback)
   }
   guard let object = socBootObject(objects, for: selection) else {
-    halt(console, "no boot set for the selected slot")
+    rejectBootSet(console, "no boot set for the selected slot", &store, selection)
   }
   let archive = physical(object.archive)
   let signature = physical(object.signature)
@@ -440,7 +467,7 @@ public func payloadMain(
     })
 
   guard case .prepared(let boot) = preparation else {
-    refusePreparation(console, preparation)
+    refusePreparation(console, preparation, &store, selection)
   }
   // Nothing after tarboot may advance the counter or redefine the indices.
   guard lockSoCPlatformHierarchy(&tpm.pointee) else {

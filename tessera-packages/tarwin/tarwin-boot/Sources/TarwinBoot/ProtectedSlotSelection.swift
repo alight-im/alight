@@ -82,6 +82,45 @@ public func selectProtectedBootSlot<S: ProtectedSlotStore>(
   return .slot(slot)
 }
 
+/// What tarboot does after the boot set of a completed selection was refused.
+public enum RefusedBootSetCharge: Equatable, Sendable {
+  /// The refusal is paid for in protected state: restart the machine so
+  /// selection runs again. It will count the slot down, leave it for the
+  /// other slot, or reach recovery; it cannot select the same state forever.
+  case restart
+  /// Nothing else can be selected (recovery itself was refused) or protected
+  /// state is uncertain: stop. Restarting would repeat this boot unchanged.
+  case stop
+}
+
+/// Charge the selected slot for a boot set that was refused after selection
+/// (invalid signature, incomplete or damaged members, below the rollback
+/// floor, signed for another slot, an inadmissible native image).
+///
+/// An unconfirmed slot paid when it was selected: its try is already spent
+/// and is never restored. A confirmed slot is selected without spending
+/// anything, so a refusal would otherwise repeat on every boot; it loses its
+/// confirmation here and keeps two tries, exactly the state of a new slot
+/// after its first failed attempt. If the refusal was transient the slot
+/// boots and is confirmed again; if not, the tries run out and the other
+/// slot or recovery is selected. The caller holds the store exclusively and
+/// passes the selection `selectProtectedBootSlot` returned in this boot.
+public func chargeRefusedBootSet<S: ProtectedSlotStore>(
+  _ store: inout S, selection: ProtectedBootSelection
+) -> RefusedBootSetCharge {
+  guard case .slot(let slot) = selection, let current = store.read(),
+    current.active == slot.rawValue, current.a.tries <= 3, current.b.tries <= 3
+  else { return .stop }
+  let state = slot == .a ? current.a : current.b
+  guard state.confirmed else { return .restart }
+  var next = current
+  let charged = SlotState(tries: 2, confirmed: false)
+  if slot == .a { next.a = charged } else { next.b = charged }
+  _ = store.write(next)
+  guard store.read() == next else { return .stop }
+  return .restart
+}
+
 /// Result of recording a persistent recovery boot request.
 public enum ProtectedRecoveryRequest: Equatable, Sendable {
   /// The next boot that reads this protected state must select recovery.

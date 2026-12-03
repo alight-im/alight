@@ -4,10 +4,22 @@
 #
 #   run.sh <BOOT.TIR> <BOOT.SIG> <trusted UTC seconds> <work directory> [<seconds>]
 #
-# Prints the serial console. Needs qemu-system-aarch64 (8.2 or later; QEMU
-# names another binary), swtpm and python3 on PATH, and the Embedded Swift
-# toolchain build.sh uses. TARBOOT_PREBUILT=1 uses the payload already built
-# in <work directory>/build instead of building it.
+# The set given is slot A's. TARBOOT_SET_B and TARBOOT_SIG_B name slot B's
+# archive and signature, TARBOOT_SET_RECOVERY and TARBOOT_SIG_RECOVERY the
+# recovery set's; a slot without a set has none on the machine. The enrolled
+# root is the one that anchors slot A's signature.
+#
+# Each run manufactures a new TPM with slot A active, unless TARBOOT_TPM=keep
+# continues with the TPM the last run left in <work directory> (its slot
+# variable and anti-rollback counter; `soc_chain.py state` and `update` read
+# and change them between runs through tpm_offline in common.sh).
+#
+# The machine runs, across any restarts tarboot asks for, until the kernel
+# powers it off, tarboot stops, or <seconds> pass. Prints the serial console.
+# Needs qemu-system-aarch64 (8.2 or later; QEMU names another binary), swtpm
+# and python3 on PATH, and the Embedded Swift toolchain build.sh uses.
+# TARBOOT_PREBUILT=1 uses the payload already built in <work directory>/build
+# instead of building it.
 set -eu
 archive=${1:?usage: run.sh <BOOT.TIR> <BOOT.SIG> <trusted UTC seconds> <work directory> [<seconds>]}
 signature=${2:?}
@@ -17,17 +29,14 @@ seconds=${5:-120}
 here=$(cd "$(dirname "$0")" && pwd)
 qemu=${QEMU:-qemu-system-aarch64}
 chain="python3 $here/soc_chain.py"
-mkdir -p "$work/tpm"
+. "$here/tpm.sh"
 [ "${TARBOOT_PREBUILT:-}" = 1 ] || "$here/../build.sh" aarch64 "$work/build"
 
 # Factory: a TPM with Tarwin's two NV indices, slot A active.
-rm -rf "$work/tpm" && mkdir -p "$work/tpm"
-swtpm socket --tpm2 --tpmstate dir="$work/tpm" --server type=unixio,path="$work/tpm.data" \
-  --flags not-need-init --daemon --pid file="$work/tpm.pid"
-while [ ! -S "$work/tpm.data" ]; do sleep 0.1; done
-$chain provision "$work/tpm.data" a
-kill "$(cat "$work/tpm.pid")" 2>/dev/null || true
-while kill -0 "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null; do sleep 0.1; done
+if [ "${TARBOOT_TPM:-}" != keep ]; then
+  rm -rf "$work/tpm" && mkdir -p "$work/tpm"
+  tpm_offline "$work" provision a
+fi
 # swtpm serves one QEMU process and exits with it.
 serve_tpm() {
   rm -f "$work/tpm.ctrl"
@@ -37,18 +46,31 @@ serve_tpm() {
 }
 trap 'kill "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 
-# Chain: boot set A, its signature, the enrolled release root and the
+# Chain: the boot sets, their signatures, the enrolled release root and the
 # revocation list in memory, all described in /chosen.
 $chain root "$signature" "$work/root.der"
 $chain revocations 26 11 1 "$work/revocations"
 size() { wc -c < "$1" | tr -d ' '; }
-set_base=0x60000000 signature_base=0x62000000 root_base=0x62100000 revocations_base=0x62101000
+root_base=0x62100000 revocations_base=0x62101000
+sets= loads=
+place() { # property, archive, signature, archive address, signature address
+  sets="$sets tarwin,$1=u64:$4,$(size "$2"),$5,$(size "$3")"
+  loads="$loads -device loader,file=$2,addr=$4,force-raw=on
+    -device loader,file=$3,addr=$5,force-raw=on"
+}
+place boot-set-a "$archive" "$signature" 0x60000000 0x62000000
+[ -z "${TARBOOT_SET_B:-}" ] ||
+  place boot-set-b "$TARBOOT_SET_B" "${TARBOOT_SIG_B:?}" 0x64000000 0x66000000
+[ -z "${TARBOOT_SET_RECOVERY:-}" ] ||
+  place boot-set-recovery "$TARBOOT_SET_RECOVERY" "${TARBOOT_SIG_RECOVERY:?}" \
+    0x68000000 0x6a000000
 machine="-machine virt,virtualization=on,gic-version=3,iommu=smmuv3 -cpu max -smp 2 -m 8G -display none
   -chardev socket,id=tpm,path=$work/tpm.ctrl -tpmdev emulator,id=tpm0,chardev=tpm
   -device tpm-tis-device,tpmdev=tpm0"
 serve_tpm
 # shellcheck disable=SC2086
 "$qemu" $machine -machine dumpdtb="$work/virt.dtb" >/dev/null 2>&1
+# shellcheck disable=SC2086
 $chain tree "$work/virt.dtb" "$work/soc.dtb" \
   tarwin,verified-boot=flag tarwin,iommu-covers-all=flag \
   tarwin,devicetree-specification=cells:0,4 \
@@ -56,15 +78,25 @@ $chain tree "$work/virt.dtb" "$work/soc.dtb" \
   tarwin,utc=u64:"$utc" \
   tarwin,release-root=u64:$root_base,"$(size "$work/root.der")" \
   tarwin,revocations=u64:$revocations_base,"$(size "$work/revocations")" \
-  tarwin,boot-set-a=u64:$set_base,"$(size "$archive")",$signature_base,"$(size "$signature")"
+  $sets
 serve_tpm
-rm -f "$work/console"
+rm -f "$work/console" && : > "$work/console"
 # shellcheck disable=SC2086
-timeout "$seconds" "$qemu" $machine -serial file:"$work/console" \
-  -kernel "$work/build/tarboot.img" -dtb "$work/soc.dtb" \
-  -device loader,file="$archive",addr=$set_base,force-raw=on \
-  -device loader,file="$signature",addr=$signature_base,force-raw=on \
+"$qemu" $machine -serial file:"$work/console" \
+  -kernel "$work/build/tarboot.img" -dtb "$work/soc.dtb" $loads \
   -device loader,file="$work/root.der",addr=$root_base,force-raw=on \
   -device loader,file="$work/revocations",addr=$revocations_base,force-raw=on \
-  >"$work/qemu.log" 2>&1 || true
+  >"$work/qemu.log" 2>&1 &
+machine_pid=$!
+# The kernel powers the machine off; a stopped tarboot leaves it idle.
+waited=0
+while kill -0 $machine_pid 2>/dev/null && [ $waited -lt "$seconds" ] &&
+  ! grep -q '^tarboot: stopped' "$work/console"; do
+  sleep 1
+  waited=$((waited + 1))
+done
+kill $machine_pid 2>/dev/null || true
+wait $machine_pid 2>/dev/null || true
+# Let swtpm store its state before anything reads it offline.
+while kill -0 "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null; do sleep 0.1; done
 cat "$work/console"

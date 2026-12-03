@@ -22,6 +22,26 @@ public struct PciBarExtent: Equatable, Sendable {
   }
 }
 
+/// The memory BARs of one function, indexed by BAR number. A PCI function has
+/// six BAR slots, so the inventory is a fixed value and a second extent for
+/// an occupied slot is refused instead of shadowing the first.
+public struct PciBarExtents: Sendable {
+  private var slots = InlineArray<6, PciBarExtent?>(repeating: nil)
+
+  public init() {}
+
+  /// False, leaving the inventory unchanged, when the BAR is already present.
+  public mutating func insert(_ bar: PciBarExtent) -> Bool {
+    guard slots[Int(bar.index)] == nil else { return false }
+    slots[Int(bar.index)] = bar
+    return true
+  }
+
+  public subscript(index: UInt32) -> PciBarExtent? {
+    index < 6 ? slots[Int(index)] : nil
+  }
+}
+
 public enum MessageInterruptInventoryRejection: Error, Equatable, Sendable {
   /// A required configuration-space read failed or used an impossible shape.
   case malformedConfigurationRead
@@ -146,10 +166,10 @@ public struct MessageSignaledInterruptInventory: Equatable, Sendable {
   }
 
   private static func placement(
-    raw: UInt32, bytes: UInt64, bars: [PciBarExtent]
+    raw: UInt32, bytes: UInt64, bars: PciBarExtents
   ) -> MsiXBarStructure? {
     let bir = raw & 7
-    guard bir < 6, let bar = bars.first(where: { $0.index == bir }) else { return nil }
+    guard let bar = bars[bir] else { return nil }
     let offset = UInt64(raw & 0xffff_fff8)
     guard offset <= bar.bytes, bytes <= bar.bytes - offset else { return nil }
     return MsiXBarStructure(barIndex: UInt8(bir), offset: offset, bytes: bytes)
@@ -192,11 +212,7 @@ public struct MessageSignaledInterruptInventory: Equatable, Sendable {
     // The fields whose layout was decoded must themselves be readable. Their
     // values belong to the controller owner; this inventory only proves the
     // capability cannot change shape underneath later validation.
-    let required: [(UInt32, UInt32)] = [
-      (offset + 4, 4),
-      (dataOffset, 2),
-    ]
-    for (field, width) in required where configRead(read, field, width) == nil {
+    guard configRead(read, offset + 4, 4) != nil, configRead(read, dataOffset, 2) != nil else {
       return .failure(.malformedConfigurationRead)
     }
     if wide, configRead(read, offset + 8, 4) == nil {
@@ -216,7 +232,7 @@ public struct MessageSignaledInterruptInventory: Equatable, Sendable {
   }
 
   private static func parseMsiX(
-    at offset: UInt32, read: (UInt32, UInt32) -> UInt32?, bars: [PciBarExtent]
+    at offset: UInt32, read: (UInt32, UInt32) -> UInt32?, bars: PciBarExtents
   ) -> Result<MsiXCapability, MessageInterruptInventoryRejection> {
     guard offset <= 0x100 - 12,
       let control = configRead(read, offset + 2, 2),
@@ -250,12 +266,8 @@ public struct MessageSignaledInterruptInventory: Equatable, Sendable {
   /// because vector allocation would otherwise use geometry the kernel cannot
   /// prove.
   public static func inspect(
-    read: (UInt32, UInt32) -> UInt32?, bars: [PciBarExtent]
+    read: (UInt32, UInt32) -> UInt32?, bars: PciBarExtents
   ) -> Result<MessageSignaledInterruptInventory, MessageInterruptInventoryRejection> {
-    var barIndexes = Set<UInt8>()
-    for bar in bars where !barIndexes.insert(bar.index).inserted {
-      return .failure(.invalidBarInventory)
-    }
     guard let status = configRead(read, 0x06, 2) else {
       return .failure(.malformedConfigurationRead)
     }
@@ -266,7 +278,8 @@ public struct MessageSignaledInterruptInventory: Equatable, Sendable {
       return .failure(.malformedCapabilityList)
     }
     var pointer = UInt32(first)
-    var visited = Set<UInt32>()
+    // One bit per four-byte-aligned capability offset in the 256-byte space.
+    var visited: UInt64 = 0
     var msi: MsiCapability?
     var msix: MsiXCapability?
     var depth = 0
@@ -276,9 +289,9 @@ public struct MessageSignaledInterruptInventory: Equatable, Sendable {
       guard pointer >= 0x40, pointer <= 0xfe, pointer & 3 == 0 else {
         return .failure(.malformedCapabilityList)
       }
-      guard visited.insert(pointer).inserted else {
-        return .failure(.capabilityListCycle)
-      }
+      let bit: UInt64 = 1 << UInt64(pointer >> 2)
+      guard visited & bit == 0 else { return .failure(.capabilityListCycle) }
+      visited |= bit
       guard let id = configRead(read, pointer, 1),
         let next = configRead(read, pointer + 1, 1)
       else { return .failure(.malformedConfigurationRead) }
@@ -307,52 +320,97 @@ public struct MessageSignaledInterruptInventory: Equatable, Sendable {
 /// atomic batches are more important than preserving a contiguous order that
 /// hardware does not define. A failed allocation or retirement validates the
 /// whole batch before changing any index, so partial publication is impossible.
+///
+/// Ownership is one bit per table entry in a fixed 2,048-bit map: the
+/// allocator is a plain value with no storage of its own to fail or leak.
 public struct MsiXVectorAllocator: Equatable, Sendable {
   public let tableSize: UInt16
-  private var allocated: Set<UInt16>
+  private var allocated = InlineArray<32, UInt64>(repeating: 0)
+  private var allocatedCount: UInt16 = 0
 
   public init?(tableSize: UInt16) {
     guard tableSize != 0, tableSize <= 2048 else { return nil }
     self.tableSize = tableSize
-    allocated = []
+  }
+
+  public static func == (left: MsiXVectorAllocator, right: MsiXVectorAllocator) -> Bool {
+    guard left.tableSize == right.tableSize, left.allocatedCount == right.allocatedCount else {
+      return false
+    }
+    for word in 0..<32 where left.allocated[word] != right.allocated[word] { return false }
+    return true
   }
 
   public func isAllocated(_ vector: UInt16) -> Bool {
-    allocated.contains(vector)
+    vector < tableSize && allocated[Int(vector >> 6)] & (1 << UInt64(vector & 63)) != 0
   }
 
   public var freeCount: UInt16 {
-    tableSize - UInt16(allocated.count)
+    tableSize - allocatedCount
   }
 
-  /// Allocate exactly `count` distinct indices or none. Indices are returned
-  /// in ascending numeric order, which is also the order in which the table
-  /// writer programs them.
-  public mutating func allocate(count: UInt16) -> [UInt16]? {
-    guard count != 0, count <= tableSize else { return nil }
-    var chosen: [UInt16] = []
-    chosen.reserveCapacity(Int(count))
-    var index: UInt16 = 0
-    while index < tableSize && chosen.count < Int(count) {
-      if !allocated.contains(index) { chosen.append(index) }
-      index += 1
+  /// Allocate exactly `chosen.count` distinct indices or none. Indices are
+  /// written in ascending numeric order, which is also the order in which
+  /// the table writer programs them.
+  public mutating func allocate(into chosen: UnsafeMutableBufferPointer<UInt16>) -> Bool {
+    guard chosen.count != 0, chosen.count <= Int(freeCount) else { return false }
+    var filled = 0
+    var word = 0
+    while filled < chosen.count {
+      // `freeCount` proved enough clear bits exist below `tableSize`; bits at
+      // and above it are never set, and the search stops before reaching one.
+      var free = ~allocated[word]
+      while free != 0, filled < chosen.count {
+        let bit = free.trailingZeroBitCount
+        chosen[filled] = UInt16(word * 64 + bit)
+        filled += 1
+        free &= free - 1
+        allocated[word] |= 1 << UInt64(bit)
+      }
+      word += 1
     }
-    guard chosen.count == Int(count) else { return nil }
-    allocated.formUnion(chosen)
-    return chosen
+    allocatedCount += UInt16(chosen.count)
+    return true
   }
 
   /// Retire exactly one allocated batch. The batch is validated as a whole
   /// before any index becomes reusable; duplicate, unknown or foreign indices
   /// leave the allocation untouched.
-  public mutating func retire(_ vectors: [UInt16]) -> Bool {
-    guard !vectors.isEmpty, vectors.count <= Int(tableSize) else { return false }
-    var unique = Set<UInt16>()
-    for vector in vectors {
-      guard vector < tableSize, allocated.contains(vector), unique.insert(vector).inserted
-      else { return false }
+  public mutating func retire(_ vectors: UnsafeBufferPointer<UInt16>) -> Bool {
+    guard vectors.count != 0, vectors.count <= Int(allocatedCount) else { return false }
+    var batch = InlineArray<32, UInt64>(repeating: 0)
+    for index in 0..<vectors.count {
+      let vector = vectors[index]
+      let word = Int(vector >> 6), bit: UInt64 = 1 << UInt64(vector & 63)
+      guard isAllocated(vector), batch[word] & bit == 0 else { return false }
+      batch[word] |= bit
     }
-    allocated.subtract(unique)
+    for word in 0..<32 { allocated[word] &= ~batch[word] }
+    allocatedCount -= UInt16(vectors.count)
     return true
   }
 }
+
+#if !hasFeature(Embedded)
+  // Hosted conveniences for tools and tests; each calls the fixed-storage
+  // entry point above.
+  extension MessageSignaledInterruptInventory {
+    public static func inspect(
+      read: (UInt32, UInt32) -> UInt32?, bars: [PciBarExtent]
+    ) -> Result<MessageSignaledInterruptInventory, MessageInterruptInventoryRejection> {
+      var extents = PciBarExtents()
+      for bar in bars where !extents.insert(bar) { return .failure(.invalidBarInventory) }
+      return inspect(read: read, bars: extents)
+    }
+  }
+  extension MsiXVectorAllocator {
+    public mutating func allocate(count: UInt16) -> [UInt16]? {
+      guard count != 0 else { return nil }
+      var chosen = [UInt16](repeating: 0, count: Int(count))
+      return chosen.withUnsafeMutableBufferPointer({ allocate(into: $0) }) ? chosen : nil
+    }
+    public mutating func retire(_ vectors: [UInt16]) -> Bool {
+      vectors.withUnsafeBufferPointer { retire($0) }
+    }
+  }
+#endif

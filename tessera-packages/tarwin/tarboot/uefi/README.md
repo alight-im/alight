@@ -24,4 +24,6 @@ BO-058 (boot storage facts and the time signatures are checked at).
 
 A refusal before ExitBootServices prints its section 35 code and one line
 naming the reason, then returns an error status so firmware moves to its
-next boot option. There is no x64 or rv64 application yet.
+next boot option. A refused boot set is charged to its slot first, and when
+another selection is left the application restarts the machine instead
+(decision BO-062). There is no x64 or rv64 application yet.

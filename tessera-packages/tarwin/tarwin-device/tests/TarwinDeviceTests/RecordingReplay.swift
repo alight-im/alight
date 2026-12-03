@@ -1,4 +1,5 @@
 import TarwinDevice
+import TarwinDeviceSimulation
 import XCTest
 
 final class RecordingReplayTests: XCTestCase {

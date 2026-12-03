@@ -28,6 +28,19 @@ range header until its client mappings drain. The device profile compiles
 concrete grant and unmap paths with indirect VM callbacks under
 `-no-allocations`; it does not implement those callbacks.
 
+`DoorbellEnforcement.decide` is the rule for the three attributes of a
+doorbell mapping (section 22.3; Ember.md section 29.4). It takes what the
+client's own translation enforces and what stands behind the designated
+page, both trusted, and answers `translation`, `deviceModel` or a refusal;
+`grantDoorbell` reaches the mapping hook only with a positive answer. No
+supported instruction set has a store-only user leaf the kernel controls
+(`DoorbellTranslationFacts.nativeStageOne`), so a doorbell page of ordinary
+device memory is never granted to a native process and its driver uses
+mediated queues. A page whose every access goes to a device model that
+faults loads and fetches, as the paravirtual GPU's does
+([MosaicDisplay](MosaicDisplay.md), "Doorbell page"), is granted (GP-044,
+GP-045).
+
 `DoorbellPageSet` is the allocation-free designation boundary in this package.
 The slot validates its fixed offsets once into strictly ascending, aligned
 pages inside the aperture; a grant binary-searches that read-only table and

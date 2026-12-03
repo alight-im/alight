@@ -4,9 +4,20 @@ import TarwinObject
 import TvGpuGuest
 import XCTest
 
-private struct IntegrationDoorbell: TvGpuDoorbellHook {
+/// The client's granted doorbell. A ring is the notification store, taken by
+/// the device model's page as the hosting machine would deliver it; without
+/// a kernel grant there is no mapping to store through.
+private struct IntegrationDoorbell: ~Copyable, TvGpuDoorbellHook {
   var rings = 0
-  mutating func ring() { rings += 1 }
+  var granted = false
+  var page: TvGpuDoorbellPage
+  init(page: consuming TvGpuDoorbellPage) { self.page = page }
+  mutating func ring() {
+    guard granted else { return }
+    if page.access(
+      .store, offset: TvGpuDoorbellPage.edgeOffset, bytes: TvGpuDoorbellPage.edgeBytes) == .edge
+    { rings += 1 }
+  }
 }
 
 private struct IntegrationInterrupt: TvGpuCompletionInterruptHook {
@@ -348,7 +359,33 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         else { return XCTFail("presentation work-interval composition rejected") }
         XCTAssertTrue(workInterval.addWorker(driverWorker, owner: driverIdentity, epoch: 9))
 
-        var doorbellHook = IntegrationDoorbell()
+        // The kernel grants the doorbell page only because the device's
+        // enumerated contract says its model faults loads and fetches: the
+        // client's own translation cannot make the page store-only, and the
+        // same page as ordinary device memory is refused before any mapping.
+        guard let doorbellPage = TvGpuDoorbellPage(negotiation: negotiation, pageBytes: 4096)
+        else { return XCTFail("negotiated queue has no doorbell page") }
+        var doorbellHook = IntegrationDoorbell(page: doorbellPage)
+        var mappings = 0
+        XCTAssertFalse(
+          grantDoorbell(
+            designated, doorbell, 9,
+            enforcement: .decide(translation: .nativeStageOne, backing: .memoryMapped),
+            { _, _, _, _ in mappings += 1; return true }))
+        XCTAssertEqual(mappings, 0)
+        let trapped = negotiation.features & TvGpuParavirtualFeature.trappedDoorbell != 0
+        doorbellHook.granted = grantDoorbell(
+          designated, doorbell, 9,
+          enforcement: .decide(
+            translation: .nativeStageOne,
+            backing: .trapped(loadsFault: trapped, fetchesFault: trapped)),
+          { process, page, bytes, epoch in
+            mappings += 1
+            return process == client.member.id && page == 4096 && bytes == 4096 && epoch == 9
+          })
+        XCTAssertTrue(doorbellHook.granted)
+        XCTAssertEqual(mappings, 1)
+        XCTAssertEqual(doorbellHook.page.access(.load, offset: 0, bytes: 4), .fault)
         var interruptHook = IntegrationInterrupt()
         guard let frameTicket = workInterval.present(
           by: client.member.id, epoch: 9, now: 1, deadline: 20,
@@ -362,6 +399,7 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
         else { return XCTFail("the kernel-validated lane rejected its first frame") }
         XCTAssertEqual(command.deadline, frameTicket.deadline)
         XCTAssertEqual(doorbellHook.rings, 1)
+        XCTAssertTrue(doorbellHook.page.takeEdge(), "the device model saw no doorbell edge")
         XCTAssertEqual(deviceLane.pollCommand(now: 1, resolveRead: { _ in nil }), .accepted)
         XCTAssertTrue(
           workInterval.charge(frameTicket, worker: driverWorker, from: 1, to: 4, capacity: 1024),

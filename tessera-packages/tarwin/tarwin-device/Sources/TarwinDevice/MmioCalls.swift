@@ -181,7 +181,7 @@ public struct SlotMmioMapQuery {
         guard binding.lease.process == owner else { return mmioError(4) }
         guard let slot = registry.activeSlot(binding.lease, process: owner, node: binding.node),
           let node = registry.node(binding.node),
-          node.device.mmio.indices.contains(binding.apertureIndex)
+          binding.apertureIndex >= 0 && binding.apertureIndex < node.device.mmio.count
         else { return mmioError(70) }
         let aperture = node.device.mmio[binding.apertureIndex]
         guard pageSize != 0, bytes != 0, cache <= 1,

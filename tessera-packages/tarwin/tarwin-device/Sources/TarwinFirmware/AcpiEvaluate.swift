@@ -1,6 +1,8 @@
 /// AML expressions (ACPI 6.5 §20.2.5.4) evaluated directly from byte code.
 
 /// Where a SuperName or Target designates.
+import TarwinDevice
+
 enum AcpiPlace {
   case null
   case debug

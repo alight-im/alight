@@ -90,6 +90,40 @@ final class TvGpuTransportScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(perOperation, 200_000)
   }
 
+  /// A doorbell access is handled on every submission, so its cost must not
+  /// depend on how many edges, loads or consumptions came before.
+  func testDoorbellAccessCostDoesNotGrowAtScale() {
+    guard var page = TvGpuDoorbellPage(negotiation: tvGpuTestNegotiation()!, pageBytes: 4096)
+    else { return XCTFail("doorbell page rejected") }
+    let iterations = 400_000
+    let batch = 50_000
+    var batchTimes: [UInt64] = []
+    var edges = 0
+    var faults = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      if page.access(
+        .store, offset: TvGpuDoorbellPage.edgeOffset, bytes: TvGpuDoorbellPage.edgeBytes) == .edge,
+        page.takeEdge()
+      { edges &+= 1 }
+      if page.access(.load, offset: UInt64(iteration & 0xffc), bytes: 4) == .fault { faults &+= 1 }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(edges, iterations)
+    XCTAssertEqual(faults, iterations)
+    let half = batchTimes.count / 2
+    guard let first = batchTimes[1..<half].min(), let second = batchTimes[half...].min()
+    else { return XCTFail("benchmark produced no comparable batches") }
+    print("tvgpu doorbell access batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      second, first * 3,
+      "doorbell access minimum batch cost grew from \(first) to \(second) ns")
+  }
+
   func testNegotiationCostDoesNotGrowAtScale() {
     guard let capabilities = TvGpuParavirtualCapabilities(
       device: 31, slotEpoch: 7, features: TvGpuParavirtualFeature.validMask,

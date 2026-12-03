@@ -1,4 +1,6 @@
 /// AML statements and named-object declarations (ACPI 6.5 §20.2.5).
+import TarwinDevice
+
 extension AcpiInterpreter {
   var scope: Int32 { frames[frames.count - 1].scope }
 

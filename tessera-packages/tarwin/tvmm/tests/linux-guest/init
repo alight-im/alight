@@ -1,12 +1,14 @@
 #!/bin/busybox sh
 # The guest side of the Linux boot test (tests/TVMMTests/LinuxGuest.swift):
 # prove user space runs, the disk reads and writes, the console carries
-# input and output, and power-off ends the machine.
+# input and output, every processor is online, and power-off ends the
+# machine.
 /bin/busybox mount -t devtmpfs dev /dev
 /bin/busybox mount -t proc proc /proc
 if [ -b /dev/vda ]; then
   /bin/busybox dd if=/dev/vda of=/dev/vda bs=4096 count=1 seek=1 conv=fsync 2>/dev/null
 fi
+echo "tvmm-guest-cpus:$(/bin/busybox grep -c ^processor /proc/cpuinfo):"
 echo "tvmm-guest-ready"
 read -t 30 line && echo "tvmm-guest-heard:$line:"
 /bin/busybox poweroff -f

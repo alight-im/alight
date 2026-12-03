@@ -1,5 +1,7 @@
 /// Operation regions, field units and buffer fields (ACPI 6.5 §19.6.48,
 /// §19.6.101, §5.5.2.4).
+import TarwinDevice
+
 extension AcpiInterpreter {
   func readBits(_ bytes: [UInt8], bit: Int, bits: Int) -> [UInt8] {
     var result = [UInt8](repeating: 0, count: (bits + 7) / 8)

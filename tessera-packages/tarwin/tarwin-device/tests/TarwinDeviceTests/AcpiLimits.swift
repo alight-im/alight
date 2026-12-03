@@ -1,4 +1,5 @@
 import Foundation
+import TarwinFirmware
 import TarwinDevice
 import XCTest
 

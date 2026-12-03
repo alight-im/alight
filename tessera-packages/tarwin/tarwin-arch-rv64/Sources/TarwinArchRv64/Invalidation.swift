@@ -24,7 +24,10 @@ public func rvCanonicalAddress(_ va: UInt64, sv57: Bool) -> Bool {
 }
 
 /// SFENCE.VMA/SINVAL.VMA operands: rs1 is the page-aligned canonical virtual
-/// address or zero for every address, rs2 the ASID or zero for every ASID.
+/// address or zero for every address, rs2 the ASID. Zero stands for "every
+/// address" only in this pair: the assembly primitive turns it into the
+/// instruction form that names register x0, which is what the architecture
+/// means by it (a register holding zero is the page at address zero).
 /// The fence ordering and cross-hart shootdown coordination are composition
 /// work, never implied by constructing operands.
 @_semantics("tarwin.context.any")

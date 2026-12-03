@@ -7,8 +7,9 @@
 # model) need at least two processors.
 #
 # `gpu.doorbell-revocation` is not in the plan: the guest image runs without
-# an address space, so a write-only uncached mapping and its revocation
-# cannot be shown there, and the image has no case under that key.
+# an address space and over no trapping device model, so a write-only
+# uncached mapping and its revocation cannot be shown there (decision
+# GP-044), and the image has no case under that key.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec nice -n 10 sh "$here/guest/run-plan.sh" "gpu guest" \

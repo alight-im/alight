@@ -22,10 +22,27 @@
   private func readThreadPointer() -> UInt64
   @_extern(c, "tarwin_rv64_sfence_vma")
   @_semantics("tarwin.context.any")
-  private func sfenceVma(_ rs1: UInt64, _ rs2: UInt64)
+  private func sfenceVma(_ rs1: UInt64, _ rs2: UInt64, _ everyASID: UInt64)
   @_extern(c, "tarwin_rv64_sinval_vma")
   @_semantics("tarwin.context.any")
-  private func sinvalVma(_ rs1: UInt64, _ rs2: UInt64)
+  private func sinvalVma(_ rs1: UInt64, _ rs2: UInt64, _ everyASID: UInt64)
+  @_extern(c, "tarwin_rv64_read_satp")
+  @_semantics("tarwin.context.any")
+  private func readSatp() -> UInt64
+  @_extern(c, "tarwin_rv64_enter_translation")
+  @_semantics("tarwin.context.any")
+  private func enterTranslation(
+    _ satp: UInt64, _ continuation: UInt64, _ stackTop: UInt64, _ argument: UInt64
+  ) -> UInt64
+  @_extern(c, "tarwin_rv64_enter_translation_start_address")
+  @_semantics("tarwin.context.any")
+  private func enterTranslationStart() -> UInt64
+  @_extern(c, "tarwin_rv64_enter_translation_end_address")
+  @_semantics("tarwin.context.any")
+  private func enterTranslationEnd() -> UInt64
+  @_extern(c, "tarwin_rv64_retire_transition_root")
+  @_semantics("tarwin.context.any")
+  private func retireTransitionRoot(_ kernelSatp: UInt64, _ transitionSatp: UInt64) -> UInt64
   @_extern(c, "tarwin_rv64_read_time")
   @_semantics("tarwin.context.any")
   private func readTime() -> UInt64
@@ -125,8 +142,76 @@
     va: UInt64, asid: UInt16, sv57: Bool = false
   ) -> Bool {
     guard let operands = rvSfenceVmaOperands(va: va, asid: asid, sv57: sv57) else { return false }
-    sfenceVma(operands.rs1, operands.rs2)
+    sfenceVma(operands.rs1, operands.rs2, 0)
     return true
+  }
+
+  /// Invalidate in every address space, global translations included: one
+  /// page, or everything when `va` is zero. This is the form kernel-half
+  /// edits need, since a fence that names an ASID leaves global
+  /// translations cached.
+  @_semantics("tarwin.context.any")
+  @unsafe public func invalidateRv64GlobalTranslations(va: UInt64, sv57: Bool = false) -> Bool {
+    guard let operands = rvSfenceVmaOperands(va: va, asid: 0, sv57: sv57) else { return false }
+    sfenceVma(operands.rs1, 0, 1)
+    return true
+  }
+
+  /// The live satp value.
+  @_semantics("tarwin.context.any")
+  public func rv64Satp() -> UInt64 { readSatp() }
+
+  /// Identity-map the pages of the entry trampoline in `transition`. Call
+  /// before translation is on, when the routine's addresses are physical.
+  @_semantics("tarwin.context.any")
+  public func rvMapEnterTrampoline(into transition: inout RvTransitionTranslation) -> Bool {
+    let start = enterTranslationStart() & ~4095
+    let end = enterTranslationEnd()
+    guard start != 0, end > start else { return false }
+    var page = start
+    while page < end {
+      if !transition.mapsIdentityCode(page) {
+        guard transition.insertIdentityCode(physical: page) else { return false }
+      }
+      page += 4096
+    }
+    return true
+  }
+
+  /// Turn translation on with the transition root and continue at
+  /// `continuation` on `stackTop` with `argument`, all upper-half addresses
+  /// the root's kernel half maps. Returns false, with satp still zero, when
+  /// the trampoline refuses; does not return otherwise. The continuation
+  /// begins with a landing pad and never returns. The caller vouches that
+  /// the kernel half maps the continuation executable and the stack
+  /// writable.
+  @_semantics("tarwin.context.any")
+  @unsafe public func enterRv64KernelTranslation(
+    transition: borrowing RvFinishedTransitionRoot, continuation: UInt64, stackTop: UInt64,
+    argument: UInt64
+  ) -> Bool {
+    guard let satp = rvKernelSatp(rootPhysical: transition.physical, sv57: transition.sv57),
+      rvCanonicalKernelAddress(continuation, sv57: transition.sv57),
+      stackTop & 15 == 0, stackTop != 0,
+      rvCanonicalKernelAddress(stackTop - 16, sv57: transition.sv57)
+    else { return false }
+    _ = enterTranslation(satp, continuation, stackTop, argument)
+    return false
+  }
+
+  /// Replace the live transition root with the kernel root and drop every
+  /// cached translation, the identity ones with them. False, with nothing
+  /// changed, unless the transition root is live and the caller, its stack
+  /// and the trap vector are in the upper half. The caller vouches that
+  /// `kernelRoot` is the frozen template the transition root imported.
+  @_semantics("tarwin.context.any")
+  @unsafe public func retireRv64TransitionRoot(
+    transitionRoot: UInt64, kernelRoot: UInt64, sv57: Bool = false
+  ) -> Bool {
+    guard let transition = rvKernelSatp(rootPhysical: transitionRoot, sv57: sv57),
+      let kernel = rvKernelSatp(rootPhysical: kernelRoot, sv57: sv57)
+    else { return false }
+    return retireTransitionRoot(kernel, transition) == 1
   }
 
   /// Invalidate exactly one published leaf using mandatory Svinval when the
@@ -141,8 +226,8 @@
       va: va, asid: asid, svinval: svinval, sv57: sv57)
     else { return false }
     switch invalidation.operation {
-    case .sinvalVma: sinvalVma(invalidation.rs1, invalidation.rs2)
-    case .sfenceVma: sfenceVma(invalidation.rs1, invalidation.rs2)
+    case .sinvalVma: sinvalVma(invalidation.rs1, invalidation.rs2, 0)
+    case .sfenceVma: sfenceVma(invalidation.rs1, invalidation.rs2, 0)
     }
     return true
   }

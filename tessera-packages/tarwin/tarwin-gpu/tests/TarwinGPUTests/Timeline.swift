@@ -251,13 +251,16 @@ final class TimelineTests: XCTestCase {
         return
       }
       let g = DoorbellGrant(process: 2, page: 16384, slotEpoch: 7)
-      XCTAssertTrue(grantDoorbell(designated, g, 7, ok))
-      XCTAssertTrue(!grantDoorbell(designated, g, 8, ok))
-      XCTAssertTrue(!grantDoorbell(designated, g, 0, ok))
+      let enforced = DoorbellEnforcement.deviceModel
+      XCTAssertTrue(grantDoorbell(designated, g, 7, enforcement: enforced, ok))
+      XCTAssertTrue(!grantDoorbell(designated, g, 8, enforcement: enforced, ok))
+      XCTAssertTrue(!grantDoorbell(designated, g, 0, enforcement: enforced, ok))
       XCTAssertTrue(!grantDoorbell(
-        designated, DoorbellGrant(process: 0, page: 16384, slotEpoch: 7), 7, ok))
+        designated, DoorbellGrant(process: 0, page: 16384, slotEpoch: 7), 7,
+        enforcement: enforced, ok))
       XCTAssertTrue(!grantDoorbell(
-        designated, DoorbellGrant(process: 2, page: 0, slotEpoch: 7), 7, ok))
+        designated, DoorbellGrant(process: 2, page: 0, slotEpoch: 7), 7,
+        enforcement: enforced, ok))
     }
     for invalid in [[UInt64(0), 8192], [8192, 8192], [32768], [16384, 8192]] {
       invalid.withUnsafeBufferPointer { storage in

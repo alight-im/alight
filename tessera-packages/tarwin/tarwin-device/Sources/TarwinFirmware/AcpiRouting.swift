@@ -1,4 +1,6 @@
 /// Where one interrupt pin of the devices in one slot of a PCI bus is wired.
+import TarwinDevice
+
 public struct AcpiPciRoute: Equatable, Sendable {
   /// The device number on the bus below the bridge.
   public let device: UInt8
