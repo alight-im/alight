@@ -285,6 +285,7 @@ public final class HostedMachine: @unchecked Sendable {
   let execution = HostedExecutionState()
   let debugger = HostedDebugState()
   let time = HostedTimeState()
+  let entropy = HostedEntropyState()
   /// Which boot of `resetDomain` this machine is.
   let bootSequence: UInt64
   /// What outlives this machine's reset: the reserved memory and the reset

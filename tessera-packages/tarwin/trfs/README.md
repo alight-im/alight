@@ -108,6 +108,22 @@ Terminal replies contain only ID, epoch, a private status and produced length. T
 
 The VM resolver also returns the canonical backing object and backing-relative byte interval for each share. The mount rejects overlaps between distinct IDs (including input versus output in a single request), wrong volume or direction, and wrapped ranges. A failed revoke keeps the interval reserved. The backing metadata is kernel-private and does not change the A.5 record.
 
+### Name resolution on a server's volume (20.4, 20.5, ST-065)
+
+`ScopedWalk` (`Sources/TRFS/ScopedLookup.swift`) is the confined walk of
+section 20.4, one lookup at a time; `scopedLookupBytes`, which TRFS volumes
+use, is that walk run to its end. `MountedLookup`
+(`Sources/TRFS/MountedLookup.swift`) runs the same walk over a file-system
+server: the kernel keeps the path and asks the server for one name in one
+directory (`lookup`), what the node is (`getAttributes`) and, for a link it
+follows, the target (`readLink`), through two private stages granted for one
+request at a time. The server never sees the path, and an answer that is not
+one nonzero node number, a well-formed entry of the node asked, or a
+non-empty target ends the walk as damaged. `tests/FATTests/MountedLookup.swift`
+compares the walk through a server with the rule run directly on random
+trees, walks an archive volume through its links, and answers a walk by hand
+with what a faulty server could say.
+
 ### Read-only removable FAT16 and FAT32 server
 
 For a positional File.read on an A.5 mount, `MountedRead.begin` resolves the caller's File with Read and Port with Write, then reserves an Io completion tagged with the caller's process KOID and the exact File handle. Serialize registration with handle invalidation. The close path cancels by this pair, not by object, port key or slot number: closing a duplicate must not cancel the original read. File and port references and buffer pins remain live until the backend retires its share, even after cancellation. Only the trusted File payload supplies the volume, mount generation and local node. The request refers to a private staging share, not the client's writable destination.

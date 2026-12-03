@@ -381,9 +381,26 @@ the aarch64 image build started here did not finish in the round). The
 entry the change of 5269 wrote in section 7 (LD-135) was found in
 place; the change of 5270 touched only `tarwin-syscall/decisions.md`.
 No other change to `tessera-packages/tarwin` or
-`tessera/build/tarwin-kernel` landed between 5259 and 5284. The
-changes that landed from 5285 to 5333 are not folded here beyond the
-entries their own requests wrote.
+`tessera/build/tarwin-kernel` landed between 5259 and 5284.
+At 5363 section 5, last re-read at 2604, was re-read clause by clause
+(the right column of §5.1's table, "Used when present", was read
+feature by feature for the first time: FRED, TDX and SEV-SNP are named
+by no source, FEAT_NV2, FEAT_RME and Smmtt are decoded and used by
+nothing, LASS and APX are named and neither decoded nor enabled; the
+hosted kernel answers `System.info`; §5.1's exception named section
+12.8, which says nothing of features, and now names 12.6), and the
+changes of 5294, 5296, 5319, 5302 and 5338 were folded into sections
+19, 10, 9, 34 and 5 (DV-102 and DV-103, whose rows the push that landed
+as 5338 removed from `decisions.md`: see "Editing this file";
+`RestartTests` run here, 14 tests passed; AH-050, IP-075, FZ-023 and
+AH-051 read, tests not run). The entries the changes of 5287, 5301 and
+5311 wrote in sections 9 with 10 and 31, 17 and 26 (EX-156; TS-131;
+PW-089 and PW-090) were found in place. No other change to
+`tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
+between 5285 and 5363.
+The changes that landed after 5363 (5390, `tarwin-update`'s DeviceKit
+quiesce, and 5419, TRFS name resolution on file-system-server volumes)
+are not folded here beyond the entries their own requests wrote.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -411,6 +428,14 @@ the section 27 entry, removing 2,182 lines (sections 27 to 38 and the
 three sections after the ledger); the change of 4478 restored them, and
 its result was compared here with the file at 4448: it differs only by
 the entries the changes of 4449 and 4451 wrote.
+`decisions.md` is written the same way and loses rows the same way: the
+push that landed as 5294 added DV-102 and DV-103 and removed PD-070 and
+LD-135, and the push that landed as 5338 put PD-070 and LD-135 back and
+removed DV-102 and DV-103, which main at 5363 does not have although
+`TARWIN-CHANGES.md:296` and `tarwin-device/README.md:306` cite them
+(`cairn cat tessera tessera-packages/tarwin/docs/decisions.md --at 5319`
+has both rows). Every other identifier of the file's rows from 5259 to
+5338 is still there (compared by script).
 The file
 ends with the line "End of the audit."; a copy that does not is cut.
 
@@ -878,6 +903,104 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and the debugger's serial line (§28.5): no source outside the
   package constructs a `HostedSerialPort`, and no kernel package has a
   16550A driver for it to run. The gaps above stand.
+
+- Re-read clause by clause at 5363 (last at 2604). What the entries
+  above say of the mandatory column and of §5.2 was found again, with
+  these changes and additions:
+  - Moved, not changed: the SoC payloads' platform admission is now
+    shared (`tarboot/soc/Boot.swift`), and the root-of-trust refusal
+    is at `:209` ("no TPM 2.0 root of trust"), followed by "the
+    platform does not meet section 5.2" (`:225`). No DICE secure
+    element is accepted there; the gap stands.
+  - §5.1, kernel side: unchanged. `supportsTarwin` of a processor set
+    is read by one source outside the architecture packages and tests,
+    `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:65`.
+    The linked x64 and rv64 kernels still refuse no machine on it.
+  - **§5.1, the column "Used when present", read feature by feature
+    for the first time.** A feature is "used" when a source other than
+    the decoder acts on it; none of what follows runs in a linked
+    kernel except where section 8's entry says so.
+    - aarch64. Used by architecture code: MTE2 and MTE3
+      (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/MemoryTagging.swift`),
+      GCS (`KernelThreadStack.swift`, `ExceptionStack.swift`), EPAN
+      (`ControlFlowIntegrity.swift:106`), LPA2 at both stages
+      (`StageOne.swift`, `tarwin-hv/Sources/TarwinHV/ArmStageTwo.swift`),
+      SVE2 and SME2 (`ScalableVectorState.swift`,
+      `LazyVectorControl.swift`). FPAC is decoded and required by the
+      security enforcement set when present
+      (`tarwin-security/Sources/TarwinSecurity/SecurityEnforcement.swift:124`).
+      GICv4.1 is decoded (`ProcessorFeatures.swift:120`) and the ITS
+      source states that the physical-MSI path does not use the vPE
+      commands (`GICv3ITS.swift:31`); the only other source that
+      names it is the hosted machine's direct-injection
+      model of it (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/DirectInjection.swift:4`).
+      **Gap:** FEAT_NV2 and FEAT_RME are decoded
+      (`ProcessorFeatures.swift:131`, `:132`) and no other source
+      names them: there is no nested virtualization on aarch64 and no
+      Arm CCA realm support.
+    - x64. Used: LA57 (`CPUStart.swift`, `InitialState.swift`), PKS
+      (`SupervisorProtectionKeys.swift`), AVX-512 with AVX10 on the
+      same state image (`EagerAVX512State.swift:37`), AMX through XFD
+      (`LazyAMXState.swift`). **Gaps:** FRED, TDX and SEV-SNP are named
+      by no source of `tarwin/` or of the linked kernel (searched for
+      the words, ignoring case, outside tests). LASS is a bit of the
+      hardening feature set and makes enhanced user-access separation
+      required when set
+      (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:50`,
+      `SecurityEnforcement.swift:132`), but `tarwin-arch-x64` neither
+      decodes it nor sets the control bit, so nothing sets that bit of
+      the set from a processor. APX is a loader target name only
+      (`tarwin-loader/Sources/TarwinLoader/TargetClosure.swift:62`):
+      no source decodes it from CPUID or saves the extended general
+      registers.
+      `X64OptionalProcessorFeatures` has three members (LA57, PKS,
+      IBPB; `ProcessorFeatures.swift:11` to `:13`).
+    - rv64. Used: Sv57 (`AddressSpaceID.swift`, `InitialState.swift`).
+      **Gap:** Smmtt is decoded (`ProcessorFeatures.swift:235`) and
+      used by nothing; "confidential-computing extensions" and "later
+      profile extensions" have no source.
+  - §5.1 ("except where section 12.8 allows otherwise"): section 12.8
+    is load balancing and allows nothing about features; the rule
+    meant is §12.6 rule 3 ("On systems whose cores differ in optional
+    features, processes whose images use a feature present on only
+    some cores are confined to those cores"). Corrected in the
+    specification (see Corrections). The implementation side is where
+    section 12's entry leaves it: the processor sets intersect the
+    optional features (`commonOptionalFeatures`), and the per-CPU
+    eligibility of §12.6 is the scheduler's `cpuEligible`
+    (`tarwin-sched/Sources/TarwinSched/Placement.swift:35`).
+  - §5.2 ("A device not behind an IOMMU is never given to a driver"):
+    found again (`HardwareDevice.group` is optional,
+    `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:59`;
+    `assign` returns nil without one, `:603`). `TARWIN-D0001` is still
+    constructed by no source: `deviceWithoutIommuCoverage` has a
+    catalogue row and an observe site
+    (`tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift:39`)
+    and nothing raises it.
+  - §5.3 (`System.info`): the gap above is narrowed. The hosted kernel
+    conforms to `SystemInfoContext`
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/DiagnosticsIntegration.swift:43`)
+    and fills the six topics with what the host knows; by its own
+    comment, device certification, attestation and the OS version are
+    reported as zero. **Gap that stands:** no conformer in the linked
+    kernel, and none that reads the hardware `tarboot` or the processor
+    set admitted, so the facts a tier policy would read (CPU features,
+    memory, storage) reach `System.info` on no target.
+  - Status stays Partial.
+- Folded at 5363 (AH-051, the change of 5338; read, tests not run),
+  §5.2 root of trust on the hosted machine: `HostedTPMWindow`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/RootOfTrustWindow.swift:15`)
+  is the hosted TPM's register window in the six member shapes of
+  `tarwin-boot`'s `TPMFIFORegisters`, over the chip's bus or over a
+  device mapping, so that `TPMFIFO`, the transport `tarboot` and the
+  stage-0 kernel run on hardware, can run on the hosted chip. The
+  package does not import `tarwin-boot`; its test declares the shape
+  and runs a transport over it
+  (`Tests/TarwinArchHostedMachineTests/RootOfTrustTests.swift:175`,
+  `:629`). **Gap that stands:** no source outside the package and its
+  tests names `HostedTPMWindow`, so the extension AH-051 describes
+  ("an empty extension in a higher package") has not been written and
+  no boot path measures into the hosted TPM.
 
 ### §6 Boot — Partial
 
@@ -1896,6 +2019,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   is closed, and timer objects; the second provider of call 80,
   `ObjectWaitAsyncCalls`, still has no conformer of its context.
 
+- Folded at 5363 (IP-075, the change of 5319; read, tests not run),
+  §9.1 (a close cancels the asynchronous operations started through
+  the name): the native kernel's port space now does it for every
+  operation that reserves a completion slot. `KernelPortSpace` takes
+  optional `portOwners` storage, one `PortOwnerEntry` per completion
+  slot (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelPortSpace.swift:42`,
+  `:159`), chains each slot under the (process, name) it was reserved
+  through from a journal `CompletionPort.takeNewOwner` hands out
+  (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:363`), and
+  `invalidated(process:name:)` (`KernelPortSpace.swift:471`) queues
+  the name's entries for `settle`, which cancels what is still pending
+  through `CompletionPort.cancel(owner:)` (`:374`) and the machine's
+  `cancelOperation`. Tests `NameCloseTests` (eight: observers, timers,
+  duplicates, another process, a closed port) and
+  `NameCloseBenchmarkTests`. This closes, for the package, the item
+  the IP-072 and IP-074 entries of sections 9 and 16 list as not
+  covered ("cancellation when the name an observer was armed through
+  is closed"). **Gaps that stand:** a space made without `portOwners`
+  cancels nothing (`:101`), and nothing outside the tests makes one
+  with it; the call arrives through `CallMachine.invalidated`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift:165`),
+  whose only conformer outside tests is the conformance guest's, an
+  empty function (`conformance/guest/Sources/GuestCases/Syscalls.swift:242`);
+  `TarwinIPCKernel` is not in the linked kernel's module list.
+
 ### §10 System calls — Mechanism
 
 - §10.1: `tarwin-loader/Sources/TarwinLoader/PlainImageBindingInstallation.swift:295`.
@@ -2263,6 +2411,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     started and was still waiting for the machine's compiler queue when
     this entry was written, so the on-target results above are those of
     the sequences at which they were recorded.
+
+- Folded at 5363 (AH-050, the change of 5296; read, tests not run),
+  §10.3 ("only through copy routines that use unprivileged loads and
+  stores") on the hosted machine: `HostedUserCopy` has the two bulk members EX-148 added to
+  `UserCopyPrimitive`, `loadUserBytes` and `storeUserBytes`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/UserAccess.swift:398`,
+  `:409`), one pass a page at a time instead of the boundary's
+  word-at-a-time default; a refused store has written the pages before
+  the one it stopped at, as the hardware routines do, and `copyOut`
+  remains the store that writes nothing when refused
+  (`KernelSupportTests.swift`, benchmark
+  `testBulkUserCopyDoesNotGrowWithMappedPages`). It changes no finding:
+  the gap above (no kernel composition uses the join of the copy
+  routines to the call layer) is about the hardware ports and stands.
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -5075,7 +5237,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `drivers/i2c-hid/Sources/I2CHID/Driver.swift` (`I2CHIDDriver`, decisions
   PD-036 to PD-038): it connects to its provider's `I2C` family, registers
   `Input` on its own node, and sleeps and wakes the device
-  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). The family is
+  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). A device
+  whose report descriptor is a sensor hub's gets `Sensors` (13.3) instead,
+  through `drivers/hid-sensors` (`I2CHIDSensorDevice`, decision PD-071;
+  `tests/I2CHIDTests/SensorHubTests.swift`); a hub on USB is still brought
+  up as an input device. The `I2C` family is
   provided by `drivers/i2c-designware/Sources/DesignWareI2C/Driver.swift`
   (`DesignWareI2CDriver`, decisions PD-040 to PD-042), the DesignWare
   controller's driver, which registers an `I2CController` on the
@@ -5554,6 +5720,70 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   registry, so §26.4 rule 1's "and from sensor drivers" is where the
   acpi-thermal entry above left it.
 
+- Folded at 5363 (DV-102 and DV-103, the change of 5294;
+  `RestartTests` run here, 14 tests passed). §19.6: the gap of rules 2
+  to 4 above ("two mechanisms exist and are not joined") is closed
+  inside `tarwin-device`. `KernelDeviceRestarts`
+  (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceRestarts.swift:95`)
+  keeps one `DeviceRestartCoordinator` per leased group, found by
+  group or by node, and joins it to the device space's revocation:
+  - Rule 1 and rule 2: the composition's group teardown is wrapped in
+    `RestartTeardown` (`:539`), so the registry still orders the
+    revocation and the coordinator follows it step by step; the data
+    paths keep their requests (`DeviceRestartHardware.preserve`,
+    `:21`) inside the first step, before interrupts are masked.
+  - Rule 3: a lease is admitted from the new
+    `DeviceCallMachine.slotCreated(lease:koid:)`
+    (`KernelDeviceContext.swift:81`, called at `:244`); the next lease
+    of the group with a newer epoch is the replacement, and `admit`
+    (`:255`) replays block requests, resumes network queues and
+    signals the stream gap; a step that cannot finish is retried by
+    `poll` (`:477`).
+  - Rule 4: `signalStreamGap` (`:28`) is the hook for `OVERRUN`.
+  - Rule 5: `KernelDeviceSpace.commit(restarts:teardown:hardware:)`
+    (`:600`) completes the pending operations of a lease whose node
+    the registry reports removed with `DeviceRemoved`
+    (`completeRemoved`, `:31`).
+  - Rule 6: the downtime is measured from the first failure and
+    reported with `missedBudget`
+    (`testARestartLongerThanItsBudgetIsReportedAsMissed`); a late
+    restart still resumes (DV-103, point 5).
+  - "DeviceKit's watchdog declares it hung": `fail(group:failure:)`
+    (`:349`) takes the declaration; a DMA fault withdraws the live
+    lease through `KernelDeviceSpace.withdraw(koid:)`
+    (`KernelDeviceSpace.swift:1457`).
+  - A benchmark holds one whole restart and one declaration flat
+    beside 4,000 tracked groups
+    (`kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceBenchmarkTests.swift:83`).
+  - **Gaps that stand:** `DeviceRestartHardware` has no conformer
+    outside the tests' board, so no block queue is kept or replayed,
+    no network queue resumed and no stream told `OVERRUN` by it
+    (the package's README: "nothing composes it with `tarwin-block` or
+    `tarwin-net` yet, and no restart time has been measured on
+    hardware"); `slotCreated` has a default that does nothing and no
+    machine outside tests overrides it; nothing calls `fail` with
+    `.hung`, there being no DeviceKit manager; `TarwinDeviceKernel` is
+    not in the linked kernel's module list. Rule 6's budgets are
+    therefore measured against a test clock only.
+  - **The decisions are not on main.** The rows DV-102 and DV-103 were
+    added to `docs/decisions.md` by the change of 5294 and removed by
+    the push that landed as 5338 (see "Editing this file"); the
+    sources, `TARWIN-CHANGES.md:296` and
+    `tarwin-device/README.md:306` cite them. What they decide, read
+    from the file at 5319: the registry drives and the coordinator
+    follows; the cause is `.terminated` unless declared; a full table
+    leaves a lease untracked; removal is decided by the registry's
+    events, and a device whose group changed is a removed node and a
+    new one; `abandon` completes kept requests when DeviceKit starts
+    no replacement; `release` makes a deliberate stop ordinary;
+    budgets are measured, not enforced. Their owner has to put the
+    rows back.
+  - A question §19.6 leaves open, answered by DV-103 and recorded
+    here until the rows return: rule 2 says "nothing returns an error
+    to applications yet" and no rule says what happens to the kept
+    requests when DeviceKit gives the node up (DeviceKit.md 8.5
+    rule 4, the node `Failed`). See open question 32.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -5867,6 +6097,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `MountedWrite.swift:15`) carry one positional read or write of an
     open `File` to the server through a private staging share and
     complete it on the caller's port. **Gaps:**
+    - Folded here (ST-065): the kernel side now also issues `lookup`,
+      `getAttributes` and `readLink`, in `MountedLookup`
+      (`trfs/Sources/TRFS/MountedLookup.swift`), which resolves a
+      relative path under a server volume's node by `ScopedWalk`
+      (`ScopedLookup.swift`), the rule TRFS volumes use, and checks each
+      answer; tests `trfs/tests/FATTests/MountedLookup.swift`. **Gap:**
+      nothing calls it: `TRFSKernel` routes no `Node` call to a server
+      volume, so the rest of this list stands.
     - Of the twenty operations of the wire
       (`trfs/Sources/TarwinFsWire/Record.swift:5`) the kernel side
       issues `read` and `write` (`MountedRead.swift:100`,
@@ -9632,6 +9870,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the conformance guest, not the composed kernel of
   `tessera/build/tarwin-kernel`.
 
+- §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
+  fuzzer gained the harness `nvme-controller`
+  (`conformance/fuzz/Sources/NvmeFuzz/NvmeControllerFuzz.swift:16`,
+  `NvmeDevice.swift`, `NvmeSeeds.swift`; registered at
+  `Sources/FuzzTargets/Targets.swift:28`), which plays a dishonest NVM
+  Express controller and a dishonest block client against
+  `drivers/nvme`'s `NVMeDriver` and judges every register access,
+  memory access and command with a model written from NVM Express
+  Base 2.0 and the NVM Command Set 1.0. It lists no open finding
+  (`conformance/fuzz/README.md`, "Open findings": the four `vmx-guest`
+  ones, `pci-config`, `hid` and `virtio-guest` are still open). Like
+  `virtio-guest` it is evidence for §25.2's untrusted device and for
+  §19.5's block records on a host; it is not fuzzing "of the
+  system-call interface".
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -9928,6 +10181,7 @@ is the later reading.
 | 4842 | §29.1, Appendix B | §29.1 gained a paragraph: a delta extends one base snapshot; the update service asks for a train by the root of the snapshot its inactive slot holds, takes the whole system image when no delta from it is published, and refuses a delta with another base before downloading it (TW-043). §29.1 said the delta is applied "to a TRFS snapshot in the inactive slot" and no clause said which snapshot a delta is from; after an update by reboot the inactive slot holds the train before the running one, after §29.2 activations the newest one. `tarwin-update` refuses such a delta only after downloading it and has no whole image on the update path (section 29, the re-read of 4842). |
 | 4943 | §30.1, §30.2 rule 3, Appendix B | §30.1 now has "the loss of `tessera.init` or of a system-critical process that is not restarted (section 30.2 rule 3)", and rule 3 says which processes the system-critical services are (the band of section 13.10), names `TARWIN-P0005` and has the loss of `tessera.init` itself panic at once (TW-044). §30.1 listed "the loss of a system-critical process" as a cause of a panic while rule 3 has `tessera.init` restart such services and panic only for one that "cannot be restarted"; read literally the first left nothing to restart. `tarwin-panic` already reads it this way (PN-020, `CriticalServices.swift`). |
 | 5046 | §18.2 rule 1, Appendix B | Rule 1 now has the handler assert `SIGNALED` on the `Interrupt` object, names `Object.waitAsync` on the `Interrupt` handle as the binding to a port (the completion is the `Signal` completion of §9.6, and `Object.wait` is woken the same way), and has `Interrupt.complete` clear the signal and unmask (TW-045). The rule said "posts a completion to the port the driver bound it to" and no section or system call binds an interrupt to a port; main held two readings, a port fixed in the kernel with a packet kind of its own (`PortInterrupt`, used by the conformance guest and the virtio qtest tool) and the object's signal (the native device space, DV-099). The correction takes the second, which needs no call beyond §9.6 |
+| 5363 | §5.1 | The exception to "features count as present only if every core has them" is section 12.6 (rule 3, cores that differ in optional features), not 12.8 (load balancing) |
 
 ## Open questions about the specification
 
@@ -10356,5 +10610,25 @@ is the later reading.
    16-libtessera.md and no resource or entitlement that would limit
    them to `tessera.init`. Not changed in the specification: a call is
    an addition to §10 and to LibTessera's surface, not a correction.
+32. What becomes of the requests the kernel keeps when no replacement
+   driver comes. §19.6 rule 2 keeps outstanding block requests and
+   network queues and says "nothing returns an error to applications
+   yet"; rule 3 covers the replacement and rule 5 the device that has
+   gone. DeviceKit.md 8.5 rule 4 makes the node `Failed` after five
+   failures in ten minutes: "its family endpoints report
+   `DeviceUnavailable`, the manager tries the next matching driver".
+   That speaks of family endpoints, which are DeviceKit's; of the
+   requests the kernel's block and network paths kept, no rule says
+   whether they wait for the next matching driver (and are resubmitted
+   to it), or complete, with what status, when there is none.
+   `tarwin-device` chose (DV-103, point 2, a row main no longer has:
+   see section 19) that the manager's kernel path calls `abandon`,
+   which completes the kept requests with the data path's unavailable
+   error and forgets the group, so a later driver starts with nothing
+   to replay. Not changed in the specification: whether a different
+   driver may receive the kept requests, the status they otherwise
+   complete with, and the call by which DeviceKit tells the kernel it
+   has given up are additions to §19.6 and DeviceKit.md 8.5, not
+   corrections.
 
 End of the audit.

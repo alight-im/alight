@@ -433,6 +433,15 @@ the code it would run on hardware in its host tests:
   window with the members of `TPMFIFORegisters` in tarwin-boot, over the
   bus or over a device mapping, so `TPMFIFO<HostedTPMWindow>` is the
   kernel's own transport and `TpmPort` on the hosted chip.
+- The entropy instruction (section 5.2, `HardwareEntropy.swift`):
+  `hardwareRandomSeedWord(into:)` is one attempt on the calling CPU, in
+  the shape of the hardware ports' seed-word primitives: it stores a word
+  or fails and leaves the word alone, and never retries.
+  `installEntropySource` says what the processors have: a conditioner of
+  so many words that makes one every so many counter ticks and runs dry
+  under a loop (`entropyUnderflowCount`), or none; `failEntropySource` is
+  its health test taking it out for the rest of the boot. A machine never
+  told has a source that does not run dry.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.

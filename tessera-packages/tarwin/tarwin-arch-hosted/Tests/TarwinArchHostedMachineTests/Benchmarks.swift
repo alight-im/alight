@@ -1430,6 +1430,33 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("read the real-time clock", small: small.2, large: large.2)
   }
 
+  /// Section 5.2: one attempt at the entropy instruction costs the same on
+  /// a machine of any size, whether it stores a word or finds the
+  /// conditioner dry.
+  func testEntropyInstructionDoesNotGrowWithMachineSize() throws {
+    func measure(cpus: Int) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: cpus > 1 ? 1_024 : 0))
+      return machine.run(cpu: cpus - 1) {
+        var word: UInt64 = 0
+        var sum: UInt64 = 0
+        let stored = nanosPerOperation(50_000) {
+          if machine.hardwareRandomSeedWord(into: &word) { sum &+= word | 1 }
+        }
+        XCTAssertNotEqual(sum, 0)
+        XCTAssertTrue(
+          machine.installEntropySource(HostedEntropySource(capacityWords: 1, refillTicksPerWord: .max)))
+        _ = machine.hardwareRandomSeedWord(into: &word)
+        let dry = nanosPerOperation(200_000) { _ = machine.hardwareRandomSeedWord(into: &word) }
+        XCTAssertGreaterThan(machine.entropyUnderflowCount, 0)
+        return (stored, dry)
+      }!
+    }
+    let small = try measure(cpus: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount)
+    assertFlat("entropy word stored", small: small.0, large: large.0)
+    assertFlat("entropy attempt, dry", small: small.1, large: large.1)
+  }
+
   /// Section 5.2: a register access of the root of trust through a device
   /// mapping, which a kernel's transport makes one byte of a command at a
   /// time, costs the same however many devices the machine has mapped.
