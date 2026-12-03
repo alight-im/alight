@@ -247,20 +247,33 @@ final class LZFSEStreamDecoder {
         return status == .ok ? written : capacity
     }
 
-    /// Decodes a stream that is expected to be whole and to decode to at most `capacity` bytes.
+    /// Decodes the first `count` bytes of a stream, or all of it when it is shorter.
     ///
-    /// Returns the decoded bytes when the end-of-stream block is reached inside `capacity`, and nil
-    /// for anything else (input that ends early, damaged data the decoder refuses, output that
-    /// does not fit), leaving the caller to classify the failure. Blocks hold up to 40000 literals.
-    static func decodeCompleteStream(_ source: UnsafeBufferPointer<UInt8>, capacity: Int) -> [UInt8]? {
-        guard let sourceBase = source.baseAddress, capacity > 0,
+    /// Returns the whole output when the end-of-stream block is reached within `count` bytes, and
+    /// the first `count` bytes when the decoder produced them and stopped for lack of room. The
+    /// input those bytes do not need is not read, so the cost follows `count`, not the length of
+    /// the stream. Returns nil for anything else (input that ends early, damaged data the decoder
+    /// refuses, a block that stopped short of the room it had), leaving the caller to classify
+    /// the failure. Blocks hold up to 40000 literals.
+    static func decodeLeadingBytes(_ source: UnsafeBufferPointer<UInt8>, count: Int) -> [UInt8]? {
+        // One byte of room past the count tells a stream that ends at the count from one that goes on.
+        guard let sourceBase = source.baseAddress, count > 0,
             let decoder = LZFSEStreamDecoder(
-                algorithm: 0x801, sourceCapacity: source.count, destinationCapacity: capacity, pooled: false)
+                algorithm: 0x801, sourceCapacity: source.count, destinationCapacity: count + 1, pooled: false)
         else { return nil }
         decoder.base.update(from: sourceBase, count: source.count)
         decoder.srcEnd = source.count
-        guard decoder.decode() == .ok else { return nil }
-        let written = Swift.min(Swift.max(decoder.dst, decoder.outputWritten), decoder.dstEnd) - decoder.dstBegin
+        let written: Int
+        switch decoder.decode() {
+        case .ok:
+            written = Swift.min(Swift.min(Swift.max(decoder.dst, decoder.outputWritten), decoder.dstEnd) - decoder.dstBegin, count)
+        case .destinationFull:
+            // Only a destination filled to its last byte holds the stream's first `count` bytes.
+            guard decoder.dst == decoder.dstEnd else { return nil }
+            written = count
+        default:
+            return nil
+        }
         return Array(UnsafeBufferPointer(start: decoder.base + decoder.dstBegin, count: written))
     }
 

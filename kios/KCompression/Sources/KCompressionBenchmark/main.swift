@@ -8,7 +8,7 @@ import KCompression
 //   KCompressionBenchmark list            lists the algorithm values benchmarked
 //
 // Filters (comma-separated): --group buffer,stream-4K,stream-64K,filter,codec,yzip,cosl,cosmix,touchpad
-// --algorithm 0x205,... --operation encode,decode,train --kind text,binary,...
+// --algorithm 0x205,... --operation encode,decode,decode-leading,train --kind text,binary,...
 // --size 4K,64K,1M,16M; --budget SECONDS sets the minimum time per side and cell.
 // Build with `swift build -c release`.
 

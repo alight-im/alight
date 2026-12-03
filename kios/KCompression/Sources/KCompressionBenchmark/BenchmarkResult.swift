@@ -6,7 +6,7 @@ struct BenchmarkResult {
     let group: String
     /// The algorithm value (hex) or codec configuration.
     let algorithm: String
-    /// "encode" or "decode".
+    /// "encode", "decode", "decode-leading" or "train".
     let operation: String
     let input: String
     /// Uncompressed bytes per operation; throughput is measured against these.

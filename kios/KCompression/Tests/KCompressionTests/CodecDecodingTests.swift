@@ -92,8 +92,14 @@ final class CodecDecodingTests: XCTestCase {
                     let walker = outcome { try KCompressionLZFSE.decode(stream[...], outputCapacity: capacity) }
                     if variant == "whole" { XCTAssertEqual(codec, .decoded(Array(input.prefix(capacity))), "\(name), capacity \(capacity)") }
                     if codec == walker { continue }
-                    // The buffer API's decoder follows some damaged streams to their end that
-                    // the walker refuses; the codec then returns what the buffer API decodes.
+                    // The walker needs each block whole; the codec needs only the input its
+                    // first `capacity` bytes come from, so a cut past them does not matter.
+                    if variant.hasPrefix("cut") {
+                        XCTAssertEqual(codec, .decoded(Array(input.prefix(capacity))), "\(name), \(variant), capacity \(capacity)")
+                        continue
+                    }
+                    // The buffer API's decoder follows some damaged streams that the walker
+                    // refuses; the codec then returns what the buffer API decodes.
                     XCTAssertTrue(variant.hasPrefix("damaged"), "\(name), \(variant), capacity \(capacity): \(codec) against \(walker)")
                     XCTAssertEqual(
                         codec, .decoded(bufferDecoded(stream, KCompression.COMPRESSION_LZFSE, capacity: capacity)),
@@ -128,9 +134,75 @@ final class CodecDecodingTests: XCTestCase {
                             throw CompressionCodecError.invalid
                         }
                     }
-                    XCTAssertEqual(codec, reference, "\(name), \(variant), capacity \(capacity)")
-                    if variant == "whole" { XCTAssertEqual(codec, .decoded(Array(input.prefix(capacity))), "\(name), capacity \(capacity)") }
+                    let label = "\(name), \(variant), capacity \(capacity)"
+                    if variant == "whole" { XCTAssertEqual(codec, .decoded(Array(input.prefix(capacity))), label) }
+                    // The codec gives what the stream API gives in room for `capacity` bytes.
+                    let streamed = streamDecoded(stream, KCompression.COMPRESSION_BROTLI, count: capacity)
+                    switch codec {
+                    case .decoded(let bytes):
+                        XCTAssertEqual(bytes, streamed, label)
+                        // The reference decoder reads the whole stream, so it refuses one that
+                        // is cut or damaged past the bytes asked for; where it decodes, it agrees.
+                        if case .decoded = reference { XCTAssertEqual(codec, reference, label) }
+                    case .failed:
+                        XCTAssertNil(streamed, label)
+                        // A stream that only lacks its end is truncated, whatever the missing
+                        // bytes would have held.
+                        if variant.hasPrefix("cut") { XCTAssertEqual(codec, .failed("\(CompressionCodecError.truncated)"), label) }
+                    }
                 }
+            }
+        }
+    }
+
+    /// What the stream API decodes from all of `stream` in room for `count` bytes: the whole output
+    /// of a stream that ends in that room, the first `count` bytes of one that fills it, and nil
+    /// for one that fails or runs out of input first.
+    private func streamDecoded(_ stream: [UInt8], _ algorithm: KCompression.compression_algorithm, count: Int) -> [UInt8]? {
+        var output = [UInt8](repeating: 0, count: count)
+        let written = output.withUnsafeMutableBufferPointer { destination -> Int? in
+            stream.withUnsafeBufferPointer { source -> Int? in
+                var state = KCompression.compression_stream(
+                    dst_ptr: destination.baseAddress!, dst_size: count, src_ptr: source.baseAddress!, src_size: source.count,
+                    state: nil)
+                guard KCompression.compression_stream_init(&state, KCompression.COMPRESSION_STREAM_DECODE, algorithm)
+                    == KCompression.COMPRESSION_STATUS_OK
+                else { return nil }
+                defer { _ = KCompression.compression_stream_destroy(&state) }
+                state.dst_ptr = destination.baseAddress!
+                state.dst_size = count
+                state.src_ptr = source.baseAddress!
+                state.src_size = source.count
+                let finalize = Int32(bitPattern: KCompression.COMPRESSION_STREAM_FINALIZE.rawValue)
+                while true {
+                    let status = KCompression.compression_stream_process(&state, finalize)
+                    if status == KCompression.COMPRESSION_STATUS_END { return count - state.dst_size }
+                    if status != KCompression.COMPRESSION_STATUS_OK { return nil }
+                    if state.dst_size == 0 { return count }
+                }
+            }
+        }
+        return written.map { Array(output.prefix($0)) }
+    }
+
+    /// Asking for the start of a stream costs what that start costs: the bytes come back whether
+    /// or not the rest of the stream is present.
+    func testLeadingBytesDoNotNeedTheRestOfTheStream() throws {
+        let input = try XCTUnwrap(Self.inputs.first { $0.0 == "structured1300000" }).1
+        for algorithm in [KCompression.COMPRESSION_LZFSE, KCompression.COMPRESSION_BROTLI] {
+            let stream = encoded(input, algorithm)
+            for count in [1, 300, 70_000] {
+                let leading = Array(input.prefix(count))
+                let whole = try KCompressionCodec.decode(stream[...], decodedCount: count, algorithm: algorithm)
+                XCTAssertEqual(whole, leading, "\(algorithm), \(count) bytes of the whole stream")
+                let half = try KCompressionCodec.decode(stream.prefix(stream.count / 2), decodedCount: count, algorithm: algorithm)
+                XCTAssertEqual(half, leading, "\(algorithm), \(count) bytes of half the stream")
+            }
+            XCTAssertThrowsError(
+                try KCompressionCodec.decode(stream.prefix(stream.count / 2), decodedCount: input.count, algorithm: algorithm),
+                "\(algorithm), all of half the stream"
+            ) {
+                XCTAssertEqual($0 as? CompressionCodecError, .truncated)
             }
         }
     }

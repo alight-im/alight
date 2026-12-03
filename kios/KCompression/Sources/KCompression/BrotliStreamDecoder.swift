@@ -1937,26 +1937,45 @@ final class BrotliStreamDecoder {
         return result == .success ? capacity - availableOut : 0
     }
 
-    /// Decodes a stream that is expected to be whole into exactly `capacity` bytes of room, with
-    /// default parameters. Returns the decoded bytes when the stream ends inside `capacity`, and
-    /// nil for anything else (input that ends early, damaged data, output that does not fit),
-    /// leaving the caller to classify the failure.
-    static func decodeCompleteStream(_ source: UnsafeBufferPointer<UInt8>, capacity: Int) -> [UInt8]? {
-        guard let sourceBase = source.baseAddress, capacity > 0 else { return nil }
-        var succeeded = false
-        let output = [UInt8](unsafeUninitializedCapacity: capacity) { destination, written in
+    /// Decodes the first `count` bytes of a stream, or all of it when it is shorter, with default
+    /// parameters.
+    ///
+    /// Returns the whole output when the stream ends within `count` bytes, and the first `count`
+    /// bytes when the decoder produced them before it stopped for more room or more input. The
+    /// decoder hands output over a window at a time, so it decodes at most about one window
+    /// of the stream; the rest is not decoded, and the cost
+    /// does not grow with the length of the stream. Input that ends before `count` bytes are
+    /// decoded is `truncated`; damaged data is `invalid`.
+    static func decodeLeadingBytes(
+        _ source: UnsafeBufferPointer<UInt8>, count: Int
+    ) throws(CompressionCodecError) -> [UInt8] {
+        guard let sourceBase = source.baseAddress, !source.isEmpty else { throw .truncated }
+        var result = Result.success
+        var filled = false
+        let output = [UInt8](unsafeUninitializedCapacity: count) { destination, written in
             written = 0
-            guard let destinationBase = destination.baseAddress else { return }
-            let decoder = BrotliStreamDecoder(largeWindow: false)
-            var availableIn = source.count
-            var nextIn = sourceBase
-            var availableOut = capacity
-            var nextOut = destinationBase
-            let result = decoder.decompressStream(
-                availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
-            succeeded = result == .success
-            if succeeded { written = capacity - availableOut }
+            // The decoder needs a valid output pointer even when no byte is wanted.
+            var spare: UInt8 = 0
+            withUnsafeMutablePointer(to: &spare) { spare in
+                let decoder = BrotliStreamDecoder(largeWindow: false)
+                var availableIn = source.count
+                var nextIn = sourceBase
+                var availableOut = count
+                var nextOut = destination.baseAddress ?? spare
+                result = decoder.decompressStream(
+                    availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
+                filled = availableOut == 0
+                if result != .error { written = count - availableOut }
+            }
         }
-        return succeeded ? output : nil
+        switch result {
+        case .success: return output
+        case .error: throw .invalid
+        // A decoder that stops for room, or for input after filling the room, has written the
+        // stream's first `count` bytes.
+        case .needsMoreOutput, .needsMoreInput:
+            if filled { return output }
+            throw result == .needsMoreInput ? .truncated : .invalid
+        }
     }
 }
