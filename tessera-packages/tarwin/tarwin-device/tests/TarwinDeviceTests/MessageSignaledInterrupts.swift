@@ -30,6 +30,44 @@ private func inventory(
   MessageSignaledInterruptInventory.inspect(read: configReader(bytes), bars: bars)
 }
 
+private func messageInventory(msiVectors: UInt16?, msixVectors: UInt16?)
+  -> MessageSignaledInterruptInventory
+{
+  let msi = msiVectors.map {
+    MsiCapability(
+      offset: 0x40, capableVectorCount: $0, uses64BitAddress: true,
+      perVectorMasking: true, maskOffset: 0x50, pendingOffset: 0x54)
+  }
+  let msix = msixVectors.map {
+    MsiXCapability(
+      offset: 0x60, tableSize: $0,
+      table: MsiXBarStructure(barIndex: 0, offset: 0, bytes: UInt64($0) * 16),
+      pendingBits: MsiXBarStructure(
+        barIndex: 0, offset: 0x8000, bytes: UInt64((UInt32($0) + 63) / 64) * 8))
+  }
+  return MessageSignaledInterruptInventory(msi: msi, msix: msix)
+}
+
+private func allocateBatch(
+  _ allocator: inout PciMessageVectorAllocator, firstOrdinal: UInt32, count: UInt16
+) -> (Result<PciMessageInterruptMechanism, PciMessageVectorAllocationRefusal>, [UInt16]) {
+  var vectors = [UInt16](repeating: 0xffff, count: Int(count))
+  let result = vectors.withUnsafeMutableBufferPointer {
+    allocator.allocate(firstOrdinal: firstOrdinal, count: count, into: $0)
+  }
+  return (result, vectors)
+}
+
+private func retireBatch(
+  _ allocator: inout PciMessageVectorAllocator, firstOrdinal: UInt32, count: UInt16
+) -> (Result<PciMessageInterruptMechanism, PciMessageVectorRetirementRejection>, [UInt16]) {
+  var vectors = [UInt16](repeating: 0xffff, count: Int(count))
+  let result = vectors.withUnsafeMutableBufferPointer {
+    allocator.retire(firstOrdinal: firstOrdinal, count: count, into: $0)
+  }
+  return (result, vectors)
+}
+
 final class MessageSignaledInterruptTests: XCTestCase {
   func testStatusWithoutCapabilitiesIgnoresPointerAndUnknownBytes() {
     var bytes = [UInt8](repeating: 0xff, count: 256)
@@ -226,5 +264,140 @@ final class MessageSignaledInterruptTests: XCTestCase {
     XCTAssertTrue(allocator.isAllocated(2))
     XCTAssertTrue(allocator.retire([2, 0]))
     XCTAssertEqual(allocator.allocate(count: 2), [0, 2])
+  }
+
+  func testLeaseAllocatorKeepsOrdinalVectorMappingAcrossIndexReuse() {
+    var allocator = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: nil, msixVectors: 8))
+    let first = allocateBatch(&allocator, firstOrdinal: 0, count: 3)
+    XCTAssertEqual(first.0, .success(.msix))
+    XCTAssertEqual(first.1, [0, 1, 2])
+    XCTAssertEqual(allocator.liveCount, 3)
+    XCTAssertEqual(allocator.binding(ordinal: 2), PciMessageVectorBinding(ordinal: 2, vector: 2, mechanism: .msix))
+
+    let retired = retireBatch(&allocator, firstOrdinal: 0, count: 3)
+    XCTAssertEqual(retired.0, .success(.msix))
+    XCTAssertEqual(retired.1, [0, 1, 2])
+    XCTAssertEqual(allocator.liveCount, 0)
+    XCTAssertNil(allocator.activeMechanism)
+    XCTAssertNil(allocator.binding(ordinal: 0))
+
+    // Kernel ordinals are not reused after a failed publication even though
+    // the hardware table indices underneath them are. The map, not ordinal
+    // arithmetic, is what makes the later binding exact.
+    let later = allocateBatch(&allocator, firstOrdinal: 3, count: 2)
+    XCTAssertEqual(later.0, .success(.msix))
+    XCTAssertEqual(later.1, [0, 1])
+    XCTAssertEqual(allocator.binding(ordinal: 3), PciMessageVectorBinding(ordinal: 3, vector: 0, mechanism: .msix))
+    XCTAssertEqual(allocator.binding(ordinal: 4), PciMessageVectorBinding(ordinal: 4, vector: 1, mechanism: .msix))
+    XCTAssertNil(allocator.binding(ordinal: 2))
+  }
+
+  func testLeaseAllocatorRefusesOrdinalConflictWithoutChangingState() {
+    var allocator = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: nil, msixVectors: 8))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 0, count: 2).0, .success(.msix))
+    let before = allocator
+    let conflict = allocateBatch(&allocator, firstOrdinal: 1, count: 2)
+    XCTAssertEqual(conflict.0, .failure(.ordinalInUse))
+    XCTAssertEqual(allocator, before)
+  }
+
+  func testLeaseAllocatorNeverMixesMsiIntoALiveMsiXLease() {
+    var allocator = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: 4, msixVectors: 4))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 0, count: 2).0, .success(.msix))
+    // MSI could represent four vectors, but the live MSI-X allocation locks
+    // the function's mechanism; fallback exists only before the first vector.
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 2, count: 4).0, .failure(.exhausted))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 2, count: 2).0, .success(.msix))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 4, count: 1).0, .failure(.exhausted))
+  }
+
+  func testLeaseAllocatorFallsBackToMsiOnlyBeforeTheFirstLiveVector() {
+    var allocator = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: 4, msixVectors: 2))
+    let msi = allocateBatch(&allocator, firstOrdinal: 0, count: 4)
+    XCTAssertEqual(msi.0, .success(.msi))
+    XCTAssertEqual(msi.1, [0, 1, 2, 3])
+    XCTAssertEqual(allocator.activeMechanism, .msi)
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 4, count: 1).0, .failure(.exhausted))
+
+    let retired = retireBatch(&allocator, firstOrdinal: 0, count: 4)
+    XCTAssertEqual(retired.0, .success(.msi))
+    XCTAssertEqual(retired.1, [0, 1, 2, 3])
+    XCTAssertNil(allocator.activeMechanism)
+    // Once nothing is live the failed MSI attempt is gone completely, so the
+    // deterministic preference can select MSI-X for a batch it carries better.
+    let msix = allocateBatch(&allocator, firstOrdinal: 4, count: 2)
+    XCTAssertEqual(msix.0, .success(.msix))
+    XCTAssertEqual(msix.1, [0, 1])
+  }
+
+  func testLeaseAllocatorDistinguishesAbsentUnsupportedAndExhaustedGeometry() {
+    var empty = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: nil, msixVectors: nil))
+    XCTAssertEqual(allocateBatch(&empty, firstOrdinal: 0, count: 1).0, .failure(.noUsableCapability))
+
+    var msiOnly = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: 4, msixVectors: nil))
+    XCTAssertEqual(allocateBatch(&msiOnly, firstOrdinal: 0, count: 3).0, .failure(.unsupportedCount))
+    XCTAssertEqual(allocateBatch(&msiOnly, firstOrdinal: 0, count: 4).0, .success(.msi))
+
+    var smallTable = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: nil, msixVectors: 2))
+    XCTAssertEqual(allocateBatch(&smallTable, firstOrdinal: 0, count: 3).0, .failure(.unsupportedCount))
+    XCTAssertEqual(allocateBatch(&smallTable, firstOrdinal: 0, count: 2).0, .success(.msix))
+    XCTAssertEqual(allocateBatch(&smallTable, firstOrdinal: 2, count: 1).0, .failure(.exhausted))
+  }
+
+  func testLeaseAllocatorRetirementValidationIsAtomic() {
+    var allocator = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: nil, msixVectors: 4))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 0, count: 2).0, .success(.msix))
+    let before = allocator
+    XCTAssertEqual(retireBatch(&allocator, firstOrdinal: 1, count: 2).0, .failure(.unknownOrdinal))
+    XCTAssertEqual(allocator, before)
+
+    var shortOutput = [UInt16](repeating: 0, count: 1)
+    let mismatch = shortOutput.withUnsafeMutableBufferPointer {
+      allocator.retire(firstOrdinal: 0, count: 2, into: $0)
+    }
+    XCTAssertEqual(mismatch, .failure(.outputMismatch))
+    XCTAssertEqual(allocator, before)
+
+    let retired = retireBatch(&allocator, firstOrdinal: 0, count: 2)
+    XCTAssertEqual(retired.0, .success(.msix))
+    XCTAssertEqual(allocator.liveCount, 0)
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 2, count: 2).1, [0, 1])
+  }
+
+  func testLeaseAllocatorDoesNotMergeAdjacentBatchesInRetirement() {
+    var allocator = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: nil, msixVectors: 4))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 0, count: 2).0, .success(.msix))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 2, count: 2).0, .success(.msix))
+    let before = allocator
+    XCTAssertEqual(
+      retireBatch(&allocator, firstOrdinal: 0, count: 4).0,
+      .failure(.inconsistentVectorOwnership))
+    XCTAssertEqual(allocator, before)
+    XCTAssertEqual(retireBatch(&allocator, firstOrdinal: 2, count: 2).0, .success(.msix))
+    XCTAssertEqual(allocator.liveCount, 2)
+    XCTAssertNotNil(allocator.binding(ordinal: 0))
+    XCTAssertNil(allocator.binding(ordinal: 2))
+  }
+
+  func testLeaseAllocatorPackedMapCoversTheWholeArchitecturalOrdinalSpace() {
+    var allocator = PciMessageVectorAllocator(
+      inventory: messageInventory(msiVectors: nil, msixVectors: 2048))
+    let whole = allocateBatch(&allocator, firstOrdinal: 0, count: 2048)
+    XCTAssertEqual(whole.0, .success(.msix))
+    XCTAssertEqual(allocator.liveCount, 2048)
+    XCTAssertEqual(
+      allocator.binding(ordinal: 2047),
+      PciMessageVectorBinding(ordinal: 2047, vector: 2047, mechanism: .msix))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 0, count: 1).0, .failure(.ordinalInUse))
+    XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 2047, count: 2).0, .failure(.invalidOrdinalRange))
   }
 }
