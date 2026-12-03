@@ -143,7 +143,9 @@ conformance/check-probes-guest.sh` build it, boot it on all three QEMU machines 
 adapter's parser and the controller's checker for each key. The cases drive
 the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for
-the calls themselves. `sh conformance/check-gpu-guest.sh` does the same for the
+the calls themselves. `sh conformance/check-devices-guest.sh` runs `device.dma-isolation` on the
+aarch64 machine with an SMMUv3 and two bus-mastering test devices (QEMU 8.0 or
+later). `sh conformance/check-gpu-guest.sh` does the same for the
 §22 GPU cases and Ember on the paravirtual GPU, and `sh
 conformance/check-power-guest.sh` for the Power suite: `power.10000-cycles`,
 10,000 suspend-to-idle cycles through `TarwinPower`'s suspend path on each

@@ -18,6 +18,7 @@ sh conformance/check-memory-guest.sh
 sh conformance/check-probes-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
+sh conformance/check-devices-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -238,7 +239,7 @@ on x64 and rv64):
 | `memory.cow` | A read fault on a shared page publishes it read-only without a copy; a write fault publishes a private copy of that one page; destroying everything returns every frame. |
 | `memory.file` | A file fault without a pager is an exception, never a zero page. A read fault publishes the pager's page under one lease and takes no frame; a write fault upgrades to the write lease; the last page holds the file's tail followed by zeros. |
 | `memory.compression-swap` | A fault on a compressed or swapped page restores it; a swap frame changed in the store fails its fault with a backing-failure exception. Reclamation leaves a recently used page alone, compresses a cold one, stops there on a phone and swaps on a laptop. |
-| `memory.purge-jetsam` | Reclamation purges volatile memory before it compresses. While reclamation still has a mechanism nothing is terminated; then the largest process of the lowest band is, and the termination is recorded. |
+| `memory.purge-jetsam` | Reclamation purges volatile memory before it compresses. While reclamation still has a mechanism nothing is terminated; then the largest process of the lowest band is, and the termination is recorded. The memory-pressure thread's step signals each level lowest band first, reclaims before it terminates, wakes a waiting allocation and terminates one process at the critical level. |
 | `memory.large-pages` | In a frame pool another object fragmented and keeps allocating from, faults that fill a 2 MiB extent publish it as one large page on the fault that completes it and not before, over physically contiguous frames; a hole punched and refilled publishes it again. |
 | `memory.tags` | A kernel copy or user-copy check that touches a granule with another tag copies nothing; a tag-check fault is its own exception; a tagged page is not compressed without its tags; frames handed to a new object carry no tags. |
 | `memory.sva` | A device's page request takes the bound process's fault path (zero fill, decompression) with its rights; after unbinding the device reaches nothing. |
@@ -246,6 +247,35 @@ on x64 and rv64):
 None of the three QEMU machines enforces memory tags and the image runs
 without translation, so these checks observe the publication the fault entry
 returns and the bytes and tags of the frames behind it.
+
+`device.dma-isolation` (aarch64 only, `check-devices-guest.sh`) runs the
+kernel's DMA path of §19.4 against a machine with a translation unit and
+bus-mastering devices: the machine is started with an SMMUv3 in front of its
+PCI host bridge and two `edu` test devices, which copy between memory and a
+buffer of their own at whatever bus address their registers name. The bridge,
+its memory window, the unit and the requester-to-stream map are read from the
+device tree; the bridge is enumerated with the kernel's ECAM walk. The unit is
+fenced (`Smmuv3Unit.abortUntranslated`) and started by the kernel's SMMUv3
+backend, each device's stream is bound to its own domain during
+`HardwareRegistry.assign`, and every mapping is made by `dma_buffer_create`
+arriving through the system-call dispatcher and retired by closing the
+DmaBuffer handle. The stream tables, context descriptors, translation tables,
+commands and event records are the ones the backend writes and QEMU's unit
+walks. The case shows that a requester no domain is bound to reaches nothing
+and is reported; that a mapped range is reachable byte for byte at an address
+the kernel chose; that outside it a read returns no memory contents, a write
+changes nothing and the event names the stream, address and direction; that
+a device-read mapping refuses device writes and a direction the Memory handle
+lacks is denied (including the device-write mapping this unit could only make
+device-readable); that the second device reaches nothing of the first's
+domain at the same bus addresses and the reverse; that an address stops
+translating before the close of its DmaBuffer returns; and that a retired
+stream is aborted again while the other keeps working. It needs QEMU 8.0 or
+later (the unit's global bypass register). The Memory objects are the case's
+own pages, no driver process runs, and the x64 (VT-d, AMD-Vi) and rv64
+backends have no case: `device.interrupts`, `device.restart-under-load`,
+`device.virtio`, `device.network-ring` and `device.block-ring` are not run on
+target.
 
 ## Adding a case
 
