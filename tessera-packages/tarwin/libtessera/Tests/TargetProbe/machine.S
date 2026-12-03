@@ -5,12 +5,18 @@
  */
 #if defined(__aarch64__)
     .text
-/* void probe_counter_grant(void): CNTKCTL_EL1.EL0VCTEN. */
+/* void probe_counter_grant(void): CNTKCTL_EL1.EL0VCTEN. The probe machine
+ * is one identity-mapped memory without privileged-access isolation: the
+ * backing store of the memory-object pool is memory of the process image's
+ * range, and the kernel reaches it directly, so PAN stays clear. */
     .globl probe_counter_grant
 probe_counter_grant:
     mrs x9, cntkctl_el1
     orr x9, x9, #2
     msr cntkctl_el1, x9
+    mrs x9, sctlr_el1
+    bic x9, x9, #(1 << 22)
+    msr sctlr_el1, x9
     isb
     ret
 /* uint64_t probe_counter_frequency(void): the firmware states it. */
@@ -30,11 +36,15 @@ probe_memory_region:
     ret
 #elif defined(__x86_64__)
     .text
-/* void probe_counter_grant(void): CR4.TSD clear, so RDTSC runs in ring 3. */
+/* void probe_counter_grant(void): CR4.TSD clear, so RDTSC runs in ring 3.
+ * CR4.SMAP and CR4.SMEP stay clear with it: the probe machine is one
+ * identity-mapped memory without privileged-access isolation, and the
+ * kernel reaches the memory-object backing store of the process image's
+ * range directly. */
     .globl probe_counter_grant
 probe_counter_grant:
     mov %cr4, %rax
-    and $~4, %rax
+    and $~(4 | (1 << 20) | (1 << 21)), %rax
     mov %rax, %cr4
     ret
 /* uint64_t probe_port_in(uint64_t port); void probe_port_out(port, value):
@@ -61,11 +71,16 @@ probe_memory_region:
     ret
 #elif defined(__riscv)
     .text
-/* void probe_counter_grant(void): scounteren.TM. */
+/* void probe_counter_grant(void): scounteren.TM, and sstatus.SUM set:
+ * the probe machine is one identity-mapped memory without
+ * privileged-access isolation, and the kernel reaches the memory-object
+ * backing store of the process image's range directly. */
     .globl probe_counter_grant
 probe_counter_grant:
     li t0, 2
     csrs scounteren, t0
+    li t0, 1 << 18
+    csrs sstatus, t0
     ret
     .globl probe_clock_page
 probe_clock_page:
