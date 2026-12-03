@@ -26,19 +26,67 @@ public func armCacheAttrIndex(_ policy: MemoryCachePolicy) -> UInt64 {
   }
 }
 
-// EL1&0 stage-1 final-level user page, 16 KiB granule, 48-bit output
-// addresses. Reject LPA2 rather than ignoring descriptor bits repurposed by
-// that translation regime. The cache policy selects the MAIR index in
-// descriptor bits [4:2].
+/// The stage-one descriptor format of a translation regime with the 16 KiB
+/// granule. It is a property of the regime, the same in both halves and at
+/// every level, fixed by TCR_ELx.DS when translation is turned on: tables
+/// built in one format are not tables of the other.
+public enum ArmDescriptorFormat: UInt8, Equatable, Sendable {
+  /// TCR_ELx.DS clear: output addresses below 2^48 in bits [47:14], the
+  /// shareability of a leaf in its bits [9:8], no block above level two.
+  case bits48
+  /// TCR_ELx.DS set (FEAT_LPA2): output addresses below 2^52, with bits
+  /// [49:14] in place and bits [51:50] in descriptor bits [9:8]; a leaf has
+  /// no shareability field (TCR_ELx.SH0 and SH1 give it), and level one has
+  /// a 64 GiB block.
+  case bits52
+
+  /// One past the largest output address a descriptor can hold.
+  @_semantics("tarwin.context.any")
+  public var physicalLimit: UInt64 { self == .bits52 ? 1 << 52 : 1 << 48 }
+
+  /// Bits [9:8] and the address bits of a descriptor naming `pa`, which the
+  /// caller has checked against the alignment of its level and
+  /// `physicalLimit`. `shareability` is the two-bit field of a 48-bit leaf
+  /// and is not encoded in the 52-bit format.
+  @_semantics("tarwin.context.any")
+  func addressBits(_ pa: UInt64, shareability: UInt64) -> UInt64 {
+    switch self {
+    case .bits48: return pa | shareability << 8
+    case .bits52: return pa & ((1 << 50) - 1) | (pa >> 50) << 8
+    }
+  }
+
+  /// The output address a valid descriptor holds, to the 16 KiB frame.
+  @_semantics("tarwin.context.any")
+  public func outputAddress(_ descriptor: UInt64) -> UInt64 {
+    switch self {
+    case .bits48: return descriptor & ((1 << 48) - 1) & ~0x3fff
+    case .bits52:
+      return descriptor & ((1 << 50) - 1) & ~0x3fff | ((descriptor >> 8) & 3) << 50
+    }
+  }
+}
+
+/// Span of one level-one entry, and the size of the level-one block the
+/// 52-bit format has: 64 GiB.
+public let armBlock64GiBSize: UInt64 = 64 * 1024 * 1024 * 1024
+
+// EL1&0 stage-1 final-level user page, 16 KiB granule. `lpa2` selects the
+// 52-bit descriptor format of a regime with TCR_ELx.DS set; a descriptor of
+// one format must never be stored in a table of the other, where bits [9:8]
+// mean something else. The cache policy selects the MAIR index in descriptor
+// bits [4:2].
 @_semantics("tarwin.context.any")
 public func armUserPageCached(
   _ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool, cachePolicy: MemoryCachePolicy
 ) -> UInt64 {
-  if lpa2 || (write && execute) || (pa & 0x3fff) != 0 || pa >= (UInt64(1) << 48) { return 0 }
+  let format: ArmDescriptorFormat = lpa2 ? .bits52 : .bits48
+  if (write && execute) || (pa & 0x3fff) != 0 || pa >= format.physicalLimit { return 0 }
   let ap: UInt64 = write ? 0x40 : 0xc0
   let uxn: UInt64 = execute ? 0 : (UInt64(1) << 54)
   let attr = armCacheAttrIndex(cachePolicy) << 2
-  return pa | 3 | ap | 0x300 | 0x400 | 0x800 | attr | (UInt64(1) << 53) | uxn
+  return format.addressBits(pa, shareability: 3) | 3 | ap | 0x400 | 0x800 | attr
+    | (UInt64(1) << 53) | uxn
 }
 
 // MAIR index 0 = normal WB form of armUserPageCached.
@@ -92,10 +140,29 @@ public let armContiguous2MiBPageCount = 128
 /// remains nonzero because its type and attribute bits are set.
 @_semantics("tarwin.context.any")
 public func armKernelDirectMapBlock32MiB(_ pa: UInt64) -> UInt64 {
-  if pa & (armBlock32MiBSize - 1) != 0 || pa > (UInt64(1) << 48) - armBlock32MiBSize {
-    return 0
-  }
-  return pa | 1 | 0x700 | (UInt64(1) << 53) | (UInt64(1) << 54)
+  armKernelBlock32MiB(pa, access: .data)
+}
+
+/// The 64 GiB level-one block of the direct map in a FEAT_LPA2 regime
+/// (Tarwin §13.2): privileged read-write, never executable, normal
+/// write-back memory, or tagged normal memory with `tagged`. The 48-bit
+/// format has no such block, so there is no format parameter: zero refuses
+/// a frame that is not 64 GiB aligned or does not end below 2^52.
+@_semantics("tarwin.context.any")
+public func armKernelDirectMapBlock64GiB(_ pa: UInt64, tagged: Bool = false) -> UInt64 {
+  let block = armKernelBlock64GiB(pa, access: .data)
+  guard block != 0, tagged else { return block }
+  return (block & ~(UInt64(7) << 2)) | (armTaggedMemoryAttrIndex << 2)
+}
+
+/// The 32 MiB direct-map block in the given format, tagged or not.
+@_semantics("tarwin.context.any")
+public func armKernelDirectMapBlock32MiB(
+  _ pa: UInt64, tagged: Bool, format: ArmDescriptorFormat
+) -> UInt64 {
+  let block = armKernelBlock32MiB(pa, access: .data, format: format)
+  guard block != 0, tagged else { return block }
+  return (block & ~(UInt64(7) << 2)) | (armTaggedMemoryAttrIndex << 2)
 }
 
 /// Tagged-normal-write-back form of the privileged direct-map block. Kernel
@@ -121,9 +188,7 @@ public func armKernelTaggedDirectMapBlock32MiB(_ pa: UInt64) -> UInt64 {
 public func armUserBlock32MiBCached(
   _ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool, cachePolicy: MemoryCachePolicy
 ) -> UInt64 {
-  if lpa2 || (write && execute) || (pa & (armBlock32MiBSize - 1)) != 0
-    || pa >= (UInt64(1) << 48)
-  { return 0 }
+  if (write && execute) || (pa & (armBlock32MiBSize - 1)) != 0 { return 0 }
   let page = armUserPageCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: cachePolicy)
   if page == 0 { return 0 }
   return (page & ~UInt64(3)) | 1
@@ -163,8 +228,17 @@ public func armUserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCac
 // 48-bit VA: the first level has one index bit, not the sign-extension bits.
 @_semantics("tarwin.context.any")
 public func armWalkIndex(_ va: UInt64, level: UInt8) -> UInt64 {
-  if level > 3 { return 2048 }
-  return (va >> (14 + (3 - UInt64(level)) * 11)) & (level == 0 ? 1 : 2047)
+  armWalkIndex(va, level: level, inputBits: 48)
+}
+
+/// The index of `va` at walk `level` in a half of `inputBits` input address
+/// bits (64 minus TxSZ): 48, where the root has two entries, or 52, where a
+/// FEAT_LPA2 regime's root has thirty-two. 2048 is no index.
+@_semantics("tarwin.context.any")
+public func armWalkIndex(_ va: UInt64, level: UInt8, inputBits: UInt8) -> UInt64 {
+  if level > 3 || (inputBits != 48 && inputBits != 52) { return 2048 }
+  let rootMask: UInt64 = inputBits == 52 ? 31 : 1
+  return (va >> (14 + (3 - UInt64(level)) * 11)) & (level == 0 ? rootMask : 2047)
 }
 
 /// What a kernel-half leaf permits. Nothing writable is executable and
@@ -199,13 +273,16 @@ func armKernelLeafPermissions(_ access: ArmKernelLeafAccess, layout: ArmPermissi
 
 /// A kernel-half final-level page of normal write-back memory, 16 KiB
 /// granule, inner shareable. Zero refuses: a misaligned frame or one at or
-/// above 2^48. Frame zero is a frame; the descriptor stays nonzero.
+/// above the format's limit. Frame zero is a frame; the descriptor stays
+/// nonzero.
 @_semantics("tarwin.context.any")
 public func armKernelPage(
-  _ pa: UInt64, access: ArmKernelLeafAccess, layout: ArmPermissionLayout = .direct
+  _ pa: UInt64, access: ArmKernelLeafAccess, layout: ArmPermissionLayout = .direct,
+  format: ArmDescriptorFormat = .bits48
 ) -> UInt64 {
-  if pa & 0x3fff != 0 || pa >= UInt64(1) << 48 { return 0 }
-  return pa | 3 | 0x300 | armKernelLeafPermissions(access, layout: layout)
+  if pa & 0x3fff != 0 || pa >= format.physicalLimit { return 0 }
+  return format.addressBits(pa, shareability: 3) | 3
+    | armKernelLeafPermissions(access, layout: layout)
 }
 
 /// The 32 MiB level-two block form of `armKernelPage`: the same fields with
@@ -213,10 +290,29 @@ public func armKernelPage(
 /// `armKernelDirectMapBlock32MiB`.
 @_semantics("tarwin.context.any")
 public func armKernelBlock32MiB(
+  _ pa: UInt64, access: ArmKernelLeafAccess, layout: ArmPermissionLayout = .direct,
+  format: ArmDescriptorFormat = .bits48
+) -> UInt64 {
+  if pa & (armBlock32MiBSize - 1) != 0 || pa > format.physicalLimit - armBlock32MiBSize {
+    return 0
+  }
+  return format.addressBits(pa, shareability: 3) | 1
+    | armKernelLeafPermissions(access, layout: layout)
+}
+
+/// The 64 GiB level-one block form of `armKernelPage`, which only the
+/// 52-bit format has. Zero refuses a frame that is not 64 GiB aligned or
+/// does not end below 2^52.
+@_semantics("tarwin.context.any")
+public func armKernelBlock64GiB(
   _ pa: UInt64, access: ArmKernelLeafAccess, layout: ArmPermissionLayout = .direct
 ) -> UInt64 {
-  if pa & (armBlock32MiBSize - 1) != 0 || pa > (UInt64(1) << 48) - armBlock32MiBSize { return 0 }
-  return pa | 1 | 0x300 | armKernelLeafPermissions(access, layout: layout)
+  let format = ArmDescriptorFormat.bits52
+  if pa & (armBlock64GiBSize - 1) != 0 || pa > format.physicalLimit - armBlock64GiBSize {
+    return 0
+  }
+  return format.addressBits(pa, shareability: 3) | 1
+    | armKernelLeafPermissions(access, layout: layout)
 }
 
 /// A kernel-half page of device registers: Device-nGnRnE (MAIR index 1 of
@@ -227,11 +323,13 @@ public func armKernelBlock32MiB(
 /// frames a device owns.
 @_semantics("tarwin.context.any")
 public func armKernelDevicePage(
-  _ pa: UInt64, write: Bool, layout: ArmPermissionLayout = .direct
+  _ pa: UInt64, write: Bool, layout: ArmPermissionLayout = .direct,
+  format: ArmDescriptorFormat = .bits48
 ) -> UInt64 {
-  if pa & 0x3fff != 0 || pa >= UInt64(1) << 48 { return 0 }
-  let type: UInt64 = 3 | (armCacheAttrIndex(.device) << 2) | 0x200
-  return pa | type | armKernelLeafPermissions(write ? .data : .readOnly, layout: layout)
+  if pa & 0x3fff != 0 || pa >= format.physicalLimit { return 0 }
+  let type: UInt64 = 3 | (armCacheAttrIndex(.device) << 2)
+  return format.addressBits(pa, shareability: 2) | type
+    | armKernelLeafPermissions(write ? .data : .readOnly, layout: layout)
 }
 
 /// The descriptor of a next-level table at `pa`: no hierarchical permission
@@ -239,16 +337,18 @@ public func armKernelDevicePage(
 /// misaligned table and one at or above 2^48. Frame zero is a frame here
 /// too: its descriptor is nonzero.
 @_semantics("tarwin.context.any")
-public func armTableDescriptor(_ pa: UInt64) -> UInt64 {
-  if pa & 0x3fff != 0 || pa >= UInt64(1) << 48 { return 0 }
-  return pa | 3
+public func armTableDescriptor(_ pa: UInt64, format: ArmDescriptorFormat = .bits48) -> UInt64 {
+  if pa & 0x3fff != 0 || pa >= format.physicalLimit { return 0 }
+  return format.addressBits(pa, shareability: 0) | 3
 }
 
 /// The table a descriptor found at walk `level` (0 the root, 3 the last)
 /// names, or nil when the entry is invalid, a block, or at the last level,
 /// where the same low bits are a page.
 @_semantics("tarwin.context.any")
-public func armTableDescriptorTarget(_ entry: UInt64, level: UInt8) -> UInt64? {
+public func armTableDescriptorTarget(
+  _ entry: UInt64, level: UInt8, format: ArmDescriptorFormat = .bits48
+) -> UInt64? {
   guard level < 3, entry & 3 == 3 else { return nil }
-  return entry & ((UInt64(1) << 48) - 1) & ~0x3fff
+  return format.outputAddress(entry)
 }

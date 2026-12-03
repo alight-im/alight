@@ -1,0 +1,69 @@
+#!/bin/sh
+# Build the FEAT_LPA2 translation probe image into the directory given: the
+# package's Swift code and kcore compiled as kernel code is (Embedded Swift,
+# general-purpose registers only, no allocation), linked in the upper half
+# with the entry assembly and the harness of ../LiveTranslationProbe.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../.." && pwd)
+kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
+out=$1
+
+clang --target=aarch64-none-elf -DPROBE_PASS_MESSAGE='"AARCH64-LPA2-TRANSLATION\n"' \
+  -c "$here/../LiveTranslationProbe/Boot.S" -o "$out/Boot.o"
+clang --target=aarch64-none-elf -c \
+  "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
+clang --target=aarch64-none-elf -c \
+  "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
+
+# The image's text is mapped as guarded pages, so every indirect-branch
+# target needs its landing pad: -mbranch-protection=standard.
+object() { # module, extra swiftc arguments..., sources
+  module=$1; shift
+  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-builtin-module \
+    -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
+    -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
+    -module-name "$module" "$@" -c -o "$out/$module.o"
+}
+object KCore -emit-module -emit-module-path "$out/KCore.swiftmodule" \
+  "$kcore"/Sources/KCore/*.swift
+object TarwinArchAarch64 -I "$out" -emit-module \
+  -emit-module-path "$out/TarwinArchAarch64.swiftmodule" \
+  "$root"/Sources/TarwinArchAarch64/*.swift
+object LPA2TranslationProbe -I "$out" "$here/Probe.swift"
+
+# Linked in the upper half, loaded at physical addresses (section 6.6): the
+# entry point is the physical address of _start. Text, constants and data are
+# on separate 16 KiB pages so each gets its own permissions.
+cat >"$out/layout.ld" <<'LAYOUT'
+OFFSET = 0xffff800000000000;
+ENTRY(probe_physical_start)
+SECTIONS {
+  . = OFFSET + 0x40080000;
+  probe_text_start = .;
+  .text : AT(ADDR(.text) - OFFSET) { KEEP(*(.text.boot)) *(.text*) }
+  . = ALIGN(16384);
+  probe_rodata_start = .;
+  .rodata : AT(ADDR(.rodata) - OFFSET) { *(.rodata*) *(.srodata*) }
+  . = ALIGN(16384);
+  probe_data_start = .;
+  .data : AT(ADDR(.data) - OFFSET) { *(.data*) *(.got*) }
+  .bss : AT(ADDR(.bss) - OFFSET) { *(.bss*) *(COMMON) }
+  . = ALIGN(16384);
+  probe_image_end = .;
+  /DISCARD/ : { *(.swift_modhash) *(.comment) *(.note*) *(.eh_frame*) }
+}
+probe_physical_start = _start - OFFSET;
+LAYOUT
+
+ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/LPA2TranslationProbe.o" \
+  "$out/TarwinArchAarch64.o" "$out/KCore.o" "$out/Entry.o" "$out/Memory.o" \
+  --defsym=tarwin_kernel_bootstrap=probe_fail \
+  --defsym=tarwin_kernel_secondary_bootstrap=probe_fail \
+  --defsym=tarwin_kernel_thread_exit=probe_fail \
+  --defsym=tarwin_aarch64_exception_dispatch=probe_fail \
+  --defsym=tarwin_aarch64_thread_work=probe_fail \
+  -o "$out/lpa2-translation-probe.elf"

@@ -12,27 +12,52 @@ public let armEL2VHEHypervisorControl: UInt64 =
 /// not carry an ASID in the EL2&0 host regime; process identity belongs only
 /// to TTBR0. CnP remains zero for the same machine-wide-evidence reason as
 /// user roots.
+///
+/// In the 52-bit format (FEAT_LPA2) a root may lie below 2^52: bits [47:14]
+/// stay in place and bits [51:48] of the address go to register bits [5:2].
 @_semantics("tarwin.context.any")
-public func armKernelRootTTBR1Value(physicalRoot: UInt64) -> UInt64? {
-  guard physicalRoot != 0, physicalRoot & 16383 == 0,
-    physicalRoot < UInt64(1) << 48
+public func armKernelRootTTBR1Value(
+  physicalRoot: UInt64, format: ArmDescriptorFormat = .bits48
+) -> UInt64? {
+  guard physicalRoot != 0, physicalRoot & 16383 == 0, physicalRoot < format.physicalLimit
   else { return nil }
-  return physicalRoot
+  return armRootRegisterAddress(physicalRoot)
+}
+
+/// The base-address field of a TTBR for a 16 KiB-aligned root below 2^52:
+/// bits [47:14] in place and bits [51:48] in register bits [5:2], which are
+/// zero for every root below 2^48.
+@_semantics("tarwin.context.any")
+func armRootRegisterAddress(_ physicalRoot: UInt64) -> UInt64 {
+  physicalRoot & ((1 << 48) - 1) | (physicalRoot >> 48) << 2
 }
 
 /// Complete stage-one translation-control state for the fixed Tarwin EL2&0
-/// layout: 48-bit input addresses, 16 KiB granule in both halves, inner-
+/// layout: 48-bit input addresses (see `format` for the kernel half under
+/// FEAT_LPA2), 16 KiB granule in both halves, inner-
 /// shareable write-back/write-allocate table walks, no hardware dirty state,
 /// no top-byte ignore until machine-wide MTE evidence selects the exact
-/// data-only tagged-pointer controls, and no LPA2 descriptor reinterpretation.
+/// data-only tagged-pointer controls, and the 48-bit descriptor format unless
+/// `format` selects the other.
 ///
-/// `physicalAddressBits` is machine-wide ID evidence. A 52-bit machine is
-/// admitted with a 48-bit output-size field because this implementation
-/// deliberately rejects FEAT_LPA2 stage-one leaves; frames above 2^48 are
-/// therefore outside the kernel physical map. A machine reporting more than
-/// 52 bits needs a descriptor model this package does not implement and is
-/// unsupported rather than silently truncated.
+/// `physicalAddressBits` is machine-wide ID evidence. In the 48-bit format a
+/// 52-bit machine is admitted with a 48-bit output-size field; frames above
+/// 2^48 are then outside the kernel physical map. A machine reporting more
+/// than 52 bits needs a descriptor model this package does not implement and
+/// is unsupported rather than silently truncated.
+///
+/// `format: .bits52` is the FEAT_LPA2 regime (Tarwin §13.1, §13.2; decision
+/// AA-059), admitted only when every CPU has the feature for stage one with
+/// the 16 KiB granule: TCR_EL2.DS is set, so every descriptor of both halves
+/// is in the 52-bit format, the output size is the machine's own up to 52
+/// bits, the kernel half is 2^52 bytes (T1SZ 12, a root of thirty-two
+/// entries) and level one has 64 GiB blocks. The user half stays 2^48 (T0SZ
+/// 16). The leaves of this format have no shareability field: SH0 and SH1
+/// below give inner shareable to every translation.
 public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
+  public let format: ArmDescriptorFormat
+  /// Input address bits of the kernel half: 48, or 52 in the 52-bit format.
+  public let kernelInputBits: UInt8
   public let translationControl: UInt64
   public let translationControl2: UInt64?
   public let memoryAttributes: UInt64
@@ -45,12 +70,15 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     physicalAddressBits: UInt8,
     asidBits: UInt8,
     layout: ArmPermissionLayout,
-    machineWideFeatures: ArmOptionalProcessorFeatures
+    machineWideFeatures: ArmOptionalProcessorFeatures,
+    format: ArmDescriptorFormat = .bits48
   ) {
     guard armASIDWidthValid(asidBits), physicalAddressBits >= 32,
-      physicalAddressBits <= 52
+      physicalAddressBits <= 52,
+      format == .bits48 || machineWideFeatures.contains(.lpa2Stage1)
     else { return nil }
-    let outputBits: UInt8 = physicalAddressBits == 52 ? 48 : physicalAddressBits
+    let outputBits: UInt8 =
+      physicalAddressBits == 52 && format == .bits48 ? 48 : physicalAddressBits
     let ips: UInt64
     switch outputBits {
     case 32: ips = 0
@@ -59,6 +87,7 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     case 42: ips = 3
     case 44: ips = 4
     case 48: ips = 5
+    case 52: ips = 6
     default: return nil
     }
 
@@ -81,7 +110,9 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
 
     var tcr = ips << 32
     tcr |= 16  // T0SZ: 64 - 16 = 48 input address bits.
-    tcr |= 16 << 16  // T1SZ.
+    // T1SZ: 48 input address bits, or 52 where the format has them.
+    tcr |= (format == .bits52 ? 12 : 16) << 16
+    if format == .bits52 { tcr |= UInt64(1) << 59 }  // DS: 52-bit descriptors.
     tcr |= UInt64(1) << 8  // IRGN0: normal WBWA.
     tcr |= UInt64(1) << 10  // ORGN0.
     tcr |= UInt64(3) << 12  // SH0: inner shareable.
@@ -101,6 +132,8 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     permissionIndirection = pir
     userPermissionIndirection = pire0
     physicalOutputBits = outputBits
+    self.format = format
+    kernelInputBits = format == .bits52 ? 52 : 48
   }
 
   /// The exact field values that a bootstrap composition may verify after

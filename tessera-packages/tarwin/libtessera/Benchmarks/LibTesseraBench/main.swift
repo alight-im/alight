@@ -3,6 +3,7 @@ import LibTesseraTarwin
 import Synchronization
 import TarwinABI
 import TarwinIPC
+import TarwinTime
 
 // Measures the user-side cost of each kind of LibTessera operation: what an
 // application pays before and after the trap itself. The gate answers at
@@ -173,6 +174,55 @@ if let reader = PowerPage(page: UnsafeRawBufferPointer(powerPage)) {
   }
 }
 powerPage.deallocate()
+
+// The machine's counter, and a clock read through the time page with it:
+// constant, with no kernel entry.
+do {
+  let counter = ArchitecturalCounter()
+  var sum: UInt64 = 0
+  measure("architectural counter read", iterations: iterations) { _ in
+    sum &+= counter.ticks()
+  }
+  let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+  if let writer = TimePageWriter(freshPage: page),
+    let clocks = SystemClocks(frequency: 1_000_000_000, counter: counter.ticks()),
+    writer.publish(clocks), let time = TimePage(page: UnsafeRawBufferPointer(page))
+  {
+    measure("Time.read from the time page", iterations: iterations) { _ in
+      sum &+= (try? tessera.timeRead(.monotonic, page: time)) ?? 0
+    }
+  }
+  page.deallocate()
+}
+
+// A draw's check of the generation page, and a whole 32-byte draw from a
+// seeded per-thread generator: neither depends on how many draws came before.
+do {
+  let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+  page.initializeMemory(as: UInt8.self, repeating: 0)
+  let words = page.baseAddress!.bindMemory(
+    to: Atomic<UInt64>.self, capacity: GenerationPageLayout.wordCount)
+  words[GenerationPageLayout.header].store(GenerationPageLayout.version, ordering: .relaxed)
+  // CountingGate answers a seed request with generation (1, 0).
+  words[GenerationPageLayout.low].store(1, ordering: .relaxed)
+  words[GenerationPageLayout.sequence].store(2, ordering: .sequentiallyConsistent)
+  if let generation = GenerationPage(page: UnsafeRawBufferPointer(page)) {
+    var sum: UInt64 = 0
+    measure("generation page read", iterations: iterations) { _ in
+      sum &+= generation.current()?.wireWords.low ?? 0
+    }
+    var generator = ThreadRandom()
+    var out = [UInt8](repeating: 0, count: 32)
+    var failures = 0
+    measure("random draw, 32 bytes (per-thread generator)", iterations: iterations) { _ in
+      out.withUnsafeMutableBytes {
+        do { try generator.fill($0, kernel: &tessera, epoch: generation) } catch { failures += 1 }
+      }
+    }
+    if failures != 0 { print("  \(failures) draws failed") }
+  }
+  page.deallocate()
+}
 
 // The synchronous-call server side: one receive and one reply per call
 // served, whatever the number of clients.
