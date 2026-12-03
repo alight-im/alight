@@ -104,7 +104,14 @@ to seal. None is evidence that a mapping exists or a pointer is signed.
 Before entry, the kernel must still establish private mapping provenance and
 page-table protection, authenticate executable pages as required by the
 machine, enable CFI, seal RELRO, extend PCR 10 with `initSHA256` and publish
-the protected event log. Verification does none of those things.
+the protected event log. Verification does none of those things itself.
+`set.measureInitForEntry(evidence:port:state:log:)` is the exact W1 PCR 10
+composition: it binds evidence returned by `verifyFirmwareMeasurements` to
+the published log prefix, derives the transaction from the authenticated
+`initSHA256`, measures the pinned init member through TarwinBoot's TPM event
+sequence, and appends one `tessera.init` event. A mismatch is refused before
+any TPM command or log mutation; a transaction failure stops the measurement
+log and is never retried for entry.
 `set.installUserImages(plan:processMemory:libraryMemory:signer:)` stages the
 two verified ELF members into exact, disjoint private reservations indexed by
 image RVA. It validates the plan, reservation sizes, overlap, RELRO slot and
