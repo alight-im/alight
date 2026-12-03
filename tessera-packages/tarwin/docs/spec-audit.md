@@ -369,6 +369,21 @@ served; read, tests not run), and the entries the changes of 5170 and
 5244 wrote in sections 5 and 26 (BO-072; PW-086 to PW-088) were found
 in place. No other change to `tessera-packages/tarwin` landed between
 5156 and 5259.
+At 5284 section 17, last re-read at 2839, was re-read clause by clause,
+caller by caller, and the change of 5274 was folded into sections 6, 8,
+12, 17 and 18 and Overall 1 (IM-026 to IM-032: the linked kernel's
+scheduler stage, with the boot processor's clock, local timer, run
+queue, kernel threads and timer preemption; the first `SystemClocks`
+and the first programmed deadline timer of a linked kernel, with no
+second reference, no timer object and one processor; the end-to-end
+boot harness reads the new stage word as unknown; read, nothing run:
+the aarch64 image build started here did not finish in the round). The
+entry the change of 5269 wrote in section 7 (LD-135) was found in
+place; the change of 5270 touched only `tarwin-syscall/decisions.md`.
+No other change to `tessera-packages/tarwin` or
+`tessera/build/tarwin-kernel` landed between 5259 and 5284. The
+changes that landed from 5285 to 5333 are not folded here beyond the
+entries their own requests wrote.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -540,6 +555,28 @@ ends with the line "End of the audit."; a copy that does not is cut.
      rerun: the script signs its boot set with ML-DSA-65 through
      OpenSSL, and this machine's OpenSSL 3.0.2 has no such algorithm.
      See §36.2.
+   Since 5274 (IM-026 to IM-032, read at 5284) the bootstrap has a
+   sixth stage, "scheduled" (stage word 5), after "memory": the boot
+   processor gets its clock from the machine's counter, its local timer
+   (through the GICv3 the device tree names on aarch64, the x2APIC
+   TSC-deadline timer on x64, the Sstc comparator on rv64) and the
+   single-processor run queue; the thread that ran the earlier stages
+   becomes the idle thread and the bootstrap continues on a kernel
+   thread the queue chose, which then sleeps
+   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift:246`,
+   `:290`). A variant build shows timer preemption between two threads
+   that never yield (stage word 6). So "no scheduler" above is no
+   longer true of the linked kernel; "no kernel heap, secondary
+   processor or `tessera.init`" still is, the README lists them
+   (`tessera/build/tarwin-kernel/README.md:92`), and `TarwinNet` is
+   still the module a full build fails on (`:90`). Sections 6, 8, 12,
+   17 and 18 have the details. The README claims the stage for aarch64
+   and rv64 under QEMU 10.1 and says x64 stays at the virtual stage on
+   QEMU's own processors. **Not confirmed here:** the aarch64 build was
+   started at 5284 (`TARWIN_KERNEL_PARTIAL=1 sh build-kernel.sh
+   aarch64`, under `nice`); the machine's shared compiler queue let
+   only its first five modules compile before the round ended, so no
+   image was linked or booted.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -1075,6 +1112,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     refusal on any emulated processor (section 5 above), the rv64
     payload has a runner of its own (`tarboot/soc`, `boot.sh`) that the
     harness does not call.
+- §6.6, §6.7 at 5274 (IM-026; read at 5284, nothing run). The composed
+  kernel now publishes stage word 5 (`scheduled`,
+  `tessera/build/tarwin-kernel/Sources/TarwinKernel/BootRecord.swift:43`)
+  where it published 4, and 6 in the preemption variant. Two observers
+  of that word on main were not changed with it:
+  - **Gap (evidence):** the end-to-end harness decodes stages 1 to 4 and
+    reads any other number as unknown
+    (`conformance/e2e/Sources/BootChainEvidence/KernelStage.swift:29` to
+    `:33`); an unknown stage ends the chain at `kernelEntry` with
+    `kernelStageUnknown` (`:69`), below the `kernelBootstrap` it
+    reported for stage 4. So a kernel built from main at 5274 or later
+    and entered by `tarboot` through that harness is reported as having
+    got less far than the kernel of 5273, although it got further. The
+    aarch64 results recorded above for 3100 and 3525 ("to the same
+    `memory` stage") describe kernels before 5274. Not run here.
+  - `tarboot/soc/qemu/tarwin.sh:43` still passes only on `stage 3`, as
+    recorded in Overall 1 since 2604; it now trails by two stages.
+  - §6.7: no secondary processor is started
+    (`kernelSecondaryBootstrap` halts, `ArchAarch64.swift:355`); the
+    gap above stands.
 
 ### §7 Images and the loader — Mechanism
 
@@ -1596,6 +1653,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `--no-undefined` and no library (`build-kernel.sh:243` to `:247`),
     so nothing but compiled Embedded Swift and the kernel's assembly is
     in the image.
+- §8.3 ("a shadow stack ... beside it"), changed at 5274 (read at 5284).
+  The 5156 re-read said the placed stacks' shadow-stack storage is
+  mapped by nothing. Since the scheduler stage it is mapped, as ordinary
+  writable data: the first thread's at
+  `tessera/build/tarwin-kernel/Sources/TarwinKernel/MemoryStage.swift:354`
+  and each created thread's in `createKernelThread`
+  (`Scheduler.swift:133`, the second `mapFreshFrames`, `:151`). The README
+  states the consequence itself: "Each kernel stack has its shadow-stack
+  storage mapped as plain data: supervisor shadow stacks (GCS, CET,
+  Zicfiss) are not enabled over it" (`README.md:96`). **The gap stands
+  and has a second half:** the storage is now reachable by an ordinary
+  kernel write, which a shadow stack's page protection exists to
+  prevent; the x64 contexts are still made with `shadowToken: 0`
+  (`ArchX64.swift:123`, `:126`, `:234`). The eight kernel threads of the
+  stage are each one entry (`threadEntry`), so the stack-depth
+  annotations charge every thread the same deepest path (IM-032);
+  IM-032 also compiles rv64 without jump tables and ends x64 calls that
+  do not return with a trap so the check can decide the image. The
+  check was not rerun here.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -2838,6 +2914,79 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   that, no kernel composition installs the mask, and "the
   continuous-integration tracing checks this" has no job that runs the
   script.
+- §12 in the linked kernel at 5274 (IM-026 to IM-032, the change of
+  request #5675; read at 5284, the image not rebuilt to completion here:
+  see Overall 1). This replaces, for the linked kernel, "no source of
+  `TarwinKernel` imports either" of the 3778 re-read:
+  `tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift`
+  imports `TarwinSched`, `TarwinTime` and `TarwinBootstrap` and runs the
+  boot processor's run queue after the memory stage (`startScheduler`,
+  `:246`, called at `Bootstrap.swift:299`).
+  - What runs. One `BootCPU`
+    (`tessera/build/tarwin/Sources/TarwinBootstrap/BootCPU.swift:6`, the
+    wrapper of `tarwin-sched`'s `BootstrapCPU` that stage 0 uses) as a
+    global of the composition (`Scheduler.swift:59`, IM-027); at most
+    eight kernel threads (`kernelThreadLimit`, `:35`), each on a guarded
+    stack in the randomized kernel-stacks range with a machine context
+    on frames of the page allocator (`createKernelThread`, `:133`); the
+    thread that ran the earlier stages as thread 0, the idle thread
+    (§12.1 `Idle`, "Per-CPU idle loop": `:285`, a wait-for-interrupt
+    loop); `reschedule` (`:169`), which gives the queue an event, programs
+    the processor's comparator with the decision's slice end and
+    switches contexts.
+  - **§12.9 ("The kernel is fully preemptible."), first evidence in a
+    linked kernel.** The timer interrupt runs on the exception stack,
+    silences the comparator and asks for thread work (`timerInterrupt`,
+    `:195`); the trap exit runs `runThreadWork` (`:203`) on the
+    interrupted thread's stack, which reschedules there. The probe
+    variant (`TARWIN_KERNEL_PREEMPT_PROBE=1`, IM-031) has two threads
+    that never yield wait for each other's progress eight times
+    (`preemptionProbe`, `:316`) and publishes stage 6;
+    `boot-check.sh <arch> <dir> - preempt` passes on it. The README
+    claims it for aarch64 and rv64 under QEMU 10.1
+    (`tessera/build/tarwin-kernel/README.md:58` to `:69`) and says QEMU's
+    x64 processors are refused at trap installation (`:73`), so on x64
+    the stage has run only where a host's KVM offers an accepted
+    processor, which the README does not claim to have done.
+  - §12.7 rule 2 ("The kernel is tickless when a CPU is idle and when it
+    runs one thread."): the comparator is programmed only from the
+    queue's decision and is stopped in the interrupt handler
+    (`archSetTimer(nil)`, `:196`), so with the idle thread alone no
+    timer is armed. Whether a lone runnable thread gets no slice end is
+    `BootstrapCPU`'s decision (`sliceCounter` nil), recorded for the
+    package in §17; it was not observed on the image here.
+  - **Gaps that remain, all of §12 beyond one processor's queue:**
+    - The queue is the single-processor bootstrap queue: the README
+      says so (`README.md:92` to `:95`), `composedProcessorCount` is 1
+      (`MemoryStage.swift:61`) and no secondary processor is started
+      (§6.7). `SchedulerHeart`, `SchedulerSMPCoordinator`, placement,
+      balancing, the capacity and energy models, the frequency and idle
+      governors, reservations, work intervals and donation (§12.3 to
+      §12.8) are still called by no kernel composition: the "No caller"
+      list of 3778 stands.
+    - Every thread is created at `SchedClass.normal` (`BootCPU.start`,
+      `BootCPU.swift:17`; the probe's `.add(context:qos:)`,
+      `Scheduler.swift:301`), with the default priority and slice. No
+      thread of another class exists, so §12.1's precedence between
+      classes, §12.2 rule 1's starvation bounds and rule 3's propagation
+      are not exercised on the image; and there are no user threads.
+    - §12.7 rule 2 ("The idle governor chooses CPU idle states"): the
+      idle thread executes the wait instruction and nothing else
+      (`archWaitForInterrupt`); §26 has the same gap from the power side.
+    - §12.9's bound ("MUST NOT exceed 20 µs"): the stage masks
+      interrupts around every queue operation with the architecture's
+      plain mask (`archMaskInterrupts`), not `PreemptionAccountedMask`,
+      so no window is measured. The gap of §12.9 above stands.
+    - §12.10: contexts are switched whole by the architecture package's
+      switch (`archSwitch`); no lazy vector state is involved and the
+      rule 1 and rule 3 gaps of 3778 stand.
+    - A thread cannot end: an entry that returns is a panic
+      (`kernelThreadExit`, `Bootstrap.swift:315`), and a stack, context
+      or thread slot is never freed. With eight slots and no exit this
+      is bootstrap storage, not the thread lifecycle of §11.
+  - Status stays Mechanism: the status word's "no linked kernel runs
+    them on a target" is now false for the one-processor queue and
+    preemption and true for every other rule of the section.
 
 ### §13 Virtual memory — Mechanism
 
@@ -4176,6 +4325,109 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `archCounterFrequency` of `tessera/build/tarwin-kernel`
   (`ArchX64.swift`) reads the CPUID leaves itself, takes leaf 16H's
   nominal frequency as the counter's and reads no second reference.
+- Re-read clause by clause, caller by caller, at 5284, last re-read at
+  2839; the change of 5274 (IM-026 to IM-030) is folded here. Every
+  symbol below was searched for in the sources of every package and of
+  `tessera/build`, outside tests, fuzz targets and benchmarks. No test
+  was run and the image was not rebuilt to completion here (Overall 1).
+  - **§17.1 ("Sources are the architectural counters ... calibrated at
+    boot against the firmware-reported frequency and, where available,
+    a second reference"), now partly in the linked kernel.** The
+    scheduler stage constructs the first `SystemClocks` of a linked
+    kernel (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift:254`),
+    from the counter and the rate the machine states: `CNTFRQ_EL0` on
+    aarch64 (`ArchAarch64.swift:430`), CPUID leaf 15h, else 16h, on x64
+    (`ArchX64.swift:379`), the device tree's `timebase-frequency` on
+    rv64 (`ArchRv64.swift:238`). A machine that states no rate is
+    refused and stays at the memory stage (IM-026). This replaces "the
+    linked kernel ... constructs no `SystemClocks`" of 2839.
+    **Gaps:**
+    - No second reference. The calibration procedure of the kernel
+      profile (`calibrateCounter`,
+      `tarwin-time/Sources/TarwinTime/BootCalibration.swift`, TS-131,
+      the entry of 5293 above) is called by the hosted machine only;
+      the composition takes the stated rate as it is, and the x64 file
+      says so ("calibration against a platform timer is not composed",
+      `ArchX64.swift:378`). An x64 processor whose CPUID states neither
+      leaf is refused, where the procedure could have measured the
+      rate.
+    - On aarch64 the counter read is `CNTPCT_EL0`
+      (`archCounter`, `ArchAarch64.swift:434`, `armPhysicalCounter`),
+      where §17.1 names `CNTVCT_EL0`. The architecture package's own
+      comment leaves the virtual counter to "composition code that has
+      proved the virtual offset"
+      (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ArchitecturalPrimitives.swift:215`);
+      LibTessera's reader is specified over `CNTVCT_EL0`
+      (`libtessera/Sources/LibTesseraNative/Time.swift:36`). The two
+      counters agree only where the virtual offset a process sees is
+      zero; nothing in the composition sets or checks that yet, and it
+      has no process to see it. To settle when the time page is mapped.
+    - The clock is the boot processor's alone: no `CounterExchange`
+      with another processor, since none is started.
+  - **§17.1 (`Monotonic`, `Boot`, `UTC`)**: the composition's clock is
+    read for one purpose, converting the run queue's slice end
+    (`reschedule`, `Scheduler.swift:175`). Nothing calls `suspend`,
+    `resume`, `stepUTC`, `slewUTC` or `scheduleLeap` on it: the
+    suspend, UTC and leap gaps of 2839 stand for the linked kernel. On
+    the hosted side they have moved since 2839: `HostedTimekeeper`
+    (TS-126 to TS-130) and `HostedClockedSuspendPlatform`
+    (`tarwin-power/hosted-clocks/Sources/TarwinPowerHostedClocks/ClockedSuspendPlatform.swift:103`,
+    §26) tell a clock how long the machine slept; the hosted kernel
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:101`)
+    still starts its own clock at a fixed 1 GHz and uses neither.
+    Open question 20 (no call carries the `Clock` operations) is
+    unchanged.
+  - **§17.1 ("Every process maps the kernel time page")**: unchanged.
+    `PublishedClocks` is constructed by the hosted timekeeper and by
+    `tessera/build/tarwin/Sources/TarwinW1Bootstrap/ClockPage.swift:49`,
+    which still calls an initializer that no longer exists;
+    `TimePageWriter` by the hosted kernel (`Kernel.swift:103`), which
+    maps the page into no process. The linked kernel writes no time
+    page.
+  - `ThreadCpu`, `ProcessCpu`: unchanged. `TimeCallClock` has the hosted
+    kernel as its one conformer
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:26`)
+    and `TimeDetailsSource` none.
+  - **§17.2 rule 3 ("Deadline timers are programmed on the per-CPU
+    architectural timer (generic timer, TSC-deadline, Sstc `stimecmp`);
+    there is no periodic tick on idle CPUs or on CPUs running a single
+    thread"), now in the linked kernel for the scheduler's own
+    deadline.** The comparator is the EL2 physical timer on aarch64
+    (`archSetTimer`, `ArchAarch64.swift:323`), the local APIC's
+    TSC-deadline register on x64 (`ArchX64.swift:292`, after a check of
+    x2APIC, the invariant counter and the deadline timer, `:268`) and
+    `stimecmp` on rv64 (`ArchRv64.swift:163`), programmed in counter
+    units from `BootCPU.Dispatch.programDeadline`
+    (`tessera/build/tarwin/Sources/TarwinBootstrap/BootCPU.swift:49`)
+    and stopped when the interrupt is taken; there is no periodic tick
+    (IM-028). **Gaps:**
+    - Only the slice end is ever programmed: `reschedule` passes
+      `timers: .none` ("No timer object exists yet",
+      `Scheduler.swift:173`, `:176`). `programDeadline` has the case
+      that folds a timer deadline in (`.atBoot`), and nothing supplies
+      one: `KernelTimerSpace` is still constructed by no source outside
+      tests, `TimerCallMachine` has no conformer, and `TarwinIPCKernel`
+      is not among the image's modules. So no timer object fires on a
+      target, as at 4400.
+    - The rv64 composition enables the comparator with no check of its
+      own that the hart has Sstc (`archStartTimer`, `ArchRv64.swift:155`,
+      returns true unconditionally), and `ArchRv64.swift` reads no
+      extension list; the refusal IM-028 states for "a processor
+      without the named timer" is visible in the x64 path (CPUID) and
+      the aarch64 path (the interrupt controller must be found). Whether
+      the rv64 entry assembly refuses a hart without Sstc was not
+      traced here.
+  - §17.2 rule 1 (class slack): unchanged. `timerTolerance(forSchedulingClass:)`
+    (`tarwin-sched/Sources/TarwinSched/TimerPolicy.swift:9`) still has
+    no caller; open question 19 stands.
+  - §17.2 rule 2 (wake sources): the fold exists in three places
+    outside tests now (`SystemSleepTimers` in
+    `tarwin-power/Sources/TarwinPower/SuspendCycleSuite.swift:37`, the
+    clocked suspend platform above, and the hosted timekeeper), all
+    hosted; `systemSlept`, `nextWakeBoot` and `monotonicWakeSources` of
+    the timer tables still have no reader outside `tarwin-ipc` and the
+    tests. No native sleep path exists.
+  - Status stays Partial.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -4575,6 +4827,50 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-panic/Sources/TarwinPanic/PanicCause.swift:234`) that "in
     kernel memory it panics" has a cause for: nothing reads the error
     record to tell a memory error from another machine check.
+- §18.1 in the linked kernel at 5274 (IM-028, IM-029; read at 5284,
+  not run). The entry of 5046 said the linked kernel has "no machine
+  that supplies its interrupt hardware"; for the processor's own timer
+  it now has one.
+  - aarch64: the GICv3 distributor and redistributors are found in the
+    device tree by the compatible string `arm,gic-v3`
+    (`interruptControllerRegisters`,
+    `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:205`),
+    mapped with device attributes below the end of the allocator range
+    (`mapDeviceRegisters`, `DeviceMemory.swift:73`), and brought up
+    through `tarwin-arch-aarch64`'s `ArmGICDistributorMMIO`,
+    `ArmGICRedistributorMMIO` and `ArmGICCPUInterface` with the
+    pseudo-NMI priority policy (`archStartTimer`, `:263`); interrupt 26
+    is acknowledged and finished in the dispatch (`:398`). x64: the
+    local APIC in x2APIC mode with every local input but the timer
+    masked (`ArchX64.swift:268`), vector 32. rv64: the supervisor timer
+    interrupt enabled in `sie` (`ArchRv64.swift:155`); a hart's timer
+    does not pass through the IMSIC, so no AIA code is involved.
+  - **Gaps (§18.1):** the timer is the one interrupt each composition
+    enables, and any other interrupt is a kernel fault
+    (`ArchAarch64.swift:365`, "The one interrupt this composition
+    enables"). So no ITS or LPI on aarch64, no IOAPIC and no interrupt
+    remapping on x64, no IMSIC or APLIC on rv64 is programmed by a
+    linked kernel, and the pseudo-NMI policy is installed with nothing
+    that raises one (§30's watchdog gap). The remapping gap of 2750 and
+    5046 stands.
+  - **Gap (§5.2, "ACPI 6.4 or later on UEFI systems; device tree ...
+    otherwise"):** the aarch64 composition finds its interrupt
+    controller only in a device tree (`deviceTree`,
+    `DeviceMemory.swift:48`, needs `info.deviceTree`); it reads no MADT.
+    An aarch64 machine described by ACPI is refused at the scheduler
+    stage. The staged boots hand it QEMU's own tree (IM-030). The tree
+    walk also takes a controller only at depth one below the root, the
+    place QEMU's `virt` puts it.
+  - §18.2 to §18.5: unchanged. No `Interrupt` object exists in the
+    linked kernel and no device interrupt is enabled, so the delivery
+    of §18.2 rule 1 (TW-045) still runs on no target; §18.3: one
+    processor, no IPI.
+  - §18.4 ("Exception entry saves the interrupted context ... and
+    dispatches"): the three dispatches now return from one interrupt
+    kind and run thread work on the way out (`tarwin_aarch64_thread_work`,
+    `ArchAarch64.swift:360`; `ArchRv64.swift:182`; `ArchX64.swift:313`
+    calls `runThreadWork`), the first preemption point of a linked
+    kernel (§12).
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 

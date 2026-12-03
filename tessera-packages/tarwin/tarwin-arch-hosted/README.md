@@ -429,13 +429,16 @@ the code it would run on hardware in its host tests:
   authorization of the boot gone);
   a soft reboot does not; its non-volatile indexes outlive every machine
   on the domain. Its answers are checked against `swtpm` when the host has
-  it.
+  it. `HostedTPMWindow` (`RootOfTrustWindow.swift`) is the register
+  window with the members of `TPMFIFORegisters` in tarwin-boot, over the
+  bus or over a device mapping, so `TPMFIFO<HostedTPMWindow>` is the
+  kernel's own transport and `TpmPort` on the hosted chip.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
-`UserCopyPrimitive`, `PlatformWatchdog`, the hardware members of `PanicPlatform`,
+`UserCopyPrimitive`, `TPMFIFORegisters`, `PlatformWatchdog`, the hardware members of `PanicPlatform`,
 `SuspendPlatform` and `SoftRebootPlatform`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package
 (`CounterHardware` takes a wrapper that converts its selection and its

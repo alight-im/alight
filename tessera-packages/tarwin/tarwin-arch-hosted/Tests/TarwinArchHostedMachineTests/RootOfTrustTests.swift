@@ -162,6 +162,79 @@ private struct Window: Sendable {
   }
 }
 
+/// The members of tarwin-boot's `TPMFIFORegisters`, which
+/// `HostedTPMWindow` matches without importing it.
+protocol TPMFIFORegistersShape {
+  mutating func access() -> UInt8
+  mutating func setAccess(_ value: UInt8)
+  mutating func status() -> UInt32
+  mutating func setStatus(_ value: UInt8)
+  mutating func receive() -> UInt8
+  mutating func send(_ value: UInt8)
+}
+extension HostedTPMWindow: TPMFIFORegistersShape {}
+
+/// One command as tarwin-boot's `TPMFIFO.submit` runs it: the locality
+/// requested and given up, bytes sent a burst at a time with the last one
+/// held back until the device still expects it, one GO, the response read
+/// a burst at a time, every wait bounded by a number of polls.
+private func transact<R: TPMFIFORegistersShape>(
+  _ io: inout R, _ command: [UInt8], polls: Int = 64
+) -> [UInt8]? {
+  var left = polls
+  func wait(_ io: inout R, _ mask: UInt32, _ wanted: UInt32, burst: Bool = false) -> UInt32? {
+    while left > 0 {
+      left -= 1
+      let now = io.status()
+      if now == .max { return nil }
+      if now & mask == wanted && (!burst || now & 0x00ff_ff00 != 0) { return now }
+    }
+    return nil
+  }
+  var access = io.access()
+  guard access != 0xff, access & 0x80 != 0 else { return nil }
+  if access & 0x20 == 0 {
+    io.setAccess(2)
+    repeat {
+      guard left > 0 else { return nil }
+      left -= 1
+      access = io.access()
+      guard access != 0xff else { return nil }
+    } while access & 0xa0 != 0xa0
+  }
+  defer { io.setAccess(0x20) }
+  io.setStatus(0x40)
+  guard wait(&io, 0x40, 0x40) != nil else { return nil }
+  var at = 0
+  while at < command.count - 1 {
+    guard let now = wait(&io, 0, 0, burst: true) else { return nil }
+    let end = min(command.count - 1, at + Int(now >> 8 & 0xffff))
+    while at < end {
+      io.send(command[at])
+      at += 1
+    }
+    guard let after = wait(&io, 0x80, 0x80), after & 8 != 0 else { return nil }
+  }
+  guard wait(&io, 0x88, 0x88, burst: true) != nil else { return nil }
+  io.send(command[at])
+  guard let complete = wait(&io, 0x80, 0x80), complete & 8 == 0 else { return nil }
+  io.setStatus(0x20)
+  var reply: [UInt8] = []
+  var expected = 10
+  while reply.count < expected {
+    guard let now = wait(&io, 0x90, 0x90, burst: true) else { return nil }
+    let end = min(expected, reply.count + Int(now >> 8 & 0xffff))
+    while reply.count < end { reply.append(io.receive()) }
+    if reply.count == 10 {
+      expected = Int(number(reply, 2, 4))
+      guard expected >= 10, expected <= HostedTPM.bufferBytes else { return nil }
+    }
+  }
+  guard let last = wait(&io, 0x80, 0x80), last & 0x10 == 0 else { return nil }
+  io.setStatus(0x40)
+  return reply
+}
+
 private enum Parity { case bytes, code, refusal, pcrs }
 
 /// The reference: `swtpm`, when the host has it.
@@ -543,6 +616,67 @@ final class RootOfTrustTests: XCTestCase {
     XCTAssertEqual(window.status & 0x10, 0)
     tpm.store(offset: 0, width: 1, value: 0x20)
     XCTAssertEqual(try pcr(window, 10), [UInt8](repeating: 0, count: 32))
+  }
+
+  /// A kernel's FIFO transport, run over `HostedTPMWindow`, gets from the
+  /// chip what the register sequence gets, on the bus and through a
+  /// device mapping, and takes a mapping that is gone for an absent device.
+  func testTheTransportsRegisterWindowReachesTheChipOnTheBusAndThroughAMapping() throws {
+    let domain = try makeDomain()
+    let reference = try makeDomain()
+    let direct = Window(reference.rootOfTrust)
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2, resetDomain: domain))
+    var bus = HostedTPMWindow(domain.rootOfTrust)
+    let mapping = try XCTUnwrap(
+      machine.mapDeviceMemory(domain.rootOfTrust, byteCount: HostedTPM.registerBytes))
+    var mapped = try XCTUnwrap(HostedTPMWindow(machine: machine, mapping: mapping))
+    let short = try XCTUnwrap(machine.mapDeviceMemory(domain.rootOfTrust, byteCount: 0x100))
+    XCTAssertNil(HostedTPMWindow(machine: machine, mapping: short), "not the whole window")
+    XCTAssertTrue(machine.unmapDeviceMemory(short))
+
+    // The same commands, alternating between the two paths to one chip,
+    // answer as the other chip answers them in order.
+    var script: [[UInt8]] = [define(counter, attributes: platformCounter, bytes: 8)]
+    for step in 0..<6 {
+      script.append(extend(10, [UInt8](repeating: UInt8(step + 1), count: 32)))
+      script.append(increment(counter, by: platform))
+      script.append(readPCRs([10]))
+      script.append(read(counter, bytes: 8))
+    }
+    // A command the chip refuses is answered, not dropped.
+    script.append([0x80, 0x01] + big(10, 4) + big(0x7fff_0000, 4))
+    for (step, bytes) in script.enumerated() {
+      let ours =
+        step % 2 == 0 ? transact(&bus, bytes) : machine.run(cpu: step % 4 / 2) { transact(&mapped, bytes) }!
+      XCTAssertEqual(ours, try XCTUnwrap(direct.submit(bytes)), "step \(step)")
+    }
+    XCTAssertEqual(try pcr(Window(domain.rootOfTrust), 10), try pcr(direct, 10))
+    XCTAssertEqual(try count(Window(domain.rootOfTrust), counter), 6)
+
+    // The transport gives the locality up, so the other path finds it free;
+    // a command abandoned part-way leaves nothing behind for the next one.
+    XCTAssertEqual(bus.access() & 0x20, 0)
+    bus.setAccess(2)
+    bus.setStatus(0x40)
+    for byte in readPCRs([10]).prefix(7) { bus.send(byte) }
+    bus.setAccess(0x20)
+    XCTAssertEqual(bus.status(), .max, "no locality, no status")
+    machine.run(cpu: 0) {
+      XCTAssertEqual(transact(&mapped, readPCRs([10])), direct.submit(readPCRs([10])))
+    }
+
+    // A transport that is not given polls enough stops instead of hanging.
+    XCTAssertNil(transact(&bus, readPCRs([10]), polls: 3))
+    XCTAssertEqual(transact(&bus, readPCRs([10])), direct.submit(readPCRs([10])))
+
+    // Without the mapping the registers read as an empty bus.
+    XCTAssertTrue(machine.unmapDeviceMemory(mapping))
+    machine.run(cpu: 0) {
+      XCTAssertEqual(mapped.access(), 0xff)
+      XCTAssertEqual(mapped.status(), .max)
+      XCTAssertNil(transact(&mapped, readPCRs([10])))
+    }
+    XCTAssertEqual(try pcr(Window(domain.rootOfTrust), 10), try pcr(direct, 10), "the chip is untouched")
   }
 
   func testAKernelReachesTheTPMThroughDeviceMemoryFromSeveralCPUs() throws {
