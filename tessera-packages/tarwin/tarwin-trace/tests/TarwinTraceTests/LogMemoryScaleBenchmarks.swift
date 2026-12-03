@@ -136,3 +136,46 @@ private func bestNanosecondsEach(batch: Int, _ body: () -> Void) -> Double {
     large <= small * 4 + 50,
     "4 KiB into an empty store: \(small) ns/byte, 1 MiB into 20,000 records: \(large) ns/byte")
 }
+
+// A ring nobody reads gives up its oldest record for each new one. That
+// costs a site the same whether the ring is the smallest or the largest and
+// whether it has wrapped once or thousands of times, and stays close to what
+// a site pays when a service keeps the ring empty.
+@Test func unattendedSiteCostIsFlatInRingCapacityAndHistory() throws {
+  func cost(capacity: UInt64, history: UInt64, unattended: Bool) throws -> (log: Double, trace: Double) {
+    let log = try #require(TestLog(capacity: capacity))
+    let rings = try #require(TestRings(cpus: 1, capacity: capacity))
+    let view = try #require(rings.view(0))
+    #expect(rings.enable(.wake))
+    #expect(log.unattended(unattended) && rings.unattended(unattended))
+    var clock: UInt64 = 0
+    var stored: UInt64 = 0
+    func logSite() {
+      clock += 1
+      if log.log.log(.sched, .info, cpu: 0, at: { clock }, "woke") == .stored { stored += 1 }
+      if !unattended { log.view.releaseTail(log.view.head()) }
+    }
+    func traceSite() {
+      clock += 1
+      let result = rings.emit(.wake, cpu: 0, at: { clock }) { .wakeUp(thread: clock, wakerThread: 0) }
+      if result == .stored { stored += 1 }
+      if !unattended { view.releaseTail(view.head()) }
+    }
+    for _ in 0..<history {
+      logSite()
+      traceSite()
+    }
+    let logEach = bestNanosecondsEach(batch: 20_000, logSite)
+    let traceEach = bestNanosecondsEach(batch: 20_000, traceSite)
+    // Every write was kept: none found the ring full.
+    #expect(stored == history * 2 + 320_000)
+    return (logEach, traceEach)
+  }
+  let attended = try cost(capacity: 64, history: 1_000, unattended: false)
+  let small = try cost(capacity: 64, history: 1_000, unattended: true)
+  let large = try cost(capacity: 65_536, history: 400_000, unattended: true)
+  #expect(small.log <= attended.log * 3 + 200, "log: \(attended.log) ns attended, \(small.log) ns unattended")
+  #expect(small.trace <= attended.trace * 3 + 200, "trace: \(attended.trace) ns attended, \(small.trace) ns unattended")
+  #expect(large.log <= small.log * 8 + 400, "log: \(small.log) ns small, \(large.log) ns large")
+  #expect(large.trace <= small.trace * 8 + 400, "trace: \(small.trace) ns small, \(large.trace) ns large")
+}

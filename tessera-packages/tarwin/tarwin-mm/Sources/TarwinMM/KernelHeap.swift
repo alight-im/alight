@@ -164,10 +164,17 @@ public struct KernelHeap<Mask: KernelInterruptMask>: ~Copyable {
   let environment: KernelAllocatorEnvironment
   var smallBatch: HeapQuarantineBatch?
   var largeBatch: LargeQuarantineBatch?
+  let largeMapping: LargeMappingPlatform?
   public let shape: KernelHeapShape
 
   /// Nil when `memory` is not the extent `shape` describes, or a tagged heap
   /// is asked for without the platform's tagging.
+  ///
+  /// `largeMapping` is the composition's mapping of the extent's last
+  /// `shape.largeBytes`, in page leaves (section 14.4, MM-218). With it the
+  /// guard pages of allocations above 64 KiB and their freed payloads are
+  /// unmapped; without it they are mapped memory the allocator only
+  /// zero-checks, which is for hosts and tests.
   // Invariant: the caller hands over `memory`: mapped read-write for its
   // whole length, reached through nothing else from this call on, and kept
   // that way for as long as the heap or any pointer it returned is used. It
@@ -175,17 +182,20 @@ public struct KernelHeap<Mask: KernelInterruptMask>: ~Copyable {
   @unsafe public init?(
     memory: UnsafeMutableRawBufferPointer, shape: KernelHeapShape, mask: Mask,
     tagPolicy: HeapTagPolicy = .noHardwareTags, tags: MemoryTagPlatform? = nil,
+    largeMapping: LargeMappingPlatform? = nil,
     environment: KernelAllocatorEnvironment
   ) {
     guard let backing = unsafe shape.carve(memory),
       let allocator = TarwinKernelAllocator(
         backing: backing, cpuCount: shape.cpuCount, linesPerCPU: shape.linesPerCPU,
         capacityPerLine: shape.capacityPerLine, largePageSize: shape.pageSize,
-        smallPolicy: tagPolicy, largePolicy: tagPolicy, tags: tags, environment: environment)
+        smallPolicy: tagPolicy, largePolicy: tagPolicy, tags: tags, largeMapping: largeMapping,
+        environment: environment)
     else { return nil }
     self.lock = InterruptMaskingSpinLock(mask: mask)
     self.allocator = allocator
     self.environment = environment
+    self.largeMapping = largeMapping
     self.shape = shape
   }
 }
@@ -344,7 +354,13 @@ public struct KernelHeapHandle<Mask: KernelInterruptMask>: KernelAllocator {
   /// kernel calls this once per grace interval. Memory freed before the
   /// previous call becomes reusable now; memory freed since then waits for
   /// the next call. A heap nobody advances never reuses freed memory.
+  // Invariant: `heap` is the live heap the handle was made over; the mapping
+  // platform is a constant of it, read without the lock.
   public func advanceQuarantine() {
+    // Freed large payloads were withdrawn on the freeing processor only;
+    // every processor loses them here, outside the lock, where the
+    // composition may wait for the others.
+    unsafe heap.pointee.largeMapping?.settle()
     locked { heap in
       if let batch = heap.smallBatch, heap.allocator.completeSmallQuarantine(batch) {
         heap.smallBatch = nil

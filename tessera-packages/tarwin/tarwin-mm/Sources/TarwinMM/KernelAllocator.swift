@@ -143,6 +143,7 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     largePageSize: Int, smallPolicy: HeapTagPolicy = .noHardwareTags,
     largePolicy: HeapTagPolicy = .noHardwareTags,
     tags: MemoryTagPlatform? = nil,
+    largeMapping: LargeMappingPlatform? = nil,
     environment: KernelAllocatorEnvironment
   ) {
     guard unsafe !backing.objectSlots.isEmpty, unsafe !backing.chargeSlots.isEmpty,
@@ -154,7 +155,7 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
         cpuCount: cpuCount, linesPerCPU: linesPerCPU, capacityPerLine: capacityPerLine),
       let large = unsafe LargeObjectAllocator(
         memory: backing.largeMemory, slots: backing.largeSlots,
-        pageSize: largePageSize, policy: largePolicy, tags: tags)
+        pageSize: largePageSize, policy: largePolicy, tags: tags, mapping: largeMapping)
     else { return nil }
     self.heap = heap
     self.cache = cache

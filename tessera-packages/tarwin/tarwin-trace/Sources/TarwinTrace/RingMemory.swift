@@ -114,6 +114,13 @@ public struct KernelTraceRingMemory: @unchecked Sendable {
     ringWord(base, KernelTraceRingLayout.headOffset).pointee.store(head, ordering: .releasing)
   }
 
+  /// Take every record before `consumed` on the kernel's side, for a ring
+  /// no service reads.
+  @inlinable
+  func release(before consumed: UInt64) {
+    ringWord(base, KernelTraceRingLayout.tailOffset).pointee.store(consumed, ordering: .releasing)
+  }
+
   /// Count one event that did not reach the ring.
   @inlinable
   public func countLost() {
@@ -171,6 +178,13 @@ public struct KernelTraceRingView: @unchecked Sendable {
       as: UInt8.self)
   }
 
+  /// Records already taken from the ring. A service that starts reading a
+  /// ring the kernel kept unattended begins here: the records before it are
+  /// overwritten.
+  public func tail() -> UInt64 {
+    ringWord(base, KernelTraceRingLayout.tailOffset).pointee.load(ordering: .acquiring)
+  }
+
   /// Give the kernel back every slot before `consumed`.
   public func releaseTail(_ consumed: UInt64) {
     ringWord(base, KernelTraceRingLayout.tailOffset).pointee.store(consumed, ordering: .releasing)
@@ -189,6 +203,8 @@ struct KernelTraceCPU: ~Copyable {
   var producer: KernelTraceProducer
   let ring: KernelTraceRingMemory
   let busy = Atomic<Bool>(false)
+  // No service reads the ring; changed only while `busy` is held.
+  var unattended = false
 
   init(producer: consuming KernelTraceProducer, ring: KernelTraceRingMemory) {
     self.producer = producer
@@ -257,6 +273,35 @@ public struct KernelTraceRings: ~Copyable, @unchecked Sendable {
     return UnsafeMutableRawBufferPointer(start: rings + Int(cpu * ringBytes), count: Int(ringBytes))
   }
 
+  /// Attempts to take one CPU's ring from an emit in progress before
+  /// `setUnattended` gives up.
+  static let attendAttempts: UInt32 = 65_536
+
+  /// Say whether a service reads the rings. Rings start attended: a full
+  /// ring loses the new event, so nothing the trace service has yet to take
+  /// is overwritten. While they are unattended the kernel consumes each
+  /// ring's oldest record itself, so every ring always holds its CPU's
+  /// newest events: what a panic record's trace tail needs. False when some
+  /// CPU's ring stayed busy; the rings before it have changed and the call
+  /// is repeated.
+  public borrowing func setUnattended(_ unattended: Bool) -> Bool {
+    var cpu: UInt64 = 0
+    while cpu < cpuCount {
+      let state = cpus + Int(cpu)
+      var attempt: UInt32 = 0
+      while !state.pointee.busy.compareExchange(
+        expected: false, desired: true, ordering: .acquiringAndReleasing
+      ).exchanged {
+        attempt += 1
+        guard attempt < KernelTraceRings.attendAttempts else { return false }
+      }
+      state.pointee.unattended = unattended
+      state.pointee.busy.store(false, ordering: .releasing)
+      cpu += 1
+    }
+    return true
+  }
+
   /// The emit site of one kernel event on `cpu`'s ring. `event` and `at` run
   /// only when the class is being traced. `at` is the event's Monotonic
   /// instant: a site that already read the clock passes its reading, any
@@ -289,13 +334,27 @@ public struct KernelTraceRings: ~Copyable, @unchecked Sendable {
     // order is the order of publication and its times never go backwards,
     // so such an event is recorded at the ring's newest instant.
     let floor = state.pointee.producer.newestMonotonicNanos
+    let unattended = state.pointee.unattended
+    let produced = state.pointee.producer.produced
+    let capacity = capacity
     let result = state.pointee.producer.emit(
       kind, gate: gate, currentCpu: cpu, event: event,
       monotonic: {
         let instant = at()
         return instant < floor ? floor : instant
       },
-      consumed: { ring.consumed() },
+      consumed: {
+        let consumed = ring.consumed()
+        guard unattended, consumed > produced || produced - consumed >= capacity else {
+          return consumed
+        }
+        // Nobody else reads the ring: the kernel takes the oldest record
+        // itself, so the ring keeps its newest. A tail beyond the head is
+        // what a service that died left behind, and is replaced too.
+        let oldest = produced >= capacity ? produced - capacity + 1 : 0
+        ring.release(before: oldest)
+        return oldest
+      },
       writeByte: { ring.write($0, $1, $2) },
       releaseHead: { ring.publish($0) })
     if result == .full { ring.countLost() }
