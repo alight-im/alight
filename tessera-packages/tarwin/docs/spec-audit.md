@@ -738,6 +738,44 @@ Run here: `SoftRebootKernelTests` (7 tests passed), `ProcessImageSetTests` and `
 run: the tests of `drivers/usb-bluetooth`. `decisions.md` has 1,968
 distinct identifiers, none of the 1,962 of 7724 lost; LT-034 and
 LT-035 are still missing (section 38).
+
+At 7912 the five changes that landed between 7799 and 7912 were taken
+up (the other 108 are in other packages, and 7912 is this file's own).
+Folded, because they wrote no entry here: 7840 (a vsock stream closed
+by the host with bytes unread) into section 24; 7856 (AH-061, the
+hosted machine's SoC secure element) into section 5; 7877 (OB-069 to
+OB-072, the debugger stub's processors, stop board, serial line and
+its run under LLDB) into sections 28 and 34; 7890 (NET-064,
+`TcpPath`) into section 21. The entry its own change wrote was read
+against the sources: 7857 (VM-055, guest RAM past the x64 device
+window) in section 24, which stands. Run here: `SecureElementTests`
+(15 passed), `TcpPathTests` (12 passed), the stop, remote and
+transport tests of `tarwin-trace/debug-image` (26 passed);
+`check-stop-guest.sh` was not run to a result (section 28). Not run:
+the tests of `tvmm`.
+`decisions.md` has 1,971 distinct identifiers, none of the 1,968 of
+7798 lost.
+
+At 8116 the eleven changes that landed between 7913 and 8116 were taken
+up (the other 193 are in other packages). Folded, because they wrote no
+entry here: 7913 and 8086 (MM-217, the kernel's half of a user root and
+the rv64 and x64 user-translation probes) into sections 13 and 34; 7934
+(the `preempt-probe` and `panic-probe` boots of `conformance/e2e`) into
+section 34; 7945 (DV-113, `AmdViInterruptTable`) and 8057 (DV-114, the
+requester identifiers of I/O APIC and HPET) into section 18; 8109
+(AH-062, the hosted machine's performance request registers) into
+section 26. The entries their own changes wrote were found in place and
+read: 7923 (AA-062, kernel guarded control stacks) in section 8, 7946
+(GP-057, `gpu.doorbell-revocation` on rv64) in section 22, 7968 (LT-037,
+`ThreadTraceRing`) in the LibTessera entry and open question 36, 8015
+(VM-056, seqpacket sockets) in section 24, 8061 (ST-069, the writable
+FAT server) in section 20. Run here: the `AmdViInterrupt`, `Dmar` and `Ivrs` tests of
+`tarwin-device` (27 passed), `PerformanceRequestTests` with its
+benchmark (11 passed), `TraceRingTests` (7 passed). Not run: the two
+probes, the end-to-end boots, and the tests of `tvmm`, `trfs`,
+`tarwin-arch-aarch64` and the GPU guest. `decisions.md` has 1,979 distinct
+identifiers: nine added, and one of the 1,971 of 7912 lost, AH-061,
+which the change of 8015 dropped (section 38).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1550,6 +1588,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `TarwinPowerACPI`) is run on these tables, and no hosted conformance run boots from
     them, so this closes nothing of the section's gaps. AH-060 states
     that operating points and thermal zones are not written.
+
+- Folded at 7912 (AH-061, the change of 7856; read, tests run), §5.2
+  ("a SoC secure element implementing DICE, with monotonic counters
+  and sealed storage"), §4.2 ("the SoC secure element's mailbox"),
+  §6.4 rule 1 (DICE) and §6.5 rule 3 (the monotonic counter "held in
+  the TPM's NV storage or the secure element"). The hosted machine
+  can now have the part: `HostedSecureElement`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/SecureElement.swift:127`),
+  installed by `HostedResetDomain.installSecureElement` (`:613`) and
+  reached through `HostedSecureElementMailbox` (`:636`).
+  - It keeps the compound device identifier inside the part and
+    derives the next one from a measurement, closes derivation for
+    the boot, keeps a public measurement chain, attests it to a nonce
+    under a key the manufacturer can derive, keeps 64-bit counters
+    that only go up, and seals bytes in a slot to one or two chains.
+    Commands take time on the machine's counter; a reset before a
+    command's time has passed means it never happened. Counters and
+    slots outlive every machine of the domain; a soft reboot restarts
+    nothing.
+  - Run here: `SecureElementTests` (15 passed). Its benchmark is
+    `testSecureElementCommandsDoNotGrowWithWhatThePartHolds`
+    (`Tests/TarwinArchHostedMachineTests/Benchmarks.swift:1936`).
+  - Not in the specification, chosen by AH-061 and recorded here: the
+    mailbox's registers and commands, symmetric attestation with no
+    certificate chain, and sealing to two chains. The specification
+    names the part and none of its interface; no contradiction was
+    found. `tarwin-security`'s `DiceAttestation.swift` builds a
+    certificate chain, which this part does not produce: the two are
+    different readings of "attestation" on a DICE platform and
+    nothing joins them yet.
+  - **Standing:** the only code that speaks to the mailbox is the
+    test's own `SecureElementKernel`
+    (`Tests/TarwinArchHostedMachineTests/SecureElementTests.swift:9`).
+    No kernel package has a mailbox driver, so the §4.2 gap above
+    ("there is no mailbox driver behind either") stands, and
+    `tarboot`'s SoC entry still accepts a TPM 2.0 only
+    (`tarboot/soc/Boot.swift:198`, "no TPM 2.0 root of trust"). What
+    changed is that a part a hosted kernel would speak to now exists.
+    It changes no status.
 
 ### §6 Boot — Partial
 
@@ -4930,6 +5007,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   CPU, so the inner-shareable invalidation was never observed to reach
   a second one.
 
+- Folded at 8116 (MM-217, the changes of 7913 and 8086; read, probes
+  not run). §13.1 gives each process a user address space and does not
+  say how a root the processor also walks for kernel addresses comes to
+  hold the kernel's entries. `UserPageTable.adoptKernelHalf(memory:entry:)`
+  (`tarwin-mm/Sources/TarwinMM/UserPageTable.swift:856`, forwarded by
+  `UserTranslations` at `UserTranslations.swift:263`) stores the entries
+  the composition supplies above the user range, once, before the root
+  is installed; teardown releases the root page and the user subtrees
+  only. Two bare-metal probes run `UserTranslations` under a real
+  translation regime: `tarwin-mm/ports/tests/UserTranslationsProbeRv64`
+  (Sv48, U-mode) and `UserTranslationsProbeX64` (four levels, ring 3,
+  SMEP and SMAP on), beside the aarch64 probe that was there.
+  **Gaps that stand:** `adoptKernelHalf` is called by the tests and the
+  two probes only; no linked kernel builds a process's root with it
+  (`tessera/build/tarwin-kernel` has no call). The two new probes are in
+  no entry of the host-suite registry (section 34).
+
 ### §14 Kernel memory allocation — Partial
 
 - §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
@@ -6817,6 +6911,34 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `ArchAarch64.swift:360`; `ArchRv64.swift:182`; `ArchX64.swift:313`
     calls `runThreadWork`), the first preemption point of a linked
     kernel (§12).
+
+- Folded at 8116 (DV-113 and DV-114, the changes of 7945 and 8057;
+  read, tests run). §18.1 ("Interrupt remapping is mandatory: devices
+  cannot target arbitrary vectors") and §18.2 rule 3 ("remapped by the
+  IOMMU") now have the AMD backend beside the Intel one of DV-112:
+  `AmdViInterruptTable`
+  (`tarwin-device/Sources/TarwinDevice/AmdViInterrupts.swift:67`;
+  `attach` `:99`, `detach` `:123`) is the per-device interrupt table of
+  an `AmdViUnit`, and `AmdViUnit.start` now writes every device entry's
+  interrupt word as valid and blocking, so a device raises nothing
+  until a table is attached (before 7945 the word was zero, which the
+  unit forwards unchecked). A unit that does not report 128-bit entries
+  with 32-bit destinations (`interruptRemapping`, `AmdVi.swift:149`,
+  `:221`) gets no table and its devices stay blocked.
+  `firmwareVtdInterruptSource` (`Dmar.swift:20`) and
+  `firmwareAmdViInterruptSource` (`Ivrs.swift:29`) read from DMAR and
+  IVRS the identifier under which an I/O APIC or a timer block raises
+  its requests (`FirmwareInterruptSource`, `Ivrs.swift:18`); a source
+  named twice or by none is refused, and the IVRS pass-through settings
+  are not honoured. Tests `tests/TarwinDeviceTests/AmdViInterrupts.swift`,
+  `Dmar.swift`, `Ivrs.swift`, run here (see the header).
+  **Gaps that stand:** nothing outside `tarwin-device` names
+  `AmdViInterruptTable`, `VtdInterruptRemapping`,
+  `firmwareVtdInterruptSource` or `firmwareAmdViInterruptSource`: no
+  linked kernel starts a unit, attaches a table or programs an I/O APIC
+  entry through one, so on x64 the "mandatory" of §18.1 is a mechanism
+  with host evidence only. No table is exercised against an emulated or
+  real IOMMU.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
@@ -8923,6 +9045,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     running stream is unchanged, and `TarwinNet` is still not in the
     linked kernel. It changes no status.
 
+- Folded at 7912 (NET-064, the change of 7890; read, tests run), §21.1
+  ("The kernel implements ... TCP") under the kernel profile of §8. A
+  connection's two ends and the writer of its segments are `TcpPath`
+  (`tarwin-net/Sources/TarwinNet/TcpPath.swift`): `writeSegment`
+  writes the IP header, the TCP header, the padded options, the
+  payload and the checksum at the cursor of a `PacketWriter` over
+  storage its caller supplies, and refuses, writing nothing, what
+  cannot be sent. It is in the list `check-kernel-profile.sh`
+  compiles (`:14`), and `TcpConnection`, `TcpListener`, `NetPump` and
+  `TcpService` hold a path instead of two address arrays. The change
+  also folds the pseudo-header seed fully, where one fold lost a carry
+  (NET-064's own finding).
+  - Run here: `TcpPathTests` (12 passed).
+  - **Standing:** the array-returning `encode`, `tcpTimestamp` and
+    `tcpSynOptions` remain in `LegacyArrayForms.swift` as wrappers
+    "until the connection is converted" (NET-064), so a running
+    connection still allocates for every segment, and `TarwinNet` is
+    still not in the linked kernel. It changes no status.
+
 ### §22 GPU and accelerator support — Partial
 
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
@@ -10105,6 +10246,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`conformance/fuzz/tests/TvmmFuzzTests/TvmmFsFuzzTests.swift:7`).
     The section stays Partial.
 
+- At 7912. The entry VM-055 wrote in "§24.2 Memory" above (the change
+  of 7857) was read against its sources and stands:
+  `HostMachine.ramAperture` is
+  `tvmm/Sources/TVMMLinux/HostMachine.swift:217`, and the tests it
+  names are `tests/TVMMTests/LinuxMemory.swift` and `RamGap.swift`
+  (not run here). The specification gives guest RAM no guest-physical
+  layout, so the gap at 0xE000_0000 is the decision's choice. Folded
+  (the change of 7840; read, tests not run): `VsockSwitch`
+  (`tvmm/Sources/TVMM/VsockSwitch.swift`) no longer loses the bytes a
+  guest has not yet read when the host closes its end of a
+  virtio-vsock stream (§24.3, the row "virtio-console, virtio-rng,
+  virtio-vsock"); it has no decision row and changes no status.
+
 ### §25 Security — Partial
 
 - §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
@@ -11013,6 +11167,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - Decisions. `tarwin-power/decisions.md` has 104 rows (PW-001 to
     PW-104) and `docs/decisions.md` has all of them.
 
+- Folded at 8116 (AH-062, the change of 8109; read, tests run). §12.7
+  item 1 ("Frequency is chosen per cluster by the scheduler ... and
+  capped by thermal policy (section 26.4)") and §26.4 rule 1 ("The
+  kernel's thermal policy caps cluster frequencies") have, on the hosted
+  machine, the registers a kernel writes:
+  `HostedMachine.installPerformanceControls`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PerformanceRequests.swift:173`)
+  gives clusters request registers under one of the two coordinations
+  of `tarwin-power`'s `FrequencyCoordination`, and
+  `HostedPerformanceRequestHardware` (`:335`) is the hardware side a
+  kernel is given; `setPerformanceRequestsRefused` (`:302`) is the
+  test's fault. Tests `PerformanceRequestTests.swift` and a benchmark in
+  `Benchmarks.swift`, run here (see the header).
+  **Gap that stands:** this is the test machine's half. Nothing outside
+  `tarwin-arch-hosted` calls `installPerformanceControls`: no scheduler
+  or thermal policy of a linked kernel writes a request through it, and
+  no bare-metal architecture package writes a real performance register
+  from the scheduler's choice.
+
 ### §27 Probes — Partial
 
 - §27.2: budget `tarwin-probe/compiler/Sources/ProbeAnalysis/Analyze.swift:139`.
@@ -11739,6 +11912,62 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   persist closure is still empty, so no panic record reaches a
   firmware store on any machine. What changed is that the store a
   hosted kernel would write to now exists.
+
+- Folded at 7912 (OB-069 to OB-072, the change of 7877; read, tests
+  run), §28.5 ("a kernel debugger stub speaking the GDB remote
+  protocol (used by LLDB) over the network or a serial line; it stops
+  all CPUs while connected"). Until this change the stub had a
+  protocol and a transport and nothing that stopped a processor or
+  drove a line.
+  - "it stops all CPUs while connected": `DebugStopBoard`
+    (`tarwin-trace/debug-image/Sources/TarwinDebugImage/StopAll.swift:14`,
+    OB-070) is a generation word, a count of parked processors and,
+    for each processor, a state word and its saved registers, in
+    memory the composition reserves. `stopAll` signals every other
+    processor once and waits, bounded, until each has parked; when
+    one does not the stop is withdrawn and the connection refused.
+    The stub shows processors as threads (OB-069) and serves a
+    target description for the three architectures
+    (`TargetDescription.swift:5`, `DebugTargetArchitecture`).
+  - "a serial line": `PolledSerial16550` (`Serial16550.swift:13`,
+    OB-071), polled with interrupts off, over register access the
+    composition gives (`DebugSerialRegisters`, `:8`).
+  - On a target (OB-072): the conformance guest's case
+    `trace.stop-all`
+    (`conformance/guest/Sources/GuestCases/TraceStopAll.swift:370`)
+    composes the transport, the board, the serial port (a PCI serial
+    function) and the description on the aarch64, x64 and rv64 QEMU
+    machines, and `conformance/check-stop-guest.sh` attaches LLDB
+    from the host and holds what LLDB printed to what the guest
+    stopped. This supersedes "the guest has no case of either name"
+    in the entry above for `trace.stop-all`; the guest still has no
+    `trace.release-no-debugger`.
+  - Run here: the stop, remote and transport tests of
+    `tarwin-trace/debug-image` (26 passed).
+    `conformance/check-stop-guest.sh` was not run to a result here: a run
+  of the aarch64 machine with two processors built the image and was
+  refused by the case itself, which requires three to 64 processors
+  (`TraceStopAll.swift:282`), and the run with the script's default of
+  four was not repeated, so the on-target evidence is the change's own
+  statement.
+  - Not in the specification, chosen by OB-069 to OB-072 and recorded
+    here: processors as GDB threads, refusing a partial stop, the
+    16550 as the line, and, in the guest, refusing continue, step and
+    writes to the stub's own processor. OB-072 states that kernel
+    threads that are not running are not listed. No contradiction
+    with §28.5 was found. The four rows are in
+    `tarwin-trace/decisions.md` only.
+  - **Gaps that stand.** No source outside `tarwin-trace` and the
+    conformance guest names `DebugStopBoard`, `PolledSerial16550` or
+    `DebugTargetArchitecture`: the linked kernel
+    (`tessera/build/tarwin-kernel`) composes no stub and its build
+    still has one kind of image, so "Debug images include" and
+    "Release images contain no kernel debugger" are still held by no
+    image. The guest's stub cannot resume and stop again (continue
+    and step are refused), "over the network" has no transport on a
+    target, and the guest is the kernel packages on a bare machine,
+    not a kernel with a system-call boundary. The status stays
+    Partial.
 
 ### §29 Updates and soft reboot — Mechanism
 
@@ -13995,6 +14224,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `tarwin-device/device-memory` still are not. The tests added by
       7753, 7770 and 7774 run under `loader.core`, the entry with the
       filter `TarwinUpdateTests`, and `device.core`.
+    - At 7912 the registry still has 269 entries. The conformance
+      guest gained the case `trace.stop-all` (7877, OB-072; section
+      28), which `conformance/check-stop-guest.sh` runs with LLDB;
+      the script is in no entry of the registry, so the catalogue's
+      `trace.stop-all` still rests there on the three host entries
+      that name it as a related case (`Registry.swift:471`, `:572`,
+      `:1127`). `trace.release-no-debugger` has no guest case.
+    - At 8116 the registry still has 269 entries (no change of 7913
+      to 8116 touched it). Not registered, added since: the probes
+      `tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh` and
+      `UserTranslationsProbeX64/run.sh` (7913, 8086), beside the aarch64
+      probe, which is registered (`Registry.swift:1304`). The
+      end-to-end boots gained two configurations (7934):
+      `conformance/e2e/boundaries.tsv` records `aarch64 preempt-probe`
+      and `aarch64 panic-probe` as reaching `kernel-bootstrap` with the
+      reason `chain-ends`, which the README has mean that the composed
+      kernel's two threads that never yield were each preempted by the
+      timer (§12.9, §17) and that the kernel took its fault, was reset
+      and recovered its own panic record (§30.1, §28.4). This is the
+      first on-target evidence for those clauses from the linked
+      kernel rather than from a conformance image; it is aarch64 only
+      (the x64 and rv64 rows of the file are still
+      `kernel-composition-unbuildable`), and it was read, not run here.
 
 ### §35 Diagnostics — Partial
 
@@ -14278,6 +14530,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   DV-112, LD-142, PD-085 to PD-088. LT-034 and LT-035 are still
   missing. UP-047 (7770) is a row of `tarwin-update/decisions.md`
   only. The specification's own table gained TW-049 and has 49 rows.
+
+- **Recounted by script at 7912.** `docs/decisions.md` has 1,971
+  distinct identifiers: none of the 1,968 of 7798 was lost (7857 and
+  7877 landed "merged") and three were added: AH-061, NET-064,
+  VM-055. OB-069 to OB-072 (7877) are rows of
+  `tarwin-trace/decisions.md` only. LT-034 and LT-035 are still
+  missing.
+
+- **Recounted by script at 8116.** `docs/decisions.md` has 1,979
+  distinct identifiers. Nine were added: AA-062, AH-062, DV-113,
+  DV-114, GP-057, LT-037, MM-217, ST-069, VM-056. **One was lost:**
+  AH-061 (the hosted machine's secure element, added by 7856) is in
+  the file at 7968 and not at 8015; the change of 8015 (VM-056, tvmm)
+  dropped the row, and it has not come back by 8116. The code it
+  describes is unchanged
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/SecureElement.swift`),
+  so the decision now has no row: §1.4 rule 1 ("record the choice in
+  `docs/decisions.md`") is not met for it until the owner of
+  `tarwin-arch-hosted` writes it again. LT-034 and LT-035 are still
+  missing.
 
 ## Boundary protocols and what conforms to them
 
