@@ -261,6 +261,52 @@ final class EvacuationTests: XCTestCase {
     XCTAssertEqual(evacuation.migratedTimers, 0)
   }
 
+  /// An immovable resident at the front of narrow scan storage must not
+  /// hide migratable residents behind it forever. The hotplug pass is still
+  /// bounded to one scanned thread and one migrated timer at a time, but the
+  /// queue's rotating scan reaches the sleeper on a later pass while the
+  /// running thread remains exact unmigrated evidence.
+  func testEvacuationScanPassesAnImmovableResident() {
+    let scheduler = filled(threads: 8)
+    let cpu = 0
+    for other in 1..<cpus { XCTAssertTrue(scheduler.setOnline(other, false)) }
+    var sleepers: [UInt64] = []
+    for thread in 2...UInt64(8) {
+      let home = sendToSleep(
+        scheduler, thread: thread, deadline: scheduler.monotonic() + 3_600_000_000_000)
+      if home == cpu { sleepers.append(thread) }
+    }
+    XCTAssertEqual(sleepers.count, 7)
+    XCTAssertTrue(scheduler.wake(1))
+    FlatPlatform.drain()
+    XCTAssertEqual(scheduler.resident(of: 1), cpu)
+    XCTAssertTrue(scheduler.setOnline(1, true))
+
+    FlatPlatform.state.cpu = 1
+    let storage = scanStorage(1)
+    defer { storage.deallocate() }
+    var migrated = 0
+    var remaining = 0
+    var firstRemaining = -1
+    for _ in 0..<(2 * sleepers.count + 2) {
+      guard let pass = scheduler.evacuateOffline(cpu, threads: storage) else {
+        return XCTFail("evacuation refused a valid processor")
+      }
+      if firstRemaining < 0 { firstRemaining = pass.remainingThreads }
+      migrated += pass.migratedThreads
+      remaining = pass.remainingThreads
+      if migrated == sleepers.count { break }
+    }
+
+    XCTAssertEqual(firstRemaining, sleepers.count + 1)
+    XCTAssertEqual(migrated, sleepers.count)
+    XCTAssertEqual(remaining, 1)
+    XCTAssertEqual(scheduler.resident(of: 1), cpu)
+    for thread in sleepers {
+      XCTAssertNotEqual(scheduler.resident(of: thread), cpu)
+    }
+  }
+
   /// A thread that wakes after its migration runs on a surviving processor
   /// and its sleep ends at the deadline the timer was armed with, never
   /// early: migration preserved the instant exactly.

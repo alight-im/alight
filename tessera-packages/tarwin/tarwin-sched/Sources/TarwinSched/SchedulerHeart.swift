@@ -251,10 +251,16 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
     cpu.forEachOccupiedSlot(body)
   }
 
-  /// Copy occupied thread ids bounded exactly by caller storage, for a
-  /// migration pass whose scan must not grow beyond that storage.
+  /// Exact number of resident thread slots, read in O(1) for evacuation
+  /// accounting rather than by scanning the queue.
   @_semantics("tarwin.context.any")
-  public func copyOccupiedSlotIDs(
+  public var occupiedSlotCount: Int { cpu.occupiedSlotCount }
+
+  /// Copy occupied thread ids for one bounded hotplug evacuation pass. The
+  /// queue owns the rotating cursor so residents that cannot move do not
+  /// hide migratable residents behind them across repeated passes.
+  @_semantics("tarwin.context.any")
+  public mutating func copyOccupiedSlotIDs(
     into output: UnsafeMutableBufferPointer<UInt64>
   ) -> (copied: Int, incomplete: Bool) {
     unsafe cpu.copyOccupiedSlotIDs(into: output)

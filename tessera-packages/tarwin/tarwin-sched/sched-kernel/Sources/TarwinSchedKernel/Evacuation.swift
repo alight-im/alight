@@ -51,13 +51,15 @@ extension KernelScheduler {
   /// window and wake mark. The pass is bounded so that the interrupt-masked
   /// window stays inside section 12.9's discipline on a populated
   /// processor: the hotplug path calls again until the report's remaining
-  /// counts are zero or name the state it waits for, each call continuing
-  /// exactly where the last one stopped because every migrated thread and
-  /// timer is gone from the processor's queues.
+  /// counts are zero or name the state it waits for. Each call continues
+  /// exactly where the last one stopped: migrated threads and timers are
+  /// gone from the processor's queues, and the resident scan rotates past
+  /// the window it copied so an unmigratable resident at the front of narrow
+  /// storage cannot hide migratable residents behind it forever.
   ///
   /// `storage` is the caller's pinned scan memory: its width is the pass
-  /// budget. The scan costs one pass over the resident prefix of the one
-  /// queue and each migration costs what a wake migration costs, however
+  /// budget. The scan reads at most `storage.count` resident slots of the
+  /// one queue and each migration costs what a wake migration costs, however
   /// large the machine is. The thread the processor is running cannot
   /// migrate while it runs: the hotplug path evacuates after that thread
   /// has switched away for the last time, or accepts it in the report as
