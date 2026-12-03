@@ -8,7 +8,8 @@
 #
 # Output: <output-directory>/tarwin-kernel-<arch>.elf  (intermediate link)
 #         <output-directory>/tarwin-kernel-<arch>.img  (unsigned kernel image)
-# With TARWIN_KERNEL_FAULT_PROBE=1 the names end in -probe.
+# With TARWIN_KERNEL_FAULT_PROBE=1 the names end in -probe, with
+# TARWIN_KERNEL_PREEMPT_PROBE=1 in -preempt.
 #
 # Tools are found on PATH (SWIFTC, CLANG and LLD override them;
 # TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name built tools). Objects are
@@ -49,8 +50,10 @@ case $arch in
         triple=x86_64-unknown-none-elf; asmtriple=x86_64-none-elf; asmflags=
         # ENDBR64 at every indirect-branch target. The kernel entry turns
         # indirect-branch tracking on without NOTRACK, so a switch may not
-        # become a jump table (its dispatch would be a NOTRACK jump).
-        forward="-Xcc -fcf-protection=branch -Xllvm -min-jump-table-entries=2147483647"
+        # become a jump table (its dispatch would be a NOTRACK jump). A call
+        # that does not return is followed by a trap, so nothing, and no
+        # reading of the image, runs on into the function placed after it.
+        forward="-Xcc -fcf-protection=branch -Xllvm -min-jump-table-entries=2147483647 -Xllvm -trap-unreachable"
         vector=tarwin_x64_vector_stub_base
         emulation=elf_x86_64; page=4096
         archdir=tarwin-arch-x64; archmodule=TarwinArchX64
@@ -58,8 +61,12 @@ case $arch in
     rv64)
         triple=riscv64-none-none-eabi; asmtriple=riscv64-unknown-elf
         asmflags="-march=rv64imafdc -mabi=lp64 -menable-experimental-extensions"
-        # Zicfilp landing pads at every indirect-branch target.
-        forward="-Xcc -fcf-protection=branch -Xcc -march=rv64imac_zicfilp1p0 -Xcc -mabi=lp64 -Xcc -menable-experimental-extensions"
+        # Zicfilp landing pads at every indirect-branch target. A switch does
+        # not become a jump table: the image then holds no indirect jump
+        # whose targets the stack-depth check would have to be told. (The
+        # RISC-V backend sets the minimum table size itself, so the x64
+        # spelling has no effect here; a maximum of zero does.)
+        forward="-Xcc -fcf-protection=branch -Xcc -march=rv64imac_zicfilp1p0 -Xcc -mabi=lp64 -Xcc -menable-experimental-extensions -Xllvm -max-jump-table-size=0"
         vector=tarwin_rv64_trap_entry
         emulation=elf64lriscv; page=4096
         archdir=tarwin-arch-rv64; archmodule=TarwinArchRv64
@@ -78,6 +85,13 @@ defines=
 if [ "${TARWIN_KERNEL_FAULT_PROBE:-0}" = 1 ]; then
     variant=-probe
     defines="-D TARWIN_KERNEL_FAULT_PROBE"
+fi
+# TARWIN_KERNEL_PREEMPT_PROBE=1 builds the conformance variant that runs
+# two kernel threads which never yield (see boot-check.sh preempt). Its
+# names end in -preempt.
+if [ "${TARWIN_KERNEL_PREEMPT_PROBE:-0}" = 1 ]; then
+    variant=$variant-preempt
+    defines="$defines -D TARWIN_KERNEL_PREEMPT_PROBE"
 fi
 mkdir -p "$obj"
 

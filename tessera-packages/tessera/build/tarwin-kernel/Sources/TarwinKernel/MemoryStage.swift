@@ -1,4 +1,5 @@
 import TarwinBoot
+import TarwinBootstrap
 import TarwinImage
 import TarwinMM
 
@@ -41,6 +42,18 @@ struct KernelMemory: ~Copyable {
   /// Storage carved for the panic entries (Panic.swift).
   let panicStorage: UInt64
   let panicStorageBytes: Int
+  /// Storage carved for the scheduler stage (Scheduler.swift): the run
+  /// queue and the scheduling state, uninitialized until that stage.
+  let schedulerState: UInt64
+  /// Where the next kernel stack extent goes in the kernel-stacks range.
+  var nextStackBase: UInt64 = 0
+  /// Where the next device-register mapping ends (DeviceMemory.swift);
+  /// zero until the first one.
+  var nextDeviceEnd: UInt64 = 0
+  /// The first thread's stack top and shadow-stack storage.
+  var firstStackTop: UInt64 = 0
+  var firstShadowBase: UInt64 = 0
+  var firstShadowEnd: UInt64 = 0
 }
 
 /// Processors the memory structures are sized for. Processor enumeration is
@@ -56,7 +69,8 @@ private let perCPUBlockPages: UInt64 = 3
 
 /// Kernel stack slots provisioned per processor before the scheduler owns
 /// stack creation: a thread stack, an exception stack and an interrupt
-/// stack, twice over so retiring extents never exhaust the table.
+/// stack, twice over so retiring extents never exhaust the table. The
+/// scheduler stage's threads (Scheduler.swift) take theirs from these.
 private let stackSlotsPerProcessor = 6
 private let kernelRegionSlots = 16
 
@@ -160,6 +174,8 @@ func establishKernelMemory(
   needed += MetadataCarver.bytes(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
   guard let panicBytes = panicEntryStorageBytes(processors: processors) else { return nil }
   needed += MetadataCarver.bytes(UInt8.self, count: panicBytes)
+  let schedulerBytes = Int(schedulerStorageBytes())
+  needed += MetadataCarver.bytes(UInt8.self, count: schedulerBytes) + 64
   needed = (needed + page - 1) & ~(page - 1)
   // The donor keeps at least one leaf for the allocator.
   guard needed <= donorBytes, donorBytes - needed >= leafBytes else { return nil }
@@ -181,7 +197,8 @@ func establishKernelMemory(
     let regionSlots = carver.take(KernelRegion.self, count: kernelRegionSlots),
     let regionIndex = carver.take(KernelAddressLayoutIndex.self, count: 1)?.baseAddress,
     let stackSlots = carver.take(KernelStackSlot.self, count: processors * stackSlotsPerProcessor),
-    let panicStorage = carver.take(UInt8.self, count: panicBytes)?.baseAddress
+    let panicStorage = carver.take(UInt8.self, count: panicBytes)?.baseAddress,
+    let schedulerState = carver.take(KernelScheduler.self, count: 1)?.baseAddress
   else { return nil }
 
   // The memory manager's view of the map: the same entries, with the
@@ -256,7 +273,8 @@ func establishKernelMemory(
     to: KernelMemory(
       frames: frames, regions: regions, stacks: stacks, inventory: inventory,
       processorCount: processors, panicStorage: UInt64(UInt(bitPattern: panicStorage)),
-      panicStorageBytes: panicBytes))
+      panicStorageBytes: panicBytes,
+      schedulerState: UInt64(UInt(bitPattern: schedulerState))))
   return home
 }
 
@@ -281,7 +299,7 @@ struct BootProcessorStorage {
 /// Back `bytes` at `virtual` with fresh zeroed frames, mapped writable and
 /// never executable. A failure leaves what was mapped in place: the caller
 /// refuses the boot.
-private func mapFreshFrames(
+func mapFreshFrames(
   _ memory: UnsafeMutablePointer<KernelMemory>,
   tables: inout KernelBootTables<ArchTables>, root: UInt64, layout: KernelStartupLayout,
   virtual: UInt64, bytes: UInt64
@@ -312,8 +330,9 @@ private func mapFreshFrames(
 /// The first thread's stack, the boot processor's exception stack and its
 /// control block, in the randomized kernel-stacks and per-CPU ranges
 /// (Tarwin §7.6, §8.3). Each stack is one `KernelStackExtent`: its guard
-/// page stays unmapped, and so does its shadow-stack storage until the
-/// architecture's supervisor shadow stack is enabled over it.
+/// page stays unmapped. The first thread's shadow-stack storage is mapped
+/// for the scheduler stage, which makes that thread a context it can
+/// switch away from.
 func placeBootProcessor(
   _ memory: UnsafeMutablePointer<KernelMemory>,
   tables: inout KernelBootTables<ArchTables>, root: UInt64, layout: KernelStartupLayout
@@ -331,8 +350,15 @@ func placeBootProcessor(
       bytes: thread.dataBytes),
     mapFreshFrames(
       memory, tables: &tables, root: root, layout: layout, virtual: exception.dataBase,
-      bytes: exception.dataBytes)
+      bytes: exception.dataBytes),
+    mapFreshFrames(
+      memory, tables: &tables, root: root, layout: layout, virtual: thread.shadowBase,
+      bytes: thread.shadowBytes)
   else { return nil }
+  memory.pointee.nextStackBase = exception.end
+  memory.pointee.firstStackTop = thread.shadowBase
+  memory.pointee.firstShadowBase = thread.shadowBase
+  memory.pointee.firstShadowEnd = thread.shadowBase + thread.shadowBytes
   let block = layout.base(.perCPU)
   guard perCPUBlockPages * page <= perCPUSlotBytes,
     mapFreshFrames(
@@ -350,7 +376,7 @@ func placeBootProcessor(
 func withKernelMemory<R>(_ body: (inout KernelMemory) -> R) -> R? {
   let storage = bootStorage()
   guard let record = UnsafePointer<BootRecord>(bitPattern: UInt(storage.record)),
-    record.pointee.stage == .memory,
+    record.pointee.stage.rawValue >= BootStage.memory.rawValue,
     let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory))
   else { return nil }
   return body(&memory.pointee)

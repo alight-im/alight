@@ -4,14 +4,15 @@
 # (tarwin-arch-rv64/Sources/TarwinArchRv64Asm/stack-depth.annotations).
 #
 # tarwin_rv64_thread_entry calls the entry its context was made with; a
-# return from it traps. The composition makes one context: the first
+# return from it traps. The boot stages make one context: the first
 # thread's, whose entry is the address ImageBoundaries.swift keeps in
 # `virtualStage`, the C-convention closure that calls
 # bootstrapAtVirtualBase(). The symbol is that closure's; the check refuses
 # this file when the image has no such symbol, so a rename cannot pass
-# unnoticed. A composition that creates further kernel threads names their
-# entries on this line.
-calls tarwin_rv64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B9EDFF18B99088B1BLLyyXCvpfiyycfU_To
+# unnoticed.
+# Every thread the scheduler stage creates (Scheduler.swift) has the one
+# entry `threadEntry`, the second symbol.
+calls tarwin_rv64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B9EDFF18B99088B1BLLyyXCvpfiyycfU_To $e12TarwinKernel11threadEntry33_06B9B315AE0AA5C026486347BBDB6350LLyys6UInt64VXCvpfiyAEcfU_To
 #
 # The memory package's AVL inserts recurse once per tree level. Their trees
 # are indexed by Int, so no tree is higher than 90 levels; the package states
@@ -19,3 +20,20 @@ calls tarwin_rv64_thread_entry $e12TarwinKernel12virtualStage33_358204AA82C0606B
 # KernelStacks.swift) and the check charges all 96.
 activations $e8TarwinMM19KernelAddressLayoutV10insertNode33_98F2BD883C12A5442E4B2B5A2B6620A3LL_4slot6probesS2i_S2iztF 96
 activations $e8TarwinMM16KernelStackTableV10insertNode33_7F89E0B93283D761473EB8F7EE7B41A8LL_4slotS2i_SitF 96
+
+# The panic record (Panic.swift). tarwin-trace's writer takes the record's
+# bytes from one closure and stores them through another. The composition
+# calls it in one place, tarwin_panic_platform_write_record, so each indirect
+# call has one target: the store into the panic-record region (the third
+# closure of panicPlatformWriteRecord) and, for the log tail, capturePanic's
+# reader over the published cause.
+calls $e11TarwinTrace17CrashReportWriterV4byte33_2A005CBC72AA30E1B78E2CB9DCB659BALLyys5UInt8V_ys6UInt64V_AGtXEtFTm $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
+calls $e11TarwinTrace11PanicWriterV7sectionySbs5UInt8V_s6UInt64VAfHXEyAH_AFtXEtF $e11TarwinTrace12capturePanic__8capacity3put7persist15mirrorCommittedAA0D13CaptureResultOAA0A10DiagnosticO_xs6UInt64VyAL_s5UInt8VtXEyyXESbALXEtAA0D9SnapshotsRzlFAnLXEfU2_0A6Kernel18CapturedProcessors33_3D07C14E3D15CEA3791AEB1E228EC321LLV_TG5TA $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
+calls $e11TarwinTrace11PanicWriterV7sectionySbs5UInt8V_s6UInt64VAfHXEyAH_AFtXEtF04$e11a14Trace12capturec81__8capacity3put7persist15mirrorCommittedAA0D13CaptureResultOAA0A10DiagnosticO_xs6g7VyAL_s5f15VtXEyyXESbALXEtL23D9SnapshotsRzlFAnLXEfU_AA0aR0OTf1nncnn_n $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
+
+# __stack_chk_fail (TarwinKernelAsm/Platform.S) loads sp with the top of the
+# image's boot thread stack and enters tarwin_stack_check_failed by its one
+# indirect jump: the panic for a failed guard is the root of that stack, not
+# a callee charged to the stack that failed.
+frame __stack_chk_fail 0
+jumps __stack_chk_fail

@@ -16,6 +16,7 @@ final class ImageMachineLog {
   var reads = 0
   var revoked: [(space: UnsafePointer<UserAddressSpace>, base: UInt64, size: UInt64)] = []
   var destroyed = 0
+  var dataDestroyed = 0
   init(storage: [UInt8]) { self.storage = storage }
 }
 
@@ -52,11 +53,12 @@ final class ImageMemoryWorld {
   let attachments: UnsafeMutableBufferPointer<ImageAttachment>
   let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: ImageMemoryWorld.page)
   let log: ImageMachineLog
+  /// Mapping records each address space is made with.
+  var mappingRecords = 8
   private var releases: [() -> Void] = []
 
-  init(storage: [UInt8], processes: Int, objectSlots: Int = 4) throws {
+  init(storage: [UInt8], processes: Int, objectSlots: Int = 4, frames: Int = 8) throws {
     let pagesPerObject = 4
-    let frames = 8
     let records = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: objectSlots)
     records.initialize(repeating: MemoryObjectRecord())
     let entries = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(
@@ -99,7 +101,7 @@ final class ImageMemoryWorld {
 
   /// An address space with the image's reservation at `base`.
   func process(base: UInt64, pages: Int) throws -> UnsafePointer<UserAddressSpace> {
-    let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 8)
+    let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: mappingRecords)
     mappings.initialize(repeating: MappingRecord())
     let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 1)
     reservations.initialize(repeating: ReservationRecord())
