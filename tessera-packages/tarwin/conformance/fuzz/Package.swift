@@ -13,6 +13,7 @@ let package = Package(
     .library(name: "RingPeerFuzz", targets: ["RingPeerFuzz"]),
     .library(name: "HardeningFuzz", targets: ["HardeningFuzz"]),
     .library(name: "PanicFuzz", targets: ["PanicFuzz"]),
+    .library(name: "ProbeFuzz", targets: ["ProbeFuzz"]),
     .library(name: "FuzzTargets", targets: ["FuzzTargets"]),
     .executable(name: "tarwin-fuzz", targets: ["tarwin-fuzz"]),
   ],
@@ -26,6 +27,7 @@ let package = Package(
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-security"),
     .package(path: "../../tarwin-panic"),
+    .package(path: "../../tarwin-probe"),
   ],
   targets: [
     .target(name: "FuzzCore"),
@@ -60,9 +62,11 @@ let package = Package(
       dependencies: ["FuzzCore", .product(name: "TarwinSecurity", package: "tarwin-security")]),
     .target(name: "PanicFuzz",
       dependencies: ["FuzzCore", .product(name: "TarwinPanic", package: "tarwin-panic")]),
+    .target(name: "ProbeFuzz",
+      dependencies: ["FuzzCore", .product(name: "TarwinProbe", package: "tarwin-probe")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "NetFuzz", "FileSystemFuzz",
-        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz"]),
+        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
     .testTarget(
@@ -82,4 +86,6 @@ let package = Package(
       path: "tests/HardeningFuzzTests"),
     .testTarget(name: "PanicFuzzTests", dependencies: ["FuzzCore", "PanicFuzz"],
       path: "tests/PanicFuzzTests"),
+    .testTarget(name: "ProbeFuzzTests", dependencies: ["FuzzCore", "ProbeFuzz"],
+      path: "tests/ProbeFuzzTests"),
   ])

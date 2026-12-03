@@ -23,6 +23,19 @@ hardware that is not HID is translated to HID).
   a controller or device that lost its settings, and reports ports whose
   device changed.
 
+- `PS2ControllerDriver` is the DeviceKit driver (`Driver`, DeviceKit.md
+  section 8.2) for the controller's node. `start` takes the I/O ports and
+  both interrupts from `PS2DriverEnvironment` (the driver runtime's side),
+  brings the controller up, publishes a child node for each device and
+  registers the `Input` family on it; `interruptDelivered(port:)` moves the
+  waiting bytes to the devices' rings and then completes the interrupt. A
+  device that is unplugged or exchanged loses its node, and its endpoint
+  answers `deviceRemoved` from then on; one plugged into an empty port gets
+  a new node. `suspend` leaves the ports armed with `armWake` able to wake
+  the system, and the interrupt that does is completed only after `resume`
+  has delivered what was typed. Stopping switches both ports off and
+  withdraws the children. `manifestEntry` is the driver's manifest entry.
+
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
@@ -35,4 +48,6 @@ pointing devices behind the second port), and vendor touchpad protocols
 `swift test --filter PS2InputTests`. `DeviceTests` drive QEMU's own 8042,
 keyboard and mouse under the qtest accelerator and skip when
 `qemu-system-x86_64` (or `TARWIN_QEMU_X64`) has none; `FaultTests` and
-`MouseTests` need nothing. `testKeyCostStaysFlat` is the benchmark.
+`MouseTests` need nothing. `DriverTests` run `PS2ControllerDriver` through a
+`DriverContext` on both. `testKeyCostStaysFlat` and
+`testInterruptCostStaysFlat` are the benchmarks.

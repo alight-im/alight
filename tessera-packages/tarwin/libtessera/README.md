@@ -44,6 +44,11 @@ the A.3 argument block), enters once, and decodes the result.
 entry dispatcher (`TarwinSyscall.dispatchCall`) and call providers
 (`TarwinKernelCalls`, `TarwinObjectCalls`, `TarwinIPCObservers`) on all three instruction sets, so each call's words
 are decoded by kernel code; the remaining tests cover the no-trap paths.
+`ObjectKernelTests` goes further for handles, events, `Object.info`, `Object.wait` and
+wait-on-address: the handle table, event pool and wait tables are the
+kernel's (`TarwinCallKernel`), with host threads standing in for the
+scheduler, so a contended `OwnerLock` really sleeps and is really woken.
+`PresenceKernelTests` drives the grant calls through `PresenceCalls`.
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 

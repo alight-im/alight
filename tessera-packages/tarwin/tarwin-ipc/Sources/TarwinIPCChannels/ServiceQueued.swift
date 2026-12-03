@@ -4,7 +4,7 @@ import TarwinObject
 /// Copy-only admission checker used by compositions that have not enabled the
 /// large-message page-transfer path. A copy-on-write message on such a pair is
 /// an invariant failure, exactly as it is for the ordinary channel receive.
-private struct NoServicePageTransfers: ChannelPageTransfers {
+struct NoServicePageTransfers: ChannelPageTransfers {
   var pageSize: UInt64 { 0 }
   func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
     .internalFailure

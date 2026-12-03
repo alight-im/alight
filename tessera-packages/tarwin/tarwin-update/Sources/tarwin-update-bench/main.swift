@@ -307,3 +307,80 @@ for gigabytes in [4, 512] {
     tables.deallocate()
   }
 }
+
+// A train download: cost per byte must not depend on the train's size.
+struct BenchTransport: TrainTransport {
+  let manifest: [UInt8]
+  let signature: [UInt8]
+  let payload: UnsafeRawBufferPointer
+  let bootSetSize: Int
+
+  mutating func read(
+    _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
+  ) -> Int? {
+    let source: UnsafeRawBufferPointer
+    switch artifact {
+    case .manifest: return copy(manifest, offset, buffer)
+    case .signature: return copy(signature, offset, buffer)
+    case .bootSet: source = UnsafeRawBufferPointer(rebasing: payload[0..<bootSetSize])
+    case .delta: source = UnsafeRawBufferPointer(rebasing: payload[bootSetSize...])
+    }
+    let count = min(buffer.count, source.count - Int(offset))
+    buffer.copyMemory(
+      from: UnsafeRawBufferPointer(rebasing: source[Int(offset)..<(Int(offset) + count)]))
+    return count
+  }
+
+  func copy(_ bytes: [UInt8], _ offset: UInt64, _ buffer: UnsafeMutableRawBufferPointer) -> Int {
+    let count = min(buffer.count, bytes.count - Int(offset))
+    for i in 0..<count { buffer[i] = bytes[Int(offset) + i] }
+    return count
+  }
+}
+
+struct BenchDownloadAuthority: TrainAuthority {
+  func manifestAuthentic(
+    _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> Bool { signature.count == 64 }
+  func authenticateBootSet(_ bootSet: UnsafeRawBufferPointer) -> BootSetClaims? { nil }
+  func securityFloor() -> UInt64 { 0 }
+}
+
+for megabytes in [8, 256] {
+  let half = megabytes << 19
+  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * half, alignment: 4096)
+  for i in stride(from: 0, to: 2 * half, by: 8) {
+    payload.storeBytes(of: UInt64(i) &* 0x9e37_79b9_7f4a_7c15, toByteOffset: i, as: UInt64.self)
+  }
+  let whole = UnsafeRawBufferPointer(payload)
+  let history = trains(2)
+  let window = history.withUnsafeBufferPointer { TrainWindow(history: $0)! }
+  let any = SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[0..<64]))
+  let manifest = TrainManifest(
+    window: window, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
+    securityVersion: 1, bootSetSize: UInt64(half),
+    bootSetDigest: SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[0..<half])),
+    kernelDigest: any, systemCallTable: any, baseRoot: .zero, targetRoot: any,
+    deltaSize: UInt64(half),
+    deltaDigest: SHA256.hash(UnsafeRawBufferPointer(rebasing: whole[half...])))!
+  var encoded = [UInt8](repeating: 0, count: trainManifestBytes)
+  precondition(encoded.withUnsafeMutableBytes { manifest.encode(into: $0) })
+  let staging = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: trainManifestBytes + trainSignatureCapacity + 2 * half, alignment: 4096)
+  let running = RunningSystem(
+    train: history[0], slot: .a, kernelDigest: any, systemCallTable: any,
+    softRebootAvailable: true)
+  measure("train download \(megabytes) MiB in 64 KiB reads", units: megabytes, unit: "MiB") {
+    var transport = BenchTransport(
+      manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
+      bootSetSize: half)
+    var download = TrainDownload(staging: staging)!
+    let step = download.advance(
+      transport: &transport, authority: BenchDownloadAuthority(), running: running,
+      chunk: 65536)
+    precondition(step == .complete)
+    return UInt64(download.staged(.delta).count)
+  }
+  staging.deallocate()
+  payload.deallocate()
+}

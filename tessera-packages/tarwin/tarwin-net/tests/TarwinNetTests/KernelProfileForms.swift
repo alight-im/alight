@@ -449,6 +449,331 @@ final class KernelProfileFormTests: XCTestCase {
     XCTAssertLessThan(large, small * 4 + 500)
   }
 
+  // MARK: datagram and ICMP output
+
+  private let v4Path = IpPath(
+    source: NetAddress([192, 0, 2, 1])!, destination: NetAddress([198, 51, 100, 9])!, hops: 64,
+    mtu: 1500, dscp: 46)
+  private let v6Path = IpPath(
+    source: NetAddress([0x20, 0x01, 0x0d, 0xb8] + [UInt8](repeating: 0, count: 11) + [1])!,
+    destination: NetAddress([0x20, 0x01, 0x0d, 0xb8] + [UInt8](repeating: 0, count: 11) + [2])!,
+    hops: 3, mtu: 1500)
+
+  /// Run `write` over `room` bytes that start as 0xee and return the
+  /// outcome with the storage as it was left.
+  private func writing<R>(room: Int, _ write: (inout PacketWriter) -> R) -> (R, [UInt8], Int) {
+    var bytes = [UInt8](repeating: 0xee, count: room)
+    var count = 0
+    let outcome: R = bytes.withUnsafeMutableBytes {
+      var writer = PacketWriter($0)
+      let outcome = write(&writer)
+      count = writer.count
+      return outcome
+    }
+    return (outcome, bytes, count)
+  }
+
+  func testWrittenDatagramIsWhatTheReceiverDecodes() {
+    for path in [v4Path, v6Path] {
+      for size in [0, 1, 2, 37, 1200] {
+        let payload = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 3) }
+        let headers = (path.source.isV6 ? 40 : 20) + 8
+        let (outcome, bytes, count) = writing(room: headers + size) { writer in
+          payload.withPacketBytes {
+            writeUdpPacket(path, sourcePort: 4000, destinationPort: 53, payload: $0, to: &writer)
+          }
+        }
+        XCTAssertEqual(outcome, .written)
+        XCTAssertEqual(count, headers + size)
+        guard case .accepted(let datagram) = decodeUdp(bytes) else {
+          return XCTFail("the receiver refuses what was written (\(size) bytes)")
+        }
+        XCTAssertEqual(datagram.family, path.source.family)
+        XCTAssertEqual(datagram.sourcePort, 4000)
+        XCTAssertEqual(datagram.destinationPort, 53)
+        XCTAssertEqual(datagram.length, size)
+        XCTAssertEqual(Array(bytes[datagram.payload...]), payload)
+        let addresses = path.source.isV6 ? 8 : 12
+        XCTAssertEqual(
+          Array(bytes[addresses..<addresses + 2 * path.source.count]),
+          path.source.bytes + path.destination.bytes)
+        // The header-only form over the same payload sum writes the same
+        // header bytes.
+        let (alone, header, _) = writing(room: headers) {
+          writeUdpHeader(
+            path, sourcePort: 4000, destinationPort: 53, payloadBytes: size,
+            payloadChecksum: sumBytes(payload, 0, size, 0), checksumOffload: false, to: &$0)
+        }
+        XCTAssertEqual(alone, .written)
+        XCTAssertEqual(header, Array(bytes[..<headers]))
+      }
+    }
+  }
+
+  func testDatagramRefusalsWriteNothing() {
+    let payload = [UInt8](repeating: 5, count: 100)
+    func attempt(_ path: IpPath, port: UInt16 = 53, room: Int = 200) -> (PacketWrite, [UInt8], Int) {
+      writing(room: room) { writer in
+        payload.withPacketBytes {
+          writeUdpPacket(path, sourcePort: 1, destinationPort: port, payload: $0, to: &writer)
+        }
+      }
+    }
+    let untouched = [UInt8](repeating: 0xee, count: 200)
+    let mixed = IpPath(source: v4Path.source, destination: v6Path.destination, hops: 64, mtu: 1500)
+    let still = IpPath(source: v4Path.source, destination: v4Path.destination, hops: 0, mtu: 1500)
+    let narrow = IpPath(source: v4Path.source, destination: v4Path.destination, hops: 64, mtu: 127)
+    for (path, port, expected) in [
+      (mixed, UInt16(53), PacketWrite.invalid), (still, 53, .invalid), (v4Path, 0, .invalid),
+      (narrow, 53, .tooLarge),
+    ] {
+      let (outcome, bytes, count) = attempt(path, port: port)
+      XCTAssertEqual(outcome, expected)
+      XCTAssertEqual(count, 0)
+      XCTAssertEqual(bytes, untouched)
+    }
+    // One byte short of the packet: refused for room, nothing written, even
+    // though the headers alone would fit.
+    let (outcome, bytes, count) = attempt(v4Path, room: 127)
+    XCTAssertEqual(outcome, .noRoom)
+    XCTAssertEqual(count, 0)
+    XCTAssertEqual(bytes, [UInt8](repeating: 0xee, count: 127))
+    // Without the payload sum a software checksum cannot be completed.
+    let (blind, _, _) = writing(room: 28) {
+      writeUdpHeader(
+        v4Path, sourcePort: 1, destinationPort: 53, payloadBytes: 100, payloadChecksum: nil,
+        checksumOffload: false, to: &$0)
+    }
+    XCTAssertEqual(blind, .invalid)
+  }
+
+  /// The partial checksum an offloading interface is handed plus the sum
+  /// of the UDP header and payload is the full checksum, for every carry
+  /// pattern of the pseudo-header sum.
+  func testOffloadPartialCompletesToTheSoftwareChecksum() {
+    var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+    func next() -> UInt64 {
+      state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return state >> 16
+    }
+    for round in 0..<2_000 {
+      // Addresses of all ones in every other round drive the sum to carry.
+      let high = round % 2 == 0 ? UInt64.max : next() << 16 | next()
+      let path = IpPath(
+        source: NetAddress(v6High: high, low: next() << 16 | next()),
+        destination: NetAddress(v6High: next() << 16 | next(), low: high), hops: 1, mtu: 9000)
+      let payload = (0..<Int(next() % 64)).map { _ in UInt8(truncatingIfNeeded: next()) }
+      let sourcePort = UInt16(truncatingIfNeeded: next())
+      func packet(offload: Bool) -> [UInt8] {
+        writing(room: 48 + payload.count) { writer in
+          payload.withPacketBytes {
+            writeUdpPacket(
+              path, sourcePort: sourcePort, destinationPort: 9, payload: $0,
+              checksumOffload: offload, to: &writer)
+          }
+        }.1
+      }
+      var partial = packet(offload: true)
+      // What the hardware does: sum the transport from the stored partial.
+      let stored = word(partial, 46)
+      partial[46] = 0
+      partial[47] = 0
+      let completed = 0xffff ^ sumBytes(partial, 40, 8 + payload.count, stored)
+      partial[46] = UInt8(completed >> 8)
+      partial[47] = UInt8(completed & 0xff)
+      guard case .accepted = decodeUdp(partial) else {
+        return XCTFail("completed partial checksum does not verify (round \(round))")
+      }
+      guard case .accepted = decodeUdp(packet(offload: false)) else {
+        return XCTFail("software checksum does not verify (round \(round))")
+      }
+    }
+  }
+
+  func testRawAndIcmpPacketsCarryTheirPayloadUnderOneHeader() {
+    let payload: [UInt8] = [1, 2, 3, 4, 5]
+    let (outcome, raw, _) = writing(room: 25) { writer in
+      payload.withPacketBytes {
+        writeRawPacket(v4Path, transportProtocol: 253, payload: $0, to: &writer)
+      }
+    }
+    XCTAssertEqual(outcome, .written)
+    XCTAssertEqual(parseIpv4Packet(raw), .unfragmented(headerLength: 20, totalLength: 25))
+    XCTAssertEqual(raw[9], 253)
+    XCTAssertEqual(Array(raw[20...]), payload)
+    // The kernel owns the ICMP checksum: whatever the endpoint put in
+    // bytes 2-3, the message that leaves verifies.
+    for path in [v4Path, v6Path] {
+      let ip = path.source.isV6 ? 40 : 20
+      let message: [UInt8] = [path.source.isV6 ? 128 : 8, 0, 0xde, 0xad, 0, 7, 0, 1, 9, 9, 9]
+      let (sent, bytes, _) = writing(room: ip + message.count) { writer in
+        message.withPacketBytes { writeIcmpPacket(path, message: $0, to: &writer) }
+      }
+      XCTAssertEqual(sent, .written)
+      let echo = bytes[ip...].withPacketBytes {
+        parseIcmpEcho($0, source: path.source, destination: path.destination)
+      }
+      XCTAssertEqual(echo?.request, true)
+      XCTAssertEqual(echo?.identifier, 7)
+      XCTAssertEqual(echo?.body, PacketRange(offset: 8, count: 3))
+      // Under other addresses an ICMPv6 message no longer verifies; ICMPv4
+      // does not cover them.
+      let elsewhere = bytes[ip...].withPacketBytes {
+        icmpChecksumValid($0, source: path.destination, destination: path.destination)
+      }
+      XCTAssertEqual(elsewhere, !path.source.isV6)
+    }
+    let (short, _, count) = writing(room: 64) { writer in
+      [UInt8]([8, 0, 0]).withPacketBytes { writeIcmpPacket(v4Path, message: $0, to: &writer) }
+    }
+    XCTAssertEqual(short, .invalid)
+    XCTAssertEqual(count, 0)
+  }
+
+  func testGeneratedErrorIsAttributedToTheOffendingFlow() {
+    for path in [v4Path, v6Path] {
+      let ip = path.source.isV6 ? 40 : 20
+      let payload = [UInt8](repeating: 7, count: 300)
+      let offending = writing(room: ip + 8 + 300) { writer in
+        payload.withPacketBytes {
+          writeUdpPacket(path, sourcePort: 4000, destinationPort: 53, payload: $0, to: &writer)
+        }
+      }.1
+      let (owed, reply, count) = writing(room: 1280) { writer in
+        offending.withPacketBytes {
+          writeIcmpErrorPacket(offending: $0, kind: .portUnreachable, hops: 64, to: &writer)
+        }
+      }
+      XCTAssertTrue(owed)
+      // It travels back: from the offending packet's destination to its
+      // source, and names the flow that caused it.
+      let error = reply[ip..<count].withPacketBytes {
+        parseIcmpError($0, source: path.destination, destination: path.source)
+      }
+      XCTAssertEqual(error?.kind, .portUnreachable)
+      XCTAssertEqual(error?.originalSource, path.source)
+      XCTAssertEqual(error?.originalDestination, path.destination)
+      XCTAssertEqual(error?.originalProtocol, 17)
+      XCTAssertEqual(error?.sourcePort, 4000)
+      XCTAssertEqual(error?.destinationPort, 53)
+      XCTAssertEqual(NetAddress(Array(reply[(ip - path.source.count)..<ip])), path.source)
+      // Never an error about an error.
+      let (again, _, written) = writing(room: 1280) { writer in
+        reply[..<count].withPacketBytes {
+          writeIcmpErrorPacket(offending: $0, kind: .portUnreachable, hops: 64, to: &writer)
+        }
+      }
+      XCTAssertFalse(again)
+      XCTAssertEqual(written, 0)
+      // One byte short of the reply: nothing is written.
+      let (fits, bytes, _) = writing(room: count - 1) { writer in
+        offending.withPacketBytes {
+          writeIcmpErrorPacket(offending: $0, kind: .portUnreachable, hops: 64, to: &writer)
+        }
+      }
+      XCTAssertFalse(fits)
+      XCTAssertEqual(bytes, [UInt8](repeating: 0xee, count: count - 1))
+    }
+    // An IPv6 packet to a multicast group has no lawful reply source unless
+    // composition names one.
+    let group = IpPath(
+      source: v6Path.source, destination: NetAddress(v6High: 0xff02 << 48, low: 1), hops: 1,
+      mtu: 1500)
+    let toGroup = writing(room: 52) { writer in
+      [UInt8]([1, 2, 3, 4]).withPacketBytes {
+        writeUdpPacket(group, sourcePort: 1, destinationPort: 2, payload: $0, to: &writer)
+      }
+    }.1
+    for (substitute, expected) in [(NetAddress?.none, false), (v6Path.destination, true)] {
+      let (owed, _, _) = writing(room: 1280) { writer in
+        toGroup.withPacketBytes {
+          writeIcmp6ParameterProblem(
+            offending: $0, code: 1, pointer: 40, hops: 64, source: substitute, to: &writer)
+        }
+      }
+      XCTAssertEqual(owed, expected)
+    }
+  }
+
+  func testSoftwareSegmentsReassembleToTheSuperframePayload() {
+    let payload = (0..<3_001).map { UInt8(truncatingIfNeeded: $0 &* 31) }
+    let superframe = v6Segment(flags: 0x18, payload: payload)
+    superframe.withPacketBytes { view in
+      guard let count = tcpSoftwareSegmentCount(view, segmentSize: 1_000) else {
+        return XCTFail("not a superframe")
+      }
+      XCTAssertEqual(tcpSegmentationWireBytes(view, segmentSize: 1_000), 3_001 + count * 60)
+      var joined: [UInt8] = []
+      var expected: UInt32 = 100
+      for index in 0..<count {
+        let (written, bytes, length) = writing(room: 1_060) {
+          writeTcpSoftwareSegment(view, segmentSize: 1_000, index: index, to: &$0)
+        }
+        XCTAssertTrue(written)
+        // Each one is a wire segment in its own right, checksum included.
+        guard let segment = tcpSegment(Array(bytes[..<length])) else {
+          return XCTFail("segment \(index) does not parse")
+        }
+        XCTAssertEqual(segment.sequence, expected)
+        expected &+= UInt32(segment.payload.count)
+        joined += segment.payload
+      }
+      XCTAssertEqual(joined, payload)
+      let (beyond, _, length) = writing(room: 1_060) {
+        writeTcpSoftwareSegment(view, segmentSize: 1_000, index: count, to: &$0)
+      }
+      XCTAssertFalse(beyond)
+      XCTAssertEqual(length, 0)
+      // A frame whose payload fits one segment is not a superframe.
+      XCTAssertNil(tcpSoftwareSegmentCount(view, segmentSize: 3_001))
+    }
+  }
+
+  /// Header-only output must not cost more for a larger datagram, and
+  /// whole-packet output must stay linear in the payload it copies.
+  func testDatagramOutputCostScalesWithWhatItWrites() {
+    func perPacket(_ size: Int, headerOnly: Bool) -> Double {
+      let payload = [UInt8](repeating: 0x5a, count: size)
+      var room = [UInt8](repeating: 0, count: 48 + size)
+      let path = IpPath(
+        source: v6Path.source, destination: v6Path.destination, hops: 64, mtu: 65_535)
+      let rounds = headerOnly ? 200_000 : 2_000
+      var best = UInt64.max
+      var sink = 0
+      payload.withPacketBytes { view in
+        room.withUnsafeMutableBytes { raw in
+          for _ in 0..<3 {
+            let start = Self.nanoseconds()
+            for _ in 0..<rounds {
+              var writer = PacketWriter(raw)
+              if headerOnly {
+                _ = writeUdpHeader(
+                  path, sourcePort: 9, destinationPort: 9, payloadBytes: size,
+                  payloadChecksum: 0x1234, checksumOffload: false, to: &writer)
+              } else {
+                _ = writeUdpPacket(
+                  path, sourcePort: 9, destinationPort: 9, payload: view, to: &writer)
+              }
+              sink &+= writer.count
+            }
+            best = min(best, Self.nanoseconds() - start)
+          }
+        }
+      }
+      XCTAssertEqual(sink, (headerOnly ? 48 : 48 + size) * rounds * 3)
+      return Double(best) / Double(rounds)
+    }
+    let smallHeader = perPacket(64, headerOnly: true)
+    let largeHeader = perPacket(60_000, headerOnly: true)
+    let small = perPacket(1_000, headerOnly: false)
+    let large = perPacket(60_000, headerOnly: false)
+    print(
+      "writeUdpHeader ns: 64-byte \(smallHeader), 60000-byte \(largeHeader); "
+        + "writeUdpPacket ns/byte: 1000-byte \(small / 1_000), 60000-byte \(large / 60_000)")
+    XCTAssertLessThan(largeHeader, smallHeader * 4 + 500)
+    XCTAssertLessThan(large / 60_000, small / 1_000 * 4 + 50)
+  }
+
   // MARK: deadline registry
 
   func testRegistryRefusesShortStorageAndForeignWords() {

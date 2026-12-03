@@ -581,9 +581,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:161`.
   Gaps: `JobLimits.cpuShare` has no window ("Maximum share of CPU time over
   a window"; the window is only in `TarwinTaskCore`'s `JobPolicy`), and
-  "frozen processes … are first in line for memory reclamation" has no
-  source match in `tarwin-mm` (searched: `frozen`, `freeze`; the three
-  matches there concern allocator batches and a compressed segment).
+  "frozen processes … are first in line for memory reclamation" is
+  implemented in `tarwin-mm` (`UserAddressSpace.setFrozen`,
+  `MemoryObjectSpace.setReclaimFirst`, decision MM-189; tested by
+  `tarwin-mm/tests/TarwinMMTests/FrozenReclaimTests.swift`) but no caller
+  exists: the `Job.freeze`/`Job.thaw` path does not call `setFrozen` yet.
 - §11.2: **Gap.** The kernel side of process creation is the wire decoder
   `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`
   and its `ProcessLaunchContext`, which only the hosted kernel implements
@@ -665,8 +667,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Periodic balancing takes its donor and its destination from the board
   too (TS-112, `SMPCoordinator.swift` `balanceCluster`,
   `SMPPeriodicBalanceTests.testBalanceCostIsIndependentOfClusterSize`).
-  Gap: an idle pull or a balance that finds no thread it can move visits
-  every ready thread of each donor it tries. §12.9: `PreemptionBudget.swift:17`; on
+  Neither visits more than a bounded number of ready threads of each class
+  on a donor (TS-113, `BootstrapCPU.swift`
+  `forEachReadyMigrationCandidate`,
+  `RunQueueScaleTests.testBoundedMigrationVisitCostIsIndependentOfQueueLength`,
+  `SMPIdlePullTests.testPullReachesAMovableClassBehindManyImmovableThreads`).
+  §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
@@ -852,9 +858,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   direct switch, the donation and both size boundaries on QEMU machines.
   The asynchronous `Channel.call` system call is
   `tarwin-ipc/Sources/TarwinIPCObservers/AsyncChannelCalls.swift`, over the
-  submission path ring records use (IP-054). Gap: no system call reaches the
-  blocking call (`ActiveServiceCalls.submitTracked`, `QueuedServiceWaits`);
-  only the conformance guest composes it.
+  submission path ring records use (IP-054). The blocking form of the same
+  call is `tarwin-ipc/Sources/TarwinIPCObservers/BlockingChannelCalls.swift`
+  (a zero port word selects it; `ChannelCalls` registers both forms), over
+  `tarwin-ipc/Sources/TarwinIPCChannels/BlockingChannelCall.swift`, which
+  composes `ActiveServiceCalls.submitTracked`, `QueuedServiceWaits` and the
+  reply's two ways back (IP-056). Gap: no kernel composition implements
+  `BlockingChannelCallCaller` yet, and LibTessera has no wrapper for the
+  blocking form; host tests and the conformance guest are the only callers.
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
   guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
 
@@ -1077,10 +1088,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   starts from its slot, registers the `RealTimeClock` family, services its
   interrupt, and answers stop, suspend, resume and removal
   (`tests/RealTimeClockDriverTests/DriverTests.swift`, on QEMU's PL031 and
-  CMOS models). Gap: `ClockSlot`, which resolves the slot handle, has no
-  conformer outside the tests, because the driver runtime that would
-  supply it does not exist; the PS/2, USB and platform packages are still
-  libraries without a `Driver`.
+  CMOS models). The keyboard controller does too:
+  `drivers/ps2/Sources/PS2Input/Driver.swift` (`PS2ControllerDriver`,
+  decision PD-028) publishes a child per device, registers the `Input`
+  family (`drivers/input/Sources/HIDInput/Family.swift`) on it, takes both
+  ports' interrupts, and maps suspend and resume onto the controller's
+  wake arming (`tests/PS2InputTests/DriverTests.swift`, on QEMU's 8042).
+  Gap: `ClockSlot` and `PS2DriverEnvironment`, which resolve the slot
+  handle, have no conformer outside the tests, because the driver runtime
+  that would supply them does not exist; the USB and platform packages
+  are still libraries without a `Driver`.
 
 ### §20 Storage — Partial
 
@@ -1658,7 +1675,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §29 Updates and soft reboot — Mechanism
 
-- Package `tarwin-update` (decisions UP-001 to UP-022), host tests
+- Package `tarwin-update` (decisions UP-001 to UP-025), host tests
   `tarwin-update/tests/TarwinUpdateTests`, benchmark
   `tarwin-update/Sources/tarwin-update-bench`.
 - §29.1: `tarwin-update/Sources/TarwinUpdate/TrainInstall.swift`
@@ -1680,7 +1697,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `SystemSnapshotStore` over TRFS media, applying a delta as sectors appended
   past the published tail and publishing by the anchor; its tests install
   onto a real `TrfsVolume`. The others are implemented only in the package's
-  tests: no update service (§29.1 "The update service downloads …"), no
+  tests. The update service's own work exists as `TrainDownload` and
+  `applyDownloadedTrain` (`UpdateService.swift`, UP-023, UP-024: resumable
+  download checked against the signed manifest, install, live activation),
+  but no process runs it and no transport implements `TrainTransport`; no
   block device handed to `TrfsSlotVolumes` in a running kernel, no service
   restart on the new snapshot (§29.2), and for §29.3 no DeviceKit quiesce.
   The memory reserved for soft reboot, the next kernel's memory map
@@ -1881,8 +1901,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   UP-015).
 - Gaps: the 52-train window exists twice (`tarwin-boot` and
   `tarwin-update`); nothing proves the two agree. `admitLibTessera` is not
-  called by the loader or the system-call entry. No build step runs
-  `checkChangeLog` on `TARWIN-CHANGES.md`. Rechecked at 2464: outside
+  called by the loader or the system-call entry. `checkChangeLog` runs on `TARWIN-CHANGES.md` through
+  `tarwin-update/Sources/tarwin-changes-check` (UP-025), but no train build
+  invokes that tool yet. Rechecked at 2464: outside
   tests, `admitLibTessera`, `admitBootBlock` and `checkChangeLog`
   (`Versioning.swift:289`, `:178`, `ChangeLog.swift:65`) are called only
   by the package's benchmark

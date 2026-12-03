@@ -1,28 +1,45 @@
+/// Where the payload of a TCP segmentation superframe starts and how much
+/// of it there is, counting `referencedBytes` of payload held outside the
+/// frame. Nil when the frame is not a superframe: not IP, too short for its
+/// headers, or with payload that fits one segment.
+private func tcpSuperframe(_ packet: PacketBytes, segmentSize: Int, referencedBytes: Int)
+  -> (ipHeader: Int, payloadStart: Int, payloadBytes: Int)?
+{
+  guard segmentSize > 0, referencedBytes >= 0, packet.count >= 40 else { return nil }
+  let ipHeader: Int
+  switch packet[0] >> 4 {
+  case 4:
+    ipHeader = Int(packet[0] & 0x0f) * 4
+    guard ipHeader >= 20 else { return nil }
+  case 6:
+    // TcpConnection's data path does not emit extension headers.
+    ipHeader = 40
+  default:
+    return nil
+  }
+  guard packet.count >= ipHeader + 20 else { return nil }
+  let tcpHeader = Int(packet[ipHeader + 12] >> 4) * 4
+  let payloadStart = ipHeader + tcpHeader
+  guard tcpHeader >= 20, packet.count >= payloadStart,
+    packet.count + referencedBytes > payloadStart
+  else { return nil }
+  let payloadBytes = packet.count + referencedBytes - payloadStart
+  guard payloadBytes > segmentSize else { return nil }
+  return (ipHeader, payloadStart, payloadBytes)
+}
+
 /// Total bytes the wire will carry for one TSO superframe: payload plus one
 /// IP/TCP header per emitted segment. The stored frame contains only the
 /// first header, while pacing and fair-queue accounting must charge what
 /// actually leaves the interface.
 func tcpSegmentationWireBytes(
-  _ packet: [UInt8], segmentSize: Int, referencedBytes: Int = 0
+  _ packet: PacketBytes, segmentSize: Int, referencedBytes: Int = 0
 ) -> Int? {
-  guard segmentSize > 0, packet.count >= 40 else { return nil }
-  let ipHeader: Int
-  switch packet[0] >> 4 {
-  case 4:
-    ipHeader = Int(packet[0] & 0x0f) * 4
-    guard ipHeader >= 20, packet.count >= ipHeader + 20 else { return nil }
-  case 6:
-    ipHeader = 40
-  default:
-    return nil
-  }
-  let tcpHeader = Int(packet[ipHeader + 12] >> 4) * 4
-  let payloadStart = ipHeader + tcpHeader
-  guard tcpHeader >= 20, packet.count + referencedBytes > payloadStart else { return nil }
-  let payloadBytes = packet.count + referencedBytes - payloadStart
-  guard payloadBytes > segmentSize else { return nil }
-  let segments = (payloadBytes + segmentSize - 1) / segmentSize
-  return payloadBytes + segments * payloadStart
+  guard
+    let frame = tcpSuperframe(packet, segmentSize: segmentSize, referencedBytes: referencedBytes)
+  else { return nil }
+  let segments = (frame.payloadBytes + segmentSize - 1) / segmentSize
+  return frame.payloadBytes + segments * frame.payloadStart
 }
 
 /// Software expansion of one kernel TCP TSO superframe. Hardware egress
@@ -35,61 +52,57 @@ func tcpSegmentationWireBytes(
 /// independent wire packet with corrected IP lengths, sequence number and a
 /// completed TCP checksum. The transport's loss state is untouched either
 /// way because it was installed MSS-granular before publication.
-func tcpSoftwareSegments(_ packet: [UInt8], segmentSize: Int) -> [[UInt8]]? {
-  guard segmentSize > 0, packet.count >= 40 else { return nil }
-  let ipHeader: Int
-  let addressOffset: Int
-  let addressBytes: Int
-  switch packet[0] >> 4 {
-  case 4:
-    ipHeader = Int(packet[0] & 0x0f) * 4
-    addressOffset = 12
-    addressBytes = 4
-    guard ipHeader >= 20, packet.count >= ipHeader + 20, packet[9] == 6 else { return nil }
-  case 6:
-    // TcpConnection's data path does not emit extension headers.
-    ipHeader = 40
-    addressOffset = 8
-    addressBytes = 16
-    guard packet[6] == 6 else { return nil }
-  default:
-    return nil
+///
+/// How many segments `packet` expands to; nil when it is not a TCP
+/// superframe.
+func tcpSoftwareSegmentCount(_ packet: PacketBytes, segmentSize: Int) -> Int? {
+  guard let frame = tcpSuperframe(packet, segmentSize: segmentSize, referencedBytes: 0),
+    packet[packet[0] >> 4 == 6 ? 6 : 9] == 6
+  else { return nil }
+  return (frame.payloadBytes + segmentSize - 1) / segmentSize
+}
+
+/// Write segment `index` of the expansion of `packet`: its headers over
+/// the segment's share of the payload, at most `payloadStart + segmentSize`
+/// bytes. False, writing nothing, when `packet` is not a TCP superframe,
+/// it has no such segment, or the segment does not fit.
+func writeTcpSoftwareSegment(
+  _ packet: PacketBytes, segmentSize: Int, index: Int, to writer: inout PacketWriter
+) -> Bool {
+  guard let segments = tcpSoftwareSegmentCount(packet, segmentSize: segmentSize),
+    index >= 0, index < segments,
+    let frame = tcpSuperframe(packet, segmentSize: segmentSize, referencedBytes: 0)
+  else { return false }
+  let v4 = packet[0] >> 4 == 4
+  let offset = index * segmentSize
+  let count = min(segmentSize, frame.payloadBytes - offset)
+  guard let headers = packet.slice(0, frame.payloadStart),
+    let payload = packet.slice(frame.payloadStart + offset, count),
+    let source = NetAddress(packet, at: v4 ? 12 : 8, family: v4 ? .v4 : .v6),
+    let destination = NetAddress(packet, at: v4 ? 16 : 24, family: v4 ? .v4 : .v6),
+    frame.payloadStart + count <= 0xffff, writer.remaining >= frame.payloadStart + count
+  else { return false }
+  let base = writer.count
+  let tcp = base + frame.ipHeader
+  let tcpBytes = frame.payloadStart - frame.ipHeader + count
+  // Room was proved above, so no append below fails.
+  _ = writer.append(headers)
+  _ = writer.append(payload)
+  let sequence = long(packet, frame.ipHeader + 4) &+ UInt32(offset)
+  writer.set(word: tcp + 4, UInt16(sequence >> 16))
+  writer.set(word: tcp + 6, UInt16(truncatingIfNeeded: sequence))
+  if v4 {
+    writer.set(word: base + 2, UInt16(frame.ipHeader + tcpBytes))
+    writer.set(word: base + 10, 0)
+    let sum = sumBytes(writer.written, base, frame.ipHeader, 0)
+    writer.set(word: base + 10, UInt16(truncatingIfNeeded: 0xffff ^ sum))
+  } else {
+    writer.set(word: base + 4, UInt16(tcpBytes))
   }
-  let tcpHeader = Int(packet[ipHeader + 12] >> 4) * 4
-  let payloadStart = ipHeader + tcpHeader
-  guard tcpHeader >= 20, packet.count > payloadStart else { return nil }
-  let payloadBytes = packet.count - payloadStart
-  guard payloadBytes > segmentSize else { return nil }
-  let sequence = (UInt32(packet[ipHeader + 4]) << 24) | (UInt32(packet[ipHeader + 5]) << 16)
-    | (UInt32(packet[ipHeader + 6]) << 8) | UInt32(packet[ipHeader + 7])
-  var out: [[UInt8]] = []
-  out.reserveCapacity((payloadBytes + segmentSize - 1) / segmentSize)
-  var offset = 0
-  while offset < payloadBytes {
-    let count = min(segmentSize, payloadBytes - offset)
-    var segment = Array(packet[..<payloadStart])
-    segment.append(contentsOf: packet[payloadStart + offset..<payloadStart + offset + count])
-    let tcpBytes = tcpHeader + count
-    let current = sequence &+ UInt32(offset)
-    segment[ipHeader + 4] = UInt8(current >> 24)
-    segment[ipHeader + 5] = UInt8((current >> 16) & 0xff)
-    segment[ipHeader + 6] = UInt8((current >> 8) & 0xff)
-    segment[ipHeader + 7] = UInt8(current & 0xff)
-    if ipHeader < 40 {
-      putWord(&segment, 2, UInt32(ipHeader + tcpBytes))
-      segment[10] = 0
-      segment[11] = 0
-      putWord(&segment, 10, 0xffff ^ sumBytes(segment, 0, ipHeader, 0))
-    } else {
-      putWord(&segment, 4, UInt32(tcpBytes))
-    }
-    segment[ipHeader + 16] = 0
-    segment[ipHeader + 17] = 0
-    let pseudo = sumBytes(segment, addressOffset, addressBytes * 2, 0) + UInt32(tcpBytes) + 6
-    let sum = sumBytes(segment, ipHeader, tcpBytes, pseudo)
-    putWord(&segment, ipHeader + 16, 0xffff ^ sum)
-    out.append(segment)
-    offset += count
-  }
-  return out
+  writer.set(word: tcp + 16, 0)
+  let pseudo = pseudoHeaderSum(
+    source: source, destination: destination, transportProtocol: 6, length: tcpBytes)
+  let sum = sumBytes(writer.written, tcp, tcpBytes, pseudo)
+  writer.set(word: tcp + 16, UInt16(truncatingIfNeeded: 0xffff ^ sum))
+  return true
 }

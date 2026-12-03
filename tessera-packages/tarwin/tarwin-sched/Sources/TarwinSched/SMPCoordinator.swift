@@ -217,6 +217,14 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   @_semantics("tarwin.context.any")
   static var pullSampleLimit: Int { 8 }
 
+  /// Ready threads of one scheduling class an idle pull or a periodic
+  /// balance examines on one donor: the ones its dispatcher would run first.
+  /// When none of them can move, the donor's later threads of that class
+  /// wait for a later pull or period, by which time the class's order has
+  /// moved on.
+  @_semantics("tarwin.context.any")
+  static var migrationVisitLimit: Int { 8 }
+
   // Invariant: The caller passes a buffer valid for its count and keeps it,
   // and every heart it names, alive and serialized for the coordinator's
   // lifetime. Elements are read through the buffer's own indices, and `j` is
@@ -1393,7 +1401,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         if firstDonor == nil { firstDonor = source }
         var chosen: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
         var fallback: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
-        let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
+        let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(
+          now: now, perClassLimit: Self.migrationVisitLimit
+        ) {
           thread, migration in
           guard migration.isReady else { return true }
           let threadPlacement = placement(thread, migration)
@@ -1594,7 +1604,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement,
         destination: Int
       )?
-      let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(now: now) {
+      let iterationValid = unsafe cpus[source].heart.pointee.forEachReadyMigrationCandidate(
+        now: now, perClassLimit: Self.migrationVisitLimit
+      ) {
         thread, migration in
         sawCandidate = true
         let threadPlacement = placement(thread, migration)

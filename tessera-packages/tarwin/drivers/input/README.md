@@ -18,6 +18,10 @@ bus-independent half of every input driver:
   each input report against the descriptor before delivery, and validates
   output and feature reports before they reach the device.
 
+- `InputFamily` is the family a driver registers on an input device's node;
+  its endpoint (`InputDeviceEndpoint`) gives the report descriptor and takes
+  output and feature reports. Input reports never pass through it.
+
 A bus binding implements `HIDTransport`; the USB binding ships with the USB
 host driver. Drivers of
 non-HID hardware translate to HID and use the same types.

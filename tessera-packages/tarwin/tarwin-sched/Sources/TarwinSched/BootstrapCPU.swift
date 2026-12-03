@@ -1939,13 +1939,17 @@ public struct BootstrapCPU: ~Copyable {
   /// entry per class. The oldest strictly violated bound wins; between
   /// classes an equal violation goes to the higher class.
   @_semantics("tarwin.context.any")
-  private mutating func starvationCandidate(now: UInt64, highest: UInt8) -> Int? {
+  private mutating func starvationCandidate(
+    now: UInt64, highest: UInt8, closed: UInt8 = 0
+  ) -> Int? {
     guard highest > SchedClass.background else { return nil }
     var best: Int?
     var bestWait: UInt64 = 0
     for heapClass in Int(SchedClass.background)..<Int(highest) {
       let bound = starvationBound(UInt8(heapClass))
-      guard bound != 0, ageCounts[heapClass] != 0, thermalClassOpen(heapClass) else { continue }
+      guard bound != 0, ageCounts[heapClass] != 0, closed & (1 << UInt8(heapClass)) == 0,
+        thermalClassOpen(heapClass)
+      else { continue }
       let i = ageEntry(heapClass, 0)
       let ready = slots[i].readyAt
       guard now >= ready, now - ready > bound else { continue }
@@ -1971,18 +1975,24 @@ public struct BootstrapCPU: ~Copyable {
   /// First queued thread in dispatchBefore order, where `highest` is the
   /// class against which lower classes measure starvation. Deadline threads
   /// come first; then the strongest starved lower-class thread; then the
-  /// best thread of the highest class present.
+  /// best thread of the highest class present. A class whose bit is set in
+  /// `closed` is passed over as if it held no thread; a migration visit
+  /// closes a class once it has seen its share of it.
   @_semantics("tarwin.context.any")
   private mutating func firstQueuedCandidate(
-    now: UInt64, highest: UInt8
+    now: UInt64, highest: UInt8, closed: UInt8 = 0
   ) -> (index: Int?, starvation: Bool) {
-    if let realtime = bestDispatchableRunHeapEntry(Int(SchedClass.deadline)) {
+    if closed & (1 << SchedClass.deadline) == 0,
+      let realtime = bestDispatchableRunHeapEntry(Int(SchedClass.deadline))
+    {
       return (realtime, false)
     }
-    if let starved = starvationCandidate(now: now, highest: highest) { return (starved, true) }
+    if let starved = starvationCandidate(now: now, highest: highest, closed: closed) {
+      return (starved, true)
+    }
     for reverseQoS in 2...Int(SchedClass.deadline) {
       let qos = Int(SchedClass.deadline) + 1 - reverseQoS
-      guard classCounts[qos] != 0 else { continue }
+      guard classCounts[qos] != 0, closed & (1 << UInt8(qos)) == 0 else { continue }
       if let candidate = bestDispatchableRunHeapEntry(qos) { return (candidate, false) }
     }
     return (nil, false)
@@ -2601,25 +2611,37 @@ extension BootstrapCPU {
     return slots[i].id
   }
 
-  /// Visit every quiesced ready migration candidate in the same order the
-  /// dispatcher would consider it, stopping when `body` returns false. The
-  /// closure is observational: it may preflight a candidate but must not
-  /// mutate this queue. Returns false when the timestamp or an internal
-  /// snapshot invariant is rejected; otherwise true even when the closure
-  /// stopped the visit early. The visit costs one logarithmic index query
-  /// per thread it reaches, so stopping early never pays for the rest of
-  /// the runnable set.
+  /// Visit quiesced ready migration candidates in the order the dispatcher
+  /// would consider them, stopping when `body` returns false. The closure is
+  /// observational: it may preflight a candidate but must not mutate this
+  /// queue. Returns false when the timestamp or an internal snapshot
+  /// invariant is rejected; otherwise true even when the closure stopped the
+  /// visit early.
+  ///
+  /// At most `perClassLimit` threads of each scheduling class are reached,
+  /// the ones the dispatcher would take first; the rest of a class is passed
+  /// over whole. The visit costs one logarithmic index query per thread it
+  /// reaches, so a caller that bounds `perClassLimit` pays the same for a
+  /// queue of ten threads and of ten thousand, whether or not it stops early.
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func forEachReadyMigrationCandidate(
-    now: UInt64, _ body: (UInt64, Migration) -> Bool
+    now: UInt64, perClassLimit: Int = .max, _ body: (UInt64, Migration) -> Bool
   ) -> Bool {
     guard account(now) else { return false }
+    guard perClassLimit > 0 else { return true }
     var visit = beginMigrationVisit(now: now)
     var complete = true
-    while let i = nextMigrationCandidate(
-      now: now, highest: visit.highest, lifted: &visit.lifted, epoch: visit.epoch)
-    {
+    var closed: UInt8 = 0
+    var reached = InlineArray<8, Int>(repeating: 0)
+    while let i = firstQueuedCandidate(now: now, highest: visit.highest, closed: closed).index {
+      let qos = Int(slots[i].heapClass) & 7
+      liftForMigrationVisit(i, lifted: &visit.lifted, epoch: visit.epoch)
+      reached[qos] += 1
+      if reached[qos] >= perClassLimit { closed |= 1 << UInt8(qos) }
+      // A thread whose scheduling context is on loan to a synchronous-IPC
+      // server is passed over, not offered.
+      guard slots[i].state == .ready, slots[i].executor == .max else { continue }
       guard let migration = migrationSnapshot(slots[i].id, now: now) else {
         complete = false
         break

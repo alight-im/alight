@@ -319,3 +319,325 @@ public struct TcpFastOpenCookieAuthority {
     }
   }
 }
+
+extension ArraySlice where Element == UInt8 {
+  /// Run `body` over a checked view of the slice's bytes.
+  func withPacketBytes<R>(_ body: (PacketBytes) -> R) -> R {
+    withUnsafeBytes { body(PacketBytes($0)) }
+  }
+}
+
+/// The bytes `write` puts into `room` bytes of fresh storage; nil when it
+/// writes nothing.
+private func packetArray(room: Int, _ write: (inout PacketWriter) -> Bool) -> [UInt8]? {
+  var bytes = [UInt8](repeating: 0, count: room)
+  let written: Int? = bytes.withUnsafeMutableBytes {
+    var writer = PacketWriter($0)
+    return write(&writer) ? writer.count : nil
+  }
+  guard let written else { return nil }
+  bytes.removeSubrange(written...)
+  return bytes
+}
+
+func putWord(_ bytes: inout [UInt8], _ offset: Int, _ value: UInt32) {
+  bytes[offset] = UInt8((value >> 8) & 255)
+  bytes[offset + 1] = UInt8(value & 255)
+}
+
+public struct UdpRoute: Equatable {
+  public let family: IpFamily
+  public let source: [UInt8]
+  public let destination: [UInt8]
+  public let sourcePort: UInt16
+  public let destinationPort: UInt16
+  public let hops: UInt8
+  public let mtu: UInt32
+  /// DSCP/Traffic-Class marking for the emitted header (§15.2
+  /// TypeOfService). Zero default preserves pre-option wire behaviour.
+  public let dscp: UInt8
+
+  public init(
+    family: IpFamily, source: [UInt8], destination: [UInt8], sourcePort: UInt16,
+    destinationPort: UInt16, hops: UInt8, mtu: UInt32, dscp: UInt8 = 0
+  ) {
+    self.family = family
+    self.source = source
+    self.destination = destination
+    self.sourcePort = sourcePort
+    self.destinationPort = destinationPort
+    self.hops = hops
+    self.mtu = mtu
+    self.dscp = dscp
+  }
+}
+
+/// The path two address arrays of `family` spell; nil when either is not
+/// an address of that family.
+private func ipPath(
+  _ family: IpFamily, _ source: [UInt8], _ destination: [UInt8], hops: UInt8, mtu: UInt32,
+  dscp: UInt8
+) -> IpPath? {
+  guard let source = NetAddress(source), let destination = NetAddress(destination),
+    source.family == family, destination.family == family
+  else { return nil }
+  return IpPath(source: source, destination: destination, hops: hops, mtu: mtu, dscp: dscp)
+}
+
+public enum OutputResult: Equatable {
+  case invalid
+  case tooLarge
+  case packet([UInt8])
+}
+
+enum UdpHeaderOutput: Equatable {
+  case invalid
+  case tooLarge
+  case header([UInt8])
+}
+
+/// The array a packet write fills, sized exactly by the caller.
+private func outputResult(room: Int, _ write: (inout PacketWriter) -> PacketWrite) -> OutputResult {
+  var outcome = PacketWrite.invalid
+  let bytes = packetArray(room: room) {
+    outcome = write(&$0)
+    return outcome == .written
+  }
+  if let bytes { return .packet(bytes) }
+  return outcome == .tooLarge ? .tooLarge : .invalid
+}
+
+func udpOutputHeader(
+  _ route: UdpRoute, payloadBytes: Int, payloadChecksum: UInt32?, checksumOffload: Bool
+) -> UdpHeaderOutput {
+  guard
+    let path = ipPath(
+      route.family, route.source, route.destination, hops: route.hops, mtu: route.mtu,
+      dscp: route.dscp)
+  else { return .invalid }
+  let result = outputResult(room: ipHeaderLength(route.family) + 8) {
+    writeUdpHeader(
+      path, sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      payloadBytes: payloadBytes, payloadChecksum: payloadChecksum,
+      checksumOffload: checksumOffload, to: &$0)
+  }
+  switch result {
+  case .invalid: return .invalid
+  case .tooLarge: return .tooLarge
+  case .packet(let header): return .header(header)
+  }
+}
+
+public func udpOutput(_ route: UdpRoute, _ payload: [UInt8], checksumOffload: Bool = false) -> OutputResult {
+  guard
+    let path = ipPath(
+      route.family, route.source, route.destination, hops: route.hops, mtu: route.mtu,
+      dscp: route.dscp)
+  else { return .invalid }
+  return outputResult(room: ipHeaderLength(route.family) + 8 + payload.count) { writer in
+    payload.withPacketBytes {
+      writeUdpPacket(
+        path, sourcePort: route.sourcePort, destinationPort: route.destinationPort, payload: $0,
+        checksumOffload: checksumOffload, to: &writer)
+    }
+  }
+}
+
+public struct RawRoute {
+  public let family: IpFamily
+  public let source: [UInt8]
+  public let destination: [UInt8]
+  public let transportProtocol: UInt8
+  public let hops: UInt8
+  public let mtu: UInt32
+  public let dscp: UInt8
+
+  public init(
+    family: IpFamily, source: [UInt8], destination: [UInt8], transportProtocol: UInt8,
+    hops: UInt8, mtu: UInt32, dscp: UInt8 = 0
+  ) {
+    self.family = family
+    self.source = source
+    self.destination = destination
+    self.transportProtocol = transportProtocol
+    self.hops = hops
+    self.mtu = mtu
+    self.dscp = dscp
+  }
+
+  fileprivate var path: IpPath? {
+    ipPath(family, source, destination, hops: hops, mtu: mtu, dscp: dscp)
+  }
+}
+
+func rawOutput(_ route: RawRoute, _ payload: [UInt8]) -> OutputResult {
+  guard let path = route.path else { return .invalid }
+  return outputResult(room: ipHeaderLength(route.family) + payload.count) { writer in
+    payload.withPacketBytes {
+      writeRawPacket(path, transportProtocol: route.transportProtocol, payload: $0, to: &writer)
+    }
+  }
+}
+
+/// The addresses an ICMP message's checksum is taken with: the given
+/// IPv6 pair, or for ICMPv4, whose checksum covers no address, any IPv4
+/// pair.
+private func icmpAddresses(v6: Bool, _ source: [UInt8], _ destination: [UInt8])
+  -> (source: NetAddress, destination: NetAddress)?
+{
+  guard v6 else { return (.unspecified(.v4), .unspecified(.v4)) }
+  guard let source = NetAddress(source), let destination = NetAddress(destination),
+    source.isV6, destination.isV6
+  else { return nil }
+  return (source, destination)
+}
+
+func icmpChecksumValid(_ message: ArraySlice<UInt8>, v6: Bool, source: [UInt8], destination: [UInt8]) -> Bool {
+  guard let addresses = icmpAddresses(v6: v6, source, destination) else { return false }
+  return message.withPacketBytes {
+    icmpChecksumValid($0, source: addresses.source, destination: addresses.destination)
+  }
+}
+
+func icmpOutput(_ route: RawRoute, _ message: [UInt8]) -> OutputResult {
+  guard message.count >= 4, let path = route.path else { return .invalid }
+  return outputResult(room: ipHeaderLength(route.family) + message.count) { writer in
+    message.withPacketBytes { writeIcmpPacket(path, message: $0, to: &writer) }
+  }
+}
+
+public struct IcmpError: Equatable {
+  public let family: IpFamily
+  public let kind: IcmpErrorKind
+  public let originalFamily: IpFamily
+  public let originalProtocol: UInt8
+  public let originalSource: [UInt8], originalDestination: [UInt8]
+  public let sourcePort: UInt16?, destinationPort: UInt16?
+}
+
+public func icmpError(
+  _ b: [UInt8], v6: Bool, v6Source: [UInt8] = [], v6Destination: [UInt8] = []
+) -> (error: IcmpError, embedded: Int)? {
+  guard let addresses = icmpAddresses(v6: v6, v6Source, v6Destination),
+    let error = b.withPacketBytes({
+      parseIcmpError($0, source: addresses.source, destination: addresses.destination)
+    })
+  else { return nil }
+  return (
+    IcmpError(
+      family: error.family, kind: error.kind, originalFamily: error.family,
+      originalProtocol: error.originalProtocol, originalSource: error.originalSource.bytes,
+      originalDestination: error.originalDestination.bytes, sourcePort: error.sourcePort,
+      destinationPort: error.destinationPort),
+    error.embedded
+  )
+}
+
+public func icmpEcho(
+  _ b: [UInt8], v6: Bool, v6Source: [UInt8] = [], v6Destination: [UInt8] = []
+) -> (request: Bool, identifier: UInt16, sequence: UInt16, body: ArraySlice<UInt8>)? {
+  guard let addresses = icmpAddresses(v6: v6, v6Source, v6Destination),
+    let echo = b.withPacketBytes({
+      parseIcmpEcho($0, source: addresses.source, destination: addresses.destination)
+    })
+  else { return nil }
+  return (echo.request, echo.identifier, echo.sequence, b[echo.body.offset...])
+}
+
+/// Encode an echo message into `out` at `at`, returning the length
+/// written. `out` must have room for it and, for ICMPv6, the addresses
+/// must be IPv6 addresses.
+public func icmpEchoEncode(
+  _ out: inout [UInt8], at: Int, v6: Bool, request: Bool, identifier: UInt16,
+  sequence: UInt16, body: ArraySlice<UInt8>, v6Source: [UInt8] = [], v6Destination: [UInt8] = []
+) -> Int {
+  guard let addresses = icmpAddresses(v6: v6, v6Source, v6Destination) else {
+    preconditionFailure("ICMPv6 echo needs its IPv6 addresses")
+  }
+  let written = out.withUnsafeMutableBytes { raw in
+    var writer = PacketWriter(UnsafeMutableRawBufferPointer(rebasing: raw[at...]))
+    return body.withPacketBytes {
+      writeIcmpEcho(
+        request: request, identifier: identifier, sequence: sequence, body: $0,
+        source: addresses.source, destination: addresses.destination, to: &writer)
+    }
+  }
+  precondition(written, "no room for the echo message")
+  return 8 + body.count
+}
+
+/// Encode an ICMP error into `out` at `at`, returning the length written,
+/// or nil for a kind the family cannot state. `out` must have room for it.
+public func icmpErrorEncode(
+  _ out: inout [UInt8], at: Int, v6: Bool, kind: IcmpErrorKind, original: ArraySlice<UInt8>,
+  v6Source: [UInt8] = [], v6Destination: [UInt8] = []
+) -> Int? {
+  precondition(out.count - at >= 8 + original.count, "no room for the error message")
+  guard let addresses = icmpAddresses(v6: v6, v6Source, v6Destination) else {
+    preconditionFailure("ICMPv6 error needs its IPv6 addresses")
+  }
+  let written = out.withUnsafeMutableBytes { raw in
+    var writer = PacketWriter(UnsafeMutableRawBufferPointer(rebasing: raw[at...]))
+    return original.withPacketBytes {
+      writeIcmpError(
+        kind: kind, original: $0, source: addresses.source, destination: addresses.destination,
+        to: &writer)
+    }
+  }
+  return written ? 8 + original.count : nil
+}
+
+public func icmpErrorPacket(
+  offending: [UInt8], kind: IcmpErrorKind, hops: UInt8, source: [UInt8]? = nil
+) -> [UInt8]? {
+  var substitute: NetAddress?
+  if let source, offending.first.map({ $0 >> 4 == 6 }) == true {
+    guard let address = NetAddress(source), address.isV6 else { return nil }
+    substitute = address
+  }
+  return packetArray(room: 1280) { writer in
+    offending.withPacketBytes {
+      writeIcmpErrorPacket(offending: $0, kind: kind, hops: hops, source: substitute, to: &writer)
+    }
+  }
+}
+
+public func icmp6ParameterProblemPacket(
+  offending: [UInt8], code: UInt8, pointer: UInt32, hops: UInt8, source: [UInt8]? = nil
+) -> [UInt8]? {
+  var substitute: NetAddress?
+  if let source {
+    guard let address = NetAddress(source), address.isV6 else { return nil }
+    substitute = address
+  }
+  return packetArray(room: 1280) { writer in
+    offending.withPacketBytes {
+      writeIcmp6ParameterProblem(
+        offending: $0, code: code, pointer: pointer, hops: hops, source: substitute, to: &writer)
+    }
+  }
+}
+
+func tcpSegmentationWireBytes(
+  _ packet: [UInt8], segmentSize: Int, referencedBytes: Int = 0
+) -> Int? {
+  packet.withPacketBytes {
+    tcpSegmentationWireBytes($0, segmentSize: segmentSize, referencedBytes: referencedBytes)
+  }
+}
+
+func tcpSoftwareSegments(_ packet: [UInt8], segmentSize: Int) -> [[UInt8]]? {
+  packet.withPacketBytes { view -> [[UInt8]]? in
+    guard let count = tcpSoftwareSegmentCount(view, segmentSize: segmentSize) else { return nil }
+    var out: [[UInt8]] = []
+    out.reserveCapacity(count)
+    for index in 0..<count {
+      let segment = packetArray(room: min(packet.count, 120 + segmentSize)) {
+        writeTcpSoftwareSegment(view, segmentSize: segmentSize, index: index, to: &$0)
+      }
+      guard let segment else { return nil }
+      out.append(segment)
+    }
+    return out
+  }
+}

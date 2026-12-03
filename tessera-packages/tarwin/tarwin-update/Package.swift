@@ -15,6 +15,9 @@ let package = Package(
     .executableTarget(
       name: "tarwin-update-bench",
       dependencies: ["TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot")]),
+    .executableTarget(
+      name: "tarwin-changes-check",
+      dependencies: ["TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot")]),
     .testTarget(
       name: "TarwinUpdateTests",
       dependencies: [
