@@ -9,7 +9,9 @@ import struct TarwinSecurity.RevocationWireList
 import TarwinTrainSigning
 import TarwinUpdate
 import TarwinUpdateAuthority
+import TarwinDeviceKit
 import TarwinUpdateDevices
+import TarwinUpdateDrivers
 import TarwinUpdateHosted
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
@@ -1018,4 +1020,27 @@ for count in [256, 4096] {
   memory.deallocate()
   registry.deinitialize(count: 1)
   registry.deallocate()
+}
+
+// §33.3 (UP-042): a train checked against the required drivers the DeviceKit
+// manager reports, none of which blocks it, so every driver is examined. The
+// cost per driver must not depend on how many drivers the system requires.
+for count in [256, 65536] {
+  let train = TarwinTrainVersion(year: 27, month: 6, week: 1)!
+  var report: [RequiredDriverAPI] = []
+  report.reserveCapacity(count)
+  for index in 0..<count {
+    let version = TarwinDeviceKit.DriverAPIVersion(
+      year: index % 2 == 0 ? 26 : 27, month: index % 2 == 0 ? 12 : UInt16(1 + index % 6))!
+    report.append(RequiredDriverAPI(package: "com.maker.p\(index)", driver: "d", version: version))
+  }
+  let inventory = DeviceKitRequiredDrivers(report)
+  measure("required drivers checked for a train, \(count) drivers", units: count, unit: "driver") {
+    precondition(driverBlocking(train: train, inventory: inventory) == nil)
+    return UInt64(inventory.requiredDriverCount)
+  }
+  measure("required drivers, the manager's decision, \(count) drivers", units: count, unit: "driver") {
+    precondition(inventory.admission(of: train) == .allow)
+    return UInt64(inventory.requiredDriverCount)
+  }
 }
