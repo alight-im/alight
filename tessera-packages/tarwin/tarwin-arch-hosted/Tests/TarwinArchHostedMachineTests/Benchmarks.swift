@@ -241,6 +241,43 @@ final class HostedMachineBenchmarks: XCTestCase {
     XCTAssertLessThan(sparse, one * 8 + 50_000, "offline CPUs cost as much as running ones")
   }
 
+  /// The jump into the next kernel (section 29.3 step 3) is inside the
+  /// three-second budget of step 4. It looks at the CPUs that are online
+  /// and at nothing else: not at the lines, the vectors or the reserved
+  /// region, and a CPU that never came online costs one flag read.
+  func testKernelEntryDoesNotGrowWithLinesReservedMemoryOrOfflineCPUs() throws {
+    func measure(cpus: Int, lines: Int, reserved: Int) throws -> Double {
+      var best = Double.infinity
+      let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: reserved))
+      for _ in 0..<40 {
+        let machine = try XCTUnwrap(
+          HostedMachine(cpuCount: cpus, lineCount: lines, resetDomain: domain))
+        var watchdog = HostedWatchdog(machine: machine)
+        machine.run(cpu: 0) {
+          XCTAssertTrue(watchdog.start(timeoutNanoseconds: 60_000_000_000))
+          XCTAssertTrue(machine.parkSecondaryCPUs(withinHostNanos: 1_000_000_000))
+          let start = hostMonotonicNanos()
+          let refusal = machine.enterKernel(blockAddress: 0x1000, quiesceStarted: start)
+          best = min(best, Double(hostMonotonicNanos() - start))
+          XCTAssertNil(refusal)
+        }
+        XCTAssertNotNil(domain.takeKernelEntry())
+      }
+      return best
+    }
+    let small = try measure(cpus: 2, lines: 8, reserved: 0)
+    let large = try measure(
+      cpus: 2, lines: HostedMachine.maximumLineCount,
+      reserved: HostedResetDomain.maximumReservedBytes)
+    assertFlat("enter next kernel", small: small, large: large)
+    // One flag read for each CPU that is not online, as parking them has.
+    let sparse = try measure(cpus: HostedMachine.maximumCPUCount, lines: 8, reserved: 0)
+    print("benchmark enter next kernel, 1 online of \(HostedMachine.maximumCPUCount): \(Int(sparse)) ns")
+    XCTAssertLessThan(
+      sparse, small * 8 + 1_000 * Double(HostedMachine.maximumCPUCount),
+      "an offline CPU costs as much as a held one")
+  }
+
   /// The section 25.8 entry mitigation is paid on every system call: its
   /// cost must not depend on how long the model's clearing sequence or
   /// history is, nor the barrier on the size of the machine.

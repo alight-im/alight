@@ -268,10 +268,15 @@ public final class HostedMachine: @unchecked Sendable {
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
   /// Nonzero once the machine has reset.
-  /// 0 while the machine runs, 1 once it has reset, `poweredOff` once its
-  /// host threads were given back.
+  /// 0 while the machine runs, 1 once it is over, `poweredOff` once its
+  /// host threads were given back; with `enteredNextKernel` set when it
+  /// ended by jumping into its next kernel rather than by a reset.
   let resetState = KernelAtomicUInt32(0)
   static let poweredOff: UInt32 = 2
+  static let enteredNextKernel: UInt32 = 4
+  /// Nonzero from the moment a jump into the next kernel (section 29.3)
+  /// is being checked; cleared again only when it is refused.
+  let kernelHandoff = KernelAtomicUInt32(0)
   func nextSpaceIdentity() -> UInt64 { spaceIdentities.wrappingAddAcquire(1).newValue }
 
   /// Nil when the geometry is outside what the machine can represent, or
@@ -308,6 +313,13 @@ public final class HostedMachine: @unchecked Sendable {
     let vectors = Self.firstLineVector + total
     let shared = clock
     cpus = (0..<cpuCount).map { HostedCPU(index: $0, vectors: vectors, clock: shared) }
+    // A watchdog that counted through a soft reboot still counts.
+    if let carried = domain.takeCarriedWatchdog() {
+      watchdog.hardware = carried.hardware
+      watchdog.armed = true
+      watchdog.timeout = carried.timeout
+      watchdog.deadline = carried.deadline
+    }
   }
 
   deinit {
@@ -396,8 +408,8 @@ public final class HostedMachine: @unchecked Sendable {
   /// Brings a CPU online on the calling host thread. The CPU starts with
   /// ordinary interrupts masked, as section 6.6 enters the kernel. False
   /// when the index is invalid, the CPU is already online, the thread
-  /// already executes for a CPU, the machine has reset, or memory is in
-  /// self-refresh for a suspend.
+  /// already executes for a CPU, the machine has reset, is entering or has
+  /// entered its next kernel, or memory is in self-refresh for a suspend.
   public func enter(cpu index: Int) -> Bool {
     guard index >= 0, index < cpuCount else { return false }
     let record = hostedThreadRecord()
@@ -413,7 +425,7 @@ public final class HostedMachine: @unchecked Sendable {
     // Flag first, then the check: entering self-refresh sets its flag
     // first and then reads this one, so one of the two sees the other.
     cpu.onlineFlag.storeSeqCst(1)
-    guard suspend.selfRefresh.loadSeqCst() == 0 else {
+    guard suspend.selfRefresh.loadSeqCst() == 0, kernelHandoff.loadSeqCst() == 0 else {
       cpu.onlineFlag.storeSeqCst(0)
       cpu.monitor.unlock()
       return false
@@ -741,7 +753,7 @@ public final class HostedMachine: @unchecked Sendable {
     // A CPU that took its stop just as a reset machine was powered off was
     // not yet stopped when the power-off looked: it must not wait for a
     // release that already happened.
-    while !cpu.stopReleased, resetState.loadSeqCst() != Self.poweredOff { cpu.monitor.wait() }
+    while !cpu.stopReleased, resetState.loadSeqCst() & Self.poweredOff == 0 { cpu.monitor.wait() }
     cpu.stopReleased = false
     cpu.stopped = false
     // Invalidations sent while stopped skipped this CPU.

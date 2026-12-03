@@ -57,7 +57,12 @@ clause, the changes of 2626, 2628, 2629, 2634, 2635 and 2641 were folded
 into sections 21, 19, 34, 13, 36 with 32, and 6 with 29 and 30, the
 dependencies of every `Package.swift` were rechecked against section
 36.1, open question 15 was added, the changes of 2648, 2651, 2654, 2656, 2660 and 2662 were folded into sections 24, 34, 15, 16, 30 and 21, and the section 28.3 text of 2637, removed by the push that landed
-as 2643, was restored). Line numbers
+as 2643, was restored; at 2695 section 21 was re-read clause by clause,
+the change of 2693 was folded into it, open question 16 was added, and
+every quotation of the specification in this file was compared with the
+specification's text by script, which corrected six that did not match:
+in the Overall item on recursion and in sections 14, 19, 21 (two) and
+25). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -178,8 +183,9 @@ ends with the line "End of the audit."; a copy that does not is cut.
      of `tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift:133`, which
      the memory stage made reachable from the image; the change of 2604
      did not touch `stack-depth-aarch64.annotations`, and the source is
-     the same at 2620. §8.3: "Recursion is rejected unless annotated
-     with a bound". So `build-kernel.sh aarch64` writes no image at
+     the same at 2620. §8.1 rule 5: "Recursion is allowed only where a
+     static bound on depth is stated and checked by the stack analysis".
+     So `build-kernel.sh aarch64` writes no image at
      2604 to 2620, and the README's "All three architectures build"
      does not hold for aarch64 as the script stands; the 2,960-byte
      depth figure of §8 is of the image before this stage. x64 and rv64
@@ -1696,9 +1702,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   conforms to `ReclamationWaitMachine` or constructs a sleepable
   allocation context.
 
-- At 2604 (IM-017, landed at 2604), §14.4 ("The page allocator is a buddy
-  allocator with per-CPU page lists. Contiguous allocations (for DMA and
-  large pages) come from reserved regions sized at boot"): the linked
+- At 2604 (IM-017, landed at 2604), §14.4 ("the page allocator is a buddy
+  allocator with per-CPU page lists; contiguous allocations come from
+  reserved regions sized at boot"): the linked
   kernel now constructs the page allocator. Its memory stage validates
   the TBIB memory map, refuses a usable entry that overlaps the image,
   the TBIB, the map or the boot set, carves the usable extents into
@@ -2314,8 +2320,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §19.4 rule 5 with §13.12: PASIDs and page requests on the hosted
     IOMMU, `SharedAddressing.swift` (`enableSharedAddressing`, `bind`;
     AH-034, landed at 2620). This replaces "It has no PASIDs" above.
-  - §19.4 rule 4 ("only when the platform's ACS and IOMMU configuration
-    keep the transfer inside the domains of both devices"): device
+  - §19.4 rule 4 ("only when both slots' drivers agree through DeviceKit and
+    the platform's ACS and IOMMU configuration keep the transfer
+    isolated"): device
     apertures and switches that either redirect requests to the unit or
     route them to a peer themselves, `PeerApertures.swift`
     (`connect(devices:redirects:)` `:170`, `reachesDirectly` `:203`, the
@@ -2479,8 +2486,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - `NetInterface.swift:163` (`rssIndirection: [Int]?`) is one of the
   allocating containers that keep `TarwinNet` out of the kernel profile
   (§1.4 rule 1, Overall 1).
-- At 2645 (NET-042, landed at 2626), §21.4 ("receive-side scaling ...
-  with flow affinity to the CPU of the consuming thread") with §8.2: input
+- At 2645 (NET-042, landed at 2626), §21.4 ("one ring pair per hardware
+  queue, receive-side scaling") with §8.2: input
   staging is `RssLanes` (`tarwin-net/Sources/TarwinNet/RssIngress.swift`),
   in words its owner supplies: frame records in per-queue lists with a
   bitmap for the round-robin turn, bounded, refusing with `.full`.
@@ -2494,8 +2501,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-net/check-kernel-profile.sh:13` holds 28 of the module's 75
   files: `FlowTable` joins them (connection slots and the keyed tuple index
   in owner-supplied words, under `ConnectionTable.swift`).
-- **Gap, §21.5 ("Endpoint traffic carries the QoS of the thread that
-  created it"), read at 2557:** the transmit queue acts on a per-packet
+- Closed at 2693 (NET-044, see the re-read at 2695 below). §21.5
+  ("Endpoint traffic carries the QoS of the thread that
+  created it"), as read at 2557: the transmit queue acts on a per-packet
   `background` mark (`tarwin-net/Sources/TarwinNet/InterfaceTx.swift:159`)
   and the pump keeps the mark per connection (`NetPump.swift:357`,
   `add(_:background:)`). The one place a stream is added
@@ -2505,8 +2513,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`EndpointCalls.swift:10`) has accessors for the caller's entitlements
   and application and none for its thread's class, so the mark has no
   source: no endpoint's traffic is ever `Background`.
-- At 2594 (NET-040, landed at 2578), §21.1 ("a dual-stack IPv4/IPv6
-  implementation"; fragments are not named by the section): reassembly is
+- At 2594 (NET-040, landed at 2578), §21.1 ("The kernel implements IPv6
+  and IPv4"; fragments are not named by the section): reassembly is
   `IpReassembly` (`tarwin-net/Sources/TarwinNet/IpReassembly.swift`), in
   words the owner supplies, with overlap found in bitmaps and a datagram
   with any inexact overlap discarded. It joins the kernel-profile gate:
@@ -2537,6 +2545,72 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`NetWorker.swift`, `LegacyArrayForms.swift`, both outside that list),
   and no attachment reaches the chain from a system call (§27.4 rule 2,
   see section 27).
+
+- Re-read clause by clause at 2695, with the change of 2693 (NET-044).
+  - §21.5 ("Endpoint traffic carries the QoS of the thread that created
+    it: `Background` traffic yields to other traffic on congested
+    links"): `Endpoint.create` asks the composition once
+    (`EndpointCallContext.callerIsBackground`,
+    `tarwin-net/Sources/TarwinNet/EndpointCalls.swift:22`, used at `:211`)
+    and the worker keeps the answer for the endpoint's lifetime
+    (`NetWorker.swift:601`, `:616`); datagrams, raw packets, stream
+    segments, a listener's replies and the streams it establishes carry
+    it (`:1015` to `:1045`, `:2287`, `:2394`, `:2573`). The transmit queue
+    finds congestion itself: `InterfaceTxQueue.backlogged`
+    (`InterfaceTx.swift:72`) is set when the ring refuses a due packet,
+    and while it holds a `Background` packet is chosen only when no other
+    packet is due (`:168`). **Gap:** the protocol's default answer is
+    false (`EndpointCalls.swift:86`) and the one conformer that overrides
+    it is the test double
+    (`tarwin-net/tests/TarwinNetTests/EndpointCalls.swift:76`); no
+    composition reads a thread's QoS class (§12.1) for it, so outside the
+    tests no endpoint is `Background`.
+  - **Gap, §21.5 ("pacing from departure times set by congestion control,
+    which QUIC in user space uses through a per-packet transmit time"):**
+    a datagram's departure time is always the kernel's own:
+    `NetPump.scheduleDatagram` and `publishDatagram` (`NetPump.swift:1761`,
+    `:1774`) take it from the flow's pacer at the time of the call, and no
+    endpoint call carries a time from the sender (no such parameter in
+    `EndpointCalls.swift`, `DatagramSend.swift` or `DatagramEgress.swift`).
+    The interface has no place for one either: see open question 16.
+    `tarwin-net/AUDIT.md:313` records the clause as needing "nothing
+    further"; that holds for the queue (`notBefore`), not for the call.
+  - §21.5 ("fair queuing per flow") against the workspace rule that no
+    operation scans: each dispatch walks every flow slot of the queue to
+    pick the packet with the least finish time
+    (`InterfaceTx.swift:149`, `for f in flows`), so one packet's dispatch
+    costs the queue's flow capacity, not the number of flows with a due
+    packet. Recorded as a cost that grows with configuration; the section
+    states no bound.
+  - §21.1: TCP timestamps and window scaling are negotiated in
+    `TcpListener.swift:402` and the option forms of
+    `LegacyArrayForms.swift:174`; RACK-TLP is `TcpConnection.swift:327`,
+    `:332` (RFC 8985); L4S is `PragueControl.swift` with the ECT(1) mark
+    of `AccEcn.swift:12`; multicast membership is `GroupMembership.swift`
+    (IGMP and MLD). The option forms and the connection are in files
+    outside the kernel-profile list.
+  - §21.3 rule 1: the bits are `NetWorker.networkClient`, `networkServer`
+    (`NetWorker.swift:1321`, `:1322`), `networkRaw` (checked at
+    `EndpointCalls.swift:202`) and `networkVpn` (`NetWorker.swift:674`).
+    `tessera.network.local` is the literal `1 << 3` at
+    `EndpointCalls.swift:204`, not a named constant.
+  - §21.3 rule 2 ("which interfaces an application may use"): a worker
+    serves one interface, so the policy is a set of applications barred
+    from it (`ApplicationPolicy.swift:21`, `denied`), installed with a
+    `NetworkAuthority` made only from the registered `Network` resource
+    (`:9`). The state is Swift sets and dictionaries, one of the three
+    files that keep `TarwinNet` out of the kernel image (Overall 1).
+  - §21.4: `InterfaceKind` has two cases, `hardware` and `loopback`
+    (`NetInterface.swift:27`); Ethernet, Wi-Fi, cellular, USB and
+    virtio-net are not distinguished by the stack, which matches "the
+    kernel sees interfaces". A policy such as the section's own example,
+    "no cellular data" (§21.3 rule 2), therefore depends on the network
+    service knowing which worker serves a cellular interface; the kernel
+    holds no such fact.
+  - `check-kernel-profile.sh:13` names 33 of the module's 75 files at
+    2695.
+  - §21.6: still unmeasured; the three targets need a kernel that runs
+    the stack on the reference devices.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -2915,7 +2989,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   syscall dispatch, descriptor and port tables and every other read indexed
   by a value from user space are still unmasked, and nothing lists those
   reads or checks that each is masked.
-- §34.1 "Speculative-execution suites per CPU model":
+- §34.1 "speculative-execution test suites per CPU model":
   `tarwin-security/tests/SpeculationExecutionProbe/run.sh` (SE-053) runs on
   an x64 host's own CPU under KVM: the model has a mitigation-table row,
   admission refuses it without index masking, a bounds-check-bypass attack
@@ -4262,5 +4336,17 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    attachment. Not changed in the specification: the answer decides
    whether the network service can attach tracing probes and whether the
    trace service can drop packets, which is a choice about authority.
+16. Where a sender gives a packet's transmit time. §21.5 says pacing
+   uses departure times "which QUIC in user space uses through a
+   per-packet transmit time". The interface §21.2 refers to has no field
+   for it: the `Datagram` record of `Endpoint.sendMany` is 56 bytes
+   (buffers, count, flags, address, transferred;
+   `tessera/roadmap/16-libtessera.md:1623`), `Endpoint.sendTo` takes
+   buffers, an address and flags (`:1612`), and no endpoint option names
+   a transmit time. `tarwin-net` follows the interface, so a QUIC stack
+   cannot pace its own packets through the kernel queue (§21 above). Not
+   changed in the specification: the field belongs to the LibTessera
+   interface (a wider `Datagram` record or a control buffer), which
+   section 31 only refers to.
 
 End of the audit.
