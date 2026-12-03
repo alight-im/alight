@@ -2755,6 +2755,24 @@ public struct MpReceivePlane {
   var finReceived: Bool { core.finReceived }
   /// The cumulative data acknowledgment for the next outgoing DSS option.
   public var dataAck: UInt64 { core.dataAck }
+  /// Payload held out of order in the reassembly ring. The words are only
+  /// read; the mutable view is the storage form the core already takes.
+  var heldBytes: Int {
+    runs.withUnsafeBufferPointer {
+      core.heldBytes(runs: UnsafeMutableBufferPointer(mutating: $0))
+    }
+  }
+  /// True when this mapping carries the next ordered byte.
+  func coversTip(dsn: UInt64, length: Int) -> Bool {
+    core.coversTip(dsn: dsn, length: length)
+  }
+  /// Payload bytes in this mapping not already settled or held.
+  func uncoveredPayloadBytes(dsn: UInt64, length: Int) -> Int {
+    runs.withUnsafeBufferPointer {
+      core.uncoveredPayloadBytes(
+        dsn: dsn, length: length, runs: UnsafeMutableBufferPointer(mutating: $0))
+    }
+  }
 
   private mutating func withStorage<R>(
     _ body: (inout MpReceiveStream, UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> R

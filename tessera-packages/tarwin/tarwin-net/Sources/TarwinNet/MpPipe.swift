@@ -27,6 +27,12 @@ public struct MpPipe {
   /// The mapping stays installed at `next`. Before publication it may be
   /// shortened if the current window or MSS no longer fits the slice.
   private var pending: [UInt64: (mapping: MpMapping, payload: [UInt8], installed: Bool)] = [:]
+  /// Endpoint ReceiveBuffer capacity for the session's reassembly surface.
+  /// Ordered bytes waiting for the application plus bytes held out of order
+  /// never exceed it. The first attached subflow replaces the standalone
+  /// default with the receive capacity negotiated for that subflow; a peer
+  /// cannot make the session grow merely by adding paths.
+  public private(set) var receiveBufferLimit: Int
   /// Ordered reassembly output waiting for the endpoint.
   private var readable: [UInt8] = []
   private var finDelivered = false
@@ -117,8 +123,10 @@ public struct MpPipe {
   }
   private(set) var controlEvents: [ControlEvent] = []
 
-  public init(session: MpSession) {
+  public init(session: MpSession, receiveBufferLimit: Int = 1 << 20) {
+    precondition((1...1_048_576).contains(receiveBufferLimit))
     self.session = session
+    self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpScheduler(idsn: session.localIdsn &+ 1)
     plane = MpReceivePlane(idsn: session.peerIdsn &+ 1)
     switch session.role {
@@ -126,6 +134,17 @@ public struct MpPipe {
     case .responder: initialMappingRequired = false
     }
   }
+
+  /// Adopt the endpoint receive capacity carried by the first subflow.
+  /// Composition calls this once at attachment; after negotiation a stream
+  /// receive buffer cannot honestly resize.
+  mutating func adoptReceiveBufferLimit(_ bytes: Int) {
+    precondition((1...1_048_576).contains(bytes))
+    receiveBufferLimit = bytes
+  }
+
+  private var receiveOccupancy: Int { readable.count + plane.heldBytes }
+  private var receiveBufferRemaining: Int { max(0, receiveBufferLimit - receiveOccupancy) }
 
   mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
     session.setInitialLocalAddress(address)
@@ -597,8 +616,26 @@ public struct MpPipe {
     if connection.drainMultipathInfiniteFallback() {
       beginInfiniteFallback(id, reverseFail: false)
     }
-    while let event = connection.takeMultipathInbound() {
-      let payloadLength = max(0, Int(event.length) - (event.fin ? 1 : 0))
+    while let pendingEvent = connection.peekMultipathInbound() {
+      let payloadLength = max(0, Int(pendingEvent.length) - (pendingEvent.fin ? 1 : 0))
+      // Receive memory admission is atomic at mapping granularity: either
+      // the whole mapping enters the session plane or it stays inside the
+      // subflow's TCP receive window, where ordinary flow control holds the
+      // peer. The data ACK cannot pass a mapping left there, so a failed
+      // subflow never makes its sender discard data the session still needs.
+      var memoryDelta = plane.uncoveredPayloadBytes(dsn: pendingEvent.dsn, length: payloadLength)
+      if memoryDelta > receiveBufferRemaining, plane.heldBytes > 0,
+        plane.coversTip(dsn: pendingEvent.dsn, length: payloadLength)
+      {
+        // Reassembly storage is discretionary for data the data ACK has not
+        // reached. Never let it deadlock the gap mapping: discard it unacked
+        // and the sender's connection-level retransmission restores it.
+        plane.discardHeld(from: plane.tip)
+        memoryDelta = plane.uncoveredPayloadBytes(dsn: pendingEvent.dsn, length: payloadLength)
+      }
+      guard memoryDelta <= receiveBufferRemaining,
+        let event = connection.takeMultipathInbound()
+      else { break }
       var bytes: [UInt8] = []
       if payloadLength > 0 {
         _ = connection.read(upTo: payloadLength) { (piece: PacketBytes) in
@@ -612,7 +649,7 @@ public struct MpPipe {
       var emitted: [UInt8] = []
       let completed = plane.receive(
         dsn: event.dsn, payload: bytes.prefix(length)[...], dataFin: event.fin,
-        capacity: 1 << 20
+        capacity: receiveBufferLimit
       ) { emitted.append(contentsOf: $0) }
       readable.append(contentsOf: emitted)
       if completed { finDelivered = true }

@@ -313,6 +313,50 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 50)
   }
 
+  func testReceiveBufferBackpressuresWholeMappingsUntilRead() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = MpPipe(
+      session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1),
+      receiveBufferLimit: 64)
+    pipe.addSubflow(1, mss: 1000)
+    let first = [UInt8](repeating: 3, count: 40)
+    let second = [UInt8](repeating: 4, count: 40)
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: first, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 40)
+    feedInbound(&c, seq: 111, dsn: serverIdsn &+ 40, payload: second, at: 6)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 40)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 40)
+    XCTAssertEqual(pipe.read(upTo: 20).count, 20)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 80)
+    XCTAssertEqual(pipe.read(upTo: 100), Array(first.dropFirst(20)) + second)
+  }
+
+  func testOrderedMappingDropsHeldReassemblyUnderPressure() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = MpPipe(
+      session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1),
+      receiveBufferLimit: 64)
+    pipe.addSubflow(1, mss: 1000)
+    feedInbound(&c, seq: 111, dsn: serverIdsn &+ 40, payload: [UInt8](repeating: 4, count: 40), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: [UInt8](repeating: 3, count: 40), at: 6)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 40)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 40)
+    XCTAssertEqual(pipe.read(upTo: 20).count, 20)
+    // Dropping held data is lossless because the data ACK never covered it.
+    // Its data-level retransmission is fresh TCP sequence space and is then
+    // admitted into the memory the application read released.
+    feedInbound(&c, seq: 151, dsn: serverIdsn &+ 40, payload: [UInt8](repeating: 4, count: 40), at: 7)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 80)
+    XCTAssertEqual(pipe.readableBytes, 60)
+  }
+
   func testPipeDataAckFlowsBackToWire() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
