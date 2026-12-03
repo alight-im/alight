@@ -21,26 +21,22 @@ public func rvSupervisorShadowStackPage(_ pa: UInt64) -> UInt64 {
   return ((pa >> 12) << 10) | 0x5
 }
 
-/// Initial supervisor shadow-stack publication for one kernel thread. The
-/// empty stack starts at `shadow.upperBound`; composition publishes exactly
-/// one return continuation by using `ssamoswap.d` at the final qword (never
-/// an ordinary store, which faults on shadow memory). The resulting pointer
-/// is the SSP installed in the thread's initial machine context: the first
-/// context-switch RET pops and checks `threadEntry`.
+/// Initial supervisor shadow stack of one kernel thread. The empty stack
+/// starts at `shadow.upperBound`; the final qword holds the one return
+/// continuation, which machine-context initialization writes there with
+/// `ssamoswap.d` (an ordinary store faults on shadow memory). The pointer
+/// is the SSP given to that initialization: the first switch to the context
+/// pops the word and checks it against the context's return address.
 @_semantics("tarwin.context.any")
-public func rvInitialSupervisorShadowStack(
-  shadow: Range<UInt64>, threadEntry: UInt64, sv57: Bool
-) -> (pointer: UInt64, returnAddress: UInt64)? {
+public func rvInitialSupervisorShadowStackPointer(shadow: Range<UInt64>, sv57: Bool) -> UInt64? {
   let bytes = shadow.upperBound - shadow.lowerBound
   guard bytes >= 4096, bytes & 4095 == 0, bytes <= UInt64(1) << 20,
     (shadow.lowerBound | shadow.upperBound) & 4095 == 0,
     shadow.lowerBound < shadow.upperBound,
     rvCanonicalKernelAddress(shadow.lowerBound, sv57: sv57),
-    rvCanonicalKernelAddress(shadow.upperBound - 1, sv57: sv57),
-    threadEntry != 0, threadEntry & 3 == 0,
-    rvCanonicalKernelAddress(threadEntry, sv57: sv57)
+    rvCanonicalKernelAddress(shadow.upperBound - 1, sv57: sv57)
   else { return nil }
-  return (shadow.upperBound - 8, threadEntry)
+  return shadow.upperBound - 8
 }
 
 @_semantics("tarwin.context.any")

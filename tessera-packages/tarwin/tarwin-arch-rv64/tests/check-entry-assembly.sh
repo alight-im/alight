@@ -209,10 +209,12 @@ test "$(grep -c 'vmv[.]v[.]i v24, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")"
 # Kernel entry and both trap-return paths explicitly enable supervisor FS/VS
 # before eager state access; user enablement remains the frame's sstatus.
 test "$(grep -c 'li t5, 0x6600' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
-# Boot-hart and secondary-hart entries both enable user-mode CFI (senvcfg
-# LPE|SSE = 0xc) before any kernel code runs on the hart, per Tarwin §6.7.
-test "$(grep -c 'csrs senvcfg, t0' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
-test "$(grep -c 'li t0, 0xc' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
+# Boot-hart and secondary-hart entries both turn control-flow integrity on
+# (the firmware request for supervisor mode, senvcfg LPE|SSE for user mode)
+# before any kernel code runs on the hart, per Tarwin §6.7: the one sequence
+# is expanded in each. tests/ControlFlowProbe executes it.
+test "$(grep -cx '    TARWIN_RV64_ENABLE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 2
+test "$(grep -Ec 'csrs[[:space:]]+senvcfg' "$out/disassembly")" -ge 3
 # The secondary-hart veneer validates its boot block before the translation
 # switch, fences exactly once after the satp write, and transfers control with
 # one register jump whose target is the kernel-virtual bootstrap entry.

@@ -2,6 +2,9 @@
   @_extern(c, "tarwin_rv64_context_init")
   @_semantics("tarwin.context.any")
   private func contextInit(_ context: UInt64, _ stackTop: UInt64, _ entry: UInt64, _ argument: UInt64, _ shadowSP: UInt64)
+  @_extern(c, "tarwin_rv64_supervisor_cfi_state")
+  @_semantics("tarwin.context.any")
+  private func supervisorControlFlowState() -> UInt64
   @_extern(c, "tarwin_rv64_context_switch")
   @_semantics("tarwin.context.any")
   private func contextSwitch(_ save: UInt64, _ restore: UInt64)
@@ -68,6 +71,10 @@
   @_semantics("tarwin.context.any")
   private func shadowStackAtomicSwapDoubleword(_ address: UInt64, _ value: UInt64) -> UInt64
 
+  /// `shadowSP` names the last word of the thread's shadow stack
+  /// (`rvInitialSupervisorShadowStackPointer`), already mapped: the
+  /// initialization writes the thread's first return address there with
+  /// `ssamoswap.d`, and the first switch to the context pops and checks it.
   @_semantics("tarwin.context.any")
   @unsafe public func initializeRv64MachineContext(
     _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowSP: UInt64
@@ -351,19 +358,16 @@
     return shadowStackAtomicSwapDoubleword(address, value)
   }
 
-  /// Publish the single continuation a new kernel thread's inactive shadow
-  /// stack needs for its first context-switch RET. The helper validates the
-  /// kernel-half range and uses `ssamoswap.d`; it never writes through an
-  /// ordinary data-store encoding.
+  /// What this hart enforces in supervisor mode, observed rather than read
+  /// from firmware's answer: `landingPads` when an indirect jump to an
+  /// instruction that is not a landing pad traps, `shadowStacks` when
+  /// menvcfg.SSE is set. Nil when interrupts are on; the observation borrows
+  /// stvec for two instructions. Section 5.1 makes both mandatory, so the
+  /// composition refuses a hart that reports either one false.
   @_semantics("tarwin.context.any")
-  public func rv64PublishInitialSupervisorShadowStack(
-    shadow: Range<UInt64>, threadEntry: UInt64, sv57: Bool
-  ) -> UInt64? {
-    guard let initial = rvInitialSupervisorShadowStack(
-      shadow: shadow, threadEntry: threadEntry, sv57: sv57)
-    else { return nil }
-    _ = rv64ShadowStackAtomicSwapDoubleword(
-      address: initial.pointer, value: initial.returnAddress)
-    return initial.pointer
+  public func rv64SupervisorControlFlowIntegrity() -> (landingPads: Bool, shadowStacks: Bool)? {
+    let state = supervisorControlFlowState()
+    guard state != UInt64.max else { return nil }
+    return (state & 1 != 0, state & 2 != 0)
   }
 #endif

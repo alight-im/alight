@@ -172,8 +172,12 @@ _start:
     ld t1, CONTEXT_FCSR(t0)
     li t2, 2 << 5
     bne t1, t2, fail
+    /* The switch pushed B's return address before it saved the pointer. */
     ld t1, CONTEXT_SHADOW(t0)
-    la t2, b_shadow_moved
+    la t2, b_shadow_moved - 8
+    bne t1, t2, fail
+    ld t1, 0(t1)
+    la t2, b_first_resume
     bne t1, t2, fail
     ld t1, CONTEXT_F0 + 8*31(t0)
     li t2, 0x2000 + 100 + 31
@@ -237,8 +241,9 @@ thread_b:
     bnez t1, fail
     ld t1, EMU_VTYPE(t0)
     bnez t1, fail
+    /* The first switch popped the word context_init published. */
     ld t1, EMU_SSP(t0)
-    la t2, b_shadow
+    la t2, b_shadow + 8
     bne t1, t2, fail
     li t2, 64
 1:  ld t1, EMU_VECTOR(t0)
@@ -249,7 +254,7 @@ thread_b:
 
     SET_STATE 0x2000, 2, b_shadow_moved
     SWITCH context_b, context_a
-
+b_first_resume:
     CHECK_STATE 0x2000, 2, b_shadow_moved
     la t0, b_stack_top
     bne sp, t0, fail
@@ -345,9 +350,11 @@ emu_state: .zero 64 + 512
 .balign 8
 saved_sp: .zero 8
 b_resumed: .zero 8
-a_shadow: .zero 8
-b_shadow: .zero 8
-b_shadow_moved: .zero 8
+/* Each pointer has room below it for the word the switch pushes. */
+    .zero 64
+a_shadow: .zero 64
+b_shadow: .zero 64
+b_shadow_moved: .zero 64
 .balign 16
     .zero 16384
 boot_stack_top:

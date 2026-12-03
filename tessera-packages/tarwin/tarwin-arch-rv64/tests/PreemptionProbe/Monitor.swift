@@ -34,6 +34,26 @@ public func monitorEmulate(
   let second = Int(instruction >> 20 & 31)
   // frame[0] is stored as zero, so x0 reads correctly.
   switch opcode {
+  case 0x73 where function == 4:
+    // sspush ra and sspopchk ra, the two forms the context switch uses. A
+    // popped word that is not the return address is the software-check
+    // exception of the real instruction: refused here.
+    let pointer = state[sspSlot]
+    if instruction == 0xCE10_4073 {
+      store64(pointer &- 8, frame[1])
+      state[sspSlot] = pointer &- 8
+    } else if instruction == 0xCDC0_C073 {
+      guard load64(pointer) == frame[1] else { return 0 }
+      state[sspSlot] = pointer &+ 8
+    } else {
+      return 0
+    }
+  case 0x2F:
+    // ssamoswap.d rd, rs2, (rs1).
+    guard function == 3, instruction >> 27 == 0x09 else { return 0 }
+    let old = load64(frame[first])
+    store64(frame[first], frame[second])
+    if destination != 0 { frame[destination] = old }
   case 0x73:
     // csrrw (csrw) and csrrs with x0 (csrr).
     let register = instruction >> 20

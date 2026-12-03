@@ -45,28 +45,16 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
   #expect(rvSupervisorShadowStackPage(0) == 0)
 }
 
-@Test func initialSupervisorShadowStackPublishesTheFinalReturnWord() {
+@Test func initialSupervisorShadowStackPointerNamesTheFinalWordOfAKernelRange() {
   let base = rvKernelHalfBase(sv57: false)
   let shadow = (base + 0x8000)..<(base + 0x9000)
-  let entry = base + 0x100
-  guard let initial = rvInitialSupervisorShadowStack(
-    shadow: shadow, threadEntry: entry, sv57: false)
-  else {
-    Issue.record("valid supervisor shadow stack rejected")
-    return
-  }
-  #expect(initial.pointer == shadow.upperBound - 8)
-  #expect(initial.returnAddress == entry)
+  #expect(rvInitialSupervisorShadowStackPointer(shadow: shadow, sv57: false) == shadow.upperBound - 8)
   #expect(
-    rvInitialSupervisorShadowStack(
-      shadow: (base + 0x8001)..<(base + 0x9001), threadEntry: entry, sv57: false) == nil)
+    rvInitialSupervisorShadowStackPointer(
+      shadow: (base + 0x8001)..<(base + 0x9001), sv57: false) == nil)
   #expect(
-    rvInitialSupervisorShadowStack(
-      shadow: shadow, threadEntry: entry + 1, sv57: false) == nil)
-  #expect(
-    rvInitialSupervisorShadowStack(
-      shadow: UInt64(0x1_0000_0000)..<UInt64(0x1_0000_1000), threadEntry: entry,
-      sv57: false) == nil)
+    rvInitialSupervisorShadowStackPointer(
+      shadow: UInt64(0x1_0000_0000)..<UInt64(0x1_0000_1000), sv57: false) == nil)
 }
 
 @Test func perCPUControlInitializationPublishesExactTrapEntryFacts() {
