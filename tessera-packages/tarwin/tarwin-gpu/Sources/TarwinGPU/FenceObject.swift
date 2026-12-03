@@ -4,7 +4,7 @@ import TarwinSyscall
 
 public struct FenceTicket: Equatable {
   public let object: UInt64, sequence: UInt64
-  fileprivate init(_ id: UInt64, _ seq: UInt64) {
+  init(_ id: UInt64, _ seq: UInt64) {
     object = id
     sequence = seq
   }
@@ -78,48 +78,51 @@ public struct FenceObject: ~Copyable {
         grant.drop(retire: retire)
         return .invalidHandle
       }
-      guard !removed else {
-        grant.drop(retire: retire)
-        return .deviceRemoved
-      }
-      let id = header.pointee.koid
-      if wait {
-        if value <= timeline.value {
-          grant.drop(retire: retire)
-          return .ready
-        }
-        guard sequence != .max, header.pointee.retainIfLive() else {
-          grant.drop(retire: retire)
-          return .full
-        }
-        let key = sequence + 1
-        guard
-          timeline.waitFor(true, FenceWait(key: key, target: value, priority: priority), { _ in })
-            == .queued
-        else {
-          unpin(retire)
-          grant.drop(retire: retire)
-          return .full
-        }
-        // The waiter keeps its own reference until signal, cancel or unplug.
-        grant.drop(retire: retire)
-        sequence = key
-        let ticket = FenceTicket(id, key)
-        scheduler.park(ticket)
-        scheduler.donate(fence: id, priority: timeline.inheritedPriority())
-        return .parked(ticket)
-      }
-      let output = word
-      let h = header
-      let ok = timeline.advance(
-        true, value, { output.pointee.store($0, ordering: .releasing) },
-        { key in
-          scheduler.wake(FenceTicket(id, key), .signaled)
-          if h.pointee.release() == .destroy { retire(h) }
-        }, { p in scheduler.donate(fence: id, priority: p) })
+      let reply = perform(
+        wait: wait, value: value, priority: priority, scheduler: &scheduler, retire: retire)
       grant.drop(retire: retire)
-      return ok ? .ready : .invalidValue
+      return reply
     }
+  }
+  /// The fence's object header, for a pool that finds the fence from a
+  /// resolved handle.
+  public var object: UnsafePointer<ObjectHeader> { header }
+  /// The operation itself, for a caller that has already resolved the handle:
+  /// it holds a reference to this fence's header obtained through a handle
+  /// carrying Wait (for `wait`) or Signal, and the fence's lock.
+  public mutating func perform<S: FenceScheduler & ~Copyable>(
+    wait: Bool, value: UInt64, priority: UInt32, scheduler: inout S,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> FenceReply {
+    guard !removed else { return .deviceRemoved }
+    let id = header.pointee.koid
+    if wait {
+      if value <= timeline.value { return .ready }
+      guard sequence != .max, header.pointee.retainIfLive() else { return .full }
+      let key = sequence + 1
+      guard
+        timeline.waitFor(true, FenceWait(key: key, target: value, priority: priority), { _ in })
+          == .queued
+      else {
+        unpin(retire)
+        return .full
+      }
+      // The waiter keeps its own reference until signal, cancel or unplug.
+      sequence = key
+      let ticket = FenceTicket(id, key)
+      scheduler.park(ticket)
+      scheduler.donate(fence: id, priority: timeline.inheritedPriority())
+      return .parked(ticket)
+    }
+    let output = word
+    let h = header
+    let ok = timeline.advance(
+      true, value, { output.pointee.store($0, ordering: .releasing) },
+      { key in
+        scheduler.wake(FenceTicket(id, key), .signaled)
+        if h.pointee.release() == .destroy { retire(h) }
+      }, { p in scheduler.donate(fence: id, priority: p) })
+    return ok ? .ready : .invalidValue
   }
   public mutating func cancel<S: FenceScheduler & ~Copyable>(
     _ ticket: FenceTicket, scheduler: inout S,

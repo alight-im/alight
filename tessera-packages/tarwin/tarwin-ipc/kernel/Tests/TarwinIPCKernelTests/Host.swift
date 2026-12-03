@@ -2,7 +2,9 @@ import Foundation
 import TarwinABI
 import TarwinCallKernel
 import TarwinChannelCalls
+import TarwinIPC
 import TarwinIPCChannels
+import TarwinIPCObservers
 import TarwinIPCKernel
 import TarwinKernelCalls
 import TarwinObject
@@ -25,6 +27,7 @@ final class Host: @unchecked Sendable {
   let koids: UnsafeMutablePointer<KoidSource>
   let channels: UnsafeMutablePointer<KernelChannelSpace>
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
+  let ports: UnsafeMutablePointer<KernelPortSpace>
   let threadCount: Int
 
   private let condition = NSCondition()
@@ -35,6 +38,9 @@ final class Host: @unchecked Sendable {
   private(set) var lastClosed: [UInt64] = []
   private(set) var invalidatedNames: [UInt64] = []
   private(set) var signalChanges = 0
+  private(set) var portEvents: [PortQueueEvent] = []
+  private(set) var cancelledOperations = 0
+  private(set) var disarmedOperations = 0
   private var storage: [UnsafeMutableRawPointer] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -50,7 +56,8 @@ final class Host: @unchecked Sendable {
 
   init(
     channels pool: Int, messages: Int = 4, queueBytes: Int = 256, events: Int = 8,
-    threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8
+    threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8,
+    ports portPool: Int = 4, portCapacity: Int = 8
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -64,6 +71,7 @@ final class Host: @unchecked Sendable {
     space = .allocate(capacity: 1)
     channels = .allocate(capacity: 1)
     tasks = .allocate(capacity: 1)
+    ports = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -110,6 +118,14 @@ final class Host: @unchecked Sendable {
         channelPairs: slab(ChannelPair.self, pool), channelIndex: slab(Int.self, buckets),
         messages: messages, queueBytes: queueBytes, queueLengths: lengths, queueStorage: bytes,
         queueGrants: slab(ObjectGrant.self, pool * 2 * messages * 64))!)
+    var portBuckets = 1
+    while portBuckets < portPool * 2 { portBuckets *= 2 }
+    ports.initialize(
+      to: KernelPortSpace(
+        objects: UnsafePointer(space), koids: UnsafePointer(koids),
+        portRecords: slab(PortRecord.self, portPool), portHeaders: slab(ObjectHeader.self, portPool),
+        portObjects: slab(PortObject.self, portPool), portIndex: slab(Int.self, portBuckets),
+        capacity: portCapacity, portPackets: slab(PortSlot.self, portPool * portCapacity))!)
   }
 
   deinit {
@@ -244,7 +260,7 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: CallMachine {
+  struct Machine: PortCallMachine {
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
@@ -281,11 +297,13 @@ final class Host: @unchecked Sendable {
     }
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
       if host.channels.pointee.destroy(header) { return }
+      if host.ports.pointee.destroy(header) { return }
       let koid = header.pointee.koid
       host.record { $0.destroyed.append(koid) }
     }
     func lastHandleClosed(koid: UInt64, kind: UInt32) {
       if kind == TarwinKind.channel { host.channels.pointee.lastHandleClosed(koid: koid) }
+      if kind == TarwinKind.port { host.ports.pointee.lastHandleClosed(koid: koid) }
       host.record { $0.lastClosed.append(koid) }
     }
     func invalidated(process: UInt64, name: UInt64) {
@@ -293,6 +311,13 @@ final class Host: @unchecked Sendable {
     }
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
       host.record { $0.signalChanges += 1 }
+    }
+    func portEvent(_ event: PortQueueEvent) { host.record { $0.portEvents.append(event) } }
+    func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+      host.record { $0.cancelledOperations += 1 }
+    }
+    func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+      host.record { $0.disarmedOperations += 1 }
     }
     // The task half of the machine. No channel test kills, stops or exits
     // anything, so reaching one of these is a failure of the test itself.

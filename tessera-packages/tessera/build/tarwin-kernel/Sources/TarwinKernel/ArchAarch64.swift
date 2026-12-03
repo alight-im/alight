@@ -69,6 +69,10 @@
   /// The lower half has its own root (TTBR0); the kernel's is TTBR1.
   let archTransitionWindowHasOwnRoot = true
 
+  /// The identification registers of this processor, decoded, or nil when
+  /// they cannot be read or the processor is not one Tarwin supports. Every
+  /// caller refuses on nil, so the kernel halts on such a machine before it
+  /// turns translation on.
   private func processorFeatures() -> (features: ArmProcessorFeatures, words: InlineArray<17, UInt64>)? {
     var words = InlineArray<17, UInt64>(repeating: 0)
     let features: ArmProcessorFeatures? = withUnsafeMutableBytes(of: &words) { bytes in
@@ -77,6 +81,13 @@
       return ArmProcessorFeatures(UnsafeBufferPointer(buffer))
     }
     guard let features else { return nil }
+    // Tarwin §5.1: a machine whose processors do not all meet the mandatory
+    // column is not supported. This composition starts no other processor,
+    // so the one running here is the whole set; a composition that starts
+    // more folds each of them into the set before it is put to work.
+    var machine = ArmProcessorSetFeatures()
+    machine.insert(features)
+    guard machine.supportsTarwin else { return nil }
     return (features, words)
   }
 
