@@ -10,11 +10,12 @@ let package = Package(
     .library(name: "TarwinArchive", targets: ["TarwinArchive"]),
     .library(name: "TarwinReadOnlyFS", targets: ["TarwinReadOnlyFS"]),
     .library(name: "TRFS", targets: ["TRFS"]),
+    .library(name: "TRFSBlock", targets: ["TRFSBlock"]),
   ],
   dependencies: [
     .package(path: "../tarwin-ipc"), .package(path: "../tarwin-mm"),
     .package(path: "../tarwin-device"), .package(path: "../tarwin-object"),
-    .package(path: "../tarwin-syscall"),
+    .package(path: "../tarwin-syscall"), .package(path: "../tarwin-block"),
   ],
   targets: [
     .target(
@@ -44,6 +45,20 @@ let package = Package(
         "TarwinFsWire", .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinMM", package: "tarwin-mm"),
       ]),
+    .target(
+      name: "TRFSBlock",
+      dependencies: [
+        "TRFS", .product(name: "TarwinBlock", package: "tarwin-block"),
+        .product(name: "TarwinBlockWire", package: "tarwin-block"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+      ]),
+    .testTarget(
+      name: "TRFSBlockTests",
+      dependencies: [
+        "TRFSBlock", "TRFS", .product(name: "TarwinBlock", package: "tarwin-block"),
+        .product(name: "TarwinBlockWire", package: "tarwin-block"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+      ], path: "tests/TRFSBlockTests"),
     .testTarget(
       name: "TRFSTests",
       dependencies: [

@@ -151,6 +151,18 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     firstIndex(of: service.service) != nil
   }
 
+  /// The Service object a thread is parked for in this registry, if any.
+  public func service(ofWaiting thread: UInt64) -> UInt64? {
+    var index = slots[bucket(thread)].threadHead
+    while index >= 0 {
+      if let waiting = slots[index].waiting, waiting.wait.thread == thread {
+        return slots[index].service
+      }
+      index = slots[index].threadNext
+    }
+    return nil
+  }
+
   /// Attempt the register/per-thread-area fast path with the first waiter for
   /// this service. The waiter remains registered on nil: timeout, bad handles,
   /// wrong direction and oversized messages all leave the scheduler token

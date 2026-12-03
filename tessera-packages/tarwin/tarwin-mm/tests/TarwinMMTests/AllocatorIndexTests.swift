@@ -70,7 +70,7 @@ private func withScaledAllocator(
       probeTotal += probes
       probeMaximum = max(probeMaximum, probes)
     }
-    // Half-full linear probing has a small constant expected successful-lookup
+    // A half-full chained index has a small constant expected successful-lookup
     // length. These bounds are conformance evidence against the former scan of
     // every unrelated metadata slot, while leaving ample room for address-space
     // layout variation across host systems.
@@ -131,6 +131,163 @@ private func withScaledAllocator(
       #expect(info?.kind == .raw)
       let freed = table.free(pointer, heap: &heap)
       #expect(freed)
+    }
+  }
+}
+
+/// Lookup cost must not grow with how many objects have ever been freed.
+/// Sixteen times the table's capacity passes through it with a handful live
+/// at any moment; afterwards a pointer the table never held is refused, and
+/// the live ones are found, within a few chain links.
+@Test func allocatorObjectIndexCostIgnoresFreedHistory() {
+  withScaledAllocator(slabCount: 260, objectCount: 1024) { heap, cache, table in
+    var live: [UnsafeMutableRawPointer] = []
+    var absent: [UnsafeMutableRawPointer] = []
+    for round in 0..<16_384 {
+      guard let pointer = table.allocateRaw(
+        size: 24, alignment: 8, typeID: 77, job: 12,
+        heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
+      else {
+        Issue.record("churn allocation \(round)")
+        return
+      }
+      live.append(pointer)
+      if live.count > 16 {
+        let oldest = live.removeFirst()
+        let freed = table.free(oldest, heap: &heap)
+        #expect(freed)
+        if absent.count < 64 { absent.append(oldest) }
+      }
+    }
+    var worst = 0
+    for pointer in absent {
+      #expect(table.objectInfo(pointer) == nil)
+      worst = max(worst, table.lookupProbeCount(pointer))
+    }
+    for pointer in live {
+      #expect(table.objectInfo(pointer)?.kind == .raw)
+      worst = max(worst, table.lookupProbeCount(pointer))
+    }
+    // Seventeen live objects in 1,024 buckets: a chain longer than all of
+    // them together is impossible, and a walk of freed slots would be 1,024.
+    #expect(worst <= 17)
+    for pointer in live {
+      let freed = table.free(pointer, heap: &heap)
+      #expect(freed)
+    }
+  }
+}
+
+/// A destroyed counted object that weak references still hold keeps its slot
+/// but not its address: the address can be allocated again and resolves to
+/// the new object, and the old weak references still refuse to load.
+@Test func allocatorObjectIndexSeparatesDeadWeakSlotsFromTheirAddress() {
+  withScaledAllocator(slabCount: 1, objectCount: 8) { heap, cache, table in
+    guard let first = table.allocateCounted(
+      size: 24, alignment: 8, descriptor: 0, typeID: 77, job: 12,
+      heap: &heap, cpu: 0, cache: &cache, context: .anyContext),
+      let weak = table.weakNew(first)
+    else {
+      Issue.record("counted allocation")
+      return
+    }
+    #expect(table.release(first, heap: &heap) == .destroyed)
+    #expect(table.objectInfo(first) == nil)
+    #expect(table.weakLoad(weak) == nil)
+    // Seven further slots are free; the dead one is not among them.
+    var others: [UnsafeMutableRawPointer] = []
+    for _ in 0..<7 {
+      guard let pointer = table.allocateRaw(
+        size: 24, alignment: 8, typeID: 77, job: 12,
+        heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
+      else {
+        Issue.record("allocation beside a dead weak slot")
+        return
+      }
+      others.append(pointer)
+    }
+    let overCapacity = table.allocateRaw(
+      size: 24, alignment: 8, typeID: 77, job: 12,
+      heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
+    #expect(overCapacity == nil)
+    for pointer in others { #expect(table.objectInfo(pointer)?.kind == .raw) }
+    #expect(table.weakLoad(weak) == nil)
+    // The last weak release returns the slot; a stale second release fails.
+    let released = table.weakRelease(weak)
+    #expect(released)
+    let releasedTwice = table.weakRelease(weak)
+    #expect(!releasedTwice)
+    let reused = table.allocateRaw(
+      size: 24, alignment: 8, typeID: 77, job: 12,
+      heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
+    #expect(reused != nil)
+    #expect(table.weakLoad(weak) == nil)
+  }
+}
+
+/// Jobs come and go for the life of the system. After a hundred thousand of
+/// them have passed through a 64-slot ledger, a job that holds no charge is
+/// still answered in a few probes and every live charge is exact.
+@Test func jobChargeLedgerCostIgnoresDepartedJobs() {
+  var storage = [JobChargeSlot](repeating: JobChargeSlot(), count: 64)
+  storage.withUnsafeMutableBufferPointer { slots in
+    let ledger = JobMemoryLedger(slots: slots)
+    let window: UInt64 = 8
+    for job in UInt64(1)...UInt64(100_000) {
+      let charged = ledger.charge(job: job, bytes: job)
+      #expect(charged)
+      if job > window {
+        let uncharged = ledger.uncharge(job: job - window, bytes: job - window)
+        #expect(uncharged)
+      }
+    }
+    var worst = 0
+    for job in UInt64(1)...UInt64(100_000) - window where job % 997 == 0 {
+      #expect(ledger.charged(job: job) == 0)
+      worst = max(worst, ledger.lookupProbeCount(job: job))
+    }
+    for job in (UInt64(100_000) - window + 1)...UInt64(100_000) {
+      #expect(ledger.charged(job: job) == job)
+      worst = max(worst, ledger.lookupProbeCount(job: job))
+    }
+    // Eight live jobs: no probe run can be longer than all of them plus the
+    // empty slot that ends it. A table of tombstones would cost 64.
+    #expect(worst <= 9)
+  }
+}
+
+/// Removal closes the gap it leaves without losing any job whose probe run
+/// crossed it. A small, crowded table makes runs wrap and overlap; every
+/// step is checked against a plain dictionary.
+@Test func jobChargeLedgerRemovalKeepsEveryOtherJobReachable() {
+  var storage = [JobChargeSlot](repeating: JobChargeSlot(), count: 11)
+  storage.withUnsafeMutableBufferPointer { slots in
+    let ledger = JobMemoryLedger(slots: slots)
+    var model: [UInt64: UInt64] = [:]
+    var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+    func next() -> UInt64 {
+      state ^= state << 13
+      state ^= state >> 7
+      state ^= state << 17
+      return state
+    }
+    for _ in 0..<20_000 {
+      let job = next() % 24 + 1
+      let bytes = next() % 5 + 1
+      if next() % 2 == 0 {
+        let charged = ledger.charge(job: job, bytes: bytes)
+        // A charge fails only when the job is new and the table is full.
+        #expect(charged == (model[job] != nil || model.count < 11))
+        if charged { model[job, default: 0] += bytes }
+      } else {
+        let held = model[job] ?? 0
+        let uncharged = ledger.uncharge(job: job, bytes: bytes)
+        #expect(uncharged == (held >= bytes))
+        if uncharged { model[job] = held == bytes ? nil : held - bytes }
+      }
+      for other in UInt64(1)...UInt64(24) {
+        #expect(ledger.charged(job: other) == (model[other] ?? 0))
+      }
     }
   }
 }

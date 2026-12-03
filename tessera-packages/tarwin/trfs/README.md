@@ -67,6 +67,19 @@ Only the disjoint ciphertext staging range reaches the driver. The caller owns b
 
 The cipher and sector path compile with `-no-allocations` for all three targets (`sh tests/XtsProfile/check.sh`) and the external-reference suite checks the portable cipher against all 600 whole-block NIST XTS-AES-256 vectors. The q35 `--vtd-xts` check in the virtio package uses host CommonCrypto for the single-block AES primitive, requires the IEEE P1619 known-answer ciphertext on disk and recovers the full plaintext after revocation. It is not a boot, authenticated filesystem or physical disk test.
 
+### Kernel volume on the block layer
+
+`TRFSBlock` is how a kernel-mounted TRFS volume reaches a block device (decision ST-043). `TrfsBlockChannel` owns the device's `BlockQueue` scheduler and the kernel halves of its A.4 ring pair. It runs one command at a time: grant the DMA spans, enqueue, publish the 64-byte request, sleep, validate the completion, retire the spans. `TrfsBlockIO` is one partition of that device as `TrfsRetiredBlockIO`: 4,096-byte sectors numbered from the partition start, converted to whole device blocks, confined to the partition, issued at one QoS class (`at(_:)` gives the same partition at another class). `TrfsEncryptedMedia` or `TrfsInlineEncryptedMedia` sits on top; `TrfsPlainBlockMedia` is the adapter for a volume stored in the clear, such as the measured system volume.
+
+The device owner implements `TrfsBlockLink`: `grant` and `retire` for the one data span and the 16-byte vector list, `notify`, an untimed `wait`, and `fault`. The driver's whole view of a transfer is the ring record and those two spans, so with an encrypted volume it holds ciphertext and nothing else: no key, no key reference, no pointer into file-system memory.
+
+- A driver restart retires the old grants, advances the scheduler epoch and replays the same command on the fresh rings.
+- A malformed, stale or unknown completion completes nothing and is reported as a fault; the command waits for the restart or removal that follows.
+- Removal ends the outstanding command and refuses every later one.
+- `flush` is the device flush barrier. A device without a flush command reports success only if its registration states that it has no volatile write cache.
+
+`tests/TRFSBlockTests` drives the whole stack (volume, XTS, channel, scheduler, ring) against a driver model with a volatile write cache. It cuts power at every device write of a scripted history and remounts what reached stable media, and it checks that every buffer the driver was given is ciphertext. The benchmark `BlockVolumeScaleBenchmarkTests` shows a sector transfer costs the same after 120,000 commands and 120 driver restarts as at the start. `sh tests/BlockVolumeProfile/check.sh` compiles the whole path, instantiated with a concrete link, with `-no-allocations` for all three kernel targets; generic bodies alone are not checked until they are specialized, and this check found and removed two heap closures in `TrfsEncryptedMedia`.
+
 ## User-space file-system servers
 
 A server imports TarwinFsWire, not the kernel pager or VM. Each mounted volume owns a fresh 64-byte A.4 ring pair and a nonzero server epoch. Requests contain the A.5 operation, monotonically assigned ID, volume-local primary and optional secondary node, offset, and exact request-exclusive input/output share IDs and lengths. A write offset of `UInt64.max` is the server-atomic append position. Peers exchange little-endian words. No process capability or raw address is in the record. The mount validates operation rights before submission and vouches for each share's volume, length and access direction. Server-local node numbers returned in an output share must be validated by the mount before use.

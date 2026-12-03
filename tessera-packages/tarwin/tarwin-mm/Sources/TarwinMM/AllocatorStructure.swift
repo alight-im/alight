@@ -205,15 +205,14 @@ public enum HeapTags {
 }
 
 fileprivate enum JobChargeSlotState: UInt8 {
-  case virgin = 0
+  case empty = 0
   case occupied = 1
-  case reusable = 2
 }
 
 public struct JobChargeSlot {
   fileprivate var job: UInt64 = 0
   fileprivate var bytes: UInt64 = 0
-  fileprivate var state = JobChargeSlotState.virgin
+  fileprivate var state = JobChargeSlotState.empty
   public init() {}
 }
 
@@ -239,35 +238,51 @@ public struct JobMemoryLedger: ~Copyable {
     return Int(x % UInt64(slots.count))
   }
 
-  /// Open-addressed lookup over the fixed charge table. A cleared charge is
-  /// a tombstone rather than a virgin terminator, preserving probes for jobs
-  /// inserted after it while keeping charge and uncharge independent of the
-  /// number of unrelated jobs in the table.
+  /// Open-addressed lookup over the fixed charge table. The table holds no
+  /// tombstones (removal closes the gap it leaves), so an empty slot always
+  /// ends a probe run and charge and uncharge cost the table's load factor,
+  /// however many jobs have come and gone.
   private func slot(
     _ job: UInt64, create: Bool, probes: UnsafeMutablePointer<Int>? = nil
   ) -> Int? {
     guard job != 0, var probe = hashIndex(job) else { return nil }
-    var firstReusable = -1
     for _ in 0..<slots.count {
       probes?.pointee += 1
       switch slots[probe].state {
-      case .virgin:
+      case .empty:
         guard create else { return nil }
-        let selected = firstReusable >= 0 ? firstReusable : probe
-        slots[selected].job = job
-        slots[selected].state = .occupied
-        return selected
+        slots[probe].job = job
+        slots[probe].bytes = 0
+        slots[probe].state = .occupied
+        return probe
       case .occupied:
         if slots[probe].job == job { return probe }
-      case .reusable:
-        if firstReusable < 0 { firstReusable = probe }
       }
       probe = probe + 1 == slots.count ? 0 : probe + 1
     }
-    guard create, firstReusable >= 0 else { return nil }
-    slots[firstReusable].job = job
-    slots[firstReusable].state = .occupied
-    return firstReusable
+    return nil
+  }
+
+  /// Remove one job's slot and move back every later entry of the same probe
+  /// run that the gap would otherwise cut off from its home position. The
+  /// work is the length of that run, which the load factor bounds.
+  private func remove(_ slot: Int) {
+    var gap = slot
+    var probe = slot
+    for _ in 1..<slots.count {
+      probe = probe + 1 == slots.count ? 0 : probe + 1
+      guard slots[probe].state == .occupied, let home = hashIndex(slots[probe].job) else { break }
+      // The entry at `probe` may stay only if its home lies cyclically after
+      // the gap and at or before `probe`; otherwise its probe run crosses
+      // the gap and it has to fill it.
+      let staysReachable =
+        gap <= probe ? (gap < home && home <= probe) : (gap < home || home <= probe)
+      if !staysReachable {
+        slots[gap] = slots[probe]
+        gap = probe
+      }
+    }
+    slots[gap] = JobChargeSlot()
   }
 
   /// Diagnostic probe count used by conformance evidence; not part of the
@@ -291,10 +306,7 @@ public struct JobMemoryLedger: ~Copyable {
       return false
     }
     slots[slot].bytes -= bytes
-    if slots[slot].bytes == 0 {
-      slots[slot].job = 0
-      slots[slot].state = .reusable
-    }
+    if slots[slot].bytes == 0 { remove(slot) }
     return true
   }
 

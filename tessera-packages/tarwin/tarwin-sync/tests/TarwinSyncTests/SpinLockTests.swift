@@ -1,0 +1,88 @@
+import Dispatch
+import Synchronization
+import XCTest
+
+@testable import TarwinSync
+
+private final class Guarded: @unchecked Sendable {
+  let lock = KernelSpinLock()
+  // Written only under `lock`; a lost update is a mutual-exclusion failure.
+  var counter = 0
+}
+
+final class SpinLockTests: XCTestCase {
+  func testContendingThreadsNeverLoseAnUpdate() {
+    let shared = Guarded()
+    let threads = 4
+    let rounds = 50_000
+    let group = DispatchGroup()
+    for _ in 0..<threads {
+      DispatchQueue.global().async(group: group) {
+        for _ in 0..<rounds { shared.lock.withLock { shared.counter += 1 } }
+      }
+    }
+    group.wait()
+    XCTAssertEqual(shared.counter, threads * rounds)
+    XCTAssertTrue(shared.lock.tryLock())
+    shared.lock.unlock()
+  }
+
+  func testTryLockFailsWhileHeldAndSucceedsAfterRelease() {
+    let lock = KernelSpinLock()
+    XCTAssertTrue(lock.tryLock())
+    XCTAssertFalse(lock.tryLock())
+    lock.unlock()
+    lock.lock()
+    XCTAssertFalse(lock.tryLock())
+    lock.unlock()
+    XCTAssertTrue(lock.tryLock())
+    lock.unlock()
+  }
+
+  func testInterruptMaskingBracketsTheCriticalSection() {
+    let lock = KernelSpinLock()
+    var events: [String] = []
+    let ticket = lock.lockInterrupts {
+      events.append("mask")
+      return 0xA5
+    }
+    XCTAssertFalse(lock.tryLock())
+    events.append("held")
+    lock.unlockInterrupts(ticket) { token in
+      XCTAssertTrue(lock.tryLock())
+      lock.unlock()
+      events.append(token == 0xA5 ? "restore" : "wrong token")
+    }
+    XCTAssertEqual(events, ["mask", "held", "restore"])
+  }
+
+  func testUncontendedLockBenchmark() {
+    let lock = KernelSpinLock()
+    var taken = 0
+    measure {
+      for _ in 0..<1_000_000 {
+        lock.lock()
+        taken &+= 1
+        lock.unlock()
+      }
+    }
+    XCTAssertGreaterThan(taken, 0)
+  }
+
+  func testContendedLockBenchmark() {
+    let shared = Guarded()
+    let threads = 4
+    let rounds = 100_000
+    measure {
+      let group = DispatchGroup()
+      for _ in 0..<threads {
+        DispatchQueue.global().async(group: group) {
+          for _ in 0..<rounds { shared.lock.withLock { shared.counter += 1 } }
+        }
+      }
+      group.wait()
+    }
+    XCTAssertEqual(shared.counter % (threads * rounds), 0)
+    XCTAssertGreaterThan(shared.counter, 0)
+  }
+}

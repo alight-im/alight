@@ -7,6 +7,10 @@ import KCore
 ///     activations <symbol> <count>   bound on direct self-recursion
 ///     calls <symbol> <callee>...     every target of the symbol's indirect calls
 ///     jumps <symbol>                 the symbol's indirect jumps stay inside the function
+///     foreign <symbol>               the symbol's bytes never run on a kernel stack
+///
+/// `foreign` covers data the image does not mark and code of another
+/// execution mode (a real-mode trampoline); such bytes are not decoded.
 ///
 /// `#` starts a comment. An annotation naming a symbol the image does not
 /// define is an error, so a renamed function cannot keep a stale exemption.
@@ -15,6 +19,7 @@ public struct StackAnnotations: Sendable {
   public var activations: [String: UInt32] = [:]
   public var calls: [String: [String]] = [:]
   public var localJumps: Set<String> = []
+  public var foreign: Set<String> = []
 
   public init() {}
 
@@ -36,6 +41,8 @@ public struct StackAnnotations: Sendable {
         calls[fields[1]] = Array(fields[2...])
       case ("jumps", 2):
         localJumps.insert(fields[1])
+      case ("foreign", 2):
+        foreign.insert(fields[1])
       default:
         return nil
       }
@@ -65,7 +72,7 @@ public enum StackViolation: Equatable, Sendable {
     case .indirectJump(let f):
       return "\(f) makes an indirect jump; annotate `jumps \(f)` or `calls \(f) <callee>...`"
     case .undecodable(let f):
-      return "\(f) holds bytes that are not instructions; mark data with a `$d` mapping symbol or move it out of executable sections"
+      return "\(f) holds bytes that are not instructions; give data an object symbol type, annotate `foreign \(f)` or move it out of executable sections"
     case .callOutsideImage(let f, let target):
       return "\(f) branches to 0x\(String(target, radix: 16)), which no function of the image contains"
     case .unknownAnnotatedSymbol(let s):
@@ -104,10 +111,13 @@ public enum StackVerdict: Equatable, Sendable {
 /// The frame of one function: the deepest the stack pointer gets below its
 /// value at entry. The scan is linear. After an instruction that leaves the
 /// function, the following block is assumed to run at the deepest level seen
-/// so far, which is never less than its true level.
+/// so far, which is never less than its true level. A function that copies
+/// the stack pointer to the frame pointer is taken to keep it there until it
+/// returns, so restoring the stack pointer from it returns to that level.
 func scannedFrame(_ function: StackFunction) -> UInt32? {
   var depth = stackEntryBytes
   var deepest = depth
+  var saved: Int64?
   for effect in function.effects {
     switch effect {
     case .dynamic:
@@ -116,7 +126,12 @@ func scannedFrame(_ function: StackFunction) -> UInt32? {
       depth -= delta
       if depth < 0 { depth = 0 }
       deepest = max(deepest, depth)
-    case .leave, .indirectJump:
+    case .frameSave:
+      saved = depth
+    case .frameRestore(let above):
+      guard let saved else { return nil }
+      depth = max(saved - above, 0)
+    case .leave, .indirectJump, .stop:
       depth = deepest
     case .jump(let target):
       if target < function.address || target >= function.end { depth = deepest }
@@ -127,21 +142,115 @@ func scannedFrame(_ function: StackFunction) -> UInt32? {
   return UInt32(exactly: deepest)
 }
 
+/// Whether control can run past the end of the function into what follows.
+private func fallsThrough(_ function: StackFunction) -> Bool {
+  for effect in function.effects.reversed() {
+    switch effect {
+    case .padding: continue
+    case .leave, .jump, .indirectJump, .stop, .undecodable: return false
+    default: return true
+    }
+  }
+  return false
+}
+
+/// Sort `functions` by address, drop the instructions of `foreign` symbols,
+/// and join every loop that spans symbols into one function.
+///
+/// A symbol starts a function, but assembly also names positions inside one
+/// (an instruction a fault handler recognizes). A jump or branch back to an
+/// earlier symbol is a loop over the symbols it spans, not a tail call, when
+/// none of the later ones is known to start a function: none is declared one
+/// (`STT_FUNC`) and none is the target of a direct call. Those symbols are
+/// one function, scanned as one, and the later ones become labels of it. `labels` maps each
+/// such symbol to the index of the function that absorbed it.
+private func joinedLoops(
+  _ input: [StackFunction], foreign: Set<String>
+) -> (functions: [StackFunction], labels: [String: Int]) {
+  var sorted = input.sorted { $0.address < $1.address }
+  for index in sorted.indices where foreign.contains(sorted[index].name) {
+    sorted[index].effects = []
+  }
+  var called: Set<UInt64> = []
+  for function in sorted {
+    for case .call(let target) in function.effects { called.insert(target) }
+  }
+  // declaredBefore[i] counts known function starts among sorted[0..<i].
+  var declaredBefore = [Int](repeating: 0, count: sorted.count + 1)
+  for index in sorted.indices {
+    let starts = sorted[index].declared || called.contains(sorted[index].address)
+    declaredBefore[index + 1] = declaredBefore[index] + (starts ? 1 : 0)
+  }
+  func containing(_ address: UInt64) -> Int? {
+    var low = 0
+    var high = sorted.count
+    while low < high {
+      let middle = (low + high) / 2
+      if sorted[middle].address <= address { low = middle + 1 } else { high = middle }
+    }
+    guard low > 0, address < sorted[low - 1].end else { return nil }
+    return low - 1
+  }
+  // joins[i] > 0 after the prefix sum means sorted[i] continues sorted[i - 1].
+  var joins = [Int](repeating: 0, count: sorted.count + 1)
+  for (index, function) in sorted.enumerated() {
+    for effect in function.effects {
+      let target: UInt64
+      switch effect {
+      case .jump(let to), .branch(let to): target = to
+      default: continue
+      }
+      guard target < function.address, let first = containing(target),
+        declaredBefore[index + 1] - declaredBefore[first + 1] == 0
+      else { continue }
+      joins[first + 1] += 1
+      joins[index + 1] -= 1
+    }
+  }
+  var functions: [StackFunction] = []
+  functions.reserveCapacity(sorted.count)
+  var labels: [String: Int] = [:]
+  var open = 0
+  for (index, function) in sorted.enumerated() {
+    open += joins[index]
+    if open > 0, index > 0 {
+      functions[functions.count - 1].effects += function.effects
+      functions[functions.count - 1].end = function.end
+      if labels[function.name] == nil { labels[function.name] = functions.count - 1 }
+    } else {
+      functions.append(function)
+    }
+  }
+  return (functions, labels)
+}
+
 /// Section 8.3: compute the maximum stack depth of every path from the call
 /// graph of `functions` and fail if any exceeds 80% of `stackBytes`.
+///
+/// Edges are direct calls, jumps and conditional branches that leave their
+/// function, running off the end of a function into the next one, and the
+/// callees annotations declare. A transfer that is not a call is charged like
+/// one, on top of the whole frame it leaves, which can only overstate.
 public func stackVerdict(
-  functions: [StackFunction], annotations: StackAnnotations, stackBytes: UInt64
+  functions input: [StackFunction], annotations: StackAnnotations, stackBytes: UInt64
 ) -> StackVerdict {
   var violations: [StackViolation] = []
+  let (functions, labels) = joinedLoops(input, foreign: annotations.foreign)
   var indexByName: [String: Int] = [:]
   for (index, function) in functions.enumerated() where indexByName[function.name] == nil {
     indexByName[function.name] = index
   }
-  let annotated =
+  // A label inside a function is a valid callee, standing for the function;
+  // it has no frame, calls or bound of its own to annotate.
+  var calleeByName = labels
+  calleeByName.merge(indexByName) { _, function in function }
+  let subjects =
     Array(annotations.frames.keys) + Array(annotations.activations.keys)
-    + Array(annotations.calls.keys) + annotations.calls.values.flatMap { $0 }
-    + Array(annotations.localJumps)
-  for name in Set(annotated).sorted() where indexByName[name] == nil {
+    + Array(annotations.calls.keys) + Array(annotations.localJumps)
+  var unknown = Set(subjects.filter { indexByName[$0] == nil })
+  unknown.formUnion(annotations.calls.values.flatMap { $0 }.filter { calleeByName[$0] == nil })
+  unknown.formUnion(annotations.foreign.filter { calleeByName[$0] == nil })
+  for name in unknown.sorted() {
     violations.append(.unknownAnnotatedSymbol(name))
   }
   // Functions are sorted by address within a section but sections interleave
@@ -165,6 +274,8 @@ public func stackVerdict(
     let frame: UInt32
     if let stated = annotations.frames[function.name] {
       frame = stated
+    } else if annotations.foreign.contains(function.name) {
+      frame = 0
     } else if let scanned = scannedFrame(function) {
       frame = scanned
     } else {
@@ -185,7 +296,7 @@ public func stackVerdict(
         } else {
           violations.append(.callOutsideImage(function: function.name, target: target))
         }
-      case .jump(let target):
+      case .jump(let target), .branch(let target):
         guard target < function.address || target >= function.end else { break }
         if let callee = containing(target) {
           edges.append(KernelCallEdge(caller: UInt32(index), callee: UInt32(callee)))
@@ -200,9 +311,12 @@ public func stackVerdict(
     }
     let declared = annotations.calls[function.name]
     for callee in declared ?? [] {
-      if let target = indexByName[callee] {
+      if let target = calleeByName[callee] {
         edges.append(KernelCallEdge(caller: UInt32(index), callee: UInt32(target)))
       }
+    }
+    if fallsThrough(function), let next = containing(function.end), next != index {
+      edges.append(KernelCallEdge(caller: UInt32(index), callee: UInt32(next)))
     }
     if sawUndecodable { violations.append(.undecodable(function: function.name)) }
     if sawIndirectCall, declared == nil {

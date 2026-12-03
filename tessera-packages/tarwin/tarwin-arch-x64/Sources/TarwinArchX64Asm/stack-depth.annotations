@@ -1,0 +1,32 @@
+# Stack facts of Entry.S that its instructions do not state, for
+# tarwin-stack-depth-x64 (Tarwin section 8.3, TARWIN-K0002).
+#
+# The first bytes of the AP trampoline run in real and protected mode before
+# the CPU has a kernel stack; they are not 64-bit instructions.
+foreign tarwin_x64_ap_real_entry
+foreign tarwin_x64_ap_halt16
+foreign tarwin_x64_ap32
+# These entry points are reached with no kernel stack and load RSP with the
+# top of one. Nothing is on that stack when they call on.
+frame tarwin_x64_kernel_entry 0
+frame tarwin_x64_ap_acpi_entry 0
+frame tarwin_x64_ap64_common 0
+# Context switch and the frame return are called, so they own their return
+# address, then load RSP from the context or frame they were given. What
+# they pop afterwards is on that other stack.
+frame tarwin_x64_context_switch 8
+frame tarwin_x64_context_switch_xsave 8
+frame tarwin_x64_iret_frame 8
+# SYSCALL loads RSP with the per-CPU syscall stack top and pushes the seven
+# words of a normalized vector frame before joining the common entry.
+frame tarwin_x64_syscall_entry 56
+# The common entry is charged for a nested entry, the deeper case: the CPU
+# aligns RSP down to 16 bytes (15) and pushes SS, RSP, RFLAGS, CS and RIP
+# (40); the vector stub pushes an error code and the vector (16, of which
+# the scan of the stub already counts 24 with its entry word, so 47 remain
+# here); the common entry pushes five registers (40), allocates
+# TARWIN_X64_FRAME_ALLOC + 64 (1472) and aligns down to 64 bytes (63):
+# 1622, stated as the next multiple of 8.
+# A first-level entry moves to the per-CPU exception stack before the
+# allocation and uses less of it.
+frame tarwin_x64_exception_common 1624
