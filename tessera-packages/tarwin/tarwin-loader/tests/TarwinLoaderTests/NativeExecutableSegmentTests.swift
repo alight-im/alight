@@ -1,4 +1,5 @@
 @testable import TarwinLoader
+import TarwinSecurity
 import XCTest
 
 final class NativeExecutableSegmentTests: XCTestCase {
@@ -152,6 +153,86 @@ final class NativeExecutableSegmentTests: XCTestCase {
       }
       XCTAssertTrue(state.invalid)
     }
+  }
+
+  /// Section 25.2/25.3: the image's code-signing state lives in a protected
+  /// record; a page that fails verification marks it invalid through the
+  /// gated writer, and nothing publishes a page of that image afterwards.
+  func testProtectedRecordGatesPageInAndIsInvalidatedThroughTheGate() throws {
+    let file = try fixture()
+    let (segment, nodes, _) = try segment(file)
+    let offset = Int(try XCTUnwrap(segment.fileOffset(pageRVA: segment.rva)))
+    var witnessBytes = [UInt8](repeating: 0, count: 4096)
+    let witnessCount = try nodes.withUnsafeBufferPointer { nodeBytes in
+      try witnessBytes.withUnsafeMutableBytes { output in
+        try XCTUnwrap(segment.witnesses(pageRVA: segment.rva, nodes: nodeBytes, into: output))
+      }
+    }
+    let pristine = Array(file[offset..<offset + Int(segment.pageSize)])
+    var record = [UInt64](repeating: 0, count: CodeSigningRecord.wordCount)
+    var aliasOpen = false
+    var gateFails = false
+    var writer = GatedWriter()
+    func put(_ value: CodeSigningRecord) -> GatedWriteOutcome {
+      writer.writeCodeSigningRecord(
+        value, load: { record[$0] }, maskInterrupts: {}, openAlias: { true },
+        store: { record[$0] = $1; return true }, closeAlias: { true }, unmaskInterrupts: {})
+    }
+    func pageIn(_ bytes: [UInt8], generation: UInt64) -> ProtectedCodePageResult {
+      var frame = bytes
+      return frame.withUnsafeMutableBufferPointer { mutableFrame in
+        witnessBytes.withUnsafeBufferPointer { all in
+          segment.prepareProtected(
+            pageRVA: segment.rva, frame: mutableFrame,
+            witnesses: UnsafeBufferPointer(start: all.baseAddress, count: witnessCount),
+            generation: generation, writer: &writer,
+            load: { record[$0] }, maskInterrupts: {},
+            openAlias: { aliasOpen = !gateFails; return aliasOpen },
+            store: { guard aliasOpen else { return false }; record[$0] = $1; return true },
+            closeAlias: { aliasOpen = false; return true }, unmaskInterrupts: {})
+        }
+      }
+    }
+    var tampered = pristine
+    tampered[0] ^= 1
+
+    // No record, then a record still loading: nothing is published.
+    XCTAssertEqual(pageIn(pristine, generation: 1), .notExecutable)
+    let loading = try XCTUnwrap(CodeSigningRecord.unused.naming(
+      source: .verifiedImage, identity: segment.codeSigningIdentity,
+      canonicalByteCount: segment.canonicalByteCount, train: 26))
+    XCTAssertEqual(put(loading), .written)
+    XCTAssertEqual(pageIn(pristine, generation: loading.generation), .notExecutable)
+    XCTAssertEqual(put(loading.inState(.executable)), .written)
+
+    XCTAssertEqual(pageIn(pristine, generation: loading.generation), .prepared)
+    XCTAssertEqual(pageIn(pristine, generation: loading.generation + 1), .notExecutable)
+
+    // The gate cannot open: the page is refused all the same, and the
+    // failure to record it is reported rather than hidden.
+    gateFails = true
+    XCTAssertEqual(
+      pageIn(tampered, generation: loading.generation),
+      .invalidatedUnrecorded(.codeSignatureInvalid, .aliasOpenFailed))
+    gateFails = false
+    XCTAssertEqual(
+      pageIn(tampered, generation: loading.generation), .invalidated(.codeSignatureInvalid))
+    XCTAssertEqual(CodeSigningRecord(load: { record[$0] })?.state, .invalid)
+
+    // Permanent: an intact page of the same image is refused from now on,
+    // and the record cannot be made executable again.
+    XCTAssertEqual(pageIn(pristine, generation: loading.generation), .notExecutable)
+    XCTAssertEqual(put(loading.inState(.executable)), .invalid)
+    XCTAssertEqual(pageIn(pristine, generation: loading.generation), .notExecutable)
+
+    // A record naming another image does not admit this one's pages.
+    XCTAssertEqual(put(loading.emptied), .written)
+    let other = try XCTUnwrap(CodeSigningRecord(load: { record[$0] })?.naming(
+      source: .verifiedImage, identity: CodeSigningIdentity(1, 2, 3, 4),
+      canonicalByteCount: segment.canonicalByteCount, train: 26))
+    XCTAssertEqual(put(other), .written)
+    XCTAssertEqual(put(other.inState(.executable)), .written)
+    XCTAssertEqual(pageIn(pristine, generation: other.generation), .notExecutable)
   }
 
   func testWitnessesRefuseNonFaultPagesWithoutWritingOutput() throws {

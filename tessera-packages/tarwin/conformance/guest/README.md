@@ -74,11 +74,17 @@ machine:
 | `ipc.channel` | Order and message boundaries, a full queue, both directions, handle transfer between two tables (refused without Transfer, refused twice in one message, all-or-nothing), a full receiver table, and peer closure. |
 | `ipc.port` | User packets up to the port's depth in order, packet kinds, delivery through a completion ring that fills and drains, and close. |
 | `ipc.ring` | Exact capacity over several laps of the cursors, order and content of every record, endpoint direction, a dishonest peer cursor, and refused geometry. |
+| `ipc.call` | A call to a server thread waiting in `Service.receive` switches to it at once on the caller's scheduling context, with the request in the server's message area and nothing in the channel queue; the reply switches back and lands in the caller's area, handles moving both ways. A call of the largest register size goes the same way, one byte more goes through the channel queue and wakes the server, and a call with no waiting server is queued. Replies to an unknown transaction, replies shaped as requests and second replies deliver nothing. |
+| `ipc.cancel` | A call's deadline expiring returns the processor and the scheduling context to the caller exactly once; the server's later reply is discarded and its handle stays with the server. A reply at the deadline is too late, a call submitted at its deadline never starts, and a server thread's death cancels the call it was serving. Asynchronous calls time out, are cancelled by port and key, and a stale cancellation token does not reach the slot's next call. |
+| `ipc.peer-death` | Closing either end asserts `PEER_CLOSED` on the other and fails the call in progress exactly once, returning the caller's scheduling context; a message queued before the close is still read; later calls fail with `PeerClosed`; a server thread parked in `Service.receive` is released and cannot park again; every pending asynchronous call fails once. |
 
-They call the packages directly: threads, processes and the system-call
-boundary are not part of the image, so synchronous calls, cancellation and
-peer death have no case. Each case also checks that it left the heap as it
-found it.
+They call the packages directly: processes and the system-call boundary are
+not part of the image. The three synchronous-call cases run on the kernel's
+own run queue for one processor (`BootstrapCPU`), with a handle table for
+each of the two processes and the per-thread message areas as plain memory;
+the switch they observe is the run queue's choice of thread and of the
+scheduling context it charges, not a register switch between address spaces.
+Each case also checks that it left the heap as it found it.
 
 The Scheduling cases run the kernel's scheduler on the machine. Each gives a
 processor's run queue a clock the case advances and a machine boundary that

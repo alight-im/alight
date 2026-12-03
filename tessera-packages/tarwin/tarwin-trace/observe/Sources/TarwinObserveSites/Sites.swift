@@ -1,3 +1,4 @@
+import TarwinABI
 import TarwinBlock
 import TarwinBlockWire
 import TarwinFsWire
@@ -6,10 +7,12 @@ import TarwinPower
 import TRFS
 import TarwinProbe
 import TarwinSched
+import TarwinSyscall
 import TarwinTrace
 
 // The kernel packages raise their events through hook sites that depend on
-// neither tracing nor probes (`SchedulerMachine.schedulerEvent`, the block
+// neither tracing nor probes (`SchedulerMachine.schedulerEvent`, the
+// system-call dispatch's `observer:` argument, the block
 // queue's and the file-system ring session's `events:` arguments, the power
 // state log). These adapters are what a
 // kernel composition puts behind those sites.
@@ -123,5 +126,56 @@ public struct PowerTraceWords: Equatable, Sendable {
       let cause = PowerStateCause(rawValue: UInt8(truncatingIfNeeded: next >> 16))
     else { return nil }
     return PowerStateEvent(boot: boot, from: from, to: to, phase: phase, cause: cause)
+  }
+}
+
+/// Behind the system-call dispatch's `observer:` argument
+/// (`dispatchArm64EL0`, `dispatchX64Syscall`, `dispatchRv64EL0`,
+/// `dispatchCall`): entry and exit of the calling thread's call reach the
+/// trace ring of its CPU and the probes attached to system-call entry and
+/// exit. The trap path makes one per trap, naming the CPU it runs on and the
+/// thread that trapped; a call that parks may exit on another CPU, so `cpu`
+/// can be set again before the handler returns.
+///
+/// A probe reads six argument words whatever the call takes: the gathered
+/// words in the call's logical order, then zero.
+public struct KernelCallObserver<Platform: KernelObserverPlatform>: CallObserver {
+  @usableFromInline let observer: UnsafePointer<KernelObserver<Platform>>
+  public var cpu: UInt64
+  public let thread: UInt64
+
+  /// `observer` is the kernel's observer in its pinned storage, alive for as
+  /// long as any trap can run.
+  @inlinable
+  public init(observer: UnsafePointer<KernelObserver<Platform>>, cpu: UInt64, thread: UInt64) {
+    self.observer = observer
+    self.cpu = cpu
+    self.thread = thread
+  }
+
+  /// The number a call is reported under. A value in the number register
+  /// that no train's index can hold is refused by the dispatcher and reported
+  /// as zero, the number that is never assigned.
+  @inlinable @inline(__always)
+  static func traced(_ number: UInt64) -> UInt32 {
+    number < UInt64(KernelEvent.callNumberLimit) ? UInt32(truncatingIfNeeded: number) : 0
+  }
+
+  @inlinable @inline(__always)
+  public mutating func callEntered(number: UInt64, words: UnsafeBufferPointer<UInt64>) {
+    observer.pointee.systemCallEntry(cpu: cpu, thread: thread, number: Self.traced(number)) {
+      $0 < UInt64(words.count) ? words[Int($0)] : 0
+    }
+  }
+
+  @inlinable @inline(__always)
+  public mutating func callExited(
+    number: UInt64, words: UnsafeBufferPointer<UInt64>, result: CallResult
+  ) {
+    observer.pointee.systemCallExit(
+      cpu: cpu, thread: thread, number: Self.traced(number),
+      argument: { $0 < UInt64(words.count) ? words[Int($0)] : 0 },
+      status: result.status, detail: result.detail,
+      first: result.first, second: result.second)
   }
 }

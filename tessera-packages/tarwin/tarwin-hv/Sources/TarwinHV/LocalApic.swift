@@ -1,6 +1,6 @@
 // Fixed-size local APIC IRR/ISR banks. TPR and the top in-service priority class
 // both mask lower/equal classes; pending vectors remain latched until accepted.
-public struct VectorSet {
+public struct VectorSet: Sendable {
   public internal(set) var a: UInt64 = 0
   public internal(set) var b: UInt64 = 0
   public internal(set) var c: UInt64 = 0

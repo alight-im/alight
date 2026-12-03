@@ -6,6 +6,7 @@ public func guestCases() -> [GuestCase] {
   var cases: [GuestCase] = []
   cases.append(contentsOf: limitCases())
   cases.append(contentsOf: objectAndIPCCases())
+  cases.append(contentsOf: synchronousIPCCases())
   cases.append(contentsOf: schedulingCases())
   cases.append(contentsOf: allocatorCases())
   cases.append(contentsOf: gpuCases())

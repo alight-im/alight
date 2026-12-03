@@ -1,3 +1,4 @@
+import TarwinABI
 import TarwinBlock
 import TarwinBlockWire
 import TarwinFsWire
@@ -7,8 +8,15 @@ import TarwinPower
 import TRFS
 import TarwinProbe
 import TarwinSched
+import TarwinSyscall
 import TarwinTrace
 import Testing
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
 
 private final class Platform: KernelObserverPlatform, @unchecked Sendable {
   var clock: UInt64 = 100
@@ -198,4 +206,118 @@ private final class Kernel {
       [ProbeIOEvent.completion.rawValue, 6, 42, 901, removeOp, UInt64(FsStatus.denied.rawValue)],
     ])
   for cpu in 0..<4 as Range<UInt64> { #expect(kernel.records(cpu: cpu).isEmpty) }
+}
+
+/// A provider owning one Tarwin-only call of eight arguments and nothing
+/// else; the tail of an x64 call arrives through the copy hook.
+private struct ThreadCalls: CallProvider {
+  func argumentCount(for number: UInt64) -> UInt32? {
+    number == TarwinCall.threadCreate ? 8 : nil
+  }
+  mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    for index in destination.indices { destination[index] = 60 + UInt64(index) }
+    return true
+  }
+  mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    CallResult(detail: 7, first: words[0] + words[7], second: 9)
+  }
+}
+
+@Test func dispatchedSystemCallsReachTheCallersRingAndTheSystemCallProbes() throws {
+  let kernel = try #require(Kernel())
+  _ = kernel.observer.trace.gate.set(.syscall, enabled: true)
+  #expect(kernel.arm(kernel.observer.hooks.systemCallEntry))
+  #expect(kernel.arm(kernel.observer.hooks.systemCallExit))
+  var provider = ThreadCalls()
+  var scratch = [UInt64](repeating: 0, count: 8)
+  var refusedStatus: UInt64 = 0
+  withUnsafePointer(to: &kernel.observer) { observer in
+    scratch.withUnsafeMutableBufferPointer { buffer in
+      func trap(_ number: UInt64, cpu: UInt64) -> UInt64 {
+        var site = KernelCallObserver(observer: observer, cpu: cpu, thread: 21)
+        var frame = X64SyscallFrame()
+        frame.rax = number
+        (frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9) = (
+          10, 20, 30, 40, 50, 0x1_0000
+        )
+        frame.rcx = 0x1002
+        let outcome = dispatchX64Syscall(
+          frame: &frame, libraryCode: 0x1000..<0x2000, userRange: 0x1_0000..<0x2_0000,
+          scratch: buffer, provider: &provider, observer: &site)
+        #expect(outcome == .resumeUser)
+        return frame.rax
+      }
+      // A Tarwin-only call, numbered above the public calls, that succeeds;
+      // then a number nobody handles, which the dispatcher refuses.
+      #expect(trap(TarwinCall.threadCreate, cpu: 1) == 0)
+      refusedStatus = trap(TarwinCall.handleClose, cpu: 1)
+    }
+  }
+  #expect(refusedStatus != 0)
+  let create = try #require(UInt32(exactly: TarwinCall.threadCreate))
+  let close = try #require(UInt32(exactly: TarwinCall.handleClose))
+  #expect(
+    kernel.events(cpu: 1) == [
+      .systemCall(thread: 21, number: create, phase: .entry, status: 0),
+      .systemCall(thread: 21, number: create, phase: .exit, status: 0),
+      .systemCall(thread: 21, number: close, phase: .entry, status: 0),
+      .systemCall(
+        thread: 21, number: close, phase: .exit,
+        status: UInt32(truncatingIfNeeded: refusedStatus)),
+    ])
+  // A probe reads the number, six arguments in the call's order (the sixth
+  // from the tail, not the tail's address) and at exit the whole reply.
+  #expect(
+    kernel.platform.entered == [
+      [TarwinCall.threadCreate, 10, 20, 30, 40, 50, 60],
+      [TarwinCall.threadCreate, 10, 20, 30, 40, 50, 60, 0, 7, 72, 9],
+      [TarwinCall.handleClose, 0, 0, 0, 0, 0, 0],
+      [TarwinCall.handleClose, 0, 0, 0, 0, 0, 0, refusedStatus, 0, 0, 0],
+    ])
+}
+
+private func cpuNanoseconds() -> UInt64 {
+  var ts = timespec()
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
+  return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+}
+
+/// A system call nobody observes pays the two class tests and the two hook
+/// tests of its entry and exit and nothing that grows with the trace or the
+/// number of calls made: a million dispatches, best thread-CPU time of
+/// several batches, reported per call, with the ring left empty.
+@Test func unobservedSystemCallDispatchBenchmark() throws {
+  let kernel = try #require(Kernel())
+  var provider = ThreadCalls()
+  var scratch = [UInt64](repeating: 0, count: 8)
+  let calls = 1_000_000
+  var best = UInt64.max
+  var resumed = 0
+  withUnsafePointer(to: &kernel.observer) { observer in
+    scratch.withUnsafeMutableBufferPointer { buffer in
+      for _ in 0..<8 {
+        let start = cpuNanoseconds()
+        for index in 0..<calls {
+          var site = KernelCallObserver(observer: observer, cpu: 1, thread: 21)
+          var frame = X64SyscallFrame()
+          frame.rax = TarwinCall.threadCreate
+          frame.rdi = UInt64(index)
+          frame.r9 = 0x1_0000
+          frame.rcx = 0x1002
+          if dispatchX64Syscall(
+            frame: &frame, libraryCode: 0x1000..<0x2000, userRange: 0x1_0000..<0x2_0000,
+            scratch: buffer, provider: &provider, observer: &site) == .resumeUser
+          {
+            resumed += 1
+          }
+        }
+        best = min(best, cpuNanoseconds() - start)
+      }
+    }
+  }
+  print("unobserved system-call dispatch: \(Double(best) / Double(calls)) ns per call")
+  #expect(resumed == 8 * calls)
+  #expect(kernel.events(cpu: 1).isEmpty && kernel.platform.entered.isEmpty)
 }

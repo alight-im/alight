@@ -426,8 +426,11 @@ The goals are measured by section 34.2; see §34.
   §16.4.4 round trip: `tarwin-ipc/tests/TarwinIPCTests/DirectSwitchBenchmarkTests.swift`
   times it on the host through the production scheduler boundary and, apart
   from that, the IPC state machine alone (IP-052). Gap: no measurement on a
-  reference device.
-- §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
+  reference device. The conformance guest's `ipc.call` case
+  (`conformance/guest/Sources/GuestCases/SynchronousIPC.swift`) runs the
+  direct switch, the donation and both size boundaries on QEMU machines.
+- §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
+  guest's `ipc.cancel` and `ipc.peer-death` cases run it on QEMU machines.
 
 ### §17 Time and timers — Mechanism
 
@@ -451,6 +454,12 @@ The goals are measured by section 34.2; see §34.
   QEMU's GICv3 and the EL2 timer with the package's Swift code and takes
   timer interrupts through it; a kcore interrupt-masking spin lock over the
   priority mask holds a due interrupt off for its critical section.
+  `tarwin-arch-aarch64/tests/LPIProbe/run.sh` programs QEMU's ITS and LPI
+  tables through `ArmGICRedistributorMMIO.enableLPIs` and
+  `ArmGICITSCommandQueue` (AA-049) and takes ITS-translated events as LPIs:
+  delivered, held by the interrupt mask, disabled, cleared and unmapped. To
+  verify: a device raising its own MSI through GITS_TRANSLATER, and GICv4.1
+  direct injection, which QEMU 6.2 does not model.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
@@ -637,6 +646,11 @@ The goals are measured by section 34.2; see §34.
 ### §25 Security — Partial
 
 - §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
+  record layouts and write invariants for code-signing state, entitlement
+  records and rights of resources
+  `tarwin-security/Sources/TarwinSecurity/ProtectedRecords.swift` (SE-049);
+  page-in against a protected code-signing record
+  `tarwin-loader/Sources/TarwinLoader/ProtectedCodeSigningState.swift` (LD-120);
   PKS access `tarwin-arch-x64/Sources/TarwinArchX64/ArchitecturalPrimitives.swift:71`.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
@@ -662,7 +676,10 @@ The goals are measured by section 34.2; see §34.
   the runtime's `__stack_chk_fail` on all three; the failure entry there is
   the probe's, not the panic package's. No speculative-execution suite
   exists.
-- Gaps: §25.8 "Core scheduling: SMT siblings run threads of the same job or
+- Gaps: no kernel path yet keeps its state in the protected records of
+  §25.2: process start does not allocate a code-signing or entitlement
+  record, and `tarwin-object`'s `ResourceDirectory` and entitlement masks
+  are ordinary kernel memory; §25.8 "Core scheduling: SMT siblings run threads of the same job or
   idle" (see §12); the stack protector of §25.2 has a
   runtime and a build gate
   (`tarwin-security/stack-protector/StackProtectorRuntime.swift`,
@@ -744,17 +761,22 @@ The goals are measured by section 34.2; see §34.
   (`tarwin-trace/observe/Sources/TarwinObserve/Observer.swift`, OB-039) owns
   the hook directory and the trace rings, registers the six kernel-wide
   points and has one report function per §27.3 hook and §28.2 event.
-  **Gap:** no booted kernel image constructs it yet; the scheduler, block
-  and file sites are adapted, the system-call, page-fault, interrupt,
+  System calls: `dispatchCall` and the three architecture entries
+  (`tarwin-syscall/Sources/TarwinSyscall/Dispatch.swift`, EX-132) report
+  entry and exit to a `CallObserver`; `KernelCallObserver`
+  (`TarwinObserveSites/Sites.swift`, OB-042) forwards them to the calling
+  CPU's trace ring and the system-call hook points.
+  **Gap:** no booted kernel image constructs it yet; the scheduler,
+  system-call, block and file sites are adapted, the page-fault, interrupt,
   network, fence and audit paths do not call their report functions.
 - Network hook seams: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
   (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
   NET-034) take the handlers a `ProbeHookPoint` supplies; the composition
   that registers the points and passes `filterPacket`/`filterEndpoint` as
   those handlers is not built yet.
-- **Gap:** `tarwin-net`, `tarwin-syscall` and `tarwin-object` register no
-  `ProbeHookPoint`, so §27.3's other hook types do not fire in a kernel
-  path.
+- **Gap:** `tarwin-net` and `tarwin-object` register no
+  `ProbeHookPoint` and raise no event for one, so §27.3's packet and
+  endpoint filters and security audit do not fire in a kernel path.
 
 ### §28 Observability and debugging — Partial
 
@@ -773,7 +795,7 @@ The goals are measured by section 34.2; see §34.
   block and power events are adapted from their packages' own event types
   (`TarwinObserveSites/Sites.swift`).
 - **Gap:** no booted kernel image constructs the observer and maps the ring
-  regions into a trace service; the interrupt, system-call, page-fault,
+  regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
 
 ### §29 Updates and soft reboot — Gap
@@ -832,7 +854,7 @@ The goals are measured by section 34.2; see §34.
   README). It states that host and QEMU results "are not … §34 suite passes".
 - §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
   QEMU machines the conformance guest (`conformance/guest`) runs 18 of the
-  21 §32 limit cases and five Objects and IPC cases against the kernel
+  21 §32 limit cases and eight Objects and IPC cases against the kernel
   packages; that is emulator evidence about the packages, not a suite pass.
   §34.2: no gate has been measured against Linux.
 
