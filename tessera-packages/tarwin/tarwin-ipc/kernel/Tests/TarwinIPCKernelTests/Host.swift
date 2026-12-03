@@ -42,6 +42,14 @@ final class Host: @unchecked Sendable {
   private(set) var cancelledOperations = 0
   private(set) var disarmedOperations = 0
   private var storage: [UnsafeMutableRawPointer] = []
+  // The Memory object owner: the bytes of each object by koid, and the
+  // ranges pinned for port rings by pin.
+  private var memories: [UInt64: UnsafeMutableRawBufferPointer] = [:]
+  private var ringPins: [UInt64: (memory: UInt64, range: Range<UInt64>)] = [:]
+  private var nextRingPin: UInt64 = 1
+  private(set) var ringUnpins = 0
+  /// What the ring backend's calls saw: (process, call number).
+  private(set) var ringCalls: [(process: UInt64, call: UInt64)] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -147,6 +155,69 @@ final class Host: @unchecked Sendable {
     KernelCallContext(
       space: UnsafePointer(space), process: process,
       machine: Machine(host: self, threadSlot: thread, cpuSlot: thread, objectWait: objectWait))
+  }
+
+  /// A Memory object of `bytes` zeroed bytes, named in `process` with
+  /// `rights`. The host is its owner: it keeps the bytes and pins ranges of
+  /// them for port rings.
+  func memory(
+    bytes: Int, in process: UnsafeMutablePointer<ProcessCallState>,
+    rights: UInt64 = TarwinRights.read | TarwinRights.write | TarwinRights.map
+  ) -> (name: UInt64, bytes: UnsafeMutableRawBufferPointer) {
+    let header = slab(ObjectHeader.self, 1)
+    header.initializeElement(
+      at: 0,
+      to: ObjectHeader(
+        source: koids.pointee, ownerJob: process.pointee.job, kind: TarwinKind.memory,
+        maximumRights: TarwinRights.defaultCreated | TarwinRights.map)!)
+    let pages = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+    pages.initializeMemory(as: UInt8.self, repeating: 0)
+    storage.append(pages.baseAddress!)
+    record { $0.memories[header[0].koid] = pages }
+    var calls = context(process, thread: 0)
+    let name = calls.withWriter { table, lifecycle -> UInt64 in
+      guard case .installed(let name) = table.install(UnsafePointer(header.baseAddress!), rights: rights)
+      else { return 0 }
+      if header[0].release() == .destroy { lifecycle.retire(UnsafePointer(header.baseAddress!)) }
+      return name
+    }
+    return (name, pages)
+  }
+
+  /// Ranges pinned for port rings and not yet returned.
+  var ringPinCount: Int {
+    condition.lock()
+    defer { condition.unlock() }
+    return ringPins.count
+  }
+
+  fileprivate func pinRing(memory koid: UInt64, offset: UInt64, length: UInt64) -> PortRingPin {
+    condition.lock()
+    defer { condition.unlock() }
+    guard let pages = memories[koid] else { return .refused(2) }
+    guard offset <= UInt64(pages.count), length <= UInt64(pages.count) - offset else {
+      return .refused(1)
+    }
+    let range = offset..<offset + length
+    for (_, held) in ringPins where held.memory == koid && held.range.overlaps(range) {
+      return .refused(24)
+    }
+    let pin = nextRingPin
+    nextRingPin += 1
+    ringPins[pin] = (koid, range)
+    return .pinned(
+      UnsafeMutableRawBufferPointer(rebasing: pages[Int(offset)..<Int(offset + length)]), pin: pin)
+  }
+
+  func sawRingCall(process: UInt64, call: UInt64) {
+    record { $0.ringCalls.append((process, call)) }
+  }
+
+  fileprivate func unpinRing(_ pin: UInt64) {
+    condition.lock()
+    if ringPins.removeValue(forKey: pin) == nil { XCTFail("a ring pin was returned twice") }
+    ringUnpins += 1
+    condition.unlock()
   }
 
   private let userLock = NSLock()
@@ -261,6 +332,7 @@ final class Host: @unchecked Sendable {
   }
 
   struct Machine: PortCallMachine {
+    typealias RingBackend = TarwinIPCKernelTests.RingBackend
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
@@ -319,6 +391,15 @@ final class Host: @unchecked Sendable {
     func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {
       host.record { $0.disarmedOperations += 1 }
     }
+    func pinPortRing(memory: UnsafePointer<ObjectHeader>, offset: UInt64, length: UInt64)
+      -> PortRingPin
+    {
+      host.pinRing(memory: memory.pointee.koid, offset: offset, length: length)
+    }
+    func unpinPortRing(_ pin: UInt64) { host.unpinRing(pin) }
+    func ringBackend(_ notifications: KernelPortNotifications<Machine>) -> RingBackend {
+      RingBackend(host: host, notifications: notifications)
+    }
     // The task half of the machine. No channel test kills, stops or exits
     // anything, so reaching one of these is a failure of the test itself.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {
@@ -351,6 +432,55 @@ final class Host: @unchecked Sendable {
       XCTFail("a channel call changed a thread's scheduling")
       return .unsupported
     }
+  }
+}
+
+/// The owners of the operations a ring carries, as far as these tests go:
+/// one asynchronous call that finishes at once with the sum of its first two
+/// operands. Every other operation is refused the way an owner that does
+/// not carry it refuses.
+struct RingBackend: PortRingBackend, PortNotifications {
+  static let sumCall: UInt64 = 0x51
+  static let kind: UInt32 = 9
+  let host: Host
+  var notifications: KernelPortNotifications<Host.Machine>
+
+  mutating func waitSignal(
+    process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode,
+    key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> SignalRingArmResult { SignalRingArmResult(status: .invalidHandle, wake: 0) }
+  mutating func setTimer(
+    process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64,
+    wake: Bool, key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> TimerArmResult { .invalidHandle }
+  mutating func writeChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission,
+    key: UInt64, table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func readChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission,
+    key: UInt64, table: inout HandleTable, at now: UInt64
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func callChannel(
+    process: UInt64, object: UInt64, parameterBlock: UInt64, deadline: UInt64,
+    key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome { .failure(2) }
+  mutating func submitCall(
+    process: UInt64, call: PortCallSubmission, table: inout HandleTable,
+    at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> RingCallOutcome {
+    host.sawRingCall(process: process, call: call.call)
+    guard call.call == Self.sumCall else { return .unsupported(call.call) }
+    return RingCallOutcome(
+      kind: Self.kind, outcome: .success(result0: call.operand0 &+ call.operand1))
+  }
+  mutating func portEvent(_ event: PortQueueEvent) { notifications.portEvent(event) }
+  mutating func wakeOne(port: UInt64) { notifications.wakeOne(port: port) }
+  mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
+    notifications.scheduleCancel(port: port, source: source, operation: operation)
   }
 }
 

@@ -683,6 +683,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `:267`) and the ring's work hands it to
   `PortRingAsyncCallBackend.submitCall`
   (`tarwin-ipc/Sources/TarwinIPCObservers/RingExecution.swift:76`).
+  In the native kernel a ring-backed port is created by
+  `KernelPortContext.createRingPort` and entered through the context's
+  `PortEnterCaller` conformance
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelPortContext.swift`,
+  IP-060); the range is pinned through `PortCallMachine.pinPortRing` for
+  the port's whole life and returned by `KernelPortSpace.settle`
+  (`tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/PortRingTests.swift`,
+  `PortRingBenchmarkTests.swift`).
+  **Gap (§10.5 rule 1, "in a Memory object shared between the process and
+  the kernel"):** no kernel composition conforms to `PortCallMachine` yet,
+  so `pinPortRing` has no implementation over `tarwin-mm`'s Memory objects
+  outside the test host, and the dedicated polling CPU's pass
+  (`RingPolling.swift`) is not driven from the native port space.
   **Gap (§10.5 rule 2, "LibTessera writes operations (I/O, timers, waits,
   channel operations) to the submission ring"):** nothing conforms to
   `PortRingAsyncCallBackend` or `PortRingBackend` outside

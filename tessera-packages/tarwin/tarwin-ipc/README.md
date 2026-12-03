@@ -85,17 +85,28 @@ read epoch. `PortCalls` and `PortWaitCalls` compose over the context, with
 cancelled when the name it waits through is closed, and each completion
 wakes one sleeper, the longest waiting. The kernel's machine conforms to
 `PortCallMachine`, which is how the owners of the operations that complete
-on ports are reached. Ring-backed ports are not created through this
-context yet.
+on ports are reached.
+
+A port with rings (`Port.create` with a ring descriptor) is created through
+the same context, and `PortEnterCalls` composes over it for `Port.enter`.
+The machine supplies what other packages own: `pinPortRing` and
+`unpinPortRing` (the Memory object owner commits, pins and maps the range
+for the port's whole life) and `ringBackend` (the operations a submission
+ring carries). The pin is returned when the port is destroyed, never
+before, so nothing reaches a ring whose memory was released.
 
 ```sh
 cd kernel
 nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.PortSpaceTests'
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.PortRingTests'
 ```
 
 `PortSpaceBenchmarkTests` measures a port's whole life (create, post, wait,
 close) and a post and wait on a standing port with 16 and with 16,384 other
 ports open, and fails when the second costs more.
+`PortRingBenchmarkTests` does the same for one operation through a port's
+rings (submit, `Port.enter`, read the completion) and for creating and
+closing a ring-backed port.
 
 ## Checking a change
 

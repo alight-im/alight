@@ -288,6 +288,10 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
   }
 }
 
+/// A backend that is a value of pointers into pinned kernel state (the native
+/// kernel's, made anew for each call) can be copied, and so can its work.
+extension CorePortRingWork: Copyable where Backend: Copyable {}
+
 /// Production adapter for the object-owned half of namespace-zero ring
 /// execution. It wires the central signal registry and timer table into the
 /// interpreter while delegating channel operations and scheduler/provider

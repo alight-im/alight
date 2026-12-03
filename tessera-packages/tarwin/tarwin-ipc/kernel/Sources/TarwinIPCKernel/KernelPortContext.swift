@@ -12,11 +12,50 @@ import TarwinSyscall
 @_semantics("tarwin.context.any")
 private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 1)) }
 
+/// What the Memory object owner answers when asked to pin a port's rings.
+@safe
+public enum PortRingPin {
+  /// The range is committed, pinned and mapped in the kernel at these bytes
+  /// (exactly the length asked for, at a 64-byte boundary) until
+  /// `unpinPortRing` is given `pin`.
+  case pinned(UnsafeMutableRawBufferPointer, pin: UInt64)
+  /// The range cannot back rings; the status code `Port.create` fails with.
+  case refused(UInt32)
+}
+
 /// What the port calls need from the kernel besides the call machine: the
-/// owners of the operations that complete on ports. Each hook runs under the
-/// port's lock, so it only queues what the owner does about it and never
-/// reenters a port.
+/// owners of the operations that complete on ports, the owner of Memory
+/// objects, and the backends of the operations a submission ring carries.
+/// The event and cancellation hooks run under the port's lock, so each only
+/// queues what the owner does about it and never reenters a port.
 public protocol PortCallMachine: CallMachine {
+  /// The operations a submission ring carries (Tarwin §10.5 rule 2): signal
+  /// waits, timers, channel operations and the asynchronous calls of the
+  /// other kernel packages. A value is made for one turn of one port.
+  associatedtype RingBackend: PortRingBackend & PortNotifications
+
+  /// Pin `length` bytes at the page-aligned `offset` of a Memory object for
+  /// a port's rings (Tarwin §10.5 rule 1): commit the pages, keep them
+  /// resident and unmovable, and map them in the kernel. The caller resolved
+  /// `memory` from a handle with Read and Write and holds a reference for
+  /// this call only, so the pin is what keeps the pages alive afterwards,
+  /// through a resize and after every handle is closed. A range that lies
+  /// outside the object, or that is already pinned for a port, is refused.
+  /// No lock of the call layer is held; this may sleep.
+  func pinPortRing(memory: UnsafePointer<ObjectHeader>, offset: UInt64, length: UInt64)
+    -> PortRingPin
+  /// Release a pin `pinPortRing` returned. The port that used it is gone or
+  /// was never published, so nothing of the kernel reads the range again.
+  /// No lock of the call layer is held; it does not sleep (it may run from
+  /// the timer tick).
+  @_semantics("tarwin.context.any") func unpinPortRing(_ pin: UInt64)
+  /// The backend one turn of a port's rings runs its operations through.
+  /// `notifications` is that port's; the backend forwards its
+  /// `PortNotifications` half to it. The turn holds the caller's
+  /// handle-table lock and the port's lock, so the backend defers whatever
+  /// can block (`PortRingChannelBackend`).
+  @_semantics("tarwin.context.any")
+  func ringBackend(_ notifications: KernelPortNotifications<Self>) -> RingBackend
   /// Ring and rearm traffic of a port (every `PortQueueEvent` but
   /// `readiness`, which the port context delivers itself).
   @_semantics("tarwin.context.any") func portEvent(_ event: PortQueueEvent)
@@ -85,6 +124,7 @@ public struct KernelPortNotifications<M: PortCallMachine>: PortNotifications {
 ///
 ///     PortCalls(context: ports)
 ///     PortWaitCalls(space: ports, memory: ..., scheduler: ports.waiter())
+///     PortEnterCalls(context: ports)
 ///
 /// The kernel's `CallMachine` routes a port to the space: `destroy` to
 /// `KernelPortSpace.destroy` and `lastHandleClosed` to
@@ -131,7 +171,48 @@ public struct KernelPortContext<M: PortCallMachine> {
       notify: { header in
         var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
         unsafe work.portEvent(.readiness(header.pointee.koid, header.pointee.signals))
-      })
+      },
+      unpin: { machine.unpinPortRing($0) })
+  }
+
+  /// Take a port from the pool for the caller's job, giving an empty pool
+  /// the chance to take back the ports already closed.
+  // Invariant: `ports` and the process state are the pinned storage the
+  // initializers were promised.
+  @_semantics("tarwin.context.any")
+  private func take(ringPin: UInt64?) -> Int? {
+    let ports = unsafe self.ports
+    settle()
+    if let slot = unsafe ports.pointee.create(ownerJob: calls.process.pointee.job, ringPin: ringPin)
+    {
+      return slot
+    }
+    // The pool may only be waiting for readers to leave: one call starts
+    // a grace period, the next ends it.
+    unsafe ports.pointee.reclaim()
+    unsafe ports.pointee.reclaim()
+    return unsafe ports.pointee.create(ownerJob: calls.process.pointee.job, ringPin: ringPin)
+  }
+
+  /// Run `body` on a fresh port under the table lock and the port's, then
+  /// end the creator's reference: a port `body` installed lives on through
+  /// its handle, any other is destroyed (and its ring pin returned by the
+  /// settling that follows).
+  // Invariant: `slot` came from `take`, so it is the caller's alone until
+  // its handle is installed.
+  private mutating func commit(
+    _ slot: Int, _ body: (inout PortObject, inout HandleTable) -> CallResult
+  ) -> CallResult {
+    let ports = unsafe self.ports
+    let header = unsafe ports.pointee.header(of: slot)
+    let result = calls.withWriter { table, lifecycle in
+      let result =
+        unsafe ports.pointee.withPort(header) { port in body(&port, &table) } ?? failure(23)
+      unsafe ports.pointee.publish(slot, retire: { unsafe lifecycle.retire($0) })
+      return result
+    }
+    settle()
+    return result
   }
 }
 
@@ -156,26 +237,65 @@ extension KernelPortContext: PortNamespace {
   public mutating func withNewPort(
     _ body: (inout PortObject, inout HandleTable) -> CallResult
   ) -> CallResult {
-    let ports = unsafe self.ports
-    settle()
-    var made = unsafe ports.pointee.create(ownerJob: calls.process.pointee.job)
-    if made == nil {
-      // The pool may only be waiting for readers to leave: one call starts
-      // a grace period, the next ends it.
-      unsafe ports.pointee.reclaim()
-      unsafe ports.pointee.reclaim()
-      unsafe made = ports.pointee.create(ownerJob: calls.process.pointee.job)
+    guard let slot = take(ringPin: nil) else { return failure(30) }
+    return commit(slot, body)
+  }
+
+  /// Port.create with rings (Tarwin §10.5 rule 1). The Memory handle is
+  /// resolved in the caller's table, its type before its rights (§9.3.2),
+  /// and needs Read and Write: the kernel reads submissions from the range
+  /// and writes completions to it. The range is pinned before any lock is
+  /// taken; the ring header is then written and the port's handle installed
+  /// under the table lock and the port's. The pin belongs to the port from
+  /// the moment it has a slot, and is returned when the port is destroyed,
+  /// which is also what undoes a creation that failed after that point.
+  // Invariant: The header given to the machine is the pinned one of the
+  // lookup, alive for the body. The bytes a pin names stay mapped until the
+  // pin is returned, which the port space does only after shutting the port.
+  public mutating func createRingPort(_ request: PortRingCreate) -> CallResult {
+    var lookup = calls
+    let typed = unsafe lookup.withObject(named: request.memory, need: 0) {
+      unsafe $0.pointee.kind == TarwinKind.memory
     }
-    guard let slot = made else { return failure(30) }
-    let header = unsafe ports.pointee.header(of: slot)
-    let result = calls.withWriter { table, lifecycle in
-      let result =
-        unsafe ports.pointee.withPort(header) { port in body(&port, &table) } ?? failure(23)
-      unsafe ports.pointee.publish(slot, retire: { unsafe lifecycle.retire($0) })
-      return result
+    switch typed {
+    case .invalidHandle: return failure(2)
+    case .wrongType, .value(false): return failure(3)
+    case .accessDenied: return failure(4)
+    case .value(true): break
     }
-    settle()
-    return result
+    let machine = calls.machine
+    let process = unsafe calls.process.pointee.koid
+    let made = unsafe lookup.withObject(
+      named: request.memory, need: TarwinRights.read | TarwinRights.write
+    ) { memory -> CallResult in
+      // The name may have been closed and reused between the two lookups.
+      guard unsafe memory.pointee.kind == TarwinKind.memory else { return failure(3) }
+      let bytes: UnsafeMutableRawBufferPointer
+      let pin: UInt64
+      switch unsafe machine.pinPortRing(
+        memory: memory, offset: request.offset, length: request.length)
+      {
+      case .refused(let code): return failure(code)
+      case .pinned(let mapped, let token):
+        unsafe bytes = mapped
+        pin = token
+      }
+      guard UInt64(bytes.count) == request.length, let slot = take(ringPin: pin) else {
+        machine.unpinPortRing(pin)
+        return failure(30)
+      }
+      return commit(slot) { port, table in
+        unsafe port.publishWithFreshRing(
+          process: process, memory: bytes, count: request.count, stride: request.stride,
+          in: &table)
+      }
+    }
+    switch made {
+    case .invalidHandle: return failure(2)
+    case .wrongType: return failure(3)
+    case .accessDenied: return failure(4)
+    case .value(let result): return result
+    }
   }
 
   /// Resolve `name` to one of the space's ports and run `body` on it,
@@ -210,6 +330,56 @@ extension KernelPortContext: PortNamespace {
     }
     settle()
     return result
+  }
+}
+
+extension KernelPortContext: PortEnterCaller {
+  public typealias Work = CorePortRingWork<M.RingBackend>
+  public typealias Scheduler = KernelPortWaiter<M>
+
+  /// Port.enter (Tarwin §10.5 rule 2): resolve `name` to one of the space's
+  /// ports and run one turn of its rings under the caller's table lock and
+  /// the port's. The operations the turn consumes go to the machine's ring
+  /// backend, which resolves their handles in the same locked table.
+  // Invariant: `ports`, the object space and the process state are the
+  // pinned storage the initializers were promised. The header comes from a
+  // name the locked table holds, so it stays referenced for the whole use.
+  public mutating func withPort(
+    named name: UInt64,
+    _ body: (
+      inout PortObject, inout HandleTable, UInt64, inout Work, inout Scheduler, UInt64
+    ) -> PortEnterOutcome<KernelPortWaitTicket>
+  ) -> PortEnterOutcome<KernelPortWaitTicket> {
+    let ports = unsafe self.ports
+    let objects = unsafe calls.space
+    let machine = calls.machine
+    let process = unsafe calls.process.pointee.koid
+    var scheduler = waiter()
+    let result = calls.withWriter { table, lifecycle -> PortEnterOutcome<KernelPortWaitTicket> in
+      let header: UnsafePointer<ObjectHeader>
+      switch table.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: 0) {
+      case .invalidHandle: return .completed(failure(2))
+      case .wrongType: return .completed(failure(3))
+      case .accessDenied: return .completed(failure(4))
+      case .found(let grant):
+        unsafe header = grant.header
+        // The table's own reference stays under its lock.
+        unsafe grant.drop { unsafe lifecycle.retire($0) }
+      }
+      var work = unsafe CorePortRingWork(
+        backend: machine.ringBackend(
+          KernelPortNotifications(objects: objects, machine: machine, header: header)))
+      return unsafe ports.pointee.withPort(header) { port in
+        body(&port, &table, process, &work, &scheduler, machine.monotonic())
+      } ?? .completed(failure(3))
+    }
+    settle()
+    return result
+  }
+
+  public mutating func park(_ ticket: KernelPortWaitTicket) -> PortWaitEnd {
+    var scheduler = waiter()
+    return scheduler.parkWaiter(ticket)
   }
 }
 
