@@ -19,3 +19,5 @@ rv64	tarboot-uefi	-	firmware-start	kernel-composition-unbuildable
 aarch64	secure-uefi	kernel-bootstrap	kernel-core	kernel-composition-partial,kernel-stopped-at-memory-stage
 x64	secure-uefi	-	firmware-start	kernel-composition-unbuildable
 rv64	secure-uefi	-	firmware-start	kernel-composition-unbuildable
+aarch64	preempt-probe	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial
+aarch64	panic-probe	kernel-bootstrap	kernel-core	chain-ends,kernel-composition-partial

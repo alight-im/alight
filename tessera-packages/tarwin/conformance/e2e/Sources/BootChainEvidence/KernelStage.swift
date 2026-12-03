@@ -15,6 +15,9 @@ public enum KernelStage: Equatable, Sendable {
   /// The boot processor has its clock, local timer and run queue; the
   /// bootstrap continues on a kernel thread the run queue chose.
   case scheduled
+  /// Preemption-probe composition only: two kernel threads that never yield
+  /// have each been preempted by the timer, repeatedly.
+  case preempted
   /// A stage number this harness does not know.
   case other(UInt8)
 
@@ -34,6 +37,7 @@ public enum KernelStage: Equatable, Sendable {
     case 3: self = .established
     case 4: self = .memory
     case 5: self = .scheduled
+    case 6: self = .preempted
     case let number: self = .other(number)
     }
   }
@@ -81,7 +85,7 @@ public enum KernelStage: Equatable, Sendable {
       return ChainResult(
         reached: .kernelBootstrap, boundary: .kernelCore,
         reasons: reasons + [.kernelStoppedAtMemoryStage])
-    case .scheduled:
+    case .scheduled, .preempted:
       // After its scheduler stage the bootstrap thread sleeps: the
       // composition starts no boot-critical driver, kernel heap, secondary
       // processor or early process, so section 6.1's kernel step is not
@@ -91,6 +95,65 @@ public enum KernelStage: Equatable, Sendable {
         reasons: reasons + [.chainEnds])
     }
   }
+}
+
+/// A conformance variant of the composed kernel
+/// (`tessera/build/tarwin-kernel/build-kernel.sh`), entered the way the
+/// composition itself is.
+public enum KernelProbe: String, CaseIterable, Sendable {
+  /// Two kernel threads that never yield, each waiting to see the other make
+  /// progress (sections 12.9 and 17): the kernel publishes the `preempted`
+  /// stage once the timer has taken the processor from each, repeatedly.
+  case preempt
+  /// One kernel-mode fault after the bootstrap (sections 30.1 and 28.4): the
+  /// kernel panics, writes the panic record and resets through firmware, and
+  /// the boot after the reset publishes the cause it found in the record.
+  case panic
+}
+
+/// The first eight bytes of a section 35 panic code, `TARWIN-P`, as the
+/// little-endian word the kernel publishes beside its stage after a boot
+/// that found a panic record.
+public let panicCodePrefix: UInt64 = 0x502d_4e49_5752_4154
+
+/// A probe variant of the composed kernel, staged and entered directly.
+/// `previousPanic` is the word the kernel published for the panic record it
+/// found at boot (zero when it found none, nil when it could not be read).
+/// A probe that did what it is built to do stops where the composition does:
+/// it shows more of the kernel working, not more of the chain.
+public func kernelProbeResult(
+  build: BuildOutcome, probe: KernelProbe, stage: KernelStage?, previousPanic: UInt64?,
+  exceptions: Int
+) -> ChainResult {
+  if let refusal = build.refusal { return refusal }
+  // The panic probe's fault is an exception it is built to take.
+  let counted = probe == .panic ? 0 : exceptions
+  guard let stage else {
+    return stagedKernelResult(build: build, stage: nil, exceptions: counted)
+  }
+  var result = stage.result(exceptions: counted, partial: build.partial)
+  guard result.reached == .kernelBootstrap, result.reasons.contains(.chainEnds) else {
+    return result
+  }
+  let missing: BoundaryReason?
+  switch probe {
+  case .preempt:
+    missing = stage == .preempted ? nil : .preemptionUnobserved
+  case .panic:
+    if exceptions == 0 {
+      missing = .probeFaultNotTaken
+    } else if previousPanic != panicCodePrefix {
+      missing = .panicRecordUnrecovered
+    } else {
+      missing = nil
+    }
+  }
+  if let missing {
+    result = ChainResult(
+      reached: result.reached, boundary: result.boundary,
+      reasons: result.reasons.filter { $0 != .chainEnds } + [missing])
+  }
+  return result
 }
 
 /// How building the pieces of a boot ended, before anything ran.

@@ -361,3 +361,59 @@ private let healthy = [
     #expect(faulted.reasons != stopped.reasons)
   }
 }
+
+@Suite struct KernelProbeTests {
+  private func probe(
+    _ probe: KernelProbe, _ stage: KernelStage?, panic: UInt64? = 0, exceptions: Int = 0,
+    build: BuildOutcome = .complete
+  ) -> ChainResult {
+    kernelProbeResult(
+      build: build, probe: probe, stage: stage, previousPanic: panic, exceptions: exceptions)
+  }
+
+  @Test func aProbeThatPassedStopsWhereTheCompositionDoes() {
+    let composition = stagedKernelResult(build: .complete, stage: .scheduled, exceptions: 0)
+    #expect(probe(.preempt, KernelStage(word: KernelStage.mark | 6)) == composition)
+    #expect(probe(.panic, .scheduled, panic: panicCodePrefix, exceptions: 3) == composition)
+  }
+
+  @Test func preemptionIsCreditedOnlyWhenTheKernelPublishedIt() {
+    let passed = probe(.preempt, .preempted)
+    let idle = probe(.preempt, .scheduled)
+    #expect(idle.boundary == passed.boundary)
+    #expect(idle.reasons != passed.reasons)
+    // A fault on the way is still a fault.
+    #expect(probe(.preempt, .preempted, exceptions: 1).reasons != passed.reasons)
+    // A probe that stopped before its scheduler is the composition's stop.
+    #expect(probe(.preempt, .memory) == stagedKernelResult(build: .complete, stage: .memory, exceptions: 0))
+    #expect(probe(.preempt, nil) == stagedKernelResult(build: .complete, stage: nil, exceptions: 0))
+  }
+
+  @Test func aPanicIsCreditedOnlyWithItsFaultAndItsRecord() {
+    let passed = probe(.panic, .scheduled, panic: panicCodePrefix, exceptions: 1)
+    let noFault = probe(.panic, .scheduled, panic: panicCodePrefix, exceptions: 0)
+    let noRecord = probe(.panic, .scheduled, panic: 0, exceptions: 1)
+    let unreadable = probe(.panic, .scheduled, panic: nil, exceptions: 1)
+    let otherWord = probe(.panic, .scheduled, panic: panicCodePrefix + 1, exceptions: 1)
+    for failed in [noFault, noRecord, unreadable, otherWord] {
+      #expect(failed.boundary == passed.boundary)
+      #expect(failed.reasons != passed.reasons)
+    }
+    #expect(noFault.reasons != noRecord.reasons)
+    #expect(noRecord == unreadable)
+    #expect(noRecord == otherWord)
+    // The fault it is built to take does not count against an earlier stop.
+    #expect(
+      probe(.panic, .virtual, exceptions: 4)
+        == stagedKernelResult(build: .complete, stage: .virtual, exceptions: 0))
+  }
+
+  @Test func aProbeThatDoesNotBuildBootsNothing() {
+    for kind in KernelProbe.allCases {
+      let unbuilt = probe(kind, .preempted, panic: panicCodePrefix, exceptions: 1, build: .kernelUnbuildable)
+      #expect(unbuilt == stagedKernelResult(build: .kernelUnbuildable, stage: nil, exceptions: 0))
+      let partial = probe(kind, kind == .preempt ? .preempted : .scheduled, panic: panicCodePrefix, exceptions: kind == .panic ? 1 : 0, build: .partialKernel)
+      #expect(partial == stagedKernelResult(build: .partialKernel, stage: .scheduled, exceptions: 0))
+    }
+  }
+}

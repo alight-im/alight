@@ -178,7 +178,8 @@ for arch in "$@"; do
             target=riscv64-none-none-eabi
             archflags="-Xcc -mcmodel=medany"
             asmflags="-march=rv64gc -mabi=lp64 -mno-relax"
-            archmodules="" ;;
+            # As on aarch64, for the doorbell case's kernel and client.
+            archmodules="tarwin-arch-rv64/Sources/TarwinArchRv64" ;;
         *) echo "build.sh: unknown architecture $arch" >&2; exit 2 ;;
     esac
     dir="$work/$arch"

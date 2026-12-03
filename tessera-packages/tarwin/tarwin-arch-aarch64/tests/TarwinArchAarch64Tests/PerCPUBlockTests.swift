@@ -31,6 +31,10 @@ private func assemblyLayout() throws -> [String: Int] {
     ("TARWIN_PERCPU_SPECULATION", \.speculation, ArmPerCPUExceptionLayout.speculation),
     ("TARWIN_PERCPU_THREAD_WORK", \.threadWork, ArmPerCPUExceptionLayout.threadWork),
     ("TARWIN_PERCPU_THREAD_STACK_TOP", \.threadStackTop, ArmPerCPUExceptionLayout.threadStackTop),
+    (
+      "TARWIN_PERCPU_EXCEPTION_GCS", \.exceptionShadowStack,
+      ArmPerCPUExceptionLayout.exceptionShadowStack
+    ),
   ]
   for (name, field, swiftOffset) in fields {
     let stored = MemoryLayout<ArmPerCPUControl>.offset(of: field)

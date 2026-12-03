@@ -285,6 +285,21 @@ public func armKernelPage(
     | armKernelLeafPermissions(access, layout: layout)
 }
 
+/// A kernel-half page of a kernel shadow stack (Tarwin §8.3, FEAT_GCS):
+/// PIIndex 9, {UXN, AP[1]}, which `ArmPermissionLayout.pir` gives the guarded
+/// control-stack permission at EL2 and `pire0` gives nothing at EL0. Calls
+/// and returns read and write it, an ordinary load reads it and an ordinary
+/// store faults. Zero refuses: the encoding exists only under the guarded
+/// layout (the same bits under the direct layout would be a page EL0 can
+/// write), and the frame is aligned, nonzero and below the format's limit.
+@_semantics("tarwin.context.any")
+public func armKernelShadowStackPage(
+  _ pa: UInt64, layout: ArmPermissionLayout, format: ArmDescriptorFormat = .bits48
+) -> UInt64 {
+  if layout != .guarded || pa == 0 || pa & 0x3fff != 0 || pa >= format.physicalLimit { return 0 }
+  return format.addressBits(pa, shareability: 3) | 3 | 0x400 | (1 << 54) | (1 << 6)
+}
+
 /// The 32 MiB level-two block form of `armKernelPage`: the same fields with
 /// the block descriptor type. With `.data` under the direct layout it is
 /// `armKernelDirectMapBlock32MiB`.

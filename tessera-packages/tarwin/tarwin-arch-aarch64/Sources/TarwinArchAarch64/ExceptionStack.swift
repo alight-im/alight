@@ -111,6 +111,7 @@ public struct ArmPerCPUExceptionStack: Sendable {
     unsafe words[ArmPerCPUExceptionLayout.speculation / 8] = speculation.rawValue
     unsafe words[ArmPerCPUExceptionLayout.threadWork / 8] = 0
     unsafe words[ArmPerCPUExceptionLayout.threadStackTop / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.exceptionShadowStack / 8] = 0
     return true
   }
 

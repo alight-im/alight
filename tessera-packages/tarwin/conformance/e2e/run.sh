@@ -13,6 +13,10 @@
 #   (`build-guest.sh`), which runs tarboot's firmware interface and reports
 #   each step. x64 also boots QEMU's Secure Boot capable firmware build with
 #   no keys enrolled (configuration `secure-capable`).
+# - Configurations `staged-kernel`, `preempt-probe` and `panic-probe`: the
+#   kernel the tree composes (`compose-kernel.sh`) and its two conformance
+#   variants, entered directly as tarboot hands a kernel over. `soc-chain`,
+#   `tarboot-uefi` and `secure-uefi` boot the composed kernel through tarboot.
 # - Configuration `signed-w0`: the same boot set goes through tarboot's
 #   kernel-entering diagnostic image (`tarboot/tests/FirmwareProbe`), which
 #   authenticates it in the guest, enters the kernel and compares the
@@ -214,17 +218,17 @@ compose() {
 # with the composition's own check; the stage the kernel published and the
 # exceptions it took are that check's observations.
 staged_kernel() {
-    local arch=$1 stager line stage=none exceptions=0
-    if [[ $composition == kernel-unbuildable ]]; then
-        verdict staged-kernel "$arch" staged-kernel "$composition" none 0 \
-            "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
-        return
-    fi
+    local arch=$1 line stage=none exceptions=0
     run swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
         --scratch-path "$tools/tarwin-image" --product tarwin-image-stage >"$work/stage-build.log" 2>&1 \
         || { cat "$work/stage-build.log" >&2; exit 2; }
     stager=$(run swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
         --scratch-path "$tools/tarwin-image" --show-bin-path)/tarwin-image-stage
+    if [[ $composition == kernel-unbuildable ]]; then
+        verdict staged-kernel "$arch" staged-kernel "$composition" none 0 \
+            "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
+        return
+    fi
     echo "$arch staged-kernel: entering the composed kernel under $("$(command -v "qemu-system-$system")" --version | head -n 1)"
     PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
         run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" \
@@ -238,6 +242,40 @@ staged_kernel() {
         cat "$work/$arch-staged-kernel.log" >&2
     fi
     verdict staged-kernel "$arch" staged-kernel "$composition" "$stage" "$exceptions" \
+        "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
+}
+
+# Enter a conformance variant of the composed kernel the same way: the
+# preemption probe (configuration `preempt-probe`: two threads that never
+# yield, sections 12.9 and 17) or the fault probe (`panic-probe`: one kernel
+# fault, the panic record, the reset through firmware and the boot after it,
+# sections 30.1 and 28.4). The variant is the same kernel packages around
+# another composition, composed here; the verdict on what the kernel
+# published is the evaluator's.
+kernel_probe() {  # <architecture> <preempt|panic>
+    local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable exceptions=0
+    [[ $probe == panic ]] && variant=probe
+    echo "$arch $configuration: composing the kernel's $probe probe"
+    built=$(bash "$here/compose-kernel.sh" "$arch" "$tools/kernel" "$tools" "$variant" 2>"$work/$arch-$configuration-compose.log") \
+        || { cat "$work/$arch-$configuration-compose.log" >&2; exit 2; }
+    if [[ $built == kernel-unbuildable ]]; then
+        grep -a 'build-kernel:\|^ld.lld: error\|rror:' "$tools/kernel/compose-$arch-$variant.log" \
+            | grep -av '^ *[0-9]* *|' | tail -n 6 || true
+    else
+        echo "$arch $configuration: entering it under $("$(command -v "qemu-system-$system")" --version | head -n 1)"
+        PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
+            run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" - "$mode" \
+            >"$work/$arch-$configuration.log" 2>&1 || true
+        line=$(grep -a '^stage word ' "$work/$arch-$configuration.log" | tail -n 1 || true)
+        if [[ $line =~ exceptions\ ([0-9]+) ]]; then
+            exceptions=${BASH_REMATCH[1]}
+            [[ $line =~ =\ ([0-9a-f]+), ]] && stage=${BASH_REMATCH[1]}
+            [[ $line =~ previous\ panic\ ([0-9a-f]+), ]] && previous=${BASH_REMATCH[1]}
+        else
+            cat "$work/$arch-$configuration.log" >&2
+        fi
+    fi
+    verdict kernel-probe "$arch" "$configuration" "$built" "$probe" "$stage" "$previous" "$exceptions" \
         "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
 }
 
@@ -482,6 +520,8 @@ for arch in "${architectures[@]}"; do
             else kernel_entry aarch64 kernel-image-unbuildable; fi
             compose aarch64
             staged_kernel aarch64
+            kernel_probe aarch64 preempt
+            kernel_probe aarch64 panic
             if kernel_boot_set aarch64 soc-chain tarboot-uefi secure-uefi; then
                 soc_chain aarch64
                 tarboot_uefi aarch64 tarboot-uefi
@@ -497,6 +537,8 @@ for arch in "${architectures[@]}"; do
             else kernel_entry x64 kernel-image-unbuildable; fi
             compose x64
             staged_kernel x64
+            kernel_probe x64 preempt
+            kernel_probe x64 panic
             # tarboot has no raw payload for x64 (section 6.2's SoC chain is
             # aarch64 and rv64); its UEFI application is the x64 chain.
             if kernel_boot_set x64 tarboot-uefi secure-uefi; then
@@ -509,6 +551,8 @@ for arch in "${architectures[@]}"; do
             boot rv64 stock edk2-riscv-code.fd edk2-riscv-vars.fd -machine virt -device ramfb
             compose rv64
             staged_kernel rv64
+            kernel_probe rv64 preempt
+            kernel_probe rv64 panic
             if kernel_boot_set rv64 soc-chain tarboot-uefi secure-uefi; then
                 soc_chain rv64
                 tarboot_uefi rv64 tarboot-uefi

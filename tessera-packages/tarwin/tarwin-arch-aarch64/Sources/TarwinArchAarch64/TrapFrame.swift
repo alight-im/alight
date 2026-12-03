@@ -91,6 +91,13 @@ public struct ArmTrapFrame: ~Copyable {
   @_semantics("tarwin.context.any")
   public var userGCSPointer: UInt64 { loadWord(ArmTrapLayout.userGCSPointer) }
 
+  /// The GCSPR_EL2 this frame interrupted: the thread's kernel shadow stack,
+  /// or the exception shadow stack for a nested frame. Zero unless the CPU's
+  /// kernel runs on a guarded control stack. A panic backtrace reads the
+  /// interrupted thread's return addresses from here.
+  @_semantics("tarwin.context.any")
+  public var kernelGCSPointer: UInt64 { loadWord(ArmTrapLayout.kernelGCSPointer) }
+
   /// One 64-bit half of an interrupted q register, in assembly save order.
   @_semantics("tarwin.context.any")
   public func vectorHalf(_ index: Int) -> UInt64? {

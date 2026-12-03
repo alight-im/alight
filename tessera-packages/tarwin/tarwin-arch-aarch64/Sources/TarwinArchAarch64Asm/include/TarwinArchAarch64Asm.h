@@ -43,6 +43,8 @@ void tarwin_aarch64_context_switch(uint64_t save, uint64_t restore);
 void tarwin_aarch64_context_switch_process(uint64_t save, uint64_t restore);
 void tarwin_aarch64_context_switch_gcs(uint64_t save, uint64_t restore);
 void tarwin_aarch64_context_switch_process_gcs(uint64_t save, uint64_t restore);
+/* Zero on refusal; does not return once the guarded control stack is on. */
+uint64_t tarwin_aarch64_gcs_enter(uint64_t threadPointer, uint64_t exceptionPointer, uint64_t continuation, uint64_t argument, uint64_t stackTop);
 uint64_t tarwin_aarch64_install_exception_vectors(uint64_t table);
 void tarwin_aarch64_eret_frame(uint64_t frame, uint64_t kernelStackTop);
 
