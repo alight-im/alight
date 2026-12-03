@@ -73,6 +73,10 @@ for symbol in \
   tarwin_aarch64_guest_run \
   tarwin_aarch64_guest_vectors \
   tarwin_aarch64_cache_clean_poc \
+  tarwin_aarch64_read_ctr \
+  tarwin_aarch64_cache_clean_poc_range \
+  tarwin_aarch64_cache_flush_poc_range \
+  tarwin_aarch64_cache_invalidate_poc_range \
   tarwin_aarch64_instruction_cache_sync \
   tarwin_aarch64_read_id_aa64dfr0 \
   tarwin_aarch64_read_mdscr \
@@ -447,6 +451,28 @@ printf '%s\n' "$gicinit" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*ICC_PMR_EL1
 cacheclean=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_cache_clean_poc>:/,/^$/p')
 printf '%s\n' "$cacheclean" | grep -Eiq 'dc[[:space:]]+cvac,[[:space:]]*x0'
 test "$(printf '%s\n' "$cacheclean" | grep -cE 'dsb[[:space:]]+sy')" -eq 2
+
+# Exact-range data-cache maintenance discovers CTR_EL0 rather than assuming a
+# line size, emits each architectural operation in its own ascending loop and
+# brackets the loop with system barriers.  The common body is internal; the
+# public wrappers remain separate link symbols with landing pads.
+ctrread=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_read_ctr>:/,/^$/p')
+printf '%s\n' "$ctrread" | grep -Eiq 'mrs[[:space:]]+x0,[[:space:]]*ctr_el0'
+for symbol in \
+  tarwin_aarch64_cache_clean_poc_range \
+  tarwin_aarch64_cache_flush_poc_range \
+  tarwin_aarch64_cache_invalidate_poc_range; do
+  body=$(llvm-objdump -d "$out/Entry.o" | sed -n "/<$symbol>:/,/^$/p")
+  printf '%s\n' "$body" | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]bti c'
+  printf '%s\n' "$body" | grep -q '<tarwin_aarch64_cache_range_common>'
+done
+cacherange=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_cache_range_common>:/,/^$/p')
+printf '%s\n' "$cacherange" | grep -Eiq 'mrs[[:space:]]+x3,[[:space:]]*ctr_el0'
+printf '%s\n' "$cacherange" | grep -Eq 'ubfx[[:space:]]+x3,[[:space:]]*x3,[[:space:]]*#16,[[:space:]]*#4'
+printf '%s\n' "$cacherange" | grep -Eiq 'dc[[:space:]]+cvac,[[:space:]]*x5'
+printf '%s\n' "$cacherange" | grep -Eiq 'dc[[:space:]]+civac,[[:space:]]*x5'
+printf '%s\n' "$cacherange" | grep -Eiq 'dc[[:space:]]+ivac,[[:space:]]*x5'
+test "$(printf '%s\n' "$cacherange" | grep -cE 'dsb[[:space:]]+sy')" -eq 2
 
 # Written instructions become executable only through the architecture's
 # data-clean/instruction-invalidate sequence. The primitive reads CTR_EL0
