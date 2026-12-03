@@ -46,11 +46,24 @@ public struct CompressedPage: Equatable {
   public let storedBytes: UInt64
 }
 
+@safe
 private struct SegmentBytes: ByteBuffer {
   let bytes: UnsafeMutableBufferPointer<UInt8>
-  func byteCount() -> UInt64 { UInt64(bytes.count) }
-  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
-  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
+  func byteCount() -> UInt64 { unsafe UInt64(bytes.count) }
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
+  func byteAt(_ offset: UInt64) -> UInt8 { unsafe bytes[Int(offset)] }
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
+  mutating func putByte(_ offset: UInt64, value: UInt8) { unsafe bytes[Int(offset)] = value }
 }
 
 private enum CompressedAgeClass {
@@ -65,12 +78,13 @@ private enum CompressedAgeClass {
 /// blocks without scanning slot or object history. The caller exclusively
 /// owns the pool lock, backing pages and metadata. Frame, tags and codec
 /// scratch must be pinned and disjoint from each other and storage.
+@safe
 public struct CompressedSegment: ~Copyable {
   private let id: UInt64
   private let storage: UnsafeMutableBufferPointer<UInt8>
-  private let slots: UnsafeMutableBufferPointer<CompressedSlot>
-  private let shardStorage: UnsafeMutableBufferPointer<CompressedSegmentShard>?
-  private let shardPositions: UnsafeMutableBufferPointer<Int>?
+  private let slots: RecordTable<CompressedSlot>
+  private let shardStorage: RecordTable<CompressedSegmentShard>?
+  private let shardPositions: RecordTable<Int>?
   private let shardCount: Int
   private let shardBytes: Int
   private let slotsPerShard: Int
@@ -86,19 +100,23 @@ public struct CompressedSegment: ~Copyable {
 
   /// Original one-shard form. It remains the smallest compressed pool: one
   /// wired base page and one caller-owned slot array of at most 64 entries.
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(identity: UInt64, storage: UnsafeMutableBufferPointer<UInt8>,
     slots: UnsafeMutableBufferPointer<CompressedSlot>) {
     guard identity != 0, storage.count == 4096 || storage.count == 16384,
       (1...64).contains(slots.count) else { return nil }
     id = identity
-    self.storage = storage
-    self.slots = slots
+    unsafe self.storage = storage
+    self.slots = unsafe RecordTable(slots)
     shardStorage = nil
     shardPositions = nil
     shardCount = 1
     shardBytes = storage.count
     slotsPerShard = slots.count
-    for i in slots.indices { slots[i] = CompressedSlot() }
+    for i in slots.indices { unsafe slots[i] = CompressedSlot() }
     configureShard(0, storageBase: 0, slotBase: 0, slotCount: slots.count)
   }
 
@@ -107,6 +125,10 @@ public struct CompressedSegment: ~Copyable {
   /// supplies one metadata record per shard, and `shardPositions` supplies the
   /// same number of heap positions. All storage is caller-pinned and fixed for
   /// the life of the pool; initialization is the only linear-time operation.
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(identity: UInt64, storage: UnsafeMutableBufferPointer<UInt8>,
     slots: UnsafeMutableBufferPointer<CompressedSlot>,
     shards: UnsafeMutableBufferPointer<CompressedSegmentShard>,
@@ -119,16 +141,16 @@ public struct CompressedSegment: ~Copyable {
       slots.count == shards.count * 64
     else { return nil }
     id = identity
-    self.storage = storage
-    self.slots = slots
-    shardStorage = shards
-    self.shardPositions = shardPositions
+    unsafe self.storage = storage
+    self.slots = unsafe RecordTable(slots)
+    shardStorage = unsafe RecordTable(shards)
+    self.shardPositions = unsafe RecordTable(shardPositions)
     shardCount = shards.count
     shardBytes = bytesPerShard
     slotsPerShard = 64
-    for i in slots.indices { slots[i] = CompressedSlot() }
+    for i in slots.indices { unsafe slots[i] = CompressedSlot() }
     for shard in 0..<shardCount {
-      shardPositions[shard] = shard
+      unsafe shardPositions[shard] = shard
       configureShard(
         shard, storageBase: shard * bytesPerShard, slotBase: shard * slotsPerShard,
         slotCount: slotsPerShard)
@@ -188,7 +210,7 @@ public struct CompressedSegment: ~Copyable {
   }
 
   private mutating func swapHeapPositions(
-    _ positions: UnsafeMutableBufferPointer<Int>, _ first: Int, _ second: Int
+    _ positions: RecordTable<Int>, _ first: Int, _ second: Int
   ) {
     let firstShard = positions[first]
     let secondShard = positions[second]
@@ -357,6 +379,11 @@ public struct CompressedSegment: ~Copyable {
   /// The source is frozen under its object lock. Do not recycle its frame
   /// before installing the returned reference and draining all translations.
   /// This is the reclaim-path LZ4 form.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func store<S: ByteSource, H: MatchTable>(
     _ frame: S, tagged: Bool, table: inout H
   ) -> CompressedPage? {
@@ -366,8 +393,8 @@ public struct CompressedSegment: ~Copyable {
     let shard = shardPayload(shardIndex)
     // Do not publish a block that costs as much as its resident data page.
     let capacity = min(shardBytes - shard.usedBytes, shardBytes - 1)
-    let tailBase = storage.baseAddress! + shard.storageBase + shard.usedBytes
-    var tail = SegmentBytes(bytes: .init(start: tailBase, count: capacity))
+    let tailBase = unsafe storage.baseAddress! + shard.storageBase + shard.usedBytes
+    var tail = unsafe SegmentBytes(bytes: .init(start: tailBase, count: capacity))
     let result = compressPage(frame, output: &tail, table: &table)
     return finishStore(result, tagged: tagged, codec: .lz4Reclaim, shardIndex: shardIndex)
   }
@@ -375,6 +402,11 @@ public struct CompressedSegment: ~Copyable {
   /// Background-compaction zstd level 1 form. It is selected only when the
   /// resulting frame fits below one resident page; otherwise the caller keeps
   /// the older LZ4 block.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func storeZstd<S: ByteSource, H: MatchTable>(
     _ frame: S, tagged: Bool, table: inout H, workspace: inout ZstdWorkspace
   ) -> CompressedPage? {
@@ -383,8 +415,8 @@ public struct CompressedSegment: ~Copyable {
     else { return nil }
     let shard = shardPayload(shardIndex)
     let capacity = min(shardBytes - shard.usedBytes, shardBytes - 1)
-    let tailBase = storage.baseAddress! + shard.storageBase + shard.usedBytes
-    var tail = SegmentBytes(bytes: .init(start: tailBase, count: capacity))
+    let tailBase = unsafe storage.baseAddress! + shard.storageBase + shard.usedBytes
+    var tail = unsafe SegmentBytes(bytes: .init(start: tailBase, count: capacity))
     let result = zstdLevel1Compress(
       frame, output: &tail, table: &table, workspace: &workspace)
     return finishStore(result, tagged: tagged, codec: .zstdLevel1Background, shardIndex: shardIndex)
@@ -402,11 +434,14 @@ public struct CompressedSegment: ~Copyable {
   /// Copy the immutable compressed frame bytes out of the segment, for swap
   /// write-out. The block stays owned by its referencers; compaction may move
   /// the bytes later, so callers copy them before dropping the object lock.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public func copyStoredBytes(_ ref: CompressedPage, into output: UnsafeMutableBufferPointer<UInt8>)
-    -> Bool
-  {
+    -> Bool {
     guard let s = slot(ref), s.references != 0, output.count == s.size else { return false }
-    for i in 0..<s.size { output[i] = storage[s.offset + i] }
+    for i in 0..<s.size { unsafe output[i] = storage[s.offset + i] }
     return true
   }
 
@@ -452,13 +487,18 @@ public struct CompressedSegment: ~Copyable {
   /// records use; pool maintenance passes `recordsAccess: false` because
   /// copying bytes between compressed representations must not change the
   /// page's long-unused evidence.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private mutating func restore<D: ByteBuffer>(
     _ ref: CompressedPage, into frame: inout D, tagged: Bool, recordsAccess: Bool
   ) -> Bool {
     guard let s = slot(ref), s.tagged == tagged else { return false }
     let logical = frameBytes(UInt64(shardBytes), tagged: tagged)
     guard frame.byteCount() == logical else { return false }
-    let source = SegmentBytes(bytes: .init(start: storage.baseAddress! + s.offset, count: s.size))
+    let source = unsafe SegmentBytes(bytes: .init(start: storage.baseAddress! + s.offset, count: s.size))
     let restored: Bool
     if s.codec == .lz4Reclaim {
       restored = decompressPage(source, stored: UInt64(s.size), output: &frame, logical: logical)
@@ -502,8 +542,7 @@ public struct CompressedSegment: ~Copyable {
       let links = ageLink(current, kind)
       if slots[current].serial != 0 && slots[current].accessAge <= coldThreshold {
         if kind == .all
-          || (kind == .lz4 && slots[current].codec == .lz4Reclaim && slots[current].references != 0)
-        {
+          || (kind == .lz4 && slots[current].codec == .lz4Reclaim && slots[current].references != 0) {
           return compressedPage(current)
         }
       }
@@ -519,8 +558,7 @@ public struct CompressedSegment: ~Copyable {
     let limit = Int(coldThreshold)
     while age <= limit {
       if let found = candidateInList(
-        ageHead(kind, age), kind: kind, coldThreshold: coldThreshold, probes: &probes)
-      {
+        ageHead(kind, age), kind: kind, coldThreshold: coldThreshold, probes: &probes) {
         return found
       }
       age += 1
@@ -536,16 +574,14 @@ public struct CompressedSegment: ~Copyable {
     let links = ageLink(previous.slot, kind)
     var probes = 0
     if links.next >= 0,
-      let found = candidateInList(links.next, kind: kind, coldThreshold: coldThreshold, probes: &probes)
-    {
+      let found = candidateInList(links.next, kind: kind, coldThreshold: coldThreshold, probes: &probes) {
       return found
     }
     var age = startAge + 1
     let limit = Int(coldThreshold)
     while age <= limit {
       if let found = candidateInList(
-        ageHead(kind, age), kind: kind, coldThreshold: coldThreshold, probes: &probes)
-      {
+        ageHead(kind, age), kind: kind, coldThreshold: coldThreshold, probes: &probes) {
         return found
       }
       age += 1
@@ -661,6 +697,10 @@ public struct CompressedSegment: ~Copyable {
 
   /// Drop one reference. Only the final drop moves the owning shard's tail
   /// down in place; surviving references name slots, not offsets.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public mutating func discard(_ ref: CompressedPage) -> Bool {
     guard let s = slot(ref), s.references != 0 else { return false }
     slots[ref.slot].references -= 1
@@ -670,9 +710,9 @@ public struct CompressedSegment: ~Copyable {
     let shardIndex = shardIndexForSlot(ref.slot)
     var shard = shardPayload(shardIndex)
     let shardEnd = shard.storageBase + shard.usedBytes
-    for src in (s.offset + s.size)..<shardEnd { storage[src - s.size] = storage[src] }
+    for src in (s.offset + s.size)..<shardEnd { unsafe storage[src - s.size] = storage[src] }
     let end = shardEnd - s.size
-    for i in end..<shardEnd { storage[i] = 0 }
+    for i in end..<shardEnd { unsafe storage[i] = 0 }
     let firstSlot = shard.slotBase
     let lastSlot = shard.slotBase + shard.slotCount
     for i in firstSlot..<lastSlot where slots[i].serial != 0 && slots[i].offset > s.offset {

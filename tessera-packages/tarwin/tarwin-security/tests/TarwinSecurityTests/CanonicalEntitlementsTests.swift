@@ -111,12 +111,14 @@ final class CanonicalEntitlementsTests: XCTestCase {
       "[\"a\",\"tessera.driver\",\"tessera.ember.gpu\",\"tessera.hypervisor\","
       + "\"tessera.memory.extended-limit\",\"tessera.network.client\","
       + "\"tessera.network.local\",\"tessera.network.raw\",\"tessera.network.server\","
-      + "\"tessera.network.vpn\",\"tessera.scheduling.realtime\",\"tessera.thread.realtime\","
+      + "\"tessera.network.vpn\",\"tessera.power.wake\",\"tessera.power.wakelock\","
+      + "\"tessera.scheduling.realtime\",\"tessera.thread.realtime\","
       + "\"tessera.tir.dynamic\",\"z\"]"
     let entitlements = granted(note, profile: .system)
     for entitlement in [
       KernelEntitlement.dynamicTIR, .networkClient, .networkServer, .networkLocal, .networkVPN,
       .networkRaw, .hypervisor, .realtimeScheduling, .extendedMemoryLimit, .driver,
+      .powerWake, .powerWakeLock,
     ] {
       XCTAssertEqual(entitlements?.contains(entitlement), true, "\(entitlement)")
     }
@@ -127,13 +129,50 @@ final class CanonicalEntitlementsTests: XCTestCase {
     for name in [
       "tessera.driver", "tessera.hypervisor", "tessera.memory.extended-limit",
       "tessera.network.client", "tessera.network.local", "tessera.network.raw",
-      "tessera.network.server", "tessera.network.vpn", "tessera.scheduling.realtime",
+      "tessera.network.server", "tessera.network.vpn", "tessera.power.wake",
+      "tessera.power.wakelock", "tessera.scheduling.realtime",
       "tessera.thread.realtime", "tessera.tir.dynamic",
     ] {
       let mask = granted("[\"a\",\"\(name)\"]", profile: .system)?.mask ?? 0
       XCTAssertEqual(mask.nonzeroBitCount, 1, name)
       XCTAssertNotEqual(mask & (entitlements?.mask ?? 0), 0, name)
     }
+  }
+
+  func testPowerNamesGrantWakeSourcesAndSystemWakeLocksSeparately() {
+    // TW-038. "tessera.power.wake" is a byte prefix of the other name: each
+    // must be read whole, alone and together, in any profile.
+    for profile in [SignedImageProfile.app, .system, .driver] {
+      let wake = granted("[\"tessera.power.wake\"]", profile: profile)?.mask
+      let lock = granted("[\"tessera.power.wakelock\"]", profile: profile)?.mask
+      let both = granted(
+        "[\"tessera.power.wake\",\"tessera.power.wakelock\"]", profile: profile)?.mask
+      XCTAssertNotNil(wake)
+      XCTAssertNotNil(lock)
+      XCTAssertEqual(both, (wake ?? 0) | (lock ?? 0))
+      XCTAssertTrue(wakeSourcePermitted(signedMask: wake ?? 0, jobCeiling: ~0))
+      XCTAssertFalse(systemWakeLockPermitted(signedMask: wake ?? 0, jobCeiling: ~0))
+      XCTAssertTrue(systemWakeLockPermitted(signedMask: lock ?? 0, jobCeiling: ~0))
+      XCTAssertFalse(wakeSourcePermitted(signedMask: lock ?? 0, jobCeiling: ~0))
+      XCTAssertTrue(wakeSourcePermitted(signedMask: both ?? 0, jobCeiling: ~0))
+      XCTAssertTrue(systemWakeLockPermitted(signedMask: both ?? 0, jobCeiling: ~0))
+      // The job ceiling bounds each grant.
+      XCTAssertFalse(wakeSourcePermitted(signedMask: both ?? 0, jobCeiling: lock ?? 0))
+      XCTAssertFalse(systemWakeLockPermitted(signedMask: both ?? 0, jobCeiling: wake ?? 0))
+      withIndex("[\"tessera.power.wake\",\"tessera.power.wakelock\"]") {
+        XCTAssertEqual(kernelEntitlementMask($0!, profile: profile), both)
+      }
+    }
+    // Near names grant neither.
+    for name in ["tessera.power", "tessera.power.wak", "tessera.power.wakelocks",
+      "tessera.power.wake.lock", "tessera.power.Wake"] {
+      let mask = granted("[\"\(name)\"]", profile: .system)?.mask ?? ~0
+      XCTAssertFalse(wakeSourcePermitted(signedMask: mask, jobCeiling: ~0), name)
+      XCTAssertFalse(systemWakeLockPermitted(signedMask: mask, jobCeiling: ~0), name)
+    }
+    // No grant, no authority.
+    XCTAssertFalse(wakeSourcePermitted(signedMask: 0, jobCeiling: ~0))
+    XCTAssertFalse(systemWakeLockPermitted(signedMask: 0, jobCeiling: ~0))
   }
 
   func testEitherRealtimeNameGrantsTheDeadlineClass() {

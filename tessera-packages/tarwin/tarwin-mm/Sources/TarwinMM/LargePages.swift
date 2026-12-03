@@ -49,7 +49,7 @@ public struct LargePageTranslationSlot {
 /// `TreePath` in its own frame, so the stack an operation takes is fixed
 /// whatever the tree holds (§8.3).
 public struct LargePageTranslationTracker: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<LargePageTranslationSlot>
+  private let slots: RecordTable<LargePageTranslationSlot>
   private var freeHead = -1
   private var treeRoot = -1
   private var live = 0
@@ -60,11 +60,15 @@ public struct LargePageTranslationTracker: ~Copyable {
   public private(set) var lastMutationProbes = 0
   public private(set) var lastLookupProbes = 0
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(slots: UnsafeMutableBufferPointer<LargePageTranslationSlot>) {
-    self.slots = slots
+    self.slots = unsafe RecordTable(slots)
     for index in slots.indices {
-      slots[index] = LargePageTranslationSlot()
-      slots[index].freeNext = index + 1 == slots.count ? -1 : index + 1
+      unsafe slots[index] = LargePageTranslationSlot()
+      unsafe slots[index].freeNext = index + 1 == slots.count ? -1 : index + 1
     }
     freeHead = slots.isEmpty ? -1 : 0
   }

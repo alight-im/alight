@@ -11,24 +11,33 @@ public enum FrameUse { case userMappingsOnly, kernelOrUnknown }
 /// and allocation. Do not reconstruct an arena over retired pages.
 public struct MonitoredPageArena: ~Copyable {
   private var arena: PageArena
-  private let counts: UnsafeMutableBufferPointer<UInt32>
+  private let counts: RecordTable<UInt32>
   private let threshold: UInt32
   private var poisoned: UInt64 = 0
   public var base: UInt64 { arena.base }
   public var pageSize: UInt64 { arena.pageSize }
   var hasAllocations: Bool { arena.occupied != 0 }
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   func hasSeparateCounters(from bytes: UnsafeMutableRawBufferPointer) -> Bool {
-    let a = UInt(bitPattern: counts.baseAddress), b = UInt(bitPattern: bytes.baseAddress)
+    let a = unsafe UInt(bitPattern: counts.baseAddress), b = UInt(bitPattern: bytes.baseAddress)
     return a <= b ? UInt(counts.count * MemoryLayout<UInt32>.stride) <= b - a : UInt(bytes.count) <= a - b
   }
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(fresh arena: consuming PageArena, counts: UnsafeMutableBufferPointer<UInt32>,
     threshold: UInt32) {
     guard arena.usable != 0, arena.occupied == 0, arena.retired == 0,
       counts.count == 64, threshold < .max else { return nil }
-    for i in counts.indices { counts[i] = 0 }
+    for i in counts.indices { unsafe counts[i] = 0 }
     self.arena = consume arena
-    self.counts = counts
+    self.counts = unsafe RecordTable(counts)
     self.threshold = threshold
   }
 

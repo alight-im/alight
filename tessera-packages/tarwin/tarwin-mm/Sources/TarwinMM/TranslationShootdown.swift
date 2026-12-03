@@ -56,11 +56,16 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
 /// per-CPU variable or other allocation whose lifetime covers the coordinator.
 /// Unchecked sendability is the raw per-CPU lifetime boundary; the mailbox
 /// contents themselves are atomic.
+@safe
 public struct TranslationShootdownCpuReference: @unchecked Sendable {
   public let state: UnsafePointer<TranslationShootdownCpuState>
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(_ state: UnsafePointer<TranslationShootdownCpuState>) {
-    self.state = state
+    unsafe self.state = state
   }
 }
 
@@ -99,20 +104,25 @@ public enum TranslationShootdownCompletion: Equatable, Sendable {
 /// interrupted. The snapshot is consumed once at start and captured in the
 /// per-CPU mailboxes, so later scheduling changes cannot retract a required
 /// acknowledgment.
+@safe
 public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   // Bit zero: shootdown in flight. The odd value itself is its ticket.
   private let state = KernelAtomicUInt64(0)
   private let cpus: UnsafeBufferPointer<TranslationShootdownCpuReference>
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(cpus: UnsafeBufferPointer<TranslationShootdownCpuReference>) {
     guard !cpus.isEmpty else { return nil }
     // Duplicate mailboxes would let one CPU's acknowledgment stand for two
     // different targets. The table is fixed at boot, so this exact quadratic
     // validation runs once and never allocates.
     for i in cpus.indices {
-      for j in (i + 1)..<cpus.count where cpus[i].state == cpus[j].state { return nil }
+      for j in (i + 1)..<cpus.count where unsafe cpus[i].state == cpus[j].state { return nil }
     }
-    self.cpus = cpus
+    unsafe self.cpus = cpus
   }
 
   private enum TicketReservation {
@@ -157,6 +167,9 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   ///   invalidation and then acknowledge the ticket; true means delivery was
   ///   accepted, not that invalidation has completed.
   /// The initiating CPU is the caller's current CPU.
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   public borrowing func begin(
     initiatingCpu: Int,
     broadcastAvailable: Bool,
@@ -165,7 +178,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     localInvalidate: (UInt64) -> Bool,
     sendIpi: (Int, UInt64) -> Bool
   ) -> TranslationShootdownStart {
-    guard initiatingCpu >= 0, initiatingCpu < cpus.count else { return .invalid }
+    guard initiatingCpu >= 0, unsafe initiatingCpu < cpus.count else { return .invalid }
     let ticket: UInt64
     switch reserveTicket() {
     case .reserved(let reserved): ticket = reserved
@@ -175,8 +188,8 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
 
     var targetCount = 0
     var initiatingTarget = false
-    for cpu in cpus.indices where isTarget(cpu) {
-      cpus[cpu].state.pointee.request(ticket)
+    for cpu in unsafe cpus.indices where isTarget(cpu) {
+      unsafe cpus[cpu].state.pointee.request(ticket)
       targetCount += 1
       if cpu == initiatingCpu { initiatingTarget = true }
     }
@@ -203,12 +216,12 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       }
       // The mailbox was already published, so this acknowledgment cannot be
       // mistaken for a stray or future one.
-      _ = cpus[initiatingCpu].state.pointee.acknowledge(ticket)
+      _ = unsafe cpus[initiatingCpu].state.pointee.acknowledge(ticket)
     }
 
     if remoteTargets != 0 {
-      for cpu in cpus.indices
-      where cpu != initiatingCpu && cpus[cpu].state.pointee.requestedTicket() == ticket {
+      for cpu in unsafe cpus.indices
+      where unsafe cpu != initiatingCpu && cpus[cpu].state.pointee.requestedTicket() == ticket {
         guard sendIpi(cpu, ticket) else {
           abandon(ticket)
           return .failed
@@ -230,11 +243,14 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// mailbox requested for this ticket has acknowledged it; the state then
   /// admits the next generation. Callers reusing backing must wait for this
   /// result, not merely for IPI delivery.
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   public borrowing func completion() -> TranslationShootdownCompletion {
     let ticket = state.loadAcquire()
     guard ticket & 1 == 1 else { return .idle }
-    for cpu in cpus.indices {
-      if cpus[cpu].state.pointee.requestedTicket() == ticket
+    for cpu in unsafe cpus.indices {
+      if unsafe cpus[cpu].state.pointee.requestedTicket() == ticket
         && cpus[cpu].state.pointee.completedTicket() < ticket
       {
         return .pending(ticket)

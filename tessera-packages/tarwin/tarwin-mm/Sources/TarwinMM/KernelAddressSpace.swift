@@ -51,13 +51,17 @@ public struct KernelAddressLayoutIndex {
 /// Active regions are a base-address AVL tree: permission checks and overlap
 /// proofs follow tree depth, never the table's provisioned capacity.
 public struct KernelAddressLayout: ~Copyable {
-  private let regions: UnsafeMutableBufferPointer<KernelRegion>
-  private let index: UnsafeMutablePointer<KernelAddressLayoutIndex>
+  private let regions: RecordTable<KernelRegion>
+  private let index: RecordCell<KernelAddressLayoutIndex>
   public let architecture: MemoryArchitecture
   public let userBits: UInt8
   public let aarch64LPA2: Bool
   private var bootFinished = false
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     regions: UnsafeMutableBufferPointer<KernelRegion>,
     index: UnsafeMutablePointer<KernelAddressLayoutIndex>,
@@ -67,13 +71,13 @@ public struct KernelAddressLayout: ~Copyable {
     guard kernelAddressWidth(architecture, userBits: userBits, aarch64LPA2: aarch64LPA2) != nil
     else { return nil }
     for i in regions.indices {
-      regions[i] = KernelRegion()
-      regions[i].freeNext = i + 1 == regions.count ? -1 : i + 1
+      unsafe regions[i] = KernelRegion()
+      unsafe regions[i].freeNext = i + 1 == regions.count ? -1 : i + 1
     }
-    index.pointee = KernelAddressLayoutIndex()
-    index.pointee.freeHead = regions.isEmpty ? -1 : 0
-    self.regions = regions
-    self.index = index
+    unsafe index.pointee = KernelAddressLayoutIndex()
+    unsafe index.pointee.freeHead = regions.isEmpty ? -1 : 0
+    self.regions = unsafe RecordTable(regions)
+    self.index = unsafe RecordCell(index)
     self.architecture = architecture
     self.userBits = userBits
     self.aarch64LPA2 = aarch64LPA2
@@ -357,15 +361,19 @@ private func directMapRequiredKind(_ kind: PhysicalMemoryMapKind) -> Bool {
 ///
 /// Validation is linear in the input descriptors because checking every input
 /// byte is the operation itself. It allocates nothing and runs once at boot.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func validKernelDirectMapBlocks(
   entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>,
   blocks: UnsafeBufferPointer<KernelDirectMapBlock>,
   architecture: MemoryArchitecture, aarch64LPA2: Bool = false
 ) -> Bool {
-  guard validPhysicalMemoryMap(entries) else { return false }
+  guard unsafe validPhysicalMemoryMap(entries) else { return false }
   var previousEnd: UInt64 = 0
   for index in blocks.indices {
-    let block = blocks[index]
+    let block = unsafe blocks[index]
     guard
       kernelDirectMapBlockLengthPermitted(
         architecture, length: block.length, aarch64LPA2: aarch64LPA2),
@@ -379,19 +387,19 @@ public func validKernelDirectMapBlocks(
 
   var currentBlock = -1
   var requiredAny = false
-  for entry in entries {
+  for unsafe entry in unsafe entries {
     guard let kind = entry.kind(), directMapRequiredKind(kind) else { continue }
     requiredAny = true
     let entryEnd = entry.base + entry.length
     var position = entry.base
     while position < entryEnd {
-      if currentBlock < 0
+      if unsafe currentBlock < 0
         || position >= blocks[currentBlock].physicalBase + blocks[currentBlock].length
       {
         currentBlock += 1
         guard currentBlock < blocks.count else { return false }
       }
-      let block = blocks[currentBlock]
+      let block = unsafe blocks[currentBlock]
       let blockEnd = block.physicalBase + block.length
       // Sorted disjoint blocks make this a complete coverage proof: if this
       // block does not contain the required position, it was either an
@@ -409,9 +417,13 @@ public func validKernelDirectMapBlocks(
 /// emits this table once; sortedness and uniqueness are the exact contract
 /// that makes every later branch-target query a binary-search membership
 /// proof rather than a scan of unrelated kernel code.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func kernelLandingPadIndexValid(_ landingPads: UnsafeBufferPointer<UInt64>) -> Bool {
   for index in landingPads.indices.dropFirst() {
-    guard landingPads[index - 1] < landingPads[index] else { return false }
+    guard unsafe landingPads[index - 1] < landingPads[index] else { return false }
   }
   return true
 }
@@ -422,17 +434,33 @@ public func kernelLandingPadIndexValid(_ landingPads: UnsafeBufferPointer<UInt64
 /// the Tarwin invariant that writable kernel memory never supplies one. The
 /// caller must have proved the table with `kernelLandingPadIndexValid` before
 /// publishing it as kernel code metadata.
+// Invariant: the unsafe values are the caller's pointers and buffers, valid
+// for this call by its contract, or this structure's own storage and
+// addresses inside it. They are formed, compared or handed on here, with any
+// count attached no larger than the storage it describes; the callees answer
+// for their own accesses.
+public func validKernelBranchTarget(
+  target: UInt64, landingPads: UnsafeBufferPointer<UInt64>, writable: Bool
+) -> Bool {
+  var probes = 0
+  return unsafe validKernelBranchTarget(target: target, landingPads: landingPads, writable: writable, probes: &probes)
+}
+
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func validKernelBranchTarget(
   target: UInt64, landingPads: UnsafeBufferPointer<UInt64>, writable: Bool,
-  probes: UnsafeMutablePointer<Int>? = nil
+  probes: inout Int
 ) -> Bool {
   guard !writable else { return false }
   var lower = 0
   var upper = landingPads.count
   while lower < upper {
-    probes?.pointee += 1
+    probes += 1
     let middle = lower + (upper - lower) / 2
-    let value = landingPads[middle]
+    let value = unsafe landingPads[middle]
     if value == target { return true }
     if value < target {
       lower = middle + 1

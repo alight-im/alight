@@ -18,6 +18,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Critical services (§30.2 item 3) | `CriticalServices.swift` | The table `tessera.init` registers; a service that is not restarted in time panics |
 | Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/PanicRecord.swift` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord` |
+| Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery (§30.3) | `Recovery.swift` | Repair, reinstall, erase after credential confirmation and diagnostics export, for a kernel booted from the recovery boot set |
 
 ## Boundaries
@@ -40,6 +41,24 @@ the entries the way the kernel links and fails if anything but those
 symbols, the freestanding memory routines and the stack protector's own
 symbols is left undefined, then links tarwin-security's stack-protector
 runtime and checks its call to `tarwin_stack_check_failed` resolves.
+
+A kernel fault the architecture port classifies as a panic
+(`armExceptionDisposition`, `x64ExceptionDisposition`,
+`rvExceptionDisposition` returning `kernelPanic`) reaches `tarwinPanic`
+through the `TarwinPanicFaults` module (package `faults/`), which reads the
+port's trap frame by its published offsets. `MachineKernelFaultFrame.cause`
+gives the cause: the faulting program counter, the syndrome (ESR on
+aarch64, vector and error code on x64, scause on rv64), the fault address
+when the fault has one, `TARWIN-P0003` for a synchronous tag-check fault,
+and the trap site's code when the fault is a trap
+instruction at a program counter the image's trap-site table knows.
+`captureKernelFault`, called from `tarwin_panic_platform_capture` on the
+faulting CPU, writes the interrupted registers and the backtrace from the
+interrupted frame, so the record shows the fault and not the trap handler.
+The composition keeps what the frame does not hold: which frame the CPU is
+panicking on, its stack bounds, the trap-site table, and machine checks
+(the ports report those apart from `kernelPanic`; their cause is
+`PanicCause.uncorrectableMemoryError` built from the error record).
 
 ## On a running machine
 
@@ -155,7 +174,11 @@ composition, not the hosted kernel image, and the slot state is held by the
 test rather than by firmware storage. The panic entries have run on the host and in the probe;
 the linked kernel (`tessera/build/tarwin-kernel`) does not define
 `tarwin_panic_platform_*` yet, and a panic before the installation has run
-only on the host. The probe does not check either watchdog's
+only on the host. `TarwinPanicFaults` has run on the host against frames
+the tests lay out and read back through the ports' own frame views; no
+port's trap entry has filled a frame for it, since the linked kernel halts
+on a kernel fault instead of calling it. None of the three ports has a
+reset through firmware for `tarwin_panic_platform_reset` to call. The probe does not check either watchdog's
 previous-boot indication (PN-027).
 
 ## Tests
@@ -169,3 +192,5 @@ kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machines;
 hosted machine.
 `swift test --filter TarwinPanicRecordTests` and `check-embedded.sh` in
 `record/` for the record module.
+`swift test --filter TarwinPanicFaultsTests`, `check-embedded.sh` and
+`check-kernel-profile.sh` in `faults/` for the kernel-fault module.

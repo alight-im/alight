@@ -23,12 +23,16 @@ public struct CacheLine {
 /// dangling-reference reuse before the grace interval. Flushing returns a
 /// whole line to its owning zone; there is no cross-CPU stealing.
 public struct PerCPUCaches: ~Copyable {
-  private let lines: UnsafeMutableBufferPointer<CacheLine>
-  private let objects: UnsafeMutableBufferPointer<UInt>
+  private let lines: RecordTable<CacheLine>
+  private let objects: RecordTable<UInt>
   public let cpuCount: Int
   public let linesPerCPU: Int
   public let capacityPerLine: Int
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     lines: UnsafeMutableBufferPointer<CacheLine>, objects: UnsafeMutableBufferPointer<UInt>,
     cpuCount: Int, linesPerCPU: Int, capacityPerLine: Int
@@ -40,10 +44,10 @@ public struct PerCPUCaches: ~Copyable {
       lines.count == cpuCount * linesPerCPU,
       objects.count == lines.count * capacityPerLine
     else { return nil }
-    for i in lines.indices { lines[i] = CacheLine() }
-    for i in objects.indices { objects[i] = 0 }
-    self.lines = lines
-    self.objects = objects
+    for i in lines.indices { unsafe lines[i] = CacheLine() }
+    for i in objects.indices { unsafe objects[i] = 0 }
+    self.lines = unsafe RecordTable(lines)
+    self.objects = unsafe RecordTable(objects)
     self.cpuCount = cpuCount
     self.linesPerCPU = linesPerCPU
     self.capacityPerLine = capacityPerLine
@@ -117,8 +121,7 @@ public struct LargeAllocationLayout: Equatable, Sendable {
 /// either guard, so an over-page-aligned request has a deterministic charge
 /// independent of where the reservation happens to start.
 public func largeAllocationLayout(size: UInt64, alignment: UInt64, pageSize: UInt64)
-  -> LargeAllocationLayout?
-{
+  -> LargeAllocationLayout? {
   guard size != 0, alignment != 0, isPowerOfTwo(alignment),
     pageSize == 4096 || pageSize == 16384,
     size > 65536 || alignment > 65536
@@ -220,11 +223,15 @@ public struct JobChargeSlot {
 /// Charges are exact: arithmetic overflow fails the charge rather than
 /// saturating, because a saturated total can never be uncharged exactly.
 public struct JobMemoryLedger: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<JobChargeSlot>
+  private let slots: RecordTable<JobChargeSlot>
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(slots: UnsafeMutableBufferPointer<JobChargeSlot>) {
-    for i in slots.indices { slots[i] = JobChargeSlot() }
-    self.slots = slots
+    for i in slots.indices { unsafe slots[i] = JobChargeSlot() }
+    self.slots = unsafe RecordTable(slots)
   }
 
   private func hashIndex(_ job: UInt64) -> Int? {
@@ -243,11 +250,18 @@ public struct JobMemoryLedger: ~Copyable {
   /// ends a probe run and charge and uncharge cost the table's load factor,
   /// however many jobs have come and gone.
   private func slot(
-    _ job: UInt64, create: Bool, probes: UnsafeMutablePointer<Int>? = nil
+    _ job: UInt64, create: Bool
+  ) -> Int? {
+    var probes = 0
+    return slot(job, create: create, probes: &probes)
+  }
+
+  private func slot(
+    _ job: UInt64, create: Bool, probes: inout Int
   ) -> Int? {
     guard job != 0, var probe = hashIndex(job) else { return nil }
     for _ in 0..<slots.count {
-      probes?.pointee += 1
+      probes += 1
       switch slots[probe].state {
       case .empty:
         guard create else { return nil }

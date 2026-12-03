@@ -31,6 +31,8 @@ private let governed: [(name: String, object: UInt64)] = [
   ("tessera.thread.realtime", TarwinEntitlement.schedulingRealtime),
   ("tessera.memory.extended-limit", TarwinEntitlement.memoryExtendedLimit),
   ("tessera.driver", TarwinEntitlement.driver),
+  ("tessera.power.wake", TarwinEntitlement.powerWake),
+  ("tessera.power.wakelock", TarwinEntitlement.powerWakeLock),
 ]
 
 @Test func signedEntitlementNamesGrantExactlyTheObjectLayerAuthority() {
@@ -90,4 +92,27 @@ private let governed: [(name: String, object: UInt64)] = [
   for profile in [SignedImageProfile.app, .kernel] {
     #expect(signedMask(["tessera.driver"], profile: profile) == nil)
   }
+}
+
+@Test func powerAuthorityIsHeldOnlyThroughItsOwnSignedName() {
+  // TW-038: each of the two power names answers its own question at both
+  // layers, and neither stands in for the other.
+  let wake = signedMask(["tessera.power.wake"], profile: .app) ?? 0
+  let lock = signedMask(["tessera.power.wakelock"], profile: .app) ?? 0
+  #expect(wakeSourcePermitted(signedMask: wake, jobCeiling: ~0))
+  #expect(!systemWakeLockPermitted(signedMask: wake, jobCeiling: ~0))
+  #expect(systemWakeLockPermitted(signedMask: lock, jobCeiling: ~0))
+  #expect(!wakeSourcePermitted(signedMask: lock, jobCeiling: ~0))
+  // A job ceiling without the grant removes it at both layers alike.
+  let ceiling = TarwinEntitlement.effective(executable: ~0, jobCeiling: ~wake)
+  #expect(!wakeSourcePermitted(signedMask: wake, jobCeiling: ceiling))
+  #expect(
+    !TarwinEntitlement.permits(
+      required: TarwinEntitlement.powerWake, executable: wake, jobCeiling: ceiling))
+  #expect(systemWakeLockPermitted(signedMask: lock, jobCeiling: ceiling))
+  // Every other signed name leaves both refused.
+  let others = signedMask(
+    governed.map(\.name).filter { !$0.hasPrefix("tessera.power.") }, profile: .system) ?? ~0
+  #expect(!wakeSourcePermitted(signedMask: others, jobCeiling: ~0))
+  #expect(!systemWakeLockPermitted(signedMask: others, jobCeiling: ~0))
 }

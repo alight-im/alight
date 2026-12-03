@@ -69,11 +69,15 @@ private func validMemoryEntry(_ entry: PhysicalMemoryMapEntry) -> Bool {
 /// The canonical TBIB map has already been ordered and made disjoint by the
 /// boot-chain validator. The memory manager enforces the same ownership
 /// invariant instead of guessing how overlapping firmware claims compose.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func validPhysicalMemoryMap(_ entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>) -> Bool {
   guard !entries.isEmpty else { return false }
   var end: UInt64 = 0
   for i in entries.indices {
-    let entry = entries[i]
+    let entry = unsafe entries[i]
     guard validMemoryEntry(entry) else { return false }
     if i != 0 && entry.base < end { return false }
     end = entry.base + entry.length
@@ -89,16 +93,20 @@ private func usableKind(_ kind: PhysicalMemoryMapKind, reclaimACPI: Bool) -> Boo
 /// Visit maximal adjacent runs of memory whose ownership may pass to the
 /// page allocator. ACPI-reclaimable memory remains excluded until the caller
 /// states that the platform has finished reading the ACPI tables.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 private func forEachUsableRun(
   _ entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>, reclaimACPI: Bool,
   emit: (UInt64, UInt64) -> Bool
 ) -> Bool {
-  guard validPhysicalMemoryMap(entries) else { return false }
+  guard unsafe validPhysicalMemoryMap(entries) else { return false }
   var open = false
   var start: UInt64 = 0
   var end: UInt64 = 0
 
-  for entry in entries {
+  for unsafe entry in unsafe entries {
     guard let kind = entry.kind() else { return false }
     let entryEnd = entry.base + entry.length
     if usableKind(kind, reclaimACPI: reclaimACPI) {
@@ -129,6 +137,11 @@ private func alignDown(_ value: UInt64, alignment: UInt64) -> UInt64 {
 /// Visit aligned 64-page leaf windows and the exact whole-page usable bitmap
 /// inside each. Partial edge pages never become allocatable; bytes outside
 /// the memory map or in non-usable kinds remain zero bits in the leaf mask.
+// Invariant: the unsafe values are the caller's pointers and buffers, valid
+// for this call by its contract, or this structure's own storage and
+// addresses inside it. They are formed, compared or handed on here, with any
+// count attached no larger than the storage it describes; the callees answer
+// for their own accesses.
 private func forEachUsableLeaf(
   _ entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>, pageSize: UInt64,
   reclaimACPI: Bool,
@@ -136,7 +149,7 @@ private func forEachUsableLeaf(
 ) -> Bool {
   guard pageSize == 4096 || pageSize == 16384 else { return false }
   let leafSpan = pageSize * 64
-  return forEachUsableRun(entries, reclaimACPI: reclaimACPI) { rawStart, rawEnd in
+  return unsafe forEachUsableRun(entries, reclaimACPI: reclaimACPI) { rawStart, rawEnd in
     let pageStart = alignUp(rawStart, alignment: pageSize)
     let pageEnd = alignDown(rawEnd, alignment: pageSize)
     guard pageStart < pageEnd else { return true }
@@ -162,6 +175,10 @@ private func forEachUsableLeaf(
 /// counting pass so insufficient caller storage publishes no partial leaf.
 /// `acpiReclaimable` is ownership evidence, not a heuristic: it may be true
 /// only after the platform owner has finished using the ACPI tables.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func carvePhysicalMemoryArenas(
   _ entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>, pageSize: UInt64,
   into arenas: UnsafeMutableBufferPointer<PageArena>, reclaimACPI: Bool = false
@@ -171,7 +188,7 @@ public func carvePhysicalMemoryArenas(
   var havePreviousLeaf = false
   var previousLeaf: UInt64 = 0
   guard
-    forEachUsableLeaf(entries, pageSize: pageSize, reclaimACPI: reclaimACPI, emit: { leaf, mask in
+    unsafe forEachUsableLeaf(entries, pageSize: pageSize, reclaimACPI: reclaimACPI, emit: { leaf, mask in
       usablePages += UInt64(mask.nonzeroBitCount)
       if !havePreviousLeaf || leaf != previousLeaf {
         guard leafCount < Int.max else { return false }
@@ -187,13 +204,13 @@ public func carvePhysicalMemoryArenas(
   var writingCurrent = false
   var currentLeaf: UInt64 = 0
   guard
-    forEachUsableLeaf(entries, pageSize: pageSize, reclaimACPI: reclaimACPI, emit: { leaf, mask in
+    unsafe forEachUsableLeaf(entries, pageSize: pageSize, reclaimACPI: reclaimACPI, emit: { leaf, mask in
       if writingCurrent && leaf == currentLeaf {
-        guard arenas[arenaIndex - 1].usable & mask == 0 else { return false }
-        arenas[arenaIndex - 1].usable |= mask
+        guard unsafe arenas[arenaIndex - 1].usable & mask == 0 else { return false }
+        unsafe arenas[arenaIndex - 1].usable |= mask
       } else {
         guard arenaIndex < arenas.count else { return false }
-        arenas[arenaIndex] = makeArena(leaf, pageSize: pageSize, usable: mask)
+        unsafe arenas[arenaIndex] = makeArena(leaf, pageSize: pageSize, usable: mask)
         arenaIndex += 1
         currentLeaf = leaf
         writingCurrent = true

@@ -79,6 +79,8 @@ public enum KernelEntitlement: UInt64, Sendable {
   case extendedMemoryLimit = 7
   case driver = 8
   case networkRaw = 9
+  case powerWake = 10
+  case powerWakeLock = 11
 }
 
 public struct KernelEntitlements: Equatable, Sendable {
