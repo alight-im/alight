@@ -1,0 +1,61 @@
+# tarwin-ipc
+
+Tarwin's inter-process communication: channels, ports and port rings,
+synchronous calls with direct switch and scheduling-context donation, and the
+signal and timer observers that complete on a port. It implements sections
+10.5 and 16 of `tessera/roadmap/Tarwin.md`; the choices the specification
+leaves open are the `IP-` rows of `../docs/decisions.md`.
+
+Everything here is Embedded Swift with no heap allocation. Each table works
+in storage its owner supplies and charges for, finds entries through hash
+chains kept in the slots themselves, and never scans its slots.
+
+## Targets
+
+| Target | Holds |
+| --- | --- |
+| `TarwinIPC` | Port ring layout and parsing, the completion port, submissions, the service-call state machine, service transactions, the `Channel.call` table. Depends on no scheduler. |
+| `TarwinIPCChannels` | The channel queue and channel pair, copy-on-write transfers, and the synchronous call path: receivers parked in `Service.receive`, the direct switch, active calls with their deadlines, queued calls and port waits that lend their class. |
+| `TarwinIPCObservers` | The system-call layer over both: `Port.*` calls and ring execution, signal observers, timer objects, `Service.*` calls, asynchronous `Object.wait`. |
+
+The scheduler is reached only through the three protocols in
+`Sources/TarwinIPCChannels/DirectSwitch.swift`. `SchedulerBridge.swift`
+conforms `TarwinSched.BootstrapCPU` to them; the tests also run the same code
+on `DirectSwitchHarness`, which checks only the ordering rules of the
+boundary.
+
+## Checking a change
+
+Run the tests of what you changed, with capped parallelism:
+
+```sh
+nice -n 10 swift test -j 2 --filter 'TarwinIPCTests\.ServiceWaiterTests'
+```
+
+`check-embedded.sh` compiles the package and the kernel modules it depends on
+as freestanding Embedded Swift with allocation disabled, for AArch64, x86-64
+and RV64. A change that type-checks on the host but cannot enter the kernel
+image fails there.
+
+## Benchmarks
+
+Every table has a scale benchmark beside its tests: it runs equal batches of
+the operation with unrelated entries loaded and fails when late batches cost
+more than early ones (`tests/TarwinIPCTests/BenchmarkTiming.swift`).
+
+`DirectSwitchBenchmarkTests` measures the round trip section 16.4.4 bounds: a
+64-byte call that switches onto a parked server and a 64-byte reply that
+switches back. It prints two figures. "direct-switch round trip" goes through
+the production scheduler; "direct-switch IPC state machine" uses a CPU that
+does nothing but track who runs, so it is this package's own share.
+
+The tables are generic over the CPU type. The kernel image is Embedded Swift,
+which always specializes them. A host release build specializes them only with
+cross-module optimization, and without it the figures are several times
+higher and say nothing about the kernel:
+
+```sh
+nice -n 10 swift test -c release -j 2 \
+  -Xswiftc -enable-testing -Xswiftc -cross-module-optimization \
+  --filter 'TarwinIPCTests\.DirectSwitchBenchmarkTests'
+```

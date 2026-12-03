@@ -44,6 +44,9 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
 
   /// Copy one user field into scratch at the given offset. False means the
   /// range, the cap or the copy failed.
+  // Invariant: Buffers are kernel scratch, sliced only inside the size they
+  // were made with; a user address is never turned into a pointer and goes to
+  // the context's fault-recoverable copy.
   private mutating func copy(
     _ address: UInt64, _ count: UInt64, cap: Int, into scratch: UnsafeMutableRawBufferPointer,
     at offset: Int
@@ -52,11 +55,15 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
       userBufferInRange(address, count, context.userRange.lowerBound, context.userRange.upperBound)
     else { return false }
     if count == 0 { return true }
-    return context.readBytes(
+    return unsafe context.readBytes(
       from: address,
       into: UnsafeMutableRawBufferPointer(rebasing: scratch[offset..<offset + Int(count)]))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard argumentCount(for: number) != nil else { return Self.error(10) }
     guard words.count == Int(argumentCount(for: number)!) else { return Self.error(1) }
@@ -65,42 +72,42 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
     // buffer from the host runtime heap.
     var storage = InlineArray<4288, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &storage) { scratch -> CallResult in
-      guard copy(words[0], words[1], cap: 64, into: scratch, at: 0) else { return Self.error(1) }
-      let category = UnsafeRawBufferPointer(rebasing: scratch[0..<Int(words[1])])
+      guard unsafe copy(words[0], words[1], cap: 64, into: scratch, at: 0) else { return Self.error(1) }
+      let category = unsafe UnsafeRawBufferPointer(rebasing: scratch[0..<Int(words[1])])
       switch number {
       case TarwinCall.traceEnabled:
-        return CallResult(first: context.categoryEnabled(category) ? 1 : 0)
+        return unsafe CallResult(first: context.categoryEnabled(category) ? 1 : 0)
       case TarwinCall.traceEnd:
-        guard context.categoryEnabled(category) else { return CallResult() }
-        context.recordEnd(category: category)
+        guard unsafe context.categoryEnabled(category) else { return CallResult() }
+        unsafe context.recordEnd(category: category)
         return CallResult()
       case TarwinCall.traceBegin, TarwinCall.traceInstant:
-        guard copy(words[2], words[3], cap: 128, into: scratch, at: 64),
-          copy(words[4], words[5], cap: 4096, into: scratch, at: 192)
+        guard unsafe copy(words[2], words[3], cap: 128, into: scratch, at: 64),
+          unsafe copy(words[4], words[5], cap: 4096, into: scratch, at: 192)
         else { return Self.error(1) }
-        guard context.categoryEnabled(category) else { return CallResult() }
-        let name = UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
-        let args = UnsafeRawBufferPointer(rebasing: scratch[192..<192 + Int(words[5])])
+        guard unsafe context.categoryEnabled(category) else { return CallResult() }
+        let name = unsafe UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
+        let args = unsafe UnsafeRawBufferPointer(rebasing: scratch[192..<192 + Int(words[5])])
         if number == TarwinCall.traceBegin {
-          context.recordBegin(category: category, name: name, args: args)
+          unsafe context.recordBegin(category: category, name: name, args: args)
         } else {
-          context.recordInstant(category: category, name: name, args: args)
+          unsafe context.recordInstant(category: category, name: name, args: args)
         }
         return CallResult()
       case TarwinCall.traceCounter:
-        guard copy(words[2], words[3], cap: 128, into: scratch, at: 64) else { return Self.error(1) }
-        guard context.categoryEnabled(category) else { return CallResult() }
-        context.recordCounter(
+        guard unsafe copy(words[2], words[3], cap: 128, into: scratch, at: 64) else { return Self.error(1) }
+        guard unsafe context.categoryEnabled(category) else { return CallResult() }
+        unsafe context.recordCounter(
           category: category,
           name: UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])]),
           value: Int64(bitPattern: words[4]))
         return CallResult()
       case TarwinCall.traceFlow:
-        guard copy(words[2], words[3], cap: 128, into: scratch, at: 64),
-          let phase = UInt32(exactly: words[5]), phase <= 2
+        guard unsafe copy(words[2], words[3], cap: 128, into: scratch, at: 64),
+          let phase = unsafe UInt32(exactly: words[5]), phase <= 2
         else { return Self.error(1) }
-        guard context.categoryEnabled(category) else { return CallResult() }
-        context.recordFlow(
+        guard unsafe context.categoryEnabled(category) else { return CallResult() }
+        unsafe context.recordFlow(
           category: category,
           name: UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])]),
           flowId: words[4], phase: phase)

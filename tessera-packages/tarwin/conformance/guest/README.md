@@ -13,6 +13,7 @@ sh conformance/guest/build.sh <build> <image-directory> [aarch64|x64|rv64 ...]
 sh conformance/check-limits-guest.sh
 sh conformance/check-objects-ipc-guest.sh
 sh conformance/check-scheduling-guest.sh
+sh conformance/check-allocator-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -29,7 +30,7 @@ to keep them between builds.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases and `Scheduling.swift` the Scheduling cases. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases and `Allocator.swift` the Allocator cases. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -87,6 +88,19 @@ Time in these cases is the case's clock, not the machine's, so they prove the
 scheduler's decisions on each instruction set, not latency: the §12.11 targets
 and the §12.9 critical-section bound (`sched.preemption-critical-section`)
 need a running kernel and have no case.
+
+The Allocator cases run the kernel's small-object arena over storage the case
+fills with a non-zero pattern first:
+
+| Key | What the machine does |
+| --- | --- |
+| `allocator.type-isolation` | Zones for two types of one size and one type of two sizes: a type or size with no zone is refused, objects of different zones never overlap, a full zone never borrows, and freed memory is reused by its own type only. Interior and repeated frees are refused. |
+| `allocator.zero-tag-quarantine` | Allocations over dirty storage are zero-filled and freed memory is cleared at once. Without tags, freed memory is not reused until its quarantine interval ends, one interval at a time. With tags, each allocation draws a tag, a pointer with another tag is refused, free retags, and the memory is reusable at once under a tag the stale pointer does not carry. |
+| `allocator.failure` | A zone yields exactly its provisioned objects and then fails without waiting, disturbing no live object, no other zone and no quarantine; malformed requests and zones fail; above 64 KiB the layout is its own mapping with a guard page on each side. |
+
+Tags here are the arena's logical pointer tags: none of the three QEMU
+machines enforces memory tags, so a tagged pointer is never dereferenced and
+the hardware tag fault itself has no case.
 
 ## Adding a case
 

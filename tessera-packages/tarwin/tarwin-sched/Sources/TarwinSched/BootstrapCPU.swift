@@ -35,11 +35,24 @@ public struct SchedulerCPUUtilizationSample: Equatable, Sendable {
   }
 }
 
+/// A member of this type makes the structure that holds it address-only: the
+/// compiler initializes and borrows such a structure where it lives. Without
+/// it, an initializer of a queue-sized structure builds the value on its own
+/// stack and copies it out, and a shared borrow copies the whole inline slot
+/// tier to read one field; both put 16 to 60 KiB on a kernel stack of 24 KiB
+/// (TS-107). It occupies no storage.
+@_rawLayout(size: 0, alignment: 1)
+@usableFromInline struct InPlaceStorage: ~Copyable {
+  @_semantics("tarwin.context.any")
+  init() {}
+}
+
 /// Single-CPU queue for early kernel threads before the SMP scheduler is
 /// online. The boot CPU owns all mutations with interrupts masked. Returns
 /// a thread ID for the architecture switch; zero selects the idle context.
 @safe
 public struct BootstrapCPU: ~Copyable {
+  private let inPlace = InPlaceStorage()
   fileprivate enum State { case free, suspended, ready, running, sleeping, receiving, serving }
   fileprivate struct Slot {
     var id: UInt64 = 0
@@ -123,6 +136,7 @@ public struct BootstrapCPU: ~Copyable {
   /// the slot in place; nothing copies a slot to read or write one field.
   @safe
   fileprivate struct SlotTable: ~Copyable {
+    private let inPlace = InPlaceStorage()
     var inline = InlineArray<64, Slot>(repeating: Slot())
     var extended: UnsafeMutablePointer<SchedulerQueueSlot>? = nil
     // Both accessors address the slot where it lives, through an exclusive
@@ -246,6 +260,11 @@ public struct BootstrapCPU: ~Copyable {
     for i in 0..<64 { inlinePermutation[i] = UInt32(i) }
   }
 
+  /// Whether a queue can address `count` extension slots beside its inline
+  /// tier: slot numbers are 32-bit and the all-ones value is the empty link.
+  @_semantics("tarwin.context.any")
+  public static func canExtend(by count: Int) -> Bool { count < Int(UInt32.max) - 64 }
+
   /// A queue whose resident capacity is the 64 inline slots plus one slot per
   /// element of `storage`. The platform sizes it for the threads this CPU
   /// may host (section 32 allows 65,536 per process); the storage stays
@@ -253,16 +272,21 @@ public struct BootstrapCPU: ~Copyable {
   /// Every operation costs the same as on the inline queue: identity lookup
   /// is one hash probe, slot allocation and release are constant, and run
   /// ordering is logarithmic in the runnable threads of one class.
+  ///
+  /// The initializer cannot fail, so the queue is built directly in the
+  /// storage its owner gives it; a failable one would build a second,
+  /// queue-sized value on the caller's kernel stack first (TS-107). The
+  /// caller checks `canExtend(by:)` and refuses storage it rejects.
   // Invariant: The caller of this `@unsafe` initializer vouches that the
   // storage is pinned and exclusively this queue's for its lifetime. Each
   // element is initialized through the buffer's own base and count before the
   // base is kept.
   @_semantics("tarwin.context.any")
-  @unsafe public init?(
+  @unsafe public init(
     now: UInt64, identity: UInt64 = 0,
     extending storage: UnsafeMutableBufferPointer<SchedulerQueueSlot>
   ) {
-    guard storage.count < Int(UInt32.max) - 64 else { return nil }
+    precondition(BootstrapCPU.canExtend(by: storage.count))
     self.identity = identity
     initializedAt = now
     last = now

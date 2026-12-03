@@ -17,7 +17,8 @@ let package = Package(
       swiftSettings: [.strictMemorySafety()]),
     .target(
       name: "TarwinSyncObjects",
-      dependencies: ["TarwinSync", .product(name: "TarwinObject", package: "tarwin-object")]),
+      dependencies: ["TarwinSync", .product(name: "TarwinObject", package: "tarwin-object")],
+      swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinSyncTests",
       dependencies: [

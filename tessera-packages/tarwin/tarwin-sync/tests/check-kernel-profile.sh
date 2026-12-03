@@ -1,8 +1,9 @@
 #!/bin/sh
-# Tarwin section 8.1: hold TarwinSync, compiled as the kernel compiles it
-# (Embedded Swift for each of the three ISAs), to the kernel profile:
+# Tarwin section 8.1: hold TarwinSync and TarwinSyncObjects, compiled as the
+# kernel compiles them (Embedded Swift for each of the three ISAs), to the
+# kernel profile:
 # TARWIN-K0001 context discipline, TARWIN-K0003 unsafe invariants, the
-# floating-point rule and the recursion bound (decision SY-019).
+# floating-point rule and the recursion bound (decisions SY-019, SY-020).
 # `kcore/tests/check-kernel-profile.sh` proves the tool's refusals. The
 # aarch64 object is also disassembled: no instruction may name a
 # floating-point or vector register, and no target's object may carry
@@ -30,6 +31,16 @@ embedded() { # target, further swiftc arguments...
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -module-name TarwinSync "$@" "$root"/Sources/TarwinSync/*.swift
+}
+
+module() { # name, directory, further swiftc arguments: compiled against $target.modules
+  name=$1 directory=$2; shift 2
+  [ $# -gt 0 ] || set -- -emit-module -emit-module-path "$out/$target.modules/$name.swiftmodule"
+  nice -n 10 swiftc -wmo -parse-as-library -target "$target" \
+    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-builtin-module \
+    -module-name "$name" -I "$out/$target.modules" "$@" "$directory"/*.swift \
+    2>"$out/$target.$name.log" || { cat "$out/$target.$name.log" >&2; exit 1; }
 }
 
 set --
@@ -71,5 +82,23 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         exit 1
       fi ;;
   esac
+
+  # TarwinSyncObjects joins the two layers, so it is checked against the
+  # modules of both.
+  mkdir "$out/$target.modules"
+  module TarwinObject "$root/../tarwin-object/Sources/TarwinObject"
+  module TarwinSync "$root/Sources/TarwinSync"
+  module TarwinSyncObjects "$root/Sources/TarwinSyncObjects" -strict-memory-safety \
+    -emit-silgen -Xllvm -sil-print-debuginfo -o "$out/$target.objects.sil"
+  if grep -F 'StrictMemorySafety' "$out/$target.TarwinSyncObjects.log" >/dev/null; then
+    cat "$out/$target.TarwinSyncObjects.log" >&2
+    echo "TarwinSyncObjects ($target) has unsafe constructs not marked \`unsafe\`" >&2
+    exit 1
+  fi
+  set --
+  for file in "$root"/Sources/TarwinSyncObjects/*.swift; do set -- "$@" --source "$file"; done
+  "$tool" --module TarwinSyncObjects --sil "$out/$target.objects.sil" "$@"
+  set --
+  for file in "$root"/Sources/TarwinSync/*.swift; do set -- "$@" --source "$file"; done
 done
-echo "TarwinSync kernel profile holds"
+echo "TarwinSync and TarwinSyncObjects kernel profile holds"

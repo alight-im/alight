@@ -2,6 +2,26 @@ import TarwinSched
 import XCTest
 
 final class BootstrapTests: XCTestCase {
+  /// The owner asks before it builds: admitted storage yields a queue that
+  /// hosts one thread per inline slot and per extension element, and storage
+  /// whose slot numbers would not fit is refused without building anything.
+  func testExtensionIsAdmittedBeforeTheQueueIsBuiltInPlace() {
+    XCTAssertTrue(BootstrapCPU.canExtend(by: 0))
+    XCTAssertFalse(BootstrapCPU.canExtend(by: Int(UInt32.max)))
+    XCTAssertFalse(BootstrapCPU.canExtend(by: Int.max))
+    let storage = UnsafeMutableBufferPointer<SchedulerQueueSlot>.allocate(capacity: 3)
+    defer { storage.deallocate() }
+    XCTAssertTrue(BootstrapCPU.canExtend(by: storage.count))
+    var cpu = BootstrapCPU(now: 0, identity: 1, extending: storage)
+    let inline = BootstrapCPU(now: 0, identity: 2).capacity
+    XCTAssertEqual(cpu.capacity, inline + storage.count)
+    for id in 1...UInt64(cpu.capacity) { XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal)) }
+    XCTAssertFalse(cpu.create(id: UInt64(cpu.capacity) + 1, qos: SchedClass.normal))
+    var seen = 0
+    cpu.forEachOccupiedSlot { _ in seen += 1 }
+    XCTAssertEqual(seen, cpu.capacity)
+  }
+
   func testSlotStorageBytesExposesOccupiedStrideAndOccupancyOutlivesWaitState() {
     XCTAssertGreaterThan(BootstrapCPU.slotStorageBytes, 0)
     var cpu = BootstrapCPU(now: 0, identity: 3)

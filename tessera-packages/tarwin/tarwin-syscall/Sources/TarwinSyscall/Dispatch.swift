@@ -21,7 +21,9 @@ public extension CallProvider {
   mutating func copyUserWords(
     number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    copyUserWords(from: address, into: destination)
+    // Invariant: The dispatcher's kernel buffer is handed on unchanged to the
+    // provider's own copy hook.
+    unsafe copyUserWords(from: address, into: destination)
   }
 }
 
@@ -39,6 +41,9 @@ func callOriginAllowed(isa: CallISA, savedPC: UInt64, libraryCode: Range<UInt64>
 
 /// Gate metadata and scratch are private to this entry. Pass the executable
 /// LibTessera mapping, not a span that includes other images or data.
+// Invariant: `scratch` is private kernel storage of at least n words (the guard
+// below); every index written is below n, and the rebased slices handed to the
+// provider lie inside it.
 public func dispatchCall<P: CallProvider>(
   isa: CallISA, savedPC: UInt64, libraryCode: Range<UInt64>,
   userRange: Range<UInt64>, number: UInt64, registers: CallRegisters,
@@ -54,17 +59,17 @@ public func dispatchCall<P: CallProvider>(
   let capacity = isa.argumentCount
   guard n <= scratch.count else { return .returned(CallResult(status: syscallStatus(90, 1))) }
   let count = n > capacity ? capacity - 1 : n
-  for i in 0..<count { scratch[i] = registers[i] }
+  for i in 0..<count { unsafe scratch[i] = registers[i] }
   if count != n {
     let address = registers[count]
     let bytes = syscallTailBytes(slots, UInt32(capacity))
     guard syscallTailInRange(address, bytes, userRange.lowerBound, userRange.upperBound),
-      provider.copyUserWords(
+      unsafe provider.copyUserWords(
         number: number, from: address,
         into: UnsafeMutableBufferPointer(rebasing: scratch[count..<n]))
     else { return .returned(CallResult(status: syscallStatus(1, 1))) }
   }
-  let result = provider.invoke(
+  let result = unsafe provider.invoke(
     number: number, words: UnsafeBufferPointer(rebasing: UnsafeBufferPointer(scratch)[..<n]))
   if number == TarwinCall.processExit && result.status == 0 { return .stopCaller }
   return .returned(result)

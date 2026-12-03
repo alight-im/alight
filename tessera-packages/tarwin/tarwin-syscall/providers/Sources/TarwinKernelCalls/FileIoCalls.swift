@@ -98,6 +98,8 @@ public struct FileIoCalls<C: FileIoContext>: CallProvider {
     return Self.map(failure)
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number), words.count == Int(count) else {
       return Self.error(argumentCount(for: number) == nil ? 10 : 1)
@@ -106,53 +108,53 @@ public struct FileIoCalls<C: FileIoContext>: CallProvider {
     case TarwinCall.fileRead, TarwinCall.fileWrite:
       let write = number == TarwinCall.fileWrite
       let need: UInt64 = write ? 8 : 4
-      if let failure = preflightResult(words[0], need, words[4]) { return failure }
-      guard words[3] <= Self.maximumScatterEntries,
-        context.spanInRange(words[2], words[3] &* 16)
+      if let failure = unsafe preflightResult(words[0], need, words[4]) { return failure }
+      guard unsafe words[3] <= Self.maximumScatterEntries,
+        unsafe context.spanInRange(words[2], words[3] &* 16)
       else { return Self.error(1) }
-      return Self.map(context.io(
+      return unsafe Self.map(context.io(
         file: words[0], offset: words[1], buffers: words[2], bufferCount: UInt32(words[3]),
         write: write, port: words[4], key: words[5]))
     case TarwinCall.fileReadMemory, TarwinCall.fileWriteMemory:
       let write = number == TarwinCall.fileWriteMemory
       let need: UInt64 = write ? 8 : 4
-      if let failure = preflightResult(words[0], need, words[5]) { return failure }
-      return Self.map(context.ioMemory(
+      if let failure = unsafe preflightResult(words[0], need, words[5]) { return failure }
+      return unsafe Self.map(context.ioMemory(
         file: words[0], offset: words[1], memory: words[2], memoryOffset: words[3],
         length: words[4], write: write, port: words[5], key: words[6]))
     case TarwinCall.fileSync:
-      guard words[1] <= 1 else { return Self.error(1) }
-      if let failure = preflightResult(words[0], 0, words[2]) { return failure }
-      return Self.map(context.control(number: number, words: words))
+      guard unsafe words[1] <= 1 else { return Self.error(1) }
+      if let failure = unsafe preflightResult(words[0], 0, words[2]) { return failure }
+      return unsafe Self.map(context.control(number: number, words: words))
     case TarwinCall.fileResize:
-      if let failure = preflightResult(words[0], 8, words[2]) { return failure }
-      return Self.map(context.control(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 8, words[2]) { return failure }
+      return unsafe Self.map(context.control(number: number, words: words))
     case TarwinCall.fileAllocate:
-      guard words[3] & ~3 == 0 else { return Self.error(1) }
-      if let failure = preflightResult(words[0], 8, words[4]) { return failure }
-      return Self.map(context.control(number: number, words: words))
+      guard unsafe words[3] & ~3 == 0 else { return Self.error(1) }
+      if let failure = unsafe preflightResult(words[0], 8, words[4]) { return failure }
+      return unsafe Self.map(context.control(number: number, words: words))
     case TarwinCall.fileClone:
       // file, source, port, key. The destination's contents are replaced, so
       // it needs Write; the source is read, so it needs Read. Both handles
       // are proved before the boundary runs.
-      guard words[0] != words[1] else { return Self.error(1) }
-      if let failure = preflightResult(words[0], 8, words[2]) { return failure }
-      if let failure = preflightResult(words[1], 4, words[2]) { return failure }
-      return Self.map(context.control(number: number, words: words))
+      guard unsafe words[0] != words[1] else { return Self.error(1) }
+      if let failure = unsafe preflightResult(words[0], 8, words[2]) { return failure }
+      if let failure = unsafe preflightResult(words[1], 4, words[2]) { return failure }
+      return unsafe Self.map(context.control(number: number, words: words))
     case TarwinCall.fileLock:
-      guard words[3] <= 1 else { return Self.error(1) }
-      if let failure = preflightResult(words[0], 0, words[4]) { return failure }
-      return Self.map(context.control(number: number, words: words))
+      guard unsafe words[3] <= 1 else { return Self.error(1) }
+      if let failure = unsafe preflightResult(words[0], 0, words[4]) { return failure }
+      return unsafe Self.map(context.control(number: number, words: words))
     case TarwinCall.fileUnlock:
       // Synchronous and releases rather than acquires: no completion port,
       // but the handle is still proved before the boundary runs.
-      if let failure = preflightResult(words[0], 0, 0) { return failure }
-      return Self.map(context.control(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 0, 0) { return failure }
+      return unsafe Self.map(context.control(number: number, words: words))
     default:
       // File.info: synchronous 48-byte struct to validated user memory.
-      if let failure = preflightResult(words[0], 0, 0) { return failure }
-      guard context.spanInRange(words[1], 48) else { return Self.error(1) }
-      return Self.map(context.info(file: words[0], into: words[1]))
+      if let failure = unsafe preflightResult(words[0], 0, 0) { return failure }
+      guard unsafe context.spanInRange(words[1], 48) else { return Self.error(1) }
+      return unsafe Self.map(context.info(file: words[0], into: words[1]))
     }
   }
 }

@@ -1,0 +1,98 @@
+#!/bin/sh
+# Tarwin section 8.1: hold the system-call layer's kernel modules (TarwinABI,
+# TarwinSyscall and the three provider modules), compiled as the kernel
+# compiles them (Embedded Swift for each of the three ISAs), to the kernel
+# profile: TARWIN-K0001 context discipline, TARWIN-K0003 unsafe invariants,
+# the floating-point rule and the recursion bound (decision EX-131).
+# `kcore/tests/check-kernel-profile.sh` proves the tool's refusals. Each
+# aarch64 object is also disassembled: no instruction may name a
+# floating-point or vector register, and no target's object may carry unwind
+# tables. KCore, TarwinObject and TarwinSync are compiled only as the modules
+# the providers import; their own scripts hold them to the profile.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/.." && pwd)
+tarwin=$(CDPATH= cd -- "$root/.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT HUP INT TERM
+
+if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
+  tool=$TARWIN_KERNEL_CHECK_TOOL
+else
+  scratch=${TARWIN_KERNEL_CHECK_SCRATCH:-$out/build}
+  nice -n 10 swift build -j 2 --package-path "$tarwin/kcore" --scratch-path "$scratch" \
+    --product tarwin-kernel-check >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
+  tool=$(swift build --package-path "$tarwin/kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
+fi
+
+embedded() { # target, module, directory, further swiftc arguments...
+  target=$1 module=$2 directory=$3; shift 3
+  nice -n 10 swiftc -wmo -parse-as-library -target "$target" \
+    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-builtin-module \
+    -module-name "$module" -I "$out/$target" "$@" "$directory"/*.swift
+}
+
+imported() { # target, module, directory: a module the checked ones import
+  embedded "$1" "$2" "$3" -emit-module -emit-module-path "$out/$1/$2.swiftmodule" \
+    2>"$out/$1/$2.module.log" || { cat "$out/$1/$2.module.log" >&2; exit 1; }
+}
+
+held() { # target, module, directory: compile, check, then emit the module
+  target=$1 module=$2 directory=$3
+  stage=$out/$target
+  embedded "$target" "$module" "$directory" -strict-memory-safety -emit-silgen \
+    -Xllvm -sil-print-debuginfo -o "$stage/$module.sil" 2>"$stage/$module.log" \
+    || { cat "$stage/$module.log" >&2; exit 1; }
+  # Strict memory safety makes the compiler demand `unsafe` on every unsafe
+  # construct, so a warning here is an unmarked one TARWIN-K0003 could not see.
+  if grep -F 'StrictMemorySafety' "$stage/$module.log" >/dev/null; then
+    cat "$stage/$module.log" >&2
+    echo "$module ($target) has unsafe constructs not marked \`unsafe\`" >&2
+    exit 1
+  fi
+  set --
+  for file in "$directory"/*.swift; do set -- "$@" --source "$file"; done
+  "$tool" --module "$module" --sil "$stage/$module.sil" "$@"
+
+  # Rules 2 and 4 on the machine code, compiled the way a kernel object is.
+  case $target in
+    aarch64-*) set_regs="-Xcc -mgeneral-regs-only" ;;
+    *) set_regs= ;;
+  esac
+  # shellcheck disable=SC2086
+  embedded "$target" "$module" "$directory" -Osize -no-allocations $set_regs \
+    -Xfrontend -disable-stack-protector \
+    -emit-module -emit-module-path "$stage/$module.swiftmodule" \
+    -emit-object -o "$stage/$module.o" 2>"$stage/$module.object.log" \
+    || { cat "$stage/$module.object.log" >&2; exit 1; }
+  if llvm-objdump -h "$stage/$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+    echo "$module ($target) was built with unwind tables" >&2
+    exit 1
+  fi
+  case $target in
+    aarch64-*)
+      llvm-objdump -d --no-show-raw-insn "$stage/$module.o" \
+        | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
+        | grep -E '(^|[[:space:],[{(])[vqdshbz][0-9]+([] ,.})]|$)' >"$stage/$module.fp" || true
+      if [ -s "$stage/$module.fp" ]; then
+        head -n 20 "$stage/$module.fp" >&2
+        echo "$module ($target) uses floating-point or vector registers" >&2
+        exit 1
+      fi ;;
+  esac
+}
+
+for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
+  mkdir "$out/$target"
+  held "$target" TarwinABI "$root/Sources/TarwinABI"
+  held "$target" TarwinSyscall "$root/Sources/TarwinSyscall"
+  imported "$target" KCore "$tarwin/kcore/Sources/KCore"
+  imported "$target" TarwinObject "$tarwin/tarwin-object/Sources/TarwinObject"
+  imported "$target" TarwinSync "$tarwin/tarwin-sync/Sources/TarwinSync"
+  held "$target" TarwinObjectCalls "$root/providers/Sources/TarwinObjectCalls"
+  held "$target" TarwinSyncCalls "$root/providers/Sources/TarwinSyncCalls"
+  held "$target" TarwinKernelCalls "$root/providers/Sources/TarwinKernelCalls"
+done
+echo "tarwin-syscall kernel profile holds"

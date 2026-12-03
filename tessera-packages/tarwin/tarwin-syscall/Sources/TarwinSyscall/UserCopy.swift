@@ -35,15 +35,20 @@ public extension UserCopyPrimitive {
   }
 }
 
+// Invariant: Every index comes from the buffer's own `indices`.
 private func zero(_ destination: UnsafeMutableRawBufferPointer) {
-  guard destination.baseAddress != nil else { return }
-  for index in destination.indices { destination[index] = 0 }
+  guard unsafe destination.baseAddress != nil else { return }
+  for index in destination.indices { unsafe destination[index] = 0 }
 }
 
 /// Copy bytes from user memory into private kernel storage. On a fault the
 /// entire destination is zeroed before failure is reported: a caller can never
 /// mistake one user's partially copied argument or output structure for a
 /// valid kernel object. A zero-length copy performs no user access.
+// Invariant: `destination` is the caller's kernel storage; `index` stays below
+// `destination.count`, and a word is written only when eight bytes remain. The
+// user address is never turned into a pointer; it goes to the fault-recoverable
+// primitive.
 public func copyBytesFromUser<P: UserCopyPrimitive>(
   from address: UInt64,
   into destination: UnsafeMutableRawBufferPointer,
@@ -52,26 +57,26 @@ public func copyBytesFromUser<P: UserCopyPrimitive>(
 ) -> Bool {
   guard userBufferInRange(address, UInt64(destination.count), range.lowerBound, range.upperBound)
   else { return false }
-  guard destination.baseAddress != nil || destination.count == 0 else { return false }
+  guard unsafe destination.baseAddress != nil || destination.count == 0 else { return false }
   var index = 0
   while index < destination.count {
     let current = address + UInt64(index)
     let remaining = destination.count - index
     if current & 7 == 0, remaining >= 8 {
       guard let word = primitive.loadUserWord(from: current) else {
-        zero(destination)
+        unsafe zero(destination)
         return false
       }
       for byteIndex in 0..<8 {
-        destination[index + byteIndex] = UInt8(truncatingIfNeeded: word >> UInt64(byteIndex * 8))
+        unsafe destination[index + byteIndex] = UInt8(truncatingIfNeeded: word >> UInt64(byteIndex * 8))
       }
       index += 8
     } else {
       guard let byte = primitive.loadUserByte(from: current) else {
-        zero(destination)
+        unsafe zero(destination)
         return false
       }
-      destination[index] = byte
+      unsafe destination[index] = byte
       index += 1
     }
   }
@@ -82,6 +87,10 @@ public func copyBytesFromUser<P: UserCopyPrimitive>(
 /// earlier bytes written, just as the hardware copy itself can; the caller
 /// reports InvalidArgument for the operation as a whole and never treats the
 /// user-visible prefix as a successful result.
+// Invariant: `source` is the caller's kernel storage; `index` stays below
+// `source.count`, and a word is read only when eight bytes remain. The user
+// address is never turned into a pointer; it goes to the fault-recoverable
+// primitive.
 public func copyBytesToUser<P: UserCopyPrimitive>(
   to address: UInt64,
   from source: UnsafeRawBufferPointer,
@@ -90,7 +99,7 @@ public func copyBytesToUser<P: UserCopyPrimitive>(
 ) -> Bool {
   guard userBufferInRange(address, UInt64(source.count), range.lowerBound, range.upperBound)
   else { return false }
-  guard source.baseAddress != nil || source.count == 0 else { return false }
+  guard unsafe source.baseAddress != nil || source.count == 0 else { return false }
   var index = 0
   while index < source.count {
     let current = address + UInt64(index)
@@ -98,12 +107,12 @@ public func copyBytesToUser<P: UserCopyPrimitive>(
     if current & 7 == 0, remaining >= 8 {
       var word: UInt64 = 0
       for byteIndex in 0..<8 {
-        word |= UInt64(source[index + byteIndex]) << UInt64(byteIndex * 8)
+        unsafe word |= UInt64(source[index + byteIndex]) << UInt64(byteIndex * 8)
       }
       guard primitive.storeUserWord(word, to: current) else { return false }
       index += 8
     } else {
-      guard primitive.storeUserByte(source[index], to: current) else { return false }
+      guard unsafe primitive.storeUserByte(source[index], to: current) else { return false }
       index += 1
     }
   }
@@ -114,6 +123,9 @@ public func copyBytesToUser<P: UserCopyPrimitive>(
 /// eight-byte slots on Tarwin's little-endian targets. The address of every
 /// block is eight-byte aligned by Appendix A.3 even though arbitrary user
 /// buffers are byte granular. On a fault every output word is zeroed.
+// Invariant: Every index into `destination`, the caller's kernel storage, comes
+// from its own `indices`. The user address is never turned into a pointer; it
+// goes to the fault-recoverable primitive.
 public func copyWordsFromUser<P: UserCopyPrimitive>(
   from address: UInt64,
   into destination: UnsafeMutableBufferPointer<UInt64>,
@@ -125,13 +137,13 @@ public func copyWordsFromUser<P: UserCopyPrimitive>(
   guard destination.count == 0 || address & 7 == 0,
     userBufferInRange(address, byteCount, range.lowerBound, range.upperBound)
   else { return false }
-  guard destination.baseAddress != nil || destination.count == 0 else { return false }
+  guard unsafe destination.baseAddress != nil || destination.count == 0 else { return false }
   for wordIndex in destination.indices {
     guard let value = primitive.loadUserWord(from: address + UInt64(wordIndex) * 8) else {
-      for index in destination.indices { destination[index] = 0 }
+      for index in destination.indices { unsafe destination[index] = 0 }
       return false
     }
-    destination[wordIndex] = value
+    unsafe destination[wordIndex] = value
   }
   return true
 }
@@ -139,6 +151,9 @@ public func copyWordsFromUser<P: UserCopyPrimitive>(
 /// Write syscall result or structure words as little-endian eight-byte slots.
 /// Partial writes before a fault are not undone; the failed syscall status is
 /// the only authoritative result.
+// Invariant: Every index into `source`, the caller's kernel storage, comes from
+// its own `indices`. The user address is never turned into a pointer; it goes
+// to the fault-recoverable primitive.
 public func copyWordsToUser<P: UserCopyPrimitive>(
   to address: UInt64,
   from source: UnsafeBufferPointer<UInt64>,
@@ -150,9 +165,9 @@ public func copyWordsToUser<P: UserCopyPrimitive>(
   guard source.count == 0 || address & 7 == 0,
     userBufferInRange(address, byteCount, range.lowerBound, range.upperBound)
   else { return false }
-  guard source.baseAddress != nil || source.count == 0 else { return false }
+  guard unsafe source.baseAddress != nil || source.count == 0 else { return false }
   for wordIndex in source.indices {
-    guard primitive.storeUserWord(source[wordIndex], to: address + UInt64(wordIndex) * 8) else {
+    guard unsafe primitive.storeUserWord(source[wordIndex], to: address + UInt64(wordIndex) * 8) else {
       return false
     }
   }
@@ -182,10 +197,14 @@ public struct UserCopyProvider<Domain: CallProvider, Primitive: UserCopyPrimitiv
   public mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    copyWordsFromUser(from: address, into: destination, range: userRange, primitive: primitive)
+    // Invariant: The dispatcher's kernel buffer is handed on unchanged under
+    // copyWordsFromUser's contract.
+    unsafe copyWordsFromUser(from: address, into: destination, range: userRange, primitive: primitive)
   }
 
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    domain.invoke(number: number, words: words)
+    // Invariant: The dispatcher's kernel buffer is handed on unchanged to the
+    // wrapped provider.
+    unsafe domain.invoke(number: number, words: words)
   }
 }

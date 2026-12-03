@@ -15,6 +15,7 @@ compile_module() {
     "$compiler" \
         -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded \
+        -enable-experimental-feature RawLayout \
         -I "$dir" -module-name "$module" \
         -emit-module -emit-module-path "$dir/$module.swiftmodule" \
         -c "$root/$path"/*.swift -o "$dir/$module.o"

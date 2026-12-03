@@ -91,6 +91,10 @@ public struct StreamCalls<C: StreamContext>: CallProvider {
     return Self.map(failure)
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number), words.count == Int(count) else {
       return Self.error(argumentCount(for: number) == nil ? 10 : 1)
@@ -98,50 +102,50 @@ public struct StreamCalls<C: StreamContext>: CallProvider {
     switch number {
     case TarwinCall.deviceList:
       // No stream handle; only the port is proved. DeviceClass 0-4.
-      if let failure = preflightResult(0, 0, words[3]) { return failure }
-      guard words[0] <= 4, words[2] <= UInt64(UInt32.max),
-        words[2] == 0 || context.spanInRange(words[1], words[2])
+      if let failure = unsafe preflightResult(0, 0, words[3]) { return failure }
+      guard unsafe words[0] <= 4, unsafe words[2] <= UInt64(UInt32.max),
+        unsafe words[2] == 0 || context.spanInRange(words[1], words[2])
       else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.streamOpen:
       // No stream handle exists yet; only the port is proved. The 96-byte
       // descriptor is copied by the boundary.
-      if let failure = preflightResult(0, 0, words[1]) { return failure }
-      guard context.spanInRange(words[0], 96) else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(0, 0, words[1]) { return failure }
+      guard unsafe context.spanInRange(words[0], 96) else { return Self.error(1) }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.streamBuffer:
       // Synchronous; Inspect reads the stream's ring composition. The index
       // range check needs the negotiated buffer count, so it is the
       // boundary's.
-      if let failure = preflightResult(words[0], 256, 0) { return failure }
-      let (outcome, handle) = context.buffer(stream: words[0], index: words[1])
+      if let failure = unsafe preflightResult(words[0], 256, 0) { return failure }
+      let (outcome, handle) = unsafe context.buffer(stream: words[0], index: words[1])
       if let outcome { return Self.map(outcome) }
       return CallResult(first: handle)
     case TarwinCall.streamEnqueue:
       // Whether the slot needs Read or Write depends on stream direction, so
       // rights are the boundary's; the type is still proved here. The 32-byte
       // packet travels by pointer.
-      if let failure = preflightResult(words[0], 0, words[3]) { return failure }
-      guard context.spanInRange(words[2], 32) else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 0, words[3]) { return failure }
+      guard unsafe context.spanInRange(words[2], 32) else { return Self.error(1) }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.streamStart, TarwinCall.streamStop, TarwinCall.streamFlush:
       // State mutation: Write.
-      if let failure = preflightResult(words[0], 8, words[1]) { return failure }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 8, words[1]) { return failure }
+      return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.streamReconfigure:
       // Reallocation and format negotiation: Manage. 96-byte descriptor.
-      if let failure = preflightResult(words[0], 512, words[2]) { return failure }
-      guard context.spanInRange(words[1], 96) else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      if let failure = unsafe preflightResult(words[0], 512, words[2]) { return failure }
+      guard unsafe context.spanInRange(words[1], 96) else { return Self.error(1) }
+      return unsafe Self.map(context.forward(number: number, words: words))
     default:
       // Stream.control: Write; in/out buffers are optional spans validated
       // here, copied by the boundary.
-      if let failure = preflightResult(words[0], 8, words[6]) { return failure }
-      guard words[3] <= UInt64(UInt32.max), words[5] <= UInt64(UInt32.max),
-        words[3] == 0 || context.spanInRange(words[2], words[3]),
-        words[5] == 0 || context.spanInRange(words[4], words[5])
+      if let failure = unsafe preflightResult(words[0], 8, words[6]) { return failure }
+      guard unsafe words[3] <= UInt64(UInt32.max), unsafe words[5] <= UInt64(UInt32.max),
+        unsafe words[3] == 0 || context.spanInRange(words[2], words[3]),
+        unsafe words[5] == 0 || context.spanInRange(words[4], words[5])
       else { return Self.error(1) }
-      return Self.map(context.forward(number: number, words: words))
+      return unsafe Self.map(context.forward(number: number, words: words))
     }
   }
 }

@@ -43,20 +43,22 @@ private struct JobPolicyWire {
   var maxQos: UInt32 = 0
   var denials: UInt32 = 0
 
+  // Invariant: `words` holds exactly eight words (the guard below), so indices
+  // 0 to 7 are inside it.
   init?(words: UnsafeMutableBufferPointer<UInt64>) {
     guard words.count == 8 else { return nil }
-    processes = UInt32(truncatingIfNeeded: words[0])
-    threadsPerProcess = UInt32(truncatingIfNeeded: words[0] >> 32)
-    handlesPerProcess = UInt32(truncatingIfNeeded: words[1])
-    footprint = words[2]
-    cpuShare = UInt32(truncatingIfNeeded: words[3])
-    maxQos = UInt32(truncatingIfNeeded: words[3] >> 32)
-    let flags = UInt32(truncatingIfNeeded: words[4])
+    processes = unsafe UInt32(truncatingIfNeeded: words[0])
+    threadsPerProcess = unsafe UInt32(truncatingIfNeeded: words[0] >> 32)
+    handlesPerProcess = unsafe UInt32(truncatingIfNeeded: words[1])
+    footprint = unsafe words[2]
+    cpuShare = unsafe UInt32(truncatingIfNeeded: words[3])
+    maxQos = unsafe UInt32(truncatingIfNeeded: words[3] >> 32)
+    let flags = unsafe UInt32(truncatingIfNeeded: words[4])
     // Every reserved wire field must be zero. A nonzero reserved field may
     // acquire meaning in a later train; accepting it here would silently
     // enforce a different policy than the caller requested.
-    guard flags & ~7 == 0, words[1] >> 32 == 0, words[4] >> 32 == 0,
-      words[5] == 0, words[6] == 0, words[7] == 0
+    guard flags & ~7 == 0, unsafe words[1] >> 32 == 0, unsafe words[4] >> 32 == 0,
+      unsafe words[5] == 0, unsafe words[6] == 0, unsafe words[7] == 0
     else { return nil }
     denials = flags
     // Values beyond Tarwin §32 cannot be represented by the kernel and are
@@ -118,18 +120,25 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool { false }
 
+  // Invariant: Buffers are kernel scratch, sliced only inside the size they
+  // were made with; a user address is never turned into a pointer and goes to
+  // the context's fault-recoverable copy.
   private mutating func decode(_ address: UInt64) -> JobPolicyWire? {
     guard address & 7 == 0, context.userRange.contains(address),
       64 <= context.userRange.upperBound - address
     else { return nil }
     var storage = InlineArray<8, UInt64>(repeating: 0)
     return withUnsafeMutableBytes(of: &storage) { raw in
-      let buffer = raw.bindMemory(to: UInt64.self)
-      guard context.readWords(from: address, into: buffer) else { return nil }
-      return JobPolicyWire(words: buffer)
+      let buffer = unsafe raw.bindMemory(to: UInt64.self)
+      guard unsafe context.readWords(from: address, into: buffer) else { return nil }
+      return unsafe JobPolicyWire(words: buffer)
     }
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. An object header comes from
+  // a pinned handle, a held grant or a fresh mint and is alive for the whole
+  // use.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number) else { return jobError(10) }
     guard words.count == Int(count) else { return jobError(1) }
@@ -137,14 +146,14 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     // The resolution also yields the parent's koid, needed to mint outside the
     // locks for Job.create.
     var ownerJob: UInt64 = 0
-    switch context.withJob(named: words[0], need: TarwinRights.manage, { key, _, _, _ in key.id }) {
+    switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, _, _, _ in key.id }) {
     case .invalidHandle: return jobError(2)
     case .wrongType: return jobError(3)
     case .accessDenied: return jobError(4)
     case .value(let id): ownerJob = id
     }
     if number == TarwinCall.jobKill || number == TarwinCall.jobFreeze || number == TarwinCall.jobThaw {
-      switch context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, kick in
+      switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, kick in
         let changed: Bool
         switch number {
         case TarwinCall.jobKill:
@@ -168,9 +177,9 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
       case .accessDenied: return jobError(4)
       }
     }
-    guard let wire = decode(words[1]) else { return jobError(1) }
+    guard let wire = unsafe decode(words[1]) else { return jobError(1) }
     if number == TarwinCall.jobSetPolicy {
-      switch context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, _ in
+      switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, _ in
         guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
           return JobControlOutcome.loose
         }
@@ -187,15 +196,15 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     // Job.create. Minting allocates before the locks; the child is registered
     // and published under them, and a full handle table or job registry rolls
     // the mint back.
-    guard let header = context.mintJob(ownerJob: ownerJob) else { return jobError(30) }
-    let outcome = context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, table, _ in
+    guard let header = unsafe context.mintJob(ownerJob: ownerJob) else { return jobError(30) }
+    let outcome = unsafe context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, table, _ in
       guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
         return JobControlOutcome.loose
       }
-      guard let child = tree.create(
+      guard let child = unsafe tree.create(
         header.pointee, under: key, policy: wire.limits(inheriting: ceiling, creating: true))
       else { return .noSlots }
-      switch table.install(header, rights: TarwinRights.defaultCreated) {
+      switch unsafe table.install(header, rights: TarwinRights.defaultCreated) {
       case .installed(let name): return .installed(name)
       default:
         _ = tree.remove(child)
@@ -205,22 +214,22 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     switch outcome {
     case .value(.installed(let name)): return CallResult(first: name)
     case .value(.loose):
-      context.unmint(header)
+      unsafe context.unmint(header)
       return jobError(4)
     case .value(.noSlots):
-      context.unmint(header)
+      unsafe context.unmint(header)
       return jobError(33)
     case .value(.ok), .value(.failed):
-      context.unmint(header)
+      unsafe context.unmint(header)
       return jobError(23)
     case .invalidHandle:
-      context.unmint(header)
+      unsafe context.unmint(header)
       return jobError(2)
     case .wrongType:
-      context.unmint(header)
+      unsafe context.unmint(header)
       return jobError(3)
     case .accessDenied:
-      context.unmint(header)
+      unsafe context.unmint(header)
       return jobError(4)
     }
   }

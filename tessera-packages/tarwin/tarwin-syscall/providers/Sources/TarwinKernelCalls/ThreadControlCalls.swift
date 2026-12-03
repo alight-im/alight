@@ -33,6 +33,8 @@ public struct ThreadControlCalls<C: ThreadControlContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     switch number {
     case TarwinCall.threadYield:
@@ -41,14 +43,14 @@ public struct ThreadControlCalls<C: ThreadControlContext>: CallProvider {
       return CallResult()
     case TarwinCall.threadSleep:
       guard words.count == 1 else { return Self.error(1) }
-      guard context.sleep(until: words[0]) else { return Self.error(26) }
+      guard unsafe context.sleep(until: words[0]) else { return Self.error(26) }
       return CallResult()
     case TarwinCall.threadTlsBase:
       guard words.isEmpty else { return Self.error(1) }
       return CallResult(first: context.tlsBase())
     case TarwinCall.threadSetTlsBase:
       guard words.count == 1 else { return Self.error(1) }
-      context.setTlsBase(words[0])
+      unsafe context.setTlsBase(words[0])
       return CallResult()
     default:
       return Self.error(10)

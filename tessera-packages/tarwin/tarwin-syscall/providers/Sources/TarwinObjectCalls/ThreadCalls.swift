@@ -24,10 +24,14 @@ public struct ThreadCalls<C: ThreadObjectContext>: CallProvider {
     CallResult(status: syscallStatus(code, 1))
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. An object header comes from
+  // a pinned handle, a held grant or a fresh mint and is alive for the whole
+  // use.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.threadId else { return Self.error(10) }
     guard words.count == 1 else { return Self.error(1) }
-    switch context.withThread(named: words[0], need: 0, { $0.pointee.koid }) {
+    switch unsafe context.withThread(named: words[0], need: 0, { unsafe $0.pointee.koid }) {
     case .value(let id): return CallResult(first: id)
     case .invalidHandle: return Self.error(2)
     case .wrongType: return Self.error(3)

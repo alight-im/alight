@@ -78,25 +78,29 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     }
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.processLaunch else { return Self.error(10) }
     guard words.count == 4 else { return Self.error(1) }
-    let optionsAddress = words[1]
+    let optionsAddress = unsafe words[1]
     guard userBufferInRange(
       optionsAddress, 64, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     var storage = InlineArray<64, UInt8>(repeating: 0)
-    if let failure = context.preflight(executable: words[0], job: 0, port: words[2]) {
+    if let failure = unsafe context.preflight(executable: words[0], job: 0, port: words[2]) {
       return Self.preflightError(failure)
     }
     let copied = withUnsafeMutableBytes(of: &storage) { raw in
-      context.readBytes(from: optionsAddress, into: raw)
+      unsafe context.readBytes(from: optionsAddress, into: raw)
     }
     guard copied else { return Self.error(1) }
     // name Buffer @0, arguments @16, initialHandles @24, initialCount u32 @32,
     // flags u32 @36, job @40, stackSize @48, reserved @56.
     let fields = withUnsafeBytes(of: &storage) { raw in
-      (
+      unsafe (
         nameAddress: wireUInt64(raw, at: 0), nameCount: wireUInt64(raw, at: 8),
         arguments: wireUInt64(raw, at: 16), initialHandles: wireUInt64(raw, at: 24),
         initialCount: wireUInt32(raw, at: 32), flags: wireUInt32(raw, at: 36),
@@ -118,7 +122,7 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     // caller named. Prove that exact handle's type and rights now, before
     // copying variable-length user input or letting the launch boundary move
     // startup handles out of the caller's table.
-    if let failure = context.preflight(executable: words[0], job: fields.job, port: words[2]) {
+    if let failure = unsafe context.preflight(executable: words[0], job: fields.job, port: words[2]) {
       return Self.preflightError(failure)
     }
     // Copy the entries once, after all handle authority has been proved. The
@@ -128,15 +132,15 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     var entryStorage = InlineArray<4096, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &entryStorage) { entriesRaw in
       let entryBytes = Int(initialCount64) * 16
-      let entries = UnsafeMutableRawBufferPointer(rebasing: entriesRaw[..<entryBytes])
-      guard context.readBytes(from: fields.initialHandles, into: entries),
-        validParentStartupEntries(UnsafeRawBufferPointer(entries))
+      let entries = unsafe UnsafeMutableRawBufferPointer(rebasing: entriesRaw[..<entryBytes])
+      guard unsafe context.readBytes(from: fields.initialHandles, into: entries),
+        unsafe validParentStartupEntries(UnsafeRawBufferPointer(entries))
       else { return Self.error(1) }
       var nameStorage = InlineArray<64, UInt8>(repeating: 0)
       return withUnsafeMutableBytes(of: &nameStorage) { raw in
-        let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
-        guard context.readBytes(from: fields.nameAddress, into: scratch) else { return Self.error(1) }
-        switch context.launch(
+        let scratch = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
+        guard unsafe context.readBytes(from: fields.nameAddress, into: scratch) else { return Self.error(1) }
+        switch unsafe context.launch(
           executable: words[0], name: UnsafeRawBufferPointer(scratch), arguments: fields.arguments,
           initialEntries: UnsafeRawBufferPointer(entries), initialCount: fields.initialCount, flags: flags,
           job: fields.job, stackSize: fields.stackSize, port: words[2], key: words[3]

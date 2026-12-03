@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -10,7 +10,13 @@ let package = Package(
     .executable(name: "syscall-fuzz", targets: ["syscall-fuzz"]),
   ],
   targets: [
-    .target(name: "TarwinABI"), .target(name: "TarwinSyscall", dependencies: ["TarwinABI"]),
+    // Tarwin section 8.1 rule 1: every unsafe construct of the kernel modules
+    // is written `unsafe` (decision EX-131); tests/check-kernel-profile.sh
+    // refuses a warning.
+    .target(name: "TarwinABI", swiftSettings: [.strictMemorySafety()]),
+    .target(
+      name: "TarwinSyscall", dependencies: ["TarwinABI"],
+      swiftSettings: [.strictMemorySafety()]),
     .target(name: "TarwinSyscallFuzz", dependencies: ["TarwinSyscall"]),
     .executableTarget(name: "CallIndex"),
     .executableTarget(name: "syscall-fuzz", dependencies: ["TarwinSyscallFuzz"]),

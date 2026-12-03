@@ -71,17 +71,21 @@ public struct ThreadManagementCalls<C: ThreadManagementContext>: CallProvider {
     }
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked before
+  // any word is read, so every index is inside it. Buffers are kernel scratch,
+  // sliced only inside the size they were made with; a user address is never
+  // turned into a pointer and goes to the context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let operation: ThreadOperation
     switch number {
     case TarwinCall.threadSetQos:
-      guard words.count == 2, let qos = UInt32(exactly: words[1]), qos <= 5 else {
+      guard words.count == 2, let qos = unsafe UInt32(exactly: words[1]), qos <= 5 else {
         return Self.error(1)
       }
       operation = .setQos(qos)
     case TarwinCall.threadSetRealtime:
       guard words.count == 4 else { return Self.error(1) }
-      let period = words[1], computation = words[2], constraint = words[3]
+      let period = unsafe words[1], computation = unsafe words[2], constraint = unsafe words[3]
       guard period != 0, computation <= constraint, constraint <= period else {
         return Self.error(1)
       }
@@ -92,6 +96,6 @@ public struct ThreadManagementCalls<C: ThreadManagementContext>: CallProvider {
     default:
       return Self.error(10)
     }
-    return Self.map(context.applyThread(named: words[0], need: TarwinRights.manage, operation: operation))
+    return unsafe Self.map(context.applyThread(named: words[0], need: TarwinRights.manage, operation: operation))
   }
 }

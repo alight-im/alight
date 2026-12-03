@@ -30,6 +30,8 @@ public struct CallProviderRouter<First: CallProvider, Second: CallProvider>: Cal
 
   /// A routed copy is meaningful only with its call number. The dispatcher
   /// uses the number-aware hook; this legacy entry fails closed if invoked.
+  // Invariant: The caller's kernel buffer is handed on unchanged to the
+  // provider that owns the call; nothing is read or written here.
   public mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
@@ -40,25 +42,29 @@ public struct CallProviderRouter<First: CallProvider, Second: CallProvider>: Cal
   /// number. In particular, a register-only provider placed earlier in the
   /// composition must not cause another provider's extended argument copy to
   /// fail merely because the router happened to ask it first.
+  // Invariant: The caller's kernel buffer is handed on unchanged to the
+  // provider that owns the call; nothing is read or written here.
   public mutating func copyUserWords(
     number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
     switch owner(of: number) {
     case 1:
-      return first.copyUserWords(number: number, from: address, into: destination)
+      return unsafe first.copyUserWords(number: number, from: address, into: destination)
     case 2:
-      return second.copyUserWords(number: number, from: address, into: destination)
+      return unsafe second.copyUserWords(number: number, from: address, into: destination)
     default:
       return false
     }
   }
 
+  // Invariant: The caller's kernel buffer is handed on unchanged to the
+  // provider that owns the call; nothing is read or written here.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     switch owner(of: number) {
     case 1:
-      return first.invoke(number: number, words: words)
+      return unsafe first.invoke(number: number, words: words)
     case 2:
-      return second.invoke(number: number, words: words)
+      return unsafe second.invoke(number: number, words: words)
     default:
       return CallResult(status: syscallStatus(10, 1))
     }

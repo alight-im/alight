@@ -7,5 +7,6 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: limitCases())
   cases.append(contentsOf: objectAndIPCCases())
   cases.append(contentsOf: schedulingCases())
+  cases.append(contentsOf: allocatorCases())
   return cases
 }
