@@ -5,15 +5,17 @@ import Testing
 @testable import QemuSuiteAdapter
 
 // Scores what the conformance guest wrote on a real machine with the real
-// adapter parser and the real §32 checker. conformance/check-limits-guest.sh
-// boots the guest on every architecture and then runs this test with
+// adapter parser and the controller's real checker for each planned key (the
+// §32 limit checker, the object-population coverage checker, the plain case
+// verdict). conformance/guest/run-plan.sh boots the guest on every
+// architecture and then runs this test with
 // TARWIN_GUEST_EVIDENCE naming the directory that holds the plan, the
 // definitions and each machine's serial log; without that directory there is
 // no machine output to score and the test is reported as skipped.
 private let evidenceDirectory = ProcessInfo.processInfo.environment["TARWIN_GUEST_EVIDENCE"]
 
 @Test(.enabled(if: evidenceDirectory != nil))
-func guestLimitCapturesPassTheAdapterParserAndTheLimitChecker() throws {
+func guestCapturesPassTheAdapterParserAndTheControllerCheckers() throws {
   let directory = URL(fileURLWithPath: try #require(evidenceDirectory))
   let planData = try Data(contentsOf: directory.appendingPathComponent("plan.tsv"))
   let definitionsData = try Data(contentsOf: directory.appendingPathComponent("definitions.tsv"))
@@ -51,7 +53,7 @@ func guestLimitCapturesPassTheAdapterParserAndTheLimitChecker() throws {
       battery: false, nested: false, confidential: false, backend: nil, storage: nil)
     for key in planKeys {
       #expect(
-        limitVerdict(root: root.path, ref: reference, key: key, collection: collection) == .passed,
+        suiteVerdict(root: root.path, ref: reference, key: key, collection: collection) == .passed,
         Comment(rawValue: arch + " " + key))
     }
   }

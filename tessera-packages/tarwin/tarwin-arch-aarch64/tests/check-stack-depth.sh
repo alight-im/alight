@@ -80,4 +80,36 @@ grep -E '^stack depth [0-9]+ of 32768 bytes' "$out/log" >/dev/null
 # leaves that leave SP alone.
 llvm-nm "$out/probe.elf" | grep -E ' T memcpy$' >/dev/null
 
+
+# A kernel is linked in the upper half and loaded low (section 6.6), and its
+# link script names the physical entry relative to the text section but
+# outside it. Such a symbol holds no code and the depth is unchanged.
+cat >"$out/high.ld" <<'LAYOUT'
+OFFSET = 0xffff800000000000;
+ENTRY(physical_start)
+SECTIONS {
+  . = OFFSET + 0x40080000;
+  .text : AT(ADDR(.text) - OFFSET) { *(.text*) }
+}
+physical_start = _start - OFFSET;
+LAYOUT
+ld.lld -T "$out/high.ld" "$out/exact.o" -o "$out/high.elf"
+llvm-nm "$out/high.elf" | grep -E '^0000000040080000 T physical_start$' >/dev/null
+"$tool" "$out/high.elf" | grep -F 'stack depth 1088 of 32768 bytes, deepest from _start' >/dev/null
+
+# Compiled Swift: the live-translation probe is this package and kcore as
+# Embedded Swift kernel objects, linked in the upper half with the entry
+# assembly. Every Swift function's frame and call is read from the image; the
+# probe states only its composition (boot stack, the page it calls into).
+sh "$here/LiveTranslationProbe/build.sh" "$out"
+refused "$out/live-translation-probe.elf" 'probe_try_call makes an indirect call' \
+  --annotations "$root/Sources/TarwinArchAarch64Asm/stack-depth.annotations"
+cat "$root/Sources/TarwinArchAarch64Asm/stack-depth.annotations" >"$out/live.annotations"
+cat "$here/LiveTranslationProbe/stack-depth.annotations" >>"$out/live.annotations"
+"$tool" "$out/live-translation-probe.elf" --annotations "$out/live.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 32768 bytes' "$out/log" >/dev/null
+# The Swift code is in what was measured, not discarded by the link.
+llvm-nm "$out/live-translation-probe.elf" | grep -E ' T probe_boot$' >/dev/null
+llvm-nm "$out/live-translation-probe.elf" | grep -F 'TarwinArchAarch64' >/dev/null
+
 echo "aarch64 stack depth: exact fixture depth, 80% boundary and every refusal passed"

@@ -11,6 +11,7 @@ transcript to the first serial port and powers the machine off.
 ```sh
 sh conformance/guest/build.sh <build> <image-directory> [aarch64|x64|rv64 ...]
 sh conformance/check-limits-guest.sh
+sh conformance/check-objects-ipc-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -27,7 +28,8 @@ to keep them between builds.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases. |
+| `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
 ## What a case proves
@@ -46,6 +48,22 @@ measured boundary is the specified one.
 
 NUMA nodes, default threads per process and mappings per process have no case
 yet: no kernel package holds a mechanism that enforces them.
+
+The Objects and IPC cases run the kernel's object and IPC packages on the
+machine:
+
+| Key | What the machine does |
+| --- | --- |
+| `objects.types-rights-signals` | Asks the kernel to create an object of every type code, checks each generic right is admitted alone and refused when absent, and checks an observer armed for each signal receives exactly it. Writes the `tarwin-object-coverage` prefix the controller scores. |
+| `objects.handle-lifetime` | Install, lookup, duplicate (never with more rights), replace, close, slot reuse with a stale name, an operation outliving its handle, table exhaustion and drain. |
+| `ipc.channel` | Order and message boundaries, a full queue, both directions, handle transfer between two tables (refused without Transfer, refused twice in one message, all-or-nothing), a full receiver table, and peer closure. |
+| `ipc.port` | User packets up to the port's depth in order, packet kinds, delivery through a completion ring that fills and drains, and close. |
+| `ipc.ring` | Exact capacity over several laps of the cursors, order and content of every record, endpoint direction, a dishonest peer cursor, and refused geometry. |
+
+They call the packages directly: threads, processes and the system-call
+boundary are not part of the image, so synchronous calls, cancellation and
+peer death have no case. Each case also checks that it left the heap as it
+found it.
 
 ## Adding a case
 

@@ -82,6 +82,7 @@ public struct PageFaultException: Equatable, Sendable {
 
 public enum KernelPageFaultPanic: UInt8, Equatable, Sendable {
   /// A kernel access faulted on a kernel address: kernel memory is wired.
+  /// `KernelStackTable.diagnoseFault` says whether it was a stack overflow.
   case kernelAddress = 0
   /// Kernel code touched or fetched from user memory outside a copy routine.
   case userAddressOutsideCopy = 1
