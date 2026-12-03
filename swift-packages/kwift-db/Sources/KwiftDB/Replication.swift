@@ -318,7 +318,12 @@ public actor ReplicationLog {
   /// Reads the retained suffix strictly after `index`, in numeric order.
   public func entries(after index: Number = .zero) async throws -> [ReplicationEntry] {
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    let rows = try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix))
+    // Same-arity tuple keys are never prefixes of one another, so appending a
+    // zero byte starts immediately after the hypothetical entry at `index`
+    // while still ordering before every later entry. Compacted entries in
+    // front of it are never opened.
+    let start = try Self.entryKey(index) + [0]
+    let rows = try await database.scanKeys(from: start, to: DocumentCollection.upperBound(after: prefix))
     return try rows.compactMap { row in
       let tuple = try KeyDecoder.decodeTuple(row.key)
       guard tuple.count == 3, case .number(let number) = tuple[2], number > index else { return nil }
@@ -333,7 +338,7 @@ public actor ReplicationLog {
   public func truncate(from index: Number) async throws {
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
     var batch = WriteBatch()
-    for row in try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix)) {
+    for row in try await database.scanKeys(from: try Self.entryKey(index), to: DocumentCollection.upperBound(after: prefix)) {
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number >= index { batch.delete(row.key) }
     }
@@ -346,7 +351,11 @@ public actor ReplicationLog {
     var batch = WriteBatch()
     batch.put(Array(try ValueCodec.encode(value)), for: Self.stateKey("snapshot"))
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    for row in try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix)) {
+    // The upper bound is immediately after the snapshot's own hypothetical
+    // entry key. Retained entries after it, including the live tail that can
+    // be arbitrarily large, are outside the scan rather than read and filtered.
+    let end = try Self.entryKey(snapshot.index) + [0]
+    for row in try await database.scanKeys(from: prefix, to: end) {
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number <= snapshot.index { batch.delete(row.key) }
     }
