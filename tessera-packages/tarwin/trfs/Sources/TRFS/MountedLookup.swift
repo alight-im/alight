@@ -110,8 +110,14 @@ public struct MountedLookup {
   /// `.rejected` means nothing was sent: the walk has ended (`result` is
   /// set), a request is outstanding, the session is another mount's or has
   /// no pending slot free. A ring that failed ends the walk as unmounted.
+  ///
+  /// `grant` gives the server access to one share of the request before
+  /// the request is published; when it refuses, nothing is sent. A caller
+  /// that granted and did not get `.ring(.transferred)` withdraws both
+  /// stages.
   public mutating func publish(
-    to session: inout FsRingSession, events: (FsEvent) -> Void = { _ in }
+    to session: inout FsRingSession, grant: (FsShare) -> Bool = { _ in true },
+    events: (FsEvent) -> Void = { _ in }
   ) -> FsPublish {
     guard result == nil, request == 0, session.volume == volume, session.epoch == epoch else {
       return .rejected
@@ -158,6 +164,8 @@ public struct MountedLookup {
     }
     let source = named == 0 ? nil : input.share(volume: volume, length: named, writable: false)
     let destination = output.share(volume: volume, length: produced, writable: true)
+    if let source, !grant(source) { return .rejected }
+    guard grant(destination) else { return .rejected }
     let outcome = session.submit(
       op, node: VolumeNode(volume: volume, node: node), other: VolumeNode(volume: 0, node: 0),
       offset: 0, input: source?.id ?? 0, inputBytes: named, output: destination.id,

@@ -40,10 +40,6 @@ private struct DatagramSource {
     for span in spans { payload.append(contentsOf: span) }
     return payload
   }
-  func packet(_ route: UdpRoute) -> [UInt8] {
-    guard case .packet(let ip) = udpOutput(route, payloadBytes()) else { preconditionFailure() }
-    return ip
-  }
 }
 /// Completion hands complete packets to the bounded egress queue. It
 /// does not imply on-wire delivery. A batch may return a nonempty prefix.
@@ -153,7 +149,7 @@ public struct DatagramSend: ~Copyable {
             break
           }
           let chunk = m.payloadBytes()
-          let pending = box.corked?.payload.count ?? 0
+          let pending = box.cork.length
           let headerBytes = width == 4 ? 28 : 48
           guard pending + chunk.count + headerBytes <= box.egress.byteLimit - box.egress.bytes
           else {
@@ -198,8 +194,9 @@ public struct DatagramSend: ~Copyable {
     } else if box.closed {
       err = 23
     } else {
-      var flushBytes = box.corked?.payload.count ?? 0
-      var flushPeer = box.corked.map { (address: $0.destination, port: $0.port) }
+      var flushBytes = box.cork.length
+      let corkPort = box.cork.port
+      var flushPeer = box.cork.destination.map { (address: $0.bytes, port: corkPort) }
       planning: for m in messages {
         guard let peer = m.peer ?? DatagramPeer(address: binding.peer, port: binding.peerPort)
         else {
@@ -271,15 +268,14 @@ public struct DatagramSend: ~Copyable {
       }
       // Emission consumes the cork even though UDP may lose the packet: the
       // syscall completed, so the accumulated bytes have been handed off.
-      let flushed = box.corked
-      box.corked = nil
+      // Each packet is written straight into the egress ring: its headers,
+      // the fragments held for it, then the caller's spans.
       for i in routes.indices {
         let m = messages[i]
-        let r = routes[i]
-        var payload = m.payloadBytes()
-        if i == 0, let flushed { payload = flushed.payload + payload }
-        guard case .packet(let ip) = udpOutput(r, payload) else { preconditionFailure() }
-        box.egress.append(.init(route: r, ip: ip, departure: m.departure))
+        let held = box.egress.append(
+          routes[i], prefix: i == 0 ? box.takeCork() : nil, spans: m.spans,
+          departure: m.departure)
+        precondition(held, "a planned datagram fits the egress it was planned against")
         if let records {
           storeNetScalar(UInt64(m.bytes), bytes: 8, at: i * 56 + 48, in: records)
           storeNetScalar(0, bytes: 4, at: i * 56 + 12, in: records)

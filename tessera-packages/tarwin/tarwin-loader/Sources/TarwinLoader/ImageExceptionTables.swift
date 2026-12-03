@@ -13,6 +13,7 @@ public struct ImageTrapEntry: Sendable {
 public struct ImageTrapCursor {
   private let file: UnsafeRawBufferPointer
   private var nextEntry: Int
+  private let first: Int
   private let end: Int
   public let count: Int
 
@@ -36,7 +37,31 @@ public struct ImageTrapCursor {
     self.file = file
     self.count = Int(count)
     self.nextEntry = section.lowerBound + 4
+    self.first = section.lowerBound + 4
     self.end = section.upperBound
+  }
+
+  /// The code of the trap site at image offset `offset`, or nil when the
+  /// table lists no site there. The entries were checked to be strictly
+  /// increasing, so this is a binary search: logarithmic in the table, and
+  /// independent of where `next` stands.
+  public func code(at offset: UInt32) -> UInt16? {
+    let reader = ELFReader(bytes: file)
+    var low = 0
+    var high = count
+    while low < high {
+      let mid = low + (high - low) / 2
+      let at = first + mid * 8
+      let found = reader.u32(at)
+      if found < offset {
+        low = mid + 1
+      } else if found > offset {
+        high = mid
+      } else {
+        return reader.u16(at + 4)
+      }
+    }
+    return nil
   }
 
   /// Return entries in sorted image-offset order, or nil at the end.

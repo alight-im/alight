@@ -18,7 +18,7 @@ private func outcome(_ code: UInt32) -> NamespaceOutcome {
 }
 
 @_semantics("tarwin.context.any")
-private func wireKind(_ kind: TrfsNodeKind) -> UInt8 {
+func wireKind(_ kind: TrfsNodeKind) -> UInt8 {
   switch kind {
   case .file: return 0
   case .directory: return 1
@@ -47,7 +47,7 @@ extension KernelFileContext: NamespaceContext {
   /// Copy a name or path of the caller into `buffer`.
   // Invariant: The provider proved the span inside the user range and no
   // longer than the buffer it is copied into.
-  private mutating func copyIn(
+  mutating func copyIn(
     _ address: UInt64, _ length: UInt64, _ buffer: UnsafeMutableRawBufferPointer
   ) -> UnsafeRawBufferPointer? {
     guard length <= UInt64(buffer.count) else { return nil }
@@ -135,7 +135,8 @@ extension KernelFileContext: NamespaceContext {
       default: return unsafe context.open(&mount, words, base)
       }
     }
-    return ran ?? .failed(FileCode.invalidHandle)
+    if let ran { return ran }
+    return unsafe serverRun(number, words, base, second) ?? .failed(FileCode.invalidHandle)
   }
 
   // Invariant: As `forward`; the mount's buffers are this operation's.
@@ -417,7 +418,7 @@ extension KernelFileContext: NamespaceContext {
     guard queue != -1 else { return (.quotaExceeded, 0) }
     let storage = unsafe files.pointee.watchStorage(queue)
     let view = base.view
-    let armed: TrfsNamespaceError?? = calls.machine.withMount(
+    var armed: TrfsNamespaceError?? = calls.machine.withMount(
       volume: view.volume, mount: view.mount
     ) { mount -> TrfsNamespaceError? in
       switch unsafe mount.namespace.watch(
@@ -428,6 +429,9 @@ extension KernelFileContext: NamespaceContext {
         unsafe files.pointee.armWatch(queue, made)
         return nil
       }
+    }
+    if armed == nil {
+      unsafe armed = serverWatch(base, mask: UInt32(mask), queue: queue, storage: storage)
     }
     let refused: NamespaceOutcome?
     switch armed {
