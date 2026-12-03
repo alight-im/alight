@@ -1226,6 +1226,118 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
       && acpiScratch.storage[0].hardwareID == 11)
 }
 
+@Test func acpiInventoryScratchCannotOverwriteTheBootBlock() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let handoff = CompositionWritableHandoff(fixture: fixture)
+  var composition = EarlyBootComposition()
+  try #require(admitWritableComposition(fixture, handoff: handoff, into: &composition) == nil)
+  guard let blockBase = handoff.block.baseAddress else { return }
+  let before = Array(UnsafeRawBufferPointer(start: blockBase, count: 64))
+  let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+    start: blockBase.assumingMemoryBound(to: FirmwareProcessor.self), count: 4)
+  var failure: EarlyBootCompositionFailure?
+  let mapBytes = UnsafeRawBufferPointer(
+    start: handoff.map.baseAddress, count: handoff.map.count)
+  if case .failure(let exact) = composition.admitACPIProcessorInventory(
+    compositionACPIMemory(), family: .x64, into: overlapping,
+    map: mapBytes, at: fixture.mapAddress)
+  { failure = exact }
+  let after = Array(UnsafeRawBufferPointer(start: blockBase, count: 64))
+  #expect(
+    failure == .processorInventoryScratchOverlapsBootBlock
+      && composition.admittedACPIProcessorCount == nil && before == after)
+}
+
+@Test func deviceTreeInventoryScratchCannotOverwriteTheMemoryMap() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let handoff = CompositionWritableHandoff(fixture: fixture)
+  var composition = EarlyBootComposition()
+  try #require(admitWritableComposition(fixture, handoff: handoff, into: &composition) == nil)
+  guard let mapBase = handoff.map.baseAddress else { return }
+  let before = Array(UnsafeRawBufferPointer(start: mapBase, count: handoff.map.count))
+  let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+    start: mapBase.assumingMemoryBound(to: FirmwareProcessor.self), count: 4)
+  var failure: EarlyBootCompositionFailure?
+  let mapBytes = UnsafeRawBufferPointer(start: mapBase, count: handoff.map.count)
+  if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+    compositionDeviceTreeMemory(), family: .arm64, into: overlapping,
+    map: mapBytes, at: fixture.mapAddress)
+  { failure = exact }
+  let after = Array(UnsafeRawBufferPointer(start: mapBase, count: handoff.map.count))
+  #expect(
+    failure == .processorInventoryScratchOverlapsMap
+      && composition.admittedDeviceTreeProcessorCount == nil && before == after)
+}
+
+@Test func acpiInventoryScratchCannotOverwriteTheMemoryInventoryArtifact() throws {
+  let usableRegions = twoUsableRegions()
+  let fixture = compositionFixture(usableRegions: usableRegions)
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+
+  var failure: EarlyBootCompositionFailure?
+  fixture.inventoryScratch.regions.withUnsafeMutableBufferPointer { regions in
+    guard let base = regions.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: FirmwareProcessor.self),
+      count: 4)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.admitACPIProcessorInventory(
+        compositionACPIMemory(), family: .x64, into: overlapping,
+        map: map, at: fixture.mapAddress)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorInventoryScratchOverlapsMemoryInventory
+      && composition.admittedACPIProcessorCount == nil
+      && composition.usableMemoryRegion(at: 0) == usableRegions[0])
+}
+
+@Test func deviceTreeInventoryScratchCannotOverwriteTheACPIInventoryArtifact() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+  guard let inventoryBase = acpiScratch.storage.baseAddress else { return }
+  let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+    start: inventoryBase, count: 4)
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      compositionDeviceTreeMemory(), family: .arm64, into: overlapping,
+      map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(
+    failure == .processorInventoryScratchOverlapsProcessorInventory
+      && composition.admittedDeviceTreeProcessorCount == nil
+      && acpiScratch.storage[0].hardwareID == 11)
+}
+
+@Test func memoryInventoryScratchCannotOverwriteTheProcessorInventoryArtifact() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch(capacity: 16)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+  guard let inventoryBase = acpiScratch.storage.baseAddress else { return }
+  let overlapping = UnsafeMutableBufferPointer<PhysicalRegion>(
+    start: UnsafeMutableRawPointer(inventoryBase).assumingMemoryBound(to: PhysicalRegion.self),
+    count: fixture.inventoryScratch.regions.count)
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress, scratch: overlapping)
+    { failure = exact }
+  }
+  #expect(
+    failure == .memoryInventoryScratchOverlapsProcessorInventory
+      && composition.usableMemoryBytes == nil && acpiScratch.storage[0].hardwareID == 11)
+}
+
 @Test func acpiInventoryAdmissionFailureSurfacesExactlyThroughComposition() throws {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()

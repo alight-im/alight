@@ -56,6 +56,21 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   case memoryInventoryScratchOverlapsBootBlock
   /// The inventory scratch overlaps the map bytes it is validated from.
   case memoryInventoryScratchOverlapsMap
+  /// The inventory scratch overlaps an admitted processor-inventory artifact.
+  /// Establishing memory inventory is a write transition too: it cannot
+  /// destroy the immutable firmware order publication is bound to.
+  case memoryInventoryScratchOverlapsProcessorInventory
+  /// Processor-inventory output overlaps the immutable boot-information block.
+  case processorInventoryScratchOverlapsBootBlock
+  /// Processor-inventory output overlaps the immutable memory-map bytes.
+  case processorInventoryScratchOverlapsMap
+  /// Processor-inventory output overlaps the admitted usable-memory inventory
+  /// artifact.
+  case processorInventoryScratchOverlapsMemoryInventory
+  /// Processor-inventory output overlaps the other admitted processor-inventory
+  /// artifact. Parsing may use every element of caller scratch before producing
+  /// its final count, so the whole capacity is write evidence.
+  case processorInventoryScratchOverlapsProcessorInventory
   case processorPublication(CPUPublicationFailure)
   /// The publication output overlaps the immutable boot-information block.
   /// CPU publication is all-or-nothing, so this is exact pre-write evidence:
@@ -527,6 +542,9 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
+    if let refusal = processorInventoryScratchOverlapFailure(storage) {
+      return .failure(refusal)
+    }
     switch TarwinBoot.admitACPIProcessors(source, rsdp: info.rsdp, family: family, into: storage) {
     case .failure(let failure):
       return .failure(.processorInventoryAdmission(failure))
@@ -571,6 +589,9 @@ public struct EarlyBootComposition {
     guard info.mapAddress == mapAddress else {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if let refusal = processorInventoryScratchOverlapFailure(storage) {
+      return .failure(refusal)
     }
     let tree = WindowedSource(source: source, base: info.deviceTree)
     switch TarwinBoot.admitTreeProcessors(tree, family: family, into: storage) {
@@ -891,6 +912,9 @@ public struct EarlyBootComposition {
     guard !scratchMemory.overlaps(mapMemory) else {
       return .failure(.memoryInventoryScratchOverlapsMap)
     }
+    if processorInventoryArtifactsOverlap(scratchMemory) {
+      return .failure(.memoryInventoryScratchOverlapsProcessorInventory)
+    }
 
     var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
     var usable: UInt64 = 0
@@ -927,6 +951,58 @@ public struct EarlyBootComposition {
     return .success(usable)
   }
 
+  /// Whether a written extent overlaps either admitted processor-inventory
+  /// artifact. Only the entries whose immutable firmware order publication
+  /// compares are evidence; unused tail capacity of an earlier scratch is not.
+  private func processorInventoryArtifactsOverlap(_ memory: Range<UInt>) -> Bool {
+    for inventory in [acpiProcessorInventory, deviceTreeProcessorInventory] {
+      guard let inventory,
+        let inventoryMemory = compositionElementExtent(
+          UnsafeRawPointer(inventory.baseAddress), count: inventory.count,
+          stride: MemoryLayout<FirmwareProcessor>.stride)
+      else { continue }
+      if memory.overlaps(inventoryMemory) { return true }
+    }
+    return false
+  }
+
+  /// Validate processor-inventory output scratch against every artifact the
+  /// composition already owns before the parser's first write. The parsers
+  /// prove count, alignment and arithmetic locally, but they cannot know the
+  /// immutable handoff, memory inventory or the other inventory artifact.
+  /// The proof covers the scratch's whole capacity because parsing may write
+  /// any element before producing the smaller admitted count. A nil answer
+  /// leaves locally invalid scratch to the parser's unchanged exact evidence.
+  private func processorInventoryScratchOverlapFailure(
+    _ storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+  ) -> EarlyBootCompositionFailure? {
+    guard storage.count > 0, storage.count <= FirmwareProcessor.maximumCount,
+      let base = storage.baseAddress,
+      UInt(bitPattern: base) % UInt(MemoryLayout<FirmwareProcessor>.alignment) == 0,
+      let scratchMemory = compositionElementExtent(
+        UnsafeRawPointer(base), count: storage.count,
+        stride: MemoryLayout<FirmwareProcessor>.stride)
+    else { return nil }
+    if let bootBlockMemory, scratchMemory.overlaps(bootBlockMemory) {
+      return .processorInventoryScratchOverlapsBootBlock
+    }
+    if let bootMapMemory, scratchMemory.overlaps(bootMapMemory) {
+      return .processorInventoryScratchOverlapsMap
+    }
+    if let regions = usableMemoryRegions,
+      let inventoryMemory = compositionElementExtent(
+        UnsafeRawPointer(regions.baseAddress), count: regions.count,
+        stride: MemoryLayout<PhysicalRegion>.stride),
+      scratchMemory.overlaps(inventoryMemory)
+    {
+      return .processorInventoryScratchOverlapsMemoryInventory
+    }
+    if processorInventoryArtifactsOverlap(scratchMemory) {
+      return .processorInventoryScratchOverlapsProcessorInventory
+    }
+    return nil
+  }
+
   /// Validate the publication output's written extent against every boot
   /// artifact only the composition knows. The startup controller proves
   /// disjointness from its own inventory and state, but it cannot know the
@@ -959,13 +1035,7 @@ public struct EarlyBootComposition {
     {
       return .processorPublicationScratchOverlapsMemoryInventory
     }
-    for inventory in [acpiProcessorInventory, deviceTreeProcessorInventory] {
-      guard let inventory,
-        let inventoryMemory = compositionElementExtent(
-          UnsafeRawPointer(inventory.baseAddress), count: inventory.count,
-          stride: MemoryLayout<FirmwareProcessor>.stride),
-        publicationMemory.overlaps(inventoryMemory)
-      else { continue }
+    if processorInventoryArtifactsOverlap(publicationMemory) {
       return .processorPublicationScratchOverlapsProcessorInventory
     }
     return nil
