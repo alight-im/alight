@@ -104,10 +104,16 @@ and forwards ring events to the native port machine. Its integration tests
 compose that production provider with `BlockQosSubmission.stamped`, a real
 IPC ring and the port-backed scheduler, so the authenticated ceiling is the
 class on the published wire request and the terminal packet returns through
-the exact retained port object.
+the exact retained port object. The same composition carries operation-handle
+ownership into cancellation: teardown of one owner removes exactly its
+operation before publication and finishes it as a cancellation after buffer
+retirement, while a different owner's stamped operation publishes and completes
+unchanged through the shared port.
 `BlockKernelPortCallMachine` supplies the production Object.wait, observer
 and Port.wait wakeup path over the kernel object space. Its retention
-directory is caller-pinned fixed storage sized by the composition.
+directory is caller-pinned fixed storage sized by the composition; the adapter
+refuses fewer hash buckets than slots so a full directory cannot degenerate
+into a scan proportional to outstanding operations.
 Memory-object pinning remains the memory owner's provider boundary rather
 than block state.
 
