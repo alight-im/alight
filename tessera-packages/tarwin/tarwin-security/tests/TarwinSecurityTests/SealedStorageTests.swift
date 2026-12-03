@@ -310,6 +310,101 @@ final class SealedStorageTests: XCTestCase {
       fixture.seal(key, context: context, plaintext: plaintext, nonce: [UInt8](1...15)))
   }
 
+  /// A key refusal is part of the canonical serialization boundary too:
+  /// the caller's output is not left holding a header for a blob whose
+  /// cryptographic body was never produced.
+  func testSealingSetupFailureWritesNothing() {
+    let fixture = SealingKeyring()
+    let key = fixture.install(sealingKeyBytes(36), .authentication)!
+    let plaintext = [UInt8]("unwritten sealed blob".utf8)
+    let context = [UInt8]("setup".utf8)
+    guard let total = sealedStorageByteCount(
+      payloadBytes: plaintext.count, contextBytes: context.count)
+    else {
+      XCTFail("byte count refused")
+      return
+    }
+    var output = [UInt8](repeating: 0xa5, count: total)
+    let done = context.withUnsafeBytes { context in
+      plaintext.withUnsafeBytes { plaintext in
+        testNonce.withUnsafeBytes { nonce in
+          output.withUnsafeMutableBytes {
+            sealStorage(
+              keyring: fixture.keyring, key: key, context: context,
+              plaintext: plaintext, nonce: nonce, into: $0)
+          }
+        }
+      }
+    }
+    XCTAssertFalse(done)
+    XCTAssertEqual(output, [UInt8](repeating: 0xa5, count: total))
+  }
+
+  private func wrappedStorageBytes(
+    of fixture: SealingKeyring, key: UInt64, count: Int
+  ) -> UnsafeMutableRawBufferPointer {
+    let slot = Int(key & 0xffff_ffff) - 1
+    let wrappedOffset = MemoryLayout<KeyringSlot>.offset(of: \.wrapped)!
+    let base = UnsafeMutableRawPointer(fixture.storage.baseAddress!)
+      + slot * MemoryLayout<KeyringSlot>.stride + wrappedOffset
+    return UnsafeMutableRawBufferPointer(start: base, count: count)
+  }
+
+  /// The lower-level sealing operation cannot use the keyring's own pinned
+  /// wrapped-form storage as caller output: even a valid ciphertext must
+  /// never overwrite the object backing that protects every key.
+  func testKeyringSealRefusesOutputOverlappingBackingBeforeWriting() {
+    let fixture = SealingKeyring()
+    let key = fixture.install(sealingKeyBytes(38), .sealing)!
+    let plaintextBytes = [UInt8](repeating: 0xc3, count: 40)
+    let contextBytes = [UInt8]("backing.seal".utf8)
+    let output = wrappedStorageBytes(of: fixture, key: key, count: 72)
+    let before = Array(UnsafeRawBufferPointer(output))
+    let done = plaintextBytes.withUnsafeBytes { plaintext in
+      contextBytes.withUnsafeBytes { context in
+        testNonce.withUnsafeBytes { nonce in
+          fixture.keyring.seal(
+            plaintext, with: key, nonce: nonce, context: context, into: output)
+        }
+      }
+    }
+    XCTAssertFalse(done)
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(output)), before)
+  }
+
+  /// Opening is the same boundary in the opposite direction: even a blob
+  /// whose tag proves cannot write plaintext into the keyring's backing.
+  func testKeyringOpenRefusesOutputOverlappingBackingBeforeWriting() {
+    let fixture = SealingKeyring()
+    let key = fixture.install(sealingKeyBytes(40), .sealing)!
+    let plaintextBytes = [UInt8](repeating: 0x96, count: 40)
+    let contextBytes = [UInt8]("backing.open".utf8)
+    var sealedBytes = [UInt8](repeating: 0, count: 72)
+    let sealed = plaintextBytes.withUnsafeBytes { plaintext in
+      contextBytes.withUnsafeBytes { context in
+        testNonce.withUnsafeBytes { nonce in
+          sealedBytes.withUnsafeMutableBytes {
+            fixture.keyring.seal(
+              plaintext, with: key, nonce: nonce, context: context, into: $0)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(sealed)
+    let output = wrappedStorageBytes(of: fixture, key: key, count: 40)
+    let before = Array(UnsafeRawBufferPointer(output))
+    let opened = sealedBytes.withUnsafeBytes { sealed in
+      contextBytes.withUnsafeBytes { context in
+        testNonce.withUnsafeBytes { nonce in
+          fixture.keyring.open(
+            sealed, with: key, nonce: nonce, context: context, into: output)
+        }
+      }
+    }
+    XCTAssertFalse(opened)
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(output)), before)
+  }
+
   /// An output overlapping its plaintext is not partially written and then
   /// encrypted through the corruption it just caused: the overlap is a
   /// refusal before the first byte of the canonical header is written.
