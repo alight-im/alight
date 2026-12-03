@@ -36,14 +36,13 @@ Files at the top:
   endpoint validation is not evidence for the older tree: net diffs can hide
   content that later changed again or was reverted, so the scan continues to
   an older green checkpoint this head descends from and the late batch still
-  validates its own range rather than passing as a no-op. A default-branch
-  push whose head is already covered by a queued or in-flight batch at the
-  same or a descendant head deliberately does no work: the covering batch's
-  range contains this push's commits. Coverage is an ancestry test rather
-  than a timing guess, and a failed coverage query fails toward a duplicate
-  matrix rather than skipping validation. A frontier push with no covering
-  batch always runs, so a burst still validates its newest tree. A failed
-  batch is never a checkpoint, so its range remains inside the next delta.
+  validates its own range rather than passing as a no-op. No push is
+  retired, coalesced or skipped because another queued or in-flight batch
+  covers the same commits: overlapping synthetic mirror commits can produce
+  overlapping validation ranges, but every pushed tree receives its own
+  complete verdict even when that duplicates work a neighbouring run also
+  performs. A failed batch is never a checkpoint, so its range remains
+  inside the next delta.
   Before the first green checkpoint the chain restarts from the parent of
   the oldest push, scheduled or manual batch found in the bounded scan of
   GitHub's batch history, so a failed first batch remains inside every later
@@ -139,12 +138,12 @@ Files at the top:
   run publishes a checkpoint artifact, and a later default-branch push or
   scheduled batch becomes full when that checkpoint is absent, untrusted,
   unreadable or older than the cadence slack unless a live one-day attempt
-  lease is throttling a full-matrix retry. Both artifact lookups prove
-  provenance from the owning run: only this workflow's push or scheduled
-  event on the same branch counts, and the checkpoint must come from
-  completed success. The lease never becomes green evidence, and only push
-  and scheduled runs publish either artifact, so a manual full dispatch of
-  another branch cannot reset main's whole-tree clock. The full matrix gives
+  lease is throttling a full-matrix retry. Both artifact lookups verify
+  that the owning run belongs to this workflow on the same branch, and the
+  checkpoint must come from completed success. The lease never becomes
+  green evidence, and only push and scheduled runs publish the
+  full-validation attempt or checkpoint artifacts, so a manual full
+  dispatch cannot reset main's whole-tree clock. The full matrix gives
   environmental drift in otherwise undisturbed
   packages a verdict that belongs to no range wherever their dependency
   closure is mirrored.
