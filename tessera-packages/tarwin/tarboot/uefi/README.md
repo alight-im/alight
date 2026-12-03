@@ -8,9 +8,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   (Secure Boot, UEFI and ACPI versions, IOMMU coverage, TPM state, entropy,
   memory, boot storage), admits every CPU from its own registers, then runs
   `enterMeasuredKernelOnUEFI` through to the section 6.6 transfer.
-- `aarch64/Entry.S`: register reads, PSCI calls, cache maintenance, leaving
-  firmware's translation, kernel entry, the stack probe, and the trust
-  material built into the image.
+- `aarch64/Machine.swift`, `aarch64/Entry.S`: register reads, per-CPU PSCI
+  evidence and hold, cache maintenance, leaving firmware's translation,
+  kernel entry, the stack probe, and the trust material built into the image.
 - `x64/Main.swift`: the same sequence for x64. Every CPU is admitted from
   its own CPUID leaves and VMX capability registers: firmware's
   multiprocessor services run the read on each application processor.
@@ -47,7 +47,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   with swtpm holding Tarwin's NV indices (decision BO-054): `virt` at EL2,
   `q35` with `TARBOOT_ARCH=x64`, or the RISC-V `virt` in HS-mode with
   `TARBOOT_ARCH=rv64`. Started directly, tarboot refuses that
-  firmware for its UEFI 2.70 and old ACPI (TARWIN-B0004). On x64 it then
+  firmware for its UEFI 2.70 and old ACPI (TARWIN-B0004). The aarch64 CPU
+  survey, PSCI hold and section 6.6 transfer are run by
+  `../tests/AArch64TransferProbe`. On x64 it then
   refuses QEMU's CPU, which has no CET (TARWIN-B0004 again): no emulated
   x64 CPU meets section 5.1. On a host processor through KVM the chain
   below boots the test kernel; `../tests/X64TransferProbe` additionally
