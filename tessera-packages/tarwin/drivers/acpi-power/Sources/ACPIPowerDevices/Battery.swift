@@ -294,6 +294,12 @@ public struct Sampled<Reading: Equatable & Sendable>: Equatable, Sendable {
   public let generation: UInt64
   /// Monotonic time of the evaluation the reading comes from.
   public let timestampNanoseconds: UInt64
+
+  public init(reading: Reading, generation: UInt64, timestampNanoseconds: UInt64) {
+    self.reading = reading
+    self.generation = generation
+    self.timestampNanoseconds = timestampNanoseconds
+  }
 }
 
 /// The `Battery` family as the power service holds one battery.

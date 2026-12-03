@@ -1,8 +1,9 @@
 #!/bin/sh
 # Tarwin section 8.1: hold the system-call layer's kernel modules (TarwinABI,
 # TarwinSyscall, the three provider modules and the kernel-side call context
-# TarwinCallKernel, and TarwinUserCopy, the join to each architecture's
-# unprivileged copy routines), compiled as the kernel
+# TarwinCallKernel, TarwinUserCopy, the join to each architecture's
+# unprivileged copy routines, and TarwinWaitDonation, the join between the
+# wait tables and the scheduler's propagation graph), compiled as the kernel
 # compiles them (Embedded Swift for each of the three ISAs), to the kernel
 # profile: TARWIN-K0001 context discipline, TARWIN-K0003 unsafe invariants,
 # the floating-point rule and the recursion bound (decision EX-131).
@@ -36,9 +37,10 @@ embedded() { # target, module, directory, further swiftc arguments...
     -module-name "$module" -I "$out/$target" "$@" "$directory"/*.swift
 }
 
-imported() { # target, module, directory: a module the checked ones import
-  embedded "$1" "$2" "$3" -emit-module -emit-module-path "$out/$1/$2.swiftmodule" \
-    2>"$out/$1/$2.module.log" || { cat "$out/$1/$2.module.log" >&2; exit 1; }
+imported() { # target, module, directory, further swiftc arguments...: a module the checked ones import
+  target=$1 module=$2 directory=$3; shift 3
+  embedded "$target" "$module" "$directory" "$@" -emit-module -emit-module-path "$out/$target/$module.swiftmodule" \
+    2>"$out/$target/$module.module.log" || { cat "$out/$target/$module.module.log" >&2; exit 1; }
 }
 
 held() { # target, module, directory: compile, check, then emit the module
@@ -106,5 +108,12 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   esac
   imported "$target" "$archmodule" "$tarwin/tarwin-arch-$arch/Sources/$archmodule"
   held "$target" TarwinUserCopy "$root/arch-copy/Sources/TarwinUserCopy"
+  # The join between the wait tables and the scheduler's propagation graph
+  # (section 15.2). The scheduler's own script holds it to the profile; it is
+  # optimized here as the kernel's is, because the join compiles what it
+  # calls of the scheduler from the scheduler's serialized code.
+  imported "$target" TarwinTime "$tarwin/tarwin-time/Sources/TarwinTime"
+  imported "$target" TarwinSched "$tarwin/tarwin-sched/Sources/TarwinSched" -Osize -no-allocations
+  held "$target" TarwinWaitDonation "$root/wait-donation/Sources/TarwinWaitDonation"
 done
 echo "tarwin-syscall kernel profile holds"

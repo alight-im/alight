@@ -39,7 +39,9 @@ controller (`drivers/acpi-ec`), and a notification when something changed.
   - `ACPINamespaceMethods` evaluates a device's methods with the platform's
     AML interpreter; `ACPIPlatform.powerDevices` lists the devices.
   - `ACPINotificationRoutes` carries the `PlatformChange`s of an event to
-    the driver of the device each names and returns the rest.
+    the driver of the device each names and returns the rest. Drivers of
+    other ACPI objects (`drivers/acpi-thermal`) attach to it by path and
+    read their firmware through the same `ACPIDeviceMethods`.
 
 A reading is held by the driver and changes only when firmware notifies,
 when the device resumes, or when a client asks (`refresh`). A reading that

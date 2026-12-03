@@ -16,6 +16,9 @@ public indirect enum ACPIObject: Equatable, Sendable {
   case text([UInt8])
   case buffer([UInt8])
   case package([ACPIObject])
+  /// Another object of the namespace, by its path: what the elements of a
+  /// device list (`_ALx`, `_PSL`) are.
+  case reference(String)
 }
 
 /// The control methods of one device. The driver's process implements it
@@ -32,7 +35,8 @@ public protocol ACPIDeviceMethods: Sendable {
 }
 
 extension ACPIDeviceMethods {
-  func integer(_ method: String, _ arguments: [UInt64] = []) throws(DriverError) -> UInt64 {
+  /// The integer `method` returns; anything else is not an answer.
+  public func integer(_ method: String, _ arguments: [UInt64] = []) throws(DriverError) -> UInt64 {
     switch evaluate(method, arguments) {
     case .success(.integer(let value)): return value
     case .success: throw ACPIPowerRefusal.shape(method)
@@ -40,7 +44,8 @@ extension ACPIDeviceMethods {
     }
   }
 
-  func package(_ method: String) throws(DriverError) -> [ACPIObject] {
+  /// The elements of the package `method` returns.
+  public func package(_ method: String) throws(DriverError) -> [ACPIObject] {
     switch evaluate(method, []) {
     case .success(.package(let elements)): return elements
     case .success: throw ACPIPowerRefusal.shape(method)
@@ -50,7 +55,7 @@ extension ACPIDeviceMethods {
 
   /// The device's status (`_STA`); a device without the method is present
   /// and working (ACPI 6.4 section 6.3.7).
-  func status() throws(DriverError) -> UInt64 {
+  public func status() throws(DriverError) -> UInt64 {
     defines("_STA") ? try integer("_STA") : 0x1f
   }
 }
@@ -74,7 +79,7 @@ public protocol ACPIPowerEnvironment: Sendable {
 }
 
 /// Whether a node's `acpi.hid` or `acpi.cid` names one of `identities`.
-func acpiNode(_ properties: [String: PropertyValue], answersTo identities: [String]) -> Bool {
+public func acpiNode(_ properties: [String: PropertyValue], answersTo identities: [String]) -> Bool {
   for key in ["acpi.hid", "acpi.cid"] {
     switch properties[key] {
     case .string(let name)? where identities.contains(name): return true
@@ -86,7 +91,9 @@ func acpiNode(_ properties: [String: PropertyValue], answersTo identities: [Stri
   return false
 }
 
-func acpiMatchDictionaries(_ identities: [String]) -> [MatchDictionary] {
+/// Match dictionaries for a driver of the devices known by `identities`: a
+/// hardware ID outranks a compatible ID.
+public func acpiMatchDictionaries(_ identities: [String]) -> [MatchDictionary] {
   identities.flatMap { identity in
     [
       MatchDictionary(forms: [("acpi.hid", .scalar(.string(identity)))], score: 500)!,

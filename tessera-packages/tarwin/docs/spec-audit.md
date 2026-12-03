@@ -2186,16 +2186,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     oldOwner:, newOwner:)` and `.ready` to the context
     (`AddressQueue.swift:77`), which hands them to
     `CallMachine.schedule` ("mark it blocked ..., moved or ready, and
-    apply priority donation"). **Gap:** the donation itself is in no
-    kernel source. `CallMachine` has four conformers, all tests or
-    probes; the two that run on QEMU answer `liveOwner32` with zero
+    apply priority donation"). The donation is
+    `tarwin-syscall/wait-donation/Sources/TarwinWaitDonation/WaitDonation.swift`
+    (EX-150): `WaitDonation.apply(_:thread:scheduler:)` turns each
+    change into an edge of the scheduler's one `WaitPropagation` graph
+    (`.block` begins it, `.ready` ends it, `.move` ends the edge to the
+    owner of the word left and begins one to the owner the target
+    names) and gives every thread whose inherited class changed, down
+    the chain of owners that themselves wait, to
+    `DonationScheduler.lend` (`SchedulerHeart.propagateQoS`). What is
+    lent is the class: §12.5's scheduling context is more ("class,
+    relative priority, deadline parameters, budget accounting"), the
+    scheduler's graph carries classes only, and a deadline waiter lends
+    the interactive class rather than its reservation.
+    `WaitDonationTests` runs it over the real `AddressQueue` and a
+    `SchedulerHeart` (wake, timeout, cancellation, requeue, chains
+    across wait kinds, cycles, a reclassified waiter, an owner that is
+    gone); `WaitDonationBenchmarks` holds a wait and wake, and a class
+    change, flat beside 200,000 standing waits;
+    `tarwin-syscall/tests/check-kernel-profile.sh` compiles the module
+    for the three ISAs without allocation. **Gap:** nothing calls it.
+    `CallMachine` has four conformers, all tests or probes, none of
+    which holds a `WaitDonation`; the two that run on QEMU answer
+    `liveOwner32` with zero
     (`tarwin-syscall/tests/UserTrapProbe/Kernel.swift:143`), so no wait
-    on a target has ever had an owner. The scheduler's side exists
-    (`WaitPropagationChannel.waitOnAddress`) and lends a QoS class
-    through a graph of waiter and owner; §12.5's scheduling context
-    ("class, relative priority, deadline parameters, budget accounting")
-    is more than the class, and nothing joins the two, so which of them
-    an owner receives is not decided in code.
+    on a target has ever had an owner. **Open:** the owner of a wait is
+    fixed when it is queued. After the owner's `Sync.wake` wakes one
+    waiter, the waiters left on the word keep lending to the thread
+    that released it until they are woken, requeued or time out;
+    §15.2 does not say who they lend to once the word names a new
+    owner, and no code re-reads the word.
   - `Sync.requeue` (LibTessera section 7.4, call 105) is implemented in
     the same provider: a moved 32-bit waiter takes the owner the target
     word names, sampled once with both bucket locks held, and a 64-bit

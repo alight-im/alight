@@ -17,6 +17,7 @@ extension ACPIObject {
     case .string(let characters): self = .text(characters)
     case .buffer(let bytes): self = .buffer(bytes)
     case .package(let elements): self = .package(elements.map(ACPIObject.init))
+    case .reference(.name(let path)): self = .reference(path)
     case .uninitialized, .reference: self = .none
     }
   }
@@ -98,6 +99,12 @@ public struct ACPINotificationRoutes {
 
   public mutating func attach<Unit: ACPIPowerUnit>(_ path: String, _ driver: ACPIPowerDriver<Unit>) {
     routes[path] = { driver.notified($0) }
+  }
+
+  /// Any other driver of an object firmware notifies (a thermal zone has
+  /// no device node of its own kind).
+  public mutating func attach(_ path: String, _ handler: @escaping @Sendable (UInt64) -> Void) {
+    routes[path] = handler
   }
 
   public mutating func detach(_ path: String) { routes[path] = nil }
