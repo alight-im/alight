@@ -324,11 +324,25 @@ final class HostedHardwareOuterTests: XCTestCase {
     return value
   }
 
-  /// The hosted hardware runs the outer guest and redirects the nested
-  /// register window; the nested engine runs the inner guest over exactly
-  /// the same machine memory and outer stage-two shape. This is the hardware
-  /// port composition the interpreted coordinator is the oracle for.
-  func testHostedOuterHardwareComposesWithTheNestedEngine() throws {
+  private struct HostedScenarioOutcome {
+    var result: NestedOuterRunResult
+    var outerPC: UInt64
+    var exitCause: UInt64
+    var innerPC: UInt64
+    var innerExecuted: UInt64
+    var observedInnerPC: UInt64
+  }
+
+  /// Runs one standard hosted composition: the outer guest first reads the
+  /// inner PC through the hardware-redirected nested register window, enters
+  /// the inner guest, and then hypercalls; the inner guest hypercalls once.
+  /// The nested engine and the hardware model share the same bytes and the
+  /// same identity stage-two shape, so differences are composition behavior,
+  /// not fixture differences.
+  private func runStandardHostedScenario(
+    outerInterceptMask: UInt64 = 0,
+    instructionBudget: UInt64 = .max
+  ) throws -> HostedScenarioOutcome {
     let memorySize = 1 << 20
     let memory = UnsafeMutableRawPointer.allocate(byteCount: memorySize, alignment: 16384)
     defer { memory.deallocate() }
@@ -344,8 +358,10 @@ final class HostedHardwareOuterTests: XCTestCase {
 
     let registerPage: UInt64 = 0x8000
     let innerPC: UInt64 = 0x1_0000
-    writeRawInstruction(memory, 0, .enterGuest)
-    writeRawInstruction(memory, 16, .hypercall(9))
+    let pcSlot = UInt32(NestedRegisterLayout.programCounter) + nestedTVISASystemRegisterBase
+    writeRawInstruction(memory, 0, .readSystemRegister(id: pcSlot, register: 7))
+    writeRawInstruction(memory, 16, .enterGuest)
+    writeRawInstruction(memory, 32, .hypercall(9))
     writeRawInstruction(memory, innerPC, .hypercall(3))
     writeRawWord(
       memory, registerPage + NestedRegisterLayout.formatControl * 8,
@@ -368,18 +384,72 @@ final class HostedHardwareOuterTests: XCTestCase {
     var hardware = TestHardware()
     let coordinator = NestedOuterHardwareCoordinator(
       architecture: .x64VMX, registerPageBase: registerPage,
-      registerPageBytes: UInt64(unit.pageBytes))
+      registerPageBytes: UInt64(unit.pageBytes), outerInterceptMask: outerInterceptMask)
 
     let result = coordinator.run(
-      cpu: &outer, stage2: stage2, memory: rawMemory, hardware: &hardware)
+      cpu: &outer, stage2: stage2, memory: rawMemory, hardware: &hardware,
+      instructionBudget: instructionBudget)
 
-    XCTAssertEqual(result, .exit(.hypercall(9)))
-    XCTAssertEqual(try XCTUnwrap(cpu.programCounter), 32)
-    XCTAssertEqual(
-      readRawWord(memory, registerPage + NestedRegisterLayout.exitCause * 8),
-      NestedExitCause.hypercall)
-    XCTAssertEqual(
-      readRawWord(memory, registerPage + NestedRegisterLayout.programCounter * 8), innerPC + 16)
-    XCTAssertEqual(readRawWord(memory, registerPage + NestedRegisterLayout.executed * 8), 1)
+    return HostedScenarioOutcome(
+      result: result,
+      outerPC: try XCTUnwrap(cpu.programCounter),
+      exitCause: readRawWord(memory, registerPage + NestedRegisterLayout.exitCause * 8),
+      innerPC: readRawWord(memory, registerPage + NestedRegisterLayout.programCounter * 8),
+      innerExecuted: readRawWord(memory, registerPage + NestedRegisterLayout.executed * 8),
+      observedInnerPC: (try XCTUnwrap(cpu.register(7))))
+  }
+
+  /// The hosted hardware runs the outer guest and redirects the nested
+  /// register window; the nested engine runs the inner guest over exactly
+  /// the same machine memory and outer stage-two shape. This is the hardware
+  /// port composition the interpreted coordinator is the oracle for.
+  func testHostedOuterHardwareComposesWithTheNestedEngine() throws {
+    let outcome = try runStandardHostedScenario()
+
+    XCTAssertEqual(outcome.result, .exit(.hypercall(9)))
+    XCTAssertEqual(outcome.outerPC, 48)
+    XCTAssertEqual(outcome.exitCause, NestedExitCause.hypercall)
+    XCTAssertEqual(outcome.innerPC, 0x1_0010)
+    XCTAssertEqual(outcome.innerExecuted, 1)
+    // The first outer instruction never reached the VMM: hardware serviced
+    // it as a nested-window memory read before the nested entry.
+    XCTAssertEqual(outcome.observedInnerPC, 0x1_0000)
+  }
+
+  /// An outer-intercepted inner exit leaves `enterGuest` incomplete on real
+  /// outer hardware. The composition must publish that inner exit directly,
+  /// not complete the instruction and lose the exact resume point.
+  func testHostedOuterInterceptedInnerExitDoesNotCompleteNestedEntry() throws {
+    let outcome = try runStandardHostedScenario(
+      outerInterceptMask: UInt64(1) << NestedExitCause.hypercall)
+
+    XCTAssertEqual(outcome.result, .exit(.hypercall(3)))
+    XCTAssertEqual(outcome.outerPC, 16)
+    XCTAssertEqual(outcome.exitCause, NestedExitCause.hypercall)
+    XCTAssertEqual(outcome.innerExecuted, 1)
+  }
+
+  /// The redirected register-window read, the nested-entry quantum and the
+  /// one inner instruction are exactly the whole budget. Reflection still
+  /// completes the outer instruction so the next entry resumes behind it,
+  /// while no further outer instruction runs.
+  func testHostedOuterNestedEntryAndInnerInstructionShareTheExactBudget() throws {
+    let outcome = try runStandardHostedScenario(instructionBudget: 3)
+
+    XCTAssertEqual(outcome.result, .exit(.budget))
+    XCTAssertEqual(outcome.outerPC, 32)
+    XCTAssertEqual(outcome.innerExecuted, 1)
+  }
+
+  /// When the redirected window read and the enterGuest reservation consume
+  /// the whole budget, no quantum exists for the inner guest. Budget is a
+  /// run-control exit and must leave the outer instruction incomplete.
+  func testHostedOuterBudgetBeforeTheInnerQuantumLeavesNestedEntryIncomplete() throws {
+    let outcome = try runStandardHostedScenario(instructionBudget: 2)
+
+    XCTAssertEqual(outcome.result, .exit(.budget))
+    XCTAssertEqual(outcome.outerPC, 16)
+    XCTAssertEqual(outcome.exitCause, NestedExitCause.budget)
+    XCTAssertEqual(outcome.innerExecuted, 0)
   }
 }
