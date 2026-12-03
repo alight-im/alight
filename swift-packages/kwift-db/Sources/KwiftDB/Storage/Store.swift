@@ -248,7 +248,12 @@ public actor Store {
 
   /// Materializes every key in the byte keyspace, used when installing a snapshot.
   public func allPairs() throws -> [KeyValue] {
-    try scan(from: [], to: [UInt8.max])
+    var result: [KeyValue] = []
+    try scanUnbounded { pair in
+      result.append(pair)
+      return true
+    }
+    return result
   }
 
   /// Replaces the visible keyspace with one snapshot batch.

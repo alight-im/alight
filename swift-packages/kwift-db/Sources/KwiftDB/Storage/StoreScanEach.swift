@@ -31,12 +31,23 @@ extension Store {
   /// - Throws: `KwiftDBError` for a corrupt or unreadable table block, and
   ///   rethrows the visitor's errors.
   public func scan(from start: [UInt8], to end: [UInt8], visitingWhile visit: (KeyValue) throws -> Bool) throws {
+    try scan(start: start, below: end, visitingWhile: visit)
+  }
+
+  /// Visits every visible pair at or after `start` through the end of the
+  /// byte keyspace. Full-store replacement uses this because no finite byte
+  /// string is an upper bound for every key.
+  func scanUnbounded(from start: [UInt8] = [], visitingWhile visit: (KeyValue) throws -> Bool) throws {
+    try scan(start: start, below: nil, visitingWhile: visit)
+  }
+
+  private func scan(start: [UInt8], below end: [UInt8]?, visitingWhile visit: (KeyValue) throws -> Bool) throws {
     try ensureOpen()
-    guard start.lexicographicallyPrecedes(end) else { return }
+    if let end, !start.lexicographicallyPrecedes(end) { return }
     let snapshot = manifest.lastSequence
 
-    var arrays: [[Entry]] = [memory.entries(from: start, to: end, at: snapshot)]
-    for held in frozen { arrays.append(held.memory.entries(from: start, to: end, at: snapshot)) }
+    var arrays: [[Entry]] = [memory.entries(from: start, below: end, at: snapshot)]
+    for held in frozen { arrays.append(held.memory.entries(from: start, below: end, at: snapshot)) }
     var merge = MergedScan(
       arrays: arrays, tables: tables, from: start, to: end, snapshot: snapshot)
     while let pair = try merge.next(cache: scanCache) {

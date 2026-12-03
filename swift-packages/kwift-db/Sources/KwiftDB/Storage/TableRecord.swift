@@ -16,6 +16,13 @@ internal struct TableRecord: Sendable, Equatable {
 
   /// Whether this table intersects an inclusive key range.
   func overlaps(_ lower: [UInt8], _ upper: [UInt8]) -> Bool {
-    !KeyOrder.precedes(upper, smallest) && !KeyOrder.precedes(largest, lower)
+    overlaps(lower, below: upper)
+  }
+
+  /// Whether this table can hold keys at or after `lower`, bounded by `upper`
+  /// when one exists. A nil upper covers the unbounded byte keyspace.
+  func overlaps(_ lower: [UInt8], below upper: [UInt8]?) -> Bool {
+    if let upper, KeyOrder.precedes(upper, smallest) { return false }
+    return !KeyOrder.precedes(largest, lower)
   }
 }

@@ -14,7 +14,7 @@ struct MergedScan {
   }
 
   private let start: [UInt8]
-  private let end: [UInt8]
+  private let end: [UInt8]?
   private let snapshot: DatabaseUInt
   private let arrays: [[Entry]]
   private var arrayPositions: [Int]
@@ -25,14 +25,16 @@ struct MergedScan {
   private var started = false
 
   /// A scan of `[start, end)` over `arrays` (each sorted, versions already
-  /// limited to the snapshot) and `tables`, as of `snapshot`.
-  init(arrays: [[Entry]], tables: [SortedTable], from start: [UInt8], to end: [UInt8], snapshot: DatabaseUInt) {
+  /// limited to the snapshot) and `tables`, as of `snapshot`. A nil end scans
+  /// the unbounded byte keyspace rather than treating any byte string as its
+  /// highest key.
+  init(arrays: [[Entry]], tables: [SortedTable], from start: [UInt8], to end: [UInt8]?, snapshot: DatabaseUInt) {
     self.start = start
     self.end = end
     self.snapshot = snapshot
     self.arrays = arrays
     arrayPositions = Array(repeating: 0, count: arrays.count)
-    cursors = TableChainCursor.chains(of: tables.filter { $0.record.overlaps(start, end) })
+    cursors = TableChainCursor.chains(of: tables.filter { $0.record.overlaps(start, below: end) })
       .map { TableChainCursor($0, from: start) }
   }
 
@@ -40,7 +42,7 @@ struct MergedScan {
   ///
   /// - Throws: `KwiftDBError` for a corrupt or unreadable table block.
   mutating func next(cache: KeptBlocks) throws -> KeyValue? {
-    guard KeyOrder.compare(start, end) < 0 else { return nil }
+    if let end, KeyOrder.compare(start, end) >= 0 { return nil }
     if !started {
       started = true
       for source in 0..<(arrays.count + cursors.count) {
@@ -94,7 +96,7 @@ struct MergedScan {
       guard let entry = try cursors[index].current(cache: cache) else { return nil }
       cursors[index].advance()
       if KeyOrder.compare(entry.key, start) < 0 { continue }
-      guard KeyOrder.compare(entry.key, end) < 0 else { return nil }
+      if let end, KeyOrder.compare(entry.key, end) >= 0 { return nil }
       return entry
     }
   }
