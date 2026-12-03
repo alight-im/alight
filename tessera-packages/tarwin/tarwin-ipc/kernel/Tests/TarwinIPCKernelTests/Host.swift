@@ -144,7 +144,9 @@ final class Host: @unchecked Sendable {
         channelSlots: slab(ChannelSlot.self, pool), channelHeaders: slab(ObjectHeader.self, pool * 2),
         channelPairs: slab(ChannelPair.self, pool), channelIndex: slab(Int.self, buckets),
         messages: messages, queueBytes: queueBytes, queueLengths: lengths, queueStorage: bytes,
-        queueGrants: slab(ObjectGrant.self, pool * 2 * messages * 64))!)
+        queueGrants: slab(ObjectGrant.self, pool * 2 * messages * 64),
+        queueOwners: slab(UInt64.self, pool * 2 * messages),
+        accounts: ChannelBufferAccounts(storage: slab(ChannelBufferAccount.self, processes * 2))!)!)
     var portBuckets = 1
     while portBuckets < portPool * 2 { portBuckets *= 2 }
     ports.initialize(

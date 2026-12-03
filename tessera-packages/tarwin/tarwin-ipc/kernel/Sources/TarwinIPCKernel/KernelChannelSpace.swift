@@ -81,6 +81,10 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
   private let bytes: UnsafeMutableRawPointer
   private let grants: ChannelSlab<ObjectGrant>
   private let transfers: ChannelSlab<UInt64>?
+  private let owners: ChannelSlab<UInt64>?
+  /// The buffer accounts the queued bytes of this space's channels are
+  /// charged to (Tarwin §13.13), or nil in a kernel without them.
+  public let accounts: ChannelBufferAccounts?
 
   private let gate = KernelSpinLock()
   // All under the gate. Chains link slots through `next`, ends through
@@ -110,6 +114,9 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
   /// supports copy-on-write transfers, `messages` entries of
   /// `queueTransfers`. `queueLengths`, `queueStorage` and `queueTransfers`
   /// are initialized (zero-filled pages are); the rest may be uninitialized.
+  /// With `accounts` and `queueOwners` (`messages` entries for each queue,
+  /// uninitialized), the bytes a process has queued are charged to its
+  /// buffer account (Tarwin §13.13); the two are given together.
   /// Queue storage is touched only for channels in use, so it may be backed
   /// on demand. The koid source and the object space outlive this space.
   // Invariant: The caller's promise above, taken once. Every slab index
@@ -125,7 +132,9 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     queueLengths: UnsafeMutableBufferPointer<ChannelSize>,
     queueStorage: UnsafeMutableRawBufferPointer,
     queueGrants: UnsafeMutableBufferPointer<ObjectGrant>,
-    queueTransfers: UnsafeMutableBufferPointer<UInt64>? = nil
+    queueTransfers: UnsafeMutableBufferPointer<UInt64>? = nil,
+    queueOwners: UnsafeMutableBufferPointer<UInt64>? = nil,
+    accounts: ChannelBufferAccounts? = nil
   ) {
     guard let slots = unsafe ChannelSlab(channelSlots),
       let headers = unsafe ChannelSlab(channelHeaders),
@@ -141,6 +150,15 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
       queueStorage.count == slots.count * 2 * queueBytes,
       grants.count == slots.count * 2 * messages * 64
     else { return nil }
+    var owners: ChannelSlab<UInt64>? = nil
+    if let queueOwners = unsafe queueOwners {
+      guard accounts != nil, let slab = unsafe ChannelSlab(queueOwners),
+        slab.count == slots.count * 2 * messages
+      else { return nil }
+      owners = slab
+    } else if accounts != nil {
+      return nil
+    }
     if let queueTransfers = unsafe queueTransfers {
       guard let transfers = unsafe ChannelSlab(queueTransfers),
         transfers.count == slots.count * 2 * messages
@@ -149,6 +167,8 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     } else {
       self.transfers = nil
     }
+    self.owners = owners
+    self.accounts = accounts
     unsafe self.objects = objects
     unsafe self.koids = koids
     self.messages = messages
@@ -285,7 +305,8 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
       lengths: lengths.region(q * messages, messages),
       bytes: UnsafeMutableRawBufferPointer(start: bytes + q * queueBytes, count: queueBytes),
       grants: grants.region(q * messages * 64, messages * 64),
-      transfers: transfers?.region(q * messages, messages))
+      transfers: transfers?.region(q * messages, messages),
+      owners: owners?.region(q * messages, messages), accounts: accounts)
   }
 
   /// Take a slot and build its two headers and its pair, or nil when the
@@ -370,15 +391,19 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
   /// return nil when the header is not one of the space's channels. The
   /// caller holds a reference to the header. Retire callbacks `body` passes
   /// on may call `destroy`; nothing else of the space may be reentered.
+  /// `writer` is the buffer account of the process the caller acts for
+  /// (`ChannelBufferAccounts.open`): what `body` copies into the pair's
+  /// queues is charged to it (Tarwin §13.13). Zero is the kernel itself.
   // Invariant: The address is only located in the slab, never followed; the
   // caller's reference keeps the slot from being recycled.
   @_semantics("tarwin.context.any")
   public func withPair<R>(
-    _ header: UnsafePointer<ObjectHeader>, _ body: (inout ChannelPair) -> R
+    _ header: UnsafePointer<ObjectHeader>, writer: UInt64 = 0, _ body: (inout ChannelPair) -> R
   ) -> R? {
     guard let end = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return nil }
     slots[end >> 1].lock.lock()
     defer { slots[end >> 1].lock.unlock() }
+    if accounts != nil { pairs[end >> 1].setWriter(writer) }
     return body(&pairs[end >> 1])
   }
 
@@ -420,6 +445,8 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     guard UInt(bitPattern: end) < UInt(bitPattern: headers.count) else { return nil }
     slots[end >> 1].lock.lock()
     defer { slots[end >> 1].lock.unlock() }
+    // Work the kernel does on its own is charged to nobody.
+    if accounts != nil { pairs[end >> 1].setWriter(0) }
     return unsafe body(&pairs[end >> 1], UnsafePointer(headers.address(end)))
   }
 

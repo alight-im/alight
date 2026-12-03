@@ -75,6 +75,32 @@ sh check-embedded.sh
 read, both closes) through the calls with 16 and with 16,384 other channels
 open, and fails when the second costs more.
 
+### Whose memory a queued message is
+
+A process's footprint includes the kernel memory charged to it, IPC buffers
+among them (sections 13.13 and 14.5). `ChannelBufferAccounts`
+(`TarwinIPCChannels`) keeps one account per process slot: the bytes that
+process has written into channel queues and that have not left them. A
+message is charged to its writer when it is copied in and given back when it
+is read, discarded, or destroyed with the receiving end. A message moved as
+copy-on-write pages is not charged here, because those pages are the memory
+manager's.
+
+A composition that wants the figure gives `KernelChannelSpace` an account
+table and one word of storage per queued message (`queueOwners`), opens an
+account when a process is created (`accounts.open(slot)`) and closes it when
+the process is gone (`accounts.close(stamp)`), and sets the stamp as
+`buffers` on that process's `KernelChannelContext` and
+`KernelServiceContext`. `accounts.bytes(stamp)` is then part of the
+`kernelBytes` the memory manager's footprint takes. Without a table nothing
+changes. The stamp carries a generation, so a message that outlives its
+writer is never taken from the next process to use the slot.
+
+Charging and releasing each touch one account. `ChannelBufferAccountBenchmarkTests`
+measures a charged write and read with 16 and with 16,384 accounts open, and
+`ChannelBufferBenchmarkTests` (in `kernel/`) through the calls with 16 and
+with 16,384 other channels holding charged messages.
+
 ## The kernel's ports
 
 `KernelPortSpace` and `KernelPortContext`, in the same package, do for

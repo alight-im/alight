@@ -49,6 +49,13 @@ public struct ChannelQueue: ~Copyable {
   private let payload: UnsafeMutableRawBufferPointer
   private let grants: UnsafeMutableBufferPointer<ObjectGrant>
   private let transferSlots: UnsafeMutableBufferPointer<UInt64>?
+  // The account charged for each queued message's copied bytes, or zero.
+  private let owners: UnsafeMutableBufferPointer<UInt64>?
+  private let accounts: ChannelBufferAccounts?
+  /// The account of the process on whose behalf the queue is being written
+  /// (Tarwin §14.5), or zero for the kernel. The owner sets it, under the
+  /// pair's lock, before each use of the queue.
+  public var writer: UInt64 = 0
   private var first = 0, readOffset = 0, storedBytes = 0
   /// Logical payload bytes queued in both copied and copy-on-write messages.
   /// This is the backpressure accounting required by LibTessera's channel
@@ -59,17 +66,26 @@ public struct ChannelQueue: ~Copyable {
   /// Lengths and bytes are initialized storage. Grant storage is uninitialized
   /// and holds exactly the slots for unread handles. Close the receiver before
   /// releasing any storage. Smaller channel quotas may be supplied by the job.
+  ///
+  /// With `owners` (one word for each message) and `accounts`, the bytes a
+  /// message occupies in `bytes` are charged to its writer's account while
+  /// the message is queued (Tarwin §13.13).
   public init?(
     lengths: UnsafeMutableBufferPointer<ChannelSize>,
     bytes: UnsafeMutableRawBufferPointer, grants: UnsafeMutableBufferPointer<ObjectGrant>,
-    transfers: UnsafeMutableBufferPointer<UInt64>? = nil
+    transfers: UnsafeMutableBufferPointer<UInt64>? = nil,
+    owners: UnsafeMutableBufferPointer<UInt64>? = nil, accounts: ChannelBufferAccounts? = nil
   ) {
     guard (1...Self.maxMessages).contains(lengths.count), (1...Self.maxBytes).contains(bytes.count),
       grants.count == lengths.count * 64, lengths.baseAddress != nil, bytes.baseAddress != nil,
       grants.baseAddress != nil,
       transfers == nil
-        || (transfers!.count == lengths.count && transfers!.baseAddress != nil)
+        || (transfers!.count == lengths.count && transfers!.baseAddress != nil),
+      (owners == nil) == (accounts == nil),
+      owners == nil || (owners!.count == lengths.count && owners!.baseAddress != nil)
     else { return nil }
+    self.owners = owners
+    self.accounts = accounts
     self.lengths = lengths
     self.payload = bytes
     self.grants = grants
@@ -175,6 +191,10 @@ public struct ChannelQueue: ~Copyable {
     lengths[slot].bytes = bytes.count
     lengths[slot].handles = n
     transferSlots?[slot] = 0
+    if let owners, let accounts {
+      owners[slot] =
+        writer != 0 && bytes.count != 0 && accounts.charge(writer, bytes.count) ? writer : 0
+    }
     storedBytes += bytes.count
     usedBytes += bytes.count
     count += 1
@@ -249,6 +269,8 @@ public struct ChannelQueue: ~Copyable {
     lengths[slot].bytes = byteCount
     lengths[slot].handles = n
     transferSlots?[slot] = token
+    // The pages of a transfer are the memory manager's, not buffer bytes.
+    owners?[slot] = 0
     usedBytes += byteCount
     count += 1
     return .ok
@@ -377,6 +399,7 @@ public struct ChannelQueue: ~Copyable {
     let n = lengths[first].bytes
     usedBytes -= n
     if (transferSlots?[first] ?? 0) == 0 {
+      if let owners, let accounts, owners[first] != 0 { accounts.release(owners[first], n) }
       storedBytes -= n
       readOffset = wrapped(readOffset + n, payload.count)
     }
