@@ -14,7 +14,7 @@ public struct UsageError: Error, Sendable {
 ///            [--boot-set <path>]
 ///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
 ///            [--net nat|none|tap] [--cpu-features <group>,...|none]
-///            [--snapshots <dir>] [--restore <id>]
+///            [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
 public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
   /// guest outbound connectivity through the host's address; `none` leaves
@@ -51,6 +51,9 @@ public struct RunSpec: Equatable, Sendable {
   public var snapshots: URL?
   /// Start from this snapshot in `snapshots` instead of booting.
   public var restore: UInt64?
+  /// The directory of the guest's sockets with its host (§24.3
+  /// virtio-vsock): with it the machine has a socket device.
+  public var sockets: URL?
 
   public init(instance: String, vcpus: Int, memoryMiB: UInt64, directory: URL) {
     self.instance = instance
@@ -78,7 +81,7 @@ public let usage = """
              [--boot-set <path>]
              [--ip <addr>] [--volume <img>]... [--rootfs <img>]
              [--net nat|none|tap] [--cpu-features <group>,...|none]
-             [--snapshots <dir>] [--restore <id>]
+             [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
     tvmm --version
 
   --kernel is a Linux kernel image. With --boot-set it is a Tarwin kernel
@@ -94,6 +97,14 @@ public let usage = """
   arguments must be those of the machine it was taken from. A snapshot
   holds the machine's writable volumes too, and --restore puts each
   back as it was then, discarding what it holds now.
+
+  --sockets gives the guest a socket device (virtio-vsock, guest address
+  3) whose host end is that directory (KVM backend). A guest connecting
+  to host port P reaches the Unix socket <dir>/P, and is refused where
+  none listens. A host program reaches guest port P by connecting to
+  <dir>/guest and writing "CONNECT P" and a newline: it reads "OK" with
+  the host port and a newline once the guest accepted, and the socket
+  is the connection from then on; a refused one is closed.
 
   --dir holds the guest's inputs: user-data and authorized_keys seed
   cloud-init (a cidata-labelled FAT image is generated as seed.img),
@@ -158,6 +169,7 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
     spec.cpuFeatures = features == "none" ? [] : features.split(separator: ",").map(String.init)
   }
   spec.snapshots = value(args, "--snapshots").map { URL(fileURLWithPath: $0) }
+  spec.sockets = value(args, "--sockets").map { URL(fileURLWithPath: $0) }
   if let restore = value(args, "--restore") {
     guard let identifier = UInt64(restore), identifier != 0 else {
       throw UsageError("--restore must be a snapshot number")

@@ -319,4 +319,27 @@ private final class VsockBackend: VirtioPCIBackend {
   // The guest CID is selected when the machine is created and is immutable
   // for this device reset lifetime.
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+
+  // The device's state is where its three queues stand. The connections
+  // are the host switch's and are not carried: their host ends do not
+  // outlive the machine that held them, so the switch of a restored
+  // machine tells the guest of a transport reset (virtio 1.3 §5.10.6.6)
+  // and the guest closes them.
+  func stoppedState() -> [UInt8]? {
+    encodeQueues((0..<VirtioVsock.queueCount).map { pumps[$0] }, master: master)
+  }
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard pumps.isEmpty,
+      let state = decodeQueues(bytes, count: VirtioVsock.queueCount, layouts: queues)
+    else { return false }
+    for (queue, position) in state.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else { return false }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    transportStateDidChange()
+    return setBusMaster(state.master)
+  }
 }
