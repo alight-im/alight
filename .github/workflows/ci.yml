@@ -139,8 +139,13 @@ name: CI
 #   parent therefore usually avoids a second network round trip before
 #   dirty-package detection can start, while a batched base uses the retried
 #   fetch and deliberate fallback. A checkpoint is accepted only when GitHub's
-#   comparison API proves the tested head descends from it. The scan walks the
-#   newest green batched runs newest-first and uses the newest reachable one:
+#   comparison API proves the tested head descends from it. Green checkpoint
+#   evidence is the `ci-validation-checkpoint` artifact a genuine green batch
+#   publishes from its aggregate job, never the bare run conclusion: a covered
+#   push batch is deliberate no work yet still concludes success, so only the
+#   artifact distinguishes a validated head from an unvalidated one. The scan
+#   walks the trusted checkpoint heads newest-first and uses the newest
+#   reachable one:
 #   an uncancelled queue can finish a newer batch before an older queued run
 #   starts, and mirror history can be rewritten, so the newest green run alone
 #   is not always a usable base for this head. When the comparison instead
@@ -262,6 +267,7 @@ jobs:
       linux: ${{ steps.matrix.outputs.linux }}
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
       cold-cache: ${{ steps.validation-base.outputs.cold-cache }}
+      covered: ${{ steps.validation-base.outputs.covered }}
     steps:
       # Checkout is retried once after a backoff: a transient network outage
       # during the action's own fetch is environmental, not a verdict on the
@@ -421,7 +427,8 @@ jobs:
           # query degrades to a missing checkpoint. Refuse that wiring defect
           # before it can become expensive green-looking evidence machinery.
           for artifact in \
-            ci-full-validation-attempt ci-full-validation-checkpoint; do
+            ci-full-validation-attempt ci-full-validation-checkpoint \
+            ci-validation-checkpoint; do
             uploads=$(grep -c "^          name: $artifact\$" "$workflow" || true)
             if [ "$uploads" -lt 2 ]; then
               echo "workflow artifact $artifact is not wired through upload and retry" >&2
@@ -648,7 +655,7 @@ jobs:
           }
 
           enum ArtifactTrust {
-              case trusted
+              case trusted(headSHA: String)
               case untrusted
               case unknown
           }
@@ -661,11 +668,12 @@ jobs:
           // Artifact names are not provenance: any workflow that can upload an
           // artifact could otherwise mint a green full-validation checkpoint
           // or suppress the backstop with a forged retry lease. Trust one only
-          // after its owning run proves to be this workflow's scheduled event
-          // on the same branch. The green checkpoint additionally requires
-          // that run's completed success; the attempt lease deliberately does
-          // not, because failed and still-running attempts are exactly what it
-          // throttles.
+          // after its owning run proves to be this workflow's batched event on
+          // the same branch. The green checkpoint additionally requires that
+          // run's completed success; the attempt lease deliberately does not,
+          // because failed and still-running attempts are exactly what it
+          // throttles. A trusted artifact yields its owning run's head commit:
+          // the checkpoint chain needs the validated tree, not the upload time.
           func artifactTrust(
               artifact: [String: Any], repository: String, branch: String,
               token: String, requireGreen: Bool) -> ArtifactTrust {
@@ -683,7 +691,8 @@ jobs:
               else { return .unknown }
               // The run API spells workflow paths as the file plus its ref
               // (`.github/workflows/ci.yml@main`), not as the file alone.
-              guard event == "schedule" || event == "push",
+              guard event == "schedule" || event == "push" ||
+                    event == "workflow_dispatch",
                     runBranch == branch,
                     path == ".github/workflows/ci.yml" ||
                     path.hasPrefix(".github/workflows/ci.yml@")
@@ -693,7 +702,14 @@ jobs:
                         workflowRun["conclusion"] as? String == "success"
                   else { return .untrusted }
               }
-              return .trusted
+              // A run whose head the API cannot spell as a commit cannot
+              // become a validation boundary: skip it rather than trust a
+              // checkpoint whose tree is unknown. Skipping evidence fails
+              // toward a wider validation range, never a narrower one.
+              guard let headSHA = workflowRun["head_sha"] as? String,
+                    isSHA(headSHA)
+              else { return .untrusted }
+              return .trusted(headSHA: headSHA)
           }
 
           // Stable artifact names keep these lookups bounded no matter how
@@ -742,6 +758,56 @@ jobs:
                   }
               }
               return .missing
+          }
+
+          // Green checkpoint evidence is the artifact a genuine green batch
+          // publishes, never the bare run conclusion. A covered push batch
+          // deliberately does no work yet still concludes success, so a
+          // conclusion scan cannot tell evidence apart from no-work: if the
+          // covering run then fails, treating the covered run's head as a
+          // validation base permanently drops the never-validated range
+          // between the last real checkpoint and that head. Only batches that
+          // actually ran detection publish `ci-validation-checkpoint`, so the
+          // artifact is proof of work the conclusion cannot be. Returns the
+          // trusted checkpoint heads newest-first; an empty array means the
+          // query succeeded and no trusted checkpoint exists yet; nil means
+          // the query or schema was unreadable.
+          func validationCheckpointHeads(
+              repository: String, branch: String, token: String) -> [String]? {
+              guard let url = artifactsURL(
+                  repository: repository, name: "ci-validation-checkpoint"),
+                    let data = queryAPI(url: url, token: token),
+                    let object = try? JSONSerialization.jsonObject(with: data),
+                    let response = object as? [String: Any],
+                    let artifacts = response["artifacts"] as? [[String: Any]]
+              else { return nil }
+              var candidates: [ArtifactCandidate] = []
+              for artifact in artifacts {
+                  guard let expired = artifact["expired"] as? Bool
+                  else { return nil }
+                  if expired { continue }
+                  if artifact["created_at"] is NSNull { continue }
+                  guard let created = artifact["created_at"] as? String,
+                        let createdDate = githubDate(created)
+                  else { return nil }
+                  candidates.append(ArtifactCandidate(
+                      created: createdDate, artifact: artifact))
+              }
+              let ordered = candidates.sorted { $0.created > $1.created }
+              var heads: [String] = []
+              for candidate in ordered.prefix(10) {
+                  switch artifactTrust(
+                      artifact: candidate.artifact, repository: repository,
+                      branch: branch, token: token, requireGreen: true) {
+                  case .trusted(let headSHA):
+                      heads.append(headSHA)
+                  case .untrusted:
+                      continue
+                  case .unknown:
+                      return nil
+                  }
+              }
+              return heads
           }
 
           // The full-matrix backstop must survive GitHub dropping or delaying
@@ -983,56 +1049,34 @@ jobs:
               print("cadence-full")
               exit(0)
           }
-          var greenRuns: [BatchRun] = []
-          var querySucceeded = false
-          var queryFailed = false
-          for event in ["push", "schedule", "workflow_dispatch"] {
-              guard let url = runsURL(
-                  repository: repository, branch: branch, event: event,
-                  status: "success", page: 1, perPage: 100)
-              else {
-                  queryFailed = true
-                  continue
-              }
-              guard let data = queryAPI(
-                  url: url, token: token)
-              else {
-                  queryFailed = true
-                  continue
-              }
-              let (runs, _, malformed) = batchRuns(from: data, event: event)
-              if malformed {
-                  queryFailed = true
-                  continue
-              }
-              querySucceeded = true
-              greenRuns.append(contentsOf: runs)
+          // The incremental checkpoint chain's evidence is the artifact a
+          // genuine green batch publishes, never a bare green run conclusion:
+          // a covered push batch concludes success having validated nothing,
+          // and only the artifact distinguishes proof of work from deliberate
+          // no-work. A newer checkpoint can belong to a newer head when this
+          // batch queued behind it, or to rewritten history. Neither fact
+          // makes an older checkpoint invalid, so scan past unreachable heads
+          // instead of paying the everything-dirty fallback merely because the
+          // newest checkpoint is not this head's ancestor. The comparison scan
+          // stays bounded: each comparison is a network query, and the
+          // fallback remains the safe outcome when no reachable checkpoint
+          // appears near the front of the evidence. Overwritten checkpoint
+          // artifacts collapse to the newest handful of uploaders, so the
+          // prefix bound cannot strand an older reachable checkpoint behind a
+          // pile of stale ones in practice.
+          guard let checkpointHeads = validationCheckpointHeads(
+              repository: repository, branch: branch, token: token)
+          else {
+              print("error")
+              exit(0)
           }
-          if !greenRuns.isEmpty {
-              // GitHub's UTC timestamp shape is lexicographically ordered; the
-              // monotonically allocated run id breaks same-second ties in
-              // creation order. Walk the merged green history newest-first.
-              // A newer green run can belong to a newer head when this batch
-              // queued behind it, or to rewritten history. Neither fact makes
-              // an older green checkpoint invalid, so scan past unreachable
-              // runs instead of paying the everything-dirty fallback merely
-              // because the newest green run is not this head's ancestor. The
-              // comparison scan stays bounded: each comparison is a network
-              // query, and the fallback remains the safe outcome when no
-              // reachable checkpoint appears near the front of the history.
-              // A partial run listing is still useful here because every
-              // candidate it does carry is independently proved against the
-              // tested head before becoming a base.
-              let ordered = greenRuns.sorted {
-                  if $0.created == $1.created { return $0.id > $1.id }
-                  return $0.created > $1.created
-              }
-              candidateLoop: for run in ordered.prefix(10) {
+          if !checkpointHeads.isEmpty {
+              candidateLoop: for sha in checkpointHeads {
                   switch reachesHead(
-                      repository: repository, base: run.sha, head: head,
+                      repository: repository, base: sha, head: head,
                       token: token) {
                   case .ancestor:
-                      print("sha:" + run.sha)
+                      print("sha:" + sha)
                       exit(0)
                   case .notAncestor:
                       continue
@@ -1044,10 +1088,6 @@ jobs:
                   }
               }
               print("unrelated")
-              exit(0)
-          }
-          if queryFailed || !querySucceeded {
-              print("error")
               exit(0)
           }
 
@@ -1181,7 +1221,7 @@ jobs:
                   "detection treats every package as dirty" ;;
               sha:*)
                 base=${checkpoint#sha:}
-                echo "validation base is the newest green batched run: $base" ;;
+                echo "validation base is the newest green validation checkpoint: $base" ;;
               retry:*)
                 base=${checkpoint#retry:}
                 echo "no green validation checkpoint; retrying from the" \
@@ -2677,6 +2717,58 @@ jobs:
       # provenance for a human inspecting the checkpoint. Keep the name
       # stable so detection's exact-name artifact query stays bounded behind
       # however many release-binary artifacts later runs upload.
+      # The incremental checkpoint chain reads only this artifact as green
+      # evidence, never the bare run conclusion: a covered push batch is
+      # deliberate no work yet still concludes success, so conclusion scans
+      # cannot tell a validated head from an unvalidated one. Publishing here
+      # is gated on detection not being covered, on the run targeting the
+      # default branch and on the aggregate verdict being green, which makes
+      # the artifact proof that this head's validation range actually ran.
+      # Pull requests and non-default-branch pushes fail the ref test, so
+      # their event-local verdicts never become checkpoint evidence. Upload
+      # failure costs later batches a wider range but never a narrower one,
+      # so it is retried once and never rewrites this run's verdict.
+      # Schedule payloads do not reliably carry the repository object, so
+      # the default-branch test is event-shaped rather than one ref
+      # comparison: scheduled runs always target the default branch, while
+      # pushes and manual dispatches prove it through the event's own
+      # repository metadata. Scan-time trust verification still checks the
+      # publishing run's branch server-side, so an over-published artifact
+      # can never become evidence; the shape here only avoids noise.
+      - name: Write the validation checkpoint marker
+        if: success() && needs.detect.outputs.covered != '1' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+        continue-on-error: true
+        run: |
+          {
+            printf 'run=%s\n' "$GITHUB_RUN_ID"
+            printf 'sha=%s\n' "$GITHUB_SHA"
+            date -u '+completed=%Y-%m-%dT%H:%M:%SZ\n'
+          } > validation-checkpoint
+      - id: validation-marker-first
+        if: success() && needs.detect.outputs.covered != '1' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ci-validation-checkpoint
+          path: validation-checkpoint
+          retention-days: 30
+          # Overwrite keeps exactly one live artifact per name, so the
+          # checkpoint scan stays bounded no matter how many batches go
+          # green. Out-of-order completion can only move the evidence to a
+          # different genuinely validated head: never to a covered no-work
+          # run, and an older base widens a later range rather than
+          # narrowing it.
+          overwrite: true
+      - if: steps.validation-marker-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.validation-marker-first.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ci-validation-checkpoint
+          path: validation-checkpoint
+          retention-days: 30
+          overwrite: true
       - name: Write the full-validation checkpoint marker
         if: success() && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
         continue-on-error: true
