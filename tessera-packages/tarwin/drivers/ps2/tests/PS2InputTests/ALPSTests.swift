@@ -568,6 +568,103 @@ final class ALPSTests: XCTestCase {
     XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 400)
   }
 
+  private func interleavedInfo() -> PS2ALPSTouchpadInfo {
+    PS2ALPSTouchpadInfo(
+      protocolVersion: 2, deviceID: 0x620214, firmwareVersion: 0x880790,
+      byte0: 0xff, mask0: 0xff, hasPassThrough: true, hasDualPoint: true,
+      usesInterleavedPackets: true)
+  }
+
+  private func packetV2Interleaved(
+    x: Int, y: Int, z: Int, buttons: UInt8 = 0, stickX: Int = 0, stickY: Int = 0
+  ) -> [UInt8] {
+    // The nine bytes of the interleaved form: the touchpad's first two,
+    // the stick's whole three-byte PS/2 packet, then the touchpad's true
+    // byte 3 and its last two.
+    [
+      0xff,
+      UInt8(truncatingIfNeeded: x & 0x7f),
+      UInt8((x >> 7 & 0x0f) << 3) | 0x02,
+      0x0f,
+      UInt8(truncatingIfNeeded: stickX),
+      UInt8(truncatingIfNeeded: stickY),
+      0x08 | UInt8((y >> 7 & 0x07) << 4) | buttons,
+      UInt8(truncatingIfNeeded: y & 0x7f),
+      UInt8(truncatingIfNeeded: z),
+    ]
+  }
+
+  func testABarePacketMergesDualPointStickButtonsButNotMovement() throws {
+    var decoder = PS2ALPSDecoder(info: interleavedInfo())
+    // The stick's bare packet carries buttons in its first byte and
+    // signed motion after. Motion is not a touch; the buttons are the
+    // combined state the hardware means them to be.
+    var events: [[UInt8]] = []
+    for byte in [UInt8(0x09), 0xf0, 0x10] {
+      if case .report(let bytes)? = decoder.accept(byte) { events.append(bytes) }
+    }
+    XCTAssertEqual(events.count, 1)
+    XCTAssertEqual(events[0][8], 1, "left and the always-set bit 3 make 0x09: only left is a button")
+    XCTAssertEqual(events[0][1], 0, "no contact is down")
+    // A repeated identical packet is no news.
+    XCTAssertNil(feed(&decoder, [0x09, 0xf0, 0x10]))
+    // Right and middle joining are one change; the pad's own buttons
+    // survive in the high bits of nothing here because there are none.
+    let merged = report(feed(&decoder, [0x0f, 0x00, 0x00]))
+    XCTAssertEqual(merged[8], 7)
+    let released = report(feed(&decoder, [0x08, 0x00, 0x00]))
+    XCTAssertEqual(released[8], 0)
+  }
+
+  func testAnInterleavedPacketDecodesItsTouchpadHalf() throws {
+    var decoder = PS2ALPSDecoder(info: interleavedInfo())
+    // Motion bytes with their top bits set must not break the packet's
+    // framing once byte 3 can be the stick packet's first.
+    let bytes = packetV2Interleaved(x: 800, y: 500, z: 40, buttons: 1, stickX: 0xf0, stickY: 0x90)
+    var events: [[UInt8]] = []
+    for byte in bytes {
+      if case .report(let report)? = decoder.accept(byte) { events.append(report) }
+    }
+    XCTAssertEqual(events.count, 1)
+    let down = events[0]
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 800)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 500)
+    XCTAssertEqual(down[6], 40)
+    XCTAssertEqual(down[8], 1, "the touchpad half's own byte 3 carries the buttons")
+  }
+
+  func testAmbiguousSixBytesProcessWhenTheNextPacketStarts() throws {
+    var decoder = PS2ALPSDecoder(info: interleavedInfo())
+    // A complete absolute packet with every button down is byte-for-byte
+    // the start of the interleaved form, so it cannot process until the
+    // byte after it. The next packet's first byte proves it whole.
+    XCTAssertNil(feed(&decoder, packetV2(x: 800, y: 500, z: 40, buttons: 7, first: 0xff)))
+    // The proving byte is the next packet's first; that packet's own
+    // buttons are partial so it completes without waiting itself.
+    let next = packetV2(x: 810, y: 500, z: 40, buttons: 1, first: 0xff)
+    var events: [[UInt8]] = []
+    for byte in next {
+      if case .report(let bytes)? = decoder.accept(byte) { events.append(bytes) }
+    }
+    XCTAssertEqual(events.count, 2)
+    XCTAssertEqual(Int(events[0][2]) | Int(events[0][3]) << 8, 800)
+    XCTAssertEqual(Int(events[1][2]) | Int(events[1][3]) << 8, 810)
+    XCTAssertEqual(events[0][8], 7)
+  }
+
+  func testTheControllerSelectsAnInterleavedModel() throws {
+    let chip = ALPSChip(e7: [0x62, 0x02, 0x14])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 2)
+    XCTAssertTrue(information.usesInterleavedPackets)
+    XCTAssertTrue(information.hasDualPoint)
+    XCTAssertEqual(information.byte0, 0xcf)
+    XCTAssertEqual(chip.absoluteModeSelections, 1)
+  }
+
   func testResumeReportsTheContactAndButtonsUpOnce() throws {
     var decoder = PS2ALPSDecoder(info: info())
     _ = feed(&decoder, packetV2(x: 300, y: 400, z: 45, buttons: 3))

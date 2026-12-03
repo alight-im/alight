@@ -74,7 +74,15 @@ hardware that is not HID is translated to HID).
   matching; its NEW discontinuity packets are ignored, its false-positive
   maximum second position is dropped, and a clickpad's button-area bits count
   contacts rather than becoming right and middle buttons. Bare pass-through
-  PS/2 packets are dropped whole. Versions 1, 2 and 6 become a one-contact
+  PS/2 packets carry no touch data: their movement is never a touch, while
+  on a DualPoint their button bits merge into the pad's because the
+  hardware means them as the combined state of the stick's and the pad's
+  buttons. The two version 2 models that interleave a stick packet into
+  the middle of an absolute one when both are used at once are decoded
+  through that form: the six ambiguous bytes are held until the byte after
+  them proves the packet whole or inserted, and the inserted packet's
+  touchpad half is reconstructed with its own buttons. Versions 1, 2 and 6
+  become a one-contact
   precision touchpad with pressure; versions 3, 4 and 5 become two-contact
   ones, the exact position followed by the bounding-box corner their
   semi-multi-touch bitmaps give the second contact. Version 7 becomes a
@@ -118,10 +126,10 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: ALPS protocol versions 8 and later, ALPS models whose
-pass-through traffic is interleaved into absolute packets (such touchpads
-work as plain mice), and the Synaptics, Cypress, Elantech or ALPS
-pass-through pointing stick as a second device.
+Not implemented: ALPS protocol versions 8 and later, and the Synaptics,
+Cypress, Elantech or ALPS pass-through pointing stick as a second device
+(its movement is unserved; its buttons reach the pad as the combined
+state the hardware means them to be).
 
 ## Tests
 
