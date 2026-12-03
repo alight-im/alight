@@ -921,6 +921,30 @@ final class ProviderTests: XCTestCase {
     // Unknown numbers never reach the clock.
     XCTAssertEqual(invoke(TarwinCall.timeRead, [0]).code, 10)
   }
+  /// A kernel whose thread-pointer register cannot hold a value refuses it:
+  /// the call fails and the register keeps what it had.
+  func testThreadSetTlsBaseRefusesWhatTheRegisterCannotHold() {
+    struct Context: ThreadControlContext {
+      var base: UInt64 = 0x1000
+      mutating func yieldNow() {}
+      mutating func sleep(until deadline: UInt64) -> Bool { true }
+      func tlsBase() -> UInt64 { base }
+      mutating func setTlsBase(_ value: UInt64) { _ = replaceTlsBase(value) }
+      mutating func replaceTlsBase(_ value: UInt64) -> Bool {
+        guard value < 1 << 47 else { return false }
+        base = value
+        return true
+      }
+    }
+    var calls = ThreadControlCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(invoke(TarwinCall.threadSetTlsBase, [0x7000]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.threadSetTlsBase, [1 << 47]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.threadTlsBase, []).first, 0x7000)
+  }
+
   func testThreadControlArityDelegationAndCancellation() {
     final class Context: ThreadControlContext {
       var yields = 0

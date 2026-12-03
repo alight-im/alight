@@ -18,7 +18,7 @@ final class ObjectPropertyTests: XCTestCase {
       to: ObjectHeader(
         source: host.koids.pointee, ownerJob: 1, kind: kind,
         maximumRights: TarwinRights.genericMask)!)
-    let machine = Host.Machine(host: host, threadSlot: 0, cpuSlot: 0, objectWait: false)
+    let machine = Host.Machine(host: host, threadSlot: 0, cpuSlot: 0)
     let name = process.pointee.withTable(space: UnsafePointer(host.space), machine: machine) {
       table, _ -> UInt64 in
       guard case .installed(let name) = table.install(UnsafePointer(object), rights: rights)

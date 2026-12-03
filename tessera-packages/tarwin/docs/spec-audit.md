@@ -1845,6 +1845,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `Input`, and maps `suspend` and `resume` onto `suspendController` and
   `resumeController`
   (`tests/UsbHostTests/DriverTests.swift`, on QEMU's xHCI).
+  HID over I2C (DeviceKit.md 6.4, 13.2) is
+  `drivers/i2c-hid/Sources/I2CHID/Driver.swift` (`I2CHIDDriver`, decisions
+  PD-036 to PD-038): it connects to its provider's `I2C` family, registers
+  `Input` on its own node, and sleeps and wakes the device
+  (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). Gap: no I2C
+  controller driver exists to provide the family, and `I2CHIDEnvironment`
+  has no conformer outside the tests; the platform package does not yet
+  decode the ACPI `I2cSerialBus` resource or the `_DSM` that names the HID
+  descriptor's register.
   Gap: `ClockSlot`, `PS2DriverEnvironment` and `UsbHostEnvironment`, which
   resolve the slot handle, have no conformer outside the tests, because
   the driver runtime that would supply them does not exist. The platform
@@ -2645,11 +2654,38 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     scope rule are in `Native.swift:7` and `ObjectAuthority.swift:6`; the
     sample record and its sources (frame pointers, shadow stack, SPE, PEBS,
     IBS) in `PerformanceSample.swift`; the frame-chain walk checked against
-    the shadow stack in `Sample.swift` (`sampleChain`). No architecture
-    package programs a performance counter or a statistical profiling
-    extension (terms searched in `tarwin-arch-*/Sources`: `PMU`, `PMCR`,
-    `PMEVCNTR`, `perfevtsel`, `hpmcounter`, `PEBS`, `PMSCR`, `IBS`), so a
-    session has nothing to count or sample with on any target.
+    the shadow stack in `Sample.swift` (`sampleChain`). The counters are in
+    `tarwin-trace/counters` (OB-050 to OB-052): the machine-wide session
+    table `Sources/TarwinCounters/Sessions.swift`, per-CPU scheduling at
+    the context switch, tick and overflow `CpuCounters.swift`, and the
+    units `ArmPmu.swift` (PMUv3), `X64Pmu.swift` (Intel architectural
+    monitoring, AMD core counters and PerfMonV2) and `RvPmu.swift` (SBI
+    PMU, Sscofpmf), over the register accessors in
+    `Sources/TarwinCountersAsm`. Evidence: host tests against a model of
+    each unit's registers (`counters/tests/TarwinCountersTests`), the
+    scale benchmarks `ScaleBenchmarks.swift`, and on a QEMU aarch64 CPU
+    `counters/tests/Aarch64CounterProbe/run.sh` (cycles and instructions
+    per session, the privilege filter, one sample a period). Still open:
+    - nothing constructs it: the session calls are bound to the counters
+      in `counters/Sources/TarwinCounterCalls/Calls.swift`
+      (`performanceSessionCall`, `performanceSessionDestroyed`; OB-053,
+      tests `counters/tests/TarwinCounterCallsTests`), but no composition
+      gives `CounterSessions` its memory or a CPU its `CpuCounters`, no
+      scheduler calls `switched` or `reap`, no system-call provider calls
+      `performanceSessionCall`, and the kernel image build
+      (`tessera/build/tarwin-kernel/build-kernel.sh`) does not list the
+      package; `TarwinCounterCalls` has been compiled for the host only;
+    - no architecture package routes a unit's overflow interrupt (the PMU
+      PPI, the local APIC performance vector, the rv64 counter-overflow
+      interrupt) to `CpuCounters.overflow`; the aarch64 probe polls the
+      overflow flags with interrupts masked;
+    - the x64 and rv64 units have run only against their register models:
+      QEMU's TCG x86 CPU has no counters and the rv64 probes boot without
+      SBI firmware;
+    - the statistical profiling extensions (Arm SPE, Intel PEBS, AMD IBS)
+      are not programmed: terms searched in `tarwin-arch-*/Sources` and
+      `tarwin-trace`: `PMSCR`, `PMBLIMITR`, `PEBS`, `DS_AREA`, `IBS`
+      (the sample record's backend field alone names them).
   - §28.4 rule 2 ("and to the firmware's persistent error store where one
     exists"): the store is ACPI's Error Record Serialization
     Table: a bounded instruction interpreter, the panic record framed as a

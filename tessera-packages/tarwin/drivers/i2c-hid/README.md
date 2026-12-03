@@ -1,0 +1,52 @@
+# I2CHID
+
+The generic class driver for HID over I2C devices (DeviceKit.md 6.4 and
+13.2 item 1): the touchpads, touch screens, pens and keyboards of laptops
+and tablets that firmware describes as `PNP0C50` (ACPI) or `hid-over-i2c`
+(device tree). The device is presented to the input service through the
+bus-independent HID driver (`drivers/input`), so it gets the same report
+descriptor parsing, report checking and ring records as a USB one.
+
+- `I2CBus` is the device side of the `I2C` family (DeviceKit.md 10.3) as
+  this driver uses it: `I2CDeviceEndpoint.transfer(write:readLength:)` is
+  one transaction with the device the endpoint is scoped to. A controller
+  driver implements it; the driver gets it with
+  `connect(node: provider, as: I2CFamily.self)`.
+- `I2CHIDDescriptor` is the 30-byte HID descriptor of protocol 1.0, checked
+  before anything in it is used. `I2CHIDTransport` is the protocol on the
+  bus: RESET, SET_POWER, GET_REPORT, SET_REPORT, the output register, and
+  the input read; it is the `HIDTransport` of `HIDInputDevice`.
+- `I2CHIDDevice` is one device: bring-up (HID descriptor, power on, reset,
+  the wait for the reset to be acknowledged, report descriptor, native
+  mode), then `interrupt(timestampNanoseconds:)` for each delivery of the
+  device's interrupt: one read, one report to the ring. A device that
+  resets itself is set up again (a precision touchpad goes back to
+  reporting contacts). Input that cannot be read is counted; a run of it
+  gets the device reset once, and a second run gets it given up, so a
+  broken device cannot hold the driver in its interrupt.
+- `I2CHIDDriver` is the DeviceKit driver (`Driver`, DeviceKit.md 8.2) of the
+  device's node. `I2CHIDEnvironment` is the driver runtime's side: the HID
+  descriptor's register (function 1 of the device's `_DSM`, or
+  `hid-descr-addr`), the interrupt, time, and the ring to the input
+  service. `start` registers the `Input` family on the node. `suspend`
+  puts the device in its sleep state, where it still interrupts; that
+  interrupt is left masked and served by `resume`, so the touch or key that
+  woke the system is not lost. `manifestEntry` is the manifest entry.
+- `I2CHIDSimulation` is a Swift model of a device at the level of bus
+  transactions (DeviceKit.md 20.3): registers, requests, the interrupt
+  line, reset timing, sleep, with hooks to make it lie, fall silent or
+  disappear. It records as `findings` what a real device would answer with
+  silence (a request before the reset is over, a malformed request, a read
+  with nothing to read).
+
+Tests (`tests/I2CHIDTests`) run the shipped driver against the model:
+bring-up, reports, touchpad native mode, output and feature reports with
+report IDs above 14, hostile devices, the DeviceKit lifecycle, device-side
+fuzzing (DeviceKit.md 20.4), and `testReportCostStaysFlat`, which shows a
+report costs one bus transaction however many came before.
+
+    nice -n 10 swift test -j 2 --filter I2CHIDTests
+
+Not here: an I2C controller driver (the provider of `I2CBus`), and the
+optional GET_IDLE, SET_IDLE, GET_PROTOCOL and SET_PROTOCOL requests, which
+the driver does not need.

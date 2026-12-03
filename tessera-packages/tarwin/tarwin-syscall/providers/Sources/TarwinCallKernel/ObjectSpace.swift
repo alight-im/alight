@@ -30,6 +30,8 @@ public struct WaitPin: ~Copyable {
   fileprivate var process: UInt64 = 0
   fileprivate var name: UInt64 = 0
   fileprivate var ticket: SleepTicket? = nil
+  // The thread's latest sleep in a wait table, pinned or not; it may be over.
+  fileprivate var sleeping: SleepTicket? = nil
   fileprivate var cancelled = false
   fileprivate var bucket = -1
   fileprivate var previous = -1, next = -1
@@ -445,14 +447,54 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     return unsafe object
   }
 
-  /// The pinned wait of the ticket's thread is now queued under `ticket`.
+  /// The ticket's thread is now queued under `ticket`, in either wait table;
+  /// when it holds a pin, the pinned wait is that sleep.
   // Invariant: The pin's address is only tested for presence.
   @_semantics("tarwin.context.any")
   func blocked(_ ticket: SleepTicket) {
     guard UInt(bitPattern: ticket.slot) < UInt(bitPattern: pins.count) else { return }
     pinGate.lock()
+    pins[ticket.slot].sleeping = ticket
     if unsafe pins[ticket.slot].object != nil { pins[ticket.slot].ticket = ticket }
     pinGate.unlock()
+  }
+
+  /// End the sleep `ticket` names, in whichever wait table issued it, for
+  /// `reason`. False when that sleep is already over: a ticket ends its own
+  /// sleep only, so a late timer does nothing to the thread's next wait.
+  // Invariant: The wait tables outlive the space.
+  @_semantics("tarwin.context.any")
+  private func end<M: CallMachine>(_ ticket: SleepTicket, _ reason: WaitEnd, _ machine: M) -> Bool {
+    let table = unsafe addressWaits.pointee.issued(ticket) ? addressWaits : objectWaits
+    return unsafe table.pointee.finish(
+      ticket, reason: reason, change: { machine.schedule($0, deadline: .max) })
+  }
+
+  /// The deadline of a sleep passed: complete it with `TimedOut`. The
+  /// kernel's timer calls this with the ticket `CallMachine.schedule` was
+  /// given with the deadline; it need not know which call the thread made.
+  /// False when the sleep had already ended.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func expire<M: CallMachine>(_ ticket: SleepTicket, machine: M) -> Bool {
+    end(ticket, .timeout, machine)
+  }
+
+  /// Thread `slot` must stop (`CallMachine.stop` named it): if it sleeps in
+  /// `Sync.wait`, `Object.wait` or `Thread.sleep`, complete that sleep with
+  /// `Cancelled`, so the thread runs to its return to user mode, where
+  /// `KernelTaskSpace.gate` stops it (Tarwin §11.5). False when it is not
+  /// asleep in a wait table. A thread that is told to stop before it has
+  /// queued itself is caught by `CallMachine.park`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func interrupt<M: CallMachine>(slot: Int, machine: M) -> Bool {
+    guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return false }
+    pinGate.lock()
+    let ticket = pins[slot].sleeping
+    pinGate.unlock()
+    guard let ticket else { return false }
+    return end(ticket, .cancelled, machine)
   }
 
   /// Whether the name thread `slot` waits through was closed before its

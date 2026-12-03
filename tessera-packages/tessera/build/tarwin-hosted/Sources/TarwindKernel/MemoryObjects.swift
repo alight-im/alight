@@ -1,6 +1,7 @@
 import Foundation
 import TarwinABI
 import TarwinMM
+import TarwinMMCalls
 import TarwinKernelCalls
 import TarwinObject
 import TarwinSyscall
