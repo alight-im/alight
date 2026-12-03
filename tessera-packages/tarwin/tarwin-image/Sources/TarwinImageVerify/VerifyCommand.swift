@@ -1,6 +1,7 @@
 import Foundation
 import Tarboot
 import TarwinImage
+import TarwinImageHost
 import TarwinImageLink
 import TarwinLoader
 
@@ -162,7 +163,6 @@ public func runTarwinImageVerify(
     index += 1
   }
   guard positional.count == 1 else { throw commandFailure("exactly one artifact file") }
-  let artifact = try readFile(positional[0])
 
   if bootSetMode {
     guard !roleGiven else { throw commandFailure("--role is for one image, not --boot-set") }
@@ -171,6 +171,10 @@ public func runTarwinImageVerify(
     }
     guard !driverNames.isEmpty else {
       throw commandFailure("--boot-set needs at least one --driver")
+    }
+    guard let archive = ArchiveFileByteSource.open(positional[0]), archive.byteCount() != 0
+    else {
+      throw commandFailure("cannot read \(positional[0])")
     }
 
     var authenticatedSigner: BootSignerClass?
@@ -197,21 +201,25 @@ public func runTarwinImageVerify(
       let envelopeBytes = try readFile(signaturePath)
       do {
         archiveSigner = try verifyBootSetDetachedSignature(
-          archive: artifact, envelope: envelopeBytes,
+          archive: archive, envelope: envelopeBytes,
           revocations: revocationBytes, at: authenticationTime,
           enrolledRoots: enrolledRoots)
       } catch let rejection {
+        if archive.failed { throw commandFailure("cannot read \(positional[0])") }
         throw commandFailure("boot-set detached signature does not authenticate: \(rejection)")
       }
+      guard !archive.failed else { throw commandFailure("cannot read \(positional[0])") }
       let kernelSigner: BootSignerClass
       do {
         kernelSigner = try verifyBootKernelImageSignature(
-          archive: artifact, architecture: architecture,
+          archive: archive, architecture: architecture,
           revocations: revocationBytes, at: authenticationTime,
           enrolledRoots: enrolledRoots)
       } catch let rejection {
+        if archive.failed { throw commandFailure("cannot read \(positional[0])") }
         throw commandFailure("kernel image signature does not authenticate: \(rejection)")
       }
+      guard !archive.failed else { throw commandFailure("cannot read \(positional[0])") }
       guard kernelSigner == archiveSigner else {
         throw commandFailure(
           "kernel image signer \(signerName(kernelSigner)) is not the boot-set signer "
@@ -228,9 +236,10 @@ public func runTarwinImageVerify(
     let verification: BootSetVerification
     do {
       verification = try verifyBootSetArtifact(
-        artifact, architecture: architecture, driverNames: driverNames,
+        archive, architecture: architecture, driverNames: driverNames,
         authenticatedSigner: authenticatedSigner)
     } catch let rejection {
+      if archive.failed { throw commandFailure("cannot read \(positional[0])") }
       switch rejection {
       case .inventory(let refusal):
         throw commandFailure("boot-set inventory refused: \(refusal)")
@@ -243,6 +252,7 @@ public func runTarwinImageVerify(
           "boot-set configuration requests debug-only kernel options without the debug-image flag")
       }
     }
+    guard !archive.failed else { throw commandFailure("cannot read \(positional[0])") }
 
     var lines: [String] = []
     lines.append("artifact=boot-set")
@@ -281,6 +291,7 @@ public func runTarwinImageVerify(
     return lines.joined(separator: "\n") + "\n"
   }
 
+  let artifact = try readFile(positional[0])
   guard driverNames.isEmpty else { throw commandFailure("--driver is for --boot-set") }
   guard signaturePath == nil else { throw commandFailure("--signature is for --boot-set") }
   var imageEnrolledRoots: [NativeImageEnrolledRoot] = []

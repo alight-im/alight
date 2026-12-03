@@ -22,15 +22,30 @@ struct BootSetBytes: ByteSource {
   }
 }
 
+/// A value byte source retaining an archive array without copying its bytes.
+/// The in-memory convenience forms and the streamed forms run exactly the
+/// same generic proof over it.
+struct BootSetArrayBytes: ByteSource {
+  let bytes: [UInt8]
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    precondition(offset < UInt64(bytes.count))
+    return bytes[Int(offset)]
+  }
+}
+
 /// Why a boot-set archive cannot be reported as verified.
 public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// tarboot's complete archive scan, fixed-member inventory, member digests
   /// or canonical configuration refused the archive. The associated refusal
   /// is the boot consumer's exact evidence.
   case inventory(BootSetAuthenticationRefusal)
-  /// A member whose extent was just authenticated cannot be read from the
-  /// byte array being verified. This is impossible for a well-formed call,
-  /// but remains checked rather than assumed.
+  /// A member whose extent was just authenticated cannot be read into the
+  /// contiguous byte storage native-image inspection requires. This is
+  /// impossible for a well-formed call whose member fits host memory, but
+  /// remains checked rather than assumed.
   case memberExtentUnreadable(String)
   /// A native image member does not verify as the role section 6.3 assigns
   /// to it.
@@ -44,7 +59,7 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
 /// What boot-set verification established, all of it carried in or proven
 /// over the archive's own bytes.
 public struct BootSetVerification: Equatable, Sendable {
-  public var archiveBytes: Int
+  public var archiveBytes: UInt64
   /// The BLAKE3-256 artifact identity of the complete archive: the same
   /// digest the detached TSG1 transcript authenticates.
   public var archiveBLAKE3Digest: [UInt8]
@@ -70,8 +85,26 @@ private let debugImageOnlyKernelOptionsMask =
   (UInt64(1) << BootCommandOptionBit.keepEarlyConsole.rawValue)
   | (UInt64(1) << BootCommandOptionBit.verboseBootstrapLog.rawValue)
 
-private func bootSetAuthentication(
-  archive: UnsafeRawBufferPointer, driverNames: [String],
+/// Copy one already inventory-bounded byte-source extent into the contiguous
+/// storage native-image inspection requires. Only authenticated member extents
+/// use this helper; the archive as a whole is never copied.
+func bootSetSourceBytes<S: ByteSource>(
+  _ source: S, offset: UInt64, size: UInt64
+) -> [UInt8]? {
+  guard offset <= source.byteCount(), size <= source.byteCount() - offset,
+    size <= UInt64(Int.max)
+  else { return nil }
+  let count = Int(size)
+  return [UInt8](unsafeUninitializedCapacity: count) { buffer, initializedCount in
+    for index in 0..<count {
+      buffer[index] = source.byteAt(offset + UInt64(index))
+    }
+    initializedCount = count
+  }
+}
+
+private func bootSetAuthentication<S: ByteSource>(
+  archive: S, driverNames: [String],
   authenticatedSigner: BootSignerClass?
 ) -> BootSetAuthentication {
   let nameBytes = driverNames.map { Array($0.utf8) }
@@ -96,7 +129,7 @@ private func bootSetAuthentication(
     var digestScratch = BootBlake3Scratch()
     return configurationScratch.withUnsafeMutableBytes { scratch in
       authenticateBootSetWithBlake3(
-        archive: BootSetBytes(bytes: archive),
+        archive: archive,
         driverNames: drivers,
         scratch: scratch,
         digestScratch: &digestScratch,
@@ -125,14 +158,12 @@ private func bootSetAuthentication(
 /// artifact proof: the archive-signature hook is structural then because
 /// TIRA carries no signature bytes, so the result is artifact evidence
 /// rather than boot authority.
-public func verifyBootSetArtifact(
-  _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String],
+public func verifyBootSetArtifact<S: ByteSource>(
+  _ archive: S, architecture: KernelImageArchitecture, driverNames: [String],
   authenticatedSigner: BootSignerClass? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
-  let authentication = archive.withUnsafeBytes { raw in
-    bootSetAuthentication(
-      archive: raw, driverNames: driverNames, authenticatedSigner: authenticatedSigner)
-  }
+  let authentication = bootSetAuthentication(
+    archive: archive, driverNames: driverNames, authenticatedSigner: authenticatedSigner)
   let bootSet: AuthenticatedBootSet
   switch authentication {
   case .authenticated(let authenticated): bootSet = authenticated
@@ -146,12 +177,9 @@ public func verifyBootSetArtifact(
   func memberBytes(_ member: BootMember, _ name: String) throws(BootSetVerificationRejection)
     -> [UInt8]
   {
-    guard member.offset <= UInt64(Int.max), member.size <= UInt64(Int.max),
-      member.offset <= UInt64(archive.count), member.size <= UInt64(archive.count) - member.offset
+    guard let bytes = bootSetSourceBytes(archive, offset: member.offset, size: member.size)
     else { throw .memberExtentUnreadable(name) }
-    let lower = Int(member.offset)
-    let upper = lower + Int(member.size)
-    return Array(archive[lower..<upper])
+    return bytes
   }
 
   func image(_ member: BootMember, _ name: String, role: ImageRole)
@@ -180,7 +208,7 @@ public func verifyBootSetArtifact(
   for index in 0..<32 { rootHash.append(inventory.systemImageRootHash[index]) }
 
   return BootSetVerification(
-    archiveBytes: archive.count,
+    archiveBytes: archive.byteCount(),
     archiveBLAKE3Digest: bootSetArchiveBLAKE3Digest(archive),
     slot: bootSet.configuration.slot,
     flags: bootSet.configuration.flags,
@@ -195,4 +223,16 @@ public func verifyBootSetArtifact(
       inventory.deviceKitManager, "devicekit.manager", role: .systemExecutable),
     libTessera: try image(inventory.libTessera, "LibTessera", role: .systemFramework),
     drivers: drivers)
+}
+
+/// The in-memory convenience form of boot-set artifact verification. The
+/// byte-source form is the same proof without requiring one archive-sized
+/// resident copy at the hosted command boundary.
+public func verifyBootSetArtifact(
+  _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String],
+  authenticatedSigner: BootSignerClass? = nil
+) throws(BootSetVerificationRejection) -> BootSetVerification {
+  try verifyBootSetArtifact(
+    BootSetArrayBytes(bytes: archive), architecture: architecture, driverNames: driverNames,
+    authenticatedSigner: authenticatedSigner)
 }

@@ -44,10 +44,7 @@ let package = Package(
     // holds no key.
     .executableTarget(
       name: "tarwin-image-bootsign",
-      dependencies: [
-        "TarwinImageLink",
-        .product(name: "KCore", package: "kcore"),
-      ]),
+      dependencies: ["TarwinImageHost", "TarwinImageLink"]),
     // Hosted: composes a complete boot set only after its archive inventory
     // and native-image roles verify.
     .executableTarget(
@@ -56,12 +53,17 @@ let package = Package(
         "TarwinImage", "TarwinImageLink",
         .product(name: "TarbootSet", package: "tarboot"),
       ]),
+    // Hosted artifact-file access shared by the signing and verification
+    // commands. The proof libraries stay independent of file-system IO.
+    .target(
+      name: "TarwinImageHost",
+      dependencies: [.product(name: "KCore", package: "kcore")]),
     // Hosted verifier command implementation, separated from process entry so
     // release fixtures exercise the exact command behavior in tests.
     .target(
       name: "TarwinImageVerify",
       dependencies: [
-        "TarwinImage", "TarwinImageLink",
+        "TarwinImage", "TarwinImageHost", "TarwinImageLink",
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
       ]),
@@ -93,7 +95,8 @@ let package = Package(
     .testTarget(
       name: "TarwinImageLinkTests",
       dependencies: [
-        "TarwinImage", "TarwinImageLink", "TarwinImageStage", "TarwinImageVerify",
+        "TarwinImage", "TarwinImageHost", "TarwinImageLink", "TarwinImageStage",
+        "TarwinImageVerify",
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "Tarboot", package: "tarboot"),
