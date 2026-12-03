@@ -16,9 +16,13 @@ final class ImageLoadWorld {
   let record = UnsafeMutablePointer<ImageInstanceRecord>.allocate(capacity: 1)
   let page = UInt64(ImageMemoryWorld.page)
 
-  init(processes: Int = 4, objectSlots: Int = 8, frames: Int = 24, records: Bool = false) throws {
+  init(
+    processes: Int = 4, objectSlots: Int = 8, frames: Int = 24, records: Bool = false,
+    tls: Bool = false, pagesPerObject: Int = 4
+  ) throws {
     data = try ImageDataWorld(
-      processes: processes, objectSlots: objectSlots, frames: frames, records: records)
+      processes: processes, objectSlots: objectSlots, frames: frames, records: records, tls: tls,
+      pagesPerObject: pagesPerObject)
     record.initialize(to: ImageInstanceRecord())
   }
 

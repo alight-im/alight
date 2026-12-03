@@ -13,7 +13,10 @@ import XCTest
 /// `data`) it is an image the binding installers accept: a section table,
 /// empty trap-site and unwind tables in the read-only data, and a `.tirload`
 /// section with a relative relocation of the writable page's first slot, an
-/// authenticated one of its second and a feature byte.
+/// authenticated one of its second and a feature byte. With `tls` (and
+/// `records`) the writable page's first `tlsFileBytes` bytes, which hold both
+/// relocated slots, are also the image's thread-local template, of
+/// `tlsMemoryBytes` in a thread.
 struct CodeImageFixture: @unchecked Sendable {
   let segment: NativeExecutableSegment
   let inspected: InspectedImage
@@ -36,10 +39,15 @@ struct CodeImageFixture: @unchecked Sendable {
   static let relativeTargetRVA: UInt64 = 0x4010
   static let authenticatedTargetRVA: UInt64 = 0x4020
 
+  static let tlsRVA = writableDataRVA
+  static let tlsFileBytes = 0x40
+  static let tlsMemoryBytes = 0x60
+  static let tlsAlignment = 16
+
   /// The image's `.tirload` bytes, with `records`.
   var loaderRecords: [UInt8] { inspected.loaderRecords.map { Array(file[$0]) } ?? [] }
 
-  init(variant: UInt8 = 0, data: Bool = false, records: Bool = false) throws {
+  init(variant: UInt8 = 0, data: Bool = false, records: Bool = false, tls: Bool = false) throws {
     var file = [UInt8](repeating: 0, count: records ? 0x16000 : data ? 0x15000 : 0x9000)
     func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
       for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
@@ -53,7 +61,7 @@ struct CodeImageFixture: @unchecked Sendable {
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
-    put(data ? 4 : 2, 56, 2)
+    put(tls ? 5 : data ? 4 : 2, 56, 2)
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: UInt64,
       _ address: UInt64, _ bytes: UInt64)
     {
@@ -76,6 +84,16 @@ struct CodeImageFixture: @unchecked Sendable {
         file[0xc000 + i] = UInt8(truncatingIfNeeded: i &* 7 &+ 1)
         file[0x10000 + i] = UInt8(truncatingIfNeeded: i &* 13 &+ 5)
       }
+    }
+    if tls {
+      let at = 64 + 4 * 56
+      put(7, at, 4)
+      put(4, at + 4, 4)
+      put(0x10000, at + 8, 8)
+      put(UInt64(Self.tlsRVA), at + 16, 8)
+      put(UInt64(Self.tlsFileBytes), at + 32, 8)
+      put(UInt64(Self.tlsMemoryBytes), at + 40, 8)
+      put(UInt64(Self.tlsAlignment), at + 48, 8)
     }
     var notePosition = noteStart
     func note(_ type: UInt64, _ desc: [UInt8], _ patch: ((Int) -> Void)? = nil) {

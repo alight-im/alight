@@ -316,6 +316,36 @@ private func chainProperties() -> [(String, [UInt8])] {
   }
 }
 
+@Test func soCRecoveryKeyHeldAtPowerOnBootsRecoveryAndSpendsNoTry() {
+  let objects = socBootObjects(chosenTree([
+    ("tarwin,boot-set-a", TreeWriter.words(slotA)),
+    ("tarwin,boot-set-recovery", TreeWriter.words(recovery)),
+  ]))!
+  let fresh = SlotState(tries: 3, confirmed: false)
+  let healthy = ProtectedSlotConfiguration(active: 0, a: fresh, b: fresh)
+  for held in [false, true] {
+    let properties = chainProperties() + (held ? [("tarwin,recovery-key", [])] : [])
+    guard let chain = socChainEvidence(chosenTree(properties)) else {
+      Issue.record("complete declarations were refused")
+      return
+    }
+    var store = TestSlotStore(state: healthy)
+    let selection = selectProtectedBootSlot(&store, recoveryRequested: chain.recoveryKey)
+    #expect(socBootObject(objects, for: selection) == (held ? objects.recovery : objects.a))
+    // The key leaves the slots as they were; a normal boot spends a try.
+    #expect((store.state == healthy) == held)
+    // Recovery by key is a choice, not the fallback of section 35's B0003.
+    #expect(bootDiagnostic(forSelection: selection, before: held ? nil : healthy) == nil)
+  }
+  // The key is a flag: held twice or with a value, the chain is refused.
+  #expect(
+    socChainEvidence(chosenTree(chainProperties() + [("tarwin,recovery-key", [1])])) == nil)
+  #expect(
+    socChainEvidence(
+      chosenTree(chainProperties() + [("tarwin,recovery-key", []), ("tarwin,recovery-key", [])]))
+      == nil)
+}
+
 @Test func soCChainEvidenceRefusesIncompleteOrAmbiguousDeclarations() {
   #expect(socChainEvidence(chosenTree(chainProperties())) != nil)
   for required in [

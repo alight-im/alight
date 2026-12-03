@@ -222,8 +222,13 @@ public func payloadMain(
   else { halt(console, "protected slot state or boot objects unavailable") }
   var store = EncodedProtectedSlotStore(backend: slotBytes)
   let before = store.read()
-  let selection = selectProtectedBootSlot(&store, recoveryRequested: false)
-  if let fallback = bootDiagnostic(forSelection: selection, before: before) {
+  // Section 6.2 rule 3: the key combination, which the chain reads from the
+  // device's keys (decision BO-078), selects recovery whatever the slot
+  // state says, and so is no fallback from the active slot.
+  let selection = selectProtectedBootSlot(&store, recoveryRequested: chain.recoveryKey)
+  if let fallback = bootDiagnostic(
+    forSelection: selection, before: chain.recoveryKey ? nil : before)
+  {
     console.diagnostic(fallback)
   }
   guard let object = socBootObject(objects, for: selection) else {

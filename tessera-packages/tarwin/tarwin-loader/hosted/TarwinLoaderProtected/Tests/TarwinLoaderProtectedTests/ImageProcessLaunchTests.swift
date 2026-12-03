@@ -32,10 +32,20 @@ final class ImageLaunchWorld {
   private let coverage: UnsafeMutableBufferPointer<UInt16>
   private let output: UnsafeMutableBufferPointer<UInt8>
   var features = LaunchFeatures()
+  /// The machine whose thread-local layout the image is bound for.
+  var tlsMachine = ElfMachine.aarch64
+  /// The process layout the last binder was made for, with the image's
+  /// block reserved, and that reservation.
+  private(set) var tlsLayout: StaticTLSLayout?
+  private(set) var tlsReservation: ImageTLSReservation?
 
-  init(processes: Int = 4, objectSlots: Int = 8, frames: Int = 24) throws {
+  init(
+    processes: Int = 4, objectSlots: Int = 8, frames: Int = 24, tls: Bool = false,
+    pagesPerObject: Int = 4
+  ) throws {
     load = try ImageLoadWorld(
-      processes: processes, objectSlots: objectSlots, frames: frames, records: true)
+      processes: processes, objectSlots: objectSlots, frames: frames, records: true, tls: tls,
+      pagesPerObject: pagesPerObject)
     plan = .allocate(capacity: pages)
     sharing = .allocate(capacity: pages)
     relro = .allocate(capacity: pages)
@@ -94,8 +104,10 @@ final class ImageLaunchWorld {
           repeating: 0,
           count: max(1, try XCTUnwrap(imageExceptionFrameScratchByteCount(code.inspected, file: file))))
         var layout = try XCTUnwrap(
-          StaticTLSLayout(machine: ElfMachine.aarch64, threadPointerAlignment: 64))
+          StaticTLSLayout(machine: tlsMachine, threadPointerAlignment: 64))
         let tls = try XCTUnwrap(reserveInitialImageTLS(code.inspected, file: file, layout: &layout))
+        tlsLayout = layout
+        tlsReservation = tls
         return try imports.withUnsafeBufferPointer { importAddresses in
           try runtime.withUnsafeBufferPointer { runtimeBindings in
             try trusted.withUnsafeBytes { trustedFeatures in

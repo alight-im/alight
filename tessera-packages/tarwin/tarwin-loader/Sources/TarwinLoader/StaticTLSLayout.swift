@@ -28,6 +28,15 @@ public struct StaticTLSLayout: Sendable {
     surplusEnd = nil
   }
 
+  /// The alignment every thread pointer of the process has.
+  public var threadPointerAlignment: UInt64 { alignment }
+  /// Whether blocks lie above the thread control block (aarch64, rv64) or
+  /// below it (x64).
+  public var blocksAboveThreadPointer: Bool { above }
+  /// Whether the surplus for later images is reserved, which closes the
+  /// set of initial images.
+  public var hasSurplus: Bool { surplusEnd != nil }
+
   /// Storage required below the thread pointer, including reserved surplus.
   public var bytesBelowThreadPointer: UInt64 { above ? 0 : (surplusEnd ?? used) }
   /// Storage required above the thread pointer, including the 64-byte TCB.

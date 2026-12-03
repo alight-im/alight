@@ -31,6 +31,9 @@ public struct SoCChainEvidence: Equatable, Sendable {
   /// Canonical revocation list the chain loaded for this boot.
   public let revocations: SoCMemorySpan
   public let developerMode: Bool
+  /// The chain found the device's recovery key combination held at power-on
+  /// (section 6.2 rule 3, decision BO-078).
+  public let recoveryKey: Bool
 }
 
 private func chainSpan<S: ByteSource>(_ tree: S, _ item: FdtItem) -> SoCMemorySpan? {
@@ -46,7 +49,8 @@ private func chainSpan<S: ByteSource>(_ tree: S, _ item: FdtItem) -> SoCMemorySp
 /// flattened device tree. Properties, all big-endian:
 ///
 /// - `tarwin,verified-boot`, `tarwin,iommu-covers-all`,
-///   `tarwin,developer-mode`: present with an empty value, or absent.
+///   `tarwin,developer-mode`, `tarwin,recovery-key`: present with an empty
+///   value, or absent.
 /// - `tarwin,devicetree-specification`: two 32-bit cells, major and minor.
 /// - `tarwin,boot-storage`: 32-bit kind (1 NVMe, 2 UFS), 32-bit major, 32-bit
 ///   minor, 64-bit byte count.
@@ -61,7 +65,7 @@ private func chainSpan<S: ByteSource>(_ tree: S, _ item: FdtItem) -> SoCMemorySp
 public func socChainEvidence<S: ByteSource>(_ tree: S) -> SoCChainEvidence? {
   var cursor = openTree(tree)
   var inChosen = false, foundChosen = false
-  var verified = false, iommu = false, developer = false
+  var verified = false, iommu = false, developer = false, recoveryKey = false
   var specification: (UInt16, UInt16)?
   var storage: SoCBootStorage?
   var utc: Int64?
@@ -97,6 +101,8 @@ public func socChainEvidence<S: ByteSource>(_ tree: S) -> SoCChainEvidence? {
       guard flag(item, &iommu) else { return nil }
     } else if named("tarwin,developer-mode") {
       guard flag(item, &developer) else { return nil }
+    } else if named("tarwin,recovery-key") {
+      guard flag(item, &recoveryKey) else { return nil }
     } else if named("tarwin,devicetree-specification") {
       guard specification == nil, item.valueLength == 8,
         let major = UInt16(exactly: treeBig(tree, at: item.valueAt, bytes: 4)),
@@ -139,7 +145,7 @@ public func socChainEvidence<S: ByteSource>(_ tree: S) -> SoCChainEvidence? {
     verifiedBoot: verified, iommuCoversAll: iommu,
     treeMajor: specification.0, treeMinor: specification.1, storage: storage,
     trustedUTC: utc, releaseRoot: release, platformRoot: platform,
-    revocations: revocations, developerMode: developer)
+    revocations: revocations, developerMode: developer, recoveryKey: recoveryKey)
 }
 
 /// The section 5.2 facts of a SoC platform: the chain's declarations joined
