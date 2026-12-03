@@ -12,21 +12,36 @@ public enum MatchForm: Equatable, Sendable {
 
   /// Evaluate the form against a node property. A missing property never
   /// matches anything but is also never present.
+  ///
+  /// A property whose value is a list (`dt.compatible`, `acpi.cid`,
+  /// `net.linkSpeeds`) is every one of its elements: a form that compares a
+  /// value matches when the whole value or any element of the list does
+  /// (DV-109). A device-tree node is then matched by any one of its
+  /// `compatible` strings, as DeviceKit.md section 10.3 requires. Only the
+  /// list's own elements are tried, never lists nested inside it.
   public func matches(_ property: PropertyValue?) -> Bool {
+    guard let property else { return false }
+    if case .present = self { return true }
+    if matchesValue(property) { return true }
+    guard case .array(let elements) = property else { return false }
+    for element in elements where matchesValue(element) { return true }
+    return false
+  }
+
+  /// The form against one value, with no element-wise reading.
+  private func matchesValue(_ property: PropertyValue) -> Bool {
     switch self {
     case .present:
-      return property != nil
+      return true
     case .scalar(let wanted):
-      guard let property else { return false }
       return property == wanted
     case .anyOf(let wanted):
-      guard let property, !wanted.isEmpty else { return false }
       return wanted.contains(property)
     case .range(let low, let high):
-      guard let v = property?.numeric, low <= high else { return false }
+      guard let v = property.numeric, low <= high else { return false }
       return v >= low && v <= high
     case .mask(let mask, let bits):
-      guard let v = property?.numeric else { return false }
+      guard let v = property.numeric else { return false }
       return v & mask == bits
     case .prefix(let prefix):
       guard case .string(let s) = property else { return false }

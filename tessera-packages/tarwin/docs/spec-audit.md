@@ -7362,6 +7362,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   readers and `tarboot`'s firmware tables have not been given a tree
   it wrote. It changes no status: the hosted machine is a model a host
   test runs, not a target of §5.
+- At 7240 (DV-108, DV-109; tests run), §19.1 and DeviceKit.md 10.3 and
+  A.2. Two statements above are out of date.
+  - "`TarwinFirmware`'s device-tree inventory refuses the trees QEMU
+    generates for the Arm and RISC-V `virt` boards": it now inventories
+    them whole. A `reg` is a register range only below buses that
+    carry `ranges` up to the root, whatever their `compatible`; a `reg`
+    below any other bus (`/cpus`, I2C, a PCI host bridge's children)
+    is an address local to that bus and the node has no register
+    range; `device_type = "cpu"` nodes are kernel-owned
+    (`tarwin-device/Sources/TarwinFirmware/FirmwareMmio.swift`
+    `memoryMapped`, `physicalEntries`; `MachineInventory.swift`).
+    `FirmwareBoardTreeTests` dumps the trees from QEMU for aarch64
+    `virt` (GICv2 and GICv3) and riscv64 `virt` and checks processors,
+    the interrupt controller, and each UART, RTC and virtio node's one
+    register range and decoded interrupt. `drivers/platform`'s two
+    parity tests that skipped on this (`RegistryTests.swift`,
+    `testTheArmBoardsTreeBindsToTheKernelsInventory`,
+    `testTheRiscVBoardsTreeBindsToTheKernelsInventory`) now run and
+    pass.
+  - "DeviceKit's match forms compare a whole property": a comparing
+    form now matches when the whole value or any one element of a
+    list property satisfies it
+    (`tarwin-device/Sources/TarwinDeviceKit/Matching.swift`
+    `MatchForm.matches`; `DeviceKitMatchingTests`
+    `testAListPropertyIsMatchedByAnyOfItsElements`), so a manifest
+    entry naming one `compatible` string or one `_CID` is offered a
+    node that carries several. `drivers/platform`'s single-value
+    match views (PD-012) are no longer needed for that and still
+    work.
+  - It changes no status. Still open in §19: no system call creates a
+    slot, no firmware-call service table, `DmaMemoryPins` has no
+    conformer outside tests, legacy VT-d has no `DmaTranslation`
+    adapter, page requests are not serviced, AMD-Vi interrupt
+    remapping, x64 I/O ports, peer DMA and PASID calls.
 
 ### §20 Storage — Partial
 
