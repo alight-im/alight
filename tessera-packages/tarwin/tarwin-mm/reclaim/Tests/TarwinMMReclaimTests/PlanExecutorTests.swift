@@ -65,6 +65,35 @@ private func availability(
   #expect(outcome.produced == 3)
 }
 
+@Test func measuredExecutorHonoursCertifiedAtomicOvershoot() {
+  let plan = planReclaimPass(
+    goal: 10, availability: availability(purge: 6, compress: 10))
+  var calls: [(ReclaimRung, UInt64)] = []
+  let outcome = executeMeasuredPlan(plan: plan) { rung, pages in
+    calls.append((rung, pages))
+    // The first volatile object genuinely released twelve pages even though
+    // the rung's page ask was six. Object-granular discard cannot split that
+    // terminal unit, so the excess is certified rather than overreported.
+    RungStepResult(produced: rung == .purgeVolatile ? 12 : pages, atomicOvershoot: 6)
+  }
+  #expect(calls.count == 1)
+  #expect(calls[0].0 == .purgeVolatile)
+  #expect(outcome.purged == 12)
+  #expect(outcome.compressed == 0)
+  #expect(outcome.produced == 12)
+}
+
+@Test func measuredExecutorClampsProductionBeyondCertifiedAtomicOvershoot() {
+  let plan = planReclaimPass(goal: 10, availability: availability(purge: 6))
+  let outcome = executeMeasuredPlan(plan: plan) { _, _ in
+    RungStepResult(produced: 20, atomicOvershoot: 6)
+  }
+  // Six pages beyond the six-page ask were certified indivisible; production
+  // past that point is still mechanism-defect evidence and never counted.
+  #expect(outcome.purged == 12)
+  #expect(outcome.produced == 12)
+}
+
 @Test func executorCostIsTheFixedPlanNotReclaimHistory() {
   var plan = planReclaimPass(
     goal: 4, availability: availability(purge: 1, evict: 1, compress: 1, swap: 1))
