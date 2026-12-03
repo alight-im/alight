@@ -897,4 +897,60 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("core and exposure of a CPU", small: small.2, large: large.2)
     assertFlat("guest enter+exit with flushes", small: small.3, large: large.3)
   }
+
+  func testExecutionChecksDoNotGrowWithDeclaredCodeOrMappedPages() throws {
+    func measure(regions: Int, pages: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+      let page = hostPageBytes()
+      let memory = try XCTUnwrap(hostAllocatePages(bytes: page))
+      defer { hostReleasePages(memory, bytes: page) }
+      let space = HostedAddressSpace(machine: machine)
+      let userBase: UInt = 0x4000_0000
+      for index in 0..<pages {
+        XCTAssertTrue(
+          space.map(
+            userBase + UInt(index * page), host: memory, pageCount: 1, access: [.read, .execute]))
+      }
+      let code = UnsafeMutableRawBufferPointer.allocate(byteCount: regions * 16, alignment: 16)
+      defer { code.deallocate() }
+      code.initializeMemory(as: UInt8.self, repeating: 0)
+      for index in 0..<regions {
+        HostedBranchTarget.write(to: code.baseAddress! + index * 16)
+        let region = UnsafeRawBufferPointer(rebasing: code[index * 16..<index * 16 + 16])
+        XCTAssertTrue(machine.declareKernelCode(region))
+      }
+      HostedBranchTarget.write(to: memory)
+      let kernelTarget = UInt64(UInt(bitPattern: code.baseAddress!)) + UInt64((regions / 2) * 16)
+      let userTarget = UInt64(userBase) + UInt64((pages - 1) * page)
+      return machine.run(cpu: 0) {
+        machine.activate(space)
+        machine.setExecutionControls(.all)
+        machine.setUserBranchTracking(true)
+        var failures = 0
+        let kernel = nanosPerOperation(100_000) {
+          if machine.kernelIndirectBranch(to: kernelTarget) != nil { failures += 1 }
+        }
+        let user = nanosPerOperation(100_000) {
+          if machine.userIndirectBranch(to: userTarget) != nil { failures += 1 }
+        }
+        let refused = nanosPerOperation(100_000) {
+          if machine.kernelFetch(at: userTarget) == nil { failures += 1 }
+        }
+        let signing = nanosPerOperation(100_000) {
+          let signed = machine.signPointer(kernelTarget & 0xffff_ffff_ffff, modifier: 9, key: .instructionA)!
+          if case .failure = machine.authenticatePointer(signed, modifier: 9, key: .instructionA) {
+            failures += 1
+          }
+        }
+        XCTAssertEqual(failures, 0)
+        return (kernel, user, refused, signing)
+      }!
+    }
+    let small = try measure(regions: 1, pages: 1)
+    let large = try measure(regions: 8192, pages: 8192)
+    assertFlat("kernel indirect branch to a landing pad", small: small.0, large: large.0)
+    assertFlat("user indirect branch to a landing pad", small: small.1, large: large.1)
+    assertFlat("kernel fetch of user memory refused", small: small.2, large: large.2)
+    assertFlat("sign+authenticate a pointer", small: small.3, large: large.3)
+  }
 }

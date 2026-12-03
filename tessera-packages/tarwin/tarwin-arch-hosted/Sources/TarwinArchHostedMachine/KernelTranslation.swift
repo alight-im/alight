@@ -30,6 +30,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
   /// of that level, so that mapping a large page never searches under it.
   private var occupancy: [[UInt64: UInt32]]
   private var mapped = 0
+  private var writableExecutable = 0
 
   fileprivate init(pageBytes: Int, largePageOrders: [Int]) {
     self.pageBytes = pageBytes
@@ -64,6 +65,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
   private func insert(_ level: Int, _ index: UInt64, _ translation: HostedTranslation) {
     levels[level][index] = translation
     mapped += 1 << Int(shifts[level])
+    if translation.access.isWritableExecutable { writableExecutable += 1 << Int(shifts[level]) }
     for above in (level + 1)..<shifts.count {
       occupancy[above][(index << shifts[level]) >> shifts[above], default: 0] += 1
     }
@@ -72,6 +74,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
   private func remove(_ level: Int, _ index: UInt64) -> HostedTranslation? {
     guard let translation = levels[level].removeValue(forKey: index) else { return nil }
     mapped -= 1 << Int(shifts[level])
+    if translation.access.isWritableExecutable { writableExecutable -= 1 << Int(shifts[level]) }
     for above in (level + 1)..<shifts.count {
       let key = (index << shifts[level]) >> shifts[above]
       if let count = occupancy[above][key] {
@@ -79,6 +82,15 @@ public final class HostedTranslationTable: @unchecked Sendable {
       }
     }
     return translation
+  }
+
+  /// Changes the access of an entry that exists.
+  private func setAccess(_ level: Int, _ index: UInt64, _ access: HostedUserAccess) {
+    guard let old = levels[level][index]?.access else { return }
+    let pages = 1 << Int(shifts[level])
+    if old.isWritableExecutable { writableExecutable -= pages }
+    if access.isWritableExecutable { writableExecutable += pages }
+    levels[level][index]?.access = access
   }
 
   /// Whether a large page above `level` covers `page`.
@@ -154,7 +166,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
     }
     return lock.withLock {
       for offset in 0..<range.count where levels[0][range.first + offset] == nil { return false }
-      for offset in 0..<range.count { levels[0][range.first + offset]?.access = access }
+      for offset in 0..<range.count { setAccess(0, range.first + offset, access) }
       return true
     }
   }
@@ -174,7 +186,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
     let bytes = UInt(pageBytes) << UInt(order)
     guard
       let block = block(address, order), !access.isEmpty,
-      access.isSubset(of: [.read, .write]), hostBase & (bytes - 1) == 0,
+      access.isSubset(of: [.read, .write, .execute]), hostBase & (bytes - 1) == 0,
       bytes <= UInt.max - hostBase
     else { return false }
     return lock.withLock {
@@ -199,11 +211,11 @@ public final class HostedTranslationTable: @unchecked Sendable {
   /// false when there is none.
   @discardableResult
   public func protectLarge(_ address: UInt64, order: Int, access: HostedUserAccess) -> Bool {
-    guard let block = block(address, order), !access.isEmpty, access.isSubset(of: [.read, .write])
+    guard let block = block(address, order), !access.isEmpty, access.isSubset(of: [.read, .write, .execute])
     else { return false }
     return lock.withLock {
       guard levels[block.level][block.index] != nil else { return false }
-      levels[block.level][block.index]?.access = access
+      setAccess(block.level, block.index, access)
       return true
     }
   }
@@ -254,7 +266,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
       guard
         levels[block.level][block.index] == nil, !isCovered(base, above: block.level),
         let first = find(base), first.translation.tags == nil,
-        first.translation.access.isSubset(of: [.read, .write]),
+        first.translation.access.isSubset(of: [.read, .write, .execute]),
         first.translation.host & ((UInt(pageBytes) << UInt(order)) - 1) == 0
       else { return false }
       var found: [(level: Int, index: UInt64)] = []
@@ -282,11 +294,16 @@ public final class HostedTranslationTable: @unchecked Sendable {
         occupancy[level] = [:]
       }
       mapped = 0
+      writableExecutable = 0
     }
   }
 
   /// How many pages are mapped, a large page counting for all of its.
   public var mappedPageCount: Int { lock.withLock { mapped } }
+
+  /// How many pages are mapped both writable and executable, which
+  /// section 7.4 says a process never has.
+  public var writableExecutablePageCount: Int { lock.withLock { writableExecutable } }
 
   /// How many large pages of that order are mapped.
   public func largePageCount(order: Int) -> Int {
@@ -643,6 +660,20 @@ public final class HostedTranslationUnit: @unchecked Sendable {
       return transfer(processor, address, buffer.count, .write) { user, offset, count in
         if let source = buffer.baseAddress { user.copyMemory(from: source + offset, byteCount: count) }
       }
+    }
+  }
+
+  /// The host address of the byte at a user address, through the calling
+  /// CPU's translation, when the page allows `need`.
+  func resolve(_ address: UInt64, _ need: HostedUserAccess) -> UnsafeMutableRawPointer? {
+    guard let processor = current(), address < UInt64(HostedAddressSpace.userLimit) else {
+      return nil
+    }
+    return processor.lock.withLock {
+      guard let host = translate(processor, page: address >> pageShift, need: need) else {
+        return nil
+      }
+      return UnsafeMutableRawPointer(bitPattern: host + UInt(address & UInt64(pageBytes - 1)))
     }
   }
 

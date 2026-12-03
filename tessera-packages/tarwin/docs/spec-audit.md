@@ -1429,7 +1429,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §13.9 and §13.4 ("Stacks 30", "Heap regions (allocator spans) 30";
   LibTessera's `Memory.map` and `Memory.reserve` take a `hint`): the
   kernel draws (TW-034, MM-191, which supersedes MM-002 and MM-057 on
-  this point and agrees with LT-019). With `hint` 0 and no `Fixed`,
+  this point and agrees with LT-022). With `hint` 0 and no `Fixed`,
   `placeDynamically` (`MemoryCalls.swift:1361`) takes 64 bits from
   `MemoryCallContext.drawPlacementEntropy` (`:98`), reduces them with
   `randomSlide` to the 30 bits of the row and places at the first gap at
@@ -3308,6 +3308,35 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   messages and handles through the kernel's channel pair and its write,
   read and peek handlers, and the kernel-built startup message read from a
   bootstrap channel (host evidence).
+- At 2632: `Tests/LibTesseraNativeTests/TaskKernelTests.swift` runs
+  LibTessera's job, process and thread methods (`Job.create`,
+  `Job.setPolicy`, `Job.kill`, `Job.freeze`, `Job.thaw`, `Process.kill`,
+  `Process.suspend`, `Process.resume`, `Process.current`, `Process.exit`,
+  `Thread.create`, `Thread.start`, `Thread.current`, `Thread.id`,
+  `Thread.setQos`, `Thread.setRealtime`, `Thread.kill`, `Thread.exit`) over
+  the kernel's job tree, process and thread pools, per-process handle
+  tables and lifecycle (`KernelTaskSpace`, `KernelThreadSpace`,
+  `KernelTaskContext`). TERMINATED is observed through `Object.wait` on the
+  process, thread and job handles. The test supplies the scheduler's half
+  (taking a stopped or kicked thread off its CPU and reporting it with
+  `threadStopped`), accepts every stack as mapped, and creates processes
+  through `createProcess` directly, since `Process.launch` has no kernel
+  conformer (`ProcessLaunchContext`). Host evidence only.
+- **Disagreement between two kernel readers of a buffer list.**
+  `Endpoint.send`/`receive` and `File.read`/`write` take `[Buffer]`.
+  `TarwinKernelCalls` validates the list as 16 bytes an entry
+  (`tarwin-syscall/providers/Sources/TarwinKernelCalls/EndpointIoCalls.swift:104`,
+  `:168`, `:176`; `FileIoCalls.swift:113`), which is what LibTessera
+  encodes (LT-023). `TarwinNet` copies in and decodes 24 bytes an entry
+  (`tarwin-net/Sources/TarwinNet/EndpointCalls.swift:517`, `:690`, `:792`,
+  `:1038`, `:1081`, `:1196`, decoder at `:1643`). Tarwin.md states no
+  layout; LibTessera.md section 2.1's "24" is the width of `Buffer` in a
+  Kira caller. Until the two agree, a send or receive that passes the
+  entry check is read with the wrong stride by the network stack:
+  `libtessera/Tests/LibTesseraNativeTests/NetworkKernelTests.swift` marks
+  its stream and datagram transfers as a known issue for that reason.
+  Endpoint creation, bind, listen, connect, accept and options are not
+  affected.
 
 ### §32 Limits — Partial
 

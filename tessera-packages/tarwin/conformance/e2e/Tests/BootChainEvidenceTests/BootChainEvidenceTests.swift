@@ -194,3 +194,144 @@ private let healthy = [
         == .unrecorded)
   }
 }
+
+@Suite struct TarbootConsoleTests {
+  private func console(_ lines: [String]) -> TarbootConsole {
+    TarbootConsole(console: Array(lines.map { $0 + "\r\n" }.joined().utf8))
+  }
+  private let installed = [
+    "tarboot: raw payload", "tarboot: platform admitted", "tarboot: kernel measured and installed",
+  ]
+
+  @Test func aSilentConsoleStopsBeforeFirmwareStart() {
+    let result = console(["BdsDxe: loading Boot0001"]).chainResult(build: .complete, stage: nil)
+    #expect(result.reached == nil)
+    #expect(result.boundary == .firmwareStart)
+  }
+
+  @Test func aMachineRefusalStopsAtAdmissionAndNamesItsCode() {
+    let result = console(["\u{1b}[2Jtarboot", "TARWIN-B0004", "tarboot: firmware is older"])
+      .chainResult(build: .complete, stage: nil)
+    #expect(result.reached == .bootServices)
+    #expect(result.boundary == .firmwareAdmission)
+    #expect(result.reasons == [.mandatoryHardwareMissing])
+  }
+
+  @Test func aRefusedSignatureStopsAtAuthentication() {
+    let lines = Array(installed.prefix(2))
+    let signature = console(lines + ["TARWIN-B0001", "tarboot: refused"])
+      .chainResult(build: .complete, stage: nil)
+    #expect(signature.boundary == .authentication)
+    let rollback = console(lines + ["TARWIN-B0002", "tarboot: refused"])
+      .chainResult(build: .complete, stage: nil)
+    #expect(rollback.boundary == .authentication)
+    #expect(signature.reasons != rollback.reasons)
+    // Without a code the console does not say which step refused.
+    let other = console(lines + ["tarboot: refused"]).chainResult(build: .complete, stage: nil)
+    #expect(other.reached == .firmwareAdmission)
+    #expect(other.boundary == .slotSelection)
+  }
+
+  @Test func anInstalledKernelIsNotEnteredUntilItPublishesAStage() {
+    let quiet = console(installed).chainResult(build: .complete, stage: nil)
+    #expect(quiet.reached == .kernelPlacement)
+    #expect(quiet.boundary == .firmwareExit)
+    let entered = console(installed).chainResult(build: .complete, stage: .physical)
+    #expect(entered.reached == .kernelEntry)
+    #expect(entered.boundary == .kernelBootstrap)
+    let virtual = console(installed).chainResult(build: .complete, stage: .virtual)
+    #expect(virtual.boundary == .kernelBootstrap)
+    #expect(virtual.reasons != entered.reasons)
+    let established = console(installed).chainResult(build: .complete, stage: .established)
+    #expect(established.reached == .kernelBootstrap)
+    #expect(established.boundary == .kernelCore)
+  }
+
+  @Test func aStageWithoutTarbootsStepsCreditsNothing() {
+    // A published stage is evidence only after tarboot installed the kernel.
+    let result = console(["tarboot: raw payload"]).chainResult(build: .complete, stage: .established)
+    #expect(result.boundary == .firmwareAdmission)
+  }
+
+  @Test func aLineCutOffIsNotAStep() {
+    let cut = TarbootConsole(console: Array("tarboot: raw payload\r\ntarboot: platform admitted".utf8))
+    #expect(cut.started)
+    #expect(!cut.platformAdmitted)
+  }
+
+  @Test func whatCouldNotBeBuiltBootsNothing() {
+    for build in BuildOutcome.allCases {
+      let result = console(installed).chainResult(build: build, stage: .established)
+      let staged = stagedKernelResult(build: build, stage: .established, exceptions: 0)
+      if build.refusal == nil {
+        #expect(result.reached == .kernelBootstrap)
+        #expect(staged.reached == .kernelBootstrap)
+      } else {
+        #expect(result.reached == nil)
+        #expect(result.boundary == .firmwareStart)
+        #expect(staged == result)
+      }
+    }
+    // A partial composition is named even when it boots.
+    let partial = stagedKernelResult(build: .partialKernel, stage: .established, exceptions: 0)
+    let whole = stagedKernelResult(build: .complete, stage: .established, exceptions: 0)
+    #expect(partial.boundary == whole.boundary)
+    #expect(partial.reasons != whole.reasons)
+  }
+}
+
+@Test func aSilentImageSeenOutsideMemoryWasStarted() {
+  let silent = TarbootConsole(console: Array("".utf8))
+  let trapped = silent.chainResult(build: .complete, stage: nil, leftMemory: true)
+  #expect(trapped.reached == .firmwareStart)
+  #expect(trapped.boundary == .bootServices)
+  #expect(trapped != silent.chainResult(build: .complete, stage: nil))
+  // An image that reported is placed by what it reported.
+  let refused = TarbootConsole(console: Array("tarboot\nTARWIN-B0004\ntarboot: no\n".utf8))
+  #expect(
+    refused.chainResult(build: .complete, stage: nil, leftMemory: true)
+      == refused.chainResult(build: .complete, stage: nil))
+}
+
+@Suite struct KernelStageTests {
+  private func memory(pages: Int, words: [(page: Int, word: UInt64)]) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: pages * KernelStage.pageGranule)
+    for (page, word) in words {
+      let offset = page * KernelStage.pageGranule + KernelStage.wordOffsetInPage
+      for index in 0..<8 { bytes[offset + index] = UInt8(truncatingIfNeeded: word >> (8 * UInt64(index))) }
+    }
+    return bytes
+  }
+
+  @Test func theWordIsFoundWhereTheKernelPublishedIt() {
+    let bytes = memory(pages: 64, words: [(41, KernelStage.mark | 2)])
+    let found = bytes.withUnsafeBytes { KernelStage.find(inPages: $0) }
+    #expect(found?.stage == .virtual)
+    #expect(found?.offset == 41 * KernelStage.pageGranule + KernelStage.wordOffsetInPage)
+  }
+
+  @Test func otherMemoryIsNotAStage() {
+    // The mark without a stage (the constant in the kernel's own code), a
+    // stage without the mark, and the mark elsewhere in a page.
+    var bytes = memory(pages: 8, words: [(1, KernelStage.mark), (2, 3), (3, KernelStage.mark | 0x103)])
+    for index in 0..<8 { bytes[5 * KernelStage.pageGranule + index] = bytes[3 * KernelStage.pageGranule + KernelStage.wordOffsetInPage + index] }
+    #expect(bytes.withUnsafeBytes { KernelStage.find(inPages: $0) } == nil)
+    #expect(KernelStage(word: KernelStage.mark | 9) == .other(9))
+  }
+
+  @Test func twoWordsAreAmbiguous() {
+    let bytes = memory(pages: 8, words: [(1, KernelStage.mark | 1), (6, KernelStage.mark | 3)])
+    #expect(bytes.withUnsafeBytes { KernelStage.find(inPages: $0) } == nil)
+  }
+
+  @Test func aStagedKernelIsCreditedOnlyWhatItPublished() {
+    let silent = stagedKernelResult(build: .complete, stage: nil, exceptions: 0)
+    #expect(silent.reached == nil)
+    #expect(silent.boundary == .kernelEntry)
+    let faulted = stagedKernelResult(build: .complete, stage: .virtual, exceptions: 2)
+    let stopped = stagedKernelResult(build: .complete, stage: .virtual, exceptions: 0)
+    #expect(faulted.boundary == .kernelBootstrap)
+    #expect(stopped.boundary == .kernelBootstrap)
+    #expect(faulted.reasons != stopped.reasons)
+  }
+}

@@ -23,6 +23,9 @@ public enum BootStage: String, CaseIterable, Sendable, Comparable {
   case firmwareExit = "firmware-exit"
   /// Section 6.6: the kernel's entry point runs with the boot information block.
   case kernelEntry = "kernel-entry"
+  /// Sections 7.6 and 13.14: the kernel runs at its randomized virtual base
+  /// on its own tables, with its trap vectors installed.
+  case kernelBootstrap = "kernel-bootstrap"
   /// Section 6.1: boot-critical drivers, memory and scheduler are up.
   case kernelCore = "kernel-core"
   /// Section 6.1: the early processes from the boot set run.
@@ -81,6 +84,39 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// The kernel-entering boot image was built and booted, and its owner's
   /// runner did not confirm the kernel's self-test.
   case kernelSelfTestUnconfirmed = "kernel-self-test-unconfirmed"
+  /// The tree's composed kernel image does not build for this architecture.
+  case kernelCompositionUnbuildable = "kernel-composition-unbuildable"
+  /// The composed kernel links only without some kernel packages, which do
+  /// not compile in the kernel profile.
+  case kernelCompositionPartial = "kernel-composition-partial"
+  /// The complete boot set could not be linked, signed or packed.
+  case bootSetUnbuildable = "boot-set-unbuildable"
+  /// tarboot stopped the boot without a section 35 code.
+  /// The boot image printed nothing and its processor is executing outside
+  /// the machine's memory (a trap taken before it had vectors or a console).
+  case bootImageLeftMemory = "boot-image-left-memory"
+  case tarbootRefused = "tarboot-refused"
+  /// Section 35 `TARWIN-B0001`: the boot set's signature is invalid.
+  case bootSetSignatureInvalid = "boot-set-signature-invalid"
+  /// Section 35 `TARWIN-B0002`: the boot set is below the anti-rollback version.
+  case bootSetBelowRollbackFloor = "boot-set-below-rollback-floor"
+  /// Section 35 `TARWIN-B0003`: the active slot's tries are exhausted.
+  case slotTriesExhausted = "slot-tries-exhausted"
+  /// Section 35 `TARWIN-B0004`: a mandatory hardware feature is missing.
+  case mandatoryHardwareMissing = "mandatory-hardware-missing"
+  /// tarboot installed the kernel; the kernel published no stage, so nothing
+  /// shows its entry point ran.
+  case kernelStageUnpublished = "kernel-stage-unpublished"
+  /// The kernel admitted the handoff and built its tables, and did not get
+  /// to its virtual base.
+  case kernelStoppedAtPhysicalStage = "kernel-stopped-at-physical-stage"
+  /// The kernel runs at its virtual base and did not finish its bootstrap
+  /// (startup ranges, direct map, trap vectors, processor admission).
+  case kernelStoppedAtVirtualStage = "kernel-stopped-at-virtual-stage"
+  /// The kernel took an exception while bootstrapping.
+  case kernelException = "kernel-exception"
+  /// The kernel published a stage this harness does not know.
+  case kernelStageUnknown = "kernel-stage-unknown"
   /// Everything the booted image implements passed; nothing in the tree
   /// continues the chain past this stage.
   case chainEnds = "chain-ends"
