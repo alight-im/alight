@@ -44,7 +44,8 @@ until the QEMU boot is run and the new boundary recorded. Chains through
 tarboot are outside this check because their boundaries also depend on the
 boot set and tarboot image. Its composition objects and evaluator live in
 `TARWIN_E2E_TOOLS` when a containing validation run sets one, so the run does
-not compile the same kernel twice.
+not compile the same kernel twice. The evaluator's verdict for every checked
+boot is written as machine-readable rows in `<work>/composition-validation.tsv`.
 
 `check-w0-boundaries.sh` is the same freshness check for the signed W0 boot
 set. It first proves the host OpenSSL can generate ML-DSA-65 keys; without
@@ -52,7 +53,8 @@ that requirement there is no artifact verdict. It then assembles each
 architecture's signed W0 set with the tree's producers. A failure of the
 producer is the `kernel-image-unbuildable` artifact fact (including rv64's
 absent producer), while success makes that recorded boundary stale until the
-QEMU boot establishes the new one.
+QEMU boot establishes the new one. Its verdict rows are written to
+`<work>/w0-validation.tsv`.
 
 `validate-section6.sh` is the one-command matrix for the whole boot section.
 It snapshots the tree once, then runs the bootless kernel and signed-W0

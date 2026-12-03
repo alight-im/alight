@@ -124,6 +124,7 @@ import Testing
     #expect(rows.allSatisfy { $0.contains(shared.path) })
     let evaluated = try String(contentsOf: root.appendingPathComponent("evaluator-arguments"), encoding: .utf8)
     #expect(evaluated.contains("w0-check"))
+    #expect(evaluated.contains("--report " + output.appendingPathComponent("w0-validation.tsv").path))
     #expect(evaluated.contains("aarch64:signed-w0:unbuildable"))
     #expect(evaluated.contains("x64:signed-w0:unbuildable"))
     #expect(evaluated.contains("rv64:signed-w0:unbuildable"))
