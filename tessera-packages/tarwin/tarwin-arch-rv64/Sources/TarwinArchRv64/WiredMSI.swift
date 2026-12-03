@@ -42,5 +42,5 @@ public struct RvWiredMSI {
   public func mask(write: (UInt32, UInt32) -> Void) { write(RvAPLICRegister.clearIENumber, source) }
 
   public var enableSelect: UInt64 { UInt64(RvIMSIC.enableSelect(for: identity) ?? 0) }
-  public var enableBit: UInt64 { UInt64(RvIMSIC.bit(for: identity) ?? 0) }
+  public var enableBit: UInt64 { RvIMSIC.bit(for: identity) ?? 0 }
 }

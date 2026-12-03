@@ -20,30 +20,34 @@ public enum RvIMSIC {
     identity > 0 && identity <= maximumIdentity
   }
 
-  /// EIP/EIE indirect registers are 32 bits wide. Adjacent select numbers are
-  /// adjacent 32-bit words, not 64-bit lanes.
+  /// The EIP and EIE arrays are numbered in 32-bit units, but a supervisor
+  /// with XLEN 64 sees only the even-numbered registers, each 64 bits wide
+  /// and covering two units; selecting an odd-numbered one raises an
+  /// illegal-instruction exception. Identity `n` is therefore bit `n % 64` of
+  /// the register at `base + 2 * (n / 64)`.
   public static func pendingSelect(for identity: UInt32) -> UInt32? {
     guard identityValid(identity) else { return nil }
-    return pendingSelectBase + identity / 32
+    return pendingSelectBase + 2 * (identity / 64)
   }
 
   public static func enableSelect(for identity: UInt32) -> UInt32? {
     guard identityValid(identity) else { return nil }
-    return enableSelectBase + identity / 32
+    return enableSelectBase + 2 * (identity / 64)
   }
 
-  public static func bit(for identity: UInt32) -> UInt32? {
+  public static func bit(for identity: UInt32) -> UInt64? {
     guard identityValid(identity) else { return nil }
-    return UInt32(1) << (identity & 31)
+    return UInt64(1) << UInt64(identity & 63)
   }
 
-  /// Whether a number names an architecturally defined indirect register in
-  /// the maximum 2,047-identity file. Implemented-file limits are firmware
-  /// facts supplied by the composition; unimplemented bits read as zero.
+  /// Whether a number names an indirect register that exists for a 64-bit
+  /// supervisor in the maximum 2,047-identity file. Implemented-file limits
+  /// are firmware facts supplied by the composition; unimplemented bits read
+  /// as zero.
   public static func indirectSelectValid(_ select: UInt32) -> Bool {
     select == deliverySelect || select == thresholdSelect
-      || (pendingSelectBase...pendingSelectBase + 63).contains(select)
-      || (enableSelectBase...enableSelectBase + 63).contains(select)
+      || ((pendingSelectBase...pendingSelectBase + 63).contains(select) && select & 1 == 0)
+      || ((enableSelectBase...enableSelectBase + 63).contains(select) && select & 1 == 0)
   }
 
   /// Write-data for an MSI produced by a device or by software retriggering a
@@ -222,16 +226,16 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
   /// Read one IMSIC indirect register on the current hart. The caller owns
   /// local interrupt exclusion because `siselect`/`sireg` are a per-hart
   /// two-register window, not one atomic indirect access.
-  public func rvIMSICReadIndirect(select: UInt32) -> UInt32? {
+  public func rvIMSICReadIndirect(select: UInt32) -> UInt64? {
     guard RvIMSIC.indirectSelectValid(select) else { return nil }
-    return UInt32(truncatingIfNeeded: imsicIndirectRead(UInt64(select)))
+    return imsicIndirectRead(UInt64(select))
   }
 
   /// Write one IMSIC indirect register on the current hart, preserving the
   /// caller's original `siselect` value through the assembly primitive.
-  public func rvIMSICWriteIndirect(select: UInt32, value: UInt32) -> Bool {
+  public func rvIMSICWriteIndirect(select: UInt32, value: UInt64) -> Bool {
     guard RvIMSIC.indirectSelectValid(select) else { return false }
-    imsicIndirectWrite(UInt64(select), UInt64(value))
+    imsicIndirectWrite(UInt64(select), value)
     return true
   }
 
@@ -239,14 +243,14 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
   public func rvIMSICSetDeliveryEnabled(_ enabled: Bool) {
     _ = rvIMSICWriteIndirect(
       select: RvIMSIC.deliverySelect,
-      value: enabled ? RvIMSIC.deliveryEnable : RvIMSIC.deliveryDisable)
+      value: UInt64(enabled ? RvIMSIC.deliveryEnable : RvIMSIC.deliveryDisable))
   }
 
   /// Enable or disable the current file's interrupt-priority threshold.
   public func rvIMSICSetThresholdEnabled(_ enabled: Bool) {
     _ = rvIMSICWriteIndirect(
       select: RvIMSIC.thresholdSelect,
-      value: enabled ? RvIMSIC.thresholdEnable : RvIMSIC.thresholdDisable)
+      value: UInt64(enabled ? RvIMSIC.thresholdEnable : RvIMSIC.thresholdDisable))
   }
 
   /// Set or clear one implemented enable bit. This helper deliberately does

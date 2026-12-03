@@ -35,6 +35,10 @@ let package = Package(
     .target(
       name: "RingFuzz",
       dependencies: [.product(name: "TarwinIPC", package: "tarwin-ipc")]),
+    // The conformance guest's heap, built for the host so its behavior and
+    // cost are tested without booting a machine. The rest of the guest is
+    // Embedded Swift and is built by guest/build.sh.
+    .target(name: "GuestHeap", path: "guest/Sources/GuestRuntime", exclude: ["CRuntime.swift"]),
     .executableTarget(name: "tarwin-conformance", dependencies: ["Acceptance"]),
     .executableTarget(name: "tarwin-host-suites", dependencies: ["HostSuites"]),
     .executableTarget(name: "tarwin-qemu-matrix", dependencies: ["QemuMatrix"]),
@@ -45,6 +49,9 @@ let package = Package(
     .testTarget(
       name: "HostSuitesTests", dependencies: ["Acceptance", "HostSuites"],
       path: "tests/HostSuitesTests"),
+    .testTarget(
+      name: "GuestEvidenceTests", dependencies: ["Acceptance", "QemuSuiteAdapter", "GuestHeap"],
+      path: "tests/GuestEvidenceTests"),
     .testTarget(
       name: "RingFuzzTests", dependencies: ["Acceptance", "RingFuzz"],
       path: "tests/RingFuzzTests"),

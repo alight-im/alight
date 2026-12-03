@@ -138,6 +138,12 @@ private func qemuVersionOutput(_ executable: String, environment: [String: Strin
   return String(data: data, encoding: .utf8)
 }
 
+/// Whether the machine's own firmware writes to the first serial port before
+/// the guest image runs. QEMU's rv64 `virt` machine boots the image through
+/// supervisor firmware, which prints a banner; the aarch64 and x64 machines
+/// enter the image directly.
+func qemuSuiteFirmwareOwnsSerialFirst(arch: String) -> Bool { arch == "rv64" }
+
 func qemuSuiteMachineArguments(
   arch: String, backend: String?, rv64CPU: String?
 ) -> [String]? {
@@ -268,7 +274,7 @@ private final class QemuSuiteSerialProbe {
   }
 }
 
-private func writeQemuSuiteEvidence(
+func writeQemuSuiteEvidence(
   root: URL, serial: String, frames: [QemuSuiteCaseFrame], arch: String, build: String
 ) -> Bool {
   for frame in frames {
@@ -452,7 +458,8 @@ func runQemuSuiteAdapter(
   }
   guard let serialData = readBoundedFile(
     serialURL, maximum: qemuSuiteMaximumTranscriptBytes),
-    let transcript = parseQemuSuiteTranscript(serialData)
+    let transcript = parseQemuSuiteTranscript(
+      serialData, firmwarePreamble: qemuSuiteFirmwareOwnsSerialFirst(arch: invocation.arch))
   else {
     print("qemu-suite-adapter: missing or malformed guest transcript")
     return 1

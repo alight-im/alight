@@ -500,6 +500,27 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "TarwinUpdateTests", relatedCases: bootCases + ["loader.train-target"],
     additionalSuites: ["loader-signing"]),
   HostSuiteEntry(
+    "boot.chain-evidence", suite: "boot-update", package: "conformance/e2e",
+    filter: "BootChainEvidenceTests", relatedCases: bootCases),
+  HostSuiteEntry(
+    "fuzz.hypervisor", suite: "hypervisor", package: "conformance/fuzz",
+    filter: "HypervisorFuzzTests", relatedCases: hypervisorCases),
+  HostSuiteEntry(
+    "fuzz.ring-peer", suite: "objects-ipc", package: "conformance/fuzz",
+    filter: "RingPeerFuzzTests", relatedCases: ["ipc.ring", "ring.continuous-fuzz"]),
+  HostSuiteEntry(
+    "drivers.usb", suite: "devices", package: "drivers/usb", filter: "UsbHostTests",
+    relatedCases: ["device.hotplug-removal", "device.restart-under-load"]),
+  HostSuiteEntry(
+    "drivers.platform", suite: "devices", package: "drivers/platform",
+    filter: "PlatformDevicesTests", relatedCases: ["device.interrupts", "device.restart-under-load"]),
+  HostSuiteEntry(
+    "platform.kernel-profile", suite: "platform", package: "kcore",
+    filter: "KernelProfileCheckTests", relatedCases: ["train.kernel-profile"]),
+  HostSuiteEntry(
+    "trfs.block", suite: "storage", package: "trfs", filter: "TRFSBlockTests",
+    relatedCases: storageCases),
+  HostSuiteEntry(
     script: "platform.embedded-compile", suite: "platform",
     path: "conformance/check-embedded.sh",
     relatedCases: ["train.kernel-profile", "train.layers"]),
@@ -512,6 +533,18 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-guest-entry.sh",
     relatedCases: qemuStageTwoCases + ["hv.vmx-ept"] + qemuStageTwoTimerCases,
     additionalSuites: ["platform"], requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-limits-guest", suite: "limits",
+    path: "conformance/check-limits-guest.sh",
+    relatedCases: [
+      "limits.cpus", "limits.physical-memory", "limits.processes", "limits.threads-policy",
+      "limits.handles-default", "limits.handles-policy", "limits.channel-bytes",
+      "limits.channel-handles", "limits.queue-default", "limits.queue-option",
+      "limits.port-packets", "limits.ring-range-and-power-of-two", "limits.memory-object-bytes",
+      "limits.timers", "limits.virtual-machines", "limits.vcpus", "limits.probe-instructions",
+      "limits.probe-map-entries",
+    ],
+    requirements: [.qemu]),
   HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,

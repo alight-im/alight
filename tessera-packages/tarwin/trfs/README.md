@@ -113,3 +113,13 @@ The mount admits at most 65,536 headers and nodes (including the root), 64 path 
 TarwinExFAT serves a pinned, immutable exFAT 1.00 partition using the same A.5 server and mounted File.read path. The [Microsoft format specification](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification) defines both checksummed boot regions, the allocation bitmap, the volume-specific up-case table and stream entry sets. The mount checks both boot regions, FAT and heap geometry, stream checksums, name hashes and case-folded directory uniqueness before publishing the root. Volume-local reads follow either an exact FAT chain or a contiguous allocation. Bytes between ValidDataLength and DataLength are synthesized as zeros, never copied from media.
 
 This profile accepts clean single-FAT volumes only. It rejects unknown live metadata, cyclic or cross-linked allocations, invalid UTF-16, and names that exceed the A.5 limit of 255 UTF-8 bytes. Limits are 1,048,576 clusters, 1 MiB per cluster or read, 16 MiB of directory data and 65,536 nodes. It does not implement writes, TexFAT, repair or canonical TRFS. Mac tests generate a populated partition with hdiutil and read a nested Unicode-named file through File.read; a modified fixture exercises a fragmented stream and an uninitialized tail.
+
+### Request and completion events
+
+Section 27.3 lets probes attach to file requests and completions.
+`FsRingSession.submit` and `poll` take an `events` closure and call it with
+an `FsEvent`: `request` once the record is in the file-system server's ring,
+`completion` once the server's reply has been accepted and the request's
+grants are revoked. A kernel volume's block events reach the device owner
+through `TrfsBlockLink.observe`. Without an observer both are empty calls
+(ST-046).

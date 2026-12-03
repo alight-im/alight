@@ -1,0 +1,135 @@
+#!/bin/sh
+# Build the three-architecture conformance guest: the freestanding image the
+# QEMU suite adapter boots as `<build>.<arch>.elf`.
+#
+#   build.sh <build> <image-directory> [aarch64|x64|rv64 ...]
+#
+# The image links the kernel packages it exercises from source, with the same
+# Embedded Swift language mode the kernel is built in, so an on-target case
+# runs the code a kernel image would run rather than a host build of it.
+# Tools are looked up on PATH; SWIFTC, CLANG and LLD override them.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../.." && pwd)
+if [ $# -lt 2 ]; then
+    echo "usage: build.sh <build> <image-directory> [aarch64|x64|rv64 ...]" >&2
+    exit 2
+fi
+build=$1
+images=$2
+shift 2
+[ $# -gt 0 ] || set -- aarch64 x64 rv64
+# The build identifier is spliced into Swift source and a file name; the
+# adapter accepts exactly this alphabet for it.
+case $build in
+    ''|*[!A-Za-z0-9._-]*) echo "build.sh: invalid build identifier" >&2; exit 2 ;;
+esac
+tool() {
+    override=$1
+    name=$2
+    if [ -n "$override" ]; then
+        case $override in
+            */*) [ -x "$override" ] && { echo "$override"; return; } ;;
+            *) command -v -- "$override" 2>/dev/null && return ;;
+        esac
+    else
+        command -v -- "$name" 2>/dev/null && return
+    fi
+    echo "build.sh: $name is required" >&2
+    return 1
+}
+swiftc=$(tool "${SWIFTC:-}" swiftc)
+clang=$(tool "${CLANG:-}" clang)
+lld=$(tool "${LLD:-}" ld.lld)
+nicecmd=$(tool "" nice)
+mkdir -p "$images"
+# TARWIN_GUEST_CACHE names a directory that keeps compiled kernel modules
+# between builds; a module is recompiled when one of its sources, or a module
+# compiled before it, is newer. Without it every build starts from nothing.
+cache=${TARWIN_GUEST_CACHE:-}
+if [ -n "$cache" ]; then
+    mkdir -p "$cache"
+    work=$(CDPATH= cd -- "$cache" && pwd)
+else
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+fi
+
+# Kernel modules the on-target cases exercise, in dependency order.
+kernel_modules="
+tarwin-syscall/Sources/TarwinABI
+tarwin-syscall/Sources/TarwinSyscall
+kcore/Sources/KCore
+tarwin-time/Sources/TarwinTime
+tarwin-sched/Sources/TarwinSched
+tarwin-object/Sources/TarwinObject
+tarwin-security/Sources/TarwinSecurity
+tarwin-ipc/Sources/TarwinIPC
+tarwin-ipc/Sources/TarwinIPCChannels
+tarwin-mm/Sources/TarwinMM
+tarwin-task/Sources/TarwinTaskCore
+tarwin-hv/Sources/TarwinHV
+tarwin-probe/Sources/TarwinProbe
+"
+
+for arch in "$@"; do
+    case $arch in
+        aarch64)
+            target=aarch64-none-none-elf
+            # The image runs with the MMU off, where an unaligned access is
+            # not architecturally guaranteed.
+            archflags="-Xcc -mstrict-align"
+            asmflags="-march=armv8.2-a" ;;
+        x64)
+            target=x86_64-unknown-none-elf
+            archflags="-Xcc -mno-red-zone"
+            asmflags="" ;;
+        rv64)
+            target=riscv64-none-none-eabi
+            archflags="-Xcc -mcmodel=medany"
+            asmflags="-march=rv64gc -mabi=lp64 -mno-relax" ;;
+        *) echo "build.sh: unknown architecture $arch" >&2; exit 2 ;;
+    esac
+    dir="$work/$arch"
+    mkdir -p "$dir"
+    stale=
+    compile() {
+        # shellcheck disable=SC2086
+        "$nicecmd" -n 10 "$swiftc" -target "$target" -wmo -parse-as-library \
+            -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+            -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
+            -enable-builtin-module -Xfrontend -disable-stack-protector \
+            -Xfrontend -function-sections $archflags -I "$dir" "$@"
+    }
+    for path in $kernel_modules; do
+        module=${path##*/}
+        built="$dir/$module.swiftmodule"
+        if [ -z "$stale" ] && [ -f "$built" ] \
+            && [ -z "$(find "$root/$path" "$here/build.sh" -newer "$built" -print -quit)" ]; then
+            continue
+        fi
+        stale=yes
+        compile -O -no-allocations -module-name "$module" -emit-module \
+            -emit-module-path "$built" "$root/$path"/*.swift
+    done
+    # The memory routines are byte loops; loop-idiom recognition would turn
+    # each into a call to itself.
+    compile -O -Xllvm -disable-loop-idiom-all -module-name GuestRuntime -emit-module \
+        -emit-module-path "$dir/GuestRuntime.swiftmodule" \
+        -c "$here"/Sources/GuestRuntime/*.swift -o "$dir/GuestRuntime.o"
+    for module in GuestPlatform GuestSuite GuestCases; do
+        compile -O -module-name "$module" -emit-module \
+            -emit-module-path "$dir/$module.swiftmodule" "$here/Sources/$module"/*.swift
+    done
+    printf 'public let guestBuild: StaticString = "%s"\n' "$build" > "$dir/Build.swift"
+    compile -O -module-name GuestMain -c "$here"/Sources/GuestMain/*.swift "$dir/Build.swift" \
+        -o "$dir/GuestMain.o"
+    # shellcheck disable=SC2086
+    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -c "$here/boot/$arch.S" -o "$dir/boot.o"
+    "$nicecmd" -n 10 "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
+        -o "$dir/guest.elf" "$dir/boot.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
+    # Publish atomically: the adapter hashes the image before and after a run.
+    cp "$dir/guest.elf" "$images/.$build.$arch.elf.tmp"
+    mv "$images/.$build.$arch.elf.tmp" "$images/$build.$arch.elf"
+    echo "conformance guest: $images/$build.$arch.elf"
+done

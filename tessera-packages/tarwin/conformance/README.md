@@ -121,6 +121,15 @@ emulator evidence only: they never become physical acceptance, W0/W1 milestone
 evidence, or a performance-gate result. `--qemu` remains the separate
 aarch64-only W0/W1 milestone archive.
 
+### Conformance guest
+
+[`guest/`](guest/README.md) builds `<build>.<arch>.elf`, the image the executor
+below boots, for aarch64, x64 and rv64. It implements the guest contract and
+runs on-target cases against the kernel packages; today those are the §32
+limit cases. `sh conformance/check-limits-guest.sh` builds it, boots it on all
+three QEMU machines and scores every capture with the adapter's parser and the
+controller's limit checker.
+
 ### Conformance-owned QEMU-suite executor
 
 `tarwin-qemu-suite-adapter` is the conformance-owned executor invoked once for
@@ -147,7 +156,8 @@ The guest contract is deliberately small. QEMU receives the collection UUID,
 sealed plan and exact test definitions through the `opt/tarwin/collection`,
 `opt/tarwin/plan` and `opt/tarwin/definitions` firmware-configuration keys, and
 writes its transcript to the first serial device. The guest begins with
-`tarwin-qemu-suite	v1	26.11.1` followed by collection, architecture, build,
+`tarwin-qemu-suite	v1	26.11.1` (on rv64, whole lines of supervisor-firmware
+output, at most 64 KiB, may precede it and are ignored) followed by collection, architecture, build,
 the byte-exact plan and definitions payloads, and `begin	tarwin-qemu-suite`.
 For each planned case it emits a `case-begin	<key>	<pass|fail>	<bytes>`
 control line, exactly that many raw capture bytes, one LF delimiter and a

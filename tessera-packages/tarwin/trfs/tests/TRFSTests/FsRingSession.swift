@@ -71,6 +71,46 @@ final class FsRingSessionTests: XCTestCase {
       XCTAssertEqual(TRFS.FsRecord(record: r)?.id, 65)
     }
   }
+  func testFileRequestsAndCompletionsAreReportedWhenTheyReachAndLeaveTheServer() {
+    withChannel { s, server, returns in
+      var events: [FsEvent] = []
+      func write(_ s: inout FsRingSession, resolves: Bool) -> FsPublish {
+        s.submit(
+          .write, node: node, other: none, offset: 64, input: 5, inputBytes: 12, output: 0,
+          outputBytes: 0,
+          resolveShare: { id in
+            resolves
+              ? FsShare(volume: 11, id: id, backing: 95, offset: 10, length: 12, writable: false)
+              : nil
+          }, events: { events.append($0) })
+      }
+      // A request refused before the ring reports nothing.
+      XCTAssertEqual(write(&s, resolves: false), .rejected)
+      XCTAssertTrue(events.isEmpty)
+      XCTAssertEqual(write(&s, resolves: true), .ring(.transferred(notifyPeer: false)))
+      var r = RingRecord()
+      guard case .transferred = server.pop(into: &r), let sent = TRFS.FsRecord(record: r) else {
+        return XCTFail()
+      }
+      XCTAssertEqual(events, [.request(volume: s.volume, epoch: s.epoch, sent)])
+      _ = returns.push(FsReply(epoch: s.epoch, id: sent.id, status: .noSpace, produced: 0)!.record())
+      // While revocation fails the request is not complete.
+      XCTAssertEqual(
+        s.poll(
+          signalSpace: {}, revoke: { _ in false }, events: { events.append($0) },
+          deliver: { _, _ in XCTFail() }), .retiring)
+      XCTAssertEqual(events.count, 1)
+      XCTAssertEqual(
+        s.poll(
+          signalSpace: {}, revoke: { _ in true }, events: { events.append($0) },
+          deliver: { _, _ in }), .completed)
+      XCTAssertEqual(
+        events.last,
+        .completion(volume: s.volume, epoch: s.epoch, sent, status: .noSpace, produced: 0))
+      XCTAssertEqual(events.count, 2)
+    }
+  }
+
   func testStaleReplyPermanentlyStopsChannelAndDisconnectRetainsFailedGrant() {
     withChannel { s, server, returns in
       XCTAssertEqual(

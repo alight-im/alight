@@ -8,6 +8,7 @@ let qemuSuiteProtocolHeader = "tarwin-qemu-suite\tv1\t26.11.1"
 let qemuSuiteMaximumTranscriptBytes = 64 * 1024 * 1024
 let qemuSuiteMaximumCaseCaptureBytes = 4 * 1024 * 1024
 let qemuSuiteMaximumCaseCount = 4_096
+let qemuSuiteMaximumFirmwarePreambleBytes = 64 * 1024
 
 func qemuSuiteSafeToken(_ value: String, maximum: Int = 128) -> Bool {
   !value.isEmpty && value.utf8.count <= maximum && value != "." && value != ".."
@@ -137,21 +138,43 @@ private func validHash(_ value: String) -> Bool {
 func parseQemuSuiteTranscript(
   _ data: Data,
   maximumCaseCaptureBytes: Int = qemuSuiteMaximumCaseCaptureBytes,
-  maximumCaseCount: Int = qemuSuiteMaximumCaseCount
+  maximumCaseCount: Int = qemuSuiteMaximumCaseCount,
+  firmwarePreamble: Bool = false
 ) -> QemuSuiteTranscript? {
   guard !data.isEmpty, data.count <= qemuSuiteMaximumTranscriptBytes else { return nil }
   var position = data.startIndex
 
-  func line() -> String? {
+  func lineBytes() -> Data? {
     guard position < data.endIndex,
       let newline = data[position...].firstIndex(of: 0x0a)
     else { return nil }
     let bytes = data[position..<newline]
     position = data.index(after: newline)
-    return String(data: Data(bytes), encoding: .utf8)
+    return Data(bytes)
   }
 
-  guard line() == qemuSuiteProtocolHeader,
+  func line() -> String? {
+    lineBytes().flatMap { String(data: $0, encoding: .utf8) }
+  }
+
+  // The transcript starts at the first byte of the serial log, except on a
+  // machine whose firmware owns that port before the guest does: rv64's
+  // supervisor firmware prints its banner there. Whole lines ahead of the
+  // header are then that preamble, bounded so a guest cannot hide a
+  // transcript behind arbitrary output. Nothing in it is evidence, and
+  // everything from the header on is parsed exactly.
+  var preamble = 0
+  var foundHeader = false
+  while let candidate = lineBytes() {
+    if candidate.elementsEqual(qemuSuiteProtocolHeader.utf8) {
+      foundHeader = true
+      break
+    }
+    guard firmwarePreamble else { return nil }
+    preamble += candidate.count + 1
+    guard preamble <= qemuSuiteMaximumFirmwarePreambleBytes else { return nil }
+  }
+  guard foundHeader,
     let collectionLine = line(), let archLine = line(), let buildLine = line(),
     let planHashLine = line(), let definitionsHashLine = line()
   else { return nil }
