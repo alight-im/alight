@@ -79,3 +79,15 @@ private let governed: [(name: String, object: UInt64)] = [
     !TarwinEntitlement.permits(
       required: TarwinEntitlement.networkRaw, executable: app, jobCeiling: ~0))
 }
+
+@Test func driverAuthorityReachesTheObjectLayerOnlyFromSystemAndDriverImages() {
+  for profile in [SignedImageProfile.system, .driver] {
+    let signed = signedMask(["tessera.driver"], profile: profile) ?? 0
+    #expect(
+      TarwinEntitlement.permits(
+        required: TarwinEntitlement.driver, executable: signed, jobCeiling: ~0))
+  }
+  for profile in [SignedImageProfile.app, .kernel] {
+    #expect(signedMask(["tessera.driver"], profile: profile) == nil)
+  }
+}

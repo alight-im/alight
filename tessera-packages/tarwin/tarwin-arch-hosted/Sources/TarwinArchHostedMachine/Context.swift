@@ -17,22 +17,30 @@ public final class HostedMachineContext: @unchecked Sendable {
   /// The stack the context runs on; nil for a context adopted from a
   /// thread that already had one.
   public let stack: HostedKernelStack?
+  /// The shadow stack beside it (section 8.3), selected while the context
+  /// runs its entry and held by the context from creation until its entry
+  /// returns.
+  public let shadowStack: HostedShadowStack?
 
   /// Adopts the calling thread.
   init() {
     state = .running
     stack = nil
+    shadowStack = nil
   }
 
   /// Creates a suspended context that runs `entry` on `stack` when first
   /// switched to. `entry` returns the context to run next; its own context
   /// is finished and can never be resumed. Nil when the host cannot create
-  /// the thread.
+  /// the thread or another context holds `shadowStack`.
   public init?(
-    stack: HostedKernelStack, entry: @escaping @Sendable () -> HostedMachineContext
+    stack: HostedKernelStack, shadowStack: HostedShadowStack? = nil,
+    entry: @escaping @Sendable () -> HostedMachineContext
   ) {
+    if let shadowStack, !shadowStack.claim() { return nil }
     state = .fresh
     self.stack = stack
+    self.shadowStack = shadowStack
     let gate = StartGate()
     self.gate = gate
     let buffer = stack.buffer
@@ -46,10 +54,15 @@ public final class HostedMachineContext: @unchecked Sendable {
       gate.monitor.unlock()
       guard let context else { return }
       context.takeGrant()
+      // Claimed at creation; the thread's exit releases it.
+      hostedThreadRecord().shadow = shadowStack
       let successor = entry()
       context.finish(into: successor)
     }
-    guard thread != nil else { return nil }
+    guard thread != nil else {
+      shadowStack?.release()
+      return nil
+    }
   }
 
   private final class StartGate: @unchecked Sendable {
@@ -65,6 +78,8 @@ public final class HostedMachineContext: @unchecked Sendable {
     gate.cancelled = true
     gate.monitor.broadcast()
     gate.monitor.unlock()
+    // A context that never ran never took its shadow stack to its thread.
+    if !started { shadowStack?.release() }
     guard !started || state == .finished else {
       // Dropped while suspended in the middle of its entry: the host thread
       // stays parked on the stack for good, so the stack must stay mapped.
@@ -158,6 +173,8 @@ public final class HostedMachineContext: @unchecked Sendable {
     record.cpu = nil
     record.machine = nil
     record.context = nil
+    record.shadow?.release()
+    record.shadow = nil
     successor.grant(cpu, machine)
   }
 }

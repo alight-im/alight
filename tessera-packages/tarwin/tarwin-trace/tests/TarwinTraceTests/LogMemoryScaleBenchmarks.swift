@@ -70,3 +70,42 @@ private func bestNanosecondsEach(batch: Int, _ body: () -> Void) -> Double {
     large.enabled <= small.enabled * 4 + 400,
     "64 records: \(small.enabled) ns, 65,536 after 300,000: \(large.enabled) ns")
 }
+
+// Section 28.4: reading a byte of the panic record's log or trace tail costs
+// the same in the largest rings of a many-CPU machine after a long history as
+// in the smallest rings of one CPU.
+@Test func panicTailByteCostIsFlatInRingCapacityCPUsAndHistory() throws {
+  func cost(cpus: UInt64, capacity: UInt64, history: UInt64) throws -> Double {
+    let log = try #require(TestLog(capacity: capacity))
+    let rings = try #require(TestRings(cpus: cpus, capacity: capacity))
+    #expect(rings.enable(.wake))
+    var index: UInt64 = 0
+    while index < history {
+      let cpu = index % cpus
+      _ = log.log.log(.sched, .info, cpu: cpu, at: { index }, "woke")
+      _ = rings.emit(.wake, cpu: cpu, at: { index }) { .wakeUp(thread: index, wakerThread: 0) }
+      // The services keep up, so the rings wrap.
+      log.view.releaseTail(log.view.head())
+      if let view = rings.view(cpu) { view.releaseTail(view.head()) }
+      index += 1
+    }
+    let tail = rings.rings.tail()
+    let logBytes = log.log.tailBytes
+    let traceBytes = tail.byteCount
+    #expect(logBytes != 0 && traceBytes != 0)
+    var offset: UInt64 = 0
+    var sum: UInt64 = 0
+    let each = bestNanosecondsEach(batch: 20_000) {
+      offset = offset &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      sum &+= UInt64(log.log.tailByte((offset >> 16) % logBytes))
+      sum &+= UInt64(tail.byte((offset >> 16) % traceBytes))
+    }
+    #expect(sum != 0)
+    return each
+  }
+  let small = try cost(cpus: 1, capacity: 64, history: 64)
+  let large = try cost(cpus: 16, capacity: 16_384, history: 400_000)
+  #expect(
+    large <= small * 4 + 200,
+    "1 CPU, 64 records: \(small) ns, 16 CPUs, 16,384 records after 400,000 events: \(large) ns")
+}

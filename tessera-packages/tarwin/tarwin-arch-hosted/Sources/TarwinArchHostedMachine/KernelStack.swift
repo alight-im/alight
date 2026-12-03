@@ -14,8 +14,8 @@ import Musl
 /// is what `kernelStackBytes` reports. The mapping is larger: host frames
 /// of unoptimised code and the host threading library's own use of the
 /// stack do not fit the kernel's size. Depth is measured, so a test can
-/// still hold code to the kernel's budget. Shadow stacks are not offered
-/// hosted.
+/// still hold code to the kernel's budget. The shadow stack beside it is a
+/// `HostedShadowStack`.
 public final class HostedKernelStack: @unchecked Sendable {
   /// The stack size section 8.3 gives the instruction set this was built for.
   public static var kernelStackBytes: Int {

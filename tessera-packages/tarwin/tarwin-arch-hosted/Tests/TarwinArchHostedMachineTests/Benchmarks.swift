@@ -274,4 +274,40 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("user entry with history clear", small: small.0, large: large.0)
     assertFlat("process boundary barrier", small: small.1, large: large.1)
   }
+
+  func testShadowCallAndReturnDoNotGrowWithDepth() throws {
+    func kernel(depth: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+      let stack = try XCTUnwrap(HostedShadowStack(bytes: (depth + 8) * 8))
+      return machine.run(cpu: 0) {
+        XCTAssertTrue(machine.selectShadowStack(stack))
+        for index in 0..<depth { _ = machine.shadowCall(UInt64(index)) }
+        return nanosPerOperation(200_000) {
+          _ = machine.shadowCall(0x51)
+          _ = machine.shadowReturn(to: 0x51)
+        }
+      }!
+    }
+    func user(pages: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+      let bytes = pages * hostPageBytes()
+      let memory = try XCTUnwrap(hostAllocatePages(bytes: bytes))
+      defer { hostReleasePages(memory, bytes: bytes) }
+      let space = HostedAddressSpace(machine: machine)
+      let low = UInt(0x4000_0000)
+      XCTAssertTrue(space.map(low, host: memory, pageCount: pages, access: [.read, .shadowStack]))
+      return machine.run(cpu: 0) {
+        machine.activate(space)
+        var state = HostedUserShadowStack(pointer: UInt64(low) + UInt64(bytes))
+        // All but a few entries of the mapping are in use while measuring.
+        for index in 0..<(bytes / 8 - 4) { _ = machine.userShadowCall(&state, returnAddress: UInt64(index)) }
+        return nanosPerOperation(200_000) {
+          _ = machine.userShadowCall(&state, returnAddress: 0x51)
+          _ = machine.userShadowReturn(&state, to: 0x51)
+        }
+      }!
+    }
+    assertFlat("kernel shadow call+return", small: try kernel(depth: 1), large: try kernel(depth: 100_000))
+    assertFlat("user shadow call+return", small: try user(pages: 1), large: try user(pages: 256))
+  }
 }

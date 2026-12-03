@@ -30,7 +30,7 @@ public struct SoCMeasuredKernelPlacement {
 /// platform entropy words, binding both to the exact measured kernel image.
 ///
 /// The virtual draw uses one fresh word and selects uniformly among the
-/// section 7.6 power-of-two 2^18 aligned positions in `virtualRegion`. The
+/// section 7.6 power-of-two 2^18 positions of `positions`. The
 /// physical draw uses separate fresh words and the unbiased rejection sampler
 /// over every suitable position in normalized `memoryBanks`, excluding the
 /// normalized static `reservations` and already pinned extents (the incoming
@@ -46,7 +46,7 @@ public struct SoCMeasuredKernelPlacement {
   measured: MeasuredBootSet,
   archive: UnsafeRawBufferPointer,
   machine: UInt16,
-  virtualRegion: Range<UInt64>,
+  positions: KernelPositions,
   memoryBanks: UnsafeBufferPointer<SoCMemorySpan>,
   reservations: UnsafeBufferPointer<SoCMemorySpan>,
   pinned: UnsafeBufferPointer<SoCMemorySpan>,
@@ -55,9 +55,7 @@ public struct SoCMeasuredKernelPlacement {
 ) -> SoCMeasuredKernelPlacement? {
   guard let geometry = measuredKernelGeometry(measured: measured, archive: archive, machine: machine),
     let virtualWord = entropyWord(),
-    let virtual = virtualBase(
-      region: virtualRegion, bytes: geometry.bytes,
-      alignment: geometry.alignment, word: virtualWord)
+    let virtual = positions.base(bytes: geometry.bytes, alignment: geometry.alignment, word: virtualWord)
   else { return nil }
 
   var draws = 0

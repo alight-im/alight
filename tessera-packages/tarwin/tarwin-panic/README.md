@@ -72,6 +72,34 @@ It needs `qemu-system-aarch64`, `clang` and `ld.lld` on `PATH`, and takes
 about a second after the build: the machine's clock is driven by its
 instruction counter.
 
+## On the hosted machine
+
+`tests/HostedPanic` is a package of its own that joins this one to the
+hosted architecture port (`tarwin-arch-hosted`), the record writer
+(`tarwin-trace`) and the slot selector (`tarwin-boot`). It boots a small
+kernel on a hosted machine: one loop per CPU standing in for the scheduler,
+a timer interrupt per CPU driving `LockupDetector`, the watchdog serviced
+from CPU 0's loop through `WatchdogServicer`, and a `PanicPlatform` made of
+the machine's panic hardware, a capture of each CPU's state and host return
+addresses, and `capturePanic` writing into the reset domain's reserved
+region. The machine's counter is moved by the test, so the intervals are
+the specified ones. Across resets of one reset domain it shows:
+
+- a scheduling kernel servicing the watchdog and never being reset; then a
+  CPU that masks interrupts found by another CPU's timer once the hard
+  interval has passed, stopped by NMI, and recorded; the next boot finds a
+  warm software reset, a valid record naming the cause, every CPU's stop
+  status, registers and backtrace, collects it and finds the region clear;
+- a CPU that takes interrupts but stops scheduling found by its own timer
+  after the soft interval and not before;
+- a kernel whose CPUs all stop with interrupts masked reset by the
+  watchdog one timeout after its last service, leaving no record and a
+  watchdog reset indication;
+- two CPUs failing at once leaving one owner and one record;
+- a kernel that panics on every boot of an unconfirmed slot using up the
+  slot's tries through `chooseSlot`, after which the other slot boots and
+  runs, each boot collecting the record the one before left.
+
 ## Not established here
 
 The probe is aarch64 on an emulator. In it each CPU's loop stands in for
@@ -80,7 +108,9 @@ tail and the stack guard is drawn from the counter because the machine has
 no entropy source. Nothing has run on physical hardware; the x64 and RISC-V watchdog
 drivers, the mirror of the record to firmware storage, the kernel dump,
 critical-service supervision and recovery have run only on the host
-against models. The panic entries have run on the host and in the probe;
+against models. On the hosted machine the kernel is the test's own
+composition, not the hosted kernel image, and the slot state is held by the
+test rather than by firmware storage. The panic entries have run on the host and in the probe;
 the linked kernel (`tessera/build/tarwin-kernel`) does not define
 `tarwin_panic_platform_*` yet, and a panic before the installation has run
 only on the host. The probe does not check the generic watchdog's
@@ -92,4 +122,6 @@ previous-boot indication (PN-027).
 `--filter HardwareWatchdogTests`) and
 `swift test --filter TarwinPanicEntryTests` on the host;
 `check-embedded.sh` and `tests/check-kernel-profile.sh` for the three
-kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machine.
+kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machine;
+`swift test --filter HostedPanicTests` in `tests/HostedPanic` on the
+hosted machine.

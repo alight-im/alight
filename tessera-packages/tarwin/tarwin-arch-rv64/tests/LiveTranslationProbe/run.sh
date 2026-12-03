@@ -27,3 +27,8 @@ fi
 tr -d '\r' <"$out/qemu.log" | grep -Fx 'RV64-LIVE-TRANSLATION' >/dev/null
 
 echo "rv64 live translation: kernel root, direct map, translation switch and live edits passed"
+if tr -d '\r' <"$out/qemu.log" | grep -Fx 'RV64-ASID-SWITCHES' >/dev/null; then
+  echo "rv64 ASID switches under the generation allocator passed"
+else
+  echo "rv64 ASID switches: the hart implements no ASIDs; switches without them passed"
+fi

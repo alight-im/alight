@@ -46,6 +46,11 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
   /// The table lacks the reset, set-countdown or set-running action, or
   /// its timer period or count range is empty.
   case incomplete
+  /// The longest timeout the table describes (its timer period times its
+  /// largest count) is more nanoseconds than 64 bits hold. Every timeout
+  /// the kernel asks for is compared against that range, so a table whose
+  /// range cannot be stated is not driven.
+  case unrepresentableRange
 }
 
 @safe public struct ChipsetWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatchdog, ~Copyable {
@@ -130,6 +135,11 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
     let maximum = u32(52)
     let minimum = u32(56)
     guard period > 0, maximum > 0, minimum <= maximum else { return .failure(.incomplete) }
+    // Firmware chose both factors; neither product may be assumed to fit.
+    let (periodNanoseconds, periodOverflows) = UInt64(period).multipliedReportingOverflow(
+      by: 1_000_000)
+    let (_, rangeOverflows) = periodNanoseconds.multipliedReportingOverflow(by: UInt64(maximum))
+    guard !periodOverflows, !rangeOverflows else { return .failure(.unrepresentableRange) }
     guard entries <= storage.count else { return .failure(.tooManyInstructions) }
 
     var stored = 0

@@ -290,7 +290,8 @@ private func placeFixtureOnSoC(
               measured: measured,
               archive: archiveBytes,
               machine: ElfMachine.x64,
-              virtualRegion: virtualStart..<(virtualStart + virtualLength),
+              positions: KernelPositions(
+                region: virtualStart..<(virtualStart + virtualLength), spacing: p)!,
               memoryBanks: bankBuffer,
               reservations: reservationBuffer,
               pinned: pinnedBuffer,
@@ -406,4 +407,31 @@ private func placeFixtureOnSoC(
       archive: archive, admission: admission,
       pinned: unsorted, words: [3, 11], calls: &calls) == nil)
   }
+}
+
+@Test func kernelPositionsDrawOnlyBasesEveryImageFitsAndIsAlignedAt() throws {
+  for machine in [ElfMachine.aarch64, ElfMachine.x64, ElfMachine.rv64] {
+    let positions = try #require(KernelPositions(machine: machine))
+    let largest = KernelPositions.imageByteLimit
+    let first = try #require(positions.base(bytes: largest, alignment: 16384, word: 0))
+    let last = try #require(positions.base(bytes: largest, alignment: 16384, word: UInt64.max))
+    #expect(first == positions.region.lowerBound)
+    #expect(last > first && (last - first) % positions.spacing == 0)
+    // The largest image ends inside the region, short of the address-space top.
+    #expect(last <= UInt64.max - (largest - 1))
+    #expect(positions.region.contains(last + (largest - 1)))
+    // Only the low 18 bits of a word select: there are exactly 2^18 bases.
+    #expect(positions.base(bytes: 4096, alignment: 4096, word: 1 << 18) == first)
+    #expect(
+      positions.base(bytes: 4096, alignment: 4096, word: (1 << 18) - 1) == last)
+    // An image larger than the room above the last position, or one whose
+    // alignment the positions do not honor, has no base.
+    #expect(positions.base(bytes: largest + 4096, alignment: 4096, word: 0) == nil)
+    #expect(positions.base(bytes: 4096, alignment: positions.spacing << 1, word: 0) == nil)
+    #expect(positions.base(bytes: 4096, alignment: 0, word: 0) == nil)
+  }
+  #expect(KernelPositions(machine: 3) == nil)
+  #expect(KernelPositions(region: 0x1000..<0xffff_ffff_ffff_0000, spacing: 4096) == nil)
+  #expect(KernelPositions(region: 0xffff_8000_0000_0000..<0xffff_8000_0001_0000, spacing: 4096) == nil)
+  #expect(KernelPositions(region: 0xffff_8000_0000_0000..<0xffff_c000_0000_0000, spacing: 12288) == nil)
 }

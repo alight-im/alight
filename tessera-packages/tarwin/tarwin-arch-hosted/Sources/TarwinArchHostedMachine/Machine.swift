@@ -390,6 +390,9 @@ public final class HostedMachine: @unchecked Sendable {
     guard record.machine === self, let cpu = record.cpu else { return }
     abandonSuspend(by: cpu)
     unloadFrames(of: cpu)
+    // The thread stops being a kernel context: its shadow stack is free.
+    record.shadow?.release()
+    record.shadow = nil
     cpu.monitor.lock()
     cpu.online = false
     cpu.onlineFlag.storeSeqCst(0)

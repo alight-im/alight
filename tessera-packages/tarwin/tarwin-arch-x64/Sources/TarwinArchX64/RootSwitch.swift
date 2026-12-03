@@ -1,8 +1,8 @@
 /// Architectural CR3 encoding for one x64 address-space root.  When
 /// CR4.PCIDE is active, CR3[11:0] is the 12-bit PCID and CR3[63] is the
 /// no-flush bit; Tarwin never uses the legacy PWT/PCD forms because the
-/// first-level table memory type stays write-back.  PCID allocation and the
-/// shootdown generation protocol remain memory-composition work.
+/// first-level table memory type stays write-back.  PCIDs are assigned, and
+/// the no-flush bit decided, by `switchX64UserRoot` in `AddressSpaceID.swift`.
 @_semantics("tarwin.context.any")
 public func x64CR3Value(
   rootPhysical: UInt64, paBits: UInt8, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool

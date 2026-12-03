@@ -52,6 +52,7 @@ for symbol in \
   tarwin_x64_vmx_run \
   tarwin_x64_invlpg \
   tarwin_x64_invpcid \
+  tarwin_x64_invpcid_all \
   tarwin_x64_invlpgb \
   tarwin_x64_tlbsync \
   tarwin_local_irq_masked \

@@ -259,7 +259,7 @@ public enum FirmwareExit {
     /// a hardware entropy source. RAW support alone does not prove that fact.
     /// This acquires only uninitialized data pages. It neither establishes a
     /// page-table mapping nor grants authority to relocate or execute an image.
-    @unsafe public func reserveImage(count: UInt, alignment: UInt64, virtualRegion: Range<UInt64>,
+    @unsafe public func reserveImage(count: UInt, alignment: UInt64, positions: KernelPositions,
       map: UnsafeMutableRawBufferPointer, into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
     ) -> Placement? {
       guard count > 0, count <= UInt.max >> 12, let allocate, let release,
@@ -283,8 +283,7 @@ public enum FirmwareExit {
       for i in 0..<64 { entropy[i] = 0 }
       defer { randomness.erase() }
       let bytes = UInt64(count) << 12
-      guard let va = virtualBase(
-        region: virtualRegion, bytes: bytes, alignment: alignment, word: randomness.word())
+      guard let va = positions.base(bytes: bytes, alignment: alignment, word: randomness.word())
       else { return nil }
       for _ in 0..<8 {
         let sample = randomness.word()

@@ -20,7 +20,7 @@ public struct SoCBootMemoryLayout {
   public let bootSet: SoCMemorySpan
   public let bootInformation: SoCMemorySpan
   public let pageSize: UInt64
-  public let virtualRegion: Range<UInt64>
+  public let positions: KernelPositions
 
   @unsafe public init(
     memoryBanks: UnsafeBufferPointer<SoCMemorySpan>,
@@ -30,7 +30,7 @@ public struct SoCBootMemoryLayout {
     bootSet: SoCMemorySpan,
     bootInformation: SoCMemorySpan,
     pageSize: UInt64,
-    virtualRegion: Range<UInt64>
+    positions: KernelPositions
   ) {
     self.memoryBanks = memoryBanks
     self.reservations = reservations
@@ -39,7 +39,7 @@ public struct SoCBootMemoryLayout {
     self.bootSet = bootSet
     self.bootInformation = bootInformation
     self.pageSize = pageSize
-    self.virtualRegion = virtualRegion
+    self.positions = positions
   }
 }
 
@@ -317,9 +317,7 @@ private func validSoCBootLayout(
     },
     reserveKernel: { geometry in
       guard let virtualWord = entropyWord(),
-        let virtual = virtualBase(
-          region: layout.virtualRegion, bytes: geometry.bytes,
-          alignment: geometry.alignment, word: virtualWord)
+        let virtual = layout.positions.base(bytes: geometry.bytes, alignment: geometry.alignment, word: virtualWord)
       else { return nil }
 
       var draws = 0

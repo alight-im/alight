@@ -796,8 +796,8 @@ public struct RvFinishedUserRoot: ~Copyable {
   }
 
   /// Encode this root and one allocated ASID in satp's mode selected by the
-  /// builder. ASID lifetime and the sfence.vma shootdown protocol belong to
-  /// the memory composition; this is only the architectural descriptor.
+  /// builder. ASIDs are assigned, and the fence a switch owes decided, by
+  /// `switchRv64UserRoot` in `AddressSpaceID.swift`.
   @_semantics("tarwin.context.any")
   public func satp(asid: UInt16) -> UInt64? {
     sv57

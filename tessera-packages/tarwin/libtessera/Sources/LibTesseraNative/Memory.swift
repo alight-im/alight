@@ -149,12 +149,13 @@ extension LibTessera {
     _ = try call(TarwinCall.memoryDecommit, base, length)
   }
 
-  /// Reserves address space with no backing. `alignment` is zero (page) or
-  /// a power of two.
-  public mutating func memoryReserve(length: UInt64, alignment: UInt64 = 0, hint: UInt64 = 0)
+  /// Reserves address space with no backing. `alignment` is a power of two
+  /// and a whole number of pages: the kernel takes no "any alignment" value,
+  /// so the page size (`System.info(.Machine).pageSize`) is the smallest.
+  public mutating func memoryReserve(length: UInt64, alignment: UInt64, hint: UInt64 = 0)
     throws(TesseraError) -> UInt64
   {
-    guard length != 0, alignment & (alignment &- 1) == 0 else {
+    guard length != 0, alignment != 0, alignment & (alignment &- 1) == 0 else {
       throw TesseraError(.invalidArgument)
     }
     return try call(TarwinCall.memoryReserve, length, alignment, hint).first

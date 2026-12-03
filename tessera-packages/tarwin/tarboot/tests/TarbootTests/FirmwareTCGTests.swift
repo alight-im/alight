@@ -239,7 +239,8 @@ import Testing
                   let outputRejected = fw.readBootSeed(into: .init(start: storage, count: 64), scratch: raw)
                   #expect(!outputRejected)
                   if let placed = fw.reserveImage(count: 1, alignment: 4096,
-                    virtualRegion: 0xffff_8000_0000_0000..<0xffff_8000_4000_0000,
+                    positions: KernelPositions(
+                      region: 0xffff_8000_0000_0000..<0xffff_8000_4000_0000, spacing: 4096)!,
                     map: alias, into: &view) {
                     _ = consume placed
                     Issue.record("aliased RNG map accepted after log capture")

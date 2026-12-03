@@ -40,7 +40,7 @@
   @unsafe public func reserveUEFIKernel(
     geometry: MeasuredKernelGeometry,
     firmware: borrowing FirmwareBootServices,
-    virtualRegion: Range<UInt64>,
+    positions: KernelPositions,
     map: UnsafeMutableRawBufferPointer,
     into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
   ) -> UEFIKernelReservation? {
@@ -51,7 +51,7 @@
     let pages = UInt(geometry.bytes >> 12)
     guard let placement = firmware.reserveImage(
       count: pages, alignment: geometry.alignment,
-      virtualRegion: virtualRegion, map: map, into: &regions),
+      positions: positions, map: map, into: &regions),
       placement.pages.length == geometry.bytes,
       placement.pages.base & (geometry.alignment - 1) == 0,
       placement.virtual & (geometry.alignment - 1) == 0

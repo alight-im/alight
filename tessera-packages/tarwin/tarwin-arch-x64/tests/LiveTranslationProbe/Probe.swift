@@ -12,6 +12,7 @@
 //
 // A nonzero return is a failure number, printed by Boot.S as two letters
 // ('a' is 0): the high and low four bits of the number.
+import KCore
 import TarwinArchX64
 
 @_extern(c, "probe_text_start_address") func textStart() -> UInt64
@@ -26,6 +27,7 @@ import TarwinArchX64
   -> UInt64
 @_extern(c, "probe_try_write") func tryWrite(_ address: UInt64, _ value: UInt64) -> UInt64
 @_extern(c, "probe_try_call") func tryCall(_ address: UInt64) -> UInt64
+@_extern(c, "probe_note_pcids") func notePCIDs()
 @_extern(c, "probe_last_fault") func lastFaultWord() -> UInt64
 
 /// Upper-half address of physical address `pa` of the image.
@@ -46,6 +48,17 @@ let directMapStart: UInt64 = 0x200_0000
 let directMapEnd: UInt64 = 0x8000_0000
 let userTables: UInt64 = 0x400_0000
 let userTablePages = 8
+let secondUserTables: UInt64 = 0x410_0000
+// Storage of the PCID allocator, reached through the direct map: one CPU
+// state, its bitmap, the allocator, this CPU's PCID record (32 KiB) and the
+// address spaces' identifier words and epochs.
+let pcidProcessors: UInt64 = 0x700_0000
+let pcidBitmap: UInt64 = 0x700_1000
+let pcidAllocator: UInt64 = 0x700_2000
+let pcidEpochs: UInt64 = 0x700_3000
+let pcidRecordStorage: UInt64 = 0x701_0000
+let pcidRecord: UInt64 = 0x702_0000
+let pcidContexts: UInt64 = 0x710_0000
 let frameA: UInt64 = 0x600_0000
 let frameB: UInt64 = 0x600_1000
 let userVA: UInt64 = 0x1_0000_0000
@@ -70,7 +83,7 @@ public func probeBoot() -> UInt64 {
   let data = dataStart()
   let end = imageEnd()
   guard text < imageOffset, text & 4095 == 0, rodata & 4095 == 0, data & 4095 == 0,
-    end & 4095 == 0, end <= kernelTables, features() & 1 == 1
+    end & 4095 == 0, end <= kernelTables
   else { return 2 }
 
   // Invariant: On the boot identity map these integers are physical
@@ -105,17 +118,20 @@ public func probeBoot() -> UInt64 {
     else { return 4 }
     page += 4096
   }
+  // The last gigabyte is one leaf where the CPU has 1 GiB pages (QEMU's
+  // emulated CPU does; a host CPU under another hypervisor may not).
+  let gigabytePages = features() & 1 == 1
   // The direct map may not cover the tables that describe it, and a refusal
   // stores nothing: the same extent without the tables is accepted next.
   guard
     !kernel.insertDirectMap(
       virtual: directMapOffset + kernelTables, physical: kernelTables,
-      byteCount: directMapEnd - kernelTables, gigabytePages: true)
+      byteCount: directMapEnd - kernelTables, gigabytePages: gigabytePages)
   else { return 6 }
   guard
     kernel.insertDirectMap(
       virtual: directMapOffset + directMapStart, physical: directMapStart,
-      byteCount: directMapEnd - directMapStart, gigabytePages: true)
+      byteCount: directMapEnd - directMapStart, gigabytePages: gigabytePages)
   else { return 5 }
   var index: UInt64 = 0
   while index < 3 {
@@ -144,6 +160,18 @@ public func probeBoot() -> UInt64 {
     user.insert(virtual: userVA, physical: frameA, write: true, execute: false),
     user.usedPages == 4, user.importKernelHalf(kernel), user.finish() != nil
   else { return 12 }
+  // A second address space that maps the same address to the other frame,
+  // for the PCID switches.
+  // Invariant: As above: identity-mapped RAM of `userTablePages` pages that
+  // nothing else uses.
+  guard
+    let secondBase = unsafe UnsafeMutableRawPointer(bitPattern: UInt(secondUserTables)),
+    var second = unsafe X64UserTranslation(
+      backing: UnsafeMutableRawBufferPointer(start: secondBase, count: userTablePages * 4096),
+      physical: secondUserTables, paBits: physicalBits()),
+    second.insert(virtual: userVA, physical: frameB, write: true, execute: false),
+    second.importKernelHalf(kernel), second.finish() != nil
+  else { return 13 }
   guard let finishedKernel = kernel.finish(), let finishedTransition = transition.finish()
   else { return 9 }
 
@@ -329,5 +357,207 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   guard liveEdit(entry: entry, virtual: userVA, new: writable, expecting: .store) == 1,
     read(userVA) == markA
   else { return 34 }
+  return pcidSwitches(markA: markA, markB: ~markB)
+}
+
+func control3() -> UInt64 { x64ReadControl3() & ~(UInt64(1) << 63) }
+
+/// Section 18.3: two address spaces mapping the same address to different
+/// frames are switched under PCIDs of the generation allocator; an edit
+/// that was not sent to this CPU makes its next switch drop the PCID; then
+/// more address spaces than the machine has PCIDs run, which starts a new
+/// generation. An emulated CPU may drop every translation on a CR3 load;
+/// run.sh also runs the probe on the host's CPU when it can, where a PCID
+/// that should have been dropped and was not reads the old frame.
+func pcidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
+  let contextCount = x64PCIDCapacity + 16
+  // Invariant: The direct map maps these frames of RAM, which nothing else
+  // uses, read-write at these addresses, each with room for what is put
+  // there: one CPU state, the bitmap words `bitmapWords` asks for (128), the
+  // allocator, two epochs, the record's 4096 words and the record, and
+  // `contextCount` identifier words (33 KiB). Each is initialized below
+  // before use.
+  guard
+    let processors = unsafe UnsafeMutablePointer<ContextIDProcessorState>(
+      bitPattern: UInt(directMapOffset + pcidProcessors)),
+    let bitmap = unsafe UnsafeMutablePointer<UInt64>(
+      bitPattern: UInt(directMapOffset + pcidBitmap)),
+    let allocator = unsafe UnsafeMutablePointer<ContextIDGenerations>(
+      bitPattern: UInt(directMapOffset + pcidAllocator)),
+    let epochs = unsafe UnsafeMutablePointer<X64TranslationEpoch>(
+      bitPattern: UInt(directMapOffset + pcidEpochs)),
+    let recordWords = unsafe UnsafeMutablePointer<UInt64>(
+      bitPattern: UInt(directMapOffset + pcidRecordStorage)),
+    let record = unsafe UnsafeMutablePointer<X64ProcessorPCIDs>(
+      bitPattern: UInt(directMapOffset + pcidRecord)),
+    let contexts = unsafe UnsafeMutablePointer<KernelContextID>(
+      bitPattern: UInt(directMapOffset + pcidContexts))
+  else { return 41 }
+  unsafe processors.initialize(to: ContextIDProcessorState())
+  unsafe epochs.initialize(to: X64TranslationEpoch())
+  unsafe (epochs + 1).initialize(to: X64TranslationEpoch())
+  var index = 0
+  while index < contextCount {
+    unsafe (contexts + index).initialize(to: KernelContextID())
+    index += 1
+  }
+  guard
+    let made = unsafe ContextIDGenerations(
+      bits: UnsafeMutableBufferPointer(
+        start: bitmap, count: ContextIDGenerations.bitmapWords(capacity: x64PCIDCapacity)),
+      processors: processors, processorCount: 1, capacity: x64PCIDCapacity,
+      firstIdentifier: x64FirstUserPCID),
+    let madeRecord = unsafe X64ProcessorPCIDs(
+      storage: UnsafeMutableBufferPointer(start: recordWords, count: X64ProcessorPCIDs.words))
+  else { return 42 }
+  unsafe allocator.initialize(to: made)
+  unsafe record.initialize(to: madeRecord)
+  let bits = physicalBits()
+
+  // A CPU without PCIDs (QEMU's emulated one before version 9) keeps
+  // CR4.PCIDE clear, and the switch changes nothing there.
+  let invpcid = features() & 4 != 0
+  guard features() & 2 != 0 else {
+    let live = x64ReadControl3()
+    // Invariant: As for the switches below; nothing is installed.
+    guard !x64EnablePCIDs(cpuid1ECX: 0), !x64PCIDsEnabled(),
+      unsafe !switchX64UserRoot(
+        rootPhysical: userTables, paBits: bits, context: contexts.pointee,
+        identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
+        processor: &record.pointee, invpcid: false),
+      x64ReadControl3() == live, unsafe contexts.pointee.assigned() == nil,
+      read(userVA) == markA
+    else { return 40 }
+    return 0
+  }
+  notePCIDs()
+
+  // Invariant (for every root switch below): the probe is the only CPU and
+  // runs with interrupts masked; both roots were finished by `probe_boot`
+  // with the kernel half the probe runs in and only this CPU edits them;
+  // each identifier word and epoch is used for one root only; `record` is
+  // this CPU's; `invpcid` is what CPUID reports.
+  // The switch changes nothing while CR4.PCIDE is clear.
+  let before = x64ReadControl3()
+  guard
+    unsafe !switchX64UserRoot(
+      rootPhysical: userTables, paBits: bits, context: contexts.pointee,
+      identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
+      processor: &record.pointee, invpcid: invpcid),
+    x64ReadControl3() == before, unsafe contexts.pointee.assigned() == nil, !x64PCIDsEnabled()
+  else { return 43 }
+  // PCIDs are refused on a CPU without them, and turned on with the live
+  // root continuing as PCID 0.
+  guard !x64EnablePCIDs(cpuid1ECX: 0), !x64PCIDsEnabled(),
+    x64EnablePCIDs(cpuid1ECX: 1 << 17), x64PCIDsEnabled(), x64ReadControl3() == before,
+    read(userVA) == markA
+  else { return 44 }
+  // A root address wider than the CPU's physical addresses is refused.
+  guard
+    unsafe !switchX64UserRoot(
+      rootPhysical: UInt64(1) << UInt64(bits), paBits: bits, context: contexts.pointee,
+      identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
+      processor: &record.pointee, invpcid: invpcid),
+    x64ReadControl3() == before
+  else { return 45 }
+
+  // Each address space gets its own PCID in CR3[11:0] and reads its own
+  // frame; going back to the first one reuses its PCID.
+  guard
+    unsafe switchX64UserRoot(
+      rootPhysical: userTables, paBits: bits, context: contexts.pointee,
+      identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
+      processor: &record.pointee, invpcid: invpcid),
+    let firstID = unsafe contexts.pointee.assigned(), firstID.generation == 1,
+    firstID.identifier != 0, control3() == userTables | UInt64(firstID.identifier),
+    read(userVA) == markA
+  else { return 46 }
+  guard
+    unsafe switchX64UserRoot(
+      rootPhysical: secondUserTables, paBits: bits, context: (contexts + 1).pointee,
+      identifiers: allocator.pointee, cpu: 0, epoch: (epochs + 1).pointee,
+      processor: &record.pointee, invpcid: invpcid),
+    let secondID = unsafe (contexts + 1).pointee.assigned(), secondID.generation == 1,
+    secondID.identifier != 0, secondID.identifier != firstID.identifier,
+    control3() == secondUserTables | UInt64(secondID.identifier), read(userVA) == markB
+  else { return 47 }
+  // This CPU has seen both address spaces at their current epochs.
+  guard unsafe record.pointee.lastSeen(identifier: firstID.identifier) == epochs.pointee.current(),
+    unsafe record.pointee.lastSeen(identifier: secondID.identifier)
+      == (epochs + 1).pointee.current()
+  else { return 48 }
+
+  // The first address space is edited while this CPU runs the second one:
+  // the entry is stored through the direct map and the epoch advanced; no
+  // invalidation is sent here. The address reads the new frame once the
+  // first address space is switched back in, and the record has moved on.
+  let entry = directMapOffset + userTables + 3 * 4096
+  let moved = x64UserPage(frameB, paBits: bits, write: true, execute: false)
+  let original = x64UserPage(frameA, paBits: bits, write: true, execute: false)
+  guard tryWrite(entry, moved) == 1 else { return 49 }
+  let edited = unsafe epochs.pointee.advance()
+  guard unsafe record.pointee.lastSeen(identifier: firstID.identifier) != edited,
+    unsafe switchX64UserRoot(
+      rootPhysical: userTables, paBits: bits, context: contexts.pointee,
+      identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
+      processor: &record.pointee, invpcid: invpcid),
+    control3() == userTables | UInt64(firstID.identifier), read(userVA) == markB,
+    unsafe record.pointee.lastSeen(identifier: firstID.identifier) == edited,
+    unsafe allocator.pointee.currentGeneration() == 1
+  else { return 50 }
+  // The edit is undone while the address space is installed: the CPU
+  // invalidates the page itself and acknowledges the new epoch, so its next
+  // switch to the address space keeps the PCID.
+  guard tryWrite(entry, 0) == 1, x64InvalidatePage(userVA, la57: false),
+    tryWrite(entry, original) == 1
+  else { return 51 }
+  let restored = unsafe epochs.pointee.advance()
+  unsafe record.pointee.acknowledge(
+    identifier: firstID.identifier, generation: firstID.generation, epoch: restored)
+  guard read(userVA) == markA,
+    unsafe record.pointee.lastSeen(identifier: firstID.identifier) == restored
+  else { return 52 }
+
+  // Dropping every PCID's translations by either means leaves the kernel
+  // half and the user page readable.
+  if invpcid { x64InvalidateLocalContexts(invpcid: true) }
+  guard read(userVA) == markA, x64ReadControl4() & (1 << 7) != 0 else { return 53 }
+  let control = x64ReadControl4()
+  x64InvalidateLocalContexts(invpcid: false)
+  guard read(userVA) == markA, x64ReadControl4() == control else { return 54 }
+
+  // More address spaces than PCIDs: every other identifier word is run once
+  // on this CPU, which exhausts the generation exactly once.
+  index = 2
+  while index < contextCount {
+    _ = unsafe allocator.pointee.assign((contexts + index).pointee, cpu: 0, pause: {})
+    index += 1
+  }
+  guard unsafe allocator.pointee.currentGeneration() == 2,
+    let last = unsafe (contexts + (contextCount - 1)).pointee.assigned(), last.generation == 2
+  else { return 55 }
+
+  // Both address spaces hold PCIDs of the old generation; each is given a
+  // new one, distinct from the other's, and reads its own frame. The record
+  // follows the generation.
+  guard
+    unsafe switchX64UserRoot(
+      rootPhysical: secondUserTables, paBits: bits, context: (contexts + 1).pointee,
+      identifiers: allocator.pointee, cpu: 0, epoch: (epochs + 1).pointee,
+      processor: &record.pointee, invpcid: invpcid),
+    let secondNew = unsafe (contexts + 1).pointee.assigned(), secondNew.generation == 2,
+    control3() == secondUserTables | UInt64(secondNew.identifier), read(userVA) == markB,
+    unsafe record.pointee.generation == 2
+  else { return 56 }
+  guard
+    unsafe switchX64UserRoot(
+      rootPhysical: userTables, paBits: bits, context: contexts.pointee,
+      identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
+      processor: &record.pointee, invpcid: invpcid),
+    let firstNew = unsafe contexts.pointee.assigned(), firstNew.generation == 2,
+    firstNew.identifier != secondNew.identifier, firstNew.identifier != 0,
+    secondNew.identifier != 0, control3() == userTables | UInt64(firstNew.identifier),
+    read(userVA) == markA
+  else { return 57 }
   return 0
 }

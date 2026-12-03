@@ -16,6 +16,10 @@
 #
 # The machine runs, across any restarts tarboot asks for, until the kernel
 # powers it off, tarboot stops, or <seconds> pass. Prints the serial console.
+# With TARBOOT_INSPECT set, the machine instead runs for TARBOOT_SETTLE
+# seconds (default 5) after tarboot hands over to the kernel, then
+# `$TARBOOT_INSPECT <QEMU monitor socket>` examines it before it is stopped,
+# and run.sh exits with that command's status.
 # Needs qemu-system-aarch64 (8.2 or later; QEMU names another binary), swtpm
 # and python3 on PATH, and the Embedded Swift toolchain build.sh uses.
 # TARBOOT_PREBUILT=1 uses the payload already built in <work directory>/build
@@ -82,6 +86,11 @@ $chain tree "$work/virt.dtb" "$work/soc.dtb" \
 serve_tpm
 rm -f "$work/console" && : > "$work/console"
 # shellcheck disable=SC2086
+[ -z "${TARBOOT_INSPECT:-}" ] || {
+  rm -f "$work/monitor"
+  machine="$machine -monitor unix:$work/monitor,server=on,wait=off"
+}
+# shellcheck disable=SC2086
 "$qemu" $machine -serial file:"$work/console" \
   -kernel "$work/build/tarboot.img" -dtb "$work/soc.dtb" $loads \
   -device loader,file="$work/root.der",addr=$root_base,force-raw=on \
@@ -89,9 +98,17 @@ rm -f "$work/console" && : > "$work/console"
   >"$work/qemu.log" 2>&1 &
 machine_pid=$!
 # The kernel powers the machine off; a stopped tarboot leaves it idle.
-waited=0
+waited=0 status=0
+[ -z "${TARBOOT_INSPECT:-}" ] || status=1  # until the kernel is inspected
 while kill -0 $machine_pid 2>/dev/null && [ $waited -lt "$seconds" ] &&
   ! grep -q '^tarboot: stopped' "$work/console"; do
+  if [ -n "${TARBOOT_INSPECT:-}" ] && grep -q '^tarboot: kernel measured and installed' "$work/console"
+  then
+    sleep "${TARBOOT_SETTLE:-5}"
+    status=0
+    $TARBOOT_INSPECT "$work/monitor" >&2 || status=$?
+    break
+  fi
   sleep 1
   waited=$((waited + 1))
 done
@@ -100,3 +117,4 @@ wait $machine_pid 2>/dev/null || true
 # Let swtpm store its state before anything reads it offline.
 while kill -0 "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null; do sleep 0.1; done
 cat "$work/console"
+exit $status

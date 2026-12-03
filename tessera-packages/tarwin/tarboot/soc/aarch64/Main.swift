@@ -29,9 +29,9 @@ func secondaryProbeEntry() -> UInt64
 /// The train this tarboot build belongs to (Tarwin 26.11.1).
 let payloadTrain = (year: UInt8(26), month: UInt8(11), week: UInt8(1))
 
-/// Kernel half of the aarch64 address space; section 7.6 draws the kernel's
-/// virtual base inside it.
-let kernelVirtualRegion: Range<UInt64> = 0xffff_8000_0000_0000..<0xffff_c000_0000_0000
+/// The positions section 7.6 draws the kernel's virtual base from: those of
+/// a Tarwin kernel for this architecture.
+let kernelPositions = KernelPositions(machine: ElfMachine.aarch64).unsafelyUnwrapped
 
 /// Zeroed working memory inside the payload image. Nothing is ever freed:
 /// the payload runs once and the kernel reclaims the whole image.
@@ -357,7 +357,7 @@ public func payloadMain(
     bootInformation: SoCMemorySpan(
       base: UInt64(UInt(bitPattern: bootInformation.baseAddress)), length: 16384),
     pageSize: 4096,
-    virtualRegion: kernelVirtualRegion)
+    positions: kernelPositions)
   // The boot driver this platform needs is the one for the storage the
   // chain read the boot set from.
   let nvmeName: StaticString = "drivers/nvme"

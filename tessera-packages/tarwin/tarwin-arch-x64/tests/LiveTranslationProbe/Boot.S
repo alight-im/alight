@@ -158,8 +158,9 @@ address_of probe_high_entry_address, probe_high_entry
 address_of probe_trampoline_address, tarwin_x64_enter_translation
 
 /* uint64_t probe_features(void): bit 0 is 1 GiB pages
- * (CPUID.80000001H:EDX bit 26); bits 8-15 are the physical address width
- * (CPUID.80000008H:EAX bits 7:0). */
+ * (CPUID.80000001H:EDX bit 26), bit 1 PCIDs (CPUID.01H:ECX bit 17), bit 2
+ * INVPCID (CPUID.(07H,0):EBX bit 10); bits 8-15 are the physical address
+ * width (CPUID.80000008H:EAX bits 7:0). */
 .balign 16
 .globl probe_features
 probe_features:
@@ -170,6 +171,17 @@ probe_features:
     shr $26, %edx
     and $1, %edx
     mov %edx, %esi
+    mov $1, %eax
+    cpuid
+    shr $16, %ecx
+    and $2, %ecx
+    or %ecx, %esi
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    shr $8, %ebx
+    and $4, %ebx
+    or %ebx, %esi
     mov $0x80000008, %eax
     cpuid
     movzbl %al, %eax
@@ -177,6 +189,14 @@ probe_features:
     or %esi, %eax
     pop %rbx
     ret
+
+/* void probe_note_pcids(void): say on COM1 that the PCID switches run. */
+.balign 16
+.globl probe_note_pcids
+probe_note_pcids:
+    endbr64
+    lea pcid_message(%rip), %rdi
+    jmp probe_write
 
 /* Accesses that may fault.  Each returns 1 when the access completed and 0
  * when it raised an exception; the handler resumes at the recovery address
@@ -281,6 +301,7 @@ probe_unexpected:
 
 .section .rodata,"a",@progbits
 pass_message: .asciz "X64-LIVE-TRANSLATION\n"
+pcid_message: .asciz "X64-PCID-SWITCHES\n"
 trap_message: .asciz "FAIL unexpected exception\n"
 .balign 8
 boot_gdt:

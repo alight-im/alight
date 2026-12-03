@@ -127,17 +127,24 @@ public struct JetsamEvent: Equatable, Sendable {
   }
 }
 
-/// Bounded caller-owned jetsam evidence. Serials are monotonic and never
-/// rewritten when the table fills; failure to record is explicit rather than
-/// destroying older evidence.
+/// Bounded caller-owned jetsam evidence. Serials are monotonic. An event
+/// stays readable until its reader acknowledges it; when every slot holds an
+/// unacknowledged event, recording fails explicitly rather than destroying
+/// older evidence (MM-190).
 public struct JetsamEventLedger: ~Copyable {
   private let entries: UnsafeMutableBufferPointer<JetsamEvent>
   private var used = 0
   private var nextSerial: UInt64 = 1
+  /// Every serial up to and including this one has been released.
+  private var acknowledged: UInt64 = 0
 
   public init(entries: UnsafeMutableBufferPointer<JetsamEvent>) {
     for i in entries.indices { entries[i] = JetsamEvent() }
     self.entries = entries
+  }
+
+  private func slot(_ serial: UInt64) -> Int {
+    Int((serial - 1) % UInt64(entries.count))
   }
 
   public mutating func record(
@@ -146,11 +153,12 @@ public struct JetsamEventLedger: ~Copyable {
     guard koid != 0, band < 6, used < entries.count, nextSerial != 0
     else { return nil }
     let serial = nextSerial
-    entries[used].serial = serial
-    entries[used].koid = koid
-    entries[used].band = band
-    entries[used].bytes = bytes
-    entries[used].reason = reason
+    let index = slot(serial)
+    entries[index].serial = serial
+    entries[index].koid = koid
+    entries[index].band = band
+    entries[index].bytes = bytes
+    entries[index].reason = reason
     used += 1
     nextSerial = serial == .max ? 0 : serial + 1
     return serial
@@ -165,14 +173,34 @@ public struct JetsamEventLedger: ~Copyable {
   }
 
   public borrowing func event(_ serial: UInt64) -> JetsamEvent? {
-    // Serials are append-only and contiguous from one. The ledger never
-    // rewrites entries, so lookup is direct evidence rather than a scan
-    // through accumulated jetsam history.
-    guard serial != 0, serial <= UInt64(used) else { return nil }
-    let entry = entries[Int(serial - 1)]
+    // Retained serials are contiguous, so the slot follows from the serial:
+    // lookup is direct rather than a scan through jetsam history.
+    guard serial > acknowledged, serial - acknowledged <= UInt64(used) else { return nil }
+    let entry = entries[slot(serial)]
     return entry.serial == serial ? entry : nil
   }
 
+  /// The reader of jetsam events (the crash reporter, §28) has taken every
+  /// event up to and including `serial`; their slots can hold new events.
+  /// Returns the number of events released. A serial beyond the newest
+  /// event releases what exists and no more.
+  @discardableResult
+  public mutating func acknowledge(through serial: UInt64) -> Int {
+    let newest = acknowledged + UInt64(used)
+    let through = serial < newest ? serial : newest
+    guard through > acknowledged else { return 0 }
+    let released = Int(through - acknowledged)
+    used -= released
+    acknowledged = through
+    return released
+  }
+
+  /// The oldest event not yet acknowledged, where the reader resumes.
+  public borrowing func oldestSerial() -> UInt64? {
+    used > 0 ? acknowledged + 1 : nil
+  }
+
+  /// Events recorded and not yet acknowledged.
   public borrowing func count() -> Int { used }
 }
 

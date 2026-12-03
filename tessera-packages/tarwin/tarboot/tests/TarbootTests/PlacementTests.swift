@@ -7,12 +7,12 @@ import Testing
   let start: UInt64 = 0xffff_8000_0000_0000
   let end = start + (slots - 1) * align + 4096
   for word: UInt64 in [0, 1, slots - 1, slots, .max] {
-    #expect(virtualBase(region: start..<end, bytes: 4096, alignment: align, word: word) == start + word % slots * align)
+    #expect(chooseKernelVirtualBase(region: start..<end, bytes: 4096, alignment: align, word: word) == start + word % slots * align)
   }
-  #expect(virtualBase(region: start..<(end-1), bytes: 4096, alignment: align, word: 0) == nil)
-  #expect(virtualBase(region: start..<end, bytes: .max, alignment: align, word: 0) == nil)
-  #expect(virtualBase(region: (start+1)..<end, bytes: 4096, alignment: align, word: 0) == nil)
-  #expect(virtualBase(region: 0..<end, bytes: 4096, alignment: align, word: 0) == nil)
+  #expect(chooseKernelVirtualBase(region: start..<(end-1), bytes: 4096, alignment: align, word: 0) == nil)
+  #expect(chooseKernelVirtualBase(region: start..<end, bytes: .max, alignment: align, word: 0) == nil)
+  #expect(chooseKernelVirtualBase(region: (start+1)..<end, bytes: 4096, alignment: align, word: 0) == nil)
+  #expect(chooseKernelVirtualBase(region: 0..<end, bytes: 4096, alignment: align, word: 0) == nil)
 }
 
 @Test func weightedPhysicalSlotsExcludeReservedAndWrappingExtents() {

@@ -52,7 +52,10 @@ scheduler, so a contended `OwnerLock` really sleeps and is really woken.
 `ChannelKernelTests` sends wire-format messages and handles through the
 kernel's channel pair and its write, read and peek handlers
 (`TarwinChannelCalls`), and reads the kernel-built startup message from a
-bootstrap channel.
+bootstrap channel. `MemoryKernelTests` creates, reads, writes, slices,
+resizes, locks, maps, protects, queries, reserves and unmaps memory through
+the memory manager's object space, address space and call handlers
+(`TarwinMM`).
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 

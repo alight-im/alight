@@ -78,48 +78,86 @@ final class UdpOffloadTests: XCTestCase {
     XCTAssertNotEqual(packets[0][26...27], packets[1][26...27])
   }
 
+  /// One train over `room` bytes of test-owned storage.
+  private func withTrain(room: Int, _ body: (inout UdpGroTrain, inout PacketWriter) -> Void) {
+    var storage = [UInt8](repeating: 0, count: room)
+    storage.withUnsafeMutableBytes {
+      var writer = PacketWriter($0)
+      var train = UdpGroTrain()
+      body(&train, &writer)
+    }
+  }
+  private func push(
+    _ train: inout UdpGroTrain, _ writer: inout PacketWriter, segmentSize: Int, _ bytes: [UInt8]
+  ) -> Bool {
+    bytes.withUnsafeBytes { train.push(segmentSize: segmentSize, bytes: PacketBytes($0), to: &writer) }
+  }
+
   func testGroTrainAbsorbsFullSegmentsAndTerminatesOnShort() {
-    var train = UdpGroTrain()
-    XCTAssertTrue(train.push(segmentSize: 1400, bytes: payload(1400)))
-    XCTAssertTrue(train.push(segmentSize: 1400, bytes: payload(1400)))
-    XCTAssertTrue(train.push(segmentSize: 1400, bytes: payload(300)))
-    XCTAssertTrue(train.terminated)
-    XCTAssertEqual(train.datagrams, 3)
-    XCTAssertEqual(train.payload.count, 3100)
-    XCTAssertEqual(train.lastDatagramBytes, 300)
-    // Nothing more enters a terminated train.
-    XCTAssertFalse(train.push(segmentSize: 1400, bytes: payload(1400)))
-    let flushed = train.flush()
-    XCTAssertEqual(flushed.datagrams, 3)
-    XCTAssertEqual(flushed.segmentSize, 1400)
-    XCTAssertEqual(flushed.payload.count, 3100)
-    XCTAssertEqual(train.datagrams, 0)
-    XCTAssertFalse(train.terminated)
+    withTrain(room: 4096) { train, writer in
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, payload(1400)))
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, payload(1400)))
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, payload(300)))
+      XCTAssertTrue(train.terminated)
+      XCTAssertTrue(train.consistent)
+      XCTAssertEqual(train.datagrams, 3)
+      XCTAssertEqual(writer.count, 3100)
+      XCTAssertEqual(train.lastDatagramBytes, 300)
+      // Nothing more enters a terminated train.
+      XCTAssertFalse(push(&train, &writer, segmentSize: 1400, payload(1400)))
+      let flushed = train.flush()
+      XCTAssertEqual(flushed.datagrams, 3)
+      XCTAssertEqual(flushed.segmentSize, 1400)
+      XCTAssertEqual(flushed.payloadBytes, 3100)
+      XCTAssertEqual(train.datagrams, 0)
+      XCTAssertFalse(train.terminated)
+    }
   }
 
   func testGroTrainRejectsInconsistentSegmentSize() {
-    var train = UdpGroTrain()
-    XCTAssertTrue(train.push(segmentSize: 1400, bytes: payload(1400)))
-    XCTAssertFalse(train.push(segmentSize: 1200, bytes: payload(1200)))
-    XCTAssertFalse(train.push(segmentSize: 1400, bytes: payload(1401)))
-    XCTAssertFalse(train.push(segmentSize: 0, bytes: payload(1)))
-    XCTAssertFalse(train.push(segmentSize: 1400, bytes: []))
-    XCTAssertEqual(train.datagrams, 1)
+    withTrain(room: 4096) { train, writer in
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, payload(1400)))
+      XCTAssertFalse(push(&train, &writer, segmentSize: 1200, payload(1200)))
+      XCTAssertFalse(push(&train, &writer, segmentSize: 1400, payload(1401)))
+      XCTAssertFalse(push(&train, &writer, segmentSize: 0, payload(1)))
+      XCTAssertFalse(push(&train, &writer, segmentSize: 1400, []))
+      XCTAssertEqual(train.datagrams, 1)
+      XCTAssertEqual(writer.count, 1400)
+    }
+  }
+
+  func testGroTrainRefusesADatagramItsStorageCannotHold() {
+    withTrain(room: 2000) { train, writer in
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, payload(1400)))
+      // No room: the train and its storage are exactly as before.
+      XCTAssertFalse(push(&train, &writer, segmentSize: 1400, payload(1400)))
+      XCTAssertEqual(train.datagrams, 1)
+      XCTAssertEqual(writer.count, 1400)
+      XCTAssertFalse(train.terminated)
+      // A terminator that fits is still taken.
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, payload(600)))
+      XCTAssertEqual(train.flush().payloadBytes, 2000)
+    }
   }
 
   func testGroTrainRoundTripsThroughExpansion() {
     // Coalesced payload split with the train's segment size must reproduce
     // the original datagram boundaries exactly.
-    var train = UdpGroTrain()
     let first = payload(1400)
-    let second = payload(1400)
+    let second = payload(1400).reversed() as [UInt8]
     let third = payload(517)
-    XCTAssertTrue(train.push(segmentSize: 1400, bytes: first))
-    XCTAssertTrue(train.push(segmentSize: 1400, bytes: second))
-    XCTAssertTrue(train.push(segmentSize: 1400, bytes: third))
-    let merged = train.flush()
+    var mergedPayload: [UInt8] = []
+    var segmentSize = 0
+    withTrain(room: 4096) { train, writer in
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, first))
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, second))
+      XCTAssertTrue(push(&train, &writer, segmentSize: 1400, third))
+      let merged = train.flush()
+      segmentSize = merged.segmentSize
+      mergedPayload = (0..<merged.payloadBytes).map { writer.written[$0] }
+    }
     guard case .packets(let packets) = udpSegmentedOutput(
-      v4, merged.payload, segmentSize: merged.segmentSize)
+      v4, mergedPayload, segmentSize: segmentSize)
     else { return XCTFail() }
     XCTAssertEqual(packets.count, 3)
     var slices: [[UInt8]] = []
@@ -130,5 +168,34 @@ final class UdpOffloadTests: XCTestCase {
     XCTAssertEqual(slices[0], first)
     XCTAssertEqual(slices[1], second)
     XCTAssertEqual(slices[2], third)
+  }
+
+  func testOneSegmentIsRefusedWhereItDoesNotFitAndWritesNothing() {
+    let path = IpPath(
+      source: NetAddress([192, 0, 2, 1])!, destination: NetAddress([198, 51, 100, 2])!, hops: 64,
+      mtu: 1500, dscp: 0)
+    let data = payload(1000)
+    XCTAssertEqual(udpSegmentCount(path, payloadBytes: data.count, segmentSize: 400), 3)
+    var room = [UInt8](repeating: 0xee, count: 28 + 399)
+    let outcomes: [PacketWrite] = room.withUnsafeMutableBytes { raw in
+      data.withUnsafeBytes { bytes in
+        var writer = PacketWriter(raw)
+        return [
+          // A full segment has no room; the short last one has.
+          writeUdpSegment(
+            path, sourcePort: 1, destinationPort: 2, payload: PacketBytes(bytes),
+            segmentSize: 400, index: 0, to: &writer),
+          writeUdpSegment(
+            path, sourcePort: 1, destinationPort: 2, payload: PacketBytes(bytes),
+            segmentSize: 400, index: 3, to: &writer),
+          writeUdpSegment(
+            path, sourcePort: 1, destinationPort: 2, payload: PacketBytes(bytes),
+            segmentSize: 400, index: 2, to: &writer),
+        ]
+      }
+    }
+    XCTAssertEqual(outcomes, [.noRoom, .invalid, .written])
+    guard case .accepted(let d) = decodeUdp(Array(room[..<228])) else { return XCTFail() }
+    XCTAssertEqual(Array(room[d.payload..<d.payload + d.length]), Array(data[800...]))
   }
 }
