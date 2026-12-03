@@ -45,6 +45,14 @@ let package = Package(
     .executableTarget(
       name: "tarwin-changes-check",
       dependencies: ["TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot")]),
+    // Hosted: the signed train the soft-reboot probe reboots into.
+    .executableTarget(
+      name: "tarwin-probe-train",
+      dependencies: [
+        "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning",
+        .product(name: "TarbootSet", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+      ]),
     .testTarget(
       name: "TarwinUpdateTests",
       dependencies: [
