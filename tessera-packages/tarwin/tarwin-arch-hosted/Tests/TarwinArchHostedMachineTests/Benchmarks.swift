@@ -1687,4 +1687,111 @@ final class HostedMachineBenchmarks: XCTestCase {
     }
     assertFlat("preempt+schedule+poll", small: try measure(cpus: 1), large: try measure(cpus: HostedMachine.maximumCPUCount))
   }
+
+  /// A configuration access, a device register access and a message cost
+  /// the same in a hierarchy of one card and in one of well over a
+  /// thousand functions behind switches, and so does pulling a card out
+  /// and putting one in.
+  func testPCIExpressAccessesDoNotGrowWithTheHierarchy() throws {
+    func measure(rootPorts: Int, switchPorts: Int, functions: Int) throws -> [Double] {
+      let kernel = try PCIKernel(lastBus: 255)
+      let machine = kernel.machine
+      let bridge = kernel.bridge
+      let perRoot = max(switchPorts, 1)
+      var roots: [HostedPCIFunction] = []
+      var slots: [HostedPCIFunction] = []
+      var cards: [[HostedPCIFunction]] = []
+      for root in 0..<rootPorts {
+        let port = try XCTUnwrap(bridge.addRootPort(device: UInt8(root)))
+        roots.append(port)
+        let down =
+          switchPorts == 0
+          ? [port] : try XCTUnwrap(bridge.insertSwitch(below: port, downstreamPorts: switchPorts))
+        for slot in down {
+          slots.append(slot)
+          cards.append(
+            try (0..<functions).map {
+              try XCTUnwrap(
+                bridge.insert(pciCard(PCICard(), table: 8), below: slot, function: UInt8($0)))
+            })
+        }
+      }
+      kernel.settle()
+      let endpoint = try XCTUnwrap(cards.last?.last)
+      let vector = try XCTUnwrap(
+        machine.allocateMessageVectors(slot: try XCTUnwrap(endpoint.messageSlot), count: 1, target: 0)
+      )[0]
+      machine.setInterruptHandler { interrupt in
+        if case .line(let line) = interrupt.source {
+          _ = machine.completeLine(line, sequence: interrupt.sequence)
+        }
+      }
+      return try XCTUnwrap(
+        machine.run(cpu: 0) { () -> [Double] in
+          machine.restoreInterrupts(0)
+          XCTAssertEqual(
+            kernel.enumerate().count,
+            rootPorts * (switchPorts == 0 ? 1 : 2 + switchPorts) + slots.count * functions)
+          // A megabyte for each slot; every port passes what is below it.
+          let megabyte: UInt64 = 1 << 20
+          for (index, port) in roots.enumerated() {
+            let base = 0x8000_0000 + UInt64(index * perRoot) * megabyte
+            kernel.open(port.address!, base: base, megabytes: UInt64(perRoot))
+            if switchPorts != 0 {
+              let below = slots[index * perRoot].address!
+              kernel.open(
+                HostedPCIAddress(bus: below.bus - 1, device: 0, function: 0), base: base,
+                megabytes: UInt64(perRoot))
+            }
+          }
+          for (index, slot) in slots.enumerated() {
+            let base = 0x8000_0000 + UInt64(index) * megabyte
+            if switchPorts != 0 { kernel.open(slot.address!, base: base, megabytes: 1) }
+            for (function, card) in cards[index].enumerated() {
+              let registers = base + UInt64(function) * 0x4000
+              kernel.write(card.address!, 0x10, UInt32(registers))
+              kernel.write(card.address!, 0x14, UInt32(registers + 0x2000))
+              kernel.write(card.address!, 0x04, 0x06, width: 2)
+            }
+          }
+          let address = endpoint.address!
+          let registers = UInt64(kernel.read(address, 0x10))
+          kernel.store(registers + 0x2000, HostedPCIHostBridge.messageAddress, width: 8)
+          kernel.store(registers + 0x2008, UInt64(vector))
+          kernel.store(registers + 0x200C, 0)
+          kernel.write(address, 0x72, 0x8000, width: 2)
+          kernel.store(registers + 0x40, 41)
+          XCTAssertEqual(kernel.load(registers + 0x40), 41)
+          XCTAssertEqual(endpoint.signalMessage(0), .sent)
+
+          var sum: UInt64 = 0
+          let configuration = nanosPerOperation(50_000) {
+            sum &+= UInt64(kernel.read(address, 0))
+          }
+          let memory = nanosPerOperation(50_000) { sum &+= kernel.load(registers + 0x40) }
+          let message = nanosPerOperation(50_000) {
+            endpoint.signalMessage(0)
+            machine.pollInterrupts()
+          }
+          let unclaimed = nanosPerOperation(50_000) { sum &+= kernel.load(0xBFFF_0000) }
+          // A card out of the first slot and a new one in: the slot is
+          // the first so that everything after it stays where it is.
+          let slot = slots[0]
+          let description = pciCard(PCICard(), table: 8)
+          let hotPlug = nanosPerOperation(2_000) {
+            bridge.remove(below: slot)
+            _ = bridge.insert(description, below: slot)
+          }
+          XCTAssertNotEqual(sum, 0)
+          return [configuration, memory, message, unclaimed, hotPlug]
+        })
+    }
+    let small = try measure(rootPorts: 1, switchPorts: 0, functions: 1)
+    let large = try measure(rootPorts: 7, switchPorts: 32, functions: 8)
+    assertFlat("PCI configuration read", small: small[0], large: large[0])
+    assertFlat("PCI device register read", small: small[1], large: large[1])
+    assertFlat("PCI message signalled and delivered", small: small[2], large: large[2])
+    assertFlat("PCI read nothing claims", small: small[3], large: large[3])
+    assertFlat("PCI card removed and inserted", small: small[4], large: large[4])
+  }
 }
