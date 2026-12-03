@@ -206,6 +206,14 @@ the code it would run on hardware in its host tests:
   Translations stay cached by PASID after an unmap or `unbind` until
   `invalidateShared` and then `invalidateDeviceShared` drop them;
   `staleSharedTranslationCount` says whether any is left.
+- Peer-to-peer DMA (section 19.4): `addAperture` is a device's memory
+  aperture at a bus address, `mapAperture` maps pages of it into another
+  device's domain, and `removeAperture` is the device no longer decoding
+  it, after which every transfer to it is refused. `connect` puts
+  devices below a switch: one that does not redirect delivers a request
+  for a peer's aperture to the peer without the unit seeing it, whatever
+  the domains map, and `reachesDirectly` is that fact for the kernel to
+  read before it treats two devices as isolated.
 - Memory tagging (sections 13.11 and 14.3): a `HostedTaggedMemory` is
   host pages with a four-bit allocation tag for every 16 bytes, which the
   kernel manages by offset (`setTags`, `tag(at:)`, `pointer(at:)`) and

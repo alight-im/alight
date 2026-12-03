@@ -1189,3 +1189,136 @@ public struct NeighborTable {
     return core.confirmReachability(ip, now: now)
   }
 }
+
+/// `RssLanes` owning its storage and the staged frames' bytes, over array
+/// frames. The staging area doubles when it fills, so staging is bounded
+/// only by what the callers bound. Copies name the same staging.
+public struct RssIngress {
+  public struct Frame: Equatable, Sendable {
+    public let bytes: [UInt8]
+    /// Hardware queue that delivered the frame.
+    public let arrivalQueue: Int
+    /// Logical input lane selected for processing.
+    public let steeringQueue: Int
+    /// Driver receive-offload report, carried verbatim from the ring
+    /// completion. Zero is an ordinary frame.
+    public let offloads: UInt32
+    public let segmentSize: UInt32
+    /// Tunnel endpoint whose decapsulated write supplied the frame, nil for
+    /// driver/loopback input. The worker uses this only to release the
+    /// endpoint's bounded input-memory reservation when the frame leaves
+    /// staging; steering and wire validation remain identical.
+    public let tunnel: UInt64?
+  }
+
+  private final class Storage {
+    var words: UnsafeMutableBufferPointer<UInt64>
+    var lanes: RssLanes
+    /// Bytes of each staged frame, by the name staging gave it.
+    var bytes: [[UInt8]]
+    init(words: UnsafeMutableBufferPointer<UInt64>, lanes: RssLanes) {
+      self.words = words
+      self.lanes = lanes
+      bytes = Array(repeating: [], count: lanes.capacity)
+    }
+    deinit { words.deallocate() }
+  }
+
+  public let key: RssKey?
+  public let queueCount: Int
+  /// Hash-slot indirection entries. Nil means the queue count itself is a
+  /// power of two and the masked hash is already the queue number.
+  public let indirection: [Int]?
+  private let storage: Storage
+
+  private static func lanes(
+    key: RssKey?, queueCount: Int, indirection: [Int]?, capacity: Int
+  ) -> (UnsafeMutableBufferPointer<UInt64>, RssLanes)? {
+    guard
+      let count = RssLanes.storageWords(
+        capacity: capacity, queueCount: queueCount, indirectionCount: indirection?.count ?? 0)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    let formatted: RssLanes?
+    if let indirection {
+      formatted = indirection.withUnsafeBufferPointer {
+        RssLanes(
+          formatting: words, key: key, queueCount: queueCount, indirection: $0,
+          capacity: capacity)
+      }
+    } else {
+      formatted = RssLanes(formatting: words, key: key, queueCount: queueCount, capacity: capacity)
+    }
+    guard let formatted else {
+      words.deallocate()
+      return nil
+    }
+    return (words, formatted)
+  }
+
+  public init?(key: RssKey? = nil, queueCount: Int, indirection: [Int]? = nil) {
+    guard
+      let (words, lanes) = Self.lanes(
+        key: key, queueCount: queueCount, indirection: indirection, capacity: 64)
+    else { return nil }
+    self.key = key
+    self.queueCount = queueCount
+    self.indirection = indirection
+    storage = Storage(words: words, lanes: lanes)
+  }
+
+  public func steeringQueue(for packet: [UInt8], arrivalQueue: Int) -> Int? {
+    packet.withPacketBytes { storage.lanes.steeringQueue(for: $0, arrivalQueue: arrivalQueue) }
+  }
+
+  /// Stage one frame. False means the driver reported a queue outside the
+  /// registered interface shape; ownership of the frame remains with the
+  /// caller rather than silently entering the wrong lane.
+  @discardableResult
+  public mutating func enqueue(
+    _ bytes: [UInt8], arrivalQueue: Int, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
+    tunnel: UInt64? = nil
+  ) -> Bool {
+    while true {
+      let staging = bytes.withPacketBytes {
+        storage.lanes.enqueue(
+          $0, arrivalQueue: arrivalQueue, offloads: offloads, segmentSize: segmentSize,
+          tunnel: tunnel)
+      }
+      switch staging {
+      case .staged(let name):
+        storage.bytes[name] = bytes
+        return true
+      case .unknownQueue:
+        return false
+      case .full:
+        let capacity = storage.lanes.capacity
+        guard
+          let (words, larger) = Self.lanes(
+            key: key, queueCount: queueCount, indirection: indirection, capacity: capacity * 2)
+        else { return false }
+        guard storage.lanes.move(into: larger) else {
+          words.deallocate()
+          return false
+        }
+        storage.words.deallocate()
+        storage.words = words
+        storage.lanes = larger
+        storage.bytes.append(contentsOf: Array(repeating: [], count: capacity))
+      }
+    }
+  }
+
+  public var pending: Int { storage.lanes.pending }
+
+  /// Take one frame in persistent round-robin lane order; each lane is
+  /// first in, first out.
+  public mutating func dequeue() -> Frame? {
+    guard let staged = storage.lanes.dequeue() else { return nil }
+    let bytes = storage.bytes[staged.name]
+    storage.bytes[staged.name] = []
+    return Frame(
+      bytes: bytes, arrivalQueue: staged.arrivalQueue, steeringQueue: staged.steeringQueue,
+      offloads: staged.offloads, segmentSize: staged.segmentSize, tunnel: staged.tunnel)
+  }
+}

@@ -1,44 +1,137 @@
 // The local APICs of one machine and the message routing between them
-// (decision HV-024). The bus owns one APIC per vCPU in arrays sized at
-// machine creation, so it is built only where the kernel heap exists; the
-// allocation-free probes under tests/StageTwoHarness leave this file out.
+// (decisions HV-024, HV-026). The bus is a view over storage its owner (the
+// machine object) supplies at creation and keeps until every vCPU has
+// stopped; the bus allocates nothing, so it builds in the kernel profile.
 
-/// The local APICs of one machine and the routing between them.
-public struct X64ApicBus: Sendable {
-  public private(set) var apics: [X64LocalApicRegisters]
-  /// CPUs that took INIT (or were never started) and run nothing until a
+/// One CPU's APIC with its startup state.
+public struct X64ApicSlot: Sendable {
+  public var apic: X64LocalApicRegisters
+  /// The CPU took INIT (or was never started) and runs nothing until a
   /// startup message arrives.
-  public private(set) var waitingForStartup: [Bool]
+  public var waitingForStartup: Bool
+}
+
+/// The local APICs of one machine and the routing between them. A copy
+/// names the same machine: the storage is the machine's, not the value's.
+public struct X64ApicBus: @unchecked Sendable {
+  private let slots: UnsafeMutablePointer<X64ApicSlot>
   /// CPU indices in identifier order, so a message to one identifier finds
   /// its CPU without visiting the others.
-  private let byIdentifier: [Int]
+  private let byIdentifier: UnsafeMutablePointer<UInt32>
+  public let count: Int
 
-  /// `identifiers[index]` is vCPU `index`'s APIC identifier; `running`
-  /// says which CPUs the machine starts itself (the boot set). The first
-  /// is the boot processor. Identifiers are distinct.
-  public init?(identifiers: [UInt32], running: [Bool]) {
-    guard !identifiers.isEmpty, identifiers.count == running.count else { return nil }
-    var made: [X64LocalApicRegisters] = []
-    made.reserveCapacity(identifiers.count)
-    for (index, identifier) in identifiers.enumerated() {
-      guard !identifiers[..<index].contains(identifier),
-        let apic = X64LocalApicRegisters(identifier: identifier, bootProcessor: index == 0)
-      else { return nil }
-      made.append(apic)
+  /// One CPU's state read in place.
+  public struct Apics {
+    fileprivate let slots: UnsafeMutablePointer<X64ApicSlot>
+    public let count: Int
+    public var indices: Range<Int> { 0..<count }
+    public subscript(cpu: Int) -> X64LocalApicRegisters {
+      unsafeAddress {
+        precondition(cpu >= 0 && cpu < count)
+        return UnsafePointer(slots + cpu).pointer(to: \.apic)!
+      }
     }
-    apics = made
-    waitingForStartup = running.map { !$0 }
-    byIdentifier = identifiers.indices.sorted { identifiers[$0] < identifiers[$1] }
+  }
+  public struct StartupWaits {
+    fileprivate let slots: UnsafeMutablePointer<X64ApicSlot>
+    public let count: Int
+    public subscript(cpu: Int) -> Bool {
+      precondition(cpu >= 0 && cpu < count)
+      return slots[cpu].waitingForStartup
+    }
+  }
+  public var apics: Apics { Apics(slots: slots, count: count) }
+  /// CPUs that took INIT (or were never started) and run nothing until a
+  /// startup message arrives.
+  public var waitingForStartup: StartupWaits { StartupWaits(slots: slots, count: count) }
+
+  /// The most CPUs one bus routes between (the §23.3 vCPU bound).
+  public static var cpuLimit: Int { 512 }
+  /// The alignment `storage` must have.
+  public static var storageAlignment: Int {
+    MemoryLayout<X64ApicSlot>.alignment
+  }
+  private static var orderOffset: Int { MemoryLayout<X64ApicSlot>.stride }
+  /// The bytes of storage a machine of `cpus` CPUs needs.
+  public static func storageBytes(cpus: Int) -> Int {
+    guard cpus > 0, cpus <= cpuLimit else { return 0 }
+    return cpus * (MemoryLayout<X64ApicSlot>.stride + MemoryLayout<UInt32>.stride)
+  }
+
+  /// `identifier(index)` is vCPU `index`'s APIC identifier; `running(index)`
+  /// says whether the machine starts that CPU itself (the boot set). The
+  /// first is the boot processor. Identifiers are distinct. `storage` is
+  /// at least `storageBytes(cpus:)` long, aligned to `storageAlignment`,
+  /// and stays the bus's alone for as long as any copy of it is used.
+  @unsafe public init?(
+    storage: UnsafeMutableRawBufferPointer, cpus: Int, identifier: (Int) -> UInt32,
+    running: (Int) -> Bool
+  ) {
+    let needed = Self.storageBytes(cpus: cpus)
+    guard needed != 0, let base = storage.baseAddress, storage.count >= needed,
+      Int(bitPattern: base) % Self.storageAlignment == 0
+    else { return nil }
+    let slots = base.bindMemory(to: X64ApicSlot.self, capacity: cpus)
+    let order = (base + cpus * MemoryLayout<X64ApicSlot>.stride).bindMemory(
+      to: UInt32.self, capacity: cpus)
+    var index = 0
+    while index < cpus {
+      guard
+        let apic = X64LocalApicRegisters(identifier: identifier(index), bootProcessor: index == 0)
+      else { return nil }
+      (slots + index).initialize(
+        to: X64ApicSlot(apic: apic, waitingForStartup: !running(index)))
+      order[index] = UInt32(index)
+      index += 1
+    }
+    // Heap sort of the CPU indices by identifier: in place, and no worse
+    // than n log n whatever order the machine numbers its CPUs in.
+    func key(_ position: Int) -> UInt32 { slots[Int(order[position])].apic.identifier }
+    func sift(_ start: Int, _ end: Int) {
+      var root = start
+      while true {
+        var child = 2 * root + 1
+        guard child < end else { return }
+        if child + 1 < end, key(child) < key(child + 1) { child += 1 }
+        guard key(root) < key(child) else { return }
+        let held = order[root]
+        order[root] = order[child]
+        order[child] = held
+        root = child
+      }
+    }
+    var start = cpus / 2
+    while start > 0 {
+      start -= 1
+      sift(start, cpus)
+    }
+    var end = cpus
+    while end > 1 {
+      end -= 1
+      let held = order[0]
+      order[0] = order[end]
+      order[end] = held
+      sift(0, end)
+    }
+    index = 1
+    while index < cpus {
+      guard key(index - 1) != key(index) else { return nil }
+      index += 1
+    }
+    self.slots = slots
+    byIdentifier = order
+    count = cpus
   }
 
   /// The CPU with APIC identifier `identifier`.
   public func cpu(identifier: UInt32) -> Int? {
     var low = 0
-    var high = byIdentifier.count
+    var high = count
     while low < high {
       let middle = (low + high) / 2
-      let found = apics[byIdentifier[middle]].identifier
-      if found == identifier { return byIdentifier[middle] }
+      let cpu = Int(byIdentifier[middle])
+      let found = slots[cpu].apic.identifier
+      if found == identifier { return cpu }
       if found < identifier { low = middle + 1 } else { high = middle }
     }
     return nil
@@ -49,7 +142,8 @@ public struct X64ApicBus: Sendable {
   public mutating func access<Result>(
     cpu: Int, _ body: (inout X64LocalApicRegisters) -> Result
   ) -> Result {
-    body(&apics[cpu])
+    precondition(cpu >= 0 && cpu < count)
+    return body(&slots[cpu].apic)
   }
 
   private func matches(_ message: X64Ipi, target: Int) -> Bool {
@@ -87,7 +181,10 @@ public struct X64ApicBus: Sendable {
       // One target: the addressed, enabled APIC with the lowest processor
       // priority, the lowest index among equals.
       var chosen: Int?
-      for cpu in apics.indices where addressed(cpu) && apics[cpu].softwareEnabled {
+      var cpu = 0
+      while cpu < count {
+        defer { cpu += 1 }
+        guard addressed(cpu), apics[cpu].softwareEnabled else { continue }
         if let best = chosen, apics[best].processorPriority <= apics[cpu].processorPriority {
           continue
         }
@@ -108,7 +205,10 @@ public struct X64ApicBus: Sendable {
         return
       }
       if message.logical && message.wide {
-        for member in 0..<UInt32(16) where message.destination >> member & 1 != 0 {
+        var member: UInt32 = 0
+        while member < 16 {
+          defer { member += 1 }
+          guard message.destination >> member & 1 != 0 else { continue }
           let identifier = (message.destination >> 16) << 4 | member
           if let cpu = cpu(identifier: identifier), addressed(cpu) {
             deliver(message, to: cpu, effect: effect)
@@ -117,28 +217,32 @@ public struct X64ApicBus: Sendable {
         return
       }
     }
-    for cpu in apics.indices where addressed(cpu) { deliver(message, to: cpu, effect: effect) }
+    var cpu = 0
+    while cpu < count {
+      if addressed(cpu) { deliver(message, to: cpu, effect: effect) }
+      cpu += 1
+    }
   }
 
   private mutating func deliver(_ message: X64Ipi, to cpu: Int, effect: (X64IpiEffect) -> Void) {
     switch message.kind {
     case .fixed, .lowestPriority:
-      if apics[cpu].accept(vector: message.vector, levelTriggered: message.levelTriggered) {
+      if slots[cpu].apic.accept(vector: message.vector, levelTriggered: message.levelTriggered) {
         effect(.interrupt(cpu: cpu))
       }
     case .nmi:
       // A CPU waiting for startup takes nothing but the startup message.
-      guard !waitingForStartup[cpu] else { return }
-      apics[cpu].acceptNmi()
+      guard !slots[cpu].waitingForStartup else { return }
+      slots[cpu].apic.acceptNmi()
       effect(.nmi(cpu: cpu))
     case .initialize:
-      apics[cpu].reset(powerOn: false)
-      waitingForStartup[cpu] = true
+      slots[cpu].apic.reset(powerOn: false)
+      slots[cpu].waitingForStartup = true
       effect(.initialized(cpu: cpu))
     case .startup:
       // Only a CPU that took INIT starts; a running one ignores it.
-      guard waitingForStartup[cpu] else { return }
-      waitingForStartup[cpu] = false
+      guard slots[cpu].waitingForStartup else { return }
+      slots[cpu].waitingForStartup = false
       effect(.started(cpu: cpu, vector: message.vector))
     case .smi:
       // No system-management mode is presented to the guest.

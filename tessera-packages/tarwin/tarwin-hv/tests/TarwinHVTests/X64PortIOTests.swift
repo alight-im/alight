@@ -75,17 +75,24 @@ private func portIO(
 }
 
 @Test func x64PortIODecodeCostDoesNotGrowWithRepeatCount() {
+  // A repeat count is reported, never walked: the largest count costs what
+  // the smallest does, up to scheduling noise.
   var checksum: UInt64 = 0
+  var elapsed: [Duration] = []
   for count in [UInt64(1), 4096, 0xffff_ffff] {
-    let start = ContinuousClock.now
-    for _ in 0..<500 {
-      let exit = x64PortIOExit(
-        qualification: 0x2f8 << 16 | 6 << 3 | 1,
-        rax: 0, rcx: count, memoryAddress: 0x2000)
-      if let exit { checksum &+= exit.address &+ UInt64(exit.portIO?.count ?? 0) }
+    var best = Duration.seconds(1)
+    for _ in 0..<5 {
+      let start = ContinuousClock.now
+      for _ in 0..<500 {
+        let exit = x64PortIOExit(
+          qualification: 0x2f8 << 16 | 6 << 3 | 1,
+          rax: 0, rcx: count, memoryAddress: 0x2000)
+        if let exit { checksum &+= exit.address &+ UInt64(exit.portIO?.count ?? 0) }
+      }
+      best = min(best, ContinuousClock.now - start)
     }
-    let elapsed = ContinuousClock.now - start
-    #expect(elapsed < .milliseconds(20))
+    elapsed.append(best)
   }
+  #expect(elapsed[2] <= max(elapsed[0] * 4, .milliseconds(5)))
   #expect(checksum != 0)
 }
