@@ -851,6 +851,13 @@ run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserFaultProbe/run.s
 # reports the probe's own NOT RUN boundary.
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
+# Supervisor protection keys are the x64 supervisor-memory isolation half
+# beside the user-copy and control-flow probes: one keyed supervisor leaf,
+# IA32_PKRS write/access-disable enforcement and the gated writer's exact
+# key-opening preservation all execute through the real exception-entry and
+# frame-return objects. A processor model without PKS reports the probe's
+# own bounded absence marker rather than failing.
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SupervisorProtectionKeysProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh" x86_64-unknown-none-elf
