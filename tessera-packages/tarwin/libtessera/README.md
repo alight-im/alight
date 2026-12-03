@@ -64,6 +64,13 @@ an entry (an address and a length, what `TarwinKernelCalls.EndpointIoCalls`
 admits at entry), while `TarwinNet.EndpointSyncCalls` reads 24 bytes an
 entry. The transfers pass unchanged once `TarwinNet` reads 16. (LT-023;
 `../docs/spec-audit.md` section 31).
+`PortKernelTests` creates plain and ring-backed ports in the kernel's port
+pool (`TarwinIPCKernel`), posts to them, waits and sleeps on them, and
+submits operations through the rings in a Memory object: completions of
+what a thread submitted and of what another posted are read from the ring
+without a kernel entry. The test owns the Memory object's pages and the one
+asynchronous call it submits, since no kernel composition carries the
+operation owners yet.
 `TaskKernelTests` creates, tightens, freezes, thaws and kills jobs,
 suspends, resumes and kills processes, and creates, starts, reclasses,
 kills and exits threads over the kernel's job tree, process and thread

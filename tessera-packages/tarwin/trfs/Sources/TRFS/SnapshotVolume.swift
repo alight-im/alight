@@ -103,6 +103,19 @@ public enum TrfsNodeKind: UInt8 {
   case symlink = 3
 }
 
+/// Sectors a file reserves outside every snapshot's contents, bound to the
+/// mount that looked them up.
+public struct TrfsExtent: Equatable {
+  public let first: UInt64
+  public let sectors: UInt64
+  let mount: UInt64
+}
+public enum TrfsExtentLookup: Equatable {
+  case absent
+  case damaged
+  case extent(TrfsExtent)
+}
+
 public enum TrfsRenameMode { case noReplace, replace, exchange }
 private enum TrfsParentLookup: Equatable {
   case absent
@@ -308,6 +321,10 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     case 4:  // truncate: older full pages at or above key are holes
       return object < r.block && nameBytes == 0 && page[113] == 0 && p.word(24) == 0
         && blob == .empty && p.word(16) <= (UInt64.max / 4096) + 1
+    case 5:  // reserved extent: key = first sector, value = sectors, all before this record
+      let first = p.word(16), count = p.word(24)
+      return object < r.block && nameBytes == 0 && page[113] == 0 && blob == .empty
+        && first >= 2 && count != 0 && first < r.block && count <= r.block - first
     default: return false
     }
   }
@@ -1444,6 +1461,111 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     for i in dst.indices { dst[i] = 0 }
     return valid
   }
+  // Reserved extents (TRFS.md, "Reserved extents"): sectors a file sets
+  // aside for contents that no snapshot describes. Swap is the user.
+
+  /// The extent `file` reserves in a snapshot. Absence is an answer; a media
+  /// or integrity failure is damage and never authorizes a new reservation.
+  public func extent(of file: UInt64, in root: TrfsSnapshot) -> TrfsExtentLookup {
+    guard let kind = kind(of: file, in: root), let mode = mode(root) else { return .damaged }
+    guard kind == .file else { return .absent }
+    switch mode {
+    case .tree(let tree):
+      switch indexFind(tree, .init(file, 5, 0)) {
+      case .failed: return .damaged
+      case .absent: return .absent
+      case .at(let o):
+        return .extent(.init(first: p.word(o + 32), sectors: p.word(o + 24), mount: incarnation))
+      }
+    case .chain:
+      var reference = root
+      while reference != .empty {
+        guard record(reference) else { return .damaged }
+        if page[112] == 5 && p.word(8) == file {
+          return .extent(.init(first: p.word(16), sectors: p.word(24), mount: incarnation))
+        }
+        reference = .init(p, 32)
+      }
+      return .absent
+    }
+  }
+  /// Reserve `sectors` sectors for a regular file that has no extent. The
+  /// sectors are taken from the unused end of the volume and are not written:
+  /// the cost is the record and its index path, whatever the size.
+  public mutating func reserveExtent(_ file: UInt64, sectors: UInt64) -> TrfsExtent? {
+    guard sectors != 0, let (a, base) = begin(), kind(of: file, in: a.head) == .file,
+      extent(of: file, in: a.head) == .absent
+    else { return nil }
+    guard next < io.blocks, sectors <= io.blocks - next else {
+      noteFailure(.spaceExhausted)
+      return nil
+    }
+    let first = next
+    next += sectors
+    var tree = base
+    guard
+      indexSet(
+        &tree, .init(key: .init(file, 5, 0), value: sectors, blob: .init(first, .zero))),
+      let r = appendBytes(
+        a.head, tag: 5, id: file, key: first, value: sectors, name: Self.emptyBytes, index: tree),
+      commit(r, a, tree)
+    else { return nil }
+    return .init(first: first, sectors: sectors, mount: incarnation)
+  }
+  /// Extent sectors are read and written in place, outside transactions:
+  /// nothing is hashed, flushed or published. Only the writable mount that
+  /// looked the extent up may touch it; a remount ends the binding. A writer
+  /// fenced by a failed publication keeps it, because no anchor it may have
+  /// left behind lets anything else allocate those sectors.
+  private func extentSector(_ e: TrfsExtent, _ sector: UInt64, _ count: Int) -> UInt64? {
+    guard !readonly, incarnation != 0, e.mount == incarnation, count == 4096,
+      sector < e.sectors, e.first >= 2, e.first < io.blocks, e.sectors <= io.blocks - e.first
+    else { return nil }
+    return e.first + sector
+  }
+  public func readExtent(
+    _ e: TrfsExtent, sector: UInt64, into bytes: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let block = extentSector(e, sector, bytes.count) else { return false }
+    return io.read(block, into: bytes)
+  }
+  public func writeExtent(_ e: TrfsExtent, sector: UInt64, from bytes: UnsafeRawBufferPointer)
+    -> Bool
+  {
+    guard let block = extentSector(e, sector, bytes.count) else { return false }
+    return io.write(block, from: bytes)
+  }
+  /// The extent of the file `name` in `directory`, at least `sectors` long,
+  /// for the mount in progress. An existing extent that is long enough is
+  /// used again, so a boot does not spend sectors; a file without one gets
+  /// one; a shorter one is replaced by a new file (version 1 does not recycle
+  /// the old sectors).
+  public mutating func openExtent(
+    in directory: UInt64, nameBytes name: UnsafeRawBufferPointer, sectors: UInt64
+  ) -> TrfsExtent? {
+    guard sectors != 0, let head = writable?.head else { return nil }
+    var file: UInt64
+    switch lookup(directory, nameBytes: name, in: head) {
+    case .absent:
+      guard let made = create(directory, nameBytes: name, kind: .file) else { return nil }
+      file = made
+    case .file(let id):
+      file = id
+      switch extent(of: id, in: head) {
+      case .damaged: return nil
+      case .absent: break
+      case .extent(let e):
+        if e.sectors >= sectors { return e }
+        guard unlinkFile(directory, nameBytes: name),
+          let made = create(directory, nameBytes: name, kind: .file)
+        else { return nil }
+        file = made
+      }
+    case .directory, .symlink, .damaged: return nil
+    }
+    return reserveExtent(file, sectors: sectors)
+  }
+
   /// Clone an issued snapshot in O(1), retaining the allocation high-water
   /// mark. The caller binds roots to the same volume and authorizes rollback.
   public mutating func branch(from root: TrfsSnapshot) -> Bool {

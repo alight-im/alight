@@ -5,7 +5,8 @@
 // have to come out of one (a split) the unchanged original is read again.
 
 /// Entries order by object, then tag, then key, so one object's entries are
-/// adjacent: a directory's names, a file's inode and then its pages.
+/// adjacent: a directory's names, a file's inode, its pages and then its
+/// reserved extent.
 struct TrfsIndexKey: Equatable {
   var object: UInt64
   var tag: UInt8
@@ -20,7 +21,7 @@ struct TrfsIndexKey: Equatable {
     if tag != other.tag { return tag < other.tag }
     return key < other.key
   }
-  /// The smallest key after this one. Tags stop at 3, so the tag never wraps.
+  /// The smallest key after this one. Tags stop at 5, so the tag never wraps.
   var successor: TrfsIndexKey {
     key == .max ? .init(object, tag + 1, 0) : .init(object, tag, key + 1)
   }
@@ -68,6 +69,9 @@ extension TrfsVolume {
   static var indexMagic: UInt64 { 0x0001_0000_5846_5254 }  // TRFX
   static var indexLeafBytes: Int { 4064 }
   static var indexFanout: Int { 63 }
+  /// Tags that have index entries: names, inodes, pages and reserved extents.
+  /// A truncate barrier (4) removes entries and leaves none.
+  static func indexTag(_ tag: UInt8) -> Bool { (1...3).contains(tag) || tag == 5 }
 
   var indexCount: Int { Int(page[10]) | Int(page[11]) << 8 }
   var indexUsed: Int { Int(page[12]) | Int(page[13]) << 8 }
@@ -109,7 +113,7 @@ extension TrfsVolume {
       for _ in 0..<n {
         guard o + 32 <= end else { return false }
         let k = indexKey(o), size = leafSize(o)
-        guard (1...3).contains(k.tag), k.object != 0, blank(o + 19, o + 24), o + size <= end
+        guard Self.indexTag(k.tag), k.object != 0, blank(o + 19, o + 24), o + size <= end
         else { return false }
         if let prev, !prev.precedes(k) { return false }
         let value = p.word(o + 24), kind = page[o + 17], count = Int(page[o + 18])
@@ -133,9 +137,14 @@ extension TrfsVolume {
             else { return false }
           default: return false
           }
-        default:
+        case 3:
           let blob = TrfsSnapshot(p, o + 32)
           guard kind == 0, count == 0, value == 0, blob.block >= 2, blob.digest != .zero
+          else { return false }
+        default:
+          let first = p.word(o + 32)
+          guard k.key == 0, kind == 0, count == 0, k.object > 1, value != 0, first >= 2,
+            value <= UInt64.max - first, blank(o + 40, o + 72)
           else { return false }
         }
         prev = k
@@ -152,7 +161,7 @@ extension TrfsVolume {
       if i == 0 {
         guard k == prev else { return false }
       } else {
-        guard (1...3).contains(k.tag), k.object != 0, prev.precedes(k) else { return false }
+        guard Self.indexTag(k.tag), k.object != 0, prev.precedes(k) else { return false }
       }
       prev = k
     }

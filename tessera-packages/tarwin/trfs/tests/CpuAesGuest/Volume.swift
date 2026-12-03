@@ -1,10 +1,12 @@
 import TRFS
+import TarwinMM
 
 // Runs on the bare processor after the cipher comparison: a writable
 // encrypted volume on a memory disk, without a heap. The instruction cipher
 // formats and fills it; the portable cipher with the same keys mounts what
 // was written and reads it back, then writes, and the instruction cipher
-// reads that. The disk is searched for plaintext in between.
+// reads that. The disk is searched for plaintext in between. Last, a swap
+// frame goes out to the volume's swap file and comes back.
 
 private struct MemoryDisk: TrfsRetiredBlockIO {
   let base: UnsafeMutableRawPointer
@@ -166,6 +168,40 @@ func volumeGuest(_ memory: UnsafeMutableRawPointer) -> UInt64 {
     for i in 0..<4096 where output[i] != content(i) ^ 0xff { return 25 }
     guard volume.readPage(file, index: 2, in: root, into: output) == 4096 else { return 26 }
     for i in 0..<4096 where output[i] != content(8192 + i) { return 27 }
+
+    // Swap (section 13.7): a frame under a boot key, in the reserved extent
+    // of the file "s". The names page holds the key and the nonce scratch.
+    names[71] = 0x73
+    for i in 0..<32 { names[256 + i] = UInt8(truncatingIfNeeded: i &* 29 &+ 3) }
+    let keyBytes = UnsafeMutableBufferPointer(
+      start: (names.baseAddress! + 256).assumingMemoryBound(to: UInt8.self), count: 32)
+    let nonce = UnsafeMutableBufferPointer(
+      start: (names.baseAddress! + 320).assumingMemoryBound(to: UInt8.self), count: 24)
+    let slots = UnsafeMutableBufferPointer(
+      start: (source.baseAddress! + 4096).bindMemory(to: SwapSlot.self, capacity: 4), count: 4)
+    let length = 4096 + 300
+    let frame = UnsafeMutableRawBufferPointer(rebasing: source[8192..<(8192 + length)])
+    for i in 0..<length { frame[i] = content(i &* 7) }
+    let staging = UnsafeMutableRawBufferPointer(start: memory + 3 * 4096, count: 8192)
+    guard let key = BootSwapKey(key: keyBytes),
+      let extent = volume.openExtent(in: 1, nameBytes: name(71), sectors: 8),
+      let store = TrfsSwapStore(extent: extent, slotBytes: 8192, staging: staging)
+    else { return 28 }
+    var ledger = SwapLedger(slots: slots)
+    guard
+      let slot = trfsSwapOut(
+        volume: volume, store: store, ledger: &ledger, key: key, compressed: .init(frame),
+        logicalBytes: 16384, tagged: false, codec: .lz4Reclaim, nonceScratch: nonce)
+    else { return 29 }
+    for i in 0..<length { frame[i] = 0 }
+    let restored = UnsafeMutableBufferPointer(
+      start: frame.baseAddress!.assumingMemoryBound(to: UInt8.self), count: length)
+    guard
+      let metadata = trfsSwapIn(
+        volume: volume, store: store, ledger: ledger, key: key, slot: slot, output: restored,
+        nonceScratch: nonce), metadata.logicalBytes == 16384
+    else { return 30 }
+    for i in 0..<length where frame[i] != content(i &* 7) { return 31 }
     return 0
   }
 }

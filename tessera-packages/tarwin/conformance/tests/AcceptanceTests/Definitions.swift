@@ -74,8 +74,7 @@ import Testing
   #expect(keys.contains("sched.kernel-floating-point"))
   #expect(keys.contains("sched.lazy-extended-vector"))
   #expect(keys.contains("sched.preemption-critical-section"))
-  #expect(keys.contains("decision.TW-023"))
-  #expect(!keys.contains("decision.TW-024"))
+  #expect(decisionCases.allSatisfy(keys.contains))
 }
 
 @Test func section34PerformanceGateDefinitionsAreSpecExact() {
@@ -174,7 +173,7 @@ import Testing
   let id = UUID()
   let text = requiredDefinitions(ref, run: id)
   #expect(text.hasPrefix("tarwin-conformance-definitions\tv5\t26.11.1\t" + id.uuidString + "\n"))
-  #expect(text.contains("case\tdecision.TW-023\n"))
+  for decision in decisionCases { #expect(text.contains("case\t" + decision + "\n")) }
   #expect(text.contains("limit\tlimits.vcpus\tmaximum\t512\t-\tvirtual-cpus-per-machine\n"))
   #expect(text.contains("budget\tfault.anon\tlinux\t1.05\tlower-is-better\tmicroseconds\t10\n"))
   #expect(text.contains("budget\tfio.read4k.q1\tlinux-io_uring\t0.95\thigher-is-better\toperations-per-second\t10\n"))

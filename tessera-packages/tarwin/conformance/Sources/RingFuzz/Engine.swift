@@ -126,7 +126,7 @@ private func ringWordCount(count: UInt32, stride: UInt32) -> Int {
   (Int(RingFormat.records) + 2 * Int(count) * Int(stride)) / 4
 }
 
-private func writeCursor(cells: UnsafeMutableBufferPointer<Atomic<UInt32>>, completion: Bool, producer: Bool, value: UInt32) {
+private func cursorCell(completion: Bool, producer: Bool) -> Int {
   let byteOffset: UInt64
   switch (completion, producer) {
   case (false, true): byteOffset = RingFormat.requestProducer
@@ -134,7 +134,15 @@ private func writeCursor(cells: UnsafeMutableBufferPointer<Atomic<UInt32>>, comp
   case (true, true): byteOffset = RingFormat.completionProducer
   case (true, false): byteOffset = RingFormat.completionConsumer
   }
-  cells[Int(byteOffset) / 4].store(value, ordering: .sequentiallyConsistent)
+  return Int(byteOffset) / 4
+}
+
+private func writeCursor(
+  cells: UnsafeMutableBufferPointer<Atomic<UInt32>>, completion: Bool, producer: Bool,
+  value: UInt32
+) {
+  cells[cursorCell(completion: completion, producer: producer)].store(
+    value, ordering: .sequentiallyConsistent)
 }
 
 private func mutateHeader(
@@ -196,9 +204,15 @@ private func evaluateEndpointRing(_ decoded: DecodedRingCase) -> RingScenarioRes
   result.edges.insert(geometry.valid() ? "geometry.valid" : "geometry.invalid")
   result.edges.insert("geometry.count.\(decoded.count)")
   result.edges.insert("geometry.stride.\(decoded.stride)")
+  // A port's two rings carry 64-byte records only (section 10.5 rule 1). The
+  // 128-byte entry size of A.4 belongs to other ring protocols, so the port
+  // ring's initializer has to refuse it like any other geometry it cannot
+  // serve.
+  let portRing = geometry.valid() && decoded.stride == 64
+  if geometry.valid() && !portRing { result.edges.insert("geometry.not-a-port-ring") }
   guard decoded.count <= 512 else {
-    result.outcome = geometry.valid() ? .geometryDeferred : .geometryRejected
-    result.edges.insert(geometry.valid() ? "geometry.scale-deferred" : "geometry.invalid-rejected")
+    result.outcome = portRing ? .geometryDeferred : .geometryRejected
+    result.edges.insert(portRing ? "geometry.scale-deferred" : "geometry.invalid-rejected")
     return result
   }
 
@@ -206,7 +220,7 @@ private func evaluateEndpointRing(_ decoded: DecodedRingCase) -> RingScenarioRes
     guard let mapping, let cells else {
       result.outcome = .geometryRejected
       result.edges.insert("mapping.rejected")
-      if geometry.valid() { result.counterexample = true }
+      if portRing { result.counterexample = true }
       return result
     }
     result.edges.insert("mapping.initialized")
@@ -217,11 +231,11 @@ private func evaluateEndpointRing(_ decoded: DecodedRingCase) -> RingScenarioRes
     if producer == nil || consumer == nil {
       result.outcome = .attachRejected
       result.edges.insert("attach.rejected")
-      if headerShouldAttach && geometry.valid() { result.counterexample = true }
+      if headerShouldAttach && portRing { result.counterexample = true }
       return result
     }
     result.edges.insert("attach.accepted")
-    if !headerShouldAttach || !geometry.valid() {
+    if !headerShouldAttach || !portRing {
       result.counterexample = true
       return result
     }
@@ -267,14 +281,20 @@ private func evaluateEndpointRing(_ decoded: DecodedRingCase) -> RingScenarioRes
       let injectionStep = decoded.corruptionAt % max(1, total)
       if !corrupted && decoded.corruptionMode != 0 && step == injectionStep {
         corrupted = true
-        // Corrupt exactly the cursor the next operation must inspect. Values
-        // near u32.max are impossible after this bounded run and therefore
-        // violate either consumer ordering or producer capacity independent
-        // of the current valid cursor position.
+        // Corrupt exactly the cursor the next operation must inspect.
+        // Indices are free-running and wrap (A.4), so no absolute value is
+        // out of range by itself: what a peer may not do is move its cursor
+        // backwards or more than a ring's worth from where the two sides
+        // stand. Displace the cursor by a distance strictly between one
+        // ring and a whole lap short of one ring, which is invalid wherever
+        // the cursors are, including across the wrap.
         let victimProducer = !preferPush
-        let value = UInt32.max - UInt32(truncatingIfNeeded: decoded.cursorEntropy % 1024)
-        writeCursor(
-          cells: cells, completion: decoded.completion, producer: victimProducer, value: value)
+        let at = cursorCell(completion: decoded.completion, producer: victimProducer)
+        let current = cells[at].load(ordering: .sequentiallyConsistent)
+        let span = (UInt64(1) << 32) - 2 * UInt64(decoded.count) - 1
+        let distance = UInt64(decoded.count) + 1 + decoded.cursorEntropy % span
+        cells[at].store(
+          current &+ UInt32(truncatingIfNeeded: distance), ordering: .sequentiallyConsistent)
         result.edges.insert("cursor.hostile-write")
       }
 
@@ -293,9 +313,8 @@ private func evaluateEndpointRing(_ decoded: DecodedRingCase) -> RingScenarioRes
           invalidObservedByProducer = true
           result.edges.insert("cursor.invalid-producer")
           if !corrupted { result.counterexample = true }
-        case .exhausted:
-          result.edges.insert("cursor.exhausted")
-        case .wrongSide:
+        default:
+          // An endpoint used from its own side answers nothing else.
           result.counterexample = true
         }
       } else {
@@ -319,9 +338,8 @@ private func evaluateEndpointRing(_ decoded: DecodedRingCase) -> RingScenarioRes
           invalidObservedByProducer = false
           result.edges.insert("cursor.invalid-consumer")
           if !corrupted { result.counterexample = true }
-        case .exhausted:
-          result.edges.insert("cursor.exhausted")
-        case .wrongSide:
+        default:
+          // An endpoint used from its own side answers nothing else.
           result.counterexample = true
         }
       }

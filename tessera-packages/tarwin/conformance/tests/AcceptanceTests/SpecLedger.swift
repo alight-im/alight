@@ -445,3 +445,24 @@ private func performanceBaseline(_ requirement: String) -> String? {
   #expect(udp.limit == (100 - percent) / 100 && !udp.lower)
   #expect(udp.baseline == "linux-io_uring" && udp.unit == "packets-per-second-per-core")
 }
+
+// Appendix B grows as the specification is corrected. Every row of the log,
+// and nothing else, is a decision case: a decision added to the
+// specification without a case would never be asked of a train.
+@Test func decisionCasesTrackTheNormativeAppendixBLog() throws {
+  let text = try normativeSpecification()
+  let start = try #require(
+    text.range(of: "## 38. Appendix B: decision log\n"),
+    Comment(rawValue: "missing Appendix B"))
+  var logged: [String] = []
+  for line in text[start.upperBound...].split(separator: "\n") {
+    if line.hasPrefix("## ") { break }
+    guard line.hasPrefix("| TW-") else { continue }
+    let cells = line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    logged.append("decision." + (try #require(cells.first)))
+  }
+  #expect(!logged.isEmpty)
+  #expect(Set(logged).count == logged.count)
+  #expect(Set(logged) == Set(decisionCases))
+  #expect(Set(decisionCases).count == decisionCases.count)
+}
