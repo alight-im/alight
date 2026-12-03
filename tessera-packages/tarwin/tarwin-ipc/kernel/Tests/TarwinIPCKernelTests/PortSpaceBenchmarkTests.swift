@@ -5,7 +5,7 @@ import XCTest
 
 /// Port.create, a post, a wait and the close go through the port space on
 /// every call. Their cost must be the same whether a handful or tens of
-/// thousands of other ports are open (Tarwin §16.2: nothing scans the pool).
+/// thousands of other ports are open (Tarwin §16.3: nothing scans the pool).
 final class PortSpaceBenchmarkTests: XCTestCase {
   private static func nanoseconds() -> UInt64 {
     var ts = timespec()

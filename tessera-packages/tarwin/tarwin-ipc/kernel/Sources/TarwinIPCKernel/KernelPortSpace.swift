@@ -37,7 +37,7 @@ private let workClose: UInt8 = 2  // its last closeable handle has gone
 private let workDead: UInt8 = 4  // its last reference has gone
 private let workDestroyed: UInt8 = 8  // `destroy` was called; sticky
 
-/// The kernel's storage for completion ports (Tarwin §16.2, §9.2 code 5).
+/// The kernel's storage for completion ports (Tarwin §16.3, §9.2 code 5).
 ///
 /// Nothing is allocated. Ports come from a fixed pool whose size and queue
 /// capacity the composition chooses at boot. Creating one takes a slot from
@@ -293,6 +293,34 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
     records[slot].lock.lock()
     defer { records[slot].lock.unlock() }
     return body(&ports[slot])
+  }
+
+  /// Run `body` on the open port with this koid, under its lock, with the
+  /// header its signals are published through; nil when no such port is
+  /// open. This is how the owner of an operation delivers its completion: it
+  /// holds the koid, never a reference (Tarwin §9.6). The lookup runs in the
+  /// read epoch, so a port destroyed meanwhile is still in its slot when the
+  /// lock is taken and is recognized there. Nothing of the space may be
+  /// reentered except `destroy` and `lastHandleClosed`.
+  // Invariant: A slot found in the index is recycled only after this CPU
+  // leaves the read epoch entered here; the header address is located in
+  // the slab and handed on under that contract.
+  @_semantics("tarwin.context.any")
+  public func withPort<R>(
+    koid: UInt64, cpu: Int, _ body: (inout PortObject, UnsafePointer<ObjectHeader>) -> R
+  ) -> R? {
+    unsafe objects.pointee.reclaimer.domain.withRead(slot: cpu) { () -> R? in
+      gate.lock()
+      let slot = find(koid)
+      gate.unlock()
+      guard slot != -1 else { return nil }
+      records[slot].lock.lock()
+      defer { records[slot].lock.unlock() }
+      // `closed` and `gone` are the lock's; the koid is the gate's, and is
+      // rewritten only when the slot is created anew, after the epoch.
+      guard !records[slot].closed, !records[slot].gone else { return nil }
+      return unsafe body(&ports[slot], UnsafePointer(headers.address(slot)))
+    }
   }
 
   // MARK: Lifecycle

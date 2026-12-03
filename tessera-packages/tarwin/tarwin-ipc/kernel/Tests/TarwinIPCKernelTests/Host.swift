@@ -28,6 +28,7 @@ final class Host: @unchecked Sendable {
   let channels: UnsafeMutablePointer<KernelChannelSpace>
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let ports: UnsafeMutablePointer<KernelPortSpace>
+  let observers: UnsafeMutablePointer<KernelObserverSpace>
   let threadCount: Int
   /// The CPUs of a test with synchronous calls: its threads give their CPU
   /// up when they sleep.
@@ -68,7 +69,7 @@ final class Host: @unchecked Sendable {
   init(
     channels pool: Int, messages: Int = 4, queueBytes: Int = 256, events: Int = 8,
     threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8,
-    ports portPool: Int = 4, portCapacity: Int = 8
+    ports portPool: Int = 4, portCapacity: Int = 8, observed: Int = 4
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -83,6 +84,7 @@ final class Host: @unchecked Sendable {
     channels = .allocate(capacity: 1)
     tasks = .allocate(capacity: 1)
     ports = .allocate(capacity: 1)
+    observers = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -137,6 +139,14 @@ final class Host: @unchecked Sendable {
         portRecords: slab(PortRecord.self, portPool), portHeaders: slab(ObjectHeader.self, portPool),
         portObjects: slab(PortObject.self, portPool), portIndex: slab(Int.self, portBuckets),
         capacity: portCapacity, portPackets: slab(PortSlot.self, portPool * portCapacity))!)
+    var observerBuckets = 1
+    while observerBuckets < observed * 2 { observerBuckets *= 2 }
+    observers.initialize(
+      to: KernelObserverSpace(
+        records: slab(ObserverRecord.self, observed),
+        lists: slab(SignalObservers.self, observed),
+        slots: slab(ObserverSlot.self, observed * KernelObserverSpace.observersPerObject),
+        index: slab(ObserverBucket.self, observerBuckets))!)
   }
 
   deinit {
@@ -386,13 +396,19 @@ final class Host: @unchecked Sendable {
       host.record { $0.invalidatedNames.append(name) }
     }
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
+      host.observers.pointee.signalsChanged(koid: object.pointee.koid)
       host.record { $0.signalChanges += 1 }
     }
-    func portEvent(_ event: PortQueueEvent) { host.record { $0.portEvents.append(event) } }
+    func portEvent(_ event: PortQueueEvent) {
+      if case .rearm(_, let operation) = event { host.observers.pointee.consumed(operation) }
+      host.record { $0.portEvents.append(event) }
+    }
     func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+      host.observers.pointee.cancelled(operation)
       host.record { $0.cancelledOperations += 1 }
     }
     func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+      host.observers.pointee.portClosed(operation)
       host.record { $0.disarmedOperations += 1 }
     }
     func pinPortRing(memory: UnsafePointer<ObjectHeader>, offset: UInt64, length: UInt64)
