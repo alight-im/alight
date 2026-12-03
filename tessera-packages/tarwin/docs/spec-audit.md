@@ -586,6 +586,35 @@ compared by script between 6370 and 6511: none was lost and thirteen
 were added (BO-076, FZ-025, GP-055, HV-030, LD-139, NET-058, PD-073 to
 PD-077, ST-066, VM-052); the host-suite registry did not change, and
 section 38 was recounted.
+At 6700 section 23, last re-read at 2973, was re-read clause by
+clause, caller by caller (no kernel runs a guest; new: the x64 feature
+word of HV-030, the `TARWIN-H0001` sites, LibTessera's test kernel as
+a fifth conformer of the call contexts, and the VMX machine monitor as
+the first caller of the architecture package's VMX entry routine).
+`vmxRunPathExitBenchmark` was run here for the first time (three runs,
+passed; its figures are in section 23.8 and are of nested
+virtualization). **New gap:** `TarwinHV` no longer compiles with
+`-no-allocations` since HV-030 (Overall 1, section 8). The changes of
+6529 (the e2e run gives no verdict once its tree went away), 6618
+(AH-057, the hosted firmware error store) and 6642 (PR-047, compiled
+probes entered in the conformance guest) were folded into sections 34,
+28 and 27 with 34. The entry the change of 6678 (LT-033) wrote in
+section 31 was found in place. The rows of `decisions.md` were
+compared by script between 6511 and 6700: none was lost, AH-057 and
+LT-033 were added, and section 38 was recounted. Two runs started here
+gave no verdict: `conformance/check-probes-guest.sh` and
+`tarwin-hv/check-profile.sh` waited on the machine's compiler queue
+until the workspace's file system went away under them ("Transport
+endpoint is not connected"), which is the case the change of 6529
+describes. **Not yet folded** (landed between 6701 and 7059 while
+this round was written; those marked * wrote entries of their own in
+this file, which were not checked): 6701* (NET-059, NET-060), 6720
+(aarch64 per-CPU variables), 6754* (VM-053), 6763 (AX-056), 6790 (the
+kernel link for general-purpose registers), 6802* (BO-077), 6809 (USB
+control time limit), 6824* (BO-078), 6848* (LD-140), 6867 (UP-045),
+6873* (lazy vector units), 6879 (AH-058), 6896* (DV-107), 6948*
+(GP-056), 6985* (PW-097 to PW-100), 6986 (IP-078), 7025 (the e2e
+record re-recorded) and 7059 (USB audio).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -794,6 +823,15 @@ ends with the line "End of the audit."; a copy that does not is cut.
    aarch64`, under `nice`); the machine's shared compiler queue let
    only its first five modules compile before the round ended, so no
    image was linked or booted.
+   **New at 6700:** `TarwinHV` has left the kernel profile again.
+   `tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26` and `:50`
+   (HV-030, the change of 6466) build option sets from array literals,
+   which `-O -no-allocations` refuses; the conformance guest's build
+   shows it and compiles the module over its heap instead. A full
+   build of the kernel image therefore fails on `TarwinHV` as well as
+   on `TarwinNet`, and the README's "`TarwinNet` is the one left"
+   (`tessera/build/tarwin-kernel/README.md:90`) is out of date.
+   Section 8 has the entry.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -2610,6 +2648,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   on rv64 as well a function that ends in a call that does not return
   is not read as running into the one placed after it; the row of
   IM-032 says "On x64 and rv64". aarch64 has no such flag in the script.
+
+- **Gap, new at 6700 (§8.1 rule 2; §1.4 rule 2):** `TarwinHV` no longer
+  compiles in the kernel profile. Since HV-030 (the change of 6466)
+  `tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift` builds two
+  option sets from array literals (`:26`, `all`; `:50`, the empty set
+  of `host`), and with `-O -no-allocations` the compiler refuses both
+  ("cannot use allocating type
+  '_ContiguousArrayStorage<X64GuestFeatures>' in -no-allocations
+  mode"). Seen here at 6700 in the conformance guest's build for
+  aarch64, which compiles each kernel module with the kernel's flags
+  first (`conformance/guest/build.sh:208`) and, when that fails,
+  compiles it over the guest's heap and names it (`:213`, `:274`). So
+  HV-027's statement and the gate that keeps it
+  (`tarwin-hv/check-profile.sh`, which uses the same flags) no longer
+  hold, the kernel image build, which lists `TarwinHV`
+  (`tessera/build/tarwin-kernel/build-kernel.sh:144`), stops there
+  unless `TARWIN_KERNEL_PARTIAL=1` excludes it, and
+  `tessera/build/tarwin-kernel/README.md:90` ("`TarwinNet` is the one
+  left") is out of date. The file is compiled for every target, not
+  only x64, so the three images are affected alike. Not seen here for x64 and rv64:
+  `check-profile.sh` was started and gave no verdict (the workspace's
+  file system went away under it).
+  The repair is the hypervisor owner's: the two sets written from raw
+  values (`X64GuestFeatures(rawValue:)`), which allocate nothing.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -8544,6 +8606,146 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   reports available to the guest"). The entry above stands, with a
   machine the missing code could be tested on.
 
+- Re-read at 6700, clause by clause, caller by caller (last re-read at
+  2973; `vmxRunPathExitBenchmark` run here, see §23.8 below; the other
+  tests not run). The searches of the entries above were repeated in
+  the sources of every package and of `tessera/build`, outside tests.
+  The section's status does not change: the mechanisms are in
+  `tarwin-hv`, and no kernel runs a guest.
+  - Closed since 2973, a correction of the entries above: the
+    composition's README no longer lists `TarwinHV` as not compiling in
+    the kernel profile (`tessera/build/tarwin-kernel/README.md:88` to
+    `:91` names `TarwinNet` as the one module left), and the kernel
+    image build lists `TarwinHV` and `TarwinHVCalls`
+    (`tessera/build/tarwin-kernel/build-kernel.sh:144`, `:145`). No
+    source of the kernel composition imports either, so the link keeps
+    none of it.
+  - Closed in part, the first of the **Gaps** above ("nothing in
+    `tarwin-hv` calls the x64 or rv64 guest-entry routines yet"): the
+    VMX machine monitor enters guests through the architecture
+    package's `tarwin_x64_vmx_run`
+    (`tarwin-hv/tests/VMXMachine/Monitor.swift:38`, `:149`; its
+    `build.sh` assembles `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S`),
+    and admits an idle virtual CPU with `begin(_:interruptPending:)`
+    (`Monitor.swift:603`; HV-023), so both have run on a VMX processor,
+    in a test composition. `tarwin_x64_svm_run` and
+    `tarwin_rv64_guest_run` are still named by their own packages and
+    probes only, `runIdleAwareCpu` (`Native.swift:58`) still has no
+    caller outside tests, and aarch64 still has no guest-entry routine
+    (no symbol of `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S`
+    enters a guest).
+  - §23.3, the calls. **Gap, stands.** The conformers of
+    `VirtualMachineCallContext` (`MachineCalls.swift:29`) and
+    `RegisterCallContext` (`IntegerCalls.swift:8`) are the fuzzer's
+    `MachineRecorder`
+    (`conformance/fuzz/Sources/HypervisorFuzz/MachineContext.swift:23`),
+    the package's two fixtures, its hosted port test's `HostedContext`
+    (`tarwin-hv/tests/TarwinHVPortTests/HostedKernel.swift:173`) and,
+    new since 2973, LibTessera's test kernel `HvContext`
+    (`libtessera/Tests/LibTesseraNativeTests/HypervisorKernel.swift:213`).
+    None is in a kernel: neither `tessera/build/tarwin-kernel` nor
+    `tessera/build/tarwin-hosted` names `VirtualMachine` or
+    `VirtualCpu`, and the conformance guest's System calls cases
+    compose no hypervisor provider, so the eleven calls
+    (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:151` to
+    `:161`) are refused as unknown by every kernel that boots.
+  - §23.3 ("CPU feature set"), new since 2973: on x64 the create
+    call's feature word is the set of feature groups `X64GuestFeatures`
+    (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:9`; HV-030,
+    recorded in section 24), which `X64GuestCpuid` and `VMXGuestCpu`
+    honour (`X64GuestCpuid.swift:37`, `VMXGuestCpu.swift:159`). On
+    aarch64 and rv64 the word still has no meaning (HV-005 leaves it to
+    each architecture and neither has defined it), so a guest there is
+    shown whatever the run path of that architecture will pass through,
+    and there is no such run path to say what that is.
+  - §23.1 ("requires the entitlement `tessera.hypervisor` ... or the
+    `Hypervisor` resource"). **Gap, stands:**
+    `virtualMachineCreationPermitted`
+    (`tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift:21`)
+    is still called by nothing; `admitGuest`, `admitVcpu` and
+    `GuestCapabilities` are named outside `tarwin-hv` and tests only by
+    the conformance guest's limit case
+    (`conformance/guest/Sources/GuestCases/Limits.swift:558`, `:563`,
+    `:572`), which passes the permission as a constant.
+  - §23.1 ("EL2 with VHE", "VMX root or SVM host mode", "HS-mode").
+    Stands as written: the linked kernel enters the VHE host regime on
+    aarch64 and checks the read-back
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:69`
+    to `:85`); on x64 no source outside tests and the VMX machine
+    monitor executes VMXON or sets `EFER.SVME`; on rv64 the only
+    non-test writes of `hedeleg` and the other hypervisor CSRs are
+    those that put back what a suspended hart had
+    (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:1878`), and
+    nothing writes `hgatp`.
+  - §23.3, the exits. Stands: `.reset` is produced by nothing
+    (`ExitWire.swift:19` encodes it, `ProgramState.swift:66` accepts
+    it); `.shutdown` on x64 only (`SVMHost.swift:454`,
+    `VMXGuestCpu.swift:1010`); `armSystemExit` and `rvSystemExit`
+    (`SystemExit.swift:4`, `:28`) have no caller outside tests;
+    `.debug` on SVM only (`SVMHost.swift:493`); the VMX exception
+    bitmap is written as zero (`VMXGuestCpu.swift:447`), so "guest
+    exception the VMM asked to see" has no way to be asked (open
+    question 22).
+  - §23.3 `dirtyLog`, §23.4 and §23.5. Stand: `DirtyRing`,
+    `X64TscScaling`, `GuestClock`, the virtual timers of aarch64 and
+    rv64 (`ArmVirtualTimer.swift`, `RVVirtualTimer.swift`), the AIA
+    guest interrupt file and `Assignment` (`Assignment.swift:5`) are
+    named by no source outside `tarwin-hv` and tests; the VMX run path
+    writes a TSC offset (`VMXGuestCpu.swift:445`) and no multiplier,
+    and neither APICv nor posted interrupts; `tarwin-hv`'s hosted port
+    still answers `assignDevice` by recording the slot's name
+    (`HostedKernel.swift:280`), with the hosted machine's assignment,
+    direct-injection, confidential and nested models (entries of 4354,
+    5259 and 6370 above) still named only inside `tarwin-arch-hosted`.
+  - §23.7. **Gap, stands:** `HypervisorPresence`, `ParavirtualClock`,
+    `StealTimeClock`, `StealTimeAccount`, `ParavirtualKick` and
+    `paravirtualSpinStep` (`Paravirtual.swift:462`, `:24`, `:244`,
+    `:144`, `:264`, `:540`) are named by no source outside `tarwin-hv`
+    and its tests. No kernel that boots under QEMU or tvmm asks whether
+    it is a guest.
+  - §35 `TARWIN-H0001`, new since 2973: the report of a hypervisor
+    operation refused for a missing feature is made from an `HvError`
+    or a `VirtualObjectCreateOutcome`
+    (`tarwin-trace/observe/Sources/TarwinObserveSites/SecurityDiagnostics.swift:75`,
+    `:82`). `TarwinObserveSites` is imported by its tests only, so no
+    refusal of §23.6 is reported by a kernel.
+  - §33 rule 5. **Gap, stands:** tvmm still reaches the calls through
+    its own `TvmmNativeHypervisor`
+    (`tvmm/Sources/TVMM/HypervisorCalls.swift:78`, made at
+    `tvmm/Sources/TVMMLinux/HostMachine.swift:212`), not through
+    LibTessera's hypervisor domain.
+  - §23.8 ("MMIO exit round trip to the VMM and back | ≤ 2 µs",
+    "Hypercall handled in the kernel | ≤ 0.5 µs", "Guest CPU-bound
+    performance | ≥ 98% of bare metal"). **Gap, with a first
+    measurement.** One test measures an exit on Tarwin's run path:
+    `vmxRunPathExitBenchmark`
+    (`tvmm/tests/TVMMTests/VmxMonitorGate.swift:33`) times a CPUID exit
+    handled in the monitor and a port write that goes to the VMM and
+    back, and asserts no bound. Run here three times at 6591 (monitor
+    image built with `tarwin-hv/tests/VMXMachine/build.sh`, QEMU 6.2
+    with KVM and nested VMX on a shared virtual machine, load average
+    about 8): 314,387, 327,279 and 318,848 ns for the exit handled in
+    the monitor, and 478,584, 348,894 and 354,363 ns for the round
+    trip. These are five orders of magnitude over the targets and say
+    nothing of them: every VM entry of the monitor is emulated by the
+    host's KVM, the round trip includes the gate's shared-memory hop
+    in place of a system call (the test's own comment), the exit
+    measured is a port write and a CPUID, not an MMIO access and a
+    hypercall, and the machine is not a reference device (§34.2). The
+    first passing of the run is evidence for the entry of 2620, which
+    was "Not run for this audit": the monitor served, and tvmm drove
+    `VMXGuestCpu` through 20,000 CPUID exits handled in the
+    monitor and 2,001 port exits to the VMM, each of the kind the test
+    expects. The Linux boot of that entry
+    (`linuxGuestBootsOnTheVmxRunPath`) was not run. Nothing measures
+    guest CPU-bound performance, and SVM, aarch64 and rv64 have no
+    measurement of any kind.
+  - **Gap, new (§8.1 rule 2):** `TarwinHV` does not compile with
+    `-no-allocations` since HV-030
+    (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26`, `:50`);
+    section 8 has the entry. The statement of the entry of 2973 that
+    `check-profile.sh` passes is of 2916.
+
 ### §24 The reference virtual machine monitor — Partial
 
 - §24.3: device models under `tvmm/Sources/TVMM/` (`Vsock`, `FileSystem`,
@@ -9874,6 +10076,48 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and exit, and system-call entry and exit, are two kinds each, and
   block and file events are two).
 
+- Folded at 6700 (PR-047, the change of 6642; read; the run of
+  `conformance/check-probes-guest.sh` started here is recorded at the
+  end of this entry), §27.2, §27.3 and §34.1. The conformance guest
+  now enters compiled probes on the three targets
+  (`conformance/guest/Sources/GuestCases/ProbesNative.swift`, ten
+  cases at `:1453` to `:1465`: `probes.maps-and-rings`,
+  `probes.helper-isolation` and one `probes.hook.*` for each of the
+  eight rows of §27.3). Its `build.sh` builds `tarwin-probe-build` for
+  the host and has it compile, verify and link five probes of the
+  guest's own (`conformance/guest/probes/`) for the machine's
+  architecture; a case copies a text below a helper vector page and
+  the kernel's dispatcher enters it through the entry trampoline, the
+  image answering `tarwin_probe_current_frame`
+  (`conformance/guest/Sources/GuestMain/ProbePort.swift:6`).
+  - Closed in part, the PR-046 entry above ("no architecture port and
+    no kernel composition constructs it (it has run on no target")):
+    `ProbeDispatcher` is constructed on target by the guest
+    (`ProbesNative.swift:250`, `:251`), with `TarwinProbeEntries` in
+    the guest's module list (`conformance/guest/build.sh:92`). It is
+    still constructed by no kernel: outside the package and its tests
+    the guest is its only user, and `TarwinProbeEntries` is still
+    absent from `tessera/build/tarwin-kernel/build-kernel.sh`.
+  - **Gaps that stand,** stated by the guest's README
+    (`conformance/guest/README.md:319` to `:324`) and by PR-047: the
+    instruction meter of §27.2 rule 2 is the case's counter (the guest
+    has no retired-instruction meter); no hook site of a running
+    kernel calls a hook point (§27.3); no trap is taken inside an
+    image on these machines (trap recovery runs in
+    `tarwin-probe/tests/NativeHitProbe` only); native hits are entered
+    on the boot processor acting as each kernel CPU in turn; no signed
+    artifact is loaded, so §27.1 ("signed with the device key") and
+    the attach call (65544, no provider) are exercised by no case
+    (`probes.signed-native` and `probes.resource` have none); §27.5's
+    overhead has no on-target case.
+  - PR-047 is a row of `tarwin-probe/decisions.md` (`:46`) and not of
+    `docs/decisions.md` (section 38).
+  - Run here at 6700 on QEMU 6.2 (`sh conformance/check-probes-guest.sh`):
+    no verdict. The host tool and the aarch64 image were built; the
+    run then waited on the machine's compiler queue and ended when the
+    workspace's file system went away under it. The ten cases were
+    not seen to pass or fail here.
+
 ### §28 Observability and debugging — Partial
 
 - §28.1: `tarwin-trace/Sources/TarwinTrace/KernelLog.swift:3`. §28.2: rings
@@ -10307,6 +10551,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     kernel logs under a category, fills a trace ring, has a
     performance session, produces a crash report, writes a dump or
     holds a debugger stub.
+
+- Folded at 6700 (AH-057, the change of 6618; read, tests not run),
+  §28.4 rule 2 ("and to the firmware's persistent error store where
+  one exists"). The hosted machine now has such a store:
+  `HostedFirmwareErrorStore`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/FirmwareErrorStore.swift:50`),
+  an ACPI ERST on the reset domain (`installErrorStore`, `:488`) whose
+  operations take time, are lost with a reset that arrives before they
+  finish, and survive a soft reboot; `HostedErrorStoreAccess` (`:509`)
+  reaches it in the member shapes of `ErstPlatform` (table bytes,
+  registers, the address range as physical memory, a delay). **Gap
+  that stands:** nothing joins the two. `HostedErrorStoreAccess` does
+  not conform to `ErstPlatform` (`tarwin-arch-hosted` does not depend
+  on `tarwin-trace`), and its tests drive the store with an
+  interpreter of their own
+  (`tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/FirmwareErrorStoreTests.swift:10`,
+  `ErrorStoreKernel`), not with `ErstStore`
+  (`tarwin-trace/Sources/TarwinTrace/FirmwareErrorStore.swift:320`).
+  The conformers of `ErstPlatform` are still the three of tests
+  (`tarwin-trace/tests/TarwinTraceTests/FirmwareErrorStore.swift:41`,
+  `:506`; `tarwin-panic/tests/HostedPanic/Tests/HostedPanicTests/HostedErrorStore.swift:8`,
+  which models a store of its own rather than using the new one), no
+  kernel composition constructs `ErstStore`, and the linked kernel's
+  persist closure is still empty, so no panic record reaches a
+  firmware store on any machine. What changed is that the store a
+  hosted kernel would write to now exists.
 
 ### §29 Updates and soft reboot — Mechanism
 
@@ -12213,6 +12483,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and probes of package code; the status of the section, no suite run
   on a booted kernel, does not change.
 
+- Folded at 6700 (the changes of 6529 and 6642; 6529 read, not run),
+  §34.1.
+  - `conformance/e2e/run.sh` now works from its own directory
+    (`:43`) and gives every verdict through one function that first
+    checks the source tree is still there (`tree_held`, `:44`;
+    `verdict`, `:50`): a run whose tree went away under it (a Cairn
+    workspace whose daemon restarted) ends with status 2 and records
+    nothing, where before a producer that failed for that reason was
+    scored as a boot that went no further
+    (`conformance/e2e/README.md:236`). This bears on the rows of
+    `boundaries.tsv` the entries above quote: a row recorded before
+    6529 on such a workspace may state a failure of the tree rather
+    than of the boot. No row changed with 6529, and none was rerun
+    here.
+  - The host-suite registry has the same 261 entries; the entry of
+    `check-probes-guest.sh` now relates ten more cases
+    (`conformance/Sources/HostSuites/Registry.swift:681` to `:687`),
+    the on-target Probes cases recorded in section 27. With them the
+    guest has a case for every Probes key of §34.1 except
+    `probes.signed-native` and `probes.resource`; "overhead" still has
+    no on-target case.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -12439,6 +12731,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   same four identifiers are on two rows each (AR-045 at `:1306` and
   `:1308`, EX-106 at `:560` and `:578`, SY-001 at `:259` and `:315`,
   SY-005 at `:512` and `:514`).
+
+- **Recounted by script at 6700.** `docs/decisions.md` has 1,856
+  distinct identifiers (AH-057 and LT-033 added since 6511, none
+  lost). 221 decisions of package files are in no row of it: the 220
+  of the count at 6511 and PR-047 of `tarwin-probe/decisions.md` (41
+  rows, two of them only there). The same four identifiers are on two
+  rows each, at the lines given at 6511.
 
 ## Boundary protocols and what conforms to them
 

@@ -41,6 +41,11 @@ public struct SimulatedEndpoint: Sendable {
   public var interval: UInt8
   /// SuperSpeed companion: bMaxBurst, bmAttributes, wBytesPerInterval.
   public var companion: (burst: UInt8, attributes: UInt8, bytesPerInterval: UInt16)?
+  /// The two bytes an audio class endpoint descriptor adds (bRefresh,
+  /// bSynchAddress); with them the descriptor is nine bytes long.
+  public var audio: (refresh: UInt8, synchAddress: UInt8)?
+  /// Class-specific descriptors that follow the endpoint descriptor.
+  public var extra: [UInt8] = []
   public init(
     address: UInt8, attributes: UInt8, maxPacket: UInt16, interval: UInt8,
     companion: (burst: UInt8, attributes: UInt8, bytesPerInterval: UInt16)? = nil
@@ -100,9 +105,10 @@ public struct SimulatedConfiguration: Sendable {
       body += interface.extra
       for endpoint in interface.endpoints {
         body += [
-          7, 5, endpoint.address, endpoint.attributes, UInt8(endpoint.maxPacket & 0xff),
-          UInt8(endpoint.maxPacket >> 8), endpoint.interval,
+          endpoint.audio == nil ? 7 : 9, 5, endpoint.address, endpoint.attributes,
+          UInt8(endpoint.maxPacket & 0xff), UInt8(endpoint.maxPacket >> 8), endpoint.interval,
         ]
+        if let audio = endpoint.audio { body += [audio.refresh, audio.synchAddress] }
         if superSpeed {
           let companion = endpoint.companion ?? (0, 0, endpoint.attributes & 3 == 2 ? 0 : endpoint.maxPacket)
           body += [
@@ -110,6 +116,7 @@ public struct SimulatedConfiguration: Sendable {
             UInt8(companion.bytesPerInterval & 0xff), UInt8(companion.bytesPerInterval >> 8),
           ]
         }
+        body += endpoint.extra
       }
     }
     let total = 9 + body.count

@@ -27,6 +27,23 @@ final class FunctionScopeTests: XCTestCase {
     XCTAssertEqual(usbFunctionInterfaces(configurationBytes: bytes, interface: 0), [0])
   }
 
+  func testAudioControlHeaderGivesTheControlInterfaceItsStreamingInterfaces() {
+    func audio(_ number: UInt8, subclass: UInt8) -> [UInt8] { [9, 4, number, 0, 0, 1, subclass, 0, 0] }
+    // A header collecting interfaces 1 and 2, and a feature unit whose
+    // bytes would read as a Union descriptor in a communication interface.
+    let bytes =
+      header + audio(0, subclass: 1) + [10, 0x24, 0x01, 0x00, 0x01, 30, 0, 2, 1, 2]
+      + [9, 0x24, 0x06, 0, 3, 1, 3, 0, 0] + audio(1, subclass: 2) + audio(2, subclass: 2)
+      + interface(3, class: 3)
+    XCTAssertEqual(usbFunctionInterfaces(configurationBytes: bytes, interface: 0), [0, 1, 2])
+    XCTAssertEqual(usbFunctionInterfaces(configurationBytes: bytes, interface: 1), [1])
+    // A header that counts more interfaces than it lists adds what it lists.
+    let short =
+      header + audio(0, subclass: 1) + [9, 0x24, 0x01, 0x00, 0x01, 30, 0, 200, 1]
+      + audio(1, subclass: 2) + audio(2, subclass: 2)
+    XCTAssertEqual(usbFunctionInterfaces(configurationBytes: short, interface: 0), [0, 1])
+  }
+
   /// A device cannot talk its driver into interfaces it does not have, nor
   /// one interface into another's function.
   func testDescriptorsThatClaimTooMuchAddNothing() {
