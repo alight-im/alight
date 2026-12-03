@@ -16,6 +16,10 @@ public struct PortRecord: ~Copyable {
   // never signalled again.
   fileprivate var closed = false
   fileprivate var gone = false
+  // Under the lock: the pin of the Memory range the port's rings live in,
+  // held from creation until the port is destroyed.
+  fileprivate var ringPinned = false
+  fileprivate var ringPin: UInt64 = 0
   // Under the space's gate: the free or retired chain, the koid index chain
   // and the port's place in the chain of pending lifecycle work.
   fileprivate var next = -1
@@ -48,6 +52,11 @@ private let workDestroyed: UInt8 = 8  // `destroy` was called; sticky
 /// queue, which discards the undelivered completions and disarms the signal
 /// observers that deliver to it, and once the port is destroyed takes the
 /// slot out of the koid index and retires it.
+///
+/// A port created with rings (Tarwin §10.5) keeps the Memory range they live
+/// in pinned from its creation. `settle` hands the pin back when it carries
+/// out the port's destruction, after the queue is shut, so nothing reads or
+/// writes a ring whose memory was released.
 ///
 /// A retired slot returns to the pool only after every handle lookup that
 /// could still see its header has left the object space's read epoch
@@ -200,12 +209,15 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   /// Take a slot and build its header and its port, or nil when the pool is
   /// exhausted or koids ran out. The creator owns one reference to the
   /// header, released by `publish`. A caller that finds the pool empty may
-  /// `settle` and `reclaim` and try again.
+  /// `settle` and `reclaim` and try again. `ringPin` is the pin of the
+  /// Memory range a ring-backed port is about to bind: the port owns it from
+  /// here, and `settle` returns it when the port is destroyed. When nil comes
+  /// back the pin is still the caller's.
   // Invariant: The slot was taken from the free chain, so its header, port
   // and packet storage is this caller's alone until the slot is indexed, and
   // the header address given to the port stays inside the slab.
   @_semantics("tarwin.context.any")
-  public func create(ownerJob: UInt64) -> Int? {
+  public func create(ownerJob: UInt64, ringPin: UInt64? = nil) -> Int? {
     let slot = takeFree()
     guard slot != -1 else { return nil }
     guard
@@ -228,6 +240,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
     ports.initialize(slot, to: port)
     records[slot].closed = false
     records[slot].gone = false
+    records[slot].ringPinned = ringPin != nil
+    records[slot].ringPin = ringPin ?? 0
     let koid = headers[slot].koid
     gate.lock()
     records[slot].work = 0
@@ -331,7 +345,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   /// `disarm` receives the port's koid, the source object and the operation
   /// of each signal observer that still delivered to a port being shut;
   /// `notify` a port that is still referenced and whose signals changed,
-  /// under its lock. Neither may reenter the port.
+  /// under its lock. Neither may reenter the port. `unpin` receives the ring
+  /// pin of a destroyed port, with no lock held.
   // Invariant: A port taken from the work chain is in a slot that cannot be
   // recycled before this CPU leaves the read epoch entered around it: a slot
   // is retired only by the work of its destruction, and returns to the pool
@@ -342,7 +357,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   public func settle(
     limit: Int, cpu: Int,
     disarm: (_ port: UInt64, _ source: UInt64, PortOperation) -> Void,
-    notify: (UnsafePointer<ObjectHeader>) -> Void
+    notify: (UnsafePointer<ObjectHeader>) -> Void,
+    unpin: (_ ringPin: UInt64) -> Void
   ) -> Int {
     var done = 0
     while done < limit, pending.load(ordering: .acquiring) != 0 {
@@ -374,7 +390,12 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
             { queue in queue.close(disarmSignal: { source, operation in disarm(koid, source, operation) }) })
           if changed, !dead { unsafe notify(UnsafePointer(headers.address(slot))) }
         }
+        // The queue is shut, so no turn or flush reaches the rings again.
+        let pinned = dead && records[slot].ringPinned
+        let pin = records[slot].ringPin
+        if pinned { records[slot].ringPinned = false }
         records[slot].lock.unlock()
+        if pinned { unpin(pin) }
         guard dead else { return true }
         gate.lock()
         unlink(slot)
