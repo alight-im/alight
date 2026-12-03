@@ -20,6 +20,8 @@ public struct TarwinGuestConfiguration: Sendable {
   public var disks: [String] = []
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
+  /// The guest's sockets with its host (nil: no socket device).
+  public var sockets: HostMachineSockets?
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
   public var control: HostMachineControl?
@@ -75,6 +77,7 @@ public enum TarwinGuest {
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
     machine.network = configuration.network
+    machine.sockets = configuration.sockets
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
     machine.control = configuration.control

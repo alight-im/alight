@@ -136,11 +136,13 @@ final class CodecDecodingTests: XCTestCase {
                     }
                     let label = "\(name), \(variant), capacity \(capacity)"
                     if variant == "whole" { XCTAssertEqual(codec, .decoded(Array(input.prefix(capacity))), label) }
-                    // The codec gives what the stream API gives in room for `capacity` bytes.
+                    // The codec gives what the stream API gives in room for `capacity` bytes,
+                    // and stops sooner: it also returns the bytes of a stream the stream API
+                    // refuses for something past them.
                     let streamed = streamDecoded(stream, KCompression.COMPRESSION_BROTLI, count: capacity)
                     switch codec {
                     case .decoded(let bytes):
-                        XCTAssertEqual(bytes, streamed, label)
+                        if let streamed { XCTAssertEqual(bytes, streamed, label) }
                         // The reference decoder reads the whole stream, so it refuses one that
                         // is cut or damaged past the bytes asked for; where it decodes, it agrees.
                         if case .decoded = reference { XCTAssertEqual(codec, reference, label) }
@@ -197,6 +199,13 @@ final class CodecDecodingTests: XCTestCase {
                 XCTAssertEqual(whole, leading, "\(algorithm), \(count) bytes of the whole stream")
                 let half = try KCompressionCodec.decode(stream.prefix(stream.count / 2), decodedCount: count, algorithm: algorithm)
                 XCTAssertEqual(half, leading, "\(algorithm), \(count) bytes of half the stream")
+            }
+            // Bytes past the ones asked for are not decoded, so what they hold does not matter.
+            var overwritten = stream
+            for index in (stream.count / 4)..<stream.count { overwritten[index] = 0xFF }
+            for count in [0, 1, 300, 70_000] where algorithm == KCompression.COMPRESSION_BROTLI {
+                let decoded = try KCompressionCodec.decode(overwritten[...], decodedCount: count, algorithm: algorithm)
+                XCTAssertEqual(decoded, Array(input.prefix(count)), "\(algorithm), \(count) bytes of an overwritten stream")
             }
             XCTAssertThrowsError(
                 try KCompressionCodec.decode(stream.prefix(stream.count / 2), decodedCount: input.count, algorithm: algorithm),

@@ -892,17 +892,23 @@ algorithm value it does not handle).
 - `decode` costs what the bytes asked for cost. For Brotli, LZFSE, LZ4 and LZMA it stops once
   `decodedCount` bytes are decoded: input past the point those bytes come from is neither read nor
   checked, so a stream that is cut or damaged further on still returns them, and the time and
-  memory used do not grow with the rest of the stream. The Brotli decoder hands output over a
-  window at a time, so it may decode up to one window of the stream before it sees that the room
-  is full; its cost is bounded by the stream's window size, not by `decodedCount`.
+  memory used do not grow with the rest of the stream. The stream API's Brotli decoder hands
+  output over only when its ring buffer is full or its input runs out, so in one call it decodes
+  up to one window of the stream however little room it has; `decode` instead gives the decoder a
+  limit of `decodedCount` bytes, and the decoder stops at the first command or meta-block boundary
+  at or after that many decoded bytes. The limit exists only for `decode`; the stream and buffer
+  APIs never set it.
 - A whole DEFLATE stream, when an output capacity is given and the stream decodes to between 1
   byte and that capacity without reading past the end of its input, is decoded by the buffer
   API's decoder. Every other DEFLATE input (one that ends early, is damaged, or does not fit) is
   decided by a second, block-by-block decoder, so the result or the error is the same whichever
   decoder produced it.
 - A Brotli stream is decoded by the stream API's decoder in one call with room for `decodedCount`
-  bytes. A stream that ends in that room returns its whole output; a decoder that fills the room
-  returns those bytes, whether it stopped for more room or for more input. Otherwise a decoder
+  bytes and that limit. A stream that ends before the decoder stops at the limit returns its whole
+  output; a decoder that fills the room returns those bytes, whether it stopped for more room or
+  for more input. With `decodedCount` 0 the decoder stops at the first command of the first
+  compressed meta-block, or at the first meta-block boundary after any decoded byte, and the
+  result is empty. Otherwise a decoder
   that asks for more input is `truncated` and one that reports an error is `invalid`. An empty
   input is `truncated`.
 - An LZFSE stream is first given to the buffer API's decoder with room for `decodedCount` + 1

@@ -59,6 +59,11 @@ func runTakesASnapshotDirectoryAndASnapshotToStartFrom() throws {
     case .run(let restored) = try parseCommandLine(base + ["--snapshots", "/s", "--restore", "7"])
   else { Issue.record("expected run"); return }
   #expect(plain.snapshots == nil && plain.restore == nil)
+  guard case .run(let socketed) = try parseCommandLine(base + ["--sockets", "/v"]) else {
+    Issue.record("not a run")
+    return
+  }
+  #expect(plain.sockets == nil && socketed.sockets?.path == "/v")
   #expect(kept.snapshots?.path == "/s" && kept.restore == nil)
   #expect(restored.snapshots?.path == "/s" && restored.restore == 7)
   // A snapshot to start from needs the directory it is in, and a number.

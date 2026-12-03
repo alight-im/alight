@@ -1103,8 +1103,8 @@ public enum KCompressionCodec {
             return try decodeLZMA(source, decodedCount: decodedCount)
         case COMPRESSION_BROTLI:
             // The stream decoder gives the stream's first `decodedCount` bytes, or all of a shorter
-            // stream, decoding at most one window past its start, and says whether a stream it cannot follow that
-            // far ended early or is damaged.
+            // stream, stopping at the first command that ends at or after them, and says whether a
+            // stream it cannot follow that far ended early or is damaged.
             return try source.withUnsafeBufferPointer { source throws(CompressionCodecError) in
                 try BrotliStreamDecoder.decodeLeadingBytes(source, count: decodedCount)
             }

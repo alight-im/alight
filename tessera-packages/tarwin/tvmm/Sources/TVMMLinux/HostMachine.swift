@@ -12,7 +12,8 @@ import TarwinBoot
 // runs it.
 //
 // The machine: RAM from zero, a virtio console in slot 1, virtio disks
-// from slot 2, a virtio memory balloon in slot 29, a virtio entropy device in slot 30, a virtio network device
+// from slot 2, a virtio socket device in slot 28 when the guest has sockets
+// with its host, a virtio memory balloon in slot 29, a virtio entropy device in slot 30, a virtio network device
 // on tvmm's NAT in slot 31 when the guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
 // in-kernel local APIC, and ACPI power control. Nothing else exists: no
 // legacy platform devices, no interrupt lines.
@@ -28,6 +29,8 @@ public struct HostMachineConfiguration {
   public var disks: [String] = []
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
+  /// The guest's sockets with its host (nil: no socket device).
+  public var sockets: HostMachineSockets?
   /// Where the guest's console writes, and where it reads (nil: no input).
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
@@ -205,8 +208,9 @@ enum HostMachine {
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
-  /// Disks take slots 2…28; the balloon, the entropy device and the
-  /// network device have the last three.
+  /// Disks take slots 2…27; the socket device, the balloon, the entropy
+  /// device and the network device have the last four.
+  static let socketSlot = 28
   static let balloonSlot = 29
   static let entropySlot = 30
   static let networkSlot = 31
@@ -228,8 +232,13 @@ enum HostMachine {
     guard configuration.cpus >= 1, configuration.cpus <= 254 else {
       return .failure(.configuration("1 to 254 vCPUs"))
     }
-    guard configuration.disks.count <= balloonSlot - 2 else {
-      return .failure(.configuration("at most \(balloonSlot - 2) disks"))
+    guard configuration.disks.count <= socketSlot - 2 else {
+      return .failure(.configuration("at most \(socketSlot - 2) disks"))
+    }
+    if let sockets = configuration.sockets {
+      guard sockets.guestCid >= 3, sockets.guestCid < 0xffff_ffff else {
+        return .failure(.configuration("the guest's socket address is 3 or above"))
+      }
     }
     // The guest has at most the host's processors and of their features
     // those the configuration selects (§24.2, VM-052). Each vCPU is a core
@@ -325,6 +334,23 @@ enum HostMachine {
       disks.append(disk)
     }
 
+    // The guest's sockets with its host (§24.3 virtio-vsock, VM-054): the
+    // switch's streams end in the configuration's directory.
+    var socketLink: SocketLink?
+    defer { socketLink?.stop() }
+    if let sockets = configuration.sockets {
+      guard
+        let made = SocketLink(
+          sockets: sockets, memory: ram, lane: lane, deliver: deliver(slot: socketSlot)),
+        let device = VirtioVsock(
+          queueSize: queueSize, vectors: 4, guestCid: sockets.guestCid, seqpacket: false,
+          host: made)
+      else { return .failure(.sockets) }
+      socketLink = made
+      made.device = device
+      guard bridge.install(device.function, slot: socketSlot) else { return .failure(.host) }
+    }
+
     // Every machine's memory can be asked back and is given back when the
     // guest has no use for it (§24.2, §24.3 virtio-balloon, VM-053).
     let balloon = MemoryBalloon(memory: ram, lane: lane, deliver: deliver(slot: balloonSlot))
@@ -372,6 +398,7 @@ enum HostMachine {
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
     }
+    if let device = socketLink?.device { functions.append((socketSlot, device.function)) }
     functions.append((balloonSlot, balloonDevice.function))
     functions.append((entropySlot, entropyDevice.function))
     if let device = link?.device { functions.append((networkSlot, device.function)) }
@@ -506,6 +533,10 @@ enum HostMachine {
       return others.refused
     }
     guard !refused else { return .failure(.snapshot(.machine)) }
+    // The connections a restored guest had were to streams of the machine
+    // the snapshot was taken of: it is told they are gone, now that its
+    // processors have the state the interrupt is delivered into.
+    if boot == nil, let socketLink { lane.serialized { socketLink.engine.transportReset() } }
 
     if let input = configuration.consoleInput, !console.read(from: input) {
       return .failure(.host)

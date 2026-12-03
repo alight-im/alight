@@ -6,28 +6,29 @@ import TVMM
 // the NAT engine asks for, one thread that waits for all of them, and the
 // link the virtio-net device sends to and receives from.
 
-// epoll(7) and eventfd(2), which Glibc's module does not declare. An event
+// epoll(7) and eventfd(2), which Glibc's module does not declare; the
+// socket switch's streams (SocketPorts.swift) wait with them too. An event
 // is twelve packed bytes on x86-64: the ready bits, then the name given
 // when the descriptor was added.
-@_silgen_name("epoll_create1") private func pollerCreate(_ flags: Int32) -> Int32
+@_silgen_name("epoll_create1") func pollerCreate(_ flags: Int32) -> Int32
 @_silgen_name("epoll_ctl")
-private func pollerControl(
+func pollerControl(
   _ poller: Int32, _ operation: Int32, _ descriptor: Int32, _ event: UnsafeRawPointer?
 ) -> Int32
 @_silgen_name("epoll_wait")
-private func pollerWait(
+func pollerWait(
   _ poller: Int32, _ events: UnsafeMutableRawPointer, _ count: Int32, _ timeout: Int32
 ) -> Int32
-@_silgen_name("eventfd") private func eventDescriptor(_ initial: UInt32, _ flags: Int32) -> Int32
+@_silgen_name("eventfd") func eventDescriptor(_ initial: UInt32, _ flags: Int32) -> Int32
 
-private let eventBytes = 12
-private let closeOnExec: Int32 = 0o2000000
-private let nonblocking: Int32 = 0o4000
-private let readyIn: UInt32 = 0x001, readyOut: UInt32 = 0x004, readyError: UInt32 = 0x008,
+let eventBytes = 12
+let closeOnExec: Int32 = 0o2000000
+let nonblocking: Int32 = 0o4000
+let readyIn: UInt32 = 0x001, readyOut: UInt32 = 0x004, readyError: UInt32 = 0x008,
   readyHangup: UInt32 = 0x010, readyPeerClosed: UInt32 = 0x2000
-private let controlAdd: Int32 = 1, controlDelete: Int32 = 2, controlModify: Int32 = 3
+let controlAdd: Int32 = 1, controlDelete: Int32 = 2, controlModify: Int32 = 3
 
-private func control(
+func control(
   _ poller: Int32, _ operation: Int32, _ descriptor: Int32, bits: UInt32, name: UInt64
 ) -> Bool {
   withUnsafeTemporaryAllocation(byteCount: eventBytes, alignment: 4) { event in

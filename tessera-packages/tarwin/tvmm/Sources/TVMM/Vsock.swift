@@ -1,8 +1,13 @@
 // A stream is allocated by the host listener and bound to one VM, guest port and
 // allowed local endpoint. The caller serializes its two queues; 32-bit credit
 // counters wrap, but an update cannot acknowledge more bytes than were sent.
-public enum SocketPhase { case listen, connected, closed }
-public enum SocketAction { case reject, accept, delivered, credit, sendCredit, peerShutdown, reset }
+//
+// A stream the host asked for starts `requested`: the guest's answer to the
+// request (a response) connects it, and nothing else is taken before that.
+public enum SocketPhase { case listen, requested, connected, closed }
+public enum SocketAction {
+  case reject, accept, established, delivered, credit, sendCredit, peerShutdown, reset
+}
 public struct GuestSocket {
   public let guestCid: UInt64
   public let guestPort: UInt64
@@ -16,11 +21,15 @@ public struct GuestSocket {
   public internal(set) var inUse: UInt64 = 0
   public internal(set) var forwarded: UInt64 = 0
 
-  public init(guestCid: UInt64, guestPort: UInt64, hostPort: UInt64, receiveLimit: UInt64) {
+  public init(
+    guestCid: UInt64, guestPort: UInt64, hostPort: UInt64, receiveLimit: UInt64,
+    requested: Bool = false
+  ) {
     self.guestCid = guestCid
     self.guestPort = guestPort
     self.hostPort = hostPort
     self.receiveLimit = receiveLimit
+    if requested { phase = .requested }
   }
 
   public mutating func receive(_ command: [UInt8], _ deliver: ([UInt8]) -> Bool) -> SocketAction {
@@ -49,6 +58,11 @@ public struct GuestSocket {
       if phase != .listen { return .reject }
       phase = .connected
       action = .accept
+
+    case 2:
+      if phase != .requested { return .reject }
+      phase = .connected
+      action = .established
 
     case 3:
       phase = .closed
