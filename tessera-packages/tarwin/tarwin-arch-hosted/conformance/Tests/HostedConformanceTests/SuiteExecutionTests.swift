@@ -56,6 +56,32 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testRingEntryLimitHolds() {
+    let result = run("limits.ring-range-and-power-of-two")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "ring entry limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tring-range-and-power-of-two\tcompleted-passed"
+      })
+  }
+
+  func testChannelByteLimitHolds() {
+    let result = run("limits.channel-bytes")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "channel byte limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tchannel-bytes\tcompleted-passed" })
+  }
+
+  func testChannelHandleLimitHolds() {
+    let result = run("limits.channel-handles")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "channel handle limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tchannel-handles\tcompleted-passed" })
+  }
+
   func testMeasuredFirmwareHolds() {
     let result = run("security.measured-firmware")
     XCTAssertEqual(

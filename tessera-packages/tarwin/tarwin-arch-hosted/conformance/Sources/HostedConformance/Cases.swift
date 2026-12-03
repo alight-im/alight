@@ -117,4 +117,5 @@ public enum HostedSuiteName {
   public static let bootUpdate = "boot-update"
   public static let devices = "devices"
   public static let trace = "trace"
+  public static let limits = "limits"
 }
