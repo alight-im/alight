@@ -184,7 +184,7 @@ extension MachineFirmwareDevice {
       id: node.node, parent: node.parent, path: node.path,
       identity: firmwareIdentity(identifier), memory: node.registers, interrupts: interrupts,
       powerStates: powerStates, wakeCapable: node.power.wakeupSource,
-      kernelOwned: node.interruptController, unusable: undecoded)
+      kernelOwned: node.interruptController || node.isProcessor, unusable: undecoded)
   }
 }
 

@@ -81,6 +81,9 @@ public struct FirmwarePlatformNode: Equatable {
   /// A legacy PLIC's external interrupt count (`riscv,ndev`); valid source
   /// identifiers are one through this inclusive value.
   public let riscvNdev: UInt32?
+  /// A processor (`device_type = "cpu"`). The kernel owns processors; the
+  /// node is inventory evidence and never a device a slot is made for.
+  public let isProcessor: Bool
 
   public init(
     node: UInt64, parent: UInt64, name: FdtBytes, path: [UInt8], compatible: FdtBytes,
@@ -88,7 +91,8 @@ public struct FirmwarePlatformNode: Equatable {
     interruptsExtended: FdtBytes?, power: FirmwarePowerResources, iommus: FdtBytes?,
     iommuMap: FdtBytes?, iommuMapMask: UInt32?, dmaCoherent: Bool?, isSimpleBus: Bool,
     isVirtioMmio: Bool, phandle: UInt32? = nil, interruptController: Bool = false,
-    interruptCells: UInt32? = nil, riscvNumSources: UInt32? = nil, riscvNdev: UInt32? = nil
+    interruptCells: UInt32? = nil, riscvNumSources: UInt32? = nil, riscvNdev: UInt32? = nil,
+    isProcessor: Bool = false
   ) {
     self.node = node
     self.parent = parent
@@ -111,6 +115,7 @@ public struct FirmwarePlatformNode: Equatable {
     self.interruptCells = interruptCells
     self.riscvNumSources = riscvNumSources
     self.riscvNdev = riscvNdev
+    self.isProcessor = isProcessor
   }
 }
 
@@ -143,7 +148,7 @@ private struct Frame {
   var interruptCells: UInt32?
   var riscvNumSources: UInt32?
   var riscvNdev: UInt32?
-  var seen: UInt64 = 0, simple = false, virtio = false
+  var seen: UInt64 = 0, simple = false, virtio = false, processor = false
 
   init(node: UInt64, name: FdtBytes, enabled: Bool, interruptParent: UInt32?, addressCells: UInt64, sizeCells: UInt64) {
     self.node = node
@@ -322,6 +327,9 @@ private func property<S: ByteSource>(_ s: S, _ item: FdtItem, _ f: inout Frame) 
     // count at 1,024, making 1...1024 the inclusive identifier space.
     guard (1...1024).contains(sources) else { return false }
     f.riscvNdev = sources
+  } else if isName("device_type") {
+    guard f.take(1 << 25), n > 0, s.byteAt(p + n - 1) == 0 else { return false }
+    f.processor = same(s, p, n - 1, "cpu")
   }
   return true
 }
@@ -342,11 +350,34 @@ private func translated(
   return result
 }
 
-/// Translate one already decoded range from a leaf's parent address space to
-/// root physical space. An absent ranges property is never an identity
-/// translation; an explicitly empty ranges property is the device-tree
-/// identity mapping. Multiple translations claiming the same register range
-/// are ambiguous and reject the snapshot.
+/// Whether the addresses of `stack`'s last node are memory addresses: its
+/// parent encodes an address and a size in one or two cells each, and every
+/// bus between that parent and the root maps its children into its own
+/// parent's address space with a `ranges` property, in cells of the same
+/// widths. Where that fails the node's `reg` is an address local to its bus
+/// (a processor number under `/cpus`, a chip address on I2C or SPI, a PCI
+/// function under a host bridge, a child of a bus without `ranges`), which
+/// names no register aperture. DTSpec section 2.3.8: a bus without `ranges`
+/// has no mapping between its children's addresses and its parent's.
+private func memoryMapped(_ stack: [Frame]) -> Bool {
+  let leaf = stack.count - 1
+  guard leaf > 0 else { return false }
+  guard (1...2).contains(stack[leaf - 1].addressCells), (1...2).contains(stack[leaf - 1].sizeCells)
+  else { return false }
+  var bus = leaf - 1
+  while bus > 0 {
+    guard stack[bus].ranges != nil, (1...2).contains(stack[bus].addressCells),
+      (1...2).contains(stack[bus].sizeCells), (1...2).contains(stack[bus - 1].addressCells)
+    else { return false }
+    bus -= 1
+  }
+  return true
+}
+
+/// Translate one already decoded range from a memory-mapped leaf's parent
+/// address space to root physical space. An explicitly empty ranges property
+/// is the device-tree identity mapping. A register range no entry of a
+/// non-empty `ranges` covers, or one that several claim, rejects the snapshot.
 private func physicalOne<S: ByteSource>(
   _ s: S, _ stack: [Frame], initial: DeviceRange
 ) -> DeviceRange? {
@@ -357,9 +388,7 @@ private func physicalOne<S: ByteSource>(
     let child = frame.addressCells
     let parent = stack[bus - 1].addressCells
     let size = frame.sizeCells
-    guard frame.simple, let ranges = frame.ranges, (1...2).contains(parent),
-      (1...2).contains(child), (1...2).contains(size)
-    else { return nil }
+    guard let ranges = frame.ranges else { return nil }
     if ranges.length != 0 {
       let stride = 4 * (child + parent + size)
       guard ranges.length % stride == 0, ranges.length / stride <= 256 else { return nil }
@@ -390,16 +419,21 @@ private func physicalOne<S: ByteSource>(
 }
 
 /// Decode and translate every entry of a node's reg property. A node without
-/// reg has no MMIO resources; an empty reg is likewise no resource. Nodes with
-/// reg must have a parent because the parent supplies the cells encoding.
+/// reg has no MMIO resources, and neither has one whose addresses are local
+/// to its bus (`memoryMapped`): its `reg` only has to be whole entries of
+/// its parent's cells. An empty reg is likewise no resource.
 private func physicalEntries<S: ByteSource>(_ s: S, _ stack: [Frame]) -> [DeviceRange]? {
   let leaf = stack.count - 1
   guard leaf > 0, let reg = stack[leaf].reg else { return [] }
   let bus = leaf - 1
   let a = stack[bus].addressCells
   let z = stack[bus].sizeCells
-  guard (1...2).contains(a), (1...2).contains(z) else { return nil }
+  guard a <= 4, z <= 4 else { return nil }
   let stride = 4 * (a + z)
+  guard memoryMapped(stack) else {
+    guard stride == 0 || reg.length % stride == 0 else { return nil }
+    return []
+  }
   guard reg.length % stride == 0, reg.length / stride <= 64 else { return nil }
   var result: [DeviceRange] = []
   var offset: UInt64 = 0
@@ -497,7 +531,7 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
               isSimpleBus: frame.simple, isVirtioMmio: frame.virtio,
               phandle: phandle, interruptController: frame.interruptController,
               interruptCells: frame.interruptCells, riscvNumSources: frame.riscvNumSources,
-              riscvNdev: frame.riscvNdev),
+              riscvNdev: frame.riscvNdev, isProcessor: frame.processor),
             depth: stack.count - 1))
       } else if frame.enabled, frame.reg != nil {
         // Even an enabled node which is not emitted must have well-formed
@@ -551,7 +585,9 @@ public func firmwarePlatformNodes<S: ByteSource>(_ s: S) -> [FirmwarePlatformNod
 
 /// A transactional registry snapshot for the virtio,mmio binding under
 /// root or simple-bus nodes. No MMIO probe is performed while parsing.
-/// An absent ranges property is never treated as an identity translation.
+/// An absent ranges property is never treated as an identity translation: a
+/// virtio node below a bus without one has no register range and rejects the
+/// snapshot.
 public func firmwareVirtioMmio<S: ByteSource>(_ s: S) -> [FirmwareMmio]? {
   guard let nodes = inventory(s) else { return nil }
   var devices: [FirmwareMmio] = []

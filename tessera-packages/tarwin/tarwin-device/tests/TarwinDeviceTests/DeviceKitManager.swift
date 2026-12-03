@@ -371,6 +371,85 @@ final class DeviceKitMatchingTests: XCTestCase {
     XCTAssertFalse(oneBad.matches(props))
   }
 
+  /// DeviceKit.md section 10.3: a platform node is matched by its
+  /// `compatible` strings. The property is a list, most specific first, and
+  /// a driver written for any one of them matches the node.
+  func testAListPropertyIsMatchedByAnyOfItsElements() {
+    let node: [String: PropertyValue] = [
+      "dt.compatible": .array([.string("arm,pl011"), .string("arm,primecell")]),
+      "net.linkSpeeds": .array([.u64(100), .u64(1000), .u64(2500)]),
+      "acpi.cid": .array([.array([.string("PNP0C50")]), .string("PNP0303")]),
+    ]
+    XCTAssertTrue(dict([("dt.compatible", .scalar(.string("arm,pl011")))]).matches(node))
+    XCTAssertTrue(dict([("dt.compatible", .scalar(.string("arm,primecell")))]).matches(node))
+    XCTAssertFalse(dict([("dt.compatible", .scalar(.string("arm,pl031")))]).matches(node))
+    // The whole list is still a value a dictionary may name.
+    XCTAssertTrue(
+      dict([("dt.compatible", .scalar(.array([.string("arm,pl011"), .string("arm,primecell")])))])
+        .matches(node))
+    XCTAssertTrue(
+      dict([("dt.compatible", .anyOf([.string("ns16550a"), .string("arm,primecell")]))]).matches(node))
+    XCTAssertFalse(
+      dict([("dt.compatible", .anyOf([.string("ns16550a"), .string("snps,dw-apb-uart")]))])
+        .matches(node))
+    XCTAssertTrue(dict([("dt.compatible", .prefix("arm,prime"))]).matches(node))
+    XCTAssertFalse(dict([("dt.compatible", .prefix("prime"))]).matches(node))
+    XCTAssertTrue(dict([("net.linkSpeeds", .range(2000, 5000))]).matches(node))
+    XCTAssertFalse(dict([("net.linkSpeeds", .range(5000, 10000))]).matches(node))
+    XCTAssertTrue(dict([("net.linkSpeeds", .mask(mask: 0xfff, bits: 1000))]).matches(node))
+    XCTAssertTrue(dict([("dt.compatible", .present)]).matches(node))
+    // Only the list's own elements are read: a list inside it is one value.
+    XCTAssertTrue(dict([("acpi.cid", .scalar(.string("PNP0303")))]).matches(node))
+    XCTAssertFalse(dict([("acpi.cid", .scalar(.string("PNP0C50")))]).matches(node))
+    // The node ranks drivers of either string like any other candidates.
+    func candidate(_ compatible: String, score: UInt16) -> MatchCandidate {
+      MatchCandidate(
+        package: compatible, driver: "D",
+        dictionary: dict([("dt.compatible", .scalar(.string(compatible)))], score: score),
+        driverAPI: DriverAPIVersion(year: 26, month: 11)!)
+    }
+    let ranked = rankedCandidates(
+      for: node,
+      among: [
+        candidate("arm,primecell", score: 300), candidate("arm,pl031", score: 900),
+        candidate("arm,pl011", score: 700),
+      ], windowEnd: DriverAPIVersion(year: 26, month: 11)!)
+    XCTAssertEqual(ranked.map(\.package), ["arm,pl011", "arm,primecell"])
+  }
+
+  /// Matching one node against the installed drivers reads each candidate's
+  /// forms and the node's own list, never the registry: the cost for a node
+  /// with the longest list firmware may give it (32 identities) is the same
+  /// whether or not the other candidates match.
+  func testMatchingAListPropertyBenchmark() {
+    let node: [String: PropertyValue] = [
+      "dt.compatible": .array((0..<32).map { .string("vendor,device-\($0)") })
+    ]
+    let candidates = (0..<4_096).map {
+      MatchCandidate(
+        package: "p\($0)", driver: "D",
+        dictionary: dict([("dt.compatible", .scalar(.string("vendor,other-\($0)")))]),
+        driverAPI: DriverAPIVersion(year: 26, month: 11)!)
+    } + [
+      MatchCandidate(
+        package: "last", driver: "D",
+        dictionary: dict([("dt.compatible", .scalar(.string("vendor,device-31")))]),
+        driverAPI: DriverAPIVersion(year: 26, month: 11)!)
+    ]
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    let start = UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    var found = 0
+    for _ in 0..<8 {
+      found += rankedCandidates(for: node, among: candidates, windowEnd: DriverAPIVersion(year: 26, month: 11)!).count
+    }
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    let elapsed = UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec) - start
+    print("list match benchmark: \(elapsed / 8) ns for one node against \(candidates.count) candidates")
+    XCTAssertEqual(found, 8)
+    XCTAssertLessThan(elapsed, 4_000_000_000)
+  }
+
   func testScoringOrder() {
     let api = DriverAPIVersion(year: 26, month: 11)!
     func candidate(

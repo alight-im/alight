@@ -25,6 +25,17 @@ Audio 1.0 and 2.0) and the `Audio` family it offers.
   controller's frame counter carried to the monotonic clock, at least once
   a period. Changes the device reports on its status endpoint (a volume
   wheel, a jack) are read back and told to the client.
+- `UsbAudioNodeDriver` is the DeviceKit driver around it (`NodeDriver.swift`),
+  bound to the node of the function's AudioControl interface. It opens the
+  `UsbDevice` session on that node (refusing a node that does not reach the
+  function's streaming interfaces), takes the session's and the streams'
+  memory from its process (`UsbAudioEnvironment`), brings the function up
+  within a budget, then publishes one child node for each stream and
+  registers `Audio` on it. Clients are woken for replies, events and
+  elapsed periods, never polled. Suspend takes the transfers off the bus
+  and resume puts them back with the streams as they were; a device that
+  is unplugged or given up has its nodes unpublished and its endpoints
+  answer with an error; stop closes the session and gives everything back.
 - `UsbAudioSimulation` is a headset for tests, written from the class
   specifications: stereo playback and mono capture in either revision,
   adaptive or on its own clock with a feedback endpoint. It checks packet
@@ -36,14 +47,15 @@ Audio 1.0 and 2.0) and the `Audio` family it offers.
 nice -n 10 swift test -j 2 --filter UsbAudioTests
 ```
 
-`ScaleTests` is the benchmark: both streams run for most of a minute of
-bus time and a late second costs what an early one did.
+`ScaleTests` and the last test of `NodeDriverTests` are the benchmarks: both
+streams run for a long stretch of bus time, a late second costs what an
+early one did, and through the node driver each client is woken once a
+period however long the streams have run.
 
 ## Not written
 
-- The DeviceKit node driver around `UsbAudioDriver` (probe, bring-up
-  budget, endpoint registration, power transitions), as `usb-serial` has
-  for its engine.
+- A conformer of `UsbAudioEnvironment` over the driver runtime, which does
+  not exist yet.
 - Implicit feedback (an asynchronous playback endpoint that takes its rate
   from the capture stream), revision 3, compressed and 8-bit formats,
   selector and mixer controls, clock selectors, DSP offload (13.1 item 3).
