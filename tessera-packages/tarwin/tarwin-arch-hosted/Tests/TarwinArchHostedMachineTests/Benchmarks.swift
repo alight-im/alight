@@ -1889,4 +1889,43 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("PCI read nothing claims", small: small[3], large: large[3])
     assertFlat("PCI card removed and inserted", small: small[4], large: large[4])
   }
+
+  /// Section 28.4 rule 2: an operation on the firmware error store (a
+  /// record replaced, read, named, cleared and written again) costs the
+  /// same however many records the store holds.
+  func testFirmwareErrorStoreOperationsDoNotGrowWithRecordsHeld() throws {
+    func measure(records: Int) throws -> [Double] {
+      let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+      let store = try XCTUnwrap(
+        domain.installErrorStore(
+          HostedErrorStoreConfiguration(capacityBytes: 64 << 20, operationMicroseconds: 0)))
+      for identifier in 1...records { XCTAssertTrue(store.deposit(errorRecord(UInt64(identifier)))) }
+      let machine = try XCTUnwrap(
+        HostedMachine(cpuCount: 1, counter: .manual(start: 0), resetDomain: domain))
+      let kernel = try XCTUnwrap(
+        ErrorStoreKernel(try XCTUnwrap(HostedErrorStoreAccess(machine: machine))))
+      let last = UInt64(records)
+      return machine.run(cpu: 0) {
+        kernel.place(errorRecord(last, fill: 7))
+        var failures = 0
+        let replaced = nanosPerOperation(1_000) {
+          if !kernel.start(0x0, offset: 0) || kernel.finish() != .done { failures += 1 }
+        }
+        let read = nanosPerOperation(1_000) { if kernel.read(last) != .done { failures += 1 } }
+        let named = nanosPerOperation(4_000) { if kernel.nextIdentifier == nil { failures += 1 } }
+        let cycled = nanosPerOperation(500) {
+          if kernel.clear(last) != .done { failures += 1 }
+          if !kernel.start(0x0, offset: 0) || kernel.finish() != .done { failures += 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        return [replaced, read, named, cycled]
+      }!
+    }
+    let small = try measure(records: 4)
+    let large = try measure(records: 20_000)
+    assertFlat("error store record replaced", small: small[0], large: large[0])
+    assertFlat("error store record read", small: small[1], large: large[1])
+    assertFlat("error store record named", small: small[2], large: large[2])
+    assertFlat("error store record cleared and written", small: small[3], large: large[3])
+  }
 }

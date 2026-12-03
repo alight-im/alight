@@ -477,6 +477,26 @@ the code it would run on hardware in its host tests:
   window with the members of `TPMFIFORegisters` in tarwin-boot, over the
   bus or over a device mapping, so `TPMFIFO<HostedTPMWindow>` is the
   kernel's own transport and `TpmPort` on the hosted chip.
+- Firmware error store (section 28.4 rule 2, `FirmwareErrorStore.swift`):
+  `HostedResetDomain.installErrorStore` gives the platform the persistent
+  error store a panic record also goes to; a platform never given one has
+  none. `HostedFirmwareErrorStore` is what ACPI firmware gives a kernel: a
+  published Error Record Serialization Table (`table`), the registers its
+  instructions name (a `HostedDeviceRegisters` device, mapped like any
+  other) and the error log address range a record is exchanged through.
+  A kernel runs the table's instructions and nothing else: write, read,
+  clear and dummy write, the record count and the identifier of the next
+  record, on firmware that moves on after a read or each time it is asked
+  (`advancesOnQuery`). An operation takes the firmware time on the
+  machine's counter: the store is busy until then, loses every register
+  write made meanwhile (`ignoredWriteCount`), and a write the machine
+  resets under is lost whole (`interruptedOperationCount`). Records
+  outlive warm and cold resets and every machine on the domain. The test
+  is the rest of the world: `deposit` is a record another system left,
+  `setAvailable`, `setHung` and `setOperationTime` are hardware that does
+  not answer and firmware that is late or never done.
+  `HostedErrorStoreAccess` has the members of tarwin-trace's
+  `ErstPlatform` for one machine.
 - The entropy instruction (section 5.2, `HardwareEntropy.swift`):
   `hardwareRandomSeedWord(into:)` is one attempt on the calling CPU, in
   the shape of the hardware ports' seed-word primitives: it stores a word
@@ -504,7 +524,7 @@ the code it would run on hardware in its host tests:
   a shadow stack, so both are reported as not offered.
 
 Higher layers' boundaries (`SchedulerMachine`, `SchedulerCounterSource`,
-`UserCopyPrimitive`, `TPMFIFORegisters`, `PlatformWatchdog`, the hardware members of `PanicPlatform`,
+`UserCopyPrimitive`, `TPMFIFORegisters`, `ErstPlatform`, `PlatformWatchdog`, the hardware members of `PanicPlatform`,
 `SuspendPlatform` and `SoftRebootPlatform`) are matched member for member without importing them,
 so the conformance is an empty extension in the higher package
 (`CounterHardware` takes a wrapper that converts its selection and its

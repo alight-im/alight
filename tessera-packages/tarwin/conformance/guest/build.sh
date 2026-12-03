@@ -89,6 +89,7 @@ tarwin-mm/Sources/TarwinMM
 tarwin-task/Sources/TarwinTaskCore
 tarwin-hv/Sources/TarwinHV
 tarwin-probe/Sources/TarwinProbe
+tarwin-probe/Sources/TarwinProbeEntries
 tarwin-power/Sources/TarwinPower
 tarwin-gpu/Sources/TarwinGPU
 tarwin-device/Sources/TarwinIoCompletion
@@ -115,6 +116,43 @@ if [ ! -s "$loader_fixture/loader-image.elf" ] || [ ! -s "$loader_fixture/loader
     "$loader_fixture/extract" "$loader_archive" \
         "$loader_fixture/loader-image.elf" "$loader_fixture/loader-root.der"
 fi
+
+# The Probes cases enter compiled probes: the probe compiler, built for this
+# host, verifies and links probes/*.swift for each architecture below.
+probe_compiler="$root/tarwin-probe/compiler"
+"$nicecmd" -n 10 swift build -j 2 --package-path "$probe_compiler" \
+    --product tarwin-probe-build >&2
+probe_build=$(swift build --package-path "$probe_compiler" --show-bin-path)/tarwin-probe-build
+# Compile one probe for $arch: its name in the image, its hook, its source,
+# then its maps. Leaves the text and, for boot/probe-fixture.S, the entry's
+# offset in the text and the verified worst-case cost.
+probe_image() {
+    name=$1
+    hook=$2
+    source=$3
+    shift 3
+    # A probe is compiled again when its source, the compiler or this script
+    # is newer than its text.
+    if [ -s "$dir/probe-$name.inc" ] && [ -s "$dir/probe-$name.bin" ] \
+        && ! newer "$dir/probe-$name.bin" "$here/probes" "$probe_compiler/Sources" \
+            "$probe_compiler/kit" "$root/tarwin-probe/Sources/TarwinProbe" "$here/build.sh"; then
+        return 0
+    fi
+    rm -f "$dir/probe-$name.inc" "$dir/probe-$name.bin"
+    report=$("$nicecmd" -n 10 "$probe_build" --architecture "$arch" --hook "$hook" \
+        --kit "$probe_compiler/kit/ProbeKit.swift" "$@" \
+        --output "$dir/probe-$name.bin" "$source")
+    echo "$report" | sed -n 's/^entry \([0-9][0-9]*\) bytes [0-9]* cost \([0-9][0-9]*\) .*/    .quad \1, \2/p' \
+        > "$dir/probe-$name.inc"
+    [ -s "$dir/probe-$name.inc" ] || {
+        echo "build.sh: the probe compiler reported no entry for $name" >&2; exit 1; }
+}
+# The observing probe for one hook: its name, its hook and the hook's lanes.
+record_image() {
+    sed "s/let lanes = 4 /let lanes = $3 /" "$here/probes/record.swift" \
+        > "$dir/probe-$1.swift"
+    probe_image "$1" "$2" "$dir/probe-$1.swift" --map array:16:8 --map ring:64:32
+}
 
 allocating=
 for arch in "$@"; do
@@ -204,8 +242,29 @@ for arch in "$@"; do
     # shellcheck disable=SC2086
     "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -I "$loader_fixture" \
         -c "$here/boot/loader-fixture.S" -o "$dir/loader-fixture.o"
+    probe_image tally scheduler "$here/probes/tally.swift" \
+        --map array:64:8 --map percpu:8:8 --map hash:64:24 --map ring:64:24
+    probe_image guard packet "$here/probes/guard.swift"
+    probe_image route packet "$here/probes/route.swift"
+    probe_image deliver endpoint "$here/probes/deliver.swift"
+    record_image tracepoint tracepoint 5
+    record_image entry entry 7
+    record_image exit exit 8
+    record_image scheduler scheduler 5
+    record_image sysenter sys-enter 7
+    record_image sysexit sys-exit 11
+    record_image block block 7
+    record_image file file-event 6
+    record_image audit audit 5
+    # shellcheck disable=SC2086
+    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -I "$dir" \
+        -c "$here/boot/probe-fixture.S" -o "$dir/probe-fixture.o"
+    # shellcheck disable=SC2086
+    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags \
+        -c "$root/tarwin-probe/Sources/TarwinProbeEntryAsm/Enter.S" -o "$dir/probe-enter.o"
     "$nicecmd" -n 10 "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
-        -o "$dir/guest.elf" "$dir/boot.o" "$dir/loader-fixture.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
+        -o "$dir/guest.elf" "$dir/boot.o" "$dir/loader-fixture.o" "$dir/probe-fixture.o" \
+        "$dir/probe-enter.o" "$dir/GuestMain.o" "$dir/GuestRuntime.o"
     # Publish atomically: the adapter hashes the image before and after a run.
     cp "$dir/guest.elf" "$images/.$build.$arch.elf.tmp"
     mv "$images/.$build.$arch.elf.tmp" "$images/$build.$arch.elf"

@@ -294,10 +294,34 @@ dispatch:
 | `probes.hooks` | Observing hooks write maps and rings and return no verdict; a packet filter must answer pass, drop, redirect to a resolved endpoint or mark; an endpoint filter pass or drop. The runtime completes a probe at exactly its verified cost and rejects one instruction more, a backwards meter and a verdict its hook may not give. A hook point is claimed by one image, armed within the bound, entered with the site's context, counts rejected hits, drops the packet on any of them, and is not released while a hit is inside. |
 
 The compiler's verifier, which reads probe source and proves loop bounds, is
-not part of the image, and no signed native probe is loaded: the probe entry
-is a closure of the case and the instruction meter is the case's counter.
-`probes.signed-native`, `probes.resource`, `probes.maps-and-rings`,
-`probes.helper-isolation` and the per-hook `probes.hook.*` keys have no case.
+not part of the image: in those three cases the probe entry is a closure of
+the case and the instruction meter is the case's counter.
+
+The remaining Probes cases (`ProbesNative.swift`) enter compiled probes.
+`build.sh` builds the probe compiler for the host and has it compile, verify
+and link the sources under `probes/` for the machine's architecture
+(`tarwin-probe-build`); the image carries each text, its entry offset and its
+verified cost (`boot/probe-fixture.S`). A case copies a text below a helper
+vector page the way an architecture port maps it, and the kernel's dispatcher
+(`TarwinProbeEntries`) enters it through the entry trampoline with the hook's
+context; the helpers the text calls act on real maps. The image answers
+`tarwin_probe_current_frame` from the running case's dispatcher.
+
+| Key | What the machine does |
+| --- | --- |
+| `probes.maps-and-rings` | A map of each kind is created only over storage of exactly its planned size, inside its quota. A compiled scheduler probe run over thousands of events leaves the array, each CPU's copy of the per-CPU array, the hash table and the ring holding what its source says; an insert into the full table and a record into the full ring are refused, counted and reported to the probe, never overwriting. The session reads every published record once, in order, across the ring's wrap, a record it refuses stays, and a head beyond the capacity is refused. With every processor of the machine storing at once, each sees its own per-CPU element, the hash table keeps each key's last accepted value and the ring delivers each accepted record once, in each producer's order. |
+| `probes.helper-isolation` | The helper vector holds the helpers' entries and nothing else. A compiled packet filter's verdict follows its context lanes and the packet bytes it reads, through the packet owner's bounded reads only; a read past the packet's end gives zero. An image is not entered with another hook family's context or on a CPU without a slot. A packet read from a hook without a packet, a map or ring write from a filter hook, a map the attachment does not bind or binds as another kind, and an element past the bound map's capacity each fail the hit and write nothing, inside or outside the maps. A helper entry reached with no hit running does nothing. |
+| `probes.hook.tracepoint`, `.function`, `.scheduler`, `.syscall`, `.block-file`, `.audit` | A compiled observing probe, verified for that hook, is armed at a hook point of the family with its verified cost. For each context of the site (every record length, argument count, event kind, request and completion) the probe sees exactly the hook's lanes, writes them to its array and sends one record to the session, with no verdict. Another family's context, and a site with no representable context, are counted failed hits that write nothing. Once the point is drained a hit builds no context and runs nothing. |
+| `probes.hook.packet` | A compiled packet filter armed at a packet point answers pass, drop, redirect and mark as its source says for each combination of its lanes. A redirect to an endpoint that does not resolve, or to none, and a hit that cannot run drop the packet and are counted. Detached, the packet passes. |
+| `probes.hook.endpoint` | A compiled endpoint filter armed at an endpoint point delivers exactly the packets its source passes, from its lanes and the packet. A hit that cannot run, and a redirect verdict from a filter text armed at an endpoint point, withhold the packet and are counted. Detached, the packet is delivered. |
+
+Native hits are entered on the boot processor, acting as each kernel CPU in
+turn; the concurrent part of `probes.maps-and-rings` runs the helper frames on
+every processor. The instruction meter is still the case's counter, no hook
+site of a running kernel calls the point, and no trap is taken inside an
+image (trap recovery runs in `tarwin-probe/tests/NativeHitProbe`). No signed
+artifact is loaded: `probes.signed-native` and `probes.resource` have no
+case.
 
 Each key then runs a second set of checks (`MemoryFaultEntry.swift`) through
 what a running kernel goes through: mappings in an address space,
