@@ -509,6 +509,30 @@ compared by script between 5751 and 5955: none was lost, and AA-059,
 IP-076, LD-137, LT-031 and LT-032 were added. No other change to
 `tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
 between 5752 and 5955.
+At 6045 section 22, last re-read at 2707, was re-read clause by clause,
+caller by caller (read; `DoorbellSpaceTests`, `FenceSpaceTests` and
+`DeviceMemorySpaceTests` of `tarwin-gpu/gpu-kernel` run, 48 tests
+passed). New: neither kernel names a type of section 22 (the linked
+kernel lists `TarwinGPU` among its modules and uses nothing of it; the
+hosted kernel does not have it), and the on-target System calls suite
+serves none of the three calls; the trusted facts of a system-memory
+binding (§22.1 rule 1) are built only by the conformance guest and the
+tests, not by the device registry; the GPU charge of rule 2 reaches the
+job tree's footprint and no reader of a process's footprint, since the
+only function that sums a GPU term has no caller; shared-virtual GPU
+address spaces (rule 3) are constructed by tests alone; no source of
+Ember makes a shared event a `Fence`. Standing: two native contexts for
+`MmioRange.grantDoorbell`, no call that creates a fence or describes
+device-local memory (open question 17), `gpu.doorbell-revocation` on
+aarch64 only. The specification gained TW-048 (§22.3: the mapping is
+never executable, and the grant is refused where write-only cannot be
+enforced). The change of 6044 (IM-032 extended to rv64) was folded into
+section 8. The entries the changes of 5969 (TS-132) and 6016 (AC-041)
+wrote in sections 17 and 34 were found in place. The rows of
+`decisions.md` were compared by script between 5955 and 6045: none was
+lost, and AC-041 and TS-132 were added. No other change to
+`tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
+between 5956 and 6045.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2450,6 +2474,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   IM-032 also compiles rv64 without jump tables and ends x64 calls that
   do not return with a trap so the check can decide the image. The
   check was not rerun here.
+  Since 6044 (read at 6045; the image was not rebuilt and the check not
+  rerun here) the rv64 kernel is compiled with `-trap-unreachable` too
+  (`tessera/build/tarwin-kernel/build-kernel.sh:70`, as x64 at `:56`), so
+  on rv64 as well a function that ends in a call that does not return
+  is not read as running into the one placed after it; the row of
+  IM-032 says "On x64 and rv64". aarch64 has no such flag in the script.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -7566,6 +7596,114 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   it is built by the guest case `gpu.presentation-deadline` and the tests
   only.
 
+- Re-read clause by clause, caller by caller, at 6045 (read;
+  `DoorbellSpaceTests`, `FenceSpaceTests` and `DeviceMemorySpaceTests`
+  of `tarwin-gpu/gpu-kernel` run here, 48 tests passed; the guest cases
+  were not rerun). Status stays Partial. No change to `tarwin-gpu` has
+  landed since GP-054 (5740), so what follows is about who calls it.
+  - Who calls what now. `TarwinGPU` is imported, outside its own
+    packages and tests, by the conformance guest
+    (`conformance/guest/Sources/GuestCases/Gpu.swift`,
+    `GpuDoorbell.swift`), the hosted drivers (`drivers/metal-gpu`,
+    `drivers/mac-display`), the macOS host application
+    (`apps/tessera-mac/Sources/TesseraHostKit/PreviewGPU.swift`, for the
+    presentation result only) and the trace sites
+    (`tarwin-trace/observe/Sources/TarwinObserveSites/KernelPathSites.swift:1`).
+    `TarwinGPUKernel` and `TarwinGPUDonation` are imported by nothing
+    but their own tests. The linked kernel still lists
+    `tarwin-gpu/Sources/TarwinGPU` among its modules
+    (`tessera/build/tarwin-kernel/build-kernel.sh:152`; `gpu-kernel`
+    and `gpu-donation` are not listed) and no source of `TarwinKernel`
+    names a fence, a doorbell or a GPU type; the hosted kernel
+    (`tessera/build/tarwin-hosted`) has none either. So the 2707
+    finding stands for both kernels: every rule of this section runs in
+    the guest cases and host tests only.
+  - The three calls of this section (`Fence.signal` 65802, `Fence.wait`
+    65803, `MmioRange.grantDoorbell` 65805,
+    `tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:172`, `:173`,
+    `:175`) have their user side in LibTessera
+    (`libtessera/Sources/LibTesseraNative/DeviceKit.swift:216`, `:245`,
+    `:252`), tested against `FenceCalls` and `DoorbellGrantCall` over
+    contexts the tests supply
+    (`libtessera/Tests/LibTesseraNativeTests/DeviceKernelTests.swift:211`,
+    `:253`). **Gap:** none of the three is among the 35 calls the
+    on-target System calls suite serves
+    (`conformance/syscall-boundary.tsv` has no row for them; section
+    34's entry of AC-041), and `gpu.fences` enters `FenceCalls` from
+    the guest image, not through a trap from user mode.
+  - §22.1 rule 1 ("allocate system memory for GPUs as Memory objects
+    and map them into devices through `DmaBuffer`s"):
+    `GpuAllocation.validateSystemBinding`
+    (`tarwin-gpu/Sources/TarwinGPU/Memory.swift:152`) checks one
+    Memory, DmaBuffer and IommuDomain composition against
+    `GpuSystemMemoryMappingFacts` (`:17`), which its comment says are
+    "read from a live DMA mapping by the device registry". **Gap:** no
+    source of `tarwin-device` builds those facts; the only
+    constructions are the guest case
+    (`conformance/guest/Sources/GuestCases/Gpu.swift:162`) and the
+    tests, from values they choose, so nothing ties a GPU allocation to
+    a `DmaBuffer` the kernel's `DmaBuffer.create` made.
+  - §22.1 rule 2 ("charged to that process's footprint (section
+    13.13)"): `GpuFootprint.charge` (`Memory.swift:190`) adds the bytes
+    to the job tree's record of the process
+    (`tarwin-object/Sources/TarwinObject/JobTree.swift:667`,
+    `resizeFootprint`), which is where a job's memory limit is
+    enforced, and takes the process's other memory as an argument
+    (`nonGpu`). **Gap:** `GpuFootprint` is constructed by the guest
+    cases and tests only; no other source calls `resizeFootprint`; and
+    the one function that sums a GPU term into a process's footprint,
+    `processFootprint(... gpuBytes:)`
+    (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1563`), has no
+    caller (section 13's entry on §13.13). The hosted kernel's
+    footprint (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryFootprint.swift`)
+    has no GPU term. So no reader of a footprint (`ProcessInfo`, the
+    pressure policy of §13.10) sees GPU memory in any kernel.
+  - §22.1 rule 3 ("for shared virtual addressing they use the
+    process's page tables (section 13.12)"): the admission and the
+    retirement order exist (`SharedVirtual.swift`, `AddressSpace.swift`,
+    GP-043). **Gap:** a shared-virtual GPU address space and
+    `GpuSvaRetirement` are constructed by `tests/TarwinGPUTests` alone;
+    nothing joins them to `tarwin-mm/Sources/TarwinMM/SharedVirtualMemory.swift`
+    or to a PASID of `tarwin-device`, so "use the process's page
+    tables" is stated to the package as evidence, never done by it.
+  - §22.2 ("Ember's shared events are fences"): Ember's client-side
+    shared event is a value of its own
+    (`ember/Sources/Ember/SharedEvent.swift:17`; its comment has the
+    exported event be "a Tarwin fence that the driver's completion
+    handling signals"). No source under `ember/Sources` imports
+    `TarwinGPU` or makes a `Fence`; the paravirtual presentation that
+    signals a fence is a test (`ember/Tests/EmberTests/ParavirtualPresentation.swift`).
+    This follows from open question 17: no call creates a fence.
+    The trace sites now turn a signal's reply into the event of §28.2
+    (`KernelPathSites.swift:59`: only a reply that advanced the
+    timeline is recorded); its callers are its tests, so the 2707 gap
+    (nothing passes a signal to `KernelObserver.fenceSignal`) stands.
+  - §22.3: `MmioRange.grantDoorbell` has two native contexts, as
+    section 19's entry of DV-101 records: `KernelGpuDoorbellContext`
+    (GP-052, above) and `KernelDeviceContext`
+    (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceDoorbells.swift:12`,
+    with `DeviceDoorbellHardware`, `DeviceDoorbells.swift:7`). They
+    differ in how they answer this section: the first asks the machine
+    what stands behind the page (`doorbellBacking`) and decides
+    write-only itself with `DoorbellEnforcement.decide`
+    (`tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelDoorbellContext.swift:95`;
+    the decision is `tarwin-gpu/Sources/TarwinGPU/Doorbell.swift:87`);
+    the second asks `designates` and leaves the attributes to the
+    hardware's `install`, which by its contract refuses where it cannot
+    enforce them, so there the decision of GP-044 is each
+    composition's to make again. No composition registers either
+    context; `DoorbellCallMachine` is conformed to by the tests' machine
+    alone, `DeviceDoorbellHardware` by `NoDeviceDoorbells` and the test
+    board.
+    **Specification corrected (TW-048):** §22.3 required a write-only
+    mapping and did not say what a kernel does where no translation is
+    store-only, which GP-044 found is every native process on the three
+    architectures; it now has the kernel refuse the grant there, as
+    Ember.md §29.4 already did, and names never-executable.
+  - §22.4: unchanged. `FenceDonation` (GP-053) and `PresentationQueue`
+    are composed with a scheduler by tests and the guest cases only;
+    the waiters of `gpu.fences` are processors parked in the call.
+
 ### §23 The hypervisor — Partial
 
 - §23.1: creation is refused without the entitlement or the resource
@@ -11572,6 +11710,7 @@ is the later reading.
 | 5516 | §6.2 rule 2, §6.5 rule 1, Appendix B | What the protected firmware variable holds is "the slot state"; "boot configuration" names only the signed member of a boot set, which PCR 9 measures (TW-046). §6.5 rule 1 called the variable "the boot configuration" too and §6.2 rule 2 had `tarboot` read "the boot configuration" before selecting the slot whose boot set holds one; read as one object, PCR 9 would measure a tries counter |
 | 5516 | §6.6 | The paragraph on the boot information block agrees with Appendix A.1: "the UEFI system table (through which the kernel reaches the runtime services)" for "the UEFI runtime services table" (offset 48 is the system table's address), all five security bits of offset 176 where it listed three, and the physical base, the command options and the panic record address of offsets 192, 200 and 208, which it did not name |
 | 5653 | §7.1 rule 4, Appendix B | The rule names `.tirload` with the sections of TVISA.md §18.2 (TW-047). §18.2 does not list it and §7.3 puts the loader records in it, so an image could follow one or the other; `tarwin-loader` and `tarboot` accept it by name (LD-046) |
+| 6045 | §22.3, Appendix B | A doorbell mapping is also never executable, and the kernel refuses the grant where it cannot make the client's mapping refuse loads and fetches, by the client's own translation or by a device model beneath the kernel that receives every access to the page (TW-048). §22.3 required a write-only mapping and was silent about a processor with no store-only user page; Ember.md §29.4 already had such platforms refuse the grant, and `tarwin-gpu` decides it so (`DoorbellEnforcement`, GP-044) |
 
 ## Open questions about the specification
 
