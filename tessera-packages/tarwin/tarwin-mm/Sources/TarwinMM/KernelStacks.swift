@@ -151,7 +151,7 @@ public struct KernelStackSlot {
 /// `TreePath` in its own frame, so the stack an operation takes is fixed
 /// whatever the tree holds (§8.3).
 public struct KernelStackTable: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<KernelStackSlot>
+  private let slots: RecordTable<KernelStackSlot>
   public let architecture: MemoryArchitecture
   public let cpuCount: Int
   private var freeHead = -1
@@ -161,16 +161,20 @@ public struct KernelStackTable: ~Copyable {
   /// overlap proof. The bound is two AVL search paths, not table cardinality.
   public private(set) var lastInstallOverlapProbes = 0
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     slots: UnsafeMutableBufferPointer<KernelStackSlot>, architecture: MemoryArchitecture,
     cpuCount: Int
   ) {
     guard (1...4096).contains(cpuCount), !slots.isEmpty else { return nil }
     for i in slots.indices {
-      slots[i] = KernelStackSlot()
-      slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
+      unsafe slots[i] = KernelStackSlot()
+      unsafe slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
     }
-    self.slots = slots
+    self.slots = unsafe RecordTable(slots)
     self.architecture = architecture
     self.cpuCount = cpuCount
     self.freeHead = 0
@@ -207,13 +211,20 @@ public struct KernelStackTable: ~Copyable {
   }
 
   private func ownerIndex(
-    of owner: KernelStackOwner, probes: UnsafeMutablePointer<Int>? = nil
+    of owner: KernelStackOwner
+  ) -> Int? {
+    var probes = 0
+    return ownerIndex(of: owner, probes: &probes)
+  }
+
+  private func ownerIndex(
+    of owner: KernelStackOwner, probes: inout Int
   ) -> Int? {
     var cursor = slots[ownerBucket(owner)].ownerBucketHead
     var seen = 0
     while cursor >= 0, seen < slots.count {
       seen += 1
-      probes?.pointee += 1
+      probes += 1
       if slots[cursor].owner == owner { return cursor }
       cursor = slots[cursor].ownerNext
     }
@@ -407,11 +418,16 @@ public struct KernelStackTable: ~Copyable {
   }
 
   /// First occupied extent whose base is not below `base`.
-  private func lowerBoundSlot(_ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+  private func lowerBoundSlot(_ base: UInt64) -> Int? {
+    var probes = 0
+    return lowerBoundSlot(base, probes: &probes)
+  }
+
+  private func lowerBoundSlot(_ base: UInt64, probes: inout Int) -> Int? {
     var node = treeRoot
     var candidate = -1
     while node >= 0 {
-      probes?.pointee += 1
+      probes += 1
       let nodeBase = slots[node].extent!.base
       if nodeBase >= base {
         candidate = node
@@ -425,12 +441,19 @@ public struct KernelStackTable: ~Copyable {
 
   /// Greatest occupied extent whose base is strictly below `base`.
   private func strictPredecessorSlot(
-    _ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    _ base: UInt64
+  ) -> Int? {
+    var probes = 0
+    return strictPredecessorSlot(base, probes: &probes)
+  }
+
+  private func strictPredecessorSlot(
+    _ base: UInt64, probes: inout Int
   ) -> Int? {
     var node = treeRoot
     var candidate = -1
     while node >= 0 {
-      probes?.pointee += 1
+      probes += 1
       let nodeBase = slots[node].extent!.base
       if nodeBase < base {
         candidate = node
@@ -446,12 +469,19 @@ public struct KernelStackTable: ~Copyable {
   /// proposed base can overlap it: the predecessor may extend into it and the
   /// successor may start before it ends. Both searches are one AVL path.
   private func overlaps(
-    base: UInt64, end: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    base: UInt64, end: UInt64
   ) -> Bool {
-    if let successor = lowerBoundSlot(base, probes: probes),
+    var probes = 0
+    return overlaps(base: base, end: end, probes: &probes)
+  }
+
+  private func overlaps(
+    base: UInt64, end: UInt64, probes: inout Int
+  ) -> Bool {
+    if let successor = lowerBoundSlot(base, probes: &probes),
       slots[successor].extent!.base < end
     { return true }
-    if let predecessor = strictPredecessorSlot(base, probes: probes),
+    if let predecessor = strictPredecessorSlot(base, probes: &probes),
       slots[predecessor].extent!.end > base
     { return true }
     return false
@@ -556,12 +586,19 @@ public struct KernelStackTable: ~Copyable {
   /// access. Extents never overlap, so the only extent that can contain the
   /// address is the one with the greatest base not above it: one AVL path.
   public borrowing func diagnoseFault(
-    at address: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    at address: UInt64
+  ) -> KernelStackFault? {
+    var probes = 0
+    return diagnoseFault(at: address, probes: &probes)
+  }
+
+  public borrowing func diagnoseFault(
+    at address: UInt64, probes: inout Int
   ) -> KernelStackFault? {
     var node = treeRoot
     var candidate = -1
     while node >= 0 {
-      probes?.pointee += 1
+      probes += 1
       if slots[node].extent!.base <= address {
         candidate = node
         node = slots[node].treeRight

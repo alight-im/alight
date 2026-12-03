@@ -30,17 +30,17 @@ public struct ArenaAssignment {
 /// costs two bit scans at the §32 limit of 4,096 CPUs rather than a walk of
 /// every CPU's list head.
 public struct PerCPUBuddySet: ~Copyable {
-  private let arenas: UnsafeMutableBufferPointer<PageArena>
-  private let assignments: UnsafeMutableBufferPointer<ArenaAssignment>
+  private let arenas: RecordTable<PageArena>
+  private let assignments: RecordTable<ArenaAssignment>
   public let cpuCount: Int
   /// Heads indexed as ((use * cpuCount + cpu) * 7 + order), in fixed
   /// caller-owned storage so the index supports the §32 CPU limit without
   /// heap allocation.
-  private let heads: UnsafeMutableBufferPointer<Int>
+  private let heads: RecordTable<Int>
   /// One bit per CPU for each (use, order) class, set exactly while that
   /// CPU's list head is nonempty. Class `c = use * 7 + order` owns the words
   /// `c * availabilityWords ..< (c + 1) * availabilityWords`.
-  private let cpuAvailability: UnsafeMutableBufferPointer<UInt64>
+  private let cpuAvailability: RecordTable<UInt64>
   private let availabilityWords: Int
   /// Bit `w` of entry `c` is set exactly while word `w` of class `c` is
   /// nonzero. 4,096 CPUs are 64 words, so one summary word per class.
@@ -59,6 +59,10 @@ public struct PerCPUBuddySet: ~Copyable {
     return 14 * ((cpuCount + 63) / 64)
   }
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     arenas: UnsafeMutableBufferPointer<PageArena>,
     assignments: UnsafeMutableBufferPointer<ArenaAssignment>,
@@ -69,20 +73,20 @@ public struct PerCPUBuddySet: ~Copyable {
       let availabilityCount = Self.availabilityWordCount(cpuCount: cpuCount),
       listHeads.count == cpuCount * 14, cpuAvailability.count == availabilityCount
     else { return nil }
-    for i in cpuAvailability.indices { cpuAvailability[i] = 0 }
-    self.cpuAvailability = cpuAvailability
+    for i in cpuAvailability.indices { unsafe cpuAvailability[i] = 0 }
+    self.cpuAvailability = unsafe RecordTable(cpuAvailability)
     self.availabilityWords = availabilityCount / 14
-    for i in assignments.indices { assignments[i] = ArenaAssignment() }
+    for i in assignments.indices { unsafe assignments[i] = ArenaAssignment() }
     for i in arenas.indices {
-      arenas[i].freePrevious = InlineArray<7, Int>(repeating: -1)
-      arenas[i].freeNext = InlineArray<7, Int>(repeating: -1)
-      arenas[i].availabilityMask = 0
-      arenas[i].lookupNext = InlineArray<4, Int>(repeating: -1)
+      unsafe arenas[i].freePrevious = InlineArray<7, Int>(repeating: -1)
+      unsafe arenas[i].freeNext = InlineArray<7, Int>(repeating: -1)
+      unsafe arenas[i].availabilityMask = 0
+      unsafe arenas[i].lookupNext = InlineArray<4, Int>(repeating: -1)
     }
-    for i in listHeads.indices { listHeads[i] = -1 }
-    self.arenas = arenas
-    self.assignments = assignments
-    self.heads = listHeads
+    for i in listHeads.indices { unsafe listHeads[i] = -1 }
+    self.arenas = unsafe RecordTable(arenas)
+    self.assignments = unsafe RecordTable(assignments)
+    self.heads = unsafe RecordTable(listHeads)
     self.cpuCount = cpuCount
   }
 
@@ -388,9 +392,10 @@ public struct LargeQuarantineBatch {
   fileprivate let serial: UInt64
 }
 
+@safe
 public struct LargeObjectAllocator: ~Copyable {
   private let memory: UnsafeMutableRawBufferPointer
-  private let slots: UnsafeMutableBufferPointer<LargeAllocationSlot>
+  private let slots: RecordTable<LargeAllocationSlot>
   private var tail = 0
   public let pageSize: Int
   private let policy: HeapTagPolicy
@@ -405,20 +410,23 @@ public struct LargeObjectAllocator: ~Copyable {
   /// collisions rather than unrelated-slot scans.
   public private(set) var lastReuseLookupProbes = 0
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(memory: UnsafeMutableRawBufferPointer,
     slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
-    policy: HeapTagPolicy = .noHardwareTags, randomTag: MemoryTagEntropy? = nil)
-  {
+    policy: HeapTagPolicy = .noHardwareTags, randomTag: MemoryTagEntropy? = nil) {
     guard !slots.isEmpty, pageSize == 4096 || pageSize == 16384,
       let base = memory.baseAddress, UInt(bitPattern: base) % UInt(pageSize) == 0
     else { return nil }
     if policy == .synchronousMTE && randomTag == nil { return nil }
     for i in slots.indices {
-      slots[i] = LargeAllocationSlot()
-      slots[i].emptyNext = i + 1 == slots.count ? -1 : i + 1
+      unsafe slots[i] = LargeAllocationSlot()
+      unsafe slots[i].emptyNext = i + 1 == slots.count ? -1 : i + 1
     }
-    self.memory = memory
-    self.slots = slots
+    unsafe self.memory = memory
+    self.slots = unsafe RecordTable(slots)
     self.pageSize = pageSize
     self.policy = policy
     self.randomTag = randomTag
@@ -431,8 +439,7 @@ public struct LargeObjectAllocator: ~Copyable {
     public init?(memory: UnsafeMutableRawBufferPointer,
       slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
       policy: HeapTagPolicy = .noHardwareTags,
-      randomTag randomTagClosure: @escaping () -> UInt8)
-    {
+      randomTag randomTagClosure: @escaping () -> UInt8) {
       self.init(
         memory: memory, slots: slots, pageSize: pageSize, policy: policy,
         randomTag: MemoryTagEntropy(closure: randomTagClosure))
@@ -560,20 +567,40 @@ public struct LargeObjectAllocator: ~Copyable {
     return -1
   }
 
-  private func activeSlot(displacement: Int, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+  private func activeSlot(displacement: Int) -> Int? {
+    var probes = 0
+    return activeSlot(displacement: displacement, probes: &probes)
+  }
+
+  private func activeSlot(displacement: Int, probes: inout Int) -> Int? {
     var cursor = slots[activeBucket(displacement: displacement)].activeBucketHead
     var seen = 0
     while cursor >= 0, seen < slots.count {
       seen += 1
-      probes?.pointee += 1
+      probes += 1
       if slots[cursor].active && payloadDisplacement(cursor) == displacement { return cursor }
       cursor = slots[cursor].activeNext
     }
     return nil
   }
 
-  private func lookupActive(_ ptr: UnsafeMutableRawPointer, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
-    let base = UInt(bitPattern: memory.baseAddress!)
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
+  private func lookupActive(_ ptr: UnsafeMutableRawPointer) -> Int? {
+    var probes = 0
+    return unsafe lookupActive(ptr, probes: &probes)
+  }
+
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
+  private func lookupActive(_ ptr: UnsafeMutableRawPointer, probes: inout Int) -> Int? {
+    let base = unsafe UInt(bitPattern: memory.baseAddress!)
     let presented = UInt(bitPattern: ptr)
     let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
     guard value >= base else { return nil }
@@ -582,18 +609,28 @@ public struct LargeObjectAllocator: ~Copyable {
     // backing extent. Rejecting wider distances before conversion keeps a
     // malformed kernel pointer from trapping Int conversion instead of
     // failing ownership validation closed.
-    guard distance < UInt(memory.count) else { return nil }
-    return activeSlot(displacement: Int(distance), probes: probes)
+    guard unsafe distance < UInt(memory.count) else { return nil }
+    return activeSlot(displacement: Int(distance), probes: &probes)
   }
 
   /// Diagnostic evidence for the fixed active-address index: the number of
   /// exact-hash chain nodes inspected to prove ownership of this pointer.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   borrowing func addressLookupProbeCount(_ ptr: UnsafeMutableRawPointer) -> Int {
     var probes = 0
-    _ = lookupActive(ptr, probes: &probes)
+    _ = unsafe lookupActive(ptr, probes: &probes)
     return probes
   }
 
+  // Invariant: every address touched here lies in the storage this
+  // allocator's creator handed over and keeps allocated: it is formed from
+  // the allocator's own slab, extent or token records, or is a pointer the
+  // callers found live in those records first. The byte counts used are those
+  // records' sizes, so no access leaves the storage.
   public mutating func allocate(size: Int, alignment: Int, typeID: UInt64) -> UnsafeMutableRawPointer? {
     guard typeID != 0, let layout = largeAllocationLayout(
       size: UInt64(size), alignment: UInt64(alignment), pageSize: UInt64(pageSize))
@@ -602,7 +639,7 @@ public struct LargeObjectAllocator: ~Copyable {
     var selected = takeReusable(
       typeID: typeID, totalBytes: needed, alignedBytes: Int(layout.alignedBytes), alignment: alignment)
     if selected == -1 {
-      guard emptyHead >= 0, needed <= memory.count - tail else { return nil }
+      guard emptyHead >= 0, unsafe needed <= memory.count - tail else { return nil }
       selected = emptyHead
       emptyHead = slots[selected].emptyNext
       slots[selected].emptyNext = -1
@@ -614,7 +651,7 @@ public struct LargeObjectAllocator: ~Copyable {
       tail += needed
     }
     guard slots[selected].generation != .max else { return nil }
-    let extent = UInt(bitPattern: memory.baseAddress!) + UInt(slots[selected].offset)
+    let extent = unsafe UInt(bitPattern: memory.baseAddress!) + UInt(slots[selected].offset)
     let unit = UInt(max(alignment, pageSize))
     let firstPayload = extent + UInt(pageSize)
     let padding = Int((unit - firstPayload % unit) % unit)
@@ -627,18 +664,18 @@ public struct LargeObjectAllocator: ~Copyable {
     slots[selected].paddingBytes = padding
     slots[selected].generation += 1
     linkActive(selected)
-    let payload = memory.baseAddress! + slots[selected].offset + padding + pageSize
-    payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
+    let payload = unsafe memory.baseAddress! + slots[selected].offset + padding + pageSize
+    unsafe payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
     // Every non-payload byte is guard space in this logical model: alignment
     // slack is as inaccessible as the explicit guard pages. The architecture
     // layer owns actual unmapping, while zeroing here lets validation detect
     // any nonzero write anywhere outside the payload.
-    let extentStart = payload - pageSize - padding
+    let extentStart = unsafe payload - pageSize - padding
     let leadingBytes = pageSize + padding
-    extentStart.initializeMemory(as: UInt8.self, repeating: 0, count: leadingBytes)
-    let trailingStart = payload + Int(layout.alignedBytes)
+    unsafe extentStart.initializeMemory(as: UInt8.self, repeating: 0, count: leadingBytes)
+    let trailingStart = unsafe payload + Int(layout.alignedBytes)
     let trailingBytes = slots[selected].totalBytes - padding - pageSize - Int(layout.alignedBytes)
-    trailingStart.initializeMemory(as: UInt8.self, repeating: 0, count: trailingBytes)
+    unsafe trailingStart.initializeMemory(as: UInt8.self, repeating: 0, count: trailingBytes)
     if policy == .synchronousMTE {
       guard let randomTag else { return nil }
       if !slots[selected].tagged {
@@ -647,30 +684,39 @@ public struct LargeObjectAllocator: ~Copyable {
       }
       let taggedValue = HeapTags.tag(
         UInt(bitPattern: payload), tag: slots[selected].tag, mode: .synchronousMTE)
-      guard let tagged = UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
-      return tagged
+      guard let tagged = unsafe UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
+      return unsafe tagged
     }
-    return payload
+    return unsafe payload
   }
 
   /// Validate exact ownership of an active large allocation before the
   /// caller runs type destruction. This performs no mutation.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func canFree(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let presented = UInt(bitPattern: ptr)
-    guard let slot = lookupActive(ptr) else { return false }
+    guard let slot = unsafe lookupActive(ptr) else { return false }
     if policy == .synchronousMTE,
-      !HeapTags.check(presented, expected: slots[slot].tag, mode: .synchronousMTE)
-    {
+      !HeapTags.check(presented, expected: slots[slot].tag, mode: .synchronousMTE) {
       return false
     }
     return true
   }
 
+  // Invariant: every address touched here lies in the storage this
+  // allocator's creator handed over and keeps allocated: it is formed from
+  // the allocator's own slab, extent or token records, or is a pointer the
+  // callers found live in those records first. The byte counts used are those
+  // records' sizes, so no access leaves the storage.
   public mutating func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let presented = UInt(bitPattern: ptr)
     let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
-    guard let slot = lookupActive(ptr),
-      let payload = UnsafeMutableRawPointer(bitPattern: value)
+    guard let slot = unsafe lookupActive(ptr),
+      let payload = unsafe UnsafeMutableRawPointer(bitPattern: value)
     else { return false }
     if policy == .synchronousMTE {
       guard let randomTag,
@@ -680,8 +726,8 @@ public struct LargeObjectAllocator: ~Copyable {
     }
     unlinkActive(slot)
     slots[slot].active = false
-    let extent = payload - pageSize - slots[slot].paddingBytes
-    extent.initializeMemory(as: UInt8.self, repeating: 0, count: slots[slot].totalBytes)
+    let extent = unsafe payload - pageSize - slots[slot].paddingBytes
+    unsafe extent.initializeMemory(as: UInt8.self, repeating: 0, count: slots[slot].totalBytes)
     if policy == .synchronousMTE {
       linkReusable(slot)
     } else {
@@ -694,6 +740,11 @@ public struct LargeObjectAllocator: ~Copyable {
 
   /// Freeze the current non-MTE large-free batch. Later frees join the next
   /// batch and can never be released early by this ticket.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func beginQuarantine() -> LargeQuarantineBatch? {
     guard policy == .noHardwareTags, !inFlight, epoch < .max, pendingHead >= 0,
       drainingHead == -1
@@ -708,11 +759,16 @@ public struct LargeObjectAllocator: ~Copyable {
     pendingHead = -1
     inFlight = true
     epoch += 1
-    return LargeQuarantineBatch(owner: UInt(bitPattern: slots.baseAddress!), serial: epoch)
+    return unsafe LargeQuarantineBatch(owner: UInt(bitPattern: slots.baseAddress!), serial: epoch)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func completeQuarantine(_ ticket: LargeQuarantineBatch) -> Bool {
-    guard inFlight, epoch == ticket.serial, ticket.owner == UInt(bitPattern: slots.baseAddress!)
+    guard inFlight, epoch == ticket.serial, unsafe ticket.owner == UInt(bitPattern: slots.baseAddress!)
     else { return false }
     var cursor = drainingHead
     while cursor >= 0 {
@@ -727,23 +783,28 @@ public struct LargeObjectAllocator: ~Copyable {
     return true
   }
 
+  // Invariant: every address touched here lies in the storage this
+  // allocator's creator handed over and keeps allocated: it is formed from
+  // the allocator's own slab, extent or token records, or is a pointer the
+  // callers found live in those records first. The byte counts used are those
+  // records' sizes, so no access leaves the storage.
   public borrowing func guardsValidate(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let value = policy == .synchronousMTE ? HeapTags.untag(UInt(bitPattern: ptr)) : UInt(bitPattern: ptr)
-    guard let slot = lookupActive(ptr) else { return false }
+    guard let slot = unsafe lookupActive(ptr) else { return false }
     let padding = slots[slot].paddingBytes
     let leadingBytes = padding + pageSize
     let trailingBytes = slots[slot].totalBytes - padding - pageSize - slots[slot].alignedBytes
-    let displacement = Int(value - UInt(bitPattern: memory.baseAddress!))
+    let displacement = unsafe Int(value - UInt(bitPattern: memory.baseAddress!))
     guard displacement >= leadingBytes, trailingBytes >= pageSize,
-      let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(leadingBytes)),
-      let trailing = UnsafeMutableRawPointer(
+      let leading = unsafe UnsafeMutableRawPointer(bitPattern: value - UInt(leadingBytes)),
+      let trailing = unsafe UnsafeMutableRawPointer(
         bitPattern: value + UInt(slots[slot].alignedBytes))
     else { return false }
     for byte in 0..<leadingBytes {
-      if leading.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
+      if unsafe leading.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
     }
     for byte in 0..<trailingBytes {
-      if trailing.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
+      if unsafe trailing.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
     }
     return true
   }

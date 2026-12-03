@@ -160,13 +160,17 @@ public let maximumMappingsPerProcess = 1_048_576
 /// routing metadata; architecture packages own the page-table writes and TLB
 /// invalidation after a successful decision here.
 public struct UserAddressSpace: ~Copyable {
-  private let mappings: UnsafeMutableBufferPointer<MappingRecord>
-  private let reservations: UnsafeMutableBufferPointer<ReservationRecord>
-  private let index: UnsafeMutablePointer<UserAddressSpaceIndex>
+  private let mappings: RecordTable<MappingRecord>
+  private let reservations: RecordTable<ReservationRecord>
+  private let index: RecordCell<UserAddressSpaceIndex>
   public let architecture: MemoryArchitecture
   public let pageSize: UInt64
   public let userBits: UInt8
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     mappings: UnsafeMutableBufferPointer<MappingRecord>,
     reservations: UnsafeMutableBufferPointer<ReservationRecord>,
@@ -177,12 +181,12 @@ public struct UserAddressSpace: ~Copyable {
       !reservations.isEmpty, validUserAddressWidth(architecture, userBits: userBits)
     else { return nil }
     let pageSize: UInt64 = architecture == .aarch64 ? 16384 : 4096
-    for i in mappings.indices { mappings[i] = MappingRecord() }
-    for i in reservations.indices { reservations[i] = ReservationRecord() }
-    index.pointee = UserAddressSpaceIndex()
-    self.mappings = mappings
-    self.reservations = reservations
-    self.index = index
+    for i in mappings.indices { unsafe mappings[i] = MappingRecord() }
+    for i in reservations.indices { unsafe reservations[i] = ReservationRecord() }
+    unsafe index.pointee = UserAddressSpaceIndex()
+    self.mappings = unsafe RecordTable(mappings)
+    self.reservations = unsafe RecordTable(reservations)
+    self.index = unsafe RecordCell(index)
     self.architecture = architecture
     self.pageSize = pageSize
     self.userBits = userBits
@@ -530,8 +534,7 @@ public struct UserAddressSpace: ~Copyable {
     if balance > 1 {
       let left = reservations[root].indexLeft
       if reservationHeight(reservations[left].indexLeft)
-        < reservationHeight(reservations[left].indexRight)
-      {
+        < reservationHeight(reservations[left].indexRight) {
         reservations[root].indexLeft = rotateReservationLeft(left)
       }
       return rotateReservationRight(root)
@@ -539,8 +542,7 @@ public struct UserAddressSpace: ~Copyable {
     if balance < -1 {
       let right = reservations[root].indexRight
       if reservationHeight(reservations[right].indexRight)
-        < reservationHeight(reservations[right].indexLeft)
-      {
+        < reservationHeight(reservations[right].indexLeft) {
         reservations[root].indexRight = rotateReservationRight(right)
       }
       return rotateReservationLeft(root)
@@ -640,12 +642,19 @@ public struct UserAddressSpace: ~Copyable {
 
   /// First reservation whose base is not below `base`.
   private func lowerBoundReservationSlot(
-    _ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    _ base: UInt64
+  ) -> Int? {
+    var probes = 0
+    return lowerBoundReservationSlot(base, probes: &probes)
+  }
+
+  private func lowerBoundReservationSlot(
+    _ base: UInt64, probes: inout Int
   ) -> Int? {
     var node = index.pointee.reservationTreeRoot
     var candidate = -1
     while node >= 0 {
-      probes?.pointee += 1
+      probes += 1
       if reservations[node].base >= base {
         candidate = node
         node = reservations[node].indexLeft
@@ -658,12 +667,19 @@ public struct UserAddressSpace: ~Copyable {
 
   /// Greatest reservation whose base is strictly below `base`.
   private func strictPredecessorReservationSlot(
-    _ base: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    _ base: UInt64
+  ) -> Int? {
+    var probes = 0
+    return strictPredecessorReservationSlot(base, probes: &probes)
+  }
+
+  private func strictPredecessorReservationSlot(
+    _ base: UInt64, probes: inout Int
   ) -> Int? {
     var node = index.pointee.reservationTreeRoot
     var candidate = -1
     while node >= 0 {
-      probes?.pointee += 1
+      probes += 1
       if reservations[node].base < base {
         candidate = node
         node = reservations[node].indexRight
@@ -681,12 +697,19 @@ public struct UserAddressSpace: ~Copyable {
   /// Reservation containing `address`, if one exists. Reservations do not
   /// overlap, so only the exact lower bound or its strict predecessor can.
   private func reservationSlotContaining(
-    _ address: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    _ address: UInt64
   ) -> Int? {
-    if let lower = lowerBoundReservationSlot(address, probes: probes),
+    var probes = 0
+    return reservationSlotContaining(address, probes: &probes)
+  }
+
+  private func reservationSlotContaining(
+    _ address: UInt64, probes: inout Int
+  ) -> Int? {
+    if let lower = lowerBoundReservationSlot(address, probes: &probes),
       reservations[lower].base == address
     { return lower }
-    guard let predecessor = strictPredecessorReservationSlot(address, probes: probes),
+    guard let predecessor = strictPredecessorReservationSlot(address, probes: &probes),
       address < reservationEnd(predecessor)
     else { return nil }
     return predecessor
@@ -696,12 +719,19 @@ public struct UserAddressSpace: ~Copyable {
   /// extent that can overlap from the left; the lower bound is the first that
   /// can overlap from inside or to the right.
   private func firstOverlappingReservationSlot(
-    base: UInt64, end: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    base: UInt64, end: UInt64
   ) -> Int? {
-    if let predecessor = strictPredecessorReservationSlot(base, probes: probes),
+    var probes = 0
+    return firstOverlappingReservationSlot(base: base, end: end, probes: &probes)
+  }
+
+  private func firstOverlappingReservationSlot(
+    base: UInt64, end: UInt64, probes: inout Int
+  ) -> Int? {
+    if let predecessor = strictPredecessorReservationSlot(base, probes: &probes),
       reservationEnd(predecessor) > base
     { return predecessor }
-    if let lower = lowerBoundReservationSlot(base, probes: probes),
+    if let lower = lowerBoundReservationSlot(base, probes: &probes),
       reservations[lower].base < end
     { return lower }
     return nil
@@ -731,8 +761,7 @@ public struct UserAddressSpace: ~Copyable {
     if let slot = reservationSlotContaining(base, probes: &probes),
       fitsReservation(
         base, size: length, reservedBase: reservations[slot].base,
-        reservedSize: reservations[slot].size)
-    {
+        reservedSize: reservations[slot].size) {
       return probes
     }
     return probes
@@ -741,10 +770,15 @@ public struct UserAddressSpace: ~Copyable {
   /// Balanced-tree lookup. Because mappings never overlap, ordering by base is
   /// sufficient: an address below this base goes left, one at or after the end
   /// goes right, and anything else is inside this mapping.
-  private func lookupSlot(_ address: UInt64, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+  private func lookupSlot(_ address: UInt64) -> Int? {
+    var probes = 0
+    return lookupSlot(address, probes: &probes)
+  }
+
+  private func lookupSlot(_ address: UInt64, probes: inout Int) -> Int? {
     var slot = index.pointee.treeRoot
     while slot >= 0 {
-      probes?.pointee += 1
+      probes += 1
       if address < mappings[slot].base {
         slot = mappings[slot].indexLeft
       } else if address >= mappings[slot].base + mappings[slot].size {
@@ -1043,6 +1077,11 @@ public struct UserAddressSpace: ~Copyable {
   /// backing, and the result is exactly the translation permission that may
   /// be published. An unmapped or protection-violating access is an
   /// exception; no backing state ever falls back to zero-filled data.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func resolveFault(
     space: borrowing MemoryObjectSpace, address: UInt64, write: Bool, execute: Bool,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -1061,7 +1100,7 @@ public struct UserAddressSpace: ~Copyable {
     else { return .exception }
     let page = Int(info.objectOffset / UInt64(space.pageSize))
     let writable = write && info.protection == .readWrite
-    return space.resolveFault(
+    return unsafe space.resolveFault(
       info.object, page: page, writable: writable,
       frameScratch: frameScratch, compressedPool: &pool,
       ledger: &ledger, key: key, swapInput: swapInput,
@@ -1413,13 +1452,20 @@ public struct UserAddressSpace: ~Copyable {
   /// visited. The returned base names the guarded mapping so the thread layer
   /// can tell a stack guard from an allocator-span guard.
   public borrowing func guardRegion(
-    containing address: UInt64, descentSteps: UnsafeMutablePointer<Int>? = nil
+    containing address: UInt64
+  ) -> (mappingBase: UInt64, below: Bool)? {
+    var descentSteps = 0
+    return guardRegion(containing: address, descentSteps: &descentSteps)
+  }
+
+  public borrowing func guardRegion(
+    containing address: UInt64, descentSteps: inout Int
   ) -> (mappingBase: UInt64, below: Bool)? {
     var slot = index.pointee.treeRoot
     var floor = -1
     var ceiling = -1
     while slot >= 0 {
-      descentSteps?.pointee += 1
+      descentSteps += 1
       if address < mappings[slot].base {
         ceiling = slot
         slot = mappings[slot].indexLeft
@@ -1605,8 +1651,7 @@ public struct UserAddressSpace: ~Copyable {
         skip = max(skip, occupiedEnd)
       }
       if let reservationEnd = overlappingReservationEnd(
-        base: candidate, end: candidate + guardedSize)
-      {
+        base: candidate, end: candidate + guardedSize) {
         blocked = true
         skip = max(skip, reservationEnd)
       }

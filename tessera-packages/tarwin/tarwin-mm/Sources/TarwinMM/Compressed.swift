@@ -12,10 +12,14 @@ public protocol MatchTable {
 
 /// Reusable per-worker scratch, exclusively held for an entire compression.
 public struct PageMatchTable: MatchTable {
-  private let entries: UnsafeMutableBufferPointer<UInt16>
+  private let entries: RecordTable<UInt16>
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(_ entries: UnsafeMutableBufferPointer<UInt16>) {
     guard entries.count == 4096 else { return nil }
-    self.entries = entries
+    self.entries = unsafe RecordTable(entries)
   }
   public mutating func clear() { for i in entries.indices { entries[i] = 0 } }
   public func previous(_ bucket: UInt16) -> UInt16 { entries[Int(bucket)] }
@@ -104,8 +108,7 @@ public func compressPage<S: ByteSource, D: ByteBuffer, H: MatchTable>(
       }
       if !sequence(
         input, output: &output, cursor: &written, literalAt: anchor, literals: p - anchor,
-        distance: p - source, matched: matched)
-      {
+        distance: p - source, matched: matched) {
         return noBlock()
       }
       p += matched
@@ -114,16 +117,14 @@ public func compressPage<S: ByteSource, D: ByteBuffer, H: MatchTable>(
   }
   if !sequence(
     input, output: &output, cursor: &written, literalAt: anchor, literals: size - anchor,
-    distance: 0, matched: 0)
-  {
+    distance: 0, matched: 0) {
     return noBlock()
   }
   return BlockSize(ok: true, count: written)
 }
 
 func parseLength<S: ByteSource>(_ input: S, end: UInt64, pos: inout UInt64, nibble: UInt64)
-  -> BlockSize
-{
+  -> BlockSize {
   var n = nibble
   if n == 15 {
     while true {

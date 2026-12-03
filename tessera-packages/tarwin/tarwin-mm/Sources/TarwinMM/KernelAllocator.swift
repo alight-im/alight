@@ -5,6 +5,7 @@ import KCore
 /// allocator's lifetime; in the kernel these are boot reservations, while
 /// hosted tests pin equivalent memory for the fixture lifetime. None of this
 /// storage is copied or implicitly allocated by the allocator.
+@safe
 public struct KernelAllocatorBacking {
   public let smallStorage: UnsafeMutableRawBufferPointer
   public let smallMetadata: UnsafeMutableBufferPointer<HeapSlab>
@@ -16,6 +17,10 @@ public struct KernelAllocatorBacking {
   public let chargeSlots: UnsafeMutableBufferPointer<JobChargeSlot>
   public let weakTokenSlots: UnsafeMutableBufferPointer<KernelAllocatorWeakToken>
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(
     smallStorage: UnsafeMutableRawBufferPointer,
     smallMetadata: UnsafeMutableBufferPointer<HeapSlab>,
@@ -27,15 +32,15 @@ public struct KernelAllocatorBacking {
     chargeSlots: UnsafeMutableBufferPointer<JobChargeSlot>,
     weakTokenSlots: UnsafeMutableBufferPointer<KernelAllocatorWeakToken>
   ) {
-    self.smallStorage = smallStorage
-    self.smallMetadata = smallMetadata
-    self.cacheLines = cacheLines
-    self.cacheObjects = cacheObjects
-    self.largeMemory = largeMemory
-    self.largeSlots = largeSlots
-    self.objectSlots = objectSlots
-    self.chargeSlots = chargeSlots
-    self.weakTokenSlots = weakTokenSlots
+    unsafe self.smallStorage = smallStorage
+    unsafe self.smallMetadata = smallMetadata
+    unsafe self.cacheLines = cacheLines
+    unsafe self.cacheObjects = cacheObjects
+    unsafe self.largeMemory = largeMemory
+    unsafe self.largeSlots = largeSlots
+    unsafe self.objectSlots = objectSlots
+    unsafe self.chargeSlots = chargeSlots
+    unsafe self.weakTokenSlots = weakTokenSlots
   }
 }
 
@@ -54,6 +59,7 @@ public struct KernelAllocatorWeakToken {
 /// context. That is the same fixed binding shape firmware and architecture
 /// code already use: no escaping Swift closure is stored in kernel metadata,
 /// so the allocator itself remains valid in the no-allocation kernel profile.
+@safe
 public struct KernelAllocatorEnvironment {
   public typealias CPUProvider = @convention(c) (UnsafeRawPointer?) -> Int
   public typealias JobProvider = @convention(c) (UnsafeRawPointer?) -> UInt64
@@ -66,30 +72,43 @@ public struct KernelAllocatorEnvironment {
   private let jobProvider: JobProvider
   private let destructorOperation: Destructor
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(
     context: UnsafeRawPointer? = nil,
     cpuProvider: CPUProvider,
     jobProvider: JobProvider,
     destructor: Destructor
   ) {
-    self.context = context
-    self.cpuProvider = cpuProvider
-    self.jobProvider = jobProvider
-    destructorOperation = destructor
+    unsafe self.context = context
+    unsafe self.cpuProvider = cpuProvider
+    unsafe self.jobProvider = jobProvider
+    unsafe destructorOperation = destructor
   }
 
+  // Invariant: the callback and the context word were supplied together by
+  // the composition, which keeps the context valid for as long as the
+  // callback can run; the word is only handed back to it.
   public func currentCPU() -> Int {
-    cpuProvider(context)
+    unsafe cpuProvider(context)
   }
 
+  // Invariant: the callback and the context word were supplied together by
+  // the composition, which keeps the context valid for as long as the
+  // callback can run; the word is only handed back to it.
   public func currentJob() -> UInt64 {
-    jobProvider(context)
+    unsafe jobProvider(context)
   }
 
+  // Invariant: the callback and the context word were supplied together by
+  // the composition, which keeps the context valid for as long as the
+  // callback can run; the word is only handed back to it.
   public func destroy(
     _ pointer: UnsafeMutableRawPointer, typeID: UInt64, descriptor: UInt64
   ) {
-    destructorOperation(context, pointer, typeID, descriptor)
+    unsafe destructorOperation(context, pointer, typeID, descriptor)
   }
 }
 
@@ -110,10 +129,14 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
   private var cache: PerCPUCaches
   private var large: LargeObjectAllocator
   private var objects: AllocatorObjectTable
-  private let weakTokens: UnsafeMutableBufferPointer<KernelAllocatorWeakToken>
+  private let weakTokens: RecordTable<KernelAllocatorWeakToken>
   private var weakFreeHead = -1
   private let environment: KernelAllocatorEnvironment
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     backing: KernelAllocatorBacking,
     cpuCount: Int, linesPerCPU: Int, capacityPerLine: Int,
@@ -122,23 +145,23 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     randomTag: MemoryTagEntropy? = nil,
     environment: KernelAllocatorEnvironment
   ) {
-    guard !backing.objectSlots.isEmpty, !backing.chargeSlots.isEmpty,
-      let heap = HeapArena(
+    guard unsafe !backing.objectSlots.isEmpty, unsafe !backing.chargeSlots.isEmpty,
+      let heap = unsafe HeapArena(
         storage: backing.smallStorage, metadata: backing.smallMetadata,
         policy: smallPolicy, randomTag: randomTag),
-      let cache = PerCPUCaches(
+      let cache = unsafe PerCPUCaches(
         lines: backing.cacheLines, objects: backing.cacheObjects,
         cpuCount: cpuCount, linesPerCPU: linesPerCPU, capacityPerLine: capacityPerLine),
-      let large = LargeObjectAllocator(
+      let large = unsafe LargeObjectAllocator(
         memory: backing.largeMemory, slots: backing.largeSlots,
         pageSize: largePageSize, policy: largePolicy, randomTag: randomTag)
     else { return nil }
     self.heap = heap
     self.cache = cache
     self.large = large
-    self.objects = AllocatorObjectTable(
+    self.objects = unsafe AllocatorObjectTable(
       objects: backing.objectSlots, chargeSlots: backing.chargeSlots)
-    self.weakTokens = backing.weakTokenSlots
+    self.weakTokens = unsafe RecordTable(backing.weakTokenSlots)
     for index in weakTokens.indices {
       weakTokens[index] = KernelAllocatorWeakToken()
       weakTokens[index].nextFree = index + 1 == weakTokens.count ? -1 : index + 1
@@ -175,21 +198,26 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     return false
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private mutating func allocateOnce(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, job: UInt64, cpu: Int, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     switch kind {
     case .raw:
-      return objects.allocateRaw(
+      return unsafe objects.allocateRaw(
         size: size, alignment: alignment, typeID: typeID, job: job,
         heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
     case .counted:
-      return objects.allocateCounted(
+      return unsafe objects.allocateCounted(
         size: size, alignment: alignment, descriptor: descriptor, typeID: typeID,
         job: job, heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
     case .unique:
-      return objects.allocateUnique(
+      return unsafe objects.allocateUnique(
         size: size, alignment: alignment, descriptor: descriptor, typeID: typeID,
         job: job, heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
     case .empty:
@@ -206,6 +234,11 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
       size: UInt64(size), alignment: UInt64(alignment), pageSize: UInt64(large.pageSize)) != nil
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private mutating func allocateObject(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, context: AllocatorContext
@@ -215,10 +248,10 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     let job = environment.currentJob()
     guard job != 0 else { return nil }
 
-    if let pointer = allocateOnce(
+    if let pointer = unsafe allocateOnce(
       kind: kind, size: size, alignment: alignment, descriptor: descriptor,
       typeID: typeID, job: job, cpu: cpu, context: context)
-    { return pointer }
+    { return unsafe pointer }
 
     // A first-use or exhausted exact zone can grow inside memory already
     // owned by the allocator. Do this at most once per entry attempt so a
@@ -226,10 +259,10 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     if size <= 65_536, alignment <= 65_536,
       let sizeClass = smallSizeClass(size: size, alignment: alignment),
       provisionSmall(typeID: typeID, sizeClass: sizeClass),
-      let pointer = allocateOnce(
+      let pointer = unsafe allocateOnce(
         kind: kind, size: size, alignment: alignment, descriptor: descriptor,
         typeID: typeID, job: job, cpu: cpu, context: context)
-    { return pointer }
+    { return unsafe pointer }
 
     // A sleepable caller may reclaim or wait outside allocator ownership and
     // then make another single-attempt entry call. No closure runs while the
@@ -242,6 +275,11 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     return Int(value)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private mutating func allocateRequest(
     kind: AllocatorObjectKind, request: KernelAllocationRequest, descriptor: UInt64
   ) -> UnsafeMutableRawPointer? {
@@ -253,7 +291,7 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
         }
       }()
     else { return nil }
-    return allocateObject(
+    return unsafe allocateObject(
       kind: kind, size: size, alignment: alignment, descriptor: descriptor,
       typeID: request.type, context: context)
   }
@@ -261,134 +299,204 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
   /// §14.1 raw entry in the vocabulary kcore's `KernelAllocator` protocol
   /// fixes for every kernel subsystem. The job is the current-job composition
   /// evidence rather than a caller-controlled integer.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func allocate(
     size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
     guard let sizeInt = intSize(size), let alignmentInt = intSize(alignment)
     else { return nil }
-    return allocateObject(
+    return unsafe allocateObject(
       kind: .raw, size: sizeInt, alignment: alignmentInt, descriptor: 0,
       typeID: type, context: AllocatorContext(flags))
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func allocateCounted(
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
     guard let sizeInt = intSize(size), let alignmentInt = intSize(alignment)
     else { return nil }
-    return allocateObject(
+    return unsafe allocateObject(
       kind: .counted, size: sizeInt, alignment: alignmentInt,
       descriptor: UInt64(UInt(bitPattern: descriptor)),
       typeID: type, context: AllocatorContext(flags))
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func allocateUnique(
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
     guard let sizeInt = intSize(size), let alignmentInt = intSize(alignment)
     else { return nil }
-    return allocateObject(
+    return unsafe allocateObject(
       kind: .unique, size: sizeInt, alignment: alignmentInt,
       descriptor: UInt64(UInt(bitPattern: descriptor)),
       typeID: type, context: AllocatorContext(flags))
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func allocate(_ request: KernelAllocationRequest) -> UnsafeMutableRawPointer? {
-    allocateRequest(kind: .raw, request: request, descriptor: 0)
+    unsafe allocateRequest(kind: .raw, request: request, descriptor: 0)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func allocateCounted(
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
   ) -> UnsafeMutableRawPointer? {
-    allocateRequest(
+    unsafe allocateRequest(
       kind: .counted, request: request, descriptor: UInt64(UInt(bitPattern: descriptor)))
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func allocateUnique(
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer
   ) -> UnsafeMutableRawPointer? {
-    allocateRequest(
+    unsafe allocateRequest(
       kind: .unique, request: request, descriptor: UInt64(UInt(bitPattern: descriptor)))
   }
 
   /// §14.1 reallocation entry. The execution context is part of the contract;
   /// like allocation, every entry call makes one immediate attempt.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func reallocate(
     _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
     flags: KernelAllocationContext
   ) -> UnsafeMutableRawPointer? {
-    reallocate(pointer, size: size, alignment: alignment, context: AllocatorContext(flags))
+    unsafe reallocate(pointer, size: size, alignment: alignment, context: AllocatorContext(flags))
   }
 
   /// Concrete reallocation entry with the context required by §14.1.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func reallocate(
     _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
     context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     guard let sizeInt = intSize(size), let alignmentInt = intSize(alignment),
       validAllocationShape(size: sizeInt, alignment: alignmentInt),
-      let cpu = currentCPU(), let original = objects.objectInfo(pointer),
+      let cpu = currentCPU(), let original = unsafe objects.objectInfo(pointer),
       original.kind == .raw
     else { return nil }
 
-    if let replacement = objects.reallocate(
+    if let replacement = unsafe objects.reallocate(
       pointer, size: sizeInt, alignment: alignmentInt,
       heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
-    { return replacement }
+    { return unsafe replacement }
     if sizeInt <= 65_536, alignmentInt <= 65_536,
-      let info = objects.objectInfo(pointer),
+      let info = unsafe objects.objectInfo(pointer),
       let sizeClass = smallSizeClass(size: sizeInt, alignment: alignmentInt),
       provisionSmall(typeID: info.typeID, sizeClass: sizeClass),
-      let replacement = objects.reallocate(
+      let replacement = unsafe objects.reallocate(
         pointer, size: sizeInt, alignment: alignmentInt,
         heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
-    { return replacement }
+    { return unsafe replacement }
 
     return nil
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func destroyIfObject(_ pointer: UnsafeMutableRawPointer) {
-    guard let info = objects.objectDestructionInfo(pointer) else { return }
-    environment.destroy(pointer, typeID: info.typeID, descriptor: info.descriptor)
+    guard let info = unsafe objects.objectDestructionInfo(pointer) else { return }
+    unsafe environment.destroy(pointer, typeID: info.typeID, descriptor: info.descriptor)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func free(_ pointer: UnsafeMutableRawPointer) {
-    let destruction = objects.objectDestructionInfo(pointer)
+    let destruction = unsafe objects.objectDestructionInfo(pointer)
     let environment = self.environment
-    _ = objects.free(
+    _ = unsafe objects.free(
       pointer, heap: &heap, large: &large,
       destroy: { pointer in
         if let destruction {
-          environment.destroy(pointer, typeID: destruction.typeID, descriptor: destruction.descriptor)
+          unsafe environment.destroy(pointer, typeID: destruction.typeID, descriptor: destruction.descriptor)
         }
       })
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func retain(_ pointer: UnsafeMutableRawPointer) {
-    _ = objects.retain(pointer)
+    _ = unsafe objects.retain(pointer)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func release(_ pointer: UnsafeMutableRawPointer) {
-    let destruction = objects.objectDestructionInfo(pointer)
+    let destruction = unsafe objects.objectDestructionInfo(pointer)
     let environment = self.environment
-    _ = objects.release(
+    _ = unsafe objects.release(
       pointer, heap: &heap, large: &large,
       destroy: { pointer in
         if let destruction {
-          environment.destroy(pointer, typeID: destruction.typeID, descriptor: destruction.descriptor)
+          unsafe environment.destroy(pointer, typeID: destruction.typeID, descriptor: destruction.descriptor)
         }
       })
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func tokenPointer(_ index: Int) -> UnsafeMutableRawPointer? {
-    guard weakTokens.indices.contains(index), let base = weakTokens.baseAddress else { return nil }
-    return UnsafeMutableRawPointer(base.advanced(by: index))
+    guard weakTokens.indices.contains(index), let base = unsafe weakTokens.baseAddress else { return nil }
+    return unsafe UnsafeMutableRawPointer(base.advanced(by: index))
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func tokenIndex(_ pointer: UnsafeMutableRawPointer) -> Int? {
-    guard let base = weakTokens.baseAddress else { return nil }
+    guard let base = unsafe weakTokens.baseAddress else { return nil }
     let baseValue = UInt(bitPattern: base)
     let value = UInt(bitPattern: pointer)
     guard value >= baseValue else { return nil }
@@ -400,30 +508,45 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     return Int(index)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func weakNew(_ pointer: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
     let index = weakFreeHead
     guard index >= 0, weakTokens.indices.contains(index) else { return nil }
     weakFreeHead = weakTokens[index].nextFree
     weakTokens[index].nextFree = -1
-    guard let reference = objects.weakNew(pointer) else {
+    guard let reference = unsafe objects.weakNew(pointer) else {
       weakTokens[index].nextFree = weakFreeHead
       weakFreeHead = index
       return nil
     }
     weakTokens[index].reference = reference
     weakTokens[index].active = true
-    return tokenPointer(index)
+    return unsafe tokenPointer(index)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func weakLoad(_ token: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
-    guard let index = tokenIndex(token), weakTokens[index].active,
+    guard let index = unsafe tokenIndex(token), weakTokens[index].active,
       let reference = weakTokens[index].reference
     else { return nil }
-    return objects.weakLoad(reference)
+    return unsafe objects.weakLoad(reference)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func weakRelease(_ token: UnsafeMutableRawPointer) {
-    guard let index = tokenIndex(token), weakTokens[index].active else { return }
+    guard let index = unsafe tokenIndex(token), weakTokens[index].active else { return }
     let reference = weakTokens[index].reference
     weakTokens[index].active = false
     weakTokens[index].reference = nil
@@ -455,7 +578,12 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     objects.charged(job: job)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func usesLargeStorage(_ pointer: UnsafeMutableRawPointer) -> Bool? {
-    objects.usesLargeStorage(pointer)
+    unsafe objects.usesLargeStorage(pointer)
   }
 }

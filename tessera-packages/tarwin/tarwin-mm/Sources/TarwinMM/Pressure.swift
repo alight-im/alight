@@ -37,8 +37,7 @@ public func selectVictim(_ best: PressureCandidate, next: PressureCandidate) -> 
   if next.koid == 0 || next.band >= 6 { return best }
   if best.koid == 0 || next.band < best.band { return next }
   if next.band == best.band
-    && (next.bytes > best.bytes || (next.bytes == best.bytes && next.koid < best.koid))
-  {
+    && (next.bytes > best.bytes || (next.bytes == best.bytes && next.koid < best.koid)) {
     return next
   }
   return best
@@ -132,15 +131,19 @@ public struct JetsamEvent: Equatable, Sendable {
 /// unacknowledged event, recording fails explicitly rather than destroying
 /// older evidence (MM-190).
 public struct JetsamEventLedger: ~Copyable {
-  private let entries: UnsafeMutableBufferPointer<JetsamEvent>
+  private let entries: RecordTable<JetsamEvent>
   private var used = 0
   private var nextSerial: UInt64 = 1
   /// Every serial up to and including this one has been released.
   private var acknowledged: UInt64 = 0
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(entries: UnsafeMutableBufferPointer<JetsamEvent>) {
-    for i in entries.indices { entries[i] = JetsamEvent() }
-    self.entries = entries
+    for i in entries.indices { unsafe entries[i] = JetsamEvent() }
+    self.entries = unsafe RecordTable(entries)
   }
 
   private func slot(_ serial: UInt64) -> Int {
@@ -406,7 +409,7 @@ public struct PressureVictimSlot {
 /// `TreePath` in its own frame, so the stack an operation takes is fixed
 /// whatever the tree holds (§8.3).
 public struct PressureVictimIndex: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<PressureVictimSlot>
+  private let slots: RecordTable<PressureVictimSlot>
   private var freeHead = -1
   private var live = 0
   private var roots = (-1, -1, -1, -1, -1, -1)
@@ -414,11 +417,15 @@ public struct PressureVictimIndex: ~Copyable {
   public private(set) var lastMutationProbes = 0
   public private(set) var lastVictimProbes = 0
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(slots: UnsafeMutableBufferPointer<PressureVictimSlot>) {
-    self.slots = slots
+    self.slots = unsafe RecordTable(slots)
     for i in slots.indices {
-      slots[i] = PressureVictimSlot()
-      slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
+      unsafe slots[i] = PressureVictimSlot()
+      unsafe slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
     }
     freeHead = slots.isEmpty ? -1 : 0
   }
@@ -641,8 +648,7 @@ public struct PressureVictimIndex: ~Copyable {
   /// index: system-critical processes are never victims, and making them
   /// unrepresentable prevents a policy caller from selecting one by mistake.
   public mutating func insert(koid: UInt64, band: UInt8, bytes: UInt64)
-    -> PressureVictimToken?
-  {
+    -> PressureVictimToken? {
     lastMutationProbes = 0
     guard koid != 0, band < 6, !slots.isEmpty else { return nil }
     var probes = 0
@@ -738,13 +744,13 @@ public struct PressureVictimIndex: ~Copyable {
     PressureCandidate(koid: slots[slot].koid, band: slots[slot].band, bytes: slots[slot].bytes)
   }
 
-  private func victimSlot(probes: UnsafeMutablePointer<Int>?) -> Int? {
+  private func victimSlot(probes: inout Int) -> Int? {
     var band: UInt8 = 0
     while band < 6 {
       var node = root(band)
       if node >= 0 {
         while node >= 0 {
-          probes?.pointee += 1
+          probes += 1
           if slots[node].treeRight < 0 { break }
           node = slots[node].treeRight
         }
@@ -755,8 +761,8 @@ public struct PressureVictimIndex: ~Copyable {
     return nil
   }
 
-  private func victimCandidate(probes: UnsafeMutablePointer<Int>?) -> PressureCandidate? {
-    guard let slot = victimSlot(probes: probes) else { return nil }
+  private func victimCandidate(probes: inout Int) -> PressureCandidate? {
+    guard let slot = victimSlot(probes: &probes) else { return nil }
     return candidate(slot)
   }
 
@@ -764,7 +770,8 @@ public struct PressureVictimIndex: ~Copyable {
   /// footprint tie — the same ordering as iterative `selectVictim`, produced
   /// without scanning the process population.
   public borrowing func victim() -> PressureCandidate? {
-    victimCandidate(probes: nil)
+    var probes = 0
+    return victimCandidate(probes: &probes)
   }
 
   /// Mutating victim query used by composition code that publishes scale

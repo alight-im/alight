@@ -95,8 +95,8 @@ public struct MemoryComposition: ~Copyable {
 
   public let objects: MemoryObjectSpace
   public let backingProviders: MemoryBackingProviders?
-  private let bindings: UnsafeMutableBufferPointer<Binding>
-  private let internalObjects: UnsafeMutableBufferPointer<InternalObject>
+  private let bindings: RecordTable<Binding>
+  private let internalObjects: RecordTable<InternalObject>
   private var bindingFreeHead = -1
   private var bindingFreeCount = 0
   private var bindingRetiredZeroHead = -1
@@ -106,23 +106,27 @@ public struct MemoryComposition: ~Copyable {
   private var internalActiveCount = 0
   private var internalCleanupHead = -1
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(
     objects: consuming MemoryObjectSpace, bindings: UnsafeMutableBufferPointer<Binding>,
     internalObjects: UnsafeMutableBufferPointer<InternalObject>,
     backingProviders: MemoryBackingProviders? = nil
   ) {
     for i in bindings.indices {
-      bindings[i] = Binding()
-      bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
+      unsafe bindings[i] = Binding()
+      unsafe bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
     }
     for i in internalObjects.indices {
-      internalObjects[i] = InternalObject()
-      internalObjects[i].freeNext = i + 1 == internalObjects.count ? -1 : i + 1
+      unsafe internalObjects[i] = InternalObject()
+      unsafe internalObjects[i].freeNext = i + 1 == internalObjects.count ? -1 : i + 1
     }
     self.objects = objects
     self.backingProviders = backingProviders
-    self.bindings = bindings
-    self.internalObjects = internalObjects
+    self.bindings = unsafe RecordTable(bindings)
+    self.internalObjects = unsafe RecordTable(internalObjects)
     self.bindingFreeHead = bindings.isEmpty ? -1 : 0
     self.bindingFreeCount = bindings.count
     self.internalFreeHead = internalObjects.isEmpty ? -1 : 0
@@ -220,14 +224,21 @@ public struct MemoryComposition: ~Copyable {
   }
 
   private func bindingSlot(
-    forKoid koid: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+    forKoid koid: UInt64
+  ) -> Int? {
+    var probes = 0
+    return bindingSlot(forKoid: koid, probes: &probes)
+  }
+
+  private func bindingSlot(
+    forKoid koid: UInt64, probes: inout Int
   ) -> Int? {
     guard koid != 0, let bucket = bindingKoidBucket(koid) else { return nil }
     var cursor = bindings[bucket].koidBucketHead
     var seen = 0
     while cursor >= 0, seen < bindings.count {
       seen += 1
-      probes?.pointee += 1
+      probes += 1
       if bindings[cursor].koid == koid { return cursor }
       cursor = bindings[cursor].koidNext
     }
@@ -235,14 +246,21 @@ public struct MemoryComposition: ~Copyable {
   }
 
   private func bindingSlot(
-    forObject object: MemoryObjectHandle, probes: UnsafeMutablePointer<Int>? = nil
+    forObject object: MemoryObjectHandle
+  ) -> Int? {
+    var probes = 0
+    return bindingSlot(forObject: object, probes: &probes)
+  }
+
+  private func bindingSlot(
+    forObject object: MemoryObjectHandle, probes: inout Int
   ) -> Int? {
     guard let bucket = bindingObjectBucket(object) else { return nil }
     var cursor = bindings[bucket].objectBucketHead
     var seen = 0
     while cursor >= 0, seen < bindings.count {
       seen += 1
-      probes?.pointee += 1
+      probes += 1
       if bindings[cursor].object == object { return cursor }
       cursor = bindings[cursor].objectNext
     }
@@ -449,19 +467,30 @@ public struct MemoryComposition: ~Copyable {
   /// cache policy and option state all change only here. The generic object
   /// provider remains responsible for Inspect rights, version negotiation and
   /// the user copy.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public func writeMemoryInfo(_ koid: UInt64, into output: UnsafeMutableBufferPointer<UInt8>)
-    -> Bool
-  {
+    -> Bool {
     guard output.count == 48, let slot = binding(forKoid: koid), let object = object(forKoid: koid),
       let info = objects.info(object),
       let committed = objects.committedBytes(object, pageRange: 0..<info.pages)
     else { return false }
-    for i in output.indices { output[i] = 0 }
+    for i in output.indices { unsafe output[i] = 0 }
+    // Invariant: each buffer is the caller's, valid for its count for the
+    // duration of the call, or this structure's own storage, fixed for its
+    // life. Every position and byte count used comes from those counts or
+    // from the structure's page geometry, so no access leaves them.
     func put32(_ value: UInt32, _ at: Int) {
-      for i in 0..<4 { output[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
+      for i in 0..<4 { unsafe output[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
     }
+    // Invariant: each buffer is the caller's, valid for its count for the
+    // duration of the call, or this structure's own storage, fixed for its
+    // life. Every position and byte count used comes from those counts or
+    // from the structure's page geometry, so no access leaves them.
     func put64(_ value: UInt64, _ at: Int) {
-      for i in 0..<8 { output[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
+      for i in 0..<8 { unsafe output[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
     }
     put64(UInt64(info.pages) * UInt64(objects.pageSize), 0)
     put64(committed, 8)
@@ -639,14 +668,21 @@ public struct MemoryComposition: ~Copyable {
   }
 
   private func internalObjectSlot(
-    forObject object: MemoryObjectHandle, probes: UnsafeMutablePointer<Int>? = nil
+    forObject object: MemoryObjectHandle
+  ) -> Int? {
+    var probes = 0
+    return internalObjectSlot(forObject: object, probes: &probes)
+  }
+
+  private func internalObjectSlot(
+    forObject object: MemoryObjectHandle, probes: inout Int
   ) -> Int? {
     guard let bucket = internalObjectBucket(object) else { return nil }
     var cursor = internalObjects[bucket].objectBucketHead
     var seen = 0
     while cursor >= 0, seen < internalObjects.count {
       seen += 1
-      probes?.pointee += 1
+      probes += 1
       if internalObjects[cursor].object == object { return cursor }
       cursor = internalObjects[cursor].objectNext
     }

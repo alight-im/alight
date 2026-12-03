@@ -28,6 +28,10 @@ public typealias MemoryCachePolicy = KCore.MemoryCachePolicy
 /// one architecture page size: exactly 2^46 bytes. Capacity smaller than this
 /// is ordinary fixed-storage resource exhaustion; capacity above it is never
 /// a valid memory-object configuration.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func memoryObjectPageLimit(pageSize: Int) -> Int? {
   switch pageSize {
   case 4096: return 1 << 34
@@ -165,11 +169,18 @@ public struct MemoryObjectPage {
   public init() {}
 }
 
+@safe
 private struct ScratchFrameBuffer: ByteBuffer {
   let bytes: UnsafeMutableBufferPointer<UInt8>
-  func byteCount() -> UInt64 { UInt64(bytes.count) }
-  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
-  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+  // Invariant: `bytes` is the caller's scratch frame, valid for its count while
+  // this view is used; the codec asks only for offsets below `byteCount()`.
+  func byteCount() -> UInt64 { unsafe UInt64(bytes.count) }
+  // Invariant: `bytes` is the caller's scratch frame, valid for its count while
+  // this view is used; the codec asks only for offsets below `byteCount()`.
+  func byteAt(_ offset: UInt64) -> UInt8 { unsafe bytes[Int(offset)] }
+  // Invariant: `bytes` is the caller's scratch frame, valid for its count while
+  // this view is used; the codec asks only for offsets below `byteCount()`.
+  mutating func putByte(_ offset: UInt64, value: UInt8) { unsafe bytes[Int(offset)] = value }
 }
 
 /// Caller-injected file pager binding: pin one file-cache page lease for a
@@ -365,17 +376,22 @@ public struct MemoryObjectSpaceIndex {
 /// The object capacity is fixed when the space is constructed; resize changes
 /// only the visible length inside that capacity. The contiguous-reserve bitmap
 /// is fixed at boot and borrowed read-only for the space's lifetime.
+@safe
 public struct MemoryObjectSpace: ~Copyable {
-  private let objects: UnsafeMutableBufferPointer<MemoryObjectRecord>
-  private let entries: UnsafeMutableBufferPointer<MemoryObjectPage>
-  private let pages: UnsafeMutableBufferPointer<MemoryPageSlot>
+  private let objects: RecordTable<MemoryObjectRecord>
+  private let entries: RecordTable<MemoryObjectPage>
+  private let pages: RecordTable<MemoryPageSlot>
   private let bytes: UnsafeMutableRawBufferPointer
-  private let index: UnsafeMutablePointer<MemoryObjectSpaceIndex>
+  private let index: RecordCell<MemoryObjectSpaceIndex>
   private let contiguousReserve: UnsafeBufferPointer<UInt64>?
   private let physicalMemory: UnsafeBufferPointer<UInt64>?
   public let pageCapacity: Int
   public let pageSize: Int
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     objects: UnsafeMutableBufferPointer<MemoryObjectRecord>,
     entries: UnsafeMutableBufferPointer<MemoryObjectPage>,
@@ -396,59 +412,59 @@ public struct MemoryObjectSpace: ~Copyable {
       !bytesOverflow, bytes.count == requiredBytes,
       UInt(bitPattern: bytes.baseAddress) % UInt(pageSize) == 0
     else { return nil }
-    if let contiguousReserve {
-      guard Self.validPageBitmap(contiguousReserve, pages: pages.count) else { return nil }
+    if let contiguousReserve = unsafe contiguousReserve {
+      guard unsafe Self.validPageBitmap(contiguousReserve, pages: pages.count) else { return nil }
     }
-    if let physicalMemory {
-      guard Self.validPageBitmap(physicalMemory, pages: pages.count) else { return nil }
+    if let physicalMemory = unsafe physicalMemory {
+      guard unsafe Self.validPageBitmap(physicalMemory, pages: pages.count) else { return nil }
     }
-    if let contiguousReserve, let physicalMemory {
+    if let contiguousReserve = unsafe contiguousReserve, let physicalMemory = unsafe physicalMemory {
       for word in contiguousReserve.indices {
-        guard contiguousReserve[word] & physicalMemory[word] == 0 else { return nil }
+        guard unsafe contiguousReserve[word] & physicalMemory[word] == 0 else { return nil }
       }
     }
-    for i in objects.indices { objects[i] = MemoryObjectRecord() }
-    for i in entries.indices { entries[i] = MemoryObjectPage() }
-    for i in pages.indices { pages[i] = MemoryPageSlot() }
-    index.pointee = MemoryObjectSpaceIndex()
+    for i in objects.indices { unsafe objects[i] = MemoryObjectRecord() }
+    for i in entries.indices { unsafe entries[i] = MemoryObjectPage() }
+    for i in pages.indices { unsafe pages[i] = MemoryPageSlot() }
+    unsafe index.pointee = MemoryObjectSpaceIndex()
     var objectFreeHead = -1
     for object in stride(from: objects.count - 1, through: 0, by: -1) {
-      objects[object].freeNext = objectFreeHead
+      unsafe objects[object].freeNext = objectFreeHead
       objectFreeHead = object
     }
-    index.pointee.objectFreeHead = objectFreeHead
-    index.pointee.objectFreeCount = objects.count
-    index.pointee.volatileObjectHead = -1
-    index.pointee.volatileObjectCount = 0
-    index.pointee.lastVolatileObjectVisits = 0
-    index.pointee.lastCachePolicyObjectVisits = 0
-    index.pointee.lastContiguousCowShareVisits = 0
-    index.pointee.compressedEntryCount = 0
-    index.pointee.lastCompressedCandidateVisits = 0
-    index.pointee.residentAgeHeads = InlineArray<256, Int>(repeating: -1)
-    index.pointee.residentAgeCount = 0
-    index.pointee.lastResidentAgeVisits = 0
-    for age in 0..<256 { index.pointee.compressionAgeHeads[age] = -1 }
-    index.pointee.compressionCandidateCount = 0
-    index.pointee.firstInLineCandidateHead = -1
-    index.pointee.firstInLineCandidateCount = 0
-    index.pointee.lastCompressionCandidateVisits = 0
+    unsafe index.pointee.objectFreeHead = objectFreeHead
+    unsafe index.pointee.objectFreeCount = objects.count
+    unsafe index.pointee.volatileObjectHead = -1
+    unsafe index.pointee.volatileObjectCount = 0
+    unsafe index.pointee.lastVolatileObjectVisits = 0
+    unsafe index.pointee.lastCachePolicyObjectVisits = 0
+    unsafe index.pointee.lastContiguousCowShareVisits = 0
+    unsafe index.pointee.compressedEntryCount = 0
+    unsafe index.pointee.lastCompressedCandidateVisits = 0
+    unsafe index.pointee.residentAgeHeads = InlineArray<256, Int>(repeating: -1)
+    unsafe index.pointee.residentAgeCount = 0
+    unsafe index.pointee.lastResidentAgeVisits = 0
+    for age in 0..<256 { unsafe index.pointee.compressionAgeHeads[age] = -1 }
+    unsafe index.pointee.compressionCandidateCount = 0
+    unsafe index.pointee.firstInLineCandidateHead = -1
+    unsafe index.pointee.firstInLineCandidateCount = 0
+    unsafe index.pointee.lastCompressionCandidateVisits = 0
     for page in pages.indices {
-      let physical = physicalMemory.map {
-        $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+      let physical = unsafe physicalMemory.map {
+        unsafe $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
       } ?? false
       if !physical {
         let start = page * pageSize
-        for byte in start..<start + pageSize { bytes[byte] = 0 }
+        for byte in start..<start + pageSize { unsafe bytes[byte] = 0 }
       }
     }
-    self.objects = objects
-    self.entries = entries
-    self.pages = pages
-    self.bytes = bytes
-    self.index = index
-    self.contiguousReserve = contiguousReserve
-    self.physicalMemory = physicalMemory
+    self.objects = unsafe RecordTable(objects)
+    self.entries = unsafe RecordTable(entries)
+    self.pages = unsafe RecordTable(pages)
+    unsafe self.bytes = bytes
+    self.index = unsafe RecordCell(index)
+    unsafe self.contiguousReserve = contiguousReserve
+    unsafe self.physicalMemory = physicalMemory
     self.pageCapacity = pageCapacity
     self.pageSize = pageSize
 
@@ -462,7 +478,7 @@ public struct MemoryObjectSpace: ~Copyable {
       if !ordinary && runEnd >= 0 {
         var end = runEnd
         let start = page + 1
-        index.pointee.ordinaryFreeCount += end - start
+        unsafe index.pointee.ordinaryFreeCount += end - start
         while end > start {
           var order = min(end.trailingZeroBitCount, ordinaryFrameMaximumOrder)
           while 1 << order > end - start { order -= 1 }
@@ -473,7 +489,7 @@ public struct MemoryObjectSpace: ~Copyable {
       }
     }
 
-    index.pointee.contiguousFreeRoot = -1
+    unsafe index.pointee.contiguousFreeRoot = -1
     var runStart = -1
     for page in 0...pages.count {
       let freeRunFrame = page < pages.count && pageReserved(page) && !pagePhysical(page)
@@ -485,13 +501,16 @@ public struct MemoryObjectSpace: ~Copyable {
     }
   }
 
+  // Invariant: the bitmap is the caller's, valid for its count during the
+  // call. Its count was just checked to equal `words`, and a page count with
+  // a remainder makes `words` at least one, so `words - 1` is inside it.
   private static func validPageBitmap(_ bitmap: UnsafeBufferPointer<UInt64>, pages: Int) -> Bool {
     let words = (pages + 63) / 64
     guard bitmap.count == words else { return false }
     let used = pages % 64
     if used != 0 {
       let valid = (UInt64(1) << UInt64(used)) - 1
-      guard bitmap[words - 1] & ~valid == 0 else { return false }
+      guard unsafe bitmap[words - 1] & ~valid == 0 else { return false }
     }
     return true
   }
@@ -723,12 +742,15 @@ public struct MemoryObjectSpace: ~Copyable {
   /// entries are exact clone references to the same block; the first live one
   /// is sufficient because recompression converts one reference at a time and
   /// swap-out uses the same chain to retarget every owner exactly.
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   private func compressedOwner(
     _ compressed: CompressedPage, probes: UnsafeMutablePointer<Int>
   ) -> (object: Int, page: Int)? {
     var entry = entries[compressedBucket(compressed)].compressedBucketHead
     while entry >= 0 {
-      probes.pointee += 1
+      unsafe probes.pointee += 1
       let next = entries[entry].compressedNext
       if entries[entry].compressed == compressed {
         let object = entry / pageCapacity
@@ -930,27 +952,44 @@ public struct MemoryObjectSpace: ~Copyable {
     return aliasBlocksResize(object, newCount: count)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func pagePointer(_ page: Int) -> UnsafeMutableRawPointer {
-    bytes.baseAddress! + page * pageSize
+    unsafe bytes.baseAddress! + page * pageSize
   }
 
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   private func zeroPage(_ page: Int) {
-    pagePointer(page).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
+    unsafe pagePointer(page).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
   }
 
   private func clearTags(_ page: Int) {
     for byte in 0..<(pageSize / 32) { pages[page].tags[byte] = 0 }
   }
 
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   private func copyTagsToScratch(_ page: Int, scratch: UnsafeMutableBufferPointer<UInt8>) {
     for byte in 0..<(pageSize / 32) {
-      scratch[pageSize + byte] = pages[page].tags[byte]
+      unsafe scratch[pageSize + byte] = pages[page].tags[byte]
     }
   }
 
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   private func copyTagsFromScratch(_ page: Int, scratch: UnsafeMutableBufferPointer<UInt8>) {
     for byte in 0..<(pageSize / 32) {
-      pages[page].tags[byte] = scratch[pageSize + byte]
+      pages[page].tags[byte] = unsafe scratch[pageSize + byte]
     }
   }
 
@@ -959,14 +998,22 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   private func pageReserved(_ page: Int) -> Bool {
-    guard let contiguousReserve else { return false }
-    return contiguousReserve[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+    guard let contiguousReserve = unsafe contiguousReserve else { return false }
+    return unsafe contiguousReserve[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
   }
 
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   private func pagePhysical(_ page: Int) -> Bool {
-    guard let physicalMemory else { return false }
-    return physicalMemory[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+    guard let physicalMemory = unsafe physicalMemory else { return false }
+    return unsafe physicalMemory[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
   }
 
   private func pageOrdinary(_ page: Int) -> Bool {
@@ -1373,8 +1420,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if balance > 1 {
       let left = pages[root].contiguousLeft
       if contiguousHeight(pages[left].contiguousLeft)
-        < contiguousHeight(pages[left].contiguousRight)
-      {
+        < contiguousHeight(pages[left].contiguousRight) {
         pages[root].contiguousLeft = rotateContiguousLeft(left)
       }
       return rotateContiguousRight(root)
@@ -1382,8 +1428,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if balance < -1 {
       let right = pages[root].contiguousRight
       if contiguousHeight(pages[right].contiguousRight)
-        < contiguousHeight(pages[right].contiguousLeft)
-      {
+        < contiguousHeight(pages[right].contiguousLeft) {
         pages[root].contiguousRight = rotateContiguousRight(right)
       }
       return rotateContiguousLeft(root)
@@ -1499,12 +1544,19 @@ public struct MemoryObjectSpace: ~Copyable {
   /// The probe count is diagnostic evidence that allocation cost is tree
   /// depth, never the number of unrelated holes elsewhere in the reserve.
   private func contiguousCandidate(
-    _ count: Int, probes: UnsafeMutablePointer<Int>? = nil
+    _ count: Int
+  ) -> Int? {
+    var probes = 0
+    return contiguousCandidate(count, probes: &probes)
+  }
+
+  private func contiguousCandidate(
+    _ count: Int, probes: inout Int
   ) -> Int? {
     var node = index.pointee.contiguousFreeRoot
     var candidate = -1
     while node >= 0 {
-      probes?.pointee += 1
+      probes += 1
       if pages[node].contiguousRunLength >= count {
         candidate = node
         node = pages[node].contiguousLeft
@@ -1559,8 +1611,7 @@ public struct MemoryObjectSpace: ~Copyable {
     var start = page
     var length = 1
     if page > 0, pages[page - 1].references == 0, pageReserved(page - 1),
-      !pagePhysical(page - 1)
-    {
+      !pagePhysical(page - 1) {
       let leftLength = pages[page - 1].contiguousRunLength
       guard leftLength > 0, leftLength <= page,
         let removedLeft = removeContiguousRun(start: page - leftLength)
@@ -1569,8 +1620,7 @@ public struct MemoryObjectSpace: ~Copyable {
       length += removedLeft
     }
     if page + 1 < pages.count, pages[page + 1].references == 0, pageReserved(page + 1),
-      !pagePhysical(page + 1)
-    {
+      !pagePhysical(page + 1) {
       let rightStart = page + 1
       let rightLength = pages[rightStart].contiguousRunLength
       guard rightLength > 0, rightStart <= pages.count - rightLength,
@@ -1998,8 +2048,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let destination = entryIndex(slot, page: page)
       replaceBackingEntry(destination, with: MemoryObjectPage())
       if sourceEntry.filePins != 0
-        || (sourceEntry.fileLease != 0 && fileLeaseIsPinned(location.object, page: location.page))
-      {
+        || (sourceEntry.fileLease != 0 && fileLeaseIsPinned(location.object, page: location.page)) {
         rollbackClone(slot, before: page, dropCompressed: dropCompressed, dropSwap: dropSwap)
         return nil
       }
@@ -2219,6 +2268,10 @@ public struct MemoryObjectSpace: ~Copyable {
     refreshCompressionCandidatesForFrame(page)
   }
 
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   private func materialize(
     _ object: Int, page: Int, placement: LargePagePlacement? = nil
   ) -> Int? {
@@ -2289,7 +2342,7 @@ public struct MemoryObjectSpace: ~Copyable {
         pages[old].references == shareEntries,
         let copy = allocatePage()
       else { return nil }
-      pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
+      unsafe pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
       pages[copy].tags = pages[old].tags
       pages[copy].pins = 0
       pages[copy].dirty = false
@@ -2310,7 +2363,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let copy = allocatePage(
         placing: framePlacement(placement, object: backingObject, page: location.page))
     else { return nil }
-    pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
+    unsafe pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
     pages[copy].tags = pages[old].tags
     pages[copy].pins = 0
     pages[copy].dirty = false
@@ -2328,8 +2381,13 @@ public struct MemoryObjectSpace: ~Copyable {
   /// the lease's physical identity is the frame address itself: the kernel
   /// reads and writes frame memory directly, exactly like the hardware it
   /// models. The pager owns the frame and never reuses it while leased.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func leasePointer(_ physical: UInt64) -> UnsafeMutableRawPointer {
-    UnsafeMutableRawPointer(bitPattern: UInt(physical))!
+    unsafe UnsafeMutableRawPointer(bitPattern: UInt(physical))!
   }
 
   /// Lease validation for lifecycle operations: an entry holding a file-cache
@@ -2427,6 +2485,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// A write to a private file mapping snapshots the cache page into an
   /// anonymous frame and drops the cache lease. The cache frame itself is
   /// never made writable for a clone.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   private func privatizeFilePage(
     _ object: Int, page: Int,
     pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?,
@@ -2445,7 +2507,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let unpinFilePage,
       let copy = allocatePage(placing: framePlacement(nil, object: object, page: page))
     else { return false }
-    pagePointer(copy).copyMemory(
+    unsafe pagePointer(copy).copyMemory(
       from: UnsafeRawPointer(leasePointer(entries[index].leasePhysical)), byteCount: pageSize)
     unpinFilePage(entries[index].fileLease, entries[index].leaseDirty)
     entries[index].fileLease = 0
@@ -2553,6 +2615,9 @@ public struct MemoryObjectSpace: ~Copyable {
       unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
   }
 
+  // Invariant: the callback and the context word were supplied together by
+  // the composition, which keeps the context valid for as long as the
+  // callback can run; the word is only handed back to it.
   private func resolveBackingPages(
     _ object: Int, pageRange: Range<Int>,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -2575,18 +2640,17 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.compressed != nil {
         let logical = Int(frameBytes(UInt64(pageSize), tagged: entry.compressedTagged))
         guard frameScratch.count >= logical else { return false }
-        let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
-        guard decompressPage(handle, page: backingPage, scratch: frame, pool: &pool) else { return false }
+        let frame = unsafe UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+        guard unsafe decompressPage(handle, page: backingPage, scratch: frame, pool: &pool) else { return false }
       } else if entry.swapSlot >= 0 {
-        guard let backing = swapInput(entry.swapSlot) else { return false }
-        guard swapInPage(
+        guard let backing = unsafe swapInput(entry.swapSlot) else { return false }
+        guard unsafe swapInPage(
           handle, page: backingPage, ledger: &ledger, key: key, swapInput: backing,
           frameScratch: frameScratch, compressedScratch: compressedScratch,
           nonceScratch: nonceScratch)
         else { return false }
       } else if entry.fileLease != 0
-        || (entry.page < 0 && fileBacked(backingObject) && !entry.privateZero)
-      {
+        || (entry.page < 0 && fileBacked(backingObject) && !entry.privateZero) {
         // File holes restore through the pager, never through zero-fill. A
         // clone write restores into a private copy rather than the cache.
         guard prepareFileAccess(
@@ -2666,6 +2730,11 @@ public struct MemoryObjectSpace: ~Copyable {
     return unrestoredFileHoleInRange(object, pageRange: first..<(last + 1))
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func resolveCompressedPages(
     _ object: Int, pageRange: Range<Int>, scratch: UnsafeMutableBufferPointer<UInt8>,
     pool: inout CompressedSegment
@@ -2675,7 +2744,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard entries[location.index].compressed != nil else { continue }
       let handle = MemoryObjectHandle(
         slot: location.object, generation: objects[location.object].generation)
-      guard decompressPage(handle, page: location.page, scratch: scratch, pool: &pool) else { return false }
+      guard unsafe decompressPage(handle, page: location.page, scratch: scratch, pool: &pool) else { return false }
     }
     return true
   }
@@ -2683,6 +2752,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Compress one private, unpinned anonymous/clone page into the reclaim
   /// pool. The caller owns scratch for the logical frame. Tagged frames carry
   /// the complete packed granule-tag area immediately after the page bytes.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func compressPage<H: MatchTable>(
     _ handle: MemoryObjectHandle, page: Int, tagged: Bool,
     scratch: UnsafeMutableBufferPointer<UInt8>, pool: inout CompressedSegment,
@@ -2698,9 +2771,9 @@ public struct MemoryObjectSpace: ~Copyable {
       pages[resident].references == 1, pages[resident].pins == 0,
       tagged || tagsZero(resident)
     else { return false }
-    UnsafeMutableRawPointer(scratch.baseAddress!).copyMemory(from: pagePointer(resident), byteCount: pageSize)
-    if tagged { copyTagsToScratch(resident, scratch: scratch) }
-    let frame = ScratchFrameBuffer(bytes: scratch)
+    unsafe UnsafeMutableRawPointer(scratch.baseAddress!).copyMemory(from: pagePointer(resident), byteCount: pageSize)
+    if tagged { unsafe copyTagsToScratch(resident, scratch: scratch) }
+    let frame = unsafe ScratchFrameBuffer(bytes: scratch)
     guard let compressed = pool.store(frame, tagged: tagged, table: &table) else { return false }
     entries[entry].compressed = compressed
     entries[entry].compressedTagged = tagged
@@ -2713,6 +2786,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Restore one compressed page to residency and drop this object's reference
   /// to the compressed block. Failure leaves the compressed representation
   /// intact and does not publish a partially restored page.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func decompressPage(
     _ handle: MemoryObjectHandle, page: Int,
     scratch: UnsafeMutableBufferPointer<UInt8>, pool: inout CompressedSegment,
@@ -2728,13 +2805,13 @@ public struct MemoryObjectSpace: ~Copyable {
       let resident = allocatePage(
         placing: framePlacement(placement, object: object, page: page))
     else { return false }
-    var frame = ScratchFrameBuffer(bytes: scratch)
+    var frame = unsafe ScratchFrameBuffer(bytes: scratch)
     guard pool.restore(compressed, into: &frame, tagged: tagged) else {
       releasePage(resident)
       return false
     }
-    pagePointer(resident).copyMemory(from: UnsafeRawPointer(scratch.baseAddress!), byteCount: pageSize)
-    if tagged { copyTagsFromScratch(resident, scratch: scratch) }
+    unsafe pagePointer(resident).copyMemory(from: UnsafeRawPointer(scratch.baseAddress!), byteCount: pageSize)
+    if tagged { unsafe copyTagsFromScratch(resident, scratch: scratch) }
     guard pool.discard(compressed) else {
       releasePage(resident)
       return false
@@ -2757,6 +2834,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// point leaves the compressed representation untouched. Publication and
   /// retargeting are proportional to the block's owners, never to unrelated
   /// objects or compressed-pool history.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func swapOutCompressedPage(
     _ handle: MemoryObjectHandle, page: Int,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
@@ -2801,9 +2883,9 @@ public struct MemoryObjectSpace: ~Copyable {
     guard owners == Int(referenceCount) else { return false }
 
     guard compressedScratch.count >= stored else { return false }
-    let source = UnsafeMutableBufferPointer(start: compressedScratch.baseAddress, count: stored)
-    guard pool.copyStoredBytes(compressed, into: source) else { return false }
-    guard let slot = swapWriteFrame(
+    let source = unsafe UnsafeMutableBufferPointer(start: compressedScratch.baseAddress, count: stored)
+    guard unsafe pool.copyStoredBytes(compressed, into: source) else { return false }
+    guard let slot = unsafe swapWriteFrame(
       ledger: &ledger, key: key, compressed: UnsafeRawBufferPointer(source),
       logicalBytes: logical, tagged: tagged, codec: codec,
       swapOutput: swapOutput, nonceScratch: nonceScratch),
@@ -2859,6 +2941,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// decryption writes the compressed scratch before decompression reads it.
   /// Every failure leaves the swap publication
   /// intact; the only copy of the page is never lost.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func swapInPage(
     _ handle: MemoryObjectHandle, page: Int,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
@@ -2883,11 +2969,11 @@ public struct MemoryObjectSpace: ~Copyable {
     guard metadata.logicalBytes == Int(frameBytes(UInt64(pageSize), tagged: tagged)),
       frameScratch.count >= metadata.logicalBytes
     else { return false }
-    let cipherOut = UnsafeMutableBufferPointer(
+    let cipherOut = unsafe UnsafeMutableBufferPointer(
       start: compressedScratch.baseAddress, count: metadata.compressedBytes)
-    let cipherIn = UnsafeRawBufferPointer(
+    let cipherIn = unsafe UnsafeRawBufferPointer(
       start: swapInput.baseAddress, count: metadata.compressedBytes)
-    guard swapReadFrame(
+    guard unsafe swapReadFrame(
       ledger: ledger, key: key, slot: slot, swapInput: cipherIn,
       output: cipherOut, nonceScratch: nonceScratch) != nil
     else { return false }
@@ -2895,11 +2981,11 @@ public struct MemoryObjectSpace: ~Copyable {
       let resident = allocatePage(
         placing: framePlacement(placement, object: object, page: page))
     else { return false }
-    let source = ScratchFrameBuffer(bytes: cipherOut)
+    let source = unsafe ScratchFrameBuffer(bytes: cipherOut)
     let logical = UInt64(metadata.logicalBytes)
-    let frame = UnsafeMutableBufferPointer(
+    let frame = unsafe UnsafeMutableBufferPointer(
       start: frameScratch.baseAddress, count: metadata.logicalBytes)
-    var frameBuffer = ScratchFrameBuffer(bytes: frame)
+    var frameBuffer = unsafe ScratchFrameBuffer(bytes: frame)
     let decompressed: Bool
     if metadata.codec == .lz4Reclaim {
       decompressed = TarwinMM.decompressPage(
@@ -2912,8 +2998,8 @@ public struct MemoryObjectSpace: ~Copyable {
       releasePage(resident)
       return false
     }
-    pagePointer(resident).copyMemory(from: UnsafeRawPointer(frameScratch.baseAddress!), byteCount: pageSize)
-    if tagged { copyTagsFromScratch(resident, scratch: frame) }
+    unsafe pagePointer(resident).copyMemory(from: UnsafeRawPointer(frameScratch.baseAddress!), byteCount: pageSize)
+    if tagged { unsafe copyTagsFromScratch(resident, scratch: frame) }
     setEntryFrame(entry, resident)
     entries[entry].swapSlot = -1
     entries[entry].swapNonce = 0
@@ -2987,8 +3073,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let next = objects[object].volatileNext
       if objects[object].kind != .empty && !objects[object].sealed
         && objects[object].purge.isVolatile
-        && (fileBacked(object) || canDiscardWholeObject(object))
-      {
+        && (fileBacked(object) || canDiscardWholeObject(object)) {
         for page in 0..<objects[object].pages {
           let entry = entries[entryIndex(object, page: page)]
           if entry.writeSealReferences != 0 { continue }
@@ -3011,6 +3096,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Clone-shared blocks are eligible because swap-out retargets every exact
   /// owner in one serialized operation. §13.7 swaps the compressed pool's
   /// coldest segments, so warm blocks are never swap candidates.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func swapCandidate(
     pool: borrowing CompressedSegment, coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
@@ -3022,7 +3112,7 @@ public struct MemoryObjectSpace: ~Copyable {
       candidateAttempts += 1
       index.pointee.lastCompressedCandidateAttempts = candidateAttempts
       var probes = 0
-      let owner = compressedOwner(candidate, probes: &probes)
+      let owner = unsafe compressedOwner(candidate, probes: &probes)
       ownerProbes += probes
       if let owner,
         objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
@@ -3043,6 +3133,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// keeps the original compressed representation intact. Clone-shared blocks
   /// convert only this object's reference; other sharers keep valid
   /// references to the old block.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func recompressCompressedPage<H: MatchTable>(
     _ handle: MemoryObjectHandle, page: Int,
     pool: inout CompressedSegment, scratch: UnsafeMutableBufferPointer<UInt8>, table: inout H,
@@ -3053,10 +3147,10 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     let entry = entryIndex(object, page: page)
     let logical = Int(frameBytes(UInt64(pageSize), tagged: entries[entry].compressedTagged))
-    guard entries[entry].compressed != nil, scratch.count >= logical, scratch.baseAddress != nil
+    guard entries[entry].compressed != nil, scratch.count >= logical, unsafe scratch.baseAddress != nil
     else { return false }
-    let scratchPrefix = UnsafeMutableBufferPointer(start: scratch.baseAddress, count: logical)
-    var frame = ScratchFrameBuffer(bytes: scratchPrefix)
+    let scratchPrefix = unsafe UnsafeMutableBufferPointer(start: scratch.baseAddress, count: logical)
+    var frame = unsafe ScratchFrameBuffer(bytes: scratchPrefix)
     guard let compressed = entries[entry].compressed,
       let replacement = pool.recompressZstd(
         compressed, scratch: &frame, table: &table, workspace: &workspace)
@@ -3071,6 +3165,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// whose block is a cold reclaim-path block in the caller's pool. Returns
   /// the object handle and page index so the background compactor can call
   /// `recompressCompressedPage`.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func zstdRecompressionCandidate(
     pool: borrowing CompressedSegment, coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
@@ -3082,7 +3181,7 @@ public struct MemoryObjectSpace: ~Copyable {
       candidateAttempts += 1
       index.pointee.lastCompressedCandidateAttempts = candidateAttempts
       var probes = 0
-      let owner = compressedOwner(candidate, probes: &probes)
+      let owner = unsafe compressedOwner(candidate, probes: &probes)
       ownerProbes += probes
       if let owner,
         objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
@@ -3112,8 +3211,7 @@ public struct MemoryObjectSpace: ~Copyable {
       visits += 1
       let next = entries[first].compressionCandidateNext
       if entries[first].compressionCandidateLinked && entries[first].compressionCandidateFirst
-        && compressionCandidateEligible(first)
-      {
+        && compressionCandidateEligible(first) {
         let object = first / pageCapacity
         index.pointee.lastCompressionCandidateVisits = visits
         return (
@@ -3168,6 +3266,9 @@ public struct MemoryObjectSpace: ~Copyable {
   /// failure is an exception, never a fallback to zero-filled data. Scratch
   /// buffers are consumed only by the backing states that need them; an
   /// undersized scratch fails the fault instead of corrupting the object.
+  // Invariant: the callback and the context word were supplied together by
+  // the composition, which keeps the context valid for as long as the
+  // callback can run; the word is only handed back to it.
   public borrowing func resolveFault(
     _ handle: MemoryObjectHandle, page: Int, writable: Bool,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -3270,16 +3371,16 @@ public struct MemoryObjectSpace: ~Copyable {
       let tagged = entries[backingIndex].compressedTagged
       let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
       guard frameScratch.count >= logical else { return .exception }
-      let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+      let frame = unsafe UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
       guard
-        decompressPage(
+        unsafe decompressPage(
           backingHandle, page: backingPage, scratch: frame, pool: &pool, placement: placement)
       else { return .exception }
       return faultTranslation(object, writable: writable)
     case .swapIn:
       let slot = entries[backingIndex].swapSlot
-      guard slot >= 0, let backing = swapInput(slot) else { return .exception }
-      guard swapInPage(
+      guard slot >= 0, let backing = unsafe swapInput(slot) else { return .exception }
+      guard unsafe swapInPage(
         backingHandle, page: backingPage, ledger: &ledger, key: key, swapInput: backing,
         frameScratch: frameScratch, compressedScratch: compressedScratch,
         nonceScratch: nonceScratch, placement: placement)
@@ -3290,6 +3391,11 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// Compress the page of one validated candidate entry into the reclaim
   /// pool, using as much of `frameScratch` as its logical frame needs.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func compressCandidateEntry<H: MatchTable>(
     _ candidate: Int, frameScratch: UnsafeMutableBufferPointer<UInt8>,
     pool: inout CompressedSegment, table: inout H
@@ -3299,9 +3405,9 @@ public struct MemoryObjectSpace: ~Copyable {
     let tagged = !tagsZero(entries[candidate].page)
     let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
     guard frameScratch.count >= logical else { return false }
-    let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+    let frame = unsafe UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
     let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
-    return compressPage(
+    return unsafe compressPage(
       handle, page: page, tagged: tagged, scratch: frame, pool: &pool, table: &table)
   }
 
@@ -3354,6 +3460,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// mechanism actually reclaims. `exhausted` is the exact precondition for
   /// jetsam escalation. Scratch buffers follow the backing operations;
   /// `frameScratch` must fit a full tagged logical frame.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func reclaimStep<H: MatchTable>(
     compressedPool pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
@@ -3396,9 +3507,8 @@ public struct MemoryObjectSpace: ~Copyable {
         && entries[first].compressionCandidateFirst && compressionCandidateEligible(first)
       if !exact {
         if entries[first].compressionCandidateLinked { unlinkCompressionCandidate(first) }
-      } else if compressCandidateEntry(
-        first, frameScratch: frameScratch, pool: &pool, table: &table)
-      {
+      } else if unsafe compressCandidateEntry(
+        first, frameScratch: frameScratch, pool: &pool, table: &table) {
         index.pointee.lastCompressionCandidateVisits = compressionVisits
         return .compress
       }
@@ -3421,9 +3531,8 @@ public struct MemoryObjectSpace: ~Copyable {
           candidate = next
           continue
         }
-        if compressCandidateEntry(
-          candidate, frameScratch: frameScratch, pool: &pool, table: &table)
-        {
+        if unsafe compressCandidateEntry(
+          candidate, frameScratch: frameScratch, pool: &pool, table: &table) {
           index.pointee.lastCompressionCandidateVisits = compressionVisits
           return .compress
         }
@@ -3445,18 +3554,17 @@ public struct MemoryObjectSpace: ~Copyable {
         candidateAttempts += 1
         index.pointee.lastCompressedCandidateAttempts = candidateAttempts
         var probes = 0
-        let owner = compressedOwner(candidate, probes: &probes)
+        let owner = unsafe compressedOwner(candidate, probes: &probes)
         ownerProbes += probes
         if let owner,
           objects[owner.object].kind == .anonymous || objects[owner.object].kind == .clone
         {
           let handle = MemoryObjectHandle(
             slot: owner.object, generation: objects[owner.object].generation)
-          if swapOutCompressedPage(
+          if unsafe swapOutCompressedPage(
             handle, page: owner.page, ledger: &ledger, key: key, pool: &pool,
             compressedScratch: compressedScratch, swapOutput: swapOutput,
-            nonceScratch: nonceScratch)
-          {
+            nonceScratch: nonceScratch) {
             index.pointee.lastCompressedCandidateVisits = ownerProbes
             return .swap
           }
@@ -3658,6 +3766,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Read object bytes without installing a user mapping. Missing pages read
   /// as zero. Compressed or swapped pages must be made resident by the fault
   /// path before the kernel copy routine reaches this operation.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func read(
     _ handle: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
@@ -3672,11 +3784,11 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       let entry = entries[location.index]
       if entry.fileLease != 0 {
-        output[index] = leasePointer(entry.leasePhysical)
+        unsafe output[index] = leasePointer(entry.leasePhysical)
           .load(fromByteOffset: position % pageSize, as: UInt8.self)
       } else {
         if entry.page >= 0 { touch(entry.page) }
-        output[index] = entry.page < 0
+        unsafe output[index] = entry.page < 0
           ? 0 : pagePointer(entry.page).load(fromByteOffset: position % pageSize, as: UInt8.self)
       }
     }
@@ -3685,6 +3797,10 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// Write object bytes without installing a user mapping. Writes are private
   /// copy-on-write for clones, zero-fill holes and are refused after sealing.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func write(
     _ handle: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
   ) -> Bool {
@@ -3711,7 +3827,7 @@ public struct MemoryObjectSpace: ~Copyable {
         // read lease is never silently dirtied; the backing-transparent write
         // or a write fault must upgrade it first.
         guard entries[entryIndex].leaseWritable else { return false }
-        leasePointer(entries[entryIndex].leasePhysical).advanced(by: interior)
+        unsafe leasePointer(entries[entryIndex].leasePhysical).advanced(by: interior)
           .copyMemory(from: input.baseAddress! + index, byteCount: amount)
         if amount != 0 { entries[entryIndex].leaseDirty = true }
         index += amount
@@ -3723,7 +3839,7 @@ public struct MemoryObjectSpace: ~Copyable {
         !entries[entryIndex].privateZero
       { return false }
       guard let page = materialize(backingObject, page: backingPage) else { return false }
-      pagePointer(page).advanced(by: interior).copyMemory(from: input.baseAddress! + index, byteCount: amount)
+      unsafe pagePointer(page).advanced(by: interior).copyMemory(from: input.baseAddress! + index, byteCount: amount)
       if amount != 0 { pages[page].dirty = true }
       index += amount
     }
@@ -3734,6 +3850,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// the byte range are restored to residency first, then the ordinary copy
   /// runs. Demand-zero holes still read as zero without materializing. Any
   /// restoration failure copies nothing.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func read(
     _ handle: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -3751,7 +3872,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if output.count != 0 {
       let first = offset / pageSize
       let last = (offset + output.count - 1) / pageSize
-      guard resolveBackingPages(
+      guard unsafe resolveBackingPages(
         object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
@@ -3759,12 +3880,17 @@ public struct MemoryObjectSpace: ~Copyable {
         upgradeFilePage: upgradeFilePage)
       else { return false }
     }
-    return read(handle, offset: offset, into: output)
+    return unsafe read(handle, offset: offset, into: output)
   }
 
   /// Fully backing-transparent kernel write. Compressed and swapped pages
   /// are restored before copy-on-write materialization, so no backing state
   /// is ever mistaken for a demand-zero hole.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func write(
     _ handle: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -3783,7 +3909,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let first = offset / pageSize
       let last = (offset + input.count - 1) / pageSize
       guard permitsWriting(handle, pageRange: first..<(last + 1)),
-        resolveBackingPages(
+        unsafe resolveBackingPages(
         object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
@@ -3791,7 +3917,7 @@ public struct MemoryObjectSpace: ~Copyable {
         upgradeFilePage: upgradeFilePage)
       else { return false }
     }
-    return write(handle, offset: offset, from: input)
+    return unsafe write(handle, offset: offset, from: input)
   }
 
   /// Fully backing-transparent pin: compressed, swapped and file pages in
@@ -3799,6 +3925,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// backing state the caller cannot observe. File restoration is writable
   /// because DMA may write: shared file pages upgrade to the pager's
   /// writable lease, and private file mappings copy into anonymous memory.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func pin(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -3814,7 +3945,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound,
-      resolveBackingPages(
+      unsafe resolveBackingPages(
         object, pageRange: pageRange, frameScratch: frameScratch, pool: &pool,
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
@@ -3827,6 +3958,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Fault-transparent kernel read: restore compressed pages in the byte
   /// range first, then perform the ordinary resident-page copy. Restoration
   /// itself is representation-only; failure copies nothing.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func read(
     _ handle: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer,
     scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
@@ -3836,15 +3972,20 @@ public struct MemoryObjectSpace: ~Copyable {
     if output.count != 0 {
       let first = offset / pageSize
       let last = (offset + output.count - 1) / pageSize
-      guard resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
+      guard unsafe resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
       else { return false }
     }
-    return read(handle, offset: offset, into: output)
+    return unsafe read(handle, offset: offset, into: output)
   }
 
   /// Fault-transparent kernel write. Compressed pages are restored before
   /// copy-on-write materialization, so compressed data is never mistaken for
   /// a demand-zero hole.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func write(
     _ handle: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer,
     scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
@@ -3855,10 +3996,10 @@ public struct MemoryObjectSpace: ~Copyable {
       let first = offset / pageSize
       let last = (offset + input.count - 1) / pageSize
       guard permitsWriting(handle, pageRange: first..<(last + 1)),
-        resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
+        unsafe resolveCompressedPages(object, pageRange: first..<(last + 1), scratch: scratch, pool: &pool)
       else { return false }
     }
-    return write(handle, offset: offset, from: input)
+    return unsafe write(handle, offset: offset, from: input)
   }
 
   public borrowing func resize(
@@ -4050,6 +4191,11 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// Restore nonresident file, compressed and swapped backing before
   /// guaranteeing physical residency for every page in the range.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func commit(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
@@ -4065,7 +4211,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle),
       pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
       pageRange.lowerBound < pageRange.upperBound,
-      resolveBackingPages(
+      unsafe resolveBackingPages(
         object, pageRange: pageRange, frameScratch: frameScratch, pool: &pool,
         ledger: &ledger, key: key, swapInput: swapInput,
         compressedScratch: compressedScratch, nonceScratch: nonceScratch,
@@ -4116,6 +4262,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// leases. Shared file pages are zeroed through those leases before they
   /// are released; private pages become anonymous zero holes. The caller
   /// must first revoke published translations to the affected backing.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func decommit(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     pinFilePage: @escaping FilePagePin, unpinFilePage: @escaping FilePageUnpin,
@@ -4150,7 +4300,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       if objects[location.object].kind == .file {
         let index = location.index
-        leasePointer(entries[index].leasePhysical).initializeMemory(
+        unsafe leasePointer(entries[index].leasePhysical).initializeMemory(
           as: UInt8.self, repeating: 0, count: pageSize)
         entries[index].leaseDirty = true
       }
@@ -4253,6 +4403,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// anonymous pages become zero holes; compressed and swap references are
   /// validated before any resident backing is released and dropped exactly
   /// once. Validation of the whole range precedes all mutation.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func decommit(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger,
@@ -4292,7 +4446,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       if objects[location.object].kind == .file {
         let index = location.index
-        leasePointer(entries[index].leasePhysical).initializeMemory(
+        unsafe leasePointer(entries[index].leasePhysical).initializeMemory(
           as: UInt8.self, repeating: 0, count: pageSize)
         entries[index].leaseDirty = true
       }
@@ -4369,6 +4523,11 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// Pinning requires DMA-visible resident frames. Restore compressed pages
   /// in the range before applying the ordinary atomic pin accounting.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func pin(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     scratch: UnsafeMutableBufferPointer<UInt8>, compressedPool pool: inout CompressedSegment
@@ -4376,7 +4535,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
       pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound,
-      resolveCompressedPages(object, pageRange: pageRange, scratch: scratch, pool: &pool)
+      unsafe resolveCompressedPages(object, pageRange: pageRange, scratch: scratch, pool: &pool)
     else { return false }
     return pin(handle, pageRange: pageRange)
   }
@@ -4440,6 +4599,10 @@ public struct MemoryObjectSpace: ~Copyable {
     return objects[owner].everMapped
   }
 
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   public borrowing func setCachePolicy(
     _ handle: MemoryObjectHandle, policy: MemoryCachePolicy
   ) -> Bool {
@@ -4493,7 +4656,7 @@ public struct MemoryObjectSpace: ~Copyable {
         guard old >= 0, pages[old].references > 1 else { continue }
         guard let copy = allocatePage(placing: framePlacement(nil, object: owner, page: page))
         else { return false }
-        pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
+        unsafe pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
         pages[copy].tags = pages[old].tags
         pages[copy].dirty = pages[old].dirty
         pages[copy].accessAge = pages[old].accessAge
@@ -4557,8 +4720,7 @@ public struct MemoryObjectSpace: ~Copyable {
   private func reconcileVolatileMembership(_ object: Int) {
     guard objects.indices.contains(object), objects[object].kind != .empty else { return }
     if objects[object].purge.isVolatile && volatileKindEligible(object)
-      && !objects[object].sealed && hasAnyBacking(object)
-    {
+      && !objects[object].sealed && hasAnyBacking(object) {
       linkVolatileObject(object)
     } else {
       unlinkVolatileObject(object)
@@ -4775,6 +4937,11 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// Kernel copy from a user-tagged object. Every touched granule is checked
   /// before any byte is copied; a mismatch copies nothing.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func readTagged(
     _ handle: MemoryObjectHandle, offset: Int, tag: UInt8,
     into output: UnsafeMutableRawBufferPointer
@@ -4782,11 +4949,16 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle),
       memoryTagsValid(object, offset: offset, count: output.count, tag: tag)
     else { return false }
-    return read(handle, offset: offset, into: output)
+    return unsafe read(handle, offset: offset, into: output)
   }
 
   /// Kernel copy to a user-tagged object. Every touched granule is checked
   /// before any byte is written; a mismatch writes nothing.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func writeTagged(
     _ handle: MemoryObjectHandle, offset: Int, tag: UInt8,
     from input: UnsafeRawBufferPointer
@@ -4794,7 +4966,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle),
       memoryTagsValid(object, offset: offset, count: input.count, tag: tag)
     else { return false }
-    return write(handle, offset: offset, from: input)
+    return unsafe write(handle, offset: offset, from: input)
   }
 
   /// Seal the object's contents and shape. Code objects must be sealed before

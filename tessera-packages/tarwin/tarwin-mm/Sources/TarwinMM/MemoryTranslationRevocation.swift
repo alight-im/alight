@@ -23,12 +23,17 @@ public enum MemoryTranslationRevocationScope: Equatable, Sendable {
 /// closures return true only after their required instruction and barrier
 /// ordering is complete. `sendIpi` returns true when delivery was accepted;
 /// completion still comes only from the target CPU's shootdown acknowledgment.
+@safe
 public struct MemoryTranslationRevocation: ~Copyable, @unchecked Sendable {
   private let coordinator: UnsafePointer<TranslationShootdown>
   public let contextID: UInt16
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(coordinator: UnsafePointer<TranslationShootdown>, contextID: UInt16) {
-    self.coordinator = coordinator
+    unsafe self.coordinator = coordinator
     self.contextID = contextID
   }
 
@@ -73,6 +78,9 @@ public struct MemoryTranslationRevocation: ~Copyable, @unchecked Sendable {
       sendIpi: sendIpi)
   }
 
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   private borrowing func begin(
     scope: MemoryTranslationRevocationScope,
     initiatingCpu: Int,
@@ -92,7 +100,7 @@ public struct MemoryTranslationRevocation: ~Copyable, @unchecked Sendable {
       base = pageBase
       size = pageSize
     }
-    return coordinator.pointee.begin(
+    return unsafe coordinator.pointee.begin(
       initiatingCpu: initiatingCpu,
       broadcastAvailable: broadcastAvailable,
       isTarget: { residentContext($0) == contextID },
@@ -104,7 +112,10 @@ public struct MemoryTranslationRevocation: ~Copyable, @unchecked Sendable {
   /// Completion evidence for the active generation. Backing memory or a
   /// context identity may be reused only for `.complete`; `.pending`, `.busy`
   /// through a later begin, `.invalid` and `.failed` never authorize reuse.
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   public borrowing func completion() -> TranslationShootdownCompletion {
-    coordinator.pointee.completion()
+    unsafe coordinator.pointee.completion()
   }
 }

@@ -31,8 +31,8 @@ public struct CompressedFootprintSlot {
 /// queries do not become costlier because the composition provisioned storage
 /// for a much larger machine.
 public struct CompressedFootprintSet: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<CompressedFootprintSlot>
-  private let buckets: UnsafeMutableBufferPointer<Int>
+  private let slots: RecordTable<CompressedFootprintSlot>
+  private let buckets: RecordTable<Int>
   private var freeHead = -1
   private var liveHead = -1
   private var live = 0
@@ -43,17 +43,21 @@ public struct CompressedFootprintSet: ~Copyable {
   /// not fixed-capacity evidence.
   public private(set) var lastClearVisits = 0
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(
     slots: UnsafeMutableBufferPointer<CompressedFootprintSlot>,
     buckets: UnsafeMutableBufferPointer<Int>
   ) {
     guard !slots.isEmpty, !buckets.isEmpty else { return nil }
-    self.slots = slots
-    self.buckets = buckets
-    for index in buckets.indices { buckets[index] = -1 }
+    self.slots = unsafe RecordTable(slots)
+    self.buckets = unsafe RecordTable(buckets)
+    for index in buckets.indices { unsafe buckets[index] = -1 }
     for index in slots.indices {
-      slots[index] = CompressedFootprintSlot()
-      slots[index].freeNext = index + 1 == slots.count ? -1 : index + 1
+      unsafe slots[index] = CompressedFootprintSlot()
+      unsafe slots[index].freeNext = index + 1 == slots.count ? -1 : index + 1
     }
     freeHead = 0
   }

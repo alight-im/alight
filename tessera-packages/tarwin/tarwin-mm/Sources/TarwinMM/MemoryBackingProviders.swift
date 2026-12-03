@@ -17,6 +17,7 @@ public enum BackgroundCompactionOutcome: UInt8, Equatable, Sendable {
 /// commit, read/write, decommit, reclamation and background compaction all
 /// need the same compressed/swap/pager ownership; passing a different subset
 /// at each operation would let backing references escape their owner.
+@safe
 public struct MemoryBackingProviders {
   public let compressedPool: UnsafeMutablePointer<CompressedSegment>
   public let swapLedger: UnsafeMutablePointer<SwapLedger>
@@ -35,6 +36,10 @@ public struct MemoryBackingProviders {
   public let unpinFilePage: FilePageUnpin?
   public let upgradeFilePage: FilePageUpgrade?
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(
     compressedPool: UnsafeMutablePointer<CompressedSegment>,
     swapLedger: UnsafeMutablePointer<SwapLedger>,
@@ -50,16 +55,36 @@ public struct MemoryBackingProviders {
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil
   ) {
-    self.compressedPool = compressedPool
-    self.swapLedger = swapLedger
-    self.swapKey = swapKey
-    self.frameScratch = frameScratch
-    self.compressedScratch = compressedScratch
-    self.nonceScratch = nonceScratch
-    self.swapInput = swapInput
-    self.swapOutput = swapOutput
-    self.matchTable = matchTable
-    self.zstdWorkspace = zstdWorkspace
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.compressedPool = compressedPool
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.swapLedger = swapLedger
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.swapKey = swapKey
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.frameScratch = frameScratch
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.compressedScratch = compressedScratch
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.nonceScratch = nonceScratch
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.swapInput = swapInput
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.swapOutput = swapOutput
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.matchTable = matchTable
+    // Invariant: the caller keeps this storage allocated while the providers
+    // are used; it is only stored here.
+    unsafe self.zstdWorkspace = zstdWorkspace
     self.pinFilePage = pinFilePage
     self.unpinFilePage = unpinFilePage
     self.upgradeFilePage = upgradeFilePage
@@ -67,11 +92,16 @@ public struct MemoryBackingProviders {
 }
 
 extension MemoryComposition {
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func backingRead(
     _ providers: MemoryBackingProviders, _ object: MemoryObjectHandle, offset: Int,
     into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    objects.read(
+    unsafe objects.read(
       object, offset: offset, into: output, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
@@ -80,42 +110,67 @@ extension MemoryComposition {
       unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func cloneObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
     guard let providers = backingProviders else { return objects.clone(object) }
-    return objects.clone(
+    return unsafe objects.clone(
       object, compressedPool: &providers.compressedPool.pointee,
       swapLedger: &providers.swapLedger.pointee)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func sliceObjectCopyOnWrite(
     _ object: MemoryObjectHandle, offset: Int, count: Int
   ) -> MemoryObjectHandle? {
     guard let providers = backingProviders else {
       return objects.sliceCopyOnWrite(object, offset: offset, count: count)
     }
-    return objects.sliceCopyOnWrite(
+    return unsafe objects.sliceCopyOnWrite(
       object, offset: offset, count: count,
       compressedPool: &providers.compressedPool.pointee,
       swapLedger: &providers.swapLedger.pointee)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func resizeObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
     guard let providers = backingProviders else { return objects.resize(object, pages: pages) }
-    return objects.resize(
+    return unsafe objects.resize(
       object, pages: pages, compressedPool: &providers.compressedPool.pointee,
       swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func destroyObject(_ object: MemoryObjectHandle) -> Bool {
     guard let providers = backingProviders else { return objects.destroy(object) }
-    return objects.destroy(
+    return unsafe objects.destroy(
       object, compressedPool: &providers.compressedPool.pointee,
       swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func commitObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let providers = backingProviders else { return objects.commit(object, pageRange: pageRange) }
-    return objects.commit(
+    return unsafe objects.commit(
       object, pageRange: pageRange, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
@@ -124,18 +179,28 @@ extension MemoryComposition {
       unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func readObject(
     _ object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard let providers = backingProviders else { return objects.read(object, offset: offset, into: output) }
-    return backingRead(providers, object, offset: offset, into: output)
+    guard let providers = backingProviders else { return unsafe objects.read(object, offset: offset, into: output) }
+    return unsafe backingRead(providers, object, offset: offset, into: output)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func writeObject(
     _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
   ) -> Bool {
-    guard let providers = backingProviders else { return objects.write(object, offset: offset, from: input) }
-    return objects.write(
+    guard let providers = backingProviders else { return unsafe objects.write(object, offset: offset, from: input) }
+    return unsafe objects.write(
       object, offset: offset, from: input, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
@@ -144,17 +209,22 @@ extension MemoryComposition {
       unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func decommitObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let providers = backingProviders else { return objects.decommit(object, pageRange: pageRange) }
     if let pinFilePage = providers.pinFilePage, let unpinFilePage = providers.unpinFilePage,
       let upgradeFilePage = providers.upgradeFilePage
     {
-      return objects.decommit(
+      return unsafe objects.decommit(
         object, pageRange: pageRange, compressedPool: &providers.compressedPool.pointee,
         swapLedger: &providers.swapLedger.pointee, pinFilePage: pinFilePage,
         unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
     }
-    return objects.decommit(
+    return unsafe objects.decommit(
       object, pageRange: pageRange, compressedPool: &providers.compressedPool.pointee,
       swapLedger: &providers.swapLedger.pointee)
   }
@@ -163,12 +233,17 @@ extension MemoryComposition {
   /// ownership. nil means backing ownership was never wired; unlike
   /// ObjectFaultResolution.exception it describes a composition error rather
   /// than a caller fault.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func resolveFault(
     _ object: MemoryObjectHandle, page: Int, writable: Bool,
     fileReadAhead: FileReadAheadContext? = nil
   ) -> ObjectFaultResolution? {
     guard let providers = backingProviders else { return nil }
-    return objects.resolveFault(
+    return unsafe objects.resolveFault(
       object, page: page, writable: writable, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
@@ -180,9 +255,14 @@ extension MemoryComposition {
 
   /// Pin pages for device access after restoring and privately materializing
   /// any compressed, swapped or file backing through composition ownership.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func pinObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let providers = backingProviders else { return objects.pin(object, pageRange: pageRange) }
-    return objects.pin(
+    return unsafe objects.pin(
       object, pageRange: pageRange, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
@@ -193,21 +273,31 @@ extension MemoryComposition {
 
   /// Select the coldest lz4-compressed page eligible for background zstd
   /// recompression through the composition's owned compressed pool.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func zstdRecompressionCandidate(
     coldThreshold: UInt8
   ) -> (handle: MemoryObjectHandle, page: Int)? {
     guard let providers = backingProviders else { return nil }
-    return objects.zstdRecompressionCandidate(
+    return unsafe objects.zstdRecompressionCandidate(
       pool: providers.compressedPool.pointee, coldThreshold: coldThreshold)
   }
 
   /// Recompress one compressed page through the composition's complete
   /// backing ownership, reusing its pinned per-worker match table.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func recompressCompressedPage(
     _ object: MemoryObjectHandle, page: Int
   ) -> Bool {
     guard let providers = backingProviders else { return false }
-    return objects.recompressCompressedPage(
+    return unsafe objects.recompressCompressedPage(
       object, page: page, pool: &providers.compressedPool.pointee,
       scratch: providers.frameScratch, table: &providers.matchTable.pointee,
       workspace: &providers.zstdWorkspace.pointee)
@@ -218,10 +308,13 @@ extension MemoryComposition {
   /// compressed pool. The operation is one bounded aging step; scheduling
   /// that step remains the kernel thread owner's work. False means backing
   /// ownership was never wired.
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   public func ageMemoryColdness() -> Bool {
     guard let providers = backingProviders else { return false }
     objects.ageResidentPages()
-    providers.compressedPool.pointee.ageCompressedBlocks()
+    unsafe providers.compressedPool.pointee.ageCompressedBlocks()
     return true
   }
 
@@ -230,12 +323,17 @@ extension MemoryComposition {
   /// A step recompresses at most one cold LZ4 block with zstd level 1, so the
   /// compactor never holds serialized memory state for work proportional to
   /// the compressed pool or object history.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func backgroundCompactionStep(coldThreshold: UInt8) -> BackgroundCompactionOutcome {
     guard let providers = backingProviders else { return .noComposition }
-    guard let candidate = objects.zstdRecompressionCandidate(
+    guard let candidate = unsafe objects.zstdRecompressionCandidate(
       pool: providers.compressedPool.pointee, coldThreshold: coldThreshold)
     else { return .noCandidate }
-    return objects.recompressCompressedPage(
+    return unsafe objects.recompressCompressedPage(
       candidate.handle, page: candidate.page, pool: &providers.compressedPool.pointee,
       scratch: providers.frameScratch, table: &providers.matchTable.pointee,
       workspace: &providers.zstdWorkspace.pointee)
@@ -245,11 +343,16 @@ extension MemoryComposition {
   /// One pressure-reclamation step using the composition's providers. nil
   /// means backing ownership was never wired; the caller must not interpret
   /// that as reclamation exhaustion.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public func reclaimStep(
     device: SwapDeviceClass, coldThreshold: UInt8
   ) -> ReclaimMechanism? {
     guard let providers = backingProviders else { return nil }
-    return objects.reclaimStep(
+    return unsafe objects.reclaimStep(
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
       device: device, coldThreshold: coldThreshold,

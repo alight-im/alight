@@ -55,6 +55,7 @@ public enum HeapTagPolicy {
 /// explicit context is the kernel composition boundary: it can name boot or
 /// per-CPU entropy state without embedding a capturing, escaping Swift
 /// closure in fixed allocator metadata.
+@safe
 public struct MemoryTagEntropy {
   public typealias Draw = @convention(c) (UnsafeRawPointer?) -> UInt8
 
@@ -74,9 +75,13 @@ public struct MemoryTagEntropy {
     private let closureBox: ClosureBox?
   #endif
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(context: UnsafeRawPointer? = nil, draw: Draw) {
-    self.context = context
-    self.draw = draw
+    unsafe self.context = context
+    unsafe self.draw = draw
     #if !hasFeature(Embedded)
       closureBox = nil
     #endif
@@ -94,8 +99,11 @@ public struct MemoryTagEntropy {
     }
   #endif
 
+  // Invariant: the callback and the context word were supplied together by
+  // the composition, which keeps the context valid for as long as the
+  // callback can run; the word is only handed back to it.
   public func drawTag() -> UInt8 {
-    draw(context)
+    unsafe draw(context)
   }
 }
 
@@ -107,9 +115,10 @@ public struct HeapQuarantineBatch {
 /// A serialized, non-sleeping small-object arena. Provision virtual ranges
 /// only while bootstrapping/refilling. Never remap an issued range to another
 /// zone, even after every object in the zone has been freed.
+@safe
 public struct HeapArena: ~Copyable {
   private let bytes: UnsafeMutableRawBufferPointer
-  private let slabs: UnsafeMutableBufferPointer<HeapSlab>
+  private let slabs: RecordTable<HeapSlab>
   private var tail: UInt
   private var used = 0
   private var epoch: UInt64 = 0
@@ -137,6 +146,10 @@ public struct HeapArena: ~Copyable {
   /// zone keys for the lifetime of the kernel VA reservation. Metadata must be
   /// initialized, disjoint from storage, and not accessible to object clients.
   /// Select policy from admitted CPU features; never substitute quarantine on MTE.
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   @unsafe public init?(
     storage: UnsafeMutableRawBufferPointer,
     metadata: UnsafeMutableBufferPointer<HeapSlab>, policy: HeapTagPolicy,
@@ -151,8 +164,12 @@ public struct HeapArena: ~Copyable {
     let n = UInt(storage.count)
     let z = UInt(metadata.count * MemoryLayout<HeapSlab>.stride)
     guard n <= UInt.max - p, z <= UInt.max - q, p + n <= q || q + z <= p else { return nil }
-    bytes = storage
-    slabs = metadata
+    // Invariant: the arena's creator keeps this storage allocated and to itself
+    // for the arena's life; it is only stored here.
+    unsafe bytes = storage
+    // Invariant: the arena's creator keeps this storage allocated and to itself
+    // for the arena's life; it is only stored here.
+    slabs = unsafe RecordTable(metadata)
     tail = p
     self.policy = policy
     self.randomTag = randomTag
@@ -259,11 +276,18 @@ public struct HeapArena: ~Copyable {
   /// is logarithmic in the provisioned slab count; duplicate chains never add
   /// unrelated keys to the lookup path.
   private func zoneRepresentative(
-    typeID: UInt64, sizeClass: Int, probes: UnsafeMutablePointer<Int>? = nil
+    typeID: UInt64, sizeClass: Int
+  ) -> Int {
+    var probes = 0
+    return zoneRepresentative(typeID: typeID, sizeClass: sizeClass, probes: &probes)
+  }
+
+  private func zoneRepresentative(
+    typeID: UInt64, sizeClass: Int, probes: inout Int
   ) -> Int {
     var node = zoneRoot
     while node >= 0 {
-      probes?.pointee += 1
+      probes += 1
       let order = zoneOrder(typeID: typeID, sizeClass: sizeClass, slab: node)
       if order == 0 { return node }
       node = order < 0 ? slabs[node].zoneLeft : slabs[node].zoneRight
@@ -334,11 +358,16 @@ public struct HeapArena: ~Copyable {
   /// appends non-overlapping extents in increasing address order, so the fixed
   /// metadata table is already a binary-search index by address. Pointer-owner
   /// validation is logarithmic in provisioned zones, never a scan of them.
-  private func slabIndex(containing p: UInt, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+  private func slabIndex(containing p: UInt) -> Int? {
+    var probes = 0
+    return slabIndex(containing: p, probes: &probes)
+  }
+
+  private func slabIndex(containing p: UInt, probes: inout Int) -> Int? {
     var low = 0
     var high = used
     while low < high {
-      probes?.pointee += 1
+      probes += 1
       let middle = low + (high - low) / 2
       let start = slabs[middle].start
       let size = slabs[middle].sizeClass * UInt(slabs[middle].slots)
@@ -373,13 +402,18 @@ public struct HeapArena: ~Copyable {
 
   /// The complete Swift typeid is the bucket key: no two distinct keys share a
   /// slab. There is no operation to remove a slab or change its key.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func provision(typeID: UInt64, sizeClass: Int, slots: Int) -> Bool {
     guard typeID != 0, (16...65536).contains(sizeClass), isPowerOfTwo(UInt64(sizeClass)),
       (1...64).contains(slots), used < slabs.count
     else { return false }
     let stride = UInt(sizeClass)
     let size = stride * UInt(slots)
-    let end = UInt(bitPattern: bytes.baseAddress!) + UInt(bytes.count)
+    let end = unsafe UInt(bitPattern: bytes.baseAddress!) + UInt(bytes.count)
     let skip = (0 &- tail) & (stride - 1)
     guard skip <= end - tail, size <= end - tail - skip else { return false }
     var slab = HeapSlab()
@@ -427,9 +461,13 @@ public struct HeapArena: ~Copyable {
   /// AnyContext fast path for the boot CPU or an exclusively locked arena.
   /// Never wait or provision on the allocation path. The caller performs job
   /// charging and must not publish the object until initialization completes.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   @unsafe public mutating func allocate(size: Int, alignment: Int, typeID: UInt64)
-    -> UnsafeMutableRawPointer?
-  {
+    -> UnsafeMutableRawPointer? {
     guard size > 0, size <= 65536, alignment > 0, alignment <= 65536,
       isPowerOfTwo(UInt64(alignment)), typeID != 0
     else { return nil }
@@ -445,7 +483,7 @@ public struct HeapArena: ~Copyable {
       else { continue }
       let slot = slabs[i].ready.trailingZeroBitCount
       let bit: UInt64 = 1 << slot
-      guard let untagged = UnsafeMutableRawPointer(bitPattern: slabs[i].start + UInt(slot) * stride)
+      guard let untagged = unsafe UnsafeMutableRawPointer(bitPattern: slabs[i].start + UInt(slot) * stride)
       else { return nil }
       let result: UnsafeMutableRawPointer
       if policy == .synchronousMTE {
@@ -457,15 +495,15 @@ public struct HeapArena: ~Copyable {
         }
         let taggedValue = HeapTags.tag(
           UInt(bitPattern: untagged), tag: readTag(i, slot: slot), mode: .synchronousMTE)
-        guard let tagged = UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
-        result = tagged
+        guard let tagged = unsafe UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
+        unsafe result = tagged
       } else {
-        result = untagged
+        unsafe result = untagged
       }
       consumeReadyBit(i, bit: bit)
       slabs[i].live |= bit
-      clear(untagged, count: Int(stride))
-      return result
+      unsafe clear(untagged, count: Int(stride))
+      return unsafe result
     }
     return nil
   }
@@ -484,8 +522,7 @@ public struct HeapArena: ~Copyable {
     let bit = UInt64(1) << slot
     guard slabs[i].live & bit != 0 else { return false }
     if policy == .synchronousMTE,
-      !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
-    {
+      !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE) {
       return false
     }
     return true
@@ -493,6 +530,11 @@ public struct HeapArena: ~Copyable {
 
   /// Only a live, exact slot start can be returned. The client has already
   /// destroyed/deinitialized the object and excluded all further accesses.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   @unsafe public mutating func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let presented = UInt(bitPattern: ptr)
     let p = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
@@ -503,19 +545,19 @@ public struct HeapArena: ~Copyable {
     let slot = Int(offset / stride)
     let bit = UInt64(1) << slot
     guard slabs[i].live & bit != 0 else { return false }
-    guard let untagged = UnsafeMutableRawPointer(bitPattern: p) else { return false }
+    guard let untagged = unsafe UnsafeMutableRawPointer(bitPattern: p) else { return false }
     if policy == .synchronousMTE {
       guard let randomTag,
         HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
       else { return false }
       slabs[i].live &= ~bit
-      clear(untagged, count: Int(stride))
+      unsafe clear(untagged, count: Int(stride))
       writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag.drawTag()))
       markReady(i, bits: bit)
       return true
     }
     slabs[i].live &= ~bit
-    clear(untagged, count: Int(stride))
+    unsafe clear(untagged, count: Int(stride))
     slabs[i].pending |= bit
     linkPendingSlab(i)
     return true
@@ -551,9 +593,14 @@ public struct HeapArena: ~Copyable {
     slabs[slab].drainingLinked = false
   }
 
+  // Invariant: every address touched here lies in the storage this
+  // allocator's creator handed over and keeps allocated: it is formed from
+  // the allocator's own slab, extent or token records, or is a pointer the
+  // callers found live in those records first. The byte counts used are those
+  // records' sizes, so no access leaves the storage.
   private func clear(_ p: UnsafeMutableRawPointer, count: Int) {
     // Exact, exclusively owned slot, with no live/bound object.
-    for i in 0..<count { p.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self) }
+    for i in 0..<count { unsafe p.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self) }
   }
 
   private func allocationStride(size: Int, alignment: Int) -> UInt? {
@@ -578,8 +625,7 @@ public struct HeapArena: ~Copyable {
     let bit = UInt64(1) << slot
     guard slabs[i].cached & bit != 0 else { return nil }
     if policy == .synchronousMTE,
-      !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
-    {
+      !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE) {
       return nil
     }
     return (i, slot, bit)
@@ -634,21 +680,30 @@ public struct HeapArena: ~Copyable {
     return moved
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private mutating func activateCached(_ word: UInt, typeID: UInt64, sizeClass: Int)
-    -> UnsafeMutableRawPointer?
-  {
+    -> UnsafeMutableRawPointer? {
     guard let found = cachedLocation(word, typeID: typeID, sizeClass: sizeClass) else { return nil }
     slabs[found.slab].cached &= ~found.bit
     slabs[found.slab].live |= found.bit
     let untagged = policy == .synchronousMTE ? HeapTags.untag(word) : word
-    guard let pointer = UnsafeMutableRawPointer(bitPattern: untagged) else { return nil }
-    clear(pointer, count: Int(slabs[found.slab].sizeClass))
-    return UnsafeMutableRawPointer(bitPattern: word)
+    guard let pointer = unsafe UnsafeMutableRawPointer(bitPattern: untagged) else { return nil }
+    unsafe clear(pointer, count: Int(slabs[found.slab].sizeClass))
+    return unsafe UnsafeMutableRawPointer(bitPattern: word)
   }
 
   /// Small-allocation front end required by §14.4. A cache hit is activated
   /// without changing its type bucket; a miss first refills from quarantine-
   /// released ready slots and only then falls back to the owning zone.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   @unsafe public mutating func allocateCached(
     size: Int, alignment: Int, typeID: UInt64, cpu: Int, cache: inout PerCPUCaches
   ) -> UnsafeMutableRawPointer? {
@@ -657,17 +712,22 @@ public struct HeapArena: ~Copyable {
     }
     let sizeClass = Int(stride)
     if let word = cache.pop(cpu: cpu, typeID: typeID, sizeClass: sizeClass) {
-      return activateCached(word, typeID: typeID, sizeClass: sizeClass)
+      return unsafe activateCached(word, typeID: typeID, sizeClass: sizeClass)
     }
-    _ = refillCache(cpu: cpu, typeID: typeID, sizeClass: sizeClass, cache: &cache)
+    _ = unsafe refillCache(cpu: cpu, typeID: typeID, sizeClass: sizeClass, cache: &cache)
     if let word = cache.pop(cpu: cpu, typeID: typeID, sizeClass: sizeClass) {
-      return activateCached(word, typeID: typeID, sizeClass: sizeClass)
+      return unsafe activateCached(word, typeID: typeID, sizeClass: sizeClass)
     }
-    return allocate(size: size, alignment: alignment, typeID: typeID)
+    return unsafe allocate(size: size, alignment: alignment, typeID: typeID)
   }
 
   /// Freeze a batch before starting its external quarantine/grace interval.
   /// Subsequent frees can only enter the next batch.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func beginQuarantine() -> HeapQuarantineBatch? {
     guard !inFlight, epoch < .max else { return nil }
     var any = false
@@ -688,13 +748,18 @@ public struct HeapArena: ~Copyable {
     guard any else { return nil }
     inFlight = true
     epoch += 1
-    return HeapQuarantineBatch(owner: UInt(bitPattern: slabs.baseAddress!), serial: epoch)
+    return unsafe HeapQuarantineBatch(owner: UInt(bitPattern: slabs.baseAddress!), serial: epoch)
   }
 
   /// Called by the quarantine owner, once its grace interval for this exact
   /// arena/batch has elapsed. Never drain merely because allocation failed.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public mutating func completeQuarantine(_ ticket: HeapQuarantineBatch) -> Bool {
-    guard inFlight, epoch == ticket.serial, ticket.owner == UInt(bitPattern: slabs.baseAddress!)
+    guard inFlight, epoch == ticket.serial, unsafe ticket.owner == UInt(bitPattern: slabs.baseAddress!)
     else { return false }
     var visits = 0
     while drainingSlabHead >= 0 {

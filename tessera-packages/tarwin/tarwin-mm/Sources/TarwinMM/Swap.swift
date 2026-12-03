@@ -42,21 +42,29 @@ private func chachaRounds(_ input: InlineArray<16, UInt32>) -> InlineArray<16, U
   return x
 }
 
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 private func load32(_ bytes: UnsafeMutableBufferPointer<UInt8>, _ offset: Int) -> UInt32 {
-  UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8)
+  unsafe UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8)
     | (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
 }
 
+// Invariant: the unsafe values are the caller's pointers and buffers, valid
+// for this call by its contract, or this structure's own storage and
+// addresses inside it. They are formed, compared or handed on here, with any
+// count attached no larger than the storage it describes; the callees answer
+// for their own accesses.
 private func hchacha20(key: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMutableBufferPointer<UInt8>)
-  -> InlineArray<8, UInt32>
-{
+  -> InlineArray<8, UInt32> {
   var state = InlineArray<16, UInt32>(repeating: 0)
   state[0] = 0x6170_7865
   state[1] = 0x3320_646e
   state[2] = 0x7962_2d32
   state[3] = 0x6b20_6574
-  for i in 0..<8 { state[4 + i] = load32(key, i * 4) }
-  for i in 0..<4 { state[12 + i] = load32(nonce, i * 4) }
+  for i in 0..<8 { state[4 + i] = unsafe load32(key, i * 4) }
+  for i in 0..<4 { state[12 + i] = unsafe load32(nonce, i * 4) }
   let x = chachaRounds(state)
   var output = InlineArray<8, UInt32>(repeating: 0)
   output[0] = x[0]
@@ -73,35 +81,54 @@ private func hchacha20(key: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMuta
 
 /// Per-boot XChaCha20 swap key. The key bytes live only in caller-owned wired
 /// kernel memory; no operation copies them to output, swap metadata or a log.
+@safe
 public struct BootSwapKey: ~Copyable {
   private let key: UnsafeMutableBufferPointer<UInt8>
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init?(key: UnsafeMutableBufferPointer<UInt8>) {
     guard key.count == 32 else { return nil }
-    self.key = key
+    unsafe self.key = key
   }
 
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   private func subkey(_ nonce: UnsafeMutableBufferPointer<UInt8>) -> InlineArray<8, UInt32>? {
     guard nonce.count == 24 else { return nil }
-    return hchacha20(key: key, nonce: nonce)
+    return unsafe hchacha20(key: key, nonce: nonce)
   }
 
   /// Encrypt or decrypt one bounded segment in place. `counter` is unique for
   /// the segment under this boot key and nonce; reuse would be a key-stream
   /// reuse and is rejected by the swap ledger before this routine is called.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
   public borrowing func apply(
     bytes: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMutableBufferPointer<UInt8>, counter: UInt32
   ) -> Bool {
-    transform(input: UnsafeRawBufferPointer(bytes), output: bytes, nonce: nonce, counter: counter)
+    unsafe transform(input: UnsafeRawBufferPointer(bytes), output: bytes, nonce: nonce, counter: counter)
   }
 
   /// Transform directly into the output so plaintext is never staged there.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
   fileprivate borrowing func transform(
     input: UnsafeRawBufferPointer, output: UnsafeMutableBufferPointer<UInt8>,
     nonce: UnsafeMutableBufferPointer<UInt8>, counter: UInt32
   ) -> Bool {
     guard input.count == output.count else { return false }
-    guard let subkey = subkey(nonce), nonce.count == 24 else { return false }
+    guard let subkey = unsafe subkey(nonce), nonce.count == 24 else { return false }
     if input.count != 0 {
       let blockCount = UInt64((input.count - 1) / 64 + 1)
       guard blockCount <= UInt64(UInt32.max) + 1,
@@ -119,13 +146,13 @@ public struct BootSwapKey: ~Copyable {
       for i in 0..<8 { state[4 + i] = subkey[i] }
       state[12] = blockCounter
       state[13] = 0
-      state[14] = load32(nonce, 16)
-      state[15] = load32(nonce, 20)
+      state[14] = unsafe load32(nonce, 16)
+      state[15] = unsafe load32(nonce, 20)
       let mixed = chachaRounds(state)
       let count = min(64, input.count - offset)
       for i in 0..<count {
         let word = mixed[i / 4] &+ state[i / 4]
-        output[offset + i] = input[offset + i] ^ UInt8((word >> UInt32((i % 4) * 8)) & 255)
+        unsafe output[offset + i] = input[offset + i] ^ UInt8((word >> UInt32((i % 4) * 8)) & 255)
       }
       offset += count
       blockCounter &+= 1
@@ -137,10 +164,14 @@ public struct BootSwapKey: ~Copyable {
 /// Encode the ledger's monotonic publication number as a 24-byte XChaCha
 /// nonce. The high bytes stay zero because the key itself is per-boot and the
 /// ledger never wraps or reuses a nonce.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func swapNonceBytes(_ nonce: UInt64, output: UnsafeMutableBufferPointer<UInt8>) -> Bool {
   guard output.count == 24, nonce != 0 else { return false }
-  for i in 0..<24 { output[i] = 0 }
-  for i in 0..<8 { output[i] = UInt8((nonce >> UInt64(i * 8)) & 255) }
+  for i in 0..<24 { unsafe output[i] = 0 }
+  for i in 0..<8 { unsafe output[i] = UInt8((nonce >> UInt64(i * 8)) & 255) }
   return true
 }
 
@@ -163,19 +194,23 @@ public struct SwapSlot {
 /// failure to allocate a fresh nonce is fatal to further swapping, never a
 /// nonce reuse. The TRFS pager owns durability and physical placement.
 public struct SwapLedger: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<SwapSlot>
+  private let slots: RecordTable<SwapSlot>
   private var nextNonce: UInt64 = 1
   private var freeHead = -1
   /// Free-list candidates inspected by the last publication. A successful
   /// publication inspects exactly the head slot; it never scans active slots.
   public private(set) var lastPublishProbes = 0
 
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
   public init(slots: UnsafeMutableBufferPointer<SwapSlot>) {
     for i in slots.indices {
-      slots[i] = SwapSlot()
-      slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
+      unsafe slots[i] = SwapSlot()
+      unsafe slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
     }
-    self.slots = slots
+    self.slots = unsafe RecordTable(slots)
     self.freeHead = slots.isEmpty ? -1 : 0
   }
 
@@ -254,6 +289,9 @@ public struct SwapLedger: ~Copyable {
 /// logical byte count must be a valid page/tag frame size so restored frames
 /// cannot carry truncated or invented tag state. On failure nothing is
 /// published and the output contents are indeterminate.
+// Invariant: the callback and the context word were supplied together by the
+// composition, which keeps the context valid for as long as the callback can
+// run; the word is only handed back to it.
 public func swapWriteFrame(
   ledger: inout SwapLedger, key: borrowing BootSwapKey,
   compressed: UnsafeRawBufferPointer, logicalBytes: Int, tagged: Bool,
@@ -271,7 +309,7 @@ public func swapWriteFrame(
   else { return nil }
   guard
     let nonceValue = ledger.nonce(slot),
-    let output = swapOutput(slot),
+    let output = unsafe swapOutput(slot),
     output.count >= compressed.count
   else {
     let retired = ledger.retire(slot)
@@ -280,9 +318,9 @@ public func swapWriteFrame(
   }
   // Fixed-stride backing slots are larger than most frames; encrypt only the
   // compressed bytes and leave the stride tail untouched.
-  let frame = UnsafeMutableBufferPointer(start: output.baseAddress, count: compressed.count)
-  guard swapNonceBytes(nonceValue, output: nonceScratch),
-    key.transform(input: compressed, output: frame, nonce: nonceScratch, counter: 1)
+  let frame = unsafe UnsafeMutableBufferPointer(start: output.baseAddress, count: compressed.count)
+  guard unsafe swapNonceBytes(nonceValue, output: nonceScratch),
+    unsafe key.transform(input: compressed, output: frame, nonce: nonceScratch, counter: 1)
   else {
     let retired = ledger.retire(slot)
     precondition(retired, "new swap slot must remain owned")
@@ -297,6 +335,10 @@ public func swapWriteFrame(
 /// resident or re-published in the compressed pool, so a decompression or
 /// memory-shortage failure never loses the only copy. Returns the logical
 /// frame size and tag state recorded at publication.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call, or this structure's own storage, fixed for its life.
+// Every position and byte count used comes from those counts or from the
+// structure's page geometry, so no access leaves them.
 public func swapReadFrame(
   ledger: borrowing SwapLedger, key: borrowing BootSwapKey, slot: Int,
   swapInput: UnsafeRawBufferPointer, output: UnsafeMutableBufferPointer<UInt8>,
@@ -307,10 +349,10 @@ public func swapReadFrame(
     metadata.compressedBytes == swapInput.count,
     swapInput.count == output.count, output.count > 0,
     nonceScratch.count == 24,
-    swapNonceBytes(nonceValue, output: nonceScratch)
+    unsafe swapNonceBytes(nonceValue, output: nonceScratch)
   else { return nil }
-  UnsafeMutableRawBufferPointer(start: output.baseAddress, count: output.count).copyMemory(from: swapInput)
-  guard key.apply(bytes: output, nonce: nonceScratch, counter: 1) else { return nil }
+  unsafe UnsafeMutableRawBufferPointer(start: output.baseAddress, count: output.count).copyMemory(from: swapInput)
+  guard unsafe key.apply(bytes: output, nonce: nonceScratch, counter: 1) else { return nil }
   return (metadata.logicalBytes, metadata.tagged, metadata.codec)
 }
 

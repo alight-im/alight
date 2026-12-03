@@ -166,6 +166,9 @@ extension UserAddressSpace {
   /// neighbours and the extent's two ends) reject an extent that is still
   /// being filled, so sequential and sparse fault patterns cost a constant
   /// number of probes per fault.
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   private borrowing func largePageForFault(
     space: borrowing MemoryObjectSpace, info: MappingInfo, address: UInt64,
     probes: UnsafeMutablePointer<PageFaultProbeCount>?
@@ -179,7 +182,7 @@ extension UserAddressSpace {
       guard size != 0,
         withinRange(largeBase, length: size, lower: info.base, upper: info.base + info.size)
       else { break }
-      probes?.pointee.largePageCandidates += 1
+      unsafe probes?.pointee.largePageCandidates += 1
       let page = Int(info.objectOffset / pageSize)
       let first = page - Int((address - largeBase) / pageSize)
       let last = first + Int(size / pageSize) - 1
@@ -188,7 +191,7 @@ extension UserAddressSpace {
       guard populatedForLargePage(space, info.object, page: first),
         populatedForLargePage(space, info.object, page: last)
       else { break }
-      probes?.pointee.largePageProofs += 1
+      unsafe probes?.pointee.largePageProofs += 1
       guard let proof = largePagePromotionProof(space: space, address: address, kind: kind)
       else { break }
       best = proof
@@ -229,6 +232,9 @@ extension UserAddressSpace {
   ///   exception; a guard hit names the guarded mapping.
   /// - A fault that failed only because no frame was free is retried after
   ///   reclamation.
+  // Invariant: the pointer names a record its supplier keeps allocated and
+  // initialized for as long as this value is used (the supplier's contract);
+  // it is reached only for the duration of this call.
   public borrowing func handlePageFault(
     _ fault: PageFault,
     space: borrowing MemoryObjectSpace,
@@ -244,7 +250,7 @@ extension UserAddressSpace {
     fileReadAhead: FileReadAheadContext? = nil,
     probes: UnsafeMutablePointer<PageFaultProbeCount>? = nil
   ) -> PageFaultOutcome {
-    probes?.pointee = PageFaultProbeCount()
+    unsafe probes?.pointee = PageFaultProbeCount()
     let address = fault.address
     let userAddress = address < UInt64(1) << UInt64(userBits)
     switch fault.origin {
@@ -257,6 +263,9 @@ extension UserAddressSpace {
       break
     }
     let fromCopy = fault.origin == .kernelUserCopy
+    // Invariant: the pointer names a record its supplier keeps allocated and
+    // initialized for as long as this value is used (the supplier's
+    // contract); it is reached only for the duration of this call.
     func failed(_ kind: PageFaultExceptionKind, guarded: UInt64 = 0) -> PageFaultOutcome {
       let exception = PageFaultException(kind: kind, address: address, guardedMappingBase: guarded)
       return fromCopy ? .copyFault(exception) : .exception(exception)
@@ -270,7 +279,7 @@ extension UserAddressSpace {
       if queryMapping(address) != nil { return failed(.permission) }
       var steps = 0
       let hit = guardRegion(containing: address, descentSteps: &steps)
-      probes?.pointee.guardDescentSteps = steps
+      unsafe probes?.pointee.guardDescentSteps = steps
       if let hit {
         return failed(hit.below ? .guardBelow : .guardAbove, guarded: hit.mappingBase)
       }
@@ -278,7 +287,7 @@ extension UserAddressSpace {
     }
     let page = Int(info.objectOffset / pageSize)
     let needsFrame = faultNeedsFrame(space.faultBacking(info.object, page: page), write: write)
-    let resolution = space.resolveFault(
+    let resolution = unsafe space.resolveFault(
       info.object, page: page, writable: write,
       frameScratch: frameScratch, compressedPool: &pool,
       ledger: &ledger, key: key, swapInput: swapInput,
@@ -290,7 +299,7 @@ extension UserAddressSpace {
       if needsFrame && space.freeOrdinaryPages() == 0 { return .waitForMemory }
       return failed(.backingFailure)
     }
-    return .publish(
+    return unsafe .publish(
       PageFaultPublication(
         pageBase: address - address % pageSize, object: info.object, objectPage: page,
         writable: resolution.permission == .mapWritable,
