@@ -1155,8 +1155,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   with remote wakeup, a hub only after everything below it, and `:267`
   (`suspendController(wake:)`) puts the controller to sleep with its root
   ports armed and brings it back, from reset when it lost its state
-  (`tests/UsbHostTests/PowerTests.swift`, on QEMU's xHCI model). Gap:
-  nothing outside the package calls either (see §26.3).
+  (`tests/UsbHostTests/PowerTests.swift`, on QEMU's xHCI model).
+  `XHCIHostDriver` calls both, from the `UsbHost` family and from the
+  driver's `suspend` and `resume` (next entry). Gap: no system sleep
+  sequence calls the driver's `suspend` yet (see §26.3).
 - DeviceKit `Driver` conformers (DeviceKit.md section 8.2), at 2467: no
   driver in the tree conformed to `Driver` or took a `DriverContext`. The
   clocks now do: `drivers/rtc/Sources/RealTimeClockDriver/Driver.swift`
@@ -1170,10 +1172,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   family (`drivers/input/Sources/HIDInput/Family.swift`) on it, takes both
   ports' interrupts, and maps suspend and resume onto the controller's
   wake arming (`tests/PS2InputTests/DriverTests.swift`, on QEMU's 8042).
-  Gap: `ClockSlot` and `PS2DriverEnvironment`, which resolve the slot
-  handle, have no conformer outside the tests, because the driver runtime
-  that would supply them does not exist; the USB and platform packages
-  are still libraries without a `Driver`.
+  So does the xHCI controller:
+  `drivers/usb/Sources/UsbHostDriver/Driver.swift` (`XHCIHostDriver`,
+  decision PD-029) publishes device and interface nodes as the bus
+  changes, registers `UsbHost`, `UsbDevice` and (for HID interfaces)
+  `Input`, and maps `suspend` and `resume` onto `suspendController` and
+  `resumeController`
+  (`tests/UsbHostTests/DriverTests.swift`, on QEMU's xHCI).
+  Gap: `ClockSlot`, `PS2DriverEnvironment` and `UsbHostEnvironment`, which
+  resolve the slot handle, have no conformer outside the tests, because
+  the driver runtime that would supply them does not exist; the platform
+  package is still a library without a `Driver`. DeviceKit's match forms
+  compare a whole property, so a manifest entry cannot match one string of
+  a multi-string `dt.compatible`; the drivers' `probe` accepts such nodes
+  but the manager would never offer them (`tarwin-device`'s
+  `MatchForm.matches`, not this area's).
 
 ### §20 Storage — Partial
 
@@ -1483,8 +1496,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift:16`,
   `MemoryObjects.swift:152`), not from the image. (2) The bit assignment
   is written twice, in `TarwinObject/Entitlements.swift:4` and in
-  `TarwinSecurity/CodeImage.swift:72`; the two agree on bits 0 to 9, and
-  no test holds them together.
+  `TarwinSecurity/CodeImage.swift:72`. They agree on bits 0 to 9, and
+  `tarwin-security/tests/EntitlementParityTests` holds them together:
+  each governed name, translated from a signed note, passes the object
+  layer's check for its own authority and no other.
 - §25.5: installation kind, developer mode and debug image in the
   attestation statement
   `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
@@ -1606,13 +1621,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-power/Sources/TarwinPower/PowerPlane.swift:26`, called from
   `SystemSleep.swift:45`); the runtime-idle decision of DeviceKit.md
   section 16.2 (idle delay, power assertions) is
-  `tarwin-device/Sources/TarwinDeviceKit/Power.swift:29`. Gap: the one
+  `tarwin-device/Sources/TarwinDeviceKit/Power.swift:29`. The kernel side
+  of the request is `tarwin-power/Sources/TarwinPowerDevices`: the plane
+  from the device registry (`DevicePowerPlane.swift`), one suspend or
+  resume request per device with bounded waits and the measured phase
+  times (`DeviceSleepDriver.swift`, `DeviceSleepRequests.swift`). Gap: no
+  composition implements `DeviceManagerLink` over the manager's
+  `DeviceRoot`, and no device manager reads the requests. Gap: the one
   driver with a system-sleep path, the xHCI host
   (`drivers/usb/Sources/UsbHost/Power.swift:267`), is called by no device
   manager or `SuspendPlatform`; the only callers of `suspendController`
   and `resumeController` are its own tests, and nothing applies the
   runtime-idle decision to its `suspend(slot:remoteWakeup:)`.
-  DeviceKit.md section 16.3's 300 ms bound is unmeasured.
+  DeviceKit.md section 16.3's 300 ms bound is measured by
+  `DeviceSleepDriver.times` and has not run on a reference device.
 - At 2516 the hosted machine suspends
   (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Suspend.swift`,
   AH-022): secondary CPUs parked by a maskable interrupt within a bound,
@@ -1727,6 +1749,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-trace/observe/Sources/TarwinObserve/Observer.swift`); scheduler,
   block and power events are adapted from their packages' own event types
   (`TarwinObserveSites/Sites.swift`).
+- §28.1 shared ring and writer: `tarwin-trace/Sources/TarwinTrace/LogMemory.swift`
+  (`KernelLogRingLayout`, service side `KernelLogRingView`, any-CPU writer
+  `KernelLog` with the one-compare disabled site, counted losses and the
+  panic log tail; OB-044, OB-045).
 - **Gap:** no booted kernel image constructs the observer and maps the ring
   regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
@@ -2089,6 +2115,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel raises none (it halts; see §30).
 - Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
   paths do not yet call the report.
+- Reports from the detecting packages' own values, logged through
+  `KernelLog`: `tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift`
+  (`DeviceDiagnostic` to `TARWIN-D0001`, `-D0002` with cause and `-D0003`;
+  `DispatchResult.terminateBadOrigin` to `TARWIN-S0001`; `PanicCause` to its
+  `TARWIN-P` code; OB-046). **Gap:** no booted image constructs a
+  `KernelLog`, so the trap path, the device restart path and the panic path
+  do not call these yet; `TARWIN-S0002` to `-S0010` and `-H0001` have no
+  adapter.
 - Read at 2464, **Gap:** this holds for every run-time code, not only the
   `D` ones. `TarwinDiagnosticReport` and `KernelLogProducer.report`
   (`tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift:33`, `:133`)

@@ -541,13 +541,22 @@ final class DeviceRingTests: XCTestCase {
         }
       }
     }
+    // The work is counted in accesses to the machine: the time they take
+    // depends on what else the host is doing.
+    func counted(_ count: Int) throws -> (accesses: UInt64, time: Duration) {
+      let before = machine.exchanges
+      let time = try batch(count)
+      return (machine.exchanges - before, time)
+    }
     _ = try batch(200)
     let live = machine.live.count
-    let early = try batch(1000)
+    let early = try counted(1000)
     _ = try batch(3000)
-    let late = try batch(1000)
+    let late = try counted(1000)
     XCTAssertEqual(machine.live.count, live)
-    print("control transfer over the UsbDevice ring: \(late / 1000) each (\(early / 1000) early)")
-    XCTAssertLessThan(late, early * 3)
+    print(
+      "control transfer over the UsbDevice ring: \(late.accesses / 1000) machine accesses,",
+      "\(late.time / 1000) each (\(early.time / 1000) early)")
+    XCTAssertLessThanOrEqual(late.accesses * 10, early.accesses * 12)
   }
 }

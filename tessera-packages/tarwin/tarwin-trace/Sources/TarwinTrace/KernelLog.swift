@@ -303,6 +303,8 @@ public struct KernelLogProducer: ~Copyable {
   private var cursor: RingCursor
   private var sampleCounters: InlineArray<119, UInt64>
   public var dropped: UInt64 { cursor.dropped }
+  /// Records published since the ring was created.
+  public var produced: UInt64 { cursor.produced }
   public init?(capacity: UInt64) {
     guard capacity >= 64, capacity <= 65_536, (capacity & (capacity - 1)) == 0
     else { return nil }

@@ -8,6 +8,7 @@ let package = Package(
     .library(name: "TarwinPower", targets: ["TarwinPower"]),
     .library(name: "TarwinPowerCalls", targets: ["TarwinPowerCalls"]),
     .library(name: "TarwinPowerPolicy", targets: ["TarwinPowerPolicy"]),
+    .library(name: "TarwinPowerDevices", targets: ["TarwinPowerDevices"]),
   ],
   dependencies: [
     .package(path: "../tarwin-sched"),
@@ -17,6 +18,7 @@ let package = Package(
     .package(path: "../tarwin-trace"),
     .package(path: "../tarwin-object"),
     .package(path: "../tarwin-ipc"),
+    .package(path: "../tarwin-device"),
   ],
   targets: [
     .target(
@@ -40,6 +42,20 @@ let package = Package(
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
       ]),
+    .target(
+      name: "TarwinPowerDevices",
+      dependencies: [
+        "TarwinPower",
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+      ]),
+    .testTarget(
+      name: "TarwinPowerDevicesTests",
+      dependencies: [
+        "TarwinPower", "TarwinPowerDevices",
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
+      ],
+      path: "tests/TarwinPowerDevicesTests"),
     .testTarget(
       name: "TarwinPowerPolicyTests",
       dependencies: [

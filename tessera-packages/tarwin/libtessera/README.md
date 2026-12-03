@@ -49,6 +49,10 @@ wait-on-address: the handle table, event pool and wait tables are the
 kernel's (`TarwinCallKernel`), with host threads standing in for the
 scheduler, so a contended `OwnerLock` really sleeps and is really woken.
 `PresenceKernelTests` drives the grant calls through `PresenceCalls`.
+`ChannelKernelTests` sends wire-format messages and handles through the
+kernel's channel pair and its write, read and peek handlers
+(`TarwinChannelCalls`), and reads the kernel-built startup message from a
+bootstrap channel.
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 
