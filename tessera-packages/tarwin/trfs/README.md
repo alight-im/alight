@@ -139,8 +139,20 @@ the rights rules of `TrfsNamespace` itself, checked before the server is
 asked, so a handle allows on a server volume exactly what it allows on a
 TRFS volume. What the A.5 wire cannot express answers unsupported: a
 recursive delete of a non-empty directory, an exchange rename, attribute
-changes, allocation and cloning. A `File` has no Map right, because server
-data has no pager yet.
+changes, allocation and cloning.
+
+A `File` carries the Map right: the kernel caches a server file's data in
+memory objects as it caches a TRFS file's (ST-067). `acquireFileMemory`
+gives a mapping a version whose size is what the server reports then;
+`KernelFilePageStore` fills a faulted page with one read of the server and
+writes a changed page back where the server's file still has bytes, never
+making the file longer. A server keeps no snapshots, so a page a mapping
+has not yet touched shows the file as it is when the fault comes; bytes the
+file no longer has read as zeros, and a request the server fails fails the
+fault and leaves nothing in the frame. File calls flush written mappings
+first, a File call that changes the file ends the version for new
+mappings, and a resize or truncating open below a mapped version's size
+answers `Busy`.
 
 `TRFSKernel` routes a Node, File or Watch call to the server volume when
 the handle's volume is one (`kernel/Sources/TRFSKernel/KernelServerCalls.swift`;
@@ -151,7 +163,10 @@ because the wire names no parent.
 Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
 drives a real folder through the host-folder server;
 `kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift` drives the system
-calls against an in-memory server. Both end with a benchmark showing a
+calls against an in-memory server, and
+`kernel/Tests/TRFSKernelTests/ServerFileMemoryTests.swift` maps its files
+(a fault and its write-back cost three requests a page whatever the file's
+size or the volume's population). The first two end with a benchmark showing a
 call's cost and request count do not grow with the volume or its history.
 
 ### Read-only removable FAT16 and FAT32 server

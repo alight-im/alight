@@ -12,11 +12,18 @@ final class MemoryServer {
   static let volume: UInt64 = 21
   static let epoch: UInt64 = 5
 
-  struct Node {
+  /// One node. A reference, so that a write changes its bytes in place
+  /// however large the file is.
+  final class Node {
     var type: FsNodeType
     var name: [UInt8]
-    var bytes: [UInt8] = []
+    var bytes: [UInt8]
     var children: [[UInt8]: UInt64] = [:]
+    init(type: FsNodeType, name: [UInt8], bytes: [UInt8] = []) {
+      self.type = type
+      self.name = name
+      self.bytes = bytes
+    }
   }
   var nodes: [UInt64: Node] = [1: Node(type: .directory, name: [])]
   var next: UInt64 = 2
@@ -91,12 +98,10 @@ final class MemoryServer {
     case .write:
       guard node.type == .file else { return (.invalid, [], nil) }
       let at = r.offset == .max ? node.bytes.count : Int(r.offset)
-      var bytes = node.bytes
-      if bytes.count < at + input.count {
-        bytes += [UInt8](repeating: 0, count: at + input.count - bytes.count)
+      if node.bytes.count < at + input.count {
+        node.bytes += [UInt8](repeating: 0, count: at + input.count - node.bytes.count)
       }
-      bytes.replaceSubrange(at..<at + input.count, with: input)
-      nodes[r.node]!.bytes = bytes
+      node.bytes.replaceSubrange(at..<at + input.count, with: input)
       return (.ok, [], UInt32(input.count))
     case .create:
       guard node.type == .directory else { return (.notDirectory, [], nil) }
