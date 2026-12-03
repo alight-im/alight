@@ -146,6 +146,12 @@ the code it would run on hardware in its host tests:
   single accesses of 1, 2, 4 or 8 bytes that reach the model once, in
   order, or are refused; `mmioOrder` is the barrier that drains
   write-combined stores; `unmapDeviceMemory` ends the mapping for good.
+- Performance counters (section 28.3): each CPU has a fixed set;
+  `programPerformanceCounter` starts one counting an event in user
+  execution, kernel execution or both, `execute` is the CPU executing a
+  stated amount of work, and a counter with a period raises the
+  non-maskable `.performance` interrupt each time it passes it
+  (`takePerformanceOverflow` says which counter and where it ran).
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; memory tagging is not offered, and host code itself
   runs without a shadow stack.

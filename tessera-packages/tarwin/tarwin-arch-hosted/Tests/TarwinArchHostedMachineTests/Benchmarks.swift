@@ -365,4 +365,32 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("device store+load", small: small.0, large: large.0)
     assertFlat("device map+unmap", small: small.1, large: large.1)
   }
+
+  func testCountedExecutionDoesNotGrowWithMachineSize() throws {
+    func measure(cpus: Int) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      machine.setInterruptHandler { _ in while machine.takePerformanceOverflow() != nil {} }
+      return machine.run(cpu: cpus - 1) {
+        let work = HostedExecution(instructions: 100, cycles: 300, branches: 10)
+        // All but one counter counting.
+        for _ in 1..<HostedMachine.performanceCountersPerCPU {
+          _ = machine.programPerformanceCounter(.instructions)
+        }
+        let counting = nanosPerOperation(200_000) { machine.execute(work, origin: .user) }
+        // The last one sampling every execution: the profiling interrupt
+        // is taken each time.
+        let sampling = nanosPerOperation(100_000) {
+          if let counter = machine.programPerformanceCounter(.cycles, overflowEvery: 300) {
+            machine.execute(work, origin: .user)
+            _ = machine.releasePerformanceCounter(counter)
+          }
+        }
+        return (counting, sampling)
+      }!
+    }
+    let small = try measure(cpus: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount)
+    assertFlat("counted execution", small: small.0, large: large.0)
+    assertFlat("program+sample+release", small: small.1, large: large.1)
+  }
 }
