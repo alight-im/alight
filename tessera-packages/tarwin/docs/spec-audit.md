@@ -122,7 +122,9 @@ The goals are measured by section 34.2; see §34.
   relative relocations `tarboot/Sources/Tarboot/BootLoader/RelativeRelocations.swift:69`;
   independent region slides `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1471`.
 - §7.4: compile-service role and sealed Code objects
-  `tarwin-security/Sources/TarwinSecurity/CompileService.swift` (policy and
+  `tarwin-security/Sources/TarwinSecurity/CompileService.swift`; page-in of
+  sealed pages through the image BLAKE3 tree
+  `tarwin-loader/Sources/TarwinLoader/SealedCodePaging.swift` (policy and
   object state, hosted tests; not yet called by the memory-object or process
   packages).
 - Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
@@ -192,9 +194,10 @@ The goals are measured by section 34.2; see §34.
   `tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:7`.
 - §11.3: guard size `tarwin-task/Sources/TarwinTaskCore/ThreadSpawnLayout.swift:27`.
 - §11.4: handler chain `tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:80`;
-  backtrace `ExceptionBacktrace.swift:22`. Gap: rule 2 ("Each message carries the TIR runtime
-  code when the fault maps to one") has no mapping from fault kind to
-  `TIR-RT-0012`, `-0013`, `-0014`, `-0021` or `-0032` in any package.
+  backtrace `ExceptionBacktrace.swift:22`. Rule 2's runtime codes
+  (`TIR-RT-0012`, `-0013`, `-0014`, `-0021`, `-0032`, and the trap-site code)
+  come from the fault cause: `ExceptionDelivery.swift:24`,
+  `tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:25`.
 
 ### §12 Scheduling — Mechanism
 
@@ -238,6 +241,10 @@ The goals are measured by section 34.2; see §34.
 
 - §15.1: `kcore/Sources/KCore/{Locks,RwLock,SeqLock,SleepLocks,InterruptLocks}.swift`;
   lock-order cycles `LockOrder.swift:5`.
+  `tarwin-sync` holds the primitives the object and call layers use:
+  per-CPU epoch reader slots `tarwin-sync/Sources/TarwinSync/Epoch.swift:30`
+  (SY-017), deferred reclamation `EpochReclaim.swift`, and the epoch entry of
+  §9.3.4's handle lookup `TarwinSyncObjects/HandleEpoch.swift:8`.
 - §15.2: `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:17`.
 
 ### §16 Inter-process communication — Mechanism
@@ -247,6 +254,8 @@ The goals are measured by section 34.2; see §34.
 - §16.2: `tarwin-object/Sources/TarwinObject/EventEndpoints.swift`.
 - §16.3: `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:9`.
 - §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
+  A request queued from a CPU other than the parked server's wakes it through
+  `tarwin-ipc/Sources/TarwinIPCChannels/ServiceParking.swift` (IP-049).
 - §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`.
 
 ### §17 Time and timers — Mechanism
@@ -298,7 +307,10 @@ The goals are measured by section 34.2; see §34.
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
   §20.2: `tarwin-block/Sources/TarwinBlock/Queue.swift:61`.
 - §20.3: `trfs/Sources/TRFS/EncryptedVolume.swift:86`, sector encryption
-  `XtsSector.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
+  `XtsSector.swift`; the kernel volume's path through scheduler and ring to
+  a driver that receives only ciphertext, with a power cut at every device
+  write, `trfs/Sources/TRFSBlock/BlockChannel.swift`,
+  `trfs/tests/TRFSBlockTests/BlockVolume.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
   `NodeCapabilities.swift:427`.
 - §20.5: wire operations, including extended attributes,
   `trfs/Sources/TarwinFsWire/Record.swift:6`, `:22`.
@@ -355,8 +367,11 @@ The goals are measured by section 34.2; see §34.
   kernel-handled hypercall and MSR decode for all three architectures
   `Paravirtual.swift:1`.
 - **Gaps:** the `vmrun` entry sequence itself belongs to `tarwin-arch-x64`
-  and exists only in the QEMU probe; §23.4's "GICv4.1 direct injection where
-  present" is not used (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`);
+  and exists only in the QEMU probe; GICv4.1 direct injection
+  (`GICv4.swift:1`: capability gate, vPE identifiers, VMAPP/VMAPTI/VMOVI/VMOVP
+  encodings, vPE residency and doorbell) is not yet driven by a physical ITS
+  command queue (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`
+  owns that queue) and QEMU 6.2 models no GICv4, so it has host tests only;
   the paravirtual records are computed and decoded but no scheduler calls
   `StealTimeAccount` yet (that wiring is `tarwin-sched`'s vCPU thread hook);
   §23.8 targets are unmeasured.
@@ -435,14 +450,10 @@ The goals are measured by section 34.2; see §34.
   `PanicCapture.swift`. §28.4 rule 3:
   `tarwin-trace/debug-image/Sources/TarwinDebugImage/KernelDump.swift`.
   §28.5: `tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift`.
-  §28.2 event payloads, per-class gate and emit site:
-  `tarwin-trace/Sources/TarwinTrace/KernelEvents.swift` (`KernelEvent`,
-  `KernelTraceGate`, `KernelTraceProducer.emit`); export by class and phase
-  `tarwin-trace/export/Sources/PerfettoExport/Drain.swift`.
 - **Gap:** §28.2's kernel events ("context switches, wake-ups, interrupts,
   system calls, page faults, block and network I/O, fence signals, power
-  state changes") have a defined payload and emit site, but no kernel path
-  calls it yet: only the exporter imports `TarwinTrace`.
+  state changes") are emitted by no package: only the exporter imports
+  `TarwinTrace`.
 
 ### §29 Updates and soft reboot — Gap
 

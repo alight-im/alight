@@ -23,25 +23,30 @@ public enum AllocatorObjectKind: UInt8, Equatable, Sendable {
 }
 
 fileprivate enum AllocatorObjectSlotState: UInt8 {
-  /// Never used by the open-addressed pointer index. A virgin slot terminates
-  /// lookup because no probe chain can continue beyond it.
-  case virgin = 0
-  /// Holds a live object and participates in the pointer index.
+  /// On the table's free list; names no object.
+  case free = 0
+  /// Holds a live object and is linked into its pointer's hash chain.
   case occupied = 1
-  /// Previously held an object and may be reused by insertion. It does not
-  /// terminate lookup: later entries in the same probe chain may still be live.
-  case reusable = 2
-  /// A dead counted object retained only by weak references. It is not an
-  /// insertion candidate and is skipped by pointer lookup, but remains part of
-  /// the probe chain until the final weak reference clears it.
-  case deadWeak = 3
+  /// A dead counted object retained only by weak references. It is on no
+  /// hash chain, so pointer lookup cannot find it, and on no free list, so
+  /// its slot and generation stay bound until the final weak reference goes.
+  case deadWeak = 2
 }
 
 /// Out-of-line object metadata. Payload bytes never carry reference counts,
 /// type keys or ownership links.
 public struct AllocatorObject {
   fileprivate var kind = AllocatorObjectKind.empty
-  fileprivate var state = AllocatorObjectSlotState.virgin
+  fileprivate var state = AllocatorObjectSlotState.free
+  /// Head of the pointer-hash chain whose bucket index is this slot's index.
+  /// It belongs to the bucket, not to the object held here, and survives
+  /// every change of this slot's own state.
+  fileprivate var bucketHead = -1
+  /// Next slot of the hash chain while occupied, of the free list while free.
+  fileprivate var chainNext = -1
+  /// Free-list head of the whole table, kept in slot 0 only: the table's
+  /// operations are borrowing, so its index state lives in caller storage.
+  fileprivate var freeHead = -1
   fileprivate var pointer: UInt = 0
   fileprivate var size = 0
   fileprivate var typeID: UInt64 = 0
@@ -83,7 +88,11 @@ public struct AllocatorObjectTable: ~Copyable {
     objects: UnsafeMutableBufferPointer<AllocatorObject>,
     chargeSlots: UnsafeMutableBufferPointer<JobChargeSlot>
   ) {
-    for i in objects.indices { objects[i] = AllocatorObject() }
+    for i in objects.indices {
+      objects[i] = AllocatorObject()
+      objects[i].chainNext = i + 1 == objects.count ? -1 : i + 1
+    }
+    if !objects.isEmpty { objects[0].freeHead = 0 }
     self.objects = objects
     self.ledger = JobMemoryLedger(slots: chargeSlots)
   }
@@ -129,26 +138,23 @@ public struct AllocatorObjectTable: ~Copyable {
     return Int(x % UInt64(objects.count))
   }
 
-  /// Open-addressed lookup in the fixed object table. Occupied, reusable and
-  /// dead-weak slots keep probe chains contiguous; only a never-used virgin
-  /// slot proves absence. This makes retain/release/weak operations depend on
-  /// the table's load factor rather than scanning every unrelated object.
+  /// Chained lookup in the fixed object table. Each bucket's chain holds
+  /// exactly the live objects whose pointers hash to it, so retain, release,
+  /// weak and free entry points cost the table's load factor: neither the
+  /// number of unrelated objects nor how many objects have ever been freed.
   private func slotIndex(
     _ ptr: UnsafeMutableRawPointer, probes: UnsafeMutablePointer<Int>? = nil
   ) -> Int? {
     let value = UInt(bitPattern: ptr)
-    guard var probe = hashIndex(value) else { return nil }
+    guard let bucket = hashIndex(value) else { return nil }
+    var cursor = objects[bucket].bucketHead
+    // A chain cannot be longer than the table; the bound only stops a walk
+    // over links corrupted outside the allocator's serialized ownership.
     for _ in 0..<objects.count {
+      guard objects.indices.contains(cursor) else { return nil }
       probes?.pointee += 1
-      switch objects[probe].state {
-      case .virgin:
-        return nil
-      case .occupied:
-        if objects[probe].pointer == value { return probe }
-      case .reusable, .deadWeak:
-        break
-      }
-      probe = probe + 1 == objects.count ? 0 : probe + 1
+      if objects[cursor].pointer == value { return cursor }
+      cursor = objects[cursor].chainNext
     }
     return nil
   }
@@ -163,39 +169,73 @@ public struct AllocatorObjectTable: ~Copyable {
     return probes
   }
 
-  /// Find the insertion position for a freshly allocated pointer. Reusable
-  /// slots are preferred but a virgin slot also terminates the duplicate check.
-  /// Dead weak slots cannot be reused until their last weak reference goes,
-  /// yet probing must pass through them so live entries beyond them stay visible.
+  /// Bind a free slot to a freshly allocated pointer and link it at the head
+  /// of the pointer's hash chain. A pointer already live in the table is
+  /// refused. The slot comes off the free list in constant time.
   private func insertionSlot(pointer: UInt) -> Int? {
-    guard var probe = hashIndex(pointer) else { return nil }
-    var firstReusable = -1
+    guard let bucket = hashIndex(pointer) else { return nil }
+    var cursor = objects[bucket].bucketHead
     for _ in 0..<objects.count {
-      switch objects[probe].state {
-      case .virgin:
-        return firstReusable >= 0 ? firstReusable : probe
-      case .reusable:
-        if firstReusable < 0 { firstReusable = probe }
-      case .occupied:
-        if objects[probe].pointer == pointer { return nil }
-      case .deadWeak:
-        break
-      }
-      probe = probe + 1 == objects.count ? 0 : probe + 1
+      guard objects.indices.contains(cursor) else { break }
+      if objects[cursor].pointer == pointer { return nil }
+      cursor = objects[cursor].chainNext
     }
-    return firstReusable >= 0 ? firstReusable : nil
+    let slot = objects[0].freeHead
+    guard objects.indices.contains(slot), objects[slot].state == .free else { return nil }
+    objects[0].freeHead = objects[slot].chainNext
+    objects[slot].state = .occupied
+    objects[slot].pointer = pointer
+    objects[slot].chainNext = objects[bucket].bucketHead
+    objects[bucket].bucketHead = slot
+    return slot
+  }
+
+  /// Take an occupied slot off its hash chain. The walk to its predecessor
+  /// is the same load-factor-bounded chain a lookup follows.
+  private func unlinkFromChain(_ slot: Int) {
+    guard objects[slot].state == .occupied, let bucket = hashIndex(objects[slot].pointer)
+    else { return }
+    let next = objects[slot].chainNext
+    objects[slot].chainNext = -1
+    if objects[bucket].bucketHead == slot {
+      objects[bucket].bucketHead = next
+      return
+    }
+    var cursor = objects[bucket].bucketHead
+    for _ in 0..<objects.count {
+      guard objects.indices.contains(cursor) else { return }
+      if objects[cursor].chainNext == slot {
+        objects[cursor].chainNext = next
+        return
+      }
+      cursor = objects[cursor].chainNext
+    }
+  }
+
+  /// A destroyed counted object that weak references still name leaves the
+  /// pointer index at once, so its address can be allocated again, but keeps
+  /// its slot until the last weak reference is released.
+  private func retainForWeakReferences(_ slot: Int) {
+    unlinkFromChain(slot)
+    objects[slot].state = .deadWeak
   }
 
   /// Clearing metadata must not reset the slot generation. The generation is
   /// the only defense against a stale weak reference naming the next object
-  /// that reuses this fixed slot. A cleared slot is a tombstone in the probe
-  /// chain, never a virgin terminator: entries inserted after it must remain
-  /// reachable until it is reused.
+  /// that reuses this fixed slot. The slot returns to the free list unless
+  /// its generation is exhausted, in which case it is retired for good.
   private func clearObject(_ slot: Int) {
+    unlinkFromChain(slot)
     let generation = objects[slot].generation
+    let bucketHead = objects[slot].bucketHead
+    let freeHead = objects[slot].freeHead
     objects[slot] = AllocatorObject()
     objects[slot].generation = generation
-    objects[slot].state = .reusable
+    objects[slot].bucketHead = bucketHead
+    objects[slot].freeHead = freeHead
+    guard generation != .max else { return }
+    objects[slot].chainNext = objects[0].freeHead
+    objects[0].freeHead = slot
   }
 
   private func allocate(
@@ -215,16 +255,12 @@ public struct AllocatorObjectTable: ~Copyable {
       _ = ledger.uncharge(job: job, bytes: chargeBytes)
       return nil
     }
-    guard let slot = insertionSlot(pointer: UInt(bitPattern: ptr)),
-      objects[slot].generation != .max
-    else {
+    guard let slot = insertionSlot(pointer: UInt(bitPattern: ptr)) else {
       _ = freeBytes(ptr)
       _ = ledger.uncharge(job: job, bytes: chargeBytes)
       return nil
     }
     objects[slot].kind = kind
-    objects[slot].state = .occupied
-    objects[slot].pointer = UInt(bitPattern: ptr)
     objects[slot].size = size
     objects[slot].typeID = typeID
     objects[slot].descriptor = descriptor
@@ -462,7 +498,7 @@ public struct AllocatorObjectTable: ~Copyable {
     if objects[i].weak == 0 {
       clearObject(i)
     } else {
-      objects[i].state = .deadWeak
+      retainForWeakReferences(i)
     }
     return .destroyed
   }
@@ -488,7 +524,7 @@ public struct AllocatorObjectTable: ~Copyable {
     if objects[i].weak == 0 {
       clearObject(i)
     } else {
-      objects[i].state = .deadWeak
+      retainForWeakReferences(i)
     }
     return .destroyed
   }

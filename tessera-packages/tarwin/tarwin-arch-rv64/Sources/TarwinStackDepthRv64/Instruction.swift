@@ -10,12 +10,22 @@ public enum StackEffect: Equatable, Sendable {
   case call(UInt64)
   /// Direct unconditional jump to an absolute address.
   case jump(UInt64)
+  /// Direct conditional branch to an absolute address.
+  case branch(UInt64)
   /// `jalr`/`c.jalr` through a register with a link register.
   case indirectCall
   /// `jalr`/`c.jr` through a register without a link register.
   case indirectJump
   /// `ret`, `sret` and `mret`.
   case leave
+  /// SP is copied to the frame pointer.
+  case frameSave
+  /// SP is loaded with the frame pointer plus this many bytes.
+  case frameRestore(Int64)
+  /// An instruction that always traps (`unimp`); control does not continue.
+  case stop
+  /// `nop`: alignment between functions.
+  case padding
   /// Bytes that are not a whole 16- or 32-bit instruction.
   case undecodable
   case other
@@ -50,7 +60,13 @@ public func stackEffect(
   let rs1 = word >> 15 & 31
   let funct3 = word >> 12 & 7
   let immediate = signExtend(word >> 20, bits: 12)
+  if word == 0x0000_0013 { return .padding }  // nop
+  if word == 0xc000_1073 { return .stop }  // unimp
   switch opcode {
+  case 0x63:  // BRANCH
+    let raw = (word >> 31 & 1) << 12 | (word >> 7 & 1) << 11 | (word >> 25 & 0x3f) << 5
+      | (word >> 8 & 0xf) << 1
+    return .branch(UInt64(bitPattern: Int64(bitPattern: address) &+ signExtend(raw, bits: 13)))
   case 0x6f:  // JAL
     let raw = (word >> 31 & 1) << 20 | (word >> 12 & 0xff) << 12 | (word >> 20 & 1) << 11
       | (word >> 21 & 0x3ff) << 1
@@ -74,8 +90,7 @@ public func stackEffect(
   case 0x13 where funct3 == 0 && rd == 2:  // addi sp, rs1, imm
     return rs1 == 2 ? .adjust(immediate) : .dynamic
   // Every other major opcode with an integer destination register: loads,
-  // OP-IMM, AUIPC, OP-IMM-32, AMO, OP, LUI, OP-32. Stores (0x23), branches
-  // (0x63), FENCE (0x0f) and the floating-point and vector opcodes whose rd
+  // OP-IMM, AUIPC, OP-IMM-32, AMO, OP, LUI, OP-32. Stores (0x23), FENCE (0x0f) and the floating-point and vector opcodes whose rd
   // is not an x register never write sp. Floating-point compares, classify,
   // moves and conversions to integer (OP-FP) and vsetvl* (OP-V) do.
   case 0x03, 0x13, 0x17, 0x1b, 0x2f, 0x33, 0x37, 0x3b:
@@ -102,7 +117,13 @@ public func stackEffect(compressed half: UInt16, address: UInt64) -> StackEffect
   let funct3 = word >> 13
   let rd = word >> 7 & 31
   let rs2 = word >> 2 & 31
+  if word == 0 { return .stop }  // c.unimp, and zero fill
+  if word == 1 { return .padding }  // c.nop
   switch (quadrant, funct3) {
+  case (1, 6), (1, 7):  // c.beqz, c.bnez
+    let raw = (word >> 12 & 1) << 8 | (word >> 5 & 3) << 6 | (word >> 2 & 1) << 5
+      | (word >> 10 & 3) << 3 | (word >> 3 & 3) << 1
+    return .branch(UInt64(bitPattern: Int64(bitPattern: address) &+ signExtend(raw, bits: 9)))
   case (1, 0):  // c.addi rd, imm (c.nop when rd = 0)
     guard rd == 2 else { return .other }
     return .adjust(signExtend((word >> 12 & 1) << 5 | rs2, bits: 6))
@@ -129,7 +150,7 @@ public func stackEffect(compressed half: UInt16, address: UInt64) -> StackEffect
     return rd == 0 ? .other : .indirectCall  // c.ebreak, c.jalr
   default:
     // Quadrant 0 and the register-register forms of quadrant 1 write only
-    // x8...x15; c.beqz/c.bnez and the stack-relative stores write nothing.
+    // x8...x15; the stack-relative stores write nothing.
     return .other
   }
 }

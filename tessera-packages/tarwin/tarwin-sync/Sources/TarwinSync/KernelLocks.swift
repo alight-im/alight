@@ -10,13 +10,23 @@ public enum TarwinSyncDiagnostic {
 /// A spinlock for short non-sleeping critical sections. The interrupt-masking
 /// entry is explicit: the caller supplies the privileged mask operation and the
 /// token consumed by its matching restore operation.
+///
+/// A waiter only reads the flag until it sees the lock free, and writes it
+/// once, to take it. Waiting CPUs therefore keep the line shared instead of
+/// pulling it exclusive on every turn of the loop, so the holder's release
+/// and the cost of a handover do not grow with the number of CPUs spinning.
 public struct KernelSpinLock: ~Copyable, Sendable {
   private let locked = Atomic<Bool>(false)
 
   public init() {}
 
   public borrowing func lock() {
-    while !locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged {}
+    while true {
+      if locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged {
+        return
+      }
+      while locked.load(ordering: .relaxed) {}
+    }
   }
 
   public borrowing func tryLock() -> Bool {

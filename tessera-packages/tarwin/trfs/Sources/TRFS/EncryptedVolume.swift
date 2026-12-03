@@ -57,14 +57,14 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
         cache: cache, staging: stage)
     else { return false }
     var transferred: Int?
-    let ok = t.begin(read: read, cipher: &cipher.pointee, erase: io.erase) {
+    let ok = t.begin(read: read, cipher: &cipher.pointee, erase: { io.erase($0) }) {
       block, pin, n, direction in
       transferred = io.transfer(block, physical: pin, count: n, read: direction)
       return true  // including a terminal short/error completion
     }
     guard ok else { return false }
     return t.finish(
-      transferred: transferred, cipher: &cipher.pointee, drain: { true }, erase: io.erase)
+      transferred: transferred, cipher: &cipher.pointee, drain: { true }, erase: { io.erase($0) })
       == .completed
   }
   public func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {

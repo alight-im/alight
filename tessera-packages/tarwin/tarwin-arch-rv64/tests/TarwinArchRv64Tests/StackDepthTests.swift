@@ -25,13 +25,18 @@ import Testing
   #expect(stackEffect(compressed: 0xe406, address: 0) == .other)  // c.sdsp ra, 8(sp)
   #expect(stackEffect(compressed: 0x0808, address: 0) == .other)  // c.addi4spn a0, sp, 16
   #expect(stackEffect(word: 0x1401_1073, address: 0) == .other)  // csrw sscratch, sp
-  #expect(stackEffect(word: 0xfc01_03e3, address: 0) == .other)  // beqz sp, .
-  #expect(stackEffect(compressed: 0x0001, address: 0) == .other)  // c.nop
   #expect(stackEffect(word: 0x0000_0073, address: 0) == .other)  // ecall
   #expect(stackEffect(compressed: 0x9002, address: 0) == .other)  // c.ebreak
 }
 
 @Test func stackEffectDecodesControlTransfers() {
+  #expect(stackEffect(word: 0x0005_1463, address: 0x1000) == .branch(0x1008))  // bnez a0, . + 8
+  #expect(stackEffect(word: 0xfe05_1ee3, address: 0x1000) == .branch(0x0ffc))  // bnez a0, . - 4
+  #expect(stackEffect(compressed: 0xc101, address: 0x1000) == .branch(0x1000))  // c.beqz a0, .
+  #expect(stackEffect(word: 0x0000_0013, address: 0) == .padding)  // nop
+  #expect(stackEffect(compressed: 0x0001, address: 0) == .padding)  // c.nop
+  #expect(stackEffect(word: 0xc000_1073, address: 0) == .stop)  // unimp
+  #expect(stackEffect(compressed: 0x0000, address: 0) == .stop)  // c.unimp
   #expect(stackEffect(word: 0x0100_00ef, address: 0x103e) == .call(0x104e))  // jal ra, .+16
   #expect(stackEffect(word: 0xff9f_f2ef, address: 0x1042) == .call(0x103a))  // jal t0, .-8
   #expect(stackEffect(word: 0x0080_006f, address: 0x1000) == .jump(0x1008))  // j .+8
@@ -78,7 +83,7 @@ private let ret: UInt32 = 0x0000_8067
   // The pairing does not survive an instruction in between or another register.
   #expect(
     stackEffects(code: bytes([0x0000_1097, 0x0000_0013, 0x0100_80e7])[...], address: 0x8000)
-      == [.other, .other, .indirectCall])
+      == [.other, .padding, .indirectCall])
   #expect(
     stackEffects(code: bytes([0x0000_1097, 0x0104_00e7])[...], address: 0x8000)
       == [.other, .indirectCall])
@@ -110,6 +115,62 @@ private let ret: UInt32 = 0x0000_8067
   #expect(
     stackVerdict(functions: functions, annotations: .init(), stackBytes: 119)
       == .violations([.overBudget(depth: 96, budget: 95, deepest: "a")]))
+}
+
+private func bnez(from: UInt64, to: UInt64) -> UInt32 {
+  let offset = UInt32(truncatingIfNeeded: Int64(to) - Int64(from))
+  return 0x0005_1063 | (offset >> 12 & 1) << 31 | (offset >> 5 & 0x3f) << 25
+    | (offset >> 1 & 0xf) << 8 | (offset >> 11 & 1) << 7
+}
+
+@Test func stackVerdictChargesEveryWayOutOfAFunction() {
+  // a grows 32, branches to c and falls into b; b is 32, c is 64.
+  let a = function("a", at: 0x1000, [grow32, bnez(from: 0x1004, to: 0x2000)])
+  let b = function("b", at: 0x1008, [grow32, shrink32, ret])
+  let c = function("c", at: 0x2000, [grow64, shrink64, ret])
+  #expect(
+    stackVerdict(functions: [c, b, a], annotations: .init(), stackBytes: 24576)
+      == .within(.init(maximumDepth: 96, deepest: "a", functionCount: 3, edgeCount: 2)))
+  let plain = function("a", at: 0x1004, [grow32])
+  #expect(
+    stackVerdict(functions: [plain, b], annotations: .init(), stackBytes: 24576)
+      == .within(.init(maximumDepth: 64, deepest: "a", functionCount: 2, edgeCount: 1)))
+}
+
+@Test func stackVerdictJoinsALoopThatSpansLabels() {
+  // f grows 32; the label `access` loops back into f, then releases and returns.
+  var f = function("f", at: 0x1000, [grow32, 0x0000_0013])
+  f.declared = true
+  let access = function("access", at: 0x1008, [bnez(from: 0x1008, to: 0x1004), shrink32, ret])
+  #expect(
+    stackVerdict(functions: [f, access], annotations: .init(), stackBytes: 24576)
+      == .within(.init(maximumDepth: 32, deepest: "f", functionCount: 1, edgeCount: 0)))
+  #expect(
+    stackVerdict(
+      functions: [f, access], annotations: .init(text: "frame access 0\n")!, stackBytes: 24576)
+      == .violations([.unknownAnnotatedSymbol("access")]))
+  // A declared function is never absorbed: the branch back is a call cycle.
+  var declared = access
+  declared.declared = true
+  guard case .violations(let found) = stackVerdict(
+    functions: [f, declared], annotations: .init(), stackBytes: 24576)
+  else {
+    Issue.record("a cycle between declared functions was certified")
+    return
+  }
+  #expect(found.count == 1)
+  if case .indirectRecursion = found[0] {} else { Issue.record("wrong violation \(found)") }
+}
+
+@Test func stackVerdictSkipsForeignBytes() {
+  let data = [StackFunction(name: "table", address: 0x1000, code: [0xff, 0xff, 0xff, 0xff])]
+  #expect(
+    stackVerdict(functions: data, annotations: .init(), stackBytes: 24576)
+      == .violations([.undecodable(function: "table")]))
+  #expect(
+    stackVerdict(functions: data, annotations: .init(text: "foreign table\n")!, stackBytes: 24576)
+      == .within(.init(maximumDepth: 0, deepest: "table", functionCount: 1, edgeCount: 0)))
+  #expect(StackAnnotations(text: "foreign\n") == nil)
 }
 
 @Test func stackVerdictRefusesWhatItCannotBound() {

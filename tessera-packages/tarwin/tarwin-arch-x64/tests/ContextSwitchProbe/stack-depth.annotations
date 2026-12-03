@@ -1,0 +1,5 @@
+# Composition facts of the context-switch probe for tests/check-stack-depth.sh.
+# The only thread the probe could start through the thread entry, and the
+# only kernel entry an application processor could be given, are these.
+calls tarwin_x64_thread_entry tarwin_kernel_thread_exit
+calls tarwin_x64_ap64_common tarwin_kernel_bootstrap

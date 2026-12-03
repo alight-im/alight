@@ -11,8 +11,8 @@
 # obligation validation, canonical revocation-wire enforcement at load,
 # hybrid Ed25519/ML-DSA-65 signature verification, the sealed initializer
 # invocation plan, eager dependency ordering, early user and kernel image
-# installation, and target/train/entitlement/revocation/signer execution
-# admission. The source glob is deliberate: every file in the kernel module is
+# installation, target/train/entitlement/revocation/signer execution
+# admission, and page-in of compile-service sealed code objects. The source glob is deliberate: every file in the kernel module is
 # part of this gate, so a new loader file cannot accidentally sit outside the
 # no-allocation proof. It is not a linked-kernel proof.
 set -eu
@@ -21,26 +21,17 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 compiler=${SWIFTC:-swiftc}
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
-    # TrainAdmission consumes the security package's train-version boundary
-    # and the loader's revocation path consumes its signer-role and canonical
-    # revocation-wire boundaries. Compile exactly that fixed-value module
-    # surface first; variable-length security-service evidence is not part of
-    # the loader core.
+    # The loader imports the kernel security module: train versions, signer
+    # roles, revocation, signature verification and sealed code objects.
+    # Compile that whole module first, as its own gate does; the
+    # variable-length evidence of TarwinSecurityService is a separate module
+    # and not part of the loader core.
     "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
         -module-name TarwinSecurity \
         -emit-module -emit-module-path "$out/TarwinSecurity.swiftmodule" \
         -c \
-        "$root/../tarwin-security/Sources/TarwinSecurity/TrainVersion.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/CodeImage.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/Trust.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/RevocationWire.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/Revocation.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/SHA512.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/SHAKE.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/MLDSA65.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/Ed25519.swift" \
-        "$root/../tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity"/*.swift \
         -o "$out/security-$target.o"
     "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
