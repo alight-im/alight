@@ -45,6 +45,30 @@ public struct MutexDonation: Equatable, Sendable {
   public let precedence: UInt32
 }
 
+/// Snapshot of the sole mutex owner's base and inherited scheduling state.
+/// Cancellation or timeout of a waiter can lower the inheritance maximum;
+/// the scheduler uses this exact post-mutation state to restore or replace
+/// the donation without sampling later unrelated lock state.
+public struct MutexOwnerState: Equatable, Sendable {
+  public let thread: UInt64
+  public let context: UInt64
+  public let basePrecedence: UInt32
+  public let inheritedContext: UInt64
+  public let inheritedPrecedence: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(
+    thread: UInt64, context: UInt64, basePrecedence: UInt32,
+    inheritedContext: UInt64, inheritedPrecedence: UInt32
+  ) {
+    self.thread = thread
+    self.context = context
+    self.basePrecedence = basePrecedence
+    self.inheritedContext = inheritedContext
+    self.inheritedPrecedence = inheritedPrecedence
+  }
+}
+
 public enum MutexAcquireResult: Equatable {
   case acquired
   case queued(MutexTicket, donation: MutexDonation?)
@@ -416,7 +440,10 @@ public struct KernelMutex: ~Copyable {
 
   // Caller holds the gate.
   @_semantics("tarwin.context.any")
-  private borrowing func cancelLocked(_ ticket: MutexTicket) -> Bool {
+  private borrowing func cancelLocked(
+    _ ticket: MutexTicket,
+    publishInheritance: (MutexOwnerState) -> Void
+  ) -> Bool {
     waitForPublication()
     guard waiters[ticket.slot].queued, waiters[ticket.slot].serial == ticket.serial else {
       return false
@@ -432,32 +459,46 @@ public struct KernelMutex: ~Copyable {
       LockOrderDebug.release(lockClass, context: orderContext)
     #endif
     recomputeInheritedLocked()
+    publishInheritance(MutexOwnerState(
+      thread: owner(),
+      context: ownerBaseContext.load(ordering: .acquiring),
+      basePrecedence: ownerBasePrecedence.load(ordering: .acquiring),
+      inheritedContext: inheritedContext.load(ordering: .acquiring),
+      inheritedPrecedence: inheritedPrecedence.load(ordering: .acquiring)))
     return true
   }
 
-  /// Stale tickets fail without disturbing a later use of the same slot.
+  /// Stale tickets fail without disturbing a later use of the same slot. A
+  /// successful cancellation publishes the sole owner's exact post-mutation
+  /// inheritance state before the gate is released; no publication is made
+  /// for a stale or already handed-off ticket. The publisher must not
+  /// re-enter this lock, sleep, fault or allocate in the kernel path.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: MutexTicket) -> Bool {
+  public borrowing func cancel(
+    _ ticket: MutexTicket,
+    publishInheritance: (MutexOwnerState) -> Void = { _ in }
+  ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
-    let cancelled = cancelLocked(ticket)
+    let cancelled = cancelLocked(ticket, publishInheritance: publishInheritance)
     gate.unlock()
     return cancelled
   }
 
   /// Interrupt-safe cancellation for a timeout or scheduler cancellation
   /// running in interrupt context. Generation validation, waiter removal,
-  /// inheritance recomputation and lock-order retraction stay inside the
+  /// inheritance recomputation/publication and lock-order retraction stay inside the
   /// masked gate critical section, and the caller's exact interrupt token is
   /// restored only after the gate is released.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
     _ ticket: MutexTicket,
+    publishInheritance: (MutexOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
     let interruptTicket = gate.lockInterrupts(mask: mask)
-    let cancelled = cancelLocked(ticket)
+    let cancelled = cancelLocked(ticket, publishInheritance: publishInheritance)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return cancelled
   }

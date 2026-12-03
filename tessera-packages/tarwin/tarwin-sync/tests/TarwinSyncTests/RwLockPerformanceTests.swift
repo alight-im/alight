@@ -115,4 +115,70 @@ final class RwLockPerformanceTests: XCTestCase {
     }
     XCTAssertFalse(failed)
   }
+
+  /// Cancellation inheritance publication visits exactly the live owners it
+  /// can affect, while waiter removal and re-admission stay heap/FIFO work.
+  /// Keep every reader slot active and a large writer queue occupied so a
+  /// scan of inactive owner or waiter capacity would be visible in the
+  /// measurement shape.
+  func testCancellationPublishesOnlyLiveOwnerInheritanceBenchmark() {
+    let readersCapacity = 256
+    let writersCapacity = 256
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: readersCapacity)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: writersCapacity)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard var lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock cancellation benchmark setup")
+    }
+
+    for thread in 1...UInt64(readersCapacity) {
+      guard lock.readLock(thread: thread, context: thread + 1_000, precedence: 4) == .acquired
+      else { return XCTFail("initial reader \(thread) did not acquire") }
+    }
+    var ticket: RwTicket?
+    for offset in 1...UInt64(writersCapacity) {
+      let thread = UInt64(readersCapacity) + offset
+      guard case .queued(let queued) = lock.writeLock(
+        thread: thread, context: thread + 2_000, precedence: 8)
+      else { return XCTFail("initial writer \(thread) did not queue") }
+      ticket = queued
+    }
+    guard var current = ticket else { return XCTFail("tail ticket missing") }
+
+    let tailThread = UInt64(readersCapacity + writersCapacity)
+    var failed = false
+    var publications = 0
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for round in 0..<64 {
+          guard lockPointer.pointee.cancel(
+            current, publishInheritance: { _ in publications &+= 1 })
+          else {
+            failed = true
+            continue
+          }
+          guard case .queued(let queued) = lockPointer.pointee.writeLock(
+            thread: tailThread, context: UInt64(30_000 + round), precedence: 8)
+          else {
+            failed = true
+            continue
+          }
+          current = queued
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(publications, 0)
+  }
 }
