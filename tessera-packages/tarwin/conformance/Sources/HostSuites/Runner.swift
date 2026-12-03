@@ -465,6 +465,62 @@ func hostScriptShell(_ script: String) -> String {
   return hostScriptShell(firstLine: line.map(String.init) ?? "")
 }
 
+
+private func fileIsSymbolicLink(_ path: String) -> Bool {
+  (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
+}
+
+private func validWorkEvidencePath(_ relative: String) -> Bool {
+  let components = relative.split(separator: "/", omittingEmptySubsequences: false)
+  return !components.isEmpty && components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+}
+
+// Copy the small machine-readable evidence a script declares out of its
+// ephemeral build and boot work directory. Only regular files are evidence:
+// copying a symlink or device node out of a guest or emulator workspace would
+// export whatever host object it names rather than the script's report.
+private func publishWorkEvidence(entry: HostSuiteEntry, work: URL, output: URL) -> Bool {
+  guard !entry.workEvidenceFiles.isEmpty else { return true }
+  let evidenceRoot = output.appendingPathComponent(hostSafeName(entry.id) + ".evidence")
+  try? FileManager.default.removeItem(at: evidenceRoot)
+  var complete = true
+  for relative in entry.workEvidenceFiles {
+    guard validWorkEvidencePath(relative) else {
+      complete = false
+      continue
+    }
+    var container = work
+    var containerIsPlainDirectory = true
+    for component in relative.split(separator: "/").dropLast() {
+      container = container.appendingPathComponent(String(component))
+      guard !fileIsSymbolicLink(container.path),
+        let attributes = try? FileManager.default.attributesOfItem(atPath: container.path),
+        attributes[.type] as? FileAttributeType == .typeDirectory
+      else {
+        containerIsPlainDirectory = false
+        break
+      }
+    }
+    let source = work.appendingPathComponent(relative)
+    guard containerIsPlainDirectory, !fileIsSymbolicLink(source.path),
+      let attributes = try? FileManager.default.attributesOfItem(atPath: source.path),
+      attributes[.type] as? FileAttributeType == .typeRegular
+    else {
+      complete = false
+      continue
+    }
+    let target = evidenceRoot.appendingPathComponent(relative)
+    do {
+      try FileManager.default.createDirectory(
+        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try FileManager.default.copyItem(at: source, to: target)
+    } catch {
+      complete = false
+    }
+  }
+  return complete
+}
+
 func runScript(
   entry: HostSuiteEntry,
   script: String,
@@ -537,6 +593,10 @@ func runScript(
   {
     status = .notVerified
     reason = "missing-environment-" + name
+  }
+  if let work, !publishWorkEvidence(entry: entry, work: work, output: output), status == .pass {
+    status = .notVerified
+    reason = "missing-work-evidence"
   }
   return HostEntryResult(
     entry: entry, status: status, exitCode: exitCode,
