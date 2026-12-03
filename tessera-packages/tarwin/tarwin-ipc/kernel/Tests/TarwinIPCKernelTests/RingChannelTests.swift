@@ -41,11 +41,14 @@ final class ChannelRingUser {
   var submit: RingEndpoint
   var complete: RingEndpoint
 
-  init(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0) {
+  init(
+    _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0,
+    routing: KernelCallRouting? = nil
+  ) {
     self.host = host
-    kernel = Kernel(host, process, thread: thread)
+    kernel = Kernel(host, process, thread: thread, routing: routing)
     ports = PortKernel(host, process, thread: thread)
-    enterCalls = Self.enterCalls(host, process, thread: thread)
+    enterCalls = Self.enterCalls(host, process, thread: thread, routing: routing)
     let memory = host.memory(bytes: Int(Self.length), in: process)
     let shared = UnsafeBufferPointer(memory.bytes.bindMemory(to: Atomic<UInt32>.self))
     let base = thread * 64
@@ -59,30 +62,43 @@ final class ChannelRingUser {
   }
 
   static func enterCalls(
-    _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int
+    _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int,
+    routing: KernelCallRouting? = nil
   ) -> PortEnterCalls<RingPorts> {
+    PortEnterCalls(context: ringPorts(host, process, thread: thread, routing: routing))
+  }
+
+  /// The ring port context of one thread, joined to the kernel's
+  /// asynchronous calls when there is a `routing`.
+  static func ringPorts(
+    _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int,
+    routing: KernelCallRouting? = nil
+  ) -> RingPorts {
     var channels = Channels(
       calls: host.context(process, thread: thread, objectWait: true),
       channels: UnsafePointer(host.channels), transfers: ChannelWriteNoPageTransfers())
-    return PortEnterCalls(
-      context: RingPorts(
-        ports: Ports(
-          calls: host.context(process, thread: thread, objectWait: true),
-          ports: UnsafePointer(host.ports)),
-        space: channels, memory: Memory(host: host), lifecycle: channels.retirement(),
-        transfers: ChannelWriteNoPageTransfers()))
+    channels.routing = routing
+    var context = RingPorts(
+      ports: Ports(
+        calls: host.context(process, thread: thread, objectWait: true),
+        ports: UnsafePointer(host.ports)),
+      space: channels, memory: Memory(host: host), lifecycle: channels.retirement(),
+      transfers: ChannelWriteNoPageTransfers())
+    if let routing { context.join(routing) }
+    return context
   }
 
   func enter(deadline: UInt64 = 0) -> UInt64 {
     enterCalls.call(TarwinCall.portEnter, [port, deadline]).status
   }
 
-  private func push(
+  func push(
     _ opcode: PortSubmissionOpcode, key: UInt64, channel: UInt64, _ a: UInt64, _ b: UInt64,
-    _ c: UInt64, _ d: UInt64, file: StaticString, line: UInt
+    _ c: UInt64, _ d: UInt64, deadline: UInt64 = 0, file: StaticString = #filePath,
+    line: UInt = #line
   ) {
     let frame = PortSubmissionFrame(
-      key: key, opcode: opcode.rawValue, object: channel, deadline: 0,
+      key: key, opcode: opcode.rawValue, object: channel, deadline: deadline,
       argument0: a, argument1: b, argument2: c, argument3: d)
     guard case .transferred = submit.push(frame.record()) else {
       return XCTFail("the submission ring refused a record", file: file, line: line)

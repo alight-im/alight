@@ -8,7 +8,4 @@ structure: 01 = type-1 compressed segment; next 4 bytes LE32 uncompressed
 size (0x200 = 512); then compressed payload; stream ends with ff terminator.
 payload internal structure shows offset-like LE16 pairs (14 00 14 00 = 20,20)
 and a literal pool — structurally parallel to LZBITMAP compressed blocks
-but 16-bit oriented. This is the next reverse-engineering target now that
-the LZBITMAP pipeline is fully cracked; the same lldb harness methodology
-applies (lzbitmap internal symbols visible in dyld cache — check for mesh
-decode helpers in the same shared cache).
+but 16-bit oriented. The format is specified in SPEC.md, LZMESH section.

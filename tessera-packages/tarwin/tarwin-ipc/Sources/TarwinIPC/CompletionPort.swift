@@ -104,6 +104,9 @@ public struct PortSlot {
   // nobody has taken yet; `deferredNext` is the next such slot.
   fileprivate var deferred = false
   fileprivate var deferredNext = -1
+  // The pending operation here is parked as work when it is cancelled
+  // (`parkWhenCancelled`).
+  fileprivate var parksCancel = false
   public init() {}
 }
 
@@ -114,7 +117,23 @@ public struct PortSlot {
 public struct PortDeferredWork {
   public let operation: PortOperation
   public let operands: (UInt64, UInt64, UInt64)
+  /// The fourth operand (`deferWork(_:operands:extra:)`).
+  public let extra: UInt64
   public let cancelled: Bool
+}
+
+/// What `CompletionPort.takeDeferred(holding:process:)` found.
+public enum PortDeferredTake {
+  /// The oldest parked work; the caller is the port's drainer.
+  case work(PortDeferredWork)
+  /// Nothing is parked, or another thread is draining.
+  case none
+  /// The oldest parked work was submitted by another process, whose
+  /// buffers and handle names it refers to: it is left for a thread of that
+  /// process, and the caller is not the drainer. `first` is true for the
+  /// first thread turned away from that piece of work, which wakes the
+  /// port's sleepers so that one of the owning process finds it.
+  case foreign(first: Bool)
 }
 
 /// One slab per port, held exclusively and serialized by the kernel port lock.
@@ -130,6 +149,9 @@ public struct CompletionPort: ~Copyable {
   private var unreportedHead = -1
   private var deferredHead = -1, deferredTail = -1
   private var draining = false
+  // A thread of another process was turned away from the head of the parked
+  // work since that work reached the head.
+  private var declined = false
   public private(set) var available = 0
   public private(set) var closed = false
   /// A published packet stays readable until the mapped consumer advances.
@@ -263,6 +285,7 @@ public struct CompletionPort: ~Copyable {
     slots[i].packet.key = key
     slots[i].packet.kind = kind
     slots[i].attachment = attachment
+    slots[i].parksCancel = false
     linkCancellation(i)
     if owner != nil, !slots[i].unreported {
       slots[i].unreported = true
@@ -402,6 +425,7 @@ public struct CompletionPort: ~Copyable {
       if slots[i].state == .pending && slots[i].packet.key == key {
         unlinkCancellation(i)
         slots[i].state = .cancelling
+        parkCancelled(i)
         count += 1
         schedule(
           slots[i].object,
@@ -425,6 +449,7 @@ public struct CompletionPort: ~Copyable {
       if slots[i].state == .pending && slots[i].owner == owner {
         unlinkCancellation(i)
         slots[i].state = .cancelling
+        parkCancelled(i)
         count += 1
         schedule(
           slots[i].object,
@@ -444,7 +469,9 @@ public struct CompletionPort: ~Copyable {
   /// `takeDeferred` in the order it was parked, so it needs no storage but
   /// the slot the reservation already holds and is bounded by the port's
   /// capacity. The operation is finished only after its work was taken.
-  public mutating func deferWork(_ op: PortOperation, operands: (UInt64, UInt64, UInt64)) -> Bool {
+  public mutating func deferWork(
+    _ op: PortOperation, operands: (UInt64, UInt64, UInt64), extra: UInt64 = 0
+  ) -> Bool {
     let i = op.index
     guard !closed, slots.indices.contains(i), slots[i].serial == op.serial,
       slots[i].state == .pending, slots[i].credit < 0, !slots[i].deferred
@@ -454,9 +481,52 @@ public struct CompletionPort: ~Copyable {
     slots[i].packet.result0 = operands.0
     slots[i].packet.result1 = operands.1
     slots[i].packet.aux = operands.2
+    slots[i].packet.detail = extra
     if deferredTail == -1 { deferredHead = i } else { slots[deferredTail].deferredNext = i }
     deferredTail = i
     return true
+  }
+
+  /// Give a pending operation the attachment its backend learned only after
+  /// the operation was reserved, and return the operation as it now reads.
+  /// Nil when the operation is not pending.
+  public mutating func attach(_ op: PortOperation, _ attachment: UInt64) -> PortOperation? {
+    let i = op.index
+    guard !closed, slots.indices.contains(i), slots[i].serial == op.serial,
+      slots[i].state == .pending
+    else { return nil }
+    slots[i].attachment = attachment
+    return PortOperation(
+      index: i, serial: slots[i].serial, attachment: attachment, source: slots[i].object,
+      kind: slots[i].packet.kind)
+  }
+
+  /// Have the operation parked as work when it is cancelled, with zero
+  /// operands, instead of leaving its cancellation to the `schedule`
+  /// callback alone: for a backend whose cancellation takes a lock that
+  /// comes before the port's, so that only a thread that holds nothing can
+  /// carry it out. An operation that already has work parked keeps it, and
+  /// that work is handed out as cancelled. False when the operation is not
+  /// pending.
+  public mutating func parkWhenCancelled(_ op: PortOperation) -> Bool {
+    let i = op.index
+    guard !closed, slots.indices.contains(i), slots[i].serial == op.serial,
+      slots[i].state == .pending, slots[i].credit < 0
+    else { return false }
+    slots[i].parksCancel = true
+    return true
+  }
+
+  private mutating func parkCancelled(_ i: Int) {
+    guard slots[i].parksCancel, !slots[i].deferred else { return }
+    slots[i].deferred = true
+    slots[i].deferredNext = -1
+    slots[i].packet.result0 = 0
+    slots[i].packet.result1 = 0
+    slots[i].packet.aux = 0
+    slots[i].packet.detail = 0
+    if deferredTail == -1 { deferredHead = i } else { slots[deferredTail].deferredNext = i }
+    deferredTail = i
   }
 
   /// Whether work is parked that nobody is carrying out: the caller should
@@ -470,26 +540,46 @@ public struct CompletionPort: ~Copyable {
   /// with `holding` true, carrying out each piece before asking for the
   /// next, until it is given nil, which ends its turn as drainer.
   public mutating func takeDeferred(holding: Bool) -> PortDeferredWork? {
-    guard !closed, holding == draining else { return nil }
+    guard case .work(let work) = takeDeferred(holding: holding, process: 0) else { return nil }
+    return work
+  }
+
+  /// `takeDeferred(holding:)` for a thread of `process` (zero: any). Parked
+  /// work names buffers and handles of the process that submitted it, so a
+  /// thread of another process waiting on the same port never carries it
+  /// out: it is told `foreign`, stops being the drainer and leaves the work
+  /// at the head for a thread of the owner.
+  public mutating func takeDeferred(holding: Bool, process: UInt64) -> PortDeferredTake {
+    guard !closed, holding == draining else { return .none }
     let i = deferredHead
     guard i >= 0 else {
       draining = false
-      return nil
+      return .none
     }
+    if process != 0, let owner = slots[i].owner, owner.process != process {
+      draining = false
+      let first = !declined
+      declined = true
+      return .foreign(first: first)
+    }
+    declined = false
     draining = true
     deferredHead = slots[i].deferredNext
     if deferredHead == -1 { deferredTail = -1 }
     slots[i].deferred = false
     slots[i].deferredNext = -1
     let operands = (slots[i].packet.result0, slots[i].packet.result1, slots[i].packet.aux)
+    let extra = slots[i].packet.detail
     slots[i].packet.result0 = 0
     slots[i].packet.result1 = 0
     slots[i].packet.aux = 0
-    return PortDeferredWork(
-      operation: PortOperation(
-        index: i, serial: slots[i].serial, attachment: slots[i].attachment,
-        source: slots[i].object, kind: slots[i].packet.kind),
-      operands: operands, cancelled: slots[i].state == .cancelling)
+    slots[i].packet.detail = 0
+    return .work(
+      PortDeferredWork(
+        operation: PortOperation(
+          index: i, serial: slots[i].serial, attachment: slots[i].attachment,
+          source: slots[i].object, kind: slots[i].packet.kind),
+        operands: operands, extra: extra, cancelled: slots[i].state == .cancelling))
   }
 
   /// Whether the operation is pending and nobody has cancelled it. Checked
@@ -665,6 +755,7 @@ public struct CompletionPort: ~Copyable {
     deferredHead = -1
     deferredTail = -1
     draining = false
+    declined = false
     available = 0
     head = -1
     tail = -1

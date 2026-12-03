@@ -14,7 +14,7 @@ CONFIRMED: the hi-nibble decoded stream is a PER-ROW MODE ARRAY:
 
 NOTE: the RLE count semantics here are a first-pass approximation —
 truncation artifacts appear at stream tails; exact escape chaining
-(count includes/excludes first 0xf) to be pinned against the asm.
+(count includes/excludes first 0xf) is specified in SPEC.md, LZBITMAP section.
 """
 def deinterleave(data):
     lo = [b & 0xf for b in data]

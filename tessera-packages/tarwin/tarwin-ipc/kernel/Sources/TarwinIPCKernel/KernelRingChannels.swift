@@ -6,6 +6,7 @@ import TarwinIPCChannels
 import TarwinIPCObservers
 import TarwinObject
 import TarwinObjectCalls
+import TarwinSync
 import TarwinSyscall
 
 // A ring turn resolves a submission's handle in the table it holds locked,
@@ -18,7 +19,7 @@ private let channelCompletionKind: UInt32 = 3
 private let readFlag: UInt64 = 1 << 63
 
 @_semantics("tarwin.context.any")
-private func channelError(_ status: ChannelStatus) -> UInt32 {
+func channelError(_ status: ChannelStatus) -> UInt32 {
   switch status {
   case .ok: return 0
   case .bufferTooSmall: return 7
@@ -34,7 +35,7 @@ private func channelError(_ status: ChannelStatus) -> UInt32 {
 }
 
 @_semantics("tarwin.context.any")
-private func userSpan(_ address: UInt64, _ count: UInt64, within range: Range<UInt64>)
+func userSpan(_ address: UInt64, _ count: UInt64, within range: Range<UInt64>)
   -> Range<UInt64>?
 {
   if count == 0 { return 0..<0 }
@@ -45,7 +46,7 @@ private func userSpan(_ address: UInt64, _ count: UInt64, within range: Range<UI
 }
 
 @_semantics("tarwin.context.any")
-private func failed(_ error: UInt32, detail: UInt64 = 0, result1: UInt64 = 0) -> PortPacket {
+func failed(_ error: UInt32, detail: UInt64 = 0, result1: UInt64 = 0) -> PortPacket {
   var packet = PortPacket()
   packet.error = error
   packet.detail = detail
@@ -64,17 +65,59 @@ private func failed(_ error: UInt32, detail: UInt64 = 0, result1: UInt64 = 0) ->
 /// other record goes to the machine's ring backend as before.
 public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications>: PortRingWork {
   public var core: CorePortRingWork<Backend>
+  /// The kernel's asynchronous calls are joined to its ports
+  /// (`KernelCallRouting`): a `Channel.call` record is parked like a write.
+  /// Otherwise it goes to the machine's backend with the rest.
+  public var joinsCalls: Bool
 
   @_semantics("tarwin.context.any")
-  public init(core: CorePortRingWork<Backend>) { self.core = core }
+  public init(core: CorePortRingWork<Backend>, joinsCalls: Bool = false) {
+    self.core = core
+    self.joinsCalls = joinsCalls
+  }
+
+  /// A `Channel.call` record (Tarwin §16.4 rule 2): the handle is proven,
+  /// the call's one completion is reserved against the end it names, and
+  /// the parameter block's address and the deadline are parked with it.
+  // Invariant: The header is read while the locked table references it.
+  @_semantics("tarwin.context.any")
+  private mutating func captureCall(
+    process: UInt64, port: UInt64, name: UInt64, key: UInt64, block: UInt64, deadline: UInt64,
+    table: inout HandleTable, at now: UInt64, queue: inout CompletionPort
+  ) -> Bool {
+    let end: UInt64
+    switch table.reader.pinWithinEpoch(name, kind: TarwinKind.channel, need: TarwinRights.write) {
+    case .invalidHandle: return refuse(2, key: key, port: port, at: now, queue: &queue, kind: 10)
+    case .wrongType: return refuse(3, key: key, port: port, at: now, queue: &queue, kind: 10)
+    case .accessDenied: return refuse(4, key: key, port: port, at: now, queue: &queue, kind: 10)
+    case .found(let grant):
+      unsafe end = grant.header.pointee.koid
+      unsafe grant.drop { unsafe tableStillHolds($0) }
+    }
+    guard
+      let operation = queue.reserve(
+        object: end, key: key, kind: callCompletionKind,
+        owner: OperationHandle(process: process, name: name))
+    else { return false }
+    let parked =
+      queue.parkWhenCancelled(operation)
+      && queue.deferWork(operation, operands: (block, deadline, name), extra: callWorkSubmit)
+    if !parked {
+      for _ in 0..<queue.finish(operation, at: now, result: { failed(90) }) {
+        core.wakeOne(port: port)
+      }
+    }
+    return true
+  }
 
   @_semantics("tarwin.context.any")
   private mutating func refuse(
-    _ error: UInt32, key: UInt64, port: UInt64, at now: UInt64, queue: inout CompletionPort
+    _ error: UInt32, key: UInt64, port: UInt64, at now: UInt64, queue: inout CompletionPort,
+    kind: UInt32 = channelCompletionKind
   ) -> Bool {
     var packet = failed(error)
     packet.key = key
-    packet.kind = channelCompletionKind
+    packet.kind = kind
     packet.timestamp = now
     // A full port keeps the record in the ring for a later turn.
     guard queue.postKernel(packet) else { return false }
@@ -103,6 +146,10 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
     case .channelRead(let receive):
       message = receive
       read = true
+    case .channelCall(let block) where joinsCalls:
+      return captureCall(
+        process: process, port: port, name: submission.object, key: frame.key, block: block,
+        deadline: submission.deadline, table: &table, at: now, queue: &queue)
     default:
       return core.capture(
         process: process, port: port, record: record, table: &table, at: now, queue: &queue)
@@ -186,6 +233,11 @@ public struct KernelRingPortContext<
   public var memory: Memory
   public var lifecycle: Lifecycle
   public var transfers: Transfers
+  /// The kernel's asynchronous `Channel.call` transactions, once joined
+  /// (`join`). Nil in a kernel without them: a `Channel.call` record of a
+  /// ring then goes to the machine's backend.
+  public internal(set) var routing: KernelCallRouting? = nil
+  var deadlineHook: ((M, UInt64) -> Void)? = nil
 
   @_semantics("tarwin.context.any")
   public init(
@@ -203,16 +255,33 @@ public struct KernelRingPortContext<
   /// thread is doing so. The caller holds no lock; this may sleep.
   // Invariant: The port space is the pinned storage the port context was
   // promised.
-  public mutating func drain(port koid: UInt64) {
+  @discardableResult
+  public mutating func drain(port koid: UInt64) -> Bool {
     let space = unsafe ports.ports
+    let process = unsafe ports.calls.process.pointee.koid
     var holding = false
     while true {
-      let cpu = ports.calls.machine.cpuSlot
-      let next = unsafe space.pointee.withPort(koid: koid, cpu: cpu) { port, _ in
-        port.takeDeferred(holding: holding)
+      let machine = ports.calls.machine
+      let next = unsafe space.pointee.withPort(koid: koid, cpu: machine.cpuSlot) { port, _ in
+        port.takeDeferred(holding: holding, process: process)
       }
-      guard let found = next, let work = found else { return }
+      let work: PortDeferredWork
+      guard let next else { return holding }
+      switch next {
+      case .work(let found): work = found
+      case .foreign(first: true):
+        // The work is another process's. Its sleepers on this port are
+        // woken, once for this piece of work, so that one of them finds it.
+        _ = unsafe ports.calls.space.pointee.objectWaits.pointee.wake(
+          waitKey(koid), count: .max, change: { machine.schedule($0, deadline: .max) })
+        return holding
+      case .foreign(first: false), PortDeferredTake.none: return holding
+      }
       holding = true
+      if work.operation.kind == callCompletionKind {
+        callWork(work, port: koid)
+        continue
+      }
       let bytes = work.operands.2 & 0xffff_ffff
       let handles = work.operands.2 >> 32 & 0xff
       if work.cancelled {
@@ -238,7 +307,7 @@ public struct KernelRingPortContext<
   // the port context was promised; the header handed on is the live port's,
   // under its lock.
   @_semantics("tarwin.context.any")
-  private func finish(_ operation: PortOperation, port koid: UInt64, perform: () -> PortPacket) {
+  func finish(_ operation: PortOperation, port koid: UInt64, perform: () -> PortPacket) {
     let space = unsafe ports.ports
     let objects = unsafe ports.calls.space
     let machine = ports.calls.machine
@@ -259,7 +328,7 @@ public struct KernelRingPortContext<
   /// Finish an operation that was cancelled before its work was taken.
   // Invariant: As for `finish`.
   @_semantics("tarwin.context.any")
-  private func cancelled(_ operation: PortOperation, port koid: UInt64) {
+  func cancelled(_ operation: PortOperation, port koid: UInt64) {
     let space = unsafe ports.ports
     let objects = unsafe ports.calls.space
     let machine = ports.calls.machine
@@ -506,6 +575,7 @@ extension KernelRingPortContext: PortEnterCaller {
     let machine = ports.calls.machine
     let process = unsafe ports.calls.process.pointee.koid
     var scheduler = ports.waiter()
+    let joinsCalls = routing != nil
     while true {
     var owed: UInt64? = nil
     let result = ports.calls.withWriter {
@@ -523,7 +593,8 @@ extension KernelRingPortContext: PortEnterCaller {
       var work = unsafe KernelRingChannelWork(
         core: CorePortRingWork(
           backend: machine.ringBackend(
-            KernelPortNotifications(objects: objects, machine: machine, header: header))))
+            KernelPortNotifications(objects: objects, machine: machine, header: header))),
+        joinsCalls: joinsCalls)
       return unsafe space.pointee.withPort(header) { port in
         let outcome = body(&port, &table, process, &work, &scheduler, machine.monotonic())
         if port.owesDeferredWork { owed = unsafe header.pointee.koid }
@@ -532,7 +603,9 @@ extension KernelRingPortContext: PortEnterCaller {
     }
     ports.settle()
     guard let owed else { return result }
-    drain(port: owed)
+    // Work that is another process's is left where it is, and the turn's
+    // answer stands.
+    guard drain(port: owed) else { return result }
     // A caller that may not sleep was told nothing is ready before its own
     // operations were carried out. Their completions are in the ring now,
     // so the turn is taken again and answers for them.

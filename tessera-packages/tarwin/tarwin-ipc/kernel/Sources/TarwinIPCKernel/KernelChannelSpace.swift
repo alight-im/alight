@@ -397,6 +397,16 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     unsafe headers.slot(of: UnsafeRawPointer(header))
   }
 
+  /// The index of the live channel end with this koid, or nil when no end
+  /// of the space has it (any more). One chain of the koid index.
+  @_semantics("tarwin.context.any")
+  public func end(koid: UInt64) -> Int? {
+    gate.lock()
+    let entry = find(koid)
+    gate.unlock()
+    return entry == -1 ? nil : entry
+  }
+
   /// Run `body` on the pair that owns end `end`, under its lock, with that
   /// end's header. The slot may have been retired and reused since the
   /// caller learned the index, so `body` checks, under the lock, whatever it

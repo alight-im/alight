@@ -15,14 +15,14 @@ Reference equivalences (verified byte-exact on 200-300 KB text):
   LZMA 0x306     == liblzma lzma_easy_buffer_encode(preset 6, LZMA_CHECK_NONE)
   BROTLI q 0,1,5-9 == BrotliEncoderCompress(quality q, lgwin 22, mode generic) (brotli 1.2.0);
                     q 2-4 differ from 1.2.0 (platform's own variant or older release) — TBD
-  LZ4 / LZ4 raw  == platform's own hash-probe encoder, now byte-exact (pydec/lz4enc.py, lz4_encode_asm.txt)
+  LZ4 / LZ4 raw  == platform's own hash-probe encoder, now byte-exact (pydec/lz4enc.py)
   LZFSE / LZVN / LZBITMAP / LZMESH / LZRAVEN — platform's own encoders
 
 Audit baseline (EncoderByteExactnessParityTests, 38 inputs per value, before this campaign):
   only verbatim-sized small inputs matched; non-default level values were rejected.
 
 Order of work (each its own request):
-  1. LZMESH encoder (levels 0, 1, 5, 9)        listings: msh_encode_asm.txt
+  1. LZMESH encoder (levels 0, 1, 5, 9)
   2. LZRAVEN encoder (levels 0-15)
   3. LZBITMAP encoder (levels 0, 1, 2)
   4. LZFSE (1, 2) and LZVN (0, 1) encoders
@@ -48,10 +48,9 @@ Status:
   LZ4 (0x100 framed, 0x101 raw): byte-exact on zeros, prose, structured, random and executables at
     sizes 1..300 KB and tight capacities (LZ4EncoderParityTests); LZRAVEN's filter trial now uses it.
   LZVN (0x900 14-bit hash, 0x901 11-bit hash): byte-exact on zeros, prose, structured, random and
-    executables up to 300 KB at tight capacities (LZVNEncoderParityTests); pydec/lzvnenc.py,
-    lzvn_encode_asm.txt. The buffer API now accepts 0x901 in both directions.
+    executables up to 300 KB at tight capacities (LZVNEncoderParityTests); pydec/lzvnenc.py. The buffer API now accepts 0x901 in both directions.
   LZFSE (0x801, 0x802, plus 0x891): byte-exact including bvxn / bvx- fallbacks, multi-block inputs
-    and tight capacities (LZFSEEncoderParityTests); pydec/lzfseenc.py, lzfse_encode_asm.txt.
+    and tight capacities (LZFSEEncoderParityTests); pydec/lzfseenc.py.
   ZLIB (0x200-0x209, levels 0-9): byte-exact including exact-fit capacity failure (ZlibEncoderParityTests).
     Levels 1-9 equal zlib 1.2.12; level 0 uses the pre-1.2.11 stored strategy (65531 / 32773 / 32768 blocks).
   LZMA (0x306): byte-exact including empty input, the stored-chunk fallback and tight capacities

@@ -3,7 +3,7 @@
 # allocation disabled, for every Tarwin target, against that target's
 # architecture package. The ports are kernel code only, so a hosted build
 # compiles their decisions and not the ports; this does, and assembles the
-# x64 idle routines. It does not link or boot a kernel
+# x64 idle routines and the rv64 firmware calls. It does not link or boot a kernel
 # (`tests/HaltIdleProbe/run.sh` does, for x64).
 set -eu
 
@@ -40,7 +40,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             port=ArmIdlePort
             compile_module TarwinArchAarch64 tarwin-arch-aarch64/Sources/TarwinArchAarch64 ;;
         x86_64-*)
-            port="X64IdlePort X64HaltIdlePort"
+            port="X64IdlePort X64HaltIdlePort X64PerformancePort"
             clang --target=x86_64-unknown-elf -ffreestanding -c \
                 "$root/tarwin-power/power-ports/Sources/TarwinPowerPortsX64Asm/Idle.S" \
                 -o "$dir/Idle.o"
@@ -52,7 +52,16 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             done
             compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64 ;;
         riscv64-*)
-            port=RvIdlePort
+            port="RvIdlePort RvPerformancePort"
+            clang --target=riscv64-unknown-elf -march=rv64gc -ffreestanding -c \
+                "$root/tarwin-power/power-ports/Sources/TarwinPowerPortsRv64Asm/Performance.S" \
+                -o "$dir/Performance.o"
+            for routine in tarwin_power_rv64_cppc_probe tarwin_power_rv64_cppc_write; do
+                if ! llvm-nm --defined-only --extern-only "$dir/Performance.o" | grep -qw "$routine"; then
+                    echo "Performance.S ($target) does not define $routine" >&2
+                    exit 1
+                fi
+            done
             compile_module TarwinArchRv64 tarwin-arch-rv64/Sources/TarwinArchRv64 ;;
     esac
     compile_module TarwinPowerPorts tarwin-power/power-ports/Sources/TarwinPowerPorts \

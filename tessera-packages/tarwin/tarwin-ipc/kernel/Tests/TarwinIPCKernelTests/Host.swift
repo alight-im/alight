@@ -52,6 +52,8 @@ final class Host: @unchecked Sendable {
   private(set) var invalidatedNames: [UInt64] = []
   private(set) var signalChanges = 0
   private(set) var portEvents: [PortQueueEvent] = []
+  /// The deadlines the kernel asked its call timer to be programmed for.
+  private(set) var callPrograms: [UInt64] = []
   private(set) var cancelledOperations = 0
   private(set) var disarmedOperations = 0
   private var storage: [UnsafeMutableRawPointer] = []
@@ -369,7 +371,7 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: TimerCallMachine {
+  struct Machine: TimerCallMachine, ChannelCallMachine {
     typealias RingBackend = TarwinIPCKernelTests.RingBackend
     let host: Host
     let threadSlot: Int
@@ -390,6 +392,9 @@ final class Host: @unchecked Sendable {
       return manual != 0 ? manual : DispatchTime.now().uptimeNanoseconds
     }
     var wakeEntitled: Bool { host.wakeEntitled.load(ordering: .relaxed) }
+    func callDeadlineChanged(_ deadline: UInt64) {
+      host.record { $0.callPrograms.append(deadline) }
+    }
     func timerDeadlineChanged(shard: Int, deadline: UInt64) {
       host.record { $0.timerPrograms.append((shard, deadline)) }
     }

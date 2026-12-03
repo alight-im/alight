@@ -1,4 +1,4 @@
-cosl / cosmix — working notes (listings: cosl_api_asm.txt; harness: cosloracle.c)
+cosl / cosmix — working notes (harness: cosloracle.c)
 ===============================================================================
 
 API (confirmed end to end with cosloracle.c):
