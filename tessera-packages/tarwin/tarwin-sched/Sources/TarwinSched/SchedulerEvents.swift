@@ -27,3 +27,18 @@ public enum SchedulerEvent: Equatable, Sendable {
   /// rolled-back transfer reports nothing.
   case migration(thread: UInt64, from: UInt64, to: UInt64, at: UInt64)
 }
+
+/// The scheduler's part of a measure of section 12.11, reported through
+/// `SchedulerMachine.schedulerMeasure` on the CPU it happened on.
+public enum SchedulerMeasure: Equatable, Sendable {
+  /// `thread` is running on `cpu` for the first time since it woke. `qos` is
+  /// the class it runs in (`SchedClass`): `interactive` is the wake-up
+  /// measure and `deadline` the release measure. `wokenAt` is the Monotonic
+  /// instant the wake-up was owed (the wake-up itself, or the earlier timer
+  /// deadline the waker stated) and `selectedAt` the scheduler's own time
+  /// when it chose the thread; the thread's frame is restored when this is
+  /// reported, so a machine with a clock reads the instant it is running.
+  /// A thread executing on a donated context (section 12.5) is measured
+  /// from the wake-up of the context it runs on.
+  case wakeToRunning(cpu: UInt64, thread: UInt64, qos: UInt8, wokenAt: UInt64, selectedAt: UInt64)
+}

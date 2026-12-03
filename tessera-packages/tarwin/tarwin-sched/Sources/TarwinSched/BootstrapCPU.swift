@@ -129,6 +129,11 @@ public struct BootstrapCPU: ~Copyable {
     var treeMinStart: UInt64 = .max
     // Job this thread belongs to, for the sibling rule of section 25.8.
     var job: UInt64 = 0
+    // Instant of the wake-up this thread has not yet run after, or UInt64.max
+    // when it has run since it last woke (section 12.11). It travels with a
+    // migration, so a woken thread pulled to another CPU is still measured
+    // from its wake-up.
+    var wokenAt: UInt64 = .max
   }
   /// Slot storage in two tiers sharing one index space: the first 64 slots
   /// live inline so an early or small queue needs no caller memory, and
@@ -1453,12 +1458,24 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  public mutating func wake(_ id: UInt64, now: UInt64) -> Bool {
+  public mutating func wake(_ id: UInt64, now: UInt64, owedAt: UInt64 = .max) -> Bool {
     guard let i = executorSlot(id), slots[i].state == .suspended || slots[i].state == .sleeping,
       account(now)
     else { return false }
     makeReady(i, now: now)
+    slots[i].wokenAt = min(now, owedAt)
     return true
+  }
+
+  /// The wake-up the scheduling context now on this CPU has not yet run
+  /// after: the instant it was owed and the class it runs in. Answers once;
+  /// nil when the context has run since it last woke, and for idle.
+  @_semantics("tarwin.context.any")
+  public mutating func takePendingWake() -> (wokenAt: UInt64, qos: UInt8)? {
+    guard let i = active, slots[i].wokenAt != .max else { return nil }
+    let at = slots[i].wokenAt
+    slots[i].wokenAt = .max
+    return (at, effectiveClass(i))
   }
 
   @_semantics("tarwin.context.any")
@@ -1530,6 +1547,7 @@ public struct BootstrapCPU: ~Copyable {
     slots[i].hasFrozenVirtualPosition = false
     slots[i].state = .ready
     slots[i].readyAt = now
+    slots[i].wokenAt = .max
     weights[q] += slots[i].weight
     insertRunHeap(i, qos: q)
   }
@@ -2465,6 +2483,7 @@ extension BootstrapCPU {
     fileprivate let userReturnStopped: Bool
     fileprivate let extendedVectorMask: UInt8
     fileprivate let hasFrozenVirtualPosition: Bool
+    fileprivate let wokenAt: UInt64
 
     /// Whether importing this migration makes the thread runnable. Sleeping
     /// and suspended transfers never dispatch by themselves.
@@ -2706,7 +2725,8 @@ extension BootstrapCPU {
       deadlineArmed: slots[i].deadlineArmed,
       userReturnStopped: slots[i].userReturnStopped,
       extendedVectorMask: slots[i].extendedVectors.saveMask,
-      hasFrozenVirtualPosition: frozen)
+      hasFrozenVirtualPosition: frozen,
+      wokenAt: slots[i].wokenAt)
   }
 
   @_semantics("tarwin.context.any")
@@ -2737,6 +2757,7 @@ extension BootstrapCPU {
       && slots[i].deadlineArmed == migration.deadlineArmed
       && slots[i].userReturnStopped == migration.userReturnStopped
       && slots[i].job == migration.job
+      && slots[i].wokenAt == migration.wokenAt
       && slots[i].extendedVectors.saveMask == migration.extendedVectorMask
       && frozen == migration.hasFrozenVirtualPosition
   }
@@ -2814,6 +2835,7 @@ extension BootstrapCPU {
       hasFrozenVirtualPosition: migration.hasFrozenVirtualPosition,
       virtualServiceRemainder: migration.virtualServiceRemainder)
     slot.job = migration.job
+    slot.wokenAt = migration.wokenAt
 
     let oldClass = Self.migrationClass(
       qos: slot.qos, inherited: slot.inheritedQos, workInterval: slot.workIntervalQos,
@@ -2901,6 +2923,7 @@ extension BootstrapCPU {
   public mutating func withdraw(_ wait: Receiver, now: UInt64) -> Bool {
     guard matches(wait, .receiving), account(now) else { return false }
     makeReady(wait.slot, now: now)
+    slots[wait.slot].wokenAt = now
     return true
   }
 
@@ -2936,7 +2959,9 @@ extension BootstrapCPU {
     if slots[loan.source].state == .sleeping {
       slots[loan.receiver.slot].state = .sleeping
       makeReady(loan.source, now: now)
+      slots[loan.source].wokenAt = now
     } else {
+      // The server was executing until now: it goes on, it does not wake.
       makeReady(loan.receiver.slot, now: now)
     }
   }
