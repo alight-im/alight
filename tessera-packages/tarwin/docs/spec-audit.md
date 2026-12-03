@@ -4874,6 +4874,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and the range form where ID_AA64ISAR0_EL1 reports it) CPU 1 reads the new
   frame, takes a permission fault on a page made read-only that it had just
   written, and a translation fault on a page unmapped.
+  x64 has no broadcast instruction on most CPUs:
+  `tarwin-arch-x64/Sources/TarwinArchX64/Shootdown.swift` (AX-055) runs
+  an invalidation on one CPU by what it has installed (`x64RunShootdown`)
+  and sends it to another as a kcore remote call (`x64SendShootdown`,
+  `x64ServeShootdown`), with `x64BroadcastShootdown` for INVLPGB.
+  `tarwin-arch-x64/tests/ShootdownProbe/run.sh` proves the IPI form on two
+  QEMU CPUs, emulated and the host's under KVM: the same control and edits
+  as on aarch64, and with PCIDs an edit of an address space the other CPU
+  has left, with and without INVPCID. Gap: INVLPGB is not executed
+  anywhere, and nothing in a linked kernel sends a shootdown.
+  rv64 has no broadcast instruction at all: its fences, SINVAL.VMA
+  included, reach the hart that executes them.
+  `tarwin-arch-rv64/Sources/TarwinArchRv64/Shootdown.swift` (AR-064) runs
+  an invalidation on one hart (`rv64RunShootdown`) and sends it to another
+  as a kcore remote call (`rv64SendShootdown`, `rv64ServeShootdown`).
+  `tarwin-arch-rv64/tests/ShootdownProbe/run.sh` proves it on two QEMU
+  harts: the same control and edits, and an edit of an address space the
+  other hart has left, with SFENCE.VMA and, on a QEMU with Svinval, with
+  SINVAL.VMA. Gap: nothing in a linked kernel sends a shootdown.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Error classification per architecture
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`,

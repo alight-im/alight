@@ -68,5 +68,20 @@ extension CPUIdleStateSet {
     }
     return count
   }
+
+  /// The same table without the states the CPU has withdrawn: each keeps
+  /// its index and is made unselectable, so the governor chooses among the
+  /// states the CPU still enters instead of having its choice replaced.
+  public func schedulerStates(
+    cpu: Int, capabilities: IdleCapabilities, withdrawals: borrowing IdleStateWithdrawals,
+    into: UnsafeMutableBufferPointer<IdleState>
+  ) -> Int {
+    let count = schedulerStates(cpu: cpu, capabilities: capabilities, into: into)
+    for index in 0..<count where withdrawals.isWithdrawn(cpu: cpu, state: index) {
+      into[index] = IdleState(
+        power: into[index].power, entryLatency: .max, exitLatency: .max, targetResidency: .max)
+    }
+    return count
+  }
 }
 #endif
