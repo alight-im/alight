@@ -128,7 +128,7 @@ probe_secondary_stack: .skip STACK_BYTES
 probe_secondary_stack_end:
 probe_exception_stacks: .skip 2 * STACK_BYTES
 .balign 64
-probe_percpu: .skip 2 * 64
+probe_percpu: .skip 2 * 128
 probe_handoff: .skip 32
 probe_words: .skip 16 * 8
 probe_queue: .skip 64

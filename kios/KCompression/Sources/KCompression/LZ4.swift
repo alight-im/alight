@@ -95,7 +95,8 @@ enum KCompressionLZ4 {
                 let compressedInput = UnsafeBufferPointer(start: inputBase.advanced(by: inputOffset), count: compressedSize)
                 let outputStart = output.baseAddress?.advanced(by: outputOffset)
                 let blockOutput = UnsafeMutableBufferPointer(start: outputStart, count: target)
-                let result = try decodeBlockWithStatus(compressedInput, output: blockOutput)
+                // A block's matches may reach into the blocks decoded before it.
+                let result = try decodeBlockWithStatus(compressedInput, output: blockOutput, history: outputOffset)
                 let produced = result.count
                 if target == rawSize {
                     guard produced == rawSize else { throw CompressionCodecError.invalid }
@@ -160,8 +161,10 @@ enum KCompressionLZ4 {
         try decodeBlockWithStatus(source, output: output).count
     }
 
+    /// Decodes one LZ4 block into `output`. `history` is the count of decoded bytes that lie
+    /// directly before `output` in memory and that matches may copy from.
     private static func decodeBlockWithStatus(
-        _ input: UnsafeBufferPointer<UInt8>, output: UnsafeMutableBufferPointer<UInt8>
+        _ input: UnsafeBufferPointer<UInt8>, output: UnsafeMutableBufferPointer<UInt8>, history: Int = 0
     ) throws -> BlockDecodeResult {
         if input.isEmpty { return .finished(0) }
         guard let inputBase = input.baseAddress else { throw CompressionCodecError.invalid }
@@ -187,7 +190,7 @@ enum KCompressionLZ4 {
 
                 let distance = Int(load16(inputBase, at: inputOffset))
                 inputOffset = inputOffset &+ 2
-                guard distance > 0, distance <= outputOffset else { throw CompressionCodecError.invalid }
+                guard distance > 0, distance <= outputOffset &+ history else { throw CompressionCodecError.invalid }
 
                 let matchNibble = Int(fastToken & 0x0F)
                 var matchLength = matchNibble + minMatch
@@ -251,7 +254,7 @@ enum KCompressionLZ4 {
             guard inputCount &- inputOffset >= 2 else { throw CompressionCodecError.truncated }
             let distance = Int(load16(inputBase, at: inputOffset))
             inputOffset = inputOffset &+ 2
-            guard distance > 0, distance <= outputOffset else { throw CompressionCodecError.invalid }
+            guard distance > 0, distance <= outputOffset &+ history else { throw CompressionCodecError.invalid }
 
             var matchLength = Int(token & 0x0F) + minMatch
             if (token & 0x0F) == 15 {

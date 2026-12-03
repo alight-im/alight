@@ -65,3 +65,45 @@ import Testing
     #expect(word.slot(inBlockBase: baseAddress, section: smaller) == nil)
   }
 }
+
+@Test func perCPUSectionBlockAlignmentRaisesStrideAndRefusesLooserBases() {
+  var layout = PerCPUSectionLayout()
+  guard let word = layout.place(UInt64.self), let byte = layout.place(UInt8.self) else {
+    Issue.record()
+    return
+  }
+  let natural = layout.blockStride
+  let raised = layout.requireBlockAlignment(64)
+  // A value that is not a power of two is refused; a looser demand is
+  // accepted and changes nothing.
+  let odd = layout.requireBlockAlignment(48)
+  let none = layout.requireBlockAlignment(0)
+  let looser = layout.requireBlockAlignment(2)
+  #expect(raised && !odd && !none && looser)
+  guard let stride = layout.blockStride, let natural else {
+    Issue.record()
+    return
+  }
+  #expect(stride % 64 == 0)
+  #expect(stride >= natural)
+  // Placements made before the demand keep their offsets.
+  #expect(layout.contains(offset: word))
+  #expect(layout.contains(offset: byte))
+
+  let first: UInt64 = 0x10000
+  #expect(layout.validBlockBase(first))
+  #expect(!layout.validBlockBase(first + 8))
+  #expect(layout.blockBase(forCPU: 0, firstBlock: first + 8) == nil)
+  // Every CPU's block honours the alignment and blocks do not overlap.
+  var previous: UInt64? = nil
+  for cpu in 0..<5 {
+    guard let base = layout.blockBase(forCPU: cpu, firstBlock: first) else {
+      Issue.record()
+      return
+    }
+    #expect(base % 64 == 0)
+    if let previous { #expect(base - previous >= UInt64(layout.size)) }
+    previous = base
+    #expect(word.slot(inBlockBase: base + 8, section: layout) == nil)
+  }
+}

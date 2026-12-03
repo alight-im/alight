@@ -878,6 +878,36 @@ output to a closure; `InputFilter` pulls its input from a closure and is asked f
   the closure is not called again. This covers a stream that is not valid, a truncated stream
   (reported once the input has ended) and decompressing no input.
 
+## 5. KCompressionCodec (Swift array entry points)
+
+`KCompressionCodec` is this package's own Swift interface for image and rendition decoders; it is
+not a platform API. It takes and returns byte arrays and throws `CompressionCodecError`
+(`truncated` when the input ends early, `invalid` when it is damaged, `unsupported` for an
+algorithm value it does not handle).
+
+- `decode(_:decodedCount:algorithm:)` returns at most the first `decodedCount` bytes of the stream.
+- `inflateZlib` requires the two header bytes of a zlib stream (method 8, no preset dictionary, the
+  16-bit header a multiple of 31); `inflateRaw` takes the DEFLATE blocks alone. With
+  `tolerateTruncation` both return what was decoded before the input ended.
+- A whole Brotli or DEFLATE stream (DEFLATE only when an output capacity is given and the stream
+  decodes to between 1 byte and that capacity, without reading past the end of its input) is
+  decoded by the buffer API's decoder for that format. Every other input (one that ends early, is
+  damaged, or does not fit) is decided by a second, block-by-block decoder, so the result or the
+  error is the same whichever decoder produced it.
+- An LZFSE stream that the buffer API's decoder follows to its end-of-stream block within
+  `decodedCount` + 1 bytes decodes as the buffer API decodes it. Every other LZFSE input is decided
+  by the block-by-block decoder. The block-by-block decoder checks each block's declared decoded
+  size, which the buffer API's decoder does not, so some damaged streams it would refuse decode
+  to the buffer API's output.
+- `CodecDecodingTests` holds the decoders to these rules on whole, cut and damaged streams at
+  several capacities.
+- An LZ4 frame is decoded block by block into one output. A `bv41` block's matches may copy from
+  any byte already decoded, including bytes of earlier blocks (the frame encoder keeps one match
+  table for the whole input, so its matches cross the 64 KiB block boundary); a match that reaches
+  before the start of the output is `invalid`.
+- `KCompressionBenchmark run --group codec` times each of these entry points against the buffer
+  API on the same streams.
+
 ## Private codec families
 
 ### zero_coder

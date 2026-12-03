@@ -75,6 +75,18 @@ public struct PerCPUSectionLayout: Sendable {
       byteOffset: offset, byteStride: stride, byteAlignment: variableAlignment)
   }
 
+  /// Raise the alignment of every CPU's block to at least `blockAlignment`,
+  /// a power of two. An architecture whose entry code addresses the block
+  /// through a register with alignment rules of its own (aarch64 loads it as
+  /// a stack-pointer-compatible value) states that here, so `blockStride`,
+  /// `validBlockBase` and every slot computed from the layout honour it.
+  @_semantics("tarwin.context.any")
+  public mutating func requireBlockAlignment(_ blockAlignment: Int) -> Bool {
+    guard blockAlignment > 0, blockAlignment & (blockAlignment - 1) == 0 else { return false }
+    alignment = max(alignment, blockAlignment)
+    return true
+  }
+
   /// Bytes from one CPU block base to the next. Every block is aligned to the
   /// section's maximum variable alignment, so the replicated layout has the
   /// same meaning on every CPU.

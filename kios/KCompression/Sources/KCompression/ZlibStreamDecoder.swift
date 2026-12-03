@@ -145,6 +145,45 @@ final class ZlibStreamDecoder {
         if ownsWindow { window.deallocate() }
     }
 
+    /// Runs the fast decoder (given 9 or more input bytes, 64 bits short of the end) and then,
+    /// unless that finished the stream with output, the careful decoder over all `length` bytes.
+    /// Returns the bytes written; `c.state` is `done` when the stream's last block ended.
+    private func decodeWhole(_ c: inout Context, length: Int, capacity: Int) -> Int {
+        // The platform keeps these tables in a scratch buffer it does not clear.
+        c.literalTable.unwritten = Self.unwrittenEntry
+        c.distanceTable.unwritten = Self.unwrittenEntry
+        c.outputRemaining = capacity
+        var size = 0
+        var finished = false
+        if length >= 9 {
+            c.bits = length * 8 - 64
+            size = decode(&c, fast: true)
+            finished = c.state == Self.done && size != 0
+        }
+        if !finished {
+            c.bits = length * 8
+            size = decode(&c, fast: false)
+        }
+        return size
+    }
+
+    /// Decodes a raw DEFLATE stream that is expected to be whole and well formed.
+    ///
+    /// Returns the bytes written only when the stream's last block ended inside `capacity` and inside
+    /// the input, with some output, and every table entry read had been written by a block. Returns nil for
+    /// anything else (input that ends early, damaged data, output that does not fit, an empty
+    /// result), leaving the caller to classify the failure.
+    static func decodeCompleteStream(
+        _ source: UnsafePointer<UInt8>, count: Int, into destination: UnsafeMutablePointer<UInt8>, capacity: Int
+    ) -> Int? {
+        let decoder = ZlibStreamDecoder(source: source, count: count, destination: destination)
+        var c = Context()
+        let size = decoder.decodeWhole(&c, length: count, capacity: capacity)
+        // Bits past the end of the input read as zero; a stream that needed any is not whole.
+        guard size != 0, c.state == Self.done, c.position <= count * 8, !decoder.readUndefinedTableEntry else { return nil }
+        return size
+    }
+
     /// `zlib_decode_buffer`, the platform's `compression_decode_buffer` for 0x200-0x209 (raw DEFLATE)
     /// and, with `wrapped`, 0x500-0x509 (a zlib stream). Returns the decoded size, or 0, and
     /// whether decoding read a code-length table entry the platform leaves uninitialized (its
@@ -175,21 +214,7 @@ final class ZlibStreamDecoder {
         let length = count - start
         let decoder = ZlibStreamDecoder(source: source + start, count: length, destination: destination)
         var c = Context()
-        // The platform keeps these tables in a scratch buffer it does not clear.
-        c.literalTable.unwritten = Self.unwrittenEntry
-        c.distanceTable.unwritten = Self.unwrittenEntry
-        c.outputRemaining = capacity
-        var size = 0
-        var finished = false
-        if length >= 9 {
-            c.bits = length * 8 - 64
-            size = decoder.decode(&c, fast: true)
-            finished = c.state == Self.done && size != 0
-        }
-        if !finished {
-            c.bits = length * 8
-            size = decoder.decode(&c, fast: false)
-        }
+        let size = decoder.decodeWhole(&c, length: length, capacity: capacity)
         guard size != 0 else { return (0, decoder.readUndefinedTableEntry) }
         let end = (c.position + 7) & ~7
         if wrapped, length * 8 - end >= 32 {
