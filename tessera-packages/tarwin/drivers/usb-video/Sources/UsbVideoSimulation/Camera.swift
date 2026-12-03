@@ -1,0 +1,527 @@
+import TarwinDeviceKit
+import UsbSimulation
+
+/// A USB camera for tests: a video function as the class specification
+/// (USB Video Class 1.0, 1.1 and 1.5) describes one, at high speed,
+/// written from that text and sharing nothing with the driver. It checks
+/// what the host does against the class rules and records each breach in
+/// `protocolErrors`.
+///
+/// Entities: 1 the camera terminal, 2 the processing unit, 3 the USB
+/// output terminal. Interfaces: 0 control, 1 streaming.
+public final class SimulatedCamera: SimulatedUsbDevice {
+  public struct Options: Sendable {
+    /// bcdUVC: 0x0100, 0x0110 or 0x0150.
+    public var version: UInt16 = 0x0110
+    /// The stream travels on a bulk endpoint; otherwise on an isochronous
+    /// one with four alternate settings.
+    public var bulk = false
+    /// A second format, Motion-JPEG.
+    public var mjpeg = true
+    /// Whether the terminals have controls.
+    public var controls = true
+    /// Whether the control interface has a status endpoint.
+    public var status = true
+    /// The size of a bulk payload.
+    public var bulkPayloadBytes = 20_000
+    public init() {}
+  }
+
+  /// A way for one frame to go wrong.
+  public enum Fault: Sendable {
+    /// The last payload does not say the frame ends.
+    case noEndOfFrame
+    /// One payload of the frame never arrives.
+    case missingPayload(Int)
+    /// The device marks the frame as gone wrong.
+    case errorBit
+    /// The frame has fewer bytes than its format says.
+    case short
+    /// A payload's header claims a length no header has.
+    case badHeader
+  }
+
+  public struct Mode: Equatable, Sendable {
+    public var format: UInt8
+    public var frame: UInt8
+    public var width: Int
+    public var height: Int
+    public var mjpeg: Bool
+    public init(format: UInt8, frame: UInt8, width: Int, height: Int, mjpeg: Bool) {
+      self.format = format
+      self.frame = frame
+      self.width = width
+      self.height = height
+      self.mjpeg = mjpeg
+    }
+  }
+
+  public static let intervals: [UInt32] = [333_333, 666_666]
+  /// What an isochronous setting moves in a microframe, by alternate.
+  public static let settingBytes = [0, 512, 1024, 2048, 3072]
+  static let headerBytes = 12
+
+  public let options: Options
+  /// Frames by number, from one, that go wrong.
+  public var faults: [Int: Fault] = [:]
+  /// The camera sends nothing.
+  public var silent = false
+  /// Frames whose every payload the host took, since the stream began.
+  public private(set) var framesSent = 0
+  /// The stream parameters the host committed.
+  public private(set) var committed: [UInt8]?
+  public private(set) var streaming = false
+  /// Control values by entity << 8 | selector.
+  public private(set) var values: [UInt16: Int32] = [:]
+
+  private var probe: [UInt8] = []
+  private var notifications: [[UInt8]] = []
+  // The frame on its way: its payloads, and which is next.
+  private var payloads: [[UInt8]] = []
+  private var nextPayload = 0
+  private var payloadOffset = 0
+  private var needsZeroLength = false
+  private var frameNumber = 0
+  private var microframe = 0
+
+  private var probeBytes: Int { options.version >= 0x0150 ? 48 : options.version >= 0x0110 ? 34 : 26 }
+
+  public var modes: [Mode] {
+    var list = [
+      Mode(format: 1, frame: 1, width: 160, height: 120, mjpeg: false),
+      Mode(format: 1, frame: 2, width: 320, height: 240, mjpeg: false),
+    ]
+    if options.mjpeg { list.append(Mode(format: 2, frame: 1, width: 640, height: 480, mjpeg: true)) }
+    return list
+  }
+
+  public init(_ options: Options = Options()) {
+    self.options = options
+    func le16(_ value: Int) -> [UInt8] { [UInt8(value & 0xff), UInt8(value >> 8 & 0xff)] }
+    func le32(_ value: Int) -> [UInt8] { le16(value & 0xffff) + le16(value >> 16) }
+
+    // The control interface's entities.
+    let has: UInt8 = options.controls ? 1 : 0
+    var entities: [UInt8] = []
+    // Camera terminal: exposure mode (D1), exposure time (D3), privacy (D18).
+    entities += [18, 0x24, 2, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, has * 0x0a, 0, has * 0x04]
+    // Processing unit: brightness (D0), contrast (D1), white balance
+    // temperature (D6) and its automatic mode (D12).
+    if options.version >= 0x0110 {
+      entities += [13, 0x24, 5, 2, 1, 0, 0, 3, has * 0x43, has * 0x10, 0, 0, 0]
+    } else {
+      entities += [11, 0x24, 5, 2, 1, 0, 0, 2, has * 0x43, has * 0x10, 0]
+    }
+    entities += [9, 0x24, 3, 3, 0x01, 0x01, 0, 2, 0]
+    let total = 13 + entities.count
+    entities =
+      [13, 0x24, 1] + le16(Int(options.version)) + le16(total) + le32(48_000_000) + [1, 1]
+      + entities
+
+    // The streaming interface's formats.
+    var formats: [UInt8] = []
+    func frame(_ subtype: UInt8, _ index: UInt8, _ width: Int, _ height: Int, _ bytes: Int) -> [UInt8] {
+      var d: [UInt8] = [UInt8(26 + 4 * Self.intervals.count), 0x24, subtype, index, 0]
+      d += le16(width) + le16(height) + le32(bytes * 8 * 15) + le32(bytes * 8 * 30) + le32(bytes)
+      d += le32(Int(Self.intervals[0])) + [UInt8(Self.intervals.count)]
+      for interval in Self.intervals { d += le32(Int(interval)) }
+      return d
+    }
+    formats += [27, 0x24, 4, 1, 2, 0x59, 0x55, 0x59, 0x32]
+    formats += [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
+    formats += [16, 1, 0, 0, 0, 0]
+    formats += frame(5, 1, 160, 120, 160 * 120 * 2)
+    formats += frame(5, 2, 320, 240, 320 * 240 * 2)
+    if options.mjpeg {
+      formats += [11, 0x24, 6, 2, 1, 1, 1, 0, 0, 0, 0]
+      formats += frame(7, 1, 640, 480, Self.mjpegMost)
+    }
+    // Colour matching, which a host may pass over.
+    formats += [6, 0x24, 0x0d, 1, 1, 4]
+    let count = options.mjpeg ? 2 : 1
+    let header = 13 + count
+    var input: [UInt8] = [UInt8(header), 0x24, 1, UInt8(count)]
+    input += le16(header + formats.count) + [0x81, 0, 3, 0, options.status ? 1 : 0, 0, 1]
+    input += [UInt8](repeating: 0, count: count)
+
+    var interfaces = [
+      SimulatedInterface(
+        number: 0, alternate: 0, classCode: 0x0e, subclass: 1, interfaceProtocol: 0,
+        endpoints: options.status
+          ? [SimulatedEndpoint(address: 0x83, attributes: 3, maxPacket: 16, interval: 6)] : [],
+        extra: entities)
+    ]
+    if options.bulk {
+      interfaces.append(
+        SimulatedInterface(
+          number: 1, alternate: 0, classCode: 0x0e, subclass: 2, interfaceProtocol: 0,
+          endpoints: [SimulatedEndpoint(address: 0x81, attributes: 2, maxPacket: 512, interval: 0)],
+          extra: input + formats))
+    } else {
+      interfaces.append(
+        SimulatedInterface(
+          number: 1, alternate: 0, classCode: 0x0e, subclass: 2, interfaceProtocol: 0,
+          endpoints: [], extra: input + formats))
+      let packets: [UInt16] = [512, 1024, 1024 | 1 << 11, 1024 | 2 << 11]
+      for (alternate, packet) in packets.enumerated() {
+        interfaces.append(
+          SimulatedInterface(
+            number: 1, alternate: UInt8(alternate + 1), classCode: 0x0e, subclass: 2,
+            interfaceProtocol: 0,
+            endpoints: [SimulatedEndpoint(address: 0x81, attributes: 0x05, maxPacket: packet, interval: 1)],
+            extra: []))
+      }
+    }
+    super.init(speed: .high, configurations: [SimulatedConfiguration(interfaces: interfaces)])
+    resetState()
+  }
+
+  private func resetState() {
+    values = [:]
+    if options.controls {
+      for (key, control) in Self.controls { values[key] = control.initial }
+    }
+    probe = parameters(modes[0], interval: Self.intervals[0])
+    committed = nil
+    streaming = false
+    notifications = []
+    payloads = []
+  }
+
+  public override func reset() {
+    super.reset()
+    resetState()
+  }
+
+  // MARK: Frames
+
+  static let mjpegMost = 12_000
+
+  /// The bytes of frame `number` (from one) of a mode: what a host that
+  /// delivers the frame whole has to deliver.
+  public static func frame(_ number: Int, mode: Mode) -> [UInt8] {
+    if mode.mjpeg {
+      var bytes: [UInt8] = [0xff, 0xd8]
+      let count = 3000 + number * 977 % 5000
+      var seed = UInt32(truncatingIfNeeded: number) &* 2_654_435_761
+      for _ in 0..<count {
+        seed = seed &* 1_664_525 &+ 1_013_904_223
+        bytes.append(UInt8(seed >> 24))
+      }
+      return bytes + [0xff, 0xd9]
+    }
+    let count = mode.width * mode.height * 2
+    var bytes = [UInt8](repeating: 0, count: count)
+    for index in 0..<count { bytes[index] = UInt8(truncatingIfNeeded: index &* 31 &+ number &* 7) }
+    return bytes
+  }
+
+  /// The mode the host committed.
+  public var mode: Mode? {
+    guard let committed else { return nil }
+    return modes.first { $0.format == committed[2] && $0.frame == committed[3] }
+  }
+
+  private func word(_ bytes: [UInt8], _ at: Int) -> Int {
+    Int(bytes[at]) | Int(bytes[at + 1]) << 8 | Int(bytes[at + 2]) << 16 | Int(bytes[at + 3]) << 24
+  }
+
+  /// The stream parameters the camera answers a probe with.
+  private func parameters(_ mode: Mode, interval: UInt32) -> [UInt8] {
+    func le32(_ value: Int) -> [UInt8] {
+      [UInt8(value & 0xff), UInt8(value >> 8 & 0xff), UInt8(value >> 16 & 0xff), UInt8(value >> 24 & 0xff)]
+    }
+    let frameBytes = mode.mjpeg ? Self.mjpegMost : mode.width * mode.height * 2
+    let payload: Int
+    if options.bulk {
+      payload = options.bulkPayloadBytes
+    } else {
+      // Enough to move a frame in the time of one.
+      let microframes = max(1, Int(interval) / 1250)
+      let needed = (frameBytes + microframes - 1) / microframes + Self.headerBytes
+      payload = Self.settingBytes.first { $0 >= needed } ?? Self.settingBytes.last!
+    }
+    var bytes: [UInt8] = [1, 0, mode.format, mode.frame]
+    bytes += le32(Int(interval)) + [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    bytes += le32(frameBytes) + le32(payload)
+    if probeBytes >= 34 { bytes += le32(48_000_000) + [3, UInt8(options.version >> 4 & 0xf), 0, 0] }
+    bytes += [UInt8](repeating: 0, count: probeBytes - bytes.count)
+    return bytes
+  }
+
+  /// Cuts the next frame into payloads.
+  private func prepare() {
+    guard let mode else { return }
+    frameNumber += 1
+    let fault = faults[frameNumber]
+    var bytes = Self.frame(frameNumber, mode: mode)
+    if case .short? = fault { bytes.removeLast(bytes.count / 3) }
+    let most = (options.bulk ? options.bulkPayloadBytes : word(committed!, 22)) - Self.headerBytes
+    payloads = []
+    var offset = 0
+    let fid: UInt8 = frameNumber % 2 == 1 ? 1 : 0
+    repeat {
+      let count = min(most, bytes.count - offset)
+      let last = offset + count == bytes.count
+      var info: UInt8 = 0x8c | fid
+      if last { info |= 2 }
+      if last, case .noEndOfFrame? = fault { info &= ~2 }
+      if case .errorBit? = fault, offset == 0 { info |= 0x40 }
+      var header: [UInt8] = [UInt8(Self.headerBytes), info]
+      header += [UInt8](repeating: UInt8(truncatingIfNeeded: frameNumber), count: Self.headerBytes - 2)
+      if case .badHeader? = fault, payloads.count == 1 { header[0] = 1 }
+      payloads.append(header + bytes[offset..<offset + count])
+      offset += count
+    } while offset < bytes.count
+    if case .missingPayload(let index)? = fault, payloads.indices.contains(index) {
+      payloads[index] = []
+    }
+    nextPayload = 0
+    payloadOffset = 0
+  }
+
+  private func begin() {
+    streaming = true
+    frameNumber = 0
+    framesSent = 0
+    microframe = 0
+    payloads = []
+    nextPayload = 0
+    needsZeroLength = false
+  }
+
+  public override func interfaceChanged(_ interface: UInt8, alternate: UInt8) {
+    guard interface == 1, !options.bulk else { return }
+    guard alternate != 0 else {
+      streaming = false
+      return
+    }
+    guard let committed else {
+      return noteProtocolError("a streaming setting selected before the stream was committed")
+    }
+    if Self.settingBytes[Int(alternate)] < word(committed, 22) {
+      noteProtocolError("the setting selected is too small for the payload committed")
+    }
+    begin()
+  }
+
+  public override func isochronousInput(endpoint: UInt8, length: Int) -> [UInt8]? {
+    guard endpoint == 0x81, streaming, !silent, let committed else { return nil }
+    defer { microframe += 1 }
+    if nextPayload >= payloads.count {
+      // The next frame begins when its time comes.
+      let period = max(1, word(committed, 4) / 1250)
+      guard microframe >= frameNumber * period else { return nil }
+      prepare()
+    }
+    let payload = payloads[nextPayload]
+    nextPayload += 1
+    if nextPayload == payloads.count { framesSent += 1 }
+    if payload.count > length { noteProtocolError("a packet asked for less than a payload") }
+    return payload.isEmpty ? nil : payload
+  }
+
+  public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    if endpoint == 0x83 {
+      return notifications.isEmpty ? .nak : .data(notifications.removeFirst())
+    }
+    guard endpoint == 0x81, options.bulk else { return .nak }
+    guard committed != nil else {
+      noteProtocolError("the stream read before it was committed")
+      return .nak
+    }
+    guard streaming, !silent else { return .nak }
+    if length % 512 != 0 { noteProtocolError("a bulk transfer that is not whole packets") }
+    if needsZeroLength {
+      needsZeroLength = false
+      return .data([])
+    }
+    while nextPayload >= payloads.count || payloads[nextPayload].isEmpty {
+      if nextPayload < payloads.count {
+        nextPayload += 1
+        if nextPayload == payloads.count { framesSent += 1 }
+      } else {
+        prepare()
+      }
+    }
+    let payload = payloads[nextPayload]
+    let count = min(length, payload.count - payloadOffset)
+    let part = Array(payload[payloadOffset..<payloadOffset + count])
+    payloadOffset += count
+    if payloadOffset == payload.count {
+      // A payload shorter than the agreed size that fills its last
+      // transfer is ended by an empty one.
+      needsZeroLength = count == length && payload.count < options.bulkPayloadBytes
+      nextPayload += 1
+      payloadOffset = 0
+      if nextPayload == payloads.count { framesSent += 1 }
+    }
+    return .data(part)
+  }
+
+  // MARK: Controls
+
+  struct ControlModel {
+    var size: Int
+    var minimum: Int32
+    var maximum: Int32
+    var step: Int32
+    var initial: Int32
+    var readOnly = false
+    /// No least and greatest: a flag or a set of modes.
+    var plain = false
+  }
+
+  static let exposureMode: UInt16 = 0x0102
+  static let exposureTime: UInt16 = 0x0104
+  static let privacy: UInt16 = 0x0111
+  static let brightness: UInt16 = 0x0202
+  static let contrast: UInt16 = 0x0203
+  static let whiteBalance: UInt16 = 0x020a
+  static let whiteBalanceAutomatic: UInt16 = 0x020b
+
+  static let controls: [UInt16: ControlModel] = [
+    // Manual and aperture priority.
+    exposureMode: .init(size: 1, minimum: 1, maximum: 8, step: 0x09, initial: 8, plain: true),
+    exposureTime: .init(size: 4, minimum: 1, maximum: 10_000, step: 1, initial: 156),
+    privacy: .init(size: 1, minimum: 0, maximum: 1, step: 1, initial: 0, readOnly: true, plain: true),
+    brightness: .init(size: 2, minimum: -64, maximum: 64, step: 1, initial: 0),
+    contrast: .init(size: 2, minimum: 0, maximum: 100, step: 5, initial: 50),
+    whiteBalance: .init(size: 2, minimum: 2800, maximum: 6500, step: 10, initial: 4600),
+    whiteBalanceAutomatic: .init(size: 1, minimum: 0, maximum: 1, step: 1, initial: 1, plain: true),
+  ]
+
+  /// Whether the camera holds the control itself for the moment.
+  private func held(_ key: UInt16) -> Bool {
+    switch key {
+    case Self.exposureTime: return values[Self.exposureMode] != 1
+    case Self.whiteBalance: return values[Self.whiteBalanceAutomatic] != 0
+    default: return false
+    }
+  }
+
+  /// The person closes or opens the shutter.
+  public func setPrivacy(_ closed: Bool) {
+    values[Self.privacy] = closed ? 1 : 0
+    notifications.append([1, 1, 0, 0x11, 0, closed ? 1 : 0])
+  }
+
+  /// The camera's own exposure loop moves a value the host cannot see move.
+  public func drift(brightness: Int32) {
+    values[Self.brightness] = brightness
+    notifications.append([1, 2, 0, 0x02, 0, UInt8(truncatingIfNeeded: brightness), UInt8(truncatingIfNeeded: brightness >> 8)])
+  }
+
+  public func button(_ pressed: Bool) {
+    notifications.append([2, 1, 0, pressed ? 1 : 0])
+  }
+
+  public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    guard setup.requestType & 0x7f == 0x21 else { return nil }
+    let selector = UInt8(setup.value >> 8)
+    let interface = UInt8(setup.index & 0xff)
+    let entity = UInt8(setup.index >> 8)
+    let reads = setup.requestType & 0x80 != 0
+    if reads != (setup.request & 0x80 != 0) {
+      noteProtocolError("a request whose direction is not its code's")
+      return .stall
+    }
+    if interface == 1 { return streamRequest(setup, selector, data) }
+    guard interface == 0, setup.value & 0xff == 0 else { return .stall }
+    let key = UInt16(entity) << 8 | UInt16(selector)
+    guard options.controls, let control = Self.controls[key] else {
+      noteProtocolError("a request for a control the function does not list")
+      return .stall
+    }
+    func bytes(_ value: Int32) -> SimulatedResponse {
+      let raw = UInt32(bitPattern: value)
+      return .data((0..<control.size).map { UInt8(truncatingIfNeeded: raw >> (8 * UInt32($0))) })
+    }
+    switch setup.request {
+    case 0x86:
+      var info: UInt8 = control.readOnly ? 0x09 : 0x03
+      if held(key) { info |= 0x04 }
+      return .data([info])
+    case 0x85: return .data([UInt8(control.size), 0])
+    case 0x81: return bytes(values[key] ?? control.initial)
+    case 0x87: return bytes(control.initial)
+    case 0x84: return bytes(control.step)
+    case 0x82, 0x83:
+      // A flag has no least and greatest.
+      guard !control.plain else { return .stall }
+      return bytes(setup.request == 0x82 ? control.minimum : control.maximum)
+    case 0x01:
+      guard !control.readOnly else {
+        noteProtocolError("a control that cannot be set was set")
+        return .stall
+      }
+      guard data.count == control.size, Int(setup.length) == control.size else {
+        noteProtocolError("a control set with the wrong length")
+        return .stall
+      }
+      var raw: UInt32 = 0
+      for (index, byte) in data.enumerated() { raw |= UInt32(byte) << (8 * UInt32(index)) }
+      let value: Int32 = control.size == 2 ? Int32(Int16(truncatingIfNeeded: raw)) : Int32(bitPattern: raw)
+      if key == Self.exposureMode {
+        guard value == 1 || value == 8 else {
+          noteProtocolError("an exposure mode the camera does not have")
+          return .stall
+        }
+      } else {
+        guard value >= control.minimum, value <= control.maximum,
+          (value - control.minimum) % control.step == 0
+        else {
+          noteProtocolError("a control set to a value it does not have")
+          return .stall
+        }
+      }
+      // Not a breach: the host cannot know before it asks.
+      if held(key) { return .stall }
+      values[key] = value
+      return .ack
+    default: return .stall
+    }
+  }
+
+  private func streamRequest(_ setup: SimulatedSetup, _ selector: UInt8, _ data: [UInt8])
+    -> SimulatedResponse
+  {
+    guard setup.index >> 8 == 0, setup.value & 0xff == 0, selector == 1 || selector == 2 else {
+      return .stall
+    }
+    switch setup.request {
+    case 0x81, 0x82, 0x83, 0x87:
+      return .data(selector == 2 ? committed ?? probe : probe)
+    case 0x85: return .data([UInt8(probeBytes), 0])
+    case 0x86: return .data([0x03])
+    case 0x01:
+      guard data.count == probeBytes else {
+        noteProtocolError("stream parameters of the wrong length for the function's revision")
+        return .stall
+      }
+      if selector == 1 {
+        guard let mode = modes.first(where: { $0.format == data[2] && $0.frame == data[3] }) else {
+          return .stall
+        }
+        // The nearest interval the camera has.
+        let asked = word(data, 4)
+        let interval = Self.intervals.min { abs(Int($0) - asked) < abs(Int($1) - asked) }!
+        probe = parameters(mode, interval: interval)
+        return .ack
+      }
+      guard Array(data[2..<8]) == Array(probe[2..<8]), Array(data[18..<26]) == Array(probe[18..<26])
+      else {
+        noteProtocolError("the stream committed is not the one negotiated")
+        return .stall
+      }
+      if streaming, !options.bulk {
+        noteProtocolError("the stream committed while it runs")
+        return .stall
+      }
+      committed = data
+      if options.bulk { begin() }
+      return .ack
+    default: return .stall
+    }
+  }
+}

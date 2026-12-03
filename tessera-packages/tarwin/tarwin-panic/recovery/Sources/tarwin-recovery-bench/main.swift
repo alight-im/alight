@@ -223,6 +223,9 @@ struct BenchSlots: ProtectedSlotStore {
 struct BenchSource: TrainTransport {
   var objects: [UInt8: [UInt8]]
 
+  /// The source holds one edition, the whole image recovery asks for.
+  mutating func ask(for edition: TrainEdition) {}
+
   mutating func read(
     _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
   ) -> Int? {
@@ -587,9 +590,24 @@ func runDiagnosticSource() {
   }
 }
 
-run()
-runRestore()
-runRecoverBoth()
-runDiagnosticSource()
-runLink()
-runHost()
+// `probe-media <directory> <RAM base>` and `probe-check <directory>
+// <kept|erased>` serve `LiveRecoveryProbe/run.sh`; without arguments the
+// benchmarks run.
+let arguments = CommandLine.arguments
+if arguments.count == 4, arguments[1] == "probe-media",
+  let base = UInt64(arguments[3].dropFirst(arguments[3].hasPrefix("0x") ? 2 : 0), radix: 16)
+{
+  writeProbeMedia(directory: arguments[2], ramBase: base)
+} else if arguments.count == 4, arguments[1] == "probe-check" {
+  checkProbeMemory(directory: arguments[2], expect: arguments[3])
+} else if arguments.count == 1 {
+  run()
+  runRestore()
+  runRecoverBoth()
+  runDiagnosticSource()
+  runLink()
+  runSerial()
+  runHost()
+} else {
+  fail("usage: tarwin-recovery-bench [probe-media <directory> <RAM base, hexadecimal> | probe-check <directory> <kept|erased>]")
+}

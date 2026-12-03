@@ -20,6 +20,9 @@ struct ModelTrainSource: TrainTransport {
 
   init(_ train: TrainFixture) { self.train = train }
 
+  /// The fixture is one edition, the whole image recovery asks for.
+  mutating func ask(for edition: TrainEdition) {}
+
   func bytes(_ artifact: TrainArtifact) -> [UInt8] {
     switch artifact {
     case .manifest: return train.manifest

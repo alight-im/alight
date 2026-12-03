@@ -432,6 +432,8 @@ public func recoveryCode(_ refusal: TrainInstallRefusal) -> UInt8 {
   case .bootSetWriteFailed: return 19
   case .slotArmRejected: return 20
   case .slotArmUncertain: return 21
+  case .systemImageInUse: return 22
+  case .formatFailed: return 23
   }
 }
 
@@ -463,5 +465,7 @@ public func recoveryReason(_ refusal: TrainDownloadRefusal) -> RecoveryReason {
   case .corrupt(let artifact): return RecoveryReason(class: 5, code: 7, artifact: artifact.rawValue)
   case .transportFault(let artifact):
     return RecoveryReason(class: 5, code: 8, artifact: artifact.rawValue)
+  case .baseNotHeld: return RecoveryReason(class: 5, code: 9)
+  case .systemImageInUse: return RecoveryReason(class: 5, code: 10)
   }
 }

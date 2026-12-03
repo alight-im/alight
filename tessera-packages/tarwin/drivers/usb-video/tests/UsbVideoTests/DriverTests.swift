@@ -1,0 +1,438 @@
+import CameraDevice
+import TarwinDeviceKit
+import UsbVideo
+import UsbVideoSimulation
+import XCTest
+
+final class DriverTests: XCTestCase {
+  private func control(_ description: CameraDescription, _ which: CameraControl)
+    -> CameraControlDescription?
+  {
+    description.controls.first { $0.control == which }
+  }
+
+  func testBringUpDescribesTheCameraAsItsDescriptorsAndControlsDo() throws {
+    let rig = try Rig()
+    let description = try XCTUnwrap(try rig.start().first)
+    XCTAssertEqual(rig.driver.state, .running)
+    XCTAssertEqual(rig.events, [.ready([description])])
+    XCTAssertEqual(
+      description.modes,
+      [
+        CameraModeDescription(
+          pixel: .yuy2, width: 160, height: 120, intervals: .discrete(SimulatedCamera.intervals)),
+        CameraModeDescription(
+          pixel: .yuy2, width: 320, height: 240, intervals: .discrete(SimulatedCamera.intervals)),
+        CameraModeDescription(
+          pixel: .mjpeg, width: 640, height: 480, intervals: .discrete(SimulatedCamera.intervals)),
+      ])
+    XCTAssertEqual(
+      control(description, .brightness),
+      CameraControlDescription(
+        control: .brightness, minimum: -64, maximum: 64, step: 1, initial: 0, settable: true))
+    XCTAssertEqual(
+      control(description, .contrast),
+      CameraControlDescription(
+        control: .contrast, minimum: 0, maximum: 100, step: 5, initial: 50, settable: true))
+    XCTAssertEqual(
+      control(description, .exposureTime),
+      CameraControlDescription(
+        control: .exposureTime, minimum: 1, maximum: 10_000, step: 1, initial: 156, settable: true))
+    XCTAssertEqual(control(description, .exposureAutomatic)?.settable, true)
+    XCTAssertEqual(control(description, .exposureAutomatic)?.initial, 1)
+    XCTAssertEqual(control(description, .privacyShutter)?.settable, false)
+    XCTAssertEqual(control(description, .whiteBalanceAutomatic)?.maximum, 1)
+    // What the function does not list is not there.
+    XCTAssertNil(control(description, .zoom))
+    XCTAssertNil(control(description, .gain))
+    XCTAssertTrue(description.hasButton)
+    let state = try XCTUnwrap(rig.driver.cameraState(0))
+    XCTAssertEqual(state.stream, .closed)
+    XCTAssertEqual(state.controls[.contrast], 50)
+    XCTAssertEqual(state.controls[.exposureAutomatic], 1)
+    rig.assertClean()
+  }
+
+  func testACameraWithoutControlsOrStatusStillComesUp() throws {
+    var options = SimulatedCamera.Options()
+    options.controls = false
+    options.status = false
+    options.mjpeg = false
+    options.version = 0x0100
+    let rig = try Rig(options)
+    let description = try XCTUnwrap(try rig.start().first)
+    XCTAssertEqual(description.controls, [])
+    XCTAssertFalse(description.hasButton)
+    XCTAssertEqual(description.modes.count, 2)
+    XCTAssertEqual(try rig.ask { .setControl(.brightness, 3, tag: $0) }?.status, .unsupported)
+    XCTAssertEqual(try rig.ask { .configure(jpeg, tag: $0) }?.status, .unsupported)
+    rig.assertClean()
+  }
+
+  /// Runs a stream and checks every frame the client took is the frame
+  /// the camera sent, in order.
+  private func checkFrames(
+    _ options: SimulatedCamera.Options, _ format: CameraStreamFormat, _ mode: SimulatedCamera.Mode,
+    frames: Int = 6, file: StaticString = #filePath, line: UInt = #line
+  ) throws {
+    let rig = try Rig(options)
+    try rig.start()
+    try rig.stream(format, file: file, line: line)
+    XCTAssertEqual(rig.client.buffer.state, .running, file: file, line: line)
+    XCTAssertTrue(try rig.run(turns: 40_000) { rig.client.taken.count >= frames }, file: file, line: line)
+    for (index, frame) in rig.client.taken.enumerated() {
+      XCTAssertEqual(frame.number, UInt64(index + 1), file: file, line: line)
+      XCTAssertTrue(
+        frame.bytes == SimulatedCamera.frame(index + 1, mode: mode), "frame \(index + 1)",
+        file: file, line: line)
+    }
+    XCTAssertEqual(rig.client.missed, 0, file: file, line: line)
+    let state = try XCTUnwrap(rig.driver.cameraState(0))
+    XCTAssertEqual(state.counters.framesDropped, 0, file: file, line: line)
+    XCTAssertEqual(state.counters.payloadErrors, 0, file: file, line: line)
+    XCTAssertEqual(state.format, format, file: file, line: line)
+    XCTAssertEqual(rig.camera.mode, mode, file: file, line: line)
+    rig.assertClean(file: file, line: line)
+  }
+
+  func testUncompressedFramesArriveWholeOverIsochronousTransfers() throws {
+    try checkFrames(.init(), small, smallMode)
+    try checkFrames(.init(), large, largeMode)
+  }
+
+  func testMotionJpegFramesOfVaryingLengthArriveWhole() throws {
+    try checkFrames(.init(), jpeg, jpegMode)
+  }
+
+  func testEveryRevisionOfTheClassNegotiatesWithItsOwnParameters() throws {
+    for version: UInt16 in [0x0100, 0x0110, 0x0150] {
+      var options = SimulatedCamera.Options()
+      options.version = version
+      try checkFrames(options, small, smallMode, frames: 3)
+    }
+  }
+
+  func testFramesArriveWholeOverBulkTransfers() throws {
+    var options = SimulatedCamera.Options()
+    options.bulk = true
+    try checkFrames(options, small, smallMode)
+    try checkFrames(options, jpeg, jpegMode)
+    // Payloads that end exactly at the end of a transfer, and ones
+    // smaller than a transfer.
+    options.bulkPayloadBytes = 16_384
+    try checkFrames(options, large, largeMode)
+    options.bulkPayloadBytes = 4096
+    try checkFrames(options, jpeg, jpegMode)
+    options.bulkPayloadBytes = 50_000
+    try checkFrames(options, large, largeMode)
+  }
+
+  func testFramesAreStampedWithTheTimeTheyArrived() throws {
+    let rig = try Rig()
+    try rig.start()
+    try rig.stream(small)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 8 }
+    let times = rig.client.taken.map(\.timestamp)
+    for (earlier, later) in zip(times, times.dropFirst()) {
+      // A thirtieth of a second apart, to within a transfer or two.
+      let gap = Int64(later) - Int64(earlier)
+      XCTAssertLessThan(abs(gap - 33_250_000), 3_000_000)
+    }
+    // On the monotonic clock, not the bus's.
+    XCTAssertGreaterThan(times[0], rig.clockOffset)
+    XCTAssertLessThanOrEqual(times.last!, rig.now)
+    rig.assertClean()
+  }
+
+  func testTheIntervalInEffectIsTheOneTheCameraAgreedTo() throws {
+    let rig = try Rig()
+    try rig.start()
+    var slow = small
+    slow.interval = 666_666
+    let reply = try rig.ask { .configure(slow, tag: $0) }
+    XCTAssertEqual(reply?.status, .done)
+    XCTAssertEqual(reply?.value, 666_666)
+    XCTAssertEqual(try rig.ask { .start(tag: $0) }?.status, .done)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 4 }
+    let times = rig.client.taken.map(\.timestamp)
+    XCTAssertGreaterThan(times[3] - times[1], 120_000_000)
+    rig.assertClean()
+  }
+
+  func testRequestsTheCameraCannotMeetAreRefused() throws {
+    let rig = try Rig()
+    try rig.start()
+    // Nothing configured.
+    XCTAssertEqual(try rig.ask { .start(tag: $0) }?.status, .invalid)
+    XCTAssertEqual(try rig.ask { .stop(tag: $0) }?.status, .invalid)
+    var odd = small
+    odd.width = 162
+    XCTAssertEqual(try rig.ask { .configure(odd, tag: $0) }?.status, .unsupported)
+    odd = small
+    odd.interval = 400_000
+    XCTAssertEqual(try rig.ask { .configure(odd, tag: $0) }?.status, .unsupported)
+    odd = small
+    odd.pixel = .nv12
+    XCTAssertEqual(try rig.ask { .configure(odd, tag: $0) }?.status, .unsupported)
+    XCTAssertEqual(rig.driver.cameraState(0)?.stream, .closed)
+    try rig.stream(small)
+    // Not while it runs.
+    XCTAssertEqual(try rig.ask { .configure(large, tag: $0) }?.status, .invalid)
+    XCTAssertEqual(try rig.ask { .start(tag: $0) }?.status, .invalid)
+    XCTAssertEqual(rig.driver.cameraState(0)?.stream, .running)
+    // A record that is no request is counted and passed over.
+    var record = CameraRequest.stop(tag: 9).record()
+    record.words[9] = 1
+    _ = rig.client.toDriver.push(record)
+    XCTAssertEqual(try rig.ask { .stop(tag: $0) }?.status, .done)
+    XCTAssertEqual(rig.driver.cameraState(0)?.counters.recordsRefused, 1)
+    rig.assertClean()
+  }
+
+  func testABufferTooSmallForTwoFramesIsRefused() throws {
+    let rig = try Rig(frameBytes: 160 * 120 * 2 * 3)
+    try rig.start()
+    XCTAssertEqual(try rig.ask { .configure(large, tag: $0) }?.status, .invalid)
+    XCTAssertEqual(rig.driver.cameraState(0)?.stream, .closed)
+    XCTAssertEqual(try rig.ask { .configure(small, tag: $0) }?.status, .done)
+    rig.assertClean()
+  }
+
+  func testStoppingAndStartingAgainBeginsANewRunOfFrames() throws {
+    for bulk in [false, true] {
+      var options = SimulatedCamera.Options()
+      options.bulk = bulk
+      let rig = try Rig(options)
+      try rig.start()
+      try rig.stream(small)
+      try rig.run(turns: 40_000) { rig.client.taken.count >= 3 }
+      XCTAssertEqual(try rig.ask { .stop(tag: $0) }?.status, .done)
+      XCTAssertEqual(rig.client.buffer.state, .stopped)
+      XCTAssertEqual(rig.driver.cameraState(0)?.stream, .stopped)
+      let before = rig.client.taken.count
+      try rig.run(turns: 600) { false }
+      XCTAssertEqual(rig.client.taken.count, before, "frames after a stop")
+      // Another format, without closing.
+      rig.client.taken = []
+      try rig.stream(jpeg)
+      try rig.run(turns: 40_000) { rig.client.taken.count >= 3 }
+      XCTAssertEqual(rig.client.taken.first?.number, 1)
+      for (index, frame) in rig.client.taken.enumerated() {
+        XCTAssertTrue(frame.bytes == SimulatedCamera.frame(index + 1, mode: jpegMode))
+      }
+      XCTAssertEqual(try rig.ask { .close(tag: $0) }?.status, .done)
+      XCTAssertEqual(rig.client.buffer.state, .closed)
+      XCTAssertNil(rig.driver.cameraState(0)?.format)
+      XCTAssertEqual(try rig.ask { .start(tag: $0) }?.status, .invalid)
+      rig.assertClean()
+    }
+  }
+
+  func testFramesThatGoWrongAreDroppedAndTheNextOnesStillArrive() throws {
+    for bulk in [false, true] {
+      var options = SimulatedCamera.Options()
+      options.bulk = bulk
+      let rig = try Rig(options)
+      rig.camera.faults = [
+        2: .missingPayload(3), 4: .errorBit, 6: .short, 8: .badHeader,
+      ]
+      try rig.start()
+      try rig.stream(large)
+      try rig.run(turns: 80_000) { rig.camera.framesSent >= 11 }
+      try rig.run(turns: 200) { false }
+      let sent = rig.camera.framesSent
+      // The frames the client has are, in order, the ones that came whole.
+      let good = (1...sent).filter { rig.camera.faults[$0] == nil }
+      XCTAssertGreaterThanOrEqual(rig.client.taken.count, good.count - 1)
+      for (frame, number) in zip(rig.client.taken, good) {
+        XCTAssertTrue(
+          frame.bytes == SimulatedCamera.frame(number, mode: largeMode), "frame \(number), bulk \(bulk)")
+      }
+      let counters = try XCTUnwrap(rig.driver.cameraState(0)).counters
+      XCTAssertEqual(counters.framesDropped, 4, "bulk \(bulk)")
+      XCTAssertGreaterThanOrEqual(counters.payloadErrors, 2)
+      XCTAssertEqual(counters.frames, UInt64(rig.client.taken.count))
+      rig.assertClean()
+    }
+  }
+
+  func testAFrameThatNeverSaysItEndsIsStillDelivered() throws {
+    let rig = try Rig()
+    rig.camera.faults = [1: .noEndOfFrame, 2: .noEndOfFrame, 3: .noEndOfFrame]
+    try rig.start()
+    // Uncompressed: whole when it has its bytes.
+    try rig.stream(small)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 5 }
+    for (index, frame) in rig.client.taken.enumerated() {
+      XCTAssertTrue(frame.bytes == SimulatedCamera.frame(index + 1, mode: smallMode))
+    }
+    XCTAssertEqual(try rig.ask { .stop(tag: $0) }?.status, .done)
+    // Compressed: whole when the next frame begins.
+    rig.client.taken = []
+    try rig.stream(jpeg)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 5 }
+    for (index, frame) in rig.client.taken.enumerated() {
+      XCTAssertTrue(frame.bytes == SimulatedCamera.frame(index + 1, mode: jpegMode))
+    }
+    XCTAssertEqual(rig.driver.cameraState(0)?.counters.framesDropped, 0)
+    rig.assertClean()
+  }
+
+  func testAClientThatFallsBehindLosesTheOldestFramesOnly() throws {
+    let rig = try Rig(frameBytes: 160 * 120 * 2 * 3)
+    try rig.start()
+    rig.takes = false
+    try rig.stream(small)
+    try rig.run(turns: 40_000) { rig.client.buffer.delivered >= 10 }
+    let delivered = rig.client.buffer.delivered
+    XCTAssertEqual(rig.frameSignals, Int(delivered))
+    // The buffer holds three: the newest two are whole, whatever the
+    // driver is writing now.
+    XCTAssertNil(rig.client.buffer.frame(delivered - 3))
+    XCTAssertNil(rig.client.buffer.frame(delivered + 1))
+    for number in [delivered - 1, delivered] {
+      let frame = try XCTUnwrap(rig.client.buffer.frame(number))
+      XCTAssertTrue(frame.bytes == SimulatedCamera.frame(Int(number), mode: smallMode))
+    }
+    XCTAssertEqual(rig.driver.cameraState(0)?.counters.framesDropped, 0)
+    rig.assertClean()
+  }
+
+  func testControlsAreSetWithinTheirRangeAndStep() throws {
+    let rig = try Rig()
+    try rig.start()
+    var reply = try rig.ask { .setControl(.brightness, -20, tag: $0) }
+    XCTAssertEqual(reply?.status, .done)
+    XCTAssertEqual(reply?.value, -20)
+    XCTAssertEqual(rig.camera.values[0x0202], -20)
+    // Beyond the range: its nearest end. Between steps: the step below.
+    reply = try rig.ask { .setControl(.brightness, 1000, tag: $0) }
+    XCTAssertEqual(reply?.value, 64)
+    XCTAssertEqual(rig.camera.values[0x0202], 64)
+    reply = try rig.ask { .setControl(.contrast, 43, tag: $0) }
+    XCTAssertEqual(reply?.value, 40)
+    XCTAssertEqual(rig.camera.values[0x0203], 40)
+    XCTAssertEqual(rig.driver.cameraState(0)?.controls[.contrast], 40)
+    // What the camera only reports, or does not have.
+    XCTAssertEqual(try rig.ask { .setControl(.privacyShutter, 1, tag: $0) }?.status, .unsupported)
+    XCTAssertEqual(try rig.ask { .setControl(.zoom, 1, tag: $0) }?.status, .unsupported)
+    rig.assertClean()
+  }
+
+  func testAControlTheCameraHoldsItselfIsRefusedUntilItLetsGo() throws {
+    let rig = try Rig()
+    try rig.start()
+    // Exposure is automatic: the time is the camera's.
+    var reply = try rig.ask { .setControl(.exposureTime, 300, tag: $0) }
+    XCTAssertEqual(reply?.status, .invalid)
+    XCTAssertEqual(reply?.value, 156)
+    XCTAssertEqual(try rig.ask { .setControl(.exposureAutomatic, 0, tag: $0) }?.status, .done)
+    XCTAssertEqual(rig.camera.values[0x0102], 1)
+    reply = try rig.ask { .setControl(.exposureTime, 300, tag: $0) }
+    XCTAssertEqual(reply?.status, .done)
+    XCTAssertEqual(rig.camera.values[0x0104], 300)
+    XCTAssertEqual(try rig.ask { .setControl(.exposureAutomatic, 7, tag: $0) }?.value, 1)
+    XCTAssertEqual(rig.camera.values[0x0102], 8)
+    XCTAssertEqual(try rig.ask { .setControl(.whiteBalanceTemperature, 5000, tag: $0) }?.status, .invalid)
+    XCTAssertEqual(try rig.ask { .setControl(.whiteBalanceAutomatic, 0, tag: $0) }?.status, .done)
+    XCTAssertEqual(try rig.ask { .setControl(.whiteBalanceTemperature, 5003, tag: $0) }?.value, 5000)
+    rig.assertClean()
+  }
+
+  func testTheCameraReportsItsShutterItsOwnChangesAndItsButton() throws {
+    let rig = try Rig()
+    try rig.start()
+    try rig.stream(small)
+    rig.camera.setPrivacy(true)
+    try rig.run { rig.client.events.contains(.control(.privacyShutter, 1)) }
+    XCTAssertEqual(rig.client.events, [.control(.privacyShutter, 1)])
+    XCTAssertEqual(rig.driver.cameraState(0)?.controls[.privacyShutter], 1)
+    rig.camera.drift(brightness: -7)
+    rig.camera.button(true)
+    rig.camera.button(false)
+    rig.camera.setPrivacy(false)
+    try rig.run { rig.client.events.count >= 5 }
+    XCTAssertEqual(
+      Set(rig.client.events.map { "\($0)" }),
+      Set(
+        [
+          CameraEvent.control(.privacyShutter, 1), .control(.brightness, -7), .button(true),
+          .button(false), .control(.privacyShutter, 0),
+        ].map { "\($0)" }))
+    // Frames went on all the while.
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 3 }
+    XCTAssertEqual(rig.driver.cameraState(0)?.counters.framesDropped, 0)
+    rig.assertClean()
+  }
+
+  func testSuspendStillsTheStreamAndResumeCarriesItOn() throws {
+    for bulk in [false, true] {
+      var options = SimulatedCamera.Options()
+      options.bulk = bulk
+      let rig = try Rig(options)
+      try rig.start()
+      try rig.stream(small)
+      try rig.run(turns: 40_000) { rig.client.taken.count >= 2 }
+      rig.collect(rig.driver.suspend())
+      XCTAssertEqual(rig.driver.state, .suspended)
+      try rig.run(turns: 100) { false }
+      let before = rig.client.taken.count
+      // Requests wait while suspended.
+      let tag = rig.client.tag()
+      rig.client.send(.setControl(.brightness, 5, tag: tag))
+      try rig.run(turns: 400) { false }
+      XCTAssertEqual(rig.client.taken.count, before)
+      XCTAssertNil(rig.client.replies[tag])
+      rig.collect(rig.driver.resume())
+      try rig.run { rig.client.replies[tag] != nil }
+      XCTAssertEqual(rig.client.replies[tag]?.status, .done)
+      try rig.run(turns: 40_000) { rig.client.taken.count >= before + 3 }
+      XCTAssertGreaterThanOrEqual(rig.client.taken.count, before + 3)
+      // Every frame delivered is a frame the camera sent, whole.
+      var number = 0
+      for frame in rig.client.taken {
+        var matched = false
+        while number < rig.camera.framesSent + 2, !matched {
+          number += 1
+          matched = frame.bytes == SimulatedCamera.frame(number, mode: smallMode)
+        }
+        XCTAssertTrue(matched, "bulk \(bulk)")
+      }
+      rig.assertClean()
+    }
+  }
+
+  func testUnpluggingStopsTheStreamAndTellsTheClient() throws {
+    let rig = try Rig()
+    try rig.start()
+    try rig.stream(small)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 1 }
+    let tag = rig.client.tag()
+    rig.client.send(.setControl(.brightness, 5, tag: tag))
+    rig.model.detach(port: 1)
+    try rig.run { rig.driver.state == .removed }
+    XCTAssertEqual(rig.driver.state, .removed)
+    XCTAssertEqual(rig.events.last, .removed)
+    XCTAssertTrue(rig.client.events.contains(.stopped(.deviceRemoved)))
+    XCTAssertEqual(rig.client.buffer.state, .closed)
+    // Whatever was asked is answered, one way or the other.
+    try rig.run(turns: 50) { false }
+    if let reply = rig.client.replies[tag] { XCTAssertNotEqual(reply.status, .unsupported) }
+    XCTAssertEqual(rig.driver.cameraState(0)?.stream, .closed)
+  }
+
+  func testACameraThatFallsSilentLeavesTheStreamRunningAndGoesOnWhenItSpeaks() throws {
+    let rig = try Rig()
+    try rig.start()
+    try rig.stream(small)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 2 }
+    rig.camera.silent = true
+    try rig.run(turns: 3000) { false }
+    let before = rig.client.taken.count
+    XCTAssertEqual(rig.driver.cameraState(0)?.stream, .running)
+    rig.camera.silent = false
+    try rig.run(turns: 40_000) { rig.client.taken.count >= before + 2 }
+    XCTAssertGreaterThanOrEqual(rig.client.taken.count, before + 2)
+    rig.assertClean()
+  }
+}
