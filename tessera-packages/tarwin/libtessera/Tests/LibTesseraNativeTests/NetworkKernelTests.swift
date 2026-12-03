@@ -329,6 +329,49 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
   }
 }
 
+// Tarwin.md section 21.5: a datagram sent with a transmit time leaves no
+// earlier than that instant (decisions LT-024, NET-047).
+@Test func aTimedDatagramLeavesNoEarlierThanItsTime() throws {
+  for isa in everyISA {
+    let kernel = NetworkKernel()
+    kernel.entitlements = client | server
+    var tessera = kernel.tessera(isa: isa)
+    let port = Handle(raw: kernel.object(kind: TarwinKind.port, rights: 15)!.handle)
+    let receiver = try tessera.endpointCreate(family: .ipv4, protocol: .udp)
+    try tessera.endpointBind(receiver, address: loopback(9110))
+    let sender = try tessera.endpointCreate(family: .ipv4, protocol: .udp)
+    try tessera.endpointBind(sender, address: loopback(9111))
+
+    let source = UnsafeMutablePointer<NetAddress>.allocate(capacity: 1)
+    let time = UnsafeMutablePointer<TransmitTime>.allocate(capacity: 1)
+    let list = UnsafeMutableBufferPointer<Buffer>.allocate(capacity: 2)
+    defer {
+      source.deallocate()
+      time.deallocate()
+      list.deallocate()
+    }
+    source.initialize(to: NetAddress())
+    let departure = kernel.clock + 40_000
+    time.initialize(to: TransmitTime(monotonicNanoseconds: departure))
+    let incoming = Pinned(48)
+    let outgoing = Pinned("paced")
+    list.initializeElement(at: 0, to: TransmitTime.buffer(time))
+    list.initializeElement(at: 1, to: outgoing.buffers[0])
+    transfer {
+      try tessera.endpointReceiveFrom(
+        receiver, buffers: incoming.buffers, source: source, port: port, key: 801)
+      try tessera.endpointSendTo(
+        sender, buffers: UnsafeBufferPointer(list), address: loopback(9110),
+        flags: [.transmitTime], port: port, key: 802)
+      let received = try #require(kernel.completion(801))
+      #expect(received.error == nil)
+      // The time is not payload, and the packet waited for it.
+      #expect(incoming.text(received.result0) == "paced")
+      #expect(kernel.clock >= departure)
+    }
+  }
+}
+
 @Test func aBatchOfDatagramsIsSentAndReceivedInOneEntryEach() throws {
   for isa in everyISA {
     let kernel = NetworkKernel()

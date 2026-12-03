@@ -88,6 +88,36 @@ public struct SendFlags: OptionSet, Sendable {
   public init(rawValue: UInt32) { self.rawValue = rawValue }
   public static let push = SendFlags(rawValue: 1 << 0)
   public static let more = SendFlags(rawValue: 1 << 1)
+  /// On a datagram send, the first buffer of the message is a
+  /// `TransmitTime` and is not sent: the packet leaves no earlier than that
+  /// instant (Tarwin.md section 21.5; decision LT-024).
+  public static let transmitTime = SendFlags(rawValue: 1 << 2)
+
+  /// Whether a message whose buffer list starts with `first` can be sent
+  /// with these flags. A timed message is one packet, so it cannot be
+  /// corked, and its first buffer is exactly a `TransmitTime`.
+  @inline(__always)
+  func admits(first: Buffer) -> Bool {
+    guard contains(.transmitTime) else { return true }
+    return !contains(.more) && first.length == UInt64(TransmitTime.byteCount)
+      && first.address != 0
+  }
+}
+
+/// The departure time of one datagram: eight bytes, little-endian
+/// nanoseconds on the Monotonic clock. Zero, or an instant already past,
+/// asks for nothing. The caller keeps the value in place until the send
+/// completes and names it with `buffer(_:)` as the message's first buffer,
+/// sending with `SendFlags.transmitTime`.
+public struct TransmitTime: Sendable {
+  private var wire: UInt64
+  public static let byteCount = 8
+  public init(monotonicNanoseconds: UInt64) { wire = monotonicNanoseconds.littleEndian }
+  public var monotonicNanoseconds: UInt64 { UInt64(littleEndian: wire) }
+  /// The buffer list entry that names a time held at `time`.
+  public static func buffer(_ time: UnsafePointer<TransmitTime>) -> Buffer {
+    Buffer(address: UInt64(UInt(bitPattern: time)), length: UInt64(byteCount))
+  }
 }
 
 public struct ReceiveFlags: OptionSet, Sendable {
@@ -147,6 +177,27 @@ public struct Datagram: Sendable {
   }
   public var flags: UInt32 { UInt32(truncatingIfNeeded: UInt64(littleEndian: countAndFlags) >> 32) }
   public var transferred: UInt64 { UInt64(littleEndian: done) }
+  /// The first entry of the message's buffer list, nil when it has none.
+  var firstBuffer: Buffer? {
+    guard bufferCount > 0,
+      let list = UnsafePointer<Buffer>(bitPattern: UInt(UInt64(littleEndian: buffers)))
+    else { return nil }
+    return list.pointee
+  }
+}
+
+extension SendFlags {
+  /// `admits(first:)` for every message of a batch. The flags of the call
+  /// apply to each message, so each one starts with its own time. Without
+  /// the flag no record is read.
+  @inline(__always)
+  func admits(each messages: UnsafeBufferPointer<Datagram>) -> Bool {
+    guard contains(.transmitTime) else { return true }
+    for message in messages {
+      guard let first = message.firstBuffer, admits(first: first) else { return false }
+    }
+    return true
+  }
 }
 
 extension LibTessera {
@@ -206,7 +257,9 @@ extension LibTessera {
     _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>, flags: SendFlags = SendFlags(rawValue: 0),
     port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !buffers.isEmpty, flags.admits(first: buffers[0]) else {
+      throw TesseraError(.invalidArgument)
+    }
     _ = try call(
       TarwinCall.endpointSend, endpoint.raw, address(buffers.baseAddress), UInt64(buffers.count),
       UInt64(flags.rawValue), port.raw, key)
@@ -227,7 +280,9 @@ extension LibTessera {
     _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>, address destination: NetAddress,
     flags: SendFlags = SendFlags(rawValue: 0), port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !buffers.isEmpty, flags.admits(first: buffers[0]) else {
+      throw TesseraError(.invalidArgument)
+    }
     var copy = destination
     var failure: TesseraError?
     withUnsafeBytes(of: &copy) { raw in
@@ -262,7 +317,9 @@ extension LibTessera {
     _ endpoint: Handle, messages: UnsafeMutableBufferPointer<Datagram>, flags: SendFlags = SendFlags(rawValue: 0),
     port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard !messages.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !messages.isEmpty, flags.admits(each: UnsafeBufferPointer(messages)) else {
+      throw TesseraError(.invalidArgument)
+    }
     _ = try call(
       TarwinCall.endpointSendMany, endpoint.raw, address(messages.baseAddress),
       UInt64(messages.count), UInt64(flags.rawValue), port.raw, key)
