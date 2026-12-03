@@ -1,0 +1,386 @@
+import TRFS
+import TarwinABI
+import TarwinCallKernel
+import TarwinIPC
+import TarwinIoCompletion
+import TarwinKernelCalls
+import TarwinObject
+import TarwinSyscall
+
+/// The Node, File and Watch calls on a file-system server's volume (Tarwin
+/// section 20.5). A handle of the file space names a server volume by the
+/// volume's number and its epoch; a call whose handle names no mounted TRFS
+/// volume is tried here. The operation runs under the server mount's lock,
+/// as one or a few A.5 requests the kernel waits for, and completes on the
+/// caller's port exactly as a call on a TRFS volume does. The capability is
+/// enforced by `ServerVolume` before the server is asked.
+extension KernelFileContext {
+  /// A change on a server volume: the watches of the directory get the
+  /// event. The wire names no parent of a node, so the recursive watches
+  /// of the volume are told to rescan instead of being walked to.
+  // Invariant: `files` is the pinned storage the initializer was promised.
+  private func serverChanged(
+    _ view: FileObjectView, directory: UInt64, event: UInt32, node: UInt64, cookie: UInt16 = 0,
+    name: UnsafeRawBufferPointer
+  ) {
+    let files = unsafe self.files
+    let bytes = unsafe UnsafeBufferPointer<UInt8>(
+      start: name.baseAddress?.assumingMemoryBound(to: UInt8.self), count: name.count)
+    unsafe files.pointee.post(
+      volume: view.volume, mount: view.mount, object: directory, event: event, node: node,
+      cookie: cookie, name: bytes, recursiveOnly: false, notify: { unsafe notify($0) })
+    guard unsafe files.pointee.recursiveCount != 0 else { return }
+    unsafe files.pointee.overflowRecursive(
+      volume: view.volume, mount: view.mount, notify: { unsafe notify($0) })
+  }
+
+  /// A Node call on a server volume; nil when the handle names none.
+  // Invariant: `words` holds the call's argument count, which the provider
+  // checked; the mount's buffers are this operation's while it holds it.
+  mutating func serverRun(
+    _ number: UInt64, _ words: UnsafeBufferPointer<UInt64>, _ base: FileOperand,
+    _ second: FileOperand?
+  ) -> FileAnswer? {
+    let view = base.view
+    var context = self
+    let machine = calls.machine
+    return machine.withServer(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
+      switch number {
+      case TarwinCall.nodeLookup:
+        guard let path = unsafe context.copyIn(words[1], words[2], mount.path) else {
+          return .failed(FileCode.invalidArgument)
+        }
+        switch unsafe mount.volume.lookup(base: base.node, path: path, rights: words[3]) {
+        case .failure(let error): return .failed(error)
+        case .success(let node):
+          return context.answer(
+            context.install(
+              kind: TarwinKind.node, volume: node.volume, mount: node.mount, object: node.object,
+              rights: node.rights))
+        }
+      case TarwinCall.nodeList: return unsafe context.serverList(&mount, words, base)
+      case TarwinCall.nodeCreate:
+        guard let name = unsafe context.copyIn(words[1], words[2], mount.name) else {
+          return .failed(FileCode.invalidArgument)
+        }
+        switch unsafe mount.volume.create(
+          directory: base.node, name: name, kind: words[3] == 1 ? .directory : .file,
+          rights: words[5], exclusive: words[4] & 1 != 0, openExisting: words[4] & 2 != 0)
+        {
+        case .failure(let error): return .failed(error)
+        case .success(let made):
+          if !made.existed {
+            unsafe context.serverChanged(
+              view, directory: view.object, event: TrfsWatchMask.created, node: made.node.object,
+              name: name)
+          }
+          return context.answer(
+            context.install(
+              kind: TarwinKind.node, volume: made.node.volume, mount: made.node.mount,
+              object: made.node.object, rights: made.node.rights))
+        }
+      case TarwinCall.nodeDelete:
+        guard let name = unsafe context.copyIn(words[1], words[2], mount.name) else {
+          return .failed(FileCode.invalidArgument)
+        }
+        switch unsafe mount.volume.delete(
+          directory: base.node, name: name, recursive: words[3] & 1 != 0)
+        {
+        case .failure(let error): return .failed(error)
+        case .success(let gone):
+          unsafe context.serverChanged(
+            view, directory: view.object, event: TrfsWatchMask.deleted, node: gone, name: name)
+          return FileAnswer()
+        }
+      case TarwinCall.nodeRename:
+        guard let second, let fromName = unsafe context.copyIn(words[1], words[2], mount.name),
+          let toName = unsafe context.copyIn(words[4], words[5], mount.other)
+        else { return .failed(FileCode.invalidArgument) }
+        let mode: TrfsRenameMode =
+          unsafe words[6] & 2 != 0 ? .exchange : words[6] & 1 != 0 ? .replace : .noReplace
+        switch unsafe mount.volume.rename(
+          fromDirectory: base.node, fromName: fromName, toDirectory: second.node, toName: toName,
+          mode: mode)
+        {
+        case .failure(let error): return .failed(error)
+        case .success(let moved):
+          let cookie = unsafe context.files.pointee.renameCookie()
+          unsafe context.serverChanged(
+            view, directory: view.object, event: TrfsWatchMask.renamed, node: moved,
+            cookie: cookie, name: fromName)
+          unsafe context.serverChanged(
+            view, directory: second.view.object, event: TrfsWatchMask.renamed, node: moved,
+            cookie: cookie, name: toName)
+          return FileAnswer()
+        }
+      case TarwinCall.nodeInfo: return unsafe context.serverInfo(&mount, words, base)
+      case TarwinCall.nodeDisplayPath:
+        guard
+          let count = unsafe machine.displayPath(
+            volume: view.volume, mount: view.mount, object: view.object, into: mount.path)
+        else { return .failed(FileCode.unsupported) }
+        guard unsafe UInt64(count) <= words[2] else { return .failed(FileCode.outOfRange) }
+        let bytes = unsafe UnsafeRawBufferPointer(rebasing: mount.path[0..<count])
+        guard unsafe context.calls.writeBytes(to: words[1], from: bytes) else {
+          return .failed(FileCode.invalidArgument)
+        }
+        return FileAnswer(result0: UInt64(count))
+      case TarwinCall.nodeSetAttributes:
+        // The wire's attributes are a node's type, size and name: there is
+        // no timestamp or attribute bit to set.
+        return .failed(FileCode.unsupported)
+      default:
+        switch unsafe mount.volume.openFile(node: base.node, mode: words[1]) {
+        case .failure(let error): return .failed(error)
+        case .success(let file):
+          if file.mode & TrfsOpenMode.truncate != 0 { context.modified(view) }
+          return context.answer(
+            context.install(
+              kind: TarwinKind.file, volume: file.volume, mount: file.mount, object: file.object,
+              rights: file.rights, mode: file.mode))
+        }
+      }
+    }
+  }
+
+  /// `DirEntry` records as `list` packs them for a TRFS volume. The cursor
+  /// is the position in the directory the server counts.
+  // Invariant: As `serverRun`. Every store is inside `limit`, checked first.
+  private mutating func serverList<Link>(
+    _ mount: inout KernelServerMount<Link>, _ words: UnsafeBufferPointer<UInt64>,
+    _ base: FileOperand
+  ) -> FileAnswer {
+    let out = unsafe mount.bounce
+    let limit = unsafe Int(min(words[3], UInt64(out.count)))
+    var used = 0
+    var next: UInt64 = 0
+    var refused = false
+    let walked = unsafe mount.volume.forEachEntry(directory: base.node, from: words[1]) {
+      found, name, resume in
+      let size = 32 + (name.count + 7) & ~7
+      guard used + size <= limit else {
+        refused = true
+        return false
+      }
+      let entry = unsafe UnsafeMutableRawBufferPointer(rebasing: out[used..<used + size])
+      unsafe entry.initializeMemory(as: UInt8.self, repeating: 0)
+      unsafe entry.storeBytes(of: UInt16(size), toByteOffset: 0, as: UInt16.self)
+      unsafe entry.storeBytes(of: wireKind(found.kind), toByteOffset: 2, as: UInt8.self)
+      unsafe entry.storeBytes(of: UInt16(name.count), toByteOffset: 4, as: UInt16.self)
+      unsafe entry.storeBytes(of: found.node, toByteOffset: 8, as: UInt64.self)
+      if found.kind == .file {
+        unsafe entry.storeBytes(of: found.size, toByteOffset: 16, as: UInt64.self)
+      }
+      unsafe UnsafeMutableRawBufferPointer(rebasing: entry[32...]).copyMemory(from: name)
+      used += size
+      next = resume
+      return true
+    }
+    switch walked {
+    case .failure(let error): return .failed(error)
+    case .success(let ended):
+      if refused, used == 0 { return .failed(FileCode.outOfRange) }
+      let bytes = unsafe UnsafeRawBufferPointer(rebasing: out[0..<used])
+      guard unsafe used == 0 || calls.writeBytes(to: words[2], from: bytes) else {
+        return .failed(FileCode.invalidArgument)
+      }
+      return FileAnswer(result0: UInt64(used), result1: ended ? 0 : next)
+    }
+  }
+
+  /// `NodeInfo` (LibTessera section 13.1), 128 bytes.
+  // Invariant: As `serverRun`; the bounce buffer is at least a page.
+  private mutating func serverInfo<Link>(
+    _ mount: inout KernelServerMount<Link>, _ words: UnsafeBufferPointer<UInt64>,
+    _ base: FileOperand
+  ) -> FileAnswer {
+    let found: ServerEntry
+    switch mount.volume.describe(base.node) {
+    case .failure(let error): return .failed(error)
+    case .success(let entry): found = entry
+    }
+    let record = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.bounce[0..<128])
+    unsafe record.initializeMemory(as: UInt8.self, repeating: 0)
+    let size = found.kind == .file ? found.size : 0
+    unsafe record.storeBytes(of: UInt32(wireKind(found.kind)), toByteOffset: 0, as: UInt32.self)
+    unsafe record.storeBytes(
+      of: base.view.object == mount.volume.root ? 1 : 0, toByteOffset: 4, as: UInt32.self)
+    unsafe record.storeBytes(of: size, toByteOffset: 8, as: UInt64.self)
+    unsafe record.storeBytes(of: base.view.object, toByteOffset: 16, as: UInt64.self)
+    unsafe record.storeBytes(of: base.view.volume, toByteOffset: 24, as: UInt64.self)
+    unsafe record.storeBytes(of: base.node.rights, toByteOffset: 64, as: UInt64.self)
+    // What a server keeps at rest is not the kernel's to state: no flag.
+    unsafe record.storeBytes(of: 4096, toByteOffset: 104, as: UInt32.self)
+    unsafe record.storeBytes(of: (size &+ 4095) & ~4095, toByteOffset: 112, as: UInt64.self)
+    let count = unsafe Int(min(words[2], 128))
+    let bytes = unsafe UnsafeRawBufferPointer(rebasing: record[0..<count])
+    guard unsafe count == 0 || calls.writeBytes(to: words[1], from: bytes) else {
+      return .failed(FileCode.invalidArgument)
+    }
+    return FileAnswer(result0: UInt64(count))
+  }
+
+  /// Arm a watch on a node of a server volume; nil when the handle names
+  /// none.
+  // Invariant: `files` is the pinned storage the initializer was promised;
+  // the queue is the caller's until the armed watch owns it.
+  func serverWatch(
+    _ base: FileOperand, mask: UInt32, queue: Int, storage: UnsafeMutableBufferPointer<UInt8>
+  ) -> TrfsNamespaceError?? {
+    let files = unsafe self.files
+    let view = base.view
+    return calls.machine.withServer(volume: view.volume, mount: view.mount) {
+      mount -> TrfsNamespaceError? in
+      switch unsafe mount.volume.watch(node: base.node, mask: mask, storage: storage) {
+      case .failure(let error): return error
+      case .success(let made):
+        unsafe files.pointee.armWatch(queue, made)
+        return nil
+      }
+    }
+  }
+
+  /// The root Node of a server mount, for `mintRoot`.
+  func serverRoot(volume: UInt64, mount: UInt64, rights: UInt64) -> TrfsNodeCapability?? {
+    calls.machine.withServer(volume: volume, mount: mount) { $0.volume.rootNode(rights: rights) }
+  }
+
+  /// Move `length` bytes between a file of a server volume and one source
+  /// or sink through the mount's bounce buffer; as `transfer` on a TRFS
+  /// volume.
+  // Invariant: The bounce buffer is this operation's while it holds the
+  // mount.
+  func serverTransfer<Link>(
+    _ mount: inout KernelServerMount<Link>, _ file: TrfsFileCapability, offset: UInt64,
+    length: UInt64, write: Bool, done: inout UInt64,
+    move: (UInt64, UnsafeMutableRawBufferPointer) -> Bool
+  ) -> UInt32? {
+    var at: UInt64 = 0
+    let most = unsafe min(mount.bounce.count, mount.volume.transferBytes)
+    while at < length {
+      let size = Int(min(length - at, UInt64(most)))
+      let piece = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.bounce[0..<size])
+      // An append lands at the end of the file as it is now: the mount is
+      // held for the whole operation, so the pieces stay contiguous.
+      let position = offset == .max ? UInt64.max : offset &+ done
+      if write {
+        guard unsafe move(at, piece) else { return FileCode.invalidArgument }
+        switch unsafe mount.volume.writeFile(
+          file: file, offset: position, bytes: UnsafeRawBufferPointer(piece))
+        {
+        case .failure(let error): return FileCode.of(error)
+        case .success(let count):
+          done += UInt64(count)
+          guard count == size else { return nil }
+        }
+      } else {
+        switch unsafe mount.volume.readFile(file: file, offset: position, into: piece) {
+        case .failure(let error): return FileCode.of(error)
+        case .success(let count):
+          let read = unsafe UnsafeMutableRawBufferPointer(rebasing: piece[0..<count])
+          guard unsafe count == 0 || move(at, read) else { return FileCode.invalidArgument }
+          done += UInt64(count)
+          guard count == size else { return nil }
+        }
+      }
+      at += UInt64(size)
+    }
+    return nil
+  }
+
+  /// `File.read`/`File.write` with a list of user buffers on a server
+  /// volume; nil when the handle names none.
+  // Invariant: The caller's list is read entry by entry inside the user
+  // range, as `io` does.
+  mutating func serverIo(
+    _ found: FileOperand, offset: UInt64, buffers: UInt64, bufferCount: UInt32, write: Bool
+  ) -> FileAnswer? {
+    let view = found.view
+    var context = self
+    let range = calls.userRange
+    return calls.machine.withServer(volume: view.volume, mount: view.mount) {
+      mount -> FileAnswer in
+      var done: UInt64 = 0
+      var failure: UInt32? = nil
+      var index: UInt64 = 0
+      while index < UInt64(bufferCount), failure == nil {
+        var pair: (UInt64, UInt64) = (0, 0)
+        let copied = withUnsafeMutableBytes(of: &pair) {
+          unsafe context.calls.readBytes(from: buffers + index * 16, into: $0)
+        }
+        guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound) else {
+          failure = FileCode.invalidArgument
+          break
+        }
+        let before = done
+        failure = unsafe context.serverTransfer(
+          &mount, found.file, offset: offset, length: pair.1, write: write, done: &done
+        ) { at, piece in
+          if write { return unsafe context.calls.readBytes(from: pair.0 + at, into: piece) }
+          return unsafe context.calls.writeBytes(
+            to: pair.0 + at, from: UnsafeRawBufferPointer(piece))
+        }
+        if done - before != pair.1 { break }
+        index += 1
+      }
+      if write, done != 0 { context.modified(view) }
+      if done == 0, let failure { return .failed(failure) }
+      return FileAnswer(result0: done)
+    }
+  }
+
+  /// `File.read`/`File.write` against a memory object on a server volume.
+  // Invariant: `header` is referenced by the caller's grant for the call.
+  func serverIoMemory(
+    _ found: FileOperand, offset: UInt64, header: UnsafePointer<ObjectHeader>,
+    memoryOffset: UInt64, length: UInt64, write: Bool
+  ) -> FileAnswer? {
+    let view = found.view
+    let context = self
+    let machine = calls.machine
+    return machine.withServer(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
+      var done: UInt64 = 0
+      let failure = unsafe context.serverTransfer(
+        &mount, found.file, offset: offset, length: length, write: write, done: &done
+      ) { at, piece in
+        unsafe machine.copyMemory(header, offset: memoryOffset + at, bytes: piece, store: !write)
+      }
+      if write, done != 0 { context.modified(view) }
+      if done == 0, let failure {
+        return .failed(failure == FileCode.invalidArgument ? FileCode.outOfRange : failure)
+      }
+      return FileAnswer(result0: done)
+    }
+  }
+
+  /// `File.sync` and `File.resize` on a server volume. The wire has no
+  /// preallocation and no clone: those answer unsupported.
+  // Invariant: As `serverRun`.
+  func serverControl(
+    _ number: UInt64, _ words: UnsafeBufferPointer<UInt64>, _ found: FileOperand
+  ) -> FileAnswer? {
+    let view = found.view
+    let context = self
+    return calls.machine.withServer(volume: view.volume, mount: view.mount) {
+      mount -> FileAnswer in
+      switch number {
+      case TarwinCall.fileSync:
+        return mount.volume.syncFile(file: found.file).map { .failed($0) } ?? FileAnswer()
+      case TarwinCall.fileResize:
+        if let error = unsafe mount.volume.resizeFile(file: found.file, size: words[1]) {
+          return .failed(error)
+        }
+        context.modified(view)
+        return FileAnswer()
+      default: return .failed(FileCode.unsupported)
+      }
+    }
+  }
+
+  func serverFileInfo(_ found: FileOperand) -> Result<TrfsFileInfo, TrfsNamespaceError>? {
+    let view = found.view
+    return calls.machine.withServer(volume: view.volume, mount: view.mount) {
+      $0.volume.fileInfo(file: found.file)
+    }
+  }
+}

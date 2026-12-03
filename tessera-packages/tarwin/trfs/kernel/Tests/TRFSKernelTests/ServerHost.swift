@@ -1,0 +1,244 @@
+import TRFS
+import TRFSKernel
+import TarwinDevice
+import TarwinFsWire
+import TarwinIPC
+import XCTest
+
+/// A file-system server that keeps its volume in memory and answers the
+/// A.5 requests of a writable volume. It reaches the kernel's stages only
+/// through shares the kernel granted and has not revoked.
+final class MemoryServer {
+  static let volume: UInt64 = 21
+  static let epoch: UInt64 = 5
+
+  struct Node {
+    var type: FsNodeType
+    var name: [UInt8]
+    var bytes: [UInt8] = []
+    var children: [[UInt8]: UInt64] = [:]
+  }
+  var nodes: [UInt64: Node] = [1: Node(type: .directory, name: [])]
+  var next: UInt64 = 2
+  var requests: RingEndpoint
+  var replies: RingEndpoint
+  /// Every request the server was sent: what it could learn.
+  var seen: [FsRecord] = []
+  var gone = false
+  var readOnly = false
+  var syncs = 0
+
+  init(requests: consuming RingEndpoint, replies: consuming RingEndpoint) {
+    self.requests = requests
+    self.replies = replies
+  }
+
+  @discardableResult func add(
+    _ parent: UInt64, _ name: String, _ type: FsNodeType = .file, bytes: String = ""
+  ) -> UInt64 {
+    let id = next
+    next += 1
+    nodes[id] = Node(type: type, name: Array(name.utf8), bytes: Array(bytes.utf8))
+    nodes[parent]!.children[Array(name.utf8)] = id
+    return id
+  }
+  func node(_ path: String) -> UInt64? {
+    var at: UInt64 = 1
+    for part in path.split(separator: "/") {
+      guard let found = nodes[at]?.children[Array(part.utf8)] else { return nil }
+      at = found
+    }
+    return at
+  }
+  func text(_ path: String) -> String? {
+    node(path).flatMap { nodes[$0] }.map { String(decoding: $0.bytes, as: UTF8.self) }
+  }
+
+  private func le(_ value: UInt64) -> [UInt8] {
+    (0..<8).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+  }
+  private func entry(_ id: UInt64) -> [UInt8] {
+    let node = nodes[id]!
+    return FsEntry(
+      id: id, size: UInt64(node.bytes.count), type: node.type,
+      name: node.name.isEmpty ? Array("root".utf8) : node.name)!.bytes()
+  }
+
+  /// Answer one request. `input` is the request's input bytes.
+  func handle(_ r: FsRecord, input: [UInt8]) -> (FsStatus, [UInt8], UInt32?) {
+    guard let node = nodes[r.node] else { return (.notFound, [], nil) }
+    let changes: [TarwinFsWire.FsOp] = [.write, .create, .remove, .rename, .setAttributes]
+    if readOnly, changes.contains(r.op) { return (.readOnly, [], nil) }
+    switch r.op {
+    case .lookup:
+      guard node.type == .directory else { return (.notDirectory, [], nil) }
+      guard let child = node.children[input] else { return (.notFound, [], nil) }
+      return (.ok, le(child), nil)
+    case .getAttributes: return (.ok, entry(r.node), nil)
+    case .readLink:
+      guard node.type == .symlink else { return (.invalid, [], nil) }
+      return (.ok, node.bytes, nil)
+    case .readDirectory:
+      guard node.type == .directory else { return (.notDirectory, [], nil) }
+      let names = node.children.keys.sorted { $0.lexicographicallyPrecedes($1) }
+      guard r.offset < UInt64(names.count) else { return (.ok, [], nil) }
+      return (.ok, entry(node.children[names[Int(r.offset)]]!), nil)
+    case .read:
+      guard node.type == .file else { return (.invalid, [], nil) }
+      guard r.offset < UInt64(node.bytes.count) else { return (.ok, [], nil) }
+      let end = min(node.bytes.count, Int(r.offset) + Int(r.outputBytes))
+      return (.ok, Array(node.bytes[Int(r.offset)..<end]), nil)
+    case .write:
+      guard node.type == .file else { return (.invalid, [], nil) }
+      let at = r.offset == .max ? node.bytes.count : Int(r.offset)
+      var bytes = node.bytes
+      if bytes.count < at + input.count {
+        bytes += [UInt8](repeating: 0, count: at + input.count - bytes.count)
+      }
+      bytes.replaceSubrange(at..<at + input.count, with: input)
+      nodes[r.node]!.bytes = bytes
+      return (.ok, [], UInt32(input.count))
+    case .create:
+      guard node.type == .directory else { return (.notDirectory, [], nil) }
+      guard node.children[input] == nil else { return (.exists, [], nil) }
+      let id = next
+      next += 1
+      nodes[id] = Node(type: r.offset == 2 ? .directory : .file, name: input)
+      nodes[r.node]!.children[input] = id
+      return (.ok, le(id), nil)
+    case .remove:
+      guard let child = node.children[input] else { return (.notFound, [], nil) }
+      guard nodes[child]!.children.isEmpty else { return (.notEmpty, [], nil) }
+      nodes[r.node]!.children[input] = nil
+      nodes[child] = nil
+      return (.ok, [], nil)
+    case .rename:
+      guard let split = input.firstIndex(of: 0), nodes[r.other]?.type == .directory else {
+        return (.invalid, [], nil)
+      }
+      let old = Array(input[..<split]), new = Array(input[(split + 1)...])
+      guard let child = node.children[old] else { return (.notFound, [], nil) }
+      if let displaced = nodes[r.other]!.children[new] { nodes[displaced] = nil }
+      nodes[r.node]!.children[old] = nil
+      nodes[r.other]!.children[new] = child
+      nodes[child]!.name = new
+      return (.ok, [], nil)
+    case .setAttributes:
+      guard node.type == .file else { return (.invalid, [], nil) }
+      var bytes = node.bytes
+      if UInt64(bytes.count) > r.offset {
+        bytes.removeLast(bytes.count - Int(r.offset))
+      } else {
+        bytes += [UInt8](repeating: 0, count: Int(r.offset) - bytes.count)
+      }
+      nodes[r.node]!.bytes = bytes
+      return (.ok, [], nil)
+    case .flush, .sync:
+      syncs += 1
+      return (.ok, [], nil)
+    default: return (.unsupported, [], nil)
+    }
+  }
+}
+
+/// The kernel's reach to the server: the server runs when the kernel
+/// waits for it.
+struct MemoryServerLink: FsServerLink {
+  final class State {
+    var granted: [UInt64: FsShare] = [:]
+    var refused = 0
+    var events: [FsEvent] = []
+  }
+  let server: MemoryServer
+  let input: UnsafeMutableRawBufferPointer, output: UnsafeMutableRawBufferPointer
+  let state = State()
+
+  func grant(_ share: FsShare) -> Bool {
+    guard !server.gone else { return false }
+    state.granted[share.id] = share
+    return true
+  }
+  func revoke(input: UInt64, output: UInt64) -> Bool {
+    state.granted[input] = nil
+    state.granted[output] = nil
+    return true
+  }
+  func notify() {}
+  func wait() -> Bool {
+    guard !server.gone else { return false }
+    var wire = RingRecord()
+    guard case .transferred = server.requests.pop(into: &wire), let r = FsRecord(record: wire)
+    else { return true }
+    server.seen.append(r)
+    var sent: [UInt8] = []
+    if r.input != 0 {
+      guard let share = state.granted[r.input], !share.writable, share.length == r.inputBytes
+      else {
+        state.refused += 1
+        return false
+      }
+      sent = Array(UnsafeRawBufferPointer(rebasing: input[0..<Int(r.inputBytes)]))
+    }
+    var (status, bytes, count) = server.handle(r, input: sent)
+    if !bytes.isEmpty {
+      if let share = state.granted[r.output], share.writable, bytes.count <= Int(share.length) {
+        for (index, byte) in bytes.enumerated() { output[index] = byte }
+      } else {
+        state.refused += 1
+        status = .invalid
+        bytes = []
+      }
+    }
+    let reply = FsReply(
+      epoch: MemoryServer.epoch, id: r.id, status: status,
+      produced: status == .ok ? count ?? UInt32(bytes.count) : 0)!
+    guard case .transferred = server.replies.push(reply.record()) else { return false }
+    return true
+  }
+  func observe(_ event: FsEvent) { state.events.append(event) }
+}
+
+extension CallHost {
+  /// Mount a file-system server's volume beside the TRFS volume.
+  @discardableResult func serve(stage: Int = 8192, bounce: Int = 8192) -> MemoryServer {
+    func bytes(_ count: Int, _ alignment: Int = 8) -> UnsafeMutableRawBufferPointer {
+      let made = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: alignment)
+      made.initializeMemory(as: UInt8.self, repeating: 0)
+      keep(made.baseAddress!)
+      return made
+    }
+    let ring = IoRingMapping(initializing: bytes(12288, 4096), count: 64, stride: 64)!
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 80)
+    slots.initialize(repeating: FsPendingSlot())
+    keep(UnsafeMutableRawPointer(slots.baseAddress!))
+    let session = FsRingSession(
+      volume: MemoryServer.volume, epoch: MemoryServer.epoch, slots: slots,
+      requests: ring.endpoint(completion: false, producer: true)!,
+      replies: ring.endpoint(completion: true, producer: false)!)!
+    let server = MemoryServer(
+      requests: ring.endpoint(completion: false, producer: false)!,
+      replies: ring.endpoint(completion: true, producer: true)!)
+    let input = bytes(stage), output = bytes(stage)
+    let link = MemoryServerLink(server: server, input: input, output: output)
+    let volume = ServerVolume(
+      session: session, root: 1, link: link,
+      input: FsStage(id: 1, backing: 40, offset: 0, bytes: input)!,
+      output: FsStage(id: 2, backing: 41, offset: 0, bytes: output)!,
+      walk: TrfsWalkStorage(bytes: bytes(TrfsWalkStorage.byteCount))!)!
+    served = KernelServerMount(
+      volume: volume,
+      scratch: bytes(KernelServerMount<MemoryServerLink>.scratchBytes(bounce: bounce)))!
+    link.state.events = []
+    links = link.state
+    return server
+  }
+}
+
+extension Caller {
+  /// The root Node of the server's mount, as the Namespace service gets it.
+  mutating func serverRoot(rights: UInt64 = KernelFileSpace.nodeMaximumRights) -> UInt64 {
+    namespace.context.mintRoot(
+      resource: resource, volume: MemoryServer.volume, mount: MemoryServer.epoch, rights: rights
+    ).first
+  }
+}

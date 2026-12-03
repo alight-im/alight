@@ -1,0 +1,361 @@
+import TarwinFsWire
+
+/// What a directory entry of a server volume is, for a caller that lists it.
+public struct ServerEntry {
+  public let node: UInt64, size: UInt64
+  public let kind: TrfsNodeKind
+}
+
+/// `Node` and `File` capabilities on a file-system server's volume (Tarwin
+/// section 20.5: "the same capability semantics"). Every rule here is the
+/// rule `TrfsNamespace` applies to a TRFS volume, decided by the kernel
+/// from the handle's rights before the server is asked anything: the
+/// server never sees rights, handles or paths, and cannot widen what a
+/// handle allows. The volume's number is the capability's volume and its
+/// epoch the capability's mount, so a handle of an earlier mount of the
+/// same volume is stale.
+extension ServerVolume {
+  private func kind(_ type: FsNodeType) -> TrfsNodeKind {
+    switch type {
+    case .file: return .file
+    case .directory: return .directory
+    case .symlink: return .symlink
+    }
+  }
+
+  private func error(_ error: ServerVolumeError, recursive: Bool = false) -> TrfsNamespaceError {
+    switch error {
+    case .unmounted: return .staleMount
+    case .damaged: return .damaged
+    case .invalid: return .invalidArgument
+    case .status(let status):
+      switch status {
+      case .ok: return .damaged
+      case .notFound: return .notFound
+      case .denied, .readOnly: return .accessDenied
+      case .invalid: return .invalidArgument
+      case .io: return .operationFailed
+      case .noSpace: return .noSpace
+      case .unsupported: return .unsupported
+      case .busy: return .busy
+      case .exists: return .alreadyExists
+      case .notDirectory: return .notDirectory
+      // The wire removes one name; it has no removal of a subtree.
+      case .notEmpty: return recursive ? .unsupported : .notEmpty
+      }
+    }
+  }
+
+  private func walked(_ result: MountedLookupResult) -> Result<MountedNode, TrfsNamespaceError> {
+    switch result {
+    case .found(let node): return .success(node)
+    case .notFound: return .failure(.notFound)
+    case .notDirectory: return .failure(.notDirectory)
+    case .invalid: return .failure(.invalidPath)
+    case .escape, .loop: return .failure(.accessDenied)
+    case .damaged: return .failure(.damaged)
+    case .failed(let status): return .failure(error(.status(status)))
+    case .unmounted: return .failure(.staleMount)
+    }
+  }
+
+  /// The root `Node` of the mount.
+  public func rootNode(rights: UInt64) -> TrfsNodeCapability? {
+    guard !lost, rules.valid(rights: rights) else { return nil }
+    return TrfsNodeCapability(volume: volume, mount: epoch, object: root, rights: rights)
+  }
+
+  /// Resolve a relative path beneath `base` (`TrfsNamespace.lookupBytes`).
+  public mutating func lookup(
+    base: TrfsNodeCapability, path: UnsafeRawBufferPointer, rights requested: UInt64,
+    followLinks: Bool = true
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    if let error = rules.valid(node: base) { return .failure(error) }
+    guard let rights = rules.effectiveRights(requested, base: base.rights) else {
+      return .failure(.accessDenied)
+    }
+    guard let facts = rules.pathFactsBytes(path) else { return .failure(.invalidPath) }
+    let traverse = base.rights & TrfsRights.traverse != 0
+    if facts.components > 1, !traverse { return .failure(.accessDenied) }
+    // Without Traverse a name is taken as it is: what a link at the end
+    // would lead to is not this handle's to reach.
+    switch walked(lookup(from: base.object, relative: path, followLinks: followLinks && traverse)) {
+    case .failure(let error): return .failure(error)
+    case .success(let found):
+      if followLinks, !traverse, found.type == .symlink { return .failure(.accessDenied) }
+      return .success(
+        TrfsNodeCapability(volume: volume, mount: epoch, object: found.node, rights: rights))
+    }
+  }
+
+  /// What a node is and how long, with nothing but a handle on it needed.
+  public mutating func describe(_ node: TrfsNodeCapability)
+    -> Result<ServerEntry, TrfsNamespaceError>
+  {
+    if let error = rules.valid(node: node) { return .failure(error) }
+    switch attributes(of: node.object) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let found):
+      return .success(ServerEntry(node: found.node, size: found.size, kind: kind(found.type)))
+    }
+  }
+
+  /// List a directory from the position `cursor` (0 at first). `visit`
+  /// borrows each name for its call and returns false to stop before that
+  /// entry; the position to continue from is then the entry's. Answers
+  /// whether the directory ended.
+  public mutating func forEachEntry(
+    directory: TrfsNodeCapability, from cursor: UInt64,
+    _ visit: (ServerEntry, UnsafeRawBufferPointer, UInt64) -> Bool
+  ) -> Result<Bool, TrfsNamespaceError> {
+    if let error = rules.valid(node: directory) { return .failure(error) }
+    guard directory.rights & TrfsRights.enumerate != 0 else { return .failure(.accessDenied) }
+    var index = cursor
+    while true {
+      switch entry(of: directory.object, at: index) {
+      case .failure(let failure): return .failure(error(failure))
+      case .success(nil): return .success(true)
+      case .success(let entry?):
+        guard index < .max else { return .failure(.damaged) }
+        let found = ServerEntry(node: entry.id, size: entry.size, kind: kind(entry.type))
+        let more = entry.withNameBytes { visit(found, UnsafeRawBufferPointer($0), index + 1) }
+        guard more else { return .success(false) }
+        index += 1
+      }
+    }
+  }
+
+  /// What the name `name` of a directory leads to, nil when nothing.
+  private mutating func child(_ directory: UInt64, _ name: UnsafeRawBufferPointer)
+    -> Result<MountedNode?, TrfsNamespaceError>
+  {
+    switch lookup(from: directory, relative: name, followLinks: false) {
+    case .found(let node): return .success(node)
+    case .notFound: return .success(nil)
+    case let other:
+      if case .failure(let error) = walked(other) { return .failure(error) }
+      return .failure(.damaged)
+    }
+  }
+
+  /// Create a file or a directory (`TrfsNamespace.create`). `existed`
+  /// reports that the name was there and its file was opened.
+  public mutating func create(
+    directory: TrfsNodeCapability, name: UnsafeRawBufferPointer, kind: TrfsNodeKind,
+    rights requested: UInt64, exclusive: Bool = false, openExisting: Bool = false
+  ) -> Result<(node: TrfsNodeCapability, existed: Bool), TrfsNamespaceError> {
+    if let error = rules.valid(node: directory) { return .failure(error) }
+    guard kind == .file || kind == .directory, rules.componentBytes(name),
+      let rights = rules.effectiveRights(requested, base: directory.rights)
+    else { return .failure(.invalidArgument) }
+    guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
+    switch child(directory.object, name) {
+    case .failure(let error): return .failure(error)
+    case .success(let found?):
+      guard found.type == .file, openExisting, !exclusive else { return .failure(.alreadyExists) }
+      guard rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+      return .success(
+        (TrfsNodeCapability(volume: volume, mount: epoch, object: found.node, rights: rights), true))
+    case .success(nil): break
+    }
+    switch create(in: directory.object, name: name, directory: kind == .directory) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let made):
+      return .success(
+        (TrfsNodeCapability(volume: volume, mount: epoch, object: made, rights: rights), false))
+    }
+  }
+
+  /// Remove a name (`TrfsNamespace.delete`); answers the node it led to.
+  /// The wire removes one name, so a directory that holds names is not
+  /// removed: `.notEmpty`, or `.unsupported` when a subtree was asked for.
+  public mutating func delete(
+    directory: TrfsNodeCapability, name: UnsafeRawBufferPointer, recursive: Bool = false
+  ) -> Result<UInt64, TrfsNamespaceError> {
+    if let error = rules.valid(node: directory) { return .failure(error) }
+    guard rules.componentBytes(name) else { return .failure(.invalidPath) }
+    guard directory.rights & TrfsRights.delete != 0 else { return .failure(.accessDenied) }
+    let gone: MountedNode
+    switch child(directory.object, name) {
+    case .failure(let error): return .failure(error)
+    case .success(nil): return .failure(.notFound)
+    case .success(let found?): gone = found
+    }
+    guard gone.node != root else { return .failure(.protectedNode) }
+    if gone.type == .directory, recursive, directory.rights & TrfsRights.traverse == 0 {
+      return .failure(.accessDenied)
+    }
+    if let failure = remove(from: directory.object, name: name) {
+      return .failure(error(failure, recursive: recursive))
+    }
+    return .success(gone.node)
+  }
+
+  /// Rename inside the volume (`TrfsNamespace.rename`); answers the node
+  /// that moved. The wire has no exchange of two names.
+  public mutating func rename(
+    fromDirectory: TrfsNodeCapability, fromName: UnsafeRawBufferPointer,
+    toDirectory: TrfsNodeCapability, toName: UnsafeRawBufferPointer, mode: TrfsRenameMode
+  ) -> Result<UInt64, TrfsNamespaceError> {
+    if let error = rules.valid(node: fromDirectory) { return .failure(error) }
+    if let error = rules.valid(node: toDirectory) { return .failure(error) }
+    guard rules.componentBytes(fromName), rules.componentBytes(toName) else {
+      return .failure(.invalidPath)
+    }
+    guard fromDirectory.rights & TrfsRights.delete != 0,
+      toDirectory.rights & TrfsRights.create != 0
+    else { return .failure(.accessDenied) }
+    let source: MountedNode
+    switch child(fromDirectory.object, fromName) {
+    case .failure(let error): return .failure(error)
+    case .success(nil): return .failure(.notFound)
+    case .success(let found?): source = found
+    }
+    guard source.node != root else { return .failure(.protectedNode) }
+    var same = fromDirectory.object == toDirectory.object && fromName.count == toName.count
+    if same {
+      for index in 0..<fromName.count where fromName[index] != toName[index] { same = false }
+    }
+    if same { return mode == .noReplace ? .failure(.alreadyExists) : .success(source.node) }
+    switch child(toDirectory.object, toName) {
+    case .failure(let error): return .failure(error)
+    case .success(nil):
+      if mode == .exchange { return .failure(.notFound) }
+    case .success(let displaced?):
+      guard displaced.node != root else { return .failure(.protectedNode) }
+      if mode == .noReplace { return .failure(.alreadyExists) }
+      if toDirectory.rights & TrfsRights.delete == 0 { return .failure(.accessDenied) }
+      if displaced.type == .directory || source.type == .directory || mode == .exchange {
+        return .failure(.unsupported)
+      }
+    }
+    if let failure = rename(
+      from: fromDirectory.object, name: fromName, to: toDirectory.object, newName: toName)
+    {
+      return .failure(error(failure))
+    }
+    return .success(source.node)
+  }
+
+  /// Open a file `Node` into a `File` (`TrfsNamespace.openFile`).
+  public mutating func openFile(node: TrfsNodeCapability, mode: UInt64)
+    -> Result<TrfsFileCapability, TrfsNamespaceError>
+  {
+    if let error = rules.valid(node: node) { return .failure(error) }
+    let changing = TrfsOpenMode.write | TrfsOpenMode.append | TrfsOpenMode.truncate
+    guard mode & ~TrfsOpenMode.mask == 0, mode & (TrfsOpenMode.read | changing) != 0 else {
+      return .failure(.invalidArgument)
+    }
+    if mode & TrfsOpenMode.read != 0, node.rights & TrfsRights.read == 0 {
+      return .failure(.accessDenied)
+    }
+    if mode & changing != 0, node.rights & TrfsRights.write == 0 { return .failure(.accessDenied) }
+    switch attributes(of: node.object) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let found):
+      switch found.type {
+      case .file: break
+      case .directory: return .failure(.isDirectory)
+      case .symlink: return .failure(.notFound)
+      }
+    }
+    if mode & TrfsOpenMode.truncate != 0, let failure = resize(node.object, to: 0) {
+      return .failure(error(failure))
+    }
+    // A server volume's file data has no pager: its File carries no Map.
+    var rights = TrfsRights.duplicate | TrfsRights.transfer | TrfsRights.wait | TrfsRights.inspect
+    if mode & TrfsOpenMode.read != 0 { rights |= TrfsRights.read }
+    if mode & changing != 0 { rights |= TrfsRights.write }
+    return .success(
+      TrfsFileCapability(
+        volume: volume, mount: epoch, object: node.object, rights: rights, mode: mode))
+  }
+
+  public mutating func readFile(
+    file: TrfsFileCapability, offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = rules.valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+    guard offset != .max else { return .failure(.invalidArgument) }
+    switch read(file.object, at: offset, into: bytes) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let count): return .success(count)
+    }
+  }
+
+  /// Write at `offset`, `UInt64.max` for the end of the file. A file opened
+  /// for appending is written nowhere else.
+  public mutating func writeFile(
+    file: TrfsFileCapability, offset: UInt64, bytes: UnsafeRawBufferPointer
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = rules.valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
+    if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
+    // An append is one request so that it lands in one piece.
+    guard offset != .max || bytes.count <= transferBytes else { return .failure(.outOfRange) }
+    switch write(file.object, at: offset, from: bytes) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let count):
+      if file.mode & TrfsOpenMode.sync != 0, let failure = sync(file.object) {
+        return .failure(error(failure))
+      }
+      return .success(count)
+    }
+  }
+
+  public mutating func resizeFile(file: TrfsFileCapability, size: UInt64) -> TrfsNamespaceError? {
+    if let error = rules.valid(file: file) { return error }
+    guard file.rights & TrfsRights.write != 0 else { return .accessDenied }
+    return resize(file.object, to: size).map { error($0) }
+  }
+
+  public mutating func syncFile(file: TrfsFileCapability) -> TrfsNamespaceError? {
+    if let error = rules.valid(file: file) { return error }
+    return sync(file.object).map { error($0) }
+  }
+
+  public mutating func fileInfo(file: TrfsFileCapability)
+    -> Result<TrfsFileInfo, TrfsNamespaceError>
+  {
+    if let error = rules.valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.inspect != 0 else { return .failure(.accessDenied) }
+    switch attributes(of: file.object) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let found):
+      return .success(
+        TrfsFileInfo(
+          size: found.size, node: file.object, volume: volume, blockSize: 4096, mode: file.mode))
+    }
+  }
+
+  /// Watch a node (`TrfsNamespace.watch`). Events are those of changes
+  /// made through the kernel; the wire's `watch` is not asked.
+  public mutating func watch(
+    node: TrfsNodeCapability, mask: UInt32, storage: UnsafeMutableBufferPointer<UInt8>
+  ) -> Result<TrfsWatch, TrfsNamespaceError> {
+    if let error = rules.valid(node: node) { return .failure(error) }
+    guard mask & ~TrfsWatchMask.validBits == 0, mask & TrfsWatchMask.eventBits != 0 else {
+      return .failure(.invalidArgument)
+    }
+    switch attributes(of: node.object) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let found):
+      switch found.type {
+      case .directory:
+        guard node.rights & TrfsRights.enumerate != 0 else { return .failure(.accessDenied) }
+        if mask & TrfsWatchMask.recursive != 0, node.rights & TrfsRights.traverse == 0 {
+          return .failure(.accessDenied)
+        }
+      case .file:
+        guard mask & TrfsWatchMask.recursive == 0 else { return .failure(.invalidArgument) }
+        guard node.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+      case .symlink: return .failure(.unsupported)
+      }
+    }
+    guard
+      let watch = TrfsWatch(
+        volume: volume, mount: epoch, object: node.object, mask: mask, storage: storage)
+    else { return .failure(.invalidArgument) }
+    return .success(watch)
+  }
+}

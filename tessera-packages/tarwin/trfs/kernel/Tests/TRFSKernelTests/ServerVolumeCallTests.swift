@@ -1,0 +1,314 @@
+import TRFS
+import TRFSKernel
+import TarwinABI
+import TarwinFsWire
+import TarwinObject
+import TarwinSyscall
+import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func nanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+/// Node, File and Watch calls on a file-system server's volume (Tarwin
+/// section 20.5): the same calls, handles and completions as on a TRFS
+/// volume, with the server asked over its ring pair.
+final class ServerVolumeCallTests: XCTestCase {
+  private func create(
+    _ c: inout Caller, _ directory: UInt64, _ name: String, directory isDirectory: Bool = false,
+    options: UInt64 = 0, rights: UInt64 = TarwinRights.same
+  ) -> Completion {
+    let at = c.put(name, at: 0)
+    return c.submit(
+      TarwinCall.nodeCreate,
+      [directory, at, UInt64(name.utf8.count), isDirectory ? 1 : 0, options, rights])
+  }
+  private func lookup(
+    _ c: inout Caller, _ base: UInt64, _ path: String, rights: UInt64 = TarwinRights.same
+  ) -> Completion {
+    let at = c.put(path, at: 0)
+    return c.submit(TarwinCall.nodeLookup, [base, at, UInt64(path.utf8.count), rights])
+  }
+  private func open(_ c: inout Caller, _ node: UInt64, mode: UInt64) -> Completion {
+    c.submit(TarwinCall.fileOpen, [node, mode])
+  }
+  /// The status a call is refused with before anything is submitted.
+  private func refusal(_ c: inout Caller, _ number: UInt64, _ arguments: [UInt64]) -> UInt64 {
+    c.call(number, arguments + [c.port, 1]).status
+  }
+  private var denied: UInt64 { syscallStatus(4, 1) }
+  private func words(_ values: [UInt64]) -> [UInt8] {
+    values.flatMap { value in (0..<8).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) } }
+  }
+  private func write(_ c: inout Caller, _ file: UInt64, _ bytes: [UInt8], at offset: UInt64)
+    -> Completion
+  {
+    let data = c.put(bytes, at: 4096)
+    let list = c.put(words([data, UInt64(bytes.count)]), at: 2048)
+    return c.submit(TarwinCall.fileWrite, [file, offset, list, 1])
+  }
+  private func read(_ c: inout Caller, _ file: UInt64, _ count: Int, at offset: UInt64)
+    -> (Completion, [UInt8])
+  {
+    let list = c.put(words([c.address(4096), UInt64(count)]), at: 2048)
+    let done = c.submit(TarwinCall.fileRead, [file, offset, list, 1])
+    return (done, c.bytes(at: 4096, Int(done.result0)))
+  }
+  private func delete(_ c: inout Caller, _ directory: UInt64, _ name: String, flags: UInt64 = 0)
+    -> Completion
+  {
+    let at = c.put(name, at: 0)
+    return c.submit(TarwinCall.nodeDelete, [directory, at, UInt64(name.utf8.count), flags])
+  }
+  private func rename(
+    _ c: inout Caller, _ from: UInt64, _ old: String, _ to: UInt64, _ new: String,
+    flags: UInt64 = 0
+  ) -> Completion {
+    let a = c.put(old, at: 0), b = c.put(new, at: 512)
+    return c.submit(
+      TarwinCall.nodeRename,
+      [from, a, UInt64(old.utf8.count), to, b, UInt64(new.utf8.count), flags])
+  }
+  /// The names a directory lists, read `room` bytes at a time.
+  private func names(_ c: inout Caller, _ directory: UInt64, room: Int = 4096) -> [String]? {
+    var found: [String] = []
+    var cursor: UInt64 = 0
+    repeat {
+      let done = c.submit(
+        TarwinCall.nodeList, [directory, cursor, c.address(8192), UInt64(room)])
+      guard done.error == 0 else { return nil }
+      var at = 0
+      while at < Int(done.result0) {
+        let size = Int(c.host.user.loadUnaligned(fromByteOffset: 8192 + at, as: UInt16.self))
+        let count = Int(c.host.user.loadUnaligned(fromByteOffset: 8192 + at + 4, as: UInt16.self))
+        found.append(String(decoding: c.bytes(at: 8192 + at + 32, count), as: UTF8.self))
+        at += size
+      }
+      cursor = done.result1
+    } while cursor != 0
+    return found
+  }
+  private func size(_ c: inout Caller, _ node: UInt64) -> (kind: UInt32, size: UInt64)? {
+    let done = c.submit(TarwinCall.nodeInfo, [node, c.address(8192), 128])
+    guard done.error == 0 else { return nil }
+    return (
+      c.host.user.loadUnaligned(fromByteOffset: 8192, as: UInt32.self),
+      c.host.user.loadUnaligned(fromByteOffset: 8200, as: UInt64.self)
+    )
+  }
+
+  func testAServerVolumeIsReachedByTheSameCalls() throws {
+    let host = CallHost()
+    let server = host.serve()
+    let docs = server.add(1, "docs", .directory)
+    server.add(docs, "note", bytes: "hello from the server")
+    server.add(docs, "second")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    XCTAssertNotEqual(root, 0)
+
+    let note = lookup(&c, root, "docs/note")
+    XCTAssertEqual(note.error, 0)
+    let info = try XCTUnwrap(size(&c, note.result0))
+    XCTAssertEqual(info.kind, 0)
+    XCTAssertEqual(info.size, 21)
+    XCTAssertEqual(lookup(&c, root, "docs/none").error, 20)
+    let folder = lookup(&c, root, "docs")
+    XCTAssertEqual(try XCTUnwrap(size(&c, folder.result0)).kind, 1)
+    XCTAssertEqual(names(&c, folder.result0), ["note", "second"])
+    XCTAssertEqual(names(&c, folder.result0, room: 40), ["note", "second"], "one entry a call")
+
+    let file = open(&c, note.result0, mode: TrfsOpenMode.read)
+    XCTAssertEqual(file.error, 0)
+    let (done, bytes) = read(&c, file.result0, 64, at: 6)
+    XCTAssertEqual(done.error, 0)
+    XCTAssertEqual(String(decoding: bytes, as: UTF8.self), "from the server")
+    let list = c.put(words([c.address(4096), 1]), at: 2048)
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.fileWrite, [file.result0, 0, list, 1]), denied,
+      "opened for reading only")
+    XCTAssertEqual(host.links?.refused, 0)
+  }
+
+  func testChangesGoToTheServer() throws {
+    let host = CallHost()
+    let server = host.serve()
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let made = create(&c, root, "new.txt")
+    XCTAssertEqual(made.error, 0)
+    XCTAssertEqual(create(&c, root, "new.txt", options: 1).error, 21)
+    XCTAssertEqual(create(&c, root, "new.txt", options: 2).error, 0, "the file that is there")
+    let file = open(&c, made.result0, mode: TrfsOpenMode.read | TrfsOpenMode.write)
+    XCTAssertEqual(write(&c, file.result0, Array("hello world".utf8), at: 0).result0, 11)
+    XCTAssertEqual(write(&c, file.result0, Array("!".utf8), at: .max).result0, 1)
+    XCTAssertEqual(server.text("new.txt"), "hello world!")
+    XCTAssertEqual(c.submit(TarwinCall.fileResize, [file.result0, 5]).error, 0)
+    XCTAssertEqual(server.text("new.txt"), "hello")
+    XCTAssertEqual(c.submit(TarwinCall.fileSync, [file.result0, 0]).error, 0)
+    XCTAssertEqual(server.syncs, 1)
+    XCTAssertEqual(c.call(TarwinCall.fileInfo, [file.result0, c.address(8192)]).status, 0)
+    XCTAssertEqual(host.user.loadUnaligned(fromByteOffset: 8192, as: UInt64.self), 5)
+
+    let sub = create(&c, root, "sub", directory: true)
+    XCTAssertEqual(sub.error, 0)
+    XCTAssertEqual(rename(&c, root, "new.txt", sub.result0, "moved").error, 0)
+    XCTAssertEqual(server.text("sub/moved"), "hello")
+    XCTAssertNil(server.node("new.txt"))
+    XCTAssertEqual(delete(&c, root, "sub").error, 42, "a directory that holds a name")
+    XCTAssertEqual(delete(&c, root, "sub", flags: 1).error, 10, "the wire removes one name")
+    XCTAssertEqual(delete(&c, sub.result0, "moved").error, 0)
+    XCTAssertEqual(delete(&c, root, "sub").error, 0)
+    XCTAssertNil(server.node("sub"))
+    let kept = create(&c, root, "t")
+    let first = open(&c, kept.result0, mode: TrfsOpenMode.write)
+    XCTAssertEqual(write(&c, first.result0, Array("abc".utf8), at: 0).result0, 3)
+    XCTAssertEqual(
+      open(&c, kept.result0, mode: TrfsOpenMode.write | TrfsOpenMode.truncate).error, 0)
+    XCTAssertEqual(server.text("t"), "", "opening to truncate empties the file")
+    XCTAssertEqual(host.links?.refused, 0)
+  }
+
+  func testAHandleAllowsOnAServerVolumeWhatItAllowsOnTrfs() throws {
+    let host = CallHost()
+    let server = host.serve()
+    let docs = server.add(1, "docs", .directory)
+    server.add(docs, "note", bytes: "text")
+    server.add(docs, "link", .symlink, bytes: "note")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let reading = TarwinRights.read | TarwinRights.enumerate | TarwinRights.duplicate
+    let narrow = lookup(&c, root, "docs", rights: reading)
+    XCTAssertEqual(narrow.error, 0)
+    let before = server.seen.count
+    let name = c.put("note", at: 0)
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.nodeCreate, [narrow.result0, name, 4, 0, 0, TarwinRights.same]),
+      denied, "no Create")
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.nodeDelete, [narrow.result0, name, 4, 0]), denied, "no Delete")
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.nodeRename, [narrow.result0, name, 4, narrow.result0, name, 4, 1]),
+      denied)
+    XCTAssertEqual(lookup(&c, narrow.result0, "note", rights: TarwinRights.write).error, 4)
+    XCTAssertEqual(server.seen.count, before, "the server is not asked what a handle forbids")
+    XCTAssertEqual(lookup(&c, narrow.result0, "link").error, 4, "following needs Traverse")
+    let note = lookup(&c, narrow.result0, "note")
+    XCTAssertEqual(note.error, 0)
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.fileOpen, [note.result0, TrfsOpenMode.write]), denied)
+    XCTAssertEqual(server.text("docs/note"), "text")
+    XCTAssertEqual(open(&c, note.result0, mode: TrfsOpenMode.read).error, 0)
+    XCTAssertEqual(open(&c, narrow.result0, mode: TrfsOpenMode.read).error, 41)
+    XCTAssertEqual(lookup(&c, root, "docs/link").error, 0, "with Traverse the link is followed")
+    XCTAssertEqual(lookup(&c, root, "../x").error, 9)
+    XCTAssertEqual(delete(&c, root, "docs/note").error, 9, "a name is one component")
+    XCTAssertNotNil(server.node("docs/note"))
+    // The server learned node numbers and single names only.
+    for record in server.seen { XCTAssertLessThanOrEqual(record.inputBytes, 255) }
+  }
+
+  func testWatchesOfAServerVolumeSeeChangesMadeThroughTheKernel() throws {
+    let host = CallHost()
+    host.serve()
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let watch = c.call(TarwinCall.nodeWatch, [root, UInt64(TrfsWatchMask.created)])
+    XCTAssertEqual(watch.status, 0)
+    XCTAssertEqual(create(&c, root, "seen").error, 0)
+    let read = c.call(TarwinCall.watchRead, [watch.first, c.address(8192), 512])
+    XCTAssertEqual(read.status, 0)
+    XCTAssertGreaterThan(read.first, 0)
+    let event = c.bytes(at: 8192, Int(read.first))
+    XCTAssertNotNil(
+      event.indices.first { event[$0...].starts(with: Array("seen".utf8)) }, "the event names it")
+  }
+
+  func testTheTwoKindsOfVolumeDoNotMix() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "s")
+    var c = Caller(host)
+    let trfs = c.root(), served = c.serverRoot()
+    XCTAssertEqual(create(&c, trfs, "t").error, 0)
+    XCTAssertEqual(lookup(&c, trfs, "s").error, 20)
+    XCTAssertEqual(lookup(&c, served, "t").error, 20)
+    XCTAssertEqual(rename(&c, trfs, "t", served, "t").error, 10, "no rename across volumes")
+    XCTAssertEqual(lookup(&c, served, "s").error, 0)
+  }
+
+  func testAServerThatGoesAwayTakesItsVolumeWithIt() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "note", bytes: "text")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let note = lookup(&c, root, "note")
+    let file = open(&c, note.result0, mode: TrfsOpenMode.read)
+    server.gone = true
+    XCTAssertEqual(read(&c, file.result0, 4, at: 0).0.error, 2, "the handle names nothing now")
+    server.gone = false
+    XCTAssertEqual(lookup(&c, root, "note").error, 2, "and the volume does not come back")
+    XCTAssertEqual(host.links?.granted.isEmpty, true, "the server kept no access to a stage")
+    // The TRFS volume beside it is untouched.
+    let trfs = c.root()
+    XCTAssertEqual(create(&c, trfs, "still").error, 0)
+  }
+
+  func testAReadOnlyServerRefusesChanges() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "note", bytes: "text")
+    server.readOnly = true
+    var c = Caller(host)
+    let root = c.serverRoot()
+    XCTAssertEqual(create(&c, root, "x").error, 4)
+    let note = lookup(&c, root, "note")
+    let file = open(&c, note.result0, mode: TrfsOpenMode.read | TrfsOpenMode.write)
+    XCTAssertEqual(write(&c, file.result0, [1, 2], at: 0).error, 4)
+    XCTAssertEqual(server.text("note"), "text")
+    XCTAssertEqual(read(&c, file.result0, 4, at: 0).1, Array("text".utf8))
+  }
+
+  /// A call on a server volume costs its requests, whatever the volume
+  /// holds and however many calls came before.
+  func testCallsOnAServerVolumeDoNotSlowWithItsSizeOrHistory() throws {
+    let host = CallHost(objects: 64, handles: 64, userBytes: 1 << 16)
+    let server = host.serve()
+    let docs = server.add(1, "docs", .directory)
+    server.add(docs, "note", bytes: String(repeating: "x", count: 4096))
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let note = lookup(&c, root, "docs/note")
+    let file = open(&c, note.result0, mode: TrfsOpenMode.read | TrfsOpenMode.write)
+    func round(_ count: Int) -> (time: UInt64, requests: Int) {
+      let before = server.seen.count
+      let start = nanoseconds()
+      for index in 0..<count {
+        _ = read(&c, file.result0, 512, at: UInt64(index & 1023))
+        _ = write(&c, file.result0, [UInt8(truncatingIfNeeded: index)], at: UInt64(index & 1023))
+        let found = lookup(&c, root, "docs/note")
+        XCTAssertTrue(c.close(found.result0))
+      }
+      return ((nanoseconds() - start) / UInt64(count), server.seen.count - before)
+    }
+    let early = round(2_000)
+    for index in 0..<20_000 { server.add(docs, "fill\(index)") }
+    for _ in 0..<20_000 { _ = read(&c, file.result0, 16, at: 0) }
+    server.seen.removeAll(keepingCapacity: true)
+    let late = round(2_000)
+    print(
+      "server volume calls: read+write+lookup \(early.time) ns early, \(late.time) ns after "
+        + "20000 more files and 20000 more calls, \(late.requests / 2_000) requests each")
+    XCTAssertEqual(late.requests, early.requests)
+    XCTAssertLessThan(late.time, early.time * 6 + 20_000)
+  }
+}

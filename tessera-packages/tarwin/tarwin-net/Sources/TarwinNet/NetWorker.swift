@@ -2442,7 +2442,7 @@ public final class NetWorker {
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .denied
     }
-    let pending = mailbox.corked?.payload.count ?? 0
+    let pending = mailbox.cork.length
     let headerBytes = mailbox.binding.family == .v4 ? 28 : 48
     guard pending + payload.count + headerBytes
       <= mailbox.egress.byteLimit - mailbox.egress.bytes

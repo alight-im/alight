@@ -396,12 +396,17 @@ address records in the owner's words, NET-056) and `Receive`
 (`DatagramBinding`, `DatagramGroups`, `ReceivePosts`, `PeerAddress`) with
 `MessageRing` (`MessageRing`, `DirectReceiveList`, `admitMessage`: the
 messages an endpoint holds in a byte ring the owner supplies and its
-registered direct destinations in the owner's words, NET-057).
+registered direct destinations in the owner's words, NET-057) and
+`DatagramEgress` (`DatagramEgressRing`, `DatagramReservation`,
+`DatagramCork`: the packets an endpoint holds for its interface, written
+through a reservation straight into a byte ring the owner supplies, and
+the fragments of a datagram still being added to, NET-058).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (send and
 receive queues), the MPTCP pipe, the Ethernet link and the endpoint
-mailboxes (their receive side holds messages through the converted ring;
-the mailbox classes, the egress queue and the cork are not converted).
+mailboxes (they hold received messages and packets to send through the
+converted rings; the mailbox classes themselves, which own and grow the
+rings' storage, are not converted).
 They reach converted code through `LegacyArrayForms.swift`.

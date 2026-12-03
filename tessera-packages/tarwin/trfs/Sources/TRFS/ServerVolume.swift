@@ -1,0 +1,389 @@
+import TarwinFsWire
+import TarwinIPC
+
+/// What a mounted server volume needs from the kernel around its ring pair
+/// (Tarwin section 20.5, Appendix A.5): the server's access to the two
+/// stages, one request at a time, and the two events of the pair. It is a
+/// handle to kernel state, copied freely; the mount's lock serializes its
+/// use.
+public protocol FsServerLink {
+  /// Give the server access to exactly `share` until `revoke`. False when
+  /// the server's address space is gone.
+  func grant(_ share: FsShare) -> Bool
+  /// End the server's access to the stages with these share numbers (0 for
+  /// none) and wait until no translation of them remains. False while that
+  /// cannot be completed.
+  func revoke(input: UInt64, output: UInt64) -> Bool
+  /// Signal the server that the request ring has a record, or that the
+  /// reply ring has room.
+  func notify()
+  /// Sleep until the server signalled the pair. False when the server has
+  /// gone: its process ended or the volume was taken from it.
+  func wait() -> Bool
+  /// The file events of section 27.3; empty without an observer.
+  func observe(_ event: FsEvent)
+}
+
+extension FsServerLink {
+  public func observe(_ event: FsEvent) {}
+}
+
+public enum ServerVolumeError: Error, Equatable {
+  /// The server refused the request.
+  case status(FsStatus)
+  /// The server answered with something the protocol does not allow.
+  case damaged
+  /// The server is gone; every later operation ends the same way.
+  case unmounted
+  /// The operation cannot be put to a server: a name or size out of range.
+  case invalid
+}
+
+/// One file-system server's volume as the kernel uses it (Tarwin section
+/// 20.5): each operation is one or a few A.5 requests, published on the
+/// volume's ring pair and waited for under the mount's lock. The server
+/// sees volume-local node numbers, single names and the two stages while a
+/// request is outstanding, and nothing else; what it answers is checked
+/// before it is used. Names are resolved by the kernel (`MountedLookup`).
+///
+/// A server that breaks the protocol or goes away ends the volume: the
+/// session is disconnected and every later operation is `.unmounted`.
+public struct ServerVolume<Link: FsServerLink>: ~Copyable {
+  public let volume: UInt64, epoch: UInt64
+  /// The node the mount's root `Node` names.
+  public let root: UInt64
+  private var session: FsRingSession
+  private let link: Link
+  private let input: FsStage, output: FsStage
+  private let walk: TrfsWalkStorage
+  /// The rules a TRFS volume's handles follow, for this volume's.
+  let rules: TrfsNamespace
+  public private(set) var lost = false
+  /// Requests sent over the volume's life.
+  public private(set) var requests: UInt64 = 0
+
+  /// The least the stages may hold: two names and their separator, and a
+  /// link target.
+  public static var inputBytes: Int { 2 * FsEntry.maximumNameBytes + 1 }
+  public static var outputBytes: Int { MountedLookup.outputBytes }
+  /// The most file bytes one request moves.
+  public var transferBytes: Int { min(min(input.bytes.count, output.bytes.count), 1 << 20) }
+
+  public init?(
+    session: consuming FsRingSession, root: UInt64, link: Link, input: FsStage, output: FsStage,
+    walk: TrfsWalkStorage
+  ) {
+    guard root != 0, input.id != output.id, input.bytes.count >= Self.inputBytes,
+      output.bytes.count >= Self.outputBytes,
+      let rules = TrfsNamespace(volume: session.volume, mount: session.epoch)
+    else { return nil }
+    self.rules = rules
+    volume = session.volume
+    epoch = session.epoch
+    self.root = root
+    self.session = session
+    self.link = link
+    self.input = input
+    self.output = output
+    self.walk = walk
+  }
+
+  /// The server is gone or broke the protocol: take its access away. Call
+  /// again until true before the stages are used for another server.
+  @discardableResult public mutating func disconnect() -> Bool {
+    lost = true
+    let link = self.link
+    return session.disconnectRetired(
+      revoke: { link.revoke(input: $0.input, output: $0.output) }, fail: { _ in })
+  }
+
+  /// Wait for the receipt of the one request outstanding.
+  private mutating func receipt() -> FsReceipt? {
+    let link = self.link
+    while true {
+      var done: FsReceipt?
+      var seen: FsEvent?
+      let step = session.pollRetired(
+        signalSpace: { link.notify() },
+        revoke: { link.revoke(input: $0.input, output: $0.output) }, events: { seen = $0 },
+        deliver: { done = $0 })
+      if let seen { link.observe(seen) }
+      switch step {
+      case .completed: return done
+      case .wait, .retiring:
+        guard link.wait() else {
+          disconnect()
+          return nil
+        }
+      case .disconnected, .invalidReply:
+        disconnect()
+        return nil
+      }
+    }
+  }
+
+  /// One request and its reply. `sent` bytes of the input stage and room
+  /// for `room` bytes in the output stage are the request's shares.
+  private mutating func call(
+    _ op: FsOp, node: UInt64, other: UInt64 = 0, offset: UInt64 = 0, sent: Int = 0, room: Int = 0
+  ) -> Result<Int, ServerVolumeError> {
+    guard !lost else { return .failure(.unmounted) }
+    guard node != 0, sent <= input.bytes.count, room <= output.bytes.count else {
+      return .failure(.invalid)
+    }
+    let link = self.link
+    let source = sent == 0 ? nil : input.share(volume: volume, length: UInt32(sent), writable: false)
+    let destination =
+      room == 0 ? nil : output.share(volume: volume, length: UInt32(room), writable: true)
+    while true {
+      if let source, !link.grant(source) {
+        disconnect()
+        return .failure(.unmounted)
+      }
+      if let destination, !link.grant(destination) {
+        disconnect()
+        return .failure(.unmounted)
+      }
+      var seen: FsEvent?
+      let outcome = session.submit(
+        op, node: VolumeNode(volume: volume, node: node),
+        other: VolumeNode(volume: other == 0 ? 0 : volume, node: other), offset: offset,
+        input: source?.id ?? 0, inputBytes: UInt32(sent), output: destination?.id ?? 0,
+        outputBytes: UInt32(room),
+        resolveShare: { id in
+          if id == source?.id { return source }
+          if id == destination?.id { return destination }
+          return nil
+        }, events: { seen = $0 })
+      if let seen { link.observe(seen) }
+      if case .ring(.transferred(let wake)) = outcome {
+        requests &+= 1
+        if wake { link.notify() }
+        break
+      }
+      // Nothing was sent: the server holds no request that names the stages.
+      guard link.revoke(input: source?.id ?? 0, output: destination?.id ?? 0),
+        case .ring(.wait) = outcome, link.wait()
+      else {
+        disconnect()
+        return .failure(.unmounted)
+      }
+    }
+    guard let done = receipt() else { return .failure(.unmounted) }
+    guard let status = done.status else { return .failure(.unmounted) }
+    guard status == .ok else { return .failure(.status(status)) }
+    return .success(Int(done.count))
+  }
+
+  private func word(_ at: Int = 0) -> UInt64 {
+    var value: UInt64 = 0
+    for index in 0..<8 { value |= UInt64(output.bytes[at + index]) << (UInt64(index) * 8) }
+    return value
+  }
+
+  private func stage(_ name: UnsafeRawBufferPointer, at: Int = 0) -> Bool {
+    guard name.count >= 1, name.count <= FsEntry.maximumNameBytes else { return false }
+    for index in 0..<name.count {
+      // A name is one component: the server is never given a path.
+      guard name[index] != 0, name[index] != UInt8(ascii: "/") else { return false }
+      input.bytes[at + index] = name[index]
+    }
+    return true
+  }
+
+  // MARK: Names
+
+  /// Resolve `relative` under the node `start` by the rule of section 20.4.
+  /// The caller has checked the rights of the `Node` handle that names
+  /// `start`. `relative` is read during this call only.
+  public mutating func lookup(
+    from start: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool
+  ) -> MountedLookupResult {
+    guard !lost else { return .unmounted }
+    guard
+      var walking = MountedLookup(
+        volume: volume, epoch: epoch, root: start, relative: relative, followLinks: followLinks,
+        storage: walk, input: input, output: output)
+    else { return .invalid }
+    let link = self.link
+    while true {
+      if let result = walking.result { return result }
+      var seen: FsEvent?
+      let outcome = walking.publish(to: &session, grant: { link.grant($0) }, events: { seen = $0 })
+      if let seen { link.observe(seen) }
+      switch outcome {
+      case .ring(.transferred(let wake)):
+        requests &+= 1
+        if wake { link.notify() }
+        guard let done = receipt(), walking.accept(done) else {
+          if !lost { disconnect() }
+          return .unmounted
+        }
+      case .rejected:
+        // The walk ended without a request, or a grant was refused.
+        if let result = walking.result { return result }
+        _ = link.revoke(input: input.id, output: output.id)
+        disconnect()
+        return .unmounted
+      case .ring(.wait):
+        guard link.revoke(input: input.id, output: output.id), link.wait() else {
+          disconnect()
+          return .unmounted
+        }
+      case .ring:
+        _ = link.revoke(input: input.id, output: output.id)
+        disconnect()
+        return .unmounted
+      }
+    }
+  }
+
+  private func entry(_ count: Int) -> FsEntry? {
+    guard count >= 24, count <= output.bytes.count else { return nil }
+    return FsEntry(
+      bytes: UnsafeBufferPointer(
+        start: output.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: count))
+  }
+
+  /// What the node `node` is now.
+  public mutating func attributes(of node: UInt64) -> Result<MountedNode, ServerVolumeError> {
+    switch call(.getAttributes, node: node, room: FsEntry.maximumNameBytes + 24) {
+    case .failure(let error): return .failure(error)
+    case .success(let count):
+      guard let entry = entry(count), entry.id == node else { return .failure(.damaged) }
+      return .success(
+        MountedNode(volume: volume, epoch: epoch, node: node, type: entry.type, size: entry.size))
+    }
+  }
+
+  /// The entry at position `index` of a directory, nil past its end. The
+  /// name is borrowed from the entry for the caller's use.
+  public mutating func entry(of directory: UInt64, at index: UInt64)
+    -> Result<FsEntry?, ServerVolumeError>
+  {
+    switch call(
+      .readDirectory, node: directory, offset: index, room: FsEntry.maximumNameBytes + 24)
+    {
+    case .failure(let error): return .failure(error)
+    case .success(0): return .success(nil)
+    case .success(let count):
+      guard let entry = entry(count), entry.id != 0, entry.nameCount >= 1 else {
+        return .failure(.damaged)
+      }
+      return .success(entry)
+    }
+  }
+
+  /// Make a file or a directory named `name` in `parent`; answers its node.
+  public mutating func create(in parent: UInt64, name: UnsafeRawBufferPointer, directory: Bool)
+    -> Result<UInt64, ServerVolumeError>
+  {
+    guard stage(name) else { return .failure(.invalid) }
+    switch call(.create, node: parent, offset: directory ? 2 : 1, sent: name.count, room: 8) {
+    case .failure(let error): return .failure(error)
+    case .success(let count):
+      guard count == 8, word() != 0 else { return .failure(.damaged) }
+      return .success(word())
+    }
+  }
+
+  public mutating func remove(from parent: UInt64, name: UnsafeRawBufferPointer)
+    -> ServerVolumeError?
+  {
+    guard stage(name) else { return .invalid }
+    if case .failure(let error) = call(.remove, node: parent, sent: name.count) { return error }
+    return nil
+  }
+
+  /// Move the name `name` of `parent` to `newName` of `destination`. The
+  /// server replaces a file or link that holds the new name.
+  public mutating func rename(
+    from parent: UInt64, name: UnsafeRawBufferPointer, to destination: UInt64,
+    newName: UnsafeRawBufferPointer
+  ) -> ServerVolumeError? {
+    guard destination != 0, stage(name), stage(newName, at: name.count + 1) else {
+      return .invalid
+    }
+    input.bytes[name.count] = 0
+    if case .failure(let error) = call(
+      .rename, node: parent, other: destination, sent: name.count + 1 + newName.count)
+    {
+      return error
+    }
+    return nil
+  }
+
+  // MARK: Data
+
+  /// Read from `offset` of the file `node` into `bytes`; short only at the
+  /// end of the file. A failure delivers nothing of the failing request.
+  public mutating func read(
+    _ node: UInt64, at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, ServerVolumeError> {
+    var done = 0
+    while done < bytes.count {
+      let want = min(bytes.count - done, transferBytes)
+      guard UInt64(done + want - 1) <= UInt64.max - offset else { return .failure(.invalid) }
+      switch call(.read, node: node, offset: offset + UInt64(done), room: want) {
+      case .failure(let error): return done == 0 ? .failure(error) : .success(done)
+      case .success(let count):
+        for index in 0..<count { bytes[done + index] = output.bytes[index] }
+        done += count
+        if count < want { return .success(done) }
+      }
+    }
+    return .success(done)
+  }
+
+  /// Write `bytes` at `offset` of the file `node`, `UInt64.max` for the
+  /// server's append position; answers the bytes the server took. An
+  /// append is one request, so that it lands in one piece.
+  public mutating func write(_ node: UInt64, at offset: UInt64, from bytes: UnsafeRawBufferPointer)
+    -> Result<Int, ServerVolumeError>
+  {
+    var done = 0
+    repeat {
+      let want = min(bytes.count - done, transferBytes)
+      let at = offset == .max ? offset : offset + UInt64(done)
+      guard offset == .max || want == 0 || UInt64(done + want - 1) <= UInt64.max - offset else {
+        return .failure(.invalid)
+      }
+      for index in 0..<want { input.bytes[index] = bytes[done + index] }
+      let sent = call(.write, node: node, offset: at, sent: want)
+      // The stage held the caller's bytes: nothing of them stays behind.
+      for index in 0..<want { input.bytes[index] = 0 }
+      switch sent {
+      case .failure(let error): return done == 0 ? .failure(error) : .success(done)
+      case .success(let count):
+        done += count
+        if count < want || offset == .max { return .success(done) }
+      }
+    } while done < bytes.count
+    return .success(done)
+  }
+
+  /// Set the length of the file `node`.
+  public mutating func resize(_ node: UInt64, to size: UInt64) -> ServerVolumeError? {
+    if case .failure(let error) = call(.setAttributes, node: node, offset: size) { return error }
+    return nil
+  }
+
+  /// Have the server put what it holds of `node` on stable storage.
+  public mutating func sync(_ node: UInt64) -> ServerVolumeError? {
+    if case .failure(let error) = call(.sync, node: node) { return error }
+    return nil
+  }
+
+  public mutating func statistics() -> Result<FsVolumeStatistics, ServerVolumeError> {
+    switch call(.statFileSystem, node: root, room: 64) {
+    case .failure(let error): return .failure(error)
+    case .success(let count):
+      guard count == 64,
+        let found = FsVolumeStatistics(
+          bytes: UnsafeBufferPointer(
+            start: output.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: 64))
+      else { return .failure(.damaged) }
+      return .success(found)
+    }
+  }
+}

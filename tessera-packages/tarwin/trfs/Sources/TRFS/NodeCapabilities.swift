@@ -49,6 +49,8 @@ public enum TrfsNamespaceError: Error, Equatable {
   case unsupported
   case busy
   case noSpace
+  /// A directory that still holds names (a file-system server's answer).
+  case notEmpty
   case operationFailed
   case damaged
 }
@@ -136,18 +138,18 @@ public struct TrfsNamespace {
     self.protectedObjects = protected
   }
 
-  private func valid(rights: UInt64) -> Bool { rights & ~TrfsRights.namespaceMask == 0 }
+  func valid(rights: UInt64) -> Bool { rights & ~TrfsRights.namespaceMask == 0 }
   private func isProtected(_ object: UInt64) -> Bool {
     if let protectedObjects { return protectedObjects.contains(object) }
     return object == 1
   }
-  private func valid(node: TrfsNodeCapability) -> TrfsNamespaceError? {
+  func valid(node: TrfsNodeCapability) -> TrfsNamespaceError? {
     if node.volume != volume { return .wrongVolume }
     if node.mount != mount { return .staleMount }
     guard node.object != 0, valid(rights: node.rights) else { return .accessDenied }
     return nil
   }
-  private func valid(file: TrfsFileCapability) -> TrfsNamespaceError? {
+  func valid(file: TrfsFileCapability) -> TrfsNamespaceError? {
     if file.volume != volume { return .wrongVolume }
     if file.mount != mount { return .staleMount }
     guard file.object != 0, valid(rights: file.rights), file.mode & ~TrfsOpenMode.mask == 0
@@ -165,7 +167,7 @@ public struct TrfsNamespace {
   private func mutationError<M: TrfsMedia>(_ volumeIO: borrowing TrfsVolume<M>) -> TrfsNamespaceError {
     volumeIO.lastFailure == .spaceExhausted ? .noSpace : .operationFailed
   }
-  private func componentBytes(_ name: UnsafeRawBufferPointer) -> Bool {
+  func componentBytes(_ name: UnsafeRawBufferPointer) -> Bool {
     guard !name.isEmpty, name.count <= 255 else { return false }
     if name.count <= 2 {
       var dotsOnly = true
@@ -181,7 +183,7 @@ public struct TrfsNamespace {
   /// Validate the public relative-path grammar without materializing its
   /// components. The resolver consumes the original byte string; namespace
   /// admission needs only the component count and first-component length.
-  private func pathFactsBytes(_ bytes: UnsafeRawBufferPointer) -> (components: Int, firstLength: Int)? {
+  func pathFactsBytes(_ bytes: UnsafeRawBufferPointer) -> (components: Int, firstLength: Int)? {
     if bytes.isEmpty { return (0, 0) }
     guard bytes.count <= 4096 else { return nil }
     var components = 0
@@ -207,7 +209,7 @@ public struct TrfsNamespace {
   private func pathFacts(_ bytes: [UInt8]) -> (components: Int, firstLength: Int)? {
     bytes.withUnsafeBytes { pathFactsBytes($0) }
   }
-  private func effectiveRights(_ requested: UInt64, base: UInt64) -> UInt64? {
+  func effectiveRights(_ requested: UInt64, base: UInt64) -> UInt64? {
     let rights = requested == .max ? base : requested
     guard valid(rights: rights), rights & ~base == 0 else { return nil }
     return rights

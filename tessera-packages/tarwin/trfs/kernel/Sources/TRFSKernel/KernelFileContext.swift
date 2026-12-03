@@ -65,6 +65,18 @@ public protocol FileCallMachine: CallMachine {
   func displayPath(
     volume: UInt64, mount: UInt64, object: UInt64, into out: UnsafeMutableRawBufferPointer
   ) -> Int?
+
+  /// How the kernel reaches a file-system server around its ring pair.
+  associatedtype Server: FsServerLink
+  /// Run `body` with exclusive use of the mount of the file-system server's
+  /// volume `volume` whose epoch is `mount` (Tarwin section 20.5), or
+  /// answer nil when that incarnation is not mounted. The exclusion is a
+  /// sleeping lock, as `withMount`'s: `body` waits for the server and
+  /// copies to and from user memory. A volume number names a TRFS mount or
+  /// a server mount, never both.
+  func withServer<R>(
+    volume: UInt64, mount: UInt64, _ body: (inout KernelServerMount<Server>) -> R
+  ) -> R?
 }
 
 /// Error codes of LibTessera section 4 the file calls complete with.
@@ -85,6 +97,7 @@ enum FileCode {
   static var noSpace: UInt32 { 31 }
   static var notDirectory: UInt32 { 40 }
   static var isDirectory: UInt32 { 41 }
+  static var notEmpty: UInt32 { 42 }
   static var protectedNode: UInt32 { 43 }
   static var ioFailed: UInt32 { 70 }
 
@@ -104,6 +117,7 @@ enum FileCode {
     case .unsupported: return unsupported
     case .busy: return busy
     case .noSpace: return noSpace
+    case .notEmpty: return notEmpty
     case .operationFailed, .damaged: return ioFailed
     }
   }
@@ -384,8 +398,17 @@ public struct KernelFileContext<M: FileCallMachine> {
     let root = calls.machine.withMount(volume: volume, mount: mount) { mount in
       mount.namespace.root(in: mount.volume, rights: rights)
     }
-    guard let root else { return CallResult(status: syscallStatus(FileCode.notFound, 1)) }
-    switch root {
+    let minted: Result<TrfsNodeCapability, TrfsNamespaceError>
+    if let root {
+      minted = root
+    } else {
+      switch serverRoot(volume: volume, mount: mount, rights: rights) {
+      case nil: return CallResult(status: syscallStatus(FileCode.notFound, 1))
+      case .some(nil): return CallResult(status: syscallStatus(FileCode.invalidArgument, 1))
+      case .some(.some(let node)): minted = .success(node)
+      }
+    }
+    switch minted {
     case .failure(let error): return CallResult(status: syscallStatus(FileCode.of(error), 1))
     case .success(let node):
       switch install(
