@@ -114,7 +114,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   }
 
   /// All storage is pinned, uninitialized kernel memory that outlives the
-  /// space. `locals` and `workHeads` have one element per CPU (at most 64);
+  /// space. `locals` and `workHeads` have one element per CPU;
   /// `work` and `bindingObjects` one per binding slot; `waiterSlots` and
   /// `activeSlots` are split evenly between the CPUs.
   // Invariant: The caller's promise above, taken once. Every region formed
@@ -135,7 +135,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     activeSlots: UnsafeMutableBufferPointer<ActiveServiceCallSlot<CPU>>
   ) {
     let cpus = locals.count
-    guard (1...64).contains(cpus), workHeads.count == cpus,
+    guard cpus >= 1, cpus <= Int(Int32.max), workHeads.count == cpus,
       let localSlab = unsafe ChannelSlab(locals), let headSlab = unsafe ChannelSlab(workHeads),
       let workSlab = unsafe ChannelSlab(work), work.count == bindingSlots.count,
       let waiterBase = waiterSlots.baseAddress, let activeBase = activeSlots.baseAddress,
@@ -626,11 +626,11 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       {
         unsafe tables.pointee.serving.unpark(service: service.service, cpu: index)
       }
-      let holders = unsafe tables.pointee.parking.cpus(service: service.service)
-        | tables.pointee.serving.cpus(service: service.service)
-      let left = holders & ~(1 << UInt64(index))
-      if left != 0 {
-        let next = UInt32(left.trailingZeroBitCount)
+      // Whoever still holds a receiver or a donation of this service; this
+      // CPU's own were just removed.
+      if let next = unsafe tables.pointee.parking.holder(service: service.service, except: index)
+        ?? tables.pointee.serving.holder(service: service.service, except: index)
+      {
         chain(slot, to: next)
         return next
       }

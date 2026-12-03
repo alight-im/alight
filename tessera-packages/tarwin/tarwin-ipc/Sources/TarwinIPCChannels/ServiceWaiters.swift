@@ -9,8 +9,13 @@ public struct ServiceWaiterSlot<CPU: DirectSwitchCPU & ~Copyable> {
   var waiting: WaitingService<CPU>? = nil
   /// Bucket heads live in every slot, including occupied ones. The prev/next
   /// chains below link only occupied slots, so fixed storage needs no side
-  /// table or allocation for service and thread lookup.
+  /// table or allocation for service and thread lookup. A service chain
+  /// links one waiter per service, the most recently parked (its leader);
+  /// the service's older waiters follow it through `peer` links, so a pool
+  /// of receivers is one entry of its bucket for the services beside it.
   var serviceHead = -1, servicePrev = -1, serviceNext = -1
+  /// `peerPrev` is -1 exactly for a leader.
+  var peerPrev = -1, peerNext = -1
   var threadHead = -1, threadPrev = -1, threadNext = -1
   var nextFree = -1
 
@@ -53,6 +58,8 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       slots[index].serviceHead = -1
       slots[index].servicePrev = -1
       slots[index].serviceNext = -1
+      slots[index].peerPrev = -1
+      slots[index].peerNext = -1
       slots[index].threadHead = -1
       slots[index].threadPrev = -1
       slots[index].threadNext = -1
@@ -72,10 +79,28 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
 
   private mutating func link(_ index: Int, service: UInt64, thread: UInt64) {
     let serviceBucket = bucket(service)
-    slots[index].servicePrev = -1
-    slots[index].serviceNext = slots[serviceBucket].serviceHead
-    if slots[index].serviceNext >= 0 { slots[slots[index].serviceNext].servicePrev = index }
-    slots[serviceBucket].serviceHead = index
+    slots[index].peerPrev = -1
+    if let leader = firstIndex(of: service) {
+      // The newest waiter leads: it takes the old leader's place in the
+      // bucket chain and the old leader becomes its first peer.
+      let servicePrev = slots[leader].servicePrev
+      let serviceNext = slots[leader].serviceNext
+      slots[index].servicePrev = servicePrev
+      slots[index].serviceNext = serviceNext
+      if servicePrev >= 0 { slots[servicePrev].serviceNext = index }
+      else { slots[serviceBucket].serviceHead = index }
+      if serviceNext >= 0 { slots[serviceNext].servicePrev = index }
+      slots[leader].servicePrev = -1
+      slots[leader].serviceNext = -1
+      slots[leader].peerPrev = index
+      slots[index].peerNext = leader
+    } else {
+      slots[index].peerNext = -1
+      slots[index].servicePrev = -1
+      slots[index].serviceNext = slots[serviceBucket].serviceHead
+      if slots[index].serviceNext >= 0 { slots[slots[index].serviceNext].servicePrev = index }
+      slots[serviceBucket].serviceHead = index
+    }
 
     let threadBucket = bucket(thread)
     slots[index].threadPrev = -1
@@ -85,14 +110,32 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   }
 
   private mutating func unlink(_ index: Int, service: UInt64, thread: UInt64) {
-    let serviceBucket = bucket(service)
-    let servicePrev = slots[index].servicePrev
-    let serviceNext = slots[index].serviceNext
-    if servicePrev >= 0 { slots[servicePrev].serviceNext = serviceNext }
-    else { slots[serviceBucket].serviceHead = serviceNext }
-    if serviceNext >= 0 { slots[serviceNext].servicePrev = servicePrev }
+    let peerPrev = slots[index].peerPrev
+    let peerNext = slots[index].peerNext
+    if peerPrev >= 0 {
+      slots[peerPrev].peerNext = peerNext
+      if peerNext >= 0 { slots[peerNext].peerPrev = peerPrev }
+    } else {
+      // A leader leaves: its first peer takes its place in the bucket chain,
+      // or the service leaves the chain.
+      let servicePrev = slots[index].servicePrev
+      let serviceNext = slots[index].serviceNext
+      let successor = peerNext >= 0 ? peerNext : serviceNext
+      if peerNext >= 0 {
+        slots[peerNext].peerPrev = -1
+        slots[peerNext].servicePrev = servicePrev
+        slots[peerNext].serviceNext = serviceNext
+        if serviceNext >= 0 { slots[serviceNext].servicePrev = peerNext }
+      } else if serviceNext >= 0 {
+        slots[serviceNext].servicePrev = servicePrev
+      }
+      if servicePrev >= 0 { slots[servicePrev].serviceNext = successor }
+      else { slots[bucket(service)].serviceHead = successor }
+    }
     slots[index].servicePrev = -1
     slots[index].serviceNext = -1
+    slots[index].peerPrev = -1
+    slots[index].peerNext = -1
 
     let threadBucket = bucket(thread)
     let threadPrev = slots[index].threadPrev
@@ -314,12 +357,11 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   ) -> UInt32 {
     guard service.bound(to: pair) else { return 0 }
     var woken: UInt32 = 0
-    var index = slots[bucket(service.service)].serviceHead
+    // Clearing a waiter leaves the ones after it linked as they were.
+    var index = firstIndex(of: service.service) ?? -1
     while index >= 0 {
-      let next = slots[index].serviceNext
-      if slots[index].service == service.service, let waiting = slots[index].waiting,
-        waiting.withdraw(cpu: &cpu, now: now)
-      {
+      let next = slots[index].peerNext
+      if let waiting = slots[index].waiting, waiting.withdraw(cpu: &cpu, now: now) {
         clear(index)
         woken += 1
       }
