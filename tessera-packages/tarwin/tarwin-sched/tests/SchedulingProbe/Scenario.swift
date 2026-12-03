@@ -60,6 +60,7 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_words_address") func wordsAddress() -> UInt64
 @_extern(c, "probe_text_address") func textAddress() -> UInt64
 @_extern(c, "probe_timer_storage_address") func timerStorageAddress() -> UInt64
+@_extern(c, "probe_meter_storage_address") func meterStorageAddress() -> UInt64
 @_extern(c, "probe_thread_stack_top") func threadStackTop(_ index: UInt64) -> UInt64
 @_extern(c, "probe_stack_pointer") func stackPointer() -> UInt64
 
@@ -172,7 +173,16 @@ struct ProbeMachine: SchedulerMachine {
   }
 }
 
-typealias Heart = SchedulerHeart<ProbeMachine>
+/// The clock the section 12.11 meter reads. Every thread of the probe is a
+/// kernel thread, so every switch keeps the address space.
+struct ProbeClock: SchedulerTargetClock {
+  mutating func monotonicNow() -> UInt64 { monotonic() }
+  mutating func sharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { true }
+}
+
+typealias Heart = SchedulerHeart<SchedulerTargetMachine<ProbeMachine, ProbeClock>>
+
+nonisolated(unsafe) var meter: SchedulerTargetMeter? = nil
 
 // Kernel state. One CPU runs this image and every use below is made with
 // interrupts masked.
@@ -228,7 +238,7 @@ func settle(startedAt: UInt64? = nil) {
   }
   let from = onProcessor
   let to = unsafe heart.pointee.running
-  guard unsafe heart.pointee.machine.live == to else { fail(0x1c) }
+  guard unsafe heart.pointee.machine.machine.live == to else { fail(0x1c) }
   if let startedAt {
     let spent = platformCounterTicks() &- startedAt
     if spent > longestThreadWorkTicks { longestThreadWorkTicks = spent }
@@ -434,11 +444,11 @@ func controller() -> Never {
     let before = interrupts
     busy(for: 20 * millisecond)
     guard interrupts == before else { fail(0x40) }
-    let idleBefore = unsafe heart.pointee.machine.idleEntries
+    let idleBefore = unsafe heart.pointee.machine.machine.idleEntries
     let deadline = monotonic() &+ 20 * millisecond
     sleep(1, until: deadline, .strict)
     guard monotonic() >= deadline, interrupts == before &+ 1,
-      unsafe heart.pointee.machine.idleEntries == idleBefore &+ 1
+      unsafe heart.pointee.machine.machine.idleEntries == idleBefore &+ 1
     else { fail(0x41) }
     note("tickless.alone.interrupts", 0)
     note("tickless.idle.interrupts", 1)
@@ -577,7 +587,7 @@ func controller() -> Never {
   do {
     let rounds: UInt64 = 1000
     start(11, qos: SchedClass.interactive, mode: Mode.yield)
-    let switchesBefore = unsafe heart.pointee.machine.switches
+    let switchesBefore = unsafe heart.pointee.machine.machine.switches
     let workBefore = word(11, Field.counter).pointee
     let started = platformCounterTicks()
     var round: UInt64 = 0
@@ -586,7 +596,7 @@ func controller() -> Never {
       round &+= 1
     }
     let ticks = platformCounterTicks() &- started
-    let switches = unsafe heart.pointee.machine.switches &- switchesBefore
+    let switches = unsafe heart.pointee.machine.machine.switches &- switchesBefore
     let turns = word(11, Field.counter).pointee &- workBefore
     guard switches >= rounds, turns * 2 >= rounds else { fail(0x4e) }
     let elapsed = counterDuration(ticks, frequency: frequency)
@@ -597,12 +607,29 @@ func controller() -> Never {
     stop(11)
   }
 
-  guard unsafe heart.pointee.machine.consistent else { fail(0x50) }
+  guard unsafe heart.pointee.machine.machine.consistent else { fail(0x50) }
   let work = counterDuration(longestThreadWorkTicks, frequency: frequency)
   guard work.valid else { fail(0x51) }
   note("interrupt.thread-work.longest.ns", work.ns)
+  // The scheduler's own measures of section 12.11, taken when it has
+  // switched its state to the woken thread; the registers follow in
+  // `settle`. They cover every wake-up of the run, so they include the
+  // threads that woke behind one of their own class and waited its slice
+  // out, which the uncontended figures the threads took above leave out.
+  let mask = platformMaskInterrupts()
+  guard let measured = meter?.report() else { fail(0x53) }
+  platformRestoreInterrupts(mask)
+  guard let wake99 = measured.interactiveWake99, let release999 = measured.deadlineRelease999,
+    let switchMean = measured.switchWithinProcessMean, measured.switchesBetweenProcesses == 0
+  else { fail(0x52) }
+  note("meter.wake.interactive.samples", measured.interactiveWakeSamples)
+  note("meter.wake.interactive.p99.ns", wake99)
+  note("meter.release.deadline.samples", measured.deadlineReleaseSamples)
+  note("meter.release.deadline.p999.ns", release999)
+  note("meter.switch.samples", measured.switchesWithinProcess)
+  note("meter.switch.mean.ns", switchMean)
   note("interrupts", interrupts)
-  note("switches", unsafe heart.pointee.machine.switches)
+  note("switches", unsafe heart.pointee.machine.machine.switches)
   unsafe write(UInt64(UInt(bitPattern: UnsafeRawPointer(passMessage.utf8Start))))
   exitProbe()
   while true {}
@@ -636,7 +663,19 @@ func runProbe() -> UInt64 {
     var queue = unsafe OneShotTimers(
       storage: slots, identity: 1, domain: .monotonic, wakesSystem: false)
   else { return 0x09 }
-  var run = Heart(now: 0, identity: 0, machine: ProbeMachine())
+  // Invariant: Boot.S reserves 16384 zeroed 8-byte-aligned bytes at
+  // `probe_meter_storage`, which nothing else addresses; the meter refuses
+  // them when it needs more.
+  guard
+    let measures = unsafe SchedulerTargetMeter(
+      storage: UnsafeMutableBufferPointer(
+        start: UnsafeMutablePointer<UInt64>(bitPattern: UInt(meterStorageAddress())),
+        count: 16384 / 8))
+  else { return 0x0b }
+  meter = measures
+  var run = Heart(
+    now: 0, identity: 0,
+    machine: SchedulerTargetMachine(machine: ProbeMachine(), clock: ProbeClock(), meter: measures))
   // Invariant: the three are locals of this frame, which never returns.
   withUnsafeMutablePointer(to: &clock) { clocksAddress = UInt(bitPattern: $0) }
   withUnsafeMutablePointer(to: &queue) { timersAddress = UInt(bitPattern: $0) }

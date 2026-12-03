@@ -1558,6 +1558,378 @@ tarwin_sbi_hsm_stop:
     ecall
     ret
 
+/* Firmware idle states (Tarwin sections 12.7 and 26.1; decision AR-061).
+ *
+ * SBI HSM hart_suspend puts the calling hart in a state the platform
+ * defines. A retentive state keeps the hart's registers and the call
+ * returns on a wake event. A non-retentive state does not: firmware starts
+ * the hart again at a physical address in S-mode with satp = 0, interrupts
+ * off, a1 the opaque word and everything else undefined, as hart_start
+ * does. tarwin_rv64_hart_suspend keeps what the kernel needs back in a
+ * per-hart block and returns to its caller either way.
+ *
+ * The block (RvSuspendContextLayout). The first seven words are the
+ * caller's; the rest belong to the routine while the block is in use. */
+.equ TARWIN_RV64_SUSPEND_STATE, 0          /* zero idle, the mark while armed */
+.equ TARWIN_RV64_SUSPEND_RESULT, 8         /* firmware's a0 when the call returned */
+.equ TARWIN_RV64_SUSPEND_ENTRY, 16         /* physical tarwin_rv64_suspend_resume_entry */
+.equ TARWIN_RV64_SUSPEND_PHYSICAL, 24      /* physical address of the block */
+.equ TARWIN_RV64_SUSPEND_TRANSITION, 32    /* satp of the transition root */
+.equ TARWIN_RV64_SUSPEND_BANKS, 40         /* 1 stimecmp, 2 hypervisor, 4 interrupt file */
+.equ TARWIN_RV64_SUSPEND_ENABLE_WORDS, 48  /* eie registers of the interrupt file */
+.equ TARWIN_RV64_SUSPEND_VIRTUAL, 56
+.equ TARWIN_RV64_SUSPEND_CONTINUATION, 64
+.equ TARWIN_RV64_SUSPEND_S0, 72            /* s0...s11 */
+.equ TARWIN_RV64_SUSPEND_RA, 168
+.equ TARWIN_RV64_SUSPEND_SP, 176
+.equ TARWIN_RV64_SUSPEND_GP, 184
+.equ TARWIN_RV64_SUSPEND_TP, 192
+.equ TARWIN_RV64_SUSPEND_SATP, 200
+.equ TARWIN_RV64_SUSPEND_STVEC, 208
+.equ TARWIN_RV64_SUSPEND_SSCRATCH, 216
+.equ TARWIN_RV64_SUSPEND_SIE, 224
+.equ TARWIN_RV64_SUSPEND_SSTATUS, 232
+.equ TARWIN_RV64_SUSPEND_SENVCFG, 240
+.equ TARWIN_RV64_SUSPEND_SCOUNTEREN, 248
+.equ TARWIN_RV64_SUSPEND_STIMECMP, 256
+.equ TARWIN_RV64_SUSPEND_SSP, 264
+.equ TARWIN_RV64_SUSPEND_HSTATUS, 272
+.equ TARWIN_RV64_SUSPEND_HEDELEG, 280
+.equ TARWIN_RV64_SUSPEND_HIDELEG, 288
+.equ TARWIN_RV64_SUSPEND_HIE, 296
+.equ TARWIN_RV64_SUSPEND_HCOUNTEREN, 304
+.equ TARWIN_RV64_SUSPEND_HENVCFG, 312
+.equ TARWIN_RV64_SUSPEND_HGEIE, 320
+.equ TARWIN_RV64_SUSPEND_EIDELIVERY, 328
+.equ TARWIN_RV64_SUSPEND_EITHRESHOLD, 336
+.equ TARWIN_RV64_SUSPEND_EIE, 344          /* up to 32 registers */
+.equ TARWIN_RV64_SUSPEND_SIZE, 640
+.equ TARWIN_RV64_SUSPEND_ARMED, 0x5441525749444c45
+
+/* uint64_t tarwin_rv64_hart_suspend(suspend_type, block)
+ *
+ * Returns 1 when firmware returned from the call, with its error word in
+ * the block's result: the hart idled in a retentive state and woke, or
+ * firmware refused or abandoned the request. Returns 2 when firmware
+ * restarted the hart at the resume entry and the registers came back from
+ * the block. Returns 0, having called nothing and changed nothing, unless
+ * supervisor interrupts are off, translation is on (Sv48 or Sv57), this
+ * code, the return address, the stack, the trap vector and the block are in
+ * the upper half, the stack and the block are aligned, the block is not
+ * armed and, for a non-retentive type (bit 31), the block's caller words
+ * are well formed and its transition root is of the live mode.
+ *
+ * A retentive type stores nothing but the result. A non-retentive one keeps
+ * s0...s11, ra, sp, gp, tp, satp, stvec, sscratch, sie, sstatus, senvcfg,
+ * scounteren, ssp when shadow stacks are in force, and the banks the block
+ * names: stimecmp; hstatus, hedeleg, hideleg, hie, hcounteren, henvcfg and
+ * hgeie; eidelivery, eithreshold and the eie registers of the hart's
+ * supervisor interrupt file. The return address also goes on the shadow
+ * stack and is checked against the block's when the hart wakes, so a
+ * rewritten block cannot choose where the wake returns. */
+.balign 16
+.globl tarwin_rv64_hart_suspend
+.type tarwin_rv64_hart_suspend,@function
+tarwin_rv64_hart_suspend:
+    lpad 0
+    csrr t0, sstatus
+    andi t0, t0, 2
+    bnez t0, 9f
+    csrr t3, satp
+    srli t0, t3, 60
+    addi t0, t0, -9               /* 0 is Sv48, 1 is Sv57 */
+    sltiu t0, t0, 2
+    beqz t0, 9f
+    auipc t0, 0
+    bgez t0, 9f
+    bgez ra, 9f
+    bgez sp, 9f
+    andi t0, sp, 15
+    bnez t0, 9f
+    csrr t0, stvec
+    bgez t0, 9f
+    bgez a1, 9f
+    andi t0, a1, 63
+    bnez t0, 9f
+    srli t0, a0, 32
+    bnez t0, 9f
+    ld t0, TARWIN_RV64_SUSPEND_STATE(a1)
+    bnez t0, 9f
+    mv a5, a1
+    srli t0, a0, 31
+    bnez t0, 2f
+    /* Retentive: every register but a0 and a1 survives the call. */
+    li a7, 0x48534d
+    li a6, 3
+    li a1, 0
+    li a2, 0
+    ecall
+    sd a0, TARWIN_RV64_SUSPEND_RESULT(a5)
+    li a0, 1
+    ret
+
+2:  ld t0, TARWIN_RV64_SUSPEND_PHYSICAL(a5)
+    blez t0, 9f
+    andi t1, t0, 63
+    bnez t1, 9f
+    ld t0, TARWIN_RV64_SUSPEND_ENTRY(a5)
+    blez t0, 9f
+    andi t1, t0, 3
+    bnez t1, 9f
+    ld t0, TARWIN_RV64_SUSPEND_TRANSITION(a5)
+    xor t1, t0, t3
+    srli t1, t1, 60
+    bnez t1, 9f                   /* the mode translation is on in */
+    slli t1, t0, 20
+    beqz t1, 9f                   /* a null root */
+    ld t3, TARWIN_RV64_SUSPEND_BANKS(a5)
+    srli t0, t3, 3
+    bnez t0, 9f
+    ld t1, TARWIN_RV64_SUSPEND_ENABLE_WORDS(a5)
+    li t0, 32
+    bgtu t1, t0, 9f
+
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11
+    sd s\n, TARWIN_RV64_SUSPEND_S0 + 8*\n(a5)
+.endr
+    sd ra, TARWIN_RV64_SUSPEND_RA(a5)
+    sd sp, TARWIN_RV64_SUSPEND_SP(a5)
+    sd gp, TARWIN_RV64_SUSPEND_GP(a5)
+    sd tp, TARWIN_RV64_SUSPEND_TP(a5)
+    sd a5, TARWIN_RV64_SUSPEND_VIRTUAL(a5)
+    lla t0, tarwin_rv64_suspend_resume_upper
+    sd t0, TARWIN_RV64_SUSPEND_CONTINUATION(a5)
+    csrr t0, satp
+    sd t0, TARWIN_RV64_SUSPEND_SATP(a5)
+    csrr t0, stvec
+    sd t0, TARWIN_RV64_SUSPEND_STVEC(a5)
+    csrr t0, sscratch
+    sd t0, TARWIN_RV64_SUSPEND_SSCRATCH(a5)
+    csrr t0, sie
+    sd t0, TARWIN_RV64_SUSPEND_SIE(a5)
+    csrr t0, sstatus
+    sd t0, TARWIN_RV64_SUSPEND_SSTATUS(a5)
+    csrr t0, senvcfg
+    sd t0, TARWIN_RV64_SUSPEND_SENVCFG(a5)
+    csrr t0, scounteren
+    sd t0, TARWIN_RV64_SUSPEND_SCOUNTEREN(a5)
+    andi t0, t3, 1
+    beqz t0, 3f
+    csrr t0, stimecmp
+    sd t0, TARWIN_RV64_SUSPEND_STIMECMP(a5)
+3:  andi t0, t3, 2
+    beqz t0, 4f
+    csrr t0, hstatus
+    sd t0, TARWIN_RV64_SUSPEND_HSTATUS(a5)
+    csrr t0, hedeleg
+    sd t0, TARWIN_RV64_SUSPEND_HEDELEG(a5)
+    csrr t0, hideleg
+    sd t0, TARWIN_RV64_SUSPEND_HIDELEG(a5)
+    csrr t0, hie
+    sd t0, TARWIN_RV64_SUSPEND_HIE(a5)
+    csrr t0, hcounteren
+    sd t0, TARWIN_RV64_SUSPEND_HCOUNTEREN(a5)
+    csrr t0, henvcfg
+    sd t0, TARWIN_RV64_SUSPEND_HENVCFG(a5)
+    csrr t0, hgeie
+    sd t0, TARWIN_RV64_SUSPEND_HGEIE(a5)
+4:  andi t0, t3, 4
+    beqz t0, 6f
+    /* The interrupt file through siselect/sireg; interrupts are off, so
+       nothing else borrows the window. The select is put back. */
+    li t0, 0x70
+    csrrw t5, 0x150, t0
+    csrr t0, 0x151
+    sd t0, TARWIN_RV64_SUSPEND_EIDELIVERY(a5)
+    li t0, 0x72
+    csrw 0x150, t0
+    csrr t0, 0x151
+    sd t0, TARWIN_RV64_SUSPEND_EITHRESHOLD(a5)
+    addi t2, a5, TARWIN_RV64_SUSPEND_EIE
+    li t4, 0xc0
+5:  beqz t1, 5f
+    csrw 0x150, t4
+    csrr t0, 0x151
+    sd t0, 0(t2)
+    addi t2, t2, 8
+    addi t4, t4, 2                /* rv64 has the even-numbered registers */
+    addi t1, t1, -1
+    j 5b
+5:  csrw 0x150, t5
+6:  csrr t0, senvcfg
+    andi t0, t0, 8
+    beqz t0, 7f
+    sspush ra
+    csrr t0, ssp
+    sd t0, TARWIN_RV64_SUSPEND_SSP(a5)
+7:  li t0, TARWIN_RV64_SUSPEND_ARMED
+    sd t0, TARWIN_RV64_SUSPEND_STATE(a5)
+    fence rw, rw
+    ld a1, TARWIN_RV64_SUSPEND_ENTRY(a5)
+    ld a2, TARWIN_RV64_SUSPEND_PHYSICAL(a5)
+    li a7, 0x48534d
+    li a6, 3
+    ecall
+    /* Firmware returned: it refused, or a wake event arrived before it
+       removed power. Nothing was lost. */
+    sd a0, TARWIN_RV64_SUSPEND_RESULT(a5)
+    sd zero, TARWIN_RV64_SUSPEND_STATE(a5)
+    csrr t0, senvcfg
+    andi t0, t0, 8
+    beqz t0, 8f
+    sspopchk ra
+8:  li a0, 1
+    ret
+9:  li a0, 0
+    ret
+.size tarwin_rv64_hart_suspend, . - tarwin_rv64_hart_suspend
+
+/* Where firmware restarts a hart that was in a non-retentive state: S-mode,
+ * satp = 0, interrupts off, a1 the physical address of the hart's suspend
+ * block. The security state comes first, as at every hart entry. Only a
+ * block tarwin_rv64_hart_suspend armed, at the address it names for itself,
+ * is accepted; anything else parks the hart. The hart goes back to the
+ * upper half through tarwin_rv64_enter_translation on the transition root
+ * (decision AR-051), on the stack it suspended on. */
+.balign 16
+.globl tarwin_rv64_suspend_resume_entry
+.type tarwin_rv64_suspend_resume_entry,@function
+tarwin_rv64_suspend_resume_entry:
+    lpad 0
+    csrci sstatus, 2
+    csrw sie, zero
+    li t0, 0x6600
+    csrs sstatus, t0
+    li t0, 0x40000
+    csrc sstatus, t0
+    TARWIN_RV64_ENABLE_SUPERVISOR_CFI
+    csrr t0, satp
+    bnez t0, tarwin_rv64_bad_boot
+    beqz a1, tarwin_rv64_bad_boot
+    andi t0, a1, 63
+    bnez t0, tarwin_rv64_bad_boot
+    ld t0, TARWIN_RV64_SUSPEND_STATE(a1)
+    li t1, TARWIN_RV64_SUSPEND_ARMED
+    bne t0, t1, tarwin_rv64_bad_boot
+    ld t0, TARWIN_RV64_SUSPEND_PHYSICAL(a1)
+    bne t0, a1, tarwin_rv64_bad_boot
+    mv t1, a1
+    ld a0, TARWIN_RV64_SUSPEND_TRANSITION(t1)
+    ld a1, TARWIN_RV64_SUSPEND_CONTINUATION(t1)
+    ld a2, TARWIN_RV64_SUSPEND_SP(t1)
+    ld a3, TARWIN_RV64_SUSPEND_VIRTUAL(t1)
+    /* The trampoline returns only when it refuses. */
+    lla ra, tarwin_rv64_bad_boot
+    j tarwin_rv64_enter_translation
+.size tarwin_rv64_suspend_resume_entry, . - tarwin_rv64_suspend_resume_entry
+
+/* The addresses of the resume entry, as the hart executing this sees it:
+   physical before translation is on. */
+.globl tarwin_rv64_suspend_resume_entry_address
+tarwin_rv64_suspend_resume_entry_address:
+    lla a0, tarwin_rv64_suspend_resume_entry
+    ret
+
+/* The upper-half continuation of the resume entry: a0 is the block, sp the
+   suspended stack, satp the transition root. The trap vector and the
+   kernel's own root come first; sie comes last, so nothing can be taken
+   against a half-restored hart even by a wait. */
+.balign 16
+.type tarwin_rv64_suspend_resume_upper,@function
+tarwin_rv64_suspend_resume_upper:
+    lpad 0
+    mv a5, a0
+    ld t0, TARWIN_RV64_SUSPEND_STATE(a5)
+    li t1, TARWIN_RV64_SUSPEND_ARMED
+    bne t0, t1, tarwin_rv64_bad_boot
+    ld t0, TARWIN_RV64_SUSPEND_STVEC(a5)
+    csrw stvec, t0
+    ld t0, TARWIN_RV64_SUSPEND_SATP(a5)
+    csrw satp, t0
+    sfence.vma zero, zero
+    ld sp, TARWIN_RV64_SUSPEND_SP(a5)
+    ld gp, TARWIN_RV64_SUSPEND_GP(a5)
+    ld tp, TARWIN_RV64_SUSPEND_TP(a5)
+    ld t0, TARWIN_RV64_SUSPEND_SSCRATCH(a5)
+    csrw sscratch, t0
+    ld t0, TARWIN_RV64_SUSPEND_SENVCFG(a5)
+    csrw senvcfg, t0
+    /* Control-flow integrity the hart suspended with is in force again, or
+       the hart does not run: firmware that no longer grants it would leave
+       the return below unchecked. */
+    csrr t1, senvcfg
+    xor t1, t1, t0
+    andi t1, t1, 0xc
+    bnez t1, tarwin_rv64_bad_boot
+    ld t0, TARWIN_RV64_SUSPEND_SCOUNTEREN(a5)
+    csrw scounteren, t0
+    ld t0, TARWIN_RV64_SUSPEND_SSTATUS(a5)
+    csrw sstatus, t0              /* SIE was clear when it was read */
+    ld t3, TARWIN_RV64_SUSPEND_BANKS(a5)
+    andi t0, t3, 1
+    beqz t0, 3f
+    ld t0, TARWIN_RV64_SUSPEND_STIMECMP(a5)
+    csrw stimecmp, t0
+3:  andi t0, t3, 2
+    beqz t0, 4f
+    ld t0, TARWIN_RV64_SUSPEND_HSTATUS(a5)
+    csrw hstatus, t0
+    ld t0, TARWIN_RV64_SUSPEND_HEDELEG(a5)
+    csrw hedeleg, t0
+    ld t0, TARWIN_RV64_SUSPEND_HIDELEG(a5)
+    csrw hideleg, t0
+    ld t0, TARWIN_RV64_SUSPEND_HIE(a5)
+    csrw hie, t0
+    ld t0, TARWIN_RV64_SUSPEND_HCOUNTEREN(a5)
+    csrw hcounteren, t0
+    ld t0, TARWIN_RV64_SUSPEND_HENVCFG(a5)
+    csrw henvcfg, t0
+    ld t0, TARWIN_RV64_SUSPEND_HGEIE(a5)
+    csrw hgeie, t0
+4:  andi t0, t3, 4
+    beqz t0, 6f
+    /* Enables and threshold before delivery, so the file never delivers an
+       identity the kernel had masked. */
+    li t0, 0x72
+    csrrw t5, 0x150, t0
+    ld t0, TARWIN_RV64_SUSPEND_EITHRESHOLD(a5)
+    csrw 0x151, t0
+    ld t1, TARWIN_RV64_SUSPEND_ENABLE_WORDS(a5)
+    addi t2, a5, TARWIN_RV64_SUSPEND_EIE
+    li t4, 0xc0
+5:  beqz t1, 5f
+    csrw 0x150, t4
+    ld t0, 0(t2)
+    csrw 0x151, t0
+    addi t2, t2, 8
+    addi t4, t4, 2
+    addi t1, t1, -1
+    j 5b
+5:  li t0, 0x70
+    csrw 0x150, t0
+    ld t0, TARWIN_RV64_SUSPEND_EIDELIVERY(a5)
+    csrw 0x151, t0
+    csrw 0x150, zero
+6:
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11
+    ld s\n, TARWIN_RV64_SUSPEND_S0 + 8*\n(a5)
+.endr
+    ld ra, TARWIN_RV64_SUSPEND_RA(a5)
+    sd zero, TARWIN_RV64_SUSPEND_STATE(a5)
+    csrr t0, senvcfg
+    andi t0, t0, 8
+    beqz t0, 7f
+    ld t0, TARWIN_RV64_SUSPEND_SSP(a5)
+    csrw ssp, t0
+    /* A return address that is not the one the hart suspended with is a
+       software-check exception here, before anything returns through it. */
+    sspopchk ra
+7:  ld t0, TARWIN_RV64_SUSPEND_SIE(a5)
+    csrw sie, t0
+    li a0, 2
+    ret
+.size tarwin_rv64_suspend_resume_upper, . - tarwin_rv64_suspend_resume_upper
+
 .globl tarwin_imsic_read
 tarwin_imsic_read:
     /* siselect/sireg are a two-register indirect window.  Mask SIE while the

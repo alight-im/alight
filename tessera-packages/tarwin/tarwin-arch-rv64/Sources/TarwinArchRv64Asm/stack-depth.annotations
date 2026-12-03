@@ -38,3 +38,10 @@ jumps tarwin_rv64_secondary_entry
 # label inside itself and comes back either there or through its own
 # temporary trap vector; it stores nothing on any stack.
 jumps tarwin_rv64_supervisor_cfi_state
+# A hart that firmware restarts after a non-retentive idle state has no stack
+# until its resume entry hands the suspended one to the translation
+# trampoline, whose continuation (tarwin_rv64_suspend_resume_upper) reloads
+# sp from the suspend block and returns to tarwin_rv64_hart_suspend's caller:
+# the frames it runs above are that caller's, charged where it was called.
+frame tarwin_rv64_suspend_resume_entry 0
+frame tarwin_rv64_suspend_resume_upper 0

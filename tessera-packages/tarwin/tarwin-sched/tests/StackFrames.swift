@@ -206,3 +206,57 @@ public func threadOperations(
   { accepted = false }
   return accepted
 }
+
+struct FrameClock: SchedulerTargetClock {
+  var ticks: UInt64 = 0
+  mutating func monotonicNow() -> UInt64 {
+    ticks &+= 1
+    return ticks
+  }
+  mutating func sharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { from & 1 == to & 1 }
+}
+
+nonisolated(unsafe) var meterWords = InlineArray<2048, UInt64>(repeating: 0)
+nonisolated(unsafe) var otherMeterWords = InlineArray<2048, UInt64>(repeating: 0)
+
+// Invariant (both uses below): the words are a global of this image, so
+// the pointer taken to them stays valid after the closure returns.
+func frameMeter(_ words: inout InlineArray<2048, UInt64>) -> SchedulerTargetMeter? {
+  withUnsafeMutablePointer(to: &words) { words in
+    unsafe SchedulerTargetMeter(
+      storage: UnsafeMutableBufferPointer(
+        start: UnsafeMutableRawPointer(words).assumingMemoryBound(to: UInt64.self), count: 2048))
+  }
+}
+
+/// A per-CPU area whose machine measures the section 12.11 targets.
+struct MeteredArea: ~Copyable {
+  var heart: SchedulerHeart<SchedulerTargetMachine<FrameMachine, FrameClock>>
+  let meter: SchedulerTargetMeter
+
+  init(meter: SchedulerTargetMeter) {
+    self.meter = meter
+    heart = SchedulerHeart(
+      now: 0, identity: 3,
+      machine: SchedulerTargetMachine(machine: FrameMachine(), clock: FrameClock(), meter: meter))
+  }
+}
+
+nonisolated(unsafe) var meteredArea = MeteredArea(meter: frameMeter(&meterWords)!)
+
+/// The section 12.11 meter as a kernel uses it: laid over storage the
+/// kernel pins, written by the machine of a heart composed where it lives,
+/// added to another CPU's and read into a report.
+@_cdecl("stack_frames_target_meter")
+public func targetMeter(_ now: UInt64) -> UInt64 {
+  guard let other = frameMeter(&otherMeterWords),
+    meteredArea.heart.create(id: 1, qos: SchedClass.interactive),
+    meteredArea.heart.create(id: 2, qos: SchedClass.interactive)
+  else { return 0 }
+  _ = meteredArea.heart.wake(1, now: now, owedAt: 0)
+  _ = meteredArea.heart.wake(2, now: now)
+  _ = meteredArea.heart.dispatch(now: now &+ 10_000_000)
+  other.add(meteredArea.meter)
+  let report = other.report()
+  return UInt64(report.misses(of: .specified).rawValue) &+ (report.interactiveWake99 ?? 0)
+}

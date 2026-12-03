@@ -1100,6 +1100,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   matched to these protocols.) So for the native kernel the calls of these
   providers end at a protocol with nothing behind it; section 1.4 rule 3
   does not count that as an implementation of the call.
+  (Checked at 3010 by building it: the hosted kernel no longer compiles, so
+  those eighteen conformers are source that does not build. `swift build
+  --target TarwindKernel` in `tessera/build/tarwin-hosted` stops at
+  `Sources/TarwindSigning/Admission.swift:95`, where `verifyHybridSignature`
+  is ambiguous between `TarwinLoader` and `TarwinW0Verify`; with that call
+  qualified it stops at six conformances that have fallen behind their
+  protocols: `Retirement` lacks `HandleRetirement.lastHandleClosed(koid:kind:)`
+  (`Calls.swift:18`), `CallContext` lacks `WaitQueueContext.liveOwner32`
+  (`Calls.swift:25`, which still has the earlier `owner(of:ifEqualTo:)`),
+  its `launch` takes `initialHandles` where `ProcessLaunchContext` passes
+  the copied `initialEntries` (`LaunchExecution.swift:113`), it lacks
+  `EndpointCallContext.copyOutSlice` (`EndpointRegistration.swift:9`),
+  `HostedMemoryCallContext` has the array forms of `MemoryCallContext`'s
+  `copyIn(address:into:)` and `copyOut(address:from:)`
+  (`MemoryObjects.swift:132`), and `HostedSchedulerMachine` lacks the
+  floating-point and CPU-accounting hooks of `SchedulerMachine`
+  (`Scheduling.swift:154`). No test of `TarwindKernelTests` can run until
+  it builds.)
 - Narrowed by EX-134: `KernelCallContext`
   (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift`)
   is a package source that conforms to `HandleCallContext`,
@@ -1484,7 +1502,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (TS-107); `tarwin-sched/tests/bootstrap-stack.sh` holds every function
   of the module to a 4 KiB static frame on the three ISAs. It measures
   frames, not the depth of a call chain.
-- Gaps: §12.11 targets are unmeasured (no target run). The aarch64 probe
+- §12.11: the scheduler measures its own side (TS-125). A run queue stamps
+  a wake-up (`BootstrapCPU.wake(_:now:owedAt:)`, `takePendingWake`), the
+  heart reports it when the thread first runs
+  (`SchedulerMachine.schedulerMeasure`, `SchedulerHeart.performSwitch`),
+  and `tarwin-sched/Sources/TarwinSched/TargetMeter.swift` turns the
+  reports into the table's figures: `SchedulerTargetMachine` wraps a
+  machine, `SchedulerTargetMeter.report()` answers the 99th and 99.9th
+  percentiles and the switch means, `misses(of: .specified)` the verdict.
+  Tests: `TargetMeterTests`. The uniprocessor probes run under it and
+  print `meter.*` figures over every wake-up of the run.
+- Gaps: §12.11 targets are unmet as far as anyone knows: no run on the
+  reference device, and no kernel composition wraps its machine in the
+  meter, supplies the clock and process identity, or passes a timer's
+  deadline as `owedAt`. The aarch64 probe
   prints wake-up latency, release jitter and switch cost in
   instruction-counted emulator time, 16 ns an instruction, so they are
   instruction counts of `-Osize` code and not reference-device times:
@@ -3825,14 +3856,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   on encoded trees. Gap: nothing decodes ACPI `_LPI`, `_CST` or thermal
   objects into those values (closed at 2732, last entry of this
   section), no kernel composition calls the devicetree
-  decoders with the boot tree, and the x64 and rv64 ports enter no state
-  other than the architectural wait (SBI `hart_suspend` and MWAIT entry
-  with context save and restore are not written). aarch64 has the entry:
+  decoders with the boot tree, and the x64 port enters no state
+  other than the architectural wait (MWAIT entry is not written).
+  aarch64 has the entry:
   PSCI `CPU_SUSPEND` with context save and restore,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCISuspend.swift`
   (`ArmPSCIClient.enterIdle`; AA-056;
-  `tests/FirmwareIdleProbe/run.sh`). Gap: no idle loop calls it; the
-  linked kernel still idles in `wfi`.
+  `tests/FirmwareIdleProbe/run.sh`). rv64 has it too: SBI HSM
+  `hart_suspend` with context save and restore,
+  `tarwin-arch-rv64/Sources/TarwinArchRv64/HartSuspend.swift`
+  (`enterRvFirmwareIdle`; AR-061; `tests/FirmwareIdleProbe/run.sh`,
+  which needs QEMU 9.2 or later). Gap: no idle loop calls either; the
+  linked kernels still idle in `wfi`.
   The hosted machine does enter states: `installIdleStates`,
   `enterIdleState` and `enterSelectedIdleState` in
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`

@@ -253,6 +253,7 @@ address_of probe_boot_stack_top, probe_boot_stack_end
 address_of probe_words_address, probe_words
 address_of probe_text_address, probe_text
 address_of probe_timer_storage_address, probe_timer_storage
+address_of probe_meter_storage_address, probe_meter_storage
 address_of probe_thread_entry_address, probe_thread_entry
 address_of probe_gdt_address, probe_gdt
 address_of probe_tss_address, probe_tss
@@ -338,6 +339,7 @@ probe_contexts: .zero THREADS * CONTEXT_SLOT
 .balign 4096
 probe_idt: .zero 4096
 probe_timer_storage: .zero 4096
+probe_meter_storage: .zero 16384
 .balign 64
 probe_percpu: .zero 128
 probe_steal: .zero 64

@@ -188,6 +188,7 @@ address_of probe_boot_stack_top, probe_boot_stack_end
 address_of probe_words_address, probe_words
 address_of probe_text_address, probe_text
 address_of probe_timer_storage_address, probe_timer_storage
+address_of probe_meter_storage_address, probe_meter_storage
 address_of probe_thread_entry_address, probe_thread_entry
 
 /* uint64_t probe_timebase_frequency(void): the 32-bit device tree cell
@@ -266,4 +267,5 @@ probe_contexts: .zero THREADS * CONTEXT_SLOT
 probe_percpu: .zero 128
 probe_words: .zero THREADS * 16 * 8
 probe_timer_storage: .zero 4096
+probe_meter_storage: .zero 16384
 probe_text: .zero 128

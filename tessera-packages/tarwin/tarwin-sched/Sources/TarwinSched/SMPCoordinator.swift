@@ -869,7 +869,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     baseDemand: UInt32, workInterval: borrowing WorkInterval,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
-    ledger: inout DeadlineClusterLedger,
+    ledger: inout DeadlineClusterLedger, owedAt: UInt64 = .max,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerWakeOutcome {
     guard let demand = workIntervalPlacementDemand(
@@ -880,7 +880,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       requiredFeatures: requiredFeatures,
       demand: demand, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
       entitled: entitled, environments: environments,
-      ledger: &ledger, migrateMachineFrame: migrateMachineFrame)
+      ledger: &ledger, owedAt: owedAt, migrateMachineFrame: migrateMachineFrame)
   }
 
   /// What one wake asks of a candidate CPU; fixed for the whole selection.
@@ -1110,6 +1110,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// the exact migration or cannot hold its deadline reservation are excluded
   /// before ranking, so admission failure does not leave the thread without
   /// the next-best legal CPU.
+  /// `owedAt` is the instant the wake-up was owed when that is before `now`
+  /// (a timer's deadline); the section 12.11 measures count from it.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime.
@@ -1121,7 +1123,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     thread: UInt64, resident: Int, now: UInt64, job: UInt64, requiredFeatures: UInt64,
     demand: UInt32, jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
-    ledger: inout DeadlineClusterLedger,
+    ledger: inout DeadlineClusterLedger, owedAt: UInt64 = .max,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerWakeOutcome {
     guard thread != 0, job != 0 else { return rejection(.invalidRequest) }
@@ -1171,7 +1173,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard let destination = chosen else { return rejection(.noEligibleCPU) }
 
     if destination == source {
-      guard let transition = unsafe cpus[source].heart.pointee.wake(thread, now: now) else {
+      guard let transition = unsafe cpus[source].heart.pointee.wake(thread, now: now, owedAt: owedAt) else {
         return rejection(.wakeRejected(cpu: source))
       }
       return .woke(cpu: source, transition: transition)
@@ -1205,7 +1207,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       _ = unsafe ledger.move(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
     }
 
-    guard let transition = unsafe cpus[destination].heart.pointee.wake(thread, now: now) else {
+    guard let transition = unsafe cpus[destination].heart.pointee.wake(thread, now: now, owedAt: owedAt) else {
       return rejection(.wakeRejected(cpu: destination))
     }
     return .migrated(from: source, to: destination, transition: transition)

@@ -15,10 +15,14 @@ public func rvUserShadowStackPage(_ pa: UInt64) -> UInt64 {
 /// PMA write-back memory and the page remains non-executable. Like the user
 /// encoder this is a dedicated leaf shape rather than a writability bit a
 /// caller can select through the ordinary kernel insertion interface.
+/// Accessed and dirty are set, as on every kernel leaf: kernel mappings are
+/// published complete, and on a hart that does not update the bits itself
+/// (no Svadu, or firmware that leaves menvcfg.ADUE clear) a push through a
+/// leaf without them is a page fault nothing in the kernel resolves.
 @_semantics("tarwin.context.any")
 public func rvSupervisorShadowStackPage(_ pa: UInt64) -> UInt64 {
   if pa == 0 || pa & 4095 != 0 || pa >= UInt64(1) << 56 { return 0 }
-  return ((pa >> 12) << 10) | 0x5
+  return ((pa >> 12) << 10) | 0xc5
 }
 
 /// Initial supervisor shadow stack of one kernel thread. The empty stack
