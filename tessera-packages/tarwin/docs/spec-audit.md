@@ -5155,6 +5155,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     individually guarded mapping" in the entry above to the logical
     model. The section's "the allocator traps on use-after-free"
     (quarantine and tags) is not affected.
+    Since MM-218 the allocator has that callback: `LargeMappingPlatform`
+    (`tarwin-mm/Sources/TarwinMM/BuddySet.swift`; `largeMapping:` of
+    `KernelHeap` and `TarwinKernelAllocator`) is the composition's
+    mapping of the large range, and with it only live payloads are
+    reachable: the range is withdrawn at construction, a payload is
+    exposed when allocated and withdrawn when freed, so guard pages,
+    alignment slack and freed payloads fault at the access, and
+    `advanceQuarantine` settles withdrawals on the other processors.
+    Tests `tarwin-mm/tests/TarwinMMTests/LargeGuardTests.swift`: the
+    reachable pages equal the live payloads through 400 random steps at
+    either page size, and `kernelHeapGuardPagesAndFreedLargePayloadsFault`
+    drives a `KernelHeap` with the host's page protection and takes the
+    fault one byte before and after a payload and on a freed one.
+    **Gap that remains:** no architecture port or linked kernel supplies
+    the three functions (the linked kernel starts no heap, IM-017), so
+    the fault has been taken on a host only.
     `retain`, `release` and `weakLoad` (`KernelHeap.swift:296`, `:303`,
     `:318`) take the same one lock as allocation (`locked`, `:219`),
     so every reference-count change of a heap object on any CPU is

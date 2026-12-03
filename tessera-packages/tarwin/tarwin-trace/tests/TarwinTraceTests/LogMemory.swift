@@ -38,6 +38,8 @@ final class TestLog {
     log.report(report, cpu: cpu, at: { at })
   }
   func install(_ filter: KernelLogFilter, cpu: UInt64) -> Bool { log.install(filter, cpu: cpu) }
+  func unattended(_ unattended: Bool) -> Bool { log.setUnattended(unattended, cpu: 0) }
+  func capacity() -> Int { Int(log.capacity) }
   var tail: [UInt8] { (0..<log.tailBytes).map { log.tailByte($0) } }
 
   /// What the logger service takes from the ring now.

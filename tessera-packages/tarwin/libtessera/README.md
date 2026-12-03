@@ -117,6 +117,22 @@ accepted reconfiguration, the ring `Stream.create` accepts, and what each
 end learns when the other closes. The test answers for the Memory owner
 (whether a buffer is long enough for a slot) and holds the completion
 port's queue, since no kernel composition links the stream space.
+
+The Namespace row is run against the kernel's own Node, File and Watch
+objects in a package of its own, `namespace-tests/`
+(`nice -n 10 swift test -j 2 --filter LibTesseraNamespaceTests` from that
+folder): `NamespaceKernelTests` formats a TRFS volume in host memory, mounts
+it in the kernel's file space (`TRFSKernel`) and sends every namespace and
+file method through the dispatcher on all three ISAs. It covers creating,
+finding and describing nodes, rights that a lookup never widens, scatter and
+gather reads and writes, appends, bytes moved to and from a Memory object,
+paged listings, watches (their events, the rename pair, the overrun reported
+once), a lock that waits for an unlock or is cancelled by a close, sync,
+resize, allocate, clone, delete, a refused attribute change, shared
+containers, display paths, and that closed handles give their objects back.
+It is a separate package because the kernel's file objects live in a folder
+named `kernel`, as the IPC kernel package the other tests use does, and one
+SwiftPM graph holds one package per folder name (LT-038).
 `PortKernelTests` creates plain and ring-backed ports in the kernel's port
 pool (`TarwinIPCKernel`), posts to them, waits and sleeps on them, and
 submits operations through the rings in a Memory object: completions of

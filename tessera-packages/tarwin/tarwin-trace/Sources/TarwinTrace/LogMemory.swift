@@ -83,6 +83,13 @@ public struct KernelLogRingView: @unchecked Sendable {
       as: UInt8.self)
   }
 
+  /// Records already taken from the ring. A service that starts reading a
+  /// ring the kernel kept unattended begins here: the records before it are
+  /// overwritten.
+  public func tail() -> UInt64 {
+    ringWord(base, KernelLogRingLayout.tailOffset).pointee.load(ordering: .acquiring)
+  }
+
   /// Give the kernel back every slot before `consumed`.
   public func releaseTail(_ consumed: UInt64) {
     ringWord(base, KernelLogRingLayout.tailOffset).pointee.store(consumed, ordering: .releasing)
@@ -117,6 +124,8 @@ struct KernelLogState: ~Copyable {
   @usableFromInline let recordedHigh = Atomic<UInt64>(0)
   // Zero when free, else the writing CPU plus one.
   let writer = Atomic<UInt32>(0)
+  // No service reads the ring; changed only by the writer.
+  var unattended = false
 
   init(producer: consuming KernelLogProducer, filter: KernelLogFilter) {
     self.producer = producer
@@ -303,10 +312,24 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
     }
     let ring = ring
     let capacity = capacity
+    let unattended = state.pointee.unattended
+    let produced = state.pointee.producer.produced
     let stored = state.pointee.producer.recordBytes(
       category, level, filter: state.pointee.filter, monotonic: at, length: length,
       readByte: { byte(UInt64($0)) },
-      tail: { ringWord(ring, KernelLogRingLayout.tailOffset).pointee.load(ordering: .acquiring) },
+      tail: {
+        let word = ringWord(ring, KernelLogRingLayout.tailOffset)
+        let consumed = word.pointee.load(ordering: .acquiring)
+        guard unattended, consumed > produced || produced - consumed >= capacity else {
+          return consumed
+        }
+        // Nobody else reads the ring: the kernel takes the oldest record
+        // itself, so the ring keeps its newest. A tail beyond the head is
+        // what a service that died left behind, and is replaced too.
+        let oldest = produced >= capacity ? produced - capacity + 1 : 0
+        word.pointee.store(oldest, ordering: .releasing)
+        return oldest
+      },
       writeByte: { slot, index, value in
         guard slot < capacity, index < KernelLogWireLayout.recordBytes else { return }
         ring.storeBytes(
@@ -335,6 +358,19 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
     guard cpu < 4096, acquire(cpu: cpu) else { return false }
     state.pointee.filter = filter
     publishRecorded(filter)
+    release()
+    return true
+  }
+
+  /// Say whether a service reads the ring, from `cpu`. A log starts attended:
+  /// a full ring loses the new entry, so nothing the logger service has yet
+  /// to take is overwritten. While the log is unattended (no logger service
+  /// runs, or it died and has not been restarted) the kernel consumes the
+  /// oldest record itself, so the ring always holds the newest entries: what
+  /// a panic record's log tail needs. False when the log could not be taken.
+  public borrowing func setUnattended(_ unattended: Bool, cpu: UInt64) -> Bool {
+    guard cpu < 4096, acquire(cpu: cpu) else { return false }
+    state.pointee.unattended = unattended
     release()
     return true
   }
