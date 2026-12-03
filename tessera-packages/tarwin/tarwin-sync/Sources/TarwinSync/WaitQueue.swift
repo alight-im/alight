@@ -9,6 +9,7 @@ public struct WaitQueueSleeper {
   fileprivate var queued = false
   fileprivate var next = -1
   fileprivate var previous = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -34,9 +35,9 @@ public struct WaitWake: Equatable, Sendable {
 /// to ready; the scheduler performs the actual state transition after return.
 public struct KernelWaitQueue: ~Copyable {
   private let gate = KernelSpinLock()
-  private let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  private let head: UnsafeMutablePointer<Int>
-  private let tail: UnsafeMutablePointer<Int>
+  private let sleepers: PinnedSlab<WaitQueueSleeper>
+  private let head: PinnedCell<Int>
+  private let tail: PinnedCell<Int>
   // Free slots are threaded through `next`, so prepare never scans the sleeper
   // array. The queued list is doubly linked, which makes timeout cancellation
   // slot surgery rather than another scan.
@@ -46,12 +47,18 @@ public struct KernelWaitQueue: ~Copyable {
   // readable from this noncopyable queue's nonmutating public operation.
   private let queuedTotal = Atomic<Int>(0)
 
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the storage is initialized, pinned and reached only through this value
+  // for as long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>,
     head: UnsafeMutablePointer<Int>,
     tail: UnsafeMutablePointer<Int>
   ) {
-    guard !sleepers.isEmpty else { return nil }
+    guard let sleepers = unsafe PinnedSlab(sleepers) else { return nil }
+    let head = unsafe PinnedCell(head)
+    let tail = unsafe PinnedCell(tail)
     head.pointee = -1
     tail.pointee = -1
     for i in sleepers.indices {
@@ -68,6 +75,7 @@ public struct KernelWaitQueue: ~Copyable {
     freeHead.store(0, ordering: .relaxed)
   }
 
+  @_semantics("tarwin.context.any")
   private func prepareLocked(thread: UInt64, context: UInt64) -> WaitTicket? {
     let i = freeHead.load(ordering: .relaxed)
     guard i != -1 else { return nil }
@@ -90,6 +98,7 @@ public struct KernelWaitQueue: ~Copyable {
     return WaitTicket(slot: i, serial: sleepers[i].serial)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func prepare(thread: UInt64, context: UInt64) -> WaitTicket? {
     guard thread != 0 else { return nil }
     gate.lock()
@@ -101,6 +110,7 @@ public struct KernelWaitQueue: ~Copyable {
   /// queue lock. A completion-style producer that stores its predicate before
   /// waking the queue therefore cannot both wake this waiter and make the
   /// caller believe no waiter was queued.
+  @_semantics("tarwin.context.any")
   public borrowing func prepareUnless(
     thread: UInt64, context: UInt64, exclude: () -> Bool
   ) -> WaitPrepareResult {
@@ -115,6 +125,7 @@ public struct KernelWaitQueue: ~Copyable {
   /// Remove a queued slot directly. Callers validate the ticket generation
   /// (or take the live head) before calling, so following `previous`/`next` is
   /// exact list surgery and cannot unlink a stale slot.
+  @_semantics("tarwin.context.any")
   private func unlink(_ slot: Int) -> (thread: UInt64, context: UInt64, serial: UInt64)? {
     guard sleepers.indices.contains(slot), sleepers[slot].queued else { return nil }
     let previous = sleepers[slot].previous
@@ -136,6 +147,7 @@ public struct KernelWaitQueue: ~Copyable {
     return found
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func cancel(_ ticket: WaitTicket) -> Bool {
     guard sleepers.indices.contains(ticket.slot) else { return false }
     gate.lock()
@@ -148,6 +160,7 @@ public struct KernelWaitQueue: ~Copyable {
 
   /// Wake at most `count` waiters in FIFO order. `count` zero wakes nobody;
   /// use `UInt32.max` for wake-all.
+  @_semantics("tarwin.context.any")
   public borrowing func wake(count: UInt32, ready: (WaitWake) -> Void) -> UInt32 {
     gate.lock()
     defer { gate.unlock() }
@@ -163,6 +176,7 @@ public struct KernelWaitQueue: ~Copyable {
     return woken
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func queuedCount() -> Int {
     gate.lock()
     defer { gate.unlock() }
@@ -187,10 +201,12 @@ public struct KernelCompletion: ~Copyable {
   private let done = Atomic<Bool>(false)
   private let queue: KernelWaitQueue
 
+  @_semantics("tarwin.context.any")
   public init(queue: consuming KernelWaitQueue) {
     self.queue = consume queue
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func wait(thread: UInt64, context: UInt64) -> CompletionWaitResult {
     switch queue.prepareUnless(thread: thread, context: context, exclude: {
       done.load(ordering: .acquiring)
@@ -202,15 +218,18 @@ public struct KernelCompletion: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func complete(ready: (WaitWake) -> Void) -> UInt32 {
     done.store(true, ordering: .releasing)
     return queue.wake(count: .max, ready: ready)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func isComplete() -> Bool {
     done.load(ordering: .acquiring)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func cancel(_ ticket: CompletionTicket) -> Bool {
     queue.cancel(ticket.ticket)
   }

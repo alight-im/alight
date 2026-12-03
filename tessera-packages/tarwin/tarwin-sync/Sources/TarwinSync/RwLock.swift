@@ -20,6 +20,7 @@ public struct RwWaiter {
   /// The waiter slot at the heap position numbered by this entry's own index,
   /// so the fixed array carries both nodes and heap storage without allocation.
   fileprivate var heapSlot = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -45,6 +46,7 @@ public struct RwReader {
   fileprivate var indexRight = -1
   fileprivate var indexParent = -1
   fileprivate var indexPriority: UInt64 = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -65,6 +67,7 @@ public struct RwLockState {
   fileprivate var writeHead = -1
   fileprivate var writeTail = -1
   fileprivate var waiterHeapCount = 0
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -111,16 +114,23 @@ public struct RwOwnerState: Equatable, Sendable {
 /// by the owners that block it.
 public struct KernelRwLock: ~Copyable {
   private let gate = KernelSpinLock()
-  private let state: UnsafeMutablePointer<RwLockState>
-  private let readers: UnsafeMutableBufferPointer<RwReader>
-  private let waiters: UnsafeMutableBufferPointer<RwWaiter>
+  private let state: PinnedCell<RwLockState>
+  private let readers: PinnedSlab<RwReader>
+  private let waiters: PinnedSlab<RwWaiter>
 
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the storage is initialized, pinned and reached only through this value
+  // for as long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(
     state: UnsafeMutablePointer<RwLockState>,
     readers: UnsafeMutableBufferPointer<RwReader>,
     waiters: UnsafeMutableBufferPointer<RwWaiter>
   ) {
-    guard !readers.isEmpty, !waiters.isEmpty else { return nil }
+    guard let readers = unsafe PinnedSlab(readers), let waiters = unsafe PinnedSlab(waiters) else {
+      return nil
+    }
+    let state = unsafe PinnedCell(state)
     state.pointee = RwLockState()
     state.pointee.readerFreeHead = 0
     state.pointee.waiterFreeHead = 0
@@ -137,10 +147,12 @@ public struct KernelRwLock: ~Copyable {
     self.waiters = waiters
   }
 
+  @_semantics("tarwin.context.any")
   private func valid(thread: UInt64, context: UInt64) -> Bool {
     thread != 0 && context != 0
   }
 
+  @_semantics("tarwin.context.any")
   private static func indexPriority(_ thread: UInt64) -> UInt64 {
     var h = thread &* 0x9E37_79B9_7F4A_7C15
     h = (h ^ (h >> 30)) &* 0xBF58_476D_1CE4_E5B9
@@ -148,6 +160,7 @@ public struct KernelRwLock: ~Copyable {
     return h ^ (h >> 31)
   }
 
+  @_semantics("tarwin.context.any")
   private func readerIndex(_ thread: UInt64) -> Int? {
     var current = state.pointee.readerIndexRoot
     while current != -1 {
@@ -157,6 +170,7 @@ public struct KernelRwLock: ~Copyable {
     return nil
   }
 
+  @_semantics("tarwin.context.any")
   private func readerRotateUp(_ slot: Int) {
     let parent = readers[slot].indexParent
     guard parent != -1 else {
@@ -186,6 +200,7 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func readerIndexInsert(_ slot: Int, thread: UInt64) {
     readers[slot].indexLeft = -1
     readers[slot].indexRight = -1
@@ -220,6 +235,7 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func readerIndexRemove(_ slot: Int) {
     while readers[slot].indexLeft != -1 || readers[slot].indexRight != -1 {
       let left = readers[slot].indexLeft
@@ -245,6 +261,7 @@ public struct KernelRwLock: ~Copyable {
     readers[slot].indexParent = -1
   }
 
+  @_semantics("tarwin.context.any")
   private func activateReader(
     _ slot: Int, thread: UInt64, context: UInt64, precedence: UInt32,
     inheritedContext: UInt64, inheritedPrecedence: UInt32
@@ -264,6 +281,7 @@ public struct KernelRwLock: ~Copyable {
     state.pointee.activeReaders += 1
   }
 
+  @_semantics("tarwin.context.any")
   private func deactivateReader(_ slot: Int) {
     readerIndexRemove(slot)
     let previous = readers[slot].activePrevious
@@ -275,10 +293,12 @@ public struct KernelRwLock: ~Copyable {
     state.pointee.activeReaders -= 1
   }
 
+  @_semantics("tarwin.context.any")
   private func writerQueued() -> Bool {
     state.pointee.writeHead != -1
   }
 
+  @_semantics("tarwin.context.any")
   private func takeFreeWaiterSlot() -> Int? {
     let slot = state.pointee.waiterFreeHead
     guard slot != -1 else { return nil }
@@ -287,6 +307,7 @@ public struct KernelRwLock: ~Copyable {
     return slot
   }
 
+  @_semantics("tarwin.context.any")
   private func retireWaiterSlot(_ slot: Int) {
     let serial = waiters[slot].serial
     // This entry may simultaneously carry heap-array position `slot`; that
@@ -300,6 +321,7 @@ public struct KernelRwLock: ~Copyable {
     state.pointee.waiterFreeHead = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func takeFreeReaderSlot() -> Int? {
     let slot = state.pointee.readerFreeHead
     guard slot != -1 else { return nil }
@@ -308,15 +330,18 @@ public struct KernelRwLock: ~Copyable {
     return slot
   }
 
+  @_semantics("tarwin.context.any")
   private func retireReaderSlot(_ slot: Int) {
     readers[slot].nextFree = state.pointee.readerFreeHead
     state.pointee.readerFreeHead = slot
   }
 
+  @_semantics("tarwin.context.any")
   private func heapHigher(_ first: Int, _ second: Int) -> Bool {
     waiters[first].precedence > waiters[second].precedence
   }
 
+  @_semantics("tarwin.context.any")
   private func heapSwap(_ first: Int, _ second: Int) {
     let firstSlot = waiters[first].heapSlot
     let secondSlot = waiters[second].heapSlot
@@ -326,6 +351,7 @@ public struct KernelRwLock: ~Copyable {
     waiters[secondSlot].heapIndex = first
   }
 
+  @_semantics("tarwin.context.any")
   private func heapSiftUp(_ position: Int) {
     var child = position
     while child > 0 {
@@ -336,6 +362,7 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func heapSiftDown(_ position: Int) {
     var parent = position
     while true {
@@ -355,6 +382,7 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func heapInsert(_ slot: Int) {
     let position = state.pointee.waiterHeapCount
     state.pointee.waiterHeapCount += 1
@@ -363,6 +391,7 @@ public struct KernelRwLock: ~Copyable {
     heapSiftUp(position)
   }
 
+  @_semantics("tarwin.context.any")
   private func heapRemove(_ slot: Int) {
     let position = waiters[slot].heapIndex
     guard position != -1 else { return }
@@ -384,6 +413,7 @@ public struct KernelRwLock: ~Copyable {
     waiters[slot].heapIndex = -1
   }
 
+  @_semantics("tarwin.context.any")
   private func appendWaiter(_ slot: Int, kind: RwWaitKind) {
     switch kind {
     case .read:
@@ -401,6 +431,7 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   private func unlinkWaiter(_ slot: Int) -> (thread: UInt64, context: UInt64, precedence: UInt32)? {
     guard waiters.indices.contains(slot), waiters[slot].queued else { return nil }
     let kind = waiters[slot].kind
@@ -420,6 +451,7 @@ public struct KernelRwLock: ~Copyable {
     return result
   }
 
+  @_semantics("tarwin.context.any")
   private func enqueue(
     _ kind: RwWaitKind, thread: UInt64, context: UInt64, precedence: UInt32
   ) -> RwAcquireResult {
@@ -441,6 +473,7 @@ public struct KernelRwLock: ~Copyable {
     return .queued(RwTicket(slot: slot, serial: waiters[slot].serial))
   }
 
+  @_semantics("tarwin.context.any")
   private func donateToOwners(
     precedence: UInt32, context: UInt64, donate: (RwDonation) -> Void
   ) {
@@ -464,6 +497,7 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func readLock(
     thread: UInt64, context: UInt64, precedence: UInt32,
     donate: (RwDonation) -> Void = { _ in }
@@ -485,6 +519,7 @@ public struct KernelRwLock: ~Copyable {
     return result
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func writeLock(
     thread: UInt64, context: UInt64, precedence: UInt32,
     donate: (RwDonation) -> Void = { _ in }
@@ -506,22 +541,26 @@ public struct KernelRwLock: ~Copyable {
     return result
   }
 
+  @_semantics("tarwin.context.any")
   private func takeWriter() -> (thread: UInt64, context: UInt64, precedence: UInt32)? {
     guard state.pointee.writeHead != -1 else { return nil }
     return unlinkWaiter(state.pointee.writeHead)
   }
 
+  @_semantics("tarwin.context.any")
   private func takeReader() -> (thread: UInt64, context: UInt64, precedence: UInt32)? {
     guard state.pointee.readHead != -1 else { return nil }
     return unlinkWaiter(state.pointee.readHead)
   }
 
+  @_semantics("tarwin.context.any")
   private func highestWaiter() -> (context: UInt64, precedence: UInt32)? {
     guard state.pointee.waiterHeapCount != 0 else { return nil }
     let slot = waiters[0].heapSlot
     return (waiters[slot].context, waiters[slot].precedence)
   }
 
+  @_semantics("tarwin.context.any")
   private func inherited(baseContext: UInt64, basePrecedence: UInt32) -> (context: UInt64, precedence: UInt32) {
     guard let high = highestWaiter(), high.precedence > basePrecedence else {
       return (baseContext, basePrecedence)
@@ -529,6 +568,7 @@ public struct KernelRwLock: ~Copyable {
     return high
   }
 
+  @_semantics("tarwin.context.any")
   private func grantReaders(wake: (RwWake) -> Void) -> Bool {
     var granted = false
     while state.pointee.readHead != -1 {
@@ -550,6 +590,7 @@ public struct KernelRwLock: ~Copyable {
     return granted
   }
 
+  @_semantics("tarwin.context.any")
   private func grantAfterUnlock(wake: (RwWake) -> Void) -> RwUnlockResult {
     if let writer = takeWriter() {
       let inherited = inherited(baseContext: writer.context, basePrecedence: writer.precedence)
@@ -564,6 +605,7 @@ public struct KernelRwLock: ~Copyable {
     return grantReaders(wake: wake) ? .handedOff : .unlocked
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func unlockWrite(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
     gate.lock()
     defer { gate.unlock() }
@@ -576,6 +618,7 @@ public struct KernelRwLock: ~Copyable {
     return grantAfterUnlock(wake: wake)
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func unlockRead(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
     gate.lock()
     defer { gate.unlock() }
@@ -589,6 +632,7 @@ public struct KernelRwLock: ~Copyable {
     return .unlocked
   }
 
+  @_semantics("tarwin.context.any")
   private func refreshInheritanceLocked() {
     let high = highestWaiter()
     if state.pointee.writerThread != 0 {
@@ -617,6 +661,7 @@ public struct KernelRwLock: ~Copyable {
   /// Cancelling a waiter can lower or replace every owner's inheritance.
   /// After a successful cancellation the scheduler should snapshot the owners
   /// it manages with `ownerState` or `forEachOwner` and apply the result.
+  @_semantics("tarwin.context.any")
   public borrowing func cancel(_ ticket: RwTicket, wake: (RwWake) -> Void = { _ in }) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
@@ -639,6 +684,7 @@ public struct KernelRwLock: ~Copyable {
   /// Snapshot one current owner's scheduling inheritance. Owner state can
   /// change after the snapshot; this is the cancellation/timeout handshake,
   /// not a substitute for the scheduler's ownership tracking.
+  @_semantics("tarwin.context.any")
   public borrowing func ownerState(thread: UInt64) -> RwOwnerState? {
     gate.lock()
     defer { gate.unlock() }
@@ -659,6 +705,7 @@ public struct KernelRwLock: ~Copyable {
 
   /// Visit every current owner while the lock gate is held. The visitor must
   /// not re-enter this lock, sleep, fault or allocate in the kernel path.
+  @_semantics("tarwin.context.any")
   public borrowing func forEachOwner(_ visit: (RwOwnerState) -> Void) {
     gate.lock()
     defer { gate.unlock() }

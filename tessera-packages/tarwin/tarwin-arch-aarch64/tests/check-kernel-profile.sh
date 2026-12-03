@@ -56,10 +56,12 @@ object() { # module, extra swiftc arguments..., sources
   nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
-    -Osize -no-allocations -Xcc -mgeneral-regs-only -Xfrontend -disable-stack-protector \
+    -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
+    -Xfrontend -disable-stack-protector \
     -module-name "$module" "$@" -c -o "$out/$module.o" 2>"$out/$module.object.log" \
     || { cat "$out/$module.object.log" >&2; exit 1; }
   object_is_general_only "$module"
+  object_has_landing_pads "$module"
 }
 object_is_general_only() { # module
   module=$1
@@ -73,6 +75,36 @@ object_is_general_only() { # module
   fi
   if llvm-objdump -h "$out/$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
     echo "$module was built with unwind tables" >&2
+    exit 1
+  fi
+}
+# Section 25.2 (forward- and backward-edge integrity) on the machine code:
+# kernel text is mapped guarded, so a function reached by an indirect branch
+# faults unless its first instruction is a landing pad, and a function that
+# saves its return address signs it. Every function another object can name
+# must therefore start with `bti c` or with `paciasp`, which is also a pad.
+# Functions local to the object are left to the compiler, which omits the pad
+# only where every caller is a direct branch it can see (outlined fragments,
+# merged bodies).
+object_has_landing_pads() { # module
+  module=$1
+  llvm-nm --defined-only --extern-only "$out/$module.o" \
+    | awk '$2 == "T" || $2 == "W" { print $3 }' >"$out/$module.global"
+  llvm-objdump -d --no-show-raw-insn "$out/$module.o" | awk -F'\t' '
+    FILENAME != "-" { global[$0] = 1; next }
+    /^[0-9a-f]+ <.*>:$/ {
+      name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
+      first = (name in global); next
+    }
+    first && NF >= 2 {
+      first = 0
+      instruction = $2 " " $3; gsub(/[ ]+/, " ", instruction); sub(/ $/, "", instruction)
+      if (instruction != "bti c" && instruction != "bti jc" && instruction != "paciasp")
+        print name " " instruction
+    }' "$out/$module.global" - >"$out/$module.pads"
+  if [ ! -s "$out/$module.global" ] || [ -s "$out/$module.pads" ]; then
+    head -n 20 "$out/$module.pads" >&2
+    echo "$module has functions without a branch-target landing pad" >&2
     exit 1
   fi
 }

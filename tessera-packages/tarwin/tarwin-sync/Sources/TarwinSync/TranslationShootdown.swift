@@ -9,8 +9,10 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
   private let requested = Atomic<UInt64>(0)
   private let completed = Atomic<UInt64>(0)
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
+  @_semantics("tarwin.context.any")
   private static func publishMaximum(_ atomic: borrowing Atomic<UInt64>, _ value: UInt64) {
     while true {
       let old = atomic.load(ordering: .acquiring)
@@ -23,14 +25,17 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   borrowing func request(_ ticket: UInt64) {
     Self.publishMaximum(requested, ticket)
   }
 
+  @_semantics("tarwin.context.any")
   borrowing func requestedTicket() -> UInt64 {
     requested.load(ordering: .acquiring)
   }
 
+  @_semantics("tarwin.context.any")
   borrowing func completedTicket() -> UInt64 {
     completed.load(ordering: .acquiring)
   }
@@ -38,6 +43,7 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
   /// Record that this CPU invalidated through `ticket`. False means the
   /// ticket was never requested here (or is not a shootdown ticket), which
   /// prevents a stray handler from fabricating completion evidence.
+  @_semantics("tarwin.context.any")
   @discardableResult
   public borrowing func acknowledge(_ ticket: UInt64) -> Bool {
     guard ticket & 1 == 1, ticket <= requested.load(ordering: .acquiring) else { return false }
@@ -50,11 +56,22 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
 /// per-CPU variable or other allocation whose lifetime covers the coordinator.
 /// Unchecked sendability is the raw per-CPU lifetime boundary; the mailbox
 /// contents themselves are atomic.
+@safe
 public struct TranslationShootdownCpuReference: @unchecked Sendable {
   public let state: UnsafePointer<TranslationShootdownCpuState>
 
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // `state` is an initialized mailbox that outlives the coordinator.
+  @_semantics("tarwin.context.any")
   public init(_ state: UnsafePointer<TranslationShootdownCpuState>) {
-    self.state = state
+    unsafe self.state = state
+  }
+
+  var mailbox: TranslationShootdownCpuState {
+    // Invariant: The mailbox is initialized and alive by the initializer's
+    // contract, and all of its state is atomic.
+    @_semantics("tarwin.context.any")
+    unsafeAddress { unsafe state }
   }
 }
 
@@ -96,15 +113,21 @@ public enum TranslationShootdownCompletion: Equatable, Sendable {
 public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   // Bit zero: shootdown in flight. The odd value itself is its ticket.
   private let state = Atomic<UInt64>(0)
-  private let cpus: UnsafeBufferPointer<TranslationShootdownCpuReference>
+  private let cpus: PinnedSlab<TranslationShootdownCpuReference>
 
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the reference table is initialized and outlives the coordinator, which
+  // only ever reads it.
+  @_semantics("tarwin.context.any")
   public init?(cpus: UnsafeBufferPointer<TranslationShootdownCpuReference>) {
-    guard !cpus.isEmpty else { return nil }
+    guard let cpus = unsafe PinnedSlab(UnsafeMutableBufferPointer(mutating: cpus)) else {
+      return nil
+    }
     // Duplicate mailboxes would let one CPU's acknowledgment stand for two
     // different targets. The table is fixed at boot, so this exact quadratic
     // validation runs once and never allocates.
     for i in cpus.indices {
-      for j in (i + 1)..<cpus.count where cpus[i].state == cpus[j].state { return nil }
+      for j in (i + 1)..<cpus.count where unsafe cpus[i].state == cpus[j].state { return nil }
     }
     self.cpus = cpus
   }
@@ -115,6 +138,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     case exhausted
   }
 
+  @_semantics("tarwin.context.any")
   private func reserveTicket() -> TicketReservation {
     while true {
       let before = state.load(ordering: .sequentiallyConsistent)
@@ -131,6 +155,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     }
   }
 
+  @_semantics("tarwin.context.any")
   @discardableResult
   private func finish(_ ticket: UInt64) -> Bool {
     state.compareExchange(
@@ -138,6 +163,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     ).exchanged
   }
 
+  @_semantics("tarwin.context.any")
   private func abandon(_ ticket: UInt64) {
     _ = finish(ticket)
   }
@@ -151,6 +177,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   ///   invalidation and then acknowledge the ticket; true means delivery was
   ///   accepted, not that invalidation has completed.
   /// The initiating CPU is the caller's current CPU.
+  @_semantics("tarwin.context.any")
   public borrowing func begin(
     initiatingCpu: Int,
     broadcastAvailable: Bool,
@@ -170,7 +197,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     var targetCount = 0
     var initiatingTarget = false
     for cpu in cpus.indices where isTarget(cpu) {
-      cpus[cpu].state.pointee.request(ticket)
+      cpus[cpu].mailbox.request(ticket)
       targetCount += 1
       if cpu == initiatingCpu { initiatingTarget = true }
     }
@@ -197,12 +224,12 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       }
       // The mailbox was already published, so this acknowledgment cannot be
       // mistaken for a stray or future one.
-      _ = cpus[initiatingCpu].state.pointee.acknowledge(ticket)
+      _ = cpus[initiatingCpu].mailbox.acknowledge(ticket)
     }
 
     if remoteTargets != 0 {
       for cpu in cpus.indices
-      where cpu != initiatingCpu && cpus[cpu].state.pointee.requestedTicket() == ticket {
+      where cpu != initiatingCpu && cpus[cpu].mailbox.requestedTicket() == ticket {
         guard sendIpi(cpu, ticket) else {
           abandon(ticket)
           return .failed
@@ -224,12 +251,13 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// mailbox requested for this ticket has acknowledged it; the state then
   /// admits the next generation. Callers reusing backing must wait for this
   /// result, not merely for IPI delivery.
+  @_semantics("tarwin.context.any")
   public borrowing func completion() -> TranslationShootdownCompletion {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
     for cpu in cpus.indices {
-      if cpus[cpu].state.pointee.requestedTicket() == ticket
-        && cpus[cpu].state.pointee.completedTicket() < ticket
+      if cpus[cpu].mailbox.requestedTicket() == ticket
+        && cpus[cpu].mailbox.completedTicket() < ticket
       {
         return .pending(ticket)
       }

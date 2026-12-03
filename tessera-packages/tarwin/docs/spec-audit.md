@@ -188,6 +188,8 @@ The goals are measured by section 34.2; see §34.
   `tarwin-sched/tests/check-kernel-profile.sh` does the same for the
   scheduler, checked together with the time functions it calls (decision
   TS-104).
+  `tarwin-sync/tests/check-kernel-profile.sh` holds `TarwinSync` to rules 1
+  to 5 the same way, compiled with strict memory safety (decision SY-019).
   To do: the other kernel packages declare no contexts yet and are not yet
   run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
@@ -290,9 +292,13 @@ The goals are measured by section 34.2; see §34.
   `:93`. §13.11: `AllocatorStructure.swift:159`. §13.12:
   `SharedVirtualMemory.swift:4`. §13.13: `Footprint.swift`. §13.14:
   `KernelAddressSpace.swift:4`.
-  §13.9: entropy by region `AddressSpace.swift:1534`, slide `:1474`.
-- Gap: no page-fault entry from an architecture trap into §13.5's handling
-  in a running kernel.
+  §13.9: entropy by region `AddressSpace.swift:1583`, slide `:1511`.
+- §13.5: the fault entry is `UserAddressSpace.handlePageFault`
+  (`tarwin-mm/Sources/TarwinMM/PageFaultEntry.swift`, decision MM-186); it
+  classifies guard, permission, tag and kernel-origin faults and returns the
+  translation to publish or the exception to deliver.
+- Gap: no architecture trap handler decodes its syndrome into `PageFault`
+  and calls that entry in a running kernel.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -463,16 +469,20 @@ The goals are measured by section 34.2; see §34.
   guest-to-host mitigations: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S`
   (`tarwin_x64_svm_run`, `tarwin_x64_vmx_run`; AX-045), executed by
   `tarwin-arch-x64/tests/GuestEntryProbe/run.sh` (SVM on QEMU, VMX through
-  KVM on an Intel host).
-- **Gaps:** nothing in `tarwin-hv` calls the x64 guest-entry routines yet (its
-  stage-two probe still carries its own `vmrun` stub); aarch64 and rv64 have
-  no guest-entry routine in their architecture packages; GICv4.1 direct injection
+  KVM on an Intel host). The rv64 guest entry and exit:
+  `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S`
+  (`tarwin_rv64_guest_run`; AR-049), executed by
+  `tarwin-arch-rv64/tests/GuestEntryProbe/run.sh`.
+- **Gaps:** nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
+  yet (its stage-two probes still carry their own entry stubs); aarch64 has
+  no guest-entry routine in its architecture package; GICv4.1 direct injection
   (`GICv4.swift:1`: capability gate, vPE identifiers, VMAPP/VMAPTI/VMOVI/VMOVP
   encodings, vPE residency and doorbell) is not yet driven by a physical ITS
   command queue (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`
   owns that queue) and QEMU 6.2 models no GICv4, so it has host tests only;
-  the paravirtual records are computed and decoded but no scheduler calls
-  `StealTimeAccount` yet (that wiring is `tarwin-sched`'s vCPU thread hook);
+  the paravirtual records are computed and decoded, and the scheduler's
+  events now carry the three transitions `StealTimeAccount` takes (decision
+  TS-105), but no kernel composition forwards them to it yet;
   §23.8 targets are unmeasured.
 
 ### §24 The reference virtual machine monitor — Partial

@@ -167,6 +167,7 @@ final class PowerStateTests: XCTestCase {
     // Two different changes never share a trace value.
     XCTAssertEqual(Set(events.map(\.traceValue)).count, events.count)
     XCTAssertNil(PowerStateEvent(boot: 0, traceValue: 0))
-    XCTAssertNil(PowerStateEvent(boot: 0, traceValue: events[0].traceValue | 1 << 40))
+    XCTAssertNil(PowerStateEvent(boot: 0, traceValue: events[0].traceValue | 1 << 60))
+    XCTAssertNil(PowerStateEvent(boot: 0, traceValue: events[0].traceValue | 1 << 12))
   }
 }

@@ -302,7 +302,9 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     }
     machine.schedulerEvent(
       .contextSwitch(
-        cpu: cpu.identity, from: old, to: next, charging: next == 0 ? 0 : cpu.charging, at: now))
+        cpu: cpu.identity, from: old,
+        fromRunnable: old != 0 && cpu.residence(of: old) == .ready,
+        to: next, charging: next == 0 ? 0 : cpu.charging, at: now))
     let idleState = pendingIdleState
     pendingIdleState = nil
     if old != 0 {

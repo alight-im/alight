@@ -57,21 +57,32 @@ public struct PowerStateEvent: Equatable, Sendable {
   /// whole (device power changes carry their device there).
   public var traceSubject: UInt64 { 0 }
 
-  /// Value word of the kernel trace record: previous state, new state, cause
-  /// and standby phase, one byte each from the least significant byte.
-  public var traceValue: UInt64 {
-    UInt64(from.rawValue) | UInt64(to.rawValue) << 8 | UInt64(cause.rawValue) << 16
-      | UInt64(phase.rawValue) << 24
+  /// The previous-state word of the kernel trace record (bits 0-31 of its
+  /// value): the state the system left.
+  public var tracePrevious: UInt32 { UInt32(from.rawValue) }
+
+  /// The new-state word of the kernel trace record (bits 32-63 of its
+  /// value): the state entered in its low byte, then the standby phase, then
+  /// the cause, one byte each.
+  public var traceNext: UInt32 {
+    UInt32(to.rawValue) | UInt32(phase.rawValue) << 8 | UInt32(cause.rawValue) << 16
   }
+
+  /// Value word of the kernel trace record, in the layout the trace rings
+  /// define for power state changes: previous state in bits 0-31, new state
+  /// in bits 32-63.
+  public var traceValue: UInt64 { UInt64(tracePrevious) | UInt64(traceNext) << 32 }
 
   /// Decode a trace value written by `traceValue`. Unknown encodings are not
   /// events.
   public init?(boot: UInt64, traceValue: UInt64) {
-    guard traceValue >> 32 == 0,
-      let from = SystemPowerState(rawValue: UInt8(truncatingIfNeeded: traceValue)),
-      let to = SystemPowerState(rawValue: UInt8(truncatingIfNeeded: traceValue >> 8)),
-      let cause = PowerStateCause(rawValue: UInt8(truncatingIfNeeded: traceValue >> 16)),
-      let phase = StandbyPhase(rawValue: UInt8(truncatingIfNeeded: traceValue >> 24))
+    let previous = UInt32(truncatingIfNeeded: traceValue)
+    let next = UInt32(truncatingIfNeeded: traceValue >> 32)
+    guard previous >> 8 == 0, next >> 24 == 0,
+      let from = SystemPowerState(rawValue: UInt8(truncatingIfNeeded: previous)),
+      let to = SystemPowerState(rawValue: UInt8(truncatingIfNeeded: next)),
+      let phase = StandbyPhase(rawValue: UInt8(truncatingIfNeeded: next >> 8)),
+      let cause = PowerStateCause(rawValue: UInt8(truncatingIfNeeded: next >> 16))
     else { return nil }
     self.init(boot: boot, from: from, to: to, phase: phase, cause: cause)
   }

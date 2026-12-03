@@ -11,6 +11,7 @@ public struct EpochReaderSlot: ~Copyable, Sendable {
     UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
     UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
   ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -30,30 +31,37 @@ public struct EpochReaderSlot: ~Copyable, Sendable {
 public struct EpochDomain: ~Copyable, @unchecked Sendable {
   // Bit zero: grace period in flight. Bit one: current reader bank.
   private let state = Atomic<UInt64>(0)
-  private let slots: UnsafeMutableBufferPointer<EpochReaderSlot>
+  private let slots: PinnedSlab<EpochReaderSlot>
 
   /// `slots` is initialized, pinned storage with one slot per CPU that may
   /// read. It stays valid, and no slot is deinitialized, until the domain is
   /// gone and every reader has left.
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the storage is initialized, pinned and reached only through this value
+  // for as long as it exists.
+  @_semantics("tarwin.context.any")
   public init?(slots: UnsafeMutableBufferPointer<EpochReaderSlot>) {
-    guard !slots.isEmpty, slots.baseAddress != nil else { return nil }
+    guard let slots = unsafe PinnedSlab(slots) else { return nil }
     self.slots = slots
   }
 
-  public var slotCount: Int { slots.count }
+  public var slotCount: Int {
+    @_semantics("tarwin.context.any") get { slots.count }
+  }
 
+  @_semantics("tarwin.context.any")
   public borrowing func withRead<R: ~Copyable>(slot: Int, _ body: () -> R) -> R {
-    // Invariant: the buffer is non-empty and the index is reduced into it.
-    let own = slots.baseAddress! + Int(UInt(bitPattern: slot) % UInt(slots.count))
+    // The slab is non-empty and the index is reduced into it.
+    let own = Int(UInt(bitPattern: slot) % UInt(slots.count))
     while true {
       let epoch = state.load(ordering: .sequentiallyConsistent) >> 1
       if epoch & 1 == 0 {
-        own.pointee.even.wrappingAdd(1, ordering: .sequentiallyConsistent)
-        defer { own.pointee.even.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
+        slots[own].even.wrappingAdd(1, ordering: .sequentiallyConsistent)
+        defer { slots[own].even.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
         if state.load(ordering: .sequentiallyConsistent) >> 1 == epoch { return body() }
       } else {
-        own.pointee.odd.wrappingAdd(1, ordering: .sequentiallyConsistent)
-        defer { own.pointee.odd.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
+        slots[own].odd.wrappingAdd(1, ordering: .sequentiallyConsistent)
+        defer { slots[own].odd.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
         if state.load(ordering: .sequentiallyConsistent) >> 1 == epoch { return body() }
       }
     }
@@ -61,6 +69,7 @@ public struct EpochDomain: ~Copyable, @unchecked Sendable {
 
   /// A successful caller owns the ticket for this batch. If another
   /// period is in flight, keep the batch unpublished and retry later.
+  @_semantics("tarwin.context.any")
   public borrowing func beginGracePeriod() -> UInt64? {
     let before = state.load(ordering: .sequentiallyConsistent)
     guard before & 1 == 0, before <= UInt64.max - 3 else { return nil }
@@ -78,17 +87,17 @@ public struct EpochDomain: ~Copyable, @unchecked Sendable {
   /// so this scan, which starts after the flip, sees it until it leaves; a
   /// reader that increments the flipped bank later fails its recheck and
   /// retreats without running its body.
+  @_semantics("tarwin.context.any")
   public borrowing func finishGracePeriod(_ ticket: UInt64) -> Bool {
     guard ticket & 1 == 1, state.load(ordering: .sequentiallyConsistent) == ticket else {
       return false
     }
     let flippedEven = ticket & 2 != 0
-    let base = slots.baseAddress!
     for i in 0..<slots.count {
       let readers =
         flippedEven
-        ? (base + i).pointee.even.load(ordering: .sequentiallyConsistent)
-        : (base + i).pointee.odd.load(ordering: .sequentiallyConsistent)
+        ? slots[i].even.load(ordering: .sequentiallyConsistent)
+        : slots[i].odd.load(ordering: .sequentiallyConsistent)
       if readers != 0 { return false }
     }
     return state.compareExchange(
