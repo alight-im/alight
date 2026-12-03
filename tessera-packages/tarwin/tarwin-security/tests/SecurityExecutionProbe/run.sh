@@ -1,14 +1,16 @@
 #!/bin/sh
 # Run the security suite (Tarwin.md section 34.1) on QEMU for aarch64, x64
 # and rv64: the attacks of section 25.2 made against the machine's live
-# protections, and page tables edited through the kernel's gated writer
-# while the hardware walks them.  Give one or more of `aarch64`, `x64`,
-# `rv64` to run only those.  CAPTURE_DIR, when set, receives each ISA's
-# output as `security-<isa>.capture`.
+# protections, page tables edited through the kernel's gated writer while
+# the hardware walks them, and the kernel's protected data stored through
+# each architecture's own protected-memory port.  Give one or more of
+# `aarch64`, `x64`, `rv64` to run only those.  CAPTURE_DIR, when set,
+# receives each ISA's output as `security-<isa>.capture`.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 security=$(CDPATH= cd -- "$here/../.." && pwd)
+tarwin=$(CDPATH= cd -- "$security/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 [ "$#" -gt 0 ] || set -- aarch64 x64 rv64
@@ -24,11 +26,19 @@ for isa in "$@"; do
       # The image's text is mapped as guarded pages, so every indirect-branch
       # target needs its landing pad.
       flags="-Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard"
+      arch=aarch64 archmodule=TarwinArchAarch64
+      entry="$assemble" memory="$assemble"
+      upcalls="tarwin_kernel_bootstrap tarwin_kernel_secondary_bootstrap
+        tarwin_kernel_thread_exit tarwin_aarch64_exception_dispatch tarwin_aarch64_thread_work"
       base=0x40080000 page=16384 ;;
     x64)
       triple=x86_64-unknown-none-elf
       assemble="clang --target=x86_64-unknown-none-elf"
       flags="-Xcc -mno-red-zone"
+      arch=x64 archmodule=TarwinArchX64
+      entry="clang --target=x86_64-unknown-elf -ffreestanding" memory="$entry"
+      upcalls="tarwin_kernel_bootstrap tarwin_kernel_thread_exit
+        tarwin_x64_exception_dispatch tarwin_x64_thread_work"
       base=0x100000 page=4096
       phdrs='PHDRS { entry PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); note PT_NOTE FLAGS(4); }'
       text=':entry' rest=':data' ;;
@@ -36,6 +46,13 @@ for isa in "$@"; do
       triple=riscv64-none-none-eabi
       assemble="clang --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mno-relax"
       flags="-Xcc -mcmodel=medany"
+      arch=rv64 archmodule=TarwinArchRv64
+      entry="clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax
+        -menable-experimental-extensions"
+      memory="clang --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax
+        -menable-experimental-extensions"
+      upcalls="tarwin_kernel_bootstrap tarwin_kernel_thread_exit
+        tarwin_rv64_exception_dispatch tarwin_rv64_thread_work"
       base=0x80200000 page=4096 ;;
     *)
       echo "unknown ISA $isa: use aarch64, x64 or rv64" >&2
@@ -46,6 +63,7 @@ for isa in "$@"; do
   # The kernel's flags: frames with stack buffers are protected.
   compile="nice -n 10 swiftc -wmo -parse-as-library -target $triple \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-builtin-module \
     -O -no-allocations $flags -Xfrontend -function-sections -I $work"
 
   $assemble -c "$here/Boot-$isa.S" -o "$work/Boot.o"
@@ -54,14 +72,34 @@ for isa in "$@"; do
     "$security/Sources/TarwinSecurity"/*.swift \
     "$security/stack-protector/StackProtectorRuntime.swift" -c -o "$work/Security.o"
   $compile -module-name ProtectedFrame "$here/ProtectedFrame.swift" -c -o "$work/Frame.o"
+  # The protected-data suite runs the kernel's own ports: the architecture
+  # package's instructions under TarwinSecurityPorts and TarwinSecurityKernel.
+  $entry -c "$tarwin/tarwin-arch-$arch/Sources/${archmodule}Asm/Entry.S" -o "$work/Entry.o"
+  $memory -c "$tarwin/tarwin-arch-$arch/Sources/${archmodule}Asm/Memory.S" -o "$work/Memory.o"
+  module() { # name, sources
+    name=$1
+    shift
+    $compile -module-name "$name" -emit-module \
+      -emit-module-path "$work/$name.swiftmodule" "$@" -c -o "$work/$name.o"
+  }
+  module KCore "$tarwin"/kcore/Sources/KCore/*.swift
+  module TarwinSecurityKernel "$security"/security-kernel/Sources/TarwinSecurityKernel/*.swift
+  module "$archmodule" "$tarwin/tarwin-arch-$arch/Sources/$archmodule"/*.swift
+  module TarwinSecurityPorts "$security"/ports/Sources/TarwinSecurityPorts/*.swift
+  # The kernel upcalls of the entry assembly, which the probe never takes.
+  unreached=
+  for upcall in $upcalls; do
+    unreached="$unreached --defsym=$upcall=probe_unreached"
+  done
   # probe_main is live while the guard is installed, as the kernel's boot
   # entry routine is; unlike it, probe_main returns.
   $compile -Xfrontend -disable-stack-protector \
     -module-name SecurityExecutionProbe "$here/Probe.swift" -c -o "$work/Probe.o"
 
-  # Code, constants, data, the table pool, the gate's alias table and the
-  # user pages each start on their own page, so each gets its own
-  # permissions.  The pool and the pages after it are plain zeroed memory.
+  # Code, constants, data, the table pool, the gate's alias table, the user
+  # pages, the two protected runs and the ports' own state each start on
+  # their own page, so each gets its own permissions.  The pool and the
+  # pages after it are plain zeroed memory.
   cat >"$work/layout.ld" <<LAYOUT
 ENTRY(_start)
 $phdrs
@@ -92,12 +130,20 @@ SECTIONS {
   . += $page;
   probe_shadow_stack = .;
   . += $page;
+  probe_protected = .;
+  . += 3 * $page;
+  probe_keyed = .;
+  . += 3 * $page;
+  probe_port_state = .;
+  . += $page;
   probe_image_end = .;
   /DISCARD/ : { *(.swift_modhash) *(.comment) *(.eh_frame*) }
 }
 LAYOUT
   ld.lld --gc-sections -z max-page-size=$page -T "$work/layout.ld" \
-    "$work/Boot.o" "$work/Probe.o" "$work/Frame.o" "$work/Security.o" -o "$work/probe.elf"
+    "$work/Boot.o" "$work/Probe.o" "$work/Frame.o" "$work/Security.o" \
+    "$work/TarwinSecurityPorts.o" "$work/TarwinSecurityKernel.o" "$work/$archmodule.o" \
+    "$work/KCore.o" "$work/Entry.o" "$work/Memory.o" $unreached -o "$work/probe.elf"
 
   log="$work/capture"
   set +e
@@ -154,7 +200,7 @@ LAYOUT
   fi
   grep -Fx "SECURITY-EXECUTION-PROBE $isa" "$work/rows" >/dev/null
   for suite in security-user-memory security-return security-indirect security-stack \
-    security-gated-writer; do
+    security-gated-writer security-protected-data; do
     grep -q "^$suite	" "$work/rows" || {
       echo "$isa security execution probe: no $suite outcome" >&2
       exit 1

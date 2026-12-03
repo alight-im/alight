@@ -1149,14 +1149,14 @@ public final class NetPump {
     session: UInt64, id: UInt8, address: [UInt8], port: UInt16?, at now: UInt64,
     publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard let box = sessions[session], box.pipe.reserveLocalAddress(address, id: id)
+    guard let box = sessions[session], let advertised = address.withPacketBytes({ NetAddress($0) }),
+      box.pipe.reserveLocalAddress(address, id: id)
     else { return false }
-    let keys = (localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
     let hmac = mpAddAddrHmac(
-      ownKey: keys.localKey, peerKey: keys.peerKey, addressId: id, address: address, port: port,
-      sha256: sha256)
+      ownKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey, addressId: id,
+      address: advertised, port: port)
     let body = MpAddAddr(
-      echoing: false, addressId: id, address: address, port: port, truncatedHmac: hmac
+      echoing: false, addressId: id, address: advertised, port: port, mac: hmac
     ).encode()
     return emitSessionControl(session, body: body, at: now, publish: publish)
   }
@@ -1191,9 +1191,9 @@ public final class NetPump {
   public func removeAddress(
     session: UInt64, ids: [UInt8], at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard !ids.isEmpty else { return false }
-    let sent = emitSessionControl(
-      session, body: MpRemoveAddr(addressIds: ids).encode(), at: now, publish: publish)
+    // More identifiers than one option holds are refused whole.
+    guard !ids.isEmpty, let option = MpRemoveAddr(addressIds: ids) else { return false }
+    let sent = emitSessionControl(session, body: option.encode(), at: now, publish: publish)
     if let box = sessions[session], !box.pipe.withdrawLocalAddresses(Set(ids)).isEmpty {
       _ = serviceSession(session, at: now, publish: publish)
     }

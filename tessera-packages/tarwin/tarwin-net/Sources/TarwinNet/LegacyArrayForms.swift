@@ -1328,3 +1328,162 @@ func packetFilterFacts(
 ) -> (transportProtocol: UInt8, flow: UInt64) {
   packet.withPacketBytes { packetFilterFacts($0, includeFlow: includeFlow) }
 }
+
+// MARK: - MPTCP options (array forms of Mptcp.swift)
+
+/// An option body written into a fresh array. No MPTCP option body exceeds
+/// the 38 octets a TCP option can carry after its kind and length.
+private func mpBody(_ write: (inout PacketWriter) -> Bool) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: 38)
+  let count = bytes.withUnsafeMutableBytes { raw -> Int in
+    var writer = PacketWriter(raw)
+    return write(&writer) ? writer.written.count : 0
+  }
+  bytes.removeLast(38 - count)
+  return bytes
+}
+private func mpMacBytes(_ mac: MpTruncatedMac) -> [UInt8] { (0..<mac.count).map { mac[$0] } }
+
+/// The injected hash is the module's own SHA-256 everywhere; these forms
+/// keep the parameter their callers pass and compute with it.
+public func mptcpToken(_ key: UInt64, sha256: ([UInt8]) -> [UInt8]) -> UInt32 {
+  let digest = sha256((0..<8).map { UInt8(truncatingIfNeeded: key >> UInt64(56 - 8 * $0)) })
+  guard digest.count == 32 else { return 0 }
+  return UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16 | UInt32(digest[2]) << 8
+    | UInt32(digest[3])
+}
+public func mptcpIdsn(_ key: UInt64, sha256: ([UInt8]) -> [UInt8]) -> UInt64 {
+  let digest = sha256((0..<8).map { UInt8(truncatingIfNeeded: key >> UInt64(56 - 8 * $0)) })
+  guard digest.count == 32 else { return 0 }
+  var idsn: UInt64 = 0
+  for i in 24..<32 { idsn = idsn << 8 | UInt64(digest[i]) }
+  return idsn
+}
+public func mpHmacSha256(
+  key1: UInt64, key2: UInt64, message: [UInt8], sha256: ([UInt8]) -> [UInt8]
+) -> [UInt8] {
+  var keyBlock = [UInt8](repeating: 0, count: 64)
+  for i in 0..<8 {
+    keyBlock[i] = UInt8(truncatingIfNeeded: key1 >> UInt64(56 - 8 * i))
+    keyBlock[8 + i] = UInt8(truncatingIfNeeded: key2 >> UInt64(56 - 8 * i))
+  }
+  let inner = sha256(keyBlock.map { $0 ^ 0x36 } + message)
+  guard inner.count == 32 else { return [] }
+  return sha256(keyBlock.map { $0 ^ 0x5c } + inner)
+}
+public func mpJoinHmac(
+  ownKey: UInt64, peerKey: UInt64, ownNonce: UInt32, peerNonce: UInt32,
+  sha256: ([UInt8]) -> [UInt8]
+) -> [UInt8] {
+  func be32(_ v: UInt32) -> [UInt8] {
+    stride(from: 24, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
+  }
+  return mpHmacSha256(
+    key1: ownKey, key2: peerKey, message: be32(ownNonce) + be32(peerNonce), sha256: sha256)
+}
+public func mpAddAddrHmac(
+  ownKey: UInt64, peerKey: UInt64, addressId: UInt8, address: [UInt8], port: UInt16?,
+  sha256: ([UInt8]) -> [UInt8]
+) -> [UInt8] {
+  let message =
+    [addressId] + address + [UInt8((port ?? 0) >> 8), UInt8(truncatingIfNeeded: port ?? 0)]
+  let full = mpHmacSha256(key1: ownKey, key2: peerKey, message: message, sha256: sha256)
+  guard full.count == 32 else { return [] }
+  return Array(full.suffix(8))
+}
+public func mpDssChecksum(
+  dsn: UInt64, subflowSequence: UInt32, dataLevelLength: UInt16, payload: [UInt8]
+) -> UInt16 {
+  payload.withPacketBytes {
+    mpDssChecksum(
+      dsn: dsn, subflowSequence: subflowSequence, dataLevelLength: dataLevelLength, payload: $0)
+  }
+}
+
+extension MpCapable {
+  public func encode(role: MpCapableRole, checksum: Bool) -> [UInt8] {
+    mpBody { write(role: role, checksum: checksum, to: &$0) }
+  }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpCapable? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}
+extension DssOption {
+  public func encode(ack64: Bool, dsn64: Bool) -> [UInt8] {
+    mpBody { write(ack64: ack64, dsn64: dsn64, to: &$0) }
+  }
+  public static func decode(_ body: ArraySlice<UInt8>, checksumNegotiated: Bool) -> DssOption? {
+    Array(body).withPacketBytes { decode($0, checksumNegotiated: checksumNegotiated) }
+  }
+}
+extension MpJoin {
+  /// Nil when the HMAC is longer than any MP_JOIN carries.
+  public init?(
+    backup: Bool, addressId: UInt8, receiverToken: UInt32?, senderNonce: UInt32?,
+    truncatedHmac: [UInt8]
+  ) {
+    guard let mac = truncatedHmac.withPacketBytes({ MpTruncatedMac($0) }) else { return nil }
+    self.init(
+      backup: backup, addressId: addressId, receiverToken: receiverToken, senderNonce: senderNonce,
+      mac: mac)
+  }
+  public var truncatedHmac: [UInt8] { mpMacBytes(mac) }
+  public func encode(role: MpJoinRole) -> [UInt8] { mpBody { write(role: role, to: &$0) } }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpJoin? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}
+extension MpTcpRst {
+  public func encode() -> [UInt8] { mpBody { write(to: &$0) } }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpTcpRst? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}
+extension MpPrio {
+  public func encode() -> [UInt8] { mpBody { write(to: &$0) } }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpPrio? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}
+extension MpAddAddr {
+  /// Nil when the address is neither IPv4 nor IPv6, or the HMAC is longer
+  /// than the option carries.
+  public init?(
+    echoing: Bool, addressId: UInt8, address: [UInt8], port: UInt16?, truncatedHmac: [UInt8]
+  ) {
+    guard let address = address.withPacketBytes({ NetAddress($0) }),
+      let mac = truncatedHmac.withPacketBytes({ MpTruncatedMac($0) }), mac.count <= 8
+    else { return nil }
+    self.init(echoing: echoing, addressId: addressId, address: address, port: port, mac: mac)
+  }
+  public var address: [UInt8] { (0..<netAddress.count).map { netAddress[$0] } }
+  public var truncatedHmac: [UInt8] { mpMacBytes(mac) }
+  public func encode() -> [UInt8] { mpBody { write(to: &$0) } }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpAddAddr? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}
+extension MpRemoveAddr {
+  /// Nil when there are more identifiers than one option holds.
+  public init?(addressIds: [UInt8]) {
+    self.init()
+    for id in addressIds where !append(id) { return nil }
+  }
+  public var addressIds: [UInt8] { (0..<count).map { self[$0] } }
+  public func encode() -> [UInt8] { mpBody { write(to: &$0) } }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpRemoveAddr? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}
+extension MpFail {
+  public func encode() -> [UInt8] { mpBody { write(to: &$0) } }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpFail? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}
+extension MpFastClose {
+  public func encode() -> [UInt8] { mpBody { write(to: &$0) } }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpFastClose? {
+    Array(body).withPacketBytes { decode($0) }
+  }
+}

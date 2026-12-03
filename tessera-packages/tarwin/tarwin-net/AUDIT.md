@@ -362,7 +362,8 @@ and `NeighborCache`: keyed index, deadline heap and stale list in the
 owner's words, NET-041), `RssIngress` (`RssLanes`: per-lane frame records
 taken round-robin through a bitmap of the lanes holding frames, NET-042),
 `PacketFilter` (the hook context and its scalar facts over a view of the
-frame, NET-043).
+frame, NET-043), `Mptcp` (the MPTCP option codecs, key derivations, HMACs
+and data checksum over views and inline values, NET-046).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

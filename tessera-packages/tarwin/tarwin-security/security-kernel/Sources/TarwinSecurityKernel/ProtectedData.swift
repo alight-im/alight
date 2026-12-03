@@ -144,7 +144,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       return (interrupts, 0, .aliasOpenFailed)
     }
     if state.pointee.owner.loadRelaxed() == UInt64(cpu) + 1 { return (interrupts, cpu, .busy) }
-    state.pointee.lock.lock(pause: port.spinPause)
+    state.pointee.lock.lock(pause: { port.spinPause() })
     state.pointee.owner.storeRelaxed(UInt64(cpu) + 1)
     return (interrupts, cpu, nil)
   }
@@ -182,7 +182,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     defer { port.restoreInterrupts(interrupts) }
     let cpu = port.currentCPU()
     if let cpu, state.pointee.owner.loadRelaxed() == UInt64(cpu) + 1 { return nil }
-    state.pointee.lock.lock(pause: port.spinPause)
+    state.pointee.lock.lock(pause: { port.spinPause() })
     let count = body(state.pointee)
     state.pointee.lock.unlock()
     return count

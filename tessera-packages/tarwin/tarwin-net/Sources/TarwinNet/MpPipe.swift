@@ -639,8 +639,8 @@ public struct MpPipe {
               address: decoded.address, port: decoded.port, sha256: sha256)
             guard decoded.truncatedHmac == expect else { break }
             let echo = MpAddAddr(
-              echoing: true, addressId: decoded.addressId, address: decoded.address,
-              port: decoded.port, truncatedHmac: []).encode()
+              echoing: true, addressId: decoded.addressId, address: decoded.netAddress,
+              port: decoded.port, mac: MpTruncatedMac()).encode()
             if !addressEchoes.contains(echo) { addressEchoes.append(echo) }
             guard session.recordPeerAdvertisement(
               id: decoded.addressId, address: decoded.address, port: decoded.port,

@@ -119,7 +119,7 @@ probe_symbol:
 
 /* uint64_t probe_feature(index): 0 supervisor-mode execution prevention,
  * 1 supervisor-mode access prevention, 2 shadow stacks, 3 indirect branch
- * tracking. */
+ * tracking, 4 supervisor protection keys. */
 .globl probe_feature
 probe_feature:
     push %rbx
@@ -140,21 +140,36 @@ probe_feature:
     jne 3f
     bt $7, %ecx
     jmp 4f
-3:  bt $20, %edx
+3:  cmp $3, %r8
+    jne 5f
+    bt $20, %edx
+    jmp 4f
+5:  bt $31, %ecx
 4:  setc %al
     pop %rbx
     ret
 
 /* void probe_enable_protections(root): the probe's tables, with the kernel
  * unable to execute or touch user pages and unable to write read-only ones
- * (CR0.WP is already set). */
+ * (CR0.WP is already set), and with supervisor protection keys where the CPU
+ * has them. */
 .globl probe_enable_protections
 probe_enable_protections:
     mov %rdi, %cr3
     mov %cr4, %rax
     or $0x300000, %rax            /* SMEP and SMAP */
     mov %rax, %cr4
-    clac
+    push %rbx
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    pop %rbx
+    bt $31, %ecx
+    jnc 1f
+    mov %cr4, %rax
+    or $0x1000000, %rax           /* PKS: the key in a supervisor leaf counts */
+    mov %rax, %cr4
+1:  clac
     ret
 
 /* void probe_flush_translation(void) */
@@ -318,6 +333,12 @@ probe_entropy:
 routine_absent:
     ud2
 
+/* The kernel upcalls of the architecture package's entry assembly, which
+ * the probe never takes. */
+.globl probe_unreached
+probe_unreached:
+    ud2
+
 /* Each vector's stub: an error code of zero where the CPU pushes none, then
  * the vector number. */
 .balign 16
@@ -372,7 +393,8 @@ symbols:
     .quad probe_text_start, probe_text_end, probe_rodata_end, probe_data_end
     .quad probe_tables_start, probe_tables_end, probe_alias_table
     .quad probe_user_data, probe_user_code, probe_spare, probe_image_end
-    .quad routine_absent, routine_landing, probe_scratch
+    .quad routine_absent, routine_landing, probe_scratch, probe_image_end
+    .quad probe_protected, probe_keyed, probe_port_state
 gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */

@@ -2,8 +2,9 @@
 
 Makes the attacks of the "Security" suite of Tarwin.md section 34.1 against
 the live protections of a bare-metal QEMU guest on aarch64, x64 and rv64,
-and edits the page tables the hardware is walking through the kernel's own
-gated writer (section 25.2).
+edits the page tables the hardware is walking through the kernel's own
+gated writer (section 25.2), and stores the kernel's protected records
+through the per-CPU alias and the protection key (section 25.2.1).
 
     ./run.sh                 # all three ISAs
     ./run.sh aarch64         # one ISA
@@ -13,8 +14,11 @@ It needs `swiftc`, `clang`, `ld.lld` and `qemu-system-<isa>` on `PATH`.
 
 ## What runs
 
-The guest links the real `TarwinSecurity` module, compiled freestanding with
-Embedded Swift. `Probe.swift` builds a four-level address space (16 KiB
+The guest links the real `TarwinSecurity`, `TarwinSecurityKernel` and
+`TarwinSecurityPorts` modules with `KCore` and the ISA's architecture
+package, compiled freestanding with Embedded Swift. The architecture
+package's kernel entry points are linked but never reached: the upcalls they
+name resolve to a trapping instruction. `Probe.swift` builds a four-level address space (16 KiB
 pages on aarch64, 4 KiB elsewhere) in which code is read-execute, constants
 read-only, data read-write, page tables read-only to the kernel, and two
 pages belong to user space. `Boot-<isa>.S` turns translation and the
@@ -29,6 +33,7 @@ records the exception it raises.
 | `security-code-pointer` | a signed stored pointer authenticates and is called; the same pointer moved to another slot, used under another type tag, or stored unsigned is refused |
 | `security-stack` | the kernel's guard installs once from an entropy draw; a protected frame within bounds returns; one overrun by a word reaches the kernel's `__stack_chk_fail` before it returns; later frames are unaffected |
 | `security-gated-writer` | a direct store to a page table is refused; `GatedWriter.writePageTableEntry` refuses writable-and-executable, a writable mapping of code, kernel data, kernel code or a page table mapped to user, a table pointer naming a data page, and (aarch64) a kernel-executable user page; a valid entry is stored through the alias and the hardware walks it; the alias is unmapped again after the write; removal is walked too |
+| `security-protected-data` | a direct store to the protected run is refused; `KernelProtectedData` over `AliasProtectedMemoryPort` records an image, marks it executable, installs entitlements and creates a resource, each read back from the read-only run; direct stores to all three pages are still refused afterwards, the alias is unmapped and the interrupt state is what it was; removal; a port whose alias entry is already in use is refused. On x64 with supervisor protection keys the same lifetime runs over `KeyedProtectedMemoryPort` on a second run mapped writable under key 1, where the refusal is a protection-key fault |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
 `FAIL suite case` with the trap's cause and address, and the run fails. A
@@ -74,5 +79,10 @@ and is never counted as passing.
   architecture packages' evidence, not this probe's.
 - The alias slot's own leaf table stays writable to the guest, standing in
   for the per-CPU slot the architecture's gate primitive owns.
+- `security-protected-data` runs on one CPU, so it does not show two CPUs
+  storing at once or an alias staying invisible to another CPU. The
+  protection-key rows need a CPU model with PKS (QEMU's `max` has it);
+  without it they are reported as not run. aarch64 and rv64 have no key
+  rows: neither port uses permission overlays.
 - Rows are development evidence. They are not acceptance records for the
   `security.*` cases of the conformance catalog.

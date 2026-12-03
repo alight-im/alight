@@ -1,33 +1,101 @@
 /// Multipath TCP v1 (RFC 8684) wire mechanics: the MP_CAPABLE handshake
 /// option, key/token/IDSN derivation and the DSS data-sequence mapping.
-/// The hash primitive is caller-injected — the kernel crypto engine owns
-/// SHA-256; these types own only the wire-exact mathematics. ADD_ADDR,
-/// REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE and the RFC 6356 coupled
-/// congestion control are implemented in the session/scheduler layer.
+/// ADD_ADDR, REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE and the RFC 6356
+/// coupled congestion control are implemented in the session/scheduler
+/// layer. Nothing here allocates: options are written through a
+/// `PacketWriter` and read from a `PacketBytes` view, and the HMACs they
+/// carry are values (`MpTruncatedMac`).
 
 /// SHA-256 derivations per RFC 8684 §3.1: the key hashes in network byte
 /// order, the token is the most significant 32 bits, the IDSN the least
 /// significant 64 bits of the same digest.
-public func mptcpToken(_ key: UInt64, sha256: ([UInt8]) -> [UInt8]) -> UInt32 {
-  var bytes: [UInt8] = []
-  for shift in stride(from: 56, through: 0, by: -8) {
-    bytes.append(UInt8(truncatingIfNeeded: key >> shift))
-  }
-  let digest = sha256(bytes)
-  guard digest.count == 32 else { return 0 }
-  return UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16 | UInt32(digest[2]) << 8
-    | UInt32(digest[3])
+public func mptcpToken(_ key: UInt64) -> UInt32 {
+  var hash = Sha256()
+  hash.update(quad: key)
+  return hash.finish().long(at: 0)
 }
-public func mptcpIdsn(_ key: UInt64, sha256: ([UInt8]) -> [UInt8]) -> UInt64 {
-  var bytes: [UInt8] = []
-  for shift in stride(from: 56, through: 0, by: -8) {
-    bytes.append(UInt8(truncatingIfNeeded: key >> shift))
+public func mptcpIdsn(_ key: UInt64) -> UInt64 {
+  var hash = Sha256()
+  hash.update(quad: key)
+  return hash.finish().quad(at: 24)
+}
+
+/// Big-endian fields of an option body under a cursor: every read is
+/// bounds-checked by `PacketBytes`, and a short body reads as nil.
+private struct MpReader {
+  let body: PacketBytes
+  var at = 0
+  init(_ body: PacketBytes) { self.body = body }
+  mutating func take(_ octets: Int) -> UInt64? {
+    guard octets <= body.count - at else { return nil }
+    var value: UInt64 = 0
+    var i = 0
+    while i < octets {
+      value = value << 8 | UInt64(body[at + i])
+      i += 1
+    }
+    at += octets
+    return value
   }
-  let digest = sha256(bytes)
-  guard digest.count == 32 else { return 0 }
-  var idsn: UInt64 = 0
-  for i in 24..<32 { idsn = idsn << 8 | UInt64(digest[i]) }
-  return idsn
+}
+private func mpPut(_ value: UInt64, _ octets: Int, _ writer: inout PacketWriter) -> Bool {
+  var shift = (octets - 1) * 8
+  while shift >= 0 {
+    guard writer.append(UInt8(truncatingIfNeeded: value >> UInt64(shift))) else { return false }
+    shift -= 8
+  }
+  return true
+}
+
+/// The part of an HMAC-SHA256 an option carries: its leftmost 64 or 160
+/// bits (MP_JOIN) or its rightmost 64 (ADD_ADDR), or nothing.
+public struct MpTruncatedMac: Equatable, Sendable {
+  public let count: Int
+  let high: UInt64, middle: UInt64, low: UInt32
+  public init() {
+    count = 0
+    high = 0
+    middle = 0
+    low = 0
+  }
+  /// The leftmost `count` octets of the digest: 8 or 20.
+  public init(leading count: Int, of digest: Sha256Digest) {
+    self.count = count >= 20 ? 20 : 8
+    high = digest.quad(at: 0)
+    middle = count >= 20 ? digest.quad(at: 8) : 0
+    low = count >= 20 ? digest.long(at: 16) : 0
+  }
+  /// The rightmost 8 octets of the digest.
+  public init(trailingOf digest: Sha256Digest) {
+    count = 8
+    high = digest.quad(at: 24)
+    middle = 0
+    low = 0
+  }
+  /// The octets as they stand on the wire; nil beyond 20.
+  public init?(_ bytes: PacketBytes) {
+    guard bytes.count <= 20 else { return nil }
+    var reader = MpReader(bytes)
+    count = bytes.count
+    high = (reader.take(min(8, bytes.count)) ?? 0) << UInt64(8 * (8 - min(8, bytes.count)))
+    let second = min(8, max(0, bytes.count - 8))
+    middle = second == 0 ? 0 : (reader.take(second) ?? 0) << UInt64(8 * (8 - second))
+    let third = max(0, bytes.count - 16)
+    low = third == 0 ? 0 : UInt32(truncatingIfNeeded: (reader.take(third) ?? 0) << UInt64(8 * (4 - third)))
+  }
+  public subscript(index: Int) -> UInt8 {
+    if index < 8 { return UInt8(truncatingIfNeeded: high >> UInt64(56 - 8 * index)) }
+    if index < 16 { return UInt8(truncatingIfNeeded: middle >> UInt64(56 - 8 * (index - 8))) }
+    return UInt8(truncatingIfNeeded: low >> UInt32(24 - 8 * (index - 16)))
+  }
+  public func write(to writer: inout PacketWriter) -> Bool {
+    var i = 0
+    while i < count {
+      guard writer.append(self[i]) else { return false }
+      i += 1
+    }
+    return true
+  }
 }
 
 /// The MP_CAPABLE option (RFC 8684 Figure 4). Version is the low nibble of
@@ -60,70 +128,54 @@ public struct MpCapable: Equatable {
     self.dataChecksum = dataChecksum
   }
 
-  /// Encode the option body (excluding kind/length) for the given packet
+  /// Write the option body (excluding kind/length) for the given packet
   /// role. Wire lengths: SYN 2 body octets (total 4), SYN/ACK 10 (12),
-  /// ACK 18 (20), first-data ACK 20 or 22 (22/24 with checksum).
-  public func encode(role: MpCapableRole, checksum: Bool) -> [UInt8] {
-    var body: [UInt8] = [0x00 | (version & 0x0f), flags]
-    func putKey(_ key: UInt64) {
-      for shift in stride(from: 56, through: 0, by: -8) {
-        body.append(UInt8(truncatingIfNeeded: key >> shift))
-      }
-    }
+  /// ACK 18 (20), first-data ACK 20 or 22 (22/24 with checksum). False when
+  /// the writer has no room.
+  public func write(role: MpCapableRole, checksum: Bool, to writer: inout PacketWriter) -> Bool {
+    guard writer.append(0x00 | (version & 0x0f)), writer.append(flags) else { return false }
     switch role {
-    case .syn: break
+    case .syn: return true
     case .synAck:
-      if let senderKey { putKey(senderKey) }
+      if let senderKey { return mpPut(senderKey, 8, &writer) }
+      return true
     case .ack, .ackWithData:
-      if let senderKey { putKey(senderKey) }
-      if let receiverKey { putKey(receiverKey) }
+      if let senderKey, !mpPut(senderKey, 8, &writer) { return false }
+      if let receiverKey, !mpPut(receiverKey, 8, &writer) { return false }
       if role == .ackWithData, let dataLevelLength {
-        body.append(UInt8(dataLevelLength >> 8))
-        body.append(UInt8(truncatingIfNeeded: dataLevelLength))
-        if checksum {
-          let sum = dataChecksum ?? 0
-          body.append(UInt8(sum >> 8))
-          body.append(UInt8(truncatingIfNeeded: sum))
-        }
+        guard writer.append(word: dataLevelLength) else { return false }
+        if checksum { return writer.append(word: dataChecksum ?? 0) }
       }
+      return true
     }
-    return body
   }
 
   /// Decode one option body. Returns nil on any wire violation: B=1, no
   /// crypto algorithm, trailing garbage, or a length inconsistent with the
   /// keys present.
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpCapable? {
-    let b = Array(body)
-    guard b.count == 2 || b.count == 10 || b.count == 18 || b.count == 20 || b.count == 22,
-      b.count >= 2
+  public static func decode(_ b: PacketBytes) -> MpCapable? {
+    guard b.count == 2 || b.count == 10 || b.count == 18 || b.count == 20 || b.count == 22
     else { return nil }
     let version = b[0] & 0x0f
     let flags = b[1]
     // B=1 silently falls back per §3.1; crypto must name an algorithm.
     guard flags & flagExtensibility == 0, flags & 0x1f != 0 else { return nil }
-    func key(_ at: Int) -> UInt64 {
-      var k: UInt64 = 0
-      for i in at..<at + 8 { k = k << 8 | UInt64(b[i]) }
-      return k
-    }
+    var reader = MpReader(b)
+    reader.at = 2
     var sender: UInt64?
     var receiver: UInt64?
     var length: UInt16?
     var checksum: UInt16?
-    if b.count >= 10 { sender = key(2) }
-    if b.count >= 18 { receiver = key(10) }
-    if b.count >= 20 {
-      length = UInt16(b[18]) << 8 | UInt16(b[19])
-      if b.count == 22 {
-        checksum = UInt16(b[20]) << 8 | UInt16(b[21])
-      }
-    }
+    if b.count >= 10 { sender = reader.take(8) }
+    if b.count >= 18 { receiver = reader.take(8) }
+    if b.count >= 20 { length = reader.take(2).map { UInt16(truncatingIfNeeded: $0) } }
+    if b.count == 22 { checksum = reader.take(2).map { UInt16(truncatingIfNeeded: $0) } }
     return MpCapable(
       version: version, flags: flags, senderKey: sender, receiverKey: receiver,
       dataLevelLength: length, dataChecksum: checksum)
   }
 }
+/// Which packet of the handshake an MP_CAPABLE option is written for.
 public enum MpCapableRole {
   case syn, synAck, ack, ackWithData
 }
@@ -186,50 +238,39 @@ public struct DssOption: Equatable {
   /// Widths on the wire: 32-bit values are the low 32 bits unless the
   /// corresponding 64-bit flag is negotiated — the sender chooses per
   /// packet, with 64-bit mandatory once the space exceeds 32 bits.
-  public func encode(ack64: Bool, dsn64: Bool) -> [UInt8] {
+  public func write(ack64: Bool, dsn64: Bool, to writer: inout PacketWriter) -> Bool {
     var flags: UInt8 = 0
     if dataAck != nil { flags |= DssOption.flagAckPresent | (ack64 ? DssOption.flagAck64 : 0) }
     if dataSequence != nil {
       flags |= DssOption.flagMappingPresent | (dsn64 ? DssOption.flagDsn64 : 0)
     }
     if dataFin { flags |= DssOption.flagDataFin }
-    var body: [UInt8] = [0x20, flags]  // subtype 0x2 in the high nibble
-    func put(_ value: UInt64, _ bytes: Int) {
-      for shift in stride(from: (bytes - 1) * 8, through: 0, by: -8) {
-        body.append(UInt8(truncatingIfNeeded: value >> shift))
-      }
-    }
-    if let dataAck { put(dataAck, ack64 ? 8 : 4) }
+    // Subtype 0x2 in the high nibble.
+    guard writer.append(0x20), writer.append(flags) else { return false }
+    if let dataAck, !mpPut(dataAck, ack64 ? 8 : 4, &writer) { return false }
     if let dataSequence {
-      put(dataSequence, dsn64 ? 8 : 4)
-      put(UInt64(subflowSequence ?? 0), 4)
-      put(UInt64(dataLevelLength ?? 0), 2)
-      if let checksum { put(UInt64(checksum), 2) }
+      guard mpPut(dataSequence, dsn64 ? 8 : 4, &writer),
+        writer.append(long: subflowSequence ?? 0), writer.append(word: dataLevelLength ?? 0)
+      else { return false }
+      if let checksum { return writer.append(word: checksum) }
     }
-    return body
+    return true
   }
 
   /// Decode one DSS body (the two octets after kind/length included).
   /// `checksumNegotiated` decides whether the two final octets of a
   /// mapping parse as a checksum or the option is malformed. nil on any
   /// inconsistency: truncated fields, flags without content, padding.
-  public static func decode(_ body: ArraySlice<UInt8>, checksumNegotiated: Bool) -> DssOption? {
-    let b = Array(body)
+  public static func decode(_ b: PacketBytes, checksumNegotiated: Bool) -> DssOption? {
     guard b.count >= 2, b[0] & 0xf0 == 0x20 else { return nil }
     let flags = b[1]
     // Reserved bits above F must be zero.
     guard flags & 0xe0 == 0 else { return nil }
-    var at = 2
-    func take(_ n: Int) -> UInt64? {
-      guard at + n <= b.count else { return nil }
-      var v: UInt64 = 0
-      for i in at..<at + n { v = v << 8 | UInt64(b[i]) }
-      at += n
-      return v
-    }
+    var reader = MpReader(b)
+    reader.at = 2
     var ack: UInt64?
     if flags & DssOption.flagAckPresent != 0 {
-      guard let v = take(flags & DssOption.flagAck64 != 0 ? 8 : 4) else { return nil }
+      guard let v = reader.take(flags & DssOption.flagAck64 != 0 ? 8 : 4) else { return nil }
       ack = v
     }
     var dsn: UInt64?
@@ -237,18 +278,18 @@ public struct DssOption: Equatable {
     var length: UInt16?
     var sum: UInt16?
     if flags & DssOption.flagMappingPresent != 0 {
-      guard let d = take(flags & DssOption.flagDsn64 != 0 ? 8 : 4),
-        let s = take(4), let l = take(2)
+      guard let d = reader.take(flags & DssOption.flagDsn64 != 0 ? 8 : 4),
+        let s = reader.take(4), let l = reader.take(2)
       else { return nil }
       dsn = d
-      ssn = UInt32(s)
-      length = UInt16(l)
+      ssn = UInt32(truncatingIfNeeded: s)
+      length = UInt16(truncatingIfNeeded: l)
       if checksumNegotiated {
-        guard let c = take(2) else { return nil }
-        sum = UInt16(c)
+        guard let c = reader.take(2) else { return nil }
+        sum = UInt16(truncatingIfNeeded: c)
       }
     }
-    guard at == b.count else { return nil }
+    guard reader.at == b.count else { return nil }
     return DssOption(
       dataAck: ack, dataSequence: dsn, subflowSequence: ssn, dataLevelLength: length,
       checksum: sum, dataFin: flags & DssOption.flagDataFin != 0)
@@ -264,33 +305,19 @@ public struct DssOption: Equatable {
 /// HMAC; the wire truncates to the leftmost 64 bits on the SYN/ACK and
 /// 160 bits on the ACK. Keys and nonces serialize big-endian.
 public func mpJoinHmac(
-  ownKey: UInt64, peerKey: UInt64, ownNonce: UInt32, peerNonce: UInt32,
-  sha256: ([UInt8]) -> [UInt8]
-) -> [UInt8] {
-  func be32(_ v: UInt32) -> [UInt8] {
-    stride(from: 24, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
-  }
-  return mpHmacSha256(
-    key1: ownKey, key2: peerKey, message: be32(ownNonce) + be32(peerNonce), sha256: sha256)
+  ownKey: UInt64, peerKey: UInt64, ownNonce: UInt32, peerNonce: UInt32
+) -> Sha256Digest {
+  var mac = mpHmac(key1: ownKey, key2: peerKey)
+  mac.update(long: ownNonce)
+  mac.update(long: peerNonce)
+  return mac.finish()
 }
 
-/// RFC 2104 HMAC over the concatenated keys. Keys shorter than the
-/// 64-octet block zero-pad; the MPTCP keys are 16 octets combined, so no
-/// key hashing branch is reachable, but the padding is written for what
-/// it is.
-public func mpHmacSha256(
-  key1: UInt64, key2: UInt64, message: [UInt8], sha256: ([UInt8]) -> [UInt8]
-) -> [UInt8] {
-  func be64(_ v: UInt64) -> [UInt8] {
-    stride(from: 56, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
-  }
-  var keyBlock = [UInt8](repeating: 0, count: 64)
-  for (i, b) in (be64(key1) + be64(key2)).enumerated() { keyBlock[i] = b }
-  let ipad = keyBlock.map { $0 ^ 0x36 }
-  let opad = keyBlock.map { $0 ^ 0x5c }
-  let inner = sha256(ipad + message)
-  guard inner.count == 32 else { return [] }
-  return sha256(opad + inner)
+/// RFC 2104 HMAC keyed by the two concatenated keys, big-endian; the
+/// caller feeds the message.
+public func mpHmac(key1: UInt64, key2: UInt64) -> HmacSha256 {
+  let key = (key1.bigEndian, key2.bigEndian)
+  return withUnsafeBytes(of: key) { HmacSha256(key: PacketBytes($0)) }
 }
 
 public enum MpJoinRole {
@@ -307,38 +334,36 @@ public struct MpJoin: Equatable {
   public let addressId: UInt8
   public let receiverToken: UInt32?
   public let senderNonce: UInt32?
-  public let truncatedHmac: [UInt8]
+  public let mac: MpTruncatedMac
 
   public init(
     backup: Bool, addressId: UInt8, receiverToken: UInt32?, senderNonce: UInt32?,
-    truncatedHmac: [UInt8]
+    mac: MpTruncatedMac
   ) {
     self.backup = backup
     self.addressId = addressId
     self.receiverToken = receiverToken
     self.senderNonce = senderNonce
-    self.truncatedHmac = truncatedHmac
+    self.mac = mac
   }
 
-  /// Encode the option body (excluding kind/length). Wire totals with
-  /// kind/length: SYN 12, SYN/ACK 16, ACK 24.
-  public func encode(role: MpJoinRole) -> [UInt8] {
-    func be32(_ v: UInt32) -> [UInt8] {
-      stride(from: 24, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
-    }
+  /// Write the option body (excluding kind/length). Wire totals with
+  /// kind/length: SYN 12, SYN/ACK 16, ACK 24. False when the writer has no
+  /// room.
+  public func write(role: MpJoinRole, to writer: inout PacketWriter) -> Bool {
     switch role {
     case .syn:
-      var body: [UInt8] = [0x10 | (backup ? 1 : 0), addressId]
-      if let receiverToken { body += be32(receiverToken) }
-      if let senderNonce { body += be32(senderNonce) }
-      return body
+      guard writer.append(0x10 | (backup ? 1 : 0)), writer.append(addressId) else { return false }
+      if let receiverToken, !writer.append(long: receiverToken) { return false }
+      if let senderNonce { return writer.append(long: senderNonce) }
+      return true
     case .synAck:
-      var body: [UInt8] = [0x10 | (backup ? 1 : 0), addressId]
-      body += truncatedHmac
-      if let senderNonce { body += be32(senderNonce) }
-      return body
+      guard writer.append(0x10 | (backup ? 1 : 0)), writer.append(addressId), mac.write(to: &writer)
+      else { return false }
+      if let senderNonce { return writer.append(long: senderNonce) }
+      return true
     case .ack:
-      return [0x10, 0] + truncatedHmac
+      return writer.append(0x10) && writer.append(0) && mac.write(to: &writer)
     }
   }
 
@@ -347,32 +372,31 @@ public struct MpJoin: Equatable {
   /// or an HMAC width inconsistent with the role the length implies.
   /// Lengths are role-discriminating: 10 is always a SYN, 14 a SYN/ACK,
   /// 22 an ACK.
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpJoin? {
-    let b = Array(body)
+  public static func decode(_ b: PacketBytes) -> MpJoin? {
     guard b.count == 10 || b.count == 14 || b.count == 22 else { return nil }
     guard b[0] & 0xf0 == 0x10 else { return nil }
     if b.count == 22 {
       // ACK form: reserved twelve bits must be zero.
-      guard b[0] & 0x0f == 0, b[1] == 0 else { return nil }
-      return MpJoin(
-        backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
-        truncatedHmac: Array(b[2..<22]))
+      guard b[0] & 0x0f == 0, b[1] == 0, let mac = b.slice(2, 20).flatMap({ MpTruncatedMac($0) })
+      else { return nil }
+      return MpJoin(backup: false, addressId: 0, receiverToken: nil, senderNonce: nil, mac: mac)
     }
     // SYN and SYN/ACK: three reserved bits above the backup bit.
     guard b[0] & 0x0e == 0 else { return nil }
-    func be32(_ at: Int) -> UInt32 {
-      var v: UInt32 = 0
-      for i in at..<at + 4 { v = v << 8 | UInt32(b[i]) }
-      return v
-    }
+    var reader = MpReader(b)
+    reader.at = 2
     if b.count == 10 {
+      guard let token = reader.take(4), let nonce = reader.take(4) else { return nil }
       return MpJoin(
-        backup: b[0] & 1 != 0, addressId: b[1], receiverToken: be32(2),
-        senderNonce: be32(6), truncatedHmac: [])
+        backup: b[0] & 1 != 0, addressId: b[1], receiverToken: UInt32(truncatingIfNeeded: token),
+        senderNonce: UInt32(truncatingIfNeeded: nonce), mac: MpTruncatedMac())
     }
+    reader.at = 10
+    guard let mac = b.slice(2, 8).flatMap({ MpTruncatedMac($0) }), let nonce = reader.take(4)
+    else { return nil }
     return MpJoin(
       backup: b[0] & 1 != 0, addressId: b[1], receiverToken: nil,
-      senderNonce: be32(10), truncatedHmac: Array(b[2..<10]))
+      senderNonce: UInt32(truncatingIfNeeded: nonce), mac: mac)
   }
 }
 
@@ -398,13 +422,12 @@ public struct MpTcpRst: Equatable {
     self.reason = reason
   }
   /// The option body: two octets, subtype 0x8 per the Table 2 registry.
-  public func encode() -> [UInt8] {
-    [0x80 | (transient ? 1 : 0), reason]
+  public func write(to writer: inout PacketWriter) -> Bool {
+    writer.append(0x80 | (transient ? 1 : 0)) && writer.append(reason)
   }
   /// Decode one option body. Reserved flag bits are ignored on receipt
   /// per §3.6; the subtype nibble is not.
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpTcpRst? {
-    let b = Array(body)
+  public static func decode(_ b: PacketBytes) -> MpTcpRst? {
     guard b.count == 2, b[0] & 0xf0 == 0x80 else { return nil }
     return MpTcpRst(transient: b[0] & 1 != 0, reason: b[1])
   }
@@ -418,11 +441,10 @@ public struct MpPrio: Equatable {
   public init(backup: Bool) {
     self.backup = backup
   }
-  public func encode() -> [UInt8] {
-    [0x50 | (backup ? 1 : 0)]
+  public func write(to writer: inout PacketWriter) -> Bool {
+    writer.append(0x50 | (backup ? 1 : 0))
   }
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpPrio? {
-    let b = Array(body)
+  public static func decode(_ b: PacketBytes) -> MpPrio? {
     guard b.count == 1, b[0] & 0xfe == 0x50 else { return nil }
     return MpPrio(backup: b[0] & 1 != 0)
   }
@@ -437,27 +459,24 @@ public struct MpPrio: Equatable {
 public struct MpAddAddr: Equatable {
   public let echoing: Bool
   public let addressId: UInt8
-  public let address: [UInt8]
+  public let netAddress: NetAddress
   public let port: UInt16?
-  public let truncatedHmac: [UInt8]
+  public let mac: MpTruncatedMac
   public init(
-    echoing: Bool, addressId: UInt8, address: [UInt8], port: UInt16?, truncatedHmac: [UInt8]
+    echoing: Bool, addressId: UInt8, address: NetAddress, port: UInt16?, mac: MpTruncatedMac
   ) {
     self.echoing = echoing
     self.addressId = addressId
-    self.address = address
+    netAddress = address
     self.port = port
-    self.truncatedHmac = truncatedHmac
+    self.mac = mac
   }
-  public func encode() -> [UInt8] {
-    var body: [UInt8] = [0x30 | (echoing ? 1 : 0), addressId]
-    body += address
-    if let port {
-      body.append(UInt8(port >> 8))
-      body.append(UInt8(truncatingIfNeeded: port))
-    }
-    if !echoing { body += truncatedHmac }
-    return body
+  public func write(to writer: inout PacketWriter) -> Bool {
+    guard writer.append(0x30 | (echoing ? 1 : 0)), writer.append(addressId),
+      writer.append(netAddress)
+    else { return false }
+    if let port, !writer.append(word: port) { return false }
+    return echoing || mac.write(to: &writer)
   }
   /// Decode one option body. Valid lengths are exactly the combinations
   /// the wire allows: 4- or 16-octet address, port present or absent,
@@ -466,8 +485,7 @@ public struct MpAddAddr: Equatable {
   /// flag octet are reserved: the wire requires senders to zero them and
   /// receivers to ignore them, so their presence changes nothing here —
   /// forward compatibility is exactly what they are reserved for.
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpAddAddr? {
-    let b = Array(body)
+  public static func decode(_ b: PacketBytes) -> MpAddAddr? {
     guard b.count >= 6, b[0] & 0xf0 == 0x30 else { return nil }
     let echoing = b[0] & 1 != 0
     // After the flag octet and the address ID: the address, optionally
@@ -477,19 +495,30 @@ public struct MpAddAddr: Equatable {
     let addrLen: Int
     let hasPort: Bool
     switch rest {
-    case 4: addrLen = 4; hasPort = false
-    case 6: addrLen = 4; hasPort = true
-    case 16: addrLen = 16; hasPort = false
-    case 18: addrLen = 16; hasPort = true
+    case 4:
+      addrLen = 4
+      hasPort = false
+    case 6:
+      addrLen = 4
+      hasPort = true
+    case 16:
+      addrLen = 16
+      hasPort = false
+    case 18:
+      addrLen = 16
+      hasPort = true
     default: return nil
     }
+    guard let address = NetAddress(b, at: 2, family: addrLen == 4 ? .v4 : .v6) else { return nil }
     let portEnd = 2 + addrLen + (hasPort ? 2 : 0)
     let port: UInt16? =
       hasPort ? UInt16(b[portEnd - 2]) << 8 | UInt16(b[portEnd - 1]) : nil
-    let hmac: [UInt8] = echoing ? [] : Array(b[(b.count - 8)...])
-    return MpAddAddr(
-      echoing: echoing, addressId: b[1], address: Array(b[2..<2 + addrLen]),
-      port: port, truncatedHmac: hmac)
+    var mac = MpTruncatedMac()
+    if !echoing {
+      guard let carried = b.slice(b.count - 8, 8).flatMap({ MpTruncatedMac($0) }) else { return nil }
+      mac = carried
+    }
+    return MpAddAddr(echoing: echoing, addressId: b[1], address: address, port: port, mac: mac)
   }
 }
 
@@ -498,30 +527,58 @@ public struct MpAddAddr: Equatable {
 /// address, port (zero-filled when absent) — and the truncation takes
 /// the rightmost 64 bits of the digest.
 public func mpAddAddrHmac(
-  ownKey: UInt64, peerKey: UInt64, addressId: UInt8, address: [UInt8], port: UInt16?,
-  sha256: ([UInt8]) -> [UInt8]
-) -> [UInt8] {
-  var message = [addressId] + address + [UInt8((port ?? 0) >> 8), UInt8(truncatingIfNeeded: port ?? 0)]
-  let full = mpHmacSha256(key1: ownKey, key2: peerKey, message: message, sha256: sha256)
-  guard full.count == 32 else { return [] }
-  message.removeAll()
-  return Array(full.suffix(8))
+  ownKey: UInt64, peerKey: UInt64, addressId: UInt8, address: NetAddress, port: UInt16?
+) -> MpTruncatedMac {
+  var mac = mpHmac(key1: ownKey, key2: peerKey)
+  mac.update(addressId)
+  mac.update(address)
+  mac.update(word: port ?? 0)
+  return MpTruncatedMac(trailingOf: mac.finish())
 }
 
 /// The REMOVE_ADDR option (RFC 8684 §3.4.2, Figure 13): subtype 4, a
-/// fully reserved low nibble, then one or more address IDs.
+/// fully reserved low nibble, then one or more address IDs: as many as a
+/// TCP option can hold beside its kind, length and subtype octets.
 public struct MpRemoveAddr: Equatable {
-  public let addressIds: [UInt8]
-  public init(addressIds: [UInt8]) {
-    self.addressIds = addressIds
+  public static var capacity: Int { 37 }
+  public private(set) var count = 0
+  private var ids = InlineArray<37, UInt8>(repeating: 0)
+  public init() {}
+  /// False when the option is full.
+  public mutating func append(_ id: UInt8) -> Bool {
+    guard count < MpRemoveAddr.capacity else { return false }
+    ids[count] = id
+    count += 1
+    return true
   }
-  public func encode() -> [UInt8] {
-    [0x40] + addressIds
+  public subscript(index: Int) -> UInt8 { ids[index] }
+  public static func == (a: MpRemoveAddr, b: MpRemoveAddr) -> Bool {
+    guard a.count == b.count else { return false }
+    var i = 0
+    while i < a.count {
+      if a.ids[i] != b.ids[i] { return false }
+      i += 1
+    }
+    return true
   }
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpRemoveAddr? {
-    let b = Array(body)
+  public func write(to writer: inout PacketWriter) -> Bool {
+    guard writer.append(0x40) else { return false }
+    var i = 0
+    while i < count {
+      guard writer.append(ids[i]) else { return false }
+      i += 1
+    }
+    return true
+  }
+  public static func decode(_ b: PacketBytes) -> MpRemoveAddr? {
     guard b.count >= 2, b[0] == 0x40 else { return nil }
-    return MpRemoveAddr(addressIds: Array(b[1...]))
+    var option = MpRemoveAddr()
+    var i = 1
+    while i < b.count {
+      guard option.append(b[i]) else { return nil }
+      i += 1
+    }
+    return option
   }
 }
 
@@ -536,19 +593,14 @@ public struct MpFail: Equatable {
   public init(dataSequence: UInt64) {
     self.dataSequence = dataSequence
   }
-  public func encode() -> [UInt8] {
-    var body: [UInt8] = [0x60, 0]
-    for shift in stride(from: 56, through: 0, by: -8) {
-      body.append(UInt8(truncatingIfNeeded: dataSequence >> shift))
-    }
-    return body
+  public func write(to writer: inout PacketWriter) -> Bool {
+    writer.append(0x60) && writer.append(0) && mpPut(dataSequence, 8, &writer)
   }
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpFail? {
-    let b = Array(body)
+  public static func decode(_ b: PacketBytes) -> MpFail? {
     guard b.count == 10, b[0] == 0x60, b[1] == 0 else { return nil }
-    var dsn: UInt64 = 0
-    for i in 2..<10 { dsn = dsn << 8 | UInt64(b[i]) }
-    return MpFail(dataSequence: dsn)
+    var reader = MpReader(b)
+    reader.at = 2
+    return reader.take(8).map { MpFail(dataSequence: $0) }
   }
 }
 
@@ -560,19 +612,14 @@ public struct MpFastClose: Equatable {
   public init(receiverKey: UInt64) {
     self.receiverKey = receiverKey
   }
-  public func encode() -> [UInt8] {
-    var body: [UInt8] = [0x70, 0]
-    for shift in stride(from: 56, through: 0, by: -8) {
-      body.append(UInt8(truncatingIfNeeded: receiverKey >> shift))
-    }
-    return body
+  public func write(to writer: inout PacketWriter) -> Bool {
+    writer.append(0x70) && writer.append(0) && mpPut(receiverKey, 8, &writer)
   }
-  public static func decode(_ body: ArraySlice<UInt8>) -> MpFastClose? {
-    let b = Array(body)
+  public static func decode(_ b: PacketBytes) -> MpFastClose? {
     guard b.count == 10, b[0] == 0x70, b[1] == 0 else { return nil }
-    var key: UInt64 = 0
-    for i in 2..<10 { key = key << 8 | UInt64(b[i]) }
-    return MpFastClose(receiverKey: key)
+    var reader = MpReader(b)
+    reader.at = 2
+    return reader.take(8).map { MpFastClose(receiverKey: $0) }
   }
 }
 
@@ -582,24 +629,20 @@ public struct MpFastClose: Equatable {
 /// zero octets — followed by the covered payload. Additive per the RFC:
 /// segment checksums may be summed before adding the pseudo-header's.
 public func mpDssChecksum(
-  dsn: UInt64, subflowSequence: UInt32, dataLevelLength: UInt16, payload: [UInt8]
+  dsn: UInt64, subflowSequence: UInt32, dataLevelLength: UInt16, payload: PacketBytes
 ) -> UInt16 {
-  var bytes: [UInt8] = []
-  for shift in stride(from: 56, through: 0, by: -8) {
-    bytes.append(UInt8(truncatingIfNeeded: dsn >> shift))
-  }
-  for shift in stride(from: 24, through: 0, by: -8) {
-    bytes.append(UInt8(truncatingIfNeeded: subflowSequence >> shift))
-  }
-  bytes.append(UInt8(dataLevelLength >> 8))
-  bytes.append(UInt8(truncatingIfNeeded: dataLevelLength))
-  bytes += [0, 0]
-  bytes += payload
+  // The pseudo-header is sixteen octets, so the payload starts on a word
+  // boundary and sums as it stands.
   var sum: UInt32 = 0
-  for i in stride(from: 0, to: bytes.count - bytes.count % 2, by: 2) {
-    sum += UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
+  var shift: UInt64 = 48
+  while true {
+    sum += UInt32(truncatingIfNeeded: dsn >> shift) & 0xffff
+    if shift == 0 { break }
+    shift -= 16
   }
-  if bytes.count % 2 != 0 { sum += UInt32(bytes[bytes.count - 1]) << 8 }
+  sum += (subflowSequence >> 16) + (subflowSequence & 0xffff) + UInt32(dataLevelLength)
+  sum = (sum >> 16) + (sum & 0xffff)
+  sum = sumBytes(payload, 0, payload.count, sum)
   while sum > 0xffff { sum = (sum >> 16) + (sum & 0xffff) }
   return UInt16(~sum & 0xffff)
 }
