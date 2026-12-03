@@ -30,8 +30,12 @@ public struct SchedulerCoreSlot {
 
 /// Caller-pinned record of one logical CPU's core and hardware-thread lane.
 public struct SchedulerCPULane {
-  var core: UInt32 = 0
-  var lane: UInt8 = 0
+  var core: UInt16 = 0
+  var lane: UInt16 = 0
+  /// Boot-only duplicate-index slots; `build` zeroes them again in the lane
+  /// fill before returning a topology.
+  var duplicate0: UInt16 = 0
+  var duplicate1: UInt16 = 0
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -105,26 +109,37 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Cop
 
     // A heart supplied for two CPUs is invalid even when neither core is
     // isolated: both CPUs would dispatch one machine context. Validate the
-    // whole input before counting cores. `lanes` is the output storage and is
-    // rewritten below; until then it is an open-addressed index of the input
-    // order, so the check costs one pass rather than comparing every pair.
+    // whole input before counting cores. `lanes` is output storage and is
+    // rewritten below; until then its two boot-only entries per CPU are one
+    // 2n-entry open-addressed index. The table never passes half full and the
+    // duplicate check stays proportional to the machine's CPUs instead of
+    // degrading into millions of probes at the section 32 ceiling (TS-109).
     for i in 0..<n { unsafe lanes[i] = SchedulerCPULane() }
+    let tableEntries = 2 * n
     for i in 0..<n {
       let address = UInt(bitPattern: unsafe hearts[i])
-      var probe = Int(mixedKernelThreadID(UInt64(address)) % UInt64(n))
-      var probes = 0
-      while probes < n {
-        let stored = unsafe lanes[probe].core
+      var probe = Int(mixedKernelThreadID(UInt64(address)) % UInt64(tableEntries))
+      while true {
+        let element = probe >> 1
+        let stored: UInt16
+        if probe & 1 == 0 {
+          stored = unsafe lanes[element].duplicate0
+        } else {
+          stored = unsafe lanes[element].duplicate1
+        }
         if stored == 0 {
-          unsafe lanes[probe].core = UInt32(i) + 1
+          if probe & 1 == 0 {
+            unsafe lanes[element].duplicate0 = UInt16(i) + 1
+          } else {
+            unsafe lanes[element].duplicate1 = UInt16(i) + 1
+          }
           break
         }
         let other = Int(stored) - 1
         guard unsafe hearts[other] != hearts[i] else {
           return .refused(.duplicateQueue(cpu: i))
         }
-        probe = probe + 1 == n ? 0 : probe + 1
-        probes += 1
+        probe = probe + 1 == tableEntries ? 0 : probe + 1
       }
     }
 
@@ -155,8 +170,8 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Cop
       unsafe siblings[start + Int(lane)] = unsafe hearts[i]
       unsafe cores[c].members[Int(lane)] = UInt16(i)
       unsafe lanes[i] = SchedulerCPULane()
-      unsafe lanes[i].core = unsafe descriptions[i].core
-      unsafe lanes[i].lane = lane
+      unsafe lanes[i].core = UInt16(c)
+      unsafe lanes[i].lane = UInt16(lane)
       unsafe cores[c].count = lane + 1
       if unsafe cores[c].isolated {
         guard unsafe hearts[i].pointee.canAttachIsolatedCore else {
