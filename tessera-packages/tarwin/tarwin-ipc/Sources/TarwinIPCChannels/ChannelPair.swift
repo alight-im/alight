@@ -349,6 +349,32 @@ public struct ChannelPair: ~Copyable {
     return result
   }
 
+  /// Destroy the message at the head of `end`'s queue unread (a reply
+  /// nobody is waiting for any more, Tarwin §16.5). False when the end has
+  /// nothing to read.
+  public mutating func discardNext<Transfers: ChannelPageTransfers & ~Copyable>(
+    at end: ChannelEnd, transfers: inout Transfers,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Bool {
+    let dropped: Bool
+    switch end {
+    case .a: dropped = toA.discardNext(transfers: &transfers, retire: retire)
+    case .b: dropped = toB.discardNext(transfers: &transfers, retire: retire)
+    }
+    refresh(notify)
+    return dropped
+  }
+
+  /// Whether `end` will be sent nothing more: it was closed, or its peer
+  /// was. Messages already queued for it may still be read.
+  public func isShut(at end: ChannelEnd) -> Bool {
+    switch end {
+    case .a: return toA.senderClosed || toA.receiverClosed
+    case .b: return toB.senderClosed || toB.receiverClosed
+    }
+  }
+
   public mutating func close(
     _ end: ChannelEnd, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void

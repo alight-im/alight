@@ -122,6 +122,110 @@ final class PortDeferredWorkTests: XCTestCase {
     }
   }
 
+  /// An operation that asked for it is parked when it is cancelled, so the
+  /// thread that drains the port carries its cancellation out; work it had
+  /// parked already is handed out once, as cancelled.
+  func testACancelledOperationIsParkedWhenItAskedToBe() {
+    withPort(4) { port in
+      let a = port.reserve(object: 10, key: 1, kind: 3)!
+      let b = port.reserve(object: 11, key: 2, kind: 3)!
+      let plain = port.reserve(object: 12, key: 3, kind: 3)!
+      XCTAssertTrue(port.parkWhenCancelled(a))
+      XCTAssertTrue(port.parkWhenCancelled(b))
+      XCTAssertTrue(port.deferWork(b, operands: (1, 2, 3), extra: 4))
+      XCTAssertEqual(port.takeDeferred(holding: false)?.operation, b)
+      XCTAssertNil(port.takeDeferred(holding: true))
+      XCTAssertFalse(port.owesDeferredWork)
+
+      var scheduled: [PortOperation] = []
+      XCTAssertEqual(port.cancel(key: 1) { scheduled.append($0) }, 1)
+      XCTAssertEqual(port.cancel(key: 2) { scheduled.append($0) }, 1)
+      XCTAssertEqual(port.cancel(key: 3) { scheduled.append($0) }, 1)
+      XCTAssertEqual(scheduled.count, 3)
+      XCTAssertTrue(port.owesDeferredWork)
+      let first = port.takeDeferred(holding: false)
+      XCTAssertEqual(first?.operation, a)
+      XCTAssertEqual(first?.cancelled, true)
+      XCTAssertEqual(first?.extra, 0)
+      let second = port.takeDeferred(holding: true)
+      XCTAssertEqual(second?.operation, b)
+      XCTAssertEqual(second?.cancelled, true)
+      // The one that did not ask is not parked.
+      XCTAssertNil(port.takeDeferred(holding: true))
+      XCTAssertEqual(port.finishCancellation(a, at: 1), 1)
+      XCTAssertEqual(port.finishCancellation(b, at: 1), 1)
+      XCTAssertEqual(port.finishCancellation(plain, at: 1), 1)
+      // An operation that is no longer pending cannot ask.
+      XCTAssertFalse(port.parkWhenCancelled(a))
+    }
+  }
+
+  /// Parked work carries a fourth operand, and none of it reaches the
+  /// completion.
+  func testParkedWorkCarriesAFourthOperand() {
+    withPort(2) { port in
+      let a = port.reserve(object: 10, key: 1, kind: 3)!
+      XCTAssertTrue(port.deferWork(a, operands: (1, 2, 3), extra: 0xfeed))
+      let work = port.takeDeferred(holding: false)
+      XCTAssertEqual(work?.extra, 0xfeed)
+      XCTAssertEqual(port.finish(a, at: 1) { PortPacket() }, 1)
+      XCTAssertEqual(port.take()?.detail, 0)
+    }
+  }
+
+  /// Work parked for one process is never handed to a thread of another:
+  /// it stays at the head, the other thread stops being the drainer, and
+  /// only the first to decline is told so.
+  func testWorkOfAnotherProcessIsLeftAtTheHead() {
+    withPort(4) { port in
+      let mine = OperationHandle(process: 7, name: 1)!
+      let a = port.reserve(object: 10, key: 1, kind: 3, owner: mine)!
+      let b = port.reserve(object: 11, key: 2, kind: 3)!
+      XCTAssertTrue(port.deferWork(a, operands: (1, 1, 1)))
+      XCTAssertTrue(port.deferWork(b, operands: (2, 2, 2)))
+      guard case .foreign(first: true) = port.takeDeferred(holding: false, process: 8) else {
+        return XCTFail("the first stranger was not told to pass the work on")
+      }
+      XCTAssertTrue(port.owesDeferredWork)
+      guard case .foreign(first: false) = port.takeDeferred(holding: false, process: 8) else {
+        return XCTFail("a second stranger was told again")
+      }
+      guard case .work(let work) = port.takeDeferred(holding: false, process: 7) else {
+        return XCTFail("the owner was refused its work")
+      }
+      XCTAssertEqual(work.operation, a)
+      // Work with no owner is anyone's.
+      guard case .work(let next) = port.takeDeferred(holding: true, process: 7) else {
+        return XCTFail("unowned work was refused")
+      }
+      XCTAssertEqual(next.operation, b)
+      guard case .none = port.takeDeferred(holding: true, process: 7) else {
+        return XCTFail("work appeared from nowhere")
+      }
+      // After the owner took it, the next stranger to decline is the first.
+      let c = port.reserve(object: 12, key: 3, kind: 3, owner: mine)!
+      XCTAssertTrue(port.deferWork(c, operands: (0, 0, 0)))
+      guard case .foreign(first: true) = port.takeDeferred(holding: false, process: 8) else {
+        return XCTFail("the decline was not reported again")
+      }
+    }
+  }
+
+  /// A pending operation can be given the attachment its backend learned
+  /// after reserving it; cancellation then reports it.
+  func testAnAttachmentCanBeGivenAfterReserving() {
+    withPort(2) { port in
+      let a = port.reserve(object: 10, key: 1, kind: 3)!
+      let attached = port.attach(a, 0xabc)
+      XCTAssertEqual(attached?.attachment, 0xabc)
+      XCTAssertEqual(attached.map { port.isLive($0) }, true)
+      var seen: [UInt64] = []
+      XCTAssertEqual(port.cancel(key: 1) { seen.append($0.attachment) }, 1)
+      XCTAssertEqual(seen, [0xabc])
+      XCTAssertNil(port.attach(a, 1))
+    }
+  }
+
   /// A closed port forgets its parked work and its drainer.
   func testClosingForgetsParkedWork() {
     withPort(2) { port in

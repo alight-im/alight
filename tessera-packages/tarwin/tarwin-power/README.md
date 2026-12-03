@@ -235,6 +235,62 @@ package (the MWAIT entry under `X64IdlePort` has its own probe in
 `tarwin-arch-x64`), and the conformance guest still enters idle through its
 own helpers.
 
+### Cluster frequency hardware (§26.4 rule 1, §12.7 rule 1)
+
+`ClusterFrequencyActuator` is the `SchedulerFrequencyHardware` of a real
+target: what `ClusterFrequencyControl.apply` calls to put a cluster at an
+operating point, and so what makes a thermal ceiling take effect. Build it
+once at boot over pinned memory (`byteCount(clusterCount:cpuCount:)`) from
+three tables: each cluster's `FrequencyClusterDescription`, each kernel CPU's
+cluster (`noCluster` for a CPU that is not driven), and the
+`FrequencyControlPoint`s, which pair every frequency the scheduler may name
+with the value that requests it and its transition time. `failure(...)` says
+why a description cannot be used.
+
+A request is written by the CPU it is for. `requestFrequency` writes on the
+calling CPU when it belongs to the cluster, publishes the request and prompts
+the cluster's other running CPUs through `FrequencyActuatorCPUs.prompt` (the
+reschedule interrupt). Every CPU calls `applyPending(cpu:)` on itself at the
+start of a scheduler pass, on leaving idle and when prompted; with nothing
+new it costs two loads. Call `invalidate(cpu:)` when a CPU comes online or
+returns from a state that lost its registers. `status(cluster:)` reports the
+requested frequency, how many CPUs have yet to write it, and whether a port
+refused it, in which case the ceiling is not in force and the thermal order
+moves to restricting work. A cluster whose `_PSD` lets any CPU write for all
+(`.anyCPU`) is written once; otherwise every CPU writes (decision PW-097).
+
+The port, `PerformanceRequestPort`, is the architecture's:
+
+| Target | Port | Request goes to |
+| --- | --- | --- |
+| x64 | `X64PerformancePort` (`power-ports`) | IA32_PERF_CTL, IA32_HWP_REQUEST, or the AMD P-state or collaborative request register, when CPUID has it (PW-098). `x64EnablePerformanceControl` turns the control on per CPU. |
+| rv64 | `RvPerformancePort` (`power-ports`) | The SBI CPPC registers `_CPC` names; `rvPerformanceField` probes each (PW-099). |
+| aarch64, and any memory register | `MappedPerformancePort` | A `_CPC` register in system memory or an SCMI fast-channel level word, mapped by the composition (PW-100). |
+
+`PerformanceRegister` is a register as firmware describes it;
+`CollaborativePerformanceScale` turns frequencies into collaborative
+performance levels. From ACPI, `TarwinPowerACPI` gives the pieces:
+`acpiFrequencyControlPoints` (a `_PSS` table's control values),
+`acpiFrequencyCoordination` (`_PSD`), `acpiCollaborativeScale` and
+`acpiCollaborativeRequest` (`_CPC`).
+
+Not admitted: `_PCT` control through an I/O port, and registers in a platform
+communication channel (most ARM server `_CPC` tables), whose transaction
+cannot run under the scheduler lock. Such a CPU is not driven and keeps its
+firmware's frequency management. There is no SCMI message transport here
+either: a devicetree machine is driven only where its firmware offers a fast
+channel.
+
+Tests: `FrequencyActuatorTests` and `PerformanceRegisterTests` (including the
+scheduler's frequency pass bringing a ceiling into real register memory, CPUs
+on their own threads converging on the last request, and request and pass
+cost on 16 and 4,096 CPUs), `AcpiFrequencyControlTests`, and in `power-ports`
+`X64PerformancePortTests` and `RvPerformancePortTests`. `sh
+power-ports/check-embedded.sh` compiles both ports for their targets and
+assembles the SBI calls. No kernel composition builds an actuator yet, and
+neither port has written a register on a machine: QEMU's CPUs have none of
+the x64 registers and its firmware has no SBI CPPC extension.
+
 ### The kind of machine (§26.1, §26.4 rule 3)
 
 `MachineForm` says what the firmware calls the machine. Read it once at boot

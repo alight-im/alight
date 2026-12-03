@@ -9576,15 +9576,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     exists, `drivers/acpi-thermal` (section 19), which supersedes "no
     driver of that family under `drivers/`" above; it imports nothing
     of `TarwinPower`, and no path carries a zone reading from a driver
-    host to the kernel's registry. **Gap, new observation:** the first
-    step of the order has no actuator on a target.
+    host to the kernel's registry. **Gap, narrowed:** the first
+    step of the order has an actuator that no composition builds.
     `SchedulerFrequencyHardware`
-    (`tarwin-sched/Sources/TarwinSched/FrequencyControl.swift:12`) has
-    one conformer, `HostedFrequencyHardware`
-    (`tarwin-sched/hosted/Sources/TarwinSchedHosted/HostedScheduling.swift:13`);
-    no source programs an operating point on aarch64, x64 or rv64, and
-    `tarwin-power/power-ports` has idle ports only (`ArmIdlePort`,
-    `RvIdlePort`, `X64IdlePort`). `acpiPerformanceStates`,
+    (`tarwin-sched/Sources/TarwinSched/FrequencyControl.swift:12`) now
+    has a target conformer, `ClusterFrequencyActuator`
+    (`tarwin-power/Sources/TarwinPower/FrequencyActuator.swift`), over
+    `X64PerformancePort` and `RvPerformancePort`
+    (`tarwin-power/power-ports/Sources/TarwinPowerPorts/Performance.swift`)
+    and `MappedPerformancePort`
+    (`tarwin-power/Sources/TarwinPower/PerformanceRegister.swift`;
+    decisions PW-097 to PW-100). It has no caller outside the package,
+    neither port has written a register on a machine, and registers in
+    a platform communication channel, `_PCT` I/O ports and SCMI message
+    transports are not driven. `acpiPerformanceStates`,
     `acpiPerformanceLimit` and `deviceTreeOperatingPoints` have no
     caller outside the package. `ClusterGovernor` is used outside it
     by the conformance guest and by
@@ -9609,9 +9614,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `EnergySource` have no caller outside the package: the scheduler's
     context switch does not account run time per frequency, no driver
     reports a component's energy, and there is no power service.
-  - Decisions. `tarwin-power/decisions.md` has 94 rows (PW-001 to
-    PW-094) and `docs/decisions.md` has 48 of them: PW-049 to PW-094
-    are only in the package file (§1.4 rule 1; section 38).
+  - Decisions. `tarwin-power/decisions.md` has 100 rows (PW-001 to
+    PW-100) and `docs/decisions.md` has all of them (§1.4 rule 1;
+    section 38).
 - Folded at 6511 (PW-095 and PW-096, the change of 6440; read,
   `tests/HaltIdleProbe/run.sh` run here on QEMU 6.2: "passed emulated
   and under hardware virtualization"; the package's host tests not

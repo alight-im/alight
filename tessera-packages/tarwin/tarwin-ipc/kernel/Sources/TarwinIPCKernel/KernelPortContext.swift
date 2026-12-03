@@ -114,7 +114,23 @@ public struct KernelPortNotifications<M: PortCallMachine>: PortNotifications {
   @_semantics("tarwin.context.any")
   public mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
     machine.cancelOperation(port: port, source: source, operation: operation)
+    unsafe wakeForCancelledCall(objects, machine, port: port, operation)
   }
+}
+
+/// A cancelled asynchronous `Channel.call` is parked on its port as work
+/// (`CompletionPort.parkWhenCancelled`), which a thread of the caller that
+/// enters the port carries out; one of the port's sleepers is woken to do
+/// so. The caller holds the port's lock.
+// Invariant: `objects` is the kernel's pinned object space.
+@_semantics("tarwin.context.any")
+func wakeForCancelledCall<M: CallMachine>(
+  _ objects: UnsafePointer<KernelObjectSpace>, _ machine: M, port: UInt64,
+  _ operation: PortOperation
+) {
+  guard operation.kind == callCompletionKind else { return }
+  _ = unsafe objects.pointee.objectWaits.pointee.wake(
+    waitKey(port), count: 1, change: { machine.schedule($0, deadline: .max) })
 }
 
 /// The kernel's context for the port calls of one thread: the native call
@@ -174,7 +190,10 @@ public struct KernelPortContext<M: PortCallMachine> {
         unsafe work.portEvent(.readiness(header.pointee.koid, header.pointee.signals))
       },
       unpin: { machine.unpinPortRing($0) },
-      cancel: { machine.cancelOperation(port: $0, source: $1, operation: $2) },
+      cancel: {
+        machine.cancelOperation(port: $0, source: $1, operation: $2)
+        unsafe wakeForCancelledCall(objects, machine, port: $0, $2)
+      },
       event: { header, event in
         var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
         work.portEvent(event)
@@ -416,8 +435,7 @@ public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
   ) -> Ticket? { nil }
 
   /// The caller holds the table lock and the port's lock and has found the
-  /// queue empty under them. The sleeper is armed on the port's `READABLE`
-  /// being clear, which it is under that lock.
+  /// queue empty under them, which is what the sleeper is armed on.
   // Invariant: `port` is the live port whose lock the caller holds; the
   // object the name resolves to is pinned for the body. The wait table is
   // the object space's pinned storage.
@@ -431,7 +449,11 @@ public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
       guard unsafe object == port else { return .completed(failure(2)) }
       let armed = unsafe calls.objectWaits.pointee.arm(
         slot: calls.threadSlot, key: waitKey(koid), width: 4, expected: 0, deadline: deadline,
-        load: { unsafe UInt64(object.pointee.signals & 1) }, now: { now },
+        // The caller found the queue empty under the port's lock, and a
+        // completion wakes by key under that lock, so nothing is compared:
+        // `READABLE` may be set for parked work this thread goes on to
+        // carry out, or that is another process's.
+        load: { 0 }, now: { now },
         change: { calls.change($0, deadline: deadline) })
       guard case .blocked(let ticket) = armed else { return .completed(failure(23)) }
       enrolled = Ticket(sleep: ticket, port: koid)

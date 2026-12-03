@@ -356,6 +356,23 @@ public struct ChannelQueue: ~Copyable {
     return wanted
   }
 
+  /// Destroy the next message unread: its handles are retired and a
+  /// copy-on-write capture is released, as closing the receiver does for
+  /// every message. False when nothing is readable.
+  public mutating func discardNext<Transfers: ChannelPageTransfers & ~Copyable>(
+    transfers: inout Transfers, retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> Bool {
+    guard readable else { return false }
+    if let token = transferSlots?[first], token != 0 {
+      transfers.releaseCopyOnWrite(token)
+    }
+    for i in 0..<lengths[first].handles {
+      (grants.baseAddress! + first * 64 + i).move().drop(retire: retire)
+    }
+    pop()
+    return true
+  }
+
   private mutating func pop() {
     let n = lengths[first].bytes
     usedBytes -= n

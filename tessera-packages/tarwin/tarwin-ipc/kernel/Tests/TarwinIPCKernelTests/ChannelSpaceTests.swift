@@ -28,11 +28,15 @@ struct Kernel {
   var receive: ChannelReceiveCalls<Channels, Memory>
   var waits: ObjectWaitCalls<Context>
 
-  init(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0) {
+  init(
+    _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0,
+    routing: KernelCallRouting? = nil
+  ) {
     self.host = host
     channels = Channels(
       calls: host.context(process, thread: thread, objectWait: true),
       channels: UnsafePointer(host.channels), transfers: ChannelWriteNoPageTransfers())
+    channels.routing = routing
     handles = HandleCalls(context: channels)
     create = ChannelCreateCalls(context: channels)
     write = ChannelWriteCalls(

@@ -47,6 +47,12 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
   /// False inside a `KernelServiceContext`, which settles for it: a close
   /// there also tears down the services bound to the channel.
   let settles: Bool
+  /// The join to the asynchronous `Channel.call` transactions of the
+  /// kernel (`KernelCallRouting`), for a kernel that has them: every pair
+  /// this context changes or closes is then looked at for the replies and
+  /// the closes its outstanding calls wait for. Nil in a kernel without
+  /// asynchronous calls.
+  public var routing: KernelCallRouting? = nil
 
   /// `channels` is pinned kernel storage that outlives the call, built over
   /// the object space `calls` uses.
@@ -103,10 +109,25 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
     guard settles, unsafe channels.pointee.pendingCount != 0 else { return 0 }
     let objects = unsafe calls.space
     let machine = calls.machine
+    guard let routing else {
+      return unsafe channels.pointee.settle(
+        limit: settleLimit, cpu: machine.cpuSlot, transfers: &transfers,
+        retire: { unsafe lifecycle.retire($0) },
+        notify: { unsafe publishChannelSignals(objects, machine, $0) })
+    }
+    // The transfer owner is a handle on the memory manager, as the copies
+    // the ring context makes of it are.
+    var routed = transfers
     return unsafe channels.pointee.settle(
       limit: settleLimit, cpu: machine.cpuSlot, transfers: &transfers,
       retire: { unsafe lifecycle.retire($0) },
-      notify: { unsafe publishChannelSignals(objects, machine, $0) })
+      notify: { unsafe publishChannelSignals(objects, machine, $0) },
+      closed: { _, pair in
+        unsafe routing.route(
+          &pair, objects: objects, machine: machine, transfers: &routed,
+          retire: { unsafe lifecycle.retire($0) },
+          notify: { unsafe publishChannelSignals(objects, machine, $0) })
+      })
   }
 }
 
@@ -168,6 +189,8 @@ extension KernelChannelContext: ChannelNamespace {
     let channels = unsafe self.channels
     let objects = unsafe calls.space
     let machine = calls.machine
+    let routing = self.routing
+    var transfers = self.transfers
     var kept: KernelRetirement<M>? = nil
     let result = calls.withWriter { table, lifecycle -> CallResult in
       kept = lifecycle
@@ -182,9 +205,18 @@ extension KernelChannelContext: ChannelNamespace {
         unsafe grant.drop { unsafe lifecycle.retire($0) }
       }
       return unsafe channels.pointee.withPair(header) { pair in
-        unsafe body(&pair, &table, { unsafe publishChannelSignals(objects, machine, $0) })
+        let result = unsafe body(
+          &pair, &table, { unsafe publishChannelSignals(objects, machine, $0) })
+        if let routing {
+          unsafe routing.route(
+            &pair, objects: objects, machine: machine, transfers: &transfers,
+            retire: { unsafe lifecycle.retire($0) },
+            notify: { unsafe publishChannelSignals(objects, machine, $0) })
+        }
+        return result
       } ?? failure(3)
     }
+    self.transfers = transfers
     if var lifecycle = kept { _ = settle(&lifecycle) }
     return result
   }

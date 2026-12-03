@@ -4,6 +4,18 @@ import TarwinObject
 import TarwinSched
 import XCTest
 
+/// A transfer owner for messages that are all copied.
+private struct NoTransfers: ChannelPageTransfers {
+  var pageSize: UInt64 { 4096 }
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    .internalFailure
+  }
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+  mutating func releaseCopyOnWrite(_ token: UInt64) {}
+}
+
 private final class Pair {
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
   let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 8)
@@ -251,6 +263,44 @@ final class ChannelQueueTests: XCTestCase {
     q.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
     q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
   }
+  /// A message can be destroyed unread at the head of an end (a reply to a
+  /// call that was cancelled, Tarwin §16.5): the end stops being readable and
+  /// the room the message held is free again.
+  func testTheHeadMessageCanBeDiscardedUnread() {
+    let pair = Pair()
+    withPair { q, heads in
+      var none = NoTransfers()
+      XCTAssertFalse(q.isShut(at: .b))
+      XCTAssertFalse(
+        q.discardNext(at: .b, transfers: &none, retire: { _ in XCTFail() }, notify: { _ in }))
+      func send(_ byte: UInt8) -> ChannelStatus {
+        [byte].withUnsafeBytes {
+          q.send(
+            from: .a, $0, names: UnsafeBufferPointer(start: nil, count: 0), table: &pair.src,
+            invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
+        }
+      }
+      XCTAssertEqual(send(1), .ok)
+      var notified: [UInt64] = []
+      XCTAssertTrue(
+        q.discardNext(
+          at: .b, transfers: &none, retire: { _ in XCTFail() },
+          notify: { notified.append($0.pointee.koid) }))
+      XCTAssertEqual((heads + 1).pointee.signals & 1, 0)
+      XCTAssertTrue(notified.contains((heads + 1).pointee.koid))
+      XCTAssertNil(q.peek(at: .b))
+      // The room it held is free again.
+      XCTAssertEqual(send(2), .ok)
+      XCTAssertEqual(q.peek(at: .b)?.bytes, 1)
+      XCTAssertTrue(
+        q.discardNext(at: .b, transfers: &none, retire: { _ in XCTFail() }, notify: { _ in }))
+      // An end is shut once either side of it closed.
+      q.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
+      XCTAssertTrue(q.isShut(at: .b))
+      XCTAssertTrue(q.isShut(at: .a))
+    }
+  }
+
   func testPairPublishesReadinessOnTheCorrectEnd() {
     let pair = Pair()
     withPair { q, heads in
