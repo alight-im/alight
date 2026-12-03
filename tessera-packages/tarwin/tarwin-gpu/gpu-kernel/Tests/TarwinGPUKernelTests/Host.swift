@@ -36,6 +36,7 @@ final class Host: @unchecked Sendable {
   let otherResource: UnsafeMutablePointer<ObjectHeader>
   let board = Board()
   let fences: UnsafeMutablePointer<KernelFenceSpace>
+  let doorbells: UnsafeMutablePointer<KernelDoorbellSpace>
   /// Memory objects: each a header and a run of words the Memory owner pins.
   private(set) var memories: [UInt64: (words: UnsafeMutablePointer<Atomic<UInt64>>, count: Int)] = [:]
   private(set) var pins: [UInt64: Int] = [:]
@@ -71,8 +72,9 @@ final class Host: @unchecked Sendable {
   init(
     slots slotPool: Int, devices deviceLimit: Int = 64, events: Int = 8, threads: Int = 8,
     cpus: Int = 8, userWords: Int = 64, jobs: Int = 4, processes: Int = 8, fences fencePool: Int = 8,
-    waiters: Int = 4
+    waiters: Int = 4, doorbells doorbellPool: Int = 8
   ) {
+    doorbells = .allocate(capacity: 1)
     qos = Array(repeating: 0, count: threads)
     fences = .allocate(capacity: 1)
     threadCount = threads
@@ -169,6 +171,12 @@ final class Host: @unchecked Sendable {
         slotBindings: slab(FenceSlotBinding.self, slotPool), groupIndex: slab(Int.self, buckets),
         fenceRecords: slab(FenceRecord.self, fencePool),
         threadTickets: slab(SleepTicket?.self, threads))!)
+    var doorbellBuckets = 1
+    while doorbellBuckets < doorbellPool * 2 { doorbellBuckets *= 2 }
+    doorbells.initialize(
+      to: KernelDoorbellSpace(
+        devices: UnsafePointer(devices), grants: slab(DoorbellGrantRecord.self, doorbellPool),
+        index: slab(Int.self, doorbellBuckets * 3))!)
   }
 
   /// A Memory object of `words` words; the caller installs its handle.
@@ -355,7 +363,7 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: DeviceCallMachine, FenceCallMachine {
+  struct Machine: DoorbellCallMachine, FenceCallMachine {
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
@@ -445,6 +453,41 @@ final class Host: @unchecked Sendable {
       XCTFail("a fence test mapped device registers")
       return .unsupported
     }
+    // The doorbell half: the board is the address spaces and the enumeration.
+    var doorbellTranslation: DoorbellTranslationFacts { host.board.note { $0.doorbellTranslation } }
+    func doorbellBacking(lease: GroupLease, node: RegistryNode, apertureIndex: Int, offset: UInt64)
+      -> DoorbellBacking?
+    {
+      let key = DoorbellPageKey(
+        identity: node.device.identity, aperture: apertureIndex, offset: offset)
+      return host.board.note { $0.doorbellPages[key] }
+    }
+    func mapDoorbell(
+      _ mapping: KernelDoorbellMapping, client: UnsafePointer<ObjectHeader>,
+      enforcement: DoorbellEnforcement
+    ) -> DoorbellMapOutcome {
+      XCTAssertEqual(mapping.process, client.pointee.koid)
+      return host.board.note {
+        if let refusal = $0.doorbellMapRefusal { return refusal }
+        $0.doorbellMaps.append(mapping)
+        $0.doorbellEnforcements.append(enforcement)
+        return .mapped
+      }
+    }
+    func unmapDoorbell(_ mapping: KernelDoorbellMapping, client: UnsafePointer<ObjectHeader>)
+      -> Bool
+    {
+      host.board.note {
+        guard !$0.doorbellUnmapsPending else { return false }
+        guard let at = $0.doorbellMaps.lastIndex(of: mapping) else {
+          XCTFail("a doorbell that was never mapped was unmapped")
+          return true
+        }
+        $0.doorbellMaps.swapAt(at, $0.doorbellMaps.count - 1)
+        $0.doorbellMaps.removeLast()
+        return true
+      }
+    }
     func isolate(group: UInt64, epoch: UInt64) -> Bool { host.board.isolate(group, epoch) }
     func teardown() -> HostTeardown { HostTeardown(board: BoardTeardown(board: host.board), machine: self) }
     func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
@@ -517,8 +560,9 @@ func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UI
 }
 
 /// The composition's group teardown: the fences of the group are revoked
-/// before its interrupts are reported masked (Tarwin §19.6 step 1), then the
-/// board does the rest.
+/// before its interrupts are reported masked (Tarwin §19.6 step 1) and its
+/// doorbell grants before its mappings are reported revoked, then the board
+/// does the rest.
 struct HostTeardown: GroupTeardown {
   var board: BoardTeardown
   let machine: Host.Machine
@@ -526,7 +570,10 @@ struct HostTeardown: GroupTeardown {
     machine.host.fences.pointee.revoke(group: group, machine: machine)
     return board.maskInterrupts(group: group)
   }
-  mutating func revokeMaps(group: UInt64) -> Bool { board.revokeMaps(group: group) }
+  mutating func revokeMaps(group: UInt64) -> Bool {
+    machine.host.doorbells.pointee.revoke(group: group, machine: machine)
+      && board.revokeMaps(group: group)
+  }
   mutating func retireDma(group: UInt64) -> Bool { board.retireDma(group: group) }
   mutating func reset(group: UInt64) -> Bool { board.reset(group: group) }
 }

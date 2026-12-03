@@ -908,6 +908,62 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("device message to guest, delivery, wait exit", small: small.2, large: large.2)
   }
 
+  func testSerialPortDoesNotGrowWithPortsLinesOrBytesAlreadySent() throws {
+    func measure(cpus: Int, lines: Int, ports: Int, logBytes: Int) throws -> (
+      Double, Double, Double
+    ) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: lines))
+      var bases: [UInt64] = []
+      var made: [HostedSerialPort] = []
+      for index in 0..<ports {
+        let port = try XCTUnwrap(
+          HostedSerialPort(
+            machine: machine, line: lines - 1 - index % lines, transmitLogBytes: logBytes))
+        let mapping = try XCTUnwrap(
+          machine.mapDeviceMemory(port, byteCount: HostedSerialPort.registerBytes))
+        bases.append(mapping.base)
+        made.append(port)
+      }
+      let base = try XCTUnwrap(bases.last)
+      let port = try XCTUnwrap(made.last)
+      return try XCTUnwrap(machine.run(cpu: cpus - 1) {
+        XCTAssertTrue(machine.mmioStore(0x07, to: base + 2, width: 1))
+        // Fill the log, so every byte after displaces the oldest.
+        for _ in 0..<logBytes { XCTAssertTrue(machine.mmioStore(0x55, to: base, width: 1)) }
+        let transmit = nanosPerOperation(200_000) {
+          if machine.mmioLoad(base + 5, width: 1)! & 0x20 != 0 {
+            _ = machine.mmioStore(0x55, to: base, width: 1)
+          }
+        }
+        let receive = nanosPerOperation(200_000) {
+          port.receive([0x41])
+          if machine.mmioLoad(base + 5, width: 1)! & 0x01 != 0 {
+            _ = machine.mmioLoad(base, width: 1)
+          }
+        }
+        // With the receive interrupt enabled each byte raises and lowers
+        // the port's line.
+        XCTAssertTrue(machine.mmioStore(0x01, to: base + 1, width: 1))
+        let interrupting = nanosPerOperation(200_000) {
+          port.receive([0x41])
+          _ = machine.mmioLoad(base + 2, width: 1)
+          _ = machine.mmioLoad(base, width: 1)
+        }
+        XCTAssertEqual(port.overrunCount, 0)
+        XCTAssertEqual(port.droppedTransmitCount, 0)
+        XCTAssertFalse(port.interruptAsserted)
+        return (transmit, receive, interrupting)
+      })
+    }
+    let small = try measure(cpus: 1, lines: 1, ports: 1, logBytes: 16)
+    let large = try measure(
+      cpus: HostedMachine.maximumCPUCount, lines: HostedMachine.maximumLineCount,
+      ports: HostedMachine.maximumDeviceMappings, logBytes: 1 << 20)
+    assertFlat("polled transmit of a byte", small: small.0, large: large.0)
+    assertFlat("receive and polled read of a byte", small: small.1, large: large.1)
+    assertFlat("receive and read with the interrupt enabled", small: small.2, large: large.2)
+  }
+
   func testSharedAddressingDoesNotGrowWithBindingsDevicesOrMappings() throws {
     func measure(devices: Int, pasids: Int, pages: Int) throws -> (Double, Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))
