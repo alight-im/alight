@@ -398,9 +398,26 @@ AH-051 read, tests not run). The entries the changes of 5287, 5301 and
 PW-089 and PW-090) were found in place. No other change to
 `tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
 between 5285 and 5363.
-The changes that landed after 5363 (5390, `tarwin-update`'s DeviceKit
-quiesce, and 5419, TRFS name resolution on file-system-server volumes)
-are not folded here beyond the entries their own requests wrote.
+At 5495 section 4, last re-read at 2557, was re-read clause by
+clause (the two columns of §4.2's table row by row and the three rules
+of §4.3; `drivers/` holds 26 packages, none for Wi-Fi, Bluetooth,
+cellular, cameras or NPUs; the three §4.2 gaps of 2557, CRB and
+firmware TPMs, the secure element's mailbox and UEFI runtime services,
+were searched for again and stand; the linked kernel now reaches its
+scheduler stage, so the entry's "only the page allocator is started"
+is superseded), and the changes of 5390 and 5432 were folded into
+sections 29 and 5 (UP-041, `DeviceQuiesceTests` run here, 9 tests
+passed, which added open question 33; AH-052, read, tests not run; the entropy instruction of each
+of the three ISAs and the hosted one are called by no source outside
+their own packages' tests). The entries the changes of 5419, 5420,
+5442, 5471 and 5492 wrote in sections 20, 19, 6, 23 and 7 (ST-065;
+PD-071; BO-073 and BO-074; HV-029; LD-136) were found in place. The push that landed
+as 5442 put nine rows back into `decisions.md` (BO-070, BO-073,
+BO-074, IP-071, NET-050, NET-051, ST-061, UP-039, VM-047, compared by
+script between 5441 and 5442); every row identifier the file had at
+5363 is there at 5495, and DV-102 and DV-103 are still absent. No
+other change to `tessera-packages/tarwin` or
+`tessera/build/tarwin-kernel` landed between 5364 and 5495.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -752,6 +769,125 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   runtime service (variables, time, reset, capsule); the UEFI code is
   `tarboot`'s use of boot services before the handoff.
 
+- Re-read at 5495, clause by clause (last at 2557).
+  - §4.1 and the left column of §4.2, row by row. Each kernel subsystem
+    is a package under `tessera-packages/tarwin/`: objects, handles and
+    rights `tarwin-object`, IPC `tarwin-ipc`, the system-call layer
+    `tarwin-syscall`; scheduler `tarwin-sched`, virtual memory with
+    the pagers, the compressor (`tarwin-mm/Sources/TarwinMM/Compressed.swift`,
+    `CompressedSegment.swift`) and the kernel allocator `tarwin-mm`,
+    time `tarwin-time`; image loader `tarwin-loader`, code signing and
+    entitlement checks `tarwin-security`; TRFS `trfs`, the block layer
+    `tarwin-block`; the network stack and packet filtering `tarwin-net`
+    (`Sources/TarwinNet/PacketFilter.swift`); device access
+    `tarwin-device`; GPU memory objects and fences `tarwin-gpu`; the
+    hypervisor `tarwin-hv`; probes `tarwin-probe`, tracing
+    `tarwin-trace`, power and thermal `tarwin-power`. The module list
+    the kernel image is built from
+    (`tessera/build/tarwin-kernel/build-kernel.sh:140` to `:150`)
+    names `TarwinDevice` and not `TarwinDeviceKit`, so the manager's
+    side of DeviceKit is not linked into the kernel, as the right
+    column requires.
+  - **The gap bullet above ("after the bootstrap only the page
+    allocator is started") is superseded.** By its README
+    (`tessera/build/tarwin-kernel/README.md:58` to `:67`) the linked
+    kernel reaches a scheduler stage on aarch64 and rv64: the boot
+    processor's clock, local timer and a run queue, with the bootstrap
+    continuing on a kernel thread. **Gap that stands (§4.1):** the
+    same README (`:92` to `:95`) says the kernel heap, secondary
+    processors and the launch of `tessera.init` are not wired and the
+    run queue is the single-processor bootstrap queue, and `TarwinNet`
+    is still left out of a full build (`:88` to `:91`). So of the
+    kernel box of §4.1 a linked kernel runs the page allocator, one
+    processor's scheduling and time; no system call is served, and no
+    user-space box of the diagram runs on it. (Read from the README;
+    the image was not rebuilt in this round.)
+  - §4.2, right column, "Every device driver: storage controllers,
+    network interfaces, GPUs, NPUs, display, audio, input, USB, Wi-Fi,
+    Bluetooth, cellular, sensors, cameras". `drivers/` holds 26
+    packages at 5495: storage `nvme`, `ufs`, `usb-storage`, `virtio`;
+    network `usb-net`, `virtio`; GPUs `tvgpu`, `adreno-gpu`,
+    `metal-gpu`; input `input`, `ps2`, `i2c-hid`, `mac-hid`; USB
+    `usb`; sensors `hid-sensors`; and the platform ones (`platform`,
+    `gpio`, `pinctrl`, `i2c-designware`, `scmi`, `rtc`, `acpi-ec`,
+    `acpi-power`, `acpi-thermal`). Display and audio exist only as the
+    hosted Mac drivers (`mac-display`, `mac-audio`) and the
+    paravirtual GPU's scanout. **Gap:** no driver source names Wi-Fi,
+    cellular, a camera or an NPU, and Bluetooth is named only by
+    `drivers/input` (searched, ignoring letter case, in the sources of
+    `drivers/`, tests excluded). The rule §4.2 states is where such
+    code lives, and no kernel package holds any of it, so nothing is
+    on the wrong side; the classes are simply unwritten.
+  - §4.2 ("Every device driver" in user space) and §4.3 rule 1 ("A
+    driver can only reach the device it was given, through handles"),
+    the imports of every driver source read again. The gap recorded
+    above for `drivers/adreno-gpu` stands unchanged
+    (`Sources/AdrenoGPU/Discovery.swift`, `Platform.swift` and
+    `Provider.swift` import `TarwinDevice`). Three hosted drivers also
+    import kernel modules: `drivers/metal-gpu`
+    (`Sources/HostedMetalGPU/Resources.swift:4` to `:6`: `TarwinGPU`,
+    `TarwinObject`, `TarwinSyscall`), `drivers/mac-display`
+    (`Sources/MacDisplayDemo/Demo.swift`: `TarwinGPU`) and
+    `drivers/mac-power` (`Sources/MacPowerDriver/Driver.swift:3`:
+    `TarwinPower`, whose `PowerPageWriter` it uses to write the power
+    page itself). They are macOS processes of the hosted kernel
+    (TarwinHosted.md), where kernel and driver are both host code, so
+    this is recorded as a boundary to watch and not as a gap of §4.2:
+    a driver of a target kernel written the same way would link
+    kernel code. The other driver packages' sources import the wire
+    and DeviceKit modules only (`TarwinDeviceKit`, `TarwinIPC`,
+    `TarwinBlockWire`, `TarwinNetWire`); `drivers/virtio`'s
+    `Tools/BlockQTest` imports kernel modules as a host test harness,
+    as before.
+  - §4.2, right column, "DNS resolution, TLS, QUIC, VPN protocols,
+    Wi-Fi management": no source of `tarwin-net` names DNS, TLS or
+    QUIC (searched as words), so the kernel's stack stops where the
+    table says. "DeviceKit's manager (matching, power policy,
+    restart)": `tarwin-device/Sources/TarwinDeviceKit` (not in the
+    kernel's module list, see above). "The compile service and its
+    JIT and finalizer", "System services": no package under
+    `tessera-packages/tarwin/` is one of them as a Tarwin process;
+    the top-level `init`, `presence` and `devicekitd` packages are the
+    current system's (`package.kira`) and were not read here.
+  - §4.2, the boot-critical row, the three gaps of 2557 searched for
+    again. **All three stand.** "CRB ... firmware TPMs": no source
+    under `tessera-packages/tarwin/` names CRB or a command-response
+    buffer, and none reaches a firmware TPM by a secure-world call;
+    the transports are `TPMFIFO` and, since 5338, the hosted window
+    (§5). "The SoC secure element's mailbox": the secure element is
+    still a protocol or an opaque reference where it is needed
+    (`tarwin-panic/Sources/TarwinPanic/Recovery.swift:47`,
+    `tarwin-panic/recovery/Sources/TarwinPanicRecovery/Erase.swift:8`,
+    `tarwin-security/Sources/TarwinSecurity/VolumeKeys.swift:155`),
+    with no mailbox driver behind any of them. "UEFI runtime
+    services": the only sources that read the runtime-services table
+    are `tarboot`'s (`tarboot/Sources/Tarboot/FirmwareExit.swift:195`,
+    `FirmwareSecurity.swift`, `uefi/Support.swift`), before the
+    handoff; no kernel package reads the UEFI system table address
+    the boot information block carries (Appendix A.1, offset 48) to
+    call one. The watchdog is no longer aarch64's alone:
+    `tarwin-panic/Sources/TarwinPanic/ChipsetWatchdog.swift`,
+    `GenericWatchdog.swift` and `SoCWatchdog.swift`. "Early console
+    (UART or firmware framebuffer, debug images only)": the
+    framebuffer console refuses anything but a debug image
+    (`tarwin-boot/Sources/TarwinBoot/DebugConsole.swift:32`,
+    `guard debugImage`); its one caller is the stage-0 kernel
+    (`tessera/build/tarwin-stage0/Kernel/Entry.swift:70`), not the
+    linked kernel.
+  - §4.3 rule 2 ("receive it as handles to privileged resources ...
+    never by identity"): the kernel packages' sources were searched
+    for a decision taken on a service's name (a comparison with
+    `tessera.init` or another `tessera.` name, an `isLauncher` or
+    `isInit` test). The only matches are `tarboot`'s and the W0
+    verifier's lookup of boot-set members by path
+    (`tarboot/Sources/Tarboot/BootSetInventory.swift:165`, `:264`;
+    `tarwin-loader/w0/Sources/TarwinW0Verify/Stage1.swift:109`),
+    which choose what is loaded and grant nothing. No authority by
+    identity was found.
+  - §4.3 rule 3 states no rule of its own beyond sections 6.4 and
+    25.6; see those entries.
+  - Status stays Mechanism.
+
 ### §5 Hardware requirements — Partial
 
 - Feature discovery exists per architecture (`tarwin-arch-aarch64`,
@@ -1001,6 +1137,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   tests names `HostedTPMWindow`, so the extension AH-051 describes
   ("an empty extension in a higher package") has not been written and
   no boot path measures into the hosted TPM.
+
+- Folded at 5495 (AH-052, the change of 5432; read, tests not run),
+  §5.2 row "Random" ("A hardware entropy source (FEAT_RNG, RDSEED,
+  Zkr, the TPM, or a SoC TRNG)") on the hosted machine:
+  `hardwareRandomSeedWord(into:)`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/HardwareEntropy.swift:77`)
+  is one attempt at the CPU's entropy instruction, which stores a word
+  or fails and leaves it; `installEntropySource` (`:46`) gives the
+  machine a conditioner that can run dry (`entropyUnderflowCount`,
+  `:118`) or no instruction, and `failEntropySource` (`:66`) removes
+  it for good. Four tests
+  (`Tests/TarwinArchHostedMachineTests/HardwareEntropyTests.swift`).
+  **Gap (§5.2, "Random"), found while reading it:** the instruction
+  has a port on each ISA, `armHardwareRandomWord` and
+  `armHardwareRandomReseededWord`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ArchitecturalPrimitives.swift:242`,
+  `:253`), `x64HardwareRandomSeedWord` and `x64HardwareRandomWord`
+  (`tarwin-arch-x64/Sources/TarwinArchX64/ArchitecturalPrimitives.swift:90`,
+  `:104`) and `rv64HardwareEntropySample`
+  (`tarwin-arch-rv64/Sources/TarwinArchRv64/HardwareEntropy.swift:39`),
+  and none of the five, nor the hosted one, is called by any source
+  of `tessera-packages/tarwin` or `tessera/build` outside its own
+  package's tests. AH-052 says retry and fallback are left "to the
+  composition"; no composition draws from the instruction, so a
+  kernel's only entropy is the 64-byte seed of the boot information
+  block (Appendix A.1, offset 96), and the admission of §5.2's row
+  (`admitsPlatform`, above) is the one place the source is asked for.
 
 ### §6 Boot — Partial
 
@@ -8625,6 +8788,51 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   4's target is measured by the hosted benchmark and on no reference
   device.
 
+- Folded at 5495 (UP-041, the change of 5390; `DeviceQuiesceTests`
+  run here, 9 tests passed), §29.3 step 3 ("DeviceKit quiesces every
+  device"). **The statement above, "for §29.3 no DeviceKit quiesce",
+  is superseded as far as the package goes.** `SoftRebootDeviceKit`
+  (`tarwin-update/Sources/TarwinUpdateDevices/DeviceQuiesce.swift:104`)
+  is a `SoftRebootDevices` (`Sources/TarwinUpdate/SoftReboot.swift:89`)
+  over the kernel's `HardwareRegistry`: `quiesceDevices` (`:143`)
+  builds the device power plane from the registry's committed
+  snapshot and runs the restart transition of section 26.3 over it,
+  asking the DeviceKit manager through a `DeviceManagerLink` to stop
+  each device with the reason `restart`, dependents before their
+  providers, within one suspend budget. A refusal, a device that does
+  not answer, a registry that changed meanwhile (`:184`) or one with
+  no plane fails the step, the devices already stopped are resumed,
+  and `softReboot` returns `fullRebootRequired(.quiesce)`
+  (`SoftReboot.swift:254`). The tables are carved from memory the
+  caller pins (`SoftRebootQuiesceStorage`), so the step allocates
+  nothing.
+  - **Gap that stands (§29.3 step 3):** `SoftRebootDeviceKit` is
+    constructed by the benchmark
+    (`Sources/tarwin-update-bench/main.swift:1011`) and the tests
+    alone, and `DeviceManagerLink`
+    (`tarwin-power/Sources/TarwinPowerDevices/DeviceSleepDriver.swift:5`)
+    has one conformer outside tests, the benchmark's `BenchManager`
+    (`main.swift:978`). No kernel hands the step its registry, pins
+    its storage or carries its requests to a DeviceKit manager, so no
+    device is quiesced by a soft reboot on any target; the QEMU probe
+    (`tests/SoftRebootProbe`) has no devices to stop.
+  - Not in the specification, chosen by UP-041 and recorded here: a
+    device that arrives or leaves during the quiesce fails it; every
+    failure of the step leaves devices running. The second holds for
+    the quiesce only. `softReboot` goes on to `stopProcesses`,
+    `maskInterrupts`, `parkSecondaryCPUs` and `prepareHandoff`
+    (`SoftReboot.swift:255` to `:258`), and a failure of parking,
+    placement or the boot block returns `fullRebootRequired` after a
+    successful quiesce, when `restoreDevices` refuses
+    (`DeviceQuiesce.swift:211`, `end != .quiesced`): the full reboot
+    of §29.3's last sentence then starts with every device stopped,
+    every process stopped and interrupts masked. §29.3 does not say
+    in what state a failed soft reboot hands over to the reboot
+    through firmware; UP-041's reason for restoring devices ("which
+    needs devices running to shut down in order") covers the first
+    case and not this one. Open question 33.
+  - Status stays Mechanism.
+
 ### §30 Panics, watchdogs and recovery — Partial
 
 - Package `tarwin-panic` (depends on kcore only; host tests
@@ -10660,5 +10868,20 @@ is the later reading.
    complete with, and the call by which DeviceKit tells the kernel it
    has given up are additions to §19.6 and DeviceKit.md 8.5, not
    corrections.
+33. In what state a soft reboot that fails in step 3 hands over to the
+   reboot through firmware. §29.3 step 3 lists "DeviceKit quiesces
+   every device; the kernel stops every process, masks interrupts,
+   parks secondary CPUs, and jumps", and the section ends "A full
+   reboot through firmware happens when the train updates firmware or
+   `tarboot`"; it names no failure of step 3 and so no recovery from
+   one. `tarwin-update` chose (UP-041) that a failed quiesce resumes
+   the devices it had stopped before the full reboot, and that a
+   failure after a successful quiesce (a processor that will not
+   park, a kernel that cannot be placed) goes to the full reboot with
+   devices stopped, processes stopped and interrupts masked (section
+   29). Not changed in the specification: whether such a failure must
+   undo the earlier parts of step 3 so that the shutdown of section
+   26.3 can run in order, or may reset the machine as it stands, is
+   an addition to §29.3, not a correction.
 
 End of the audit.
