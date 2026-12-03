@@ -1525,9 +1525,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   brings the next restriction at once, the power service's ceiling lowers
   a cool cluster, and a zone that stops reporting is Critical; the pass
   costs the same on 8 and 256 CPUs. **Gaps:** the hosted kernel
-  (`tessera/build/tarwin-hosted`) runs neither pass, nothing applies the
-  returned caps to a cluster's run queues outside the test, and the three
-  target ports have no frequency hardware.
+  (`tessera/build/tarwin-hosted`) runs neither pass and the three target
+  ports have no frequency hardware; the caps reach the run queues since
+  TS-124, below.
+- After 2721 (TS-124), §26.4 rule 1 and §12.1: the class caps reach every
+  run queue of the cluster. `SchedulerSMPCoordinator.applyThermalThrottle`
+  (`tarwin-sched/Sources/TarwinSched/ClusterThrottle.swift`) installs them
+  on each queue and names the CPUs whose caps changed, which choose again
+  on their reschedule interrupt; `ClusterThermalFrequency.pass` calls it
+  when the caps change. Caps stated again keep their window, tighter caps
+  over the same window count the service already had, and caps stated
+  inside a kernel floating-point bracket apply at its end.
+  `tests/TarwinSchedTests/ClusterThrottleTests.swift` and
+  `ThermalThrottleTests.swift` cover the cluster step, a refusing queue,
+  the bracket and the window rules, with the cost on 16 and 4,096 CPUs;
+  the hosted test now has a Utility thread taken off its CPU at Serious
+  and running again when the zone cools. **Gaps:** the hosted kernel runs
+  no thermal pass, so nothing sends the reschedule interrupt outside the
+  tests, and the three target ports have no frequency hardware.
 
 ### §13 Virtual memory — Mechanism
 
