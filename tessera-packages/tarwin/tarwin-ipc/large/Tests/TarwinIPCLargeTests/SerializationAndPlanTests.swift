@@ -85,6 +85,7 @@ private struct ProbeBlockingCaller: BlockingChannelCallCaller {
   var parks = 0
   var ends = 0
   var parkSawUnserialized = false
+  var startDepth = -1
   var seenParameters: ChannelCallParameters?
   var seenDeadline: UInt64?
 
@@ -94,6 +95,7 @@ private struct ProbeBlockingCaller: BlockingChannelCallCaller {
     channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
   ) -> BlockingCallStart {
     starts += 1
+    startDepth = witness?.depth ?? -1
     seenParameters = parameters
     seenDeadline = deadline
     return start
@@ -588,7 +590,7 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(copiedWords, [11, 22, 33, 44, 55])
   }
 
-  func testCombinedProviderSerializesBlockingStartAndPreservesContextMutation() {
+  func testCombinedProviderDoesNotSerializeBlockingStartAndPreservesContextMutation() {
     let witness = SerializationWitness()
     let transfers = ProbeTransfers()
     let write = ChannelWriteCalls(
@@ -598,16 +600,17 @@ final class SerializationAndPlanTests: XCTestCase {
       space: ProbeChannelNamespace(), memory: ProbeUserOutput(), transfers: transfers)
     let bytes = LargeChannelCalls(write: write, receive: receive, serialization: witness)
     var provider = LargeIPCCalls(
-      bytes: bytes, asynchronous: ProbeAsyncCaller(), blocking: ProbeBlockingCaller(),
-      serialization: witness)
+      bytes: bytes, asynchronous: ProbeAsyncCaller(),
+      blocking: ProbeBlockingCaller(witness: witness), serialization: witness)
     let words: [UInt64] = [1, 4096, 24, 0, 0, 4224, 128, 0, 0, UInt64.max, 0, 0]
     let result = words.withUnsafeBufferPointer {
       provider.invoke(number: TarwinCall.channelCall, words: $0)
     }
     XCTAssertNotEqual(result.status, 0)
     XCTAssertEqual(provider.blocking.starts, 1)
+    XCTAssertEqual(provider.blocking.startDepth, 0)
     XCTAssertEqual(provider.blocking.parks, 0)
-    XCTAssertEqual(witness.entries, 1)
+    XCTAssertEqual(witness.entries, 0)
     XCTAssertEqual(witness.depth, 0)
   }
 
@@ -636,9 +639,9 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(provider.blocking.parks, 1)
     XCTAssertEqual(provider.blocking.ends, 1)
     XCTAssertTrue(provider.blocking.parkSawUnserialized)
-    // Start, collect and end touch pins or captures and are serialized; the
-    // sleep itself is not.
-    XCTAssertEqual(witness.entries, 3)
+    // Start may direct-switch and is outside the memory mutex; collect and
+    // end touch pins or captures and are serialized. The sleep itself is not.
+    XCTAssertEqual(witness.entries, 2)
     XCTAssertEqual(witness.depth, 0)
   }
 

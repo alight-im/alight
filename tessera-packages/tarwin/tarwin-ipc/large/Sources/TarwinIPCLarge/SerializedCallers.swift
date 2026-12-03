@@ -49,10 +49,14 @@ public struct SerializedLargeChannelCallCaller<
 }
 
 /// Blocking `Channel.call` beneath the same ordering. Only the pieces that
-/// pin memory, capture or consume message pages, or release those pins are
-/// serialized. `parkCaller` is deliberately passed through unchanged: the
-/// memory mutex is a sleeping lock and must never be held while the caller
-/// itself sleeps.
+/// pin memory, consume message pages, or release those pins are serialized.
+/// `startCall` and `parkCaller` are deliberately passed through unchanged:
+/// the first may direct-switch and the second may sleep, so neither may run
+/// with the memory manager's sleeping mutex held. A large-message composition
+/// uses a blocking context whose start prepares an eligible outbound capture
+/// before its channel and scheduler boundary (`KernelServiceContext` does so;
+/// `PrecapturedLargeBlockingChannelCallCaller` adds that boundary to a context
+/// that does not).
 public struct SerializedLargeBlockingChannelCallCaller<
   C: BlockingChannelCallCaller, S: LargeMessageSerialization
 >: BlockingChannelCallCaller {
@@ -73,14 +77,7 @@ public struct SerializedLargeBlockingChannelCallCaller<
   public mutating func startCall(
     channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
   ) -> BlockingCallStart {
-    var context = self.context
-    guard
-      let result = serialization.largeMessageSerialized({
-        context.startCall(channel: channel, parameters: parameters, deadline: deadline)
-      })
-    else { return .failed(code: 90) }
-    self.context = context
-    return result
+    context.startCall(channel: channel, parameters: parameters, deadline: deadline)
   }
 
   /// Never serialize the park. A successful start or collect has already
