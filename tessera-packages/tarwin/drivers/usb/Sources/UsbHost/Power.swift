@@ -127,6 +127,10 @@ extension XHCIController {
   /// Stops an endpoint for suspend and cancels what was queued on it.
   private func quiesce(_ slot: Slot, dci: UInt8) throws(DriverError) {
     guard let ring = slot.rings[dci] else { return }
+    // Asked before the endpoint stops: the controller reports the transfer
+    // it stopped in, which takes that one off the queue, yet its dequeue
+    // pointer stays on it and it would run again when the device wakes.
+    let queued = !(slot.pending[dci] ?? []).isEmpty
     do throws(DriverError) {
       try run(
         TRB(
@@ -137,9 +141,7 @@ extension XHCIController {
       // nothing to stop.
       guard case .hardware(19, _) = error else { throw error }
     }
-    guard !(slot.pending[dci] ?? []).isEmpty || slot.streams[dci]?.dirty.isEmpty == false else {
-      return
-    }
+    guard queued || slot.streams[dci]?.dirty.isEmpty == false else { return }
     try rewind(slot, dci: dci, ring)
   }
 

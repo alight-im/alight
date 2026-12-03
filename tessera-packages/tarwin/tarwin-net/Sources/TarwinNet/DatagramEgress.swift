@@ -1,26 +1,3 @@
-/// A userspace NetAddress is copied once, before the caller may reuse it.
-public struct DatagramPeer: Equatable {
-  public let address: [UInt8], port: UInt16, scope: UInt32
-  public init?(address: [UInt8], port: UInt16, scope: UInt32 = 0) {
-    guard port != 0, address.count == 16 || (address.count == 4 && scope == 0) else { return nil }
-    self.address = address
-    self.port = port
-    self.scope = scope
-  }
-  public init?(record: UnsafeRawBufferPointer) {
-    guard record.count == 32, record.baseAddress != nil, record[0] <= 1,
-      record[1..<4].allSatisfy({ $0 == 0 }), record[6] <= 1, record[7] == 0,
-      record[28..<32].allSatisfy({ $0 == 0 }),
-      record[0] == 1 || record[12..<24].allSatisfy({ $0 == 0 })
-    else { return nil }
-    var scope: UInt32 = 0
-    for i in 0..<4 { scope |= UInt32(record[24 + i]) << (i * 8) }
-    guard (scope != 0) == (record[6] != 0) else { return nil }
-    self.init(
-      address: Array(record[8..<(record[0] == 0 ? 12 : 24)]),
-      port: UInt16(record[4]) | UInt16(record[5]) << 8, scope: scope)
-  }
-}
 public enum DatagramPublish { case empty, blocked, denied, published }
 struct DatagramEgress {
   /// `departure`: the sender's transmit time (NET-047), zero for none.

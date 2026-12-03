@@ -1,4 +1,5 @@
 import HIDInput
+import HIDSensors
 import Synchronization
 import TarwinDeviceKit
 import TarwinIPC
@@ -100,6 +101,10 @@ final class DriverTests: XCTestCase {
       return stream.memory.writer(device: UInt16(device.slot))
     }
     func signalInput(slot: UInt8, interface: UInt8) { inputSignals += 1 }
+    func sensorStream(device: UsbDeviceInfo, interface: UInt8) throws(DriverError)
+      -> SensorSampleWriter
+    { throw .unsupported("no emulated device is a sensor hub") }
+    func signalSensors(slot: UInt8, interface: UInt8) {}
     func signalClient(session: UInt16) { clientSignals.append(session) }
     /// The newest ring of the only stream there is for a kind of device.
     func events() -> [InputEvent] { streams.values.flatMap { $0.last?.events() ?? [] } }

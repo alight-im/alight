@@ -1,4 +1,5 @@
 import HIDInput
+import HIDSensors
 import TarwinDeviceKit
 import TarwinIPC
 import UsbHost
@@ -6,7 +7,9 @@ import UsbHost
 // HID over USB (Device Class Definition for HID 1.11, section 7): the
 // `HIDTransport` of one USB interface of class 3, and the pump that moves its
 // interrupt-IN reports to the Input ring with the controller's frame counter
-// as the timestamp.
+// as the timestamp. An interface whose report descriptor is a sensor hub's
+// (the Sensors usage page) is served by `UsbHIDSensorDriver` instead, which
+// moves its reports to the sensor service's ring as samples.
 
 /// What the configuration descriptor says about one HID interface.
 public struct UsbHIDInterface: Equatable, Sendable {
@@ -144,62 +147,45 @@ public struct UsbHIDTransport: HIDTransport {
   }
 }
 
-/// One USB HID interface bound to an Input ring.
-public struct UsbHIDDriver: ~Copyable {
-  public var device: HIDInputDevice<UsbHIDTransport>
-  private let controller: XHCIController
-  private let slot: UInt8
-  /// The interrupt-IN endpoint the reports come from.
-  public let endpoint: UInt8
-  private let reportBytes: Int
-  /// Tag of this driver's interrupt-IN transfers, chosen by the owner so it
-  /// can route completions.
-  public let tag: UInt64
+/// The interrupt-IN endpoint of a HID interface: one transfer is always
+/// waiting on it for the next report.
+struct UsbHIDPipe {
+  let controller: XHCIController
+  let slot: UInt8
+  let endpoint: UInt8
+  let reportBytes: Int
+  let tag: UInt64
 
-  public init(
+  /// Starts listening. Asks for the largest input report of `descriptor`,
+  /// rounded up to whole packets so a device that pads never babbles.
+  init(
     controller: XHCIController, device info: UsbDeviceInfo, interface: UsbHIDInterface,
-    writer: consuming InputReportWriter, tag: UInt64
+    descriptor: HIDReportDescriptor, tag: UInt64
   ) throws(DriverError) {
-    let built = try HIDInputDevice(
-      transport: UsbHIDTransport(controller: controller, device: info, interface: interface),
-      writer: writer)
-    // Ask for the largest input report, rounded up to whole packets so a
-    // device that pads never babbles.
-    let largest =
-      built.descriptor.reports.filter { $0.kind == .input }.map(\.byteLength).max() ?? 0
+    let largest = descriptor.reports.filter { $0.kind == .input }.map(\.byteLength).max() ?? 0
     let packet = max(1, Int(interface.input.maxPacketBytes))
-    let wanted = largest + (built.descriptor.usesReportIDs ? 1 : 0)
-    let bytes = max(packet, (wanted + packet - 1) / packet * packet)
-    try controller.submit(
-      slot: info.slot, endpoint: interface.input.address, .input(length: bytes), tag: tag
-    ).get()
-    device = built
+    let wanted = largest + (descriptor.usesReportIDs ? 1 : 0)
     self.controller = controller
     slot = info.slot
     endpoint = interface.input.address
     self.tag = tag
-    reportBytes = bytes
+    reportBytes = max(packet, (wanted + packet - 1) / packet * packet)
+    try listen().get()
   }
 
-  /// Asks for reports again after the device was suspended and resumed:
-  /// suspending cancelled the transfer that was waiting.
-  public mutating func resumed() -> Result<Void, DriverError> {
+  func listen() -> Result<Void, DriverError> {
     controller.submit(slot: slot, endpoint: endpoint, .input(length: reportBytes), tag: tag)
   }
 
-  /// Handles one completion carrying this driver's tag: delivers the report
-  /// and asks for the next. Returns whether the input service should be
-  /// signalled; `deviceRemoved` when the device is gone.
-  public mutating func completed(_ completion: UsbCompletion) -> Result<Bool, DriverError> {
+  /// Handles one completion carrying this pipe's tag and asks for the next
+  /// report. `deliver` gets a report that arrived and says whether the
+  /// service at the other end of the ring should be signalled.
+  func completed(_ completion: UsbCompletion, deliver: (_ report: [UInt8]) -> Bool)
+    -> Result<Bool, DriverError>
+  {
     var notify = false
     switch completion.status {
-    case .completed:
-      if !completion.data.isEmpty,
-        case .success(let signal) = device.received(
-          completion.data, timestampNanoseconds: completion.microframe &* 125_000)
-      {
-        notify = signal
-      }
+    case .completed: if !completion.data.isEmpty { notify = deliver(completion.data) }
     case .deviceRemoved: return .failure(.deviceRemoved)
     case .cancelled: return .success(false)
     case .stalled, .transactionError, .babble, .controller, .timedOut, .missed:
@@ -207,11 +193,103 @@ public struct UsbHIDDriver: ~Copyable {
         return .failure(error)
       }
     }
-    if case .failure(let error) = controller.submit(
-      slot: slot, endpoint: endpoint, .input(length: reportBytes), tag: tag)
-    {
-      return .failure(error)
-    }
+    if case .failure(let error) = listen() { return .failure(error) }
     return .success(notify)
+  }
+}
+
+/// One USB HID interface bound to an Input ring.
+public struct UsbHIDDriver: ~Copyable {
+  public var device: HIDInputDevice<UsbHIDTransport>
+  private let pipe: UsbHIDPipe
+  /// The interrupt-IN endpoint the reports come from.
+  public var endpoint: UInt8 { pipe.endpoint }
+  /// Tag of this driver's interrupt-IN transfers, chosen by the owner so it
+  /// can route completions.
+  public var tag: UInt64 { pipe.tag }
+
+  public init(
+    controller: XHCIController, device info: UsbDeviceInfo, interface: UsbHIDInterface,
+    writer: consuming InputReportWriter, tag: UInt64
+  ) throws(DriverError) {
+    var transport = UsbHIDTransport(controller: controller, device: info, interface: interface)
+    let bytes = try HIDInputDevice<UsbHIDTransport>.readDescriptor(&transport)
+    try self.init(
+      controller: controller, device: info, interface: interface, reportDescriptor: bytes,
+      writer: writer, tag: tag)
+  }
+
+  /// For an owner that has read the report descriptor already, to find out
+  /// what the interface is.
+  public init(
+    controller: XHCIController, device info: UsbDeviceInfo, interface: UsbHIDInterface,
+    reportDescriptor: [UInt8], writer: consuming InputReportWriter, tag: UInt64
+  ) throws(DriverError) {
+    let built = try HIDInputDevice(
+      transport: UsbHIDTransport(controller: controller, device: info, interface: interface),
+      descriptorBytes: reportDescriptor, writer: writer)
+    pipe = try UsbHIDPipe(
+      controller: controller, device: info, interface: interface, descriptor: built.descriptor,
+      tag: tag)
+    device = built
+  }
+
+  /// Asks for reports again after the device was suspended and resumed:
+  /// suspending cancelled the transfer that was waiting.
+  public mutating func resumed() -> Result<Void, DriverError> { pipe.listen() }
+
+  /// Handles one completion carrying this driver's tag: delivers the report
+  /// and asks for the next. Returns whether the input service should be
+  /// signalled; `deviceRemoved` when the device is gone.
+  public mutating func completed(_ completion: UsbCompletion) -> Result<Bool, DriverError> {
+    let stamp = completion.microframe &* 125_000
+    var notify = false
+    return pipe.completed(completion) { report in
+      if case .success(let signal) = device.received(report, timestampNanoseconds: stamp) {
+        notify = signal
+      }
+      return notify
+    }
+  }
+}
+
+/// One USB HID interface that is a sensor hub, bound to a ring to the
+/// sensor service (DeviceKit.md 13.3).
+public struct UsbHIDSensorDriver: ~Copyable {
+  public var hub: HIDSensorHub<UsbHIDTransport>
+  private let pipe: UsbHIDPipe
+  public var endpoint: UInt8 { pipe.endpoint }
+  public var tag: UInt64 { pipe.tag }
+
+  /// Brings the hub up from a report descriptor already read: every sensor
+  /// is switched off until the sensor service asks for it.
+  public init(
+    controller: XHCIController, device info: UsbDeviceInfo, interface: UsbHIDInterface,
+    reportDescriptor: [UInt8], writer: consuming SensorSampleWriter, tag: UInt64
+  ) throws(DriverError) {
+    let built = try HIDSensorHub(
+      transport: UsbHIDTransport(controller: controller, device: info, interface: interface),
+      descriptorBytes: reportDescriptor, writer: writer)
+    pipe = try UsbHIDPipe(
+      controller: controller, device: info, interface: interface, descriptor: built.descriptor,
+      tag: tag)
+    hub = built
+  }
+
+  /// Asks for reports again after the device was suspended and resumed.
+  public mutating func resumed() -> Result<Void, DriverError> { pipe.listen() }
+
+  /// Handles one completion carrying this driver's tag: one report is one
+  /// sample. Returns whether the sensor service should be signalled. A
+  /// report that is no sample of a sensor that was asked for is counted by
+  /// the hub and left out.
+  public mutating func completed(_ completion: UsbCompletion) -> Result<Bool, DriverError> {
+    let stamp = completion.microframe &* 125_000
+    return pipe.completed(completion) { report in
+      if case .success(let signal) = hub.received(report, timestampNanoseconds: stamp) {
+        return signal
+      }
+      return false
+    }
   }
 }

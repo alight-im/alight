@@ -40,6 +40,9 @@ public struct ImageAttachment {
   var codeMapped = false
   var next = -1
   var previous = -1
+  /// Nonzero while the element is reserved for one load by the image cache:
+  /// that load's serial, kept through attach and release.
+  var reservation: UInt64 = 0
   public init() {}
 }
 
@@ -53,6 +56,11 @@ public struct ImageCodeState {
   var freeHead = -1
   var attachedCount = 0
   var linked = false
+  /// Whether the instance's attachments are elements of a table shared by
+  /// every instance (`ImageInstanceCache`), each reserved for a load before
+  /// it starts; otherwise the table is this instance's alone and its free
+  /// list is `freeHead`.
+  var pooled = false
   public init() {}
 
   /// Processes that have the instance attached.
@@ -287,26 +295,37 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
 /// instance's pinned table.
 public enum ImageInstanceAttachments {
   /// Attach `space`, whose reservation for the image starts at `base`. Nil
-  /// when the table is full or `base` is not a page of the space.
+  /// when the table is full or `base` is not a page of the space. `reserved`
+  /// is the element the image cache reserved for this load, for an instance
+  /// whose table is the cache's; nil there too without one.
   public static func attach(
     space: UnsafePointer<UserAddressSpace>, base: UInt64,
     state: UnsafeMutablePointer<ImageCodeState>,
-    attachments: UnsafeMutableBufferPointer<ImageAttachment>
+    attachments: UnsafeMutableBufferPointer<ImageAttachment>, reserved: Int? = nil
   ) -> Int? {
     guard base % space.pointee.pageSize == 0 else { return nil }
-    if !state.pointee.linked {
-      for i in attachments.indices {
-        attachments[i] = ImageAttachment()
-        attachments[i].next = i + 1 < attachments.count ? i + 1 : -1
+    let slot: Int
+    if state.pointee.pooled {
+      // The cache reserved the element for this load; it is on no list.
+      guard let reserved, reserved >= 0, reserved < attachments.count,
+        attachments[reserved].space == nil, attachments[reserved].reservation != 0
+      else { return nil }
+      slot = reserved
+    } else {
+      if !state.pointee.linked {
+        for i in attachments.indices {
+          attachments[i] = ImageAttachment()
+          attachments[i].next = i + 1 < attachments.count ? i + 1 : -1
+        }
+        state.pointee.freeHead = attachments.isEmpty ? -1 : 0
+        state.pointee.attachedHead = -1
+        state.pointee.attachedCount = 0
+        state.pointee.linked = true
       }
-      state.pointee.freeHead = attachments.isEmpty ? -1 : 0
-      state.pointee.attachedHead = -1
-      state.pointee.attachedCount = 0
-      state.pointee.linked = true
+      slot = state.pointee.freeHead
+      guard slot >= 0 else { return nil }
+      state.pointee.freeHead = attachments[slot].next
     }
-    let slot = state.pointee.freeHead
-    guard slot >= 0 else { return nil }
-    state.pointee.freeHead = attachments[slot].next
     attachments[slot].space = space
     attachments[slot].base = base
     attachments[slot].codeMapped = false
@@ -330,9 +349,13 @@ public enum ImageInstanceAttachments {
     let previous = attachments[slot].previous
     if previous >= 0 { attachments[previous].next = next } else { state.pointee.attachedHead = next }
     if next >= 0 { attachments[next].previous = previous }
+    let reservation = attachments[slot].reservation
     attachments[slot] = ImageAttachment()
-    attachments[slot].next = state.pointee.freeHead
-    state.pointee.freeHead = slot
+    attachments[slot].reservation = reservation
+    if !state.pointee.pooled {
+      attachments[slot].next = state.pointee.freeHead
+      state.pointee.freeHead = slot
+    }
     state.pointee.attachedCount -= 1
     return state.pointee.attachedCount == 0
   }

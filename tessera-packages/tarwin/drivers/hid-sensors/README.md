@@ -59,10 +59,9 @@ real hardware.
 
 ## Not here
 
-- A USB binding: `drivers/i2c-hid` hands a hub behind HID over I2C to
-  this package and registers `SensorsFamily` (`I2CHIDSensorDevice`); the
-  USB HID class driver still brings every HID device up as an input
-  device.
+- The bus bindings: `drivers/i2c-hid` (`I2CHIDSensorDevice`) and
+  `drivers/usb` (`UsbHIDSensorDriver`) hand a hub to this package and
+  register `SensorsFamily`.
 - Hinge angle (a vendor-defined custom sensor), inclinometers, linear
   acceleration, step counters, the colour channels of a light sensor,
   temperature in kelvin.

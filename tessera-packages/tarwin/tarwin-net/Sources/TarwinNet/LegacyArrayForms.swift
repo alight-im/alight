@@ -2781,3 +2781,276 @@ public struct MpSessionRegistry {
   }
   public var count: Int { entries.count }
 }
+
+/// The binding of a datagram endpoint over array addresses, owning the
+/// words its groups and posted receives live in. Every decision is
+/// `DatagramBinding`'s.
+public struct UdpEndpoint: Equatable {
+  public let process: UInt64
+  public let family: IpFamily
+  public let port: UInt16
+  public let limit: Int
+  public var local: [UInt8] = []
+  public var peer: [UInt8] = []
+  public var peerPort: UInt16 = 0
+  public var interfaceId: UInt64 = 0
+  public var multicastTtl: UInt8 = 1
+  public var multicastLoop = true
+  public var dualStack = false
+  public internal(set) var closed: Bool = false
+  /// Empty until the first join and the first post.
+  private var groupWords: [UInt64] = []
+  private var postWords: [UInt64] = []
+
+  public init(process: UInt64, family: IpFamily, port: UInt16, limit: Int) {
+    self.process = process
+    self.family = family
+    self.port = port
+    self.limit = limit
+  }
+
+  /// What a bound array spells: no binding for an empty or all-zero one,
+  /// an address, or nil for bytes that are no address and match nothing.
+  private static func bound(_ bytes: [UInt8]) -> NetAddress?? {
+    if bytes.allSatisfy({ $0 == 0 }) { return .some(nil) }
+    guard let address = NetAddress(bytes) else { return nil }
+    return address
+  }
+
+  /// The binding these fields spell; nil when an address is malformed.
+  var binding: DatagramBinding? {
+    guard let local = Self.bound(local), let peer = Self.bound(peer) else { return nil }
+    var binding = DatagramBinding(process: process, family: family, port: port)
+    binding.local = local
+    binding.peer = peer
+    binding.peerPort = peerPort
+    binding.interfaceId = interfaceId
+    binding.multicastTtl = multicastTtl
+    binding.multicastLoop = multicastLoop
+    binding.dualStack = dualStack
+    binding.closed = closed
+    return binding
+  }
+
+  private func withGroups<R>(_ body: (DatagramGroups?) -> R) -> R {
+    groupWords.withUnsafeBufferPointer {
+      body(DatagramGroups(attaching: UnsafeMutableBufferPointer(mutating: $0)))
+    }
+  }
+
+  private func withPosts<R>(_ body: (ReceivePosts?) -> R) -> R {
+    postWords.withUnsafeBufferPointer {
+      body(ReceivePosts(attaching: UnsafeMutableBufferPointer(mutating: $0)))
+    }
+  }
+
+  /// Multicast groups joined on this endpoint, in join order.
+  public var groups: [[UInt8]] {
+    withGroups { list in
+      guard let list else { return [] }
+      return (0..<list.count).map { list.group(at: $0).bytes }
+    }
+  }
+
+  /// The receives posted and not yet completed, oldest first.
+  public var receives: [RegisteredReceive] {
+    withPosts { posts in
+      guard let posts else { return [] }
+      return (0..<posts.count).map { posts.receive(at: $0) }
+    }
+  }
+  public var count: Int { withPosts { $0?.count ?? 0 } }
+
+  public mutating func post(
+    _ r: RegisteredReceive, _ pinWritable: (UInt64, UInt64, UInt64, UInt32) -> Bool
+  ) -> Bool {
+    guard let binding else { return false }
+    if postWords.isEmpty {
+      guard limit > 0, let needed = ReceivePosts.storageWords(limit: limit) else { return false }
+      postWords = [UInt64](repeating: 0, count: needed)
+      postWords.withUnsafeMutableBufferPointer { _ = ReceivePosts(formatting: $0, limit: limit) }
+    }
+    return postWords.withUnsafeMutableBufferPointer {
+      guard let posts = ReceivePosts(attaching: $0) else { return false }
+      return binding.post(r, to: posts, pinWritable)
+    }
+  }
+
+  public mutating func deliver(
+    _ bytes: [UInt8], _ iface: UInt64, _ permitted: (UInt64, UInt64, [UInt8]) -> Bool,
+    _ writePinned: (RegisteredReceive, [UInt8], Int, Int) -> Bool,
+    _ done: (RegisteredReceive, UInt32, Bool) -> Void
+  ) -> ReceiveResult {
+    guard let binding else { return .noMatch }
+    // Before the first post there is no ring: one of no slots decides the same.
+    var none = [UInt64](repeating: 0, count: ReceivePosts.storageWords(limit: 0)!)
+    let groupWords = groupWords
+    func run(_ storage: UnsafeMutableBufferPointer<UInt64>) -> ReceiveResult {
+      guard let posts = ReceivePosts(attaching: storage) else { return .noMatch }
+      return groupWords.withUnsafeBufferPointer { words in
+        bytes.withPacketBytes { view in
+          binding.deliver(
+            view, interface: iface, posts: posts,
+            groups: DatagramGroups(attaching: UnsafeMutableBufferPointer(mutating: words)),
+            { process, interface, _ in permitted(process, interface, bytes) },
+            { receive, _, offset, length in writePinned(receive, bytes, offset, length) }, done)
+        }
+      }
+    }
+    return postWords.isEmpty
+      ? none.withUnsafeMutableBufferPointer { run($0) }
+      : postWords.withUnsafeMutableBufferPointer { run($0) }
+  }
+
+  func matches(_ d: Datagram, _ bytes: [UInt8], _ iface: UInt64) -> Bool {
+    guard let binding else { return false }
+    return withGroups { groups in
+      bytes.withPacketBytes { binding.matches(d, $0, interface: iface, groups: groups) }
+    }
+  }
+
+  public func effectiveHops(destination: [UInt8], routeHops: UInt8) -> UInt8 {
+    guard let binding else { return routeHops }
+    return binding.effectiveHops(destination: NetAddress(destination), routeHops: routeHops)
+  }
+
+  @discardableResult public mutating func join(_ group: [UInt8]) -> Bool {
+    guard let binding, let group = NetAddress(group) else { return false }
+    if groupWords.isEmpty {
+      groupWords = [UInt64](repeating: 0, count: DatagramGroups.storageWords)
+      groupWords.withUnsafeMutableBufferPointer {
+        _ = DatagramGroups(formatting: $0, family: family)
+      }
+    }
+    return groupWords.withUnsafeMutableBufferPointer {
+      guard let groups = DatagramGroups(attaching: $0) else { return false }
+      return binding.join(group, in: groups)
+    }
+  }
+
+  @discardableResult public mutating func leave(_ group: [UInt8]) -> Bool {
+    guard let group = NetAddress(group), !groupWords.isEmpty else { return true }
+    return groupWords.withUnsafeMutableBufferPointer {
+      guard let groups = DatagramGroups(attaching: $0) else { return true }
+      _ = groups.leave(group)
+      return true
+    }
+  }
+
+  public mutating func shutdown(_ cancel: (RegisteredReceive) -> Void) {
+    closed = true
+    guard !postWords.isEmpty else { return }
+    postWords.withUnsafeMutableBufferPointer {
+      guard let posts = ReceivePosts(attaching: $0) else { return }
+      var binding = DatagramBinding(process: process, family: family, port: port)
+      binding.shutdown(posts, cancel)
+    }
+  }
+}
+
+/// `PeerAddress` over an address array.
+public struct DatagramPeer: Equatable {
+  public let address: [UInt8], port: UInt16, scope: UInt32
+  public init?(address: [UInt8], port: UInt16, scope: UInt32 = 0) {
+    guard let spelled = NetAddress(address),
+      let peer = PeerAddress(address: spelled, port: port, scope: scope)
+    else { return nil }
+    self.address = address
+    self.port = peer.port
+    self.scope = peer.scope
+  }
+  public init?(record: UnsafeRawBufferPointer) {
+    guard record.baseAddress != nil, let peer = PeerAddress(record: PacketBytes(record)) else {
+      return nil
+    }
+    address = peer.address.bytes
+    port = peer.port
+    scope = peer.scope
+  }
+}
+
+/// The messages held for an endpoint while its owner still allocates: it
+/// owns the ring's storage and grows the bytes, up to the endpoint's
+/// budget, when a message needs them. Every decision is `MessageRing`'s
+/// and `admitMessage`'s.
+struct MessageQueue {
+  private var words: [UInt64]
+  private var bytes: [UInt8] = []
+
+  init(packets: Int) {
+    words = [UInt64](repeating: 0, count: MessageRing.storageWords(packets: packets)!)
+    words.withUnsafeMutableBufferPointer { storage in
+      _ = MessageRing(formatting: storage, bytes: UnsafeMutableRawBufferPointer(start: nil, count: 0), packets: packets)
+    }
+  }
+
+  var count: Int { Int(words[0]) }
+  var bytesQueued: Int { Int(words[4]) }
+
+  private mutating func withRing<R>(_ body: (MessageRing) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { storage in
+      bytes.withUnsafeMutableBytes { body(MessageRing(attaching: storage, bytes: $0)!) }
+    }
+  }
+
+  /// Make room for `length` more payload bytes when the ring's bytes are
+  /// the only thing in the way.
+  private mutating func reserve(_ length: Int) {
+    let needed = bytesQueued + length
+    guard needed > bytes.count else { return }
+    var larger = [UInt8](repeating: 0, count: max(needed, 2 * bytes.count, 2048))
+    var largerWords = [UInt64](repeating: 0, count: words.count)
+    let packets = Int(words[1])
+    let moved = largerWords.withUnsafeMutableBufferPointer { storage in
+      larger.withUnsafeMutableBytes { room in
+        guard let ring = MessageRing(formatting: storage, bytes: room, packets: packets) else {
+          return false
+        }
+        return withRing { $0.move(into: ring) }
+      }
+    }
+    precondition(moved, "a larger ring of as many slots holds every message")
+    words = largerWords
+    bytes = larger
+  }
+
+  /// `admitMessage` into this queue.
+  mutating func admit(
+    _ payload: PacketBytes, origin: MessageOrigin, budget: Int, direct: DirectReceiveList?,
+    fill: (UInt64, PacketBytes) -> Bool
+  ) -> DatagramAdmission {
+    // Bytes are grown only for a message the ring is about to hold.
+    if payload.count <= budget - bytesQueued, count < Int(words[1]),
+      (direct?.registered ?? 0) == 0
+    {
+      reserve(payload.count)
+    }
+    return withRing {
+      admitMessage(payload, origin: origin, budget: budget, ring: $0, direct: direct, fill: fill)
+    }
+  }
+
+  /// The message `offset` after the oldest, copied out.
+  mutating func message(at offset: Int) -> (bytes: [UInt8], origin: MessageOrigin) {
+    withRing { ring in
+      let held = ring.message(at: offset)
+      var copy = [UInt8](repeating: 0, count: held.length)
+      copy.withUnsafeMutableBytes {
+        var writer = PacketWriter($0)
+        _ = held.write(prefix: held.length, to: &writer)
+      }
+      return (copy, held.origin)
+    }
+  }
+
+  /// Drop the oldest message; its payload length.
+  @discardableResult mutating func removeFirst() -> Int {
+    withRing { ring in
+      let length = ring.message(at: 0).length
+      ring.removeFirst()
+      return length
+    }
+  }
+
+  mutating func removeAll() { withRing { $0.removeAll() } }
+}

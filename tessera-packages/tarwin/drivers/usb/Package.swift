@@ -12,7 +12,7 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
-    .package(path: "../input"),
+    .package(path: "../input"), .package(path: "../hid-sensors"),
   ],
   targets: [
     .target(
@@ -22,6 +22,7 @@ let package = Package(
       name: "UsbHID",
       dependencies: [
         "UsbHost", .product(name: "HIDInput", package: "input"),
+        .product(name: "HIDSensors", package: "hid-sensors"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ]),
@@ -35,6 +36,7 @@ let package = Package(
       name: "UsbHostDriver",
       dependencies: [
         "UsbHost", "UsbHID", "UsbDeviceRing", .product(name: "HIDInput", package: "input"),
+        .product(name: "HIDSensors", package: "hid-sensors"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ]),
@@ -46,6 +48,9 @@ let package = Package(
       dependencies: [
         "UsbHost", "UsbHID", "UsbDeviceRing", "UsbHostDriver", "UsbSimulation",
         .product(name: "HIDInput", package: "input"),
+        .product(name: "HIDSensors", package: "hid-sensors"),
+        .product(name: "HIDSensorsSimulation", package: "hid-sensors"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/UsbHostTests"),
   ])

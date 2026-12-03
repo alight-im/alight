@@ -1228,6 +1228,50 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["probes.signed-native", "probes.helper-isolation", "probes.maps-and-rings"],
     additionalSuites: ["platform"],
     requirements: [.qemu]),
+  HostSuiteEntry(
+    "fuzz.nvme", suite: "storage", package: "conformance/fuzz", filter: "NvmeFuzzTests",
+    relatedCases: storageCases, additionalSuites: ["devices"]),
+  HostSuiteEntry(
+    "fuzz.tvmm", suite: "hypervisor", package: "conformance/fuzz", filter: "TvmmFuzzTests",
+    relatedCases: tvmmCases),
+  HostSuiteEntry(
+    "memory.ports", suite: "memory", package: "tarwin-mm/ports",
+    filter: "TarwinMMPortsTests", relatedCases: memoryCases + allocatorCases,
+    additionalSuites: ["allocator", "platform"]),
+  HostSuiteEntry(
+    "power.hosted-clocks", suite: "power", package: "tarwin-power/hosted-clocks",
+    filter: "TarwinPowerHostedClocksTests", relatedCases: powerCases),
+  HostSuiteEntry(
+    "power.ports", suite: "power", package: "tarwin-power/power-ports",
+    filter: "TarwinPowerPortsTests", relatedCases: powerCases,
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    "syscall.streams", suite: "system-calls", package: "tarwin-syscall/streams",
+    filter: "TarwinStreamKernelTests", relatedCases: syscallCases + deviceCases,
+    additionalSuites: ["devices"]),
+  HostSuiteEntry(
+    script: "probe.aarch64.lpa2-translation", suite: "memory",
+    path: "tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.shootdown", suite: "memory",
+    path: "tarwin-arch-rv64/tests/ShootdownProbe/run.sh",
+    relatedCases: ["memory.cow", "memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.shootdown", suite: "memory",
+    path: "tarwin-arch-x64/tests/ShootdownProbe/run.sh",
+    relatedCases: ["memory.cow", "memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.time.x64-reference-timer", suite: "scheduling",
+    path: "tarwin-time/tests/X64ReferenceTimerProbe/run.sh",
+    relatedCases: ["trace.monotonic"],
+    requirements: [.qemu]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {
