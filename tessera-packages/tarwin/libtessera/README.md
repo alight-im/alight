@@ -88,7 +88,19 @@ submits operations through the rings in a Memory object: completions of
 what a thread submitted and of what another posted are read from the ring
 without a kernel entry. The test owns the Memory object's pages and the one
 asynchronous call it submits, since no kernel composition carries the
-operation owners yet.
+operation owners yet; timers written to a ring are armed by the kernel's
+`KernelRingTimers`.
+`TimerKernelTests` creates, arms, re-arms and cancels timers in the
+kernel's timer pool (`TarwinIPCKernel.KernelTimerSpace`) through
+`TimerCalls`, with the test as the clock and as each CPU's timer interrupt:
+a one-shot timer completes once at its deadline with the instant it fired,
+a periodic one counts every period into its `MORE` completions, a replaced
+or cancelled arming, one reached by `Port.cancel` and one whose timer is
+closed each end as `Cancelled`, a wake source needs its entitlement at each
+arming, a firing timer wakes a thread asleep in `Port.wait`, and a timer
+written to a submission ring fires into the completion ring with no further
+entry. `Timer.setPeriodic`'s seven words reach the kernel through the
+argument block on x64.
 `TaskKernelTests` creates, tightens, freezes, thaws and kills jobs,
 suspends, resumes and kills processes, and creates, starts, reclasses,
 kills and exits threads over the kernel's job tree, process and thread
