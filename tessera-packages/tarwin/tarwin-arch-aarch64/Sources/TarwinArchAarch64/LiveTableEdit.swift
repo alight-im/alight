@@ -7,15 +7,17 @@ public enum ArmDescriptorKind: UInt8, Equatable, Sendable {
 }
 
 /// Classify `descriptor` at `level` (0...3). nil is a reserved encoding: a
-/// block at level 0 or 1 (the 16 KiB granule has a level-one block only in
-/// the FEAT_LPA2 format, which this package does not program), the block
+/// block at level 0, a block at level 1 outside the 52-bit format (the
+/// 16 KiB granule has a level-one block only under FEAT_LPA2), the block
 /// encoding at level 3, or a level out of range.
 @_semantics("tarwin.context.any")
-public func armStageOneDescriptorKind(_ descriptor: UInt64, level: UInt8) -> ArmDescriptorKind? {
+public func armStageOneDescriptorKind(
+  _ descriptor: UInt64, level: UInt8, format: ArmDescriptorFormat = .bits48
+) -> ArmDescriptorKind? {
   guard level <= 3 else { return nil }
   switch descriptor & 3 {
   case 3: return level == 3 ? .leaf : .table
-  case 1: return level == 2 ? .leaf : nil
+  case 1: return level == 2 || (level == 1 && format == .bits52) ? .leaf : nil
   default: return .invalid
   }
 }
@@ -46,7 +48,8 @@ public enum ArmLiveEdit: Equatable, Sendable {
 
 /// The descriptor fields that must not differ between two valid leaves that
 /// are both cached: output address [49:12], contiguous hint [52], not-global
-/// [11], shareability [9:8], non-secure [5] and memory attribute index [4:2].
+/// [11], shareability [9:8] (in the 52-bit format, output address [51:50]),
+/// non-secure [5] and memory attribute index [4:2].
 /// A change in any of them can make two cached translations of one address
 /// conflict (Arm ARM, TLB maintenance requirements and break-before-make).
 private let armLeafIdentityMask: UInt64 = 0x0013_ffff_ffff_fb3c
@@ -66,9 +69,11 @@ private let armLeafIdentityMask: UInt64 = 0x0013_ffff_ffff_fb3c
 /// then also remove cached copies of the table descriptor, over the whole
 /// span of the entry. nil means a reserved encoding or level.
 @_semantics("tarwin.context.any")
-public func armStageOneLiveEdit(old: UInt64, new: UInt64, level: UInt8) -> ArmLiveEdit? {
-  guard let oldKind = armStageOneDescriptorKind(old, level: level),
-    let newKind = armStageOneDescriptorKind(new, level: level)
+public func armStageOneLiveEdit(
+  old: UInt64, new: UInt64, level: UInt8, format: ArmDescriptorFormat = .bits48
+) -> ArmLiveEdit? {
+  guard let oldKind = armStageOneDescriptorKind(old, level: level, format: format),
+    let newKind = armStageOneDescriptorKind(new, level: level, format: format)
   else { return nil }
   // Every invalid encoding is the same translation. Storing one over another
   // still needs no invalidation, but the bits may carry software state.
@@ -111,10 +116,11 @@ public let armLiveEditMaximumInvalidations: UInt64 = 512
 /// an ASID flush would miss it.
 @_semantics("tarwin.context.any")
 public func armLiveEditInvalidation(
-  virtual: UInt64, level: UInt8, leafOnly: Bool, global: Bool, rangeInstructionsAvailable: Bool
+  virtual: UInt64, level: UInt8, leafOnly: Bool, global: Bool, rangeInstructionsAvailable: Bool,
+  format: ArmDescriptorFormat = .bits48
 ) -> ArmLiveEditInvalidation? {
   guard let span = armStageOneEntrySpan(level: level),
-    armStage1NonLPA2CanonicalAddress(virtual)
+    armStage1CanonicalAddress(virtual, format: format)
   else { return nil }
   let start = virtual & ~(span - 1)
   let pages = span >> 14
@@ -150,9 +156,10 @@ public struct ArmLiveEditSequence: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public init?(
     old: UInt64, new: UInt64, virtual: UInt64, level: UInt8, global: Bool,
-    rangeInstructionsAvailable: Bool
+    rangeInstructionsAvailable: Bool, format: ArmDescriptorFormat = .bits48
   ) {
-    guard let edit = armStageOneLiveEdit(old: old, new: new, level: level) else { return nil }
+    guard let edit = armStageOneLiveEdit(old: old, new: new, level: level, format: format)
+    else { return nil }
     let leafOnly: Bool
     switch edit {
     case .unchanged, .store: leafOnly = true
@@ -161,7 +168,7 @@ public struct ArmLiveEditSequence: Equatable, Sendable {
     guard
       let invalidation = armLiveEditInvalidation(
         virtual: virtual, level: level, leafOnly: leafOnly, global: global,
-        rangeInstructionsAvailable: rangeInstructionsAvailable)
+        rangeInstructionsAvailable: rangeInstructionsAvailable, format: format)
     else { return nil }
     self.edit = edit
     self.new = new

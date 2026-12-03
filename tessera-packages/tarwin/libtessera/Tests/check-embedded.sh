@@ -30,5 +30,20 @@ for arch in "$@"; do
     grep -l 'where G == NativeHardwareGate' "$dir/native"/*.swift >/dev/null
     compile -D TARWIN_NATIVE_IMAGE -module-name LibTesseraNative -c "$dir/native"/*.swift \
         -o "$dir/LibTesseraNative.o"
+    # The counter read is the one piece that is not Swift: it assembles for
+    # the target to exactly one counter instruction, defines the symbol the
+    # library leaves undefined, and the two link.
+    # shellcheck disable=SC2086
+    nice -n 10 "$clang" -target "$target" $asmflags \
+        -c "$tarwin/libtessera/Sources/LibTesseraCounter/counter.S" -o "$dir/counter.o"
+    case $arch in
+        aarch64) instruction='mrs[[:space:]]+x0, CNTVCT_EL0' ;;
+        x64) instruction='rdtsc' ;;
+        rv64) instruction='rdtime[[:space:]]+a0' ;;
+    esac
+    test "$("$objdump" -d "$dir/counter.o" | grep -Eic "[[:space:]]$instruction\$")" = 1
+    "$nm" -u "$dir/LibTesseraNative.o" | grep -Eq ' U libtessera_tarwin_counter$'
+    "$lld" -r "$dir/LibTesseraNative.o" "$dir/counter.o" -o "$dir/linked.o"
+    "$nm" "$dir/linked.o" | grep -Eq ' T libtessera_tarwin_counter$'
     echo "LibTesseraNative: $target compiles as Embedded Swift without allocation"
 done

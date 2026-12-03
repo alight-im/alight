@@ -93,6 +93,14 @@ probe_memory_features:
     mrs x0, id_aa64mmfr0_el1
     ret
 
+/* uint64_t probe_instruction_features(void): ID_AA64ISAR0_EL1. */
+.balign 16
+.globl probe_instruction_features
+probe_instruction_features:
+    bti c
+    mrs x0, id_aa64isar0_el1
+    ret
+
 /* void probe_set_pan(value): PSTATE.PAN.  The root switch demands it set;
  * the probe's own reads of user addresses from EL2 need it clear. */
 .balign 16
@@ -218,7 +226,11 @@ probe_vectors:
  * they sit with the code. */
 .balign 8
 exit_block: .quad 0x20026, 0
-pass_message: .asciz "AARCH64-LIVE-TRANSLATION\n"
+/* Another probe sharing this harness names its own pass line. */
+#ifndef PROBE_PASS_MESSAGE
+#define PROBE_PASS_MESSAGE "AARCH64-LIVE-TRANSLATION\n"
+#endif
+pass_message: .asciz PROBE_PASS_MESSAGE
 trap_message: .asciz "FAIL unexpected exception\n"
 
 .section .data

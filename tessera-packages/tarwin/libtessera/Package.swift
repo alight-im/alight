@@ -35,9 +35,12 @@ let package = Package(
       name: "LibTesseraRandom", path: "../../libtessera/app/Backend/Tarwin/random-backend"),
   ],
   targets: [
+    // The one instruction that reads the architectural counter (section 17.1).
+    .target(name: "LibTesseraCounter"),
     .target(
       name: "LibTesseraNative",
       dependencies: [
+        "LibTesseraCounter",
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
@@ -45,13 +48,15 @@ let package = Package(
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
         .product(name: "LibTesseraPortRings", package: "LibTesseraPortRings"),
         .product(name: "LibTesseraRandom", package: "LibTesseraRandom"),
-      ]),
+      ],
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
     .executableTarget(
       name: "libtessera-bench",
       dependencies: [
         "LibTesseraNative",
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
       ],
       path: "Benchmarks/LibTesseraBench"),

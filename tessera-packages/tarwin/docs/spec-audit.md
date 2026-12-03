@@ -3900,12 +3900,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   alignment allows", 16 KiB pages and 32 MiB blocks mixed
   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:184`,
   `ArchAarch64.swift:9`), and does not call the validator, which has no
-  caller; and nothing programs FEAT_LPA2, so the 64 GiB half of the row,
+  caller. The architecture package programs FEAT_LPA2
+  (`ArmEL2TranslationConfiguration(format: .bits52)`,
+  `ArmKernelTranslation.insertDirectMap64GiB`, AA-059, run on QEMU by
+  `tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh`), but the linked
+  kernel always asks for the 48-bit format, so the 64 GiB half of the row
   and the kernel range "2^52 with FEAT_LPA2" of §13.1
-  (`AddressSpace.swift:39`, `kernelAddressWidth`), are values no
-  translation code installs.
+  (`AddressSpace.swift:39`, `kernelAddressWidth`) are installed by no
+  composition.
 - §13.1 aarch64: the translation control fixes both halves at 48 bits
-  (T0SZ and T1SZ 16, `EL2Control.swift:83`, AA-020), which is what "4
+  (T0SZ and T1SZ 16, `EL2Control.swift`, AA-020), and with the FEAT_LPA2
+  format widens the kernel half alone to 52 bits (T1SZ 12, AA-059), which is what "4
   levels with the 16 KiB granule" is; the 2^47 of the table is enforced as
   the range user mappings may take (`validUserAddressWidth`
   `AddressSpace.swift:19`, `userRegion`). Consistent.
@@ -10420,6 +10425,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     tree's (kill through the context's observer, or do not mark the
     publication made when there is no observer); neither is
     LibTessera's.
+
+- The rows "Time" and "Random" on the process side, at 5802 (LT-031,
+  LT-032). The two gaps the re-read of 4581 records for them in the
+  library are closed. "Time": `ArchitecturalCounter`
+  (`libtessera/Sources/LibTesseraNative/Counter.swift`) conforms to
+  `CounterSource` with one ordered counter instruction per instruction
+  set (`libtessera/Sources/LibTesseraCounter/counter.S`), and
+  `TimePage(page:)` uses it; `Tests/check-embedded.sh` assembles the
+  routine for the three targets, requires exactly one counter
+  instruction in it and links it with the library, and
+  `Tests/LibTesseraNativeTests/SharedPageTests.swift` reads clocks from
+  a page `TimePageWriter` calibrated at the host's counter with no
+  kernel entry (x64 host here; the aarch64 and rv64 routines are
+  assembled, not executed). "Random": `GenerationPage`
+  (`GenerationPage.swift`) conforms to `RandomEpochSource` over the page
+  of TW-042, with the layout and place of LT-031; the same tests draw
+  through `ThreadRandom` against it, reseed when the page changes, draw
+  nothing from an unpublished or half-replaced page, and read while
+  another thread replaces the generation without seeing a torn one.
+  **Gaps that remain:** no kernel source maps a page at
+  `GenerationPage.address` or writes those words, so the layout has a
+  reader and a test writer only; the target probe reads neither page,
+  and its boot code does not grant the unprivileged mode the counter
+  (`CNTKCTL_EL1.EL0VCTEN`, `scounteren.TM`), so the counter has not
+  been read from a process on a target.
 
 ### §32 Limits — Partial
 

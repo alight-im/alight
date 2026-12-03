@@ -28,6 +28,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
 | `Time.swift` | Clocks, the time page, timers |
+| `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, entitlements |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029) |
@@ -40,6 +41,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the fifteen train-private device calls for slots, register ranges, DMA buffers, interrupt completion and fences |
 | `Power.swift` | Power record, the power page, wake locks |
 | `Random.swift` | Per-thread generators with reseed on a generation change |
+| `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
 | `Diagnostics.swift` | Log, trace, crash reporter, debug, `System.info` |
 
 ## Tests
@@ -106,6 +108,9 @@ kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
 (`TarwinIPCObservers.CorePortRingWork`) take them from the same memory.
 `BlockingCallTests` makes blocking calls through the entry dispatcher and the
 kernel's provider for them (`BlockingChannelCalls`).
+`SharedPageTests` reads the host's own counter through `ArchitecturalCounter`
+under a time page the kernel's writer calibrated, and draws from per-thread
+generators against a generation page a second thread replaces.
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 
@@ -115,6 +120,8 @@ kernel's provider for them (`BlockingChannelCalls`).
 
 compiles every method of the surface to machine code for the gate a native
 image has (`NativeHardwareGate`), as Embedded Swift with `-no-allocations`.
+It also assembles the counter routine for each target, requires exactly one
+counter instruction in it and links it with the library.
 
     Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
 
@@ -168,20 +175,22 @@ The machine bring-up (boot code, page tables, trap entry) is the one of
 process's memory only through the architecture packages' unprivileged copy
 routines (`TarwinUserCopy`, section 10.3).
 
-Both need `swiftc`, `clang`, `ld.lld` and `llvm-objcopy` on `PATH` (or
-`SWIFTC`, `CLANG`, `LLD`, `OBJCOPY`); the probe also needs the three
-`qemu-system-*` emulators.
+Both need `swiftc`, `clang`, `ld.lld`, `llvm-objcopy`, `llvm-objdump` and
+`llvm-nm` on `PATH` (or `SWIFTC`, `CLANG`, `LLD`, `OBJCOPY`, `OBJDUMP`,
+`NM`); the probe also needs the three `qemu-system-*` emulators.
 
 ## Benchmark
 
     nice -n 10 swift run -c release -j 2 libtessera-bench
 
 prints the user-side cost per operation (marshalling, wire format, path
-check, entitlement lookup, uncontended lock, shared-page reads, serving a
+check, entitlement lookup, uncontended lock, shared-page reads, the
+machine's counter and a clock read through the time page, a generation
+check and a random draw, serving a
 call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 and the device calls, with an interrupt inventory and a vector allocation
 from one handle to 2048).
 
-Choices made where the specification is silent are LT-001 to LT-030 in
+Choices made where the specification is silent are LT-001 to LT-032 in
 `../docs/decisions.md`.

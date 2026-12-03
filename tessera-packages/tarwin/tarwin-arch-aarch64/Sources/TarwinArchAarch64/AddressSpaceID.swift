@@ -20,14 +20,16 @@ public func armASIDValid(_ asid: UInt16, bits: UInt8) -> Bool {
 /// Bits [63:48] carry the ASID and bits [47:14] the 16 KiB-aligned root. CnP
 /// remains zero because use of common-not-private translation entries requires
 /// separate machine-wide feature evidence and shootdown policy.
+/// In the 52-bit format a root may lie below 2^52, with bits [51:48] of its
+/// address in register bits [5:2].
 @_semantics("tarwin.context.any")
 public func armUserRootTTBR0Value(
-  physicalRoot: UInt64, asid: UInt16, asidBits: UInt8
+  physicalRoot: UInt64, asid: UInt16, asidBits: UInt8, format: ArmDescriptorFormat = .bits48
 ) -> UInt64? {
-  guard physicalRoot != 0, physicalRoot & 16383 == 0, physicalRoot < UInt64(1) << 48,
+  guard physicalRoot != 0, physicalRoot & 16383 == 0, physicalRoot < format.physicalLimit,
     armASIDValid(asid, bits: asidBits)
   else { return nil }
-  return physicalRoot | UInt64(asid) << 48
+  return armRootRegisterAddress(physicalRoot) | UInt64(asid) << 48
 }
 
 /// Construct the TTBR0_EL2 value for a type-proven finished root.

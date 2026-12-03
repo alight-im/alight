@@ -2,14 +2,16 @@
 # and how one module is compiled for a freestanding target. Sourced, not run.
 #
 # Expects: tests (this directory). Sets: tarwin, native, swiftc, clang, lld,
-# objcopy. Tools are looked up on PATH; SWIFTC, CLANG, LLD and OBJCOPY
-# override them.
+# objcopy, objdump, nm. Tools are looked up on PATH; SWIFTC, CLANG, LLD,
+# OBJCOPY, OBJDUMP and NM override them.
 tarwin=$(CDPATH= cd -- "$tests/../.." && pwd)
 native=$(CDPATH= cd -- "$tarwin/../libtessera/app/Backend/Tarwin" && pwd)
 swiftc=${SWIFTC:-swiftc}
 clang=${CLANG:-clang}
 lld=${LLD:-ld.lld}
 objcopy=${OBJCOPY:-llvm-objcopy}
+objdump=${OBJDUMP:-llvm-objdump}
+nm=${NM:-llvm-nm}
 
 # The modules LibTesseraNative is built from, in dependency order, as
 # "name:directory" under $tarwin or, with a leading "@", under $native.

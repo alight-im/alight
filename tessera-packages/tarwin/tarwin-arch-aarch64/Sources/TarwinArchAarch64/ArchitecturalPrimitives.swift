@@ -364,7 +364,11 @@ import KCore
     configuration: ArmEL2TranslationConfiguration, systemControl: UInt64,
     continuation: UInt64, stackTop: UInt64, argument: UInt64
   ) -> Bool {
-    enableTranslation(
+    // One regime has one descriptor format: tables of the other format would
+    // be walked with bits [9:8] read as something they are not.
+    guard transition.format == configuration.format, kernel.format == configuration.format
+    else { return false }
+    return enableTranslation(
       transition.physical, kernel.physical, configuration.translationControl,
       configuration.memoryAttributes, systemControl, continuation, stackTop, argument) == 1
   }

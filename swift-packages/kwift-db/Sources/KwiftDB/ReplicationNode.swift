@@ -129,6 +129,14 @@ public actor ReplicationNode {
       knownLeader = group.me
       nextIndex[group.me] = try Self.incremented(lastIndex)
       matchIndex[group.me] = lastIndex
+      // A group of one holds a majority of every entry in its own log. A
+      // crash between appending an entry and applying it leaves that tail
+      // uncommitted; a lone leader writes nothing else to commit it, and
+      // every write waits for it in `awaitLeaderReady` until it times out.
+      if commitIndex < lastIndex {
+        commitIndex = lastIndex
+        try await applyCommittedEntries()
+      }
     } else {
       role = .follower
       resetElectionDeadline(from: date)

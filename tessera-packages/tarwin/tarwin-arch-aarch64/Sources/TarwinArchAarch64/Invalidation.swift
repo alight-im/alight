@@ -24,10 +24,11 @@ public enum ArmTlbiOp: UInt8, Equatable, Sendable {
 /// full UInt16 ASID space.
 @_semantics("tarwin.context.any")
 public func armTlbiOperandForASIDWidth(
-  _ op: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8
+  _ op: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8,
+  format: ArmDescriptorFormat = .bits48
 ) -> UInt64? {
   guard armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits) else { return nil }
-  return armTlbiOperand(op, va: va, asid: asid)
+  return armTlbiOperand(op, va: va, asid: asid, format: format)
 }
 
 /// Range forms of the same stage-one invalidation operations. They are
@@ -54,13 +55,27 @@ public func armStage1NonLPA2CanonicalAddress(_ va: UInt64) -> Bool {
   return high == 0 || high == ~lowMask
 }
 
+/// True when `va` is an input address of the regime `format` selects. The
+/// lower half is 48 bits in both (TTBR0, T0SZ 16). The upper half is 48 bits
+/// in the 48-bit format and 52 bits under FEAT_LPA2 (T1SZ 12, Tarwin §13.1):
+/// bits [63:52] all one.
+@_semantics("tarwin.context.any")
+public func armStage1CanonicalAddress(_ va: UInt64, format: ArmDescriptorFormat) -> Bool {
+  switch format {
+  case .bits48: return armStage1NonLPA2CanonicalAddress(va)
+  case .bits52: return va >> 48 == 0 || va >> 52 == 0xfff
+  }
+}
+
 /// TLBI register operand: ASID in bits [63:48], VA[55:12] in bits [43:0].
 /// TTL stays zero — a level hint is an optimization, never correctness.
 /// vmalle1is carries no operand at all. The input address is the canonical
 /// non-LPA2 form above; high bits outside the architectural field are not
 /// simply shifted into the ASID field.
 @_semantics("tarwin.context.any")
-public func armTlbiOperand(_ op: ArmTlbiOp, va: UInt64, asid: UInt16) -> UInt64? {
+public func armTlbiOperand(
+  _ op: ArmTlbiOp, va: UInt64, asid: UInt16, format: ArmDescriptorFormat = .bits48
+) -> UInt64? {
   switch op {
   case .vmalle1is:
     return va == 0 && asid == 0 ? 0 : nil
@@ -68,7 +83,8 @@ public func armTlbiOperand(_ op: ArmTlbiOp, va: UInt64, asid: UInt16) -> UInt64?
     guard va == 0 else { return nil }
     return UInt64(asid) << 48
   case .vae1is, .vale1is:
-    guard armStage1NonLPA2CanonicalAddress(va), va & 16383 == 0 else { return nil }
+    // The field holds VA[55:12], which covers both input sizes.
+    guard armStage1CanonicalAddress(va, format: format), va & 16383 == 0 else { return nil }
     return (UInt64(asid) << 48) | ((va >> 12) & ((UInt64(1) << 44) - 1))
   }
 }
@@ -86,12 +102,15 @@ public func armTlbiRangePageCount(scale: UInt8, num: UInt8) -> UInt64? {
 /// user translation regime. The fields are ASID[63:48], TG=2[47:46],
 /// SCALE[45:44], NUM[43:39], TTL=0[38:37] and BADDR[36:0]. TTL zero is the
 /// architected no-level-hint form, matching the single-page operations.
-/// BADDR is the 16 KiB page number because FEAT_LPA2 stage-one translation is
-/// deliberately not admitted by this implementation.
+/// BADDR is the 16 KiB page number in the 48-bit format. Under FEAT_LPA2
+/// (TCR_ELx.DS set) the field is bits [52:16] of the address whatever the
+/// granule, so the range must start on a 64 KiB boundary: an operand for any
+/// other start is refused, and the plan below reaches the boundary with
+/// single-page instructions.
 @_semantics("tarwin.context.any")
 public func armTlbiRangeOperand(
   _ op: ArmTlbiRangeOp, va: UInt64, asid: UInt16, asidBits: UInt8,
-  scale: UInt8, num: UInt8
+  scale: UInt8, num: UInt8, format: ArmDescriptorFormat = .bits48
 ) -> UInt64? {
   // The instruction-op distinction does not change the operand. Keeping the
   // operation typed here prevents a caller from accidentally publishing a
@@ -104,7 +123,13 @@ public func armTlbiRangeOperand(
   let byteCount = pageCount << 14
   let inputLimit = UInt64(1) << 48
   guard va < inputLimit, byteCount <= inputLimit - va else { return nil }
-  let baseAddress = va >> 14
+  let baseAddress: UInt64
+  switch format {
+  case .bits48: baseAddress = va >> 14
+  case .bits52:
+    guard va & 0xffff == 0 else { return nil }
+    baseAddress = va >> 16
+  }
   guard baseAddress < UInt64(1) << 37 else { return nil }
   return UInt64(asid) << 48
     | UInt64(2) << 46
@@ -137,11 +162,12 @@ public struct ArmTlbiInvalidationPlan: Sendable {
   public let asidBits: UInt8
   public let leafOnly: Bool
   public let rangeInstructionsAvailable: Bool
+  public let format: ArmDescriptorFormat
 
   @_semantics("tarwin.context.any")
   public init?(
     startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
-    leafOnly: Bool, rangeInstructionsAvailable: Bool
+    leafOnly: Bool, rangeInstructionsAvailable: Bool, format: ArmDescriptorFormat = .bits48
   ) {
     guard startVA < endVA, startVA & 16383 == 0, endVA & 16383 == 0,
       endVA <= UInt64(1) << 48,
@@ -153,6 +179,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
     self.asidBits = asidBits
     self.leafOnly = leafOnly
     self.rangeInstructionsAvailable = rangeInstructionsAvailable
+    self.format = format
   }
 
   /// Construct the plan directly from machine-wide optional-feature evidence.
@@ -163,12 +190,13 @@ public struct ArmTlbiInvalidationPlan: Sendable {
   @_semantics("tarwin.context.any")
   public init?(
     startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
-    leafOnly: Bool, optionalFeatures: ArmOptionalProcessorFeatures
+    leafOnly: Bool, optionalFeatures: ArmOptionalProcessorFeatures,
+    format: ArmDescriptorFormat = .bits48
   ) {
     self.init(
       startVA: startVA, endVA: endVA, asid: asid, asidBits: asidBits,
       leafOnly: leafOnly,
-      rangeInstructionsAvailable: optionalFeatures.contains(.tlbiRange))
+      rangeInstructionsAvailable: optionalFeatures.contains(.tlbiRange), format: format)
   }
 
   @_semantics("tarwin.context.any")
@@ -176,7 +204,8 @@ public struct ArmTlbiInvalidationPlan: Sendable {
 
   /// Produce the next exact invalidation. The largest encodable aligned-free
   /// range is selected first; the architectural encoding does not require the
-  /// range start to be aligned to its length in the non-LPA2 regime. A final
+  /// range start to be aligned to its length. Under FEAT_LPA2 a range starts
+  /// on a 64 KiB boundary, so up to three single pages come first. A final
   /// odd page is never folded into a larger over-invalidating range.
   @_semantics("tarwin.context.any")
   public mutating func nextStep() -> ArmTlbiInvalidationStep? {
@@ -186,7 +215,9 @@ public struct ArmTlbiInvalidationPlan: Sendable {
     let singleOp: ArmTlbiOp = leafOnly ? .vale1is : .vae1is
     let rangeOp: ArmTlbiRangeOp = leafOnly ? .rvale1is : .rvae1is
 
-    if rangeInstructionsAvailable, remainingPages != 1 {
+    if rangeInstructionsAvailable, remainingPages != 1,
+      format == .bits48 || va & 0xffff == 0
+    {
       var scale = 3
       while scale >= 0 {
         let unitPages = UInt64(2) << (UInt64(scale) * 5)
@@ -197,7 +228,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
           if let pageCount = armTlbiRangePageCount(scale: unsignedScale, num: num),
             let operand = armTlbiRangeOperand(
               rangeOp, va: va, asid: asid, asidBits: asidBits,
-              scale: unsignedScale, num: num)
+              scale: unsignedScale, num: num, format: format)
           {
             nextVirtualAddress = va + (pageCount << 14)
             return .range(
@@ -209,7 +240,10 @@ public struct ArmTlbiInvalidationPlan: Sendable {
       }
     }
 
-    guard let operand = armTlbiOperandForASIDWidth(singleOp, va: va, asid: asid, asidBits: asidBits) else { return nil }
+    guard
+      let operand = armTlbiOperandForASIDWidth(
+        singleOp, va: va, asid: asid, asidBits: asidBits, format: format)
+    else { return nil }
     nextVirtualAddress = va + 16384
     return .single(operation: singleOp, virtualAddress: va, operand: operand)
   }
