@@ -379,3 +379,47 @@ private func chainProperties() -> [(String, [UInt8])] {
   #expect(found == 20)
   print("chain evidence scan: \(tree.bytes.count) byte tree, \(elapsed / 20) each")
 }
+
+@Test func soCPinnedSpansAreRoundedSortedAndMerged() {
+  var spans = [
+    SoCMemorySpan(base: 0x9000, length: 0x10),
+    SoCMemorySpan(base: 0x1234, length: 0x2000),
+    SoCMemorySpan(base: 0x3fff, length: 2),
+    SoCMemorySpan(base: 0x20000, length: 0x1000),
+    SoCMemorySpan(base: 0, length: 0),
+  ]
+  let count = spans.withUnsafeMutableBufferPointer {
+    normalizeSoCPinnedSpans($0, count: 4, pageSize: 4096)
+  }
+  #expect(count == 3)
+  #expect(Array(spans[..<3]) == [
+    SoCMemorySpan(base: 0x1000, length: 0x4000),
+    SoCMemorySpan(base: 0x9000, length: 0x1000),
+    SoCMemorySpan(base: 0x20000, length: 0x1000),
+  ])
+  // Every input byte is still covered, and an empty span or a page size
+  // that is not a power of two is refused.
+  #expect(spans.withUnsafeMutableBufferPointer {
+    normalizeSoCPinnedSpans($0, count: 5, pageSize: 4096)
+  } == nil)
+  #expect(spans.withUnsafeMutableBufferPointer {
+    normalizeSoCPinnedSpans($0, count: 3, pageSize: 6000)
+  } == nil)
+}
+
+@Test func soCPinnedSpanNormalizationBenchmark() {
+  // Far more objects than a chain loads, in the worst (descending) order.
+  let count = 512
+  var spans = (0..<count).map {
+    SoCMemorySpan(base: UInt64(count - $0) * 0x10_0000 + 0x123, length: 0x2345)
+  }
+  let clock = ContinuousClock()
+  var kept: Int?
+  let elapsed = clock.measure {
+    kept = spans.withUnsafeMutableBufferPointer {
+      normalizeSoCPinnedSpans($0, count: count, pageSize: 4096)
+    }
+  }
+  #expect(kept == count)
+  print("SoC pinned span normalization: \(count) spans in \(elapsed)")
+}

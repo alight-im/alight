@@ -213,3 +213,54 @@ public func socDeviceWindow<S: ByteSource>(
   else { return nil }
   return window
 }
+
+/// Turn the extents a raw payload must keep (its own image, the device tree,
+/// every object the chain loaded) into the pinned inventory placement and
+/// map composition take: each span rounded outward to whole pages, sorted by
+/// base, with overlapping or touching spans merged. The first `count`
+/// elements are the input; the result is the number of normalized spans left
+/// at the front. Nil when a span is empty, wraps, or `pageSize` is not a
+/// power of two of at least 4 KiB.
+public func normalizeSoCPinnedSpans(
+  _ spans: UnsafeMutableBufferPointer<SoCMemorySpan>, count: Int, pageSize: UInt64
+) -> Int? {
+  guard count >= 0, count <= spans.count, pageSize >= 4096, pageSize & (pageSize - 1) == 0
+  else { return nil }
+  let mask = pageSize - 1
+  for index in 0..<count {
+    let span = spans[index]
+    guard span.length > 0, validExtent(span.base, length: span.length),
+      span.base + span.length <= UInt64.max - mask
+    else { return nil }
+    let base = span.base & ~mask
+    spans[index] = SoCMemorySpan(
+      base: base, length: ((span.base + span.length + mask) & ~mask) - base)
+  }
+  // The inventory is a handful of objects; insertion sort needs no scratch.
+  var index = 1
+  while index < count {
+    let moving = spans[index]
+    var at = index
+    while at > 0, spans[at - 1].base > moving.base {
+      spans[at] = spans[at - 1]
+      at -= 1
+    }
+    spans[at] = moving
+    index += 1
+  }
+  guard count > 0 else { return 0 }
+  var kept = 0
+  for next in 1..<count {
+    let end = spans[kept].base + spans[kept].length
+    if spans[next].base <= end {
+      let nextEnd = spans[next].base + spans[next].length
+      if nextEnd > end {
+        spans[kept] = SoCMemorySpan(base: spans[kept].base, length: nextEnd - spans[kept].base)
+      }
+    } else {
+      kept += 1
+      spans[kept] = spans[next]
+    }
+  }
+  return kept + 1
+}

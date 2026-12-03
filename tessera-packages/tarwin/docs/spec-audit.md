@@ -33,7 +33,7 @@ terms listed in the entry.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: the compiler-checked
-   context rules of section 8.1; the AMD IOMMU (section 19); the AMD SVM world switch, guest-time scaling
+   context rules of section 8.1; the AMD SVM world switch, guest-time scaling
    and the guest side (section 23); kernel hook sites for probes and trace
    events (sections 27, 28.2); updates and soft reboot (section 29); lockup
    detectors (section 30.2); NUMA and the allocator's CPU count (section 32).
@@ -45,11 +45,8 @@ terms listed in the entry.
 - §1.4 rule 1 (Swift only, Embedded Swift, strict concurrency): the kernel
   packages are Swift; the freestanding gate is
   `conformance/check-embedded.sh`. Gap: coverage.md records that
-  `TarwinDevice` and `TarwinNet` fail the no-allocation embedded gate on all
-  three targets. `TRFS`, `TRFSBlock` and `TarwinBlock` compile under the
-  gate's flags on all three, and their generic paths are instantiated by
-  `trfs/tests/BlockVolumeProfile/check.sh` and
-  `tarwin-block/tests/BlockProfile/check.sh`.
+  `TarwinDevice`, `TarwinNet` and `TRFS` fail the no-allocation embedded gate
+  on all three targets.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
   34) pass on aarch64, x64 and rv64"): not met by any section.
 - §1.4 rule 5 (choices recorded in Appendix B format): met,
@@ -86,9 +83,18 @@ The goals are measured by section 34.2; see §34.
 ### §6 Boot — Partial
 
 - §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
-  `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift`. Gap: no PE32+
-  `tarboot` application is built from these sources (only the firmware probe
-  under `tarboot/tests/FirmwareProbe` runs under EDK2).
+  `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift`. The raw aarch64
+  payload for SoC chains is `tarboot/soc` (`aarch64/Main.swift`, built by
+  `soc/build.sh`; decisions BO-051 to BO-055). On QEMU `virt` at EL2 with
+  swtpm (`soc/qemu/run.sh`) it admits the platform and both CPUs, selects the
+  slot from the TPM, verifies the hybrid boot-set signature against the
+  enrolled root, prints TARWIN-B0001 for a tampered set, and stops at the
+  boot-set inventory because no producer in the tree yet assembles a set with
+  every section 6.3 member (`devicekit.manager`, a boot storage driver); the
+  measurement, placement and section 6.6 transfer steps have therefore run
+  only in host tests. Gap: no PE32+ `tarboot` application is built from these
+  sources (only the firmware probe under `tarboot/tests/FirmwareProbe` runs
+  under EDK2); no raw payload for rv64.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
@@ -337,10 +343,11 @@ The goals are measured by section 34.2; see §34.
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;
-  Intel VT-d tables. SMMUv3 `Smmuv3.swift`, RISC-V IOMMU `RiscvIommu.swift`.
-  **Gap:** AMD-Vi is named only as a policy case
-  (`tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:9`), with no
-  table or command code.
+  Intel VT-d tables. SMMUv3 `Smmuv3.swift`, RISC-V IOMMU `RiscvIommu.swift`,
+  AMD-Vi `AmdVi.swift` and `Ivrs.swift` (DV-088). **Gap:** AMD-Vi uses
+  version 1 host tables only: the v2 tables section 5 requires of the
+  hardware, and the PASID process contexts of item 5 that need them, are
+  not implemented, nor is interrupt remapping.
 - §19.5: see §37 A.4. §19.6: backoff
   `tarwin-device/Sources/TarwinDeviceKit/RestartBudget.swift:20`; replay
   `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`. Gap: the
