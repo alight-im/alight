@@ -528,7 +528,11 @@ public struct CompressedSegment: ~Copyable {
   }
 
   private func evacuationTargetEligible(_ shard: Int) -> Bool {
-    shard != targetSuppressedShard && shardPayload(shard).occupancyCount < slotsPerShard
+    // Empty shards are the reclaimed storage evacuation exists to produce.
+    // Moving victim bytes back into one leaves the same number of empty
+    // shards afterwards, so only already-occupied shards are targets.
+    let occupancy = shardPayload(shard).occupancyCount
+    return shard != targetSuppressedShard && occupancy != 0 && occupancy < slotsPerShard
   }
 
   private mutating func setEvacuationTargetPrevious(_ shard: Int, _ value: Int) {
@@ -641,7 +645,9 @@ public struct CompressedSegment: ~Copyable {
       lastEvacuationTargetShardVisits += 1
       let occupancy = shardPayload(shard).occupancyCount
       let free = evacuationTargetFreeBytes(shard)
-      if shard != victim, occupancy < slotsPerShard, free >= needed, free < targetFree {
+      if shard != victim, occupancy != 0, occupancy < slotsPerShard, free >= needed,
+        free < targetFree
+      {
         target = shard
         targetFree = free
       }
