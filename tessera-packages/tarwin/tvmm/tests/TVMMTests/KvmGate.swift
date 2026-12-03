@@ -1,0 +1,327 @@
+#if os(Linux) && arch(x86_64)
+import Foundation
+import Glibc
+import TarwinBoot
+import Testing
+
+@testable import TVMM
+@testable import TVMMLinux
+
+// The KVM call gate against the HV-015 contract, driven through the same
+// call binding and vCPU backend that run on Tarwin. These run only where
+// the host has a usable /dev/kvm.
+
+private let kvmAvailable: Bool = KvmCallGate() != nil
+
+private let mmio: UInt64 = 0xe000_0000
+private let codeAddress: UInt64 = 0x1000
+private let scratch: UInt64 = 0x8000
+private let ramLength: UInt64 = 2 << 20
+
+/// One machine with 2 MiB of RAM at zero, `code` at its entry, and a boot
+/// vCPU in long mode that belongs to the calling thread.
+private final class Guest {
+  let gate: KvmCallGate
+  let hypervisor: TvmmNativeHypervisor<KvmCallGate>
+  let machine: UInt64
+  let memory: UInt64
+  let ram: UnsafeMutableRawBufferPointer
+  let cpu: TvmmNativeCpu
+
+  init(code: [UInt8]) throws {
+    gate = try #require(KvmCallGate())
+    hypervisor = TvmmNativeHypervisor(gate: gate)
+    machine = try hypervisor.createMachine(
+      TvmmMachineConfiguration(
+        architecture: .x64, addressBits: 48, cpuFeatures: 0, nested: false, confidential: false)
+    ).get()
+    memory = try #require(gate.createMemory(length: ramLength))
+    ram = try #require(gate.bytes(ofMemory: memory))
+    try hypervisor.map(
+      machine: machine, memory: memory, offset: 0, length: ramLength, guestAddress: 0,
+      permissions: [.read, .write, .execute]
+    ).get()
+    let environment = try #require(
+      TvmmX64BootEnvironment.compose(
+        tables: GuestAperture(base: 0x1_0000, length: 0x1_0000),
+        identity: [
+          GuestAperture(base: 0, length: ramLength), GuestAperture(base: mmio, length: 4096),
+        ]))
+    ram.baseAddress!.advanced(by: 0x1_0000).copyMemory(
+      from: environment.tableBytes, byteCount: environment.tableBytes.count)
+    ram.baseAddress!.advanced(by: Int(codeAddress)).copyMemory(from: code, byteCount: code.count)
+    cpu = TvmmNativeCpu(
+      architecture: .x64, handle: try hypervisor.createCpu(machine: machine, index: 0).get(),
+      index: 0, port: hypervisor)
+    #expect(cpu.prepareInitialBoot(entry: codeAddress, state: .x64(rdi: 0), system: environment.system))
+    #expect(cpu.writeIntegerRegister(3, value: mmio))  // RBX
+    #expect(cpu.writeIntegerRegister(6, value: scratch))  // RSI
+  }
+
+  deinit {
+    gate.close(handle: cpu.handle)
+    gate.close(handle: machine)
+    gate.close(handle: memory)
+  }
+
+  func dirty(pages: Int) throws -> [UInt64] {
+    var found: [UInt64] = []
+    try hypervisor.dirtyLog(
+      machine: machine, guestAddress: 0, length: UInt64(pages) * 4096, pageSize: 4096
+    ) { first, words in
+      for (index, word) in words.enumerated() {
+        for bit in 0..<64 where word >> UInt64(bit) & 1 != 0 {
+          found.append(first + UInt64(index * 64 + bit) * 4096)
+        }
+      }
+    }.get()
+    return found
+  }
+}
+
+@Test(.enabled(if: kvmAvailable))
+func kvmGateReportsEachExitAndCompletesLoadsThroughTheCompletionSet() throws {
+  let guest = try Guest(code: [
+    0x8b, 0x03,  // mov eax, [rbx]
+    0xe6, 0x80,  // out 0x80, al
+    0x89, 0x43, 0x08,  // mov [rbx + 8], eax
+    0xe4, 0x71,  // in al, 0x71
+    0x88, 0x06,  // mov [rsi], al
+    0x0f, 0x0b,  // ud2: no handler, so the machine shuts down
+  ])
+  let cpu = guest.cpu
+
+  let load = try #require(cpu.run())
+  #expect(load.reason == .mmio)
+  #expect(load.address == mmio)
+  #expect(load.width == 4)
+  #expect(!load.write)
+  // A load must be completed before the vCPU runs again.
+  #expect(cpu.run() == nil)
+  #expect(cpu.completeMmioRead(register: Int(load.registerIndex), width: 4, value: 0x1234_5678))
+
+  let out = try #require(cpu.run())
+  #expect(out.reason == .portIo)
+  #expect(out.portIO?.port == 0x80)
+  #expect(out.portIO?.input == false)
+  #expect(out.data == 0x78)
+  #expect(cpu.completePortOutput(port: 0x80, width: 1, data: out.data))
+
+  let store = try #require(cpu.run())
+  #expect(store.reason == .mmio)
+  #expect(store.address == mmio + 8)
+  #expect(store.write)
+  #expect(store.data == 0x1234_5678)
+  #expect(cpu.completeMmioWrite(width: 4, data: store.data))
+
+  let input = try #require(cpu.run())
+  #expect(input.portIO?.port == 0x71)
+  #expect(input.portIO?.input == true)
+
+  // Dirty state is consumed by reading it; the guest's next store is the
+  // only page a later read reports.
+  _ = try guest.dirty(pages: 512)
+  #expect(try guest.dirty(pages: 512).isEmpty)
+  #expect(cpu.completePortInput(port: 0x71, width: 1, value: 0xab))
+
+  let end = try #require(cpu.run())
+  #expect(end.reason == .shutdown)
+  #expect(guest.ram[Int(scratch)] == 0xab)
+  // The store's page is reported (alongside whatever the processor itself
+  // wrote, such as accessed bits in the page tables), once.
+  #expect(try guest.dirty(pages: 512).contains(scratch))
+  #expect(try guest.dirty(pages: 512).isEmpty)
+}
+
+@Test(.enabled(if: kvmAvailable))
+func kvmGateExitRequestIsLatchedAndWakesAnIdleCpu() throws {
+  let guest = try Guest(code: [0xe6, 0x80, 0xf4])  // out 0x80, al; hlt
+  let cpu = guest.cpu
+
+  // Requested before the vCPU is entered: the next run returns canceled
+  // without running the guest, and only that run.
+  #expect(cpu.requestExit())
+  #expect(try #require(cpu.run()).reason == .canceled)
+  #expect(try #require(cpu.run()).portIO?.port == 0x80)
+  #expect(cpu.completePortOutput(port: 0x80, width: 1, data: 0))
+
+  // The guest idles with interrupts off: the run blocks in the kernel
+  // until another thread requests the exit.
+  let hypervisor = guest.hypervisor
+  let handle = cpu.handle
+  let waker = try #require(
+    HostThread {
+      usleep(50_000)
+      _ = hypervisor.requestExit(cpu: handle)
+    })
+  #expect(try #require(cpu.run()).reason == .canceled)
+  waker.join()
+}
+
+@Test(.enabled(if: kvmAvailable))
+func kvmGateCpuBelongsToTheThreadThatCreatedIt() throws {
+  let guest = try Guest(code: [0xf4])
+  let hypervisor = guest.hypervisor
+  let handle = guest.cpu.handle
+  final class Answer: @unchecked Sendable { var ran = true }
+  let answer = Answer()
+  let other = try #require(
+    HostThread {
+      var words = [UInt64](repeating: 0, count: TvmmExitWire.wordCount)
+      answer.ran = words.withUnsafeMutableBufferPointer { hypervisor.run(cpu: handle, exit: $0) }
+    })
+  other.join()
+  #expect(!answer.ran)
+}
+
+@Test(.enabled(if: kvmAvailable))
+func kvmGateMapsAreExactAndHandlesAreTyped() throws {
+  let guest = try Guest(code: [0xf4])
+  let hypervisor = guest.hypervisor
+  func map(_ memory: UInt64, at address: UInt64, length: UInt64 = 4096) -> Bool {
+    if case .success = hypervisor.map(
+      machine: guest.machine, memory: memory, offset: 0, length: length, guestAddress: address,
+      permissions: [.read, .write])
+    {
+      return true
+    }
+    return false
+  }
+  func unmap(_ address: UInt64, _ length: UInt64) -> Bool {
+    if case .success = hypervisor.unmap(machine: guest.machine, guestAddress: address, length: length) {
+      return true
+    }
+    return false
+  }
+  // Over existing guest memory, unaligned, past the object, or not a
+  // memory object at all.
+  #expect(!map(guest.memory, at: 0x1000))
+  #expect(!map(guest.memory, at: 0x40_0800))
+  #expect(!map(guest.memory, at: 0x40_0000, length: ramLength + 4096))
+  #expect(!map(guest.machine, at: 0x40_0000))
+  #expect(map(guest.memory, at: 0x40_0000, length: 8192))
+  // A second vCPU with the same index, or on a handle that is no machine.
+  #expect((try? hypervisor.createCpu(machine: guest.machine, index: 0).get()) == nil)
+  #expect((try? hypervisor.createCpu(machine: guest.memory, index: 1).get()) == nil)
+  // Unmapping removes whole mappings, once.
+  #expect(!unmap(0x40_0000, 4096))
+  #expect(unmap(0x40_0000, 8192))
+  #expect(!unmap(0x40_0000, 8192))
+  #expect(map(guest.memory, at: 0x40_0000, length: 8192))
+}
+
+@Test(.enabled(if: kvmAvailable))
+func kvmGateRefusesWhatThisHostCannotProvide() throws {
+  let gate = try #require(KvmCallGate())
+  let hypervisor = TvmmNativeHypervisor(gate: gate)
+  for (architecture, nested, confidential) in [
+    (MachineCpuArchitecture.aarch64, false, false), (.x64, true, false), (.x64, false, true),
+  ] {
+    let made = hypervisor.createMachine(
+      TvmmMachineConfiguration(
+        architecture: architecture, addressBits: 48, cpuFeatures: 0, nested: nested,
+        confidential: confidential))
+    #expect((try? made.get()) == nil)
+  }
+}
+
+/// The cost of one exit round trip through the whole native path: the
+/// call binding, the gate, KVM, and the exit record decode.
+@Test(.enabled(if: kvmAvailable))
+func kvmGateExitRoundTripBenchmark() throws {
+  let exits = 200_000
+  var code: [UInt8] = [0xb9]  // mov ecx, exits
+  code += (0..<4).map { UInt8(truncatingIfNeeded: exits >> (8 * $0)) }
+  code += [0xe6, 0x80, 0xe2, 0xfc, 0x0f, 0x0b]  // out 0x80, al; loop; ud2
+  let guest = try Guest(code: code)
+  let start = ContinuousClock.now
+  var seen = 0
+  while let exit = guest.cpu.run(), exit.reason == .portIo {
+    seen += 1
+    guard guest.cpu.completePortOutput(port: 0x80, width: 1, data: exit.data) else { break }
+  }
+  let elapsed = ContinuousClock.now - start
+  #expect(seen == exits)
+  func each(_ time: Duration) -> Int64 {
+    (time.components.seconds * 1_000_000_000 + time.components.attoseconds / 1_000_000_000)
+      / Int64(exits)
+  }
+  // The same path without entering the guest (a latched exit request), to
+  // tell the gate's own cost from the processor's world switch.
+  let idle = try Guest(code: [0xf4])
+  let idleStart = ContinuousClock.now
+  for _ in 0..<exits {
+    guard idle.cpu.requestExit(), idle.cpu.run()?.reason == .canceled else {
+      Issue.record("a latched exit request did not cancel the run")
+      break
+    }
+  }
+  let idleElapsed = ContinuousClock.now - idleStart
+  print(
+    "kvm gate: \(exits) port exits, \(each(elapsed)) ns per round trip; "
+      + "\(each(idleElapsed)) ns per canceled run")
+}
+
+// MARK: A Linux guest
+
+private let linuxKernel = ProcessInfo.processInfo.environment["TVMM_LINUX_KERNEL"]
+private let linuxInitrd = ProcessInfo.processInfo.environment["TVMM_LINUX_INITRD"]
+
+/// Boots Linux to user space on tvmm's machine: the kernel finds the
+/// virtio devices through ACPI and ECAM, the guest's init copies the disk's
+/// first block to its second, answers a line typed on the console, and
+/// powers off. Needs a kernel image and the initramfs of
+/// `tests/linux-guest` (see make-initrd.sh).
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestBootsToUserSpaceUsesItsDevicesAndPowersOff() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+
+  let token = (0..<4096).map { _ in UInt8.random(in: 0...255) }
+  let disk = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "tvmm-linux-\(UUID().uuidString).img")
+  try Data(token + [UInt8](repeating: 0, count: 3 * 4096)).write(to: disk)
+  defer { try? FileManager.default.removeItem(at: disk) }
+
+  var toGuest: [Int32] = [0, 0]
+  var fromGuest: [Int32] = [0, 0]
+  #expect(pipe(&toGuest) == 0 && pipe(&fromGuest) == 0)
+  let word = "typed-\(UInt32.random(in: 0...UInt32.max))"
+
+  // The console's reader: types the word once the guest says it is ready.
+  final class Seen: @unchecked Sendable { var text = "" }
+  let seen = Seen()
+  let (output, input) = (fromGuest[0], toGuest[1])
+  let reader = try #require(
+    HostThread {
+      var typed = false
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      while true {
+        let count = read(output, &buffer, buffer.count)
+        guard count > 0 else { return }
+        seen.text += String(decoding: buffer[..<count], as: UTF8.self)
+        if !typed, seen.text.contains("tvmm-guest-ready") {
+          typed = true
+          let line = Array((word + "\n").utf8)
+          _ = write(input, line, line.count)
+        }
+      }
+    })
+
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 256 << 20)
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1"
+  configuration.disks = [disk.path]
+  configuration.consoleOutput = fromGuest[1]
+  configuration.consoleInput = toGuest[0]
+  let end = LinuxGuest.run(configuration)
+  close(fromGuest[1])
+  reader.join()
+  for descriptor in [fromGuest[0], toGuest[0], toGuest[1]] { close(descriptor) }
+
+  #expect(end == .success(.shutdown))
+  #expect(seen.text.contains("tvmm-guest-heard:\(word):"))
+  let after = [UInt8](try Data(contentsOf: disk))
+  #expect(Array(after[4096..<8192]) == token)
+}
+#endif

@@ -1,0 +1,334 @@
+import Testing
+
+@testable import TVMM
+
+// The x64 machine description (ACPI), its power-control registers, and the
+// Linux direct boot composed against them.
+
+private final class PortCpu: TvmmCpuBackend {
+  var inputs: [UInt64] = []
+  var outputs = 0
+  func integerRegister(_ index: Int) -> UInt64? { 0 }
+  func writeIntegerRegister(_ index: Int, value: UInt64) -> Bool { true }
+  func completeMmioRead(register: Int, width: Int, value: UInt64) -> Bool { true }
+  func completeMmioWrite(width: Int, data: UInt64) -> Bool { true }
+  func completePortInput(port: UInt16, width: Int, value: UInt64) -> Bool {
+    inputs.append(value)
+    return true
+  }
+  func completePortOutput(port: UInt16, width: Int, data: UInt64) -> Bool {
+    outputs += 1
+    return true
+  }
+  func completeHypercall(returnValue: UInt64) -> Bool { true }
+  func start(entry: UInt64, context: UInt64) -> Bool { true }
+  func stop() -> Bool { true }
+}
+
+private func x64Topology(cpus: Int = 1, boot: Int = 1) throws -> MachineCpuTopology {
+  let host = try #require(MachineCpuGeometry(sockets: 1, coresPerSocket: 8, threadsPerCore: 1))
+  let guest = try #require(
+    MachineCpuGeometry(sockets: 1, coresPerSocket: cpus, threadsPerCore: 1))
+  return try #require(
+    MachineCpuTopology(
+      architecture: .x64, hostCount: 8, hostGeometry: host, hostCommonFeatures: 0,
+      geometry: guest, bootCount: boot, selectedFeatures: 0))
+}
+
+private var ecam: GuestAperture { GuestAperture(base: 0xe000_0000, length: 1 << 20) }
+private var window: GuestAperture {
+  GuestAperture(base: 0xe010_0000, length: 0x1000_0000 - 0x10_0000)
+}
+private let tablesBase: UInt64 = 0xe_0000
+
+private func le(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
+  (0..<width).reduce(0) { $0 | UInt64(bytes[at + $1]) << (8 * UInt64($1)) }
+}
+
+private func portExit(port: UInt16, input: Bool, width: UInt8 = 1, data: UInt64 = 0)
+  -> TvmmCpuExit?
+{
+  guard
+    let io = TvmmPortIOExit(
+      port: port, width: width, input: input, string: false, repeated: false,
+      immediatePort: false, count: 1, memoryAddress: 0, data: data)
+  else { return nil }
+  return TvmmCpuExit(
+    reason: .portIo, address: UInt64(port), width: UInt64(width), write: !input, data: data,
+    registerIndex: 0, portIO: io)
+}
+
+/// Every table named by the root: signature to (offset in `bytes`, length).
+private func tables(_ acpi: TvmmX64Acpi) throws -> [String: (Int, Int)] {
+  let bytes = acpi.bytes
+  #expect(Array(bytes[0..<8]) == Array("RSD PTR ".utf8))
+  #expect(bytes[0..<20].reduce(0, &+) == 0)
+  #expect(bytes[0..<36].reduce(0, &+) == 0)
+  let xsdt = Int(le(bytes, 24, 8) - tablesBase)
+  let xsdtLength = Int(le(bytes, xsdt + 4, 4))
+  var found: [String: (Int, Int)] = ["XSDT": (xsdt, xsdtLength)]
+  for entry in stride(from: xsdt + 36, to: xsdt + xsdtLength, by: 8) {
+    let at = Int(le(bytes, entry, 8) - tablesBase)
+    let name = String(decoding: bytes[at..<at + 4], as: UTF8.self)
+    found[name] = (at, Int(le(bytes, at + 4, 4)))
+  }
+  let fadt = try #require(found["FACP"])
+  let dsdt = Int(le(bytes, fadt.0 + 140, 8) - tablesBase)
+  found["DSDT"] = (dsdt, Int(le(bytes, dsdt + 4, 4)))
+  return found
+}
+
+@Test func x64AcpiTablesAreChecksummedAndReachableFromTheRootPointer() throws {
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  let acpi = try #require(
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: 0x2_0000, topology: try x64Topology(cpus: 4, boot: 2),
+      ecam: ecam, pciMemory: window, power: power))
+  let found = try tables(acpi)
+  for name in ["XSDT", "FACP", "APIC", "MCFG", "DSDT"] {
+    let (at, length) = try #require(found[name])
+    #expect(at + length <= acpi.bytes.count)
+    #expect(acpi.bytes[at..<at + length].reduce(0, &+) == 0, "\(name) checksum")
+  }
+}
+
+@Test func x64AcpiDescribesTheProcessorsTheTopologyNames() throws {
+  let topology = try x64Topology(cpus: 4, boot: 2)
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  let acpi = try #require(
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: 0x2_0000, topology: topology, ecam: ecam,
+      pciMemory: window, power: power))
+  let (at, length) = try #require(try tables(acpi)["APIC"])
+  var processors: [(apic: UInt32, enabled: Bool)] = []
+  var entry = at + 44
+  while entry < at + length {
+    let size = Int(acpi.bytes[entry + 1])
+    #expect(acpi.bytes[entry] == 0)  // no I/O APIC or override entries: local APICs only
+    processors.append((UInt32(acpi.bytes[entry + 3]), le(acpi.bytes, entry + 4, 4) & 1 == 1))
+    entry += size
+  }
+  #expect(processors.count == topology.maximumCount)
+  for (index, processor) in processors.enumerated() {
+    #expect(topology.identifier(index) == .x64ApicId(processor.apic))
+    #expect(processor.enabled == topology.isBootCpu(index))
+  }
+}
+
+@Test func x64AcpiPublishesTheEcamSegmentAndThePowerPortsTheRuntimeDecodes() throws {
+  let topology = try x64Topology()
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x7000, resetPort: 0x7010))
+  let acpi = try #require(
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: 0x2_0000, topology: topology, ecam: ecam,
+      pciMemory: window, power: power))
+  let found = try tables(acpi)
+  let mcfg = try #require(found["MCFG"])
+  #expect(le(acpi.bytes, mcfg.0 + 44, 8) == ecam.base)
+  let fadt = try #require(found["FACP"]).0
+  #expect(le(acpi.bytes, fadt + 112, 4) >> 20 & 1 == 1)  // hardware-reduced
+  let resetPort = UInt16(le(acpi.bytes, fadt + 120, 8))
+  let resetValue = UInt64(acpi.bytes[fadt + 128])
+  let sleepPort = UInt16(le(acpi.bytes, fadt + 248, 8))
+
+  // What a guest does with those FADT values is what ends the machine.
+  let bridge = try #require(VirtioPCIBridge(aperture: window))
+  let cpu = PortCpu()
+  let runtime = try #require(
+    TvmmMachineRuntime(
+      topology: topology, ram: GuestAperture(base: 0, length: 1 << 28), ecam: ecam,
+      pciMemory: window, executable: [], bridge: bridge, bootCpus: [cpu], power: power))
+  let softOff = UInt64(TvmmX64PowerControl.softOffType) << 2 | 1 << 5
+  #expect(
+    runtime.service(exit: try #require(portExit(port: sleepPort, input: false, data: softOff)), cpuIndex: 0)
+      == .shutdown)
+  #expect(
+    runtime.service(
+      exit: try #require(portExit(port: resetPort, input: false, data: resetValue)), cpuIndex: 0)
+      == .reset(type: 0, cookie: 0))
+  // A sleep type other than soft-off, or sleep-enable clear, is an ordinary write.
+  #expect(
+    runtime.service(exit: try #require(portExit(port: sleepPort, input: false, data: 1 << 5)), cpuIndex: 0)
+      == .resume)
+  #expect(
+    runtime.service(
+      exit: try #require(portExit(port: sleepPort, input: false, data: softOff & ~(1 << 5))),
+      cpuIndex: 0) == .resume)
+  #expect(cpu.outputs == 2)
+  // The registers read as zero; any other port is a hole.
+  #expect(runtime.service(exit: try #require(portExit(port: sleepPort + 1, input: true)), cpuIndex: 0) == .resume)
+  #expect(runtime.service(exit: try #require(portExit(port: 0x3f8, input: true)), cpuIndex: 0) == .resume)
+  #expect(cpu.inputs == [0, 0xff])
+}
+
+@Test func x64MachineWithoutPowerControlTreatsThosePortsAsHoles() throws {
+  let topology = try x64Topology()
+  let bridge = try #require(VirtioPCIBridge(aperture: window))
+  let runtime = try #require(
+    TvmmMachineRuntime(
+      topology: topology, ram: GuestAperture(base: 0, length: 1 << 28), ecam: ecam,
+      pciMemory: window, executable: [], bridge: bridge, bootCpus: [PortCpu()]))
+  let softOff = UInt64(TvmmX64PowerControl.softOffType) << 2 | 1 << 5
+  #expect(
+    runtime.service(exit: try #require(portExit(port: 0x600, input: false, data: softOff)), cpuIndex: 0)
+      == .resume)
+}
+
+@Test func x64AcpiRefusesMachinesItCannotDescribe() throws {
+  let topology = try x64Topology()
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  func compose(
+    capacity: UInt64 = 0x2_0000, ecam: GuestAperture = ecam, memory: GuestAperture = window
+  ) -> TvmmX64Acpi? {
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: capacity, topology: topology, ecam: ecam, pciMemory: memory,
+      power: power)
+  }
+  #expect(compose() != nil)
+  #expect(compose(capacity: 64) == nil)
+  #expect(compose(ecam: GuestAperture(base: ecam.base, length: 2 << 20)) == nil)
+  #expect(compose(memory: GuestAperture(base: 1 << 32, length: 1 << 20)) == nil)
+  #expect(compose(memory: GuestAperture(base: ecam.base, length: 2 << 20)) == nil)
+  // The reset register cannot alias the sleep registers.
+  #expect(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x601) == nil)
+}
+
+@Test func x64EntrySegmentsAreOnesVtxAdmits() throws {
+  let environment = try #require(
+    TvmmX64BootEnvironment.compose(
+      tables: GuestAperture(base: 0x3_0000, length: 0x1_0000),
+      identity: [GuestAperture(base: 0, length: 1 << 28)]))
+  for segment in 0..<8 {
+    let word = environment.system.words[8 + segment * 2]
+    let limit = word >> 32
+    let granular = word >> 16 & 0x800 != 0
+    // Limit bits 31:20 set require the granularity bit, and granularity
+    // requires limit bits 11:0 set.
+    if limit >> 20 != 0 { #expect(granular) }
+    if granular { #expect(limit & 0xfff == 0xfff) }
+  }
+}
+
+// MARK: Linux direct boot
+
+/// A minimal bzImage: a 2.15 header with a 64-bit entry, one setup sector,
+/// and `payload` bytes of protected-mode kernel.
+private func linuxImage(
+  payload: Int = 8192, preferred: UInt64 = 0x100_0000, initSize: UInt32 = 0x40_0000,
+  version: UInt16 = 0x020f, flags64: UInt16 = 1
+) -> [UInt8] {
+  var image = [UInt8](repeating: 0, count: 1024 + payload)
+  func put(_ value: UInt64, _ width: Int, _ at: Int) {
+    for byte in 0..<width { image[at + byte] = UInt8(truncatingIfNeeded: value >> (8 * byte)) }
+  }
+  put(1, 1, 0x1f1)
+  put(0xaa55, 2, 0x1fe)
+  image[0x200] = 0xeb
+  image[0x201] = 0x6a
+  put(0x5372_6448, 4, 0x202)
+  put(UInt64(version), 2, 0x206)
+  put(1, 1, 0x211)
+  put(0x7fff_ffff, 4, 0x22c)
+  put(0x20_0000, 4, 0x230)
+  put(1, 1, 0x234)
+  put(UInt64(flags64), 2, 0x236)
+  put(2047, 4, 0x238)
+  put(preferred, 8, 0x258)
+  put(UInt64(initSize), 4, 0x260)
+  for index in 0..<payload { image[1024 + index] = UInt8(truncatingIfNeeded: index &* 7 &+ 1) }
+  return image
+}
+
+@Test func linuxBootPlacesEverythingInRamWithoutOverlapAndTellsTheKernelWhere() throws {
+  let image = try #require(TvmmLinuxImage(image: linuxImage()))
+  let ram = GuestAperture(base: 0, length: 256 << 20)
+  let initrd = [UInt8](repeating: 0x5a, count: 100_000)
+  let acpi = [UInt8](repeating: 1, count: 512)
+  let boot = try #require(
+    TvmmLinuxBoot.compose(
+      image: image, initrd: initrd, commandLine: Array("console=hvc0 quiet".utf8), ram: ram,
+      acpi: acpi, reserved: [ecam]))
+
+  // Every write is RAM, and no two writes share a byte.
+  let spans = boot.writes.map { ($0.address, $0.address + UInt64($0.bytes.count)) }
+    .sorted { $0.0 < $1.0 }
+  for (index, span) in spans.enumerated() {
+    #expect(span.1 <= ram.length)
+    if index > 0 { #expect(spans[index - 1].1 <= span.0) }
+  }
+  func bytes(at address: UInt64, _ count: Int) throws -> [UInt8] {
+    let write = try #require(
+      boot.writes.first {
+        $0.address <= address && address + UInt64(count) <= $0.address + UInt64($0.bytes.count)
+      })
+    let start = Int(address - write.address)
+    return Array(write.bytes[start..<start + count])
+  }
+
+  // The boot parameters name what was written where.
+  let zero = try bytes(at: boot.bootParameters, 4096)
+  #expect(le(zero, 0x202, 4) == 0x5372_6448)
+  let commandLine = try bytes(at: le(zero, 0x228, 4), 19)
+  #expect(commandLine == Array("console=hvc0 quiet".utf8) + [0])
+  let initrdAt = le(zero, 0x218, 4) | le(zero, 0x0c0, 4) << 32
+  #expect(le(zero, 0x21c, 4) == UInt64(initrd.count))
+  #expect(try bytes(at: initrdAt, initrd.count) == initrd)
+  #expect(initrdAt + UInt64(initrd.count) - 1 <= image.initrdAddressLimit)
+  #expect(try bytes(at: le(zero, 0x070, 8), acpi.count) == acpi)
+  // The kernel is at its preferred address, entered 0x200 in, and the
+  // initrd is clear of the memory it initializes into.
+  #expect(boot.entry == image.preferredAddress + 0x200)
+  #expect(try bytes(at: image.preferredAddress, 8192) == Array(image.image[1024...]))
+  #expect(initrdAt >= image.preferredAddress + image.initSize)
+
+  // The memory map: usable entries are RAM and exclude the firmware
+  // tables; the tables and the ECAM segment are present and not usable.
+  var usable: [(UInt64, UInt64)] = []
+  var other: [UInt64: UInt64] = [:]
+  for index in 0..<Int(zero[0x1e8]) {
+    let at = 0x2d0 + index * 20
+    let (base, length, type) = (le(zero, at, 8), le(zero, at + 8, 8), le(zero, at + 16, 4))
+    if type == 1 { usable.append((base, base + length)) } else { other[base] = type }
+  }
+  let tables = le(zero, 0x070, 8)
+  for span in usable {
+    #expect(span.1 <= ram.length)
+    #expect(!(span.0 <= tables && tables < span.1))
+  }
+  #expect(usable.contains { $0.0 <= initrdAt && initrdAt < $0.1 })
+  #expect(other[tables] != nil)
+  #expect(other[ecam.base] != nil)
+
+  // The entry state is long mode over tables that were written.
+  #expect(boot.system.words[3] >> 10 & 1 == 1)
+  #expect(try bytes(at: boot.system.words[1], 8) != [UInt8](repeating: 0, count: 8))
+}
+
+@Test func linuxBootRefusesImagesAndLayoutsItCannotEnter() throws {
+  #expect(TvmmLinuxImage(image: [UInt8](repeating: 0, count: 8192)) == nil)
+  #expect(TvmmLinuxImage(image: linuxImage(version: 0x020a)) == nil)
+  #expect(TvmmLinuxImage(image: linuxImage(flags64: 0)) == nil)
+  #expect(TvmmLinuxImage(image: linuxImage(preferred: 0x100_0800)) == nil)
+  #expect(TvmmLinuxImage(image: linuxImage(payload: 8192, initSize: 4096)) == nil)
+
+  let image = try #require(TvmmLinuxImage(image: linuxImage()))
+  let acpi = [UInt8](repeating: 1, count: 64)
+  func compose(
+    ram: UInt64 = 256 << 20, initrd: Int = 4096, commandLine: [UInt8] = [],
+    reserved: [GuestAperture] = [ecam]
+  ) -> TvmmLinuxBoot? {
+    TvmmLinuxBoot.compose(
+      image: image, initrd: [UInt8](repeating: 0, count: initrd), commandLine: commandLine,
+      ram: GuestAperture(base: 0, length: ram), acpi: acpi, reserved: reserved)
+  }
+  #expect(compose() != nil)
+  #expect(compose(initrd: 0) != nil)
+  // RAM that ends inside the kernel's initialization area.
+  #expect(compose(ram: 18 << 20) == nil)
+  // An initrd with no room above the kernel.
+  #expect(compose(ram: 32 << 20, initrd: 16 << 20) == nil)
+  #expect(compose(commandLine: [UInt8](repeating: 0x61, count: 4096)) == nil)
+  #expect(compose(commandLine: [0x61, 0, 0x62]) == nil)
+  // A reserved window that is RAM.
+  #expect(compose(reserved: [GuestAperture(base: 1 << 20, length: 1 << 20)]) == nil)
+}

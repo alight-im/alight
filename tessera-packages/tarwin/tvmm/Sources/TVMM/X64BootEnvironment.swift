@@ -139,7 +139,9 @@ public struct TvmmX64BootEnvironment {
     words[5] = 3 * 8 - 1
     // No interrupt table: interrupts are disabled at entry and an exception
     // before the kernel installs its own stops the machine.
-    words[8] = segment(codeSelector, 0x29b, 0xffff_ffff)  // present, long, execute/read
+    // Present, long, execute/read, page-granular: VT-x refuses an entry whose
+    // limit has high bits set without the granularity bit.
+    words[8] = segment(codeSelector, 0xa9b, 0xffff_ffff)
     for index in 1...5 { words[8 + index * 2] = segment(dataSelector, 0xc93, 0xffff_ffff) }
     words[8 + 6 * 2] = segment(0, 0x8b, 0x67)  // the busy task segment entry requires
     guard let system = TvmmX64SystemState(words: words) else { return nil }

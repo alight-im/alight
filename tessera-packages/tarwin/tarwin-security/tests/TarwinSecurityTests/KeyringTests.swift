@@ -285,6 +285,71 @@ final class KeyringTests: XCTestCase {
     XCTAssertFalse(verifies(Array("statemenT".utf8)))
   }
 
+  func testPostQuantumSignaturesVerifyUnderTheKeysPublicHalf() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let signer = fixture.derive(root, Array("identity".utf8), .postQuantumSigning)!
+    let classical = fixture.derive(root, Array("identity".utf8), .signing)!
+    let message = Array("statement".utf8)
+    let context = Array("use".utf8)
+    var signature = [UInt8](repeating: 0, count: mldsa65SignatureByteCount)
+    var publicKey = [UInt8](repeating: 0, count: mldsa65PublicKeyByteCount)
+    var work = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    let random = [UInt8](repeating: 7, count: 32)
+    func sign(_ key: UInt64) -> Bool {
+      message.withUnsafeBytes { message in
+        context.withUnsafeBytes { context in
+          random.withUnsafeBytes { random in
+            signature.withUnsafeMutableBytes { signature in
+              work.withUnsafeMutableBufferPointer {
+                fixture.keyring.signPostQuantum(
+                  message, context: context, with: key, random: random, into: signature,
+                  work: $0)
+              }
+            }
+          }
+        }
+      }
+    }
+    // A key signs only under the scheme it was made for.
+    XCTAssertFalse(sign(classical))
+    XCTAssertFalse(sign(root))
+    XCTAssertTrue(sign(signer))
+    XCTAssertTrue(work.allSatisfy { $0 == 0 })
+    XCTAssertTrue(
+      publicKey.withUnsafeMutableBytes { publicKey in
+        work.withUnsafeMutableBufferPointer {
+          fixture.keyring.copyPostQuantumPublicKey(of: signer, into: publicKey, work: $0)
+        }
+      })
+    func verifies(_ message: [UInt8]) -> Bool {
+      var verifyWork = [Int32](repeating: 0, count: 2048)
+      return publicKey.withUnsafeBytes { publicKey in
+        message.withUnsafeBytes { message in
+          context.withUnsafeBytes { context in
+            signature.withUnsafeBytes { signature in
+              verifyWork.withUnsafeMutableBufferPointer {
+                verifyMLDSA65(
+                  key: publicKey, message: message, context: context, signature: signature,
+                  work: $0)
+              }
+            }
+          }
+        }
+      }
+    }
+    XCTAssertTrue(verifies(message))
+    XCTAssertFalse(verifies(Array("statemenT".utf8)))
+    // The key survives wrapping only as the class it was wrapped as.
+    let wrapper = fixture.derive(root, Array("wrap".utf8), .wrapping)!
+    let wrapped = fixture.wrap(signer, under: wrapper)!
+    XCTAssertNil(fixture.unwrap(wrapped, under: wrapper, .signing))
+    let restored = fixture.unwrap(wrapped, under: wrapper, .postQuantumSigning)!
+    let first = signature
+    XCTAssertTrue(sign(restored))
+    XCTAssertEqual(signature, first)
+  }
+
   func testWrappedKeyReturnsOnlyUnderItsWrappingKeyAndClass() {
     let fixture = KeyringFixture(capacity: 16)
     let root = fixture.install(rootBytes, .derivation)!

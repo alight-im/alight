@@ -103,6 +103,8 @@ public final class NetWorker {
   /// §21.3 rule 2 state: which applications the network service barred from
   /// this interface, and which endpoint objects each application owns.
   var applicationPolicy = ApplicationPolicyState()
+  /// §27.3 endpoint-filter attachments, keyed by endpoint object.
+  var endpointFilters = EndpointFilterState()
   /// Application of each endpoint-independent closing stream, and the
   /// closing streams of each application, so a denial also silences drains
   /// that outlived their endpoint object.
@@ -393,7 +395,11 @@ public final class NetWorker {
       }
     }
     guard tunnel.canEnqueueAll(batch) else { return .backpressure }
+    // Room is settled first, so a retried publication never runs the
+    // endpoint's filters twice over the same packet.
+    let filtered = endpointFilters.chains[koid] != nil
     for packet in batch {
+      if filtered, !endpointFilterAdmits(koid, packet.bytes, flow: packet.flow) { continue }
       let segmentedExpansion = batch.count > 1
       guard tunnel.enqueue(
         packet,
@@ -772,6 +778,7 @@ public final class NetWorker {
   /// while streams enter endpoint-independent close so accepted bytes can
   /// drain under TCP's normal timers.
   public func destroyEndpoint(koid: UInt64) {
+    removeEndpointFilters(of: koid)
     adoptSession(for: koid)
     let binding = endpoints[koid]
     let linger = lingerEndpoints[koid] ?? 0
@@ -1082,6 +1089,24 @@ public final class NetWorker {
     return acceptQueue.count(listener: canonical) < backlog
   }
 
+  func endpointExists(_ koid: UInt64) -> Bool { endpoints[koid] != nil }
+
+  /// The endpoint object a delivery belongs to. A stream nobody accepted
+  /// yet is still its listening endpoint's; a closing stream whose
+  /// endpoint object is gone has none.
+  func endpointOwning(_ delivery: EndpointDelivery) -> UInt64? {
+    switch delivery {
+    case .connection(let connection, let session):
+      if let koid = streamEndpointByConnection[connection] { return koid }
+      if let session, let koid = streamEndpointBySession[session] { return koid }
+      return acceptQueue.listener(of: connection).flatMap { listenerEndpointById[$0] }
+    case .listener(let listener):
+      return listenerEndpointById[canonicalListeners[listener] ?? listener]
+    case .datagram(let koid), .raw(let koid):
+      return koid
+    }
+  }
+
   private func queuePromotion(connection: UInt64, listener: UInt64) {
     acceptQueue.append(
       connection: connection, listener: canonicalListeners[listener] ?? listener)
@@ -1094,7 +1119,7 @@ public final class NetWorker {
     for connection in acceptQueue.takeAll(listener: listener) {
       // A multipath-capable stream already has its session; the session
       // and any joined subflow end with it.
-      let session = pump.session(of: connection)
+      let session = pump.sessionFor(connection: connection)
       let subflows = session.map { pump.sessionConnections($0) } ?? [connection]
       for subflow in subflows {
         _ = pump.reset(subflow, at: clock, publish: { self.publishEgress($0) })
@@ -3071,6 +3096,8 @@ public final class NetWorker {
   ) {
     clock = now
     let publish = publishEgress
+    // Attachments change only between passes, on this task.
+    let endpointFilter = endpointDeliveryFilter()
 
     // 1. ingress: every queued frame through the wire chain.
     while let input = ingress.dequeue() {
@@ -3102,7 +3129,7 @@ public final class NetWorker {
         if udpReceiveOffload {
           _ = pump.inputDatagramTrain(
             frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
-            at: now, permit: datagramPermit)
+            at: now, permit: datagramPermit, endpointFilter: endpointFilter)
         }
         continue
       }
@@ -3120,7 +3147,7 @@ public final class NetWorker {
         icmp6ErrorSource: { replyDestination, originalDestination in
           self.icmp6ErrorSource(
             replyDestination: replyDestination, originalDestination: originalDestination, at: now)
-        })
+        }, endpointFilter: endpointFilter)
     }
 
     adoptPumpSessions()
@@ -3173,7 +3200,8 @@ public final class NetWorker {
           self.icmp6ErrorSource(
             replyDestination: replyDestination, originalDestination: originalDestination, at: now)
         },
-        inputFilter: { self.ingressPacketFilterAdmits($0, at: now) })
+        inputFilter: { self.ingressPacketFilterAdmits($0, at: now) },
+        endpointFilter: endpointFilter)
     }
 
     adoptPumpSessions()

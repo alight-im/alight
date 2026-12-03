@@ -22,6 +22,25 @@ final class SVecAdmissionTests: XCTestCase {
     note.withUnsafeBytes { targetSVecAdmission($0, machine: machine, processVScale: scale) }
   }
 
+  /// The scale tarboot admits boot-set images at accepts each architecture's
+  /// baseline target, the target every W0 boot set is built for.
+  func testBootVectorScaleAdmitsEachArchitectureBaseline() {
+    for (machine, name) in [
+      (ElfMachine.aarch64, "aarch64.base"), (ElfMachine.x64, "x64.v3"),
+      (ElfMachine.rv64, "rv64.base"),
+    ] {
+      var features = [UInt8](repeating: 0, count: baselineCPUFeatureSetByteCount(machine))
+      _ = features.withUnsafeMutableBytes { writeBaselineCPUFeatureSet(machine, into: $0) }
+      let field = [UInt8(name.utf8.count), 0] + Array(name.utf8)
+      let fixed = admits(
+        field + features + [1, machine == ElfMachine.x64 ? 2 : 1], machine: machine,
+        process: bootVectorScale(machine: machine))
+      let agnostic = admits(
+        field + features + [0, 0], machine: machine, process: bootVectorScale(machine: machine))
+      XCTAssertTrue(fixed || agnostic, name)
+    }
+  }
+
   func testFixedSVecRequiresExactlyTheProcessScale() {
     let note = targetNote("aarch64.v86", aarch64V86Features, 1)
     XCTAssertTrue(admits(note, machine: ElfMachine.aarch64, process: 1))

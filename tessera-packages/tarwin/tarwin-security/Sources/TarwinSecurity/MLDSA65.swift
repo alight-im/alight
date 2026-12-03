@@ -3,7 +3,7 @@
 // one row accumulator and the current public-key row, not a 6x5 matrix.
 private let q: Int64 = 8_380_417
 // 1753^BitRev8(i) mod q, in ordinary (not Montgomery) representation.
-private let roots: InlineArray<256, Int32> = [
+let mldsa65Roots: InlineArray<256, Int32> = [
   1, 4_808_194, 3_765_607, 3_761_513, 5_178_923, 5_496_691, 5_234_739, 5_178_987, 7_778_734,
   3_542_485, 2_682_288, 2_129_892, 3_764_867, 7_375_178, 557458, 7_159_240, 5_010_068, 4_317_364,
   2_663_378, 6_705_802, 4_855_975, 7_946_292, 676590, 7_044_481, 5_152_541, 1_714_295, 2_453_983,
@@ -44,7 +44,7 @@ private func transform(_ a: UnsafeMutablePointer<Int32>, inverse: Bool) {
   while width >= 1 && width <= 128 {
     for base in stride(from: 0, to: 256, by: 2 * width) {
       idx += inverse ? -1 : 1
-      let root = Int64(roots[idx])
+      let root = Int64(mldsa65Roots[idx])
       for j in base..<base + width {
         let x = Int64(a[j])
         let y = Int64(a[j + width])

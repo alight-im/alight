@@ -52,6 +52,11 @@ struct Shake {
     permute()
     pos = 0
   }
+  /// Overwrite the sponge after it absorbed or produced secret bytes.
+  mutating func erase() {
+    withUnsafeMutableBytes(of: &s) { eraseSecretBytes($0) }
+    pos = 0
+  }
   mutating func byte() -> UInt8 {
     if pos == rate {
       permute()

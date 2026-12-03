@@ -198,6 +198,9 @@ public final class TvmmMachineRuntime {
   public let pciMemory: GuestAperture
   public let bridge: VirtioPCIBridge
   public private(set) var psci: ArmPsciMachine?
+  /// x64: the ACPI power-control registers the firmware tables publish.
+  /// Without them the machine has no port-I/O device at all.
+  public let power: TvmmX64PowerControl?
 
   private var cpus: [(any TvmmCpuBackend)?]
 
@@ -208,9 +211,11 @@ public final class TvmmMachineRuntime {
     pciMemory: GuestAperture,
     executable: [GuestAperture],
     bridge: VirtioPCIBridge,
-    bootCpus: [any TvmmCpuBackend]
+    bootCpus: [any TvmmCpuBackend],
+    power: TvmmX64PowerControl? = nil
   ) {
-    guard topology.identifiersAreUnique(), bootCpus.count == topology.bootCount,
+    guard power == nil || topology.architecture == .x64,
+      topology.identifiersAreUnique(), bootCpus.count == topology.bootCount,
       machineApertureValid(ram), machineApertureValid(ecam),
       machineApertureValid(pciMemory), ecam.length == 1 << 20,
       pciMemory.base == bridge.aperture.base,
@@ -229,6 +234,7 @@ public final class TvmmMachineRuntime {
     self.ecam = ecam
     self.pciMemory = pciMemory
     self.bridge = bridge
+    self.power = power
     cpus = [(any TvmmCpuBackend)?](repeating: nil, count: topology.maximumCount)
     for (index, backend) in bootCpus.enumerated() { cpus[index] = backend }
 
@@ -402,7 +408,8 @@ public final class TvmmMachineRuntime {
     _ exit: TvmmCpuExit, cpu: any TvmmCpuBackend
   ) -> TvmmExitAction {
     guard let port = exit.portIO else { return .fault(.unexpectedExit(exit.reason)) }
-    // tvmm's machine has no port-I/O devices. Scalar port holes have ordinary
+    // The only port-I/O devices are the ACPI power-control registers (when
+    // the machine has them). Every other scalar port is a hole with ordinary
     // x86 bus semantics (writes ignored, reads all ones). String I/O requires
     // architectural memory iteration and remains unsupported rather than
     // receiving a partial or scalar answer.
@@ -414,9 +421,15 @@ public final class TvmmMachineRuntime {
     // scalar hole semantics below are exact.
     let width = Int(port.width)
     if port.input {
+      let owned = power?.owns(port: port.port) == true && width == 1
       return completion(
         cpu.completePortInput(
-          port: port.port, width: width, value: tvmmMask(width: width)))
+          port: port.port, width: width, value: owned ? 0 : tvmmMask(width: width)))
+    }
+    switch power?.effect(port: port.port, width: width, data: port.data) ?? .none {
+    case .powerOff: return .shutdown
+    case .reset: return .reset(type: 0, cookie: 0)
+    case .none: break
     }
     return completion(
       cpu.completePortOutput(port: port.port, width: width, data: port.data))

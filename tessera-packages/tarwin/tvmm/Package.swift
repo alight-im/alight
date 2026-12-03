@@ -29,13 +29,22 @@ let package = Package(
     // cloud-init seed builder. Kept out of TVMM so the device models stay
     // Foundation-free for the kernel profile.
     .target(name: "TVMMHost"),
+    // tvmm on a Linux host: the §23.3 call gate answered by KVM, and the
+    // embedder that gives the machine runtime memory, threads and devices.
+    .target(
+      name: "TVMMLinux",
+      dependencies: [
+        "TVMM", "TVMMHost", .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+      ]),
     // `Sources/tvmm` would collide with `Sources/TVMM` on case-insensitive
     // filesystems, so the executable's sources live under tvmm-cli.
-    .executableTarget(name: "tvmm", dependencies: ["TVMMHost"], path: "Sources/tvmm-cli"),
+    .executableTarget(
+      name: "tvmm", dependencies: ["TVMMHost", "TVMMLinux"], path: "Sources/tvmm-cli"),
     .testTarget(
       name: "TVMMTests",
       dependencies: [
-        "TVMM", "AndroidAgent", "AndroidWire", "TVMMHost",
+        "TVMM", "AndroidAgent", "AndroidWire", "TVMMHost", "TVMMLinux",
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ],

@@ -181,9 +181,11 @@ public func payloadMain(
     refuseMachine(console, "the boot chain supplied no platform declarations")
   }
   guard let banks = arenaState.pointee.array(SoCMemorySpan.self, 64),
-    let reservations = arenaState.pointee.array(SoCMemorySpan.self, 64),
+    // One more than the tree may name: the event log joins them below.
+    let reservations = arenaState.pointee.array(SoCMemorySpan.self, 65),
     let inventory = discoverSoCMemoryInventory(
-      deviceTree: tree, pageSize: 4096, banks: banks, reservations: reservations)
+      deviceTree: tree, pageSize: 4096, banks: banks,
+      reservations: UnsafeMutableBufferPointer(rebasing: reservations[..<64]))
   else { refuseMachine(console, "the device tree describes no usable memory") }
   var memoryBytes: UInt64 = 0
   for index in 0..<inventory.bankCount { memoryBytes += banks[index].length }
@@ -280,6 +282,13 @@ public func payloadMain(
   else { halt(console, "out of working memory") }
   info.logAddress = UInt64(UInt(bitPattern: log.baseAddress))
   info.logSize = socBootSetEventLogBytes
+  // The kernel reads the log after tarboot is gone, so its page is reserved
+  // memory in the map the kernel receives, like the tree's own reservations.
+  reservations[inventory.reservationCount] = SoCMemorySpan(base: info.logAddress, length: 4096)
+  guard
+    let reservationCount = normalizeSoCPinnedSpans(
+      reservations, count: inventory.reservationCount + 1, pageSize: 4096)
+  else { halt(console, "the memory layout is unusable") }
 
   // Everything that must survive into the kernel or must not be overwritten
   // by its placement.
@@ -314,7 +323,7 @@ public func payloadMain(
     base: object.archive.base, length: (object.archive.length + 4095) & ~UInt64(4095))
   let layout = SoCBootMemoryLayout(
     memoryBanks: UnsafeBufferPointer(rebasing: banks[..<inventory.bankCount]),
-    reservations: UnsafeBufferPointer(rebasing: reservations[..<inventory.reservationCount]),
+    reservations: UnsafeBufferPointer(rebasing: reservations[..<reservationCount]),
     pinned: UnsafeBufferPointer(rebasing: pinned[..<normalized]),
     deviceTree: treeSpan,
     bootSet: archivePages,
@@ -405,7 +414,7 @@ public func payloadMain(
     currentTrain: train,
     architectureBaselineSupported: true,
     trustedFeatures: UnsafeRawBufferPointer(rebasing: features[..<featureBytes]),
-    processVScale: nil,
+    processVScale: bootVectorScale(machine: ElfMachine.aarch64),
     kernelAdmission: { kernel, notes in
       // Decision BO-052: the kernel's own signature, by the boot set's signer.
       guard let signer,

@@ -80,6 +80,45 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
 }
 
 @Suite struct KernelImageLinkTests {
+  /// The early images of a boot set (section 6.3) link like the kernel and
+  /// are what tarboot's inspection reads them as: the role's profile and
+  /// kind, and no entry point for a framework.
+  @Test(arguments: architectures)
+  func earlyImageRolesAreLinkedAsTheirProfile(_ architecture: KernelImageArchitecture) throws {
+    let roles: [(ImageRole, [UInt8])] = [
+      (.systemExecutable, [1, 0]), (.systemFramework, [1, 1]), (.driver, [2, 3]),
+    ]
+    for (role, expected) in roles {
+      var described = metadata(architecture)
+      described.role = role
+      let input = StaticLink(architecture: architecture)
+      let image = try linkKernelImage(
+        input.bytes(), architecture: architecture, metadata: described)
+      let hasEntry = role != .systemFramework
+      #expect((image.layout.entry != 0) == hasEntry)
+      var scratch = BootBlake3Scratch()
+      let profile = image.bytes.withUnsafeBytes { raw -> [UInt8]? in
+        guard
+          let inspected = inspectUnsignedELF(
+            raw, target: architecture.machine, addressLimit: UInt64.max, finalized: false,
+            requiresEntry: hasEntry, requiresLoaderRecords: true, scratch: &scratch),
+          let range = inspected.notes.profile
+        else { return nil }
+        return Array(raw[range])
+      }
+      #expect(profile == expected)
+      // A framework is not an image something can be entered at.
+      if !hasEntry {
+        let enterable = image.bytes.withUnsafeBytes { raw in
+          inspectUnsignedELF(
+            raw, target: architecture.machine, addressLimit: UInt64.max, finalized: false,
+            requiresEntry: true, requiresLoaderRecords: true, scratch: &scratch) != nil
+        }
+        #expect(!enterable)
+      }
+    }
+  }
+
   @Test(arguments: architectures)
   func producedImageIsAcceptedAndRelocatedByTarboot(_ architecture: KernelImageArchitecture)
     throws
