@@ -87,6 +87,23 @@ public struct CPUAccountingMachine<
   }
 
   @_semantics("tarwin.context.any")
+  public mutating func saveExtendedVectors(thread: UInt64, mask: UInt8) {
+    machine.saveExtendedVectors(thread: thread, mask: mask)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func restoreExtendedVectors(thread: UInt64, mask: UInt8) {
+    machine.restoreExtendedVectors(thread: thread, mask: mask)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func enableExtendedVector(
+    _ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8
+  ) -> Bool {
+    machine.enableExtendedVector(unit, thread: thread, mask: mask)
+  }
+
+  @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {
     machine.schedulerEvent(event)
   }

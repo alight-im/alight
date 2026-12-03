@@ -52,6 +52,36 @@ public protocol SchedulerMachine {
   /// as the matching end hook. Idle enters no accounting run.
   @_semantics("tarwin.context.any")
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64)
+  /// Save the lazy units `mask` names (`ExtendedVectorUnit.bit`) for a
+  /// thread whose ordinary frame was just saved: at a switch away from it,
+  /// after `save(thread:)`, and at the outermost kernel floating-point
+  /// bracket, after `saveUserFPForKernel(thread:depth:)` with depth zero.
+  /// Called only with a mask that is not zero, so a thread that never used
+  /// a lazy unit costs nothing here (section 12.10 rule 3). After the call
+  /// the units' registers hold nothing the thread needs. The mask is the
+  /// scheduler's, the one record of what the thread has used; a machine
+  /// keeps none of its own. The default saves nothing: it is for a machine
+  /// with no lazy unit, whose `enableExtendedVector` never admits one.
+  @_semantics("tarwin.context.any")
+  mutating func saveExtendedVectors(thread: UInt64, mask: UInt8)
+  /// Let user code of `thread` execute the units of `mask` and no other
+  /// (a unit outside it traps at its first use) and make the saved state of
+  /// those units live. Called at every switch to a thread, after
+  /// `restore(thread:)`, with a mask that may be zero, and at the end of the
+  /// outermost kernel floating-point bracket, after
+  /// `restoreUserFPForKernel(thread:depth:)` with depth zero, when the mask
+  /// is not zero. The order is part of the contract: on aarch64 loading the
+  /// ordinary vector registers may clear the rest of the scalable ones.
+  @_semantics("tarwin.context.any")
+  mutating func restoreExtendedVectors(thread: UInt64, mask: UInt8)
+  /// The first use of `unit` by `thread`, which is running on this CPU and
+  /// trapped: give the thread the unit with the state a first use has (no
+  /// bit of another thread's), and let it execute the units of `mask`,
+  /// which is the thread's switch mask with `unit` added. False when the
+  /// machine cannot (it has no such unit, or no storage for its state);
+  /// the thread's mask is then unchanged. The default refuses.
+  @_semantics("tarwin.context.any")
+  mutating func enableExtendedVector(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool
   /// Observe one committed scheduler event (sections 27.3 and 28.2). Called
   /// on the owning CPU under the run-queue serialization, after the queue
   /// state changed; implementations forward to the CPU's trace ring and to
@@ -69,6 +99,17 @@ public protocol SchedulerMachine {
 }
 
 extension SchedulerMachine {
+  @_semantics("tarwin.context.any")
+  public mutating func saveExtendedVectors(thread: UInt64, mask: UInt8) {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func restoreExtendedVectors(thread: UInt64, mask: UInt8) {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func enableExtendedVector(
+    _ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8
+  ) -> Bool { false }
+
   @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {}
 
@@ -97,6 +138,23 @@ public enum SchedulerKernelFloatingPointExit: Equatable, Sendable {
   case completed(SchedulerSwitch)
 }
 
+/// What a first-use trap of a lazy unit came to (section 12.10 rule 3).
+public enum SchedulerExtendedVectorTrap: Equatable, Sendable {
+  /// The unit is the thread's from now on: it is in the switch mask and the
+  /// machine enabled it. The trapped instruction is executed again.
+  case enabled
+  /// The unit was in the thread's mask already, so this was no first use
+  /// and executing the instruction again would trap again. The machine was
+  /// told nothing; the caller delivers the trap as the thread's fault.
+  case alreadyEnabled
+  /// The machine cannot give the thread the unit. The mask is unchanged and
+  /// the caller delivers the trap as the thread's fault.
+  case refused
+  /// The named thread is not the one executing on this CPU, or the CPU is
+  /// inside a kernel floating-point bracket: no user instruction trapped.
+  case notRunning
+}
+
 /// Serialize one CPU's run queue with its architecture switch. This type is
 /// deliberately small: all policy remains in BootstrapCPU, while the switch
 /// side effects are impossible to reorder or omit. A dispatching operation
@@ -109,6 +167,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   private var kernelFPDepth = 0
   private var kernelFPThread = UInt64(0)
   private var kernelFPDeferredDispatch = false
+  /// Lazy units the outermost bracket's thread owns, saved for the bracket
+  /// and restored at its end; zero outside a bracket and for a thread with
+  /// none.
+  private var kernelFPUnits = UInt8(0)
+  /// True while the outermost bracket is copying those units out or back.
+  /// Only the ordinary state has a frame per nesting level, so a bracket
+  /// that interrupted the copy would run kernel vector code over units
+  /// that are saved nowhere; it is refused instead.
+  private var kernelFPUnitsInFlight = false
 
   @_semantics("tarwin.context.any")
   public init(now: UInt64, identity: UInt64, machine: Machine) {
@@ -218,9 +285,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func enterKernelFloatingPoint() -> Bool {
-    guard kernelFPDepth < Self.maximumKernelFloatingPointDepth else { return false }
+    guard kernelFPDepth < Self.maximumKernelFloatingPointDepth, !kernelFPUnitsInFlight
+    else { return false }
     let thread = running
+    var units = UInt8(0)
     if kernelFPDepth == 0 {
+      if thread != 0 { units = cpu.extendedVectorSaveMask(of: thread) ?? 0 }
+      // Raised before the frame is claimed and lowered after the units are
+      // out, so no bracket nests in between.
+      if units != 0 { kernelFPUnitsInFlight = true }
       kernelFPThread = thread
     } else if kernelFPThread != thread {
       return false
@@ -228,6 +301,11 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let frame = kernelFPDepth
     kernelFPDepth += 1
     machine.saveUserFPForKernel(thread: thread, depth: frame)
+    if units != 0 {
+      machine.saveExtendedVectors(thread: thread, mask: units)
+      kernelFPUnits = units
+      kernelFPUnitsInFlight = false
+    }
     return true
   }
 
@@ -243,9 +321,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public mutating func leaveKernelFloatingPoint(now: UInt64) -> SchedulerKernelFloatingPointExit? {
     guard kernelFPDepth != 0, kernelFPThread == running else { return nil }
     let frame = kernelFPDepth - 1
+    let units = frame == 0 ? kernelFPUnits : 0
+    if units != 0 { kernelFPUnitsInFlight = true }
     machine.restoreUserFPForKernel(thread: kernelFPThread, depth: frame)
+    // The ordinary state first: loading it may clear what the units hold.
+    if units != 0 { machine.restoreExtendedVectors(thread: kernelFPThread, mask: units) }
     kernelFPDepth = frame
     if frame != 0 { return .nested(depth: frame) }
+    kernelFPUnits = 0
+    kernelFPUnitsInFlight = false
     kernelFPThread = 0
     guard kernelFPDeferredDispatch else { return .completed(steady()) }
     kernelFPDeferredDispatch = false
@@ -329,12 +413,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     if old != 0 {
       machine.endCPUAccounting(executing: old, charging: oldCharging)
       machine.save(thread: old)
+      let units = cpu.extendedVectorSaveMask(of: old) ?? 0
+      if units != 0 { machine.saveExtendedVectors(thread: old, mask: units) }
     }
     if next == 0 {
       machine.enterIdle(state: idleState)
       return .enteredIdle(from: old)
     }
     machine.restore(thread: next)
+    machine.restoreExtendedVectors(thread: next, mask: cpu.extendedVectorSaveMask(of: next) ?? 0)
     machine.beginCPUAccounting(executing: next, charging: cpu.charging)
     if let wake = cpu.takePendingWake() {
       machine.schedulerMeasure(
@@ -767,6 +854,26 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     _ unit: ExtendedVectorUnit, thread: UInt64, now: UInt64
   ) -> Bool? {
     cpu.noteExtendedVectorFirstUse(unit, thread: thread, now: now)
+  }
+
+  /// A lazy unit's first-use trap, taken from user code of the thread
+  /// executing on this CPU (section 12.10 rule 3). The machine enables the
+  /// unit first and the mask gains it only when the machine did, so the
+  /// mask never names a unit whose state has nowhere to be saved. From then
+  /// on every switch away from the thread saves the unit and every switch
+  /// to it restores it, on whichever CPU.
+  @_semantics("tarwin.context.any")
+  public mutating func extendedVectorFirstUse(
+    _ unit: ExtendedVectorUnit, thread: UInt64, now: UInt64
+  ) -> SchedulerExtendedVectorTrap {
+    guard thread != 0, kernelFPDepth == 0, cpu.running == thread,
+      let mask = cpu.extendedVectorSaveMask(of: thread)
+    else { return .notRunning }
+    if mask & unit.bit != 0 { return .alreadyEnabled }
+    guard machine.enableExtendedVector(unit, thread: thread, mask: mask | unit.bit)
+    else { return .refused }
+    return cpu.noteExtendedVectorFirstUse(unit, thread: thread, now: now) == true
+      ? .enabled : .notRunning
   }
 
   /// Current lazy SVE/SME/AMX switch mask of a resident thread.

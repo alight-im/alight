@@ -178,6 +178,17 @@ struct MachineSlotVariable: ProtectedSlotByteStore {
   }
 }
 
+/// The machine's memory as a kernel entered with translation off, or with
+/// the identity map, reads it: the 256 MiB the old kernel's map describes.
+struct MachineMemory: SoftRebootPhysicalMemory {
+  func bytes(_ range: PhysicalExtent) -> UnsafeMutableRawBufferPointer? {
+    guard range.base != 0, range.length != 0, range.length <= UInt64(Int.max),
+      PhysicalExtent(base: ramBase, length: 0x1000_0000).contains(range)
+    else { return nil }
+    return memory(range.base, Int(range.length))
+  }
+}
+
 /// The kernel image of the boot set: the `kernel` member of the signed
 /// archive of section 6.3. The probe's kernels are flat images entered at
 /// their first byte.

@@ -3878,6 +3878,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `ExceptionDispatch.swift:35`). None of the three has a caller
     outside tests and probes, so no first use is trapped on a target
     and no switch reads a mask. **Gap** (composition).
+    Narrowed by TS-133: the scheduler's mask is now what a machine is
+    told. `SchedulerHeart` passes it to `SchedulerMachine`'s
+    `saveExtendedVectors(thread:mask:)` and
+    `restoreExtendedVectors(thread:mask:)` at every switch and at the
+    outermost kernel floating-point bracket, and
+    `extendedVectorFirstUse(_:thread:now:)` adds a unit only when the
+    machine's `enableExtendedVector(_:thread:mask:)` gave it
+    (`tarwin-sched/tests/TarwinSchedTests/ExtendedVectorSwitchTests.swift`
+    holds the order, the migration and the bracket). What stands: the
+    hosted machine still keeps a mask of its own inside its frames
+    (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/ThreadFrames.swift:78`),
+    `ThreadRuntimeState.firstUse` is unjoined, and no linked kernel
+    calls `extendedVectorFirstUse` from its trap path.
+    Narrowed again by TS-134 and TS-135: `tarwin-sched/ports`
+    (`TarwinSchedPorts`) is the machine side for the real units,
+    `ArmLazyVectors` for SVE and SME and `X64LazyTiles` for AMX, with
+    `LazyVectorMachine` wrapping a port's `SchedulerMachine`. Its order
+    of copies is tested hosted against a model of each processor's
+    rules, and `tarwin-sched/ports/check-embedded.sh` compiles the
+    processor conformers for the kernel; they have not run on a
+    processor (this machine's QEMU has no SME and its CPU no AMX). What
+    stands after it: no linked kernel composes `LazyVectorMachine`, so
+    no kernel gives a thread its areas or routes the trap, and the
+    hosted machine's own mask is as above.
 - Folded at 4111 (AC-036, the change of 4029; read, not run), §12.9:
   `sched.preemption-critical-section` has a guest case
   (`conformance/guest/Sources/GuestCases/PreemptionBound.swift`,
